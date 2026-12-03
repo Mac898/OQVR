@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """serve-usb: serve rootfs/out/ (or any directory) read-only over HTTP on the USB link (10.42.0.1 only).
 
-    tools/serve-usb.py [--port 8000] [--dir rootfs/out] [--bind 10.42.0.1]
+    tools/serve-usb.py [--port 8000] [--dir DIR] [--bind 10.42.0.1]
+
+DIR defaults to $OQVR_DEV_OUT_DIR, else rootfs/out/ in this checkout (the directory tools/dev s2-up uses).
 
 The headset fetches with busybox wget, e.g.
     wget -O /tmp/stage2.tar.gz http://10.42.0.1:8000/stage2-latest.tar.gz
@@ -66,7 +68,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--bind", default="10.42.0.1")
     ap.add_argument("--port", type=int, default=8000)
-    ap.add_argument("--dir", type=Path, default=ROOT / "rootfs" / "out")
+    ap.add_argument("--dir", type=Path, default=Path(os.environ.get("OQVR_DEV_OUT_DIR") or ROOT / "rootfs" / "out"))
     a = ap.parse_args()
     if ipaddress.ip_address(a.bind) not in LINK:
         sys.exit(f"serve-usb: refusing to bind {a.bind}: only the USB link {LINK} is allowed")

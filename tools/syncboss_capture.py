@@ -4,7 +4,7 @@
 
     syncboss_capture.py capture --out DIR --duration SECS [--label L] [--schedule NAME]
         Runs on the headset, as root in the stage-2 chroot, on a mainline boot where the
-        `quest2-syncboss` driver is loaded and armed (identity_dma = Y). It
+        `quest2-syncboss` driver is loaded and armed (oqvr_hmd_identity_dma = Y). It
           1. checks the device nodes, the arm flag and the per-boot open budget, and refuses
              before opening anything if any fails;
           2. follows /dev/kmsg read-only from now on;
@@ -27,7 +27,6 @@
         Android-kernel version 2 capture format).
     syncboss_capture.py cues NAME
         Host: print motion schedule NAME as a countdown for whoever holds the headset.
-    Tests: tools/test_syncboss_capture.py (fake driver replaying synthetic IMU records).
 
 Safety (abort codes A2-A6 are at KMSG_ABORT_SB):
   * The only bytes this tool can send to the MCU are the two packets in APPROVED_TX, via
@@ -40,7 +39,7 @@ Safety (abort codes A2-A6 are at KMSG_ABORT_SB):
     still running) or A3/A5/A6 writes <boot_id>.stop and no further open happens that boot. STATE_DIR is
     in /tmp (RAM) and keyed by boot_id, so a stale file never counts for another boot.
   * Opens only syncboss0 (O_WRONLY), syncboss_stream0 and syncboss_control0 (O_RDONLY | O_NONBLOCK) and
-    /dev/kmsg (O_RDONLY | O_NONBLOCK); reads boot_id and the identity_dma parameter. Nothing under
+    /dev/kmsg (O_RDONLY | O_NONBLOCK); reads boot_id and the oqvr_hmd_identity_dma parameter. Nothing under
     `spi1.0/control/`, no powerstate, SWD, ttyHS*, no other sysfs.
   * Writes files only in DIR, STATE_DIR and the marker file it consumes; every file write goes through
     _wopen(), which refuses /dev, /sys and /proc paths.
@@ -81,8 +80,8 @@ DEV_STREAM = "/dev/syncboss_stream0"
 DEV_CONTROL = "/dev/syncboss_control0"
 DEV_KMSG = "/dev/kmsg"
 BOOT_ID = "/proc/sys/kernel/random/boot_id"
-ARM_PARAM = "/sys/module/quest2_syncboss/parameters/identity_dma"
-STATE_DIR = "/tmp/lvr/sb-opens"
+ARM_PARAM = "/sys/module/quest2_syncboss/parameters/oqvr_hmd_identity_dma"
+STATE_DIR = "/tmp/oqvr/devtools/sb-opens"
 FORBIDDEN = ("swd", "update_firmware", "update_status", "powerstate", "reset", "ttyhs",
              "directchannel", "spi1.0", "/control/")
 
@@ -125,7 +124,7 @@ SB_TAG = "quest2-syncboss"
 # A5: refused write or link/protocol errors; A6: MCU did not sleep; FAIL: driver-side failure.
 KMSG_ABORT_SB = (
     ("A4", re.compile(r"MCU not awake within \d+ ms")),
-    ("A3", re.compile(r"identity_dma is not set; refusing")),
+    ("A3", re.compile(r"oqvr_hmd_identity_dma is not set; refusing")),
     ("A5", re.compile(r"refused write")),
     ("A5", re.compile(r"consecutive failed transactions")),
     ("A5", re.compile(r"ready IRQ storm")),
@@ -592,7 +591,7 @@ def cmd_capture(a, root=""):
     except OSError as e:
         sys.exit(f"cannot read {ARM_PARAM}: {e.strerror}. Nothing was opened.")
     if arm != "Y":
-        sys.exit(f"identity_dma is {arm!r}, need 'Y' (armed boot; A3). Nothing was opened.")
+        sys.exit(f"oqvr_hmd_identity_dma is {arm!r}, need 'Y' (armed boot; A3). Nothing was opened.")
     try:
         boot_id = _read_small(root + BOOT_ID)
         budget = OpenBudget(root + STATE_DIR, boot_id)

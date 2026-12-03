@@ -5,9 +5,8 @@
 When the mainline init cannot bring up USB it blinks the front LED in a code
 (boot path, device/driver flags, deferred-probe reasons, uptime, USB-controller state,
 checksum). This module is the reference implementation: the init's shell encoder
-(rootfs/mainline-init/init.sh) must produce exactly the timeline `encode()` gives here;
-rootfs/mainline-init/test_init.py checks that on fixture sysfs trees. The decoder turns
-a phone video of the LED back into the code fields.
+(initramfs/init.sh) must produce exactly the timeline `encode()` gives here. The decoder
+turns a recording of the LED back into the code fields.
 
 Host-only. Nothing here talks to the headset.
 
@@ -90,7 +89,7 @@ CATEGORIES = {
     8: "Command DB / cmd / rpmh",
     9: "other dev_err_probe text",
 }
-PATHS = {1: "no UDC after UDC_WAIT", 2: "UDC bound, host never configured it",
+PATHS = {1: "no UDC after UDC_WAIT", 2: "UDC bound, host never configured it (older inits only)",
          3: "(reserved: dead-man; never played)", 4: "reset wanted but no qcom_wdt",
          5: "other"}
 DEBUGFS_DEFERRED = "sys/kernel/debug/devices_deferred"
@@ -375,7 +374,7 @@ def cycle_seconds(t):
 
 
 def fields_line(f, cs=None):
-    """The kmsg line the init logs (after 'lvr-init: [Ns] ')."""
+    """The kmsg line the init logs (after 'oqvr-init: [Ns] ')."""
     ent = (list(f["entries"]) + [(0, 0, 0)] * 3)[:3]
     if cs is None:
         cs = checksum(f["path"], f["flags"], f["ndef"], ent, f["up"], f["usb"])
