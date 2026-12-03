@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Offline tests for tools/syncboss_capture.py.
 
 A fake quest2-syncboss driver (FIFOs for /dev/syncboss0, stream0 and control0, a regular file

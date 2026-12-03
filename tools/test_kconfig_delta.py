@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Offline tests for tools/kconfig_delta.py.
 
 Run: python3 -m unittest tools/test_kconfig_delta.py   (or python3 -I tools/test_kconfig_delta.py)

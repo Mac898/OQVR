@@ -1,0 +1,527 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 56/97] misc: Add Oculus Quest 2 charger status and keepalive
+ driver
+
+Under Linux nothing services the PM8150B charger: no charger driver
+binds it and its interrupts stay off, so its state after the handoff
+from Android (charging state, configured limits, watchdog configuration
+and whether the charger watchdog has bitten) is unknown, and charging
+stops once the charger watchdog Android armed bites.
+
+Add a driver that binds the PM8150B SPMI slave 2 directly. It checks
+the REVID type and subtype, reads a fixed list of 35 status and
+configuration registers of the charger peripherals with
+spmi_ext_register_readl(), logs one line at probe and returns the same
+list from the root-only charger_regs attribute. There is no regmap (so
+no regmap debugfs file), no interrupt and no child device, and only
+real-time interrupt status is read, so nothing latched is cleared. The
+OTG command register is in the list to show that the charger never
+sources VBUS.
+
+With the oculus,charging-keepalive property it also keeps charging
+going: the fast-charge current is capped at 0.5 A once, the charger
+watchdog is pet every 30 seconds, and charging is disabled (sticky,
+until reboot) when the battery temperature leaves 10..45 degrees
+Celsius, the battery voltage exceeds the 4.40 V float voltage or the
+battery gauge fails to read. The float voltage, input current limits,
+JEITA thresholds and safety timer keep the values the previous kernel
+left. The keepalive only starts when the float voltage still reads
+4.40 V and the snarl/bark/bite watchdog configuration still reads 0xff,
+so the hardware bite-disables-charging backstop stays the one Android
+programmed. Built in, the driver can probe before the battery gauge that
+its guard reads, so with the property the probe is deferred until the
+gauge is registered; until then only the PMIC identification is read.
+Without the property the driver only reads.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/Kconfig                 |  21 ++
+ drivers/misc/Makefile                |   1 +
+ drivers/misc/quest2-charger-status.c | 435 +++++++++++++++++++++++++++
+ 3 files changed, 457 insertions(+)
+ create mode 100644 drivers/misc/quest2-charger-status.c
+
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 1b4bb18d6..5a3c70858 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -682,6 +682,27 @@ config QUEST2_WARM_RESET
+ 	  (quest2_warm_reset.oqvr_boot_stall_secs=N) that dumps state and panics
+ 	  if init has not started N seconds after boot.
+ 
++config QUEST2_CHARGER_STATUS
++	tristate "Oculus Quest 2 PM8150B charger status reader"
++	depends on SPMI && OF && POWER_SUPPLY
++	help
++	  Reads a fixed list of PM8150B charger status and configuration
++	  registers on the Oculus Quest 2 ("hollywood") and reports them in
++	  the kernel log at probe and in the root-only sysfs attributes
++	  charger_regs and charger_keepalive. The driver requests no
++	  interrupt and does not change the charger configuration.
++
++	  With the oculus,charging-keepalive device-tree property it also
++	  feeds the charger watchdog every 30 seconds, caps the fast-charge
++	  current at 0.5 A, and stops charging (sticky, until reboot) when
++	  the battery temperature leaves 10..45 degrees Celsius, the battery
++	  voltage exceeds the 4.40 V float voltage or the battery gauge
++	  fails to read. It only does this when the previous kernel's float
++	  voltage (4.40 V) and watchdog configuration are still in place;
++	  otherwise it stays a reader.
++
++	  If unsure, say N.
++
+ source "drivers/misc/c2port/Kconfig"
+ source "drivers/misc/eeprom/Kconfig"
+ source "drivers/misc/cb710/Kconfig"
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index 16cd78910..75c1e0b1d 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -77,3 +77,4 @@ obj-y				+= amd-sbi/
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
+ obj-$(CONFIG_QUEST2_SYNCBOSS)	+= quest2-syncboss.o
+ obj-$(CONFIG_QUEST2_WARM_RESET)	+= quest2-warm-reset.o
++obj-$(CONFIG_QUEST2_CHARGER_STATUS)	+= quest2-charger-status.o
+diff --git a/drivers/misc/quest2-charger-status.c b/drivers/misc/quest2-charger-status.c
+new file mode 100644
+index 000000000..e426d87cd
+--- /dev/null
++++ b/drivers/misc/quest2-charger-status.c
+@@ -0,0 +1,435 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Oculus Quest 2 ("hollywood") PM8150B charger status reader, with an optional
++ * watchdog keepalive.
++ *
++ * Reads a fixed list of status and config registers of the PM8150B charger
++ * (SMB5 CHGR, DCDC, BATIF, USBIN, TYPEC and MISC peripherals, SPMI slave 2) and
++ * logs them once at probe and on every read of the root-only "charger_regs"
++ * attribute.
++ *
++ * Without the "oculus,charging-keepalive" DT property the driver can't write:
++ * its only bus call is spmi_ext_register_readl(), it requests no interrupt and
++ * creates no child device, so the charger keeps running on whatever the
++ * previous kernel set up.
++ *
++ * With the property it also feeds the charger watchdog and caps the fast-charge
++ * current, but only while Android's float voltage and watchdog settings are in
++ * place:
++ *
++ *   FLOAT_VOLTAGE_CFG (0x1070) must read 0x50 (4.40 V, 3.6 V + n * 10 mV)
++ *   and SNARL_BARK_BITE_WD_CFG (0x1653) must read 0xff (bark 128 s, bite
++ *   8 s later, the bite disables charging). Otherwise the driver stays a
++ *   reader.
++ *
++ * It writes exactly three registers, all volatile charger state:
++ *
++ *   FAST_CHARGE_CURRENT_CFG (0x1061) := 0x0a once at probe (0.5 A at
++ *       50 mA per step, a tenth of the profile current);
++ *   BARK_BITE_WDOG_PET (0x1643) := 0x01 every 30 s (the same pet the
++ *       charger's own bark interrupt handler does);
++ *   CHARGING_ENABLE_CMD (0x1042) bit 0 := 0, once, when the software
++ *       guard trips (battery temperature outside 10..45 degC, battery
++ *       voltage above 4.40 V, or the battery gauge can't be read).
++ *       The stop sticks until reboot.
++ *
++ * Nothing else is touched: no float voltage, input current, JEITA or safety
++ * timer setting, no interrupt (the bark stays masked from the previous kernel's
++ * shutdown), no fuel-gauge or persistent register. If the driver stops petting,
++ * the watchdog bite disables charging just as on a plain mainline boot, so the
++ * hardware watchdog stays the backstop.
++ *
++ * Built in, the keepalive must not start before the battery gauge exists, since
++ * its guard reads it. Probe defers until the gauge is registered and reads or
++ * writes nothing but the PMIC ID meanwhile.
++ *
++ * Every listed register is a plain status or config register, and reading it
++ * clears or acks nothing. Interrupt status is only read through the real-time
++ * status registers (offset 0x10), never the latched status, and latched
++ * interrupts stay latched (only a write to offset 0x14 clears them).
++ */
++
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/kernel.h>
++#include <linux/ktime.h>
++#include <linux/module.h>
++#include <linux/mod_devicetable.h>
++#include <linux/power_supply.h>
++#include <linux/property.h>
++#include <linux/slab.h>
++#include <linux/spmi.h>
++#include <linux/sysfs.h>
++#include <linux/workqueue.h>
++
++/* PMIC REVID: identify the slave before reading anything else */
++#define Q2CHG_REVID_TYPE	0x0104
++#define Q2CHG_REVID_SUBTYPE	0x0105
++#define Q2CHG_PMIC_TYPE		0x51
++#define Q2CHG_PM8150B_SUBTYPE	0x20
++
++struct q2chg_reg {
++	u16 addr;
++	const char *name;
++};
++
++static const struct q2chg_reg q2chg_regs[] = {
++	/* CHGR 0x1000 */
++	{ 0x1006, "BATTERY_CHARGER_STATUS_1" },
++	{ 0x1007, "BATTERY_CHARGER_STATUS_2" },
++	{ 0x100d, "BATTERY_CHARGER_STATUS_7" },
++	{ 0x1042, "CHARGING_ENABLE_CMD" },
++	{ 0x1043, "CHARGING_PAUSE_CMD" },
++	{ 0x1051, "CHGR_CFG2" },
++	{ 0x1061, "FAST_CHARGE_CURRENT_CFG" },
++	{ 0x1070, "FLOAT_VOLTAGE_CFG" },
++	{ 0x1090, "JEITA_EN_CFG" },
++	{ 0x1094, "JEITA_SOFT_HOT_MSB" },
++	{ 0x1095, "JEITA_SOFT_HOT_LSB" },
++	{ 0x1096, "JEITA_SOFT_COLD_MSB" },
++	{ 0x1097, "JEITA_SOFT_COLD_LSB" },
++	{ 0x1098, "JEITA_HARD_HOT_MSB" },
++	{ 0x1099, "JEITA_HARD_HOT_LSB" },
++	{ 0x109a, "JEITA_HARD_COLD_MSB" },
++	{ 0x109b, "JEITA_HARD_COLD_LSB" },
++	{ 0x10a2, "FAST_CHARGE_SAFETY_TIMER_CFG" },
++	/* DCDC 0x1100 */
++	{ 0x1107, "ICL_STATUS" },
++	{ 0x1108, "AICL_ICL_STATUS" },
++	{ 0x110a, "AICL_STATUS" },
++	{ 0x110b, "POWER_PATH_STATUS" },
++	{ 0x1140, "DCDC_CMD_OTG" },
++	/* BATIF 0x1200 */
++	{ 0x1210, "BATIF_INT_RT_STS" },
++	/* USBIN 0x1300 */
++	{ 0x1308, "APSD_RESULT_STATUS" },
++	{ 0x1310, "USBIN_INT_RT_STS" },
++	{ 0x1366, "USBIN_ICL_OPTIONS" },
++	{ 0x1370, "USBIN_CURRENT_LIMIT_CFG" },
++	/* TYPEC 0x1500 */
++	{ 0x1506, "TYPE_C_SNK_STATUS" },
++	{ 0x1544, "TYPE_C_MODE_CFG" },
++	/* MISC 0x1600 */
++	{ 0x1606, "TEMP_RANGE_STATUS" },
++	{ 0x1607, "DIE_TEMP_STATUS" },
++	{ 0x1610, "MISC_INT_RT_STS" },
++	{ 0x1651, "WD_CFG" },
++	{ 0x1653, "SNARL_BARK_BITE_WD_CFG" },
++};
++
++static int q2chg_read(struct spmi_device *sdev, u16 addr, u8 *val)
++{
++	return spmi_ext_register_readl(sdev, addr, val, 1);
++}
++
++/* Optional watchdog keepalive (see the header comment) */
++#define Q2CHG_FV_CFG		0x1070	/* 3.6 V + n * 10 mV */
++#define Q2CHG_FV_ANDROID	0x50	/* 4.40 V */
++#define Q2CHG_FCC_CFG		0x1061	/* 50 mA per step */
++#define Q2CHG_FCC_KEEPALIVE	0x0a	/* 0.5 A */
++#define Q2CHG_CHG_EN_CMD	0x1042	/* bit 0: charging enable */
++#define Q2CHG_WD_PET		0x1643	/* bit 0: restart the watchdog */
++#define Q2CHG_WD_CFG_SNB	0x1653	/* snarl/bark/bite configuration */
++#define Q2CHG_WD_CFG_ANDROID	0xff	/* bark 128 s, bite 8 s, bite stops charging */
++#define Q2CHG_PET_INTERVAL	(30 * MSEC_PER_SEC)
++#define Q2CHG_TEMP_MIN		100	/* 0.1 degC units */
++#define Q2CHG_TEMP_MAX		450
++#define Q2CHG_VBAT_MAX_UV	4400000
++#define Q2CHG_BATT_PSY		"bq27z561-0"
++#define Q2CHG_PET_FAIL_MAX	3
++
++struct q2chg_keepalive {
++	struct device *dev;
++	struct spmi_device *sdev;
++	struct delayed_work work;
++	struct power_supply *batt;
++	bool stopped;
++	const char *stop_reason;
++	unsigned int pet_fails;
++	u64 last_pet_ms;
++	int temp;
++	int voltage_uv;
++};
++
++static int q2chg_write(struct spmi_device *sdev, u16 addr, u8 val)
++{
++	return spmi_ext_register_writel(sdev, addr, &val, 1);
++}
++
++/* Read-modify-write of one bit, like the vendor driver's masked write */
++static int q2chg_masked_write(struct spmi_device *sdev, u16 addr, u8 mask,
++			      u8 val)
++{
++	u8 old;
++	int ret;
++
++	ret = q2chg_read(sdev, addr, &old);
++	if (ret)
++		return ret;
++	return q2chg_write(sdev, addr, (old & ~mask) | (val & mask));
++}
++
++/* Read the guard inputs. < 0 if the battery gauge can't be read. */
++static int q2chg_read_batt(struct q2chg_keepalive *ka, int *temp,
++			   int *voltage_uv)
++{
++	union power_supply_propval pval;
++	int ret;
++
++	ret = power_supply_get_property(ka->batt, POWER_SUPPLY_PROP_TEMP,
++					&pval);
++	if (ret)
++		return ret;
++	*temp = pval.intval;
++
++	ret = power_supply_get_property(ka->batt,
++					POWER_SUPPLY_PROP_VOLTAGE_NOW, &pval);
++	if (ret)
++		return ret;
++	*voltage_uv = pval.intval;
++
++	return 0;
++}
++
++static void q2chg_stop_charging(struct q2chg_keepalive *ka, const char *why)
++{
++	int ret;
++
++	ka->stopped = true;
++	ka->stop_reason = why;
++	ret = q2chg_masked_write(ka->sdev, Q2CHG_CHG_EN_CMD, BIT(0), 0);
++	dev_err(ka->dev, "charging stopped: %s (charging-disable write %d)\n",
++		why, ret);
++	/*
++	 * Keep petting: a fed watchdog can't change state on its own, and the
++	 * stop sticks until reboot.
++	 */
++}
++
++static void q2chg_work(struct work_struct *work)
++{
++	struct q2chg_keepalive *ka =
++		container_of(work, struct q2chg_keepalive, work.work);
++	int ret;
++
++	if (!ka->stopped) {
++		ret = q2chg_read_batt(ka, &ka->temp, &ka->voltage_uv);
++		if (ret < 0)
++			q2chg_stop_charging(ka, "battery gauge read failed");
++		else if (ka->temp < Q2CHG_TEMP_MIN || ka->temp > Q2CHG_TEMP_MAX)
++			q2chg_stop_charging(ka, "battery temperature out of range");
++		else if (ka->voltage_uv > Q2CHG_VBAT_MAX_UV)
++			q2chg_stop_charging(ka, "battery voltage above the float voltage");
++	}
++
++	ret = q2chg_write(ka->sdev, Q2CHG_WD_PET, BIT(0));
++	if (ret) {
++		if (++ka->pet_fails >= Q2CHG_PET_FAIL_MAX)
++			dev_err(ka->dev, "watchdog pet failed %u times (%d); the hardware bite will stop charging\n",
++				ka->pet_fails, ret);
++	} else {
++		ka->pet_fails = 0;
++		ka->last_pet_ms = ktime_get_boottime() / NSEC_PER_MSEC;
++	}
++
++	schedule_delayed_work(&ka->work, msecs_to_jiffies(Q2CHG_PET_INTERVAL));
++}
++
++/* One line per register: "0x1006 0x03 BATTERY_CHARGER_STATUS_1" or "... err=-19 ..." */
++static ssize_t charger_regs_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct spmi_device *sdev = to_spmi_device(dev);
++	ssize_t len = 0;
++	unsigned int i;
++	int ret;
++	u8 val;
++
++	for (i = 0; i < ARRAY_SIZE(q2chg_regs); i++) {
++		ret = q2chg_read(sdev, q2chg_regs[i].addr, &val);
++		if (ret)
++			len += sysfs_emit_at(buf, len, "0x%04x err=%d %s\n",
++					     q2chg_regs[i].addr, ret,
++					     q2chg_regs[i].name);
++		else
++			len += sysfs_emit_at(buf, len, "0x%04x 0x%02x %s\n",
++					     q2chg_regs[i].addr, val,
++					     q2chg_regs[i].name);
++	}
++
++	return len;
++}
++static DEVICE_ATTR_ADMIN_RO(charger_regs);
++
++static ssize_t charger_keepalive_show(struct device *dev,
++				      struct device_attribute *attr, char *buf)
++{
++	struct q2chg_keepalive *ka = dev_get_drvdata(dev);
++	u8 state = 0;
++
++	if (!ka)
++		return sysfs_emit(buf, "mode read-only\n");
++
++	q2chg_read(ka->sdev, 0x1006, &state);
++	return sysfs_emit(buf,
++			  "mode keepalive\npetting %s\nstop_reason %s\n"
++			  "last_pet_ms %llu\npet_fails %u\n"
++			  "temp_0.1C %d\nvoltage_uV %d\ncharge_state %u\n",
++			  ka->pet_fails < Q2CHG_PET_FAIL_MAX ? "yes" : "failing",
++			  ka->stopped ? ka->stop_reason : "none",
++			  ka->last_pet_ms, ka->pet_fails, ka->temp,
++			  ka->voltage_uv, state & 0x7);
++}
++static DEVICE_ATTR_ADMIN_RO(charger_keepalive);
++
++static struct attribute *q2chg_attrs[] = {
++	&dev_attr_charger_regs.attr,
++	&dev_attr_charger_keepalive.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(q2chg);
++
++static void q2chg_log(struct spmi_device *sdev)
++{
++	char line[ARRAY_SIZE(q2chg_regs) * 9 + 1];
++	size_t len = 0;
++	unsigned int i;
++	u8 val;
++
++	for (i = 0; i < ARRAY_SIZE(q2chg_regs); i++) {
++		if (q2chg_read(sdev, q2chg_regs[i].addr, &val))
++			len += scnprintf(line + len, sizeof(line) - len,
++					 " %04x=--", q2chg_regs[i].addr);
++		else
++			len += scnprintf(line + len, sizeof(line) - len,
++					 " %04x=%02x", q2chg_regs[i].addr, val);
++	}
++
++	dev_info(&sdev->dev, "charger regs:%s\n", line);
++}
++
++static void q2chg_keepalive_stop(void *data)
++{
++	struct q2chg_keepalive *ka = data;
++
++	cancel_delayed_work_sync(&ka->work);
++	if (ka->batt)
++		power_supply_put(ka->batt);
++}
++
++static int q2chg_keepalive_start(struct spmi_device *sdev)
++{
++	struct device *dev = &sdev->dev;
++	struct q2chg_keepalive *ka;
++	u8 fv, wd;
++	int ret;
++
++	ret = q2chg_read(sdev, Q2CHG_FV_CFG, &fv);
++	if (ret)
++		return dev_err_probe(dev, ret, "float voltage read\n");
++
++	ret = q2chg_read(sdev, Q2CHG_WD_CFG_SNB, &wd);
++	if (ret)
++		return dev_err_probe(dev, ret, "watchdog config read\n");
++
++	if (fv != Q2CHG_FV_ANDROID || wd != Q2CHG_WD_CFG_ANDROID) {
++		dev_err(dev,
++			"unexpected charger config (float 0x%02x, watchdog 0x%02x); keepalive off\n",
++			fv, wd);
++		return 0;
++	}
++
++	ka = devm_kzalloc(dev, sizeof(*ka), GFP_KERNEL);
++	if (!ka)
++		return -ENOMEM;
++
++	ka->dev = dev;
++	ka->sdev = sdev;
++	ka->batt = power_supply_get_by_name(Q2CHG_BATT_PSY);
++	if (!ka->batt) {
++		dev_err(dev, "battery gauge %s not found; keepalive off\n",
++			Q2CHG_BATT_PSY);
++		return 0;
++	}
++
++	INIT_DELAYED_WORK(&ka->work, q2chg_work);
++	dev_set_drvdata(dev, ka);
++
++	ret = devm_add_action_or_reset(dev, q2chg_keepalive_stop, ka);
++	if (ret)
++		return ret;
++
++	/*
++	 * Cap the fast-charge current, everything else keeps Android's values
++	 */
++	ret = q2chg_write(sdev, Q2CHG_FCC_CFG, Q2CHG_FCC_KEEPALIVE);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "fast-charge current write; keepalive off\n");
++
++	dev_info(dev,
++		 "charging keepalive on: fast-charge current capped, watchdog fed every %lu s\n",
++		 Q2CHG_PET_INTERVAL / MSEC_PER_SEC);
++
++	q2chg_work(&ka->work.work);
++
++	return 0;
++}
++
++static int q2chg_probe(struct spmi_device *sdev)
++{
++	struct power_supply *batt;
++	bool keepalive;
++	u8 type, subtype;
++	int ret;
++
++	ret = q2chg_read(sdev, Q2CHG_REVID_TYPE, &type);
++	if (ret)
++		return dev_err_probe(&sdev->dev, ret, "REVID type read\n");
++
++	ret = q2chg_read(sdev, Q2CHG_REVID_SUBTYPE, &subtype);
++	if (ret)
++		return dev_err_probe(&sdev->dev, ret, "REVID subtype read\n");
++
++	if (type != Q2CHG_PMIC_TYPE || subtype != Q2CHG_PM8150B_SUBTYPE) {
++		dev_err(&sdev->dev, "not a PM8150B (type 0x%02x subtype 0x%02x)\n",
++			type, subtype);
++		return -ENODEV;
++	}
++
++	keepalive = device_property_read_bool(&sdev->dev, "oculus,charging-keepalive");
++	if (keepalive) {
++		batt = power_supply_get_by_name(Q2CHG_BATT_PSY);
++		if (!batt)
++			return dev_err_probe(&sdev->dev, -EPROBE_DEFER,
++					     "waiting for the battery gauge %s\n",
++					     Q2CHG_BATT_PSY);
++		power_supply_put(batt);
++	}
++
++	q2chg_log(sdev);
++
++	if (keepalive)
++		return q2chg_keepalive_start(sdev);
++
++	return 0;
++}
++
++static const struct of_device_id q2chg_of_match[] = {
++	{ .compatible = "oculus,hollywood-charger-status" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, q2chg_of_match);
++
++static struct spmi_driver q2chg_driver = {
++	.probe = q2chg_probe,
++	.driver = {
++		.name = "quest2-charger-status",
++		.of_match_table = q2chg_of_match,
++		.dev_groups = q2chg_groups,
++	},
++};
++module_spmi_driver(q2chg_driver);
++
++MODULE_DESCRIPTION("Oculus Quest 2 PM8150B charger status reader, with optional watchdog keepalive");
++MODULE_LICENSE("GPL");

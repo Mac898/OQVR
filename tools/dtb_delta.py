@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 """dtc-normalised DTB delta: what changed between two device trees, risky changes flagged. Host only.
 
     python3 -I tools/dtb_delta.py OLD.dtb NEW.dtb    exit 0 = nothing flagged, 1 = flagged changes, 2 = error

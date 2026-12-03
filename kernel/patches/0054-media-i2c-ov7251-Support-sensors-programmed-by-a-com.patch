@@ -1,0 +1,434 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 54/97] media: i2c: ov7251: Support sensors programmed by a
+ companion MCU
+
+On the Oculus Quest 2 the four OV7251 tracking cameras belong to the
+headset's sensor MCU, which programs them, triggers their exposures and
+may share their I2C bus. The host only powers them and receives the
+CSI-2 stream. With ovti,mcu-controlled:
+
+- the driver makes no I2C transfer: probe neither powers the sensor nor
+  reads the chip ID, power-on skips the reset and init writes, s_stream
+  only takes and drops the runtime PM reference, and control changes
+  are accepted but not written;
+- the register accessors return -EPERM with a rate-limited error, so a
+  missed path cannot reach the bus;
+- the pad format describes the MCU's stream: 640 x 481 (480 active lines
+  and one embedded line) on one lane, MEDIA_BUS_FMT_Y10_1X10 (default)
+  or MEDIA_BUS_FMT_Y8_1X8, so the receiver can be set up for whichever
+  the MCU sends;
+- while any MCU-controlled sensor streams, every one of them holds a
+  runtime PM reference: the MCU starts sensors by its own camera index,
+  and which host stream carries which MCU camera is not settled. The
+  autosuspend delay keeps them powered for a second after the last
+  stream stops. Each power transition logs the clock rate and the
+  supply states.
+
+Without the property the driver behaves as before.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/media/i2c/ov7251.c | 243 ++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 241 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/i2c/ov7251.c b/drivers/media/i2c/ov7251.c
+index add1a47e8..11b99ca39 100644
+--- a/drivers/media/i2c/ov7251.c
++++ b/drivers/media/i2c/ov7251.c
+@@ -61,6 +61,14 @@
+ #define OV7251_ACTIVE_WIDTH		648
+ #define OV7251_ACTIVE_HEIGHT		488
+ 
++/*
++ * Stream of a sensor programmed by a companion MCU, as the vendor camera
++ * module configuration describes it: 640 x 480 active lines plus one
++ * embedded line.
++ */
++#define OV7251_MCU_WIDTH		640
++#define OV7251_MCU_HEIGHT		481
++
+ #define OV7251_FIXED_PPL		928
+ #define OV7251_TIMING_VTS_REG		0x380e
+ #define OV7251_TIMING_MIN_VTS		1
+@@ -159,8 +167,28 @@ struct ov7251 {
+ 	bool power_on;
+ 
+ 	struct gpio_desc *enable_gpio;
++
++	/*
++	 * Registers programmed by a companion MCU: the driver only switches
++	 * the supplies and the clock and never accesses the sensor over I2C.
++	 */
++	bool mcu_controlled;
++	/* Entry in ov7251_mcu_sensors, and whether a stream holds it powered */
++	struct list_head mcu_node;
++	bool mcu_held;
++	bool mcu_streaming;
+ };
+ 
++/*
++ * Sensors programmed by the same companion MCU. The MCU selects them by its
++ * own camera index and needs each one powered and clocked when it initialises
++ * or starts it, and that index is not tied to the stream the host starts.
++ * While any of them streams, all of them are powered and clocked.
++ */
++static DEFINE_MUTEX(ov7251_mcu_lock);
++static LIST_HEAD(ov7251_mcu_sensors);
++static unsigned int ov7251_mcu_streams;
++
+ static inline struct ov7251 *to_ov7251(struct v4l2_subdev *sd)
+ {
+ 	return container_of(sd, struct ov7251, sd);
+@@ -740,6 +768,12 @@ static int ov7251_write_reg(struct ov7251 *ov7251, u16 reg, u8 val)
+ 	u8 regbuf[3];
+ 	int ret;
+ 
++	if (ov7251->mcu_controlled) {
++		dev_err_ratelimited(ov7251->dev, "%s: refused, registers belong to the MCU\n",
++				    __func__);
++		return -EPERM;
++	}
++
+ 	regbuf[0] = reg >> 8;
+ 	regbuf[1] = reg & 0xff;
+ 	regbuf[2] = val;
+@@ -761,6 +795,12 @@ static int ov7251_write_seq_regs(struct ov7251 *ov7251, u16 reg, u8 *val,
+ 	u8 nregbuf = sizeof(reg) + num * sizeof(*val);
+ 	int ret = 0;
+ 
++	if (ov7251->mcu_controlled) {
++		dev_err_ratelimited(ov7251->dev, "%s: refused, registers belong to the MCU\n",
++				    __func__);
++		return -EPERM;
++	}
++
+ 	if (nregbuf > sizeof(regbuf))
+ 		return -EINVAL;
+ 
+@@ -785,6 +825,12 @@ static int ov7251_read_reg(struct ov7251 *ov7251, u16 reg, u8 *val)
+ 	u8 regbuf[2];
+ 	int ret;
+ 
++	if (ov7251->mcu_controlled) {
++		dev_err_ratelimited(ov7251->dev, "%s: refused, registers belong to the MCU\n",
++				    __func__);
++		return -EPERM;
++	}
++
+ 	regbuf[0] = reg >> 8;
+ 	regbuf[1] = reg & 0xff;
+ 
+@@ -903,6 +949,19 @@ static int ov7251_set_register_array(struct ov7251 *ov7251,
+ 	return 0;
+ }
+ 
++/* Supply and clock state of an MCU-programmed sensor, for the log */
++static void ov7251_mcu_log_power(struct ov7251 *ov7251, bool on)
++{
++	dev_info(ov7251->dev,
++		 "mcu: power %s: xclk %s %lu Hz, vdddo %s %d uV, vdda %s %d uV\n",
++		 on ? "on" : "off", on ? "on" : "off",
++		 clk_get_rate(ov7251->xclk),
++		 regulator_is_enabled(ov7251->io_regulator) > 0 ? "on" : "off",
++		 regulator_get_voltage(ov7251->io_regulator),
++		 regulator_is_enabled(ov7251->analog_regulator) > 0 ? "on" : "off",
++		 regulator_get_voltage(ov7251->analog_regulator));
++}
++
+ static int ov7251_set_power_on(struct device *dev)
+ {
+ 	struct i2c_client *client = container_of(dev, struct i2c_client, dev);
+@@ -931,6 +990,11 @@ static int ov7251_set_power_on(struct device *dev)
+ 			       DIV_ROUND_UP(ov7251->xclk_freq, 1000));
+ 	usleep_range(wait_us, wait_us + 1000);
+ 
++	if (ov7251->mcu_controlled) {
++		ov7251_mcu_log_power(ov7251, true);
++		return 0;
++	}
++
+ 	ret = ov7251_set_register_array(ov7251,
+ 					ov7251_global_init_setting,
+ 					ARRAY_SIZE(ov7251_global_init_setting));
+@@ -955,6 +1019,9 @@ static int ov7251_set_power_off(struct device *dev)
+ 	gpiod_set_value_cansleep(ov7251->enable_gpio, 0);
+ 	ov7251_regulators_disable(ov7251);
+ 
++	if (ov7251->mcu_controlled)
++		ov7251_mcu_log_power(ov7251, false);
++
+ 	return 0;
+ }
+ 
+@@ -1046,6 +1113,10 @@ static int ov7251_s_ctrl(struct v4l2_ctrl *ctrl)
+ 
+ 	/* v4l2_ctrl_lock() locks our mutex */
+ 
++	/* Exposure, gain and readout settings belong to the MCU */
++	if (ov7251->mcu_controlled)
++		return 0;
++
+ 	if (!pm_runtime_get_if_in_use(ov7251->dev))
+ 		return 0;
+ 
+@@ -1082,10 +1153,38 @@ static const struct v4l2_ctrl_ops ov7251_ctrl_ops = {
+ 	.s_ctrl = ov7251_s_ctrl,
+ };
+ 
++/*
++ * With a companion MCU the bit depth is the MCU's choice: offer RAW10 (the
++ * driver's own format) and RAW8, so the receiver can be set to either.
++ */
++static const u32 ov7251_mcu_codes[] = {
++	MEDIA_BUS_FMT_Y10_1X10,
++	MEDIA_BUS_FMT_Y8_1X8,
++};
++
++static bool ov7251_mcu_code_valid(u32 code)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(ov7251_mcu_codes); i++)
++		if (code == ov7251_mcu_codes[i])
++			return true;
++	return false;
++}
++
+ static int ov7251_enum_mbus_code(struct v4l2_subdev *sd,
+ 				 struct v4l2_subdev_state *sd_state,
+ 				 struct v4l2_subdev_mbus_code_enum *code)
+ {
++	struct ov7251 *ov7251 = to_ov7251(sd);
++
++	if (ov7251->mcu_controlled) {
++		if (code->index >= ARRAY_SIZE(ov7251_mcu_codes))
++			return -EINVAL;
++		code->code = ov7251_mcu_codes[code->index];
++		return 0;
++	}
++
+ 	if (code->index > 0)
+ 		return -EINVAL;
+ 
+@@ -1098,6 +1197,18 @@ static int ov7251_enum_frame_size(struct v4l2_subdev *subdev,
+ 				  struct v4l2_subdev_state *sd_state,
+ 				  struct v4l2_subdev_frame_size_enum *fse)
+ {
++	struct ov7251 *ov7251 = to_ov7251(subdev);
++
++	if (ov7251->mcu_controlled) {
++		if (!ov7251_mcu_code_valid(fse->code) || fse->index > 0)
++			return -EINVAL;
++		fse->min_width = OV7251_MCU_WIDTH;
++		fse->max_width = OV7251_MCU_WIDTH;
++		fse->min_height = OV7251_MCU_HEIGHT;
++		fse->max_height = OV7251_MCU_HEIGHT;
++		return 0;
++	}
++
+ 	if (fse->code != MEDIA_BUS_FMT_Y10_1X10)
+ 		return -EINVAL;
+ 
+@@ -1269,6 +1380,13 @@ static int ov7251_set_format(struct v4l2_subdev *sd,
+ 	__format->width = __crop->width;
+ 	__format->height = __crop->height;
+ 	__format->code = MEDIA_BUS_FMT_Y10_1X10;
++	if (ov7251->mcu_controlled) {
++		/* the MCU programs the mode: fixed size, RAW10 or RAW8 */
++		__format->width = OV7251_MCU_WIDTH;
++		__format->height = OV7251_MCU_HEIGHT;
++		if (ov7251_mcu_code_valid(format->format.code))
++			__format->code = format->format.code;
++	}
+ 	__format->field = V4L2_FIELD_NONE;
+ 	__format->colorspace = V4L2_COLORSPACE_SRGB;
+ 	__format->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(__format->colorspace);
+@@ -1334,6 +1452,78 @@ static int ov7251_get_selection(struct v4l2_subdev *sd,
+ 	return 0;
+ }
+ 
++/*
++ * Power and clock every MCU-programmed sensor for a stream of @ov7251, which
++ * is already powered itself. The first stream takes a runtime PM reference on
++ * each of them, the last one gives them back.
++ */
++static int ov7251_mcu_streams_get(struct ov7251 *ov7251)
++{
++	struct ov7251 *s;
++	unsigned int n = 0;
++	int ret = 0;
++
++	mutex_lock(&ov7251_mcu_lock);
++	if (ov7251->mcu_streaming)
++		goto out;
++
++	if (!ov7251_mcu_streams) {
++		list_for_each_entry(s, &ov7251_mcu_sensors, mcu_node) {
++			ret = pm_runtime_resume_and_get(s->dev);
++			if (ret) {
++				dev_err(s->dev, "mcu: power on failed: %d\n",
++					ret);
++				goto unwind;
++			}
++			s->mcu_held = true;
++			n++;
++		}
++		dev_info(ov7251->dev, "mcu: stream on, %u sensor(s) powered\n",
++			 n);
++	}
++	ov7251_mcu_streams++;
++	ov7251->mcu_streaming = true;
++	goto out;
++
++unwind:
++	list_for_each_entry_continue_reverse(s, &ov7251_mcu_sensors, mcu_node) {
++		s->mcu_held = false;
++		pm_runtime_put(s->dev);
++	}
++out:
++	mutex_unlock(&ov7251_mcu_lock);
++	return ret;
++}
++
++static void ov7251_mcu_streams_put_locked(struct ov7251 *ov7251)
++{
++	struct ov7251 *s;
++
++	lockdep_assert_held(&ov7251_mcu_lock);
++
++	if (!ov7251->mcu_streaming)
++		return;
++
++	ov7251->mcu_streaming = false;
++	if (--ov7251_mcu_streams)
++		return;
++
++	list_for_each_entry(s, &ov7251_mcu_sensors, mcu_node) {
++		if (!s->mcu_held)
++			continue;
++		s->mcu_held = false;
++		pm_runtime_put(s->dev);
++	}
++	dev_info(ov7251->dev, "mcu: stream off, sensors released\n");
++}
++
++static void ov7251_mcu_streams_put(struct ov7251 *ov7251)
++{
++	mutex_lock(&ov7251_mcu_lock);
++	ov7251_mcu_streams_put_locked(ov7251);
++	mutex_unlock(&ov7251_mcu_lock);
++}
++
+ static int ov7251_s_stream(struct v4l2_subdev *subdev, int enable)
+ {
+ 	struct ov7251 *ov7251 = to_ov7251(subdev);
+@@ -1348,6 +1538,15 @@ static int ov7251_s_stream(struct v4l2_subdev *subdev, int enable)
+ 			return ret;
+ 		}
+ 
++		/* Powered and clocked; the MCU starts the sensor */
++		if (ov7251->mcu_controlled) {
++			ret = ov7251_mcu_streams_get(ov7251);
++			if (ret)
++				goto err_power_down;
++			mutex_unlock(&ov7251->lock);
++			return 0;
++		}
++
+ 		ret = ov7251_pll_configure(ov7251);
+ 		if (ret) {
+ 			dev_err(ov7251->dev, "error configuring PLLs\n");
+@@ -1373,8 +1572,12 @@ static int ov7251_s_stream(struct v4l2_subdev *subdev, int enable)
+ 		if (ret)
+ 			goto err_power_down;
+ 	} else {
+-		ret = ov7251_write_reg(ov7251, OV7251_SC_MODE_SELECT,
+-				       OV7251_SC_MODE_SELECT_SW_STANDBY);
++		ret = 0;
++		if (ov7251->mcu_controlled)
++			ov7251_mcu_streams_put(ov7251);
++		else
++			ret = ov7251_write_reg(ov7251, OV7251_SC_MODE_SELECT,
++					       OV7251_SC_MODE_SELECT_SW_STANDBY);
+ 		pm_runtime_put(ov7251->dev);
+ 	}
+ 
+@@ -1639,11 +1842,15 @@ static int ov7251_probe(struct i2c_client *client)
+ 
+ 	ov7251->i2c_client = client;
+ 	ov7251->dev = dev;
++	INIT_LIST_HEAD(&ov7251->mcu_node);
+ 
+ 	ret = ov7251_check_hwcfg(ov7251);
+ 	if (ret)
+ 		return ret;
+ 
++	ov7251->mcu_controlled = device_property_read_bool(dev,
++							   "ovti,mcu-controlled");
++
+ 	/* get system clock (xclk) */
+ 	ov7251->xclk = devm_v4l2_sensor_clk_get(dev, NULL);
+ 	if (IS_ERR(ov7251->xclk))
+@@ -1710,6 +1917,18 @@ static int ov7251_probe(struct i2c_client *client)
+ 		goto free_ctrl;
+ 	}
+ 
++	if (ov7251->mcu_controlled) {
++		/*
++		 * Nothing to detect or read back: the sensor stays off until
++		 * the stream starts, and its registers are the MCU's.
++		 */
++		dev_info(dev, "registers programmed by the MCU, no I2C access\n");
++		pm_runtime_set_autosuspend_delay(&client->dev, 1000);
++		pm_runtime_use_autosuspend(&client->dev);
++		pm_runtime_enable(&client->dev);
++		goto register_subdev;
++	}
++
+ 	ret = ov7251_set_power_on(ov7251->dev);
+ 	if (ret)
+ 		goto free_entity;
+@@ -1750,14 +1969,23 @@ static int ov7251_probe(struct i2c_client *client)
+ 	pm_runtime_use_autosuspend(&client->dev);
+ 	pm_runtime_put_autosuspend(&client->dev);
+ 
++register_subdev:
+ 	ret = v4l2_async_register_subdev(&ov7251->sd);
+ 	if (ret < 0) {
+ 		dev_err(dev, "could not register v4l2 device\n");
++		if (ov7251->mcu_controlled)
++			pm_runtime_disable(ov7251->dev);
+ 		goto free_entity;
+ 	}
+ 
+ 	ov7251_init_state(&ov7251->sd, NULL);
+ 
++	if (ov7251->mcu_controlled) {
++		mutex_lock(&ov7251_mcu_lock);
++		list_add_tail(&ov7251->mcu_node, &ov7251_mcu_sensors);
++		mutex_unlock(&ov7251_mcu_lock);
++	}
++
+ 	return 0;
+ 
+ err_pm_runtime:
+@@ -1780,6 +2008,17 @@ static void ov7251_remove(struct i2c_client *client)
+ 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
+ 	struct ov7251 *ov7251 = to_ov7251(sd);
+ 
++	if (ov7251->mcu_controlled) {
++		mutex_lock(&ov7251_mcu_lock);
++		ov7251_mcu_streams_put_locked(ov7251);
++		list_del_init(&ov7251->mcu_node);
++		if (ov7251->mcu_held) {
++			ov7251->mcu_held = false;
++			pm_runtime_put_noidle(ov7251->dev);
++		}
++		mutex_unlock(&ov7251_mcu_lock);
++	}
++
+ 	v4l2_async_unregister_subdev(&ov7251->sd);
+ 	media_entity_cleanup(&ov7251->sd.entity);
+ 	v4l2_ctrl_handler_free(&ov7251->ctrls);

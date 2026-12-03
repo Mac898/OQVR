@@ -1,0 +1,474 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 80/97] drm/msm: Keep DSI peripheral drivers loaded while
+ userspace holds the device
+
+Unloading the driver module of a DSI peripheral (a panel) runs its
+remove, which detaches the device from the DSI host. dsi_host_detach()
+deletes the DSI component, the component master unbinds, and
+msm_drm_uninit() tears down KMS, unregisters the DRM device and clears
+ddev->dev_private, all while userspace may still hold the device open.
+drm_dev_unregister() does not mark the device unplugged, so ioctls keep
+reaching the driver:
+
+  - an atomic commit dereferences the cleared dev_private in
+    dpu_plane_format_mod_supported() (via drm_plane_has_format()), and
+    the task dies holding modeset locks whose acquire context lived on
+    its stack; the next commit on the device faults in
+    __ww_mutex_lock() on that freed stack;
+  - with msm.separate_gpu_kms=1, closing the GPU device frees buffers
+    imported from the display device, and the detach unpins the
+    exporter's object, which takes priv->lru.lock through the cleared
+    dev_private of the display device.
+
+Hold a reference on the driver module of each attached DSI peripheral
+for as long as userspace can reach the display device: from the first
+userspace open to the last close, and from each dma-buf export of one of
+its objects to the dma-buf's release (an importer on another DRM device
+detaches through the exporter, possibly after all files of the display
+device are closed). Unloading the peripheral driver is then refused with
+the module in use, instead of tearing the device down under its users.
+In-kernel clients (the fbdev emulation) open the device through
+drm_client and are not counted, so the module can still be unloaded
+when no userspace holds the device.
+
+A peripheral device without a driver of its own (the second link of a
+dual-DSI panel, registered by the panel driver) has no owner to hold;
+the panel's primary device covers both links. Unbinding through sysfs
+is not covered and remains unsafe with open files.
+
+Also drop the GEM VMA reference when drm_gem_dmabuf_export() fails.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/gpu/drm/msm/dsi/dsi.c       |  5 +++
+ drivers/gpu/drm/msm/dsi/dsi.h       |  2 +
+ drivers/gpu/drm/msm/dsi/dsi_host.c  | 61 ++++++++++++++++++++++++-
+ drivers/gpu/drm/msm/msm_drv.c       | 51 ++++++++++++++++++++-
+ drivers/gpu/drm/msm/msm_drv.h       | 45 +++++++++++++++++++
+ drivers/gpu/drm/msm/msm_gem_prime.c | 27 +++++++++--
+ drivers/gpu/drm/msm/msm_kms.c       | 69 +++++++++++++++++++++++++++++
+ 7 files changed, 255 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/dsi/dsi.c b/drivers/gpu/drm/msm/dsi/dsi.c
+index 3bf86e527..789828205 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi.c
++++ b/drivers/gpu/drm/msm/dsi/dsi.c
+@@ -165,6 +165,11 @@ static const struct component_ops dsi_ops = {
+ 	.unbind = dsi_unbind,
+ };
+ 
++int msm_dsi_get_device_module(struct msm_dsi *msm_dsi, struct module **owner)
++{
++	return msm_dsi_host_get_device_module(msm_dsi->host, owner);
++}
++
+ int dsi_dev_attach(struct platform_device *pdev)
+ {
+ 	return component_add(&pdev->dev, &dsi_ops);
+diff --git a/drivers/gpu/drm/msm/dsi/dsi.h b/drivers/gpu/drm/msm/dsi/dsi.h
+index 12e4ac3bf..f094aad1a 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi.h
++++ b/drivers/gpu/drm/msm/dsi/dsi.h
+@@ -124,6 +124,8 @@ void msm_dsi_host_snapshot(struct msm_disp_state *disp_state, struct mipi_dsi_ho
+ void msm_dsi_host_test_pattern_en(struct mipi_dsi_host *host);
+ struct drm_dsc_config *msm_dsi_host_get_dsc_config(struct mipi_dsi_host *host);
+ bool msm_dsi_host_is_wide_bus_enabled(struct mipi_dsi_host *host);
++int msm_dsi_host_get_device_module(struct mipi_dsi_host *host,
++				   struct module **owner);
+ 
+ /* dsi phy */
+ struct msm_dsi_phy;
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+index ec3c466ba..c04310ead 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -9,6 +9,7 @@
+ #include <linux/err.h>
+ #include <linux/interrupt.h>
+ #include <linux/mfd/syscon.h>
++#include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_graph.h>
+ #include <linux/of_irq.h>
+@@ -146,6 +147,11 @@ struct msm_dsi_host {
+ 	struct mutex cmd_mutex;
+ 	spinlock_t intr_lock; /* Protect interrupt ctrl register */
+ 
++	/* Driver module of the attached peripheral, protected by device_lock */
++	struct mutex device_lock;
++	bool device_attached;
++	struct module *device_owner;
++
+ 	u32 err_work_state;
+ 	struct work_struct err_work;
+ 
+@@ -1805,9 +1811,25 @@ static int dsi_host_attach(struct mipi_dsi_host *host,
+ 		msm_host->dsc_rc_range_params = dsi->dsc_rc_range_params;
+ 	}
+ 
++	/*
++	 * Remember which module drives the peripheral, so the DRM device can
++	 * keep it loaded while userspace has it open. A device without a driver
++	 * of its own (the second link of a dual-DSI panel, registered by the
++	 * panel driver) has no owner to record.
++	 */
++	mutex_lock(&msm_host->device_lock);
++	msm_host->device_owner = dsi->dev.driver ? dsi->dev.driver->owner : NULL;
++	msm_host->device_attached = true;
++	mutex_unlock(&msm_host->device_lock);
++
+ 	ret = dsi_dev_attach(msm_host->pdev);
+-	if (ret)
++	if (ret) {
++		mutex_lock(&msm_host->device_lock);
++		msm_host->device_attached = false;
++		msm_host->device_owner = NULL;
++		mutex_unlock(&msm_host->device_lock);
+ 		return ret;
++	}
+ 
+ 	DBG("id=%d", msm_host->id);
+ 
+@@ -1819,6 +1841,11 @@ static int dsi_host_detach(struct mipi_dsi_host *host,
+ {
+ 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+ 
++	mutex_lock(&msm_host->device_lock);
++	msm_host->device_attached = false;
++	msm_host->device_owner = NULL;
++	mutex_unlock(&msm_host->device_lock);
++
+ 	dsi_dev_detach(msm_host->pdev);
+ 
+ 	DBG("id=%d", msm_host->id);
+@@ -1826,6 +1853,37 @@ static int dsi_host_detach(struct mipi_dsi_host *host,
+ 	return 0;
+ }
+ 
++/**
++ * msm_dsi_host_get_device_module() - take a reference on the peripheral's driver module
++ * @host: the DSI host
++ * @owner: set to the module the reference was taken on, or NULL if none was needed
++ *
++ * Removing the peripheral's driver detaches it from the host, which unbinds
++ * the whole DRM device. Holding the module lets that removal be refused
++ * while userspace can still reach the device. Release with module_put().
++ *
++ * Return: 0 on success, -ENODEV if the driver module is being unloaded.
++ */
++int msm_dsi_host_get_device_module(struct mipi_dsi_host *host,
++				   struct module **owner)
++{
++	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
++	int ret = 0;
++
++	*owner = NULL;
++
++	mutex_lock(&msm_host->device_lock);
++	if (msm_host->device_attached && msm_host->device_owner) {
++		if (try_module_get(msm_host->device_owner))
++			*owner = msm_host->device_owner;
++		else
++			ret = -ENODEV;
++	}
++	mutex_unlock(&msm_host->device_lock);
++
++	return ret;
++}
++
+ static ssize_t dsi_host_transfer(struct mipi_dsi_host *host,
+ 					const struct mipi_dsi_msg *msg)
+ {
+@@ -2155,6 +2213,7 @@ int msm_dsi_host_init(struct msm_dsi *msm_dsi)
+ 	init_completion(&msm_host->video_comp);
+ 	mutex_init(&msm_host->dev_mutex);
+ 	mutex_init(&msm_host->cmd_mutex);
++	mutex_init(&msm_host->device_lock);
+ 	spin_lock_init(&msm_host->intr_lock);
+ 
+ 	/* setup workqueue */
+diff --git a/drivers/gpu/drm/msm/msm_drv.c b/drivers/gpu/drm/msm/msm_drv.c
+index c2a8aaa33..61229b1ff 100644
+--- a/drivers/gpu/drm/msm/msm_drv.c
++++ b/drivers/gpu/drm/msm/msm_drv.c
+@@ -124,6 +124,7 @@ static int msm_drm_init(struct device *dev, const struct drm_driver *drv,
+ 
+ 	INIT_LIST_HEAD(&priv->objects);
+ 	mutex_init(&priv->obj_lock);
++	mutex_init(&priv->outputs_lock);
+ 
+ 	/*
+ 	 * Initialize the LRUs:
+@@ -815,9 +816,57 @@ static void msm_show_fdinfo(struct drm_printer *p, struct drm_file *file)
+ 	drm_show_memory_stats(p, file);
+ }
+ 
++/*
++ * Userspace files keep the display peripherals' driver modules loaded (see
++ * msm_kms_hold_outputs()). This is done here rather than in msm_open(),
++ * which also runs for in-kernel clients such as the fbdev emulation: those
++ * live as long as the device and must not prevent the unload.
++ */
++static int msm_fop_open(struct inode *inode, struct file *filp)
++{
++	struct drm_file *file;
++	int ret;
++
++	ret = drm_open(inode, filp);
++	if (ret)
++		return ret;
++
++	file = filp->private_data;
++	ret = msm_kms_hold_outputs(file->minor->dev);
++	if (ret) {
++		drm_release(inode, filp);
++		return ret;
++	}
++
++	return 0;
++}
++
++static int msm_fop_release(struct inode *inode, struct file *filp)
++{
++	struct drm_file *file = filp->private_data;
++	struct drm_device *dev = file->minor->dev;
++	int ret;
++
++	/* drm_release() may drop the last reference on the device */
++	drm_dev_get(dev);
++	ret = drm_release(inode, filp);
++	msm_kms_release_outputs(dev);
++	drm_dev_put(dev);
++
++	return ret;
++}
++
+ static const struct file_operations fops = {
+ 	.owner = THIS_MODULE,
+-	DRM_GEM_FOPS,
++	.open = msm_fop_open,
++	.release = msm_fop_release,
++	.unlocked_ioctl = drm_ioctl,
++	.compat_ioctl = drm_compat_ioctl,
++	.poll = drm_poll,
++	.read = drm_read,
++	.llseek = noop_llseek,
++	.mmap = drm_gem_mmap,
++	.fop_flags = FOP_UNSIGNED_OFFSET,
+ 	.show_fdinfo = drm_show_fdinfo,
+ };
+ 
+diff --git a/drivers/gpu/drm/msm/msm_drv.h b/drivers/gpu/drm/msm/msm_drv.h
+index 260988f80..2818f6df1 100644
+--- a/drivers/gpu/drm/msm/msm_drv.h
++++ b/drivers/gpu/drm/msm/msm_drv.h
+@@ -210,8 +210,45 @@ struct msm_drm_private {
+ 	 * @fault_stall_lock.
+ 	 */
+ 	bool stall_enabled;
++
++	/**
++	 * @outputs_lock:
++	 *
++	 * Protects @outputs_users and @outputs_held.
++	 */
++	struct mutex outputs_lock;
++
++	/**
++	 * @outputs_users:
++	 *
++	 * Userspace references that keep the display peripherals' driver
++	 * modules loaded: open files of the DRM device and dma-bufs exported
++	 * from it.
++	 */
++	unsigned int outputs_users;
++
++	/**
++	 * @outputs_held:
++	 *
++	 * The driver modules held while @outputs_users is non-zero.
++	 */
++	struct module *outputs_held[MSM_DSI_CONTROLLER_COUNT];
+ };
+ 
++#ifdef CONFIG_DRM_MSM_KMS
++int msm_kms_hold_outputs(struct drm_device *dev);
++void msm_kms_release_outputs(struct drm_device *dev);
++#else
++static inline int msm_kms_hold_outputs(struct drm_device *dev)
++{
++	return 0;
++}
++
++static inline void msm_kms_release_outputs(struct drm_device *dev)
++{
++}
++#endif
++
+ const struct msm_format *mdp_get_format(struct msm_kms *kms, uint32_t format, uint64_t modifier);
+ 
+ struct msm_pending_timer;
+@@ -307,6 +344,7 @@ bool msm_dsi_wide_bus_enabled(struct msm_dsi *msm_dsi);
+ struct drm_dsc_config *msm_dsi_get_dsc_config(struct msm_dsi *msm_dsi);
+ const char *msm_dsi_get_te_source(struct msm_dsi *msm_dsi);
+ void msm_dsi_q2_video_start(struct msm_dsi *msm_dsi);
++int msm_dsi_get_device_module(struct msm_dsi *msm_dsi, struct module **owner);
+ #else
+ static inline void __init msm_dsi_register(void)
+ {
+@@ -344,6 +382,13 @@ static inline void msm_dsi_q2_video_start(struct msm_dsi *msm_dsi)
+ {
+ }
+ 
++static inline int msm_dsi_get_device_module(struct msm_dsi *msm_dsi,
++					    struct module **owner)
++{
++	*owner = NULL;
++	return 0;
++}
++
+ static inline struct drm_dsc_config *msm_dsi_get_dsc_config(struct msm_dsi *msm_dsi)
+ {
+ 	return NULL;
+diff --git a/drivers/gpu/drm/msm/msm_gem_prime.c b/drivers/gpu/drm/msm/msm_gem_prime.c
+index 036d34c67..99576588a 100644
+--- a/drivers/gpu/drm/msm/msm_gem_prime.c
++++ b/drivers/gpu/drm/msm/msm_gem_prime.c
+@@ -48,6 +48,8 @@ static void msm_gem_dmabuf_release(struct dma_buf *dma_buf)
+ 	struct drm_gem_object *obj = dma_buf->priv;
+ 
+ 	msm_gem_vma_put(obj);
++	/* Before drm_gem_dmabuf_release(), which may free obj and its device */
++	msm_kms_release_outputs(obj->dev);
+ 	drm_gem_dmabuf_release(dma_buf);
+ }
+ 
+@@ -91,8 +93,6 @@ struct dma_buf *msm_gem_prime_export(struct drm_gem_object *obj, int flags)
+ 	if (to_msm_bo(obj)->flags & MSM_BO_NO_SHARE)
+ 		return ERR_PTR(-EPERM);
+ 
+-	msm_gem_vma_get(obj);
+-
+ 	struct drm_device *dev = obj->dev;
+ 	struct dma_buf_export_info exp_info = {
+ 		.exp_name = KBUILD_MODNAME, /* white lie for debug */
+@@ -103,8 +103,29 @@ struct dma_buf *msm_gem_prime_export(struct drm_gem_object *obj, int flags)
+ 		.priv = obj,
+ 		.resv = obj->resv,
+ 	};
++	struct dma_buf *buf;
++	int ret;
++
++	/*
++	 * An importer (another DRM device, such as the GPU when it is
++	 * separate from the display) detaches from the dma-buf through this
++	 * device, possibly after every file of this device has been closed:
++	 * keep the display peripherals' drivers loaded until the dma-buf is
++	 * released.
++	 */
++	ret = msm_kms_hold_outputs(dev);
++	if (ret)
++		return ERR_PTR(ret);
++
++	msm_gem_vma_get(obj);
++
++	buf = drm_gem_dmabuf_export(dev, &exp_info);
++	if (IS_ERR(buf)) {
++		msm_gem_vma_put(obj);
++		msm_kms_release_outputs(dev);
++	}
+ 
+-	return drm_gem_dmabuf_export(dev, &exp_info);
++	return buf;
+ }
+ 
+ int msm_gem_prime_pin(struct drm_gem_object *obj)
+diff --git a/drivers/gpu/drm/msm/msm_kms.c b/drivers/gpu/drm/msm/msm_kms.c
+index 6e5e94f5c..6e6b906ba 100644
+--- a/drivers/gpu/drm/msm/msm_kms.c
++++ b/drivers/gpu/drm/msm/msm_kms.c
+@@ -7,6 +7,7 @@
+ 
+ #include <linux/aperture.h>
+ #include <linux/kthread.h>
++#include <linux/module.h>
+ #include <linux/sched/mm.h>
+ #include <uapi/linux/sched/types.h>
+ 
+@@ -225,6 +226,74 @@ void msm_drm_kms_unregister(struct device *dev)
+ 	drm_atomic_helper_shutdown(ddev);
+ }
+ 
++/**
++ * msm_kms_hold_outputs() - keep the display peripherals' drivers loaded
++ * @dev: the DRM device
++ *
++ * Unloading the driver of a DSI peripheral (a panel or bridge module)
++ * detaches it from its host, and that unbinds the whole DRM device while
++ * userspace may still hold it open, leaving later ioctls, file closes and
++ * dma-buf detaches to run against a torn-down device. Hold a reference on
++ * those modules for as long as userspace can reach the device, so that such
++ * an unload is refused instead. Each call must be paired with
++ * msm_kms_release_outputs().
++ *
++ * Return: 0 on success, or -ENODEV if a peripheral driver is being unloaded.
++ */
++int msm_kms_hold_outputs(struct drm_device *dev)
++{
++	struct msm_drm_private *priv = dev->dev_private;
++	int i, ret = 0;
++
++	if (!priv || !priv->kms)
++		return 0;
++
++	mutex_lock(&priv->outputs_lock);
++	if (priv->outputs_users++ == 0) {
++		for (i = 0; i < ARRAY_SIZE(priv->kms->dsi); i++) {
++			priv->outputs_held[i] = NULL;
++			if (!priv->kms->dsi[i])
++				continue;
++			ret = msm_dsi_get_device_module(priv->kms->dsi[i],
++							&priv->outputs_held[i]);
++			if (ret)
++				break;
++		}
++		if (ret) {
++			while (i--) {
++				module_put(priv->outputs_held[i]);
++				priv->outputs_held[i] = NULL;
++			}
++			priv->outputs_users = 0;
++		}
++	}
++	mutex_unlock(&priv->outputs_lock);
++
++	return ret;
++}
++
++/**
++ * msm_kms_release_outputs() - drop a reference taken by msm_kms_hold_outputs()
++ * @dev: the DRM device
++ */
++void msm_kms_release_outputs(struct drm_device *dev)
++{
++	struct msm_drm_private *priv = dev->dev_private;
++	int i;
++
++	if (!priv || !priv->kms)
++		return;
++
++	mutex_lock(&priv->outputs_lock);
++	if (!WARN_ON(priv->outputs_users == 0) && --priv->outputs_users == 0) {
++		for (i = 0; i < ARRAY_SIZE(priv->outputs_held); i++) {
++			module_put(priv->outputs_held[i]);
++			priv->outputs_held[i] = NULL;
++		}
++	}
++	mutex_unlock(&priv->outputs_lock);
++}
++
+ void msm_drm_kms_uninit(struct device *dev)
+ {
+ 	struct platform_device *pdev = to_platform_device(dev);

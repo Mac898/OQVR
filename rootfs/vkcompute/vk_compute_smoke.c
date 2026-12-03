@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* vk-compute-smoke: the smallest headless Vulkan compute check for Turnip on the Quest 2.
  *
  * One dispatch over N uint32 (default 65536, max 4194304) of smoke.comp, a bounded fence wait

@@ -1,0 +1,198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 12/97] iommu/arm-smmu: inherit mode: Take over listed entries
+ only at driver bind
+
+The IOMMU core probes every device with an iommus property when the
+SMMU registers, whether or not it has a driver, so a master's inherited
+entries are taken over at boot even if its driver is a module that is
+never loaded.
+
+For an entry named in oculus,inherit-attach-at-bind, have probe_device
+return -ENODEV while the master has no driver, before anything is
+allocated and without any register access. The core treats -ENODEV as
+a device without an IOMMU. When a driver binds, really_probe() sets the
+driver before dma_configure, of_iommu_configure() parses the master
+again and probes it, and the entry is taken over then, under the same
+rules as before. The core warns once about the late probe.
+
+Masters whose entries are not in the list are unaffected.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/iommu/arm/arm-smmu/arm-smmu.c | 109 ++++++++++++++++++++++++++
+ drivers/iommu/arm/arm-smmu/arm-smmu.h |   5 ++
+ 2 files changed, 114 insertions(+)
+
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu.c b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+index e26e93df9..efb4b5e69 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+@@ -87,6 +87,12 @@ static bool using_legacy_binding, using_generic_binding;
+  * streams. The SMR is rewritten with the same ID and mask, so only the S2CR
+  * changes.
+  *
++ * Entries also listed in oculus,inherit-attach-at-bind are taken over only when
++ * a driver binds to the master. Until then probe_device returns -ENODEV before
++ * allocating or writing anything, and the core treats the master as having no
++ * IOMMU. dma_configure at bind probes it again and the entry is taken over
++ * then.
++ *
+  * Every register access goes through arm_smmu_inherit_access_ok().
+  */
+ static bool arm_smmu_inherit_sid_allowed(struct arm_smmu_device *smmu, u16 sid)
+@@ -154,6 +160,57 @@ static bool arm_smmu_inherit_sme_overlaps(struct arm_smmu_device *smmu, int idx)
+ 	return false;
+ }
+ 
++/*
++ * A pair for oculus,inherit-attach-at-bind: an entry that may be taken over
++ * (from the stream ID list with mask 0, or from the masked list), with no ID
++ * bit under the mask.
++ */
++static bool arm_smmu_inherit_at_bind_pair_ok(struct arm_smmu_device *smmu,
++					     u32 id, u32 mask)
++{
++	return id <= 0x7fff && mask <= 0x7fff && !(id & mask) &&
++	       arm_smmu_inherit_entry_allowed(smmu, id, mask);
++}
++
++static bool arm_smmu_inherit_at_bind(struct arm_smmu_device *smmu, u16 id,
++				     u16 mask)
++{
++	int i;
++
++	for (i = 0; i < smmu->num_inherit_at_bind; i++)
++		if (smmu->inherit_at_bind[i].id == id &&
++		    smmu->inherit_at_bind[i].mask == mask)
++			return true;
++	return false;
++}
++
++/*
++ * Should @dev stay off the SMMU for now? True in inherit mode when no driver is
++ * bound yet and one of its stream ID/mask pairs is in
++ * oculus,inherit-attach-at-bind. Only reads the fwspec and the lists.
++ */
++static bool arm_smmu_inherit_wait_for_bind(struct arm_smmu_device *smmu,
++					   struct device *dev,
++					   struct iommu_fwspec *fwspec)
++{
++	int i;
++
++	if (!smmu->inherit || dev->driver)
++		return false;
++
++	for (i = 0; i < fwspec->num_ids; i++) {
++		u16 sid = FIELD_GET(ARM_SMMU_SMR_ID, fwspec->ids[i]);
++		u16 mask = FIELD_GET(ARM_SMMU_SMR_MASK, fwspec->ids[i]);
++
++		if (arm_smmu_inherit_at_bind(smmu, sid, mask)) {
++			dev_info(dev, "inherit: stream ID %#x mask %#x is taken over when a driver binds\n",
++				 sid, mask);
++			return true;
++		}
++	}
++	return false;
++}
++
+ static int arm_smmu_inherit_dump(struct arm_smmu_device *smmu, const char *tag);
+ 
+ static inline int arm_smmu_rpm_get(struct arm_smmu_device *smmu)
+@@ -1684,6 +1741,11 @@ static struct iommu_device *arm_smmu_probe_device(struct device *dev)
+ 		}
+ 	}
+ 
++	if (arm_smmu_inherit_wait_for_bind(smmu, dev, fwspec)) {
++		ret = -ENODEV;
++		goto out_free;
++	}
++
+ 	ret = -ENOMEM;
+ 	cfg = kzalloc(offsetof(struct arm_smmu_master_cfg, smendx[i]),
+ 		      GFP_KERNEL);
+@@ -2343,6 +2405,49 @@ static int arm_smmu_inherit_dt_probe_masked(struct arm_smmu_device *smmu)
+ 	return 0;
+ }
+ 
++/*
++ * oculus,inherit-attach-at-bind: (ID, mask) pairs of entries taken over only
++ * when their master's driver binds. Each must be one the lists allow.
++ */
++static int arm_smmu_inherit_dt_probe_at_bind(struct arm_smmu_device *smmu)
++{
++	struct device *dev = smmu->dev;
++	const char *prop = "oculus,inherit-attach-at-bind";
++	u32 pairs[2 * ARM_SMMU_INHERIT_MAX_AT_BIND];
++	int i, n, err;
++
++	n = of_property_count_u32_elems(dev->of_node, prop);
++	if (n == -EINVAL)
++		return 0;
++	if (n <= 0 || n % 2 || n > ARRAY_SIZE(pairs))
++		return dev_err_probe(dev, -EINVAL, "inherit: bad %s\n", prop);
++
++	err = of_property_read_u32_array(dev->of_node, prop, pairs, n);
++	if (err)
++		return dev_err_probe(dev, err, "inherit: bad %s\n", prop);
++
++	smmu->inherit_at_bind = devm_kcalloc(dev, n / 2,
++					     sizeof(*smmu->inherit_at_bind),
++					     GFP_KERNEL);
++	if (!smmu->inherit_at_bind)
++		return -ENOMEM;
++
++	for (i = 0; i < n / 2; i++) {
++		u32 id = pairs[2 * i], mask = pairs[2 * i + 1];
++
++		if (!arm_smmu_inherit_at_bind_pair_ok(smmu, id, mask))
++			return dev_err_probe(dev, -EINVAL,
++					     "inherit: bad at-bind entry %#x mask %#x\n",
++					     id, mask);
++		smmu->inherit_at_bind[i].id = id;
++		smmu->inherit_at_bind[i].mask = mask;
++		dev_info(dev, "inherit: entry %#x mask %#x is taken over when its master's driver binds\n",
++			 id, mask);
++	}
++	smmu->num_inherit_at_bind = n / 2;
++	return 0;
++}
++
+ static int arm_smmu_inherit_dt_probe(struct arm_smmu_device *smmu)
+ {
+ 	struct device *dev = smmu->dev;
+@@ -2389,6 +2494,10 @@ static int arm_smmu_inherit_dt_probe(struct arm_smmu_device *smmu)
+ 	if (err)
+ 		return err;
+ 
++	err = arm_smmu_inherit_dt_probe_at_bind(smmu);
++	if (err)
++		return err;
++
+ 	smmu->inherit_attach = n > 0 || smmu->num_inherit_masked > 0;
+ 	dev_info(dev, "inherit mode: no reset, %d attachable stream ID(s)\n", n);
+ 	return 0;
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu.h b/drivers/iommu/arm/arm-smmu/arm-smmu.h
+index b483593c9..9d637bee9 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu.h
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu.h
+@@ -257,6 +257,8 @@ enum arm_smmu_cbar_type {
+ #define ARM_SMMU_INHERIT_MAX_SMES	128
+ /* Inherit mode: masked entries oculus,inherit-attach-masked may name */
+ #define ARM_SMMU_INHERIT_MAX_MASKED	4
++/* Inherit mode: entries oculus,inherit-attach-at-bind may name */
++#define ARM_SMMU_INHERIT_MAX_AT_BIND	4
+ /* Inherit mode: stage-1 ASIDs above every ASID the previous OS used */
+ #define ARM_SMMU_INHERIT_ASID_BASE	0xf000
+ 
+@@ -361,6 +363,9 @@ struct arm_smmu_device {
+ 	/* Masked entries (ID and mask) that may be taken over as a whole */
+ 	struct arm_smmu_smr		*inherit_masked;
+ 	int				num_inherit_masked;
++	/* Entries (ID and mask) taken over only when their master binds */
++	struct arm_smmu_smr		*inherit_at_bind;
++	int				num_inherit_at_bind;
+ 	atomic_t			inherit_writes;
+ 	atomic_t			inherit_refused;
+ };

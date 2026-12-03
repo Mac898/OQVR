@@ -1,0 +1,252 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 88/97] drm/msm/a6xx: Give each submitqueue a user context
+ record for preemption
+
+When the A6xx CP preempts a ring inside a submit's IB list it saves
+user context state, such as the VPC streamout data, to the address set
+with CP_SET_PSEUDO_REG NON_PRIV_SAVE_ADDR, and it restores it from
+CP_CONTEXT_SWITCH_NON_PRIV_RESTORE_ADDR when the ring is switched back
+in.  Mainline passes 0 for both, which is what A7xx firmware is
+observed to accept; the downstream kgsl driver and the 2018 A6xx
+preemption series both give every context (submitqueue) a 192K buffer
+for it on A6xx.
+
+Do the same, using the submitqueue hooks: a 192K buffer per queue in
+the global VM, not privileged (kgsl allocates it as user memory), set
+as NON_PRIV_SAVE_ADDR before every submit's IBs.  The ring mirrors the
+address to a per-ring scratch slot with CP_MEM_WRITE before the IBs
+and clears the slot after them, so at trigger time the slot of the
+incoming ring holds the record to restore from if, and only if, that
+ring was switched out inside an IB list; the trigger writes it to
+NON_PRIV_RESTORE_ADDR.  The slots are cleared on hw_init, since a reset
+abandons whatever was in flight.
+
+A7xx has no queue hooks, so its queues have no record and emit the
+same 0 as before.  Nothing here runs with one ring.
+
+Based on "drm/msm/A6xx: Implement preemption for A6XX targets" by Sharat
+Masetty (dri-devel, 2018, never merged).
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/gpu/drm/msm/adreno/a6xx_gpu.c     | 24 +++++-
+ drivers/gpu/drm/msm/adreno/a6xx_gpu.h     | 14 ++++
+ drivers/gpu/drm/msm/adreno/a6xx_preempt.c | 90 +++++++++++++++++++++++
+ 3 files changed, 125 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+index 58d206fa0..ea86e21b8 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+@@ -419,16 +419,34 @@ static void a6xx_emit_set_pseudo_reg(struct msm_ringbuffer *ring,
+ 	OUT_RING(ring, upper_32_bits(
+ 		a6xx_gpu->preempt_iova[ring->id]));
+ 
+-	/* user context buffer save, seems to be unnused by fw */
++	/*
++	 * user context buffer save, seems to be unnused by fw on A7xx, where
++	 * there is no per-submitqueue buffer and this stays 0
++	 */
+ 	OUT_RING(ring, NON_PRIV_SAVE_ADDR);
+-	OUT_RING(ring, 0);
+-	OUT_RING(ring, 0);
++	OUT_RING(ring, lower_32_bits(queue ? queue->preempt_iova : 0));
++	OUT_RING(ring, upper_32_bits(queue ? queue->preempt_iova : 0));
+ 
+ 	OUT_RING(ring, COUNTER);
+ 	/* seems OK to set to 0 to disable it */
+ 	OUT_RING(ring, 0);
+ 	OUT_RING(ring, 0);
+ 
++	/*
++	 * A6xx: mirror the user context buffer address to the ring's scratch
++	 * slot, from where the kernel hands it back to the CP as the restore
++	 * address if the ring is preempted inside this submit's IB list
++	 */
++	if (queue && a6xx_gpu->preempt_scratch) {
++		u64 dest = preempt_scratch_iova(a6xx_gpu, ring);
++
++		OUT_PKT7(ring, CP_MEM_WRITE, 4);
++		OUT_RING(ring, lower_32_bits(dest));
++		OUT_RING(ring, upper_32_bits(dest));
++		OUT_RING(ring, lower_32_bits(queue->preempt_iova));
++		OUT_RING(ring, upper_32_bits(queue->preempt_iova));
++	}
++
+ 	/* Emit postamble to clear perfcounters */
+ 	preempt_postamble = a6xx_gpu->preempt_postamble_iova;
+ 
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gpu.h b/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
+index 3917e07f1..5149f0672 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
+@@ -80,6 +80,10 @@ struct a6xx_gpu {
+ 	bool uses_gmem;
+ 	bool skip_save_restore;
+ 
++	struct drm_gem_object *preempt_scratch_bo;
++	u64 *preempt_scratch;
++	u64 preempt_scratch_iova;
++
+ 	struct drm_gem_object *preempt_postamble_bo;
+ 	void *preempt_postamble_ptr;
+ 	uint64_t preempt_postamble_iova;
+@@ -191,6 +195,16 @@ struct a6xx_preempt_record {
+  */
+ #define A6XX_PREEMPT_COUNTER_SIZE (16 * 4)
+ 
++/*
++ * Size of the per-submitqueue buffer the A6xx CP saves user context state to
++ * when preempting inside a submit
++ */
++#define A6XX_PREEMPT_USER_RECORD_SIZE (192 * SZ_1K)
++
++/* Address of a ring's slot in the A6xx preemption scratch buffer */
++#define preempt_scratch_iova(_a6xx_gpu, _ring) \
++	((_a6xx_gpu)->preempt_scratch_iova + ((_ring)->id * sizeof(u64)))
++
+ struct a7xx_cp_smmu_info {
+ 	u32 magic;
+ 	u32 _pad4;
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_preempt.c b/drivers/gpu/drm/msm/adreno/a6xx_preempt.c
+index ca8572e06..0a468d980 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_preempt.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_preempt.c
+@@ -227,6 +227,11 @@ void a6xx_preempt_hw_init(struct msm_gpu *gpu)
+ 		record_ptr->rbase = gpu->rb[i]->iova;
+ 	}
+ 
++	/* No ring is inside a submit's IB list after a reset */
++	if (a6xx_gpu->preempt_scratch)
++		memset(a6xx_gpu->preempt_scratch, 0,
++		       sizeof(u64) * gpu->nr_rings);
++
+ 	/* Write a 0 to signal that we aren't switching pagetables */
+ 	gpu_write64(gpu, REG_A6XX_CP_CONTEXT_SWITCH_SMMU_INFO, 0);
+ 
+@@ -305,6 +310,7 @@ void a6xx_preempt_trigger(struct msm_gpu *gpu)
+ 	u64 ttbr0 = ring->memptrs->ttbr0;
+ 	u32 context_idr = ring->memptrs->context_idr;
+ 	u64 smmu_info_iova = a6xx_gpu->preempt_smmu_iova[ring->id];
++	u64 user_ctx_iova = 0;
+ 
+ 	smmu_info_ptr->ttbr0 = ttbr0;
+ 	smmu_info_ptr->context_idr = context_idr;
+@@ -318,6 +324,18 @@ void a6xx_preempt_trigger(struct msm_gpu *gpu)
+ 	if (!adreno_is_a7xx(adreno_gpu) && !ttbr0)
+ 		smmu_info_iova = 0;
+ 
++	/*
++	 * If the CP preempted the ring inside a submit's IB list, it saved the
++	 * user context to that submitqueue's buffer, whose address the ring
++	 * mirrored to its scratch slot, so restore from there. 0 means the ring
++	 * was switched out between submits and there's nothing to restore.
++	 */
++	if (a6xx_gpu->preempt_scratch) {
++		/* Order the slot read after the ring state read above */
++		smp_rmb();
++		user_ctx_iova = READ_ONCE(a6xx_gpu->preempt_scratch[ring->id]);
++	}
++
+ 	/*
+ 	 * The GPU will write the wptr we set above when we preempt. Reset
+ 	 * restore_wptr to make sure that we don't write WPTR to the same
+@@ -343,6 +361,11 @@ void a6xx_preempt_trigger(struct msm_gpu *gpu)
+ 		REG_A6XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_ADDR,
+ 		a6xx_gpu->preempt_iova[ring->id], BIT(1), true);
+ 
++	if (a6xx_gpu->preempt_scratch)
++		a6xx_fenced_write(a6xx_gpu,
++			REG_A6XX_CP_CONTEXT_SWITCH_NON_PRIV_RESTORE_ADDR,
++			user_ctx_iova, BIT(1), true);
++
+ 	a6xx_gpu->next_ring = ring;
+ 
+ 	/* Start a timer to catch a stuck preemption */
+@@ -441,6 +464,10 @@ void a6xx_preempt_fini(struct msm_gpu *gpu)
+ 
+ 	for (i = 0; i < gpu->nr_rings; i++)
+ 		msm_gem_kernel_put(a6xx_gpu->preempt_bo[i], gpu->vm);
++
++	msm_gem_kernel_put(a6xx_gpu->preempt_scratch_bo, gpu->vm);
++	a6xx_gpu->preempt_scratch_bo = NULL;
++	a6xx_gpu->preempt_scratch = NULL;
+ }
+ 
+ void a6xx_preempt_init(struct msm_gpu *gpu)
+@@ -498,6 +525,28 @@ void a6xx_preempt_init(struct msm_gpu *gpu)
+ 
+ 	preempt_prepare_postamble(a6xx_gpu);
+ 
++	/*
++	 * A6xx: one slot per ring. The ring itself writes the address of the
++	 * running submitqueue's user context buffer there while inside the
++	 * submit's IB list, and 0 after it.
++	 */
++	if (!adreno_is_a7xx(adreno_gpu)) {
++		void *ptr = msm_gem_kernel_new(gpu->dev, PAGE_SIZE,
++				check_apriv(gpu, MSM_BO_WC),
++				gpu->vm, &a6xx_gpu->preempt_scratch_bo,
++				&a6xx_gpu->preempt_scratch_iova);
++
++		if (IS_ERR(ptr)) {
++			a6xx_gpu->preempt_scratch_bo = NULL;
++			goto fail;
++		}
++
++		memset(ptr, 0, PAGE_SIZE);
++		msm_gem_object_set_name(a6xx_gpu->preempt_scratch_bo,
++					"preempt_scratch");
++		a6xx_gpu->preempt_scratch = ptr;
++	}
++
+ 	timer_setup(&a6xx_gpu->preempt_timer, a6xx_preempt_timer, 0);
+ 
+ 	return;
+@@ -514,3 +563,44 @@ void a6xx_preempt_init(struct msm_gpu *gpu)
+ 
+ 	return;
+ }
++
++int a6xx_preempt_submitqueue_setup(struct msm_gpu *gpu,
++		struct msm_gpu_submitqueue *queue)
++{
++	struct drm_gem_object *bo;
++	void *ptr;
++	u64 iova;
++
++	if (gpu->nr_rings <= 1)
++		return 0;
++
++	/*
++	 * A buffer for the CP to save and restore user context state, like the
++	 * VPC streamout data, when it preempts inside this queue's command
++	 * stream. Not privileged, like the user memory the vendor driver
++	 * allocates it from.
++	 */
++	ptr = msm_gem_kernel_new(gpu->dev, A6XX_PREEMPT_USER_RECORD_SIZE,
++				 MSM_BO_WC, gpu->vm, &bo, &iova);
++	if (IS_ERR(ptr))
++		return PTR_ERR(ptr);
++
++	memset(ptr, 0, A6XX_PREEMPT_USER_RECORD_SIZE);
++	msm_gem_object_set_name(bo, "preempt_user_record");
++
++	queue->preempt_bo = bo;
++	queue->preempt_iova = iova;
++
++	return 0;
++}
++
++void a6xx_preempt_submitqueue_close(struct msm_gpu *gpu,
++		struct msm_gpu_submitqueue *queue)
++{
++	if (!queue->preempt_bo)
++		return;
++
++	msm_gem_kernel_put(queue->preempt_bo, gpu->vm);
++	queue->preempt_bo = NULL;
++	queue->preempt_iova = 0;
++}

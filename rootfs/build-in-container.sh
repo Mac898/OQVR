@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Runs inside an emulated arm64 Alpine container (stable tag, see build.sh) (see build.sh).
 # Builds a clean rootfs in /build with apk --root, strips storage-writing tools,
 # and packs /out/<name>.tar.gz plus a manifest and sha256.

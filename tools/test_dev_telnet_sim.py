@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Offline simulation of tools/dev's real telnet transport against the target's telnet shell.
 
 Never contacts the headset. A rootless arm64 podman container runs the static busybox 1.36.1

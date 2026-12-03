@@ -1,0 +1,731 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 27/97] drm/panel: Add Oculus Quest 2 Sharp DSC panel
+
+Add a driver for the Sharp 1920x3664 DSC video-mode panel of the Oculus
+Quest 2 ("hollywood"), the "DVT" variant, on two bonded DSI links. The
+supplies, sequences, commands and DSC settings all follow the vendor
+kernel's description of this panel and its dsi_panel.c.
+
+- prepare, before the DSI host is powered: avdd (5.5 V, 233 us ramp),
+  vddio and 20 ms, lab, ibb and 20 ms, blu-mcu, enable high, then reset
+  low for 5 ms and high for 25 ms.
+- enable: the 14 on commands in LP with the vendor data types and
+  delays, then the PPS as a 128-byte packet 0x0A in LP. Each command goes
+  through the host's transfer op with an explicit type, because the
+  mipi_dsi helpers pick 0x23/0x15 for two-byte payloads where the panel
+  expects 0x29/0x39.
+- backlight: DCS long write 0xB9 in HS. The level is the strobe's lit
+  time per frame in 1/12500 frame units, 800-1200 as in the vendor
+  driver, and lower levels light at 800. The backlight core sends it
+  after enable and sends 0 before disable. Module parameter
+  oqvr_panel_initial_level (default 0).
+- oqvr_panel_read_power_mode (default off): one DCS get_power_mode read
+  over DSI0 in LP after the PPS, logged.
+- disable: the 3 off commands in HS. Failures are logged and ignored,
+  as in the vendor driver.
+- unprepare: enable low, reset low, 30 ms, then blu-mcu, ibb and lab
+  off, 15 ms, vddio off, and avdd last.
+- DSC 1.1, 8 bpc, 8 bpp, 480x16 slices, block prediction, 2 slices per
+  packet, with the panel's own rate-control ranges (range 14 min_qp 12).
+- mode 1920x3664@120 from the per-link timing; 4 lanes, RGB888, video
+  non-burst with sync events, no EOT packet, clock lane not forced to HS.
+
+The panel device is a child of the first DSI host, but the driver
+registers the second link's DSI device itself on the second host. If the
+second host unbound first, the panel's devm actions would detach and
+unregister a device that's already freed. So the panel is a managed
+consumer of both hosts (DL_FLAG_AUTOREMOVE_CONSUMER) and the driver core
+unbinds it before either host.
+
+The driver never writes any other panel register and never talks to the
+backlight MCU.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/gpu/drm/panel/Kconfig                 |  14 +
+ drivers/gpu/drm/panel/Makefile                |   1 +
+ .../drm/panel/panel-oculus-hollywood-sharp.c  | 636 ++++++++++++++++++
+ 3 files changed, 651 insertions(+)
+ create mode 100644 drivers/gpu/drm/panel/panel-oculus-hollywood-sharp.c
+
+diff --git a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
+index 967265ed6..2701486e2 100644
+--- a/drivers/gpu/drm/panel/Kconfig
++++ b/drivers/gpu/drm/panel/Kconfig
+@@ -566,6 +566,20 @@ config DRM_PANEL_NOVATEK_NT39016
+ 	  Say Y here if you want to enable support for the panels built
+ 	  around the Novatek NT39016 display controller.
+ 
++config DRM_PANEL_OCULUS_HOLLYWOOD_SHARP
++	tristate "Oculus Quest 2 Sharp DSC panel"
++	depends on OF
++	depends on DRM_MIPI_DSI
++	depends on BACKLIGHT_CLASS_DEVICE
++	select DRM_DISPLAY_DSC_HELPER
++	select DRM_DISPLAY_HELPER
++	help
++	  Say Y here to support the Sharp 1920x3664 DSC video-mode panel of
++	  the Oculus Quest 2 ("hollywood"), driven over two bonded DSI links
++	  with two DSC slices per packet. The strobed backlight is set with
++	  DCS command 0xB9; the driver never talks to the backlight MCU.
++	  To compile this driver as a module, choose M here.
++
+ config DRM_PANEL_OLIMEX_LCD_OLINUXINO
+ 	tristate "Olimex LCD-OLinuXino panel"
+ 	depends on OF
+diff --git a/drivers/gpu/drm/panel/Makefile b/drivers/gpu/drm/panel/Makefile
+index 3615a761b..810003358 100644
+--- a/drivers/gpu/drm/panel/Makefile
++++ b/drivers/gpu/drm/panel/Makefile
+@@ -56,6 +56,7 @@ obj-$(CONFIG_DRM_PANEL_NOVATEK_NT36672E) += panel-novatek-nt36672e.o
+ obj-$(CONFIG_DRM_PANEL_NOVATEK_NT37801) += panel-novatek-nt37801.o
+ obj-$(CONFIG_DRM_PANEL_NOVATEK_NT39016) += panel-novatek-nt39016.o
+ obj-$(CONFIG_DRM_PANEL_MANTIX_MLAF057WE51) += panel-mantix-mlaf057we51.o
++obj-$(CONFIG_DRM_PANEL_OCULUS_HOLLYWOOD_SHARP) += panel-oculus-hollywood-sharp.o
+ obj-$(CONFIG_DRM_PANEL_OLIMEX_LCD_OLINUXINO) += panel-olimex-lcd-olinuxino.o
+ obj-$(CONFIG_DRM_PANEL_ORISETECH_OTA5601A) += panel-orisetech-ota5601a.o
+ obj-$(CONFIG_DRM_PANEL_ORISETECH_OTM8009A) += panel-orisetech-otm8009a.o
+diff --git a/drivers/gpu/drm/panel/panel-oculus-hollywood-sharp.c b/drivers/gpu/drm/panel/panel-oculus-hollywood-sharp.c
+new file mode 100644
+index 000000000..acd919ede
+--- /dev/null
++++ b/drivers/gpu/drm/panel/panel-oculus-hollywood-sharp.c
+@@ -0,0 +1,636 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Sharp 1920x3664 DSC video-mode panel of the Oculus Quest 2 ("hollywood"), the
++ * "DVT" panel, driven over two DSI links (one 960x3664 half each).
++ *
++ * Supplies and their order, GPIO and reset sequence, delays, on/off command
++ * lists, DSC parameters and the backlight command all follow the vendor
++ * kernel's description of this panel and its dsi_panel.c. Each command goes out
++ * with the vendor's data type and power mode, the same on both links. No other
++ * panel register is written.
++ *
++ * The backlight is a strobed LED unit with its own MCU. The panel generates the
++ * strobe from DCS command 0xB9. This driver only sends 0xB9 and never talks to
++ * the backlight MCU.
++ */
++
++#include <linux/backlight.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/gpio/consumer.h>
++#include <linux/minmax.h>
++#include <linux/module.h>
++#include <linux/mod_devicetable.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_graph.h>
++#include <linux/regulator/consumer.h>
++#include <linux/unaligned.h>
++
++#include <drm/display/drm_dsc.h>
++#include <drm/display/drm_dsc_helper.h>
++#include <drm/drm_mipi_dsi.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_panel.h>
++#include <drm/drm_probe_helper.h>
++
++#include <video/mipi_display.h>
++
++/* Supply post-on and pre-off delays */
++#define HOLLYWOOD_VDDIO_POST_ON_MS	20
++#define HOLLYWOOD_IBB_POST_ON_MS	20
++#define HOLLYWOOD_VDDIO_PRE_OFF_MS	15
++
++/* Reset: low for 5 ms, then high for 25 ms; 30 ms after reset at power-off */
++#define HOLLYWOOD_RESET_LOW_MS		5
++#define HOLLYWOOD_RESET_HIGH_MS		25
++#define HOLLYWOOD_RESET_OFF_MS		30
++
++/*
++ * Backlight strobe. Levels 800-1200 give the lit time per frame in units of
++ * 1/12500 frame (8.0 % duty at 1000). The strobe starts at most 1200 lines into
++ * the vertical front porch.
++ */
++#define HOLLYWOOD_BL_MIN_LEVEL		800
++#define HOLLYWOOD_BL_MAX_LEVEL		1200
++#define HOLLYWOOD_BL_DUTY		80
++#define HOLLYWOOD_BL_MAX_LINE_OFFSET	1200
++#define HOLLYWOOD_DCS_BLU_ADJUST	0xb9
++#define HOLLYWOOD_BL_PAYLOAD_LEN	16
++
++static unsigned int initial_level;
++module_param_named(oqvr_panel_initial_level, initial_level, uint, 0444);
++MODULE_PARM_DESC(oqvr_panel_initial_level,
++		 "Backlight level at probe (0 = off, 800-1200; below 800 lights at 800)");
++
++static bool read_power_mode;
++module_param_named(oqvr_panel_read_power_mode, read_power_mode, bool, 0444);
++MODULE_PARM_DESC(oqvr_panel_read_power_mode,
++		 "Read and log the DCS power mode (0x0A) once after the on commands");
++
++struct hollywood_cmd {
++	u8 type;
++	u8 delay_ms;
++	u16 len;
++	const u8 *data;
++};
++
++#define HCMD(_type, _delay_ms, ...)					\
++	{								\
++		.type = (_type),					\
++		.delay_ms = (_delay_ms),				\
++		.len = sizeof((const u8[]){ __VA_ARGS__ }),		\
++		.data = (const u8[]){ __VA_ARGS__ },			\
++	}
++
++/* Sent in LP mode before the PPS, before video starts */
++static const struct hollywood_cmd hollywood_on_cmds[] = {
++	HCMD(MIPI_DSI_GENERIC_SHORT_WRITE_2_PARAM, 0, 0xb0, 0x00),
++	HCMD(MIPI_DSI_GENERIC_LONG_WRITE, 0, 0xf1, 0x00),
++	HCMD(MIPI_DSI_GENERIC_LONG_WRITE, 0, 0xee, 0x04),
++	HCMD(MIPI_DSI_GENERIC_LONG_WRITE, 0, 0xf1, 0x12),
++	HCMD(MIPI_DSI_GENERIC_LONG_WRITE, 0, 0xc6, 0x40),
++	HCMD(MIPI_DSI_GENERIC_LONG_WRITE, 0, 0xb9, 0x0c, 0xf4, 0x01, 0x27, 0x00,
++	     0x00, 0x00, 0x00, 0x05, 0xb4, 0x01, 0x27, 0x00, 0x00, 0x00, 0x00),
++	HCMD(MIPI_DSI_GENERIC_LONG_WRITE, 0, 0xc0, 0x47, 0x86, 0x0d, 0x00, 0x0e,
++	     0x50, 0x00, 0x09),
++	HCMD(MIPI_DSI_GENERIC_LONG_WRITE, 0, 0xd6, 0x00),
++	HCMD(MIPI_DSI_GENERIC_LONG_WRITE, 0, 0xe6, 0x11, 0x00, 0x00, 0x89, 0x30,
++	     0x80, 0x0e, 0x50, 0x07, 0x80, 0x00, 0x10, 0x01, 0xe0, 0x01, 0xe0,
++	     0x02, 0x00, 0x01, 0xf0, 0x00, 0x20, 0x01, 0x6d, 0x00, 0x06, 0x00,
++	     0x0c, 0x06, 0x67, 0x07, 0x27, 0x18, 0x00, 0x10, 0xf0, 0x03, 0x0c,
++	     0x20, 0x00, 0x06, 0x0b, 0x0b, 0x33, 0x0e, 0x1c, 0x2a, 0x38, 0x46,
++	     0x54, 0x62, 0x69, 0x70, 0x77, 0x79, 0x7b, 0x7d, 0x7e, 0x01, 0x02,
++	     0x01, 0x00, 0x09, 0x40, 0x09, 0xbe, 0x19, 0xfc, 0x19, 0xfa, 0x19,
++	     0xf8, 0x1a, 0x38, 0x1a, 0x78, 0x1a, 0xb6, 0x2a, 0xf6, 0x2b, 0x34,
++	     0x2b, 0x74, 0x3b, 0x74, 0x63, 0xf4, 0x00, 0x00, 0x00, 0x00, 0x00,
++	     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00),
++	HCMD(MIPI_DSI_DCS_LONG_WRITE, 0, 0x35, 0x00),
++	HCMD(MIPI_DSI_DCS_LONG_WRITE, 0, 0x03, 0x01),
++	HCMD(MIPI_DSI_DCS_SHORT_WRITE, 120, 0x29),
++	HCMD(MIPI_DSI_DCS_SHORT_WRITE, 120, 0x11),
++	HCMD(MIPI_DSI_GENERIC_SHORT_WRITE_2_PARAM, 0, 0xb0, 0x03),
++};
++
++/* Sent in HS mode after the backlight goes to 0 */
++static const struct hollywood_cmd hollywood_off_cmds[] = {
++	HCMD(MIPI_DSI_DCS_SHORT_WRITE, 120, 0x28),
++	HCMD(MIPI_DSI_DCS_SHORT_WRITE, 0, 0x34),
++	HCMD(MIPI_DSI_DCS_SHORT_WRITE, 120, 0x10),
++};
++
++/*
++ * DSC 1.1 rate-control ranges for 8 bpc / 8 bpp that the panel decodes with.
++ * Same as the drm DSC 1.1 pre-SCR table except range 14 min_qp (12).
++ */
++static const struct drm_dsc_rc_range_parameters
++hollywood_rc_range_params[DSC_NUM_BUF_RANGES] = {
++	{ 0, 4, 2 }, { 0, 4, 0 }, { 1, 5, 0 }, { 1, 6, -2 },
++	{ 3, 7, -4 }, { 3, 7, -6 }, { 3, 7, -8 }, { 3, 8, -8 },
++	{ 3, 9, -8 }, { 3, 10, -10 }, { 5, 11, -10 }, { 5, 12, -12 },
++	{ 5, 13, -12 }, { 7, 13, -12 }, { 12, 15, -12 },
++};
++
++/* Per link 960x3664, hfp 56, hbp 44, hsync 12, vfp 14, vbp 7, vsync 1, 120 Hz */
++static const struct drm_display_mode hollywood_mode = {
++	.clock = (1920 + 112 + 24 + 88) * (3664 + 14 + 1 + 7) * 120 / 1000,
++	.hdisplay = 1920,
++	.hsync_start = 1920 + 112,
++	.hsync_end = 1920 + 112 + 24,
++	.htotal = 1920 + 112 + 24 + 88,
++	.vdisplay = 3664,
++	.vsync_start = 3664 + 14,
++	.vsync_end = 3664 + 14 + 1,
++	.vtotal = 3664 + 14 + 1 + 7,
++	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
++};
++
++struct hollywood_panel {
++	struct drm_panel panel;
++	struct mipi_dsi_device *dsi[2];
++
++	struct regulator *avdd;
++	struct regulator *vddio;
++	struct regulator *lab;
++	struct regulator *ibb;
++	struct regulator *blu;
++	struct gpio_desc *enable_gpio;
++	struct gpio_desc *reset_gpio;
++
++	struct drm_dsc_config dsc;
++
++	/* Serialises panel commands. @enabled: the panel takes commands. */
++	struct mutex lock;
++	bool enabled;
++};
++
++static inline struct hollywood_panel *to_hollywood(struct drm_panel *panel)
++{
++	return container_of(panel, struct hollywood_panel, panel);
++}
++
++/*
++ * Send one packet with an explicit data type on both links. On a bonded,
++ * synchronised DSI host the transfer to the first link only queues it, and the
++ * transfer to the second sends it on both.
++ */
++static int hollywood_send(struct hollywood_panel *ctx, u8 type,
++			  const void *data, size_t len, bool lp)
++{
++	struct mipi_dsi_msg msg = {
++		.type = type,
++		.flags = lp ? MIPI_DSI_MSG_USE_LPM : 0,
++		.tx_buf = data,
++		.tx_len = len,
++	};
++	ssize_t ret;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(ctx->dsi); i++) {
++		struct mipi_dsi_host *host = ctx->dsi[i]->host;
++
++		msg.channel = ctx->dsi[i]->channel;
++		ret = host->ops->transfer(host, &msg);
++		if (ret < 0) {
++			dev_err(ctx->panel.dev, "DSI%d: type 0x%02x cmd 0x%02x failed: %zd\n",
++				i, type, *(const u8 *)data, ret);
++			return ret;
++		}
++	}
++
++	return 0;
++}
++
++static int hollywood_send_cmds(struct hollywood_panel *ctx,
++			       const struct hollywood_cmd *cmds, int n, bool lp)
++{
++	int i, ret;
++
++	for (i = 0; i < n; i++) {
++		ret = hollywood_send(ctx, cmds[i].type, cmds[i].data,
++				     cmds[i].len, lp);
++		if (ret)
++			return ret;
++		if (cmds[i].delay_ms)
++			msleep(cmds[i].delay_ms);
++	}
++
++	return 0;
++}
++
++/* 0, or a level in HOLLYWOOD_BL_MIN_LEVEL..HOLLYWOOD_BL_MAX_LEVEL */
++static u16 hollywood_bl_level(unsigned int brightness)
++{
++	if (!brightness)
++		return 0;
++
++	return clamp_t(unsigned int, brightness, HOLLYWOOD_BL_MIN_LEVEL,
++		       HOLLYWOOD_BL_MAX_LEVEL);
++}
++
++/*
++ * 0xB9 payload, eight big-endian u16: the right unit's start line and lit
++ * lines, two zero words, the left unit's start line and lit lines, two zero
++ * words. The left unit starts half a panel height after the right one. Both
++ * start no later than HOLLYWOOD_BL_MAX_LINE_OFFSET lines into the front porch
++ * and wrap at vtotal.
++ */
++static void hollywood_bl_payload(const struct drm_display_mode *mode,
++				 u16 level, u8 payload[HOLLYWOOD_BL_PAYLOAD_LEN])
++{
++	u32 vtotal = mode->vtotal;
++	u32 vfp = mode->vsync_start - mode->vdisplay;
++	u32 vsync = mode->vsync_end - mode->vsync_start;
++	u32 vbp = mode->vtotal - mode->vsync_end;
++	u32 lit, last, right, left;
++
++	lit = (u32)level * vtotal * HOLLYWOOD_BL_DUTY / 1000000;
++	last = vtotal - vfp + HOLLYWOOD_BL_MAX_LINE_OFFSET;
++	right = vtotal + vsync + vbp - lit;
++	left = right + mode->vdisplay / 2;
++
++	right = min(last, right);
++	if (right > vtotal)
++		right -= vtotal;
++	left = min(last, left);
++	if (left > vtotal)
++		left -= vtotal;
++
++	memset(payload, 0, HOLLYWOOD_BL_PAYLOAD_LEN);
++	put_unaligned_be16(right, &payload[0]);
++	put_unaligned_be16(lit, &payload[2]);
++	put_unaligned_be16(left, &payload[8]);
++	put_unaligned_be16(lit, &payload[10]);
++}
++
++static int hollywood_send_bl(struct hollywood_panel *ctx, u16 level)
++{
++	u8 buf[1 + HOLLYWOOD_BL_PAYLOAD_LEN];
++
++	buf[0] = HOLLYWOOD_DCS_BLU_ADJUST;
++	hollywood_bl_payload(&hollywood_mode, level, &buf[1]);
++
++	return hollywood_send(ctx, MIPI_DSI_DCS_LONG_WRITE, buf, sizeof(buf),
++			      false);
++}
++
++/* DCS get_power_mode, read back over link 0 in low-power mode */
++static void hollywood_log_power_mode(struct hollywood_panel *ctx)
++{
++	struct mipi_dsi_device *dsi = ctx->dsi[0];
++	u8 cmd = MIPI_DCS_GET_POWER_MODE, mode = 0;
++	struct mipi_dsi_msg msg = {
++		.channel = dsi->channel,
++		.type = MIPI_DSI_DCS_READ,
++		.flags = MIPI_DSI_MSG_USE_LPM,
++		.tx_buf = &cmd,
++		.tx_len = 1,
++		.rx_buf = &mode,
++		.rx_len = 1,
++	};
++	ssize_t ret;
++
++	ret = dsi->host->ops->transfer(dsi->host, &msg);
++	if (ret < 0)
++		dev_info(ctx->panel.dev, "power mode read failed: %zd\n", ret);
++	else
++		dev_info(ctx->panel.dev, "power mode 0x%02x\n", mode);
++}
++
++static void hollywood_power_off(struct hollywood_panel *ctx)
++{
++	gpiod_set_value_cansleep(ctx->enable_gpio, 0);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	msleep(HOLLYWOOD_RESET_OFF_MS);
++
++	regulator_disable(ctx->blu);
++	regulator_disable(ctx->ibb);
++	regulator_disable(ctx->lab);
++	msleep(HOLLYWOOD_VDDIO_PRE_OFF_MS);
++	regulator_disable(ctx->vddio);
++	regulator_disable(ctx->avdd);
++}
++
++/*
++ * Supplies in order with their delays, then the panel enable and reset lines,
++ * all before the DSI host is powered. AVDD comes first and goes last.
++ */
++static int hollywood_prepare(struct drm_panel *panel)
++{
++	struct hollywood_panel *ctx = to_hollywood(panel);
++	int ret;
++
++	ret = regulator_enable(ctx->avdd);
++	if (ret)
++		return ret;
++
++	ret = regulator_enable(ctx->vddio);
++	if (ret)
++		goto err_avdd;
++	msleep(HOLLYWOOD_VDDIO_POST_ON_MS);
++
++	ret = regulator_enable(ctx->lab);
++	if (ret)
++		goto err_vddio;
++
++	ret = regulator_enable(ctx->ibb);
++	if (ret)
++		goto err_lab;
++	msleep(HOLLYWOOD_IBB_POST_ON_MS);
++
++	ret = regulator_enable(ctx->blu);
++	if (ret)
++		goto err_ibb;
++
++	gpiod_set_value_cansleep(ctx->enable_gpio, 1);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	msleep(HOLLYWOOD_RESET_LOW_MS);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	msleep(HOLLYWOOD_RESET_HIGH_MS);
++
++	return 0;
++
++err_ibb:
++	regulator_disable(ctx->ibb);
++err_lab:
++	regulator_disable(ctx->lab);
++err_vddio:
++	msleep(HOLLYWOOD_VDDIO_PRE_OFF_MS);
++	regulator_disable(ctx->vddio);
++err_avdd:
++	regulator_disable(ctx->avdd);
++	return ret;
++}
++
++/*
++ * On commands and PPS, sent once the DSI host is up and before video starts.
++ * The backlight core sends the level right after.
++ */
++static int hollywood_enable(struct drm_panel *panel)
++{
++	struct hollywood_panel *ctx = to_hollywood(panel);
++	struct drm_dsc_picture_parameter_set pps;
++	int ret;
++
++	mutex_lock(&ctx->lock);
++
++	ret = hollywood_send_cmds(ctx, hollywood_on_cmds,
++				  ARRAY_SIZE(hollywood_on_cmds), true);
++	if (ret)
++		goto out;
++
++	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
++	ret = hollywood_send(ctx, MIPI_DSI_PICTURE_PARAMETER_SET, &pps,
++			     sizeof(pps), true);
++	if (ret)
++		goto out;
++
++	if (read_power_mode)
++		hollywood_log_power_mode(ctx);
++
++	ctx->enabled = true;
++out:
++	mutex_unlock(&ctx->lock);
++	return ret;
++}
++
++/* The backlight core has already sent level 0 */
++static int hollywood_disable(struct drm_panel *panel)
++{
++	struct hollywood_panel *ctx = to_hollywood(panel);
++	int ret;
++
++	mutex_lock(&ctx->lock);
++	ctx->enabled = false;
++	ret = hollywood_send_cmds(ctx, hollywood_off_cmds,
++				  ARRAY_SIZE(hollywood_off_cmds), false);
++	mutex_unlock(&ctx->lock);
++
++	/* The panel gets powered off next whether these went out or not */
++	if (ret)
++		dev_warn(panel->dev, "off commands failed: %d\n", ret);
++
++	return 0;
++}
++
++static int hollywood_unprepare(struct drm_panel *panel)
++{
++	hollywood_power_off(to_hollywood(panel));
++
++	return 0;
++}
++
++static int hollywood_get_modes(struct drm_panel *panel,
++			       struct drm_connector *connector)
++{
++	return drm_connector_helper_get_modes_fixed(connector, &hollywood_mode);
++}
++
++static const struct drm_panel_funcs hollywood_panel_funcs = {
++	.prepare = hollywood_prepare,
++	.enable = hollywood_enable,
++	.disable = hollywood_disable,
++	.unprepare = hollywood_unprepare,
++	.get_modes = hollywood_get_modes,
++};
++
++static int hollywood_bl_update_status(struct backlight_device *bl)
++{
++	struct hollywood_panel *ctx = bl_get_data(bl);
++	u16 level = hollywood_bl_level(backlight_get_brightness(bl));
++	int ret = 0;
++
++	mutex_lock(&ctx->lock);
++	if (ctx->enabled)
++		ret = hollywood_send_bl(ctx, level);
++	mutex_unlock(&ctx->lock);
++
++	return ret;
++}
++
++static const struct backlight_ops hollywood_bl_ops = {
++	.update_status = hollywood_bl_update_status,
++};
++
++static void hollywood_init_dsc(struct drm_dsc_config *dsc)
++{
++	dsc->dsc_version_major = 1;
++	dsc->dsc_version_minor = 1;
++	dsc->slice_height = 16;
++	dsc->slice_width = 480;
++	/* per link: 960 px = 2 slices */
++	dsc->slice_count = 2;
++	dsc->bits_per_component = 8;
++	dsc->bits_per_pixel = 8 << 4;
++	dsc->block_pred_enable = true;
++}
++
++/*
++ * The panel device sits on the first host. The second link's DSI device is
++ * registered here on the second host, and the panel's devm actions detach and
++ * unregister it. Make the panel a consumer of both hosts so the driver core
++ * unbinds the panel before either host goes away. Otherwise unbinding the
++ * second host with the panel bound would unregister (and free) the second
++ * device under those devm actions.
++ */
++static int hollywood_add_second_link(struct hollywood_panel *ctx,
++				     struct mipi_dsi_device *dsi,
++				     struct mipi_dsi_host *dsi1_host)
++{
++	const struct mipi_dsi_device_info dsi1_info = {
++		.type = "hollywood-sharp-dsi1",
++		.channel = 0,
++	};
++	struct mipi_dsi_host *hosts[] = { dsi->host, dsi1_host };
++	struct device *dev = &dsi->dev;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(hosts); i++)
++		if (!device_link_add(dev, hosts[i]->dev,
++				     DL_FLAG_AUTOREMOVE_CONSUMER))
++			return dev_err_probe(dev, -EINVAL,
++					     "cannot link to DSI%d host\n", i);
++
++	ctx->dsi[0] = dsi;
++	ctx->dsi[1] = devm_mipi_dsi_device_register_full(dev, dsi1_host,
++							 &dsi1_info);
++	if (IS_ERR(ctx->dsi[1]))
++		return dev_err_probe(dev, PTR_ERR(ctx->dsi[1]),
++				     "cannot register second DSI device\n");
++
++	return 0;
++}
++
++static int hollywood_attach_links(struct hollywood_panel *ctx)
++{
++	int i, ret;
++
++	for (i = 0; i < ARRAY_SIZE(ctx->dsi); i++) {
++		struct mipi_dsi_device *d = ctx->dsi[i];
++
++		d->lanes = 4;
++		d->format = MIPI_DSI_FMT_RGB888;
++		d->mode_flags = MIPI_DSI_MODE_VIDEO |
++				MIPI_DSI_MODE_NO_EOT_PACKET |
++				MIPI_DSI_CLOCK_NON_CONTINUOUS;
++		d->dsc = &ctx->dsc;
++		d->dsc_slice_per_pkt = 2;
++		d->dsc_rc_range_params = hollywood_rc_range_params;
++
++		ret = devm_mipi_dsi_attach(&ctx->dsi[0]->dev, d);
++		if (ret)
++			return dev_err_probe(&ctx->dsi[0]->dev, ret,
++					     "cannot attach DSI%d\n", i);
++	}
++
++	return 0;
++}
++
++static int hollywood_probe(struct mipi_dsi_device *dsi)
++{
++	const struct backlight_properties bl_props = {
++		.type = BACKLIGHT_RAW,
++		.brightness = hollywood_bl_level(initial_level),
++		.max_brightness = HOLLYWOOD_BL_MAX_LEVEL,
++	};
++	struct device *dev = &dsi->dev;
++	struct hollywood_panel *ctx;
++	struct backlight_device *bl;
++	struct mipi_dsi_host *dsi1_host;
++	struct device_node *dsi1;
++	int ret;
++
++	ctx = devm_drm_panel_alloc(dev, struct hollywood_panel, panel,
++				   &hollywood_panel_funcs,
++				   DRM_MODE_CONNECTOR_DSI);
++	if (IS_ERR(ctx))
++		return PTR_ERR(ctx);
++
++	ret = devm_mutex_init(dev, &ctx->lock);
++	if (ret)
++		return ret;
++
++	ctx->avdd = devm_regulator_get(dev, "avdd");
++	if (IS_ERR(ctx->avdd))
++		return dev_err_probe(dev, PTR_ERR(ctx->avdd), "avdd\n");
++	ctx->vddio = devm_regulator_get(dev, "vddio");
++	if (IS_ERR(ctx->vddio))
++		return dev_err_probe(dev, PTR_ERR(ctx->vddio), "vddio\n");
++	ctx->lab = devm_regulator_get(dev, "lab");
++	if (IS_ERR(ctx->lab))
++		return dev_err_probe(dev, PTR_ERR(ctx->lab), "lab\n");
++	ctx->ibb = devm_regulator_get(dev, "ibb");
++	if (IS_ERR(ctx->ibb))
++		return dev_err_probe(dev, PTR_ERR(ctx->ibb), "ibb\n");
++	ctx->blu = devm_regulator_get(dev, "blu-mcu");
++	if (IS_ERR(ctx->blu))
++		return dev_err_probe(dev, PTR_ERR(ctx->blu), "blu-mcu\n");
++
++	/* Panel off: enable low, reset asserted (low) */
++	ctx->enable_gpio = devm_gpiod_get(dev, "enable", GPIOD_OUT_LOW);
++	if (IS_ERR(ctx->enable_gpio))
++		return dev_err_probe(dev, PTR_ERR(ctx->enable_gpio), "enable gpio\n");
++	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(ctx->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio), "reset gpio\n");
++
++	dsi1 = of_graph_get_remote_node(dev->of_node, 1, -1);
++	if (!dsi1)
++		return dev_err_probe(dev, -ENODEV, "no second DSI link\n");
++	dsi1_host = of_find_mipi_dsi_host_by_node(dsi1);
++	of_node_put(dsi1);
++	if (!dsi1_host)
++		return dev_err_probe(dev, -EPROBE_DEFER, "second DSI host not ready\n");
++
++	ret = hollywood_add_second_link(ctx, dsi, dsi1_host);
++	if (ret)
++		return ret;
++
++	mipi_dsi_set_drvdata(dsi, ctx);
++	hollywood_init_dsc(&ctx->dsc);
++
++	/* Power and reset come before the DSI host is powered */
++	ctx->panel.prepare_prev_first = false;
++
++	bl = devm_backlight_device_register(dev, dev_name(dev), dev, ctx,
++					    &hollywood_bl_ops, &bl_props);
++	if (IS_ERR(bl))
++		return dev_err_probe(dev, PTR_ERR(bl), "backlight\n");
++	ctx->panel.backlight = bl;
++
++	drm_panel_add(&ctx->panel);
++
++	ret = hollywood_attach_links(ctx);
++	if (ret)
++		drm_panel_remove(&ctx->panel);
++
++	return ret;
++}
++
++static void hollywood_remove(struct mipi_dsi_device *dsi)
++{
++	struct hollywood_panel *ctx = mipi_dsi_get_drvdata(dsi);
++
++	drm_panel_remove(&ctx->panel);
++}
++
++static const struct of_device_id hollywood_of_match[] = {
++	{ .compatible = "oculus,hollywood-sharp-dvt-panel" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, hollywood_of_match);
++
++static struct mipi_dsi_driver hollywood_driver = {
++	.probe = hollywood_probe,
++	.remove = hollywood_remove,
++	.driver = {
++		.name = "panel-oculus-hollywood-sharp",
++		.of_match_table = hollywood_of_match,
++	},
++};
++module_mipi_dsi_driver(hollywood_driver);
++
++MODULE_DESCRIPTION("Oculus Quest 2 Sharp DSC panel");
++MODULE_LICENSE("GPL");

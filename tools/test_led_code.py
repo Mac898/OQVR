@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Offline tests for tools/led_code.py: encoder against the symbol timings,
 decoder round trips from exact events and from simulated 30 fps video frames, the F9
 sources (/proc/interrupts, UDC state, dwc3 regdump). Host-only.

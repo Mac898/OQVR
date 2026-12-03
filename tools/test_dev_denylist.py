@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Offline tests for the tools/dev command denylist.
 
 Loads tools/dev as a module and calls its pure `refusal()` function. Nothing here

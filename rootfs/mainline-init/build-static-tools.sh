@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Build the two static aarch64 tools the initramfs needs (BusyBox and kexec-tools)
 # rootlessly in an emulated arm64 Alpine container (podman + qemu binfmt).
 #

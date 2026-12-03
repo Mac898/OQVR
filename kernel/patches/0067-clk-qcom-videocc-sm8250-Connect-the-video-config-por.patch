@@ -1,0 +1,292 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 67/97] clk: qcom: videocc-sm8250: Connect the video config
+ ports before the first videocc access
+
+On the Quest 2 the boot firmware leaves the video subsystem idle. In the
+vendor kernel the config NoC's sideband manager keeps the video config
+slave's ports (5-7) disconnected while no bus client votes for that
+slave, and the bus driver connects them after the vote and before the
+client's first access (write the port's bit to FLAGOUTCLR0_LOW, wait for
+its SENSEIN0_LOW bit to clear). Each video GDSC votes CPU to video config
+at ab 0 / ib 1 kB/s before it touches its GDSCR. The mainline
+interconnect driver has no sideband manager handling, and the camera
+clock controller in the same state answered its first register read with
+an asynchronous SError.
+
+So, with MMCX on and before the first PLL access, the probe:
+- votes the CPU to video-config path (the video codec node's "cpu-cfg"
+  interconnect, borrowed for the lookup) at ab 0 / ib 1 kB/s;
+- connects the video config ports 5-7 as the vendor bus driver does
+  (ports already connected are left alone).
+
+A failed step undoes the earlier one and fails the probe. The vote and
+the port connection are held until the driver unbinds, then the ports
+this probe connected are disconnected (FLAGOUTSET0_LOW) and the vote is
+dropped. Each step logs one line at info level.
+
+Port numbers: the vendor DT's slv-qhs-venus-cfg node
+(qcom,disable-ports = <5 6 7>, same fabric as the camera config ports
+0-2 and display config ports 3-4).
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/clk/qcom/videocc-sm8250.c | 223 ++++++++++++++++++++++++++++++
+ 1 file changed, 223 insertions(+)
+
+diff --git a/drivers/clk/qcom/videocc-sm8250.c b/drivers/clk/qcom/videocc-sm8250.c
+index df479a69c..844ab8510 100644
+--- a/drivers/clk/qcom/videocc-sm8250.c
++++ b/drivers/clk/qcom/videocc-sm8250.c
+@@ -3,8 +3,14 @@
+  * Copyright (c) 2018-2020, The Linux Foundation. All rights reserved.
+  */
+ 
++#include <linux/bitops.h>
+ #include <linux/clk-provider.h>
++#include <linux/delay.h>
++#include <linux/interconnect.h>
++#include <linux/io.h>
+ #include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+@@ -361,11 +367,212 @@ static const struct of_device_id video_cc_sm8250_match_table[] = {
+ };
+ MODULE_DEVICE_TABLE(of, video_cc_sm8250_match_table);
+ 
++/*
++ * Bring-up for boards whose boot firmware leaves the video subsystem idle.
++ * While no bus client votes for the video config slave, the config NoC's
++ * sideband manager keeps that slave's ports disconnected, and touching a
++ * videocc register ends in an asynchronous SError. The vendor bus driver
++ * connects the ports when such a vote is made (each video GDSC votes before it
++ * touches its GDSCR). Mainline's interconnect driver doesn't handle the
++ * sideband manager.
++ *
++ * So before the first videocc access, vote the CPU to video-config path (the
++ * video codec node's "cpu-cfg" interconnect, borrowed for the lookup) at avg 0
++ * / peak 1 kB/s, the vote the vendor video GDSCs make, then connect the video
++ * config ports. Both are held while bound and undone at unbind or if probe
++ * fails.
++ */
++
++/*
++ * Config NoC sideband manager: config NoC at 0x01500000, sideband manager at
++ * +0x6000. FLAGOUTCLR0_LOW connects a port, FLAGOUTSET0_LOW disconnects it,
++ * SENSEIN0_LOW reads 1 for a disconnected port. The video config slave owns
++ * ports 5-7 (camera config 0-2, display config 3-4). The vendor polls the sense
++ * bit every 10 us for up to 1 ms.
++ */
++#define Q2_SBM_BASE			0x01506000
++#define Q2_SBM_SIZE			0x1000
++#define Q2_SBM_FLAGOUTCLR0_LOW		0x80
++#define Q2_SBM_FLAGOUTSET0_LOW		0x88
++#define Q2_SBM_SENSEIN0_LOW		0x100
++#define Q2_SBM_VIDEO_FIRST_PORT		5
++#define Q2_SBM_VIDEO_LAST_PORT		7
++#define Q2_SBM_POLL_US			10
++#define Q2_SBM_TIMEOUT_US		1000
++
++#define Q2_CFG_PATH_NAME		"cpu-cfg"
++#define Q2_CFG_PATH_PEAK_KBPS		1
++
++struct q2_videocc {
++	struct device *dev;
++	struct icc_path *cfg_path;
++	void __iomem *sbm;
++	u32 sbm_set;
++};
++
++/* Vote the CPU to video-config path through the video codec node */
++static int q2_cfg_vote(struct q2_videocc *c)
++{
++	struct platform_device *venus;
++	struct device_node *np;
++	struct icc_path *path;
++	int ret;
++
++	np = of_find_compatible_node(NULL, NULL, "qcom,sm8250-venus");
++	if (!np) {
++		dev_info(c->dev, "oqvr-vdec-clk: no video codec node for the %s path\n",
++			 Q2_CFG_PATH_NAME);
++		return -ENODEV;
++	}
++	venus = of_find_device_by_node(np);
++	of_node_put(np);
++	if (!venus) {
++		dev_info(c->dev, "oqvr-vdec-clk: no video codec device for the %s path\n",
++			 Q2_CFG_PATH_NAME);
++		return -EPROBE_DEFER;
++	}
++	path = of_icc_get(&venus->dev, Q2_CFG_PATH_NAME);
++	put_device(&venus->dev);
++	if (IS_ERR_OR_NULL(path)) {
++		ret = path ? PTR_ERR(path) : -ENODEV;
++		dev_info(c->dev, "oqvr-vdec-clk: %s path not available (%d)\n",
++			 Q2_CFG_PATH_NAME, ret);
++		return ret;
++	}
++	ret = icc_set_bw(path, 0, Q2_CFG_PATH_PEAK_KBPS);
++	dev_info(c->dev, "oqvr-vdec-clk: %s vote avg 0 peak %u kB/s: %d\n",
++		 Q2_CFG_PATH_NAME, Q2_CFG_PATH_PEAK_KBPS, ret);
++	if (ret) {
++		icc_put(path);
++		return ret;
++	}
++	c->cfg_path = path;
++	return 0;
++}
++
++/* Wait for a port's sense bit to read @disconnected. Returns the last sense. */
++static u32 q2_sbm_poll(struct q2_videocc *c, unsigned int port,
++		       bool disconnected, int *us)
++{
++	u32 sense = 0;
++	int t;
++
++	for (t = 0; t <= Q2_SBM_TIMEOUT_US; t += Q2_SBM_POLL_US) {
++		sense = readl_relaxed(c->sbm + Q2_SBM_SENSEIN0_LOW);
++		if (!!(sense & BIT(port)) == disconnected)
++			break;
++		udelay(Q2_SBM_POLL_US);
++	}
++	*us = t;
++	return sense;
++}
++
++/* Disconnect the ports q2_sbm_connect() connected, last first */
++static void q2_sbm_disconnect(struct q2_videocc *c)
++{
++	int port, us;
++	u32 sense;
++
++	for (port = Q2_SBM_VIDEO_LAST_PORT; port >= Q2_SBM_VIDEO_FIRST_PORT;
++	     port--) {
++		if (!(c->sbm_set & BIT(port)))
++			continue;
++		writel_relaxed(BIT(port), c->sbm + Q2_SBM_FLAGOUTSET0_LOW);
++		/* Post the disconnect request before polling the sense bit */
++		wmb();
++		c->sbm_set &= ~BIT(port);
++		sense = q2_sbm_poll(c, port, true, &us);
++		dev_info(c->dev, "oqvr-vdec-clk: cnoc sbm port %d: sensein0_low 0x%08x after %d us: %s\n",
++			 port, sense, us,
++			 sense & BIT(port) ? "disconnected" : "still connected");
++	}
++}
++
++/*
++ * Connect the video config ports the way the vendor bus driver does when a vote
++ * to that slave is made: per port, write its bit to FLAGOUTCLR0_LOW and wait
++ * for its sense bit to clear. Ports that are already connected are left alone.
++ */
++static int q2_sbm_connect(struct q2_videocc *c)
++{
++	unsigned int port;
++	u32 sense;
++	int us;
++
++	c->sbm = ioremap(Q2_SBM_BASE, Q2_SBM_SIZE);
++	if (!c->sbm) {
++		dev_info(c->dev, "oqvr-vdec-clk: cnoc sbm ioremap failed\n");
++		return -ENOMEM;
++	}
++	sense = readl_relaxed(c->sbm + Q2_SBM_SENSEIN0_LOW);
++	dev_info(c->dev, "oqvr-vdec-clk: cnoc sbm sensein0_low 0x%08x before (video config ports 5-7 disconnected 0x%lx)\n",
++		 sense, (sense & GENMASK(Q2_SBM_VIDEO_LAST_PORT,
++					 Q2_SBM_VIDEO_FIRST_PORT)) >>
++			Q2_SBM_VIDEO_FIRST_PORT);
++	for (port = Q2_SBM_VIDEO_FIRST_PORT; port <= Q2_SBM_VIDEO_LAST_PORT;
++	     port++) {
++		sense = readl_relaxed(c->sbm + Q2_SBM_SENSEIN0_LOW);
++		if (!(sense & BIT(port)))
++			continue;
++		writel_relaxed(BIT(port), c->sbm + Q2_SBM_FLAGOUTCLR0_LOW);
++		/* Post the connect request before polling the sense bit */
++		wmb();
++		c->sbm_set |= BIT(port);
++		sense = q2_sbm_poll(c, port, false, &us);
++		if (sense & BIT(port)) {
++			dev_info(c->dev, "oqvr-vdec-clk: cnoc sbm port %u still disconnected after %d us\n",
++				 port, us);
++			return -ETIME;
++		}
++	}
++	dev_info(c->dev, "oqvr-vdec-clk: cnoc sbm video config ports 5-7 connected (sensein0_low 0x%08x, connected here 0x%x)\n",
++		 readl_relaxed(c->sbm + Q2_SBM_SENSEIN0_LOW), c->sbm_set);
++	return 0;
++}
++
++/* Undo q2_videocc_bringup(), newest step first */
++static void q2_videocc_undo(struct q2_videocc *c)
++{
++	if (c->sbm) {
++		q2_sbm_disconnect(c);
++		iounmap(c->sbm);
++		c->sbm = NULL;
++	}
++	if (c->cfg_path) {
++		icc_put(c->cfg_path);
++		c->cfg_path = NULL;
++	}
++}
++
++static void q2_videocc_release(void *data)
++{
++	q2_videocc_undo(data);
++}
++
++/* Before the first videocc access: the vote, then the ports */
++static int q2_videocc_bringup(struct q2_videocc *c)
++{
++	int ret;
++
++	ret = q2_cfg_vote(c);
++	if (!ret)
++		ret = q2_sbm_connect(c);
++	if (ret)
++		q2_videocc_undo(c);
++	return ret;
++}
++
+ static int video_cc_sm8250_probe(struct platform_device *pdev)
+ {
++	struct q2_videocc *c;
+ 	struct regmap *regmap;
+ 	int ret;
+ 
++	c = devm_kzalloc(&pdev->dev, sizeof(*c), GFP_KERNEL);
++	if (!c)
++		return -ENOMEM;
++	c->dev = &pdev->dev;
++
+ 	ret = devm_pm_runtime_enable(&pdev->dev);
+ 	if (ret)
+ 		return ret;
+@@ -374,6 +581,22 @@ static int video_cc_sm8250_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * With MMCX on (the runtime resume above), like the vendor bus driver
++	 */
++	ret = q2_videocc_bringup(c);
++	if (ret) {
++		pm_runtime_put(&pdev->dev);
++		return dev_err_probe(&pdev->dev, ret,
++				     "oqvr-vdec-clk: bring-up failed, nothing left on\n");
++	}
++	/* The vote and the ports are held while bound */
++	ret = devm_add_action_or_reset(&pdev->dev, q2_videocc_release, c);
++	if (ret) {
++		pm_runtime_put(&pdev->dev);
++		return ret;
++	}
++
+ 	regmap = qcom_cc_map(pdev, &video_cc_sm8250_desc);
+ 	if (IS_ERR(regmap)) {
+ 		pm_runtime_put(&pdev->dev);

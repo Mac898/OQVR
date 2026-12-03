@@ -1,0 +1,745 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 55/97] clk: qcom: camcc-sm8250: Bring the camera config path
+ up before the first camcc access
+
+On the Oculus Quest 2 the boot firmware leaves the camera subsystem
+idle, and in that state the whole camcc block is dark: the first
+register read (PLL0 mode from clk_lucid_pll_configure(), or the
+TITAN_TOP GDSCR) ends in an asynchronous SError.
+
+In the vendor kernel the config NoC's sideband manager keeps the camera
+config slave's ports (0-2) disconnected while no bus client votes for that
+slave; the bus driver connects them after the vote and before the client's
+first access (write the port's bit to FLAGOUTCLR0_LOW, wait for its
+SENSEIN0_LOW bit to clear), and disconnects them when the vote goes away.
+The TITAN_TOP GDSC and the camera subsystem both vote for that slave before
+they touch camcc. The mainline interconnect driver has no sideband manager
+handling. The GCC camera HF/SF AXI branches also do not report on while
+TITAN_TOP is collapsed; the vendor camera driver enables them only after
+TITAN_TOP (regulators before clocks).
+
+So before the first PLL access the probe, each step only after the previous
+one succeeded:
+- votes the CPU to camera-config path (the camss node's "cam_ahb"
+  interconnect, borrowed for the lookup) at ab 0 / ib 1 kB/s, the vote the
+  vendor TITAN_TOP GDSC makes;
+- connects the camera config ports 0-2 as the vendor bus driver does;
+- turns TITAN_TOP on as the vendor GDSC driver does (refuse under HW
+  control, clear SW_COLLAPSE, wait 1 us, poll PWR_ON for up to 500 us);
+- enables GCC_CAMERA_HF_AXI_CLK and GCC_CAMERA_SF_AXI_CLK as clock
+  consumers of the GCC (clearing a stuck enable bit on failure);
+- then configures the PLLs and registers.
+
+A failed step undoes the earlier ones in reverse and fails the probe.
+TITAN_TOP stays on (ALWAYS_ON); the AXI clocks, the vote and the port
+connection are held until the driver unbinds.
+
+Each step logs one line at info level; the GCC multimedia-page report, the
+interconnect node state, the individual register accesses and the sideband
+manager state before and after are at debug level.
+
+With dynamic debug, dyndbg=+p on the module brings the detailed lines
+back.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/clk/qcom/camcc-sm8250.c | 645 +++++++++++++++++++++++++++++++-
+ 1 file changed, 640 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/clk/qcom/camcc-sm8250.c b/drivers/clk/qcom/camcc-sm8250.c
+index 6da89c49b..27213a84d 100644
+--- a/drivers/clk/qcom/camcc-sm8250.c
++++ b/drivers/clk/qcom/camcc-sm8250.c
+@@ -3,13 +3,24 @@
+  * Copyright (c) 2018-2021, The Linux Foundation. All rights reserved.
+  */
+ 
++#include <linux/bitops.h>
++#include <linux/clk.h>
+ #include <linux/clk-provider.h>
++#include <linux/delay.h>
++#include <linux/interconnect.h>
++#include <linux/interconnect-provider.h>
++#include <linux/io.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
++#include <linux/moduleparam.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_domain.h>
+ #include <linux/regmap.h>
+ 
+ #include <dt-bindings/clock/qcom,camcc-sm8250.h>
++#include <dt-bindings/clock/qcom,gcc-sm8250.h>
+ 
+ #include "clk-alpha-pll.h"
+ #include "clk-branch.h"
+@@ -18,6 +29,8 @@
+ #include "common.h"
+ #include "gdsc.h"
+ #include "reset.h"
++/* struct icc_path, for the debug report of the camera-config path nodes */
++#include "../../interconnect/internal.h"
+ 
+ enum {
+ 	P_BI_TCXO,
+@@ -2259,7 +2272,8 @@ static struct gdsc titan_top_gdsc = {
+ 	.pd = {
+ 		.name = "titan_top_gdsc",
+ 	},
+-	.flags = POLL_CFG_GDSCR,
++	/* Kept on while bound, the camcc registers need it on this board */
++	.flags = POLL_CFG_GDSCR | ALWAYS_ON,
+ 	.pwrsts = PWRSTS_OFF_ON,
+ };
+ 
+@@ -2419,21 +2433,642 @@ static const struct of_device_id cam_cc_sm8250_match_table[] = {
+ };
+ MODULE_DEVICE_TABLE(of, cam_cc_sm8250_match_table);
+ 
++/*
++ * Bring-up for boards whose boot firmware leaves the camera subsystem idle.
++ * While it's idle the camcc block doesn't answer register accesses: the config
++ * NoC's sideband manager keeps the camera-config slave ports disconnected
++ * unless there's a bus vote to that slave. The vendor bus driver connects them
++ * when such a vote is made (the TITAN_TOP GDSC and the camera subsystem both
++ * vote before touching camcc). Mainline's interconnect driver doesn't handle
++ * the sideband manager.
++ *
++ * So before the first camcc access, probe does these steps in order, each only
++ * if the previous one worked:
++ * - vote the CPU to camera-config path as the vendor TITAN_TOP GDSC does (held
++ *   while bound);
++ * - connect the camera-config slave ports as the vendor bus driver does for
++ *   that vote (kept connected while bound);
++ * - read the TITAN_TOP GDSCR and turn TITAN_TOP on (kept on while bound);
++ * - enable the two GCC camera AXI branches (held as clock consumers while
++ *   bound);
++ * - only then configure the PLLs.
++ * A failed step undoes the earlier ones and fails the probe.
++ */
++
++/* GCC multimedia page. Only registers defined in gcc-sm8250.c are read. */
++static const struct {
++	u32 offset;
++	const char *name;
++} q2_gcc_regs[] = {
++	{ 0xb000, "mmss_bcr" },
++	{ 0xb004, "video_ahb_cbcr" },
++	{ 0xb008, "camera_ahb_cbcr" },
++	{ 0xb00c, "disp_ahb_cbcr" },
++	{ 0xb018, "qmip_camera_nrt_ahb_cbcr" },
++	{ 0xb01c, "qmip_camera_rt_ahb_cbcr" },
++	{ 0xb020, "qmip_disp_ahb_cbcr" },
++	{ 0xb02c, "camera_hf_axi_cbcr" },
++	{ 0xb030, "camera_sf_axi_cbcr" },
++	{ 0xb034, "disp_hf_axi_cbcr" },
++	{ 0xb038, "disp_sf_axi_cbcr" },
++	{ 0xb040, "camera_xo_cbcr" },
++	{ 0xb044, "disp_xo_cbcr" },
++};
++
++/*
++ * GCC_CAMERA_HF_AXI_CLK and GCC_CAMERA_SF_AXI_CLK, in the order the camera
++ * subsystem's own clock list enables them: CBCR offset and clock index.
++ */
++static const struct {
++	u32 offset;
++	unsigned int id;
++	const char *name;
++} q2_axi[] = {
++	{ 0xb02c, GCC_CAMERA_HF_AXI_CLK, "camera_hf_axi_cbcr" },
++	{ 0xb030, GCC_CAMERA_SF_AXI_CLK, "camera_sf_axi_cbcr" },
++};
++
++#define Q2_TITAN_GDSCR			0xc144
++#define Q2_GDSC_PWR_ON			BIT(31)
++#define Q2_GDSC_HW_CONTROL		BIT(1)
++#define Q2_GDSC_SW_COLLAPSE		BIT(0)
++/* The vendor TITAN_TOP status wait: 500 polls 1 us apart */
++#define Q2_GDSC_TIMEOUT_US		500
++
++/*
++ * The bus vote the vendor TITAN_TOP GDSC makes before it touches its GDSCR: CPU
++ * to camera config, ab 0, ib 1 kB/s. The same path is the camss node's
++ * "cam_ahb" interconnect.
++ */
++#define Q2_CFG_PATH_NAME		"cam_ahb"
++#define Q2_CFG_PATH_PEAK_KBPS		1
++
++/*
++ * Config NoC sideband manager (vendor bus driver): config NoC at 0x01500000,
++ * sideband manager at +0x6000. FLAGOUTCLR0_LOW connects a port, FLAGOUTSET0_LOW
++ * disconnects it, SENSEIN0_LOW reads 1 for a disconnected port. The camera
++ * config slave owns ports 0-2, display config ports 3-4. The vendor polls the
++ * sense bit every 10 us for up to 1 ms.
++ */
++#define Q2_SBM_BASE			0x01506000
++#define Q2_SBM_SIZE			0x1000
++#define Q2_SBM_FLAGOUTCLR0_LOW		0x80
++#define Q2_SBM_FLAGOUTSET0_LOW		0x88
++#define Q2_SBM_FLAGOUTSTATUS0_LOW	0x90
++#define Q2_SBM_SENSEIN0_LOW		0x100
++#define Q2_SBM_CAMERA_PORTS		GENMASK(2, 0)
++#define Q2_SBM_DISPLAY_PORTS		GENMASK(4, 3)
++#define Q2_SBM_POLL_US			10
++#define Q2_SBM_TIMEOUT_US		1000
++
++struct q2_ctx {
++	struct device *dev;
++	void __iomem *base;
++	phys_addr_t pa;
++	struct platform_device *gcc;
++	struct device_node *gcc_np;
++	struct regmap *gcc_map;
++	struct clk *axi_clk[ARRAY_SIZE(q2_axi)];
++	struct platform_device *camss;
++	struct icc_path *cfg_path;
++	void __iomem *sbm;
++	u32 sbm_set;
++	bool titan_set;
++};
++
++static void q2_camcc_pd_report(struct device *dev)
++{
++	if (dev->pm_domain &&
++	    of_count_phandle_with_args(dev->of_node, "power-domains",
++				       "#power-domain-cells") == 1) {
++		struct generic_pm_domain *genpd = pd_to_genpd(dev->pm_domain);
++
++		dev_info(dev, "oqvr-cam-clk: power domain %s %s, performance state %u\n",
++			 genpd->name, dev_pm_genpd_is_on(dev) ? "on" : "off",
++			 genpd->performance_state);
++	} else {
++		dev_info(dev, "oqvr-cam-clk: no single power domain attached\n");
++	}
++}
++
++/*
++ * GCC node and regmap, found through the first "clocks" entry (GCC camera AHB)
++ */
++static int q2_gcc_get(struct q2_ctx *c)
++{
++	struct of_phandle_args args;
++	int ret;
++
++	ret = of_parse_phandle_with_args(c->dev->of_node, "clocks",
++					 "#clock-cells", 0, &args);
++	if (ret) {
++		dev_info(c->dev, "oqvr-cam-clk: no clocks phandle (%d)\n", ret);
++		return ret;
++	}
++	if (!of_device_is_compatible(args.np, "qcom,gcc-sm8250")) {
++		dev_info(c->dev, "oqvr-cam-clk: clock provider %pOF is not the sm8250 GCC\n",
++			 args.np);
++		of_node_put(args.np);
++		return -ENODEV;
++	}
++	c->gcc = of_find_device_by_node(args.np);
++	if (!c->gcc) {
++		dev_info(c->dev, "oqvr-cam-clk: GCC device not found\n");
++		of_node_put(args.np);
++		return -ENODEV;
++	}
++	c->gcc_map = dev_get_regmap(&c->gcc->dev, NULL);
++	if (!c->gcc_map) {
++		dev_info(c->dev, "oqvr-cam-clk: GCC regmap not found\n");
++		put_device(&c->gcc->dev);
++		of_node_put(args.np);
++		return -ENODEV;
++	}
++	c->gcc_np = args.np;
++	return 0;
++}
++
++static void q2_gcc_put(struct q2_ctx *c)
++{
++	put_device(&c->gcc->dev);
++	of_node_put(c->gcc_np);
++}
++
++static void q2_gcc_report(struct q2_ctx *c, const char *when)
++{
++	unsigned int i, val;
++	int ret;
++
++	dev_dbg(c->dev, "oqvr-cam-clk: GCC report %s\n", when);
++	for (i = 0; i < ARRAY_SIZE(q2_gcc_regs); i++) {
++		ret = regmap_read(c->gcc_map, q2_gcc_regs[i].offset, &val);
++		dev_dbg(c->dev, "oqvr-cam-clk: gcc+0x%05x %s = 0x%08x (bit0 %u, bit1 %u, bit2 %u, bit31 %u) err %d\n",
++			q2_gcc_regs[i].offset, q2_gcc_regs[i].name, val,
++			val & 1, (val >> 1) & 1, (val >> 2) & 1, val >> 31, ret);
++	}
++}
++
++static u32 q2_cc_read(struct q2_ctx *c, u32 off, const char *name)
++{
++	phys_addr_t pa = c->pa + off;
++	u32 val;
++
++	dev_dbg(c->dev, "oqvr-cam-clk: reading camcc %s @ %pa\n", name, &pa);
++	val = readl_relaxed(c->base + off);
++	dsb(sy);
++	isb();
++	dev_dbg(c->dev, "oqvr-cam-clk: camcc %s = 0x%08x\n", name, val);
++	return val;
++}
++
++static void q2_cc_write(struct q2_ctx *c, u32 off, const char *name, u32 val)
++{
++	phys_addr_t pa = c->pa + off;
++
++	dev_dbg(c->dev, "oqvr-cam-clk: writing camcc %s @ %pa = 0x%08x\n",
++		name, &pa, val);
++	writel_relaxed(val, c->base + off);
++	dsb(sy);
++	isb();
++}
++
++static u32 q2_titan_poll(struct q2_ctx *c, bool on, int *us)
++{
++	u32 val = 0;
++	int i;
++
++	dev_dbg(c->dev, "oqvr-cam-clk: polling camcc titan_top_gdscr for PWR_ON %u, up to %d us\n",
++		on, Q2_GDSC_TIMEOUT_US);
++	for (i = 0; i < Q2_GDSC_TIMEOUT_US; i++) {
++		val = readl_relaxed(c->base + Q2_TITAN_GDSCR);
++		if (!!(val & Q2_GDSC_PWR_ON) == on)
++			break;
++		udelay(1);
++	}
++	*us = i;
++	return val;
++}
++
++/*
++ * Turn TITAN_TOP on like the vendor GDSC driver: refuse under HW control, clear
++ * SW_COLLAPSE, wait 1 us, poll PWR_ON.
++ */
++static int q2_titan_on(struct q2_ctx *c)
++{
++	u32 val = q2_cc_read(c, Q2_TITAN_GDSCR, "titan_top_gdscr");
++	int us;
++
++	if (val & Q2_GDSC_HW_CONTROL) {
++		dev_info(c->dev, "oqvr-cam-clk: titan_top_gdscr is under HW control, not touched\n");
++		return -EBUSY;
++	}
++	if (val & Q2_GDSC_SW_COLLAPSE) {
++		q2_cc_write(c, Q2_TITAN_GDSCR, "titan_top_gdscr",
++			    val & ~Q2_GDSC_SW_COLLAPSE);
++		c->titan_set = true;
++		udelay(1);
++	} else {
++		dev_info(c->dev, "oqvr-cam-clk: titan_top_gdscr SW_COLLAPSE already clear, not written\n");
++	}
++	val = q2_titan_poll(c, true, &us);
++	dev_info(c->dev, "oqvr-cam-clk: camcc titan_top_gdscr = 0x%08x after %d us: %s\n",
++		 val, us, val & Q2_GDSC_PWR_ON ? "on" : "PWR_ON still 0");
++	return val & Q2_GDSC_PWR_ON ? 0 : -ETIMEDOUT;
++}
++
++/*
++ * Collapse TITAN_TOP again if q2_titan_on() turned it on (vendor
++ * gdsc_disable())
++ */
++static void q2_titan_off(struct q2_ctx *c)
++{
++	u32 val;
++	int us;
++
++	if (!c->titan_set)
++		return;
++	val = q2_cc_read(c, Q2_TITAN_GDSCR, "titan_top_gdscr");
++	q2_cc_write(c, Q2_TITAN_GDSCR, "titan_top_gdscr",
++		    val | Q2_GDSC_SW_COLLAPSE);
++	c->titan_set = false;
++	udelay(1);
++	val = q2_titan_poll(c, false, &us);
++	dev_info(c->dev, "oqvr-cam-clk: camcc titan_top_gdscr = 0x%08x after %d us: %s\n",
++		 val, us, val & Q2_GDSC_PWR_ON ? "PWR_ON still 1" : "collapsed");
++}
++
++static void q2_axi_clk_release(void *data)
++{
++	clk_disable_unprepare(data);
++	clk_put(data);
++}
++
++static void q2_axi_clks_drop(struct q2_ctx *c)
++{
++	int i;
++
++	for (i = ARRAY_SIZE(q2_axi) - 1; i >= 0; i--) {
++		if (!c->axi_clk[i])
++			continue;
++		q2_axi_clk_release(c->axi_clk[i]);
++		c->axi_clk[i] = NULL;
++	}
++}
++
++/* Log the interconnect framework's view of each node on the path */
++static void q2_cfg_path_report(struct q2_ctx *c, const char *when)
++{
++	struct icc_path *path = c->cfg_path;
++	size_t i;
++
++	for (i = 0; i < path->num_nodes; i++) {
++		struct icc_node *n = path->reqs[i].node;
++
++		dev_dbg(c->dev, "oqvr-cam-clk: icc %s: node %s avg %u peak %u init_avg %u init_peak %u\n",
++			when, n->name, n->avg_bw, n->peak_bw, n->init_avg,
++			n->init_peak);
++	}
++}
++
++/*
++ * Vote the CPU to camera-config path through the camss node's "cam_ahb"
++ * interconnect. The camss device is only borrowed for the DT lookup.
++ */
++static int q2_cfg_vote(struct q2_ctx *c)
++{
++	struct device_node *np;
++	struct icc_path *path;
++	int ret;
++
++	np = of_find_compatible_node(NULL, NULL, "qcom,sm8250-camss");
++	if (!np) {
++		dev_info(c->dev, "oqvr-cam-clk: no camss node for the %s path\n",
++			 Q2_CFG_PATH_NAME);
++		return -ENODEV;
++	}
++	c->camss = of_find_device_by_node(np);
++	of_node_put(np);
++	if (!c->camss) {
++		dev_info(c->dev, "oqvr-cam-clk: no camss device for the %s path\n",
++			 Q2_CFG_PATH_NAME);
++		return -ENODEV;
++	}
++	dev_dbg(c->dev, "oqvr-cam-clk: getting the %s interconnect path\n",
++		Q2_CFG_PATH_NAME);
++	path = of_icc_get(&c->camss->dev, Q2_CFG_PATH_NAME);
++	if (IS_ERR_OR_NULL(path)) {
++		ret = path ? PTR_ERR(path) : -ENODEV;
++		dev_info(c->dev, "oqvr-cam-clk: %s path not available (%d)\n",
++			 Q2_CFG_PATH_NAME, ret);
++		put_device(&c->camss->dev);
++		c->camss = NULL;
++		return ret;
++	}
++	c->cfg_path = path;
++	q2_cfg_path_report(c, "before the vote");
++	ret = icc_set_bw(path, 0, Q2_CFG_PATH_PEAK_KBPS);
++	dev_info(c->dev, "oqvr-cam-clk: %s vote avg 0 peak %u kB/s: %d\n",
++		 Q2_CFG_PATH_NAME, Q2_CFG_PATH_PEAK_KBPS, ret);
++	q2_cfg_path_report(c, "after the vote");
++	return ret;
++}
++
++static void q2_cfg_unvote(struct q2_ctx *c)
++{
++	if (c->cfg_path) {
++		icc_put(c->cfg_path);
++		c->cfg_path = NULL;
++	}
++	if (c->camss) {
++		put_device(&c->camss->dev);
++		c->camss = NULL;
++	}
++}
++
++static void q2_cfg_release(void *data)
++{
++	icc_put(data);
++}
++
++static void q2_sbm_report(struct q2_ctx *c, const char *when)
++{
++	u32 status, sense;
++
++	dev_dbg(c->dev, "oqvr-cam-clk: reading cnoc sbm flagoutstatus0_low and sensein0_low (%s)\n",
++		when);
++	status = readl_relaxed(c->sbm + Q2_SBM_FLAGOUTSTATUS0_LOW);
++	sense = readl_relaxed(c->sbm + Q2_SBM_SENSEIN0_LOW);
++	dev_dbg(c->dev, "oqvr-cam-clk: cnoc sbm %s: flagoutstatus0_low 0x%08x sensein0_low 0x%08x (camera-config ports 0-2 disconnected 0x%lx, display-config ports 3-4 disconnected 0x%lx)\n",
++		when, status, sense, sense & Q2_SBM_CAMERA_PORTS,
++		(sense & Q2_SBM_DISPLAY_PORTS) >> 3);
++}
++
++/* Wait for a port's sense bit to read @disconnected. Returns the last sense. */
++static u32 q2_sbm_poll(struct q2_ctx *c, unsigned int port, bool disconnected,
++		       int *us)
++{
++	u32 sense = 0;
++	int t;
++
++	for (t = 0; t <= Q2_SBM_TIMEOUT_US; t += Q2_SBM_POLL_US) {
++		sense = readl_relaxed(c->sbm + Q2_SBM_SENSEIN0_LOW);
++		if (!!(sense & BIT(port)) == disconnected)
++			break;
++		udelay(Q2_SBM_POLL_US);
++	}
++	*us = t;
++	return sense;
++}
++
++/*
++ * Connect the camera-config slave ports the way the vendor bus driver does when
++ * a vote to that slave is made: per port, write its bit to FLAGOUTCLR0_LOW and
++ * wait for its sense bit to clear. Ports that are already connected are left
++ * alone.
++ */
++static int q2_sbm_connect(struct q2_ctx *c)
++{
++	phys_addr_t pa = Q2_SBM_BASE + Q2_SBM_FLAGOUTCLR0_LOW;
++	unsigned int port;
++	u32 sense;
++	int us;
++
++	c->sbm = devm_ioremap(c->dev, Q2_SBM_BASE, Q2_SBM_SIZE);
++	if (!c->sbm) {
++		dev_info(c->dev, "oqvr-cam-clk: cnoc sbm ioremap failed\n");
++		return -ENOMEM;
++	}
++	q2_sbm_report(c, "before");
++	for (port = 0; port < 3; port++) {
++		sense = readl_relaxed(c->sbm + Q2_SBM_SENSEIN0_LOW);
++		if (!(sense & BIT(port))) {
++			dev_dbg(c->dev, "oqvr-cam-clk: cnoc sbm port %u already connected\n",
++				port);
++			continue;
++		}
++		dev_dbg(c->dev, "oqvr-cam-clk: connecting cnoc sbm port %u: writing 0x%08lx to flagoutclr0_low @ %pa\n",
++			port, BIT(port), &pa);
++		writel_relaxed(BIT(port), c->sbm + Q2_SBM_FLAGOUTCLR0_LOW);
++		/* Post the connect request before polling the sense bit */
++		wmb();
++		c->sbm_set |= BIT(port);
++		sense = q2_sbm_poll(c, port, false, &us);
++		dev_dbg(c->dev, "oqvr-cam-clk: cnoc sbm port %u: sensein0_low 0x%08x after %d us: %s\n",
++			port, sense, us,
++			sense & BIT(port) ? "still disconnected" : "connected");
++		if (sense & BIT(port)) {
++			dev_info(c->dev, "oqvr-cam-clk: cnoc sbm port %u still disconnected after %d us\n",
++				 port, us);
++			return -ETIME;
++		}
++	}
++	q2_sbm_report(c, "after");
++	dev_info(c->dev, "oqvr-cam-clk: cnoc sbm camera-config ports 0-2 connected (sensein0_low 0x%08x, connected here 0x%x)\n",
++		 readl_relaxed(c->sbm + Q2_SBM_SENSEIN0_LOW), c->sbm_set);
++	return 0;
++}
++
++/* Disconnect the ports q2_sbm_connect() connected (vendor: FLAGOUTSET0_LOW) */
++static void q2_sbm_disconnect(struct q2_ctx *c)
++{
++	phys_addr_t pa = Q2_SBM_BASE + Q2_SBM_FLAGOUTSET0_LOW;
++	int port, us;
++	u32 sense;
++
++	for (port = 2; port >= 0; port--) {
++		if (!(c->sbm_set & BIT(port)))
++			continue;
++		dev_info(c->dev, "oqvr-cam-clk: disconnecting cnoc sbm port %d: writing 0x%08lx to flagoutset0_low @ %pa\n",
++			 port, BIT(port), &pa);
++		writel_relaxed(BIT(port), c->sbm + Q2_SBM_FLAGOUTSET0_LOW);
++		/* Post the disconnect request before polling the sense bit */
++		wmb();
++		c->sbm_set &= ~BIT(port);
++		sense = q2_sbm_poll(c, port, true, &us);
++		dev_info(c->dev, "oqvr-cam-clk: cnoc sbm port %d: sensein0_low 0x%08x after %d us: %s\n",
++			 port, sense, us,
++			 sense & BIT(port) ? "disconnected" : "still connected");
++	}
++}
++
++/* At unbind the ports go when the vote goes */
++static void q2_sbm_release(void *data)
++{
++	q2_sbm_disconnect(data);
++}
++
++/* Undo what q2_camcc_bringup() did, newest step first */
++static void q2_camcc_undo(struct q2_ctx *c)
++{
++	q2_axi_clks_drop(c);
++	q2_titan_off(c);
++	q2_sbm_disconnect(c);
++	q2_cfg_unvote(c);
++}
++
++/*
++ * Normal probe. Before the first PLL access, each step only if the previous one
++ * worked: (1) the CPU to camera-config vote, (2) connect the camera-config
++ * slave ports, (3) read the TITAN_TOP GDSCR and turn TITAN_TOP on, (4) take the
++ * two GCC camera AXI branches as clock consumers and enable them (the clock
++ * framework sets the enable bit and waits for CLK_OFF). The branches come after
++ * TITAN_TOP, as in the camera subsystem, because they don't report on while
++ * TITAN_TOP is collapsed.
++ */
++static int q2_camcc_bringup(struct q2_ctx *c)
++{
++	struct of_phandle_args spec = {
++		.np = c->gcc_np,
++		.args_count = 1,
++	};
++	unsigned int i, val;
++	int ret;
++
++	ret = q2_cfg_vote(c);
++	if (ret)
++		goto err;
++
++	ret = q2_sbm_connect(c);
++	if (ret)
++		goto err;
++
++	ret = q2_titan_on(c);
++	if (ret)
++		goto err;
++
++	for (i = 0; i < ARRAY_SIZE(q2_axi); i++) {
++		struct clk *clk;
++
++		spec.args[0] = q2_axi[i].id;
++		clk = of_clk_get_from_provider(&spec);
++		if (IS_ERR(clk)) {
++			ret = PTR_ERR(clk);
++			dev_info(c->dev, "oqvr-cam-clk: GCC clock %u not found (%d)\n",
++				 q2_axi[i].id, ret);
++			goto err;
++		}
++		dev_dbg(c->dev, "oqvr-cam-clk: enabling %s\n", __clk_get_name(clk));
++		ret = clk_prepare_enable(clk);
++		regmap_read(c->gcc_map, q2_axi[i].offset, &val);
++		dev_info(c->dev, "oqvr-cam-clk: axi gcc+0x%05x %s = 0x%08x (bit0 %u, bit31 %u) enable %d\n",
++			 q2_axi[i].offset, q2_axi[i].name, val, val & 1,
++			 val >> 31, ret);
++		if (ret) {
++			/* A failed branch enable leaves its enable bit set */
++			dev_info(c->dev, "oqvr-cam-clk: axi gcc+0x%05x %s clearing the enable bit\n",
++				 q2_axi[i].offset, q2_axi[i].name);
++			regmap_update_bits(c->gcc_map, q2_axi[i].offset, BIT(0), 0);
++			clk_put(clk);
++			goto err;
++		}
++		c->axi_clk[i] = clk;
++	}
++	q2_gcc_report(c, "with the camera AXI branches on");
++	return 0;
++
++err:
++	q2_camcc_undo(c);
++	return ret;
++}
++
+ static int cam_cc_sm8250_probe(struct platform_device *pdev)
+ {
++	struct device *dev = &pdev->dev;
++	struct q2_ctx c = { .dev = dev };
++	struct resource *res;
+ 	struct regmap *regmap;
+-
++	struct icc_path *path;
++	unsigned int i;
++	int ret;
++
++	q2_camcc_pd_report(dev);
++	ret = q2_gcc_get(&c);
++	if (ret)
++		return dev_err_probe(dev, ret, "oqvr-cam-clk: no GCC access\n");
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res || resource_size(res) < Q2_TITAN_GDSCR + 4) {
++		ret = -EINVAL;
++		goto put_gcc;
++	}
++	c.pa = res->start;
++	c.base = ioremap(res->start, resource_size(res));
++	if (!c.base) {
++		ret = -ENOMEM;
++		goto put_gcc;
++	}
++
++	q2_gcc_report(&c, "before the bring-up");
++	ret = q2_camcc_bringup(&c);
++	if (ret) {
++		dev_err_probe(dev, ret, "oqvr-cam-clk: bring-up failed, nothing left on\n");
++		goto unmap;
++	}
++
++	/*
++	 * TITAN_TOP stays on while bound from here (ALWAYS_ON in its
++	 * definition)
++	 */
+ 	regmap = qcom_cc_map(pdev, &cam_cc_sm8250_desc);
+-	if (IS_ERR(regmap))
+-		return PTR_ERR(regmap);
++	if (IS_ERR(regmap)) {
++		ret = PTR_ERR(regmap);
++		goto undo;
++	}
+ 
++	dev_dbg(dev, "oqvr-cam-clk: configuring the PLLs\n");
+ 	clk_lucid_pll_configure(&cam_cc_pll0, regmap, &cam_cc_pll0_config);
+ 	clk_lucid_pll_configure(&cam_cc_pll1, regmap, &cam_cc_pll1_config);
+ 	clk_zonda_pll_configure(&cam_cc_pll2, regmap, &cam_cc_pll2_config);
+ 	clk_lucid_pll_configure(&cam_cc_pll3, regmap, &cam_cc_pll3_config);
+ 	clk_lucid_pll_configure(&cam_cc_pll4, regmap, &cam_cc_pll4_config);
+ 
+-	return qcom_cc_really_probe(&pdev->dev, &cam_cc_sm8250_desc, regmap);
++	ret = qcom_cc_really_probe(dev, &cam_cc_sm8250_desc, regmap);
++	if (ret)
++		goto undo;
++
++	/* The AXI clocks and the vote are dropped when the driver unbinds */
++	for (i = 0; i < ARRAY_SIZE(q2_axi); i++) {
++		struct clk *clk = c.axi_clk[i];
++
++		c.axi_clk[i] = NULL;
++		ret = devm_add_action_or_reset(dev, q2_axi_clk_release, clk);
++		if (ret)
++			goto undo;
++	}
++	path = c.cfg_path;
++	c.cfg_path = NULL;
++	ret = devm_add_action_or_reset(dev, q2_cfg_release, path);
++	if (ret)
++		goto undo;
++	put_device(&c.camss->dev);
++	c.camss = NULL;
++	if (c.sbm_set) {
++		struct q2_ctx *keep = devm_kmemdup(dev, &c, sizeof(c), GFP_KERNEL);
++
++		if (!keep) {
++			ret = -ENOMEM;
++			goto undo;
++		}
++		c.sbm_set = 0;
++		ret = devm_add_action_or_reset(dev, q2_sbm_release, keep);
++		if (ret)
++			goto undo;
++	}
++
++	dev_info(dev, "oqvr-cam-clk: registered; titan_top_gdsc kept on, camera HF/SF AXI clocks, the %s vote and the camera-config ports held while bound\n",
++		 Q2_CFG_PATH_NAME);
++	iounmap(c.base);
++	q2_gcc_put(&c);
++	return 0;
++
++undo:
++	q2_camcc_undo(&c);
++	dev_err_probe(dev, ret, "oqvr-cam-clk: probe failed after the bring-up, undone\n");
++unmap:
++	iounmap(c.base);
++put_gcc:
++	q2_gcc_put(&c);
++	return ret;
+ }
+ 
+ static struct platform_driver cam_cc_sm8250_driver = {

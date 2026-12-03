@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Offline end-to-end test of `tools/dev s2-up / s2 / s2-down`.
 
 Never contacts the headset. It stands up a stand-in for the device in a rootless

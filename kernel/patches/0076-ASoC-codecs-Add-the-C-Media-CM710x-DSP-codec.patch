@@ -1,0 +1,1641 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 76/97] ASoC: codecs: Add the C-Media CM710x DSP codec
+
+The CM710x is RT5677 silicon run by C-Media DSP firmware. The firmware
+image holds a register list (clocks, routing, power) and DSP code blocks
+loaded into DSP memory over the chip's SPI port; afterwards the codec
+registers are reached through the DSP's I2C bridge. The driver loads the
+image, then exposes playback/capture DAI 1, speaker and headphone paths,
+volumes and mutes, the playback source, the mic DSP (bypass, processing,
+AEC, noise reduction and beamforming parameters) and the three 8-band
+EQs. Register names come from rt5677.h. Based on the vendor driver.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ sound/soc/codecs/Kconfig  |   10 +
+ sound/soc/codecs/Makefile |    2 +
+ sound/soc/codecs/cm710x.c | 1572 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 1584 insertions(+)
+ create mode 100644 sound/soc/codecs/cm710x.c
+
+diff --git a/sound/soc/codecs/Kconfig b/sound/soc/codecs/Kconfig
+index 91ac99bc3..4d13a252e 100644
+--- a/sound/soc/codecs/Kconfig
++++ b/sound/soc/codecs/Kconfig
+@@ -766,6 +766,16 @@ config SND_SOC_CHV3_CODEC
+ 	  This codec does not have a control interface, it always outputs
+ 	  8 channel S32_LE audio.
+ 
++config SND_SOC_CM710X
++	tristate "C-Media CM710x DSP codec"
++	depends on I2C && SPI_MASTER
++	select REGMAP_I2C
++	help
++	  Enable support for the C-Media CM710x (CM7104) audio DSP codec, an
++	  RT5677-based codec run by C-Media firmware: the firmware image sets
++	  the codec registers over I2C and loads the DSP code over SPI. The
++	  driver exposes the codec's playback, capture and mic DSP controls.
++
+ config SND_SOC_CPCAP
+ 	tristate "Motorola CPCAP codec"
+ 	depends on MFD_CPCAP || COMPILE_TEST
+diff --git a/sound/soc/codecs/Makefile b/sound/soc/codecs/Makefile
+index da4077463..a7bf9e5f3 100644
+--- a/sound/soc/codecs/Makefile
++++ b/sound/soc/codecs/Makefile
+@@ -59,6 +59,7 @@ snd-soc-aw88399-y := aw88399.o
+ snd-soc-bd28623-y := bd28623.o
+ snd-soc-bt-sco-y := bt-sco.o
+ snd-soc-chv3-codec-y := chv3-codec.o
++snd-soc-cm710x-y := cm710x.o
+ snd-soc-cpcap-y := cpcap.o
+ snd-soc-cq93vc-y := cq93vc.o
+ snd-soc-cros-ec-codec-y := cros_ec_codec.o
+@@ -492,6 +493,7 @@ obj-$(CONFIG_SND_SOC_BD28623)	+= snd-soc-bd28623.o
+ obj-$(CONFIG_SND_SOC_BT_SCO)	+= snd-soc-bt-sco.o
+ obj-$(CONFIG_SND_SOC_CHV3_CODEC) += snd-soc-chv3-codec.o
+ obj-$(CONFIG_SND_SOC_CQ0093VC) += snd-soc-cq93vc.o
++obj-$(CONFIG_SND_SOC_CM710X)	+= snd-soc-cm710x.o
+ obj-$(CONFIG_SND_SOC_CPCAP)	+= snd-soc-cpcap.o
+ obj-$(CONFIG_SND_SOC_CROS_EC_CODEC)	+= snd-soc-cros-ec-codec.o
+ obj-$(CONFIG_SND_SOC_CS_AMP_LIB)	+= snd-soc-cs-amp-lib.o
+diff --git a/sound/soc/codecs/cm710x.c b/sound/soc/codecs/cm710x.c
+new file mode 100644
+index 000000000..4bec1a3e9
+--- /dev/null
++++ b/sound/soc/codecs/cm710x.c
+@@ -0,0 +1,1572 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * C-Media CM710x audio DSP codec
++ *
++ * The CM710x is Realtek RT5677 silicon run by C-Media DSP firmware. The
++ * firmware image sets the codec up: a list of register writes (clocks,
++ * routing, power), then DSP code blocks loaded into DSP memory over SPI.
++ * Once the list has run, the codec registers are reached through the DSP's
++ * I2C bridge ("DSP mode"). Register names are the RT5677's.
++ *
++ * Based on the vendor driver by Tzung-Dar Tsai <tdtsai@cmedia.com.tw>,
++ * Copyright (C) 2017 C-Media Electronics Inc.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/firmware.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/regmap.h>
++#include <linux/spi/spi.h>
++#include <linux/unaligned.h>
++#include <sound/pcm.h>
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++#include <sound/soc-dapm.h>
++#include <sound/tlv.h>
++
++#include "rt5677.h"
++
++#define CM710X_DEFAULT_FIRMWARE		"CM710X.bin"
++#define CM710X_MCLK_RATE		19200000
++
++/* SPI framing of the DSP memory port (the RT5677 SPI protocol) */
++#define CM710X_SPI_BURST_LEN		240
++#define CM710X_SPI_HEADER		5
++#define CM710X_SPI_WRITE_BURST		0x5
++#define CM710X_SPI_WRITE_32		0x3
++#define CM710X_SPI_WRITE_16		0x1
++#define CM710X_SPI_BUF_LEN		(CM710X_SPI_HEADER + CM710X_SPI_BURST_LEN + 1)
++#define CM710X_SPI_CHUNK		(16 * 1024)
++
++/* DSP bridge op codes (RT5677_DSP_I2C_OP_CODE) */
++#define CM710X_DSP_OP_WRITE16		0x0001
++#define CM710X_DSP_OP_READ		0x0002
++#define CM710X_DSP_OP_WRITE32		0x0003
++#define CM710X_DSP_CODEC_BASE		0x18020000
++
++/* Firmware: the register list ends with the DSP powered and ready */
++#define CM710X_FW_DSP_READY		0x03ff
++#define CM710X_FW_DSP_START		0x07fe
++
++/* DSP parameter memory (C-Media firmware interface) */
++#define CM710X_DSP_INBOUND		0x5ffc0000
++#define CM710X_DSP_ELEMENT		0x5ffc0004
++#define CM710X_DSP_VERSION		0x5ffc001c
++#define CM710X_DSP_EQ_CTRL		0x5ffc0020
++#define CM710X_DSP_EFFECT		0x5ffc0030
++#define CM710X_DSP_EQ_SPKL		0x5ffc0038
++#define CM710X_DSP_EQ_SPKR		0x5ffc0058
++#define CM710X_DSP_EQ_MIC		0x5ffc0078
++
++#define CM710X_EQ_BANDS			8
++#define CM710X_EQ_GAIN_OFFSET		20	/* control 0..40 = -20..+20 dB */
++#define CM710X_EQ_PREGAIN_MAX		12
++
++enum cm710x_eq_bank {
++	CM710X_EQ_BANK_SPKL,
++	CM710X_EQ_BANK_SPKR,
++	CM710X_EQ_BANK_MIC,
++	CM710X_EQ_BANKS,
++};
++
++enum cm710x_eq_field {
++	CM710X_EQ_FREQ,
++	CM710X_EQ_GAIN,
++	CM710X_EQ_Q,
++	CM710X_EQ_PREGAIN,
++};
++
++/* Mic DSP parameters, by their type code in the effect word */
++enum cm710x_dsp_param {
++	CM710X_DSP_MAXNR_AEC,
++	CM710X_DSP_NOISEGATE,
++	CM710X_DSP_TBRRLOW,
++	CM710X_DSP_SKIP_AEC,
++	CM710X_DSP_MAXNR_BF,
++	CM710X_DSP_MAXNR_BF_MODE,
++	CM710X_DSP_PARAMS,
++};
++
++struct cm710x_eq_band {
++	bool enable;
++	u16 freq;	/* 0..32767 */
++	s8 gain;	/* dB, -20..+20 */
++	u16 q;		/* 1..511 = 0.01..5.11; 0 = shelf */
++	bool hpf;
++};
++
++struct cm710x_priv {
++	struct device *dev;
++	struct regmap *regmap;		/* codec registers, through the bridge in DSP mode */
++	struct regmap *regmap_phys;	/* I2C registers of the chip itself */
++	struct spi_device *spi;
++	u8 *spi_buf;
++	struct clk *mclk;
++	struct gpio_desc *enable_gpiod;
++	struct gpio_desc *reset_gpiod;
++	const char *fw_name;
++
++	struct mutex dsp_lock;		/* bridge register sequences */
++	bool dsp_mode;
++	u32 version;
++
++	/* DSP state, written back after each firmware load */
++	struct cm710x_eq_band eq[CM710X_EQ_BANKS][CM710X_EQ_BANDS];
++	u8 pregain[CM710X_EQ_BANKS];	/* attenuation steps, 0..12 */
++	bool spk_eq;
++	bool mic_eq;
++	bool mic_dsp_bypass;
++	bool mic_dsp;
++	bool aec;
++	bool headphone;
++	int dsp_param[CM710X_DSP_PARAMS];
++	unsigned int playback_from;
++};
++
++/* SPI transport: one spi_device per chip, found by the codec through a phandle */
++static DEFINE_MUTEX(cm710x_spi_list_lock);
++static LIST_HEAD(cm710x_spi_list);
++
++struct cm710x_spi {
++	struct list_head node;
++	struct spi_device *spi;
++};
++
++static u8 cm710x_spi_select_cmd(u32 align, u32 remain, u32 *len)
++{
++	if (align == 2 || align == 6 || remain == 2) {
++		*len = 2;
++		return CM710X_SPI_WRITE_16;
++	}
++
++	if (align == 4 || remain <= 6) {
++		*len = 4;
++		return CM710X_SPI_WRITE_32;
++	}
++
++	*len = min_t(u32, remain & ~7, CM710X_SPI_BURST_LEN);
++	return CM710X_SPI_WRITE_BURST;
++}
++
++/* The DSP port takes data in 8-byte words, most significant byte first */
++static void cm710x_spi_fix_order(u8 *dst, u32 dstlen, const u8 *src, u32 srclen)
++{
++	u32 w, i, si;
++	u32 word_size = min_t(u32, dstlen, 8);
++
++	for (w = 0; w < dstlen; w += word_size) {
++		for (i = 0; i < word_size; i++) {
++			si = w + word_size - i - 1;
++			dst[w + i] = si < srclen ? src[si] : 0;
++		}
++	}
++}
++
++static int cm710x_spi_write(struct cm710x_priv *cm710x, u32 addr,
++			    const u8 *data, u32 len)
++{
++	u32 offset, len_with_pad = len;
++	struct spi_transfer t = { };
++	struct spi_message m;
++	u8 *buf = cm710x->spi_buf;
++	u8 cmd;
++	int ret;
++
++	if (addr & 1)
++		return -EINVAL;
++
++	if (len & 1)
++		len_with_pad = len + 1;
++
++	t.tx_buf = buf;
++	spi_message_init_with_transfers(&m, &t, 1);
++
++	for (offset = 0; offset < len_with_pad;) {
++		cmd = cm710x_spi_select_cmd((addr + offset) & 7,
++					    len_with_pad - offset, &t.len);
++
++		memset(buf, 0, CM710X_SPI_BUF_LEN);
++		buf[0] = cmd;
++		put_unaligned_be32(addr + offset, &buf[1]);
++		cm710x_spi_fix_order(buf + CM710X_SPI_HEADER, t.len, data + offset,
++				     offset < len ? len - offset : 0);
++		offset += t.len;
++		/* header, data, then one byte for the dummy phase */
++		t.len += CM710X_SPI_HEADER + 1;
++
++		ret = spi_sync(cm710x->spi, &m);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++/* DSP mode: codec registers and DSP memory through the I2C bridge */
++static int cm710x_dsp_cmd(struct cm710x_priv *cm710x, u32 addr, u32 val,
++			  unsigned int opcode)
++{
++	struct regmap *map = cm710x->regmap_phys;
++	int ret;
++
++	lockdep_assert_held(&cm710x->dsp_lock);
++
++	ret = regmap_write(map, RT5677_DSP_I2C_ADDR_MSB, addr >> 16);
++	if (!ret)
++		ret = regmap_write(map, RT5677_DSP_I2C_ADDR_LSB, addr & 0xffff);
++	if (!ret && opcode != CM710X_DSP_OP_READ)
++		ret = regmap_write(map, RT5677_DSP_I2C_DATA_MSB, val >> 16);
++	if (!ret && opcode != CM710X_DSP_OP_READ)
++		ret = regmap_write(map, RT5677_DSP_I2C_DATA_LSB, val & 0xffff);
++	if (!ret)
++		ret = regmap_write(map, RT5677_DSP_I2C_OP_CODE, opcode);
++
++	return ret;
++}
++
++static int cm710x_dsp_read(struct cm710x_priv *cm710x, u32 addr, u32 *val)
++{
++	unsigned int msb, lsb;
++	int ret;
++
++	mutex_lock(&cm710x->dsp_lock);
++	ret = cm710x_dsp_cmd(cm710x, addr, 0, CM710X_DSP_OP_READ);
++	if (!ret)
++		ret = regmap_read(cm710x->regmap_phys, RT5677_DSP_I2C_DATA_MSB, &msb);
++	if (!ret)
++		ret = regmap_read(cm710x->regmap_phys, RT5677_DSP_I2C_DATA_LSB, &lsb);
++	mutex_unlock(&cm710x->dsp_lock);
++
++	if (!ret)
++		*val = (msb << 16) | (lsb & 0xffff);
++
++	return ret;
++}
++
++/* One 32-bit word of DSP memory */
++static int cm710x_dsp_write_word(struct cm710x_priv *cm710x, u32 addr, u32 val)
++{
++	int ret;
++
++	if (addr & 3)
++		return -EINVAL;
++
++	mutex_lock(&cm710x->dsp_lock);
++	ret = cm710x_dsp_cmd(cm710x, addr, val, CM710X_DSP_OP_WRITE32);
++	mutex_unlock(&cm710x->dsp_lock);
++
++	return ret;
++}
++
++static int cm710x_reg_read(void *context, unsigned int reg, unsigned int *val)
++{
++	struct cm710x_priv *cm710x = context;
++	u32 v;
++	int ret;
++
++	if (!cm710x->dsp_mode)
++		return regmap_read(cm710x->regmap_phys, reg, val);
++
++	ret = cm710x_dsp_read(cm710x, CM710X_DSP_CODEC_BASE + reg * 2, &v);
++	if (!ret)
++		*val = v & 0xffff;
++
++	return ret;
++}
++
++static int cm710x_reg_write(void *context, unsigned int reg, unsigned int val)
++{
++	struct cm710x_priv *cm710x = context;
++	int ret;
++
++	if (!cm710x->dsp_mode)
++		return regmap_write(cm710x->regmap_phys, reg, val);
++
++	mutex_lock(&cm710x->dsp_lock);
++	ret = cm710x_dsp_cmd(cm710x, CM710X_DSP_CODEC_BASE + reg * 2, val,
++			     CM710X_DSP_OP_WRITE16);
++	mutex_unlock(&cm710x->dsp_lock);
++
++	return ret;
++}
++
++static bool cm710x_readable_register(struct device *dev, unsigned int reg)
++{
++	switch (reg) {
++	case RT5677_RESET:
++	case RT5677_LOUT1:
++	case RT5677_IN1:
++	case RT5677_MICBIAS:
++	case RT5677_SLIMBUS_PARAM:
++	case RT5677_SLIMBUS_RX:
++	case RT5677_SLIMBUS_CTRL:
++	case RT5677_SIDETONE_CTRL:
++	case RT5677_ANA_DAC1_2_3_SRC:
++	case RT5677_IF_DSP_DAC3_4_MIXER:
++	case RT5677_DAC4_DIG_VOL:
++	case RT5677_DAC3_DIG_VOL:
++	case RT5677_DAC1_DIG_VOL:
++	case RT5677_DAC2_DIG_VOL:
++	case RT5677_IF_DSP_DAC2_MIXER:
++	case RT5677_STO1_ADC_DIG_VOL:
++	case RT5677_MONO_ADC_DIG_VOL:
++	case RT5677_STO1_2_ADC_BST:
++	case RT5677_STO2_ADC_DIG_VOL:
++	case RT5677_ADC_BST_CTRL2:
++	case RT5677_STO3_4_ADC_BST:
++	case RT5677_STO3_ADC_DIG_VOL:
++	case RT5677_STO4_ADC_DIG_VOL:
++	case RT5677_STO4_ADC_MIXER:
++	case RT5677_STO3_ADC_MIXER:
++	case RT5677_STO2_ADC_MIXER:
++	case RT5677_STO1_ADC_MIXER:
++	case RT5677_MONO_ADC_MIXER:
++	case RT5677_ADC_IF_DSP_DAC1_MIXER:
++	case RT5677_STO1_DAC_MIXER:
++	case RT5677_MONO_DAC_MIXER:
++	case RT5677_DD1_MIXER:
++	case RT5677_DD2_MIXER:
++	case RT5677_IF3_DATA:
++	case RT5677_IF4_DATA:
++	case RT5677_PDM_OUT_CTRL:
++	case RT5677_PDM_DATA_CTRL1:
++	case RT5677_PDM_DATA_CTRL2:
++	case RT5677_PDM1_DATA_CTRL2:
++	case RT5677_PDM1_DATA_CTRL3:
++	case RT5677_PDM1_DATA_CTRL4:
++	case RT5677_PDM2_DATA_CTRL2:
++	case RT5677_PDM2_DATA_CTRL3:
++	case RT5677_PDM2_DATA_CTRL4:
++	case RT5677_TDM1_CTRL1:
++	case RT5677_TDM1_CTRL2:
++	case RT5677_TDM1_CTRL3:
++	case RT5677_TDM1_CTRL4:
++	case RT5677_TDM1_CTRL5:
++	case RT5677_TDM2_CTRL1:
++	case RT5677_TDM2_CTRL2:
++	case RT5677_TDM2_CTRL3:
++	case RT5677_TDM2_CTRL4:
++	case RT5677_TDM2_CTRL5:
++	case RT5677_I2C_MASTER_CTRL1:
++	case RT5677_I2C_MASTER_CTRL2:
++	case RT5677_I2C_MASTER_CTRL3:
++	case RT5677_I2C_MASTER_CTRL4:
++	case RT5677_I2C_MASTER_CTRL5:
++	case RT5677_I2C_MASTER_CTRL6:
++	case RT5677_I2C_MASTER_CTRL7:
++	case RT5677_I2C_MASTER_CTRL8:
++	case RT5677_DMIC_CTRL1:
++	case RT5677_DMIC_CTRL2:
++	case RT5677_HAP_GENE_CTRL1:
++	case RT5677_HAP_GENE_CTRL2:
++	case RT5677_HAP_GENE_CTRL3:
++	case RT5677_HAP_GENE_CTRL4:
++	case RT5677_HAP_GENE_CTRL5:
++	case RT5677_HAP_GENE_CTRL6:
++	case RT5677_HAP_GENE_CTRL7:
++	case RT5677_HAP_GENE_CTRL8:
++	case RT5677_HAP_GENE_CTRL9:
++	case RT5677_HAP_GENE_CTRL10:
++	case RT5677_PWR_DIG1:
++	case RT5677_PWR_DIG2:
++	case RT5677_PWR_ANLG1:
++	case RT5677_PWR_ANLG2:
++	case RT5677_PWR_DSP1:
++	case RT5677_PWR_DSP_ST:
++	case RT5677_PWR_DSP2:
++	case RT5677_ADC_DAC_HPF_CTRL1:
++	case RT5677_PRIV_INDEX:
++	case RT5677_PRIV_DATA:
++	case RT5677_I2S4_SDP:
++	case RT5677_I2S1_SDP:
++	case RT5677_I2S2_SDP:
++	case RT5677_I2S3_SDP:
++	case RT5677_CLK_TREE_CTRL1:
++	case RT5677_CLK_TREE_CTRL2:
++	case RT5677_CLK_TREE_CTRL3:
++	case RT5677_PLL1_CTRL1:
++	case RT5677_PLL1_CTRL2:
++	case RT5677_PLL2_CTRL1:
++	case RT5677_PLL2_CTRL2:
++	case RT5677_GLB_CLK1:
++	case RT5677_GLB_CLK2:
++	case RT5677_ASRC_1:
++	case RT5677_ASRC_2:
++	case RT5677_ASRC_3:
++	case RT5677_ASRC_4:
++	case RT5677_ASRC_5:
++	case RT5677_ASRC_6:
++	case RT5677_ASRC_7:
++	case RT5677_ASRC_8:
++	case RT5677_ASRC_9:
++	case RT5677_ASRC_10:
++	case RT5677_ASRC_11:
++	case RT5677_ASRC_12:
++	case RT5677_ASRC_13:
++	case RT5677_ASRC_14:
++	case RT5677_ASRC_15:
++	case RT5677_ASRC_16:
++	case RT5677_ASRC_17:
++	case RT5677_ASRC_18:
++	case RT5677_ASRC_19:
++	case RT5677_ASRC_20:
++	case RT5677_ASRC_21:
++	case RT5677_ASRC_22:
++	case RT5677_ASRC_23:
++	case RT5677_VAD_CTRL1:
++	case RT5677_VAD_CTRL2:
++	case RT5677_VAD_CTRL3:
++	case RT5677_VAD_CTRL4:
++	case RT5677_VAD_CTRL5:
++	case RT5677_DSP_INB_CTRL1:
++	case RT5677_DSP_INB_CTRL2:
++	case RT5677_DSP_IN_OUTB_CTRL:
++	case RT5677_DSP_OUTB0_1_DIG_VOL:
++	case RT5677_DSP_OUTB2_3_DIG_VOL:
++	case RT5677_DSP_OUTB4_5_DIG_VOL:
++	case RT5677_DSP_OUTB6_7_DIG_VOL:
++	case RT5677_ADC_EQ_CTRL1:
++	case RT5677_ADC_EQ_CTRL2:
++	case RT5677_EQ_CTRL1:
++	case RT5677_EQ_CTRL2:
++	case RT5677_EQ_CTRL3:
++	case RT5677_SOFT_VOL_ZERO_CROSS1:
++	case RT5677_JD_CTRL1:
++	case RT5677_JD_CTRL2:
++	case RT5677_JD_CTRL3:
++	case RT5677_IRQ_CTRL1:
++	case RT5677_IRQ_CTRL2:
++	case RT5677_GPIO_ST:
++	case RT5677_GPIO_CTRL1:
++	case RT5677_GPIO_CTRL2:
++	case RT5677_GPIO_CTRL3:
++	case RT5677_STO1_ADC_HI_FILTER1:
++	case RT5677_STO1_ADC_HI_FILTER2:
++	case RT5677_MONO_ADC_HI_FILTER1:
++	case RT5677_MONO_ADC_HI_FILTER2:
++	case RT5677_STO2_ADC_HI_FILTER1:
++	case RT5677_STO2_ADC_HI_FILTER2:
++	case RT5677_STO3_ADC_HI_FILTER1:
++	case RT5677_STO3_ADC_HI_FILTER2:
++	case RT5677_STO4_ADC_HI_FILTER1:
++	case RT5677_STO4_ADC_HI_FILTER2:
++	case RT5677_MB_DRC_CTRL1:
++	case RT5677_DRC1_CTRL1:
++	case RT5677_DRC1_CTRL2:
++	case RT5677_DRC1_CTRL3:
++	case RT5677_DRC1_CTRL4:
++	case RT5677_DRC1_CTRL5:
++	case RT5677_DRC1_CTRL6:
++	case RT5677_DRC2_CTRL1:
++	case RT5677_DRC2_CTRL2:
++	case RT5677_DRC2_CTRL3:
++	case RT5677_DRC2_CTRL4:
++	case RT5677_DRC2_CTRL5:
++	case RT5677_DRC2_CTRL6:
++	case RT5677_DRC1_HL_CTRL1:
++	case RT5677_DRC1_HL_CTRL2:
++	case RT5677_DRC2_HL_CTRL1:
++	case RT5677_DRC2_HL_CTRL2:
++	case RT5677_DSP_INB1_SRC_CTRL1:
++	case RT5677_DSP_INB1_SRC_CTRL2:
++	case RT5677_DSP_INB1_SRC_CTRL3:
++	case RT5677_DSP_INB1_SRC_CTRL4:
++	case RT5677_DSP_INB2_SRC_CTRL1:
++	case RT5677_DSP_INB2_SRC_CTRL2:
++	case RT5677_DSP_INB2_SRC_CTRL3:
++	case RT5677_DSP_INB2_SRC_CTRL4:
++	case RT5677_DSP_INB3_SRC_CTRL1:
++	case RT5677_DSP_INB3_SRC_CTRL2:
++	case RT5677_DSP_INB3_SRC_CTRL3:
++	case RT5677_DSP_INB3_SRC_CTRL4:
++	case RT5677_DSP_OUTB1_SRC_CTRL1:
++	case RT5677_DSP_OUTB1_SRC_CTRL2:
++	case RT5677_DSP_OUTB1_SRC_CTRL3:
++	case RT5677_DSP_OUTB1_SRC_CTRL4:
++	case RT5677_DSP_OUTB2_SRC_CTRL1:
++	case RT5677_DSP_OUTB2_SRC_CTRL2:
++	case RT5677_DSP_OUTB2_SRC_CTRL3:
++	case RT5677_DSP_OUTB2_SRC_CTRL4:
++	case RT5677_DSP_OUTB_0123_MIXER_CTRL:
++	case RT5677_DSP_OUTB_45_MIXER_CTRL:
++	case RT5677_DSP_OUTB_67_MIXER_CTRL:
++	case RT5677_DIG_MISC:
++	case RT5677_GEN_CTRL1:
++	case RT5677_GEN_CTRL2:
++	case RT5677_VENDOR_ID:
++	case RT5677_VENDOR_ID1:
++	case RT5677_VENDOR_ID2:
++		return true;
++	default:
++		return false;
++	}
++}
++
++/* The bridge registers of the chip itself */
++static const struct regmap_config cm710x_regmap_phys = {
++	.name			= "physical",
++	.reg_bits		= 8,
++	.val_bits		= 16,
++	.max_register		= 0xff,
++	.cache_type		= REGCACHE_NONE,
++	/* One register per I2C transfer */
++	.use_single_read	= true,
++	.use_single_write	= true,
++};
++
++/*
++ * Not cached: the DSP firmware may change codec registers, and the values
++ * do not survive a firmware reload.
++ */
++static const struct regmap_config cm710x_regmap = {
++	.reg_bits		= 8,
++	.val_bits		= 16,
++	.max_register		= 0xff,
++	.readable_reg		= cm710x_readable_register,
++	.reg_read		= cm710x_reg_read,
++	.reg_write		= cm710x_reg_write,
++	.cache_type		= REGCACHE_NONE,
++};
++
++/* DSP parameter words */
++
++static u32 cm710x_eq_word(const struct cm710x_eq_band *b)
++{
++	return (b->enable ? BIT(0) : 0) |
++	       FIELD_PREP(GENMASK(15, 1), b->freq) |
++	       FIELD_PREP(GENMASK(21, 16), (u8)b->gain & 0x3f) |
++	       FIELD_PREP(GENMASK(30, 22), b->q) |
++	       (b->hpf ? BIT(31) : 0);
++}
++
++static void cm710x_eq_unpack(struct cm710x_eq_band *b, u32 w)
++{
++	b->enable = w & BIT(0);
++	b->freq = FIELD_GET(GENMASK(15, 1), w);
++	b->gain = sign_extend32(FIELD_GET(GENMASK(21, 16), w), 5);
++	b->q = FIELD_GET(GENMASK(30, 22), w);
++	b->hpf = w & BIT(31);
++}
++
++static const u32 cm710x_eq_base[CM710X_EQ_BANKS] = {
++	[CM710X_EQ_BANK_SPKL] = CM710X_DSP_EQ_SPKL,
++	[CM710X_EQ_BANK_SPKR] = CM710X_DSP_EQ_SPKR,
++	[CM710X_EQ_BANK_MIC] = CM710X_DSP_EQ_MIC,
++};
++
++static int cm710x_write_eq_band(struct cm710x_priv *cm710x, unsigned int bank,
++				unsigned int band)
++{
++	return cm710x_dsp_write_word(cm710x, cm710x_eq_base[bank] + 4 * band,
++				     cm710x_eq_word(&cm710x->eq[bank][band]));
++}
++
++static int cm710x_write_eq_ctrl(struct cm710x_priv *cm710x)
++{
++	u32 w;
++
++	w = (cm710x->spk_eq ? BIT(0) : 0) |
++	    (cm710x->mic_eq ? BIT(1) : 0) |
++	    FIELD_PREP(GENMASK(5, 2), cm710x->pregain[CM710X_EQ_BANK_SPKL]) |
++	    FIELD_PREP(GENMASK(9, 6), cm710x->pregain[CM710X_EQ_BANK_SPKR]) |
++	    FIELD_PREP(GENMASK(13, 10), cm710x->pregain[CM710X_EQ_BANK_MIC]);
++
++	return cm710x_dsp_write_word(cm710x, CM710X_DSP_EQ_CTRL, w);
++}
++
++static int cm710x_read_eq(struct cm710x_priv *cm710x)
++{
++	unsigned int bank, band;
++	u32 w;
++	int ret;
++
++	ret = cm710x_dsp_read(cm710x, CM710X_DSP_EQ_CTRL, &w);
++	if (ret)
++		return ret;
++
++	cm710x->spk_eq = w & BIT(0);
++	cm710x->mic_eq = w & BIT(1);
++	cm710x->pregain[CM710X_EQ_BANK_SPKL] = FIELD_GET(GENMASK(5, 2), w);
++	cm710x->pregain[CM710X_EQ_BANK_SPKR] = FIELD_GET(GENMASK(9, 6), w);
++	cm710x->pregain[CM710X_EQ_BANK_MIC] = FIELD_GET(GENMASK(13, 10), w);
++
++	for (bank = 0; bank < CM710X_EQ_BANKS; bank++) {
++		for (band = 0; band < CM710X_EQ_BANDS; band++) {
++			ret = cm710x_dsp_read(cm710x, cm710x_eq_base[bank] + 4 * band, &w);
++			if (ret)
++				return ret;
++			cm710x_eq_unpack(&cm710x->eq[bank][band], w);
++		}
++	}
++
++	return 0;
++}
++
++static int cm710x_write_effect_enable(struct cm710x_priv *cm710x)
++{
++	return cm710x_dsp_write_word(cm710x, CM710X_DSP_EFFECT,
++				     cm710x->mic_dsp ? BIT(0) : 0);
++}
++
++static int cm710x_write_dsp_param(struct cm710x_priv *cm710x, unsigned int type)
++{
++	u32 w;
++
++	w = (cm710x->mic_dsp ? BIT(0) : 0) | BIT(1) |
++	    FIELD_PREP(GENMASK(4, 2), type) |
++	    FIELD_PREP(GENMASK(27, 5), cm710x->dsp_param[type] & 0x7fffff);
++
++	/* The firmware polls this word; leave it time to take the last one */
++	usleep_range(30000, 35000);
++
++	return cm710x_dsp_write_word(cm710x, CM710X_DSP_EFFECT, w);
++}
++
++/* AEC only for the speaker: it is skipped while the headphone is selected */
++static int cm710x_update_aec(struct cm710x_priv *cm710x)
++{
++	if (!cm710x->mic_dsp)
++		return 0;
++
++	cm710x->dsp_param[CM710X_DSP_SKIP_AEC] = !(cm710x->aec && !cm710x->headphone);
++
++	return cm710x_write_dsp_param(cm710x, CM710X_DSP_SKIP_AEC);
++}
++
++static int cm710x_set_mic_bypass(struct cm710x_priv *cm710x, bool bypass)
++{
++	int ret;
++
++	if (bypass) {
++		/* Mic data straight to the I2S, DSP CPU stopped */
++		ret = regmap_update_bits(cm710x->regmap, RT5677_TDM1_CTRL2, 0xff, 0x31);
++		if (!ret)
++			ret = regmap_update_bits(cm710x->regmap, RT5677_PWR_DSP1,
++						 BIT(0), BIT(0));
++	} else {
++		ret = regmap_update_bits(cm710x->regmap, RT5677_TDM1_CTRL2, 0xff, 0x50);
++		if (!ret)
++			ret = regmap_update_bits(cm710x->regmap, RT5677_PWR_DSP1,
++						 BIT(0), 0);
++		if (!ret) {
++			usleep_range(50000, 51000);
++			ret = cm710x_dsp_write_word(cm710x, CM710X_DSP_ELEMENT,
++						    0x80000000);
++		}
++	}
++
++	if (!ret)
++		cm710x->mic_dsp_bypass = bypass;
++
++	return ret;
++}
++
++/* Firmware */
++
++static bool cm710x_fw_checksum(const u8 *data, size_t len, u8 checksum)
++{
++	u8 sum = 0;
++	size_t i;
++
++	for (i = 0; i < len; i++)
++		sum += data[i];
++
++	return (u8)~(u8)(checksum - 1 + sum) == 0;
++}
++
++/*
++ * Image layout: "CM", register write count, DSP block count, header size
++ * (8), checksums of the register list and of the DSP blocks; then the
++ * register list (4 bytes each: register, 0, value LE16; register 0xfe is a
++ * delay in ms) and the DSP blocks (address LE32, length LE32, data).
++ */
++static int cm710x_fw_load(struct cm710x_priv *cm710x, const u8 *fw, size_t size)
++{
++	unsigned int ncmd, nblk, i, st = 0;
++	size_t pos, cmd_len, blk_len;
++	u32 addr, len;
++	int ret;
++
++	if (size < 8 || fw[0] != 'C' || fw[1] != 'M' || get_unaligned_le16(&fw[4]) != 8) {
++		dev_err(cm710x->dev, "firmware header not recognized\n");
++		return -EINVAL;
++	}
++
++	ncmd = fw[2];
++	nblk = fw[3];
++	cmd_len = ncmd * 4;
++	if (8 + cmd_len > size)
++		return -EINVAL;
++
++	if (!cm710x_fw_checksum(fw + 8, cmd_len, fw[6])) {
++		dev_err(cm710x->dev, "firmware register list checksum mismatch\n");
++		return -EINVAL;
++	}
++
++	pos = 8 + cmd_len;
++	for (i = 0; i < nblk; i++) {
++		if (pos + 8 > size)
++			return -EINVAL;
++		len = get_unaligned_le32(&fw[pos + 4]);
++		if (len > size - pos - 8)
++			return -EINVAL;
++		pos += 8 + len;
++	}
++	blk_len = pos - 8 - cmd_len;
++
++	if (!cm710x_fw_checksum(fw + 8 + cmd_len, blk_len, fw[7])) {
++		dev_err(cm710x->dev, "firmware DSP code checksum mismatch\n");
++		return -EINVAL;
++	}
++
++	/* The register list, on the chip registers */
++	cm710x->dsp_mode = false;
++	for (i = 0; i < ncmd; i++) {
++		const u8 *c = &fw[8 + i * 4];
++		unsigned int val = get_unaligned_le16(&c[2]);
++
++		if (c[0] == 0xfe) {
++			if (val > 20)
++				msleep(val);
++			else
++				usleep_range(val * 1000, val * 1000 + 500);
++			continue;
++		}
++
++		ret = regmap_write(cm710x->regmap_phys, c[0], val);
++		if (ret) {
++			dev_err(cm710x->dev, "firmware register write %u failed: %d\n", i, ret);
++			return ret;
++		}
++	}
++
++	/* The list leaves the chip in DSP mode */
++	cm710x->dsp_mode = true;
++
++	for (i = 0; i < 1000; i++) {
++		ret = regmap_read(cm710x->regmap, RT5677_PWR_DSP_ST, &st);
++		if (!ret && (st & 0xffff) == CM710X_FW_DSP_READY)
++			break;
++		usleep_range(10000, 15000);
++	}
++	if (i == 1000) {
++		dev_err(cm710x->dev, "DSP not ready (status 0x%04x)\n", st);
++		return -ETIMEDOUT;
++	}
++
++	pos = 8 + cmd_len;
++	for (i = 0; i < nblk; i++) {
++		u32 off;
++
++		addr = get_unaligned_le32(&fw[pos]);
++		len = get_unaligned_le32(&fw[pos + 4]);
++		pos += 8;
++		dev_dbg(cm710x->dev, "DSP block %u: 0x%08x, %u bytes\n", i, addr, len);
++
++		for (off = 0; off < len; off += CM710X_SPI_CHUNK) {
++			ret = cm710x_spi_write(cm710x, addr + off, &fw[pos + off],
++					       min_t(u32, len - off, CM710X_SPI_CHUNK));
++			if (ret) {
++				dev_err(cm710x->dev, "DSP block %u write failed: %d\n", i, ret);
++				return ret;
++			}
++		}
++		pos += len;
++	}
++
++	usleep_range(1000, 1500);
++	ret = regmap_write(cm710x->regmap, RT5677_PWR_DSP1, CM710X_FW_DSP_START);
++	usleep_range(1000, 1500);
++
++	return ret;
++}
++
++static int cm710x_boot_dsp(struct cm710x_priv *cm710x)
++{
++	const struct firmware *fw;
++	int ret;
++
++	ret = request_firmware(&fw, cm710x->fw_name, cm710x->dev);
++	if (ret)
++		return dev_err_probe(cm710x->dev, ret, "no firmware %s\n", cm710x->fw_name);
++
++	ret = cm710x_fw_load(cm710x, fw->data, fw->size);
++	release_firmware(fw);
++	if (ret)
++		return ret;
++
++	msleep(20);
++	ret = cm710x_dsp_read(cm710x, CM710X_DSP_VERSION, &cm710x->version);
++	if (ret)
++		return ret;
++
++	/* Mic DSP processing off until asked for, as the vendor driver */
++	ret = cm710x_set_mic_bypass(cm710x, true);
++	if (ret)
++		return ret;
++
++	ret = cm710x_read_eq(cm710x);
++	if (ret)
++		return ret;
++
++	dev_info(cm710x->dev, "DSP firmware %s loaded, version %08x\n",
++		 cm710x->fw_name, cm710x->version);
++
++	return 0;
++}
++
++/* Controls */
++
++#define CM710X_EQ_PV(bank, band, field)	((bank) << 16 | (band) << 8 | (field))
++#define CM710X_EQ_BANK(pv)		(((pv) >> 16) & 0xff)
++#define CM710X_EQ_BANDNR(pv)		(((pv) >> 8) & 0xff)
++#define CM710X_EQ_FIELD(pv)		((pv) & 0xff)
++
++static int cm710x_eq_info(struct snd_kcontrol *kcontrol,
++			  struct snd_ctl_elem_info *uinfo)
++{
++	unsigned long pv = kcontrol->private_value;
++
++	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
++	uinfo->count = 1;
++	uinfo->value.integer.min = 0;
++
++	switch (CM710X_EQ_FIELD(pv)) {
++	case CM710X_EQ_FREQ:
++		uinfo->value.integer.max = 32767;
++		break;
++	case CM710X_EQ_GAIN:
++		uinfo->value.integer.max = 2 * CM710X_EQ_GAIN_OFFSET;
++		break;
++	case CM710X_EQ_Q:
++		uinfo->value.integer.max = 510;
++		break;
++	case CM710X_EQ_PREGAIN:
++		uinfo->value.integer.max = CM710X_EQ_PREGAIN_MAX;
++		break;
++	}
++
++	return 0;
++}
++
++static int cm710x_eq_get(struct snd_kcontrol *kcontrol,
++			 struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	struct cm710x_priv *cm710x = snd_soc_component_get_drvdata(component);
++	unsigned long pv = kcontrol->private_value;
++	unsigned int bank = CM710X_EQ_BANK(pv), band = CM710X_EQ_BANDNR(pv);
++	struct cm710x_eq_band *b = &cm710x->eq[bank][band];
++	long *v = &ucontrol->value.integer.value[0];
++
++	switch (CM710X_EQ_FIELD(pv)) {
++	case CM710X_EQ_FREQ:
++		*v = b->freq;
++		break;
++	case CM710X_EQ_GAIN:
++		*v = b->gain + CM710X_EQ_GAIN_OFFSET;
++		break;
++	case CM710X_EQ_Q:
++		*v = b->q ? b->q - 1 : 0;
++		break;
++	case CM710X_EQ_PREGAIN:
++		*v = CM710X_EQ_PREGAIN_MAX - cm710x->pregain[bank];
++		break;
++	}
++
++	return 0;
++}
++
++static int cm710x_eq_put(struct snd_kcontrol *kcontrol,
++			 struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	struct cm710x_priv *cm710x = snd_soc_component_get_drvdata(component);
++	unsigned long pv = kcontrol->private_value;
++	unsigned int bank = CM710X_EQ_BANK(pv), band = CM710X_EQ_BANDNR(pv);
++	struct cm710x_eq_band *b = &cm710x->eq[bank][band];
++	long v = ucontrol->value.integer.value[0];
++	int ret;
++
++	switch (CM710X_EQ_FIELD(pv)) {
++	case CM710X_EQ_FREQ:
++		if (v < 0 || v > 32767)
++			return -EINVAL;
++		if (b->freq == v)
++			return 0;
++		b->freq = v;
++		break;
++	case CM710X_EQ_GAIN:
++		if (v < 0 || v > 2 * CM710X_EQ_GAIN_OFFSET)
++			return -EINVAL;
++		if (b->gain == v - CM710X_EQ_GAIN_OFFSET)
++			return 0;
++		b->gain = v - CM710X_EQ_GAIN_OFFSET;
++		/* A band at 0 dB is switched off */
++		b->enable = b->gain != 0;
++		break;
++	case CM710X_EQ_Q:
++		if (v < 0 || v > 510)
++			return -EINVAL;
++		if (b->q == v + 1)
++			return 0;
++		b->q = v + 1;
++		break;
++	case CM710X_EQ_PREGAIN:
++		if (v < 0 || v > CM710X_EQ_PREGAIN_MAX)
++			return -EINVAL;
++		if (cm710x->pregain[bank] == CM710X_EQ_PREGAIN_MAX - v)
++			return 0;
++		cm710x->pregain[bank] = CM710X_EQ_PREGAIN_MAX - v;
++		ret = cm710x_write_eq_ctrl(cm710x);
++		return ret ? ret : 1;
++	}
++
++	ret = cm710x_write_eq_band(cm710x, bank, band);
++
++	return ret ? ret : 1;
++}
++
++static const DECLARE_TLV_DB_SCALE(cm710x_eq_pregain_tlv, -1200, 100, 0);
++static const DECLARE_TLV_DB_SCALE(cm710x_eq_gain_tlv, -2000, 100, 0);
++static const DECLARE_TLV_DB_SCALE(cm710x_dac_vol_tlv, -6525, 75, 0);
++static const DECLARE_TLV_DB_SCALE(cm710x_adc_vol_tlv, -1725, 75, 0);
++
++#define CM710X_EQ_CTL(xname, bank, band, field) {			\
++	.iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = xname,		\
++	.info = cm710x_eq_info, .get = cm710x_eq_get, .put = cm710x_eq_put, \
++	.private_value = CM710X_EQ_PV(bank, band, field) }
++
++#define CM710X_EQ_CTL_TLV(xname, bank, band, field, xtlv) {		\
++	.iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = xname,		\
++	.access = SNDRV_CTL_ELEM_ACCESS_TLV_READ |			\
++		  SNDRV_CTL_ELEM_ACCESS_READWRITE,			\
++	.tlv.p = (xtlv),							\
++	.info = cm710x_eq_info, .get = cm710x_eq_get, .put = cm710x_eq_put, \
++	.private_value = CM710X_EQ_PV(bank, band, field) }
++
++/* Band 0 is the low shelf, bands 1-6 the peaks, band 7 the high shelf */
++#define CM710X_EQ_BANK_CTLS(p, bank)					\
++	CM710X_EQ_CTL_TLV(p " EQ Pre Gain", bank, 0, CM710X_EQ_PREGAIN,	\
++			  cm710x_eq_pregain_tlv),			\
++	CM710X_EQ_CTL(p " EQ Low Shelf Freq", bank, 0, CM710X_EQ_FREQ),	\
++	CM710X_EQ_CTL_TLV(p " EQ Low Shelf Gain", bank, 0, CM710X_EQ_GAIN, \
++			  cm710x_eq_gain_tlv),				\
++	CM710X_EQ_BAND_CTLS(p, bank, 1),				\
++	CM710X_EQ_BAND_CTLS(p, bank, 2),				\
++	CM710X_EQ_BAND_CTLS(p, bank, 3),				\
++	CM710X_EQ_BAND_CTLS(p, bank, 4),				\
++	CM710X_EQ_BAND_CTLS(p, bank, 5),				\
++	CM710X_EQ_BAND_CTLS(p, bank, 6),				\
++	CM710X_EQ_CTL(p " EQ High Shelf Freq", bank, 7, CM710X_EQ_FREQ), \
++	CM710X_EQ_CTL_TLV(p " EQ High Shelf Gain", bank, 7, CM710X_EQ_GAIN, \
++			  cm710x_eq_gain_tlv)
++
++#define CM710X_EQ_BAND_CTLS(p, bank, n)					\
++	CM710X_EQ_CTL(p " EQ Band" #n " Freq", bank, n, CM710X_EQ_FREQ),	\
++	CM710X_EQ_CTL_TLV(p " EQ Band" #n " Gain", bank, n, CM710X_EQ_GAIN, \
++			  cm710x_eq_gain_tlv),				\
++	CM710X_EQ_CTL(p " EQ Band" #n " Q", bank, n, CM710X_EQ_Q)
++
++enum cm710x_bool_ctl {
++	CM710X_CTL_SPK_EQ,
++	CM710X_CTL_MIC_EQ,
++	CM710X_CTL_MIC_DSP_BYPASS,
++	CM710X_CTL_MIC_DSP,
++	CM710X_CTL_AEC,
++};
++
++static int cm710x_bool_get(struct snd_kcontrol *kcontrol,
++			   struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	struct cm710x_priv *cm710x = snd_soc_component_get_drvdata(component);
++	bool v = false;
++
++	switch (kcontrol->private_value) {
++	case CM710X_CTL_SPK_EQ:
++		v = cm710x->spk_eq;
++		break;
++	case CM710X_CTL_MIC_EQ:
++		v = cm710x->mic_eq;
++		break;
++	case CM710X_CTL_MIC_DSP_BYPASS:
++		v = cm710x->mic_dsp_bypass;
++		break;
++	case CM710X_CTL_MIC_DSP:
++		v = cm710x->mic_dsp;
++		break;
++	case CM710X_CTL_AEC:
++		v = cm710x->aec;
++		break;
++	}
++
++	ucontrol->value.integer.value[0] = v;
++
++	return 0;
++}
++
++static int cm710x_bool_put(struct snd_kcontrol *kcontrol,
++			   struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	struct cm710x_priv *cm710x = snd_soc_component_get_drvdata(component);
++	bool v = !!ucontrol->value.integer.value[0];
++	int ret;
++
++	switch (kcontrol->private_value) {
++	case CM710X_CTL_SPK_EQ:
++		if (cm710x->spk_eq == v)
++			return 0;
++		cm710x->spk_eq = v;
++		ret = cm710x_write_eq_ctrl(cm710x);
++		break;
++	case CM710X_CTL_MIC_EQ:
++		if (cm710x->mic_eq == v)
++			return 0;
++		cm710x->mic_eq = v;
++		ret = cm710x_write_eq_ctrl(cm710x);
++		break;
++	case CM710X_CTL_MIC_DSP_BYPASS:
++		if (cm710x->mic_dsp_bypass == v)
++			return 0;
++		ret = cm710x_set_mic_bypass(cm710x, v);
++		break;
++	case CM710X_CTL_MIC_DSP:
++		if (cm710x->mic_dsp == v)
++			return 0;
++		cm710x->mic_dsp = v;
++		ret = cm710x_write_effect_enable(cm710x);
++		break;
++	case CM710X_CTL_AEC:
++		if (cm710x->aec == v)
++			return 0;
++		cm710x->aec = v;
++		ret = cm710x_update_aec(cm710x);
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return ret ? ret : 1;
++}
++
++#define CM710X_BOOL_CTL(xname, id) {					\
++	.iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = xname,		\
++	.info = snd_ctl_boolean_mono_info,				\
++	.get = cm710x_bool_get, .put = cm710x_bool_put,			\
++	.private_value = id }
++
++static const int cm710x_dsp_param_max[CM710X_DSP_PARAMS] = {
++	[CM710X_DSP_MAXNR_AEC] = 32767,
++	[CM710X_DSP_NOISEGATE] = 8388607,
++	[CM710X_DSP_TBRRLOW] = 12,
++	[CM710X_DSP_SKIP_AEC] = 1,
++	[CM710X_DSP_MAXNR_BF] = 32767,
++	[CM710X_DSP_MAXNR_BF_MODE] = 3,
++};
++
++static int cm710x_dsp_param_info(struct snd_kcontrol *kcontrol,
++				 struct snd_ctl_elem_info *uinfo)
++{
++	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
++	uinfo->count = 1;
++	uinfo->value.integer.min = 0;
++	uinfo->value.integer.max = cm710x_dsp_param_max[kcontrol->private_value];
++
++	return 0;
++}
++
++static int cm710x_dsp_param_get(struct snd_kcontrol *kcontrol,
++				 struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	struct cm710x_priv *cm710x = snd_soc_component_get_drvdata(component);
++
++	ucontrol->value.integer.value[0] = cm710x->dsp_param[kcontrol->private_value];
++
++	return 0;
++}
++
++static int cm710x_dsp_param_put(struct snd_kcontrol *kcontrol,
++				struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	struct cm710x_priv *cm710x = snd_soc_component_get_drvdata(component);
++	unsigned int type = kcontrol->private_value;
++	long v = ucontrol->value.integer.value[0];
++	int ret;
++
++	if (v < 0 || v > cm710x_dsp_param_max[type])
++		return -EINVAL;
++	if (cm710x->dsp_param[type] == v)
++		return 0;
++
++	cm710x->dsp_param[type] = v;
++	ret = cm710x_write_dsp_param(cm710x, type);
++
++	return ret ? ret : 1;
++}
++
++#define CM710X_DSP_PARAM_CTL(xname, type) {				\
++	.iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = xname,		\
++	.info = cm710x_dsp_param_info,					\
++	.get = cm710x_dsp_param_get, .put = cm710x_dsp_param_put,	\
++	.private_value = type }
++
++/* Headphone selection also decides whether the mic AEC runs */
++static int cm710x_put_headphone_switch(struct snd_kcontrol *kcontrol,
++				       struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	struct cm710x_priv *cm710x = snd_soc_component_get_drvdata(component);
++	int ret, changed;
++
++	changed = snd_soc_put_volsw(kcontrol, ucontrol);
++	if (changed < 0)
++		return changed;
++
++	cm710x->headphone = ucontrol->value.integer.value[0] ||
++			    ucontrol->value.integer.value[1];
++	ret = cm710x_update_aec(cm710x);
++
++	return ret ? ret : changed;
++}
++
++static const struct snd_kcontrol_new cm710x_snd_controls[] = {
++	SOC_DOUBLE_TLV("Headphone Playback Volume", RT5677_DAC3_DIG_VOL,
++		       RT5677_L_VOL_SFT, RT5677_R_VOL_SFT, 87, 0, cm710x_dac_vol_tlv),
++	SOC_DOUBLE_TLV("Speaker Playback Volume", RT5677_DAC1_DIG_VOL,
++		       RT5677_L_VOL_SFT, RT5677_R_VOL_SFT, 87, 0, cm710x_dac_vol_tlv),
++	SOC_DOUBLE_TLV("Mic Capture Volume", RT5677_STO2_ADC_DIG_VOL,
++		       8, 0, 127, 0, cm710x_adc_vol_tlv),
++	SOC_DOUBLE_EXT("Headphone Playback Switch", RT5677_STO1_ADC_DIG_VOL,
++		       RT5677_L_MUTE_SFT, RT5677_R_MUTE_SFT, 1, 1,
++		       snd_soc_get_volsw, cm710x_put_headphone_switch),
++	SOC_DOUBLE("Speaker Playback Switch", RT5677_STO1_DAC_MIXER,
++		   RT5677_M_DAC1_L_STO_L_SFT, RT5677_M_DAC1_R_STO_R_SFT, 1, 1),
++	SOC_DOUBLE("Mic Capture Switch", RT5677_STO2_ADC_DIG_VOL,
++		   RT5677_L_MUTE_SFT, RT5677_R_MUTE_SFT, 1, 1),
++
++	CM710X_BOOL_CTL("Mic DSP Bypass Switch", CM710X_CTL_MIC_DSP_BYPASS),
++	CM710X_BOOL_CTL("Mic DSP Switch", CM710X_CTL_MIC_DSP),
++	CM710X_BOOL_CTL("Mic DSP AEC Switch", CM710X_CTL_AEC),
++	CM710X_DSP_PARAM_CTL("Mic DSP AEC Max NR", CM710X_DSP_MAXNR_AEC),
++	CM710X_DSP_PARAM_CTL("Mic DSP Noise Gate", CM710X_DSP_NOISEGATE),
++	CM710X_DSP_PARAM_CTL("Mic DSP TBRR Low", CM710X_DSP_TBRRLOW),
++	CM710X_DSP_PARAM_CTL("Mic DSP Skip AEC", CM710X_DSP_SKIP_AEC),
++	CM710X_DSP_PARAM_CTL("Mic DSP Beamforming Max NR", CM710X_DSP_MAXNR_BF),
++	CM710X_DSP_PARAM_CTL("Mic DSP Beamforming Width", CM710X_DSP_MAXNR_BF_MODE),
++
++	CM710X_BOOL_CTL("SPK EQ Switch", CM710X_CTL_SPK_EQ),
++	CM710X_BOOL_CTL("MIC EQ Switch", CM710X_CTL_MIC_EQ),
++	CM710X_EQ_BANK_CTLS("SPKL", CM710X_EQ_BANK_SPKL),
++	CM710X_EQ_BANK_CTLS("SPKR", CM710X_EQ_BANK_SPKR),
++	CM710X_EQ_BANK_CTLS("MIC", CM710X_EQ_BANK_MIC),
++};
++
++/* Playback source: the I2S input, or the mics looped back */
++static const char * const cm710x_playback_src[] = { "AIF1", "AMIC" };
++
++static SOC_ENUM_SINGLE_VIRT_DECL(cm710x_playback_src_enum, cm710x_playback_src);
++
++static const struct reg_sequence cm710x_route_aif1[] = {
++	{ RT5677_DD1_MIXER, 0xa2a2 },
++	{ RT5677_ASRC_3, 0x1011 },
++	{ RT5677_ASRC_4, 0x1111 },
++	{ RT5677_ASRC_5, 0x2100 },
++	{ RT5677_ANA_DAC1_2_3_SRC, 0x0000 },
++};
++
++static const struct reg_sequence cm710x_route_amic[] = {
++	{ RT5677_DD1_MIXER, 0x2222 },
++	{ RT5677_ASRC_3, 0x1011 },
++	{ RT5677_ASRC_4, 0x1111 },
++	{ RT5677_ASRC_5, 0x2100 },
++	{ RT5677_ANA_DAC1_2_3_SRC, 0x0002 },
++};
++
++static int cm710x_playback_src_put(struct snd_kcontrol *kcontrol,
++				   struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_soc_dapm_kcontrol_to_component(kcontrol);
++	struct cm710x_priv *cm710x = snd_soc_component_get_drvdata(component);
++	unsigned int src = ucontrol->value.enumerated.item[0];
++	int ret;
++
++	if (src >= ARRAY_SIZE(cm710x_playback_src))
++		return -EINVAL;
++
++	if (src == 0) {
++		ret = regmap_update_bits(cm710x->regmap, RT5677_ADC_IF_DSP_DAC1_MIXER,
++					 0xc0c3, 0x8080);
++		if (!ret)
++			ret = regmap_multi_reg_write(cm710x->regmap, cm710x_route_aif1,
++						     ARRAY_SIZE(cm710x_route_aif1));
++	} else {
++		ret = regmap_update_bits(cm710x->regmap, RT5677_ADC_IF_DSP_DAC1_MIXER,
++					 0xc0c3, 0x4041);
++		if (!ret)
++			ret = regmap_multi_reg_write(cm710x->regmap, cm710x_route_amic,
++						     ARRAY_SIZE(cm710x_route_amic));
++	}
++	if (ret)
++		return ret;
++
++	cm710x->playback_from = src;
++
++	return snd_soc_dapm_put_enum_double(kcontrol, ucontrol);
++}
++
++static const struct snd_kcontrol_new cm710x_playback_src_mux =
++	SOC_DAPM_ENUM_EXT("Playback From", cm710x_playback_src_enum,
++			  snd_soc_dapm_get_enum_double, cm710x_playback_src_put);
++
++static const struct snd_kcontrol_new cm710x_spk_out_switch =
++	SOC_DAPM_SINGLE("Switch", SND_SOC_NOPM, 0, 1, 0);
++
++static const struct snd_kcontrol_new cm710x_hp_out_switch =
++	SOC_DAPM_SINGLE("Switch", SND_SOC_NOPM, 0, 1, 0);
++
++static const struct snd_soc_dapm_widget cm710x_dapm_widgets[] = {
++	SND_SOC_DAPM_INPUT("INL"),
++	SND_SOC_DAPM_INPUT("INR"),
++	SND_SOC_DAPM_ADC("ADC", NULL, SND_SOC_NOPM, 0, 0),
++
++	SND_SOC_DAPM_AIF_IN("AIF1RX", "AIF1 Playback", 0, SND_SOC_NOPM, 0, 0),
++	SND_SOC_DAPM_AIF_OUT("AIF1TX", "AIF1 Capture", 0, SND_SOC_NOPM, 0, 0),
++
++	SND_SOC_DAPM_MUX("Playback From Mux", SND_SOC_NOPM, 0, 0,
++			 &cm710x_playback_src_mux),
++
++	/* Line outputs to the speaker amplifier (LOUT1/LOUT2 mute bits) */
++	SND_SOC_DAPM_PGA("DAC1 PGA", RT5677_LOUT1, 15, 1, NULL, 0),
++	SND_SOC_DAPM_PGA("DAC2 PGA", RT5677_LOUT1, 13, 1, NULL, 0),
++	SND_SOC_DAPM_DAC("DAC1", NULL, SND_SOC_NOPM, 0, 0),
++	SND_SOC_DAPM_DAC("DAC2", NULL, SND_SOC_NOPM, 0, 0),
++	SND_SOC_DAPM_SWITCH("Speaker Out", SND_SOC_NOPM, 0, 0, &cm710x_spk_out_switch),
++	SND_SOC_DAPM_OUTPUT("SPKOL"),
++	SND_SOC_DAPM_OUTPUT("SPKOR"),
++
++	/* I2S2 to the headphone DAC */
++	SND_SOC_DAPM_SUPPLY("I2S2 Power", RT5677_PWR_DIG1, RT5677_PWR_I2S2_BIT, 0,
++			    NULL, 0),
++	SND_SOC_DAPM_SWITCH("Headphone Out", SND_SOC_NOPM, 0, 0, &cm710x_hp_out_switch),
++	SND_SOC_DAPM_OUTPUT("HPO"),
++};
++
++static const struct snd_soc_dapm_route cm710x_dapm_routes[] = {
++	{ "ADC", NULL, "INL" },
++	{ "ADC", NULL, "INR" },
++	{ "AIF1TX", NULL, "ADC" },
++
++	{ "Playback From Mux", "AIF1", "AIF1RX" },
++	{ "Playback From Mux", "AMIC", "ADC" },
++
++	{ "DAC1 PGA", NULL, "Playback From Mux" },
++	{ "DAC2 PGA", NULL, "Playback From Mux" },
++	{ "DAC1", NULL, "DAC1 PGA" },
++	{ "DAC2", NULL, "DAC2 PGA" },
++	{ "Speaker Out", "Switch", "DAC1" },
++	{ "Speaker Out", "Switch", "DAC2" },
++	{ "SPKOL", NULL, "Speaker Out" },
++	{ "SPKOR", NULL, "Speaker Out" },
++
++	{ "Headphone Out", "Switch", "Playback From Mux" },
++	{ "Headphone Out", NULL, "I2S2 Power" },
++	{ "HPO", NULL, "Headphone Out" },
++};
++
++static int cm710x_hw_params(struct snd_pcm_substream *substream,
++			    struct snd_pcm_hw_params *params,
++			    struct snd_soc_dai *dai)
++{
++	struct cm710x_priv *cm710x = snd_soc_component_get_drvdata(dai->component);
++	unsigned int i2s_len, tdm_len;
++	int ret;
++
++	switch (params_width(params)) {
++	case 16:
++		i2s_len = 0;
++		tdm_len = 0;
++		break;
++	case 24:
++		i2s_len = RT5677_I2S_DL_24;
++		tdm_len = 0x300;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	ret = regmap_update_bits(cm710x->regmap, RT5677_I2S1_SDP, RT5677_I2S_DL_MASK, i2s_len);
++	if (!ret)
++		ret = regmap_update_bits(cm710x->regmap, RT5677_TDM1_CTRL1, 0x300, tdm_len);
++	/* I2S2 (to the headphone DAC) always 24-bit */
++	if (!ret)
++		ret = regmap_update_bits(cm710x->regmap, RT5677_I2S2_SDP, RT5677_I2S_DL_MASK,
++					 RT5677_I2S_DL_24);
++	if (!ret)
++		ret = regmap_update_bits(cm710x->regmap, RT5677_TDM2_CTRL1, 0x300, 0x300);
++	if (ret)
++		return ret;
++
++	/* Clear the DSP inbound buffer */
++	return cm710x_dsp_write_word(cm710x, CM710X_DSP_INBOUND, 0x80000000);
++}
++
++static const struct snd_soc_dai_ops cm710x_dai_ops = {
++	.hw_params = cm710x_hw_params,
++};
++
++static struct snd_soc_dai_driver cm710x_dai = {
++	.name = "cm710x-aif1",
++	.playback = {
++		.stream_name = "AIF1 Playback",
++		.channels_min = 2,
++		.channels_max = 2,
++		.rates = SNDRV_PCM_RATE_48000,
++		.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE,
++	},
++	.capture = {
++		.stream_name = "AIF1 Capture",
++		.channels_min = 2,
++		.channels_max = 2,
++		.rates = SNDRV_PCM_RATE_48000,
++		.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE,
++	},
++	.ops = &cm710x_dai_ops,
++	.symmetric_rate = 1,
++};
++
++static const struct snd_soc_component_driver cm710x_component = {
++	.controls		= cm710x_snd_controls,
++	.num_controls		= ARRAY_SIZE(cm710x_snd_controls),
++	.dapm_widgets		= cm710x_dapm_widgets,
++	.num_dapm_widgets	= ARRAY_SIZE(cm710x_dapm_widgets),
++	.dapm_routes		= cm710x_dapm_routes,
++	.num_dapm_routes	= ARRAY_SIZE(cm710x_dapm_routes),
++	.endianness		= 1,
++};
++
++static void cm710x_power_off(void *data)
++{
++	struct cm710x_priv *cm710x = data;
++
++	cm710x->dsp_mode = false;
++	gpiod_set_value_cansleep(cm710x->reset_gpiod, 1);
++	gpiod_set_value_cansleep(cm710x->enable_gpiod, 0);
++}
++
++static void cm710x_mclk_off(void *data)
++{
++	clk_disable_unprepare(data);
++}
++
++static struct spi_device *cm710x_find_spi(struct device *dev)
++{
++	struct device_node *np;
++	struct cm710x_spi *s;
++	struct spi_device *spi = NULL;
++
++	np = of_parse_phandle(dev->of_node, "cmedia,spi", 0);
++	if (!np)
++		return ERR_PTR(-ENODEV);
++
++	mutex_lock(&cm710x_spi_list_lock);
++	list_for_each_entry(s, &cm710x_spi_list, node) {
++		if (s->spi->dev.of_node == np) {
++			spi = s->spi;
++			get_device(&spi->dev);
++			break;
++		}
++	}
++	mutex_unlock(&cm710x_spi_list_lock);
++	of_node_put(np);
++
++	return spi ? spi : ERR_PTR(-EPROBE_DEFER);
++}
++
++static void cm710x_put_spi(void *data)
++{
++	struct spi_device *spi = data;
++
++	put_device(&spi->dev);
++}
++
++static int cm710x_i2c_probe(struct i2c_client *i2c)
++{
++	struct device *dev = &i2c->dev;
++	struct cm710x_priv *cm710x;
++	int ret;
++
++	cm710x = devm_kzalloc(dev, sizeof(*cm710x), GFP_KERNEL);
++	if (!cm710x)
++		return -ENOMEM;
++
++	cm710x->dev = dev;
++	mutex_init(&cm710x->dsp_lock);
++	i2c_set_clientdata(i2c, cm710x);
++
++	cm710x->spi = cm710x_find_spi(dev);
++	if (IS_ERR(cm710x->spi))
++		return dev_err_probe(dev, PTR_ERR(cm710x->spi), "no DSP SPI port\n");
++
++	ret = devm_add_action_or_reset(dev, cm710x_put_spi, cm710x->spi);
++	if (ret)
++		return ret;
++
++	if (!device_link_add(dev, &cm710x->spi->dev, DL_FLAG_AUTOREMOVE_CONSUMER))
++		return -EINVAL;
++
++	cm710x->spi_buf = devm_kzalloc(dev, CM710X_SPI_BUF_LEN, GFP_KERNEL);
++	if (!cm710x->spi_buf)
++		return -ENOMEM;
++
++	cm710x->fw_name = CM710X_DEFAULT_FIRMWARE;
++	of_property_read_string(dev->of_node, "firmware-name", &cm710x->fw_name);
++
++	cm710x->regmap_phys = devm_regmap_init_i2c(i2c, &cm710x_regmap_phys);
++	if (IS_ERR(cm710x->regmap_phys))
++		return PTR_ERR(cm710x->regmap_phys);
++
++	cm710x->regmap = devm_regmap_init(dev, NULL, cm710x, &cm710x_regmap);
++	if (IS_ERR(cm710x->regmap))
++		return PTR_ERR(cm710x->regmap);
++
++	/* The master clock comes from the DSP, so its provider may come late */
++	cm710x->mclk = devm_clk_get(dev, "mclk");
++	if (IS_ERR(cm710x->mclk))
++		return dev_err_probe(dev, PTR_ERR(cm710x->mclk), "no mclk\n");
++
++	/* Hold the chip in reset while its LDO comes up */
++	cm710x->reset_gpiod = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(cm710x->reset_gpiod))
++		return dev_err_probe(dev, PTR_ERR(cm710x->reset_gpiod), "no reset gpio\n");
++
++	cm710x->enable_gpiod = devm_gpiod_get(dev, "enable", GPIOD_OUT_HIGH);
++	if (IS_ERR(cm710x->enable_gpiod))
++		return dev_err_probe(dev, PTR_ERR(cm710x->enable_gpiod), "no enable gpio\n");
++
++	ret = devm_add_action_or_reset(dev, cm710x_power_off, cm710x);
++	if (ret)
++		return ret;
++
++	usleep_range(1000, 2000);
++	gpiod_set_value_cansleep(cm710x->reset_gpiod, 0);
++	/* The vendor driver waits 10-15 ms before the first access */
++	usleep_range(10000, 15000);
++
++	ret = clk_set_rate(cm710x->mclk, CM710X_MCLK_RATE);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to set mclk\n");
++
++	ret = clk_prepare_enable(cm710x->mclk);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to enable mclk\n");
++
++	ret = devm_add_action_or_reset(dev, cm710x_mclk_off, cm710x->mclk);
++	if (ret)
++		return ret;
++
++	ret = cm710x_boot_dsp(cm710x);
++	if (ret)
++		return ret;
++
++	return devm_snd_soc_register_component(dev, &cm710x_component, &cm710x_dai, 1);
++}
++
++static const struct of_device_id cm710x_of_match[] = {
++	{ .compatible = "cmedia,cm7104" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, cm710x_of_match);
++
++static struct i2c_driver cm710x_i2c_driver = {
++	.driver = {
++		.name = "cm710x",
++		.of_match_table = cm710x_of_match,
++	},
++	.probe = cm710x_i2c_probe,
++};
++
++static int cm710x_spi_probe(struct spi_device *spi)
++{
++	struct cm710x_spi *s;
++
++	s = devm_kzalloc(&spi->dev, sizeof(*s), GFP_KERNEL);
++	if (!s)
++		return -ENOMEM;
++
++	s->spi = spi;
++	spi_set_drvdata(spi, s);
++
++	mutex_lock(&cm710x_spi_list_lock);
++	list_add_tail(&s->node, &cm710x_spi_list);
++	mutex_unlock(&cm710x_spi_list_lock);
++
++	return 0;
++}
++
++static void cm710x_spi_remove(struct spi_device *spi)
++{
++	struct cm710x_spi *s = spi_get_drvdata(spi);
++
++	mutex_lock(&cm710x_spi_list_lock);
++	list_del(&s->node);
++	mutex_unlock(&cm710x_spi_list_lock);
++}
++
++static const struct of_device_id cm710x_spi_of_match[] = {
++	{ .compatible = "cmedia,cm7104-spi" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, cm710x_spi_of_match);
++
++static const struct spi_device_id cm710x_spi_id[] = {
++	{ "cm7104-spi" },
++	{ }
++};
++MODULE_DEVICE_TABLE(spi, cm710x_spi_id);
++
++static struct spi_driver cm710x_spi_driver = {
++	.driver = {
++		.name = "cm710x-spi",
++		.of_match_table = cm710x_spi_of_match,
++	},
++	.probe = cm710x_spi_probe,
++	.remove = cm710x_spi_remove,
++	.id_table = cm710x_spi_id,
++};
++
++static int __init cm710x_init(void)
++{
++	int ret;
++
++	ret = spi_register_driver(&cm710x_spi_driver);
++	if (ret)
++		return ret;
++
++	ret = i2c_add_driver(&cm710x_i2c_driver);
++	if (ret)
++		spi_unregister_driver(&cm710x_spi_driver);
++
++	return ret;
++}
++module_init(cm710x_init);
++
++static void __exit cm710x_exit(void)
++{
++	i2c_del_driver(&cm710x_i2c_driver);
++	spi_unregister_driver(&cm710x_spi_driver);
++}
++module_exit(cm710x_exit);
++
++MODULE_DESCRIPTION("ASoC C-Media CM710x DSP codec driver");
++MODULE_LICENSE("GPL");

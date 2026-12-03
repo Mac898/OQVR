@@ -1,0 +1,710 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 73/97] ASoC: codecs: ak4375: Add the AK4331
+
+The AK4331 has the AK4375's register map plus side tone, digital mic and
+DAC adjustment registers. Add it as a variant: its own register map and
+defaults, the power-up timer (PMTIM) in the DAC sequence with the SRC
+bypassed, the timer settings per rate, the vendor DAC adjustment after
+each power-down release, I2S/left-justified consumer format, an optional
+MCKI clock and an optional headphone detect line reported through
+set_jack. One register per I2C transfer.
+
+With MCKI the DAC runs from it with the PLL off. Without it the PLL
+reference is the bit clock; the AK4375 helper assumes 32 fs, so for a
+bit clock of 48 or 64 fs (asahi-kasei,bclk-ratio) the dividers and the
+DL field follow the ratio.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ sound/soc/codecs/ak4375.c | 549 +++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 543 insertions(+), 6 deletions(-)
+
+diff --git a/sound/soc/codecs/ak4375.c b/sound/soc/codecs/ak4375.c
+index 452559d8c..fcf59247e 100644
+--- a/sound/soc/codecs/ak4375.c
++++ b/sound/soc/codecs/ak4375.c
+@@ -5,19 +5,23 @@
+  * Copyright (C) 2014 Asahi Kasei Microdevices Corporation
+  */
+ 
++#include <linux/clk.h>
+ #include <linux/delay.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/pm_runtime.h>
++#include <linux/property.h>
+ #include <linux/regulator/consumer.h>
++#include <sound/jack.h>
+ #include <sound/soc.h>
+ #include <sound/tlv.h>
+ 
+ /* Registers and fields */
+ #define AK4375_00_POWER_MANAGEMENT1		0x00
+ #define PMPLL					BIT(0)	/* 0: PLL off, 1: PLL on */
++#define PMTIM					BIT(1)	/* AK4331: power-up timer */
+ #define AK4375_01_POWER_MANAGEMENT2		0x01
+ #define PMCP1					BIT(0)	/* Charge Pump 1: LDO1 and DAC */
+ #define PMCP2					BIT(1)	/* Charge Pump 2: Class-G HP Amp */
+@@ -25,8 +29,11 @@
+ #define PMLDO1N					BIT(5)
+ #define PMLDO					(PMLDO1P | PMLDO1N)
+ #define AK4375_02_POWER_MANAGEMENT3		0x02
++#define PMSRC					BIT(7)	/* AK4331: SRC */
+ #define AK4375_03_POWER_MANAGEMENT4		0x03
++#define LVDTM_MASK				GENMASK(6, 4)	/* AK4331 */
+ #define AK4375_04_OUTPUT_MODE_SETTING		0x04
++#define VDDTM_MASK				GENMASK(5, 2)	/* AK4331 */
+ #define AK4375_05_CLOCK_MODE_SELECT		0x05
+ #define FS_MASK					GENMASK(4, 0)
+ #define FS_8KHZ					0x00
+@@ -60,6 +67,7 @@
+ #define AK4375_0B_LCH_OUTPUT_VOLUME		0x0b
+ #define AK4375_0C_RCH_OUTPUT_VOLUME		0x0c
+ #define AK4375_0D_HP_VOLUME_CONTROL		0x0d
++#define HPTM_MASK				GENMASK(7, 5)	/* AK4331 */
+ #define AK4375_0E_PLL_CLK_SOURCE_SELECT		0x0e
+ #define PLS					BIT(0)	/* 0: MCKI, 1: BCLK */
+ #define AK4375_0F_PLL_REF_CLK_DIVIDER1		0x0f	/* Reference clock divider [15:8] bits */
+@@ -72,6 +80,15 @@
+ #define AK4375_14_DAC_CLK_DIVIDER		0x14
+ #define AK4375_15_AUDIO_IF_FORMAT		0x15
+ #define DEVICEID_MASK				GENMASK(7, 5)
++#define AK4331_MS				BIT(4)	/* 0: consumer, 1: provider */
++#define AK4331_DIF				BIT(2)	/* 0: I2S, 1: left justified */
++#define AK4331_DL_MASK				GENMASK(1, 0)	/* 00: 48 fs, 01: 32 fs, 1x: 64 fs */
++#define AK4331_PLL_REF_LOW			BIT(4)	/* PLL reference below 256 kHz */
++#define AK4331_16_DIGITAL_MIC			0x16
++#define AK4331_17_SIDE_TONE_VOLUME		0x17
++#define AK4331_26_DAC_ADJUSTMENT1		0x26
++#define AK4331_27_DAC_ADJUSTMENT2		0x27
++#define AK4331_29_MODE_CONTROL			0x29
+ #define AK4375_24_MODE_CONTROL			0x24
+ 
+ #define AK4375_PLL_FREQ_OUT_112896000		112896000	/* 44.1 kHz base rate */
+@@ -90,6 +107,9 @@ static const char * const supply_names[] = {
+ struct ak4375_drvdata {
+ 	struct snd_soc_dai_driver *dai_drv;
+ 	const struct snd_soc_component_driver *comp_drv;
++	const struct regmap_config *regmap_cfg;
++	unsigned int deviceid;
++	bool ak4331;
+ };
+ 
+ struct ak4375_priv {
+@@ -100,6 +120,15 @@ struct ak4375_priv {
+ 	unsigned int rate;
+ 	unsigned int pld;
+ 	u8 mute_save;
++
++	/* AK4331 only */
++	const struct ak4375_drvdata *drvdata;
++	struct clk *mcki;
++	u32 bclk_ratio;
++	struct gpio_desc *jack_gpiod;
++	struct snd_soc_jack *jack;
++	struct delayed_work jack_work;
++	int jack_irq;
+ };
+ 
+ static const struct reg_default ak4375_reg_defaults[] = {
+@@ -412,6 +441,380 @@ static struct snd_soc_dai_driver ak4375_dai = {
+ 	.ops = &ak4375_dai_ops,
+ };
+ 
++/*
++ * AK4331. Register map and power-up sequence as the AK4375, plus a timer
++ * (PMTIM) that has to run during the power-up sequence, an SRC, and DAC
++ * adjustment registers that are written after each power-down release.
++ * The values below follow the vendor driver for this part.
++ */
++#define AK4331_DAC_ADJUSTMENT1_VAL	0x02
++#define AK4331_DAC_ADJUSTMENT2_VAL	0xc0
++
++/* Minimum hold times of the power-up timers, in ms */
++#define AK4331_LVDTM_HOLD_MS		30
++#define AK4331_VDDTM_HOLD_MS		500
++#define AK4331_HPTM_HOLD_MS		15
++
++static const struct reg_default ak4331_reg_defaults[] = {
++	{ 0x00, 0x00 }, { 0x01, 0x00 }, { 0x02, 0x00 },
++	{ 0x03, 0x00 }, { 0x04, 0x00 }, { 0x05, 0x00 },
++	{ 0x06, 0x00 }, { 0x07, 0x00 }, { 0x08, 0x00 },
++	{ 0x09, 0x00 }, { 0x0a, 0x00 }, { 0x0b, 0x19 },
++	{ 0x0c, 0x19 }, { 0x0d, 0x75 }, { 0x0e, 0x00 },
++	{ 0x0f, 0x00 }, { 0x10, 0x00 }, { 0x11, 0x00 },
++	{ 0x12, 0x00 }, { 0x13, 0x00 }, { 0x14, 0x00 },
++	{ 0x15, 0x70 }, { 0x16, 0x00 }, { 0x17, 0x00 },
++	{ 0x26, 0x6c }, { 0x27, 0x40 }, { 0x29, 0x00 },
++};
++
++static bool ak4331_accessible_reg(struct device *dev, unsigned int reg)
++{
++	return reg <= AK4331_17_SIDE_TONE_VOLUME ||
++	       reg == AK4331_26_DAC_ADJUSTMENT1 ||
++	       reg == AK4331_27_DAC_ADJUSTMENT2 ||
++	       reg == AK4331_29_MODE_CONTROL;
++}
++
++/*
++ * HP-Amp Analog volume control:
++ * from -12 to 2 dB in 2 dB steps (mute instead of -12 dB)
++ */
++static DECLARE_TLV_DB_SCALE(ak4331_hpg_tlv, -1200, 200, 1);
++
++static const struct snd_kcontrol_new ak4331_snd_controls[] = {
++	SOC_DOUBLE_R_TLV("Digital Output Volume", AK4375_0B_LCH_OUTPUT_VOLUME,
++			 AK4375_0C_RCH_OUTPUT_VOLUME, 0, 0x1f, 0, dac_tlv),
++	SOC_SINGLE_TLV("HP-Amp Analog Volume",
++		       AK4375_0D_HP_VOLUME_CONTROL, 0, 0x7, 0, ak4331_hpg_tlv),
++
++	SOC_DOUBLE("DAC Signal Invert Switch", AK4375_07_DAC_MONO_MIXING, 3, 7, 1, 0),
++
++	SOC_ENUM("Digital Volume Control", ak4375_ovolcn_enum),
++	SOC_ENUM("DACL Signal Level", ak4375_mdacl_enum),
++	SOC_ENUM("DACR Signal Level", ak4375_mdacr_enum),
++	SOC_ENUM("Charge Pump Mode", ak4375_cpmode_enum),
++	SOC_ENUM("DAC Digital Filter Mode", ak4375_digfil_enum),
++};
++
++static int ak4331_dac_event(struct snd_soc_dapm_widget *w,
++			    struct snd_kcontrol *kcontrol, int event)
++{
++	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
++	struct ak4375_priv *ak4375 = snd_soc_component_get_drvdata(component);
++	bool pll = !ak4375->mcki;
++
++	switch (event) {
++	case SND_SOC_DAPM_PRE_PMU:
++		if (pll) {
++			snd_soc_component_update_bits(component, AK4375_00_POWER_MANAGEMENT1,
++						      PMPLL, PMPLL);
++			usleep_range(2000, 3000);
++		}
++		snd_soc_component_update_bits(component, AK4375_00_POWER_MANAGEMENT1,
++					      PMTIM, PMTIM);
++		snd_soc_component_update_bits(component, AK4375_01_POWER_MANAGEMENT2, PMCP1, PMCP1);
++		usleep_range(7000, 8000);
++		snd_soc_component_update_bits(component, AK4375_01_POWER_MANAGEMENT2, PMLDO, PMLDO);
++		usleep_range(1000, 2000);
++		/* SRC bypass */
++		snd_soc_component_update_bits(component, AK4375_06_DIGITAL_FILTER_SELECT,
++					      DADFSEL, 0);
++		snd_soc_component_update_bits(component, AK4375_02_POWER_MANAGEMENT3, PMSRC, 0);
++		break;
++	case SND_SOC_DAPM_POST_PMU:
++		snd_soc_component_update_bits(component, AK4375_01_POWER_MANAGEMENT2, PMCP2, PMCP2);
++		usleep_range(5000, 6000);
++		break;
++	case SND_SOC_DAPM_PRE_PMD:
++		snd_soc_component_update_bits(component, AK4375_01_POWER_MANAGEMENT2, PMCP2, 0x0);
++		break;
++	case SND_SOC_DAPM_POST_PMD:
++		snd_soc_component_update_bits(component, AK4375_02_POWER_MANAGEMENT3, PMSRC, 0);
++		snd_soc_component_update_bits(component, AK4375_01_POWER_MANAGEMENT2, PMLDO, 0x0);
++		snd_soc_component_update_bits(component, AK4375_01_POWER_MANAGEMENT2, PMCP1, 0x0);
++		snd_soc_component_update_bits(component, AK4375_00_POWER_MANAGEMENT1,
++					      PMTIM | PMPLL, 0x0);
++		break;
++	}
++
++	return 0;
++}
++
++static const struct snd_soc_dapm_widget ak4331_dapm_widgets[] = {
++	SND_SOC_DAPM_DAC_E("DAC", NULL, AK4375_02_POWER_MANAGEMENT3, 0, 0, ak4331_dac_event,
++			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU |
++			   SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMD),
++
++	SND_SOC_DAPM_AIF_IN("SDTI", "HiFi Playback", 0, SND_SOC_NOPM, 0, 0),
++
++	SND_SOC_DAPM_OUTPUT("HPL"),
++	SND_SOC_DAPM_OUTPUT("HPR"),
++
++	SND_SOC_DAPM_MIXER("HPR Mixer", AK4375_03_POWER_MANAGEMENT4, 1, 0,
++			   &ak4375_hpr_mixer_controls[0], ARRAY_SIZE(ak4375_hpr_mixer_controls)),
++	SND_SOC_DAPM_MIXER("HPL Mixer", AK4375_03_POWER_MANAGEMENT4, 0, 0,
++			   &ak4375_hpl_mixer_controls[0], ARRAY_SIZE(ak4375_hpl_mixer_controls)),
++};
++
++static unsigned int ak4331_fs_code(unsigned int rate)
++{
++	switch (rate) {
++	case 8000:	return FS_8KHZ;
++	case 11025:	return FS_11_025KHZ;
++	case 16000:	return FS_16KHZ;
++	case 22050:	return FS_22_05KHZ;
++	case 32000:	return FS_32KHZ;
++	case 44100:	return FS_44_1KHZ;
++	case 48000:	return FS_48KHZ;
++	case 88200:	return FS_88_2KHZ;
++	case 96000:	return FS_96KHZ;
++	case 176400:	return FS_176_4KHZ;
++	case 192000:	return FS_192KHZ;
++	default:	return ~0U;
++	}
++}
++
++/*
++ * The power-up timers: the smallest setting whose period (base << n
++ * sample periods) is longer than the hold time.
++ */
++static unsigned int ak4331_timer(unsigned int rate, unsigned int base,
++				 unsigned int hold_ms, unsigned int max)
++{
++	unsigned int n;
++
++	for (n = 0; n < max; n++)
++		if ((1000ULL * (base << n)) / rate > hold_ms)
++			break;
++
++	return n;
++}
++
++/*
++ * PLL from BCLK (no MCKI): the DAC clock is 256 fs (128 fs above 96 kHz, 512 fs
++ * up to 24 kHz) divided from a 24.576 MHz or 22.5792 MHz PLL whose reference
++ * is BCLK / PLD, kept within 76.8 kHz..768 kHz.
++ */
++static int ak4331_set_pll_bclk(struct snd_soc_component *component,
++			       unsigned int rate, unsigned int fs)
++{
++	struct ak4375_priv *ak4375 = snd_soc_component_get_drvdata(component);
++	unsigned int pll = rate % 8000 ? 22579200 : 24576000;
++	unsigned int bclk = ak4375->bclk_ratio * rate;
++	unsigned int dac, cm, ref = 0, pld, plm, dl;
++
++	if (rate <= 24000) {
++		cm = CM_1;
++		dac = 512 * rate;
++	} else if (rate <= 96000) {
++		cm = CM_0;
++		dac = 256 * rate;
++	} else {
++		cm = CM_3;
++		dac = 128 * rate;
++	}
++
++	switch (ak4375->bclk_ratio) {
++	case 32:
++		dl = 0x1;
++		break;
++	case 48:
++		dl = 0x0;
++		break;
++	case 64:
++		dl = 0x2;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	for (pld = 1; pld <= 65536; pld++) {
++		if (bclk % pld)
++			continue;
++		ref = bclk / pld;
++		if (ref < 76800)
++			break;
++		if (ref <= 768000 && !(pll % ref))
++			break;
++	}
++	if (pll % dac || ref < 76800 || ref > 768000 || pll % ref) {
++		dev_err(ak4375->dev, "no PLL setting for BCLK %u Hz\n", bclk);
++		return -EINVAL;
++	}
++	plm = pll / ref;
++
++	snd_soc_component_update_bits(component, AK4375_05_CLOCK_MODE_SELECT, FS_MASK, fs);
++	snd_soc_component_update_bits(component, AK4375_05_CLOCK_MODE_SELECT, CM_MASK, cm);
++	snd_soc_component_update_bits(component, AK4375_15_AUDIO_IF_FORMAT, AK4331_DL_MASK, dl);
++	snd_soc_component_write(component, AK4375_0F_PLL_REF_CLK_DIVIDER1, (pld - 1) >> 8);
++	snd_soc_component_write(component, AK4375_10_PLL_REF_CLK_DIVIDER2, (pld - 1) & 0xff);
++	snd_soc_component_write(component, AK4375_11_PLL_FB_CLK_DIVIDER1, (plm - 1) >> 8);
++	snd_soc_component_write(component, AK4375_12_PLL_FB_CLK_DIVIDER2, (plm - 1) & 0xff);
++	snd_soc_component_write(component, AK4375_14_DAC_CLK_DIVIDER, pll / dac - 1);
++	snd_soc_component_update_bits(component, AK4375_0E_PLL_CLK_SOURCE_SELECT,
++				      AK4331_PLL_REF_LOW | PLS,
++				      (ref < 256000 ? AK4331_PLL_REF_LOW : 0) | PLS);
++	/* SRC bypassed: DAC and SRC clocks from the PLL */
++	snd_soc_component_update_bits(component, AK4375_13_SRC_CLK_SOURCE, SRCCKS, 0);
++	snd_soc_component_update_bits(component, AK4375_0A_JITTER_CLEANER_SETTING3,
++				      XCKSEL | SELDAIN, 0);
++	snd_soc_component_update_bits(component, AK4331_29_MODE_CONTROL, GENMASK(1, 0),
++				      rate > 48000 ? 3 : 0);
++
++	dev_dbg(ak4375->dev, "rate=%u bclk=%u PLD=%u PLM=%u MDIV=%u\n",
++		rate, bclk, pld, plm, pll / dac);
++
++	return 0;
++}
++
++static int ak4331_hw_params(struct snd_pcm_substream *substream,
++			    struct snd_pcm_hw_params *params,
++			    struct snd_soc_dai *dai)
++{
++	struct snd_soc_component *component = dai->component;
++	struct ak4375_priv *ak4375 = snd_soc_component_get_drvdata(component);
++	unsigned int rate = params_rate(params);
++	unsigned int fs, cm, ratio;
++	int ret;
++
++	fs = ak4331_fs_code(rate);
++	if (fs == ~0U)
++		return -EINVAL;
++
++	ak4375->rate = rate;
++
++	if (ak4375->mcki) {
++		/* PLL off: the DAC runs from MCKI, SRC bypassed */
++		ratio = clk_get_rate(ak4375->mcki) / rate;
++		switch (ratio) {
++		case 128:
++			cm = CM_3;
++			break;
++		case 256:
++			cm = CM_0;
++			break;
++		case 512:
++			cm = CM_1;
++			break;
++		case 1024:
++			cm = CM_2;
++			break;
++		default:
++			dev_err(ak4375->dev, "MCKI %lu Hz is not 128/256/512/1024 fs\n",
++				clk_get_rate(ak4375->mcki));
++			return -EINVAL;
++		}
++
++		snd_soc_component_update_bits(component, AK4375_05_CLOCK_MODE_SELECT,
++					      FS_MASK, fs);
++		snd_soc_component_update_bits(component, AK4375_05_CLOCK_MODE_SELECT,
++					      CM_MASK, cm);
++		snd_soc_component_update_bits(component, AK4375_13_SRC_CLK_SOURCE,
++					      SRCCKS, SRCCKS);
++		snd_soc_component_update_bits(component, AK4375_0A_JITTER_CLEANER_SETTING3,
++					      XCKSEL | SELDAIN, XCKSEL);
++		snd_soc_component_update_bits(component, AK4331_29_MODE_CONTROL,
++					      GENMASK(1, 0), 0);
++	} else {
++		ret = ak4331_set_pll_bclk(component, rate, fs);
++		if (ret)
++			return ret;
++	}
++
++	snd_soc_component_update_bits(component, AK4375_03_POWER_MANAGEMENT4, LVDTM_MASK,
++				      ak4331_timer(rate, 64, AK4331_LVDTM_HOLD_MS, 7) << 4);
++	snd_soc_component_update_bits(component, AK4375_04_OUTPUT_MODE_SETTING, VDDTM_MASK,
++				      ak4331_timer(rate, 1024, AK4331_VDDTM_HOLD_MS, 8) << 2);
++	snd_soc_component_update_bits(component, AK4375_0D_HP_VOLUME_CONTROL, HPTM_MASK,
++				      ak4331_timer(rate, 128, AK4331_HPTM_HOLD_MS, 4) << 5);
++
++	return 0;
++}
++
++static int ak4331_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
++{
++	struct snd_soc_component *component = dai->component;
++	unsigned int val;
++
++	if ((fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) != SND_SOC_DAIFMT_CBC_CFC)
++		return -EINVAL;
++
++	switch (fmt & SND_SOC_DAIFMT_FORMAT_MASK) {
++	case SND_SOC_DAIFMT_I2S:
++		val = 0;
++		break;
++	case SND_SOC_DAIFMT_LEFT_J:
++		val = AK4331_DIF;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return snd_soc_component_update_bits(component, AK4375_15_AUDIO_IF_FORMAT,
++					     AK4331_MS | AK4331_DIF, val);
++}
++
++static void ak4331_jack_work(struct work_struct *work)
++{
++	struct ak4375_priv *ak4375 = container_of(to_delayed_work(work),
++						  struct ak4375_priv, jack_work);
++	int present = gpiod_get_value_cansleep(ak4375->jack_gpiod);
++
++	if (present < 0 || !ak4375->jack)
++		return;
++
++	snd_soc_jack_report(ak4375->jack, present ? SND_JACK_HEADPHONE : 0,
++			    SND_JACK_HEADPHONE);
++}
++
++static irqreturn_t ak4331_jack_irq(int irq, void *data)
++{
++	struct ak4375_priv *ak4375 = data;
++
++	/* Debounce: report the level once it has been stable for 500 ms */
++	mod_delayed_work(system_wq, &ak4375->jack_work, msecs_to_jiffies(500));
++
++	return IRQ_HANDLED;
++}
++
++static int ak4331_set_jack(struct snd_soc_component *component,
++			   struct snd_soc_jack *jack, void *data)
++{
++	struct ak4375_priv *ak4375 = snd_soc_component_get_drvdata(component);
++
++	if (!ak4375->jack_gpiod)
++		return -ENOTSUPP;
++
++	ak4375->jack = jack;
++	if (jack)
++		mod_delayed_work(system_wq, &ak4375->jack_work, 0);
++	else
++		cancel_delayed_work_sync(&ak4375->jack_work);
++
++	return 0;
++}
++
++static const struct snd_soc_dai_ops ak4331_dai_ops = {
++	.hw_params	= ak4331_hw_params,
++	.set_fmt	= ak4331_set_fmt,
++	.mute_stream	= ak4375_mute,
++	.set_pll	= ak4375_dai_set_pll,
++};
++
++static struct snd_soc_dai_driver ak4331_dai = {
++	.name = "ak4331-hifi",
++	.playback = {
++		.stream_name	= "HiFi Playback",
++		.channels_min	= 1,
++		.channels_max	= 2,
++		.rates		= AK4375_RATES,
++		.rate_min	= 8000,
++		.rate_max	= 192000,
++		.formats	= AK4375_FORMATS,
++	},
++	.ops = &ak4331_dai_ops,
++};
++
+ static void ak4375_power_off(struct ak4375_priv *ak4375)
+ {
+ 	gpiod_set_value_cansleep(ak4375->pdn_gpiod, 0);
+@@ -438,6 +841,23 @@ static int ak4375_power_on(struct ak4375_priv *ak4375)
+ 	return 0;
+ }
+ 
++/* AK4331: the vendor DAC adjustment, written after each power-down release */
++static int ak4331_adjust(struct ak4375_priv *ak4375)
++{
++	int ret;
++
++	if (!ak4375->drvdata->ak4331)
++		return 0;
++
++	ret = regmap_write(ak4375->regmap, AK4331_26_DAC_ADJUSTMENT1,
++			   AK4331_DAC_ADJUSTMENT1_VAL);
++	if (ret)
++		return ret;
++
++	return regmap_write(ak4375->regmap, AK4331_27_DAC_ADJUSTMENT2,
++			    AK4331_DAC_ADJUSTMENT2_VAL);
++}
++
+ static int ak4375_runtime_suspend(struct device *dev)
+ {
+ 	struct ak4375_priv *ak4375 = dev_get_drvdata(dev);
+@@ -460,7 +880,11 @@ static int ak4375_runtime_resume(struct device *dev)
+ 	regcache_cache_only(ak4375->regmap, false);
+ 	regcache_mark_dirty(ak4375->regmap);
+ 
+-	return regcache_sync(ak4375->regmap);
++	ret = regcache_sync(ak4375->regmap);
++	if (ret)
++		return ret;
++
++	return ak4331_adjust(ak4375);
+ }
+ 
+ static const struct snd_soc_component_driver soc_codec_dev_ak4375 = {
+@@ -484,9 +908,46 @@ static const struct regmap_config ak4375_regmap = {
+ 	.cache_type		= REGCACHE_RBTREE,
+ };
+ 
++static const struct regmap_config ak4331_regmap = {
++	.reg_bits		= 8,
++	.val_bits		= 8,
++	.max_register		= AK4331_29_MODE_CONTROL,
++	.readable_reg		= ak4331_accessible_reg,
++	.writeable_reg		= ak4331_accessible_reg,
++	.reg_defaults		= ak4331_reg_defaults,
++	.num_reg_defaults	= ARRAY_SIZE(ak4331_reg_defaults),
++	.cache_type		= REGCACHE_RBTREE,
++	/* One register per transfer */
++	.use_single_read	= true,
++	.use_single_write	= true,
++};
++
++static const struct snd_soc_component_driver soc_codec_dev_ak4331 = {
++	.controls		= ak4331_snd_controls,
++	.num_controls		= ARRAY_SIZE(ak4331_snd_controls),
++	.dapm_widgets		= ak4331_dapm_widgets,
++	.num_dapm_widgets	= ARRAY_SIZE(ak4331_dapm_widgets),
++	.dapm_routes		= ak4375_intercon,
++	.num_dapm_routes	= ARRAY_SIZE(ak4375_intercon),
++	.set_jack		= ak4331_set_jack,
++	.idle_bias_on		= 1,
++	.use_pmdown_time	= 1,
++	.endianness		= 1,
++};
++
+ static const struct ak4375_drvdata ak4375_drvdata = {
+ 	.dai_drv = &ak4375_dai,
+ 	.comp_drv = &soc_codec_dev_ak4375,
++	.regmap_cfg = &ak4375_regmap,
++	.deviceid = DEVICEID_AK4375,
++};
++
++static const struct ak4375_drvdata ak4331_drvdata = {
++	.dai_drv = &ak4331_dai,
++	.comp_drv = &soc_codec_dev_ak4331,
++	.regmap_cfg = &ak4331_regmap,
++	.deviceid = DEVICEID_AK4331,
++	.ak4331 = true,
+ };
+ 
+ static const struct dev_pm_ops ak4375_pm = {
+@@ -494,6 +955,46 @@ static const struct dev_pm_ops ak4375_pm = {
+ 	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ };
+ 
++static void ak4331_jack_cancel(void *data)
++{
++	struct ak4375_priv *ak4375 = data;
++
++	cancel_delayed_work_sync(&ak4375->jack_work);
++}
++
++/* AK4331: optional headphone detect line (asserted = plug present) */
++static int ak4331_jack_init(struct ak4375_priv *ak4375)
++{
++	int ret;
++
++	INIT_DELAYED_WORK(&ak4375->jack_work, ak4331_jack_work);
++
++	ak4375->jack_gpiod = devm_gpiod_get_optional(ak4375->dev, "jack-detect", GPIOD_IN);
++	if (IS_ERR(ak4375->jack_gpiod))
++		return dev_err_probe(ak4375->dev, PTR_ERR(ak4375->jack_gpiod),
++				     "failed to get jack-detect\n");
++	if (!ak4375->jack_gpiod)
++		return 0;
++
++	ret = devm_add_action(ak4375->dev, ak4331_jack_cancel, ak4375);
++	if (ret)
++		return ret;
++
++	ak4375->jack_irq = gpiod_to_irq(ak4375->jack_gpiod);
++	if (ak4375->jack_irq < 0)
++		return dev_err_probe(ak4375->dev, ak4375->jack_irq,
++				     "no IRQ for jack-detect\n");
++
++	ret = devm_request_threaded_irq(ak4375->dev, ak4375->jack_irq, NULL,
++					ak4331_jack_irq,
++					IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING |
++					IRQF_ONESHOT, "ak4331-jack", ak4375);
++	if (ret)
++		return dev_err_probe(ak4375->dev, ret, "failed to request jack IRQ\n");
++
++	return 0;
++}
++
+ static int ak4375_i2c_probe(struct i2c_client *i2c)
+ {
+ 	struct ak4375_priv *ak4375;
+@@ -505,14 +1006,30 @@ static int ak4375_i2c_probe(struct i2c_client *i2c)
+ 	if (!ak4375)
+ 		return -ENOMEM;
+ 
+-	ak4375->regmap = devm_regmap_init_i2c(i2c, &ak4375_regmap);
++	drvdata = of_device_get_match_data(&i2c->dev);
++	if (!drvdata)
++		return -EINVAL;
++
++	ak4375->drvdata = drvdata;
++
++	ak4375->regmap = devm_regmap_init_i2c(i2c, drvdata->regmap_cfg);
+ 	if (IS_ERR(ak4375->regmap))
+ 		return PTR_ERR(ak4375->regmap);
+ 
+ 	i2c_set_clientdata(i2c, ak4375);
+ 	ak4375->dev = &i2c->dev;
+ 
+-	drvdata = of_device_get_match_data(&i2c->dev);
++	/* AK4331: optional MCKI (the DAC then runs from it with the PLL off) */
++	ak4375->mcki = devm_clk_get_optional_enabled(ak4375->dev, "mcki");
++	if (IS_ERR(ak4375->mcki))
++		return dev_err_probe(ak4375->dev, PTR_ERR(ak4375->mcki),
++				     "failed to get mcki\n");
++	if (ak4375->mcki && !drvdata->ak4331)
++		ak4375->mcki = NULL;
++
++	/* AK4331 without MCKI: the PLL runs from BCLK at this many fs */
++	ak4375->bclk_ratio = 32;
++	device_property_read_u32(ak4375->dev, "asahi-kasei,bclk-ratio", &ak4375->bclk_ratio);
+ 
+ 	for (i = 0; i < ARRAY_SIZE(supply_names); i++)
+ 		ak4375->supplies[i].supply = supply_names[i];
+@@ -547,8 +1064,12 @@ static int ak4375_i2c_probe(struct i2c_client *i2c)
+ 
+ 	switch (deviceid) {
+ 	case DEVICEID_AK4331:
+-		dev_err(ak4375->dev, "found untested AK4331\n");
+-		return -EINVAL;
++		if (!drvdata->ak4331) {
++			dev_err(ak4375->dev, "found AK4331, described as AK4375\n");
++			return -EINVAL;
++		}
++		dev_dbg(ak4375->dev, "found AK4331\n");
++		break;
+ 	case DEVICEID_AK4375:
+ 		dev_dbg(ak4375->dev, "found AK4375\n");
+ 		break;
+@@ -566,6 +1087,21 @@ static int ak4375_i2c_probe(struct i2c_client *i2c)
+ 		return -EINVAL;
+ 	}
+ 
++	if ((deviceid == DEVICEID_AK4331) != drvdata->ak4331) {
++		dev_err(ak4375->dev, "DEVICEID %u does not match the compatible\n", deviceid);
++		return -EINVAL;
++	}
++
++	ret = ak4331_adjust(ak4375);
++	if (ret < 0)
++		return ret;
++
++	if (drvdata->ak4331) {
++		ret = ak4331_jack_init(ak4375);
++		if (ret)
++			return ret;
++	}
++
+ 	pm_runtime_set_active(ak4375->dev);
+ 	pm_runtime_enable(ak4375->dev);
+ 
+@@ -585,6 +1121,7 @@ static void ak4375_i2c_remove(struct i2c_client *i2c)
+ }
+ 
+ static const struct of_device_id ak4375_of_match[] = {
++	{ .compatible = "asahi-kasei,ak4331", .data = &ak4331_drvdata },
+ 	{ .compatible = "asahi-kasei,ak4375", .data = &ak4375_drvdata },
+ 	{ },
+ };
+@@ -602,5 +1139,5 @@ static struct i2c_driver ak4375_i2c_driver = {
+ module_i2c_driver(ak4375_i2c_driver);
+ 
+ MODULE_AUTHOR("Vincent Knecht <vincent.knecht@mailoo.org>");
+-MODULE_DESCRIPTION("ASoC AK4375 DAC driver");
++MODULE_DESCRIPTION("ASoC AK4375/AK4331 DAC driver");
+ MODULE_LICENSE("GPL");

@@ -1,0 +1,220 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 89/97] drm/msm/a6xx: Emit the preemption sequences on A6xx
+
+With more than one ring, a6xx_submit() now does what a7xx_submit() does
+for preemption, minus the BV/BR thread handling: set the pseudo
+registers (privileged record, user context record, KMD postamble)
+after the pagetable switch, bracket the IBs of queues that allow
+preemption with the IB1LIST start/end markers, record the ring's last
+seqno, yield with CP_CONTEXT_SWITCH_YIELD after the fence write, and
+check for a ring switch after the flush.
+
+hw_init enables the CP_SW interrupt that signals a completed switch,
+and ends with an A6xx start sequence that follows the downstream kgsl
+driver: the privileged save address of ring 0 and an explicit 0 for the
+secure one (msm has no secure contexts), wrapped in a protected mode
+toggle only on targets without APRIV, then a yield.  The A7xx start is
+unchanged.
+
+All of it is gated on gpu->nr_rings > 1; with one ring the submit
+stream, the interrupt mask and the start sequence are what they were.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/gpu/drm/msm/adreno/a6xx_gpu.c | 122 +++++++++++++++++++++++++-
+ 1 file changed, 119 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+index ea86e21b8..9b3228ac0 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+@@ -316,6 +316,9 @@ static void a6xx_set_pagetable(struct a6xx_gpu *a6xx_gpu,
+ 	}
+ }
+ 
++static void a6xx_emit_set_pseudo_reg(struct msm_ringbuffer *ring,
++		struct a6xx_gpu *a6xx_gpu, struct msm_gpu_submitqueue *queue);
++
+ static void a6xx_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
+ {
+ 	unsigned int index = submit->seqno % MSM_GPU_SUBMIT_STATS_COUNT;
+@@ -328,6 +331,13 @@ static void a6xx_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
+ 
+ 	a6xx_set_pagetable(a6xx_gpu, ring, submit);
+ 
++	/*
++	 * If preemption is enabled, then set the pseudo register for the save
++	 * sequence
++	 */
++	if (gpu->nr_rings > 1)
++		a6xx_emit_set_pseudo_reg(ring, a6xx_gpu, submit->queue);
++
+ 	get_stats_counter(ring, REG_A6XX_RBBM_PERFCTR_CP(0),
+ 		rbmemptr_stats(ring, index, cpcycles_start));
+ 
+@@ -346,6 +356,12 @@ static void a6xx_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
+ 	OUT_PKT7(ring, CP_EVENT_WRITE, 1);
+ 	OUT_RING(ring, CP_EVENT_WRITE_0_EVENT(PC_CCU_INVALIDATE_COLOR));
+ 
++	if (gpu->nr_rings > 1 &&
++	    (submit->queue->flags & MSM_SUBMITQUEUE_ALLOW_PREEMPT)) {
++		OUT_PKT7(ring, CP_SET_MARKER, 1);
++		OUT_RING(ring, 0x00d); /* IB1LIST start */
++	}
++
+ 	/* Submit the commands */
+ 	for (i = 0; i < submit->nr_cmds; i++) {
+ 		switch (submit->cmd[i].type) {
+@@ -375,6 +391,12 @@ static void a6xx_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
+ 			update_shadow_rptr(gpu, ring);
+ 	}
+ 
++	if (gpu->nr_rings > 1 &&
++	    (submit->queue->flags & MSM_SUBMITQUEUE_ALLOW_PREEMPT)) {
++		OUT_PKT7(ring, CP_SET_MARKER, 1);
++		OUT_RING(ring, 0x00e); /* IB1LIST end */
++	}
++
+ 	get_stats_counter(ring, REG_A6XX_RBBM_PERFCTR_CP(0),
+ 		rbmemptr_stats(ring, index, cpcycles_end));
+ 	get_stats_counter(ring, REG_A6XX_CP_ALWAYS_ON_COUNTER,
+@@ -384,6 +406,9 @@ static void a6xx_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
+ 	OUT_PKT4(ring, REG_A6XX_CP_SCRATCH_REG(2), 1);
+ 	OUT_RING(ring, submit->seqno);
+ 
++	if (gpu->nr_rings > 1)
++		a6xx_gpu->last_seqno[ring->id] = submit->seqno;
++
+ 	/*
+ 	 * Execute a CACHE_FLUSH_TS event. This will ensure that the
+ 	 * timestamp is written to the memory and then triggers the interrupt
+@@ -395,9 +420,45 @@ static void a6xx_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
+ 	OUT_RING(ring, upper_32_bits(rbmemptr(ring, fence)));
+ 	OUT_RING(ring, submit->seqno);
+ 
++	/* If preemption is enabled */
++	if (gpu->nr_rings > 1) {
++		/*
++		 * The submit's IB list is done: clear the ring's user context
++		 * slot so a switch from here on restores no user context
++		 */
++		if (a6xx_gpu->preempt_scratch) {
++			u64 dest = preempt_scratch_iova(a6xx_gpu, ring);
++
++			OUT_PKT7(ring, CP_MEM_WRITE, 4);
++			OUT_RING(ring, lower_32_bits(dest));
++			OUT_RING(ring, upper_32_bits(dest));
++			OUT_RING(ring, 0x00);
++			OUT_RING(ring, 0x00);
++		}
++
++		/* Yield the floor on command completion */
++		OUT_PKT7(ring, CP_CONTEXT_SWITCH_YIELD, 4);
++
++		/*
++		 * If dword[2:1] are non zero, they specify an address for
++		 * the CP to write the value of dword[3] to on preemption
++		 * complete. Write 0 to skip the write
++		 */
++		OUT_RING(ring, 0x00);
++		OUT_RING(ring, 0x00);
++		/* Data value - not used if the address above is 0 */
++		OUT_RING(ring, 0x01);
++		/* generate interrupt on preemption completion */
++		OUT_RING(ring, 0x00);
++	}
++
+ 	trace_msm_gpu_submit_flush(submit, read_gmu_ao_counter(a6xx_gpu));
+ 
+ 	a6xx_flush(gpu, ring);
++
++	/* Check to see if we need to start preemption */
++	if (gpu->nr_rings > 1)
++		a6xx_preempt_trigger(gpu);
+ }
+ 
+ static void a6xx_emit_set_pseudo_reg(struct msm_ringbuffer *ring,
+@@ -972,6 +1033,52 @@ static int a7xx_preempt_start(struct msm_gpu *gpu)
+ 	return a6xx_idle(gpu, ring) ? 0 : -EINVAL;
+ }
+ 
++static int a6xx_preempt_start(struct msm_gpu *gpu)
++{
++	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
++	struct a6xx_gpu *a6xx_gpu = to_a6xx_gpu(adreno_gpu);
++	struct msm_ringbuffer *ring = gpu->rb[0];
++
++	if (gpu->nr_rings <= 1)
++		return 0;
++
++	/* Turn CP protection off, if the ring is not privileged already */
++	if (!gpu->hw_apriv) {
++		OUT_PKT7(ring, CP_SET_PROTECTED_MODE, 1);
++		OUT_RING(ring, 0);
++	}
++
++	OUT_PKT7(ring, CP_SET_PSEUDO_REG, 6);
++
++	/* privileged and non secure buffer save */
++	OUT_RING(ring, NON_SECURE_SAVE_ADDR);
++	OUT_RING(ring, lower_32_bits(a6xx_gpu->preempt_iova[ring->id]));
++	OUT_RING(ring, upper_32_bits(a6xx_gpu->preempt_iova[ring->id]));
++
++	/* privileged and secure buffer save: no secure contexts, so 0 */
++	OUT_RING(ring, SECURE_SAVE_ADDR);
++	OUT_RING(ring, 0);
++	OUT_RING(ring, 0);
++
++	/* Turn CP protection back on */
++	if (!gpu->hw_apriv) {
++		OUT_PKT7(ring, CP_SET_PROTECTED_MODE, 1);
++		OUT_RING(ring, 1);
++	}
++
++	/* Yield the floor on command completion */
++	OUT_PKT7(ring, CP_CONTEXT_SWITCH_YIELD, 4);
++	OUT_RING(ring, 0x00);
++	OUT_RING(ring, 0x00);
++	OUT_RING(ring, 0x00);
++	/* Generate interrupt on preemption completion */
++	OUT_RING(ring, 0x00);
++
++	a6xx_flush(gpu, ring);
++
++	return a6xx_idle(gpu, ring) ? 0 : -EINVAL;
++}
++
+ static int a6xx_cp_init(struct msm_gpu *gpu)
+ {
+ 	struct msm_ringbuffer *ring = gpu->rb[0];
+@@ -1549,8 +1656,14 @@ static int hw_init(struct msm_gpu *gpu)
+ 	}
+ 
+ 	/* Enable interrupts */
+-	gpu_write(gpu, REG_A6XX_RBBM_INT_0_MASK,
+-		  adreno_is_a7xx(adreno_gpu) ? A7XX_INT_MASK : A6XX_INT_MASK);
++	if (adreno_is_a7xx(adreno_gpu))
++		gpu_write(gpu, REG_A6XX_RBBM_INT_0_MASK, A7XX_INT_MASK);
++	else if (gpu->nr_rings > 1)
++		/* CP_SW signals that a preemption switch completed */
++		gpu_write(gpu, REG_A6XX_RBBM_INT_0_MASK,
++			  A6XX_INT_MASK | A6XX_RBBM_INT_0_MASK_CP_SW);
++	else
++		gpu_write(gpu, REG_A6XX_RBBM_INT_0_MASK, A6XX_INT_MASK);
+ 
+ 	ret = adreno_hw_init(gpu);
+ 	if (ret)
+@@ -1649,7 +1762,10 @@ static int hw_init(struct msm_gpu *gpu)
+ 		return ret;
+ 
+ 	/* Last step - yield the ringbuffer */
+-	a7xx_preempt_start(gpu);
++	if (adreno_is_a7xx(adreno_gpu))
++		a7xx_preempt_start(gpu);
++	else
++		a6xx_preempt_start(gpu);
+ 
+ 	/*
+ 	 * Tell the GMU that we are done touching the GPU and it can start power

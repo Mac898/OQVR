@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 35/97] drm/msm/dsi: Send reads on their own link in
+ synchronized bonded mode
+
+With qcom,sync-dual-dsi, msm_dsi_manager_cmd_xfer() prepares and sends
+writes on both links when DSI1 transfers them and skips DSI0's own
+transfer, and msm_dsi_manager_cmd_xfer_trigger() therefore never
+triggers DSI0 alone and triggers DSI0 together with DSI1. Reads are left
+out of the sync in msm_dsi_manager_cmd_xfer() (need_sync is false), but
+the trigger still follows the write rule:
+
+- a read on DSI0 is never triggered: dsi_cmd_dma_tx() returns the length
+  without waiting, then msm_dsi_host_cmd_rx() parses the cleared readback
+  registers and logs "Invalid response cmd";
+- a read on DSI1 is also committed on DSI0 with DSI1's buffer address,
+  on a host that wasn't prepared for the transfer.
+
+Trigger the maximum-return-size packet and the read itself on the
+reading host only. Writes keep the synchronized trigger. Single-link and
+unsynchronized bonded setups already trigger the reading host alone, so
+nothing changes for them.
+
+On the Oculus Quest 2 (bonded DSC video, DSI0 the master) the panel's DCS
+0x0A read on DSI0 was never sent ("Invalid response cmd", then "power
+mode 0x00"). The vendor driver also sends each panel read on one
+controller at a time (dsi_display_read_status()), never through its
+broadcast path.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/gpu/drm/msm/dsi/dsi_host.c | 26 +++++++++++++++++++-------
+ 1 file changed, 19 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+index 3732b3991..c9e5b3f96 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -1478,7 +1478,14 @@ int dsi_dma_base_get_v2(struct msm_dsi_host *msm_host, uint64_t *dma_base)
+ 	return 0;
+ }
+ 
+-static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
++/*
++ * @own_link: trigger the transfer on this host only. Reads need this: in
++ * synchronized bonded mode the manager triggers writes on both links from DSI1
++ * and none from DSI0, so a read sent on DSI0 would be dropped and one sent on
++ * DSI1 would go out on DSI0 as well.
++ */
++static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len,
++			  bool own_link)
+ {
+ 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+ 	int ret;
+@@ -1495,8 +1502,13 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
+ 
+ 	dsi_wait4video_eng_busy(msm_host);
+ 
+-	triggered = msm_dsi_manager_cmd_xfer_trigger(
++	if (own_link) {
++		msm_dsi_host_cmd_xfer_commit(&msm_host->base, dma_base, len);
++		triggered = true;
++	} else {
++		triggered = msm_dsi_manager_cmd_xfer_trigger(
+ 						msm_host->id, dma_base, len);
++	}
+ 	if (triggered) {
+ 		ret = wait_for_completion_timeout(&msm_host->dma_comp,
+ 					msecs_to_jiffies(200));
+@@ -1562,7 +1574,7 @@ static int dsi_cmd_dma_rx(struct msm_dsi_host *msm_host,
+ }
+ 
+ static int dsi_cmds2buf_tx(struct msm_dsi_host *msm_host,
+-				const struct mipi_dsi_msg *msg)
++				const struct mipi_dsi_msg *msg, bool own_link)
+ {
+ 	int len, ret;
+ 	int bllp_len = msm_host->mode->hdisplay *
+@@ -1591,7 +1603,7 @@ static int dsi_cmds2buf_tx(struct msm_dsi_host *msm_host,
+ 		return -EINVAL;
+ 	}
+ 
+-	ret = dsi_cmd_dma_tx(msm_host, len);
++	ret = dsi_cmd_dma_tx(msm_host, len, own_link);
+ 	if (ret < 0) {
+ 		pr_err("%s: cmd dma tx failed, type=0x%x, data0=0x%x, len=%d, ret=%d\n",
+ 			__func__, msg->type, (*(u8 *)(msg->tx_buf)), len, ret);
+@@ -2262,7 +2274,7 @@ int msm_dsi_host_cmd_tx(struct mipi_dsi_host *host,
+ {
+ 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+ 
+-	return dsi_cmds2buf_tx(msm_host, msg);
++	return dsi_cmds2buf_tx(msm_host, msg, false);
+ }
+ 
+ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
+@@ -2304,7 +2316,7 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
+ 		DBG("rlen=%d pkt_size=%d rx_byte=%d",
+ 			rlen, pkt_size, rx_byte);
+ 
+-		ret = dsi_cmds2buf_tx(msm_host, &max_pkt_size_msg);
++		ret = dsi_cmds2buf_tx(msm_host, &max_pkt_size_msg, true);
+ 		if (ret < 2) {
+ 			pr_err("%s: Set max pkt size failed, %d\n",
+ 				__func__, ret);
+@@ -2321,7 +2333,7 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
+ 			wmb(); /* release cleared status before transfer */
+ 		}
+ 
+-		ret = dsi_cmds2buf_tx(msm_host, msg);
++		ret = dsi_cmds2buf_tx(msm_host, msg, true);
+ 		if (ret < 0) {
+ 			pr_err("%s: Read cmd Tx failed, %d\n", __func__, ret);
+ 			return ret;

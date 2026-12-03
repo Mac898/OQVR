@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 28/97] drm/msm/dsi/phy: Keep the PHY resumed while its PLL
+ clocks are unregistered
+
+Unloading msm hung: mdss_remove() -> of_platform_depopulate() -> PHY0
+unbind -> devres -> clk_unregister() of dsi0_phy_pll_out_dsiclk,
+holding the clk prepare lock, reparents its children pclk0/pclk1_clk_src
+to NULL. They carry CLK_OPS_PARENT_ENABLE (dispcc-sm8250.c:581,595), so
+__clk_set_parent_before() prepares the old parent ->
+clk_pm_runtime_get(PHY) -> rpm_resume of the PHY's MDSS parent. The
+first child's put had let the PHY suspend and queued an async MDSS
+suspend; its mdss_runtime_suspend() was blocked in clk_bulk_unprepare()
+on the prepare lock, and rpm_resume() waited for that suspend: ABBA
+deadlock.
+
+The driver core drops its runtime PM reference on the device before the
+devres release, and devm_pm_runtime_enable() comes before the clocks,
+so runtime PM is still enabled while they are unregistered. At probe
+the same reparenting is safe because __device_attach() holds the parent
+resumed.
+
+Add a devres action after the clock provider that resumes the PHY (it
+runs first on unbind) and one before the PLL init that drops that
+reference (it runs after the clocks are gone). With the PHY active, MDSS
+cannot suspend during the reparenting and clk_pm_runtime_get() does not
+sleep.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/gpu/drm/msm/dsi/phy/dsi_phy.c | 32 ++++++++++++++++++++++++++-
+ drivers/gpu/drm/msm/dsi/phy/dsi_phy.h |  1 +
+ 2 files changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c
+index 5d627df68..3a4716964 100644
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c
+@@ -606,6 +606,30 @@ static int dsi_phy_get_id(struct msm_dsi_phy *phy)
+ 	return -EINVAL;
+ }
+ 
++/*
++ * Unregistering the PLL clocks reparents their dispcc children. For a child
++ * with CLK_OPS_PARENT_ENABLE that prepares the PLL, which resumes this device
++ * (and its MDSS parent) under the clk prepare lock. If MDSS is runtime
++ * suspending right then, its suspend callback waits for the prepare lock while
++ * the resume waits for the suspend to finish. So keep the PHY resumed from
++ * before the clocks are unregistered until after.
++ */
++static void dsi_phy_teardown_rpm_get(void *data)
++{
++	struct msm_dsi_phy *phy = data;
++
++	phy->teardown_rpm_held = !pm_runtime_resume_and_get(&phy->pdev->dev);
++}
++
++static void dsi_phy_teardown_rpm_put(void *data)
++{
++	struct msm_dsi_phy *phy = data;
++
++	if (phy->teardown_rpm_held)
++		pm_runtime_put_sync(&phy->pdev->dev);
++	phy->teardown_rpm_held = false;
++}
++
+ static int dsi_phy_driver_probe(struct platform_device *pdev)
+ {
+ 	struct msm_dsi_phy *phy;
+@@ -691,6 +715,11 @@ static int dsi_phy_driver_probe(struct platform_device *pdev)
+ 	if (ret < 0)
+ 		return dev_err_probe(dev, ret, "Unable to get iface clk\n");
+ 
++	/* devres runs this after the PLL clocks are unregistered */
++	ret = devm_add_action_or_reset(dev, dsi_phy_teardown_rpm_put, phy);
++	if (ret)
++		return ret;
++
+ 	if (phy->cfg->ops.pll_init) {
+ 		ret = phy->cfg->ops.pll_init(phy);
+ 		if (ret)
+@@ -704,7 +733,8 @@ static int dsi_phy_driver_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, ret,
+ 				     "Failed to register clk provider\n");
+ 
+-	return 0;
++	/* and this before them */
++	return devm_add_action(dev, dsi_phy_teardown_rpm_get, phy);
+ }
+ 
+ static const struct dev_pm_ops dsi_phy_pm_ops = {
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.h b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.h
+index e391505fd..7622d6904 100644
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.h
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.h
+@@ -121,6 +121,7 @@ struct msm_dsi_phy {
+ 	struct clk_hw_onecell_data *provided_clocks;
+ 
+ 	bool state_saved;
++	bool teardown_rpm_held;
+ };
+ 
+ /*

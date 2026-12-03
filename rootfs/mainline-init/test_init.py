@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Offline test of the mainline init (init.sh). Never contacts the headset.
 
 Runs the `init` and `bin/busybox` bytes of the built initramfs (aarch64 BusyBox via qemu-user binfmt)

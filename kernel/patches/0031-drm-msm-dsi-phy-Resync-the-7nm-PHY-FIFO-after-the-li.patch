@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 31/97] drm/msm/dsi/phy: Resync the 7nm PHY FIFO after the link
+ clocks are on
+
+On SM8250 the vendor driver toggles the PHY resync (retime) FIFO,
+RBUF_CTRL 0 then 1, on every PHY once the link clocks of all hosts are
+on, and then clears CLK_EN_SEL in CLK_CFG1, which its PLL enable sets for
+the toggle (dsi_post_clkon_cb()). Its PLL enable never turns the FIFO on
+by itself.
+
+msm turns RBUF_CTRL on inside the PLL prepare, for the master and the
+bonded slave PHY at once, before the byte clock branches that feed the
+FIFO are running (the slave host's byte clock only comes on with the
+second host, tens of milliseconds later), and leaves CLK_EN_SEL set. A
+display snapshot on the Oculus Quest 2 shows RBUF_CTRL 1 with CLK_CFG1
+0x30 (master) and 0x34 (slave).
+
+Add a resync_fifo PHY op, implemented for the SM8250 7nm PHY only, and
+call it from msm_dsi_host_power_on() once the host's link clocks are on,
+before the controller is set up, so each PHY's FIFO restarts with its own
+host's byte clock running. The register writes are the vendor ones.
+CLK_CFG1 is updated under the existing pclk_mux_lock, and CLK_EN_SEL is
+left alone in C-PHY mode, as in the vendor driver.
+
+Without the toggle, on the Oculus Quest 2 every lane's HS FIFO both
+overflows and underflows on both hosts from the first video frame, and
+DSI1's video engine stays busy.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/gpu/drm/msm/dsi/dsi.h             |  1 +
+ drivers/gpu/drm/msm/dsi/dsi_host.c        |  3 +++
+ drivers/gpu/drm/msm/dsi/phy/dsi_phy.c     | 12 ++++++++++++
+ drivers/gpu/drm/msm/dsi/phy/dsi_phy.h     |  1 +
+ drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c | 21 +++++++++++++++++++++
+ 5 files changed, 38 insertions(+)
+
+diff --git a/drivers/gpu/drm/msm/dsi/dsi.h b/drivers/gpu/drm/msm/dsi/dsi.h
+index 93c028a12..598ffd517 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi.h
++++ b/drivers/gpu/drm/msm/dsi/dsi.h
+@@ -150,6 +150,7 @@ void msm_dsi_phy_pll_save_state(struct msm_dsi_phy *phy);
+ int msm_dsi_phy_pll_restore_state(struct msm_dsi_phy *phy);
+ void msm_dsi_phy_snapshot(struct msm_disp_state *disp_state, struct msm_dsi_phy *phy);
+ bool msm_dsi_phy_set_continuous_clock(struct msm_dsi_phy *phy, bool enable);
++void msm_dsi_phy_resync_fifo(struct msm_dsi_phy *phy);
+ 
+ #endif /* __DSI_CONNECTOR_H__ */
+ 
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+index 3e9063a25..a07f6284b 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -2558,6 +2558,9 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
+ 		goto fail_disable_reg;
+ 	}
+ 
++	/* The link clocks are on, so resync the PHY's resync FIFO */
++	msm_dsi_phy_resync_fifo(phy);
++
+ 	ret = pinctrl_pm_select_default_state(&msm_host->pdev->dev);
+ 	if (ret) {
+ 		pr_err("%s: failed to set pinctrl default state, %d\n",
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c
+index 3a4716964..37fa952e5 100644
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c
+@@ -850,6 +850,18 @@ bool msm_dsi_phy_set_continuous_clock(struct msm_dsi_phy *phy, bool enable)
+ 	return phy->cfg->ops.set_continuous_clock(phy, enable);
+ }
+ 
++/*
++ * Resync the PHY's resync (retime) FIFO with the link clocks. Call this every
++ * time the host turns its link clocks on.
++ */
++void msm_dsi_phy_resync_fifo(struct msm_dsi_phy *phy)
++{
++	if (!phy || !phy->cfg->ops.resync_fifo)
++		return;
++
++	phy->cfg->ops.resync_fifo(phy);
++}
++
+ void msm_dsi_phy_pll_save_state(struct msm_dsi_phy *phy)
+ {
+ 	if (phy->cfg->ops.save_pll_state) {
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.h b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.h
+index 7622d6904..cc8db7216 100644
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.h
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.h
+@@ -21,6 +21,7 @@ struct msm_dsi_phy_ops {
+ 	void (*save_pll_state)(struct msm_dsi_phy *phy);
+ 	int (*restore_pll_state)(struct msm_dsi_phy *phy);
+ 	bool (*set_continuous_clock)(struct msm_dsi_phy *phy, bool enable);
++	void (*resync_fifo)(struct msm_dsi_phy *phy);
+ 	int (*parse_dt_properties)(struct msm_dsi_phy *phy);
+ };
+ 
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
+index 32f06edd2..6f3086684 100644
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
+@@ -1207,6 +1207,26 @@ static bool dsi_7nm_set_continuous_clock(struct msm_dsi_phy *phy, bool enable)
+ 	return enable;
+ }
+ 
++/*
++ * With the PLL running and the link clocks on, toggle the resync FIFO so it
++ * starts in step with the clocks feeding it, then clear CLK_EN_SEL (set for the
++ * toggle by dsi_pll_enable_global_clk()), as the vendor driver does after each
++ * link clock enable.
++ */
++static void dsi_7nm_phy_resync_fifo(struct msm_dsi_phy *phy)
++{
++	struct dsi_pll_7nm *pll = phy->pll_data;
++	void __iomem *base = phy->base;
++
++	writel(0x00, base + REG_DSI_7nm_PHY_CMN_RBUF_CTRL);
++	wmb(); /* make sure the FIFO is off before it is turned back on */
++	writel(0x01, base + REG_DSI_7nm_PHY_CMN_RBUF_CTRL);
++	wmb(); /* make sure the FIFO is back on before CLK_EN_SEL changes */
++
++	if (!phy->cphy_mode)
++		dsi_pll_cmn_clk_cfg1_update(pll, DSI_7nm_PHY_CMN_CLK_CFG1_CLK_EN_SEL, 0);
++}
++
+ static void dsi_7nm_phy_disable(struct msm_dsi_phy *phy)
+ {
+ 	struct dsi_pll_7nm *pll = phy->pll_data;
+@@ -1285,6 +1305,7 @@ const struct msm_dsi_phy_cfg dsi_phy_7nm_cfgs = {
+ 		.save_pll_state = dsi_7nm_pll_save_state,
+ 		.restore_pll_state = dsi_7nm_pll_restore_state,
+ 		.set_continuous_clock = dsi_7nm_set_continuous_clock,
++		.resync_fifo = dsi_7nm_phy_resync_fifo,
+ 	},
+ 	.min_pll_rate = 600000000UL,
+ #ifdef CONFIG_64BIT

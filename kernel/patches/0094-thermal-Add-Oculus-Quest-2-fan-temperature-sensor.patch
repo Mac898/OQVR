@@ -1,0 +1,318 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 94/97] thermal: Add Oculus Quest 2 fan temperature sensor
+
+The vendor kernel runs the Quest 2 fan from per-sensor thermal zones
+whose temperature is the mean of the last 50 readings taken every
+100 ms (its of-thermal "average-polls"). Mainline has no such
+averaging. Single readings of the CPU sensors under load swing by
+several degrees from one 100 ms poll to the next, so a fan trip on the
+raw zones switches the fan between its levels every 10 to 20 seconds.
+
+Add a sensor that reads a list of thermal zones every sample period
+from a delayed work, keeps the mean of the last readings of each zone
+and reports the highest mean. The fan's trips go on a zone of this
+sensor, and the listed zones keep their passive, hot and critical
+trips on their raw readings.
+
+A listed zone without a good reading for ten sample periods, or
+sampling that has stopped, makes the sensor report at least a
+fail-safe temperature from the device tree. Until the sensor's zone is
+registered nothing lowers the fan, which pwm-fan starts at its highest
+cooling level.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/thermal/Kconfig           |  11 ++
+ drivers/thermal/Makefile          |   1 +
+ drivers/thermal/quest2-fan-temp.c | 248 ++++++++++++++++++++++++++++++
+ 3 files changed, 260 insertions(+)
+ create mode 100644 drivers/thermal/quest2-fan-temp.c
+
+diff --git a/drivers/thermal/Kconfig b/drivers/thermal/Kconfig
+index a09c188b9..ed56950f0 100644
+--- a/drivers/thermal/Kconfig
++++ b/drivers/thermal/Kconfig
+@@ -505,6 +505,17 @@ config KHADAS_MCU_FAN_THERMAL
+ 	  If you say yes here you get support for the FAN controlled
+ 	  by the Microcontroller found on the Khadas VIM boards.
+ 
++config QUEST2_FAN_TEMP
++	tristate "Oculus Quest 2 fan temperature (moving averages of zones)"
++	depends on THERMAL_OF
++	help
++	  A thermal sensor for the fan of the Oculus Quest 2 ("hollywood"):
++	  it reads a list of thermal zones at a fixed period, keeps the mean
++	  of the last readings of each and reports the highest mean, as the
++	  vendor kernel does for its fan zones. The listed zones keep their
++	  own trips on their raw readings. A zone that cannot be read makes
++	  the sensor report a fail-safe temperature from the device tree.
++
+ config LOONGSON2_THERMAL
+ 	tristate "Loongson-2 SoC series thermal driver"
+ 	depends on LOONGARCH || COMPILE_TEST
+diff --git a/drivers/thermal/Makefile b/drivers/thermal/Makefile
+index d7718978d..871f16d8f 100644
+--- a/drivers/thermal/Makefile
++++ b/drivers/thermal/Makefile
+@@ -67,4 +67,5 @@ obj-$(CONFIG_AMLOGIC_THERMAL)     += amlogic_thermal.o
+ obj-$(CONFIG_SPRD_THERMAL)	+= sprd_thermal.o
+ obj-$(CONFIG_KHADAS_MCU_FAN_THERMAL)	+= khadas_mcu_fan.o
+ obj-$(CONFIG_LOONGSON2_THERMAL)	+= loongson2_thermal.o
++obj-$(CONFIG_QUEST2_FAN_TEMP)	+= quest2-fan-temp.o
+ obj-$(CONFIG_THERMAL_CORE_TESTING)	+= testing/
+diff --git a/drivers/thermal/quest2-fan-temp.c b/drivers/thermal/quest2-fan-temp.c
+new file mode 100644
+index 000000000..07323a131
+--- /dev/null
++++ b/drivers/thermal/quest2-fan-temp.c
+@@ -0,0 +1,248 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Fan temperature of the Oculus Quest 2 ("hollywood"): the highest of the
++ * moving averages of a list of thermal zones, reported as a sensor of its own.
++ *
++ * The vendor kernel runs the fan from per-sensor thermal zones whose
++ * temperature is the mean of the last 50 readings taken every 100 ms. Single
++ * readings of the CPU sensors under load swing by several degrees from one
++ * poll to the next, so a fan trip on the raw zones switches the fan between
++ * its levels every few seconds. This sensor reads each listed zone every
++ * sample period, keeps the mean of its last readings and reports the highest
++ * mean. The fan's trips sit on a zone of this sensor; the listed zones keep
++ * their own trips on their raw readings.
++ *
++ * Fail-safe: a listed zone without a successful reading for
++ * FAN_TEMP_STALE_PERIODS sample periods, or sampling that has stopped, makes
++ * the sensor report at least the fail-safe temperature, so that the fan trips
++ * fire. Until the sensor is registered nothing lowers the fan, which pwm-fan
++ * starts at its highest cooling level.
++ *
++ * The listed zones are looked up once by name and must not go away: on this
++ * board they are the built-in tsens zones.
++ */
++
++#include <linux/device.h>
++#include <linux/jiffies.h>
++#include <linux/limits.h>
++#include <linux/math64.h>
++#include <linux/minmax.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/thermal.h>
++#include <linux/workqueue.h>
++
++#define FAN_TEMP_MAX_ZONES		32
++#define FAN_TEMP_MIN_PERIOD_MS		10
++#define FAN_TEMP_MAX_PERIOD_MS		1000
++#define FAN_TEMP_MAX_SAMPLES		100
++#define FAN_TEMP_STALE_PERIODS		10
++
++struct fan_temp_src {
++	struct thermal_zone_device *tz;
++	int *hist;			/* the last readings, a ring */
++	unsigned int count;		/* readings in the ring */
++	unsigned int next;		/* slot of the next reading */
++	s64 sum;			/* sum of the readings in the ring */
++	unsigned long last_ok;		/* jiffies of the last good reading */
++};
++
++struct fan_temp {
++	struct device *dev;
++	struct delayed_work work;
++	struct mutex lock;		/* temp, updated */
++	struct fan_temp_src *src;
++	unsigned int nsrc;
++	unsigned int nsamples;
++	unsigned long period;		/* jiffies */
++	int failsafe;			/* millicelsius */
++	int temp;			/* highest mean, millicelsius */
++	unsigned long updated;		/* jiffies of the last pass */
++};
++
++static bool fan_temp_stale(const struct fan_temp *ft, unsigned long last,
++			   unsigned long now)
++{
++	return time_after(now, last + FAN_TEMP_STALE_PERIODS * ft->period);
++}
++
++/* One reading of every listed zone; returns the value to report */
++static int fan_temp_pass(struct fan_temp *ft)
++{
++	unsigned long now = jiffies;
++	bool stale = false;
++	int hottest = INT_MIN;
++	unsigned int i;
++
++	for (i = 0; i < ft->nsrc; i++) {
++		struct fan_temp_src *s = &ft->src[i];
++		int t;
++
++		if (!thermal_zone_get_temp(s->tz, &t)) {
++			if (s->count == ft->nsamples)
++				s->sum -= s->hist[s->next];
++			else
++				s->count++;
++			s->hist[s->next] = t;
++			s->sum += t;
++			s->next = (s->next + 1) % ft->nsamples;
++			s->last_ok = now;
++		}
++
++		if (!s->count || fan_temp_stale(ft, s->last_ok, now))
++			stale = true;
++		else
++			hottest = max_t(int, hottest, div_s64(s->sum, s->count));
++	}
++
++	return stale ? max_t(int, hottest, ft->failsafe) : hottest;
++}
++
++static void fan_temp_work(struct work_struct *work)
++{
++	struct fan_temp *ft = container_of(to_delayed_work(work),
++					   struct fan_temp, work);
++	int temp = fan_temp_pass(ft);
++
++	mutex_lock(&ft->lock);
++	ft->temp = temp;
++	ft->updated = jiffies;
++	mutex_unlock(&ft->lock);
++
++	queue_delayed_work(system_freezable_power_efficient_wq, &ft->work,
++			   ft->period);
++}
++
++static int fan_temp_get_temp(struct thermal_zone_device *tz, int *temp)
++{
++	struct fan_temp *ft = thermal_zone_device_priv(tz);
++	unsigned long updated;
++	int t;
++
++	mutex_lock(&ft->lock);
++	t = ft->temp;
++	updated = ft->updated;
++	mutex_unlock(&ft->lock);
++
++	if (fan_temp_stale(ft, updated, jiffies))
++		t = max(t, ft->failsafe);
++
++	*temp = t;
++	return 0;
++}
++
++static const struct thermal_zone_device_ops fan_temp_ops = {
++	.get_temp = fan_temp_get_temp,
++};
++
++static void fan_temp_stop(void *data)
++{
++	struct fan_temp *ft = data;
++
++	cancel_delayed_work_sync(&ft->work);
++}
++
++static int fan_temp_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *np = dev->of_node;
++	struct thermal_zone_device *tzd;
++	struct fan_temp *ft;
++	u32 period_ms, nsamples, failsafe;
++	int n, i, ret, first;
++
++	ft = devm_kzalloc(dev, sizeof(*ft), GFP_KERNEL);
++	if (!ft)
++		return -ENOMEM;
++	ft->dev = dev;
++
++	if (of_property_read_u32(np, "oculus,sample-period-ms", &period_ms) ||
++	    period_ms < FAN_TEMP_MIN_PERIOD_MS ||
++	    period_ms > FAN_TEMP_MAX_PERIOD_MS)
++		return dev_err_probe(dev, -EINVAL, "bad oculus,sample-period-ms\n");
++	if (of_property_read_u32(np, "oculus,average-samples", &nsamples) ||
++	    !nsamples || nsamples > FAN_TEMP_MAX_SAMPLES)
++		return dev_err_probe(dev, -EINVAL, "bad oculus,average-samples\n");
++	if (of_property_read_u32(np, "oculus,failsafe-millicelsius", &failsafe) ||
++	    failsafe > INT_MAX)
++		return dev_err_probe(dev, -EINVAL, "bad oculus,failsafe-millicelsius\n");
++
++	n = of_property_count_strings(np, "oculus,thermal-zones");
++	if (n < 1 || n > FAN_TEMP_MAX_ZONES)
++		return dev_err_probe(dev, -EINVAL, "bad oculus,thermal-zones\n");
++
++	ft->period = max(msecs_to_jiffies(period_ms), 1UL);
++	ft->nsamples = nsamples;
++	ft->failsafe = failsafe;
++	ft->nsrc = n;
++	ft->src = devm_kcalloc(dev, n, sizeof(*ft->src), GFP_KERNEL);
++	if (!ft->src)
++		return -ENOMEM;
++
++	for (i = 0; i < n; i++) {
++		struct fan_temp_src *s = &ft->src[i];
++		const char *name;
++
++		ret = of_property_read_string_index(np, "oculus,thermal-zones",
++						    i, &name);
++		if (ret)
++			return dev_err_probe(dev, ret, "oculus,thermal-zones[%d]\n", i);
++
++		s->tz = thermal_zone_get_zone_by_name(name);
++		if (PTR_ERR_OR_ZERO(s->tz) == -ENODEV)
++			return dev_err_probe(dev, -EPROBE_DEFER,
++					     "thermal zone %s not registered yet\n", name);
++		if (IS_ERR(s->tz))
++			return dev_err_probe(dev, PTR_ERR(s->tz),
++					     "thermal zone %s\n", name);
++
++		s->hist = devm_kcalloc(dev, nsamples, sizeof(*s->hist), GFP_KERNEL);
++		if (!s->hist)
++			return -ENOMEM;
++	}
++
++	mutex_init(&ft->lock);
++	INIT_DELAYED_WORK(&ft->work, fan_temp_work);
++
++	/* A first reading before the zone exists, so it starts from real values */
++	first = fan_temp_pass(ft);
++	ft->temp = first;
++	ft->updated = jiffies;
++
++	ret = devm_add_action_or_reset(dev, fan_temp_stop, ft);
++	if (ret)
++		return ret;
++	queue_delayed_work(system_freezable_power_efficient_wq, &ft->work,
++			   ft->period);
++
++	tzd = devm_thermal_of_zone_register(dev, 0, ft, &fan_temp_ops);
++	if (IS_ERR(tzd))
++		return dev_err_probe(dev, PTR_ERR(tzd), "thermal zone\n");
++
++	dev_info(dev, "%u zones, mean of %u readings every %u ms, fail-safe %d mC, now %d mC\n",
++		 ft->nsrc, ft->nsamples, period_ms, ft->failsafe, first);
++
++	return 0;
++}
++
++static const struct of_device_id fan_temp_of_match[] = {
++	{ .compatible = "oculus,hollywood-fan-temp" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, fan_temp_of_match);
++
++static struct platform_driver fan_temp_driver = {
++	.probe = fan_temp_probe,
++	.driver = {
++		.name = "quest2-fan-temp",
++		.of_match_table = fan_temp_of_match,
++	},
++};
++module_platform_driver(fan_temp_driver);
++
++MODULE_DESCRIPTION("Oculus Quest 2 fan temperature: moving averages of thermal zones");
++MODULE_LICENSE("GPL");

@@ -1,0 +1,527 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 18:23:40 +1100
+Subject: [PATCH 14/97] misc: quest2-syncboss: Allow the controller haptic
+ write behind a switch
+
+Let userspace set a controller's haptic motor amplitude: SET_DATA item
+0x8f through the register relay, register 0x97, exactly one byte. The
+write is refused with -EPERM unless the module parameter
+oqvr_ctrl_haptics is set at load time.
+
+With the switch on, each write also passes a drive time cap per
+controller. Drive time counts from a non-zero write to the next write,
+at most 2 s, when the controller stops the motor by itself. Time without
+drive pays it back. At 10 s of unpaid drive time, non-zero writes are
+refused with -EDQUOT until the count is back to 0, and the driver sends
+that controller one stop (amplitude 0) of its own, through the same
+queue as a user write and only while the link to the MCU is up. A write
+of 0 is never refused. Four controllers are tracked at once; a write for
+a fifth while all four are driving or owe drive time gets -ENOSPC.
+
+Writes are counted and logged rate-limited, with a summary at stream
+stop.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/Kconfig                 |   5 +
+ drivers/misc/quest2-syncboss-proto.h | 227 ++++++++++++++++++++++++++-
+ drivers/misc/quest2-syncboss.c       | 112 ++++++++++++-
+ 3 files changed, 338 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 37b6bd243..8c4b3ffd6 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -661,6 +661,11 @@ config QUEST2_SYNCBOSS
+ 	  shutdown the driver stops any started cameras and sends SHUTDOWN.
+ 	  There is no MCU firmware programming path.
+ 
++	  The controller haptic amplitude write is refused unless the module
++	  parameter oqvr_ctrl_haptics is set. With it set, each write also
++	  passes a per-controller drive time cap, and when the cap refuses a
++	  write the driver sends that controller one stop.
++
+ 	  With the panel TE line as the "nsync" interrupt (input only), the
+ 	  record headers carry the MCU clock's offset to CLOCK_MONOTONIC.
+ 
+diff --git a/drivers/misc/quest2-syncboss-proto.h b/drivers/misc/quest2-syncboss-proto.h
+index aae804234..edb7f1823 100644
+--- a/drivers/misc/quest2-syncboss-proto.h
++++ b/drivers/misc/quest2-syncboss-proto.h
+@@ -11,6 +11,7 @@
+ #include <linux/array_size.h>
+ #include <linux/errno.h>
+ #include <linux/math.h>
++#include <linux/minmax.h>
+ #include <linux/string.h>
+ #include <linux/types.h>
+ #include <linux/unaligned.h>
+@@ -63,12 +64,13 @@ enum sb_cmd_kind {
+ 	SB_CMD_NICE_SLOTS,	/* 03 seq len ef <n x 17-byte slot record> */
+ 	SB_CMD_NICE_COMMIT,	/* 03 seq 01 64 */
+ 	SB_CMD_WL_LED_CONFIG,	/* 03 seq 21 8f <relay header, reg 28> <12 bytes> */
++	SB_CMD_WL_HAPTIC,	/* 03 seq 16 8f <relay header, reg 97> <amplitude> */
+ 	/* driver-internal only */
+ 	SB_CMD_SHUTDOWN,
+ 	SB_CMD_DRV_CAM_STOP,
+ };
+ 
+-#define SB_CMD_USER_LAST	SB_CMD_WL_LED_CONFIG
++#define SB_CMD_USER_LAST	SB_CMD_WL_HAPTIC
+ 
+ /* Packet types (byte 0 of a packet) */
+ #define SB_PKT_GET_DATA		0x02	/* data[0] selects the item; reply type = item */
+@@ -107,8 +109,8 @@ enum sb_cmd_kind {
+  * connected-device list (GET_DATA 0x7e), beacon start with the default argument
+  * 0, beacon stop, and through the register relay (item 0x8f) the info registers
+  * in sb_wl_read_regs[], the data-ready write (register 0x09 = 0) that follows
+- * them, chunked calibration reads (register 0x2b) and the LED config write
+- * (register 0x28).
++ * them, chunked calibration reads (register 0x2b), the LED config write
++ * (register 0x28) and the haptic amplitude write (register 0x97).
+  *
+  * Relay header, 20 bytes after the item byte: le64 controller id (not 0, which
+  * means every controller), 8 zero bytes, le16 timeout 0x960, a zero byte, the
+@@ -151,6 +153,17 @@ enum sb_cmd_kind {
+ #define SB_WL_LED_ON_MIN_US	1
+ #define SB_WL_LED_ON_MAX_US	35
+ 
++/*
++ * Controller haptics: register 0x97, one byte of motor amplitude, 0 = off.
++ * The controller stops the motor by itself 2 s after the last write. Write
++ * only, exactly one byte, through relay item 0x8f with a reply, never the
++ * no-reply item 0xe2. The driver also caps the drive time (struct
++ * sb_haptic_cap).
++ */
++#define SB_WL_REG_HAPTIC	0x97
++#define SB_WL_HAPTIC_LEN	1
++#define SB_WL_HAPTIC_PKT_LEN	(4 + SB_WL_RELAY_HDR_LEN + SB_WL_HAPTIC_LEN)
++
+ /*
+  * Controller registers userspace may read: descriptors, versions, sensor info
+  */
+@@ -437,6 +450,9 @@ static inline bool sb_wl_led_ok(const u8 *p)
+  *   register 0x09 and the data byte 0;
+  * - controller LED config: SET_DATA, seq 1..253, item 0x8f, a relay header
+  *   for register 0x28 and 12 bytes that pass sb_wl_led_ok();
++ * - controller haptic amplitude: SET_DATA, seq 1..253, item 0x8f, a relay
++ *   header for register 0x97 and exactly one byte (any value; the driver
++ *   applies its switch and the drive cap);
+  * - camera slot schedule: SET_DATA, seq 1..253, item 0xef and records that
+  *   pass sb_nice_slots_ok(); its commit: SET_DATA, item 0x64, no data;
+  * - prox config version: SET_DATA, seq 1..253, item 0xd4, the byte 1;
+@@ -528,6 +544,10 @@ static inline int __sb_cmd_check(const u8 *buf, size_t len, u32 *cam_mask,
+ 			    reg == SB_WL_REG_LED &&
+ 			    sb_wl_led_ok(buf + 4 + SB_WL_RELAY_HDR_LEN))
+ 				return SB_CMD_WL_LED_CONFIG;
++			if (n == SB_WL_RELAY_HDR_LEN + SB_WL_HAPTIC_LEN &&
++			    sb_wl_relay_hdr_ok(buf + 4, &reg) &&
++			    reg == SB_WL_REG_HAPTIC)
++				return SB_CMD_WL_HAPTIC;
+ 			return SB_CMD_NONE;
+ 		}
+ 		if (buf[3] == SB_SD_NICE_SLOTS)
+@@ -616,6 +636,207 @@ static inline void sb_nice_gate_update(struct sb_nice_gate *g, int kind,
+ 	g->staged = sent && kind == SB_CMD_NICE_SLOTS;
+ }
+ 
++/*
++ * Drive time cap for the controller haptics, per controller. A host that
++ * keeps refreshing a non-zero amplitude keeps the motor running, and drains
++ * the controller's battery, for as long as it does so.
++ *
++ * The driver counts each controller's drive time: from an accepted non-zero
++ * write to the next accepted write for that controller, at most
++ * SB_HAPTIC_IDLE_STOP_MS (when the controller stops by itself). Time without
++ * drive pays the count back one for one. Once the count reaches
++ * SB_HAPTIC_CAP_MS, non-zero writes are refused until it is back to 0, and
++ * the driver sends that controller one stop (sb_haptic_cap_stop()). A write
++ * of 0 is never refused.
++ *
++ * So no burst lasts longer than SB_HAPTIC_CAP_MS + SB_HAPTIC_IDLE_STOP_MS,
++ * the motor runs at most about half of any long stretch, and a sender that
++ * drives at most half the time is never limited. A stop the controller
++ * misses still counts as a stop; its own stop limits that error to
++ * SB_HAPTIC_IDLE_STOP_MS. Times are in ms on a clock that doesn't go
++ * backwards.
++ */
++#define SB_HAPTIC_CAP_MS	10000
++#define SB_HAPTIC_IDLE_STOP_MS	2000
++#define SB_HAPTIC_SLOTS		4	/* controllers tracked at once */
++
++struct sb_haptic_slot {
++	u64 id;			/* controller id; 0 = free */
++	s64 t_ms;		/* time the count was last brought up to date */
++	s64 on_ms;		/* time of the last accepted non-zero write */
++	s64 count_ms;		/* drive time not yet paid back */
++	bool on;		/* the last accepted write was not 0 */
++	bool capped;		/* reached the cap, not yet back to 0 */
++	bool stop_queued;	/* the driver's stop for this cap hit is queued */
++};
++
++struct sb_haptic_cap {
++	struct sb_haptic_slot slot[SB_HAPTIC_SLOTS];
++};
++
++/* Bring @s up to @now: add the drive time since the last update, then the pay-back */
++static inline void sb_haptic_advance(struct sb_haptic_slot *s, s64 now)
++{
++	s64 dt = now - s->t_ms, drive = 0;
++
++	if (dt <= 0)
++		return;
++	if (s->on) {
++		s64 end = s->on_ms + SB_HAPTIC_IDLE_STOP_MS;
++
++		drive = clamp_t(s64, end - s->t_ms, 0, dt);
++		if (now >= end)
++			s->on = false;	/* the controller has stopped by itself */
++	}
++	s->count_ms = max_t(s64, s->count_ms + drive - (dt - drive), 0);
++	if (s->count_ms == 0) {
++		s->capped = false;
++		s->stop_queued = false;
++	}
++	s->t_ms = now;
++}
++
++/* The slot of controller @id, brought up to @now; NULL if it has none */
++static inline struct sb_haptic_slot *sb_haptic_find(struct sb_haptic_cap *c,
++						    u64 id, s64 now)
++{
++	int i;
++
++	if (!id)
++		return NULL;
++	for (i = 0; i < SB_HAPTIC_SLOTS; i++) {
++		if (c->slot[i].id != id)
++			continue;
++		sb_haptic_advance(&c->slot[i], now);
++		return &c->slot[i];
++	}
++	return NULL;
++}
++
++/*
++ * May a write of @amp to controller @id (not 0) be sent at @now? 0 if it
++ * may, -EDQUOT if the controller has reached the drive cap, -ENOSPC if
++ * every slot tracks another controller that may still be driven or owes
++ * drive time. A write of 0 is always allowed.
++ */
++static inline int sb_haptic_check(struct sb_haptic_cap *c, u64 id, u8 amp,
++				  s64 now)
++{
++	struct sb_haptic_slot *s = sb_haptic_find(c, id, now);
++	int i;
++
++	if (!amp)
++		return 0;
++	if (!id)
++		return -EINVAL;	/* every controller: never passes the check */
++	if (s) {
++		if (s->count_ms >= SB_HAPTIC_CAP_MS)
++			s->capped = true;
++		return s->capped ? -EDQUOT : 0;
++	}
++	for (i = 0; i < SB_HAPTIC_SLOTS; i++) {
++		s = &c->slot[i];
++		if (s->id)
++			sb_haptic_advance(s, now);
++		if (!s->id || (!s->on && !s->count_ms))
++			return 0;
++	}
++	return -ENOSPC;
++}
++
++/*
++ * Record a write of @amp to controller @id at @now that sb_haptic_check()
++ * allowed and that was queued for the MCU.
++ */
++static inline void sb_haptic_sent(struct sb_haptic_cap *c, u64 id, u8 amp,
++				  s64 now)
++{
++	struct sb_haptic_slot *s = sb_haptic_find(c, id, now);
++	int i;
++
++	if (!s) {
++		if (!amp || !id)
++			return;	/* a stop for an untracked controller */
++		for (i = 0; i < SB_HAPTIC_SLOTS && !s; i++) {
++			struct sb_haptic_slot *f = &c->slot[i];
++
++			if (f->id)
++				sb_haptic_advance(f, now);
++			if (!f->id || (!f->on && !f->count_ms))
++				s = f;
++		}
++		if (!s)
++			return;	/* not reached: sb_haptic_check() found one */
++		memset(s, 0, sizeof(*s));
++		s->id = id;
++		s->t_ms = now;
++	}
++	s->on = amp != 0;
++	if (s->on)
++		s->on_ms = now;
++}
++
++/* The haptic write @pkt (checked as SB_CMD_WL_HAPTIC): controller id and amplitude */
++static inline void sb_haptic_parse(const u8 *pkt, u64 *id, u8 *amp)
++{
++	*id = get_unaligned_le64(pkt + 4);
++	*amp = pkt[4 + SB_WL_RELAY_HDR_LEN];
++}
++
++/*
++ * The driver's own stop at a cap hit. sb_haptic_check() refused the haptic
++ * write @pkt of @len bytes (checked as SB_CMD_WL_HAPTIC) with @err. Is a stop
++ * to that controller due? Only for a non-zero write refused at the cap
++ * (-EDQUOT), with the switch on (@enabled) and the link to the MCU up
++ * (@link_up), and only once per cap hit.
++ *
++ * If due, builds the stop in @stop and returns true. The stop is @pkt with
++ * amplitude 0 (same sequence id, controller id and relay header), which
++ * sb_cmd_check() accepts as SB_CMD_WL_HAPTIC. The caller queues it like a
++ * user write and, once queued, records it with sb_haptic_sent() and
++ * sb_haptic_stop_queued(). If it can't be queued, nothing changes and the
++ * next refused write of the same cap hit may try again.
++ */
++static inline bool sb_haptic_cap_stop(const struct sb_haptic_cap *c,
++				      const u8 *pkt, size_t len, int err,
++				      bool enabled, bool link_up, u8 *stop)
++{
++	u64 id;
++	u32 m;
++	u8 amp;
++	int i;
++
++	if (!enabled || !link_up || err != -EDQUOT ||
++	    len != SB_WL_HAPTIC_PKT_LEN ||
++	    sb_cmd_check(pkt, len, &m) != SB_CMD_WL_HAPTIC)
++		return false;
++	sb_haptic_parse(pkt, &id, &amp);
++	if (!amp || !id)
++		return false;
++	for (i = 0; i < SB_HAPTIC_SLOTS; i++) {
++		const struct sb_haptic_slot *s = &c->slot[i];
++
++		if (s->id != id)
++			continue;
++		if (!s->capped || s->stop_queued)
++			return false;
++		memcpy(stop, pkt, len);
++		stop[4 + SB_WL_RELAY_HDR_LEN] = 0;
++		return sb_cmd_check(stop, len, &m) == SB_CMD_WL_HAPTIC;
++	}
++	return false;
++}
++
++/* The driver's stop for controller @id's cap hit has been queued */
++static inline void sb_haptic_stop_queued(struct sb_haptic_cap *c, u64 id)
++{
++	int i;
++
++	for (i = 0; id && i < SB_HAPTIC_SLOTS; i++)
++		if (c->slot[i].id == id)
++			c->slot[i].stop_queued = true;
++}
++
+ /* The driver's camera stop for @mask, seq SB_DRV_SEQ. Returns its length. */
+ static inline size_t sb_build_cam_stop(u8 *pkt, u32 mask)
+ {
+diff --git a/drivers/misc/quest2-syncboss.c b/drivers/misc/quest2-syncboss.c
+index 302893f1b..619fddf9d 100644
+--- a/drivers/misc/quest2-syncboss.c
++++ b/drivers/misc/quest2-syncboss.c
+@@ -22,10 +22,13 @@
+  * - on the controller link: the mode and device list reads, beacon start and
+  *   stop, info register and calibration blob reads, the data-ready write and a
+  *   bounded LED config write;
++ * - the controller haptic amplitude write, only with oqvr_ctrl_haptics=1 and
++ *   under a per-controller drive time cap;
+  * - for the proximity sensor: config version, calibration thresholds, enable
+  *   and disable.
+- * On its own the driver only sends the empty polling frame and, on last close
+- * or shutdown, a camera stop for any started cameras, then SHUTDOWN.
++ * On its own the driver only sends the empty polling frame, one haptic stop
++ * when the drive cap refuses a write, and on last close or shutdown a camera
++ * stop for any started cameras, then SHUTDOWN.
+  *
+  * If the DT has an "nsync" interrupt (the panel TE line, input only), every
+  * record header carries the offset from the MCU clock to CLOCK_MONOTONIC, as in
+@@ -39,6 +42,7 @@
+ #include <linux/interrupt.h>
+ #include <linux/kfifo.h>
+ #include <linux/kthread.h>
++#include <linux/ktime.h>
+ #include <linux/miscdevice.h>
+ #include <linux/module.h>
+ #include <linux/mod_devicetable.h>
+@@ -83,6 +87,15 @@ module_param_named(oqvr_hmd_identity_dma, identity_dma, bool, 0444);
+ MODULE_PARM_DESC(oqvr_hmd_identity_dma,
+ 		 "QUP2 SE-DMA stream is IOMMU-attached or identity-mapped (default 0)");
+ 
++/*
++ * The controller haptic write (register 0x97) is refused unless this is set
++ * at load time; with it, every write also passes the drive cap.
++ */
++static bool controller_haptics;
++module_param_named(oqvr_ctrl_haptics, controller_haptics, bool, 0444);
++MODULE_PARM_DESC(oqvr_ctrl_haptics,
++		 "Allow the controller haptic amplitude write, with the drive cap (default 0)");
++
+ static const char * const sb_supply_names[] = {
+ 	"vdd",	/* pm8150 S4 1.8 V */
+ 	"imu",	/* pm8150l L7 3.0 V */
+@@ -140,6 +153,8 @@ struct sb_dev {
+ 
+ 	u32 cam_started;		/* cameras a sent camera start left on */
+ 	struct sb_nice_gate nice;	/* slot schedule order: thread writes */
++	struct mutex haptic_lock;	/* haptic cap check and queue */
++	struct sb_haptic_cap haptic;	/* kept across streams */
+ 	atomic_t drv_reply;		/* status reply to SB_DRV_SEQ received */
+ 	u32 drv_status;
+ 
+@@ -167,6 +182,7 @@ struct sb_dev {
+ 	struct {
+ 		u64 trans, bad_magic, bad_csum, busy, spi_err, overflow;
+ 		u64 cmds_sent;
++		u64 haptic_sent, haptic_capped, haptic_stops;
+ 		u64 nsync_edges, nsync_frames;
+ 	} st;
+ 
+@@ -428,6 +444,14 @@ static void sb_cmd_sent(struct sb_dev *sb, int kind, const u8 *pkt, size_t len,
+ 	WRITE_ONCE(sb->cam_started, started);
+ 	sb_nice_gate_update(&sb->nice, kind, true);
+ 
++	if (kind == SB_CMD_WL_HAPTIC) {
++		/* frequent while a vibration plays: counted, logged rate-limited */
++		sb->st.haptic_sent++;
++		dev_info_ratelimited(sb->dev, "sent haptic write controller %016llx amplitude %u\n",
++				     get_unaligned_le64(pkt + 4),
++				     pkt[4 + SB_WL_RELAY_HDR_LEN]);
++		return;
++	}
+ 	dev_info(sb->dev, "sent command %*ph%s\n", (int)min_t(size_t, len, 16),
+ 		 pkt, len > 16 ? " ..." : "");
+ 	if (kind >= SB_CMD_CAM_INIT && kind <= SB_CMD_CAM_STOP)
+@@ -481,6 +505,7 @@ static int sb_thread(void *data)
+ 		 */
+ 		if (cmd && cmd <= SB_CMD_USER_LAST &&
+ 		    (sb_cmd_check(pkt, plen, &m) != cmd ||
++		     (cmd == SB_CMD_WL_HAPTIC && !controller_haptics) ||
+ 		     !sb_nice_gate_ok(&sb->nice, cmd) ||
+ 		     (cmd == SB_CMD_CAM_FRAME_CONFIG &&
+ 		      (m & ~READ_ONCE(sb->cam_started))))) {
+@@ -764,6 +789,10 @@ static void sb_stream_stop(struct sb_dev *sb)
+ 		 sb->st.trans, sb->st.busy, sb->st.bad_magic, sb->st.bad_csum,
+ 		 sb->st.spi_err, sb->st.overflow, sb->st.cmds_sent,
+ 		 sb->cam_started, sb->stream_failed ? " (failed)" : "");
++	if (sb->st.haptic_sent || sb->st.haptic_capped)
++		dev_info(sb->dev, "haptics: %llu writes sent, %llu refused by the drive cap, %llu stops queued by the driver\n",
++			 sb->st.haptic_sent, sb->st.haptic_capped,
++			 sb->st.haptic_stops);
+ 	if (sb->nsync_irq)
+ 		dev_info(sb->dev, "nsync: %llu TE edges, %llu display frames, time offset status %u (%lld us)%s\n",
+ 			 sb->st.nsync_edges, sb->st.nsync_frames,
+@@ -813,6 +842,79 @@ static int sb_main_release(struct inode *inode, struct file *f)
+ 	return 0;
+ }
+ 
++/*
++ * The drive cap refused a write to controller @id: queue the driver's own
++ * stop @stop (built by sb_haptic_cap_stop()) once, like a user write, so the
++ * controller stops now rather than by itself within 2 s. No retry here: if
++ * the command slot is busy or the stream is stopping, nothing changes and
++ * the controller's own stop remains.
++ */
++static void sb_haptic_send_stop(struct sb_dev *sb, const u8 *stop, size_t len,
++				u64 id, s64 now)
++{
++	int ret;
++
++	lockdep_assert_held(&sb->haptic_lock);
++	ret = sb_queue_cmd(sb, SB_CMD_WL_HAPTIC, stop, len, 0, false);
++	if (ret) {
++		dev_warn_ratelimited(sb->dev, "controller %016llx reached the drive cap: stop not queued (%d), it stops by itself within 2 s\n",
++				     id, ret);
++		return;
++	}
++	sb_haptic_sent(&sb->haptic, id, 0, now);
++	sb_haptic_stop_queued(&sb->haptic, id);
++	sb->st.haptic_stops++;
++	dev_info(sb->dev, "controller %016llx reached the drive cap: stop queued\n",
++		 id);
++}
++
++/* The stream to the MCU runs and has not failed */
++static bool sb_link_up(struct sb_dev *sb)
++{
++	return READ_ONCE(sb->streaming) && !READ_ONCE(sb->stream_failed);
++}
++
++/*
++ * Queue a checked haptic write if the switch is on and the drive cap allows
++ * it, and account for it. -EPERM with the switch off, -EDQUOT at the cap,
++ * -ENOSPC with no slot free for a new controller. At the cap the driver
++ * also queues one stop to that controller per cap hit.
++ */
++static int sb_haptic_queue(struct sb_dev *sb, const u8 *pkt, size_t len)
++{
++	s64 now = ktime_to_ms(ktime_get_boottime());
++	u8 stop[SB_WL_HAPTIC_PKT_LEN];
++	u64 id;
++	u8 amp;
++	int ret;
++
++	if (!controller_haptics) {
++		dev_warn_ratelimited(sb->dev, "refused haptic write from %s: oqvr_ctrl_haptics is off\n",
++				     current->comm);
++		return -EPERM;
++	}
++	sb_haptic_parse(pkt, &id, &amp);
++
++	mutex_lock(&sb->haptic_lock);
++	ret = sb_haptic_check(&sb->haptic, id, amp, now);
++	if (!ret) {
++		ret = sb_queue_cmd(sb, SB_CMD_WL_HAPTIC, pkt, len, 0, false);
++		if (!ret)
++			sb_haptic_sent(&sb->haptic, id, amp, now);
++	} else {
++		sb->st.haptic_capped++;
++		dev_warn_ratelimited(sb->dev, "refused haptic write to controller %016llx from %s: %s\n",
++				     id, current->comm, ret == -EDQUOT ?
++				     "drive cap reached, it must rest first" :
++				     "no free slot for another controller");
++		if (sb_haptic_cap_stop(&sb->haptic, pkt, len, ret,
++				       controller_haptics, sb_link_up(sb), stop))
++			sb_haptic_send_stop(sb, stop, len, id, now);
++	}
++	mutex_unlock(&sb->haptic_lock);
++	return ret;
++}
++
+ /*
+  * The only userspace -> MCU path. Exactly one allowed packet per call, as
+  * sb_cmd_check() defines it, anything else gets -EPERM. Only the checked kernel
+@@ -861,7 +963,10 @@ static ssize_t sb_main_write(struct file *f, const char __user *ubuf,
+ 	/* The caller has syncboss0 open, so the stream normally runs */
+ 	if (READ_ONCE(sb->stream_failed) || !READ_ONCE(sb->streaming))
+ 		return -EIO;
+-	ret = sb_queue_cmd(sb, cmd, buf, count, mask, false);
++	if (cmd == SB_CMD_WL_HAPTIC)
++		ret = sb_haptic_queue(sb, buf, count);
++	else
++		ret = sb_queue_cmd(sb, cmd, buf, count, mask, false);
+ 	if (ret)
+ 		return ret;
+ 	return count;
+@@ -1027,6 +1132,7 @@ static int sb_probe(struct spi_device *spi)
+ 	sb->spi = spi;
+ 	sb->dev = dev;
+ 	mutex_init(&sb->state_lock);
++	mutex_init(&sb->haptic_lock);
+ 	spin_lock_init(&sb->cmd_lock);
+ 	init_waitqueue_head(&sb->thread_wq);
+ 	init_waitqueue_head(&sb->read_wq);

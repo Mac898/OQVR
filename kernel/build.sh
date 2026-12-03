@@ -37,9 +37,14 @@ Source (exactly one):
 Options:
   --out DIR       output directory (default: ./out). Gets Image, the DTB,
                   .config, System.map, modules/ and the build tree build/.
+  --obj DIR       build tree (default: OUT/build).
+  --config FILE   start from this complete .config (make olddefconfig)
+                  instead of defconfig plus the quest2 fragments; use it to
+                  rebuild a kernel whose tested .config is kept as a file.
   --jobs N        parallel make jobs (default: nproc).
-  --debug         also apply kernel/patches-debug/ (watchdog-timing beacon)
-                  and add quest2-diag.config. Diagnostic builds only.
+  --debug         also apply kernel/patches-debug/ and add quest2-diag.config.
+                  This is the kernel tested on the device and built into the
+                  beta images; its .config is the tested configuration.
   --branch NAME   branch to create in the source tree
                   (default: quest2-$BASE_VERSION, or quest2-$BASE_VERSION-debug).
   --no-apply      do not create a branch or apply patches; build the tree as it
@@ -54,7 +59,7 @@ EOF
 
 die() { echo "build.sh: $*" >&2; exit 1; }
 
-SRC= FETCH= TARBALL= OUT=$PWD/out JOBS=$(nproc 2>/dev/null || echo 4)
+SRC= FETCH= TARBALL= OUT=$PWD/out OBJ= CONFIG= JOBS=$(nproc 2>/dev/null || echo 4)
 DEBUG=0 BRANCH= APPLY=1
 
 while [ $# -gt 0 ]; do
@@ -63,6 +68,8 @@ while [ $# -gt 0 ]; do
 	--fetch) FETCH=${2:?}; shift 2 ;;
 	--tarball) TARBALL=${2:?}; shift 2 ;;
 	--out) OUT=${2:?}; shift 2 ;;
+	--obj) OBJ=${2:?}; shift 2 ;;
+	--config) CONFIG=${2:?}; shift 2 ;;
 	--jobs|-j) JOBS=${2:?}; shift 2 ;;
 	--debug) DEBUG=1; shift ;;
 	--branch) BRANCH=${2:?}; shift 2 ;;
@@ -78,6 +85,10 @@ n=0
 [ -n "$TARBALL" ] && n=$((n + 1))
 [ "$n" -eq 1 ] || { usage >&2; die "give exactly one of --src, --fetch, --tarball"; }
 case "$JOBS" in ''|*[!0-9]*) die "--jobs needs a number" ;; esac
+if [ -n "$CONFIG" ]; then
+	[ -f "$CONFIG" ] || die "--config $CONFIG: no such file"
+	CONFIG=$(cd "$(dirname "$CONFIG")" && pwd)/$(basename "$CONFIG")
+fi
 
 if [ -z "$BRANCH" ]; then
 	BRANCH=quest2-$BASE_VERSION
@@ -162,12 +173,15 @@ fi
 
 FRAGMENTS="quest2.config"
 [ "$DEBUG" -eq 1 ] && FRAGMENTS="$FRAGMENTS quest2-diag.config"
-FRAGMENTS="$FRAGMENTS quest2-iter.config quest2-gpu.config quest2-smmu.config"
+FRAGMENTS="$FRAGMENTS quest2-iter.config quest2-gpu.config quest2-smmu.config quest2-audio.config"
 
-mkdir -p "$OUT/build"
+mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
+[ -n "$OBJ" ] || OBJ=$OUT/build
+mkdir -p "$OBJ"
+OBJ=$(cd "$OBJ" && pwd)
 
-MAKEARGS=(-C "$SRC" O="$OUT/build" ARCH=arm64 -j"$JOBS")
+MAKEARGS=(-C "$SRC" O="$OBJ" ARCH=arm64 -j"$JOBS")
 if [ -n "${LLVM:-}" ]; then
 	MAKEARGS+=(LLVM="$LLVM")
 	[ -n "${CROSS_COMPILE:-}" ] && MAKEARGS+=(CROSS_COMPILE="$CROSS_COMPILE")
@@ -175,9 +189,15 @@ else
 	MAKEARGS+=(CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}")
 fi
 
-echo ">> configuring: defconfig $FRAGMENTS"
-# shellcheck disable=SC2086 # FRAGMENTS is a list of make targets
-make "${MAKEARGS[@]}" defconfig $FRAGMENTS
+if [ -n "$CONFIG" ]; then
+	echo ">> configuring: $CONFIG (olddefconfig)"
+	cp "$CONFIG" "$OBJ/.config"
+	make "${MAKEARGS[@]}" olddefconfig
+else
+	echo ">> configuring: defconfig $FRAGMENTS"
+	# shellcheck disable=SC2086 # FRAGMENTS is a list of make targets
+	make "${MAKEARGS[@]}" defconfig $FRAGMENTS
+fi
 
 echo ">> building Image, $DTB and modules"
 make "${MAKEARGS[@]}" Image "$DTB" modules
@@ -185,10 +205,10 @@ make "${MAKEARGS[@]}" Image "$DTB" modules
 rm -rf "$OUT/modules"
 make "${MAKEARGS[@]}" INSTALL_MOD_PATH="$OUT/modules" INSTALL_MOD_STRIP=1 modules_install
 
-cp "$OUT/build/arch/arm64/boot/Image" "$OUT/Image"
-cp "$OUT/build/arch/arm64/boot/dts/$DTB" "$OUT/"
-cp "$OUT/build/.config" "$OUT/config"
-cp "$OUT/build/System.map" "$OUT/System.map"
+cp "$OBJ/arch/arm64/boot/Image" "$OUT/Image"
+cp "$OBJ/arch/arm64/boot/dts/$DTB" "$OUT/"
+cp "$OBJ/.config" "$OUT/config"
+cp "$OBJ/System.map" "$OUT/System.map"
 
 release=$(make -s "${MAKEARGS[@]}" kernelrelease 2>/dev/null || true)
 echo

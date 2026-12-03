@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 17/97] PCI/pwrctrl: Let the host bridge park and restore the
+ link around power changes
+
+When a pwrctrl driver unbinds, devm removes the device power right after
+pci_pwrctrl_device_unset_ready(). The link drops from L0 under the host,
+which sees a Surprise Down. Some hosts then keep the core in a link down
+state and need a reset before the link trains again, and nothing tells
+them when the power is back.
+
+Add two optional host bridge callbacks:
+
+ - link_park(), called from pci_pwrctrl_device_unset_ready() after the
+   rescan work is cancelled and before the power goes, so the host can
+   take the link to L2/L3 Ready, assert PERST# and reset its core;
+ - link_unpark(), called from the pwrctrl rescan work after the device
+   is powered and before pci_rescan_bus(), so the host can release
+   PERST# and train the link.
+
+Both run under the PCI rescan/remove lock. The unbind path only tries the
+lock (new pci_trylock_rescan_remove()): it is also reached from a PCI
+device removal, which holds the lock while it unregisters the pwrctrl
+device. The link is then left alone and goes down with the power, as
+before ("link not parked").
+
+Hosts that do not set the callbacks behave as before. Upstream
+4d88cb82a6d9 and b921aa3f8dec, where the host owns the pwrctrl power and
+resets the Root Port on link down, cover the same case.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/pci/probe.c        | 14 ++++++++++++++
+ drivers/pci/pwrctrl/core.c | 30 +++++++++++++++++++++++++++++-
+ include/linux/pci.h        |  9 +++++++++
+ 3 files changed, 52 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/pci/probe.c b/drivers/pci/probe.c
+index 4e4e38e62..6a415048b 100644
+--- a/drivers/pci/probe.c
++++ b/drivers/pci/probe.c
+@@ -3545,6 +3545,20 @@ void pci_lock_rescan_remove(void)
+ }
+ EXPORT_SYMBOL_GPL(pci_lock_rescan_remove);
+ 
++/**
++ * pci_trylock_rescan_remove - try to take the PCI rescan/remove lock
++ *
++ * For paths that may be reached with the lock already held by the caller,
++ * for instance a pwrctrl driver unbound during a PCI device removal.
++ *
++ * Return: 1 if the lock was taken, 0 if it is held elsewhere.
++ */
++int pci_trylock_rescan_remove(void)
++{
++	return mutex_trylock(&pci_rescan_remove_lock);
++}
++EXPORT_SYMBOL_GPL(pci_trylock_rescan_remove);
++
+ void pci_unlock_rescan_remove(void)
+ {
+ 	mutex_unlock(&pci_rescan_remove_lock);
+diff --git a/drivers/pci/pwrctrl/core.c b/drivers/pci/pwrctrl/core.c
+index 6bdbfed58..2bf40a9a4 100644
+--- a/drivers/pci/pwrctrl/core.c
++++ b/drivers/pci/pwrctrl/core.c
+@@ -42,9 +42,34 @@ static void rescan_work_func(struct work_struct *work)
+ {
+ 	struct pci_pwrctrl *pwrctrl = container_of(work,
+ 						   struct pci_pwrctrl, work);
++	struct pci_host_bridge *host = to_pci_host_bridge(pwrctrl->dev->parent);
+ 
+ 	pci_lock_rescan_remove();
+-	pci_rescan_bus(to_pci_host_bridge(pwrctrl->dev->parent)->bus);
++	/* The device is powered: let the host bring the link back up. */
++	if (host->link_unpark)
++		host->link_unpark(host);
++	pci_rescan_bus(host->bus);
++	pci_unlock_rescan_remove();
++}
++
++static void pci_pwrctrl_park_link(struct pci_pwrctrl *pwrctrl)
++{
++	struct pci_host_bridge *host = to_pci_host_bridge(pwrctrl->dev->parent);
++
++	if (!host->link_park)
++		return;
++
++	/*
++	 * Only trylock: this is also reached from a PCI device removal, which
++	 * holds the lock while it unregisters the pwrctrl device. The link is
++	 * then left as it is and goes down with the power.
++	 */
++	if (!pci_trylock_rescan_remove()) {
++		dev_info(pwrctrl->dev, "link not parked\n");
++		return;
++	}
++
++	host->link_park(host);
+ 	pci_unlock_rescan_remove();
+ }
+ 
+@@ -103,6 +128,9 @@ void pci_pwrctrl_device_unset_ready(struct pci_pwrctrl *pwrctrl)
+ {
+ 	cancel_work_sync(&pwrctrl->work);
+ 
++	/* Before the power goes: bring the link down in an orderly way. */
++	pci_pwrctrl_park_link(pwrctrl);
++
+ 	/*
+ 	 * We don't have to delete the link here. Typically, this function
+ 	 * is only called when the power control device is being detached. If
+diff --git a/include/linux/pci.h b/include/linux/pci.h
+index 148b71af8..514205c7a 100644
+--- a/include/linux/pci.h
++++ b/include/linux/pci.h
+@@ -615,6 +615,14 @@ struct pci_host_bridge {
+ 	void (*release_fn)(struct pci_host_bridge *);
+ 	int (*enable_device)(struct pci_host_bridge *bridge, struct pci_dev *dev);
+ 	void (*disable_device)(struct pci_host_bridge *bridge, struct pci_dev *dev);
++	/*
++	 * Optional, for hosts whose devices are powered by pwrctrl drivers.
++	 * link_park() is called before a device below the bridge loses power,
++	 * link_unpark() after power is back and before the bus is rescanned.
++	 * Both run under pci_lock_rescan_remove().
++	 */
++	void (*link_park)(struct pci_host_bridge *bridge);
++	void (*link_unpark)(struct pci_host_bridge *bridge);
+ 	void		*release_data;
+ 	unsigned int	ignore_reset_delay:1;	/* For entire hierarchy */
+ 	unsigned int	no_ext_tags:1;		/* No Extended Tags */
+@@ -1488,6 +1496,7 @@ void set_pcie_hotplug_bridge(struct pci_dev *pdev);
+ /* Functions for PCI Hotplug drivers to use */
+ unsigned int pci_rescan_bus(struct pci_bus *bus);
+ void pci_lock_rescan_remove(void);
++int pci_trylock_rescan_remove(void);
+ void pci_unlock_rescan_remove(void);
+ 
+ /* Vital Product Data routines */

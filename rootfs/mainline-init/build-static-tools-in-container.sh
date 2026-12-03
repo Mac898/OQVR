@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Runs inside an emulated arm64 Alpine container (see build-static-tools.sh).
 # Builds a static BusyBox 1.36.1 and static kexec-tools 2.0.32 from the upstream
 # release tarballs (sha256-checked) and writes them to /out.

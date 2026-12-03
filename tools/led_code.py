@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 """LED diagnostic code: reference encoder, sysfs collector and video decoder.
 
 When the mainline init cannot bring up USB it blinks the front LED in a code

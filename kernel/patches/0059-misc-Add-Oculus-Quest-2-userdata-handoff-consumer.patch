@@ -1,0 +1,845 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 59/97] misc: Add Oculus Quest 2 userdata handoff consumer
+
+The previous kernel can leave a key page and a metadata region in two
+reserved memory regions (ABI v1): file contents keys of the userdata
+partition's file-based encryption, already in dm-crypt byte order, and
+for up to four files their inode number, size and partition block map,
+plus a manifest. Add a built-in consumer that:
+
+- copies the key page and zeroes it at boot (also when it holds no
+  keys), cleaning the zeroes to the point of coherency;
+- checks magic, version, CRC-32C and the shared nonce of both regions,
+  and that each file's extents cover it from block 0 with no hole and
+  stay inside the partition, with inode numbers below 2^29;
+- waits up to ten minutes for the userdata partition (by PARTUUID,
+  start and size) and refuses unless that partition is read-only;
+- per file, creates a read-only dm-linear device joining the file's
+  blocks (qkx-ct<N>) and a read-only dm-crypt device over it
+  (qkx-apk<N>: aes-xts-plain64, 4096-byte sectors, iv_large_sectors,
+  iv_offset (ino << 32) * 8), which gives the same IV per block as one
+  crypt target per extent without a crypt worker set per extent, and
+  finds each created device by its name in the dm name hash;
+- passes the key to dm-crypt as a logon key in a private keyring set as
+  the thread keyring of temporary kernel credentials, revokes it after
+  the table is loaded and wipes every copy, also on failure or timeout;
+- logs each table before loading it (only the key description, never
+  key material) and the step that fails;
+- reports state and the manifest in /sys/kernel/quest2_handoff/.
+
+The device mapper part (lookup, create, table strings, the keyring path
+for the crypt key) is in quest2-handoff-dm.h.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/Kconfig             |  16 +
+ drivers/misc/Makefile            |   1 +
+ drivers/misc/quest2-handoff-dm.h | 183 ++++++++++
+ drivers/misc/quest2-handoff.c    | 570 +++++++++++++++++++++++++++++++
+ 4 files changed, 770 insertions(+)
+ create mode 100644 drivers/misc/quest2-handoff-dm.h
+ create mode 100644 drivers/misc/quest2-handoff.c
+
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 5a3c70858..cb9c26f2e 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -703,6 +703,22 @@ config QUEST2_CHARGER_STATUS
+ 
+ 	  If unsure, say N.
+ 
++config QUEST2_HANDOFF
++	bool "Oculus Quest 2 userdata file handoff consumer"
++	depends on ARM64 && OF && KEYS && BLK_DEV_DM=y && DM_CRYPT=y
++	select CRC32
++	help
++	  Takes the file contents keys and file block maps that the
++	  previous kernel left in two reserved memory regions on the
++	  Oculus Quest 2 ("hollywood"), zeroes the key region at boot, and
++	  once the userdata partition exists and is read-only, exposes each
++	  described file as a read-only decrypted device mapper device
++	  (qkx-apk0, ...). Status and manifest are in
++	  /sys/kernel/quest2_handoff/. Nothing is written to any block
++	  device.
++
++	  If unsure, say N.
++
+ source "drivers/misc/c2port/Kconfig"
+ source "drivers/misc/eeprom/Kconfig"
+ source "drivers/misc/cb710/Kconfig"
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index 75c1e0b1d..97a9388d9 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -78,3 +78,4 @@ obj-$(CONFIG_MISC_RP1)		+= rp1/
+ obj-$(CONFIG_QUEST2_SYNCBOSS)	+= quest2-syncboss.o
+ obj-$(CONFIG_QUEST2_WARM_RESET)	+= quest2-warm-reset.o
+ obj-$(CONFIG_QUEST2_CHARGER_STATUS)	+= quest2-charger-status.o
++obj-$(CONFIG_QUEST2_HANDOFF)	+= quest2-handoff.o
+diff --git a/drivers/misc/quest2-handoff-dm.h b/drivers/misc/quest2-handoff-dm.h
+new file mode 100644
+index 000000000..550549705
+--- /dev/null
++++ b/drivers/misc/quest2-handoff-dm.h
+@@ -0,0 +1,183 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Device mapper side of the Oculus Quest 2 userdata file handoff consumer:
++ * the table strings, creating the read-only linear and crypt devices, and
++ * finding a created device again by its name.
++ */
++#ifndef QUEST2_HANDOFF_DM_H
++#define QUEST2_HANDOFF_DM_H
++
++#include <linux/blkdev.h>
++#include <linux/cred.h>
++#include <linux/device-mapper.h>
++#include <linux/dm-ioctl.h>
++#include <linux/key.h>
++#include <linux/sched/task.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <keys/user-type.h>
++
++#define QH_KEY_LEN		64
++#define QH_BLOCK		4096U
++#define QH_SECT_PER_BLOCK	(QH_BLOCK >> SECTOR_SHIFT)
++
++/*
++ * The dev_t of the dm device called @name, or 0; *@ro tells whether it is
++ * read-only. dm_device_name() is the "major:minor" string, not the name the
++ * device was created with: the name comes from the dm name hash.
++ */
++static dev_t qh_find_dm(const char *name, bool *ro)
++{
++	char dm_name[DM_NAME_LEN];
++	struct class_dev_iter iter;
++	struct device *dev;
++	dev_t devt = 0;
++
++	*ro = false;
++	class_dev_iter_init(&iter, &block_class, NULL, NULL);
++	while ((dev = class_dev_iter_next(&iter))) {
++		struct block_device *bdev = dev_to_bdev(dev);
++		struct mapped_device *md;
++
++		if (bdev_is_partition(bdev))
++			continue;
++		md = dm_get_md(bdev->bd_dev);
++		if (!md)
++			continue;
++		if (!dm_copy_name_and_uuid(md, dm_name, NULL) &&
++		    !strcmp(dm_name, name)) {
++			devt = bdev->bd_dev;
++			*ro = get_disk_ro(dm_disk(md));
++		}
++		dm_put(md);
++		if (devt)
++			break;
++	}
++	class_dev_iter_exit(&iter);
++	return devt;
++}
++
++/* Create read-only dm device @name with @n targets of @type */
++static int qh_dm_create(const char *name, const char *type, u32 n,
++			u64 *start, u64 *len, char **params)
++{
++	struct dm_target_spec **specs;
++	struct dm_ioctl *dmi;
++	u32 i;
++	int ret = -ENOMEM;
++
++	dmi = kzalloc(sizeof(*dmi), GFP_KERNEL);
++	specs = kvcalloc(n, sizeof(*specs), GFP_KERNEL);
++	if (!dmi || !specs)
++		goto out;
++	for (i = 0; i < n; i++) {
++		specs[i] = kzalloc(sizeof(**specs), GFP_KERNEL);
++		if (!specs[i])
++			goto out;
++		specs[i]->sector_start = start[i];
++		specs[i]->length = len[i];
++		strscpy(specs[i]->target_type, type, sizeof(specs[i]->target_type));
++	}
++	strscpy(dmi->name, name, sizeof(dmi->name));
++	dmi->flags = DM_READONLY_FLAG;
++	dmi->target_count = n;
++	ret = dm_early_create(dmi, specs, params);
++out:
++	if (specs)
++		for (i = 0; i < n; i++)
++			kfree(specs[i]);
++	kvfree(specs);
++	kfree(dmi);
++	return ret;
++}
++
++/* One linear target's parameters: partition block @pblk */
++static char *qh_linear_params(dev_t part, u32 pblk)
++{
++	return kasprintf(GFP_KERNEL, "%u:%u %llu", MAJOR(part), MINOR(part),
++			 (u64)pblk * QH_SECT_PER_BLOCK);
++}
++
++/*
++ * The crypt target's parameters over device @ct for a file with inode
++ * number @ino (below 2^29) whose key has the logon description
++ * "qkx:fbe<key_index>". With 4096-byte sectors and iv_large_sectors,
++ * dm-crypt's IV for the block at sector s of the target is
++ * (s + iv_offset) >> 3, so iv_offset (ino << 32) * 8 gives block lblk the
++ * IV (ino << 32) | lblk. Holds no key material.
++ */
++static char *qh_crypt_params(u32 key_index, u64 ino, dev_t ct)
++{
++	return kasprintf(GFP_KERNEL,
++			 "aes-xts-plain64 :%u:logon:qkx:fbe%u %llu %u:%u 0 2 sector_size:%u iv_large_sectors",
++			 QH_KEY_LEN, key_index, (ino << 32) * QH_SECT_PER_BLOCK,
++			 MAJOR(ct), MINOR(ct), QH_BLOCK);
++}
++
++/*
++ * Create read-only crypt device @name of @nsect sectors over @ct with the
++ * QH_KEY_LEN-byte @key. The key is a logon key in a private keyring
++ * installed as the thread keyring of temporary kernel credentials, so
++ * dm-crypt's request_key() finds it and nothing else can; key and keyring
++ * are revoked before returning. On failure *@step names the failing step.
++ */
++static int qh_make_crypt_dev(const char *name, const u8 *key, u32 key_index,
++			     u64 ino, dev_t ct, u64 nsect, const char **step)
++{
++	char desc[16], *params;
++	struct key *keyring, *k;
++	const struct cred *old;
++	struct cred *cred;
++	key_ref_t kref;
++	u64 start = 0;
++	int ret;
++
++	snprintf(desc, sizeof(desc), "qkx:fbe%u", key_index);
++
++	*step = "keyring";
++	keyring = keyring_alloc("quest2_handoff", GLOBAL_ROOT_UID,
++				GLOBAL_ROOT_GID, current_cred(),
++				KEY_POS_SEARCH | KEY_POS_WRITE | KEY_POS_VIEW,
++				KEY_ALLOC_NOT_IN_QUOTA, NULL, NULL);
++	if (IS_ERR(keyring))
++		return PTR_ERR(keyring);
++
++	*step = "logon key";
++	kref = key_create(make_key_ref(keyring, true), "logon", desc,
++			  key, QH_KEY_LEN,
++			  KEY_POS_SEARCH | KEY_POS_VIEW, KEY_ALLOC_NOT_IN_QUOTA);
++	if (IS_ERR(kref)) {
++		ret = PTR_ERR(kref);
++		goto out_keyring;
++	}
++	k = key_ref_to_ptr(kref);
++
++	*step = "credentials";
++	ret = -ENOMEM;
++	params = qh_crypt_params(key_index, ino, ct);
++	cred = prepare_kernel_cred(&init_task);
++	if (!params || !cred)
++		goto out_cred;
++	cred->thread_keyring = key_get(keyring);
++
++	/* dm splits and overwrites the parameters: log them before */
++	pr_info("quest2-handoff: %s table: 0 %llu crypt %s\n", name, nsect,
++		params);
++	*step = "crypt table";
++	old = override_creds(cred);
++	ret = qh_dm_create(name, "crypt", 1, &start, &nsect, &params);
++	revert_creds(old);
++
++out_cred:
++	if (cred)
++		put_cred(cred);
++	kfree(params);
++	key_revoke(k);
++	key_put(k);
++out_keyring:
++	key_revoke(keyring);
++	key_put(keyring);
++	return ret;
++}
++
++#endif /* QUEST2_HANDOFF_DM_H */
+diff --git a/drivers/misc/quest2-handoff.c b/drivers/misc/quest2-handoff.c
+new file mode 100644
+index 000000000..2c750e672
+--- /dev/null
++++ b/drivers/misc/quest2-handoff.c
+@@ -0,0 +1,570 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Oculus Quest 2 ("hollywood") userdata file handoff consumer.
++ *
++ * The previous kernel may leave two regions in reserved memory before it
++ * starts this one:
++ *
++ *   a key page (4 KiB, compatible "qkx,key-handoff"): file contents keys of
++ *     the userdata partition's file-based encryption, AES-256-XTS, already
++ *     in the byte order dm-crypt uses;
++ *   a metadata region (1 MiB, compatible "qkx,handoff-meta"): the userdata
++ *     partition's GPT PARTUUID, start and size, up to four files (inode
++ *     number, size, key index and the list of partition blocks holding the
++ *     file) and a manifest describing the files' contents.
++ *
++ * Both carry the same random nonce and a CRC-32C. At boot this driver copies
++ * the key page and zeroes it (zeroed on every boot, also when it holds no
++ * valid keys), checks both regions, and keeps the keys only in kernel
++ * memory. Once the userdata partition exists, is read-only and matches the
++ * metadata, it creates for each file:
++ *
++ *   qkx-ct<N>: a read-only dm-linear device joining the file's blocks into
++ *     one contiguous ciphertext image;
++ *   qkx-apk<N>: a read-only dm-crypt device over it, aes-xts-plain64 with
++ *     4096-byte sectors and large-sector IVs, iv_offset (ino << 32) * 8, so
++ *     file block lblk is decrypted with IV (ino << 32) | lblk.
++ *
++ * The key reaches dm-crypt as a logon key in a private keyring that only
++ * this driver's own credentials can search; the key is revoked right after
++ * the table is loaded, and every copy of it is zeroed whether the devices
++ * are created or not (including after a timeout). dm-crypt's table shows
++ * only the key description. Nothing here writes to any block device: both
++ * devices are created read-only and the partition must already be read-only.
++ *
++ * Root-readable sysfs: /sys/kernel/quest2_handoff/status and manifest.
++ */
++
++#include <linux/crc32.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/kobject.h>
++#include <linux/mm.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/sysfs.h>
++#include <linux/unaligned.h>
++#include <linux/workqueue.h>
++#include <asm/cacheflush.h>
++
++#include "quest2-handoff-dm.h"
++
++#define QH_KEYS_PA		0x933ff000ULL
++#define QH_KEYS_SIZE		0x1000U
++#define QH_META_PA		0x92f00000ULL
++#define QH_META_SIZE		0x100000U
++
++#define QH_KEYS_MAGIC		0x4b584b51U	/* "QKXK" */
++#define QH_META_MAGIC		0x4d584b51U	/* "QKXM" */
++#define QH_VERSION		1
++#define QH_KEYS_F_XTS_ORDER	BIT(0)
++#define QH_KEY_FBE_V1		1
++#define QH_MAX_KEYS		2
++#define QH_MAX_FILES		4
++#define QH_MAX_EXTENTS		16384	/* per file */
++#define QH_MAX_INO		BIT_ULL(29)	/* (ino << 32) * 8 fits 64 bits */
++
++/* ABI v1 layouts: little-endian, packed */
++#define QH_KP_HDR_SIZE		216
++#define QH_KP_NONCE		16	/* offset of the nonce */
++#define QH_KP_CRC		32
++#define QH_KP_ENTRY0		40
++#define QH_KE_SIZE		88
++
++#define QH_MH_SIZE		104
++#define QH_MH_NONCE		8
++#define QH_MH_CRC		24
++#define QH_MF_SIZE		88
++#define QH_EXT_SIZE		12
++
++#define QH_POLL_MS		1000
++#define QH_WAIT_S		600
++
++struct qh_file {
++	u64 ino;
++	u64 i_size;
++	u32 key_index;
++	u32 n_ext;
++	const u8 *ext;		/* into meta copy */
++	u32 nblocks;
++	char name[64];
++	bool ready;
++};
++
++static struct {
++	struct mutex lock;	/* the work against the status reads */
++	const char *state;
++	u8 *meta;			/* non-secret copy, meta_size bytes */
++	u32 meta_size;
++	u32 n_keys;
++	u8 (*keys)[QH_KEY_LEN];		/* secret, kfree_sensitive */
++	char part_uuid[40];
++	u64 part_start, part_nr;
++	u32 n_files;
++	struct qh_file files[QH_MAX_FILES];
++	u32 manifest_off, manifest_len;
++	struct delayed_work work;
++	unsigned int polls;
++	struct kobject *kobj;
++} qh = {
++	.lock = __MUTEX_INITIALIZER(qh.lock),
++	.state = "no handoff",
++};
++
++static u32 qh_crc32c(const u8 *buf, size_t len, size_t crc_off)
++{
++	static const u8 zero[4];
++	u32 crc = ~0U;
++
++	crc = crc32c(crc, buf, crc_off);
++	crc = crc32c(crc, zero, 4);
++	crc = crc32c(crc, buf + crc_off + 4, len - crc_off - 4);
++	return ~crc;
++}
++
++static void qh_wipe_keys(void)
++{
++	if (qh.keys) {
++		kfree_sensitive(qh.keys);
++		qh.keys = NULL;
++	}
++	qh.n_keys = 0;
++}
++
++/* The reserved-memory node at @pa with @compat, @size and no-map, or false */
++static bool qh_region_ok(const char *compat, u64 pa, u32 size)
++{
++	struct device_node *np;
++	struct resource res;
++	bool ok = false;
++
++	np = of_find_compatible_node(NULL, NULL, compat);
++	if (!np)
++		return false;
++	if (!of_address_to_resource(np, 0, &res) && res.start == pa &&
++	    resource_size(&res) == size &&
++	    of_property_read_bool(np, "no-map"))
++		ok = true;
++	of_node_put(np);
++	return ok;
++}
++
++/*
++ * Copy and zero the key page. Returns a kmalloc'd copy (QH_KEYS_SIZE) or
++ * NULL. The page is zeroed and cleaned to the point of coherency whenever it
++ * could be mapped, whatever it held.
++ */
++static u8 *qh_take_key_page(void)
++{
++	u8 *page, *copy;
++
++	page = memremap(QH_KEYS_PA, QH_KEYS_SIZE, MEMREMAP_WB);
++	if (!page)
++		return NULL;
++
++	dcache_inval_poc((unsigned long)page, (unsigned long)page + QH_KEYS_SIZE);
++	copy = kmalloc(QH_KEYS_SIZE, GFP_KERNEL);
++	if (copy)
++		memcpy(copy, page, QH_KEYS_SIZE);
++	memzero_explicit(page, QH_KEYS_SIZE);
++	dcache_clean_poc((unsigned long)page, (unsigned long)page + QH_KEYS_SIZE);
++	memunmap(page);
++	return copy;
++}
++
++static int qh_parse_keys(const u8 *kp, const u8 *nonce)
++{
++	u32 n, i;
++
++	if (get_unaligned_le32(kp) != QH_KEYS_MAGIC)
++		return -ENOENT;
++	if (get_unaligned_le16(kp + 4) != QH_VERSION ||
++	    get_unaligned_le16(kp + 6) != QH_KP_HDR_SIZE)
++		return -EINVAL;
++	if (get_unaligned_le32(kp + QH_KP_CRC) !=
++	    qh_crc32c(kp, QH_KEYS_SIZE, QH_KP_CRC))
++		return -EBADMSG;
++	if (memcmp(kp + QH_KP_NONCE, nonce, 16))
++		return -ESTALE;
++	n = get_unaligned_le32(kp + 8);
++	if (n < 1 || n > QH_MAX_KEYS ||
++	    !(get_unaligned_le32(kp + 12) & QH_KEYS_F_XTS_ORDER))
++		return -EINVAL;
++
++	qh.keys = kcalloc(n, QH_KEY_LEN, GFP_KERNEL);
++	if (!qh.keys)
++		return -ENOMEM;
++	for (i = 0; i < n; i++) {
++		const u8 *e = kp + QH_KP_ENTRY0 + i * QH_KE_SIZE;
++
++		if (get_unaligned_le16(e) != QH_KEY_FBE_V1 ||
++		    get_unaligned_le16(e + 2) != QH_KEY_LEN ||
++		    get_unaligned_le32(e + 4) != QH_BLOCK) {
++			qh_wipe_keys();
++			return -EINVAL;
++		}
++		memcpy(qh.keys[i], e + 24, QH_KEY_LEN);
++	}
++	qh.n_keys = n;
++	return 0;
++}
++
++/* Check the metadata copy; fills qh.files etc. */
++static int qh_parse_meta(const u8 *m, u32 size)
++{
++	u64 part_blocks;
++	u32 off, i, j;
++
++	qh.n_files = get_unaligned_le16(m + 6);
++	memcpy(qh.part_uuid, m + 40, sizeof(qh.part_uuid));
++	if (!memchr(qh.part_uuid, 0, sizeof(qh.part_uuid)) || !qh.part_uuid[0])
++		return -EINVAL;
++	qh.part_start = get_unaligned_le64(m + 80);
++	qh.part_nr = get_unaligned_le64(m + 88);
++	qh.manifest_off = get_unaligned_le32(m + 96);
++	qh.manifest_len = get_unaligned_le32(m + 100);
++	if (qh.n_files < 1 || qh.n_files > QH_MAX_FILES || !qh.part_nr ||
++	    qh.part_nr % QH_SECT_PER_BLOCK)
++		return -EINVAL;
++	part_blocks = qh.part_nr / QH_SECT_PER_BLOCK;
++
++	off = QH_MH_SIZE;
++	for (i = 0; i < qh.n_files; i++) {
++		struct qh_file *f = &qh.files[i];
++		u32 next = 0, lblk, pblk, len;
++
++		if (off + QH_MF_SIZE > size)
++			return -EINVAL;
++		f->ino = get_unaligned_le64(m + off);
++		f->i_size = get_unaligned_le64(m + off + 8);
++		f->key_index = get_unaligned_le16(m + off + 16);
++		f->n_ext = get_unaligned_le32(m + off + 20);
++		memcpy(f->name, m + off + 24, sizeof(f->name));
++		f->name[sizeof(f->name) - 1] = 0;
++		off += QH_MF_SIZE;
++
++		if (!f->ino || f->ino >= QH_MAX_INO || !f->i_size ||
++		    f->key_index >= qh.n_keys || !f->n_ext ||
++		    f->n_ext > QH_MAX_EXTENTS ||
++		    (u64)f->n_ext * QH_EXT_SIZE > size - off)
++			return -EINVAL;
++		if (DIV_ROUND_UP_ULL(f->i_size, QH_BLOCK) > U32_MAX)
++			return -EINVAL;
++		f->nblocks = DIV_ROUND_UP_ULL(f->i_size, QH_BLOCK);
++		f->ext = m + off;
++
++		/* contiguous from block 0, no holes, inside the partition */
++		for (j = 0; j < f->n_ext; j++) {
++			const u8 *e = f->ext + j * QH_EXT_SIZE;
++
++			lblk = get_unaligned_le32(e);
++			pblk = get_unaligned_le32(e + 4);
++			len = get_unaligned_le32(e + 8);
++			if (lblk != next || !len ||
++			    (u64)pblk + len > part_blocks ||
++			    (u64)lblk + len > f->nblocks)
++				return -EINVAL;
++			next = lblk + len;
++		}
++		if (next != f->nblocks)
++			return -EINVAL;
++		off += f->n_ext * QH_EXT_SIZE;
++	}
++	if (qh.manifest_off < off || qh.manifest_off > size ||
++	    qh.manifest_len > size - qh.manifest_off)
++		return -EINVAL;
++	return 0;
++}
++
++static int qh_read_meta(u8 *nonce)
++{
++	const u8 *src;
++	u32 size;
++	int ret;
++
++	src = memremap(QH_META_PA, QH_META_SIZE, MEMREMAP_WB);
++	if (!src)
++		return -ENOMEM;
++	dcache_inval_poc((unsigned long)src, (unsigned long)src + QH_META_SIZE);
++
++	ret = -ENOENT;
++	if (get_unaligned_le32(src) != QH_META_MAGIC)
++		goto out;
++	ret = -EINVAL;
++	size = get_unaligned_le32(src + 28);
++	if (get_unaligned_le16(src + 4) != QH_VERSION ||
++	    get_unaligned_le32(src + 32) != QH_MH_SIZE ||
++	    size < QH_MH_SIZE || size > QH_META_SIZE)
++		goto out;
++	ret = -ENOMEM;
++	qh.meta = kvmalloc(size, GFP_KERNEL);
++	if (!qh.meta)
++		goto out;
++	memcpy(qh.meta, src, size);
++	qh.meta_size = size;
++	ret = -EBADMSG;
++	if (get_unaligned_le32(qh.meta + QH_MH_CRC) !=
++	    qh_crc32c(qh.meta, size, QH_MH_CRC))
++		goto out;
++	memcpy(nonce, qh.meta + QH_MH_NONCE, 16);
++	ret = 0;
++out:
++	memunmap((void *)src);
++	return ret;
++}
++
++/* The userdata partition by PARTUUID, matching start and size, or 0 */
++static dev_t qh_find_partition(bool *ro)
++{
++	struct class_dev_iter iter;
++	struct device *dev;
++	dev_t devt = 0;
++
++	class_dev_iter_init(&iter, &block_class, NULL, NULL);
++	while ((dev = class_dev_iter_next(&iter))) {
++		struct block_device *bdev = dev_to_bdev(dev);
++
++		if (!bdev_is_partition(bdev) || !bdev->bd_meta_info ||
++		    strcasecmp(bdev->bd_meta_info->uuid, qh.part_uuid))
++			continue;
++		if (bdev->bd_start_sect != qh.part_start ||
++		    bdev_nr_sectors(bdev) != qh.part_nr)
++			continue;
++		devt = bdev->bd_dev;
++		*ro = bdev_read_only(bdev);
++		break;
++	}
++	class_dev_iter_exit(&iter);
++	return devt;
++}
++
++static int qh_make_linear(struct qh_file *f, unsigned int idx, dev_t part,
++			  dev_t *ct)
++{
++	char name[16], **params;
++	u64 *start, *len;
++	bool ro;
++	u32 j;
++	int ret = -ENOMEM;
++
++	snprintf(name, sizeof(name), "qkx-ct%u", idx);
++	start = kvcalloc(f->n_ext, sizeof(*start), GFP_KERNEL);
++	len = kvcalloc(f->n_ext, sizeof(*len), GFP_KERNEL);
++	params = kvcalloc(f->n_ext, sizeof(*params), GFP_KERNEL);
++	if (!start || !len || !params)
++		goto out;
++	for (j = 0; j < f->n_ext; j++) {
++		const u8 *e = f->ext + j * QH_EXT_SIZE;
++
++		start[j] = (u64)get_unaligned_le32(e) * QH_SECT_PER_BLOCK;
++		len[j] = (u64)get_unaligned_le32(e + 8) * QH_SECT_PER_BLOCK;
++		params[j] = qh_linear_params(part, get_unaligned_le32(e + 4));
++		if (!params[j])
++			goto out;
++	}
++	/* dm splits and overwrites the parameters: log them before */
++	pr_info("quest2-handoff: %s table: %u targets, first %llu %llu linear %s\n",
++		name, f->n_ext, start[0], len[0], params[0]);
++	ret = qh_dm_create(name, "linear", f->n_ext, start, len, params);
++	if (ret) {
++		pr_err("quest2-handoff: file %u: %s: linear table failed (%d)\n",
++		       idx, name, ret);
++		goto out;
++	}
++	*ct = qh_find_dm(name, &ro);
++	if (!*ct || !ro) {
++		pr_err("quest2-handoff: file %u: %s: created but %s\n", idx,
++		       name, *ct ? "not read-only" : "not found");
++		ret = -ENODEV;
++		goto out;
++	}
++	pr_info("quest2-handoff: file %u: %s is %u:%u (read-only)\n", idx,
++		name, MAJOR(*ct), MINOR(*ct));
++out:
++	if (params)
++		for (j = 0; j < f->n_ext; j++)
++			kfree(params[j]);
++	kvfree(params);
++	kvfree(len);
++	kvfree(start);
++	return ret;
++}
++
++/* The crypt device qkx-apk<idx> over qkx-ct<idx> (@ct) */
++static int qh_make_crypt(struct qh_file *f, unsigned int idx, dev_t ct)
++{
++	const char *step;
++	char name[16];
++	dev_t apk;
++	bool ro;
++	int ret;
++
++	snprintf(name, sizeof(name), "qkx-apk%u", idx);
++	ret = qh_make_crypt_dev(name, qh.keys[f->key_index], f->key_index,
++				f->ino, ct, (u64)f->nblocks * QH_SECT_PER_BLOCK,
++				&step);
++	if (ret) {
++		pr_err("quest2-handoff: file %u: %s: %s failed (%d)\n", idx,
++		       name, step, ret);
++		return ret;
++	}
++	apk = qh_find_dm(name, &ro);
++	if (!apk || !ro) {
++		pr_err("quest2-handoff: file %u: %s: created but %s\n", idx,
++		       name, apk ? "not read-only" : "not found");
++		return -ENODEV;
++	}
++	pr_info("quest2-handoff: file %u: %s is %u:%u (read-only)\n", idx,
++		name, MAJOR(apk), MINOR(apk));
++	return 0;
++}
++
++static void qh_work(struct work_struct *work)
++{
++	dev_t part, ct;
++	bool ro = false;
++	unsigned int i;
++	int ret;
++
++	mutex_lock(&qh.lock);
++	part = qh_find_partition(&ro);
++	if (!part) {
++		if (++qh.polls < QH_WAIT_S * MSEC_PER_SEC / QH_POLL_MS) {
++			schedule_delayed_work(&qh.work,
++					      msecs_to_jiffies(QH_POLL_MS));
++			goto out;
++		}
++		qh_wipe_keys();
++		qh.state = "timeout: userdata partition not found; keys wiped";
++		pr_err("quest2-handoff: %s\n", qh.state);
++		goto out;
++	}
++	if (!ro) {
++		qh_wipe_keys();
++		qh.state = "refused: userdata partition is writable; keys wiped";
++		pr_err("quest2-handoff: %s\n", qh.state);
++		goto out;
++	}
++
++	for (i = 0; i < qh.n_files; i++) {
++		struct qh_file *f = &qh.files[i];
++
++		ret = qh_make_linear(f, i, part, &ct);
++		if (!ret)
++			ret = qh_make_crypt(f, i, ct);
++		if (ret) {
++			pr_err("quest2-handoff: file %u: device setup failed (%d)\n",
++			       i, ret);
++			continue;
++		}
++		f->ready = true;
++		pr_info("quest2-handoff: file %u %s: ino %llu size %llu extents %u -> qkx-apk%u (read-only)\n",
++			i, f->name, f->ino, f->i_size, f->n_ext, i);
++	}
++	qh_wipe_keys();
++	qh.state = "done; keys wiped";
++out:
++	mutex_unlock(&qh.lock);
++}
++
++static ssize_t status_show(struct kobject *kobj, struct kobj_attribute *attr,
++			   char *buf)
++{
++	ssize_t len;
++	unsigned int i;
++
++	mutex_lock(&qh.lock);
++	len = sysfs_emit(buf, "state %s\n", qh.state);
++	if (qh.meta) {
++		len += sysfs_emit_at(buf, len, "partuuid %s\n", qh.part_uuid);
++		for (i = 0; i < qh.n_files; i++) {
++			const struct qh_file *f = &qh.files[i];
++
++			len += sysfs_emit_at(buf, len,
++					     "file %u name %s ino %llu size %llu extents %u device %s%u\n",
++					     i, f->name, f->ino, f->i_size,
++					     f->n_ext, f->ready ? "qkx-apk" : "none",
++					     i);
++		}
++	}
++	mutex_unlock(&qh.lock);
++	return len;
++}
++
++static struct kobj_attribute qh_status_attr = __ATTR_RO_MODE(status, 0400);
++
++static ssize_t manifest_read(struct file *file, struct kobject *kobj,
++			     const struct bin_attribute *attr, char *buf,
++			     loff_t pos, size_t count)
++{
++	if (!qh.meta)
++		return 0;
++	return memory_read_from_buffer(buf, count, &pos,
++				       qh.meta + qh.manifest_off,
++				       qh.manifest_len);
++}
++
++static const BIN_ATTR_ADMIN_RO(manifest, 0);
++
++static int __init qh_init(void)
++{
++	u8 nonce[16], *kp = NULL;
++	int ret;
++
++	if (!qh_region_ok("qkx,key-handoff", QH_KEYS_PA, QH_KEYS_SIZE))
++		return 0;	/* no reservation: nothing to consume */
++
++	/* Always clear the key page first, whatever follows */
++	kp = qh_take_key_page();
++
++	if (!qh_region_ok("qkx,handoff-meta", QH_META_PA, QH_META_SIZE)) {
++		qh.state = "refused: metadata region not reserved";
++		goto wipe;
++	}
++	ret = qh_read_meta(nonce);
++	if (ret == -ENOENT) {
++		qh.state = "no handoff";
++		goto wipe;
++	}
++	if (ret) {
++		qh.state = "refused: bad metadata region";
++		goto wipe;
++	}
++	if (!kp) {
++		qh.state = "refused: key page not readable";
++		goto wipe;
++	}
++	ret = qh_parse_keys(kp, nonce);
++	kfree_sensitive(kp);
++	kp = NULL;
++	if (ret) {
++		qh.state = ret == -ESTALE ? "refused: stale key page" :
++					    "refused: bad key page";
++		goto wipe;
++	}
++	ret = qh_parse_meta(qh.meta, qh.meta_size);
++	if (ret) {
++		qh.state = "refused: bad file records";
++		goto wipe;
++	}
++
++	qh.state = "waiting for the userdata partition";
++	INIT_DELAYED_WORK(&qh.work, qh_work);
++	schedule_delayed_work(&qh.work, 0);
++	goto sysfs;
++
++wipe:
++	kfree_sensitive(kp);
++	qh_wipe_keys();
++sysfs:
++	pr_info("quest2-handoff: %s\n", qh.state);
++	qh.kobj = kobject_create_and_add("quest2_handoff", kernel_kobj);
++	if (qh.kobj) {
++		if (sysfs_create_file(qh.kobj, &qh_status_attr.attr) ||
++		    sysfs_create_bin_file(qh.kobj, &bin_attr_manifest))
++			pr_err("quest2-handoff: sysfs files not created\n");
++	}
++	return 0;
++}
++late_initcall(qh_init);

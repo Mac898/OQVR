@@ -1,0 +1,445 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 18/97] PCI: qcom: Park the link before endpoint power-off and
+ train it after power-on
+
+On SM8250 with a QCA6390 powered through pci-pwrctrl-pwrseq, unloading
+the pwrctrl driver cuts the chip's rails under a live link. The Root Port
+sees a Surprise Down (status gains Signaled System Error, one SMMU fault
+from the Root Port's stream ID), and the PARF leaves the core in its
+link down (flush) state. When the rails come back, LTSSM_EN is still set
+but the link never trains, and the endpoint is not found again.
+
+Implement the pwrctrl link_park()/link_unpark() host bridge callbacks for
+SM8250, in the order the vendor's WLAN host driver and PCIe controller
+driver use for this chip:
+
+park, before the rails drop:
+ - disable the Root Port's port service interrupts, block userspace
+   config access to the Root Port and the devices below it;
+ - put the devices below in D3hot (driver must be unbound, otherwise the
+   link is not parked);
+ - save the Root Port's state, clear its Bus Master Enable and mask
+   Surprise Down in its AER uncorrectable mask;
+ - mask the integrated MSI receiver and wait out a running chained
+   handler (it reads the DBI);
+ - send PME_Turn_Off through ELBI_SYS_CTRL and poll PARF_PM_STTS
+   PM_ENTER_L23 every 10 ms for up to 100 ms, going on if it times out;
+ - assert PERST#, clear the PARF flush mode if it is set (wait for
+   FLUSH_COMPLETED, set SW_CLEAR_FLUSH_MODE, wait for FLUSH_MODE to
+   clear, 10 us steps, 1 ms each);
+ - host deinit, host init with PERST# kept asserted (core BCR reset,
+   PARF setup, PHY, BDF-to-SID table), dw_pcie_setup_rc();
+ - restore the Root Port's state, unblock config access, enable the
+   interrupts.
+
+unpark, after the rails are up and before the rescan:
+ - release PERST# after 100 ms (T_PVPERL), start the LTSSM, wait for the
+   link.
+
+No DBI access happens between PME_Turn_Off and the core reset, because
+on SC7280, which shares this IP revision, a DBI read after PME_Turn_Off
+raises a NoC error (upstream 131a93dbcb95). The Root Port pci_dev is
+never removed. If the host init fails during the park, the core is left
+unclocked, so the interrupts stay disabled and config access stays
+blocked.
+
+Sources:
+ - PME_Turn_Off via ELBI_SYS_CTRL bit 4, the PARF_PM_STTS bit 5 poll
+   (10 ms / 100 ms, continue after a timeout), then PERST# and the
+   controller off:
+   downstream pci-msm.c msm_pcie_pm_suspend() and msm_pcie_disable();
+   upstream 2cc0e7454c78 for the ELBI write.
+ - Endpoint D3hot before the link suspend: downstream cnss2 pci.c
+   cnss_suspend_pci_link().
+ - Flush clear: downstream msm_pcie_linkdown_recovery() (10 us steps,
+   1 ms) and upstream 4d88cb82a6d9 (same bits, then host deinit/init,
+   dw_pcie_setup_rc(), start link).
+ - Re-init and start: dw_pcie_resume_noirq() in this tree; downstream
+   msm_pcie_enable() resets core and PHY and trains on every power-up.
+ - 100 ns after L2/L3 Ready: PCIe r6.0 sec 5.3.3.2.1, as in
+   dw_pcie_suspend_noirq().
+
+No new clock, regulator, GPIO or voltage: the same clocks, BCR, PHY
+(whose supplies are always-on) and PERST# GPIO as the boot-time host init.
+Only the sm8250 compatible opts in (cfg_sm8250).
+
+Upstream 4d88cb82a6d9 covers the same case.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/pci/controller/dwc/pcie-qcom.c | 266 ++++++++++++++++++++++++-
+ 1 file changed, 264 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
+index fbdb5a926..b6e993cbc 100644
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -43,6 +43,7 @@
+ /* PARF registers */
+ #define PARF_SYS_CTRL				0x00
+ #define PARF_PM_CTRL				0x20
++#define PARF_PM_STTS				0x24
+ #define PARF_PCS_DEEMPH				0x34
+ #define PARF_PCS_SWING				0x38
+ #define PARF_PHY_CTRL				0x40
+@@ -55,6 +56,7 @@
+ #define PARF_AXI_MSTR_WR_ADDR_HALT_V2		0x1a8
+ #define PARF_Q2A_FLUSH				0x1ac
+ #define PARF_LTSSM				0x1b0
++#define PARF_STATUS				0x230
+ #define PARF_SID_OFFSET				0x234
+ #define PARF_BDF_TRANSLATE_CFG			0x24c
+ #define PARF_DBI_BASE_ADDR_V2			0x350
+@@ -96,6 +98,9 @@
+ /* PARF_PM_CTRL register fields */
+ #define REQ_NOT_ENTR_L1				BIT(5)
+ 
++/* PARF_PM_STTS register fields */
++#define PM_ENTER_L23				BIT(5)
++
+ /* PARF_PCS_DEEMPH register fields */
+ #define PCS_DEEMPH_TX_DEEMPH_GEN1(x)		FIELD_PREP(GENMASK(21, 16), x)
+ #define PCS_DEEMPH_TX_DEEMPH_GEN2_3_5DB(x)	FIELD_PREP(GENMASK(13, 8), x)
+@@ -130,6 +135,11 @@
+ 
+ /* PARF_LTSSM register fields */
+ #define LTSSM_EN				BIT(8)
++#define SW_CLEAR_FLUSH_MODE			BIT(10)
++#define FLUSH_MODE				BIT(11)
++
++/* PARF_STATUS register fields */
++#define FLUSH_COMPLETED				BIT(8)
+ 
+ /* PARF_NO_SNOOP_OVERRIDE register fields */
+ #define WR_NO_SNOOP_OVERRIDE_EN			BIT(1)
+@@ -143,6 +153,7 @@
+ 
+ /* ELBI_SYS_CTRL register fields */
+ #define ELBI_SYS_CTRL_LT_ENABLE			BIT(0)
++#define ELBI_SYS_CTRL_PME_TURNOFF_MSG		BIT(4)
+ 
+ /* AXI_MSTR_RESP_COMP_CTRL0 register fields */
+ #define CFG_REMOTE_RD_REQ_BRIDGE_SIZE_2K	0x4
+@@ -166,6 +177,13 @@
+ 
+ #define PERST_DELAY_US				1000
+ 
++/* Link park: L2/L3 Ready poll after PME_Turn_Off, flush-mode clear */
++#define L23_READY_POLL_US			10000
++#define L23_READY_TIMEOUT_US			100000
++#define FLUSH_POLL_US				10
++#define FLUSH_TIMEOUT_US			1000
++#define QCOM_PCIE_PARK_MAX_IRQS			4
++
+ #define QCOM_PCIE_CRC8_POLYNOMIAL		(BIT(2) | BIT(1) | BIT(0))
+ 
+ #define QCOM_PCIE_LINK_SPEED_TO_BW(speed) \
+@@ -252,12 +270,16 @@ struct qcom_pcie_ops {
+   * @override_no_snoop: Override NO_SNOOP attribute in TLP to enable cache
+   * snooping
+   * @firmware_managed: Set if the Root Complex is firmware managed
++  * @link_park: Park the link (L2/L3 Ready, PERST#, core reset) before a
++  * pwrctrl driver removes the device power, and train it again once the
++  * power is back
+   */
+ struct qcom_pcie_cfg {
+ 	const struct qcom_pcie_ops *ops;
+ 	bool override_no_snoop;
+ 	bool firmware_managed;
+ 	bool no_l0s;
++	bool link_park;
+ };
+ 
+ struct qcom_pcie_port {
+@@ -278,10 +300,17 @@ struct qcom_pcie {
+ 	struct list_head ports;
+ 	bool suspended;
+ 	bool use_pm_opp;
++	bool link_parked;
++	bool link_park_failed;
++	int park_irq[QCOM_PCIE_PARK_MAX_IRQS];
++	int park_nirq;
+ };
+ 
+ #define to_qcom_pcie(x)		dev_get_drvdata((x)->dev)
+ 
++static void qcom_pcie_link_park(struct pci_host_bridge *bridge);
++static void qcom_pcie_link_unpark(struct pci_host_bridge *bridge);
++
+ static void qcom_perst_assert(struct qcom_pcie *pcie, bool assert)
+ {
+ 	struct qcom_pcie_port *port;
+@@ -1298,7 +1327,9 @@ static int qcom_pcie_host_init(struct dw_pcie_rp *pp)
+ 
+ 	qcom_pcie_clear_aspm_l0s(pcie->pci);
+ 
+-	qcom_ep_reset_deassert(pcie);
++	/* A parked link keeps PERST# asserted until the device has power */
++	if (!pcie->link_parked)
++		qcom_ep_reset_deassert(pcie);
+ 
+ 	if (pcie->cfg->ops->config_sid) {
+ 		ret = pcie->cfg->ops->config_sid(pcie);
+@@ -1306,6 +1337,11 @@ static int qcom_pcie_host_init(struct dw_pcie_rp *pp)
+ 			goto err_assert_reset;
+ 	}
+ 
++	if (pcie->cfg->link_park) {
++		pp->bridge->link_park = qcom_pcie_link_park;
++		pp->bridge->link_unpark = qcom_pcie_link_unpark;
++	}
++
+ 	return 0;
+ 
+ err_assert_reset:
+@@ -1328,6 +1364,227 @@ static void qcom_pcie_host_deinit(struct dw_pcie_rp *pp)
+ 	pcie->cfg->ops->deinit(pcie);
+ }
+ 
++static struct pci_dev *qcom_pcie_root_port(struct pci_host_bridge *bridge)
++{
++	struct pci_dev *dev;
++
++	for_each_pci_bridge(dev, bridge->bus)
++		if (pci_pcie_type(dev) == PCI_EXP_TYPE_ROOT_PORT)
++			return dev;
++
++	return NULL;
++}
++
++/* Keep the integrated MSI receiver from raising its interrupt */
++static void qcom_pcie_msi_mask_all(struct dw_pcie *pci)
++{
++	struct dw_pcie_rp *pp = &pci->pp;
++	unsigned long flags;
++	u32 ctrl, num_ctrls;
++
++	if (!pci_msi_enabled() || !pp->has_msi_ctrl)
++		return;
++
++	num_ctrls = pp->num_vectors / MAX_MSI_IRQS_PER_CTRL;
++
++	raw_spin_lock_irqsave(&pp->lock, flags);
++	for (ctrl = 0; ctrl < num_ctrls; ctrl++)
++		dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_MASK +
++				   ctrl * MSI_REG_CTRL_BLOCK_SIZE, ~0);
++	raw_spin_unlock_irqrestore(&pp->lock, flags);
++}
++
++/*
++ * Once the link is down, the PARF holds the core in flush mode. Clear it
++ * before the core is reset: wait for the flush to complete, then set
++ * SW_CLEAR_FLUSH_MODE and wait for FLUSH_MODE to clear.
++ */
++static void qcom_pcie_clear_flush(struct qcom_pcie *pcie)
++{
++	struct device *dev = pcie->pci->dev;
++	u32 val;
++
++	if (!(readl(pcie->parf + PARF_LTSSM) & FLUSH_MODE))
++		return;
++
++	if (readl_poll_timeout(pcie->parf + PARF_STATUS, val,
++			       val & FLUSH_COMPLETED, FLUSH_POLL_US,
++			       FLUSH_TIMEOUT_US)) {
++		dev_warn(dev, "Flush not completed: PARF_STATUS %#x\n", val);
++		return;
++	}
++
++	val = readl(pcie->parf + PARF_LTSSM);
++	writel(val | SW_CLEAR_FLUSH_MODE, pcie->parf + PARF_LTSSM);
++
++	if (readl_poll_timeout(pcie->parf + PARF_LTSSM, val,
++			       !(val & FLUSH_MODE), FLUSH_POLL_US,
++			       FLUSH_TIMEOUT_US))
++		dev_warn(dev, "Flush mode not cleared: PARF_LTSSM %#x\n", val);
++}
++
++/*
++ * Called before the pwrctrl driver removes the power of the device below
++ * the Root Port. Without this the link drops from L0 while the core still
++ * expects it, the Root Port reports a Surprise Down, and the core stays in
++ * its link down state, so the link does not train again when the power is
++ * back.
++ *
++ * Put the device in D3hot, stop the Root Port from mastering and from
++ * reporting Surprise Down, send PME_Turn_Off and wait for L2/L3 Ready,
++ * assert PERST#, then reset and set up the core again with PERST# still
++ * asserted. The Root Port pci_dev is kept, and its config space is
++ * restored. qcom_pcie_link_unpark() releases PERST# and starts the link.
++ *
++ * Some cores raise a NoC error on a DBI access after PME_Turn_Off, so
++ * nothing may touch the DBI from PME_Turn_Off until the core reset: the
++ * port service interrupts are disabled, userspace config accesses are
++ * blocked, the MSI receiver is masked and the caller holds the rescan
++ * lock.
++ */
++static void qcom_pcie_link_park(struct pci_host_bridge *bridge)
++{
++	struct qcom_pcie *pcie = dev_get_drvdata(bridge->dev.parent);
++	struct dw_pcie *pci = pcie->pci;
++	struct dw_pcie_rp *pp = &pci->pp;
++	struct device *dev = pci->dev;
++	const char *l23 = "skipped";
++	struct pci_dev *rp, *child;
++	bool link_up;
++	int i, irq, aer, ret;
++	u16 cmd;
++	u32 val;
++
++	if (pcie->link_parked || pcie->link_park_failed)
++		return;
++
++	rp = qcom_pcie_root_port(bridge);
++	if (!rp) {
++		dev_info(dev, "link not parked: no Root Port\n");
++		return;
++	}
++
++	if (rp->subordinate) {
++		list_for_each_entry(child, &rp->subordinate->devices, bus_list) {
++			if (child->driver) {
++				dev_info(dev, "link not parked: %s has a driver\n",
++					 pci_name(child));
++				return;
++			}
++		}
++	}
++
++	pcie->park_nirq = 0;
++	for (i = 0; i < QCOM_PCIE_PARK_MAX_IRQS; i++) {
++		irq = pci_irq_vector(rp, i);
++		if (irq <= 0)
++			break;
++		if (!irq_has_action(irq))
++			continue;
++		disable_irq(irq);
++		pcie->park_irq[pcie->park_nirq++] = irq;
++	}
++
++	pci_cfg_access_lock(rp);
++	if (rp->subordinate)
++		list_for_each_entry(child, &rp->subordinate->devices, bus_list)
++			pci_cfg_access_lock(child);
++
++	link_up = dw_pcie_link_up(pci);
++	if (link_up && rp->subordinate) {
++		list_for_each_entry(child, &rp->subordinate->devices, bus_list) {
++			ret = pci_set_power_state(child, PCI_D3hot);
++			if (ret)
++				dev_info(dev, "%s not in D3hot: %d\n",
++					 pci_name(child), ret);
++		}
++	}
++
++	pci_save_state(rp);
++
++	pci_read_config_word(rp, PCI_COMMAND, &cmd);
++	pci_write_config_word(rp, PCI_COMMAND, cmd & ~PCI_COMMAND_MASTER);
++
++	aer = pci_find_ext_capability(rp, PCI_EXT_CAP_ID_ERR);
++	if (aer) {
++		pci_read_config_dword(rp, aer + PCI_ERR_UNCOR_MASK, &val);
++		pci_write_config_dword(rp, aer + PCI_ERR_UNCOR_MASK,
++				       val | PCI_ERR_UNC_SURPDN);
++	}
++
++	/*
++	 * A chained MSI handler reads the DBI. Mask the MSI receiver, then
++	 * wait for a handler that may still run on another CPU.
++	 */
++	qcom_pcie_msi_mask_all(pci);
++	synchronize_rcu();
++
++	if (link_up && pci->elbi_base && dw_pcie_link_up(pci)) {
++		/* No DBI access from here until the core is reset */
++		writel(ELBI_SYS_CTRL_PME_TURNOFF_MSG,
++		       pci->elbi_base + ELBI_SYS_CTRL);
++
++		ret = readl_poll_timeout(pcie->parf + PARF_PM_STTS, val,
++					 val & PM_ENTER_L23,
++					 L23_READY_POLL_US,
++					 L23_READY_TIMEOUT_US);
++		l23 = ret ? "timeout" : "ready";
++
++		/* PCIe r6.0, sec 5.3.3.2.1: 100 ns before removing power */
++		udelay(1);
++	}
++
++	qcom_ep_reset_assert(pcie);
++	qcom_pcie_clear_flush(pcie);
++
++	pcie->link_parked = true;
++	qcom_pcie_host_deinit(pp);
++	ret = qcom_pcie_host_init(pp);
++	if (ret) {
++		/*
++		 * The core is left unclocked, where a DBI access would fault.
++		 * Keep the interrupts disabled and userspace config accesses
++		 * blocked.
++		 */
++		pcie->link_parked = false;
++		pcie->link_park_failed = true;
++		dev_err(dev, "link park: host init failed: %d\n", ret);
++		return;
++	}
++
++	ret = dw_pcie_setup_rc(pp);
++	if (ret)
++		dev_err(dev, "link park: Root Complex setup failed: %d\n", ret);
++
++	pci_restore_state(rp);
++	pci_save_state(rp);
++
++	if (rp->subordinate)
++		list_for_each_entry(child, &rp->subordinate->devices, bus_list)
++			pci_cfg_access_unlock(child);
++	pci_cfg_access_unlock(rp);
++
++	for (i = 0; i < pcie->park_nirq; i++)
++		enable_irq(pcie->park_irq[i]);
++
++	dev_info(dev, "link parked (L2/L3 Ready: %s)\n", l23);
++}
++
++/* Called once the device has power again, before the bus is rescanned */
++static void qcom_pcie_link_unpark(struct pci_host_bridge *bridge)
++{
++	struct qcom_pcie *pcie = dev_get_drvdata(bridge->dev.parent);
++	struct dw_pcie *pci = pcie->pci;
++
++	if (!pcie->link_parked)
++		return;
++
++	pcie->link_parked = false;
++	qcom_ep_reset_deassert(pcie);
++	dw_pcie_start_link(pci);
++	dw_pcie_wait_for_link(pci);
++}
++
+ static void qcom_pcie_host_post_init(struct dw_pcie_rp *pp)
+ {
+ 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
+@@ -1435,6 +1692,11 @@ static const struct qcom_pcie_cfg cfg_1_9_0 = {
+ 	.ops = &ops_1_9_0,
+ };
+ 
++static const struct qcom_pcie_cfg cfg_sm8250 = {
++	.ops = &ops_1_9_0,
++	.link_park = true,
++};
++
+ static const struct qcom_pcie_cfg cfg_1_34_0 = {
+ 	.ops = &ops_1_9_0,
+ 	.override_no_snoop = true,
+@@ -2041,7 +2303,7 @@ static const struct of_device_id qcom_pcie_match[] = {
+ 	{ .compatible = "qcom,pcie-sdm845", .data = &cfg_2_7_0 },
+ 	{ .compatible = "qcom,pcie-sdx55", .data = &cfg_1_9_0 },
+ 	{ .compatible = "qcom,pcie-sm8150", .data = &cfg_1_9_0 },
+-	{ .compatible = "qcom,pcie-sm8250", .data = &cfg_1_9_0 },
++	{ .compatible = "qcom,pcie-sm8250", .data = &cfg_sm8250 },
+ 	{ .compatible = "qcom,pcie-sm8350", .data = &cfg_1_9_0 },
+ 	{ .compatible = "qcom,pcie-sm8450-pcie0", .data = &cfg_1_9_0 },
+ 	{ .compatible = "qcom,pcie-sm8450-pcie1", .data = &cfg_1_9_0 },

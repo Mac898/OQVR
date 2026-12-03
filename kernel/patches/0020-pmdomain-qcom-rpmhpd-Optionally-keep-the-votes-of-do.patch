@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 20/97] pmdomain: qcom: rpmhpd: Optionally keep the votes of
+ domains never voted for
+
+rpmhpd_sync_state() votes every domain that is not enabled to corner 0.
+On the Oculus Quest 2 Linux is started by kexec from Android and votes
+through the same apps RSC client, so this replaces Android's votes on
+CX, MX, EBI, GFX, LCX and LMX, which the remote processors still running
+after the handoff and DDR depend on, as soon as the display clock
+controller (the only consumer, for MMCX) has probed.
+
+With oculus,keep-unvoted-domains, track per resource whether a vote was
+ever sent (rpmhpd_aggregate_corner(), by the domain or its active-only
+peer, which share the resource), and let sync_state skip resources with
+no vote: they keep whatever is in place. Domains that were voted for are
+synced as before (their pre-sync clamp to the top corner is lifted). One
+log line names both sets, e.g. with only the display clock controller:
+
+  sync_state: kept the votes of: cx cx_ao ebi gfx lcx lmx mx mx_ao;
+  synced: mmcx mmcx_ao
+
+Without the property nothing changes. sm8250's MMCX has no parent
+domain, so voting it never powers on MX or CX.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/pmdomain/qcom/rpmhpd.c | 43 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/drivers/pmdomain/qcom/rpmhpd.c b/drivers/pmdomain/qcom/rpmhpd.c
+index 4c3cbf3ab..25071ed4f 100644
+--- a/drivers/pmdomain/qcom/rpmhpd.c
++++ b/drivers/pmdomain/qcom/rpmhpd.c
+@@ -9,6 +9,7 @@
+ #include <linux/mutex.h>
+ #include <linux/pm_domain.h>
+ #include <linux/slab.h>
++#include <linux/string.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_opp.h>
+@@ -42,6 +43,11 @@
+  *			cmd-db
+  * @state_synced:	Indicator that sync_state has been invoked for the rpmhpd resource
+  * @skip_retention_level: Indicate that retention level should not be used for the power domain
++ * @voted:		true once a vote was sent for the resource (by this
++ *			domain or its peer)
++ * @keep_unvoted:	sync_state leaves the resource alone if no vote was
++ *			ever sent for it, so the votes another OS left from
++ *			the same RSC client stay in place
+  */
+ struct rpmhpd {
+ 	struct device	*dev;
+@@ -59,6 +65,8 @@ struct rpmhpd {
+ 	u32		addr;
+ 	bool		state_synced;
+ 	bool            skip_retention_level;
++	bool		voted;
++	bool		keep_unvoted;
+ };
+ 
+ struct rpmhpd_desc {
+@@ -850,6 +858,11 @@ static int rpmhpd_aggregate_corner(struct rpmhpd *pd, unsigned int corner)
+ 	unsigned int peer_active_corner = 0, peer_sleep_corner = 0;
+ 	unsigned int peer_enabled_corner;
+ 
++	/* Peers share one resource: a vote by either one is a vote for both */
++	pd->voted = true;
++	if (peer)
++		peer->voted = true;
++
+ 	if (pd->state_synced) {
+ 		to_active_sleep(pd, corner, &this_active_corner, &this_sleep_corner);
+ 	} else {
+@@ -1006,11 +1019,17 @@ static int rpmhpd_probe(struct platform_device *pdev)
+ 	struct genpd_onecell_data *data;
+ 	struct rpmhpd **rpmhpds;
+ 	const struct rpmhpd_desc *desc;
++	bool keep_unvoted;
+ 
+ 	desc = of_device_get_match_data(dev);
+ 	if (!desc)
+ 		return -EINVAL;
+ 
++	keep_unvoted = of_property_read_bool(dev->of_node,
++					     "oculus,keep-unvoted-domains");
++	if (keep_unvoted)
++		dev_info(dev, "domains never voted for keep their votes at sync_state\n");
++
+ 	rpmhpds = desc->rpmhpds;
+ 	num_pds = desc->num_pds;
+ 
+@@ -1030,6 +1049,7 @@ static int rpmhpd_probe(struct platform_device *pdev)
+ 			continue;
+ 
+ 		rpmhpds[i]->dev = dev;
++		rpmhpds[i]->keep_unvoted = keep_unvoted;
+ 		rpmhpds[i]->addr = cmd_db_read_addr(rpmhpds[i]->res_name);
+ 		if (!rpmhpds[i]->addr) {
+ 			dev_err(dev, "Could not find RPMh address for resource %s\n",
+@@ -1071,6 +1091,8 @@ static void rpmhpd_sync_state(struct device *dev)
+ {
+ 	const struct rpmhpd_desc *desc = of_device_get_match_data(dev);
+ 	struct rpmhpd **rpmhpds = desc->rpmhpds;
++	char kept[128] = "", synced[128] = "";
++	bool keep_unvoted = false;
+ 	unsigned int corner;
+ 	struct rpmhpd *pd;
+ 	unsigned int i;
+@@ -1085,6 +1107,23 @@ static void rpmhpd_sync_state(struct device *dev)
+ 			continue;
+ 
+ 		pd->state_synced = true;
++
++		/*
++		 * Never voted for: whatever is in place came from another OS
++		 * through the same RSC client. Leave it; a vote of corner 0
++		 * here would replace it.
++		 */
++		if (pd->keep_unvoted) {
++			keep_unvoted = true;
++			if (!pd->voted) {
++				strlcat(kept, " ", sizeof(kept));
++				strlcat(kept, pd->pd.name, sizeof(kept));
++				continue;
++			}
++			strlcat(synced, " ", sizeof(synced));
++			strlcat(synced, pd->pd.name, sizeof(synced));
++		}
++
+ 		if (pd->enabled)
+ 			corner = max(pd->corner, pd->enable_corner);
+ 		else
+@@ -1095,6 +1134,10 @@ static void rpmhpd_sync_state(struct device *dev)
+ 			dev_err(dev, "failed to sync %s\n", pd->res_name);
+ 	}
+ 	mutex_unlock(&rpmhpd_lock);
++
++	if (keep_unvoted)
++		dev_info(dev, "sync_state: kept the votes of:%s; synced:%s\n",
++			 kept[0] ? kept : " none", synced[0] ? synced : " none");
+ }
+ 
+ static struct platform_driver rpmhpd_driver = {

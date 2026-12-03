@@ -1,0 +1,259 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 51/97] iio: magnetometer: Add ams AS5510 linear Hall sensor
+ driver
+
+The AS5510 measures the magnetic field as a 10-bit value in two data
+registers (0x00: bits 7..0; 0x01: bits 9..8, a parity bit and the
+offset-compensation-finished flag).
+
+Expose the value as the raw magnetic field channel. A sample is refused
+with -EAGAIN while offset compensation has not finished (up to 1.5 ms
+after power-up) or when the parity bit does not match the data.
+
+At probe the driver enables the supply, waits for the sensor to start,
+reads the configuration and sensitivity registers and only if they answer
+writes them once: averaging on, positive polarity, powered on (0x04 to
+0x02), and the finest sensitivity (0x02 to 0x0b). These are the values
+the vendor's driver sets on the Oculus Quest 2. Nothing else is written:
+the channel is read-only and there is no other register access.
+
+No scale is reported: the field range per sensitivity setting is not
+needed by the only known user, which maps the raw value to a position
+with a per-device calibration.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/iio/magnetometer/Kconfig  |  10 ++
+ drivers/iio/magnetometer/Makefile |   1 +
+ drivers/iio/magnetometer/as5510.c | 187 ++++++++++++++++++++++++++++++
+ 3 files changed, 198 insertions(+)
+ create mode 100644 drivers/iio/magnetometer/as5510.c
+
+diff --git a/drivers/iio/magnetometer/Kconfig b/drivers/iio/magnetometer/Kconfig
+index 81b812a29..9eb3c6ff9 100644
+--- a/drivers/iio/magnetometer/Kconfig
++++ b/drivers/iio/magnetometer/Kconfig
+@@ -67,6 +67,16 @@ config ALS31300
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called als31300.
+ 
++config AS5510
++	tristate "ams AS5510 linear Hall sensor"
++	depends on I2C
++	help
++	  Say yes here to build support for the ams AS5510 10-bit linear
++	  Hall effect sensor with an I2C interface.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called as5510.
++
+ config BMC150_MAGN
+ 	tristate
+ 	select IIO_BUFFER
+diff --git a/drivers/iio/magnetometer/Makefile b/drivers/iio/magnetometer/Makefile
+index dfe970fca..e6782cc9d 100644
+--- a/drivers/iio/magnetometer/Makefile
++++ b/drivers/iio/magnetometer/Makefile
+@@ -8,6 +8,7 @@ obj-$(CONFIG_AF8133J)	+= af8133j.o
+ obj-$(CONFIG_AK8974)	+= ak8974.o
+ obj-$(CONFIG_AK8975)	+= ak8975.o
+ obj-$(CONFIG_ALS31300)	+= als31300.o
++obj-$(CONFIG_AS5510)	+= as5510.o
+ obj-$(CONFIG_BMC150_MAGN) += bmc150_magn.o
+ obj-$(CONFIG_BMC150_MAGN_I2C) += bmc150_magn_i2c.o
+ obj-$(CONFIG_BMC150_MAGN_SPI) += bmc150_magn_spi.o
+diff --git a/drivers/iio/magnetometer/as5510.c b/drivers/iio/magnetometer/as5510.c
+new file mode 100644
+index 000000000..a051a2b22
+--- /dev/null
++++ b/drivers/iio/magnetometer/as5510.c
+@@ -0,0 +1,187 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ams AS5510 10-bit linear Hall sensor
++ *
++ * The sensor is configured once at probe: averaging on, positive polarity,
++ * powered on, and the finest sensitivity, the settings of the vendor's own
++ * driver. After that the driver only reads the field value; it writes no
++ * other register.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/bitops.h>
++#include <linux/cleanup.h>
++#include <linux/delay.h>
++#include <linux/i2c.h>
++#include <linux/iio/iio.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/regulator/consumer.h>
++
++#define AS5510_REG_D_LOW		0x00
++#define AS5510_REG_D_HIGH		0x01
++#define AS5510_REG_CONFIG		0x02
++#define AS5510_REG_SENSITIVITY		0x0b
++
++/* AS5510_REG_D_HIGH */
++#define AS5510_D_HIGH_DATA		GENMASK(1, 0)
++#define AS5510_D_HIGH_PARITY		BIT(2)
++#define AS5510_D_HIGH_OCF		BIT(3)
++
++/* AS5510_REG_CONFIG */
++#define AS5510_CONFIG_POWER_DOWN	BIT(0)
++#define AS5510_CONFIG_POLARITY		BIT(1)
++#define AS5510_CONFIG_AVERAGE		BIT(2)
++
++#define AS5510_SENSITIVITY_FINE		0x02
++
++/* The sensor takes 1.5 ms to start after its supply comes up */
++#define AS5510_STARTUP_MIN_US		1600
++#define AS5510_STARTUP_MAX_US		2000
++
++struct as5510_data {
++	struct i2c_client *client;
++	/* Keeps the two data register reads of one sample together */
++	struct mutex lock;
++};
++
++static int as5510_read_field(struct as5510_data *data, int *val)
++{
++	struct i2c_client *client = data->client;
++	int low, high;
++	u16 raw;
++
++	guard(mutex)(&data->lock);
++
++	low = i2c_smbus_read_byte_data(client, AS5510_REG_D_LOW);
++	if (low < 0)
++		return low;
++
++	high = i2c_smbus_read_byte_data(client, AS5510_REG_D_HIGH);
++	if (high < 0)
++		return high;
++
++	/* Offset compensation runs for up to 1.5 ms after power-up */
++	if (!(high & AS5510_D_HIGH_OCF))
++		return -EAGAIN;
++
++	raw = FIELD_GET(AS5510_D_HIGH_DATA, high) << 8 | low;
++
++	/* The parity bit is the XOR of the ten data bits */
++	if ((hweight16(raw) & 1) != !!(high & AS5510_D_HIGH_PARITY))
++		return -EAGAIN;
++
++	*val = raw;
++
++	return IIO_VAL_INT;
++}
++
++static int as5510_read_raw(struct iio_dev *indio_dev,
++			   struct iio_chan_spec const *chan,
++			   int *val, int *val2, long mask)
++{
++	struct as5510_data *data = iio_priv(indio_dev);
++
++	switch (mask) {
++	case IIO_CHAN_INFO_RAW:
++		return as5510_read_field(data, val);
++	default:
++		return -EINVAL;
++	}
++}
++
++static const struct iio_info as5510_info = {
++	.read_raw = as5510_read_raw,
++};
++
++static const struct iio_chan_spec as5510_channels[] = {
++	{
++		.type = IIO_MAGN,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
++	},
++};
++
++static int as5510_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct iio_dev *indio_dev;
++	struct as5510_data *data;
++	int config, sensitivity;
++	int ret;
++
++	if (!i2c_check_functionality(client->adapter,
++				     I2C_FUNC_SMBUS_BYTE_DATA))
++		return -EOPNOTSUPP;
++
++	indio_dev = devm_iio_device_alloc(dev, sizeof(*data));
++	if (!indio_dev)
++		return -ENOMEM;
++
++	data = iio_priv(indio_dev);
++	data->client = client;
++
++	ret = devm_mutex_init(dev, &data->lock);
++	if (ret)
++		return ret;
++
++	ret = devm_regulator_get_enable(dev, "vdd");
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to enable vdd\n");
++
++	usleep_range(AS5510_STARTUP_MIN_US, AS5510_STARTUP_MAX_US);
++
++	/* Nothing is written unless the sensor answers */
++	config = i2c_smbus_read_byte_data(client, AS5510_REG_CONFIG);
++	if (config < 0)
++		return dev_err_probe(dev, config, "no response\n");
++
++	sensitivity = i2c_smbus_read_byte_data(client, AS5510_REG_SENSITIVITY);
++	if (sensitivity < 0)
++		return dev_err_probe(dev, sensitivity, "no response\n");
++
++	dev_dbg(dev, "config 0x%02x sensitivity 0x%02x\n", config, sensitivity);
++
++	ret = i2c_smbus_write_byte_data(client, AS5510_REG_CONFIG,
++					AS5510_CONFIG_AVERAGE);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to configure\n");
++
++	ret = i2c_smbus_write_byte_data(client, AS5510_REG_SENSITIVITY,
++					AS5510_SENSITIVITY_FINE);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to set the sensitivity\n");
++
++	indio_dev->name = "as5510";
++	indio_dev->info = &as5510_info;
++	indio_dev->modes = INDIO_DIRECT_MODE;
++	indio_dev->channels = as5510_channels;
++	indio_dev->num_channels = ARRAY_SIZE(as5510_channels);
++
++	return devm_iio_device_register(dev, indio_dev);
++}
++
++static const struct of_device_id as5510_of_match[] = {
++	{ .compatible = "ams,as5510" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, as5510_of_match);
++
++static const struct i2c_device_id as5510_id[] = {
++	{ "as5510" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, as5510_id);
++
++static struct i2c_driver as5510_driver = {
++	.driver = {
++		.name = "as5510",
++		.of_match_table = as5510_of_match,
++	},
++	.probe = as5510_probe,
++	.id_table = as5510_id,
++};
++module_i2c_driver(as5510_driver);
++
++MODULE_DESCRIPTION("ams AS5510 linear Hall sensor driver");
++MODULE_LICENSE("GPL");

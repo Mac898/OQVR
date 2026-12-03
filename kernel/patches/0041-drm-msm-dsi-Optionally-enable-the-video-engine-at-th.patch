@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 41/97] drm/msm/dsi: Optionally enable the video engine at the
+ interface start
+
+msm_dsi_host_enable() turns the DSI video engine on (VIDEO_MODE_EN)
+together with the controller, before the panel's enable sends its on
+commands and the PPS. The vendor driver turns it on after those
+commands, right before the display interface starts
+(dsi_display_enable()), so the panel never sees video timing while it's
+still being initialised.
+
+Add the module parameter oqvr_disp_defer_video_en (default off). When it's
+set and the host runs in video mode, msm_dsi_host_enable() enables the
+controller without VIDEO_MODE_EN, and the DPU's video encoder turns the
+video engine on for every enabled host through msm_dsi_q2_video_start()
+right before it starts the master interface's timing engine. A command
+transfer that runs across the interface start keeps VIDEO_MODE_EN when it
+restores the control register.
+
+The Oculus Quest 2 display stack loads msm with oqvr_disp_defer_video_en=1.
+With the parameter unset nothing changes.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ .../drm/msm/disp/dpu1/dpu_encoder_phys_vid.c  | 12 ++++
+ drivers/gpu/drm/msm/dsi/dsi.c                 |  7 +++
+ drivers/gpu/drm/msm/dsi/dsi.h                 |  1 +
+ drivers/gpu/drm/msm/dsi/dsi_host.c            | 57 ++++++++++++++++++-
+ drivers/gpu/drm/msm/msm_drv.h                 |  5 ++
+ 5 files changed, 80 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+index 7cd26722d..8d18c1698 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+@@ -679,6 +679,18 @@ static void dpu_encoder_phys_vid_handle_post_kickoff(
+ 	if (phys_enc->enable_state == DPU_ENC_ENABLING) {
+ 		trace_dpu_enc_phys_vid_post_kickoff(DRMID(phys_enc->parent),
+ 				    phys_enc->hw_intf->idx - INTF_0);
++		/*
++		 * Turn the DSI video engines on right before the master's
++		 * interface starts (the slave's runs from the master's)
++		 */
++		if (phys_enc->hw_intf->cap->type == INTF_DSI &&
++		    dpu_encoder_phys_vid_is_master(phys_enc)) {
++			struct msm_drm_private *priv = phys_enc->parent->dev->dev_private;
++			int i;
++
++			for (i = 0; i < ARRAY_SIZE(priv->kms->dsi); i++)
++				msm_dsi_q2_video_start(priv->kms->dsi[i]);
++		}
+ 		/*
+ 		 * On DPU 6 the slave interface of a split pipe runs from the
+ 		 * master's timing (the CTL's interface master). Its own timing
+diff --git a/drivers/gpu/drm/msm/dsi/dsi.c b/drivers/gpu/drm/msm/dsi/dsi.c
+index 3c9f01ed6..8f68ec647 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi.c
++++ b/drivers/gpu/drm/msm/dsi/dsi.c
+@@ -22,6 +22,13 @@ bool msm_dsi_wide_bus_enabled(struct msm_dsi *msm_dsi)
+ 	return msm_dsi_host_is_wide_bus_enabled(msm_dsi->host);
+ }
+ 
++/* The DPU is about to start the interface feeding this host */
++void msm_dsi_q2_video_start(struct msm_dsi *msm_dsi)
++{
++	if (msm_dsi && msm_dsi->host)
++		msm_dsi_host_q2_video_start(msm_dsi->host);
++}
++
+ static int dsi_get_phy(struct msm_dsi *msm_dsi)
+ {
+ 	struct platform_device *pdev = msm_dsi->pdev;
+diff --git a/drivers/gpu/drm/msm/dsi/dsi.h b/drivers/gpu/drm/msm/dsi/dsi.h
+index 598ffd517..12e4ac3bf 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi.h
++++ b/drivers/gpu/drm/msm/dsi/dsi.h
+@@ -70,6 +70,7 @@ void msm_dsi_host_cmd_xfer_commit(struct mipi_dsi_host *host,
+ 					u32 dma_base, u32 len);
+ int msm_dsi_host_enable(struct mipi_dsi_host *host);
+ int msm_dsi_host_disable(struct mipi_dsi_host *host);
++void msm_dsi_host_q2_video_start(struct mipi_dsi_host *host);
+ void msm_dsi_host_enable_irq(struct mipi_dsi_host *host);
+ void msm_dsi_host_disable_irq(struct mipi_dsi_host *host);
+ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+index c9e5b3f96..74699c1b6 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -148,6 +148,9 @@ struct msm_dsi_host {
+ 
+ 	u32 err_work_state;
+ 	struct work_struct err_work;
++
++	/* Video engine left off until the interface starts */
++	bool dbg_video_deferred;
+ 	struct workqueue_struct *workqueue;
+ 
+ 	/* DSI 6G TX buffer*/
+@@ -2258,6 +2261,14 @@ void msm_dsi_host_xfer_restore(struct mipi_dsi_host *host,
+ 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+ 
+ 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_CMD_DMA_DONE, 0);
++	/*
++	 * Keep VIDEO_MODE_EN if the interface started while this transfer ran
++	 * (oqvr_disp_defer_video_en).
++	 */
++	if (msm_host->enabled && !msm_host->dbg_video_deferred &&
++	    (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) &&
++	    (dsi_read(msm_host, REG_DSI_CTRL) & DSI_CTRL_VID_MODE_EN))
++		msm_host->dma_cmd_ctrl_restore |= DSI_CTRL_VID_MODE_EN;
+ 	dsi_write(msm_host, REG_DSI_CTRL, msm_host->dma_cmd_ctrl_restore);
+ 
+ 	if (!(msg->flags & MIPI_DSI_MSG_USE_LPM))
+@@ -2488,12 +2499,32 @@ void msm_dsi_host_disable_irq(struct mipi_dsi_host *host)
+ 	disable_irq(msm_host->irq);
+ }
+ 
++/*
++ * The vendor driver turns the video engine on after the panel's on commands and
++ * PPS, right before the display interface starts. msm turns it on here, before
++ * the panel's enable sends its commands. With oqvr_disp_defer_video_en set, the
++ * controller is enabled here without VIDEO_MODE_EN, and the DPU sets it through
++ * msm_dsi_q2_video_start() just before starting the interface timing engine.
++ */
++static bool q2_defer_video_en;
++module_param_named(oqvr_disp_defer_video_en, q2_defer_video_en, bool, 0644);
++MODULE_PARM_DESC(oqvr_disp_defer_video_en,
++		 "Enable the DSI video engine at the display interface start, after the panel's on commands, as the vendor driver does (default off)");
++
+ int msm_dsi_host_enable(struct mipi_dsi_host *host)
+ {
+ 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+ 
+-	dsi_op_mode_config(msm_host,
+-		!!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO), true);
++	if (q2_defer_video_en && (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO)) {
++		dsi_write(msm_host, REG_DSI_CTRL,
++			  dsi_read(msm_host, REG_DSI_CTRL) | DSI_CTRL_ENABLE);
++		msm_host->dbg_video_deferred = true;
++		pr_info("oqvr-disp-dsi: dsi%d video engine deferred to the interface start\n",
++			msm_host->id);
++	} else {
++		dsi_op_mode_config(msm_host,
++			!!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO), true);
++	}
+ 
+ 	/* TODO: clock should be turned off for command mode,
+ 	 * and only turned on before MDP START.
+@@ -2508,10 +2539,32 @@ int msm_dsi_host_enable(struct mipi_dsi_host *host)
+ 	return 0;
+ }
+ 
++/*
++ * Called by the DPU just before it starts the interface timing engine feeding
++ * this host. Turns the video engine on if msm_dsi_host_enable() left it off.
++ */
++void msm_dsi_host_q2_video_start(struct mipi_dsi_host *host)
++{
++	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
++
++	if (!msm_host->dbg_video_deferred || !msm_host->enabled ||
++	    !msm_host->power_on)
++		return;
++
++	msm_host->dbg_video_deferred = false;
++	dsi_write(msm_host, REG_DSI_CTRL,
++		  dsi_read(msm_host, REG_DSI_CTRL) | DSI_CTRL_VID_MODE_EN);
++	pr_info("oqvr-disp-dsi: dsi%d video engine on at the interface start ctrl=%08x status0=%08x fifo=%08x\n",
++		msm_host->id, dsi_read(msm_host, REG_DSI_CTRL),
++		dsi_read(msm_host, REG_DSI_STATUS0),
++		dsi_read(msm_host, REG_DSI_FIFO_STATUS));
++}
++
+ int msm_dsi_host_disable(struct mipi_dsi_host *host)
+ {
+ 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+ 
++	msm_host->dbg_video_deferred = false;
+ 	msm_host->enabled = false;
+ 	dsi_op_mode_config(msm_host,
+ 		!!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO), false);
+diff --git a/drivers/gpu/drm/msm/msm_drv.h b/drivers/gpu/drm/msm/msm_drv.h
+index d40793845..260988f80 100644
+--- a/drivers/gpu/drm/msm/msm_drv.h
++++ b/drivers/gpu/drm/msm/msm_drv.h
+@@ -306,6 +306,7 @@ bool msm_dsi_is_master_dsi(struct msm_dsi *msm_dsi);
+ bool msm_dsi_wide_bus_enabled(struct msm_dsi *msm_dsi);
+ struct drm_dsc_config *msm_dsi_get_dsc_config(struct msm_dsi *msm_dsi);
+ const char *msm_dsi_get_te_source(struct msm_dsi *msm_dsi);
++void msm_dsi_q2_video_start(struct msm_dsi *msm_dsi);
+ #else
+ static inline void __init msm_dsi_register(void)
+ {
+@@ -339,6 +340,10 @@ static inline bool msm_dsi_wide_bus_enabled(struct msm_dsi *msm_dsi)
+ 	return false;
+ }
+ 
++static inline void msm_dsi_q2_video_start(struct msm_dsi *msm_dsi)
++{
++}
++
+ static inline struct drm_dsc_config *msm_dsi_get_dsc_config(struct msm_dsi *msm_dsi)
+ {
+ 	return NULL;

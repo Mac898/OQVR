@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Build vk-compute-smoke inside the arm64 Alpine build container (called by
 # rootfs/build-in-container.sh). Usage: build.sh SRC_DIR OUT_BINARY [--test]
 # --test: also run it once on lavapipe (mesa-vulkan-swrast, installed in the build container only,

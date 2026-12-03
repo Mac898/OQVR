@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 """serve-usb: serve rootfs/out/ (or any directory) read-only over HTTP on the USB link (10.42.0.1 only).
 
     tools/serve-usb.py [--port 8000] [--dir rootfs/out] [--bind 10.42.0.1]

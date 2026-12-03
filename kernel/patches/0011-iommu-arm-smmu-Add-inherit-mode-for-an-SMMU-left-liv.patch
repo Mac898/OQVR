@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mac <xmachd@gmail.com>
-Date: Tue, 20 Oct 2026 12:00:00 +0000
-Subject: [PATCH 11/16] iommu/arm-smmu: Add inherit mode for an SMMU left live
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 11/97] iommu/arm-smmu: Add inherit mode for an SMMU left live
  across kexec
 
 On the Oculus Quest 2 Linux is started by kexec from Android. The apps
@@ -12,11 +12,24 @@ global configuration. The normal probe resets all of it.
 Add an inherit mode, selected by "oculus,hollywood-apps-smmu-inherit".
 The probe never resets the SMMU; it reads the stream map and reserves
 every valid entry and every context bank they point at. A master may
-attach only if its stream ID is in "oculus,inherit-attach-sids" and an
-inherited entry matches exactly that ID with mask 0; it takes that
-entry over and gets a free context bank, which is fully programmed
-before the entry points at it. Entries are never freed, and S2CRs of
-type BYPASS or FAULT are never written.
+take over an inherited entry only if one of two DT lists allows it:
+
+- "oculus,inherit-attach-sids": an entry with mask 0 whose ID is the
+  master's stream ID;
+- "oculus,inherit-attach-masked": a masked entry whose ID and mask are a
+  listed pair, the master's iommus specifier gives exactly that pair,
+  and no other valid entry matches any stream the entry matches. The
+  display subsystem's streams on SM8250 are matched by one such entry.
+
+The master gets a free context bank, fully programmed before the entry
+points at it; the SMR is rewritten with the value it had. Entries are
+never freed, and S2CRs of type BYPASS or FAULT are never written.
+
+The Qualcomm implementation asks for an identity default domain for some
+clients, including the display subsystem, and inherit mode refuses
+identity attaches. In inherit mode def_domain_type() returns
+IOMMU_DOMAIN_DMA before the implementation is asked, so these masters
+get a DMA domain and an identity request is refused up front.
 
 Every register access in this mode goes through
 arm_smmu_inherit_access_ok(), which allows only what these paths need.
@@ -26,9 +39,9 @@ attach.
 Signed-off-by: mac <xmachd@gmail.com>
 ---
  drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c |  13 +
- drivers/iommu/arm/arm-smmu/arm-smmu.c      | 683 ++++++++++++++++++++-
- drivers/iommu/arm/arm-smmu/arm-smmu.h      |  33 +
- 3 files changed, 705 insertions(+), 24 deletions(-)
+ drivers/iommu/arm/arm-smmu/arm-smmu.c      | 813 ++++++++++++++++++++-
+ drivers/iommu/arm/arm-smmu/arm-smmu.h      |  38 +
+ 3 files changed, 840 insertions(+), 24 deletions(-)
 
 diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
 index f7cb7de80..de0fb40eb 100644
@@ -69,24 +82,30 @@ index f7cb7de80..de0fb40eb 100644
  };
  
 diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu.c b/drivers/iommu/arm/arm-smmu/arm-smmu.c
-index 488632b8e..d9deca5f7 100644
+index 488632b8e..e26e93df9 100644
 --- a/drivers/iommu/arm/arm-smmu/arm-smmu.c
 +++ b/drivers/iommu/arm/arm-smmu/arm-smmu.c
-@@ -69,6 +69,32 @@ MODULE_PARM_DESC(disable_bypass,
+@@ -69,6 +69,93 @@ MODULE_PARM_DESC(disable_bypass,
  
  static bool using_legacy_binding, using_generic_binding;
  
 +/*
-+ * Inherit mode, for an SMMU that is live when this kernel starts (the Oculus
-+ * Quest 2 apps SMMU after kexec from Android). Some of its stream map entries
-+ * and context banks belong to the secure world, and the storage streams depend
-+ * on its global configuration, so it is never reset. The probe only reads the
++ * Inherit mode, for an SMMU that is already live when this kernel starts (the
++ * Oculus Quest 2 apps SMMU after kexec from Android). The secure world owns
++ * some of its stream map entries and context banks, and the storage streams
++ * depend on its global config, so it is never reset. Probe only reads the
 + * stream map and marks every valid entry, and every bank one points at, as in
 + * use.
 + *
-+ * A master may attach only if its stream ID is in oculus,inherit-attach-sids
-+ * and an inherited entry matches exactly that ID with mask 0. It takes that
-+ * entry over and gets a free context bank; the old bank stays reserved.
++ * A master can attach only if its stream ID is in oculus,inherit-attach-sids
++ * and an inherited entry matches exactly that ID with mask 0. It takes over
++ * that entry and gets a free context bank. The old bank stays reserved.
++ *
++ * A masked entry (one matching several stream IDs) is only taken over whole:
++ * its ID and mask must be listed in oculus,inherit-attach-masked, the master's
++ * ID and mask must equal them, and no other valid entry may match any of its
++ * streams. The SMR is rewritten with the same ID and mask, so only the S2CR
++ * changes.
 + *
 + * Every register access goes through arm_smmu_inherit_access_ok().
 + */
@@ -100,28 +119,86 @@ index 488632b8e..d9deca5f7 100644
 +	return false;
 +}
 +
++static bool arm_smmu_inherit_masked_allowed(struct arm_smmu_device *smmu,
++					    u16 id, u16 mask)
++{
++	int i;
++
++	for (i = 0; i < smmu->num_inherit_masked; i++)
++		if (smmu->inherit_masked[i].id == id &&
++		    smmu->inherit_masked[i].mask == mask)
++			return true;
++	return false;
++}
++
++/*
++ * Whether an entry with @id and @mask may be taken over: mask 0 from the
++ * stream ID list, any other mask only as an exact pair from the masked list.
++ */
++static bool arm_smmu_inherit_entry_allowed(struct arm_smmu_device *smmu,
++					   u16 id, u16 mask)
++{
++	if (!mask)
++		return arm_smmu_inherit_sid_allowed(smmu, id);
++	return arm_smmu_inherit_masked_allowed(smmu, id, mask);
++}
++
++/* A master's stream ID and mask, as of_xlate encodes them, may attach */
++static bool arm_smmu_inherit_master_allowed(struct arm_smmu_device *smmu,
++					    u16 sid, u16 mask)
++{
++	return smmu->inherit_attach &&
++	       arm_smmu_inherit_entry_allowed(smmu, sid, mask);
++}
++
++/*
++ * A pair for oculus,inherit-attach-masked: non-zero mask, and no ID bit under
++ * the mask, so the pair is exactly the SMR value it stands for.
++ */
++static bool arm_smmu_inherit_masked_pair_ok(u32 id, u32 mask)
++{
++	return id <= 0x7fff && mask && mask <= 0x7fff && !(id & mask);
++}
++
++/* Does any valid entry other than @idx match a stream ID that @idx matches? */
++static bool arm_smmu_inherit_sme_overlaps(struct arm_smmu_device *smmu, int idx)
++{
++	struct arm_smmu_smr *smrs = smmu->smrs;
++	int i;
++
++	for (i = 0; i < smmu->num_mapping_groups; i++)
++		if (i != idx && smrs[i].valid &&
++		    !((smrs[i].id ^ smrs[idx].id) &
++		      ~(smrs[i].mask | smrs[idx].mask)))
++			return true;
++	return false;
++}
++
 +static int arm_smmu_inherit_dump(struct arm_smmu_device *smmu, const char *tag);
 +
  static inline int arm_smmu_rpm_get(struct arm_smmu_device *smmu)
  {
  	if (pm_runtime_enabled(smmu->dev))
-@@ -801,6 +827,9 @@ static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
+@@ -801,6 +888,12 @@ static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
  
  	if (smmu_domain->stage == ARM_SMMU_DOMAIN_S2)
  		cfg->vmid = cfg->cbndx + 1;
 +	else if (smmu->inherit)
-+		/* above every inherited ASID: no TLB entry shared with them */
++		/*
++		 * Above every inherited ASID, so no TLB entry is shared with
++		 * them
++		 */
 +		cfg->asid = ARM_SMMU_INHERIT_ASID_BASE + cfg->cbndx;
  	else
  		cfg->asid = cfg->cbndx;
  
-@@ -840,6 +869,14 @@ static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
+@@ -840,6 +933,14 @@ static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
  
  	domain->geometry.force_aperture = true;
  
 +	/*
-+	 * Inherit mode: nothing reset this bank. Clear any stale fault status
-+	 * before its fault interrupt is enabled.
++	 * Inherit mode: nothing reset this bank, so clear any stale fault
++	 * status before enabling its fault interrupt.
 +	 */
 +	if (smmu->inherit)
 +		arm_smmu_cb_write(smmu, cfg->cbndx, ARM_SMMU_CB_FSR,
@@ -130,7 +207,7 @@ index 488632b8e..d9deca5f7 100644
  	/* Initialise the context bank with our page table cfg */
  	arm_smmu_init_context_bank(smmu_domain, &pgtbl_cfg);
  	arm_smmu_write_context_bank(smmu, cfg->cbndx);
-@@ -997,7 +1034,7 @@ static void arm_smmu_test_smr_masks(struct arm_smmu_device *smmu)
+@@ -997,7 +1098,7 @@ static void arm_smmu_test_smr_masks(struct arm_smmu_device *smmu)
  	u32 smr;
  	int i;
  
@@ -139,33 +216,37 @@ index 488632b8e..d9deca5f7 100644
  		return;
  	/*
  	 * If we've had to accommodate firmware memory regions, we may
-@@ -1056,8 +1093,17 @@ static int arm_smmu_find_sme(struct arm_smmu_device *smmu, u16 id, u16 mask)
+@@ -1056,8 +1157,21 @@ static int arm_smmu_find_sme(struct arm_smmu_device *smmu, u16 id, u16 mask)
  		 * no harm in accommodating the generalisation.
  		 */
  		if ((mask & smrs[i].mask) == mask &&
 -		    !((id ^ smrs[i].id) & ~smrs[i].mask))
 +		    !((id ^ smrs[i].id) & ~smrs[i].mask)) {
 +			/*
-+			 * Inherit mode: an inherited entry is only taken over
-+			 * by a master with exactly its ID and no mask, so no
-+			 * other stream it matches is re-pointed.
++			 * Inherit mode: only a master with exactly its ID and
++			 * mask takes over an inherited entry. A masked one also
++			 * has to be on the masked list and must not overlap any
++			 * other entry, so no stream another entry matches gets
++			 * re-pointed.
 +			 */
 +			if (smmu->inherit && test_bit(i, smmu->inherit_smes) &&
-+			    (smrs[i].mask || mask || smrs[i].id != id))
++			    (smrs[i].mask != mask || smrs[i].id != id ||
++			     (mask && (!arm_smmu_inherit_masked_allowed(smmu, id, mask) ||
++				       arm_smmu_inherit_sme_overlaps(smmu, i)))))
 +				return -EPERM;
  			return i;
 +		}
  		/*
  		 * If the new entry has any other overlap with an existing one,
  		 * though, then there always exists at least one stream ID
-@@ -1067,11 +1113,37 @@ static int arm_smmu_find_sme(struct arm_smmu_device *smmu, u16 id, u16 mask)
+@@ -1067,11 +1181,37 @@ static int arm_smmu_find_sme(struct arm_smmu_device *smmu, u16 id, u16 mask)
  			return -EINVAL;
  	}
  
 +	/*
-+	 * Inherit mode: a master only takes over an inherited entry. It never
-+	 * claims a free one, which would add a stream match for an ID the
-+	 * previous OS left unmatched.
++	 * Inherit mode: a master only takes over an inherited entry and never
++	 * claims a free one, which would add a match for an ID the previous OS
++	 * left unmatched.
 +	 */
 +	if (smmu->inherit) {
 +		dev_err(smmu->dev, "inherit: no inherited stream map entry for ID %#x mask %#x\n",
@@ -179,14 +260,14 @@ index 488632b8e..d9deca5f7 100644
  static bool arm_smmu_free_sme(struct arm_smmu_device *smmu, int idx)
  {
 +	/*
-+	 * Inherit mode: stream map entries stay pinned. Releasing one would
-+	 * write an S2CR of type FAULT or BYPASS and invalidate its SMR.
++	 * Inherit mode: entries stay pinned. Releasing one would write a FAULT
++	 * or BYPASS S2CR and invalidate its SMR.
 +	 */
 +	if (smmu->inherit) {
 +		/*
-+		 * Every entry keeps the reference the probe seeded. When the
-+		 * last master lets go, forget its group, which the core frees
-+		 * with that master; a later master gets a new one.
++		 * Every entry keeps the reference probe gave it. When the last
++		 * master lets go, forget its group (the core frees it with that
++		 * master), and a later master gets a new one.
 +		 */
 +		if (smmu->s2crs[idx].count > 1 && --smmu->s2crs[idx].count == 1)
 +			smmu->s2crs[idx].group = NULL;
@@ -196,17 +277,22 @@ index 488632b8e..d9deca5f7 100644
  	if (--smmu->s2crs[idx].count)
  		return false;
  
-@@ -1106,6 +1178,9 @@ static int arm_smmu_master_alloc_smes(struct device *dev)
+@@ -1106,6 +1246,14 @@ static int arm_smmu_master_alloc_smes(struct device *dev)
  			goto out_err;
  
  		idx = ret;
-+		if (smmu->inherit && test_and_clear_bit(idx, smmu->inherit_smes))
-+			dev_info(dev, "inherit: taking over SME %d (SID %#x), its CB%u stays reserved\n",
-+				 idx, sid, smmu->s2crs[idx].cbndx);
++		if (smmu->inherit && test_and_clear_bit(idx, smmu->inherit_smes)) {
++			if (mask)
++				dev_info(dev, "inherit: taking over SME %d (SID %#x mask %#x), its CB%u stays reserved\n",
++					 idx, sid, mask, smmu->s2crs[idx].cbndx);
++			else
++				dev_info(dev, "inherit: taking over SME %d (SID %#x), its CB%u stays reserved\n",
++					 idx, sid, smmu->s2crs[idx].cbndx);
++		}
  		if (smrs && smmu->s2crs[idx].count == 0) {
  			smrs[idx].id = sid;
  			smrs[idx].mask = mask;
-@@ -1115,9 +1190,13 @@ static int arm_smmu_master_alloc_smes(struct device *dev)
+@@ -1115,9 +1263,13 @@ static int arm_smmu_master_alloc_smes(struct device *dev)
  		cfg->smendx[i] = (s16)idx;
  	}
  
@@ -223,7 +309,7 @@ index 488632b8e..d9deca5f7 100644
  
  	mutex_unlock(&smmu->stream_map_mutex);
  	return 0;
-@@ -1152,6 +1231,7 @@ static void arm_smmu_master_install_s2crs(struct arm_smmu_master_cfg *cfg,
+@@ -1152,6 +1304,7 @@ static void arm_smmu_master_install_s2crs(struct arm_smmu_master_cfg *cfg,
  {
  	struct arm_smmu_device *smmu = cfg->smmu;
  	struct arm_smmu_s2cr *s2cr = smmu->s2crs;
@@ -231,7 +317,7 @@ index 488632b8e..d9deca5f7 100644
  	int i, idx;
  
  	for_each_cfg_sme(cfg, fwspec, i, idx) {
-@@ -1161,30 +1241,39 @@ static void arm_smmu_master_install_s2crs(struct arm_smmu_master_cfg *cfg,
+@@ -1161,30 +1314,39 @@ static void arm_smmu_master_install_s2crs(struct arm_smmu_master_cfg *cfg,
  		s2cr[idx].type = type;
  		s2cr[idx].privcfg = S2CR_PRIVCFG_DEFAULT;
  		s2cr[idx].cbndx = cbndx;
@@ -251,7 +337,7 @@ index 488632b8e..d9deca5f7 100644
 +/*
 + * Finalise the domain on its context bank and point the master's stream map
 + * entries at it. In inherit mode the bank is fully programmed and its ASID
-+ * invalidated before the S2CR, then the SMR, is written, and the number of
++ * invalidated before the S2CR and then the SMR are written, and the number of
 + * register writes (SMMU-wide) is logged.
 + */
 +static int arm_smmu_attach_cfg(struct arm_smmu_domain *smmu_domain,
@@ -289,13 +375,14 @@ index 488632b8e..d9deca5f7 100644
  
  	ret = arm_smmu_rpm_get(smmu);
  	if (ret < 0)
-@@ -1204,14 +1293,51 @@ static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev)
+@@ -1204,14 +1366,52 @@ static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev)
  		goto rpm_put;
  	}
  
 +	/*
-+	 * Inherit mode: no global TLB invalidation ran at probe. Invalidate
-+	 * the domain's ASID on its own bank before a stream points at it.
++	 * Inherit mode: probe didn't run a global TLB invalidation, so
++	 * invalidate the domain's ASID on its own bank before any stream points
++	 * at it.
 +	 */
 +	if (smmu->inherit)
 +		smmu_domain->flush_ops->tlb_flush_all(smmu_domain);
@@ -341,7 +428,7 @@ index 488632b8e..d9deca5f7 100644
  static int arm_smmu_attach_dev_type(struct device *dev,
  				    enum arm_smmu_s2cr_type type)
  {
-@@ -1224,6 +1350,10 @@ static int arm_smmu_attach_dev_type(struct device *dev,
+@@ -1224,6 +1424,10 @@ static int arm_smmu_attach_dev_type(struct device *dev,
  		return -ENODEV;
  	smmu = cfg->smmu;
  
@@ -352,13 +439,13 @@ index 488632b8e..d9deca5f7 100644
  	ret = arm_smmu_rpm_get(smmu);
  	if (ret < 0)
  		return ret;
-@@ -1390,7 +1520,13 @@ static phys_addr_t arm_smmu_iova_to_phys(struct iommu_domain *domain,
+@@ -1390,7 +1594,13 @@ static phys_addr_t arm_smmu_iova_to_phys(struct iommu_domain *domain,
  	if (!ops)
  		return 0;
  
 +	/*
-+	 * Never in inherit mode (whose probe does not set TRANS_OPS either):
-+	 * the hardware walk polls ATSR with a raw read that skips
++	 * Never in inherit mode (its probe doesn't set TRANS_OPS either): the
++	 * hardware walk polls ATSR with a raw read that skips
 +	 * arm_smmu_inherit_access_ok().
 +	 */
  	if (smmu_domain->smmu->features & ARM_SMMU_FEAT_TRANS_OPS &&
@@ -366,13 +453,12 @@ index 488632b8e..d9deca5f7 100644
  			smmu_domain->stage == ARM_SMMU_DOMAIN_S1)
  		return arm_smmu_iova_to_phys_hard(domain, iova);
  
-@@ -1465,6 +1601,14 @@ static struct iommu_device *arm_smmu_probe_device(struct device *dev)
+@@ -1465,6 +1675,13 @@ static struct iommu_device *arm_smmu_probe_device(struct device *dev)
  				mask, smmu->smr_mask_mask);
  			goto out_free;
  		}
 +		if (smmu->inherit &&
-+		    (!smmu->inherit_attach || mask ||
-+		     !arm_smmu_inherit_sid_allowed(smmu, sid))) {
++		    !arm_smmu_inherit_master_allowed(smmu, sid, mask)) {
 +			dev_err(dev, "inherit: stream ID 0x%x mask 0x%x is not on the attach allowlist\n",
 +				sid, mask);
 +			ret = -EPERM;
@@ -381,18 +467,33 @@ index 488632b8e..d9deca5f7 100644
  	}
  
  	ret = -ENOMEM;
-@@ -1660,6 +1804,10 @@ static void arm_smmu_device_reset(struct arm_smmu_device *smmu)
+@@ -1621,6 +1838,14 @@ static int arm_smmu_def_domain_type(struct device *dev)
+ 	struct arm_smmu_master_cfg *cfg = dev_iommu_priv_get(dev);
+ 	const struct arm_smmu_impl *impl = cfg->smmu->impl;
+ 
++	/*
++	 * Inherit mode never attaches an identity (bypass) domain, so don't ask
++	 * for one, whatever the implementation would pick for this client
++	 * (Qualcomm's list includes display controllers).
++	 */
++	if (cfg->smmu->inherit)
++		return IOMMU_DOMAIN_DMA;
++
+ 	if (using_legacy_binding)
+ 		return IOMMU_DOMAIN_IDENTITY;
+ 
+@@ -1660,6 +1885,10 @@ static void arm_smmu_device_reset(struct arm_smmu_device *smmu)
  	int i;
  	u32 reg;
  
-+	/* Inherit mode never resets; its probe does not call this */
++	/* Inherit mode never resets, its probe doesn't call this */
 +	if (WARN(smmu->inherit, "arm-smmu: inherit mode: refusing reset\n"))
 +		return;
 +
  	/* clear global FSR */
  	reg = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_sGFSR);
  	arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_sGFSR, reg);
-@@ -1743,6 +1891,10 @@ static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
+@@ -1743,6 +1972,10 @@ static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
  	bool cttw_reg, cttw_fw = smmu->features & ARM_SMMU_FEAT_COHERENT_WALK;
  	int i, ret;
  
@@ -403,32 +504,35 @@ index 488632b8e..d9deca5f7 100644
  	dev_notice(smmu->dev, "probing hardware configuration...\n");
  	dev_notice(smmu->dev, "SMMUv%d with:\n",
  			smmu->version == ARM_SMMU_V2 ? 2 : 1);
-@@ -1936,9 +2088,460 @@ static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
+@@ -1936,9 +2169,509 @@ static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
  	return 0;
  }
  
 +/*
-+ * Inherit mode register access rules. Without masters only ID0, ID1, the SMRs
-+ * and the S2CRs of valid SMRs may be read, and nothing written. With masters,
-+ * additionally: ID2; the S2CR (TRANS, to an owned bank) and SMR (same ID, mask
-+ * 0, VALID) of an entry a master took over; and in a bank this driver
-+ * allocated, CBAR, CBA2R, CBFRSYNRA and the registers the stage-1 attach, TLB,
-+ * fault and teardown paths use. Everything else is refused, sCR0 and all other
-+ * global registers included.
++ * Inherit mode register access rules. Without masters, only ID0, ID1, the SMRs
++ * and the S2CRs of valid SMRs can be read, and nothing written. With masters,
++ * also: ID2; the S2CR (TRANS, to an owned bank) and SMR (same ID and mask,
++ * VALID) of an entry a master took over; and in a bank we allocated, CBAR,
++ * CBA2R, CBFRSYNRA and the registers the stage-1 attach, TLB, fault and
++ * teardown paths use. Everything else is refused, including sCR0 and every
++ * other global register.
 + */
 +static bool arm_smmu_inherit_smr_write_ok(struct arm_smmu_device *smmu,
 +					  unsigned int n, u32 val)
 +{
-+	if (test_bit(n, smmu->inherit_smes) || !smmu->smrs[n].valid ||
-+	    smmu->smrs[n].mask || !(val & ARM_SMMU_SMR_VALID))
++	struct arm_smmu_smr *smr = &smmu->smrs[n];
++
++	if (test_bit(n, smmu->inherit_smes) || !smr->valid ||
++	    !(val & ARM_SMMU_SMR_VALID))
 +		return false;
++	/* The value the entry was inherited with, ID and mask, nothing else */
 +	val &= ~ARM_SMMU_SMR_VALID;
-+	return !FIELD_GET(ARM_SMMU_SMR_MASK, val) &&
-+	       FIELD_GET(ARM_SMMU_SMR_ID, val) == smmu->smrs[n].id &&
-+	       arm_smmu_inherit_sid_allowed(smmu, FIELD_GET(ARM_SMMU_SMR_ID, val));
++	return FIELD_GET(ARM_SMMU_SMR_MASK, val) == smr->mask &&
++	       FIELD_GET(ARM_SMMU_SMR_ID, val) == smr->id &&
++	       arm_smmu_inherit_entry_allowed(smmu, smr->id, smr->mask);
 +}
 +
-+/* A bank this driver allocated for a domain: never an inherited one */
++/* A bank we allocated for a domain, never an inherited one */
 +static bool arm_smmu_inherit_cb_owned(struct arm_smmu_device *smmu,
 +				      unsigned int n)
 +{
@@ -439,15 +543,15 @@ index 488632b8e..d9deca5f7 100644
 +static bool arm_smmu_inherit_s2cr_write_ok(struct arm_smmu_device *smmu,
 +					   unsigned int n, u32 val)
 +{
-+	return !test_bit(n, smmu->inherit_smes) &&
-+	       smmu->smrs[n].valid && !smmu->smrs[n].mask &&
-+	       arm_smmu_inherit_sid_allowed(smmu, smmu->smrs[n].id) &&
++	return !test_bit(n, smmu->inherit_smes) && smmu->smrs[n].valid &&
++	       arm_smmu_inherit_entry_allowed(smmu, smmu->smrs[n].id,
++					      smmu->smrs[n].mask) &&
 +	       FIELD_GET(ARM_SMMU_S2CR_TYPE, val) == S2CR_TYPE_TRANS &&
 +	       !(val & ARM_SMMU_S2CR_EXIDVALID) &&
 +	       arm_smmu_inherit_cb_owned(smmu, FIELD_GET(ARM_SMMU_S2CR_CBNDX, val));
 +}
 +
-+/* Offsets in an owned bank's page; 64-bit accesses pass their low offset */
++/* Offsets in an owned bank's page. 64-bit accesses pass their low offset. */
 +static bool arm_smmu_inherit_cb_reg_ok(int offset, bool write)
 +{
 +	switch (offset) {
@@ -538,6 +642,46 @@ index 488632b8e..d9deca5f7 100644
 +	return false;
 +}
 +
++/* oculus,inherit-attach-masked: (ID, mask) pairs of masked entries */
++static int arm_smmu_inherit_dt_probe_masked(struct arm_smmu_device *smmu)
++{
++	struct device *dev = smmu->dev;
++	const char *prop = "oculus,inherit-attach-masked";
++	u32 pairs[2 * ARM_SMMU_INHERIT_MAX_MASKED];
++	int i, n, err;
++
++	n = of_property_count_u32_elems(dev->of_node, prop);
++	if (n == -EINVAL)
++		return 0;
++	if (n <= 0 || n % 2 || n > ARRAY_SIZE(pairs))
++		return dev_err_probe(dev, -EINVAL, "inherit: bad %s\n", prop);
++
++	err = of_property_read_u32_array(dev->of_node, prop, pairs, n);
++	if (err)
++		return dev_err_probe(dev, err, "inherit: bad %s\n", prop);
++
++	smmu->inherit_masked = devm_kcalloc(dev, n / 2,
++					    sizeof(*smmu->inherit_masked),
++					    GFP_KERNEL);
++	if (!smmu->inherit_masked)
++		return -ENOMEM;
++
++	for (i = 0; i < n / 2; i++) {
++		u32 id = pairs[2 * i], mask = pairs[2 * i + 1];
++
++		if (!arm_smmu_inherit_masked_pair_ok(id, mask))
++			return dev_err_probe(dev, -EINVAL,
++					     "inherit: bad masked entry %#x mask %#x\n",
++					     id, mask);
++		smmu->inherit_masked[i].id = id;
++		smmu->inherit_masked[i].mask = mask;
++		dev_info(dev, "inherit: masked entry %#x mask %#x may be taken over\n",
++			 id, mask);
++	}
++	smmu->num_inherit_masked = n / 2;
++	return 0;
++}
++
 +static int arm_smmu_inherit_dt_probe(struct arm_smmu_device *smmu)
 +{
 +	struct device *dev = smmu->dev;
@@ -548,7 +692,7 @@ index 488632b8e..d9deca5f7 100644
 +
 +	/*
 +	 * No power domain and no clocks, so runtime PM (whose resume would
-+	 * reset the SMMU) stays off. Refuse before any clock is enabled.
++	 * reset the SMMU) stays off. Refuse before enabling any clock.
 +	 */
 +	if (dev->pm_domain || of_property_present(dev->of_node, "clocks") ||
 +	    of_property_present(dev->of_node, "power-domains"))
@@ -579,7 +723,12 @@ index 488632b8e..d9deca5f7 100644
 +		}
 +	}
 +	smmu->num_inherit_sids = n;
-+	smmu->inherit_attach = n > 0;
++
++	err = arm_smmu_inherit_dt_probe_masked(smmu);
++	if (err)
++		return err;
++
++	smmu->inherit_attach = n > 0 || smmu->num_inherit_masked > 0;
 +	dev_info(dev, "inherit mode: no reset, %d attachable stream ID(s)\n", n);
 +	return 0;
 +}
@@ -600,7 +749,7 @@ index 488632b8e..d9deca5f7 100644
 +	dev_info(dev, "inherit: ID0=%#010x ID1=%#010x\n", id0, id1);
 +
 +	/*
-+	 * Legacy (non-EXIDS) SMR layout only: with EXIDS the layout would
++	 * Legacy (non-EXIDS) SMR layout only. With EXIDS the layout would
 +	 * depend on sCR0.EXIDENABLE, which this mode never reads.
 +	 */
 +	if (smmu->version != ARM_SMMU_V2 || !(id0 & ARM_SMMU_ID0_S1TS) ||
@@ -611,7 +760,9 @@ index 488632b8e..d9deca5f7 100644
 +
 +	smmu->features |= ARM_SMMU_FEAT_TRANS_S1 | ARM_SMMU_FEAT_STREAM_MATCH;
 +	smmu->streamid_mask = (1 << FIELD_GET(ARM_SMMU_ID0_NUMSIDB, id0)) - 1;
-+	/* arm_smmu_test_smr_masks() writes an SMR; take the ID width instead */
++	/*
++	 * arm_smmu_test_smr_masks() writes an SMR, so take the ID width instead
++	 */
 +	smmu->smr_mask_mask = smmu->streamid_mask;
 +
 +	size = FIELD_GET(ARM_SMMU_ID0_NUMSMRG, id0);
@@ -658,7 +809,7 @@ index 488632b8e..d9deca5f7 100644
 +		smmu->ipa_size = arm_smmu_id_size_to_bits(FIELD_GET(ARM_SMMU_ID2_IAS, id2));
 +		smmu->pa_size = arm_smmu_id_size_to_bits(FIELD_GET(ARM_SMMU_ID2_OAS, id2));
 +		smmu->va_size = arm_smmu_id_size_to_bits(FIELD_GET(ARM_SMMU_ID2_UBS, id2));
-+		/* only the format the previous OS used here: AArch64 4K */
++		/* Only the format the previous OS used here, AArch64 4K */
 +		smmu->features |= ARM_SMMU_FEAT_FMT_AARCH64_4K;
 +		smmu->pgsize_bitmap = SZ_4K | SZ_2M | SZ_1G;
 +		if (dma_set_mask_and_coherent(dev, DMA_BIT_MASK(smmu->pa_size)))
@@ -734,7 +885,7 @@ index 488632b8e..d9deca5f7 100644
 +		      smmu->num_context_banks);
 +
 +	dev_info(smmu->dev,
-+		 "q2_smmudump: apps_smmu@%#llx ID0=%#010x ID1=%#010x numsmrg=%u numcb=%u pgshift=%u (%s) READ-ONLY dump begin\n",
++		 "oqvr-smmu-dump: apps_smmu@%#llx ID0=%#010x ID1=%#010x numsmrg=%u numcb=%u pgshift=%u (%s) READ-ONLY dump begin\n",
 +		 (u64)smmu->ioaddr, id0, id1, numsmrg, numcb, smmu->pgshift,
 +		 tag);
 +
@@ -749,7 +900,7 @@ index 488632b8e..d9deca5f7 100644
 +		type = FIELD_GET(ARM_SMMU_S2CR_TYPE, s2cr);
 +		cbndx = FIELD_GET(ARM_SMMU_S2CR_CBNDX, s2cr);
 +		dev_info(smmu->dev,
-+			 "q2_smmudump: SMR[%3u] id=%#06x mask=%#06x -> S2CR=%#010x type=%s cbndx=%u\n",
++			 "oqvr-smmu-dump: SMR[%3u] id=%#06x mask=%#06x -> S2CR=%#010x type=%s cbndx=%u\n",
 +			 i, smr & 0x7fff, (smr >> 16) & 0x7fff, s2cr,
 +			 types[type], cbndx);
 +		if (type == S2CR_TYPE_TRANS && cbndx < numcb)
@@ -780,7 +931,7 @@ index 488632b8e..d9deca5f7 100644
 +		    FIELD_GET(ARM_SMMU_TTBRn_ASID, ttbr0) >= ARM_SMMU_INHERIT_ASID_BASE)
 +			clash++;
 +
-+		/* a bank that reads as zero from the non-secure side is flagged */
++		/* Flag a bank that reads as zero from the non-secure side */
 +		if (!cbar && !sctlr && !ttbr0)
 +			note = "  <== SECURE? (RAZ from NS)";
 +		else if (sctlr & ARM_SMMU_SCTLR_M)
@@ -789,7 +940,7 @@ index 488632b8e..d9deca5f7 100644
 +			note = "  (identity/bypass, M=0)";
 +
 +		dev_info(smmu->dev,
-+			 "q2_smmudump: CB[%3u] CBAR=%#010x(type=%u vmid=%#x) CBA2R=%#010x SCTLR=%#010x TTBR0=%#018llx TTBCR=%#010x CONTEXTIDR=%#010x FSR=%#010x FSYNR0=%#010x%s\n",
++			 "oqvr-smmu-dump: CB[%3u] CBAR=%#010x(type=%u vmid=%#x) CBA2R=%#010x SCTLR=%#010x TTBR0=%#018llx TTBCR=%#010x CONTEXTIDR=%#010x FSR=%#010x FSYNR0=%#010x%s\n",
 +			 i, cbar, (u32)FIELD_GET(ARM_SMMU_CBAR_TYPE, cbar),
 +			 (u32)FIELD_GET(ARM_SMMU_CBAR_VMID, cbar), cba2r, sctlr,
 +			 ttbr0, ttbcr, contextidr, fsr, fsynr0, note);
@@ -797,10 +948,10 @@ index 488632b8e..d9deca5f7 100644
 +
 +	if (nloose)
 +		dev_info(smmu->dev,
-+			 "q2_smmudump: %u inherited CB(s) no SMR points at\n",
++			 "oqvr-smmu-dump: %u inherited CB(s) no SMR points at\n",
 +			 nloose);
 +	dev_info(smmu->dev,
-+		 "q2_smmudump: dump end - %u valid SMRs, %u referenced CBs. NO writes performed.\n",
++		 "oqvr-smmu-dump: dump end - %u valid SMRs, %u referenced CBs. NO writes performed.\n",
 +		 nvalid, (u32)bitmap_weight(seen, ARM_SMMU_MAX_CBS));
 +	return clash;
 +}
@@ -812,8 +963,7 @@ index 488632b8e..d9deca5f7 100644
 +	int err, clash;
 +
 +	/*
-+	 * Check again what the generic probe found, and refuse the legacy
-+	 * binding.
++	 * Re-check what the generic probe found, and refuse the legacy binding.
 +	 */
 +	if (dev->pm_domain || smmu->num_clks || using_legacy_binding)
 +		return dev_err_probe(dev, -ENODEV,
@@ -830,12 +980,12 @@ index 488632b8e..d9deca5f7 100644
 +		smmu->inherit_attach = false;
 +	}
 +
-+	/* Context IRQs are requested per attached domain only */
++	/* Context IRQs are only requested per attached domain */
 +	smmu->num_context_irqs = smmu->num_context_banks;
 +
 +	/*
-+	 * No global fault IRQ: its handler clears sGFSR. Global faults stay
-+	 * masked, as before this driver bound.
++	 * No global fault IRQ, its handler clears sGFSR. Global faults stay
++	 * masked, as they were before we bound.
 +	 */
 +	platform_set_drvdata(pdev, smmu);
 +
@@ -864,13 +1014,13 @@ index 488632b8e..d9deca5f7 100644
  };
  
  #define ARM_SMMU_MATCH_DATA(name, ver, imp)	\
-@@ -1951,6 +2554,14 @@ ARM_SMMU_MATCH_DATA(arm_mmu500, ARM_SMMU_V2, ARM_MMU500);
+@@ -1951,6 +2684,14 @@ ARM_SMMU_MATCH_DATA(arm_mmu500, ARM_SMMU_V2, ARM_MMU500);
  ARM_SMMU_MATCH_DATA(cavium_smmuv2, ARM_SMMU_V2, CAVIUM_SMMUV2);
  ARM_SMMU_MATCH_DATA(qcom_smmuv2, ARM_SMMU_V2, QCOM_SMMUV2);
  
 +/*
-+ * A compatible of its own, so that a kernel without inherit mode never binds
-+ * and resets this SMMU.
++ * A compatible of its own, so a kernel without inherit mode never binds and
++ * resets this SMMU.
 + */
 +static const struct arm_smmu_match_data quest2_apps_smmu_inherit = {
 +	.version = ARM_SMMU_V2, .model = ARM_MMU500, .inherit = true,
@@ -879,7 +1029,7 @@ index 488632b8e..d9deca5f7 100644
  static const struct of_device_id arm_smmu_of_match[] = {
  	{ .compatible = "arm,smmu-v1", .data = &smmu_generic_v1 },
  	{ .compatible = "arm,smmu-v2", .data = &smmu_generic_v2 },
-@@ -1960,6 +2571,8 @@ static const struct of_device_id arm_smmu_of_match[] = {
+@@ -1960,6 +2701,8 @@ static const struct of_device_id arm_smmu_of_match[] = {
  	{ .compatible = "cavium,smmu-v2", .data = &cavium_smmuv2 },
  	{ .compatible = "nvidia,smmu-500", .data = &arm_mmu500 },
  	{ .compatible = "qcom,smmu-v2", .data = &qcom_smmuv2 },
@@ -888,7 +1038,7 @@ index 488632b8e..d9deca5f7 100644
  	{ },
  };
  MODULE_DEVICE_TABLE(of, arm_smmu_of_match);
-@@ -2046,6 +2659,12 @@ static int arm_smmu_device_dt_probe(struct arm_smmu_device *smmu,
+@@ -2046,6 +2789,12 @@ static int arm_smmu_device_dt_probe(struct arm_smmu_device *smmu,
  	data = of_device_get_match_data(dev);
  	smmu->version = data->version;
  	smmu->model = data->model;
@@ -901,29 +1051,29 @@ index 488632b8e..d9deca5f7 100644
  
  	legacy_binding = of_find_property(dev->of_node, "mmu-masters", NULL);
  	if (legacy_binding && !using_generic_binding) {
-@@ -2077,6 +2696,10 @@ static void arm_smmu_rmr_install_bypass_smr(struct arm_smmu_device *smmu)
+@@ -2077,6 +2826,10 @@ static void arm_smmu_rmr_install_bypass_smr(struct arm_smmu_device *smmu)
  	INIT_LIST_HEAD(&rmr_list);
  	iort_get_rmr_sids(dev_fwnode(smmu->dev), &rmr_list);
  
-+	/* Inherit mode: never reached; would write sCR0.CLIENTPD */
++	/* Inherit mode never gets here, this would write sCR0.CLIENTPD */
 +	if (WARN_ON(smmu->inherit))
 +		return;
 +
  	/*
  	 * Rather than trying to look at existing mappings that
  	 * are setup by the firmware and then invalidate the ones
-@@ -2186,6 +2809,10 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
+@@ -2186,6 +2939,10 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
  	if (err)
  		return err;
  
-+	/* Inherit mode: own probe, without test writes or reset */
++	/* Inherit mode: own probe, no test writes or reset */
 +	if (smmu->inherit)
 +		return arm_smmu_inherit_probe(pdev, smmu);
 +
  	err = arm_smmu_device_cfg_probe(smmu);
  	if (err)
  		return err;
-@@ -2260,6 +2887,12 @@ static void arm_smmu_device_shutdown(struct platform_device *pdev)
+@@ -2260,6 +3017,12 @@ static void arm_smmu_device_shutdown(struct platform_device *pdev)
  {
  	struct arm_smmu_device *smmu = platform_get_drvdata(pdev);
  
@@ -936,33 +1086,35 @@ index 488632b8e..d9deca5f7 100644
  	if (!bitmap_empty(smmu->context_map, ARM_SMMU_MAX_CBS))
  		dev_notice(&pdev->dev, "disabling translation\n");
  
-@@ -2295,7 +2928,9 @@ static int __maybe_unused arm_smmu_runtime_resume(struct device *dev)
+@@ -2295,7 +3058,9 @@ static int __maybe_unused arm_smmu_runtime_resume(struct device *dev)
  	if (ret)
  		return ret;
  
 -	arm_smmu_device_reset(smmu);
-+	/* Inherit mode has no runtime PM; a resume must not reset */
++	/* Inherit mode has no runtime PM, and a resume must not reset */
 +	if (!smmu->inherit)
 +		arm_smmu_device_reset(smmu);
  
  	return 0;
  }
 diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu.h b/drivers/iommu/arm/arm-smmu/arm-smmu.h
-index 26d2e33cd..f832ad2d2 100644
+index 26d2e33cd..b483593c9 100644
 --- a/drivers/iommu/arm/arm-smmu/arm-smmu.h
 +++ b/drivers/iommu/arm/arm-smmu/arm-smmu.h
-@@ -253,6 +253,10 @@ enum arm_smmu_cbar_type {
+@@ -253,6 +253,12 @@ enum arm_smmu_cbar_type {
  
  /* Maximum number of context banks per SMMU */
  #define ARM_SMMU_MAX_CBS		128
 +/* Inherit mode: stream map groups it can track (ID0.NUMSMRG upper bound) */
 +#define ARM_SMMU_INHERIT_MAX_SMES	128
++/* Inherit mode: masked entries oculus,inherit-attach-masked may name */
++#define ARM_SMMU_INHERIT_MAX_MASKED	4
 +/* Inherit mode: stage-1 ASIDs above every ASID the previous OS used */
 +#define ARM_SMMU_INHERIT_ASID_BASE	0xf000
  
  #define TLB_LOOP_TIMEOUT		1000000	/* 1s! */
  #define TLB_SPIN_COUNT			10
-@@ -340,6 +344,20 @@ struct arm_smmu_device {
+@@ -340,6 +346,23 @@ struct arm_smmu_device {
  
  	/* IOMMU core code handle */
  	struct iommu_device		iommu;
@@ -978,12 +1130,15 @@ index 26d2e33cd..f832ad2d2 100644
 +	DECLARE_BITMAP(inherit_smes, ARM_SMMU_INHERIT_MAX_SMES);
 +	u32				*inherit_sids;
 +	int				num_inherit_sids;
++	/* Masked entries (ID and mask) that may be taken over as a whole */
++	struct arm_smmu_smr		*inherit_masked;
++	int				num_inherit_masked;
 +	atomic_t			inherit_writes;
 +	atomic_t			inherit_refused;
  };
  
  enum arm_smmu_context_fmt {
-@@ -481,8 +499,14 @@ static inline void __iomem *arm_smmu_page(struct arm_smmu_device *smmu, int n)
+@@ -481,8 +504,14 @@ static inline void __iomem *arm_smmu_page(struct arm_smmu_device *smmu, int n)
  	return smmu->base + (n << smmu->pgshift);
  }
  
@@ -998,7 +1153,7 @@ index 26d2e33cd..f832ad2d2 100644
  	if (smmu->impl && unlikely(smmu->impl->read_reg))
  		return smmu->impl->read_reg(smmu, page, offset);
  	return readl_relaxed(arm_smmu_page(smmu, page) + offset);
-@@ -491,6 +515,9 @@ static inline u32 arm_smmu_readl(struct arm_smmu_device *smmu, int page, int off
+@@ -491,6 +520,9 @@ static inline u32 arm_smmu_readl(struct arm_smmu_device *smmu, int page, int off
  static inline void arm_smmu_writel(struct arm_smmu_device *smmu, int page,
  				   int offset, u32 val)
  {
@@ -1008,7 +1163,7 @@ index 26d2e33cd..f832ad2d2 100644
  	if (smmu->impl && unlikely(smmu->impl->write_reg))
  		smmu->impl->write_reg(smmu, page, offset, val);
  	else
-@@ -499,6 +526,9 @@ static inline void arm_smmu_writel(struct arm_smmu_device *smmu, int page,
+@@ -499,6 +531,9 @@ static inline void arm_smmu_writel(struct arm_smmu_device *smmu, int page,
  
  static inline u64 arm_smmu_readq(struct arm_smmu_device *smmu, int page, int offset)
  {
@@ -1018,7 +1173,7 @@ index 26d2e33cd..f832ad2d2 100644
  	if (smmu->impl && unlikely(smmu->impl->read_reg64))
  		return smmu->impl->read_reg64(smmu, page, offset);
  	return readq_relaxed(arm_smmu_page(smmu, page) + offset);
-@@ -507,6 +537,9 @@ static inline u64 arm_smmu_readq(struct arm_smmu_device *smmu, int page, int off
+@@ -507,6 +542,9 @@ static inline u64 arm_smmu_readq(struct arm_smmu_device *smmu, int page, int off
  static inline void arm_smmu_writeq(struct arm_smmu_device *smmu, int page,
  				   int offset, u64 val)
  {

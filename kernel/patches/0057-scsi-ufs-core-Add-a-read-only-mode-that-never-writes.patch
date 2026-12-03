@@ -1,0 +1,389 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 57/97] scsi: ufs: core: Add a read-only mode that never writes
+ to the device
+
+For a system that boots a second kernel next to the operating system
+that owns the UFS storage, add SCSI_UFSHCD_READ_ONLY. With it:
+
+- only reading SCSI commands reach the device (TEST UNIT READY,
+  REQUEST SENSE, READ(6/10/16), INQUIRY, READ CAPACITY(10/16), MODE
+  SENSE(10), REPORT LUNS); anything else, including WRITE, UNMAP,
+  FORMAT, SYNCHRONIZE CACHE and START STOP UNIT, completes with DATA
+  PROTECT / WRITE PROTECTED sense without reaching the device;
+- query requests are limited to reads plus setting fDeviceInit, which
+  device initialisation requires; raw UPIU and RPMB requests are
+  refused;
+- the probe does not write bActiveICCLevel, Write Booster, exception
+  event control, background operation, timestamp or bRefClkFreq
+  settings, and clock gating, clock scaling, auto-hibernate, auto
+  background operations and runtime device power modes are off;
+- shutdown sends no START STOP UNIT;
+- only logical unit 0 and the UFS device W-LUN are added (no RPMB, boot
+  or other units), and logical unit 0 carries the new scsi_device
+  no_write flag, which makes sd report the disk write protected and
+  mark it read-only before it is added, so a write open fails with
+  EROFS and partitions inherit the read-only state.
+
+Every refusal logs one rate-limited "read-only: refused ..." line.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/scsi/sd.c              |  15 +++-
+ drivers/ufs/core/Kconfig       |  22 +++++
+ drivers/ufs/core/ufshcd-priv.h |   6 ++
+ drivers/ufs/core/ufshcd.c      | 150 ++++++++++++++++++++++++++++++---
+ include/scsi/scsi_device.h     |   1 +
+ 5 files changed, 181 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/scsi/sd.c b/drivers/scsi/sd.c
+index 41ad0e910..6c23e1b96 100644
+--- a/drivers/scsi/sd.c
++++ b/drivers/scsi/sd.c
+@@ -2967,6 +2967,15 @@ sd_read_write_protect_flag(struct scsi_disk *sdkp, unsigned char *buffer)
+ 	struct scsi_mode_data data;
+ 	int old_wp = sdkp->write_prot;
+ 
++	if (sdp->no_write) {
++		sdkp->write_prot = 1;
++		set_disk_ro(sdkp->disk, 1);
++		if (sdkp->first_scan || !old_wp)
++			sd_printk(KERN_NOTICE, sdkp,
++				  "Write Protect is on (host is read-only)\n");
++		return;
++	}
++
+ 	set_disk_ro(sdkp->disk, 0);
+ 	if (sdp->skip_ms_page_3f) {
+ 		sd_first_printk(KERN_NOTICE, sdkp, "Assuming Write Enabled\n");
+@@ -3995,7 +4004,7 @@ static int sd_probe(struct device *dev)
+ 	sdp->sector_size = 512;
+ 	sdkp->capacity = 0;
+ 	sdkp->media_present = 1;
+-	sdkp->write_prot = 0;
++	sdkp->write_prot = sdp->no_write;
+ 	sdkp->cache_override = 0;
+ 	sdkp->WCE = 0;
+ 	sdkp->RCD = 0;
+@@ -4017,6 +4026,10 @@ static int sd_probe(struct device *dev)
+ 			sdp->host->rpm_autosuspend_delay);
+ 	}
+ 
++	/* A read-only host: read-only before anything can open the disk */
++	if (sdp->no_write)
++		set_disk_ro(gd, 1);
++
+ 	error = device_add_disk(dev, gd, NULL);
+ 	if (error) {
+ 		device_unregister(&sdkp->disk_dev);
+diff --git a/drivers/ufs/core/Kconfig b/drivers/ufs/core/Kconfig
+index 817208ee6..ad88c81d1 100644
+--- a/drivers/ufs/core/Kconfig
++++ b/drivers/ufs/core/Kconfig
+@@ -8,6 +8,28 @@
+ #	Santosh Yaraganavi <santosh.sy@samsung.com>
+ #	Vinayak Holikatti <h.vinayak@samsung.com>
+ 
++config SCSI_UFSHCD_READ_ONLY
++	bool "Never send a write to UFS devices"
++	help
++	  Makes the UFS host controller driver read-only towards the UFS
++	  device, for systems where another operating system owns the
++	  storage and this kernel must not change it.
++
++	  Only reading SCSI commands reach the device (READ, INQUIRY,
++	  READ CAPACITY, MODE SENSE, REPORT LUNS, TEST UNIT READY, REQUEST
++	  SENSE); every other command, including WRITE, UNMAP, FORMAT,
++	  SYNCHRONIZE CACHE and START STOP UNIT, is completed with a
++	  write-protect error without reaching the device. Query requests
++	  are limited to reads, plus setting fDeviceInit, which device
++	  initialisation requires. Raw UPIU and RPMB requests are refused.
++	  Write Booster, background operations, exception events, clock
++	  scaling, clock gating, auto-hibernate and device power-mode
++	  changes are not used. Only logical unit 0 and the UFS device
++	  well-known logical unit are exposed, and logical unit 0 is
++	  reported to the SCSI disk driver as write protected.
++
++	  If unsure, say N.
++
+ config SCSI_UFS_BSG
+ 	bool "Universal Flash Storage BSG device node"
+ 	select BLK_DEV_BSGLIB
+diff --git a/drivers/ufs/core/ufshcd-priv.h b/drivers/ufs/core/ufshcd-priv.h
+index 1f0d38aa3..4a1846dfc 100644
+--- a/drivers/ufs/core/ufshcd-priv.h
++++ b/drivers/ufs/core/ufshcd-priv.h
+@@ -6,6 +6,12 @@
+ #include <linux/pm_runtime.h>
+ #include <ufs/ufshcd.h>
+ 
++/* No write of any kind may reach the UFS device (SCSI_UFSHCD_READ_ONLY) */
++static inline bool ufshcd_read_only(void)
++{
++	return IS_ENABLED(CONFIG_SCSI_UFSHCD_READ_ONLY);
++}
++
+ void ufshcd_enable_intr(struct ufs_hba *hba, u32 intrs);
+ 
+ static inline bool ufshcd_is_user_access_allowed(struct ufs_hba *hba)
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index 87578e882..3cf645346 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -2845,6 +2845,51 @@ static void ufshcd_prepare_utp_query_req_upiu(struct ufs_hba *hba,
+ 		memcpy(ucd_req_ptr + 1, query->descriptor, len);
+ }
+ 
++/*
++ * Read-only mode: the SCSI commands that may reach the device. Each one
++ * only reads data or device state.
++ */
++static bool ufshcd_ro_scsi_cmd_allowed(const u8 *cdb)
++{
++	switch (cdb[0]) {
++	case TEST_UNIT_READY:
++	case REQUEST_SENSE:
++	case READ_6:
++	case INQUIRY:
++	case READ_CAPACITY:
++	case READ_10:
++	case MODE_SENSE_10:
++	case READ_16:
++	case REPORT_LUNS:
++		return true;
++	case SERVICE_ACTION_IN_16:
++		return (cdb[1] & 0x1f) == SAI_READ_CAPACITY_16;
++	default:
++		return false;
++	}
++}
++
++/*
++ * Read-only mode: the query requests that may reach the device. Reads of
++ * descriptors, attributes and flags, and setting fDeviceInit, which the
++ * device clears itself once its initialisation is done and without which
++ * it cannot be used.
++ */
++static bool ufshcd_ro_query_allowed(const struct utp_upiu_query *q)
++{
++	switch (q->opcode) {
++	case UPIU_QUERY_OPCODE_NOP:
++	case UPIU_QUERY_OPCODE_READ_DESC:
++	case UPIU_QUERY_OPCODE_READ_ATTR:
++	case UPIU_QUERY_OPCODE_READ_FLAG:
++		return true;
++	case UPIU_QUERY_OPCODE_SET_FLAG:
++		return q->idn == QUERY_FLAG_IDN_FDEVICEINIT;
++	default:
++		return false;
++	}
++}
++
+ static inline void ufshcd_prepare_utp_nop_upiu(struct ufshcd_lrb *lrbp)
+ {
+ 	struct utp_upiu_req *ucd_req_ptr = lrbp->ucd_req_ptr;
+@@ -2873,9 +2918,17 @@ static int ufshcd_compose_devman_upiu(struct ufs_hba *hba,
+ 
+ 	ufshcd_prepare_req_desc_hdr(hba, lrbp, &upiu_flags, DMA_NONE, 0);
+ 
+-	if (hba->dev_cmd.type == DEV_CMD_TYPE_QUERY)
++	if (hba->dev_cmd.type == DEV_CMD_TYPE_QUERY) {
++		const struct utp_upiu_query *q = &hba->dev_cmd.query.request.upiu_req;
++
++		if (ufshcd_read_only() && !ufshcd_ro_query_allowed(q)) {
++			dev_warn_ratelimited(hba->dev,
++					     "read-only: refused query opcode 0x%02x idn 0x%02x\n",
++					     q->opcode, q->idn);
++			return -EPERM;
++		}
+ 		ufshcd_prepare_utp_query_req_upiu(hba, lrbp, upiu_flags);
+-	else if (hba->dev_cmd.type == DEV_CMD_TYPE_NOP)
++	} else if (hba->dev_cmd.type == DEV_CMD_TYPE_NOP)
+ 		ufshcd_prepare_utp_nop_upiu(lrbp);
+ 	else
+ 		ret = -EINVAL;
+@@ -3007,6 +3060,16 @@ static int ufshcd_queuecommand(struct Scsi_Host *host, struct scsi_cmnd *cmd)
+ 	int err = 0;
+ 	struct ufs_hw_queue *hwq = NULL;
+ 
++	if (ufshcd_read_only() && !ufshcd_ro_scsi_cmd_allowed(cmd->cmnd)) {
++		dev_warn_ratelimited(hba->dev,
++				     "read-only: refused SCSI command 0x%02x to LUN %llu\n",
++				     cmd->cmnd[0], cmd->device->lun);
++		/* DATA PROTECT, WRITE PROTECTED */
++		scsi_build_sense(cmd, 0, DATA_PROTECT, 0x27, 0x00);
++		scsi_done(cmd);
++		return 0;
++	}
++
+ 	switch (hba->ufshcd_state) {
+ 	case UFSHCD_STATE_OPERATIONAL:
+ 		break;
+@@ -5274,6 +5337,18 @@ static int ufshcd_sdev_init(struct scsi_device *sdev)
+ 
+ 	hba = shost_priv(sdev->host);
+ 
++	/*
++	 * Read-only: expose only logical unit 0 and the UFS device W-LUN
++	 * (needed by the driver itself); never the boot or RPMB units or
++	 * any other logical unit. Logical unit 0 is reported write
++	 * protected to the disk driver.
++	 */
++	if (ufshcd_read_only()) {
++		if (sdev->lun != 0 && !is_device_wlun(sdev))
++			return -ENXIO;
++		sdev->no_write = 1;
++	}
++
+ 	/* Mode sense(6) is not supported by UFS, so use Mode sense(10) */
+ 	sdev->use_10_for_ms = 1;
+ 
+@@ -7423,6 +7498,11 @@ int ufshcd_exec_raw_upiu_cmd(struct ufs_hba *hba,
+ 	enum dev_cmd_type cmd_type = DEV_CMD_TYPE_QUERY;
+ 	struct utp_task_req_desc treq = { };
+ 	enum utp_ocs ocs_value;
++
++	if (ufshcd_read_only()) {
++		dev_warn_ratelimited(hba->dev, "read-only: refused raw UPIU request\n");
++		return -EPERM;
++	}
+ 	u8 tm_f = req_upiu->header.tm_function;
+ 
+ 	switch (msgcode) {
+@@ -7494,6 +7574,11 @@ int ufshcd_advanced_rpmb_req_handler(struct ufs_hba *hba, struct utp_upiu_req *r
+ 	u16 ehs_len;
+ 	int ehs = (hba->capabilities & MASK_EHSLUTRD_SUPPORTED) ? 2 : 0;
+ 
++	if (ufshcd_read_only()) {
++		dev_warn_ratelimited(hba->dev, "read-only: refused RPMB request\n");
++		return -EPERM;
++	}
++
+ 	/* Protects use of hba->reserved_slot. */
+ 	ufshcd_dev_man_lock(hba);
+ 
+@@ -8177,6 +8262,10 @@ static int ufshcd_scsi_add_wlus(struct ufs_hba *hba)
+ 	}
+ 	scsi_device_put(hba->ufs_device_wlun);
+ 
++	/* Read-only: the RPMB and boot W-LUNs are never added */
++	if (ufshcd_read_only())
++		goto out;
++
+ 	sdev_rpmb = __scsi_add_device(hba->host, 0, 0,
+ 		ufshcd_upiu_wlun_to_scsi_wlun(UFS_UPIU_RPMB_WLUN), NULL);
+ 	if (IS_ERR(sdev_rpmb)) {
+@@ -8948,9 +9037,11 @@ static int ufshcd_post_device_init(struct ufs_hba *hba)
+ 
+ 	/* UFS device is also active now */
+ 	ufshcd_set_ufs_dev_active(hba);
+-	ufshcd_force_reset_auto_bkops(hba);
+-
+-	ufshcd_set_timestamp_attr(hba);
++	/* Read-only: background operations and the device clock stay as found */
++	if (!ufshcd_read_only()) {
++		ufshcd_force_reset_auto_bkops(hba);
++		ufshcd_set_timestamp_attr(hba);
++	}
+ 
+ 	if (!hba->max_pwr_info.is_valid)
+ 		return 0;
+@@ -8959,7 +9050,7 @@ static int ufshcd_post_device_init(struct ufs_hba *hba)
+ 	 * Set the right value to bRefClkFreq before attempting to
+ 	 * switch to HS gears.
+ 	 */
+-	if (hba->dev_ref_clk_freq != REF_CLK_FREQ_INVAL)
++	if (hba->dev_ref_clk_freq != REF_CLK_FREQ_INVAL && !ufshcd_read_only())
+ 		ufshcd_set_dev_ref_clk(hba);
+ 	/* Gear up to HS gear. */
+ 	ret = ufshcd_config_pwr_mode(hba, &hba->max_pwr_info.info);
+@@ -9068,13 +9159,16 @@ static int ufshcd_probe_hba(struct ufs_hba *hba, bool init_dev_params)
+ 	 * Note: Error handler may issue the device reset hence resetting
+ 	 * bActiveICCLevel as well so it is always safe to set this here.
+ 	 */
+-	ufshcd_set_active_icc_lvl(hba);
++	/* Read-only: no device attribute or flag is written */
++	if (!ufshcd_read_only()) {
++		ufshcd_set_active_icc_lvl(hba);
+ 
+-	/* Enable UFS Write Booster if supported */
+-	ufshcd_configure_wb(hba);
++		/* Enable UFS Write Booster if supported */
++		ufshcd_configure_wb(hba);
+ 
+-	if (hba->ee_usr_mask)
+-		ufshcd_write_ee_control(hba);
++		if (hba->ee_usr_mask)
++			ufshcd_write_ee_control(hba);
++	}
+ 	ufshcd_configure_auto_hibern8(hba);
+ 
+ 	return 0;
+@@ -10409,6 +10503,16 @@ static void ufshcd_wl_shutdown(struct device *dev)
+ 		scsi_device_set_state(sdev, SDEV_OFFLINE);
+ 		mutex_unlock(&sdev->state_mutex);
+ 	}
++
++	/*
++	 * Read-only: no START STOP UNIT; the device and the link stay
++	 * active and idle, with every logical unit offline.
++	 */
++	if (ufshcd_read_only()) {
++		hba->is_powered = false;
++		return;
++	}
++
+ 	__ufshcd_wl_suspend(hba, UFS_SHUTDOWN_PM);
+ 
+ 	/*
+@@ -10716,6 +10820,27 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
+ 	if (err)
+ 		goto out_error;
+ 
++	/*
++	 * Read-only: no feature that writes device flags or attributes or
++	 * changes the device or link power state at run time, and suspend
++	 * keeps both the device and the link active.
++	 */
++	if (ufshcd_read_only()) {
++		hba->caps &= ~(UFSHCD_CAP_CLK_GATING |
++			       UFSHCD_CAP_HIBERN8_WITH_CLK_GATING |
++			       UFSHCD_CAP_CLK_SCALING |
++			       UFSHCD_CAP_AUTO_BKOPS_SUSPEND |
++			       UFSHCD_CAP_RPM_AUTOSUSPEND |
++			       UFSHCD_CAP_WB_EN |
++			       UFSHCD_CAP_WB_WITH_CLK_SCALING |
++			       UFSHCD_CAP_AGGR_POWER_COLLAPSE |
++			       UFSHCD_CAP_TEMP_NOTIF);
++		hba->rpm_lvl = UFS_PM_LVL_0;
++		hba->spm_lvl = UFS_PM_LVL_0;
++		hba->ahit = 0;
++		dev_info(hba->dev, "read-only mode\n");
++	}
++
+ 	/* Read capabilities registers */
+ 	err = ufshcd_hba_capabilities(hba);
+ 	if (err)
+@@ -10830,7 +10955,8 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
+ 	INIT_DELAYED_WORK(&hba->ufs_rtc_update_work, ufshcd_rtc_work);
+ 
+ 	/* Set the default auto-hiberate idle timer value to 150 ms */
+-	if (ufshcd_is_auto_hibern8_supported(hba) && !hba->ahit) {
++	if (ufshcd_is_auto_hibern8_supported(hba) && !hba->ahit &&
++	    !ufshcd_read_only()) {
+ 		hba->ahit = FIELD_PREP(UFSHCI_AHIBERN8_TIMER_MASK, 150) |
+ 			    FIELD_PREP(UFSHCI_AHIBERN8_SCALE_MASK, 3);
+ 	}
+diff --git a/include/scsi/scsi_device.h b/include/scsi/scsi_device.h
+index 993008cde..4babbfa62 100644
+--- a/include/scsi/scsi_device.h
++++ b/include/scsi/scsi_device.h
+@@ -213,6 +213,7 @@ struct scsi_device {
+ 	unsigned read_before_ms:1;	/* perform a READ before MODE SENSE */
+ 	unsigned no_report_opcodes:1;	/* no REPORT SUPPORTED OPERATION CODES */
+ 	unsigned no_write_same:1;	/* no WRITE SAME command */
++	unsigned no_write:1;	/* host never passes a write: treat as write protected */
+ 	unsigned use_16_for_rw:1; /* Use read/write(16) over read/write(10) */
+ 	unsigned use_16_for_sync:1;	/* Use sync (16) over sync (10) */
+ 	unsigned skip_ms_page_8:1;	/* do not use MODE SENSE page 0x08 */

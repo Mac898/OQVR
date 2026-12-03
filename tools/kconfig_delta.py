@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Kernel .config delta between two builds, with risky symbols flagged. Host only, read-only.
 
     python3 -I tools/kconfig_delta.py OLD/.config NEW/.config   report; exit 0 = no flagged symbol,

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 # One-time host setup for building and talking to the headset (Ubuntu/Debian). Needs root, so
 # you run it yourself, explicitly:
 #

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Offline simulation of `tools/dev fan-test` and `load-step` under the target's busybox.
 
 Never contacts the headset. A rootless arm64 podman container (CAP_SYS_ADMIN, not
