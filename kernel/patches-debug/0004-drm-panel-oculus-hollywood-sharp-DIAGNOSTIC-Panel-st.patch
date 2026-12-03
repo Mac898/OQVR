@@ -1,0 +1,480 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 4/9] drm/panel: oculus-hollywood-sharp: DIAGNOSTIC: Panel
+ state reads and wake switches
+
+Debug aid for the Oculus Quest 2 Sharp panel. Not for upstream. With
+every parameter at its default the panel is driven as without this
+patch.
+
+- oqvr_panel_read_power_mode becomes writable; with it, oqvr_panel_pm_links
+  chooses the links the power-mode read goes to (default link 0),
+  oqvr_panel_pm_steps adds reads after the display-on and exit-sleep
+  commands, oqvr_panel_wake_retry resends exit-sleep once if sleep-out
+  reads clear, oqvr_panel_pm_late_ms reads again after a delay, and
+  oqvr_panel_dcs_more reads the oqvr_panel_dcs_probe set;
+- oqvr_panel_sleep_out_first sends exit-sleep before display-on, and
+  oqvr_panel_exit_sleep_ms lengthens the wait after exit-sleep (never below
+  the vendor's 120 ms);
+- oqvr_panel_dcs_probe (write-only action, panel enabled): reads power
+  mode, error count, signal, diagnostic, display, pixel format, address and
+  compression modes on each link, optionally after resending exit-sleep,
+  display-on or the whole on list.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ .../drm/panel/panel-oculus-hollywood-sharp.c  | 371 +++++++++++++++++-
+ 1 file changed, 355 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/gpu/drm/panel/panel-oculus-hollywood-sharp.c b/drivers/gpu/drm/panel/panel-oculus-hollywood-sharp.c
+index acd919ede..afa7a4fb3 100644
+--- a/drivers/gpu/drm/panel/panel-oculus-hollywood-sharp.c
++++ b/drivers/gpu/drm/panel/panel-oculus-hollywood-sharp.c
+@@ -64,10 +64,72 @@ MODULE_PARM_DESC(oqvr_panel_initial_level,
+ 		 "Backlight level at probe (0 = off, 800-1200; below 800 lights at 800)");
+ 
+ static bool read_power_mode;
+-module_param_named(oqvr_panel_read_power_mode, read_power_mode, bool, 0444);
++module_param_named(oqvr_panel_read_power_mode, read_power_mode, bool, 0644);
+ MODULE_PARM_DESC(oqvr_panel_read_power_mode,
+ 		 "Read and log the DCS power mode (0x0A) once after the on commands");
+ 
++/*
++ * DIAGNOSTIC: where the panel leaves sleep. All read at each enable.
++ * - oqvr_panel_pm_links: links the power mode reads go to, bit 0 = DSI0, bit
++ *   1 = DSI1. Each read goes out on its own link only.
++ * - oqvr_panel_pm_steps: with oqvr_panel_read_power_mode, also read after
++ *   display-on (0x29) and after exit-sleep (0x11) and their waits.
++ * - oqvr_panel_wake_retry: with oqvr_panel_read_power_mode, if the read after
++ *   the on commands shows sleep-out clear on link 0, send the on list's
++ *   exit-sleep again (same packet, both links, same 120 ms wait) and read
++ *   again. Nothing else is added.
++ */
++static unsigned int q2_pm_links = 1;
++module_param_named(oqvr_panel_pm_links, q2_pm_links, uint, 0644);
++MODULE_PARM_DESC(oqvr_panel_pm_links,
++		 "DIAGNOSTIC: power-mode reads on link 0 (bit 0) and/or link 1 (bit 1) (default 1)");
++
++static bool q2_pm_steps;
++module_param_named(oqvr_panel_pm_steps, q2_pm_steps, bool, 0644);
++MODULE_PARM_DESC(oqvr_panel_pm_steps,
++		 "DIAGNOSTIC: also read the power mode after 0x29 and after 0x11 (default off)");
++
++static bool q2_wake_retry;
++module_param_named(oqvr_panel_wake_retry, q2_wake_retry, bool, 0644);
++MODULE_PARM_DESC(oqvr_panel_wake_retry,
++		 "DIAGNOSTIC: resend exit-sleep once if sleep-out reads clear (default off)");
++
++/*
++ * DIAGNOSTIC: panel wake. All read at each enable, all off by default.
++ * - oqvr_panel_pm_late_ms: with oqvr_panel_read_power_mode, wait N ms (max
++ *   1000) after the read that follows the on commands and PPS, then read the
++ *   power mode again, still before video starts.
++ * - oqvr_panel_sleep_out_first: send the on list's exit-sleep (0x11) and its
++ *   wait before display-on (0x29) and its wait, the MIPI DCS order. The vendor
++ *   list sends 0x29 first. Nothing else changes.
++ * - oqvr_panel_exit_sleep_ms: wait N ms after exit-sleep instead of the
++ *   vendor's 120 ms, clamped to 120-1000 ms (never shorter).
++ */
++static unsigned int q2_pm_late_ms;
++module_param_named(oqvr_panel_pm_late_ms, q2_pm_late_ms, uint, 0644);
++MODULE_PARM_DESC(oqvr_panel_pm_late_ms,
++		 "DIAGNOSTIC: read the power mode again N ms (max 1000) after the on commands (default 0 = no)");
++
++static bool q2_sleep_out_first;
++module_param_named(oqvr_panel_sleep_out_first, q2_sleep_out_first, bool, 0644);
++MODULE_PARM_DESC(oqvr_panel_sleep_out_first,
++		 "DIAGNOSTIC: send exit-sleep (0x11) before display-on (0x29) (default off)");
++
++static unsigned int q2_exit_sleep_ms;
++module_param_named(oqvr_panel_exit_sleep_ms, q2_exit_sleep_ms, uint, 0644);
++MODULE_PARM_DESC(oqvr_panel_exit_sleep_ms,
++		 "DIAGNOSTIC: wait after exit-sleep in ms, 120-1000 (default 0 = 120)");
++
++/* DIAGNOSTIC: see oqvr_panel_dcs_probe below */
++static bool q2_dcs_more;
++module_param_named(oqvr_panel_dcs_more, q2_dcs_more, bool, 0644);
++MODULE_PARM_DESC(oqvr_panel_dcs_more,
++		 "DIAGNOSTIC: read the oqvr_panel_dcs_probe set after the on commands too (default off)");
++
++#define HOLLYWOOD_PM_SLEEP_OUT	BIT(4)
++#define HOLLYWOOD_EXIT_SLEEP_MS	120
++#define HOLLYWOOD_Q2_MAX_WAIT_MS	1000
++
+ struct hollywood_cmd {
+ 	u8 type;
+ 	u8 delay_ms;
+@@ -203,18 +265,59 @@ static int hollywood_send(struct hollywood_panel *ctx, u8 type,
+ 	return 0;
+ }
+ 
++static int hollywood_log_power_modes(struct hollywood_panel *ctx,
++				     const char *tag);
++static void hollywood_q2_dcs_reads(struct hollywood_panel *ctx,
++				   const char *tag);
++
++static bool hollywood_is_dcs(const struct hollywood_cmd *cmd, u8 dcs)
++{
++	return cmd->type == MIPI_DSI_DCS_SHORT_WRITE && cmd->data[0] == dcs;
++}
++
+ static int hollywood_send_cmds(struct hollywood_panel *ctx,
+ 			       const struct hollywood_cmd *cmds, int n, bool lp)
+ {
++	bool on = cmds == hollywood_on_cmds;
+ 	int i, ret;
+ 
+ 	for (i = 0; i < n; i++) {
+-		ret = hollywood_send(ctx, cmds[i].type, cmds[i].data,
+-				     cmds[i].len, lp);
++		const struct hollywood_cmd *cmd = &cmds[i];
++		unsigned int delay_ms;
++
++		/* DIAGNOSTIC: swap the adjacent display-on and exit-sleep */
++		if (on && q2_sleep_out_first) {
++			if (i + 1 < n &&
++			    hollywood_is_dcs(cmd, MIPI_DCS_SET_DISPLAY_ON) &&
++			    hollywood_is_dcs(cmd + 1, MIPI_DCS_EXIT_SLEEP_MODE))
++				cmd++;
++			else if (i > 0 &&
++				 hollywood_is_dcs(cmd, MIPI_DCS_EXIT_SLEEP_MODE) &&
++				 hollywood_is_dcs(cmd - 1, MIPI_DCS_SET_DISPLAY_ON))
++				cmd--;
++		}
++
++		delay_ms = cmd->delay_ms;
++		/* DIAGNOSTIC: longer wait after exit-sleep, never shorter */
++		if (on && q2_exit_sleep_ms &&
++		    hollywood_is_dcs(cmd, MIPI_DCS_EXIT_SLEEP_MODE))
++			delay_ms = clamp_t(unsigned int, q2_exit_sleep_ms,
++					   HOLLYWOOD_EXIT_SLEEP_MS,
++					   HOLLYWOOD_Q2_MAX_WAIT_MS);
++
++		ret = hollywood_send(ctx, cmd->type, cmd->data, cmd->len, lp);
+ 		if (ret)
+ 			return ret;
+-		if (cmds[i].delay_ms)
+-			msleep(cmds[i].delay_ms);
++		if (delay_ms)
++			msleep(delay_ms);
++
++		/* DIAGNOSTIC: power mode after display-on and exit-sleep */
++		if (on && read_power_mode && q2_pm_steps &&
++		    (hollywood_is_dcs(cmd, MIPI_DCS_SET_DISPLAY_ON) ||
++		     hollywood_is_dcs(cmd, MIPI_DCS_EXIT_SLEEP_MODE)))
++			hollywood_log_power_modes(ctx,
++				hollywood_is_dcs(cmd, MIPI_DCS_SET_DISPLAY_ON) ?
++				"after 0x29" : "after 0x11");
+ 	}
+ 
+ 	return 0;
+@@ -276,10 +379,14 @@ static int hollywood_send_bl(struct hollywood_panel *ctx, u16 level)
+ 			      false);
+ }
+ 
+-/* DCS get_power_mode, read back over link 0 in low-power mode */
+-static void hollywood_log_power_mode(struct hollywood_panel *ctx)
++/*
++ * DCS get_power_mode, read back over one link in LP mode. Returns the mode byte
++ * or a negative error.
++ */
++static int hollywood_log_power_mode(struct hollywood_panel *ctx, int link,
++				    const char *tag)
+ {
+-	struct mipi_dsi_device *dsi = ctx->dsi[0];
++	struct mipi_dsi_device *dsi = ctx->dsi[link];
+ 	u8 cmd = MIPI_DCS_GET_POWER_MODE, mode = 0;
+ 	struct mipi_dsi_msg msg = {
+ 		.channel = dsi->channel,
+@@ -293,10 +400,35 @@ static void hollywood_log_power_mode(struct hollywood_panel *ctx)
+ 	ssize_t ret;
+ 
+ 	ret = dsi->host->ops->transfer(dsi->host, &msg);
+-	if (ret < 0)
+-		dev_info(ctx->panel.dev, "power mode read failed: %zd\n", ret);
+-	else
+-		dev_info(ctx->panel.dev, "power mode 0x%02x\n", mode);
++	if (ret < 0) {
++		dev_info(ctx->panel.dev, "link%d %s: power mode read failed: %zd\n",
++			 link, tag, ret);
++		return ret;
++	}
++
++	dev_info(ctx->panel.dev, "link%d %s: power mode 0x%02x\n",
++		 link, tag, mode);
++	return mode;
++}
++
++/*
++ * DIAGNOSTIC: read on each link in oqvr_panel_pm_links, returns link 0's result
++ * or -ENODATA
++ */
++static int hollywood_log_power_modes(struct hollywood_panel *ctx,
++				     const char *tag)
++{
++	int i, ret, mode0 = -ENODATA;
++
++	for (i = 0; i < ARRAY_SIZE(ctx->dsi); i++) {
++		if (!(q2_pm_links & BIT(i)))
++			continue;
++		ret = hollywood_log_power_mode(ctx, i, tag);
++		if (!i)
++			mode0 = ret;
++	}
++
++	return mode0;
+ }
+ 
+ static void hollywood_power_off(struct hollywood_panel *ctx)
+@@ -376,6 +508,18 @@ static int hollywood_enable(struct drm_panel *panel)
+ 
+ 	mutex_lock(&ctx->lock);
+ 
++	if (q2_sleep_out_first || q2_exit_sleep_ms || q2_pm_late_ms)
++		dev_info(panel->dev, "wake: %s first, exit-sleep wait %u ms, late read %u ms\n",
++			 q2_sleep_out_first ? "0x11" : "0x29",
++			 q2_exit_sleep_ms ?
++			 clamp_t(unsigned int, q2_exit_sleep_ms,
++				 HOLLYWOOD_EXIT_SLEEP_MS,
++				 HOLLYWOOD_Q2_MAX_WAIT_MS) :
++			 HOLLYWOOD_EXIT_SLEEP_MS,
++			 read_power_mode ?
++			 min_t(unsigned int, q2_pm_late_ms,
++			       HOLLYWOOD_Q2_MAX_WAIT_MS) : 0);
++
+ 	ret = hollywood_send_cmds(ctx, hollywood_on_cmds,
+ 				  ARRAY_SIZE(hollywood_on_cmds), true);
+ 	if (ret)
+@@ -387,8 +531,29 @@ static int hollywood_enable(struct drm_panel *panel)
+ 	if (ret)
+ 		goto out;
+ 
+-	if (read_power_mode)
+-		hollywood_log_power_mode(ctx);
++	if (read_power_mode) {
++		static const u8 exit_sleep = MIPI_DCS_EXIT_SLEEP_MODE;
++		int mode = hollywood_log_power_modes(ctx, "after on");
++
++		if (q2_dcs_more)
++			hollywood_q2_dcs_reads(ctx, "after on");
++
++		if (q2_wake_retry && mode >= 0 &&
++		    !(mode & HOLLYWOOD_PM_SLEEP_OUT)) {
++			ret = hollywood_send(ctx, MIPI_DSI_DCS_SHORT_WRITE,
++					     &exit_sleep, 1, true);
++			if (ret)
++				goto out;
++			msleep(HOLLYWOOD_EXIT_SLEEP_MS);
++			hollywood_log_power_modes(ctx, "after 0x11 again");
++		}
++
++		if (q2_pm_late_ms) {
++			msleep(min_t(unsigned int, q2_pm_late_ms,
++				     HOLLYWOOD_Q2_MAX_WAIT_MS));
++			hollywood_log_power_modes(ctx, "late");
++		}
++	}
+ 
+ 	ctx->enabled = true;
+ out:
+@@ -436,6 +601,169 @@ static const struct drm_panel_funcs hollywood_panel_funcs = {
+ 	.get_modes = hollywood_get_modes,
+ };
+ 
++/*
++ * DIAGNOSTIC: oqvr_panel_dcs_probe, to read the panel state while video runs.
++ * Writing it (panel enabled only) does the following, then logs one
++ * "oqvr-panel-dcs:" line per link in oqvr_panel_pm_links:
++ *   1: the DCS reads below, nothing sent;
++ *   2: the on list's exit-sleep (0x11) and its 120 ms wait, then the reads;
++ *   3: the on list's display-on (0x29) and exit-sleep (0x11), each with its
++ *      120 ms wait, in the on list's order, then the reads;
++ *   4: the whole on list and the PPS again, then the reads.
++ * The writes are the on list's own packets, sent to both links in HS mode (like
++ * the backlight command while video runs). The reads go out in LP mode on their
++ * own link, like the reads after the on commands.
++ *
++ * Reads: get_power_mode (0x0A), get_error_count_on_DSI (0x05), get_signal_mode
++ * (0x0E), get_diagnostic_result (0x0F), get_display_mode (0x0D),
++ * get_pixel_format (0x0C), get_address_mode (0x0B), get_compression_mode
++ * (0x03). With oqvr_panel_dcs_more, the read after the on commands
++ * (oqvr_panel_read_power_mode) uses the same set.
++ *
++ * Needs a long vertical front porch while video runs (msm.oqvr_disp_vfp_extra)
++ * so the LP reads fit in the blanking.
++ */
++static const u8 hollywood_q2_reads[] = {
++	MIPI_DCS_GET_POWER_MODE, MIPI_DCS_GET_ERROR_COUNT_ON_DSI,
++	MIPI_DCS_GET_SIGNAL_MODE, MIPI_DCS_GET_DIAGNOSTIC_RESULT,
++	MIPI_DCS_GET_DISPLAY_MODE, MIPI_DCS_GET_PIXEL_FORMAT,
++	MIPI_DCS_GET_ADDRESS_MODE, MIPI_DCS_GET_COMPRESSION_MODE,
++};
++
++static int hollywood_q2_dcs_read(struct hollywood_panel *ctx, int link, u8 cmd)
++{
++	struct mipi_dsi_device *dsi = ctx->dsi[link];
++	u8 val = 0;
++	struct mipi_dsi_msg msg = {
++		.channel = dsi->channel,
++		.type = MIPI_DSI_DCS_READ,
++		.flags = MIPI_DSI_MSG_USE_LPM,
++		.tx_buf = &cmd,
++		.tx_len = 1,
++		.rx_buf = &val,
++		.rx_len = 1,
++	};
++	ssize_t ret;
++
++	ret = dsi->host->ops->transfer(dsi->host, &msg);
++	return ret < 0 ? ret : val;
++}
++
++static void hollywood_q2_dcs_reads(struct hollywood_panel *ctx, const char *tag)
++{
++	char line[160];
++	int i, j, n, v;
++
++	for (i = 0; i < ARRAY_SIZE(ctx->dsi); i++) {
++		if (!(q2_pm_links & BIT(i)))
++			continue;
++		n = 0;
++		for (j = 0; j < ARRAY_SIZE(hollywood_q2_reads); j++) {
++			v = hollywood_q2_dcs_read(ctx, i, hollywood_q2_reads[j]);
++			if (v < 0)
++				n += scnprintf(line + n, sizeof(line) - n,
++					       " %02x=err%d", hollywood_q2_reads[j], v);
++			else
++				n += scnprintf(line + n, sizeof(line) - n,
++					       " %02x=%02x", hollywood_q2_reads[j], v);
++		}
++		dev_info(ctx->panel.dev, "oqvr-panel-dcs: link%d %s:%s\n", i, tag, line);
++	}
++}
++
++static DEFINE_MUTEX(hollywood_q2_lock);
++static struct hollywood_panel *hollywood_q2_ctx;
++/* The last probe that ran, read back as the parameter value */
++static unsigned int hollywood_q2_last;
++
++static int hollywood_q2_probe_run(struct hollywood_panel *ctx, unsigned int op)
++{
++	static const u8 display_on = MIPI_DCS_SET_DISPLAY_ON;
++	static const u8 exit_sleep = MIPI_DCS_EXIT_SLEEP_MODE;
++	struct drm_dsc_picture_parameter_set pps;
++	int ret = 0;
++
++	switch (op) {
++	case 1:
++		break;
++	case 3:
++		ret = hollywood_send(ctx, MIPI_DSI_DCS_SHORT_WRITE,
++				     &display_on, 1, false);
++		if (ret)
++			return ret;
++		msleep(HOLLYWOOD_EXIT_SLEEP_MS);
++		fallthrough;
++	case 2:
++		ret = hollywood_send(ctx, MIPI_DSI_DCS_SHORT_WRITE,
++				     &exit_sleep, 1, false);
++		if (ret)
++			return ret;
++		msleep(HOLLYWOOD_EXIT_SLEEP_MS);
++		break;
++	case 4:
++		ret = hollywood_send_cmds(ctx, hollywood_on_cmds,
++					  ARRAY_SIZE(hollywood_on_cmds), false);
++		if (ret)
++			return ret;
++		drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
++		ret = hollywood_send(ctx, MIPI_DSI_PICTURE_PARAMETER_SET, &pps,
++				     sizeof(pps), false);
++		if (ret)
++			return ret;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	hollywood_q2_dcs_reads(ctx, op == 1 ? "probe" :
++			       op == 2 ? "after 0x11 in video" :
++			       op == 3 ? "after 0x29+0x11 in video" :
++			       "after on list in video");
++	return 0;
++}
++
++static int hollywood_q2_probe_set(const char *val, const struct kernel_param *kp)
++{
++	struct hollywood_panel *ctx;
++	unsigned int op;
++	int ret;
++
++	ret = kstrtouint(val, 0, &op);
++	if (ret)
++		return ret;
++	if (op < 1 || op > 4)
++		return -EINVAL;
++
++	mutex_lock(&hollywood_q2_lock);
++	ctx = hollywood_q2_ctx;
++	if (!ctx) {
++		ret = -ENODEV;
++		goto out;
++	}
++	mutex_lock(&ctx->lock);
++	if (ctx->enabled) {
++		dev_info(ctx->panel.dev, "oqvr-panel-dcs: probe %u\n", op);
++		ret = hollywood_q2_probe_run(ctx, op);
++		if (!ret)
++			hollywood_q2_last = op;
++	} else {
++		ret = -EAGAIN;
++	}
++	mutex_unlock(&ctx->lock);
++out:
++	mutex_unlock(&hollywood_q2_lock);
++	return ret;
++}
++
++static const struct kernel_param_ops hollywood_q2_probe_ops = {
++	.set = hollywood_q2_probe_set,
++	.get = param_get_uint,
++};
++module_param_cb(oqvr_panel_dcs_probe, &hollywood_q2_probe_ops,
++		&hollywood_q2_last, 0644);
++MODULE_PARM_DESC(oqvr_panel_dcs_probe,
++		 "DIAGNOSTIC: write 1 = read the panel state now, 2 = exit-sleep then read, 3 = display-on and exit-sleep then read, 4 = on list and PPS then read (panel enabled only, not at load); reads back the last one run");
++
+ static int hollywood_bl_update_status(struct backlight_device *bl)
+ {
+ 	struct hollywood_panel *ctx = bl_get_data(bl);
+@@ -603,16 +931,27 @@ static int hollywood_probe(struct mipi_dsi_device *dsi)
+ 	drm_panel_add(&ctx->panel);
+ 
+ 	ret = hollywood_attach_links(ctx);
+-	if (ret)
++	if (ret) {
+ 		drm_panel_remove(&ctx->panel);
++		return ret;
++	}
+ 
+-	return ret;
++	mutex_lock(&hollywood_q2_lock);
++	hollywood_q2_ctx = ctx;
++	mutex_unlock(&hollywood_q2_lock);
++
++	return 0;
+ }
+ 
+ static void hollywood_remove(struct mipi_dsi_device *dsi)
+ {
+ 	struct hollywood_panel *ctx = mipi_dsi_get_drvdata(dsi);
+ 
++	mutex_lock(&hollywood_q2_lock);
++	if (hollywood_q2_ctx == ctx)
++		hollywood_q2_ctx = NULL;
++	mutex_unlock(&hollywood_q2_lock);
++
+ 	drm_panel_remove(&ctx->panel);
+ }
+ 

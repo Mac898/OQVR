@@ -1,0 +1,1543 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 3/9] drm/msm: DIAGNOSTIC: Oculus Quest 2 display diagnostics
+
+Debug aid for the bonded DSC video pipeline of the Oculus Quest 2 (SM8250,
+DPU 6.0, two DSI 6G v2.4 hosts). Not for upstream. Log prefixes
+"oqvr-disp-dsi:", "oqvr-disp-dpu:", "oqvr-disp-reg:" and
+"oqvr-disp-plane:".
+
+On by default, reads and log lines only:
+
+- DSI error interrupt: the raw FIFO, timeout, ack, lane-0 PHY, clock,
+  STATUS0 and lane status registers, latched before they are cleared
+  (first 20 per power-on, then every 4096th);
+- DSI host: the version, link clock rates, the timing registers before
+  and after they are written and after the soft reset, the clock path
+  of the byte and pixel clocks, a controller and PHY snapshot at
+  power-on, enable, disable and a video-done timeout, and four samples
+  one second apart after each enable (dev_mutex held, powered host
+  only); the PHY state around the resync FIFO toggle;
+- oqvr_disp_full_dump (default on): the whole controller and PHY register
+  windows once per enable;
+- DPU: interface underruns (first 10, then every 1000th), the timing
+  engine state before it stops, the prefetch setup at each modeset, a
+  readback of the MDP top, CTL, interface, pingpong and DSC blocks at
+  the first kickoff and at disable;
+- oqvr_disp_dpu_full_dump (default on): the whole MDP top, CTL, interface
+  and pingpong windows at the first kickoff;
+- oqvr_disp_timeline (default on): for 25 ms after the first kickoff, back
+  to back reads of the master interface's frame and line counters, the CTL
+  flush register and both hosts' status words, on system_highpri_wq,
+  logging the reads around each change;
+- oqvr_disp_plane_log (default on): the SSPP format registers whenever a
+  plane's format or pipe changes.
+
+Off by default, each changing what the hardware is programmed with
+only while set:
+
+- oqvr_disp_misr: the video MISR at each timing setup; oqvr_disp_misr_log=N
+  logs N signatures of every powered host;
+- oqvr_disp_no_dma_block, oqvr_disp_clkout_stock, oqvr_disp_no_bllp_stop,
+  oqvr_disp_clk_cont: the vendor driver's TRIG_CTRL, CLKOUT_TIMING_CTRL,
+  BLLP and clock-lane settings instead of msm's;
+- oqvr_disp_pll_bias, oqvr_disp_pll_ssc, oqvr_disp_stock_timing: the vendor
+  kernel's PLL bias mux, spread-spectrum clocking and clock-lane PHY
+  timings;
+- oqvr_disp_fetch_lines, oqvr_disp_no_prog_fetch: the programmable fetch
+  lines;
+- oqvr_disp_vfp_extra: extra vertical front porch lines at the next
+  modeset;
+- oqvr_disp_color_fill: a solid colour from every plane instead of its
+  framebuffer.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c      |  36 ++
+ drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c   | 311 ++++++++++++++
+ .../drm/msm/disp/dpu1/dpu_encoder_phys_vid.c  |  46 +-
+ drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c     |  69 +++
+ drivers/gpu/drm/msm/dsi/dsi.c                 |  11 +
+ drivers/gpu/drm/msm/dsi/dsi.h                 |   4 +
+ drivers/gpu/drm/msm/dsi/dsi_host.c            | 397 +++++++++++++++++-
+ drivers/gpu/drm/msm/dsi/phy/dsi_phy.c         |  55 +++
+ drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c     |  66 ++-
+ drivers/gpu/drm/msm/msm_drv.h                 |   5 +
+ 10 files changed, 988 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+index 418548d91..7f00126b8 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+@@ -1466,6 +1466,40 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
+ 	return 0;
+ }
+ 
++/*
++ * DIAGNOSTIC: oqvr_disp_vfp_extra adds N lines to the vertical front porch of
++ * the adjusted mode at each modeset. The pixel clock stays the same, so the
++ * refresh rate drops, like the vendor's dynamic-fps porch mode. Capped at the
++ * mode's own vtotal, i.e. half its refresh rate. The interface and the DSI host
++ * both take their timing from the adjusted mode.
++ */
++static unsigned int q2_vfp_extra;
++module_param_named(oqvr_disp_vfp_extra, q2_vfp_extra, uint, 0644);
++MODULE_PARM_DESC(oqvr_disp_vfp_extra,
++		 "DIAGNOSTIC: extra vertical front porch lines at the next modeset (default 0)");
++
++static void q2_crtc_stretch_vfp(struct drm_crtc_state *crtc_state)
++{
++	const struct drm_display_mode *mode = &crtc_state->mode;
++	struct drm_display_mode *adj = &crtc_state->adjusted_mode;
++	u32 extra = min_t(u32, q2_vfp_extra, mode->vtotal);
++
++	if (!drm_atomic_crtc_needs_modeset(crtc_state) || !crtc_state->enable)
++		return;
++	if (!extra && adj->vtotal == mode->vtotal)
++		return;
++
++	/* Recomputed from the requested mode, so repeated checks don't add up */
++	adj->vsync_start = mode->vsync_start + extra;
++	adj->vsync_end = mode->vsync_end + extra;
++	adj->vtotal = mode->vtotal + extra;
++	drm_mode_set_crtcinfo(adj, CRTC_INTERLACE_HALVE_V);
++
++	pr_info("oqvr-disp-dpu: vfp extra=%u vtotal=%d vfp=%d clock=%d refresh=%d\n",
++		extra, adj->vtotal, adj->vsync_start - adj->vdisplay,
++		adj->clock, drm_mode_vrefresh(adj));
++}
++
+ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
+ 		struct drm_atomic_state *state)
+ {
+@@ -1481,6 +1515,8 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
+ 
+ 	bool needs_dirtyfb = dpu_crtc_needs_dirtyfb(crtc_state);
+ 
++	q2_crtc_stretch_vfp(crtc_state);
++
+ 	/* don't reallocate resources if only ACTIVE has beeen changed */
+ 	if (crtc_state->mode_changed || crtc_state->connectors_changed) {
+ 		rc = dpu_crtc_assign_resources(crtc, crtc_state);
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index ece8b62f3..1d8bd8948 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -9,6 +9,7 @@
+ 
+ #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
+ #include <linux/debugfs.h>
++#include <linux/delay.h>
+ #include <linux/kthread.h>
+ #include <linux/seq_file.h>
+ 
+@@ -214,6 +215,9 @@ struct dpu_encoder_virt {
+ 
+ 	/* DSC configuration */
+ 	struct drm_dsc_config *dsc;
++
++	/* DIAGNOSTIC: first-frames timeline after the interface start */
++	struct work_struct q2_tl_work;
+ };
+ 
+ #define to_dpu_encoder_virt(x) container_of(x, struct dpu_encoder_virt, base)
+@@ -1373,6 +1377,8 @@ static void dpu_encoder_virt_atomic_enable(struct drm_encoder *drm_enc,
+ 	mutex_unlock(&dpu_enc->enc_lock);
+ }
+ 
++static void q2_dpu_dbg_dump(struct dpu_encoder_virt *dpu_enc, const char *tag);
++
+ static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
+ 					struct drm_atomic_state *state)
+ {
+@@ -1405,6 +1411,10 @@ static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
+ 
+ 	dpu_encoder_resource_control(drm_enc, DPU_ENC_RC_EVENT_PRE_STOP);
+ 
++	/* DIAGNOSTIC: state while the interfaces still run */
++	cancel_work_sync(&dpu_enc->q2_tl_work);
++	q2_dpu_dbg_dump(dpu_enc, "stop");
++
+ 	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+ 		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+ 
+@@ -1490,6 +1500,13 @@ void dpu_encoder_underrun_callback(struct drm_encoder *drm_enc,
+ 	DPU_ATRACE_BEGIN("encoder_underrun_callback");
+ 	atomic_inc(&phy_enc->underrun_cnt);
+ 
++	/* DIAGNOSTIC: otherwise underruns only show up in the trace */
++	if (atomic_read(&phy_enc->underrun_cnt) <= 10 ||
++	    !(atomic_read(&phy_enc->underrun_cnt) % 1000))
++		pr_info("oqvr-disp-dpu: underrun intf%d count %d\n",
++			phy_enc->hw_intf ? phy_enc->hw_intf->idx - INTF_0 : -1,
++			atomic_read(&phy_enc->underrun_cnt));
++
+ 	/* trigger dump only on the first underrun */
+ 	if (atomic_read(&phy_enc->underrun_cnt) == 1)
+ 		msm_disp_snapshot_state(drm_enc->dev);
+@@ -2144,6 +2161,284 @@ void dpu_encoder_start_frame_done_timer(struct drm_encoder *drm_enc)
+ 
+ }
+ 
++/*
++ * DIAGNOSTIC: the live display path state as programmed, read back from the MDP
++ * top, CTL, interface, pingpong and DSC blocks of this encoder. Reads only,
++ * with the DPU powered (kickoff and disable paths).
++ */
++#define Q2_TOP_SSPP_SPARE		0x028
++#define Q2_TOP_SPLIT_EN			0x2f4
++#define Q2_TOP_SPLIT_UPPER		0x2f8
++#define Q2_TOP_SPLIT_LOWER		0x3f0
++#define Q2_CTL_TOP			0x014
++#define Q2_CTL_MERGE_3D_ACTIVE		0x0e4
++#define Q2_CTL_DSC_ACTIVE		0x0e8
++#define Q2_CTL_INTF_ACTIVE		0x0f4
++#define Q2_CTL_INTF_MASTER		0x134
++#define Q2_PP_DSC_MODE			0x0a0
++#define Q2_PP_DCE_DATA_OUT_SWAP		0x0c8
++#define Q2_DSC_CTL(idx)			(0x1800 - 0x3fc * ((idx) - DSC_0))
++#define Q2_DSC_LEN			0x140
++
++/*
++ * DIAGNOSTIC: oqvr_disp_dpu_full_dump (default on) also logs, at the first
++ * kickoff, the whole MDP top 0x000-0x49c, each interface 0x000-0x2bc, each
++ * pingpong 0x000-0x0dc, the CTL 0x000-0x1dc and the DSC pingpong bindings, in
++ * the row layout of the vendor kernel's register dump. Reads only.
++ */
++#define Q2_TOP_LEN			0x4a0
++#define Q2_INTF_LEN			0x2c0
++#define Q2_PP_LEN			0x0e0
++#define Q2_CTL_LEN			0x1e0
++#define Q2_DSC_CTL_LEN			0x010
++
++static bool q2_dpu_full_dump = true;
++module_param_named(oqvr_disp_dpu_full_dump, q2_dpu_full_dump, bool, 0644);
++MODULE_PARM_DESC(oqvr_disp_dpu_full_dump,
++		 "DIAGNOSTIC: log the whole MDP top, CTL, interface and pingpong windows at the first kickoff (default on)");
++
++static void q2_dpu_dump_win(const char *tag, const char *label,
++			    struct dpu_hw_blk_reg_map *c, u32 start, u32 len)
++{
++	u32 off;
++
++	for (off = 0; off < len; off += 0x10)
++		pr_info("oqvr-disp-reg: %s %s +0x%03x: %08x %08x %08x %08x\n",
++			tag, label, off,
++			DPU_REG_READ(c, start + off),
++			DPU_REG_READ(c, start + off + 4),
++			DPU_REG_READ(c, start + off + 8),
++			DPU_REG_READ(c, start + off + 12));
++}
++
++static void q2_dpu_dump_all(struct dpu_encoder_virt *dpu_enc, const char *tag)
++{
++	struct dpu_encoder_phys *phys;
++	struct dpu_hw_dsc *dsc0 = dpu_enc->hw_dsc[0];
++	char label[16];
++	unsigned int i;
++
++	phys = dpu_enc->phys_encs[0];
++	if (phys && phys->hw_mdptop)
++		q2_dpu_dump_win(tag, "MDP_TOP", &phys->hw_mdptop->hw, 0,
++				Q2_TOP_LEN);
++	if (phys && phys->hw_ctl) {
++		snprintf(label, sizeof(label), "CTL%d",
++			 phys->hw_ctl->idx - CTL_0);
++		q2_dpu_dump_win(tag, label, &phys->hw_ctl->hw, 0, Q2_CTL_LEN);
++	}
++	if (dsc0 && dsc0->idx == DSC_0)
++		q2_dpu_dump_win(tag, "DSC_CTL", &dsc0->hw, Q2_DSC_CTL(DSC_0),
++				Q2_DSC_CTL_LEN);
++
++	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
++		phys = dpu_enc->phys_encs[i];
++		if (!phys)
++			continue;
++		if (phys->hw_intf) {
++			snprintf(label, sizeof(label), "INTF%d_DSI",
++				 phys->hw_intf->idx - INTF_0);
++			q2_dpu_dump_win(tag, label, &phys->hw_intf->hw, 0,
++					Q2_INTF_LEN);
++		}
++		if (phys->hw_pp) {
++			snprintf(label, sizeof(label), "PP%d",
++				 phys->hw_pp->idx - PINGPONG_0);
++			q2_dpu_dump_win(tag, label, &phys->hw_pp->hw, 0,
++					Q2_PP_LEN);
++		}
++	}
++}
++
++/*
++ * DIAGNOSTIC: first-frames timeline. Right after the first kickoff starts the
++ * interfaces, read the master interface's frame and line counters and both DSI
++ * hosts' STATUS0, FIFO_STATUS, CLK_STATUS and LANE_STATUS back to back for
++ * Q2_TL_US (three frames at 120 Hz). Then print the reads around each change of
++ * the DSI words (at most Q2_TL_KEEP lines) and a summary with the read count.
++ * Reads only. The encoder disable cancels it before the interfaces stop.
++ */
++static bool q2_timeline = true;
++module_param_named(oqvr_disp_timeline, q2_timeline, bool, 0644);
++MODULE_PARM_DESC(oqvr_disp_timeline,
++		 "DIAGNOSTIC: sample the DSI status for the first frames after the interface start (default on)");
++
++#define Q2_TL_US		25000
++#define Q2_TL_KEEP		240
++#define Q2_INTF_FRAME_COUNT	0x0ac
++#define Q2_INTF_LINE_COUNT	0x0b0
++#define Q2_CTL_FLUSH		0x018
++
++struct q2_tl_sample {
++	u32 n;
++	u32 t_us;
++	u32 frame;
++	u32 line;
++	u32 line2;
++	u32 flush;
++	u32 st[2][4];
++};
++
++static void q2_tl_work_fn(struct work_struct *work)
++{
++	struct dpu_encoder_virt *dpu_enc =
++		container_of(work, struct dpu_encoder_virt, q2_tl_work);
++	struct dpu_encoder_phys *phys = dpu_enc->phys_encs[0];
++	struct msm_drm_private *priv = dpu_enc->base.dev->dev_private;
++	struct dpu_hw_blk_reg_map *c, *ctl = NULL;
++	struct q2_tl_sample *buf, *s, cur = {}, prev = {};
++	unsigned int i, j, kept = 0, reads = 0;
++	bool prev_kept = false, cur_kept;
++	ktime_t t0;
++
++	if (!phys || !phys->hw_intf || !priv->kms)
++		return;
++
++	buf = kcalloc(Q2_TL_KEEP, sizeof(*buf), GFP_KERNEL);
++	if (!buf)
++		return;
++
++	/*
++	 * Back-to-back reads for Q2_TL_US. Keep the first read, every read
++	 * whose DSI words differ from the one before together with that one
++	 * (the two line numbers bracket the change), and the last read. Stop
++	 * early when the buffer is nearly full. The line counter is read before
++	 * and after the DSI words, and the CTL flush register (pending flush
++	 * bits) is one of the compared words.
++	 */
++	c = &phys->hw_intf->hw;
++	if (phys->hw_ctl)
++		ctl = &phys->hw_ctl->hw;
++	t0 = ktime_get();
++	for (;;) {
++		cur.t_us = ktime_us_delta(ktime_get(), t0);
++		cur.frame = DPU_REG_READ(c, Q2_INTF_FRAME_COUNT);
++		cur.line = DPU_REG_READ(c, Q2_INTF_LINE_COUNT);
++		for (j = 0; j < 2; j++)
++			msm_dsi_q2_status(priv->kms->dsi[j], cur.st[j]);
++		cur.flush = ctl ? DPU_REG_READ(ctl, Q2_CTL_FLUSH) : 0;
++		cur.line2 = DPU_REG_READ(c, Q2_INTF_LINE_COUNT);
++		cur.n = reads++;
++
++		cur_kept = false;
++		if (!cur.n || cur.flush != prev.flush ||
++		    memcmp(cur.st, prev.st, sizeof(cur.st))) {
++			if (cur.n && !prev_kept)
++				buf[kept++] = prev;
++			buf[kept++] = cur;
++			cur_kept = true;
++		}
++
++		if (cur.t_us >= Q2_TL_US || kept >= Q2_TL_KEEP - 2) {
++			if (!cur_kept)
++				buf[kept++] = cur;
++			break;
++		}
++
++		prev = cur;
++		prev_kept = cur_kept;
++		cpu_relax();
++	}
++
++	for (i = 0; i < kept; i++) {
++		s = &buf[i];
++		pr_info("oqvr-disp-dpu: tl intf%d %5u +%5uus frame=%u line=%4u-%4u flush=%08x dsi0 st=%08x fifo=%08x clk=%08x lane=%08x dsi1 st=%08x fifo=%08x clk=%08x lane=%08x\n",
++			phys->hw_intf->idx - INTF_0, s->n, s->t_us, s->frame,
++			s->line, s->line2, s->flush, s->st[0][0], s->st[0][1], s->st[0][2],
++			s->st[0][3], s->st[1][0], s->st[1][1], s->st[1][2],
++			s->st[1][3]);
++	}
++	pr_info("oqvr-disp-dpu: tl intf%d summary reads=%u span=%uus kept=%u\n",
++		phys->hw_intf->idx - INTF_0, reads, buf[kept - 1].t_us, kept);
++
++	kfree(buf);
++}
++
++static void q2_dpu_dbg_dump(struct dpu_encoder_virt *dpu_enc, const char *tag)
++{
++	struct dpu_encoder_phys *phys;
++	struct dpu_hw_blk_reg_map *c;
++	unsigned int i, off;
++
++	phys = dpu_enc->phys_encs[0];
++	if (phys && phys->hw_mdptop) {
++		c = &phys->hw_mdptop->hw;
++		pr_info("oqvr-disp-dpu: %s top spare=%08x split_en=%08x upper=%08x lower=%08x\n",
++			tag, DPU_REG_READ(c, Q2_TOP_SSPP_SPARE),
++			DPU_REG_READ(c, Q2_TOP_SPLIT_EN),
++			DPU_REG_READ(c, Q2_TOP_SPLIT_UPPER),
++			DPU_REG_READ(c, Q2_TOP_SPLIT_LOWER));
++	}
++
++	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
++		phys = dpu_enc->phys_encs[i];
++		if (!phys || !phys->hw_intf)
++			continue;
++
++		c = &phys->hw_intf->hw;
++		pr_info("oqvr-disp-dpu: %s intf%d en=%08x cfg=%08x hsync=%08x hctl=%08x cfg2=%08x data_hctl=%08x fmt=%08x frame=%08x line=%08x mux=%08x\n",
++			tag, phys->hw_intf->idx - INTF_0,
++			DPU_REG_READ(c, 0x000), DPU_REG_READ(c, 0x004),
++			DPU_REG_READ(c, 0x008), DPU_REG_READ(c, 0x03c),
++			DPU_REG_READ(c, 0x060), DPU_REG_READ(c, 0x064),
++			DPU_REG_READ(c, 0x090), DPU_REG_READ(c, 0x0ac),
++			DPU_REG_READ(c, 0x0b0), DPU_REG_READ(c, 0x25c));
++		pr_info("oqvr-disp-dpu: %s intf%d vsync_period=%08x vsync_pw=%08x disp_v_start=%08x disp_v_end=%08x prog_fetch_start=%08x\n",
++			tag, phys->hw_intf->idx - INTF_0,
++			DPU_REG_READ(c, 0x00c), DPU_REG_READ(c, 0x014),
++			DPU_REG_READ(c, 0x01c), DPU_REG_READ(c, 0x024),
++			DPU_REG_READ(c, 0x170));
++
++		if (phys->hw_ctl) {
++			c = &phys->hw_ctl->hw;
++			pr_info("oqvr-disp-dpu: %s ctl%d top=%08x merge3d=%08x dsc=%08x intf=%08x master=%08x\n",
++				tag, phys->hw_ctl->idx - CTL_0,
++				DPU_REG_READ(c, Q2_CTL_TOP),
++				DPU_REG_READ(c, Q2_CTL_MERGE_3D_ACTIVE),
++				DPU_REG_READ(c, Q2_CTL_DSC_ACTIVE),
++				DPU_REG_READ(c, Q2_CTL_INTF_ACTIVE),
++				DPU_REG_READ(c, Q2_CTL_INTF_MASTER));
++			pr_info("oqvr-disp-dpu: %s ctl%d layer lm0=%08x lm1=%08x ext=%08x/%08x ext2=%08x/%08x ext3=%08x/%08x\n",
++				tag, phys->hw_ctl->idx - CTL_0,
++				DPU_REG_READ(c, 0x000), DPU_REG_READ(c, 0x004),
++				DPU_REG_READ(c, 0x040), DPU_REG_READ(c, 0x044),
++				DPU_REG_READ(c, 0x070), DPU_REG_READ(c, 0x074),
++				DPU_REG_READ(c, 0x0a0), DPU_REG_READ(c, 0x0a4));
++		}
++
++		if (phys->hw_pp) {
++			c = &phys->hw_pp->hw;
++			pr_info("oqvr-disp-dpu: %s pp%d dsc_mode=%08x dce_out_swap=%08x\n",
++				tag, phys->hw_pp->idx - PINGPONG_0,
++				DPU_REG_READ(c, Q2_PP_DSC_MODE),
++				DPU_REG_READ(c, Q2_PP_DCE_DATA_OUT_SWAP));
++		}
++	}
++
++	for (i = 0; i < MAX_CHANNELS_PER_ENC; i++) {
++		struct dpu_hw_dsc *dsc = dpu_enc->hw_dsc[i];
++
++		if (!dsc)
++			continue;
++
++		c = &dsc->hw;
++		pr_info("oqvr-disp-dpu: %s dsc%d common=%08x enc=%08x pic=%08x slice=%08x ctl=%08x\n",
++			tag, dsc->idx - DSC_0,
++			DPU_REG_READ(c, 0x000), DPU_REG_READ(c, 0x004),
++			DPU_REG_READ(c, 0x008), DPU_REG_READ(c, 0x00c),
++			DPU_REG_READ(c, Q2_DSC_CTL(dsc->idx)));
++
++		/* The whole encoder block, in the vendor dump layout */
++		if (strcmp(tag, "start"))
++			continue;
++		for (off = 0; off < Q2_DSC_LEN; off += 0x10)
++			pr_info("oqvr-disp-dpu: %s dsc%d +0x%03x: %08x %08x %08x %08x\n",
++				tag, dsc->idx - DSC_0, off,
++				DPU_REG_READ(c, off), DPU_REG_READ(c, off + 4),
++				DPU_REG_READ(c, off + 8), DPU_REG_READ(c, off + 12));
++	}
++}
++
+ /**
+  * dpu_encoder_kickoff - trigger a double buffer flip of the ctl path
+  *	(i.e. ctl flush and start) immediately.
+@@ -2153,6 +2448,7 @@ void dpu_encoder_kickoff(struct drm_encoder *drm_enc)
+ {
+ 	struct dpu_encoder_virt *dpu_enc;
+ 	struct dpu_encoder_phys *phys;
++	bool q2_first = false;
+ 	unsigned int i;
+ 
+ 	DPU_ATRACE_BEGIN("encoder_kickoff");
+@@ -2163,6 +2459,11 @@ void dpu_encoder_kickoff(struct drm_encoder *drm_enc)
+ 	/* All phys encs are ready to go, trigger the kickoff */
+ 	_dpu_encoder_kickoff_phys(dpu_enc);
+ 
++	/* DIAGNOSTIC: the first kickoff after an enable starts the interfaces */
++	for (i = 0; i < dpu_enc->num_phys_encs; i++)
++		if (dpu_enc->phys_encs[i]->enable_state == DPU_ENC_ENABLING)
++			q2_first = true;
++
+ 	/* allow phys encs to handle any post-kickoff business */
+ 	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+ 		phys = dpu_enc->phys_encs[i];
+@@ -2170,6 +2471,15 @@ void dpu_encoder_kickoff(struct drm_encoder *drm_enc)
+ 			phys->ops.handle_post_kickoff(phys);
+ 	}
+ 
++	if (q2_first) {
++		q2_dpu_dbg_dump(dpu_enc, "start");
++		if (q2_timeline)
++			queue_work(system_highpri_wq, &dpu_enc->q2_tl_work);
++		/* After queueing the timeline, so it isn't delayed */
++		if (q2_dpu_full_dump)
++			q2_dpu_dump_all(dpu_enc, "start");
++	}
++
+ 	DPU_ATRACE_END("encoder_kickoff");
+ }
+ 
+@@ -2791,6 +3101,7 @@ struct drm_encoder *dpu_encoder_init(struct drm_device *dev,
+ 
+ 	INIT_DELAYED_WORK(&dpu_enc->delayed_off_work,
+ 			dpu_encoder_off_work);
++	INIT_WORK(&dpu_enc->q2_tl_work, q2_tl_work_fn);
+ 	dpu_enc->idle_timeout = IDLE_TIMEOUT;
+ 
+ 	memcpy(&dpu_enc->disp_info, disp_info, sizeof(*disp_info));
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+index 8d18c1698..869051658 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+@@ -210,6 +210,24 @@ static u32 programmable_fetch_get_num_lines(
+ 	return actual_vfp_lines;
+ }
+ 
++/*
++ * DIAGNOSTIC prefetch switches, read at each timing engine setup (modeset):
++ * - oqvr_disp_fetch_lines: 0 = the computed number of prefetch lines, N > 0 = N
++ *   lines, never more than the front porch (the fetch has to stay out of the
++ *   active lines).
++ * - oqvr_disp_no_prog_fetch: no programmable fetch, the frame fetch starts at
++ *   vsync.
++ */
++static unsigned int q2_fetch_lines;
++module_param_named(oqvr_disp_fetch_lines, q2_fetch_lines, uint, 0644);
++MODULE_PARM_DESC(oqvr_disp_fetch_lines,
++		 "DIAGNOSTIC: prefetch lines, 0 = computed (default), N = N lines capped at the front porch");
++
++static bool q2_no_prog_fetch;
++module_param_named(oqvr_disp_no_prog_fetch, q2_no_prog_fetch, bool, 0644);
++MODULE_PARM_DESC(oqvr_disp_no_prog_fetch,
++		 "DIAGNOSTIC: no programmable fetch (default off)");
++
+ /*
+  * programmable_fetch_config: Programs HW to prefetch lines by offsetting
+  *	the start of fetch into the vertical front porch for cases where the
+@@ -234,6 +252,11 @@ static void programmable_fetch_config(struct dpu_encoder_phys *phys_enc,
+ 		return;
+ 
+ 	vfp_fetch_lines = programmable_fetch_get_num_lines(phys_enc, timing);
++	if (vfp_fetch_lines && q2_fetch_lines)
++		vfp_fetch_lines = min_t(u32, q2_fetch_lines,
++					timing->v_front_porch);
++	if (q2_no_prog_fetch)
++		vfp_fetch_lines = 0;
+ 	if (vfp_fetch_lines) {
+ 		vert_total = get_vertical_total(timing);
+ 		horiz_total = get_horizontal_total(timing);
+@@ -253,9 +276,13 @@ static void programmable_fetch_config(struct dpu_encoder_phys *phys_enc,
+ 		f.fetch_start = vfp_fetch_start_vsync_counter;
+ 	}
+ 
+-	DPU_DEBUG_VIDENC(phys_enc,
+-		"vfp_fetch_lines %u vfp_fetch_start_vsync_counter %u\n",
+-		vfp_fetch_lines, vfp_fetch_start_vsync_counter);
++	pr_info("oqvr-disp-dpu: intf%d prefetch lines=%u start=%08x vfp=%u vtotal=%u htotal=%u (fetch_lines=%u delay=%d off=%d)\n",
++		phys_enc->hw_intf->idx - INTF_0, vfp_fetch_lines,
++		vfp_fetch_start_vsync_counter, timing->v_front_porch,
++		get_vertical_total(timing), get_horizontal_total(timing),
++		q2_fetch_lines,
++		phys_enc->dpu_kms->catalog->caps->delay_prg_fetch_start,
++		q2_no_prog_fetch);
+ 
+ 	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+ 	phys_enc->hw_intf->ops.setup_prg_fetch(phys_enc->hw_intf, &f);
+@@ -619,6 +646,19 @@ static void dpu_encoder_phys_vid_disable(struct dpu_encoder_phys *phys_enc)
+ 		return;
+ 	}
+ 
++	/* DIAGNOSTIC: timing engine state and counts before it is stopped */
++	if (phys_enc->hw_intf->ops.get_status) {
++		phys_enc->hw_intf->ops.get_status(phys_enc->hw_intf, &intf_status);
++		pr_info("oqvr-disp-dpu: intf%d %s en=%u prog_fetch=%u frames=%u line=%u underruns=%d vsyncs=%d\n",
++			phys_enc->hw_intf->idx - INTF_0,
++			dpu_encoder_phys_vid_is_master(phys_enc) ? "master" : "slave",
++			intf_status.is_en, intf_status.is_prog_fetch_en,
++			intf_status.frame_count, intf_status.line_count,
++			atomic_read(&phys_enc->underrun_cnt),
++			atomic_read(&phys_enc->vsync_cnt));
++		memset(&intf_status, 0, sizeof(intf_status));
++	}
++
+ 	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+ 	phys_enc->hw_intf->ops.enable_timing(phys_enc->hw_intf, 0);
+ 	if (dpu_encoder_phys_vid_is_master(phys_enc))
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+index 905524cee..049236068 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+@@ -1310,6 +1310,66 @@ static void dpu_plane_flush_csc(struct dpu_plane *pdpu, struct dpu_sw_pipe *pipe
+ 
+ }
+ 
++/*
++ * DIAGNOSTIC: oqvr_disp_color_fill = 0x01RRGGBB makes every plane a solid
++ * colour through the SSPP constant-colour path the driver already uses for its
++ * error frame. No framebuffer fetch and no format unpack, the colour goes into
++ * the layer mixer as is. 0 (default) is off, and the next plane update after
++ * clearing it programs the framebuffer again. oqvr_disp_plane_log logs the SSPP
++ * format registers whenever a plane's framebuffer format or pipe changes.
++ */
++#define Q2_COLOR_FILL_ON	BIT(24)
++static unsigned int q2_color_fill;
++module_param_named(oqvr_disp_color_fill, q2_color_fill, uint, 0644);
++MODULE_PARM_DESC(oqvr_disp_color_fill,
++		 "DIAGNOSTIC: 0x01RRGGBB = solid plane colour from the SSPP, 0 = off");
++
++static bool q2_plane_log = true;
++module_param_named(oqvr_disp_plane_log, q2_plane_log, bool, 0644);
++MODULE_PARM_DESC(oqvr_disp_plane_log,
++		 "DIAGNOSTIC: log the SSPP format registers when a plane's format or pipe changes");
++
++static void q2_plane_log_pipe(struct drm_plane *plane, struct dpu_sw_pipe *pipe,
++			      const char *which, u32 fill)
++{
++	struct dpu_hw_blk_reg_map *c;
++	const struct drm_format_info *info;
++
++	if (!pipe->sspp)
++		return;
++
++	c = &pipe->sspp->hw;
++	info = plane->state->fb ? plane->state->fb->format : NULL;
++	pr_info("oqvr-disp-plane: plane%d %s sspp=%s rect=%d fmt=%p4cc fill=%08x src_format=%08x unpack=%08x op_mode=%08x const=%08x\n",
++		plane->base.id, which, pipe->sspp->cap->name,
++		pipe->multirect_index, info ? &info->format : &(u32){ 0 },
++		fill, DPU_REG_READ(c, 0x30), DPU_REG_READ(c, 0x34),
++		DPU_REG_READ(c, 0x38), DPU_REG_READ(c, 0x3c));
++}
++
++static void q2_plane_log_state(struct drm_plane *plane,
++			       struct dpu_plane_state *pstate, u32 fill)
++{
++	static const void *last_sspp[2];
++	static u32 last_fmt, last_fill;
++	const struct drm_framebuffer *fb = plane->state->fb;
++	u32 fmt = fb ? fb->format->format : 0;
++
++	if (!q2_plane_log)
++		return;
++	if (last_sspp[0] == pstate->pipe.sspp &&
++	    last_sspp[1] == pstate->r_pipe.sspp &&
++	    last_fmt == fmt && last_fill == fill)
++		return;
++
++	last_sspp[0] = pstate->pipe.sspp;
++	last_sspp[1] = pstate->r_pipe.sspp;
++	last_fmt = fmt;
++	last_fill = fill;
++	q2_plane_log_pipe(plane, &pstate->pipe, "pipe", fill);
++	q2_plane_log_pipe(plane, &pstate->r_pipe, "r_pipe", fill);
++}
++
+ /**
+  * dpu_plane_flush - final plane operations before commit flush
+  * @plane: Pointer to drm plane structure
+@@ -1318,6 +1378,7 @@ void dpu_plane_flush(struct drm_plane *plane)
+ {
+ 	struct dpu_plane *pdpu;
+ 	struct dpu_plane_state *pstate;
++	u32 q2_fill = READ_ONCE(q2_color_fill);
+ 
+ 	if (!plane || !plane->state) {
+ 		DPU_ERROR("invalid plane\n");
+@@ -1334,6 +1395,11 @@ void dpu_plane_flush(struct drm_plane *plane)
+ 	if (pdpu->is_error)
+ 		/* force white frame with 100% alpha pipe output on error */
+ 		_dpu_plane_color_fill(pdpu, 0xFFFFFF, 0xFF);
++	else if (q2_fill & Q2_COLOR_FILL_ON)
++		/* RGB to the fill's [23..16] blue, [15..8] green, [7..0] red */
++		_dpu_plane_color_fill(pdpu, ((q2_fill & 0xff) << 16) |
++				      (q2_fill & 0xff00) |
++				      ((q2_fill >> 16) & 0xff), 0xFF);
+ 	else if (pdpu->color_fill & DPU_PLANE_COLOR_FILL_FLAG)
+ 		/* force 100% alpha */
+ 		_dpu_plane_color_fill(pdpu, pdpu->color_fill, 0xFF);
+@@ -1342,6 +1408,9 @@ void dpu_plane_flush(struct drm_plane *plane)
+ 		dpu_plane_flush_csc(pdpu, &pstate->r_pipe);
+ 	}
+ 
++	q2_plane_log_state(plane, pstate,
++			   q2_fill & Q2_COLOR_FILL_ON ? q2_fill : 0);
++
+ 	/* flag h/w flush complete */
+ 	if (plane->state)
+ 		pstate->pending = false;
+diff --git a/drivers/gpu/drm/msm/dsi/dsi.c b/drivers/gpu/drm/msm/dsi/dsi.c
+index 789828205..fc223152e 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi.c
++++ b/drivers/gpu/drm/msm/dsi/dsi.c
+@@ -31,6 +31,17 @@ void msm_dsi_q2_video_start(struct msm_dsi *msm_dsi)
+ 		msm_dsi_host_q2_video_start(msm_dsi->host);
+ }
+ 
++/* DIAGNOSTIC: four status words of this host, zeros without one */
++void msm_dsi_q2_status(struct msm_dsi *msm_dsi, u32 *st)
++{
++	if (msm_dsi && msm_dsi->host) {
++		msm_dsi_host_q2_status(msm_dsi->host, st);
++		return;
++	}
++
++	st[0] = st[1] = st[2] = st[3] = 0;
++}
++
+ static int dsi_get_phy(struct msm_dsi *msm_dsi)
+ {
+ 	struct platform_device *pdev = msm_dsi->pdev;
+diff --git a/drivers/gpu/drm/msm/dsi/dsi.h b/drivers/gpu/drm/msm/dsi/dsi.h
+index f094aad1a..5dbe427fe 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi.h
++++ b/drivers/gpu/drm/msm/dsi/dsi.h
+@@ -71,6 +71,8 @@ void msm_dsi_host_cmd_xfer_commit(struct mipi_dsi_host *host,
+ int msm_dsi_host_enable(struct mipi_dsi_host *host);
+ int msm_dsi_host_disable(struct mipi_dsi_host *host);
+ void msm_dsi_host_q2_video_start(struct mipi_dsi_host *host);
++/* DIAGNOSTIC */
++void msm_dsi_host_q2_status(struct mipi_dsi_host *host, u32 *st);
+ void msm_dsi_host_enable_irq(struct mipi_dsi_host *host);
+ void msm_dsi_host_disable_irq(struct mipi_dsi_host *host);
+ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
+@@ -154,6 +156,8 @@ int msm_dsi_phy_pll_restore_state(struct msm_dsi_phy *phy);
+ void msm_dsi_phy_snapshot(struct msm_disp_state *disp_state, struct msm_dsi_phy *phy);
+ bool msm_dsi_phy_set_continuous_clock(struct msm_dsi_phy *phy, bool enable);
+ void msm_dsi_phy_resync_fifo(struct msm_dsi_phy *phy);
++void msm_dsi_phy_dbg_dump(struct msm_dsi_phy *phy, const char *when);
++void msm_dsi_phy_q2_full_dump(struct msm_dsi_phy *phy, const char *when);
+ 
+ #endif /* __DSI_CONNECTOR_H__ */
+ 
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+index c04310ead..479c2beab 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -4,12 +4,14 @@
+  */
+ 
+ #include <linux/clk.h>
++#include <linux/clk-provider.h>
+ #include <linux/delay.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/err.h>
+ #include <linux/interrupt.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/module.h>
++#include <linux/moduleparam.h>
+ #include <linux/of.h>
+ #include <linux/of_graph.h>
+ #include <linux/of_irq.h>
+@@ -155,11 +157,20 @@ struct msm_dsi_host {
+ 	u32 err_work_state;
+ 	struct work_struct err_work;
+ 
++	/* DIAGNOSTIC: raw error registers latched in the IRQ */
++	u32 dbg_fifo, dbg_timeout, dbg_ack, dbg_dln0, dbg_clk, dbg_status0;
++	u32 dbg_lane;
+ 	/* Errors since power-on. A flood leaves the error irq masked. */
+ 	unsigned int dbg_err_cnt;
+ 	bool dbg_err_capped;
++	/* DIAGNOSTIC: periodic samples while video runs */
++	struct delayed_work dbg_sample_work;
++	unsigned int dbg_sample_n;
++	struct msm_dsi_phy *dbg_phy;
+ 	/* Video engine left off until the interface starts */
+ 	bool dbg_video_deferred;
++	/* DIAGNOSTIC: oqvr_disp_clk_cont applied at the last enable */
++	bool dbg_clk_cont;
+ 	struct workqueue_struct *workqueue;
+ 
+ 	/* DSI 6G TX buffer*/
+@@ -832,6 +843,25 @@ static bool dsi_has_timing_db(struct msm_dsi_host *msm_host)
+ 		msm_host->cfg_hnd->minor == MSM_DSI_6G_VER_MINOR_V2_4_1);
+ }
+ 
++/*
++ * DIAGNOSTIC: oqvr_disp_misr (default off) turns on the controller's video
++ * MISR, a signature of the video data sent over one frame, with the value the
++ * vendor driver writes next to the HS timer on every video timing setup
++ * (MISR_VIDEO_CTRL 0x10100: enable, one frame). The samples after each enable
++ * then log the signature, and writing 1-8 to oqvr_disp_misr_log logs that many
++ * signatures of every powered host, 20 ms apart. A signature that follows the
++ * picture shows the controller sends what the display engine fetched. Offsets
++ * are after the 6G register shift (hardware 0x0a4 and 0x140).
++ */
++static bool q2_misr;
++module_param_named(oqvr_disp_misr, q2_misr, bool, 0644);
++MODULE_PARM_DESC(oqvr_disp_misr,
++		 "DIAGNOSTIC: video MISR on at each timing setup, as the vendor driver (default off)");
++
++#define Q2_REG_DSI_MISR_VIDEO_CTRL	0x000a0
++#define Q2_REG_DSI_MISR_VIDEO_32BIT	0x0013c
++#define Q2_MISR_VIDEO_ONE_FRAME		0x00010100
++
+ /*
+  * HS transmit timeout as the vendor driver sets it with the video timing (count
+  * 0xfd08, resolution 3, no stop on timeout). In non-burst video mode the lanes
+@@ -847,9 +877,51 @@ static void dsi_hs_timer_setup(struct msm_dsi_host *msm_host)
+ 	dsi_write(msm_host, REG_DSI_HS_TIMER_CTRL,
+ 		  DSI_HS_TIMER_CTRL_HS_TX_TO(0xfd08) |
+ 		  DSI_HS_TIMER_CTRL_TIMER_RESOLUTION(3));
++	if (q2_misr)
++		dsi_write(msm_host, Q2_REG_DSI_MISR_VIDEO_CTRL,
++			  Q2_MISR_VIDEO_ONE_FRAME);
+ 	dsi_write(msm_host, REG_DSI_TIMING_FLUSH, DSI_TIMING_FLUSH_FLUSH);
+ }
+ 
++/*
++ * DIAGNOSTIC: the vendor driver never sets BLOCK_DMA_WITHIN_FRAME in TRIG_CTRL.
++ * With this set, msm leaves it clear too and TRIG_CTRL matches.
++ */
++static bool q2_no_dma_block;
++module_param_named(oqvr_disp_no_dma_block, q2_no_dma_block, bool, 0644);
++MODULE_PARM_DESC(oqvr_disp_no_dma_block,
++		 "DIAGNOSTIC: leave TRIG_CTRL BLOCK_DMA_WITHIN_FRAME clear, as the vendor driver (default off)");
++
++/*
++ * DIAGNOSTIC: link timing switches for the bonded video link, read at each host
++ * power-on. All default off, so msm behaves as usual.
++ * - oqvr_disp_clkout_stock: CLKOUT_TIMING_CTRL from the vendor panel
++ *   description (t-clk-post 0x0f, t-clk-pre 0x1f) instead of msm's computed
++ *   clk_post/clk_pre.
++ * - oqvr_disp_no_bllp_stop: leave VID_CFG0 BLLP_POWER_STOP and
++ *   EOF_BLLP_POWER_STOP clear so the lanes stay in HS through blanking, as the
++ *   vendor driver does for a panel without the bllp power mode properties.
++ * - oqvr_disp_clk_cont: continuous HS clock lane through msm's own path for
++ *   panels without MIPI_DSI_CLOCK_NON_CONTINUOUS. The vendor's
++ *   force_clk_lane_hs writes the same bits.
++ */
++static bool q2_clkout_stock;
++module_param_named(oqvr_disp_clkout_stock, q2_clkout_stock, bool, 0644);
++MODULE_PARM_DESC(oqvr_disp_clkout_stock,
++		 "DIAGNOSTIC: CLKOUT_TIMING_CTRL 0x0f1f as the vendor panel description (default off)");
++
++static bool q2_no_bllp_stop;
++module_param_named(oqvr_disp_no_bllp_stop, q2_no_bllp_stop, bool, 0644);
++MODULE_PARM_DESC(oqvr_disp_no_bllp_stop,
++		 "DIAGNOSTIC: keep the lanes in HS during blanking (default off)");
++
++static bool q2_clk_cont;
++module_param_named(oqvr_disp_clk_cont, q2_clk_cont, bool, 0644);
++MODULE_PARM_DESC(oqvr_disp_clk_cont,
++		 "DIAGNOSTIC: continuous HS clock lane (default off)");
++
++#define Q2_CLKOUT_VENDOR	0x0f1f
++
+ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
+ 			struct msm_dsi_phy_shared_timings *phy_shared_timings, struct msm_dsi_phy *phy)
+ {
+@@ -870,8 +942,9 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
+ 		/* Always set low power stop mode for BLLP
+ 		 * to let command engine send packets
+ 		 */
+-		data |= DSI_VID_CFG0_EOF_BLLP_POWER_STOP |
+-			DSI_VID_CFG0_BLLP_POWER_STOP;
++		if (!q2_no_bllp_stop)
++			data |= DSI_VID_CFG0_EOF_BLLP_POWER_STOP |
++				DSI_VID_CFG0_BLLP_POWER_STOP;
+ 		data |= DSI_VID_CFG0_TRAFFIC_MODE(dsi_get_traffic_mode(flags));
+ 		data |= DSI_VID_CFG0_DST_FORMAT(dsi_get_vid_fmt(mipi_fmt));
+ 		data |= DSI_VID_CFG0_VIRT_CHANNEL(msm_host->channel);
+@@ -919,12 +992,15 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
+ 	data |= DSI_TRIG_CTRL_DMA_TRIGGER(TRIGGER_SW);
+ 	data |= DSI_TRIG_CTRL_STREAM(msm_host->channel);
+ 	if ((cfg_hnd->major == MSM_DSI_VER_MAJOR_6G) &&
+-		(cfg_hnd->minor >= MSM_DSI_6G_VER_MINOR_V1_2))
++		(cfg_hnd->minor >= MSM_DSI_6G_VER_MINOR_V1_2) &&
++		!q2_no_dma_block)
+ 		data |= DSI_TRIG_CTRL_BLOCK_DMA_WITHIN_FRAME;
+ 	dsi_write(msm_host, REG_DSI_TRIG_CTRL, data);
+ 
+ 	data = DSI_CLKOUT_TIMING_CTRL_T_CLK_POST(phy_shared_timings->clk_post) |
+ 		DSI_CLKOUT_TIMING_CTRL_T_CLK_PRE(phy_shared_timings->clk_pre);
++	if (q2_clkout_stock)
++		data = Q2_CLKOUT_VENDOR;
+ 	dsi_write(msm_host, REG_DSI_CLKOUT_TIMING_CTRL, data);
+ 
+ 	if ((cfg_hnd->major == MSM_DSI_VER_MAJOR_6G) &&
+@@ -953,7 +1029,7 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
+ 	dsi_write(msm_host, REG_DSI_LANE_SWAP_CTRL,
+ 		  DSI_LANE_SWAP_CTRL_DLN_SWAP_SEL(msm_host->dlane_swap));
+ 
+-	if (!(flags & MIPI_DSI_CLOCK_NON_CONTINUOUS)) {
++	if (!(flags & MIPI_DSI_CLOCK_NON_CONTINUOUS) || q2_clk_cont) {
+ 		lane_ctrl = dsi_read(msm_host, REG_DSI_LANE_CTRL);
+ 
+ 		if (msm_dsi_phy_set_continuous_clock(phy, true))
+@@ -961,6 +1037,19 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
+ 
+ 		dsi_write(msm_host, REG_DSI_LANE_CTRL,
+ 			lane_ctrl | DSI_LANE_CTRL_CLKLN_HS_FORCE_REQUEST);
++		msm_host->dbg_clk_cont = true;
++	} else if (msm_host->dbg_clk_cont) {
++		/*
++		 * oqvr_disp_clk_cont was set for an earlier enable and is clear
++		 * now, so undo it and go back to the usual values (PHY
++		 * LANE_CTRL1 bits 5/6 clear, LANE_CTRL 0x01000000).
++		 */
++		msm_dsi_phy_set_continuous_clock(phy, false);
++		lane_ctrl = dsi_read(msm_host, REG_DSI_LANE_CTRL);
++		lane_ctrl &= ~DSI_LANE_CTRL_CLKLN_HS_FORCE_REQUEST;
++		lane_ctrl |= DSI_LANE_CTRL_HS_REQ_SEL_PHY;
++		dsi_write(msm_host, REG_DSI_LANE_CTRL, lane_ctrl);
++		msm_host->dbg_clk_cont = false;
+ 	}
+ 
+ 	data |= DSI_CTRL_ENABLE;
+@@ -1119,6 +1208,15 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
+ 	if (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) {
+ 		bool timing_db = dsi_has_timing_db(msm_host);
+ 
++		/* DIAGNOSTIC: values before we write them */
++		pr_info("oqvr-disp-dsi: dsi%d before timing: db_mode=%08x hs_timer=%08x active_h=%08x total=%08x ctrl=%08x\n",
++			msm_host->id,
++			dsi_read(msm_host, REG_DSI_TIMING_DB_MODE),
++			dsi_read(msm_host, REG_DSI_HS_TIMER_CTRL),
++			dsi_read(msm_host, REG_DSI_ACTIVE_H),
++			dsi_read(msm_host, REG_DSI_TOTAL),
++			dsi_read(msm_host, REG_DSI_CTRL));
++
+ 		/*
+ 		 * With TIMING_DB_MODE set the timing registers are
+ 		 * double-buffered. Clear it so they take effect as written, as
+@@ -1149,6 +1247,14 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
+ 			DSI_ACTIVE_VSYNC_VPOS_END(vs_end));
+ 
+ 		dsi_hs_timer_setup(msm_host);
++
++		/* DIAGNOSTIC: readback right after the writes, before any reset */
++		pr_info("oqvr-disp-dsi: dsi%d after timing: timing_db=%d db_mode=%08x hs_timer=%08x flush=%08x active_h=%08x\n",
++			msm_host->id, timing_db,
++			dsi_read(msm_host, REG_DSI_TIMING_DB_MODE),
++			dsi_read(msm_host, REG_DSI_HS_TIMER_CTRL),
++			dsi_read(msm_host, REG_DSI_TIMING_FLUSH),
++			dsi_read(msm_host, REG_DSI_ACTIVE_H));
+ 	} else {		/* command mode */
+ 		if (msm_host->dsc)
+ 			dsi_update_dsc_timing(msm_host, true);
+@@ -1243,6 +1349,8 @@ static void dsi_set_tx_power_mode(int mode, struct msm_dsi_host *msm_host)
+ 	dsi_write(msm_host, REG_DSI_CMD_DMA_CTRL, data);
+ }
+ 
++static void dsi_dbg_dump(struct msm_dsi_host *msm_host, const char *when);
++
+ static void dsi_wait4video_done(struct msm_dsi_host *msm_host)
+ {
+ 	u32 ret = 0;
+@@ -1255,8 +1363,10 @@ static void dsi_wait4video_done(struct msm_dsi_host *msm_host)
+ 	ret = wait_for_completion_timeout(&msm_host->video_comp,
+ 			msecs_to_jiffies(70));
+ 
+-	if (ret == 0)
++	if (ret == 0) {
+ 		DRM_DEV_ERROR(dev, "wait for video done timed out\n");
++		dsi_dbg_dump(msm_host, "video-done-timeout");
++	}
+ 
+ 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_VIDEO_DONE, 0);
+ }
+@@ -1637,6 +1747,15 @@ static void dsi_err_worker(struct work_struct *work)
+ 	unsigned int n = ++msm_host->dbg_err_cnt;
+ 
+ 	pr_err_ratelimited("%s: status=%x\n", __func__, status);
++
++	/* DIAGNOSTIC: which host, which raw bits (read before the clear) */
++	if (n <= 20 || !(n % 4096))
++		pr_info("oqvr-disp-dsi: dsi%d err #%u state=%x fifo=%08x timeout=%08x ack=%08x dln0=%08x clk=%08x status0=%08x lane=%08x\n",
++			msm_host->id, n, status, msm_host->dbg_fifo,
++			msm_host->dbg_timeout, msm_host->dbg_ack,
++			msm_host->dbg_dln0, msm_host->dbg_clk,
++			msm_host->dbg_status0, msm_host->dbg_lane);
++
+ 	if (status & DSI_ERR_STATE_MDP_FIFO_UNDERFLOW)
+ 		dsi_sw_reset(msm_host);
+ 
+@@ -1659,6 +1778,170 @@ static void dsi_err_worker(struct work_struct *work)
+ 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_ERROR, 1);
+ }
+ 
++/* DIAGNOSTIC: read-only snapshot of the controller state */
++static void dsi_dbg_dump(struct msm_dsi_host *msm_host, const char *when)
++{
++	/* Only with the controller powered and clocked */
++	if (!msm_host->power_on) {
++		pr_info("oqvr-disp-dsi: dsi%d %s: not powered, no register read\n",
++			msm_host->id, when);
++		return;
++	}
++
++	pr_info("oqvr-disp-dsi: dsi%d %s ctrl=%08x status0=%08x fifo=%08x timeout=%08x ack=%08x dln0=%08x clk_status=%08x lane=%08x lane_ctrl=%08x intr=%08x err_mask=%08x\n",
++		msm_host->id, when,
++		dsi_read(msm_host, REG_DSI_CTRL),
++		dsi_read(msm_host, REG_DSI_STATUS0),
++		dsi_read(msm_host, REG_DSI_FIFO_STATUS),
++		dsi_read(msm_host, REG_DSI_TIMEOUT_STATUS),
++		dsi_read(msm_host, REG_DSI_ACK_ERR_STATUS),
++		dsi_read(msm_host, REG_DSI_DLN0_PHY_ERR),
++		dsi_read(msm_host, REG_DSI_CLK_STATUS),
++		dsi_read(msm_host, REG_DSI_LANE_STATUS),
++		dsi_read(msm_host, REG_DSI_LANE_CTRL),
++		dsi_read(msm_host, REG_DSI_INTR_CTRL),
++		dsi_read(msm_host, REG_DSI_ERR_INT_MASK0));
++	pr_info("oqvr-disp-dsi: dsi%d %s vid_cfg0=%08x active_h=%08x active_v=%08x total=%08x hsync=%08x vsync_vpos=%08x comp=%08x clkout=%08x hs_timer=%08x db_mode=%08x trig=%08x errs=%u\n",
++		msm_host->id, when,
++		dsi_read(msm_host, REG_DSI_VID_CFG0),
++		dsi_read(msm_host, REG_DSI_ACTIVE_H),
++		dsi_read(msm_host, REG_DSI_ACTIVE_V),
++		dsi_read(msm_host, REG_DSI_TOTAL),
++		dsi_read(msm_host, REG_DSI_ACTIVE_HSYNC),
++		dsi_read(msm_host, REG_DSI_ACTIVE_VSYNC_VPOS),
++		dsi_read(msm_host, REG_DSI_VIDEO_COMPRESSION_MODE_CTRL),
++		dsi_read(msm_host, REG_DSI_CLKOUT_TIMING_CTRL),
++		dsi_read(msm_host, REG_DSI_HS_TIMER_CTRL),
++		dsi_read(msm_host, REG_DSI_TIMING_DB_MODE),
++		dsi_read(msm_host, REG_DSI_TRIG_CTRL),
++		msm_host->dbg_err_cnt);
++}
++
++/*
++ * DIAGNOSTIC: oqvr_disp_full_dump (default on) logs the whole controller window
++ * (0x000-0x3fc from the hardware base, before the 6G register shift) and the
++ * mapped PHY windows at the first sample after the host is enabled, in the
++ * row layout of the vendor kernel's register dump. Reads only, with the host
++ * powered.
++ */
++static bool q2_full_dump = true;
++module_param_named(oqvr_disp_full_dump, q2_full_dump, bool, 0644);
++MODULE_PARM_DESC(oqvr_disp_full_dump,
++		 "DIAGNOSTIC: log the whole DSI controller and PHY windows once per enable (default on)");
++
++static void dsi_q2_full_dump(struct msm_dsi_host *msm_host, const char *when)
++{
++	u32 shift = msm_host->cfg_hnd->cfg->io_offset;
++	void __iomem *base = msm_host->ctrl_base - shift;
++	phys_addr_t len = msm_host->ctrl_size + shift;
++	phys_addr_t off;
++
++	for (off = 0; off + 16 <= len; off += 16)
++		pr_info("oqvr-disp-reg: %s DSI%d_CTRL +0x%03x: %08x %08x %08x %08x\n",
++			when, msm_host->id, (u32)off,
++			readl(base + off), readl(base + off + 4),
++			readl(base + off + 8), readl(base + off + 12));
++}
++
++/*
++ * DIAGNOSTIC: video MISR control and signature (oqvr_disp_misr), host powered
++ */
++static void dsi_q2_misr_dump(struct msm_dsi_host *msm_host, const char *when)
++{
++	pr_info("oqvr-disp-dsi: dsi%d %s misr_ctrl=%08x misr=%08x\n",
++		msm_host->id, when,
++		dsi_read(msm_host, Q2_REG_DSI_MISR_VIDEO_CTRL),
++		dsi_read(msm_host, Q2_REG_DSI_MISR_VIDEO_32BIT));
++}
++
++/*
++ * DIAGNOSTIC: oqvr_disp_misr_log, runtime only. Writing n (1-8) logs n video
++ * MISR readings of every powered host, 20 ms apart (one per frame or more at
++ * 60 Hz). Reads only. Each host's reads hold its dev_mutex so it can't be
++ * powered off under them. Hosts that aren't powered are reported and skipped.
++ */
++static struct msm_dsi_host *q2_misr_hosts[DSI_MAX];
++static DEFINE_MUTEX(q2_misr_lock);
++static unsigned int q2_misr_log;
++
++static int q2_misr_log_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int n, i, s;
++	char when[16];
++	int ret;
++
++	ret = kstrtouint(val, 0, &n);
++	if (ret)
++		return ret;
++	if (n < 1 || n > 8)
++		return -EINVAL;
++
++	mutex_lock(&q2_misr_lock);
++	for (s = 0; s < n; s++) {
++		snprintf(when, sizeof(when), "log%u", s);
++		for (i = 0; i < DSI_MAX; i++) {
++			struct msm_dsi_host *msm_host = q2_misr_hosts[i];
++
++			if (!msm_host)
++				continue;
++			mutex_lock(&msm_host->dev_mutex);
++			if (msm_host->power_on)
++				dsi_q2_misr_dump(msm_host, when);
++			else
++				pr_info("oqvr-disp-dsi: dsi%d %s: not powered, no misr read\n",
++					msm_host->id, when);
++			mutex_unlock(&msm_host->dev_mutex);
++		}
++		if (s + 1 < n)
++			msleep(20);
++	}
++	mutex_unlock(&q2_misr_lock);
++
++	*(unsigned int *)kp->arg = n;
++	return 0;
++}
++
++static const struct kernel_param_ops q2_misr_log_ops = {
++	.set = q2_misr_log_set,
++	.get = param_get_uint,
++};
++module_param_cb(oqvr_disp_misr_log, &q2_misr_log_ops, &q2_misr_log, 0644);
++MODULE_PARM_DESC(oqvr_disp_misr_log,
++		 "DIAGNOSTIC: write 1-8 to log that many video MISR readings per powered host");
++
++/*
++ * DIAGNOSTIC: sample the controller and PHY state while video runs, not only on
++ * an error interrupt. Holds dev_mutex so the host can't be powered off during
++ * the reads. Reads only.
++ */
++static void dsi_dbg_sample_worker(struct work_struct *work)
++{
++	struct msm_dsi_host *msm_host = container_of(to_delayed_work(work),
++					struct msm_dsi_host, dbg_sample_work);
++	char when[24];
++	bool again = false;
++
++	mutex_lock(&msm_host->dev_mutex);
++	if (msm_host->power_on) {
++		snprintf(when, sizeof(when), "sample%u", msm_host->dbg_sample_n);
++		dsi_dbg_dump(msm_host, when);
++		msm_dsi_phy_dbg_dump(msm_host->dbg_phy, when);
++		if (q2_full_dump && !msm_host->dbg_sample_n) {
++			dsi_q2_full_dump(msm_host, when);
++			msm_dsi_phy_q2_full_dump(msm_host->dbg_phy, when);
++		}
++		if (q2_misr)
++			dsi_q2_misr_dump(msm_host, when);
++		again = ++msm_host->dbg_sample_n < 4;
++	}
++	mutex_unlock(&msm_host->dev_mutex);
++
++	if (again)
++		queue_delayed_work(msm_host->workqueue,
++				   &msm_host->dbg_sample_work,
++				   msecs_to_jiffies(1000));
++}
++
+ static void dsi_ack_err_status(struct msm_dsi_host *msm_host)
+ {
+ 	u32 status;
+@@ -1747,6 +2030,15 @@ static void dsi_error(struct msm_dsi_host *msm_host)
+ 	/* disable dsi error interrupt */
+ 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_ERROR, 0);
+ 
++	/* DIAGNOSTIC: latch the raw registers before they are cleared */
++	msm_host->dbg_fifo = dsi_read(msm_host, REG_DSI_FIFO_STATUS);
++	msm_host->dbg_timeout = dsi_read(msm_host, REG_DSI_TIMEOUT_STATUS);
++	msm_host->dbg_ack = dsi_read(msm_host, REG_DSI_ACK_ERR_STATUS);
++	msm_host->dbg_dln0 = dsi_read(msm_host, REG_DSI_DLN0_PHY_ERR);
++	msm_host->dbg_clk = dsi_read(msm_host, REG_DSI_CLK_STATUS);
++	msm_host->dbg_status0 = dsi_read(msm_host, REG_DSI_STATUS0);
++	msm_host->dbg_lane = dsi_read(msm_host, REG_DSI_LANE_STATUS);
++
+ 	dsi_clk_status(msm_host);
+ 	dsi_fifo_status(msm_host);
+ 	dsi_ack_err_status(msm_host);
+@@ -2222,9 +2514,16 @@ int msm_dsi_host_init(struct msm_dsi *msm_dsi)
+ 		return -ENOMEM;
+ 
+ 	INIT_WORK(&msm_host->err_work, dsi_err_worker);
++	INIT_DELAYED_WORK(&msm_host->dbg_sample_work, dsi_dbg_sample_worker);
+ 
+ 	msm_dsi->id = msm_host->id;
+ 
++	if (msm_host->id < DSI_MAX) {
++		mutex_lock(&q2_misr_lock);
++		q2_misr_hosts[msm_host->id] = msm_host;
++		mutex_unlock(&q2_misr_lock);
++	}
++
+ 	DBG("Dsi Host %d initialized", msm_host->id);
+ 	return 0;
+ }
+@@ -2234,6 +2533,11 @@ void msm_dsi_host_destroy(struct mipi_dsi_host *host)
+ 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+ 
+ 	DBG("");
++	mutex_lock(&q2_misr_lock);
++	if (msm_host->id < DSI_MAX && q2_misr_hosts[msm_host->id] == msm_host)
++		q2_misr_hosts[msm_host->id] = NULL;
++	mutex_unlock(&q2_misr_lock);
++	cancel_delayed_work_sync(&msm_host->dbg_sample_work);
+ 	if (msm_host->workqueue) {
+ 		destroy_workqueue(msm_host->workqueue);
+ 		msm_host->workqueue = NULL;
+@@ -2574,6 +2878,34 @@ void msm_dsi_host_disable_irq(struct mipi_dsi_host *host)
+ 	disable_irq(msm_host->irq);
+ }
+ 
++/*
++ * DIAGNOSTIC: which PLL output each link clock runs from (the clock framework's
++ * view of the dispcc RCG parents), and the lane swap registers (LANE_SWAP_CTRL
++ * and LOGICAL_LANE_SWAP_CTRL, real offsets 0x0b0 / 0x310).
++ */
++#define Q2_REG_DSI_LOGICAL_LANE_SWAP	0x0030c
++
++static const char *dsi_dbg_clk_name(struct clk *clk)
++{
++	return clk ? __clk_get_name(clk) : "-";
++}
++
++static void dsi_dbg_clock_path(struct msm_dsi_host *msm_host)
++{
++	struct clk *byte_src = clk_get_parent(msm_host->byte_clk);
++	struct clk *pixel_src = clk_get_parent(msm_host->pixel_clk);
++
++	pr_info("oqvr-disp-dsi: dsi%d clock path byte=%s<-%s<-%s pixel=%s<-%s<-%s lane_swap=%08x logical_lane_swap=%08x\n",
++		msm_host->id, dsi_dbg_clk_name(msm_host->byte_clk),
++		dsi_dbg_clk_name(byte_src),
++		dsi_dbg_clk_name(byte_src ? clk_get_parent(byte_src) : NULL),
++		dsi_dbg_clk_name(msm_host->pixel_clk),
++		dsi_dbg_clk_name(pixel_src),
++		dsi_dbg_clk_name(pixel_src ? clk_get_parent(pixel_src) : NULL),
++		dsi_read(msm_host, REG_DSI_LANE_SWAP_CTRL),
++		dsi_read(msm_host, Q2_REG_DSI_LOGICAL_LANE_SWAP));
++}
++
+ /*
+  * The vendor driver turns the video engine on after the panel's on commands and
+  * PPS, right before the display interface starts. msm turns it on here, before
+@@ -2601,6 +2933,13 @@ int msm_dsi_host_enable(struct mipi_dsi_host *host)
+ 			!!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO), true);
+ 	}
+ 
++	dsi_dbg_dump(msm_host, "enable");
++	msm_dsi_phy_dbg_dump(msm_host->dbg_phy, "enable");
++	dsi_dbg_clock_path(msm_host);
++	msm_host->dbg_sample_n = 0;
++	queue_delayed_work(msm_host->workqueue, &msm_host->dbg_sample_work,
++			   msecs_to_jiffies(400));
++
+ 	/* TODO: clock should be turned off for command mode,
+ 	 * and only turned on before MDP START.
+ 	 * This part of code should be enabled once mdp driver support it.
+@@ -2614,6 +2953,25 @@ int msm_dsi_host_enable(struct mipi_dsi_host *host)
+ 	return 0;
+ }
+ 
++/*
++ * DIAGNOSTIC: STATUS0, FIFO_STATUS, CLK_STATUS and LANE_STATUS for the
++ * first-frames timeline. Reads only, zeros while the host is powered off.
++ */
++void msm_dsi_host_q2_status(struct mipi_dsi_host *host, u32 *st)
++{
++	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
++
++	if (!msm_host->power_on) {
++		st[0] = st[1] = st[2] = st[3] = 0;
++		return;
++	}
++
++	st[0] = dsi_read(msm_host, REG_DSI_STATUS0);
++	st[1] = dsi_read(msm_host, REG_DSI_FIFO_STATUS);
++	st[2] = dsi_read(msm_host, REG_DSI_CLK_STATUS);
++	st[3] = dsi_read(msm_host, REG_DSI_LANE_STATUS);
++}
++
+ /*
+  * Called by the DPU just before it starts the interface timing engine feeding
+  * this host. Turns the video engine on if msm_dsi_host_enable() left it off.
+@@ -2639,6 +2997,9 @@ int msm_dsi_host_disable(struct mipi_dsi_host *host)
+ {
+ 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+ 
++	cancel_delayed_work_sync(&msm_host->dbg_sample_work);
++	dsi_dbg_dump(msm_host, "disable");
++
+ 	msm_host->dbg_video_deferred = false;
+ 	msm_host->enabled = false;
+ 	dsi_op_mode_config(msm_host,
+@@ -2715,9 +3076,32 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
+ 
+ 	msm_host->dbg_err_cnt = 0;
+ 	msm_host->dbg_err_capped = false;
++	/* DIAGNOSTIC: requested and resulting link clock rates */
++	msm_host->dbg_phy = phy;
++	pr_info("oqvr-disp-dsi: dsi%d version major=%u minor=%08x timing_db=%d\n",
++		msm_host->id, cfg_hnd->major, cfg_hnd->minor,
++		dsi_has_timing_db(msm_host));
++	pr_info("oqvr-disp-dsi: dsi%d bonded=%d req byte=%lu pixel=%lu esc=%lu; clk byte=%lu pixel=%lu esc=%lu byte_intf=%lu; clk_pre=%u clk_post=%u\n",
++		msm_host->id, is_bonded_dsi, msm_host->byte_clk_rate,
++		msm_host->pixel_clk_rate, msm_host->esc_clk_rate,
++		clk_get_rate(msm_host->byte_clk),
++		clk_get_rate(msm_host->pixel_clk),
++		clk_get_rate(msm_host->esc_clk),
++		msm_host->byte_intf_clk ? clk_get_rate(msm_host->byte_intf_clk) : 0,
++		phy_shared_timings->clk_pre, phy_shared_timings->clk_post);
+ 
+ 	dsi_timing_setup(msm_host, is_bonded_dsi);
+ 	dsi_sw_reset(msm_host);
++	/*
++	 * DIAGNOSTIC: does the soft reset put the HS timer back to its default?
++	 */
++	pr_info("oqvr-disp-dsi: dsi%d after reset: hs_timer=%08x flush=%08x db_mode=%08x active_h=%08x total=%08x\n",
++		msm_host->id,
++		dsi_read(msm_host, REG_DSI_HS_TIMER_CTRL),
++		dsi_read(msm_host, REG_DSI_TIMING_FLUSH),
++		dsi_read(msm_host, REG_DSI_TIMING_DB_MODE),
++		dsi_read(msm_host, REG_DSI_ACTIVE_H),
++		dsi_read(msm_host, REG_DSI_TOTAL));
+ 	/*
+ 	 * Set the HS timer again after the soft reset in case the reset puts it
+ 	 * back to its default. The timing registers keep their values.
+@@ -2726,6 +3110,8 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
+ 	dsi_ctrl_enable(msm_host, phy_shared_timings, phy);
+ 
+ 	msm_host->power_on = true;
++
++	dsi_dbg_dump(msm_host, "power-on");
+ 	mutex_unlock(&msm_host->dev_mutex);
+ 
+ 	return 0;
+@@ -2746,6 +3132,7 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
+ 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+ 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+ 
++	cancel_delayed_work_sync(&msm_host->dbg_sample_work);
+ 	mutex_lock(&msm_host->dev_mutex);
+ 	if (!msm_host->power_on) {
+ 		DBG("dsi host already off");
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c
+index 37fa952e5..20caffaa6 100644
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c
+@@ -10,6 +10,7 @@
+ #include <dt-bindings/phy/phy.h>
+ 
+ #include "dsi_phy.h"
++#include "dsi_phy_7nm.xml.h" /* DIAGNOSTIC: msm_dsi_phy_dbg_dump() */
+ 
+ #define S_DIV_ROUND_UP(n, d)	\
+ 	(((n) >= 0) ? (((n) + (d) - 1) / (d)) : (((n) - (d) + 1) / (d)))
+@@ -850,6 +851,58 @@ bool msm_dsi_phy_set_continuous_clock(struct msm_dsi_phy *phy, bool enable)
+ 	return phy->cfg->ops.set_continuous_clock(phy, enable);
+ }
+ 
++/*
++ * DIAGNOSTIC: 7nm PHY common state (SM8250 PHY only). Callers keep the PHY
++ * enabled (between msm_dsi_phy_enable() and msm_dsi_phy_disable()).
++ */
++void msm_dsi_phy_dbg_dump(struct msm_dsi_phy *phy, const char *when)
++{
++	if (!phy || phy->cfg != &dsi_phy_7nm_cfgs)
++		return;
++
++	pr_info("oqvr-disp-dsi: phy%d %s clk_cfg0=%02x clk_cfg1=%02x rbuf=%02x ctrl0=%02x pll_cntrl=%02x lane_ctrl0=%02x lane_ctrl1=%02x phy_status=%02x lane_status0=%02x lane_status1=%02x\n",
++		phy->id, when,
++		readl(phy->base + REG_DSI_7nm_PHY_CMN_CLK_CFG0),
++		readl(phy->base + REG_DSI_7nm_PHY_CMN_CLK_CFG1),
++		readl(phy->base + REG_DSI_7nm_PHY_CMN_RBUF_CTRL),
++		readl(phy->base + REG_DSI_7nm_PHY_CMN_CTRL_0),
++		readl(phy->base + REG_DSI_7nm_PHY_CMN_PLL_CNTRL),
++		readl(phy->base + REG_DSI_7nm_PHY_CMN_LANE_CTRL0),
++		readl(phy->base + REG_DSI_7nm_PHY_CMN_LANE_CTRL1),
++		readl(phy->base + REG_DSI_7nm_PHY_CMN_PHY_STATUS),
++		readl(phy->base + REG_DSI_7nm_PHY_CMN_LANE_STATUS0),
++		readl(phy->base + REG_DSI_7nm_PHY_CMN_LANE_STATUS1));
++}
++
++/* DIAGNOSTIC: one mapped PHY window, offsets from the PHY common base */
++static void q2_phy_dump_win(struct msm_dsi_phy *phy, const char *when,
++			    void __iomem *base, phys_addr_t len, u32 label_off)
++{
++	phys_addr_t off;
++
++	for (off = 0; off + 16 <= len; off += 16)
++		pr_info("oqvr-disp-reg: %s DSI%d_PHYPLL +0x%03x: %08x %08x %08x %08x\n",
++			when, phy->id, (u32)off + label_off,
++			readl(base + off), readl(base + off + 4),
++			readl(base + off + 8), readl(base + off + 12));
++}
++
++/*
++ * DIAGNOSTIC: the three windows the driver maps for a 7nm PHY (common, lanes at
++ * +0x200, PLL at +0x500 from the common base), in the row layout of the vendor
++ * kernel's register dump. Reads only, callers keep the PHY enabled.
++ */
++void msm_dsi_phy_q2_full_dump(struct msm_dsi_phy *phy, const char *when)
++{
++	if (!phy || phy->cfg != &dsi_phy_7nm_cfgs)
++		return;
++
++	q2_phy_dump_win(phy, when, phy->base, phy->base_size, 0x000);
++	if (phy->lane_base)
++		q2_phy_dump_win(phy, when, phy->lane_base, phy->lane_size, 0x200);
++	q2_phy_dump_win(phy, when, phy->pll_base, phy->pll_size, 0x500);
++}
++
+ /*
+  * Resync the PHY's resync (retime) FIFO with the link clocks. Call this every
+  * time the host turns its link clocks on.
+@@ -859,7 +912,9 @@ void msm_dsi_phy_resync_fifo(struct msm_dsi_phy *phy)
+ 	if (!phy || !phy->cfg->ops.resync_fifo)
+ 		return;
+ 
++	msm_dsi_phy_dbg_dump(phy, "before resync");
+ 	phy->cfg->ops.resync_fifo(phy);
++	msm_dsi_phy_dbg_dump(phy, "after resync");
+ }
+ 
+ void msm_dsi_phy_pll_save_state(struct msm_dsi_phy *phy)
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
+index 51a4cf012..41e287419 100644
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
+@@ -113,6 +113,35 @@ static struct dsi_pll_7nm *pll_7nm_list[DSI_MAX];
+ static void dsi_pll_enable_pll_bias(struct dsi_pll_7nm *pll);
+ static void dsi_pll_disable_pll_bias(struct dsi_pll_7nm *pll);
+ 
++/*
++ * DIAGNOSTIC: two PLL settings where this driver differs from the vendor
++ * kernel, both default off so msm behaves as usual.
++ *
++ * - oqvr_disp_pll_bias: write the PLL bias mux value 0xc0 to PLL_SYSTEM_MUXES
++ *   at each PHY enable, where the enable marks the PLL bias on
++ *   (pll_enable_cnt = 1, PLL_SHUTDOWNB set). The PHY reset before the enable
++ *   puts the PLL registers back to their reset values, and with the count
++ *   already at 1 the later dsi_pll_enable_pll_bias() calls (rate programming,
++ *   PLL start) never write 0xc0 again, so the PLL runs with SYSTEM_MUXES 0x00
++ *   on both PHYs. The vendor kernel writes 0xc0 on every PLL enable on both
++ *   PHYs (dsi_pll_enable_pll_bias() in dsi_pll_7nm.c).
++ * - oqvr_disp_pll_ssc: spread-spectrum clocking with this driver's SSC
++ *   parameters (31.5 kHz, 4800 ppm, down spread), the mode the vendor device
++ *   tree picks for both DSI PLLs (qcom,dsi-pll-ssc-en, "down-spread"). Read at
++ *   each rate programming of the PLL that clocks the link.
++ */
++static bool q2_pll_bias;
++module_param_named(oqvr_disp_pll_bias, q2_pll_bias, bool, 0644);
++MODULE_PARM_DESC(oqvr_disp_pll_bias,
++		 "DIAGNOSTIC: PLL bias mux 0xc0 at each PHY enable, as the vendor kernel (default off)");
++
++static bool q2_pll_ssc;
++module_param_named(oqvr_disp_pll_ssc, q2_pll_ssc, bool, 0644);
++MODULE_PARM_DESC(oqvr_disp_pll_ssc,
++		 "DIAGNOSTIC: PLL spread-spectrum clocking, down spread, as the vendor kernel (default off)");
++
++#define Q2_PLL_BIAS_MUXES	0xc0
++
+ static void dsi_pll_setup_config(struct dsi_pll_config *config)
+ {
+ 	config->ssc_freq = 31500;
+@@ -120,7 +149,7 @@ static void dsi_pll_setup_config(struct dsi_pll_config *config)
+ 	config->ssc_adj_per = 2;
+ 
+ 	/* TODO: ssc enable */
+-	config->enable_ssc = false;
++	config->enable_ssc = q2_pll_ssc;
+ 	config->ssc_center = 0;
+ }
+ 
+@@ -957,6 +986,23 @@ static void dsi_phy_hw_v4_0_lane_settings(struct msm_dsi_phy *phy)
+ 	}
+ }
+ 
++/*
++ * DIAGNOSTIC: oqvr_disp_stock_timing (default off) programs the vendor values
++ * for the three D-PHY clock lane timings where msm's calculation for this bit
++ * clock differs: TIMING_CTRL_3 (clk_trail) 0x0a, TIMING_CTRL_12 (clk_pre) 0x22,
++ * TIMING_CTRL_13 (clk_post) 0x19, where msm computes 0x0b, 0x23 and 0x1a. The
++ * other timing registers already match. Read at each PHY enable. The
++ * controller's CLKOUT_TIMING_CTRL has its own switch (oqvr_disp_clkout_stock).
++ */
++static bool q2_stock_timing;
++module_param_named(oqvr_disp_stock_timing, q2_stock_timing, bool, 0644);
++MODULE_PARM_DESC(oqvr_disp_stock_timing,
++		 "DIAGNOSTIC: clock-lane PHY timings as the vendor kernel (default off)");
++
++#define Q2_STOCK_CLK_TRAIL	0x0a
++#define Q2_STOCK_CLK_PRE	0x22
++#define Q2_STOCK_CLK_POST	0x19
++
+ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
+ 			      struct msm_dsi_phy_clk_request *clk_req)
+ {
+@@ -1103,6 +1149,9 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
+ 	 * way they would.
+ 	 */
+ 	writel(0xc0, phy->pll_base + REG_DSI_7nm_PHY_PLL_SYSTEM_MUXES);
++	if (q2_pll_bias)
++		writel(Q2_PLL_BIAS_MUXES,
++		       phy->pll_base + REG_DSI_7nm_PHY_PLL_SYSTEM_MUXES);
+ 	spin_unlock_irqrestore(&pll->pll_enable_lock, flags);
+ 
+ 	/* Assert PLL core reset */
+@@ -1176,7 +1225,8 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
+ 		writel(0x00, base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_0);
+ 		writel(timing->clk_zero, base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_1);
+ 		writel(timing->clk_prepare, base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_2);
+-		writel(timing->clk_trail, base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_3);
++		writel(q2_stock_timing ? Q2_STOCK_CLK_TRAIL : timing->clk_trail,
++		       base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_3);
+ 		writel(timing->hs_exit, base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_4);
+ 		writel(timing->hs_zero, base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_5);
+ 		writel(timing->hs_prepare, base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_6);
+@@ -1185,10 +1235,18 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
+ 		writel(0x02, base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_9);
+ 		writel(0x04, base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_10);
+ 		writel(0x00, base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_11);
+-		writel(timing->shared_timings.clk_pre,
++		writel(q2_stock_timing ? Q2_STOCK_CLK_PRE :
++		       timing->shared_timings.clk_pre,
+ 		       base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_12);
+-		writel(timing->shared_timings.clk_post,
++		writel(q2_stock_timing ? Q2_STOCK_CLK_POST :
++		       timing->shared_timings.clk_post,
+ 		       base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_13);
++		if (q2_stock_timing)
++			pr_info("oqvr-disp-dsi: phy%d clock-lane timings as stock: trail %02x pre %02x post %02x (msm %02x %02x %02x)\n",
++				phy->id, Q2_STOCK_CLK_TRAIL, Q2_STOCK_CLK_PRE,
++				Q2_STOCK_CLK_POST, timing->clk_trail,
++				timing->shared_timings.clk_pre,
++				timing->shared_timings.clk_post);
+ 	}
+ 
+ 	/* DSI lane settings */
+diff --git a/drivers/gpu/drm/msm/msm_drv.h b/drivers/gpu/drm/msm/msm_drv.h
+index 2818f6df1..59bf3c6fd 100644
+--- a/drivers/gpu/drm/msm/msm_drv.h
++++ b/drivers/gpu/drm/msm/msm_drv.h
+@@ -344,6 +344,7 @@ bool msm_dsi_wide_bus_enabled(struct msm_dsi *msm_dsi);
+ struct drm_dsc_config *msm_dsi_get_dsc_config(struct msm_dsi *msm_dsi);
+ const char *msm_dsi_get_te_source(struct msm_dsi *msm_dsi);
+ void msm_dsi_q2_video_start(struct msm_dsi *msm_dsi);
++void msm_dsi_q2_status(struct msm_dsi *msm_dsi, u32 *st);
+ int msm_dsi_get_device_module(struct msm_dsi *msm_dsi, struct module **owner);
+ #else
+ static inline void __init msm_dsi_register(void)
+@@ -382,6 +383,10 @@ static inline void msm_dsi_q2_video_start(struct msm_dsi *msm_dsi)
+ {
+ }
+ 
++static inline void msm_dsi_q2_status(struct msm_dsi *msm_dsi, u32 *st)
++{
++	st[0] = st[1] = st[2] = st[3] = 0;
++}
+ static inline int msm_dsi_get_device_module(struct msm_dsi *msm_dsi,
+ 					    struct module **owner)
+ {

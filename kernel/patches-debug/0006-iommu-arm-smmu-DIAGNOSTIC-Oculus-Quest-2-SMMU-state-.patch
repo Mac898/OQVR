@@ -1,0 +1,252 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 6/9] iommu/arm-smmu: DIAGNOSTIC: Oculus Quest 2 SMMU state
+ dumps
+
+Debug aid for the Oculus Quest 2. Not for upstream. Reads only; nothing
+is written to an SMMU.
+
+- oqvr_smmu_adreno_dump (default off, read at probe): the adreno SMMU's
+  global registers, stream map and context banks as the previous OS left
+  them, logged right before and after its first reset.
+- oqvr_smmu_late_dump (write-only action): the inherit-mode dump once more,
+  tagged "late", with each context bank's FAR.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/iommu/arm/arm-smmu/arm-smmu.c | 161 ++++++++++++++++++++++++--
+ 1 file changed, 153 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu.c b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+index efb4b5e69..fc74dfd11 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+@@ -2630,13 +2630,14 @@ static int arm_smmu_inherit_cfg_probe(struct arm_smmu_device *smmu)
+ }
+ 
+ /*
+- * Read-only dump of the stream map and of the context banks in use, logged at
+- * probe and after each attach. These raw reads bypass
+- * arm_smmu_inherit_access_ok() and are the only reads of inherited banks.
+- * Returns how many inherited banks use an ASID at or above
+- * ARM_SMMU_INHERIT_ASID_BASE.
++ * Read-only dump of the stream map and the context banks in use, logged at
++ * probe, after each attach and on request (oqvr_smmu_late_dump). These raw
++ * reads skip arm_smmu_inherit_access_ok() and are the only reads of inherited
++ * banks. @far adds each bank's FAR. Returns how many inherited banks use an
++ * ASID at or above ARM_SMMU_INHERIT_ASID_BASE.
+  */
+-static int arm_smmu_inherit_dump(struct arm_smmu_device *smmu, const char *tag)
++static int __arm_smmu_inherit_dump(struct arm_smmu_device *smmu,
++				   const char *tag, bool far)
+ {
+ 	static const char * const types[] = { "TRANS", "BYPASS", "FAULT", "?" };
+ 	void __iomem *gr0 = smmu->base;
+@@ -2684,6 +2685,7 @@ static int arm_smmu_inherit_dump(struct arm_smmu_device *smmu, const char *tag)
+ 			((unsigned long)(smmu->numpage + i) << smmu->pgshift);
+ 		u32 cbar, cba2r, sctlr, lo, hi, ttbcr, contextidr, fsr, fsynr0;
+ 		const char *note;
++		char farbuf[32] = "";
+ 		u64 ttbr0;
+ 
+ 		cbar = readl_relaxed(gr1 + ARM_SMMU_GR1_CBAR(i));
+@@ -2696,6 +2698,9 @@ static int arm_smmu_inherit_dump(struct arm_smmu_device *smmu, const char *tag)
+ 		fsr = readl_relaxed(cb + ARM_SMMU_CB_FSR);
+ 		fsynr0 = readl_relaxed(cb + ARM_SMMU_CB_FSYNR0);
+ 		ttbr0 = (u64)hi << 32 | lo;
++		if (far)
++			scnprintf(farbuf, sizeof(farbuf), " FAR=%#018llx",
++				  readq_relaxed(cb + ARM_SMMU_CB_FAR));
+ 
+ 		if (test_bit(i, smmu->inherit_cbs) &&
+ 		    FIELD_GET(ARM_SMMU_TTBRn_ASID, ttbr0) >= ARM_SMMU_INHERIT_ASID_BASE)
+@@ -2710,10 +2715,10 @@ static int arm_smmu_inherit_dump(struct arm_smmu_device *smmu, const char *tag)
+ 			note = "  (identity/bypass, M=0)";
+ 
+ 		dev_info(smmu->dev,
+-			 "oqvr-smmu-dump: CB[%3u] CBAR=%#010x(type=%u vmid=%#x) CBA2R=%#010x SCTLR=%#010x TTBR0=%#018llx TTBCR=%#010x CONTEXTIDR=%#010x FSR=%#010x FSYNR0=%#010x%s\n",
++			 "oqvr-smmu-dump: CB[%3u] CBAR=%#010x(type=%u vmid=%#x) CBA2R=%#010x SCTLR=%#010x TTBR0=%#018llx TTBCR=%#010x CONTEXTIDR=%#010x FSR=%#010x FSYNR0=%#010x%s%s\n",
+ 			 i, cbar, (u32)FIELD_GET(ARM_SMMU_CBAR_TYPE, cbar),
+ 			 (u32)FIELD_GET(ARM_SMMU_CBAR_VMID, cbar), cba2r, sctlr,
+-			 ttbr0, ttbcr, contextidr, fsr, fsynr0, note);
++			 ttbr0, ttbcr, contextidr, fsr, fsynr0, farbuf, note);
+ 	}
+ 
+ 	if (nloose)
+@@ -2726,6 +2731,57 @@ static int arm_smmu_inherit_dump(struct arm_smmu_device *smmu, const char *tag)
+ 	return clash;
+ }
+ 
++static int arm_smmu_inherit_dump(struct arm_smmu_device *smmu, const char *tag)
++{
++	return __arm_smmu_inherit_dump(smmu, tag, false);
++}
++
++/*
++ * DIAGNOSTIC (Oculus Quest 2): writing 1 to oqvr_smmu_late_dump logs the same
++ * read-only dump again, tagged "late", with each bank's FAR, so you can see the
++ * fault state of the inherited banks whenever you like. Nothing is written to
++ * the SMMU.
++ */
++static DEFINE_MUTEX(arm_smmu_late_lock);
++static struct arm_smmu_device *arm_smmu_late_smmu;
++
++static void arm_smmu_late_dump_set_smmu(struct arm_smmu_device *smmu,
++					struct arm_smmu_device *old)
++{
++	mutex_lock(&arm_smmu_late_lock);
++	if (arm_smmu_late_smmu == old)
++		arm_smmu_late_smmu = smmu;
++	mutex_unlock(&arm_smmu_late_lock);
++}
++
++static int arm_smmu_q2_late_dump_set(const char *val,
++				     const struct kernel_param *kp)
++{
++	bool req;
++	int ret;
++
++	ret = kstrtobool(val, &req);
++	if (ret)
++		return ret;
++	if (!req)
++		return 0;
++
++	mutex_lock(&arm_smmu_late_lock);
++	if (arm_smmu_late_smmu)
++		__arm_smmu_inherit_dump(arm_smmu_late_smmu, "late", true);
++	else
++		ret = -ENODEV;
++	mutex_unlock(&arm_smmu_late_lock);
++	return ret;
++}
++
++static const struct kernel_param_ops arm_smmu_q2_late_dump_ops = {
++	.set = arm_smmu_q2_late_dump_set,
++};
++module_param_cb(oqvr_smmu_late_dump, &arm_smmu_q2_late_dump_ops, NULL, 0200);
++MODULE_PARM_DESC(oqvr_smmu_late_dump,
++	"DIAGNOSTIC: write 1 to log the inherit-mode SMMU registers again (reads only)");
++
+ static int arm_smmu_inherit_probe(struct platform_device *pdev,
+ 				  struct arm_smmu_device *smmu)
+ {
+@@ -2774,6 +2830,7 @@ static int arm_smmu_inherit_probe(struct platform_device *pdev,
+ 		 atomic_read(&smmu->inherit_writes),
+ 		 atomic_read(&smmu->inherit_refused),
+ 		 smmu->inherit_attach ? "may attach" : "may not attach");
++	arm_smmu_late_dump_set_smmu(smmu, NULL);
+ 	return 0;
+ }
+ 
+@@ -2977,6 +3034,83 @@ static void arm_smmu_rmr_install_bypass_smr(struct arm_smmu_device *smmu)
+ 	iort_put_rmr_sids(dev_fwnode(smmu->dev), &rmr_list);
+ }
+ 
++/*
++ * DIAGNOSTIC (Oculus Quest 2): read-only dump of the adreno SMMU as the
++ * previous OS left it, logged at probe just before the first reset and again
++ * just after. Only the non-secure register window is read: the global
++ * registers, every stream map entry and each context bank's main registers.
++ * Nothing is written.
++ */
++static bool q2_adreno_dump;
++module_param_named(oqvr_smmu_adreno_dump, q2_adreno_dump, bool, 0400);
++MODULE_PARM_DESC(oqvr_smmu_adreno_dump,
++	"DIAGNOSTIC: log the adreno SMMU registers (reads only) before and after its first reset (0=off (default), 1=on)");
++
++static void arm_smmu_q2_adreno_dump(struct arm_smmu_device *smmu,
++				    resource_size_t size, const char *tag)
++{
++	void __iomem *gr0 = smmu->base;
++	void __iomem *gr1 = smmu->base + (1UL << smmu->pgshift);
++	u32 nvalid = 0, i;
++
++	dev_info(smmu->dev,
++		 "oqvr-smmu-adreno: %s: sCR0=%#010x sACR=%#010x ID0=%#010x ID1=%#010x ID2=%#010x sGFSR=%#010x sGFSYNR0=%#010x sGFSYNR1=%#010x sGFSYNR2=%#010x smrg=%u cbs=%u pgshift=%u numpage=%u (reads only)\n",
++		 tag, readl_relaxed(gr0 + ARM_SMMU_GR0_sCR0),
++		 readl_relaxed(gr0 + ARM_SMMU_GR0_sACR),
++		 readl_relaxed(gr0 + ARM_SMMU_GR0_ID0),
++		 readl_relaxed(gr0 + ARM_SMMU_GR0_ID1),
++		 readl_relaxed(gr0 + ARM_SMMU_GR0_ID2),
++		 readl_relaxed(gr0 + ARM_SMMU_GR0_sGFSR),
++		 readl_relaxed(gr0 + ARM_SMMU_GR0_sGFSYNR0),
++		 readl_relaxed(gr0 + ARM_SMMU_GR0_sGFSYNR1),
++		 readl_relaxed(gr0 + ARM_SMMU_GR0_sGFSYNR2),
++		 smmu->num_mapping_groups, smmu->num_context_banks,
++		 smmu->pgshift, smmu->numpage);
++
++	for (i = 0; i < smmu->num_mapping_groups; i++) {
++		u32 smr = readl_relaxed(gr0 + ARM_SMMU_GR0_SMR(i));
++		u32 s2cr = readl_relaxed(gr0 + ARM_SMMU_GR0_S2CR(i));
++
++		if (!(smr & ARM_SMMU_SMR_VALID) && !s2cr)
++			continue;
++		if (smr & ARM_SMMU_SMR_VALID)
++			nvalid++;
++		dev_info(smmu->dev,
++			 "oqvr-smmu-adreno: %s: SME[%2u] SMR=%#010x (valid=%u id=%#06x mask=%#06x) S2CR=%#010x (type=%u cb=%u)\n",
++			 tag, i, smr, !!(smr & ARM_SMMU_SMR_VALID),
++			 (u32)FIELD_GET(ARM_SMMU_SMR_ID, smr),
++			 (u32)FIELD_GET(ARM_SMMU_SMR_MASK, smr), s2cr,
++			 (u32)FIELD_GET(ARM_SMMU_S2CR_TYPE, s2cr),
++			 (u32)FIELD_GET(ARM_SMMU_S2CR_CBNDX, s2cr));
++	}
++
++	for (i = 0; i < smmu->num_context_banks; i++) {
++		void __iomem *cb = smmu->base +
++			((unsigned long)(smmu->numpage + i) << smmu->pgshift);
++		u32 lo, hi;
++
++		/* Never outside the mapped window */
++		if (((unsigned long)(smmu->numpage + i + 1) << smmu->pgshift) > size)
++			break;
++
++		lo = readl_relaxed(cb + ARM_SMMU_CB_TTBR0);
++		hi = readl_relaxed(cb + ARM_SMMU_CB_TTBR0 + 4);
++		dev_info(smmu->dev,
++			 "oqvr-smmu-adreno: %s: CB[%u] CBAR=%#010x CBA2R=%#010x SCTLR=%#010x ACTLR=%#010x TCR=%#010x TTBR0=%#010x%08x CONTEXTIDR=%#010x FSR=%#010x FSYNR0=%#010x\n",
++			 tag, i, readl_relaxed(gr1 + ARM_SMMU_GR1_CBAR(i)),
++			 readl_relaxed(gr1 + ARM_SMMU_GR1_CBA2R(i)),
++			 readl_relaxed(cb + ARM_SMMU_CB_SCTLR),
++			 readl_relaxed(cb + ARM_SMMU_CB_ACTLR),
++			 readl_relaxed(cb + ARM_SMMU_CB_TCR), hi, lo,
++			 readl_relaxed(cb + ARM_SMMU_CB_CONTEXTIDR),
++			 readl_relaxed(cb + ARM_SMMU_CB_FSR),
++			 readl_relaxed(cb + ARM_SMMU_CB_FSYNR0));
++	}
++
++	dev_info(smmu->dev, "oqvr-smmu-adreno: %s: dump end, %u valid SMRs\n", tag,
++		 nvalid);
++}
++
+ static int arm_smmu_device_probe(struct platform_device *pdev)
+ {
+ 	struct resource *res;
+@@ -3092,7 +3226,16 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
+ 	/* Check for RMRs and install bypass SMRs if any */
+ 	arm_smmu_rmr_install_bypass_smr(smmu);
+ 
++	if (q2_adreno_dump &&
++	    of_device_is_compatible(dev->of_node, "qcom,adreno-smmu"))
++		arm_smmu_q2_adreno_dump(smmu, resource_size(res), "before reset");
++
+ 	arm_smmu_device_reset(smmu);
++
++	if (q2_adreno_dump &&
++	    of_device_is_compatible(dev->of_node, "qcom,adreno-smmu"))
++		arm_smmu_q2_adreno_dump(smmu, resource_size(res), "after reset");
++
+ 	arm_smmu_test_smr_masks(smmu);
+ 
+ 	err = iommu_device_sysfs_add(&smmu->iommu, smmu->dev, NULL,
+@@ -3152,6 +3295,8 @@ static void arm_smmu_device_remove(struct platform_device *pdev)
+ {
+ 	struct arm_smmu_device *smmu = platform_get_drvdata(pdev);
+ 
++	if (smmu->inherit)
++		arm_smmu_late_dump_set_smmu(NULL, smmu);
+ 	iommu_device_unregister(&smmu->iommu);
+ 	iommu_device_sysfs_remove(&smmu->iommu);
+ 

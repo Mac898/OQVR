@@ -1,0 +1,567 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 30 Nov 2026 12:00:00 +1100
+Subject: [PATCH 5/9] drm/msm/a6xx: DIAGNOSTIC: Oculus Quest 2 GMU and GPU
+ diagnostics
+
+Debug aid for the Adreno 650 after a kexec from Android on the Oculus
+Quest 2. Not for upstream. Reads and log lines only.
+
+- oqvr_gpu_gmu_dump=N (default 0): the GMU, GPU RSC, TCS and HFI queue
+  state and the GMU log after up to N HFI or OOB timeouts; any non-zero
+  value also logs the perf and bandwidth tables and their cmd-db entries at
+  probe and two snapshots at the first GMU start. oqvr_gpu_gmu_log_rows
+  sets the GMU log rows printed.
+- oqvr_gpu_pm_log (default off): the speed bin, the zap shader init and
+  each runtime resume and suspend.
+- One line when the first open brings the GPU up (always).
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/gpu/drm/msm/adreno/a6xx_gmu.c      | 370 ++++++++++++++++++++-
+ drivers/gpu/drm/msm/adreno/a6xx_gmu.h      |   3 +
+ drivers/gpu/drm/msm/adreno/a6xx_gpu.c      |  25 ++
+ drivers/gpu/drm/msm/adreno/a6xx_hfi.c      |   1 +
+ drivers/gpu/drm/msm/adreno/adreno_device.c |   5 +
+ 5 files changed, 402 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+index 4b0f26d5c..6d9de0aa3 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+@@ -18,6 +18,353 @@
+ #include "msm_gpu_trace.h"
+ #include "msm_mmu.h"
+ 
++/*
++ * DIAGNOSTIC (Oculus Quest 2): read-only dumps of the GMU, GPU RSC and HFI
++ * state around the first GMU start and after HFI/OOB timeouts. Only register
++ * reads, from the GMU CX/AO, GPU_CC and RSCC ranges the vendor driver's own
++ * GMU/RSCC snapshot reads, and memory reads of our own HFI queue and GMU log
++ * buffers. No register writes.
++ */
++static unsigned int q2_gmu_dump;
++MODULE_PARM_DESC(oqvr_gpu_gmu_dump, "DIAGNOSTIC: max GMU state dumps after HFI/OOB timeouts; non-zero also logs the GMU tables at probe and two snapshots at the first GMU start (0=off (default))");
++module_param_named(oqvr_gpu_gmu_dump, q2_gmu_dump, uint, 0444);
++
++static unsigned int q2_gmu_log_rows = 32;
++MODULE_PARM_DESC(oqvr_gpu_gmu_log_rows, "DIAGNOSTIC: max non-zero 16-byte rows of the GMU log buffer per timeout dump (default 32, max 256)");
++module_param_named(oqvr_gpu_gmu_log_rows, q2_gmu_log_rows, uint, 0444);
++
++static atomic_t q2_gmu_dumps_done = ATOMIC_INIT(0);
++static atomic_t q2_hfi_irq_count = ATOMIC_INIT(0);
++static atomic_t q2_gmu_irq_count = ATOMIC_INIT(0);
++static u32 q2_hfi_irq_last;
++static u32 q2_gmu_irq_last;
++static int q2_gmu_votes_ret;
++
++struct q2_gmu_reg {
++	const char *name;
++	u32 offset;
++};
++
++#define Q2_REG(_n, _o) { .name = _n, .offset = _o }
++
++/* GPU_CC CX GDSCR (gpucc offset 0x106c), not in the register database */
++#define Q2_REG_GPU_CC_CX_GDSCR 0x2441b
++
++static const struct q2_gmu_reg q2_gmu_regs[] = {
++	Q2_REG("CM3_SYSRESET", REG_A6XX_GMU_CM3_SYSRESET),
++	Q2_REG("CM3_BOOT_CONFIG", REG_A6XX_GMU_CM3_BOOT_CONFIG),
++	Q2_REG("CM3_FW_BUSY", REG_A6XX_GMU_CM3_FW_BUSY),
++	Q2_REG("CM3_FW_INIT_RESULT", REG_A6XX_GMU_CM3_FW_INIT_RESULT),
++	Q2_REG("CM3_CFG", REG_A6XX_GMU_CM3_CFG),
++	Q2_REG("CORE_FW_VERSION", REG_A6XX_GMU_CORE_FW_VERSION),
++	Q2_REG("HFI_CTRL_STATUS", REG_A6XX_GMU_HFI_CTRL_STATUS),
++	Q2_REG("HFI_VERSION_INFO", REG_A6XX_GMU_HFI_VERSION_INFO),
++	Q2_REG("HFI_SFR_ADDR", REG_A6XX_GMU_HFI_SFR_ADDR),
++	Q2_REG("HFI_QTBL_INFO", REG_A6XX_GMU_HFI_QTBL_INFO),
++	Q2_REG("HFI_QTBL_ADDR", REG_A6XX_GMU_HFI_QTBL_ADDR),
++	Q2_REG("G2H_INTR_INFO", REG_A6XX_GMU_GMU2HOST_INTR_INFO),
++	Q2_REG("G2H_INTR_MASK", REG_A6XX_GMU_GMU2HOST_INTR_MASK),
++	Q2_REG("H2G_INTR_RAW_INFO", REG_A6XX_GMU_HOST2GMU_INTR_RAW_INFO),
++	Q2_REG("H2G_INTR_EN_0", REG_A6XX_GMU_HOST2GMU_INTR_EN_0),
++	Q2_REG("H2G_INTR_INFO_0", REG_A6XX_GMU_HOST2GMU_INTR_INFO_0),
++	Q2_REG("AO_INTERRUPT_EN", REG_A6XX_GMU_AO_INTERRUPT_EN),
++	Q2_REG("AO_HOST_INT_STATUS", REG_A6XX_GMU_AO_HOST_INTERRUPT_STATUS),
++	Q2_REG("AO_HOST_INT_MASK", REG_A6XX_GMU_AO_HOST_INTERRUPT_MASK),
++	Q2_REG("RPMH_CTRL", REG_A6XX_GMU_RPMH_CTRL),
++	Q2_REG("RPMH_HYST_CTRL", REG_A6XX_GMU_RPMH_HYST_CTRL),
++	Q2_REG("RPMH_POWER_STATE", REG_A6XX_GPU_GMU_CX_GMU_RPMH_POWER_STATE),
++	Q2_REG("SPTPRAC_PWR_CLK_STATUS", REG_A6XX_GMU_SPTPRAC_PWR_CLK_STATUS),
++	Q2_REG("PWR_COL_INTER_FRAME_CTRL", REG_A6XX_GMU_PWR_COL_INTER_FRAME_CTRL),
++	Q2_REG("PWR_COL_KEEPALIVE", REG_A6XX_GMU_GMU_PWR_COL_KEEPALIVE),
++	Q2_REG("CX_BUSY_STATUS", REG_A6XX_GPU_GMU_AO_GPU_CX_BUSY_STATUS),
++	Q2_REG("CX_BUSY_STATUS2", REG_A6XX_GPU_GMU_AO_GPU_CX_BUSY_STATUS2),
++	Q2_REG("CX_BUSY_MASK", REG_A6XX_GPU_GMU_AO_GPU_CX_BUSY_MASK),
++	Q2_REG("RSCC_CONTROL_REQ", REG_A6XX_GMU_RSCC_CONTROL_REQ),
++	Q2_REG("RSCC_CONTROL_ACK", REG_A6XX_GMU_RSCC_CONTROL_ACK),
++	Q2_REG("AO_AHB_FENCE_CTRL", REG_A6XX_GMU_AO_AHB_FENCE_CTRL),
++	Q2_REG("AHB_FENCE_STATUS", REG_A6XX_GMU_AHB_FENCE_STATUS),
++	Q2_REG("AHB_FENCE_RANGE_0", REG_A6XX_GMU_AHB_FENCE_RANGE_0),
++	Q2_REG("RBBM_INT_UNMASKED_STATUS", REG_A6XX_GMU_RBBM_INT_UNMASKED_STATUS),
++	Q2_REG("AO_SPARE_CNTL", REG_A6XX_GMU_AO_SPARE_CNTL),
++	Q2_REG("PWR_COL_CP_MSG", REG_A6XX_GPU_GMU_CX_GMU_PWR_COL_CP_MSG),
++	Q2_REG("PWR_COL_CP_RESP", REG_A6XX_GPU_GMU_CX_GMU_PWR_COL_CP_RESP),
++	Q2_REG("GENERAL_0", REG_A6XX_GMU_GENERAL_0),
++	Q2_REG("GENERAL_1", REG_A6XX_GMU_GENERAL_1),
++	Q2_REG("GENERAL_6", REG_A6XX_GMU_GENERAL_6),
++	Q2_REG("GENERAL_7", REG_A6XX_GMU_GENERAL_7),
++	Q2_REG("AO_COUNTER_L", REG_A6XX_GMU_ALWAYS_ON_COUNTER_L),
++	Q2_REG("AO_COUNTER_H", REG_A6XX_GMU_ALWAYS_ON_COUNTER_H),
++	Q2_REG("GPU_CC_GX_GDSCR", REG_A6XX_GPU_CC_GX_GDSCR),
++	Q2_REG("GPU_CC_GX_DOMAIN_MISC", REG_A6XX_GPU_CC_GX_DOMAIN_MISC),
++	Q2_REG("GPU_CC_CX_GDSCR", Q2_REG_GPU_CC_CX_GDSCR),
++};
++
++/* RSCC registers (dword offsets in the "rscc" region) */
++static const struct q2_gmu_reg q2_rscc_regs[] = {
++	Q2_REG("RSC_STATUS0_DRV0", REG_A6XX_GPU_RSCC_RSC_STATUS0_DRV0),
++	Q2_REG("PDC_SEQ_START_ADDR", REG_A6XX_RSCC_PDC_SEQ_START_ADDR),
++	Q2_REG("PDC_MATCH_LO", REG_A6XX_RSCC_PDC_MATCH_VALUE_LO),
++	Q2_REG("PDC_MATCH_HI", REG_A6XX_RSCC_PDC_MATCH_VALUE_HI),
++	Q2_REG("PDC_SLAVE_ID_DRV0", REG_A6XX_RSCC_PDC_SLAVE_ID_DRV0),
++	Q2_REG("HIDDEN_TCS_CMD0_ADDR", REG_A6XX_RSCC_HIDDEN_TCS_CMD0_ADDR),
++	Q2_REG("HIDDEN_TCS_CMD0_DATA", REG_A6XX_RSCC_HIDDEN_TCS_CMD0_DATA),
++	Q2_REG("HIDDEN_TCS_CMD1_DATA", REG_A6XX_RSCC_HIDDEN_TCS_CMD0_DATA + 2),
++	Q2_REG("HIDDEN_TCS_CMD2_DATA", REG_A6XX_RSCC_HIDDEN_TCS_CMD0_DATA + 4),
++	Q2_REG("OVERRIDE_START_ADDR", REG_A6XX_RSCC_OVERRIDE_START_ADDR),
++	Q2_REG("SEQ_BUSY_DRV0", REG_A6XX_RSCC_SEQ_BUSY_DRV0),
++	Q2_REG("SEQ_MEM_0", REG_A6XX_RSCC_SEQ_MEM_0_DRV0),
++	Q2_REG("SEQ_MEM_1", REG_A6XX_RSCC_SEQ_MEM_0_DRV0 + 1),
++	Q2_REG("SEQ_MEM_2", REG_A6XX_RSCC_SEQ_MEM_0_DRV0 + 2),
++	Q2_REG("SEQ_MEM_3", REG_A6XX_RSCC_SEQ_MEM_0_DRV0 + 3),
++	Q2_REG("SEQ_MEM_4", REG_A6XX_RSCC_SEQ_MEM_0_DRV0 + 4),
++	Q2_REG("TCS_IRQ_ENABLE", 0x340),
++	Q2_REG("TCS_IRQ_STATUS", 0x341),
++};
++
++/* Per-TCS block of the GPU RSC: 4 TCSes, 0xa8 dwords apart, 8 commands each */
++#define Q2_RSCC_TCS0		0x344
++#define Q2_RSCC_TCS_STRIDE	0xa8
++#define Q2_RSCC_TCS_CMD0	8
++#define Q2_RSCC_TCS_CMD_STRIDE	5
++#define Q2_RSCC_TCS_NUM		4
++#define Q2_RSCC_TCS_CMDS	8
++
++static void q2_gmu_print_regs(struct a6xx_gmu *gmu, const char *why,
++			      const char *block,
++			      const struct q2_gmu_reg *regs, int n, bool rscc)
++{
++	char line[192];
++	int i, len = 0;
++
++	for (i = 0; i < n; i++) {
++		u32 val = rscc ? gmu_read_rscc(gmu, regs[i].offset) :
++				 gmu_read(gmu, regs[i].offset);
++
++		len += scnprintf(line + len, sizeof(line) - len, " %s=0x%08x",
++				 regs[i].name, val);
++		if (len > 120 || i == n - 1) {
++			dev_info(gmu->dev, "oqvr-gpu-gmu: %s: %s:%s\n", why, block, line);
++			len = 0;
++		}
++	}
++}
++
++static void q2_gmu_print_tcs(struct a6xx_gmu *gmu, const char *why)
++{
++	int t, c;
++
++	for (t = 0; t < Q2_RSCC_TCS_NUM; t++) {
++		u32 base = Q2_RSCC_TCS0 + t * Q2_RSCC_TCS_STRIDE;
++
++		dev_info(gmu->dev,
++			 "oqvr-gpu-gmu: %s: rscc TCS%d: WAIT_FOR_CMPL=0x%08x CONTROL=0x%08x STATUS=0x%08x CMD_ENABLE=0x%08x\n",
++			 why, t, gmu_read_rscc(gmu, base),
++			 gmu_read_rscc(gmu, base + 1),
++			 gmu_read_rscc(gmu, base + 2),
++			 gmu_read_rscc(gmu, base + 3));
++
++		for (c = 0; c < Q2_RSCC_TCS_CMDS; c++) {
++			u32 cmd = base + Q2_RSCC_TCS_CMD0 +
++				  c * Q2_RSCC_TCS_CMD_STRIDE;
++			u32 msgid = gmu_read_rscc(gmu, cmd);
++			u32 addr = gmu_read_rscc(gmu, cmd + 1);
++			u32 data = gmu_read_rscc(gmu, cmd + 2);
++			u32 status = gmu_read_rscc(gmu, cmd + 3);
++
++			if (!msgid && !addr && !data && !status)
++				continue;
++
++			dev_info(gmu->dev,
++				 "oqvr-gpu-gmu: %s: rscc TCS%d cmd%d: MSGID=0x%08x ADDR=0x%08x DATA=0x%08x STATUS=0x%08x\n",
++				 why, t, c, msgid, addr, data, status);
++		}
++	}
++}
++
++static void q2_gmu_print_hfi(struct a6xx_gmu *gmu, const char *why)
++{
++	int q;
++
++	for (q = 0; q < ARRAY_SIZE(gmu->queues); q++) {
++		struct a6xx_hfi_queue *queue = &gmu->queues[q];
++		struct a6xx_hfi_queue_header *h = queue->header;
++		u32 last, i, n;
++		char line[192];
++		int len = 0;
++
++		if (!h)
++			continue;
++
++		dev_info(gmu->dev,
++			 "oqvr-gpu-gmu: %s: hfi q%d: status=%u type=0x%x size=%u dropped=%u rx_req=%u tx_req=%u read=%u write=%u seqnum=%d\n",
++			 why, q, h->status, h->type, h->size, h->dropped,
++			 h->rx_request, h->tx_request, h->read_index,
++			 h->write_index, atomic_read(&queue->seqnum));
++
++		if (h->size == 0 || h->size > SZ_4K >> 2)
++			continue;
++
++		/* The last message the host wrote (q0) or read (q1) */
++		last = queue->history[(queue->history_idx + HFI_HISTORY_SZ - 1) %
++				      HFI_HISTORY_SZ];
++		if (last < h->size) {
++			n = min_t(u32, HFI_HEADER_SIZE(queue->data[last]), 8);
++			for (i = 0; i < n; i++)
++				len += scnprintf(line + len, sizeof(line) - len,
++						 " %08x",
++						 queue->data[(last + i) % h->size]);
++			dev_info(gmu->dev, "oqvr-gpu-gmu: %s: hfi q%d last @%u:%s\n",
++				 why, q, last, line);
++		}
++
++		/* Anything the GMU posted that the host hasn't read yet */
++		if (q == HFI_RESPONSE_QUEUE && h->read_index != h->write_index &&
++		    h->read_index < h->size) {
++			len = 0;
++			for (i = 0; i < 16; i++) {
++				u32 idx = (h->read_index + i) % h->size;
++
++				if (idx == h->write_index)
++					break;
++				len += scnprintf(line + len, sizeof(line) - len,
++						 " %08x", queue->data[idx]);
++			}
++			dev_info(gmu->dev, "oqvr-gpu-gmu: %s: hfi q%d unread @%u:%s\n",
++				 why, q, h->read_index, line);
++		}
++	}
++}
++
++static void q2_gmu_print_bw_table(struct a6xx_gmu *gmu, const char *why)
++{
++	struct a6xx_hfi_msg_bw_table *bw = gmu->bw_table;
++	unsigned int i;
++
++	if (!bw)
++		return;
++
++	dev_info(gmu->dev,
++		 "oqvr-gpu-gmu: %s: bw table: levels=%u ddr_cmds=%u ddr_wait=0x%x cnoc_cmds=%u cnoc_wait=0x%x\n",
++		 why, bw->bw_level_num, bw->ddr_cmds_num, bw->ddr_wait_bitmask,
++		 bw->cnoc_cmds_num, bw->cnoc_wait_bitmask);
++	for (i = 0; i < bw->ddr_cmds_num && i < ARRAY_SIZE(bw->ddr_cmds_addrs); i++)
++		dev_info(gmu->dev, "oqvr-gpu-gmu: %s: bw ddr cmd%u addr=0x%05x data[0]=0x%08x\n",
++			 why, i, bw->ddr_cmds_addrs[i], bw->ddr_cmds_data[0][i]);
++	for (i = 0; i < bw->cnoc_cmds_num && i < ARRAY_SIZE(bw->cnoc_cmds_addrs); i++)
++		dev_info(gmu->dev,
++			 "oqvr-gpu-gmu: %s: bw cnoc cmd%u addr=0x%05x data[0]=0x%08x data[1]=0x%08x\n",
++			 why, i, bw->cnoc_cmds_addrs[i], bw->cnoc_cmds_data[0][i],
++			 bw->cnoc_cmds_data[1][i]);
++}
++
++static void q2_gmu_print_log(struct a6xx_gmu *gmu, const char *why)
++{
++	const u32 *log = gmu->log.virt;
++	unsigned int rows = min(q2_gmu_log_rows, 256U), shown = 0;
++	size_t off;
++
++	if (!log)
++		return;
++
++	for (off = 0; off + 16 <= gmu->log.size && shown < rows; off += 16) {
++		const u32 *r = log + off / 4;
++
++		if (!r[0] && !r[1] && !r[2] && !r[3])
++			continue;
++
++		dev_info(gmu->dev, "oqvr-gpu-gmu: %s: log +0x%04zx: %08x %08x %08x %08x\n",
++			 why, off, r[0], r[1], r[2], r[3]);
++		shown++;
++	}
++	dev_info(gmu->dev, "oqvr-gpu-gmu: %s: log: %u non-zero rows shown (cap %u)\n",
++		 why, shown, rows);
++}
++
++static void q2_gmu_snapshot(struct a6xx_gmu *gmu, const char *why, bool full)
++{
++	dev_info(gmu->dev, "oqvr-gpu-gmu: %s: hfi irqs %d (last 0x%08x), gmu irqs %d (last 0x%08x), status 0x%lx\n",
++		 why, atomic_read(&q2_hfi_irq_count), READ_ONCE(q2_hfi_irq_last),
++		 atomic_read(&q2_gmu_irq_count), READ_ONCE(q2_gmu_irq_last),
++		 gmu->status);
++	q2_gmu_print_regs(gmu, why, "gmu", q2_gmu_regs,
++			  ARRAY_SIZE(q2_gmu_regs), false);
++	q2_gmu_print_regs(gmu, why, "rscc", q2_rscc_regs,
++			  ARRAY_SIZE(q2_rscc_regs), true);
++	q2_gmu_print_tcs(gmu, why);
++
++	if (!full)
++		return;
++
++	q2_gmu_print_hfi(gmu, why);
++	q2_gmu_print_bw_table(gmu, why);
++	q2_gmu_print_log(gmu, why);
++}
++
++/* Called after an HFI or OOB timeout, with the GMU still powered */
++void a6xx_q2_gmu_timeout_dump(struct a6xx_gmu *gmu, const char *why)
++{
++	if (!q2_gmu_dump ||
++	    atomic_inc_return(&q2_gmu_dumps_done) > q2_gmu_dump)
++		return;
++
++	q2_gmu_snapshot(gmu, why, true);
++}
++
++/* The first GMU start per boot, before and after the HFI start (two calls) */
++static void q2_gmu_start_snapshot(struct a6xx_gmu *gmu, const char *why,
++				  bool full)
++{
++	static atomic_t done = ATOMIC_INIT(0);
++
++	if (!q2_gmu_dump || atomic_inc_return(&done) > 2)
++		return;
++
++	q2_gmu_snapshot(gmu, why, full);
++}
++
++static void q2_gmu_print_cmd_db(struct device *dev, const char *id)
++{
++	const u16 *aux;
++	size_t len = 0;
++	char line[160];
++	int i, n = 0;
++
++	aux = cmd_db_read_aux_data(id, &len);
++	if (!IS_ERR_OR_NULL(aux)) {
++		for (i = 0; i < len / 2 && i < 16; i++)
++			n += scnprintf(line + n, sizeof(line) - n, " %u", aux[i]);
++	}
++	dev_info(dev, "oqvr-gpu-gmu: probe: cmd-db %s: addr 0x%05x aux %zu bytes:%s\n",
++		 id, cmd_db_read_addr(id), IS_ERR_OR_NULL(aux) ? 0 : len,
++		 n ? line : " -");
++}
++
++/* The tables mainline built from the OPPs and cmd-db, logged at probe */
++static void q2_gmu_print_tables(struct a6xx_gmu *gmu)
++{
++	static const char * const ids[] = {
++		"gfx.lvl", "cx.lvl", "mx.lvl", "gmxc.lvl", "xo.lvl",
++		"ACV", "MC0", "SH0", "SH2", "CN0",
++	};
++	int i;
++
++	if (!q2_gmu_dump)
++		return;
++
++	dev_info(gmu->dev,
++		 "oqvr-gpu-gmu: probe: %d gpu levels, %d gmu levels, rpmh votes init %d, idle level %d, legacy %d\n",
++		 gmu->nr_gpu_freqs, gmu->nr_gmu_freqs, q2_gmu_votes_ret,
++		 gmu->idle_level, gmu->legacy);
++	for (i = 0; i < gmu->nr_gpu_freqs; i++)
++		dev_info(gmu->dev, "oqvr-gpu-gmu: probe: gx[%d] %lu Hz vote 0x%08x\n",
++			 i, gmu->gpu_freqs[i], gmu->gx_arc_votes[i]);
++	for (i = 0; i < gmu->nr_gmu_freqs; i++)
++		dev_info(gmu->dev, "oqvr-gpu-gmu: probe: cx[%d] %lu Hz vote 0x%08x\n",
++			 i, gmu->gmu_freqs[i], gmu->cx_arc_votes[i]);
++	for (i = 0; i < ARRAY_SIZE(ids); i++)
++		q2_gmu_print_cmd_db(gmu->dev, ids[i]);
++}
++
+ static void a6xx_gmu_fault(struct a6xx_gmu *gmu)
+ {
+ 	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
+@@ -42,6 +389,10 @@ static irqreturn_t a6xx_gmu_irq(int irq, void *data)
+ 	status = gmu_read(gmu, REG_A6XX_GMU_AO_HOST_INTERRUPT_STATUS);
+ 	gmu_write(gmu, REG_A6XX_GMU_AO_HOST_INTERRUPT_CLR, status);
+ 
++	/* DIAGNOSTIC (Oculus Quest 2): count the interrupts */
++	atomic_inc(&q2_gmu_irq_count);
++	WRITE_ONCE(q2_gmu_irq_last, status);
++
+ 	if (status & A6XX_GMU_AO_HOST_INTERRUPT_STATUS_WDOG_BITE) {
+ 		dev_err_ratelimited(gmu->dev, "GMU watchdog expired\n");
+ 
+@@ -66,6 +417,10 @@ static irqreturn_t a6xx_hfi_irq(int irq, void *data)
+ 	status = gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO);
+ 	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_CLR, status);
+ 
++	/* DIAGNOSTIC (Oculus Quest 2): count the interrupts */
++	atomic_inc(&q2_hfi_irq_count);
++	WRITE_ONCE(q2_hfi_irq_last, status);
++
+ 	if (status & A6XX_GMU_GMU2HOST_INTR_INFO_CM3_FAULT) {
+ 		dev_err_ratelimited(gmu->dev, "GMU firmware fault\n");
+ 
+@@ -380,11 +735,13 @@ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
+ 	ret = gmu_poll_timeout(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO, val,
+ 		val & (1 << ack), 100, 10000);
+ 
+-	if (ret)
++	if (ret) {
+ 		DRM_DEV_ERROR(gmu->dev,
+ 			"Timeout waiting for GMU OOB set %s: 0x%x\n",
+ 				a6xx_gmu_oob_bits[state].name,
+ 				gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO));
++		a6xx_q2_gmu_timeout_dump(gmu, "after-oob");
++	}
+ 
+ 	/* Clear the acknowledge interrupt */
+ 	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_CLR, 1 << ack);
+@@ -1128,6 +1485,9 @@ int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
+ 		return ret;
+ 	}
+ 
++	/* DIAGNOSTIC (Oculus Quest 2): the state found before any GMU write */
++	q2_gmu_start_snapshot(gmu, "start-pre", false);
++
+ 	/* Set the bus quota to a reasonable value for boot */
+ 	a6xx_gmu_set_initial_bw(gpu, gmu);
+ 
+@@ -1159,6 +1519,9 @@ int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
+ 	if (ret)
+ 		goto out;
+ 
++	/* DIAGNOSTIC (Oculus Quest 2): the state after HFI start, before the first vote */
++	q2_gmu_start_snapshot(gmu, "start-post-hfi", true);
++
+ 	/*
+ 	 * Turn on the GMU firmware fault interrupt after we know the boot
+ 	 * sequence is successful
+@@ -2181,7 +2544,7 @@ int a6xx_gmu_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
+ 	gmu->gxpd = dev_pm_domain_attach_by_name(gmu->dev, "gx");
+ 
+ 	/* Get the power levels for the GMU and GPU */
+-	a6xx_gmu_pwrlevels_probe(gmu);
++	q2_gmu_votes_ret = a6xx_gmu_pwrlevels_probe(gmu);
+ 
+ 	ret = a6xx_gmu_acd_probe(gmu);
+ 	if (ret)
+@@ -2193,6 +2556,9 @@ int a6xx_gmu_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
+ 	/* Initialize RPMh */
+ 	a6xx_gmu_rpmh_init(gmu);
+ 
++	/* DIAGNOSTIC (Oculus Quest 2): the perf tables and cmd-db entries */
++	q2_gmu_print_tables(gmu);
++
+ 	gmu->initialized = true;
+ 
+ 	return 0;
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gmu.h b/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
+index 55b1c78da..cd78fbfb7 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
+@@ -230,6 +230,9 @@ void a6xx_hfi_stop(struct a6xx_gmu *gmu);
+ int a6xx_hfi_send_prep_slumber(struct a6xx_gmu *gmu);
+ int a6xx_hfi_set_freq(struct a6xx_gmu *gmu, u32 perf_index, u32 bw_index);
+ 
++/* DIAGNOSTIC (Oculus Quest 2): read-only state dump after a GMU timeout */
++void a6xx_q2_gmu_timeout_dump(struct a6xx_gmu *gmu, const char *why);
++
+ bool a6xx_gmu_gx_is_on(struct a6xx_gmu *gmu);
+ bool a6xx_gmu_sptprac_is_on(struct a6xx_gmu *gmu);
+ void a6xx_sptprac_disable(struct a6xx_gmu *gmu);
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+index 6f50d3cb0..0f4576a7b 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+@@ -1339,6 +1339,14 @@ static int a6xx_ucode_load(struct msm_gpu *gpu)
+ 	return 0;
+ }
+ 
++/*
++ * DIAGNOSTIC (Oculus Quest 2): the speed bin, the zap shader init and a log
++ * line per GPU runtime resume/suspend
++ */
++static bool q2_gpu_pm_log;
++MODULE_PARM_DESC(oqvr_gpu_pm_log, "DIAGNOSTIC: log the speed bin, the zap shader init and each GPU runtime resume and suspend (0=off (default), 1=on)");
++module_param_named(oqvr_gpu_pm_log, q2_gpu_pm_log, bool, 0644);
++
+ /*
+  * After a kexec from another OS (e.g. Android on the Oculus Quest 2), TZ may
+  * still hold the zap shader that OS loaded and refuse a second load. With
+@@ -1365,6 +1373,11 @@ static int a6xx_zap_shader_init(struct msm_gpu *gpu)
+ 
+ 	ret = adreno_zap_shader_load(gpu, GPU_PAS_ID);
+ 
++	/* DIAGNOSTIC (Oculus Quest 2): the outcome of the zap shader init */
++	if (q2_gpu_pm_log)
++		dev_info(&gpu->pdev->dev, "oqvr-gpu: zap shader init (PAS %d): %d\n",
++			 GPU_PAS_ID, ret);
++
+ 	loaded = !ret;
+ 	return ret;
+ }
+@@ -2453,6 +2466,9 @@ static int a6xx_gmu_pm_resume(struct msm_gpu *gpu)
+ 	mutex_lock(&a6xx_gpu->gmu.lock);
+ 	ret = a6xx_gmu_resume(a6xx_gpu);
+ 	mutex_unlock(&a6xx_gpu->gmu.lock);
++	if (q2_gpu_pm_log)
++		dev_info(&gpu->pdev->dev, "oqvr-gpu: runtime resume (GMU start): %d\n",
++			 ret);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -2529,6 +2545,10 @@ static int a6xx_gmu_pm_suspend(struct msm_gpu *gpu)
+ 	mutex_lock(&a6xx_gpu->gmu.lock);
+ 	ret = a6xx_gmu_stop(a6xx_gpu);
+ 	mutex_unlock(&a6xx_gpu->gmu.lock);
++	if (q2_gpu_pm_log)
++		dev_info(&gpu->pdev->dev,
++			 "oqvr-gpu: runtime suspend (GMU stop): %d, suspends before %u\n",
++			 ret, gpu->suspend_count);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -2779,6 +2799,11 @@ static int a6xx_set_supported_hw(struct device *dev, const struct adreno_info *i
+ 
+ 	supp_hw = fuse_to_supp_hw(info, speedbin);
+ 
++	/* DIAGNOSTIC (Oculus Quest 2): this unit's GPU speed bin */
++	if (q2_gpu_pm_log)
++		dev_info(dev, "oqvr-gpu: speed-bin fuse %u, supported-hw %#x\n",
++			 speedbin, supp_hw);
++
+ 	if (supp_hw == UINT_MAX) {
+ 		DRM_DEV_ERROR(dev,
+ 			"missing support for speed-bin: %u. Some OPPs may not be supported by hardware\n",
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_hfi.c b/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
+index 199cf1eff..9e7aeca35 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
+@@ -120,6 +120,7 @@ static int a6xx_hfi_wait_for_msg_interrupt(struct a6xx_gmu *gmu, u32 id, u32 seq
+ 		DRM_DEV_ERROR(gmu->dev,
+ 			"Message %s id %d timed out waiting for response\n",
+ 			a6xx_hfi_msg_id[id], seqnum);
++		a6xx_q2_gmu_timeout_dump(gmu, "after-hfi-msg");
+ 		return -ETIMEDOUT;
+ 	}
+ 
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_device.c b/drivers/gpu/drm/msm/adreno/adreno_device.c
+index 0545624da..4bd1e7b73 100644
+--- a/drivers/gpu/drm/msm/adreno/adreno_device.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_device.c
+@@ -124,6 +124,11 @@ struct msm_gpu *adreno_load_gpu(struct drm_device *dev)
+ 
+ 	pm_runtime_put_autosuspend(&pdev->dev);
+ 
++	/* DIAGNOSTIC (Oculus Quest 2): the first open brought the GPU up */
++	DRM_DEV_INFO(&pdev->dev,
++		     "oqvr-gpu: GPU up: hw_init 0, fast_rate %u Hz, autosuspend %u ms\n",
++		     gpu->fast_rate, adreno_gpu->info->inactive_period);
++
+ #ifdef CONFIG_DEBUG_FS
+ 	if (gpu->funcs->debugfs_init) {
+ 		gpu->funcs->debugfs_init(gpu, dev->primary);
