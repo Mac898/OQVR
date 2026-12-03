@@ -1,0 +1,775 @@
+From 36e846fc83bd740338ab91c82a30aa9fcc7e761a Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:33:02 +1100
+Subject: [PATCH 23/24] c/main: q2kms panel view
+
+Measurement: OQVR_KMS_PANEL_VIEW=path writes a scaled-down copy of the
+compositor's output image as PPM once a period, from a writer thread at
+normal priority, for watching a desk test from a PC.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ src/xrt/compositor/main/comp_q2kms_drm.c    | 129 ++++++-
+ src/xrt/compositor/main/comp_q2kms_drm.h    |  23 +-
+ src/xrt/compositor/main/comp_window_q2kms.c | 391 +++++++++++++++++++-
+ 3 files changed, 526 insertions(+), 17 deletions(-)
+
+diff --git a/src/xrt/compositor/main/comp_q2kms_drm.c b/src/xrt/compositor/main/comp_q2kms_drm.c
+index 1c38062c..9a077c4f 100644
+--- a/src/xrt/compositor/main/comp_q2kms_drm.c
++++ b/src/xrt/compositor/main/comp_q2kms_drm.c
+@@ -11,6 +11,7 @@
+ #endif
+ 
+ #include "comp_q2kms_drm.h"
++#include "comp_q2kms_ubwc.h"
+ 
+ #include <drm/drm_fourcc.h>
+ #include <drm/msm_drm.h>
+@@ -733,6 +734,12 @@ create_fake_fb(struct q2kms *k, struct q2kms_fb *f, int i)
+ 	snprintf(name, sizeof(name), "q2kms-fb%d", i);
+ 	f->pitch = Q2KMS_MODE_W * 4;
+ 	f->size = (uint64_t)f->pitch * Q2KMS_MODE_H;
++	if (k->ubwc) {
++		// The UBWC size; nothing reads or writes it from the CPU (a test of the set-up only).
++		struct q2kms_ubwc_layout l = q2kms_ubwc_layout_rgba8888(Q2KMS_MODE_W, Q2KMS_MODE_H);
++		f->pitch = l.pitch;
++		f->size = l.total;
++	}
+ 	f->memfd = memfd_create(name, MFD_CLOEXEC | MFD_ALLOW_SEALING);
+ 	if (f->memfd < 0 || ftruncate(f->memfd, (off_t)f->size) != 0) {
+ 		SAY("error: memfd for fake buffer %d\n", i);
+@@ -745,6 +752,12 @@ create_fake_fb(struct q2kms *k, struct q2kms_fb *f, int i)
+ 		return Q2KMS_SETUP;
+ 	}
+ 	f->fb_id = 1000 + (uint32_t)i;
++	if (k->ubwc) {
++		f->ubwc = true;
++		SAY("fb: id=%u %ux%u XRGB8888 UBWC pitch=%u size=%llu (memfd)\n", f->fb_id, Q2KMS_MODE_W, Q2KMS_MODE_H,
++		    f->pitch, (unsigned long long)f->size);
++		return Q2KMS_OK;
++	}
+ 	void *map = mmap(NULL, f->size, PROT_READ | PROT_WRITE, MAP_SHARED, f->memfd, 0);
+ 	if (map == MAP_FAILED) {
+ 		SAY("error: mmap fake buffer %d\n", i);
+@@ -759,6 +772,11 @@ create_fake_fb(struct q2kms *k, struct q2kms_fb *f, int i)
+ enum q2kms_rc
+ q2kms_create_fbs(struct q2kms *k)
+ {
++	const struct q2kms_ubwc_layout ul = q2kms_ubwc_layout_rgba8888(Q2KMS_MODE_W, Q2KMS_MODE_H);
++	if (k->ubwc && k->map_rw) {
++		SAY("ubwc: not with CPU-drawn marks (the buffers would be written uncompressed)\n");
++		return Q2KMS_SETUP;
++	}
+ 	for (int i = 0; i < Q2KMS_NUM_FB; i++) {
+ 		struct q2kms_fb *f = &k->fb[i];
+ 		if (k->fake) {
+@@ -774,6 +792,11 @@ q2kms_create_fbs(struct q2kms *k)
+ 		cd.width = Q2KMS_MODE_W;
+ 		cd.height = Q2KMS_MODE_H;
+ 		cd.bpp = 32;
++		if (k->ubwc) {
++			// Enough rows of the linear pitch to hold the metadata plane and the pixel plane: the display reads
++			// both from this one buffer and does not check its size against them.
++			cd.height = (uint32_t)((ul.total + ul.pitch - 1) / ul.pitch);
++		}
+ 		int rc = xioctl(k, k->fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd);
+ 		if (rc != 0) {
+ 			SAY("error: create dumb rc=%d\n", rc);
+@@ -786,21 +809,28 @@ q2kms_create_fbs(struct q2kms *k)
+ 			SAY("error: dumb buffer too small pitch=%u size=%llu\n", cd.pitch, (unsigned long long)cd.size);
+ 			return Q2KMS_SETUP;
+ 		}
+-		struct drm_mode_map_dumb md;
+-		memset(&md, 0, sizeof(md));
+-		md.handle = f->handle;
+-		rc = xioctl(k, k->fd, DRM_IOCTL_MODE_MAP_DUMB, &md);
+-		if (rc != 0) {
+-			SAY("error: map dumb rc=%d\n", rc);
++		if (k->ubwc && (cd.pitch != ul.pitch || cd.size < ul.total)) {
++			SAY("ubwc: dumb buffer pitch=%u size=%llu, the UBWC layout needs pitch %u and %llu bytes\n", cd.pitch,
++			    (unsigned long long)cd.size, ul.pitch, (unsigned long long)ul.total);
+ 			return Q2KMS_SETUP;
+ 		}
+-		int prot = k->map_rw ? PROT_READ | PROT_WRITE : PROT_READ;
+-		void *map = k->sys->mmap(NULL, f->size, prot, MAP_SHARED, k->fd, (off_t)md.offset);
+-		if (map == MAP_FAILED) {
+-			SAY("error: mmap rc=%d\n", -errno);
+-			return Q2KMS_SETUP;
++		if (!k->ubwc) {
++			struct drm_mode_map_dumb md;
++			memset(&md, 0, sizeof(md));
++			md.handle = f->handle;
++			rc = xioctl(k, k->fd, DRM_IOCTL_MODE_MAP_DUMB, &md);
++			if (rc != 0) {
++				SAY("error: map dumb rc=%d\n", rc);
++				return Q2KMS_SETUP;
++			}
++			int prot = k->map_rw ? PROT_READ | PROT_WRITE : PROT_READ;
++			void *map = k->sys->mmap(NULL, f->size, prot, MAP_SHARED, k->fd, (off_t)md.offset);
++			if (map == MAP_FAILED) {
++				SAY("error: mmap rc=%d\n", -errno);
++				return Q2KMS_SETUP;
++			}
++			f->map = map;
+ 		}
+-		f->map = map;
+ 
+ 		struct drm_mode_fb_cmd2 fb;
+ 		memset(&fb, 0, sizeof(fb));
+@@ -809,14 +839,26 @@ q2kms_create_fbs(struct q2kms *k)
+ 		fb.pixel_format = DRM_FORMAT_XRGB8888;
+ 		fb.handles[0] = f->handle;
+ 		fb.pitches[0] = f->pitch;
++		if (k->ubwc) {
++			fb.flags = DRM_MODE_FB_MODIFIERS;
++			fb.modifier[0] = DRM_FORMAT_MOD_QCOM_COMPRESSED;
++		}
+ 		rc = xioctl(k, k->fd, DRM_IOCTL_MODE_ADDFB2, &fb);
+ 		if (rc != 0) {
+-			SAY("error: addfb2 rc=%d\n", rc);
++			SAY("error: addfb2%s rc=%d\n", k->ubwc ? " (UBWC)" : "", rc);
+ 			return Q2KMS_SETUP;
+ 		}
+ 		f->fb_id = fb.fb_id;
+-		SAY("fb: id=%u %ux%u XRGB8888 pitch=%u size=%llu\n", f->fb_id, Q2KMS_MODE_W, Q2KMS_MODE_H, f->pitch,
+-		    (unsigned long long)f->size);
++		f->ubwc = k->ubwc;
++		if (k->ubwc) {
++			SAY("fb: id=%u %ux%u XRGB8888 UBWC (QCOM_COMPRESSED) pitch=%u meta=%llu pixels at %llu size=%llu of "
++			    "%llu\n",
++			    f->fb_id, Q2KMS_MODE_W, Q2KMS_MODE_H, f->pitch, (unsigned long long)ul.meta_size,
++			    (unsigned long long)ul.meta_size, (unsigned long long)ul.total, (unsigned long long)f->size);
++		} else {
++			SAY("fb: id=%u %ux%u XRGB8888 pitch=%u size=%llu\n", f->fb_id, Q2KMS_MODE_W, Q2KMS_MODE_H, f->pitch,
++			    (unsigned long long)f->size);
++		}
+ 	}
+ 	return Q2KMS_OK;
+ }
+@@ -859,6 +901,43 @@ q2kms_destroy_fbs(struct q2kms *k)
+ 	}
+ }
+ 
++enum q2kms_rc
++q2kms_test_fbs(struct q2kms *k, int *out_rc)
++{
++	*out_rc = 0;
++	if (k->fake) {
++		SAY("test: %d buffers would be shown (fake)\n", Q2KMS_NUM_FB);
++		return Q2KMS_OK;
++	}
++	bool was_master = k->master;
++	if (!was_master) {
++		int rc = xioctl(k, k->fd, DRM_IOCTL_SET_MASTER, NULL);
++		if (rc != 0) {
++			SAY("test: not master rc=%d\n", rc);
++			*out_rc = rc;
++			return Q2KMS_REFUSED;
++		}
++		k->master = true;
++	}
++	enum q2kms_rc ret = Q2KMS_OK;
++	for (int i = 0; i < Q2KMS_NUM_FB && ret == Q2KMS_OK; i++) {
++		struct q2kms_areq r;
++		build_plane(k, &r, k->fb[i].fb_id);
++		int rc = areq_commit(k, &r, DRM_MODE_ATOMIC_TEST_ONLY);
++		SAY("test: buffer %d fb=%u%s on the plane: TEST_ONLY rc=%d\n", i, k->fb[i].fb_id,
++		    k->fb[i].ubwc ? " (UBWC)" : "", rc);
++		if (rc != 0) {
++			*out_rc = rc;
++			ret = Q2KMS_SETUP;
++		}
++	}
++	if (!was_master) {
++		xioctl(k, k->fd, DRM_IOCTL_DROP_MASTER, NULL);
++		k->master = false;
++	}
++	return ret;
++}
++
+ enum q2kms_rc
+ q2kms_export(struct q2kms *k, int i, int *out_fd)
+ {
+@@ -1143,6 +1222,9 @@ fake_dump(struct q2kms *k)
+ 			return;
+ 		}
+ 		src = k->fb[k->shown].map;
++		if (src == NULL) {
++			return; // a UBWC buffer has no CPU mapping
++		}
+ 	}
+ 	uint32_t pitch = Q2KMS_MODE_W * 4;
+ 	FILE *out = fopen(k->fake_dump, "wb");
+@@ -1218,6 +1300,23 @@ q2kms_emergency_restore(struct q2kms *k, const char **out_what)
+ 	return rc;
+ }
+ 
++int
++q2kms_gpu_ubwc_params(struct q2kms *k, uint64_t *highest_bank_bit, uint64_t *swizzle, uint64_t *macrotile)
++{
++	*highest_bank_bit = *swizzle = *macrotile = 0;
++	if (k->fake || k->render_fd < 0) {
++		return -1;
++	}
++	int rc = get_param(k, k->render_fd, 0x10 /* MSM_PARAM_HIGHEST_BANK_BIT */, highest_bank_bit);
++	if (rc == 0) {
++		rc = get_param(k, k->render_fd, 0x12 /* MSM_PARAM_UBWC_SWIZZLE */, swizzle);
++	}
++	if (rc == 0) {
++		rc = get_param(k, k->render_fd, 0x13 /* MSM_PARAM_MACROTILE_MODE */, macrotile);
++	}
++	return rc;
++}
++
+ int
+ q2kms_gpu_faults(struct q2kms *k, uint64_t *out)
+ {
+diff --git a/src/xrt/compositor/main/comp_q2kms_drm.h b/src/xrt/compositor/main/comp_q2kms_drm.h
+index 74406fd9..f59ecbbb 100644
+--- a/src/xrt/compositor/main/comp_q2kms_drm.h
++++ b/src/xrt/compositor/main/comp_q2kms_drm.h
+@@ -11,7 +11,9 @@
+  *  - probe (read-only): the msm-kms card, one connected DSI connector whose preferred mode is
+  *    1920x3664@120, the CRTC driving it active in exactly that mode, a primary XRGB8888 plane that shows a
+  *    framebuffer (the console's), and the msm render node of an Adreno 650;
+- *  - two dumb buffers (display-allocated, linear XRGB8888) with framebuffers, exported as dma-bufs;
++ *  - two dumb buffers (display-allocated, linear XRGB8888) with framebuffers, exported as dma-bufs; or, when
++ *    asked (ubwc), the same buffers allocated at the UBWC size with UBWC-compressed XRGB8888 framebuffers
++ *    (DRM_FORMAT_MOD_QCOM_COMPRESSED), checked with a TEST_ONLY plane commit before anything is shown;
+  *  - SET_MASTER, a TEST_ONLY then a real plane-only commit that swaps one of them in (no modeset, no
+  *    connector or CRTC property, no backlight), plane-only flips, and the console's framebuffer put back at
+  *    the end (checked by readback), or the CRTC disabled if that fails.
+@@ -101,6 +103,7 @@ struct q2kms_fb
+ {
+ 	uint32_t handle, fb_id, pitch;
+ 	uint64_t size;
++	bool ubwc; //!< the framebuffer is UBWC-compressed (no CPU mapping: map is NULL)
+ 	int memfd; //!< fake mode only
+ 	uint8_t *map;
+ };
+@@ -135,6 +138,9 @@ struct q2kms
+ 
+ 	//! Map the buffers writable too (the alignment overlay draws into them); set before q2kms_create_fbs.
+ 	bool map_rw;
++	//! UBWC-compressed framebuffers (set before q2kms_create_fbs; not with map_rw): the dumb buffers at the UBWC size
++	//! (comp_q2kms_ubwc.h), unmapped, and ADDFB2 with DRM_FORMAT_MOD_QCOM_COMPRESSED.
++	bool ubwc;
+ 	//! Ask for a page-flip event on the takeover and every flip, and read its vblank timestamp.
+ 	bool events;
+ 	//! The last flip's vblank (CLOCK_MONOTONIC ns) and sequence, valid if have_vbl.
+@@ -170,6 +176,14 @@ q2kms_create_fbs(struct q2kms *k);
+ void
+ q2kms_destroy_fbs(struct q2kms *k);
+ 
++/*!
++ * Before the takeover: become master, check with a TEST_ONLY plane commit per buffer that the display would show it
++ * on the console's CRTC, drop master again. Q2KMS_OK, or the first refusal's code (nothing shown either way).
++ * In fake mode: Q2KMS_OK.
++ */
++enum q2kms_rc
++q2kms_test_fbs(struct q2kms *k, int *out_rc);
++
+ /*!
+  * Export buffer @p i as a dma-buf (read/write, close-on-exec). The caller owns the fd.
+  */
+@@ -220,6 +234,13 @@ q2kms_restore(struct q2kms *k);
+ int
+ q2kms_emergency_restore(struct q2kms *k, const char **out_what);
+ 
++/*!
++ * The GPU's UBWC parameters from the render node (read only: MSM_PARAM_HIGHEST_BANK_BIT, _UBWC_SWIZZLE,
++ * _MACROTILE_MODE), for the log. 0 or the ioctl's error; -1 in fake mode.
++ */
++int
++q2kms_gpu_ubwc_params(struct q2kms *k, uint64_t *highest_bank_bit, uint64_t *swizzle, uint64_t *macrotile);
++
+ /*!
+  * Current GPU fault count from the render node (MSM_PARAM_FAULTS); 0 in fake mode.
+  */
+diff --git a/src/xrt/compositor/main/comp_window_q2kms.c b/src/xrt/compositor/main/comp_window_q2kms.c
+index 93197c9a..2daa0803 100644
+--- a/src/xrt/compositor/main/comp_window_q2kms.c
++++ b/src/xrt/compositor/main/comp_window_q2kms.c
+@@ -48,6 +48,12 @@
+  *   OQVR_KMS_TRACE_DUMP=path    also write the per-frame timeline as CSV at the end (comp_q2kms_trace.h)
+  *   OQVR_KMS_UBWC=1             render straight into UBWC-compressed display buffers (no copy; see above); not with
+  *                            OQVR_KMS_ALIGN or OQVR_KMS_PANEL_MARKS, which draw into the buffers with the CPU (default 0)
++ *   OQVR_KMS_PANEL_VIEW=path    once per OQVR_KMS_PANEL_VIEW_MS (default 1000, 250..10000) a copy of the output image
++ *                            scaled down by OQVR_KMS_PANEL_VIEW_DIV (2, 4, 8 or 16; default 8) is written to path as
++ *                            a PPM (replaced each time, path.tmp then rename; only under /tmp/): the compositor's
++ *                            own rendered frame, as the panel shows it (pre-distorted, both eyes), never a camera
++ *                            image. One GPU blit and a 1/DIV^2-size read-back per image; a writer thread at normal
++ *                            priority writes the file
+  *   OQVR_KMS_NO_CLEAR=1         the render pass does not clear the target first (the distortion mesh writes
+  *                            every pixel; a frame without layers is cleared by a draw instead)
+  *   OQVR_KMS_PACE_FIT=1         each frame aims at the first vblank its measured time can make and wakes up that
+@@ -90,10 +96,13 @@
+ #include <errno.h>
+ #include <math.h>
+ #include <pthread.h>
++#include <sched.h>
+ #include <stdatomic.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include <unistd.h>
++#include <sys/resource.h>
++#include <sys/syscall.h>
+ 
+ 
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_enable, "OQVR_KMS_ENABLE", false)
+@@ -107,6 +116,9 @@ DEBUG_GET_ONCE_BOOL_OPTION(q2_align, "OQVR_KMS_ALIGN", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_zero_copy, "OQVR_KMS_ZERO_COPY", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_no_clear, "OQVR_KMS_NO_CLEAR", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_ubwc, "OQVR_KMS_UBWC", false)
++DEBUG_GET_ONCE_OPTION(q2kms_panel_view, "OQVR_KMS_PANEL_VIEW", NULL)
++DEBUG_GET_ONCE_NUM_OPTION(q2kms_panel_view_div, "OQVR_KMS_PANEL_VIEW_DIV", 8)
++DEBUG_GET_ONCE_NUM_OPTION(q2kms_panel_view_ms, "OQVR_KMS_PANEL_VIEW_MS", 1000)
+ DEBUG_GET_ONCE_OPTION(q2kms_trace_dump, "OQVR_KMS_TRACE_DUMP", NULL)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_pace_fit, "OQVR_KMS_PACE_FIT", false)
+ DEBUG_GET_ONCE_NUM_OPTION(q2kms_panel_marks, "OQVR_KMS_PANEL_MARKS", 0)
+@@ -169,6 +181,35 @@ struct q2kms_target
+ 	//! ... and those images are UBWC-compressed (OQVR_KMS_UBWC): zero_copy is set too.
+ 	bool ubwc;
+ 
++	//! The panel view (OQVR_KMS_PANEL_VIEW): a small copy of the output image, read back and written to a file.
++	struct
++	{
++		bool on;
++		char path[192];
++		int div;
++		uint32_t w, h;
++		int64_t period_ns, next_ns;
++		VkImage img;
++		VkDeviceMemory img_mem;
++		VkBuffer buf;
++		VkDeviceMemory buf_mem;
++		void *map;
++		VkFilter filter;
++		//! A blit is in the command buffer being submitted.
++		bool recorded;
++		int64_t recorded_ns;
++		pthread_t thread;
++		bool thread_running;
++		pthread_mutex_t mu;
++		pthread_cond_t cv;
++		//! Guarded by mu: the buffer holds an image the writer has not written yet; the writer is to stop.
++		bool pending, stop;
++		int64_t pending_ns;
++		uint64_t pending_frame;
++		_Atomic uint64_t written, failed;
++		uint64_t blits, skipped;
++	} pv;
++
+ 	VkCommandPool pool;
+ 	VkCommandBuffer cmd;
+ 	VkFence fence;
+@@ -243,6 +284,8 @@ struct q2kms_target
+ 
+ static void
+ panel_lines_setup(struct q2kms_target *t);
++static void
++pv_destroy(struct q2kms_target *t);
+ 
+ static inline struct q2kms_target *
+ q2kms_target(struct comp_target *ct)
+@@ -463,6 +506,7 @@ free_vulkan(struct q2kms_target *t)
+ 	struct vk_bundle *vk = &t->base.c->base.vk;
+ 
+ 	vk->vkDeviceWaitIdle(vk->device);
++	pv_destroy(t);
+ 	if (t->fence != VK_NULL_HANDLE) {
+ 		vk->vkDestroyFence(vk->device, t->fence, NULL);
+ 		t->fence = VK_NULL_HANDLE;
+@@ -774,6 +818,343 @@ import_image(struct q2kms_target *t, int i, int fd, VkImageUsageFlags usage, boo
+ 	return true;
+ }
+ 
++/*
++ *
++ * The panel view (OQVR_KMS_PANEL_VIEW): a small copy of the output image, to watch the output on a PC.
++ *
++ */
++
++//! The writer thread: waits for a read-back image, writes it as PPM to path.tmp and renames it to path.
++static void *
++pv_writer(void *arg)
++{
++	struct q2kms_target *t = arg;
++	// Normal priority on any CPU, whatever the thread that created it had.
++	cpu_set_t all;
++	CPU_ZERO(&all);
++	long n = sysconf(_SC_NPROCESSORS_CONF);
++	for (long c = 0; c < n && c < CPU_SETSIZE; c++) {
++		CPU_SET((int)c, &all);
++	}
++	sched_setaffinity(0, sizeof(all), &all);
++	setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
++
++	const char *rot = getenv("OQVR_PANEL_ROT"), *mir = getenv("OQVR_PANEL_MIRROR"), *swp = getenv("OQVR_PANEL_EYE_SWAP");
++	bool swap = swp != NULL && strcmp(swp, "1") == 0;
++	char tmp[sizeof(t->pv.path) + 8];
++	snprintf(tmp, sizeof(tmp), "%s.tmp", t->pv.path);
++	uint8_t *row = malloc((size_t)t->pv.w * 3);
++	bool said = false;
++	for (;;) {
++		pthread_mutex_lock(&t->pv.mu);
++		while (!t->pv.pending && !t->pv.stop) {
++			pthread_cond_wait(&t->pv.cv, &t->pv.mu);
++		}
++		bool stop = t->pv.stop;
++		int64_t when = t->pv.pending_ns;
++		uint64_t frame = t->pv.pending_frame;
++		pthread_mutex_unlock(&t->pv.mu);
++		if (stop) {
++			break;
++		}
++		// The read-back buffer is not written again until pending is cleared below.
++		bool ok = row != NULL;
++		FILE *f = ok ? fopen(tmp, "wb") : NULL;
++		ok = f != NULL;
++		if (ok) {
++			fprintf(f,
++			        "P6\n# q2kms panel view: the compositor's output image (the panel's %dx%d pixels as shown, "
++			        "pre-distorted), scaled 1/%d\n# frame=%llu t_s=%.3f ubwc=%d rot=%s mirror=%s eye_swap=%d "
++			        "right_eye_rows=%d-%d left_eye_rows=%d-%d\n%u %u\n255\n",
++			        Q2KMS_MODE_W, Q2KMS_MODE_H, t->pv.div, (unsigned long long)frame,
++			        t->takeover_ns ? (double)(when - t->takeover_ns) / 1e9 : 0.0, t->ubwc ? 1 : 0,
++			        rot ? rot : "left", mir ? mir : "none", swap ? 1 : 0, swap ? Q2KMS_MODE_H / 2 : 0,
++			        swap ? Q2KMS_MODE_H - 1 : Q2KMS_MODE_H / 2 - 1, swap ? 0 : Q2KMS_MODE_H / 2,
++			        swap ? Q2KMS_MODE_H / 2 - 1 : Q2KMS_MODE_H - 1, t->pv.w, t->pv.h);
++			const uint8_t *src = t->pv.map;
++			for (uint32_t y = 0; y < t->pv.h && ok; y++) {
++				const uint8_t *p = src + (size_t)y * t->pv.w * 4;
++				for (uint32_t x = 0; x < t->pv.w; x++) {
++					// B8G8R8A8 in memory: B, G, R, A.
++					row[x * 3 + 0] = p[x * 4 + 2];
++					row[x * 3 + 1] = p[x * 4 + 1];
++					row[x * 3 + 2] = p[x * 4 + 0];
++				}
++				ok = fwrite(row, 1, (size_t)t->pv.w * 3, f) == (size_t)t->pv.w * 3;
++			}
++			ok = (fclose(f) == 0) && ok;
++			ok = ok && rename(tmp, t->pv.path) == 0;
++		}
++		if (ok) {
++			atomic_fetch_add(&t->pv.written, 1);
++		} else {
++			atomic_fetch_add(&t->pv.failed, 1);
++			if (!said) {
++				SAY("panel view: writing %s failed (%s)\n", t->pv.path, strerror(errno));
++				said = true;
++			}
++		}
++		pthread_mutex_lock(&t->pv.mu);
++		t->pv.pending = false;
++		pthread_mutex_unlock(&t->pv.mu);
++	}
++	free(row);
++	return NULL;
++}
++
++//! After the target images exist: the small image, the host-visible read-back buffer and the writer thread.
++static void
++pv_setup(struct q2kms_target *t)
++{
++	struct vk_bundle *vk = &t->base.c->base.vk;
++	const char *path = debug_get_option_q2kms_panel_view();
++	t->pv.on = false;
++	if (path == NULL || path[0] == '\0') {
++		return;
++	}
++	int div = (int)debug_get_num_option_q2kms_panel_view_div();
++	int64_t ms = debug_get_num_option_q2kms_panel_view_ms();
++	if (strncmp(path, "/tmp/", 5) != 0 || strstr(path, "..") != NULL || strlen(path) >= sizeof(t->pv.path) - 1) {
++		SAY("panel view: off: the path must be a file under /tmp/ (%s)\n", path);
++		return;
++	}
++	if (div != 2 && div != 4 && div != 8 && div != 16) {
++		SAY("panel view: off: OQVR_KMS_PANEL_VIEW_DIV=%d is not 2, 4, 8 or 16\n", div);
++		return;
++	}
++	if (ms < 250 || ms > 10000) {
++		SAY("panel view: off: OQVR_KMS_PANEL_VIEW_MS=%lld is not 250..10000\n", (long long)ms);
++		return;
++	}
++	// The source's blit features: a linear zero-copy image is LINEAR, the others optimal or the UBWC modifier.
++	VkFormatProperties fpr;
++	vk->vkGetPhysicalDeviceFormatProperties(vk->physical_device, t->format, &fpr);
++	VkFormatFeatureFlags src = (t->zero_copy && !t->ubwc) ? fpr.linearTilingFeatures : fpr.optimalTilingFeatures;
++	if (!(src & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || !(fpr.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
++		SAY("panel view: off: format %d cannot be blitted (features 0x%x / 0x%x)\n", t->format, src,
++		    fpr.optimalTilingFeatures);
++		return;
++	}
++	t->pv.filter = (src & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
++	t->pv.div = div;
++	t->pv.w = Q2KMS_MODE_W / (uint32_t)div;
++	t->pv.h = Q2KMS_MODE_H / (uint32_t)div;
++	t->pv.period_ns = ms * 1000000LL;
++	snprintf(t->pv.path, sizeof(t->pv.path), "%s", path);
++
++	VkExtent2D ext = {t->pv.w, t->pv.h};
++	VkResult ret = vk_create_image_simple(vk, ext, t->format,
++	                                      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
++	                                      &t->pv.img_mem, &t->pv.img);
++	if (ret != VK_SUCCESS) {
++		SAY("panel view: off: the small image: %s\n", vk_str_result(ret));
++		return;
++	}
++	VkDeviceSize size = (VkDeviceSize)t->pv.w * t->pv.h * 4;
++	// Host-visible and coherent: the writer reads it after the fence with no flush or invalidate.
++	VkBufferCreateInfo bci = {
++	    .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++	    .size = size,
++	    .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++	    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++	};
++	ret = vk->vkCreateBuffer(vk->device, &bci, NULL, &t->pv.buf);
++	if (ret == VK_SUCCESS) {
++		VkMemoryRequirements req;
++		vk->vkGetBufferMemoryRequirements(vk->device, t->pv.buf, &req);
++		uint32_t mt = UINT32_MAX;
++		if (!vk_get_memory_type(vk, req.memoryTypeBits,
++		                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &mt)) {
++			ret = VK_ERROR_FEATURE_NOT_PRESENT;
++		} else {
++			VkMemoryAllocateInfo mai = {
++			    .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++			    .allocationSize = req.size,
++			    .memoryTypeIndex = mt,
++			};
++			ret = vk->vkAllocateMemory(vk->device, &mai, NULL, &t->pv.buf_mem);
++		}
++	}
++	if (ret == VK_SUCCESS) {
++		ret = vk->vkBindBufferMemory(vk->device, t->pv.buf, t->pv.buf_mem, 0);
++	}
++	if (ret == VK_SUCCESS) {
++		ret = vk->vkMapMemory(vk->device, t->pv.buf_mem, 0, VK_WHOLE_SIZE, 0, &t->pv.map);
++	}
++	if (ret != VK_SUCCESS) {
++		SAY("panel view: off: the read-back buffer: %s\n", vk_str_result(ret));
++		return; // freed in pv_destroy
++	}
++	pthread_mutex_init(&t->pv.mu, NULL);
++	pthread_cond_init(&t->pv.cv, NULL);
++	pthread_attr_t attr;
++	pthread_attr_init(&attr);
++	pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
++	pthread_attr_setschedpolicy(&attr, SCHED_OTHER);
++	struct sched_param sp = {.sched_priority = 0};
++	pthread_attr_setschedparam(&attr, &sp);
++	int rc = pthread_create(&t->pv.thread, &attr, pv_writer, t);
++	pthread_attr_destroy(&attr);
++	if (rc != 0) {
++		SAY("panel view: off: the writer thread did not start (%d)\n", rc);
++		pthread_cond_destroy(&t->pv.cv);
++		pthread_mutex_destroy(&t->pv.mu);
++		return;
++	}
++	t->pv.thread_running = true;
++	t->pv.on = true;
++	t->pv.next_ns = 0;
++	SAY("panel view: the output image scaled 1/%d (%ux%u, %s filter) every %lld ms to %s (PPM, %llu bytes; one GPU "
++	    "blit per image; the rendered frame, never a camera image)\n",
++	    div, t->pv.w, t->pv.h, t->pv.filter == VK_FILTER_LINEAR ? "linear" : "nearest", (long long)ms, t->pv.path,
++	    (unsigned long long)t->pv.w * t->pv.h * 3);
++}
++
++//! Recording the frame's command buffer: the blit and read-back when one is due and the writer is idle.
++static void
++pv_record(struct q2kms_target *t, int i, VkImageLayout src_layout, bool need_barrier)
++{
++	t->pv.recorded = false;
++	if (!t->pv.on) {
++		return;
++	}
++	int64_t now = os_monotonic_get_ns();
++	if (now < t->pv.next_ns) {
++		return;
++	}
++	pthread_mutex_lock(&t->pv.mu);
++	bool busy = t->pv.pending;
++	pthread_mutex_unlock(&t->pv.mu);
++	if (busy) {
++		t->pv.skipped++;
++		return;
++	}
++	t->pv.next_ns = (t->pv.next_ns == 0 || now - t->pv.next_ns > t->pv.period_ns) ? now + t->pv.period_ns
++	                                                                             : t->pv.next_ns + t->pv.period_ns;
++	struct vk_bundle *vk = &t->base.c->base.vk;
++	VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++	VkImageMemoryBarrier b[2] = {
++	    {
++	        // The rendered image: the pass's writes visible to the blit (the copy path's own barrier did this).
++	        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++	        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
++	        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
++	        .oldLayout = src_layout,
++	        .newLayout = src_layout,
++	        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++	        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++	        .image = t->images[i].handle,
++	        .subresourceRange = range,
++	    },
++	    {
++	        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++	        .srcAccessMask = 0,
++	        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++	        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++	        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++	        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++	        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++	        .image = t->pv.img,
++	        .subresourceRange = range,
++	    },
++	};
++	vk->vkCmdPipelineBarrier(t->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++	                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, need_barrier ? 2 : 1,
++	                         need_barrier ? &b[0] : &b[1]);
++	VkImageBlit blit = {
++	    .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
++	    .srcOffsets = {{0, 0, 0}, {Q2KMS_MODE_W, Q2KMS_MODE_H, 1}},
++	    .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
++	    .dstOffsets = {{0, 0, 0}, {(int32_t)t->pv.w, (int32_t)t->pv.h, 1}},
++	};
++	vk->vkCmdBlitImage(t->cmd, t->images[i].handle, src_layout, t->pv.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
++	                   &blit, t->pv.filter);
++	VkImageMemoryBarrier to_src = b[1];
++	to_src.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++	to_src.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++	to_src.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++	to_src.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++	vk->vkCmdPipelineBarrier(t->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0,
++	                         NULL, 1, &to_src);
++	VkBufferImageCopy cp = {
++	    .bufferRowLength = t->pv.w,
++	    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
++	    .imageExtent = {t->pv.w, t->pv.h, 1},
++	};
++	vk->vkCmdCopyImageToBuffer(t->cmd, t->pv.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->pv.buf, 1, &cp);
++	VkBufferMemoryBarrier host = {
++	    .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
++	    .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++	    .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
++	    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++	    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++	    .buffer = t->pv.buf,
++	    .size = VK_WHOLE_SIZE,
++	};
++	vk->vkCmdPipelineBarrier(t->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &host,
++	                         0, NULL);
++	t->pv.recorded = true;
++	t->pv.recorded_ns = now;
++	t->pv.blits++;
++}
++
++//! After the frame's fence: hand a recorded read-back to the writer (no copy on this thread).
++static void
++pv_after_fence(struct q2kms_target *t)
++{
++	if (!t->pv.recorded) {
++		return;
++	}
++	t->pv.recorded = false;
++	pthread_mutex_lock(&t->pv.mu);
++	t->pv.pending = true;
++	t->pv.pending_ns = t->pv.recorded_ns;
++	t->pv.pending_frame = t->presents;
++	pthread_cond_signal(&t->pv.cv);
++	pthread_mutex_unlock(&t->pv.mu);
++}
++
++//! Stop the writer (it finishes the image it is writing) and free the read-back objects. Vulkan must be idle.
++static void
++pv_destroy(struct q2kms_target *t)
++{
++	struct vk_bundle *vk = &t->base.c->base.vk;
++	if (t->pv.thread_running) {
++		pthread_mutex_lock(&t->pv.mu);
++		t->pv.stop = true;
++		pthread_cond_signal(&t->pv.cv);
++		pthread_mutex_unlock(&t->pv.mu);
++		pthread_join(t->pv.thread, NULL);
++		t->pv.thread_running = false;
++		pthread_cond_destroy(&t->pv.cv);
++		pthread_mutex_destroy(&t->pv.mu);
++		SAY("panel view: %llu images written to %s (%ux%u), %llu failed, %llu skipped while the writer was busy\n",
++		    (unsigned long long)atomic_load(&t->pv.written), t->pv.path, t->pv.w, t->pv.h,
++		    (unsigned long long)atomic_load(&t->pv.failed), (unsigned long long)t->pv.skipped);
++	}
++	t->pv.on = false;
++	if (t->pv.map != NULL) {
++		vk->vkUnmapMemory(vk->device, t->pv.buf_mem);
++		t->pv.map = NULL;
++	}
++	if (t->pv.buf != VK_NULL_HANDLE) {
++		vk->vkDestroyBuffer(vk->device, t->pv.buf, NULL);
++		t->pv.buf = VK_NULL_HANDLE;
++	}
++	if (t->pv.buf_mem != VK_NULL_HANDLE) {
++		vk->vkFreeMemory(vk->device, t->pv.buf_mem, NULL);
++		t->pv.buf_mem = VK_NULL_HANDLE;
++	}
++	if (t->pv.img != VK_NULL_HANDLE) {
++		vk->vkDestroyImage(vk->device, t->pv.img, NULL);
++		t->pv.img = VK_NULL_HANDLE;
++	}
++	if (t->pv.img_mem != VK_NULL_HANDLE) {
++		vk->vkFreeMemory(vk->device, t->pv.img_mem, NULL);
++		t->pv.img_mem = VK_NULL_HANDLE;
++	}
++}
++
+ static void
+ drop_images(struct q2kms_target *t)
+ {
+@@ -821,7 +1202,9 @@ target_create_images(struct comp_target *ct,
+ 	VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+ 
+ 	t->kms.map_rw = t->align || t->panel_marks;
+-	const VkImageUsageFlags rusage = create_info->image_usage;
++	// The panel view blits from the target images: they need transfer-source usage on every path.
++	const bool pv_wanted = debug_get_option_q2kms_panel_view() != NULL;
++	const VkImageUsageFlags rusage = create_info->image_usage | (pv_wanted ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
+ 
+ 	// UBWC: the display's buffers at the compressed size, its TEST_ONLY check, then the GPU's import; any step
+ 	// that does not fit puts the linear buffers back (before anything was shown).
+@@ -958,6 +1341,7 @@ target_create_images(struct comp_target *ct,
+ 		}
+ 	}
+ 
++	pv_setup(t);
+ 	if (t->ubwc) {
+ 		SAY("sample lines: off (the compressed buffers have no CPU mapping)\n");
+ 	}
+@@ -1042,6 +1426,8 @@ record_copy(struct q2kms_target *t, int i)
+ 	}
+ 
+ 	if (t->zero_copy) {
++		// The panel view's blit reads the image first (GENERAL is a valid source layout).
++		pv_record(t, i, VK_IMAGE_LAYOUT_GENERAL, true);
+ 		// The renderer's pass (earlier on this queue) wrote the display buffer itself and left it in GENERAL:
+ 		// make the writes available and release the image to the display. The fence on this submit marks the
+ 		// end of the pass.
+@@ -1108,6 +1494,8 @@ record_copy(struct q2kms_target *t, int i)
+ 	if (t->qpool != VK_NULL_HANDLE) {
+ 		vk->vkCmdWriteTimestamp(t->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, t->qpool, 1);
+ 	}
++	// The panel view's blit after the copy (outside its timestamps); the barrier above made the image readable.
++	pv_record(t, i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
+ 
+ 	// Release to the external owner (the display).
+ 	VkBufferMemoryBarrier rel = {
+@@ -1446,6 +1834,7 @@ target_present(struct comp_target *ct,
+ 	q2kms_trace_mark(&t->trace, fid, Q2KMS_TP_FENCE, fence_done_ns);
+ 	clock_fit_add(t, fence_done_ns);
+ 	t->left_idle = t->fence_idle;
++	pv_after_fence(t);
+ 	double fence_ms = ms_since(t0);
+ 	double copy_gpu_ms = read_copy_gpu_ms(t);
+ 
+-- 
+2.53.0
+

@@ -1,0 +1,392 @@
+From 7bb7ad9ac473f193c5e70adbaaeec3a11b45700b Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:33:00 +1100
+Subject: [PATCH 07/24] c/main, c/multi: follow the wearer's presence; STAGE
+ bounds
+
+A head device with XRT_INPUT_GENERIC_HEAD_DETECT tells the multi
+compositor whether it is worn. While it is not, every client is shown as
+neither visible nor focused: sessions go to SYNCHRONIZED, nothing is
+composited and the panel shows the empty frame. On the face again each
+client gets back the state it was given.
+
+OQVR_STAGE_BOUNDARY_M gives the STAGE space bounds: the square inside a circle
+of that radius around the STAGE origin. 0, the default, keeps
+XR_SPACE_BOUNDS_UNAVAILABLE as before.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ src/xrt/compositor/main/comp_compositor.c     |  34 ++++++
+ src/xrt/compositor/main/comp_stage_bounds.h   |  48 ++++++++
+ .../compositor/multi/comp_multi_compositor.c  |  12 ++
+ .../compositor/multi/comp_multi_interface.h   |  11 ++
+ src/xrt/compositor/multi/comp_multi_private.h |  14 +++
+ src/xrt/compositor/multi/comp_multi_system.c  | 103 +++++++++++++++---
+ 6 files changed, 207 insertions(+), 15 deletions(-)
+ create mode 100644 src/xrt/compositor/main/comp_stage_bounds.h
+
+diff --git a/src/xrt/compositor/main/comp_compositor.c b/src/xrt/compositor/main/comp_compositor.c
+index edd27203..eb08ed71 100644
+--- a/src/xrt/compositor/main/comp_compositor.c
++++ b/src/xrt/compositor/main/comp_compositor.c
+@@ -56,6 +56,7 @@
+ #include "util/u_misc.h"
+ #include "util/u_time.h"
+ #include "util/u_debug.h"
++#include "util/u_logging.h"
+ #include "util/u_pacing.h"
+ #include "util/u_handles.h"
+ #include "util/u_trace_marker.h"
+@@ -66,6 +67,7 @@
+ #include "util/comp_vulkan.h"
+ #include "main/comp_compositor.h"
+ #include "main/comp_frame.h"
++#include "main/comp_stage_bounds.h"
+ 
+ #ifdef XRT_FEATURE_WINDOW_PEEK
+ #include "main/comp_window_peek.h"
+@@ -93,6 +95,11 @@
+ #define WINDOW_TITLE "Monado"
+ 
+ DEBUG_GET_ONCE_BOOL_OPTION(disable_deferred, "XRT_COMPOSITOR_DISABLE_DEFERRED", false)
++/*
++ * The stationary boundary's radius in metres around the STAGE origin (comp_stage_bounds.h): STAGE bounds = the
++ * inscribed square. 0 (default) = no bounds (XR_SPACE_BOUNDS_UNAVAILABLE), as upstream.
++ */
++DEBUG_GET_ONCE_FLOAT_OPTION(q2_boundary_m, "OQVR_STAGE_BOUNDARY_M", 0.0f)
+ 
+ 
+ /*
+@@ -1105,6 +1112,23 @@ compositor_get_view_config(struct xrt_compositor_native *xcn,
+ 	return XRT_ERROR_UNSUPPORTED_VIEW_TYPE;
+ }
+ 
++static xrt_result_t
++compositor_get_reference_bounds_rect(struct xrt_compositor *xc,
++                                     enum xrt_reference_space_type reference_space_type,
++                                     struct xrt_vec2 *bounds)
++{
++	float w = 0.0f, d = 0.0f;
++	if (reference_space_type != XRT_SPACE_REFERENCE_TYPE_STAGE ||
++	    !comp_stage_bounds_from_radius(debug_get_float_option_q2_boundary_m(), &w, &d)) {
++		bounds->x = 0.0f;
++		bounds->y = 0.0f;
++		return XRT_SPACE_BOUNDS_UNAVAILABLE;
++	}
++	bounds->x = w;
++	bounds->y = d;
++	return XRT_SUCCESS;
++}
++
+ xrt_result_t
+ comp_main_create_system_compositor(struct xrt_device *xdev,
+                                    const struct comp_target_factory *ctf,
+@@ -1125,6 +1149,7 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
+ 	iface->layer_commit = compositor_layer_commit;
+ 	iface->get_display_refresh_rate = compositor_get_display_refresh_rate;
+ 	iface->request_display_refresh_rate = compositor_request_display_refresh_rate;
++	iface->get_reference_bounds_rect = compositor_get_reference_bounds_rect;
+ 	iface->destroy = compositor_destroy;
+ 	c->frame.waited.id = -1;
+ 	c->frame.rendering.id = -1;
+@@ -1342,6 +1367,15 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
+ 	xret = comp_multi_create_system_compositor(&c->base.base, upaf, compositor_get_view_config, sys_info,
+ 	                                           !c->deferred_surface, out_xsysc);
+ 	if (xret == XRT_SUCCESS) {
++		// A head that knows whether it is worn: off the face no session is visible (comp_multi_interface.h).
++		if (xdev->supported.presence) {
++			comp_multi_set_presence_device(*out_xsysc, xdev);
++		}
++		float w = 0.0f, d = 0.0f;
++		if (comp_stage_bounds_from_radius(debug_get_float_option_q2_boundary_m(), &w, &d)) {
++			U_LOG_I("STAGE bounds: %.2f x %.2f m (boundary radius %.2f m, OQVR_STAGE_BOUNDARY_M; not drawn)", w, d,
++			        debug_get_float_option_q2_boundary_m());
++		}
+ 		return xret;
+ 	}
+ 
+diff --git a/src/xrt/compositor/main/comp_stage_bounds.h b/src/xrt/compositor/main/comp_stage_bounds.h
+new file mode 100644
+index 00000000..47e8c8d9
+--- /dev/null
++++ b/src/xrt/compositor/main/comp_stage_bounds.h
+@@ -0,0 +1,48 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  The stationary boundary as STAGE bounds: a circle of a configured radius around the STAGE origin.
++ *
++ * xrGetReferenceSpaceBoundsRect reports an axis-aligned rectangle centred on the STAGE origin that lies inside
++ * the play area; for a circle of radius r the largest one is the inscribed square, side r * sqrt(2). Nothing is
++ * drawn and no passthrough is shown: an application that asks gets the square, the wearer sees no boundary.
++ *
++ * Pure C, header only, so a host test can include it.
++ *
++ * @ingroup comp_main
++ */
++
++#pragma once
++
++#include <math.h>
++#include <stdbool.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define COMP_STAGE_BOUNDS_MAX_RADIUS_M 5.0f
++
++/*!
++ * The STAGE bounds for a boundary of @p radius_m: true with the square's width and depth (metres), false when
++ * there are none (radius 0 or not finite, or above the maximum: then the caller reports the bounds as
++ * unavailable).
++ */
++static inline bool
++comp_stage_bounds_from_radius(float radius_m, float *out_width_m, float *out_depth_m)
++{
++	if (!isfinite(radius_m) || radius_m <= 0.0f || radius_m > COMP_STAGE_BOUNDS_MAX_RADIUS_M) {
++		*out_width_m = 0.0f;
++		*out_depth_m = 0.0f;
++		return false;
++	}
++	float side = radius_m * 1.41421356f;
++	*out_width_m = side;
++	*out_depth_m = side;
++	return true;
++}
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/compositor/multi/comp_multi_compositor.c b/src/xrt/compositor/multi/comp_multi_compositor.c
+index b542b606..f4671381 100644
+--- a/src/xrt/compositor/multi/comp_multi_compositor.c
++++ b/src/xrt/compositor/multi/comp_multi_compositor.c
+@@ -853,6 +853,17 @@ multi_compositor_get_display_refresh_rate(struct xrt_compositor *xc, float *out_
+ 	return xrt_comp_get_display_refresh_rate(&mc->msc->xcn->base, out_display_refresh_rate_hz);
+ }
+ 
++static xrt_result_t
++multi_compositor_get_reference_bounds_rect(struct xrt_compositor *xc,
++                                           enum xrt_reference_space_type reference_space_type,
++                                           struct xrt_vec2 *bounds)
++{
++	struct multi_compositor *mc = multi_compositor(xc);
++
++	// The bounds belong to the system, not to the client: ask the native compositor.
++	return xrt_comp_get_reference_bounds_rect(&mc->msc->xcn->base, reference_space_type, bounds);
++}
++
+ static xrt_result_t
+ multi_compositor_request_display_refresh_rate(struct xrt_compositor *xc, float display_refresh_rate_hz)
+ {
+@@ -1007,6 +1018,7 @@ multi_compositor_create(struct multi_system_compositor *msc,
+ 	mc->base.base.set_thread_hint = multi_compositor_set_thread_hint;
+ 	mc->base.base.get_display_refresh_rate = multi_compositor_get_display_refresh_rate;
+ 	mc->base.base.request_display_refresh_rate = multi_compositor_request_display_refresh_rate;
++	mc->base.base.get_reference_bounds_rect = multi_compositor_get_reference_bounds_rect;
+ 	mc->msc = msc;
+ 	mc->xses = xses;
+ 	mc->xsi = *xsi;
+diff --git a/src/xrt/compositor/multi/comp_multi_interface.h b/src/xrt/compositor/multi/comp_multi_interface.h
+index 376ad084..b71116e7 100644
+--- a/src/xrt/compositor/multi/comp_multi_interface.h
++++ b/src/xrt/compositor/multi/comp_multi_interface.h
+@@ -45,6 +45,17 @@ comp_multi_create_system_compositor(struct xrt_compositor_native *xcn,
+                                     bool do_warm_start,
+                                     struct xrt_system_compositor **out_xsysc);
+ 
++/*!
++ * Follow the wearer's presence: once per frame the main loop reads @p xdev's XRT_INPUT_GENERIC_HEAD_DETECT
++ * (xrt_device_update_inputs), and while it is false every client is shown as neither visible nor focused (its
++ * session goes to SYNCHRONIZED, its layers are not composited, the panel shows the empty frame); on true again
++ * each client gets the state it was given. NULL stops following. Call before any client exists.
++ *
++ * @public @memberof multi_system_compositor
++ */
++void
++comp_multi_set_presence_device(struct xrt_system_compositor *xsc, struct xrt_device *xdev);
++
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/src/xrt/compositor/multi/comp_multi_private.h b/src/xrt/compositor/multi/comp_multi_private.h
+index af631826..429b3228 100644
+--- a/src/xrt/compositor/multi/comp_multi_private.h
++++ b/src/xrt/compositor/multi/comp_multi_private.h
+@@ -123,9 +123,14 @@ struct multi_compositor
+ 
+ 	struct
+ 	{
++		//! What the client is shown as: the wanted state, both false while the wearer is absent.
+ 		bool visible;
+ 		bool focused;
+ 
++		//! What the system compositor was asked to show the client as (set_state).
++		bool want_visible;
++		bool want_focused;
++
+ 		int64_t z_order;
+ 
+ 		bool session_active;
+@@ -376,6 +381,15 @@ struct multi_system_compositor
+ 	//! List of active clients.
+ 	struct multi_compositor *clients[MULTI_MAX_CLIENTS];
+ 
++	/*!
++	 * The head device whose XRT_INPUT_GENERIC_HEAD_DETECT says whether the wearer is present, or NULL
++	 * (comp_multi_set_presence_device). While absent no client is visible or focused.
++	 */
++	struct xrt_device *presence_xdev;
++
++	//! The wearer is absent (main loop thread writes, under list_and_timing_lock).
++	bool user_absent;
++
+ 	//! Chroma key parameters in HSV space
+ 	struct xrt_layer_chroma_key_data chroma_key;
+ };
+diff --git a/src/xrt/compositor/multi/comp_multi_system.c b/src/xrt/compositor/multi/comp_multi_system.c
+index 0eb8db14..cc80ca15 100644
+--- a/src/xrt/compositor/multi/comp_multi_system.c
++++ b/src/xrt/compositor/multi/comp_multi_system.c
+@@ -12,6 +12,7 @@
+ 
+ #include "xrt/xrt_config_os.h"
+ #include "xrt/xrt_defines.h"
++#include "xrt/xrt_device.h"
+ #include "xrt/xrt_results.h"
+ #include "xrt/xrt_session.h"
+ 
+@@ -523,6 +524,74 @@ update_session_state_locked(struct multi_system_compositor *msc)
+ 	}
+ }
+ 
++/*!
++ * Apply the wanted state of @p mc, masked by the wearer's presence; push a state change event if what the client
++ * is shown as changes. Needs list_and_timing_lock.
++ */
++static xrt_result_t
++apply_state_locked(struct multi_system_compositor *msc, struct multi_compositor *mc, int64_t timestamp_ns)
++{
++	bool visible = mc->state.want_visible && !msc->user_absent;
++	bool focused = mc->state.want_focused && !msc->user_absent;
++
++	if (mc->state.visible == visible && mc->state.focused == focused) {
++		return XRT_SUCCESS;
++	}
++	mc->state.visible = visible;
++	mc->state.focused = focused;
++
++	union xrt_session_event xse = XRT_STRUCT_INIT;
++	xse.type = XRT_SESSION_EVENT_STATE_CHANGE;
++	xse.state.visible = visible;
++	xse.state.focused = focused;
++	xse.state.timestamp_ns = timestamp_ns;
++
++	return multi_compositor_push_event(mc, &xse);
++}
++
++//! The head device's presence input; true (present) when it has none.
++static bool
++read_presence(struct xrt_device *xdev)
++{
++	if (xrt_device_update_inputs(xdev) != XRT_SUCCESS) {
++		return true;
++	}
++	for (uint32_t i = 0; i < xdev->input_count; i++) {
++		if (xdev->inputs[i].name == XRT_INPUT_GENERIC_HEAD_DETECT) {
++			return xdev->inputs[i].value.boolean;
++		}
++	}
++	return true;
++}
++
++//! Once per frame on the main loop thread: follow the wearer's presence.
++static void
++update_presence(struct multi_system_compositor *msc)
++{
++	struct xrt_device *xdev = __atomic_load_n(&msc->presence_xdev, __ATOMIC_ACQUIRE);
++	if (xdev == NULL) {
++		return;
++	}
++	bool absent = !read_presence(xdev);
++	if (absent == msc->user_absent) {
++		return;
++	}
++
++	int64_t now_ns = os_monotonic_get_ns();
++	os_mutex_lock(&msc->list_and_timing_lock);
++	msc->user_absent = absent;
++	for (size_t k = 0; k < ARRAY_SIZE(msc->clients); k++) {
++		struct multi_compositor *mc = msc->clients[k];
++		if (mc != NULL) {
++			apply_state_locked(msc, mc, now_ns);
++		}
++	}
++	os_mutex_unlock(&msc->list_and_timing_lock);
++
++	U_LOG_I("Wearer %s: sessions %s.", absent ? "absent" : "present",
++	        absent ? "not visible, no client layers composited" : "shown as asked again");
++}
++
+ static int
+ multi_main_loop(struct multi_system_compositor *msc)
+ {
+@@ -584,6 +653,9 @@ multi_main_loop(struct multi_system_compositor *msc)
+ 		// Now we know the diff, broadcast to pacers.
+ 		broadcast_timings_to_pacers(msc, predicted_display_time_ns, predicted_display_period_ns, diff_ns);
+ 
++		// Off the face: no client is visible (before the layers are taken).
++		update_presence(msc);
++
+ 		xrt_comp_begin_frame(xc, frame_id);
+ 
+ 		// Make sure that the clients doesn't go away while we transfer layers.
+@@ -643,23 +715,14 @@ system_compositor_set_state(
+ {
+ 	struct multi_system_compositor *msc = multi_system_compositor(xsc);
+ 	struct multi_compositor *mc = multi_compositor(xc);
+-	(void)msc;
+ 
+-	//! @todo Locking?
+-	if (mc->state.visible != visible || mc->state.focused != focused) {
+-		mc->state.visible = visible;
+-		mc->state.focused = focused;
+-
+-		union xrt_session_event xse = XRT_STRUCT_INIT;
+-		xse.type = XRT_SESSION_EVENT_STATE_CHANGE;
+-		xse.state.visible = visible;
+-		xse.state.focused = focused;
+-		xse.state.timestamp_ns = timestamp_ns;
+-
+-		return multi_compositor_push_event(mc, &xse);
+-	}
++	os_mutex_lock(&msc->list_and_timing_lock);
++	mc->state.want_visible = visible;
++	mc->state.want_focused = focused;
++	xrt_result_t xret = apply_state_locked(msc, mc, timestamp_ns);
++	os_mutex_unlock(&msc->list_and_timing_lock);
+ 
+-	return XRT_SUCCESS;
++	return xret;
+ }
+ 
+ static xrt_result_t
+@@ -892,3 +955,13 @@ comp_multi_create_system_compositor(struct xrt_compositor_native *xcn,
+ 
+ 	return XRT_SUCCESS;
+ }
++
++void
++comp_multi_set_presence_device(struct xrt_system_compositor *xsc, struct xrt_device *xdev)
++{
++	struct multi_system_compositor *msc = multi_system_compositor(xsc);
++	__atomic_store_n(&msc->presence_xdev, xdev, __ATOMIC_RELEASE);
++	if (xdev != NULL) {
++		U_LOG_I("Following the wearer's presence from '%s' (off the face: no session visible).", xdev->str);
++	}
++}
+-- 
+2.53.0
+

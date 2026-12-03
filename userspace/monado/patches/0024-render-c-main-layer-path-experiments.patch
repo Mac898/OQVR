@@ -1,0 +1,4350 @@
+From 826342e54a4e519403799bd49de0f6c686211a2d Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:33:02 +1100
+Subject: [PATCH 24/24] render, c/main: layer path experiments
+
+Experiments, all off by default, for comparing the cost of composing
+several layers on a mobile GPU:
+- OQVR_COMP_DIRECT_LAYERS: the distortion mesh samples every layer.
+- OQVR_COMP_LAYER_MESH: one distortion mesh draw per layer,
+  blended into the target, with quad mip levels
+  (OQVR_COMP_QUAD_MIPS), projection layer coverage masks
+  (OQVR_COMP_LAYER_MASK), one render pass per view
+  (OQVR_COMP_PASS_PER_VIEW) and per-layer GPU times
+  (OQVR_COMP_LAYER_TIMES).
+- OQVR_COMP_LAYER_SKIP drops layers nobody can see.
+- OQVR_COMP_NO_FAST_PATH sends one projection layer through the
+  layer paths.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ src/xrt/auxiliary/render/render_gfx.c         | 1076 ++++++++++++++++-
+ src/xrt/auxiliary/render/render_interface.h   |  375 ++++++
+ src/xrt/auxiliary/render/render_resources.c   |  242 +++-
+ .../auxiliary/render/shaders/CMakeLists.txt   |   10 +-
+ .../auxiliary/render/shaders/layer_mask.comp  |   67 +
+ .../auxiliary/render/shaders/mesh_layer.frag  |   48 +
+ .../render/shaders/mesh_layer.inc.glsl        |   29 +
+ .../auxiliary/render/shaders/mesh_layer.vert  |   55 +
+ .../render/shaders/mesh_layer_masked.vert     |  104 ++
+ .../render/shaders/mesh_layer_quad.frag       |   56 +
+ .../render/shaders/mesh_layer_quad.vert       |   89 ++
+ .../auxiliary/render/shaders/mesh_layers.frag |  241 ++++
+ .../render/shaders/mesh_layers.inc.glsl       |   42 +
+ .../auxiliary/render/shaders/mesh_layers.vert |   43 +
+ .../auxiliary/render/shaders/render_shaders.c |   24 +
+ .../render/shaders/render_shaders_interface.h |    9 +
+ src/xrt/auxiliary/vk/vk_bundle_init.c         |    8 +
+ src/xrt/auxiliary/vk/vk_helpers.h             |    8 +
+ src/xrt/compositor/main/comp_compositor.c     |  114 ++
+ src/xrt/compositor/main/comp_compositor.h     |    3 +
+ src/xrt/compositor/main/comp_renderer.c       |   71 +-
+ src/xrt/compositor/util/comp_base.h           |    6 +
+ src/xrt/compositor/util/comp_render.h         |   33 +
+ src/xrt/compositor/util/comp_render_gfx.c     |  792 +++++++++++-
+ src/xrt/compositor/util/comp_swapchain.c      |   17 +
+ src/xrt/compositor/util/comp_swapchain.h      |    7 +
+ src/xrt/compositor/util/comp_vulkan.c         |    2 +
+ 27 files changed, 3552 insertions(+), 19 deletions(-)
+ create mode 100644 src/xrt/auxiliary/render/shaders/layer_mask.comp
+ create mode 100644 src/xrt/auxiliary/render/shaders/mesh_layer.frag
+ create mode 100644 src/xrt/auxiliary/render/shaders/mesh_layer.inc.glsl
+ create mode 100644 src/xrt/auxiliary/render/shaders/mesh_layer.vert
+ create mode 100644 src/xrt/auxiliary/render/shaders/mesh_layer_masked.vert
+ create mode 100644 src/xrt/auxiliary/render/shaders/mesh_layer_quad.frag
+ create mode 100644 src/xrt/auxiliary/render/shaders/mesh_layer_quad.vert
+ create mode 100644 src/xrt/auxiliary/render/shaders/mesh_layers.frag
+ create mode 100644 src/xrt/auxiliary/render/shaders/mesh_layers.inc.glsl
+ create mode 100644 src/xrt/auxiliary/render/shaders/mesh_layers.vert
+
+diff --git a/src/xrt/auxiliary/render/render_gfx.c b/src/xrt/auxiliary/render/render_gfx.c
+index 3d177ef8..128d9ba0 100644
+--- a/src/xrt/auxiliary/render/render_gfx.c
++++ b/src/xrt/auxiliary/render/render_gfx.c
+@@ -9,6 +9,7 @@
+  */
+ 
+ #include "vk/vk_mini_helpers.h"
++#include "util/u_logging.h"
+ 
+ #include "render/render_interface.h"
+ 
+@@ -515,6 +516,14 @@ create_layer_pipeline(struct vk_bundle *vk,
+ struct mesh_params
+ {
+ 	uint32_t do_timewarp;
++
++	//! Fragment shader constants 1 to 3 (the layer mesh path's shaders).
++	uint32_t unpremultiplied;
++	uint32_t scale_bias;
++	uint32_t opaque;
++
++	//! Per colour channel blending with the second fragment output (the layer mesh path).
++	bool dual_source_blend;
+ };
+ 
+ XRT_CHECK_RESULT static VkResult
+@@ -564,6 +573,17 @@ create_mesh_pipeline(struct vk_bundle *vk,
+ 	    .colorWriteMask = 0xf,
+ 	};
+ 
++	if (params->dual_source_blend) {
++		// Premultiplied colour in output 0, the blend factor per channel in output 1.
++		blend_attachment_state.blendEnable = VK_TRUE;
++		blend_attachment_state.colorBlendOp = VK_BLEND_OP_ADD;
++		blend_attachment_state.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
++		blend_attachment_state.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
++		blend_attachment_state.alphaBlendOp = VK_BLEND_OP_ADD;
++		blend_attachment_state.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
++		blend_attachment_state.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
++	}
++
+ 	VkPipelineColorBlendStateCreateInfo color_blend_state = {
+ 	    .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+ 	    .attachmentCount = 1,
+@@ -644,8 +664,20 @@ create_mesh_pipeline(struct vk_bundle *vk,
+ 	VkSpecializationMapEntry vert_entries[] = {
+ 	    ENTRY(0, do_timewarp),
+ 	};
++	VkSpecializationMapEntry frag_entries[] = {
++	    ENTRY(1, unpremultiplied),
++	    ENTRY(2, scale_bias),
++	    ENTRY(3, opaque),
++	};
+ #undef ENTRY
+ 
++	VkSpecializationInfo frag_specialization_info = {
++	    .mapEntryCount = ARRAY_SIZE(frag_entries),
++	    .pMapEntries = frag_entries,
++	    .dataSize = sizeof(*params),
++	    .pData = params,
++	};
++
+ 	VkSpecializationInfo vert_specialization_info = {
+ 	    .mapEntryCount = ARRAY_SIZE(vert_entries),
+ 	    .pMapEntries = vert_entries,
+@@ -665,6 +697,7 @@ create_mesh_pipeline(struct vk_bundle *vk,
+ 	        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+ 	        .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+ 	        .module = mesh_frag,
++	        .pSpecializationInfo = &frag_specialization_info,
+ 	        .pName = "main",
+ 	    },
+ 	};
+@@ -703,6 +736,55 @@ create_mesh_pipeline(struct vk_bundle *vk,
+ }
+ 
+ 
++/*!
++ * One pipeline of the layer mesh path, for the @ref render_gfx_mesh_layer_flags @p flags.
++ */
++XRT_CHECK_RESULT static VkResult
++create_mesh_layer_pipeline(struct render_gfx_render_pass *rgrp, uint32_t flags)
++{
++	struct render_resources *r = rgrp->r;
++	struct vk_bundle *vk = r->vk;
++	VkResult ret;
++
++	bool quad = (flags & RENDER_GFX_MESH_LAYER_QUAD) != 0;
++	bool masked = (flags & RENDER_GFX_MESH_LAYER_MASKED) != 0;
++	// A projection layer written as it is: the fast path's fragment shader (three lookups).
++	bool plain = flags == 0;
++	struct mesh_params layer_params = {
++	    .do_timewarp = true,
++	    .unpremultiplied = (flags & RENDER_GFX_MESH_LAYER_UNPREMULTIPLIED) != 0,
++	    .scale_bias = (flags & RENDER_GFX_MESH_LAYER_SCALE_BIAS) != 0,
++	    // A quad is always drawn blended; without the BLEND bit its alpha is 1.
++	    .opaque = quad && (flags & RENDER_GFX_MESH_LAYER_BLEND) == 0,
++	    .dual_source_blend = quad || (flags & RENDER_GFX_MESH_LAYER_BLEND) != 0,
++	};
++	VkShaderModule vert = quad     ? r->shaders->mesh_layer_quad_vert
++	                      : masked ? r->shaders->mesh_layer_masked_vert
++	                               : r->shaders->mesh_layer_vert;
++	VkShaderModule frag = quad    ? r->shaders->mesh_layer_quad_frag
++	                      : plain ? r->shaders->mesh_frag
++	                              : r->shaders->mesh_layer_frag;
++	VkPipelineLayout layout = masked ? r->layer_mask.draw_pipeline_layout : r->mesh.pipeline_layout;
++
++	ret = create_mesh_pipeline(              //
++	    vk,                                  //
++	    rgrp->render_pass,                   //
++	    layout,                              //
++	    r->pipeline_cache,                   //
++	    r->mesh.src_binding,                 //
++	    r->mesh.index_count_total,           //
++	    r->mesh.stride,                      //
++	    &layer_params,                       //
++	    vert,                                //
++	    frag,                                //
++	    &rgrp->mesh.pipeline_layer[flags]);  // out_mesh_pipeline
++	VK_CHK_AND_RET(ret, "create_mesh_pipeline(layer)");
++	VK_NAME_PIPELINE(vk, rgrp->mesh.pipeline_layer[flags], "render_gfx_render_pass mesh pipeline layer");
++
++	return VK_SUCCESS;
++}
++
++
+ /*
+  *
+  * 'Exported' render pass functions.
+@@ -719,6 +801,9 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
+ 	struct vk_bundle *vk = r->vk;
+ 	VkResult ret;
+ 
++	// Set first: the layer mesh path's pipelines are made through it.
++	rgrp->r = r;
++
+ 	ret = create_implicit_render_pass( //
+ 	    vk,                            //
+ 	    format,                        // target_format
+@@ -766,6 +851,31 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
+ 	VK_CHK_WITH_RET(ret, "create_mesh_pipeline", false);
+ 	VK_NAME_PIPELINE(vk, rgrp->mesh.pipeline_timewarp, "render_gfx_render_pass mesh pipeline timewarp");
+ 
++	// The direct layer path: same mesh and vertex layout, its own shaders and descriptors.
++	ret = create_mesh_pipeline(                   //
++	    vk,                                       //
++	    rgrp->render_pass,                        //
++	    r->gfx.mesh_layers.pipeline_layout,       //
++	    r->pipeline_cache,                        //
++	    r->mesh.src_binding,                      //
++	    r->mesh.index_count_total,                //
++	    r->mesh.stride,                           //
++	    &timewarp_params,                         //
++	    r->shaders->mesh_layers_vert,             //
++	    r->shaders->mesh_layers_frag,             //
++	    &rgrp->mesh.pipeline_layers);             // out_mesh_pipeline
++	VK_CHK_WITH_RET(ret, "create_mesh_pipeline(layers)", false);
++	VK_NAME_PIPELINE(vk, rgrp->mesh.pipeline_layers, "render_gfx_render_pass mesh pipeline layers");
++
++	// The layer mesh path: the same mesh, vertex layout and descriptors, one draw per layer. The masked
++	// variants (16-23) are made on first use, with the masks' own pipeline layout.
++	if (vk->features.dual_src_blend && vk->features.shader_clip_distance) {
++		for (uint32_t flags = 0; flags < RENDER_GFX_MESH_LAYER_MASKED; flags++) {
++			ret = create_mesh_layer_pipeline(rgrp, flags);
++			VK_CHK_WITH_RET(ret, "create_mesh_layer_pipeline", false);
++		}
++	}
++
+ 	const VkBlendFactor blend_factor_premultiplied_alpha = VK_BLEND_FACTOR_ONE;
+ 	const VkBlendFactor blend_factor_unpremultiplied_alpha = VK_BLEND_FACTOR_SRC_ALPHA;
+ 
+@@ -894,6 +1004,10 @@ render_gfx_render_pass_fini(struct render_gfx_render_pass *rgrp)
+ 	D(RenderPass, rgrp->render_pass);
+ 	D(Pipeline, rgrp->mesh.pipeline);
+ 	D(Pipeline, rgrp->mesh.pipeline_timewarp);
++	D(Pipeline, rgrp->mesh.pipeline_layers);
++	for (uint32_t flags = 0; flags < ARRAY_SIZE(rgrp->mesh.pipeline_layer); flags++) {
++		D(Pipeline, rgrp->mesh.pipeline_layer[flags]);
++	}
+ 
+ 	D(Pipeline, rgrp->layer.cylinder_premultiplied_alpha);
+ 	D(Pipeline, rgrp->layer.cylinder_unpremultiplied_alpha);
+@@ -994,11 +1108,13 @@ render_gfx_begin(struct render_gfx *render)
+ 	    &begin_info);               //
+ 	VK_CHK_WITH_RET(ret, "vkBeginCommandBuffer", false);
+ 
+-	vk->vkCmdResetQueryPool(           //
+-	    render->r->cmd,                //
+-	    render->r->query_pool,         //
+-	    0,                             // firstQuery
+-	    RENDER_TIMESTAMP_QUERY_COUNT); // queryCount
++	vk->vkCmdResetQueryPool(                                        //
++	    render->r->cmd,                                             //
++	    render->r->query_pool,                                      //
++	    0,                                                          // firstQuery
++	    RENDER_TIMESTAMP_QUERY_COUNT + RENDER_LAYER_TIMESTAMP_MAX); // queryCount
++	render->r->layer_timestamps = 0;
++	render->r->layer_timestamp_passes = 1;
+ 
+ 	vk->vkCmdWriteTimestamp(               //
+ 	    render->r->cmd,                    //
+@@ -1038,6 +1154,14 @@ render_gfx_fini(struct render_gfx *render)
+ 	    vk->device,                         //
+ 	    r->gfx.ubo_and_src_descriptor_pool, //
+ 	    0);                                 //
++	vk->vkResetDescriptorPool(               //
++	    vk->device,                          //
++	    r->gfx.mesh_layers.descriptor_pool,  //
++	    0);                                  //
++	if (r->layer_mask.ok) {
++		vk->vkResetDescriptorPool(vk->device, r->layer_mask.descriptor_pool, 0);
++	}
++	r->layer_mask.slots_used = 0;
+ 
+ 	// This "reclaims" the allocated UBOs.
+ 	U_ZERO(render);
+@@ -1063,6 +1187,7 @@ render_gfx_begin_target(struct render_gfx *render,
+ 	VkRenderPass render_pass = rtr->rgrp->render_pass;
+ 	VkFramebuffer framebuffer = rtr->framebuffer;
+ 	const VkRect2D *render_area = &rtr->render_area;
++	render->area = rtr->render_area;
+ 
+ 	begin_render_pass(  //
+ 	    vk,             //
+@@ -1075,6 +1200,36 @@ render_gfx_begin_target(struct render_gfx *render,
+ 	return true;
+ }
+ 
++bool
++render_gfx_begin_target_area(struct render_gfx *render,
++                             struct render_gfx_target_resources *rtr,
++                             const VkClearColorValue *color,
++                             const VkRect2D *area)
++{
++	struct vk_bundle *vk = vk_from_render(render);
++
++	assert(render->rtr == NULL);
++	assert(area != NULL);
++	assert(area->offset.x >= rtr->render_area.offset.x && area->offset.y >= rtr->render_area.offset.y);
++	assert(area->offset.x + (int64_t)area->extent.width <=
++	       rtr->render_area.offset.x + (int64_t)rtr->render_area.extent.width);
++	assert(area->offset.y + (int64_t)area->extent.height <=
++	       rtr->render_area.offset.y + (int64_t)rtr->render_area.extent.height);
++
++	render->rtr = rtr;
++	render->area = *area;
++
++	begin_render_pass(            //
++	    vk,                       //
++	    render->r->cmd,           //
++	    rtr->rgrp->render_pass,   //
++	    rtr->framebuffer,         //
++	    area,                     //
++	    color);                   //
++
++	return true;
++}
++
+ void
+ render_gfx_end_target(struct render_gfx *render)
+ {
+@@ -1100,7 +1255,7 @@ render_gfx_clear_color_attachment(struct render_gfx *render, const VkClearColorV
+ 	    .clearValue.color = *color,
+ 	};
+ 	const VkClearRect clear_rect = {
+-	    .rect = render->rtr->render_area,
++	    .rect = render->area,
+ 	    .baseArrayLayer = 0,
+ 	    .layerCount = 1,
+ 	};
+@@ -1267,6 +1422,197 @@ render_gfx_mesh_draw(struct render_gfx *render, uint32_t mesh_index, VkDescripto
+ 	}
+ }
+ 
++XRT_CHECK_RESULT VkResult
++render_gfx_mesh_layers_alloc_and_write(struct render_gfx *render,
++                                       const struct render_gfx_mesh_layers_ubo_data *data,
++                                       const VkSampler samplers[RENDER_MESH_LAYERS_MAX],
++                                       const VkImageView image_views[RENDER_MESH_LAYERS_MAX],
++                                       uint32_t count,
++                                       VkDescriptorSet *out_descriptor_set)
++{
++	struct vk_bundle *vk = vk_from_render(render);
++	struct render_resources *r = render->r;
++	struct render_sub_alloc ubo = XRT_STRUCT_INIT;
++	VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
++	VkResult ret;
++
++	assert(count >= 1 && count <= RENDER_MESH_LAYERS_MAX);
++
++	ret = render_sub_alloc_ubo_alloc_and_write( //
++	    vk,                                     //
++	    &render->ubo_tracker,                   // rsat
++	    data,                                   //
++	    sizeof(*data),                          //
++	    &ubo);                                  // out_rsa
++	VK_CHK_AND_RET(ret, "render_sub_alloc_ubo_alloc_and_write");
++
++	ret = vk_create_descriptor_set(               //
++	    vk,                                       //
++	    r->gfx.mesh_layers.descriptor_pool,       //
++	    r->gfx.mesh_layers.descriptor_set_layout, //
++	    &descriptor_set);                         //
++	VK_CHK_AND_RET(ret, "vk_create_descriptor_set");
++
++	// Every slot gets a valid image; the unused ones repeat the first.
++	VkDescriptorImageInfo image_infos[RENDER_MESH_LAYERS_MAX];
++	for (uint32_t i = 0; i < RENDER_MESH_LAYERS_MAX; i++) {
++		uint32_t k = i < count ? i : 0;
++		image_infos[i] = (VkDescriptorImageInfo){
++		    .sampler = samplers[k],
++		    .imageView = image_views[k],
++		    .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++		};
++	}
++
++	VkDescriptorBufferInfo buffer_info = {
++	    .buffer = ubo.buffer,
++	    .offset = ubo.offset,
++	    .range = ubo.size,
++	};
++
++	VkWriteDescriptorSet writes[2] = {
++	    {
++	        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++	        .dstSet = descriptor_set,
++	        .dstBinding = 0,
++	        .descriptorCount = RENDER_MESH_LAYERS_MAX,
++	        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++	        .pImageInfo = image_infos,
++	    },
++	    {
++	        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++	        .dstSet = descriptor_set,
++	        .dstBinding = 1,
++	        .descriptorCount = 1,
++	        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
++	        .pBufferInfo = &buffer_info,
++	    },
++	};
++
++	vk->vkUpdateDescriptorSets(vk->device, ARRAY_SIZE(writes), writes, 0, NULL);
++
++	*out_descriptor_set = descriptor_set;
++
++	return VK_SUCCESS;
++}
++
++void
++render_gfx_mesh_layers_draw(struct render_gfx *render, uint32_t mesh_index, VkDescriptorSet descriptor_set)
++{
++	struct vk_bundle *vk = vk_from_render(render);
++	struct render_resources *r = render->r;
++
++	VkDescriptorSet descriptor_sets[1] = {descriptor_set};
++	vk->vkCmdBindDescriptorSets(            //
++	    r->cmd,                             //
++	    VK_PIPELINE_BIND_POINT_GRAPHICS,    // pipelineBindPoint
++	    r->gfx.mesh_layers.pipeline_layout, // layout
++	    0,                                  // firstSet
++	    ARRAY_SIZE(descriptor_sets),        // descriptorSetCount
++	    descriptor_sets,                    // pDescriptorSets
++	    0,                                  // dynamicOffsetCount
++	    NULL);                              // pDynamicOffsets
++
++	vk->vkCmdBindPipeline(                  //
++	    r->cmd,                             //
++	    VK_PIPELINE_BIND_POINT_GRAPHICS,    // pipelineBindPoint
++	    render->rtr->rgrp->mesh.pipeline_layers); // pipeline
++
++	VkBuffer buffers[1] = {r->mesh.vbo.buffer};
++	VkDeviceSize offsets[1] = {0};
++	vk->vkCmdBindVertexBuffers(r->cmd, 0, ARRAY_SIZE(buffers), buffers, offsets);
++
++	if (r->mesh.index_count_total > 0) {
++		vk->vkCmdBindIndexBuffer(r->cmd, r->mesh.ibo.buffer, 0, VK_INDEX_TYPE_UINT32);
++		vk->vkCmdDrawIndexed(                  //
++		    r->cmd,                            //
++		    r->mesh.index_counts[mesh_index],  // indexCount
++		    1,                                 // instanceCount
++		    r->mesh.index_offsets[mesh_index], // firstIndex
++		    0,                                 // vertexOffset
++		    0);                                // firstInstance
++	} else {
++		vk->vkCmdDraw(r->cmd, r->mesh.vertex_count, 1, 0, 0);
++	}
++}
++
++XRT_CHECK_RESULT VkResult
++render_gfx_mesh_layer_alloc_and_write(struct render_gfx *render,
++                                      const struct render_gfx_mesh_layer_ubo_data *data,
++                                      VkSampler src_sampler,
++                                      VkImageView src_image_view,
++                                      VkDescriptorSet *out_descriptor_set)
++{
++	struct render_resources *r = render->r;
++
++	return do_ubo_and_src_alloc_and_write(  //
++	    render,                             //
++	    r->mesh.ubo_binding,                //
++	    data,                               // ubo_ptr
++	    sizeof(*data),                      // ubo_size
++	    r->mesh.src_binding,                //
++	    src_sampler,                        //
++	    src_image_view,                     //
++	    r->gfx.ubo_and_src_descriptor_pool, //
++	    r->mesh.descriptor_set_layout,      //
++	    out_descriptor_set);                //
++}
++
++void
++render_gfx_mesh_layer_draw(struct render_gfx *render,
++                           uint32_t mesh_index,
++                           uint32_t flags,
++                           VkDescriptorSet descriptor_set)
++{
++	struct vk_bundle *vk = vk_from_render(render);
++	struct render_resources *r = render->r;
++
++	assert(flags < ARRAY_SIZE(render->rtr->rgrp->mesh.pipeline_layer));
++
++	bool masked = (flags & RENDER_GFX_MESH_LAYER_MASKED) != 0;
++	if (masked && render->rtr->rgrp->mesh.pipeline_layer[flags] == VK_NULL_HANDLE) {
++		// Made on first use (the masks' pipeline layout exists once a mask was made).
++		VkResult ret = create_mesh_layer_pipeline(render->rtr->rgrp, flags);
++		if (ret != VK_SUCCESS) {
++			VK_ERROR(vk, "Could not make the masked layer pipeline, the layer is not drawn");
++			return;
++		}
++	}
++
++	VkDescriptorSet descriptor_sets[1] = {descriptor_set};
++	vk->vkCmdBindDescriptorSets(         //
++	    r->cmd,                          //
++	    VK_PIPELINE_BIND_POINT_GRAPHICS, // pipelineBindPoint
++	    masked ? r->layer_mask.draw_pipeline_layout : r->mesh.pipeline_layout, // layout
++	    0,                               // firstSet
++	    ARRAY_SIZE(descriptor_sets),     // descriptorSetCount
++	    descriptor_sets,                 // pDescriptorSets
++	    0,                               // dynamicOffsetCount
++	    NULL);                           // pDynamicOffsets
++
++	vk->vkCmdBindPipeline(                              //
++	    r->cmd,                                         //
++	    VK_PIPELINE_BIND_POINT_GRAPHICS,                // pipelineBindPoint
++	    render->rtr->rgrp->mesh.pipeline_layer[flags]); // pipeline
++
++	VkBuffer buffers[1] = {r->mesh.vbo.buffer};
++	VkDeviceSize offsets[1] = {0};
++	vk->vkCmdBindVertexBuffers(r->cmd, 0, ARRAY_SIZE(buffers), buffers, offsets);
++
++	if (r->mesh.index_count_total > 0) {
++		vk->vkCmdBindIndexBuffer(r->cmd, r->mesh.ibo.buffer, 0, VK_INDEX_TYPE_UINT32);
++		vk->vkCmdDrawIndexed(                  //
++		    r->cmd,                            //
++		    r->mesh.index_counts[mesh_index],  // indexCount
++		    1,                                 // instanceCount
++		    r->mesh.index_offsets[mesh_index], // firstIndex
++		    0,                                 // vertexOffset
++		    0);                                // firstInstance
++	} else {
++		vk->vkCmdDraw(r->cmd, r->mesh.vertex_count, 1, 0, 0);
++	}
++}
++
+ bool
+ render_gfx_target_is_cleared(struct render_gfx *render)
+ {
+@@ -1275,6 +1621,22 @@ render_gfx_target_is_cleared(struct render_gfx *render)
+ 	return render->rtr->rgrp->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
+ }
+ 
++void
++render_gfx_mark_layer_end(struct render_gfx *render, uint32_t index)
++{
++	struct vk_bundle *vk = vk_from_render(render);
++
++	if (index >= RENDER_LAYER_TIMESTAMP_MAX || index != render->r->layer_timestamps) {
++		return;
++	}
++	vk->vkCmdWriteTimestamp(                    //
++	    render->r->cmd,                         //
++	    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,   // pipelineStage
++	    render->r->query_pool,                  //
++	    RENDER_TIMESTAMP_QUERY_COUNT + index);  // query
++	render->r->layer_timestamps = index + 1;
++}
++
+ void
+ render_gfx_mark_squash_end(struct render_gfx *render)
+ {
+@@ -1453,3 +1815,705 @@ render_gfx_layer_quad(struct render_gfx *render, bool premultiplied_alpha, VkDes
+ 	    pipeline,        //
+ 	    descriptor_set); //
+ }
++
++
++/*
++ *
++ * Coverage masks of projection layers (the layer mesh path).
++ *
++ */
++
++static void
++layer_mask_destroy(struct render_resources *r)
++{
++	struct vk_bundle *vk = r->vk;
++
++	D(Pipeline, r->layer_mask.compute_pipeline);
++	D(PipelineLayout, r->layer_mask.compute_pipeline_layout);
++	D(PipelineLayout, r->layer_mask.draw_pipeline_layout);
++	D(DescriptorSetLayout, r->layer_mask.compute_set_layout);
++	D(DescriptorSetLayout, r->layer_mask.draw_set_layout);
++	D(DescriptorPool, r->layer_mask.descriptor_pool);
++	render_buffer_fini(vk, &r->layer_mask.buffer);
++	render_buffer_fini(vk, &r->layer_mask.reach);
++	r->layer_mask.ok = false;
++}
++
++XRT_CHECK_RESULT static VkResult
++layer_mask_create(struct render_resources *r)
++{
++	struct vk_bundle *vk = r->vk;
++	VkResult ret;
++
++	// The compute step: the layer's image and the mask buffer.
++	VkDescriptorSetLayoutBinding compute_bindings[2] = {
++	    {
++	        .binding = 0,
++	        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++	        .descriptorCount = 1,
++	        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
++	    },
++	    {
++	        .binding = 1,
++	        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
++	        .descriptorCount = 1,
++	        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
++	    },
++	};
++	VkDescriptorSetLayoutCreateInfo compute_set_info = {
++	    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
++	    .bindingCount = ARRAY_SIZE(compute_bindings),
++	    .pBindings = compute_bindings,
++	};
++	ret = vk->vkCreateDescriptorSetLayout(vk->device, &compute_set_info, NULL, &r->layer_mask.compute_set_layout);
++	VK_CHK_AND_RET(ret, "vkCreateDescriptorSetLayout(mask compute)");
++
++	VkPushConstantRange push_range = {
++	    .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
++	    .offset = 0,
++	    .size = 4 * sizeof(int32_t),
++	};
++	VkPipelineLayoutCreateInfo compute_layout_info = {
++	    .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
++	    .setLayoutCount = 1,
++	    .pSetLayouts = &r->layer_mask.compute_set_layout,
++	    .pushConstantRangeCount = 1,
++	    .pPushConstantRanges = &push_range,
++	};
++	ret = vk->vkCreatePipelineLayout(vk->device, &compute_layout_info, NULL, &r->layer_mask.compute_pipeline_layout);
++	VK_CHK_AND_RET(ret, "vkCreatePipelineLayout(mask compute)");
++
++	ret = vk_create_compute_pipeline(          //
++	    vk,                                    //
++	    r->pipeline_cache,                     //
++	    r->shaders->layer_mask_comp,           //
++	    r->layer_mask.compute_pipeline_layout, //
++	    NULL,                                  // specialization_info
++	    &r->layer_mask.compute_pipeline);      //
++	VK_CHK_AND_RET(ret, "vk_create_compute_pipeline(mask)");
++
++	// The masked draw: as the mesh's set (source sampler, UBO) plus the mask buffer for the vertex shader.
++	VkDescriptorSetLayoutBinding draw_bindings[4] = {
++	    {
++	        .binding = r->mesh.src_binding,
++	        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++	        .descriptorCount = 1,
++	        .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
++	    },
++	    {
++	        .binding = r->mesh.ubo_binding,
++	        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
++	        .descriptorCount = 1,
++	        .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
++	    },
++	    {
++	        .binding = 2,
++	        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
++	        .descriptorCount = 1,
++	        .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
++	    },
++	    {
++	        .binding = 3,
++	        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
++	        .descriptorCount = 1,
++	        .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
++	    },
++	};
++	VkDescriptorSetLayoutCreateInfo draw_set_info = {
++	    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
++	    .bindingCount = ARRAY_SIZE(draw_bindings),
++	    .pBindings = draw_bindings,
++	};
++	ret = vk->vkCreateDescriptorSetLayout(vk->device, &draw_set_info, NULL, &r->layer_mask.draw_set_layout);
++	VK_CHK_AND_RET(ret, "vkCreateDescriptorSetLayout(mask draw)");
++
++	ret = vk_create_pipeline_layout(          //
++	    vk,                                   //
++	    r->layer_mask.draw_set_layout,        //
++	    &r->layer_mask.draw_pipeline_layout); //
++	VK_CHK_AND_RET(ret, "vk_create_pipeline_layout(mask draw)");
++
++	// Per frame: one compute set per mask, one draw set per masked layer and view.
++	struct vk_descriptor_pool_info pool_info = {
++	    .uniform_per_descriptor_count = 1,
++	    .sampler_per_descriptor_count = 1,
++	    .storage_image_per_descriptor_count = 0,
++	    .storage_buffer_per_descriptor_count = 2,
++	    .descriptor_count = 2 * RENDER_LAYER_MASK_SLOTS,
++	    .freeable = false,
++	};
++	ret = vk_create_descriptor_pool(vk, &pool_info, &r->layer_mask.descriptor_pool);
++	VK_CHK_AND_RET(ret, "vk_create_descriptor_pool(mask)");
++
++	ret = render_buffer_init(                                                  //
++	    vk,                                                                    //
++	    &r->layer_mask.buffer,                                                 //
++	    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,                                    //
++	    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,                                   //
++	    (VkDeviceSize)RENDER_LAYER_MASK_SLOTS * RENDER_LAYER_MASK_WORDS * 4);  //
++	VK_CHK_AND_RET(ret, "render_buffer_init(mask)");
++	VK_NAME_BUFFER(vk, r->layer_mask.buffer.buffer, "render_resources layer mask buffer");
++
++	// Each vertex's reach, written once.
++	VkDeviceSize reach_size = (VkDeviceSize)r->mesh.vertex_count * sizeof(float);
++	ret = render_buffer_init(                                                         //
++	    vk,                                                                           //
++	    &r->layer_mask.reach,                                                         //
++	    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,                                           //
++	    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,   //
++	    reach_size);                                                                  //
++	VK_CHK_AND_RET(ret, "render_buffer_init(mask reach)");
++	ret = render_buffer_map_and_write(vk, &r->layer_mask.reach, r->mesh.vertex_reach_uv, reach_size);
++	VK_CHK_AND_RET(ret, "render_buffer_map_and_write(mask reach)");
++	VK_NAME_BUFFER(vk, r->layer_mask.reach.buffer, "render_resources layer mask reach");
++
++	return VK_SUCCESS;
++}
++
++static bool
++layer_mask_ensure(struct render_resources *r)
++{
++	if (r->layer_mask.tried) {
++		return r->layer_mask.ok;
++	}
++	r->layer_mask.tried = true;
++
++	if (!r->vk->features.shader_clip_distance || !r->vk->features.dual_src_blend) {
++		U_LOG_W("Layer masks: no clip distances or dual source blending, layers are drawn whole");
++		return false;
++	}
++	if (r->mesh.vertex_reach_uv == NULL) {
++		U_LOG_W("Layer masks: the distortion mesh has no per-channel coordinates, layers are drawn whole");
++		return false;
++	}
++
++	VkResult ret = layer_mask_create(r);
++	if (ret != VK_SUCCESS) {
++		U_LOG_E("Layer masks: could not be set up (%s), layers are drawn whole", vk_str_result(ret));
++		layer_mask_destroy(r);
++		return false;
++	}
++
++	r->layer_mask.ok = true;
++	return true;
++}
++
++void
++render_resources_layer_mask_close(struct render_resources *r)
++{
++	if (r->layer_mask.tried) {
++		layer_mask_destroy(r);
++		r->layer_mask.tried = false;
++	}
++}
++
++bool
++render_gfx_layer_mask_make(struct render_gfx *render,
++                           VkImageView src_image_view,
++                           uint32_t width,
++                           uint32_t height,
++                           uint32_t *out_slot,
++                           uint32_t *out_tiles_x,
++                           uint32_t *out_tiles_y)
++{
++	struct render_resources *r = render->r;
++	struct vk_bundle *vk = r->vk;
++	VkResult ret;
++
++	if (!layer_mask_ensure(r)) {
++		return false;
++	}
++
++	uint32_t tiles_x = (width + 31) / 32;
++	uint32_t tiles_y = (height + 31) / 32;
++	if (width == 0 || height == 0 || tiles_x * tiles_y > RENDER_LAYER_MASK_WORDS || tiles_x > 0xffff ||
++	    tiles_y > 0x7fff || r->layer_mask.slots_used >= RENDER_LAYER_MASK_SLOTS) {
++		return false;
++	}
++
++	uint32_t slot = r->layer_mask.slots_used;
++
++	VkDescriptorSet set = VK_NULL_HANDLE;
++	ret = vk_create_descriptor_set(vk, r->layer_mask.descriptor_pool, r->layer_mask.compute_set_layout, &set);
++	if (ret != VK_SUCCESS) {
++		return false;
++	}
++	r->layer_mask.slots_used++;
++
++	VkDeviceSize offset = (VkDeviceSize)slot * RENDER_LAYER_MASK_WORDS * 4;
++	VkDeviceSize size = (VkDeviceSize)tiles_x * tiles_y * 4;
++
++	VkDescriptorImageInfo image_info = {
++	    .sampler = r->samplers.clamp_to_border_transparent,
++	    .imageView = src_image_view,
++	    .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++	};
++	VkDescriptorBufferInfo buffer_info = {
++	    .buffer = r->layer_mask.buffer.buffer,
++	    .offset = 0,
++	    .range = VK_WHOLE_SIZE,
++	};
++	VkWriteDescriptorSet writes[2] = {
++	    {
++	        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++	        .dstSet = set,
++	        .dstBinding = 0,
++	        .descriptorCount = 1,
++	        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++	        .pImageInfo = &image_info,
++	    },
++	    {
++	        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++	        .dstSet = set,
++	        .dstBinding = 1,
++	        .descriptorCount = 1,
++	        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
++	        .pBufferInfo = &buffer_info,
++	    },
++	};
++	vk->vkUpdateDescriptorSets(vk->device, ARRAY_SIZE(writes), writes, 0, NULL);
++
++	// The previous frame's vertex shaders read the words that are written now.
++	VkBufferMemoryBarrier before = {
++	    .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
++	    .srcAccessMask = 0,
++	    .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
++	    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++	    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++	    .buffer = r->layer_mask.buffer.buffer,
++	    .offset = offset,
++	    .size = size,
++	};
++	vk->vkCmdPipelineBarrier(r->cmd, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
++	                         NULL, 1, &before, 0, NULL);
++
++	vk->vkCmdBindPipeline(r->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, r->layer_mask.compute_pipeline);
++	vk->vkCmdBindDescriptorSets(r->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, r->layer_mask.compute_pipeline_layout, 0,
++	                            1, &set, 0, NULL);
++	int32_t push[4] = {(int32_t)width, (int32_t)height, (int32_t)tiles_x,
++	                   (int32_t)(slot * RENDER_LAYER_MASK_WORDS)};
++	vk->vkCmdPushConstants(r->cmd, r->layer_mask.compute_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
++	                       sizeof(push), push);
++	vk->vkCmdDispatch(r->cmd, tiles_x, tiles_y, 1);
++
++	*out_slot = slot;
++	*out_tiles_x = tiles_x;
++	*out_tiles_y = tiles_y;
++
++	return true;
++}
++
++void
++render_gfx_layer_mask_barrier(struct render_gfx *render)
++{
++	struct render_resources *r = render->r;
++	struct vk_bundle *vk = r->vk;
++
++	if (!r->layer_mask.ok || r->layer_mask.slots_used == 0) {
++		return;
++	}
++
++	VkBufferMemoryBarrier barrier = {
++	    .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
++	    .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
++	    .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
++	    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++	    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++	    .buffer = r->layer_mask.buffer.buffer,
++	    .offset = 0,
++	    .size = VK_WHOLE_SIZE,
++	};
++	vk->vkCmdPipelineBarrier(r->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0,
++	                         0, NULL, 1, &barrier, 0, NULL);
++}
++
++XRT_CHECK_RESULT VkResult
++render_gfx_mesh_layer_masked_alloc_and_write(struct render_gfx *render,
++                                             const struct render_gfx_mesh_layer_ubo_data *data,
++                                             VkSampler src_sampler,
++                                             VkImageView src_image_view,
++                                             uint32_t mask_slot,
++                                             VkDescriptorSet *out_descriptor_set)
++{
++	struct vk_bundle *vk = vk_from_render(render);
++	struct render_resources *r = render->r;
++	struct render_sub_alloc ubo = XRT_STRUCT_INIT;
++	VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
++	VkResult ret;
++
++	assert(r->layer_mask.ok && mask_slot < RENDER_LAYER_MASK_SLOTS);
++	(void)mask_slot; // The slot's first word is in the UBO (info.y); the whole buffer is bound.
++
++	ret = render_sub_alloc_ubo_alloc_and_write( //
++	    vk,                                     //
++	    &render->ubo_tracker,                   // rsat
++	    data,                                   //
++	    sizeof(*data),                          //
++	    &ubo);                                  // out_rsa
++	VK_CHK_AND_RET(ret, "render_sub_alloc_ubo_alloc_and_write");
++
++	ret = vk_create_descriptor_set(vk, r->layer_mask.descriptor_pool, r->layer_mask.draw_set_layout,
++	                               &descriptor_set);
++	VK_CHK_AND_RET(ret, "vk_create_descriptor_set");
++
++	VkDescriptorImageInfo image_info = {
++	    .sampler = src_sampler,
++	    .imageView = src_image_view,
++	    .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++	};
++	VkDescriptorBufferInfo ubo_info = {
++	    .buffer = ubo.buffer,
++	    .offset = ubo.offset,
++	    .range = ubo.size,
++	};
++	VkDescriptorBufferInfo mask_info = {
++	    .buffer = r->layer_mask.buffer.buffer,
++	    .offset = 0,
++	    .range = VK_WHOLE_SIZE,
++	};
++	VkDescriptorBufferInfo reach_info = {
++	    .buffer = r->layer_mask.reach.buffer,
++	    .offset = 0,
++	    .range = VK_WHOLE_SIZE,
++	};
++	VkWriteDescriptorSet writes[4] = {
++	    {
++	        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++	        .dstSet = descriptor_set,
++	        .dstBinding = r->mesh.src_binding,
++	        .descriptorCount = 1,
++	        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++	        .pImageInfo = &image_info,
++	    },
++	    {
++	        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++	        .dstSet = descriptor_set,
++	        .dstBinding = r->mesh.ubo_binding,
++	        .descriptorCount = 1,
++	        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
++	        .pBufferInfo = &ubo_info,
++	    },
++	    {
++	        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++	        .dstSet = descriptor_set,
++	        .dstBinding = 2,
++	        .descriptorCount = 1,
++	        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
++	        .pBufferInfo = &mask_info,
++	    },
++	    {
++	        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++	        .dstSet = descriptor_set,
++	        .dstBinding = 3,
++	        .descriptorCount = 1,
++	        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
++	        .pBufferInfo = &reach_info,
++	    },
++	};
++	vk->vkUpdateDescriptorSets(vk->device, ARRAY_SIZE(writes), writes, 0, NULL);
++
++	*out_descriptor_set = descriptor_set;
++
++	return VK_SUCCESS;
++}
++
++
++/*
++ *
++ * Mip-mapped copies of quad layer images (the layer mesh path).
++ *
++ */
++
++static void
++quad_mip_destroy(struct vk_bundle *vk, struct render_quad_mip *m)
++{
++	D(ImageView, m->view_alpha);
++	D(ImageView, m->view_no_alpha);
++	D(Image, m->image);
++	DF(Memory, m->memory);
++	U_ZERO(m);
++}
++
++// Frames a replaced copy is kept: more than the frames the GPU can have in flight.
++#define QUAD_MIP_RETIRE_FRAMES 8
++
++static void
++quad_mip_retire(struct render_resources *r, struct render_quad_mip *m)
++{
++	if (m->image == VK_NULL_HANDLE) {
++		return;
++	}
++
++	for (uint32_t i = 0; i < ARRAY_SIZE(r->quad_mips.retired); i++) {
++		if (r->quad_mips.retired[i].image == VK_NULL_HANDLE) {
++			r->quad_mips.retired[i] = *m;
++			r->quad_mips.retired[i].frame = r->quad_mips.frame;
++			U_ZERO(m);
++			return;
++		}
++	}
++
++	// No room (more replacements than the list holds within a few frames): wait for the GPU instead.
++	vk_queue_lock(r->vk->main_queue);
++	r->vk->vkQueueWaitIdle(r->vk->main_queue->queue);
++	vk_queue_unlock(r->vk->main_queue);
++	quad_mip_destroy(r->vk, m);
++}
++
++void
++render_resources_quad_mips_close(struct render_resources *r)
++{
++	struct vk_bundle *vk = r->vk;
++
++	for (uint32_t i = 0; i < ARRAY_SIZE(r->quad_mips.entries); i++) {
++		quad_mip_destroy(vk, &r->quad_mips.entries[i]);
++	}
++	for (uint32_t i = 0; i < ARRAY_SIZE(r->quad_mips.retired); i++) {
++		quad_mip_destroy(vk, &r->quad_mips.retired[i]);
++	}
++}
++
++void
++render_gfx_quad_mips_frame(struct render_gfx *render)
++{
++	struct render_resources *r = render->r;
++
++	r->quad_mips.frame++;
++
++	for (uint32_t i = 0; i < ARRAY_SIZE(r->quad_mips.retired); i++) {
++		struct render_quad_mip *m = &r->quad_mips.retired[i];
++		if (m->image != VK_NULL_HANDLE && r->quad_mips.frame - m->frame > QUAD_MIP_RETIRE_FRAMES) {
++			quad_mip_destroy(r->vk, m);
++		}
++	}
++}
++
++XRT_CHECK_RESULT static VkResult
++quad_mip_create(struct vk_bundle *vk, VkFormat format, uint32_t width, uint32_t height, struct render_quad_mip *m)
++{
++	VkResult ret;
++
++	uint32_t levels = 1;
++	while ((width >> levels) > 0 || (height >> levels) > 0) {
++		levels++;
++	}
++
++	VkImageCreateInfo image_info = {
++	    .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++	    .imageType = VK_IMAGE_TYPE_2D,
++	    .format = format,
++	    .extent = {width, height, 1},
++	    .mipLevels = levels,
++	    .arrayLayers = 1,
++	    .samples = VK_SAMPLE_COUNT_1_BIT,
++	    .tiling = VK_IMAGE_TILING_OPTIMAL,
++	    .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++	    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++	    .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++	};
++	ret = vk->vkCreateImage(vk->device, &image_info, NULL, &m->image);
++	VK_CHK_AND_RET(ret, "vkCreateImage(quad mips)");
++
++	VkMemoryRequirements requirements;
++	vk->vkGetImageMemoryRequirements(vk->device, m->image, &requirements);
++	ret = vk_alloc_and_bind_image_memory(vk, m->image, &requirements, NULL, "quad mips", &m->memory);
++	VK_CHK_AND_RET(ret, "vk_alloc_and_bind_image_memory(quad mips)");
++
++	VkImageSubresourceRange range = {
++	    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++	    .baseMipLevel = 0,
++	    .levelCount = levels,
++	    .baseArrayLayer = 0,
++	    .layerCount = 1,
++	};
++	ret = vk_create_view(vk, m->image, VK_IMAGE_VIEW_TYPE_2D, format, range, &m->view_alpha);
++	VK_CHK_AND_RET(ret, "vk_create_view(quad mips)");
++
++	VkComponentMapping no_alpha = {
++	    .r = VK_COMPONENT_SWIZZLE_R,
++	    .g = VK_COMPONENT_SWIZZLE_G,
++	    .b = VK_COMPONENT_SWIZZLE_B,
++	    .a = VK_COMPONENT_SWIZZLE_ONE,
++	};
++	ret = vk_create_view_swizzle(vk, m->image, VK_IMAGE_VIEW_TYPE_2D, format, range, no_alpha, &m->view_no_alpha);
++	VK_CHK_AND_RET(ret, "vk_create_view_swizzle(quad mips)");
++
++	VK_NAME_IMAGE(vk, m->image, "render_resources quad mips image");
++
++	m->format = format;
++	m->width = width;
++	m->height = height;
++	m->levels = levels;
++
++	return VK_SUCCESS;
++}
++
++static void
++image_barrier(struct vk_bundle *vk,
++              VkCommandBuffer cmd,
++              VkImage image,
++              uint32_t level,
++              uint32_t level_count,
++              uint32_t layer,
++              VkImageLayout old_layout,
++              VkImageLayout new_layout,
++              VkAccessFlags src_access,
++              VkAccessFlags dst_access,
++              VkPipelineStageFlags src_stage,
++              VkPipelineStageFlags dst_stage)
++{
++	VkImageMemoryBarrier barrier = {
++	    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++	    .srcAccessMask = src_access,
++	    .dstAccessMask = dst_access,
++	    .oldLayout = old_layout,
++	    .newLayout = new_layout,
++	    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++	    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++	    .image = image,
++	    .subresourceRange =
++	        {
++	            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++	            .baseMipLevel = level,
++	            .levelCount = level_count,
++	            .baseArrayLayer = layer,
++	            .layerCount = 1,
++	        },
++	};
++	vk->vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 0, NULL, 0, NULL, 1, &barrier);
++}
++
++static bool
++quad_mip_format_ok(struct vk_bundle *vk, VkFormat format)
++{
++	VkFormatProperties props;
++	vk->vkGetPhysicalDeviceFormatProperties(vk->physical_device, format, &props);
++	VkFormatFeatureFlags need = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
++	                            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
++	return (props.optimalTilingFeatures & need) == need;
++}
++
++VkImageView
++render_gfx_quad_mip_view(struct render_gfx *render,
++                         VkImage src,
++                         VkFormat format,
++                         uint32_t width,
++                         uint32_t height,
++                         uint32_t array_index,
++                         uint64_t stamp,
++                         bool alpha)
++{
++	struct render_resources *r = render->r;
++	struct vk_bundle *vk = r->vk;
++	uint64_t frame = r->quad_mips.frame;
++
++	if (stamp == 0 || width < 2 || height < 2) {
++		return VK_NULL_HANDLE;
++	}
++
++	// The copy of this release, if made.
++	for (uint32_t i = 0; i < ARRAY_SIZE(r->quad_mips.entries); i++) {
++		struct render_quad_mip *m = &r->quad_mips.entries[i];
++		if (m->image != VK_NULL_HANDLE && m->stamp == stamp && m->array_index == array_index &&
++		    m->format == format && m->width == width && m->height == height) {
++			m->frame = frame;
++			return alpha ? m->view_alpha : m->view_no_alpha;
++		}
++	}
++
++	if (!quad_mip_format_ok(vk, format)) {
++		return VK_NULL_HANDLE;
++	}
++
++	// An entry not used in this frame: an empty one, else the least recently used.
++	struct render_quad_mip *m = NULL;
++	for (uint32_t i = 0; i < ARRAY_SIZE(r->quad_mips.entries); i++) {
++		struct render_quad_mip *e = &r->quad_mips.entries[i];
++		if (e->image != VK_NULL_HANDLE && e->frame == frame) {
++			continue;
++		}
++		if (m == NULL || e->image == VK_NULL_HANDLE || (m->image != VK_NULL_HANDLE && e->frame < m->frame)) {
++			m = e;
++		}
++	}
++	if (m == NULL) {
++		return VK_NULL_HANDLE;
++	}
++
++	/*
++	 * Reused in place when the size and format match: the barriers below wait for earlier reads of it in
++	 * the queue. Otherwise the old image is retired (the GPU may still read it) and a new one made.
++	 */
++	if (m->image == VK_NULL_HANDLE || m->format != format || m->width != width || m->height != height) {
++		quad_mip_retire(r, m);
++		VkResult ret = quad_mip_create(vk, format, width, height, m);
++		if (ret != VK_SUCCESS) {
++			quad_mip_destroy(vk, m);
++			return VK_NULL_HANDLE;
++		}
++	}
++
++	VkCommandBuffer cmd = r->cmd;
++	const VkPipelineStageFlags readers =
++	    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
++
++	// The source: sampled by earlier passes; for the copy a transfer source, then back.
++	image_barrier(vk, cmd, src, 0, 1, array_index, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++	              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, VK_ACCESS_TRANSFER_READ_BIT, readers,
++	              VK_PIPELINE_STAGE_TRANSFER_BIT);
++	// Every level of the copy: written next (its old content, read by earlier frames, is not kept).
++	image_barrier(vk, cmd, m->image, 0, m->levels, 0, VK_IMAGE_LAYOUT_UNDEFINED,
++	              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, readers,
++	              VK_PIPELINE_STAGE_TRANSFER_BIT);
++
++	VkImageBlit top = {
++	    .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, array_index, 1},
++	    .srcOffsets = {{0, 0, 0}, {(int32_t)width, (int32_t)height, 1}},
++	    .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
++	    .dstOffsets = {{0, 0, 0}, {(int32_t)width, (int32_t)height, 1}},
++	};
++	vk->vkCmdBlitImage(cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, m->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++	                   1, &top, VK_FILTER_NEAREST);
++
++	image_barrier(vk, cmd, src, 0, 1, array_index, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++	              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, VK_ACCESS_SHADER_READ_BIT,
++	              VK_PIPELINE_STAGE_TRANSFER_BIT, readers);
++
++	// Each level a 2:1 box filter of the one above (linear filtering at the shared texel corners).
++	int32_t w = (int32_t)width, h = (int32_t)height;
++	for (uint32_t level = 1; level < m->levels; level++) {
++		image_barrier(vk, cmd, m->image, level - 1, 1, 0, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++		              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
++		              VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
++
++		int32_t nw = w > 1 ? w / 2 : 1;
++		int32_t nh = h > 1 ? h / 2 : 1;
++		VkImageBlit blit = {
++		    .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 0, 1},
++		    .srcOffsets = {{0, 0, 0}, {w, h, 1}},
++		    .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1},
++		    .dstOffsets = {{0, 0, 0}, {nw, nh, 1}},
++		};
++		vk->vkCmdBlitImage(cmd, m->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, m->image,
++		                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
++		w = nw;
++		h = nh;
++	}
++
++	// All levels sampled from here on.
++	if (m->levels > 1) {
++		image_barrier(vk, cmd, m->image, 0, m->levels - 1, 0, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++		              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
++		              VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, readers);
++	}
++	image_barrier(vk, cmd, m->image, m->levels - 1, 1, 0, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++	              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
++	              VK_PIPELINE_STAGE_TRANSFER_BIT, readers);
++
++	m->stamp = stamp;
++	m->array_index = array_index;
++	m->frame = frame;
++	r->quad_mips.made++;
++
++	return alpha ? m->view_alpha : m->view_no_alpha;
++}
+diff --git a/src/xrt/auxiliary/render/render_interface.h b/src/xrt/auxiliary/render/render_interface.h
+index 02bf60ef..16270114 100644
+--- a/src/xrt/auxiliary/render/render_interface.h
++++ b/src/xrt/auxiliary/render/render_interface.h
+@@ -98,9 +98,18 @@ extern "C" {
+ //! The binding that the layer projection and quad shader have their UBO on.
+ #define RENDER_BINDING_LAYER_SHARED_UBO 0
+ 
++/*!
++ * Max number of layers the distortion mesh composes itself (the direct layer path), has to
++ * match MESH_LAYERS_MAX in mesh_layers.inc.glsl.
++ */
++#define RENDER_MESH_LAYERS_MAX 4
++
+ //! Timestamp queries per frame: start, end, end of the layer squashing (or start of distortion).
+ #define RENDER_TIMESTAMP_QUERY_COUNT 3
+ 
++//! Further timestamp queries after those: the end of each layer's draws on the layer mesh path (when asked for).
++#define RENDER_LAYER_TIMESTAMP_MAX 8
++
+ //! The binding that the shared layer fragment shader has its source on.
+ #define RENDER_BINDING_LAYER_SHARED_SRC 1
+ 
+@@ -344,6 +353,32 @@ render_sub_alloc_ubo_alloc_and_write(struct vk_bundle *vk,
+  *
+  */
+ 
++//! Quad layer images with compositor-made mip levels kept at once.
++#define RENDER_QUAD_MIPS_MAX 4
++
++//! Coverage masks per frame (one per projection layer with alpha and view) and words per mask (tiles of 32).
++#define RENDER_LAYER_MASK_SLOTS 16
++#define RENDER_LAYER_MASK_WORDS (128 * 128)
++
++/*!
++ * One mip-mapped copy of a quad layer's image.
++ */
++struct render_quad_mip
++{
++	VkImage image;
++	VkDeviceMemory memory;
++	//! As the swapchain's views: with the image's alpha, and with alpha forced to one.
++	VkImageView view_alpha;
++	VkImageView view_no_alpha;
++	VkFormat format;
++	uint32_t width, height, levels;
++	//! The release the copy was made from (comp_swapchain_image::release_stamp) and the array layer.
++	uint64_t stamp;
++	uint32_t array_index;
++	//! The last frame (render_resources::quad_mips.frame) that used it, or retired in.
++	uint64_t frame;
++};
++
+ /*!
+  * Holds all pools and static resources for rendering.
+  */
+@@ -377,6 +412,15 @@ struct render_resources
+ 
+ 	VkQueryPool query_pool;
+ 
++	//! Layer end timestamps written into the frame's command buffer (queries after the first three).
++	uint32_t layer_timestamps;
++
++	/*!
++	 * Render passes the layer end timestamps are spread over, one per view (1: one pass for all views): the
++	 * durations of the same layer in each pass are added up.
++	 */
++	uint32_t layer_timestamp_passes;
++
+ 
+ 	/*
+ 	 * Static
+@@ -398,6 +442,9 @@ struct render_resources
+ 
+ 		//! Sampler that clamps color samples to black in all directions.
+ 		VkSampler clamp_to_border_black;
++
++		//! Transparent outside: a layer with alpha drawn by the layer mesh path.
++		VkSampler clamp_to_border_transparent;
+ 	} samplers;
+ 
+ 	struct
+@@ -425,6 +472,17 @@ struct render_resources
+ 				VkPipelineLayout pipeline_layout;
+ 			} shared;
+ 		} layer;
++
++		//! The direct layer path: the distortion mesh sampling up to RENDER_MESH_LAYERS_MAX layers.
++		struct
++		{
++			//! One set per view: RENDER_MESH_LAYERS_MAX samplers and one UBO.
++			VkDescriptorPool descriptor_pool;
++
++			VkDescriptorSetLayout descriptor_set_layout;
++
++			VkPipelineLayout pipeline_layout;
++		} mesh_layers;
+ 	} gfx;
+ 
+ 	struct
+@@ -450,10 +508,71 @@ struct render_resources
+ 		uint32_t index_offsets[XRT_MAX_VIEWS];
+ 		uint32_t index_count_total;
+ 
++		/*!
++		 * Per vertex (vertex_count floats, NULL if unknown): the largest distance, in the mesh's texture
++		 * coordinates (0..1 over a view), from the vertex's green channel to any point of a triangle it
++		 * belongs to, in any colour channel: what a per-vertex test of a layer's coverage has to look
++		 * around (layer masks). max_reach_uv: the largest of them.
++		 */
++		float *vertex_reach_uv;
++		float max_reach_uv;
++
+ 		//! Info UBOs.
+ 		struct render_buffer ubos[XRT_MAX_VIEWS];
+ 	} mesh;
+ 
++	/*!
++	 * Mip-mapped copies of quad layer images, made by the compositor when a quad's image has been released
++	 * by the client since the copy was made (render_gfx_quad_mip_view). Created on first use.
++	 */
++	struct
++	{
++		struct render_quad_mip entries[RENDER_QUAD_MIPS_MAX];
++
++		//! Replaced copies, destroyed some frames later when the GPU is done with them.
++		struct render_quad_mip retired[RENDER_QUAD_MIPS_MAX * 2];
++
++		//! Counts the frames that use copies, for eviction and retirement.
++		uint64_t frame;
++
++		//! Trilinear samplers: clamp to edge, and transparent outside (alpha).
++		VkSampler clamp_to_edge;
++		VkSampler clamp_to_border_transparent;
++
++		//! Copies made since the start, for the log.
++		uint64_t made;
++	} quad_mips;
++
++	/*!
++	 * Coverage masks of projection layers with alpha (layer_mask.comp), read by mesh_layer_masked.vert so
++	 * the empty parts of a layer are not drawn. Created on first use.
++	 */
++	struct
++	{
++		bool tried, ok;
++
++		//! The compute step: one combined image sampler and the mask buffer, push constants.
++		VkDescriptorSetLayout compute_set_layout;
++		VkPipelineLayout compute_pipeline_layout;
++		VkPipeline compute_pipeline;
++
++		//! The masked draw: sampler (fragment), UBO (both), mask buffer (vertex).
++		VkDescriptorSetLayout draw_set_layout;
++		VkPipelineLayout draw_pipeline_layout;
++
++		//! Both kinds of sets, reset every frame.
++		VkDescriptorPool descriptor_pool;
++
++		//! RENDER_LAYER_MASK_SLOTS masks of RENDER_LAYER_MASK_WORDS words each.
++		struct render_buffer buffer;
++
++		//! render_resources::mesh::vertex_reach_uv for the vertex shader.
++		struct render_buffer reach;
++
++		//! Slots used in this frame.
++		uint32_t slots_used;
++	} layer_mask;
++
+ 	/*!
+ 	 * Used as a default image empty image when none is given or to pad
+ 	 * out fixed sized descriptor sets.
+@@ -561,6 +680,18 @@ struct render_resources
+ 	} distortion;
+ };
+ 
++/*!
++ * Destroy the mip-mapped quad copies (render_gfx.c); part of @ref render_resources_fini.
++ */
++void
++render_resources_quad_mips_close(struct render_resources *r);
++
++/*!
++ * Destroy the layer masks' resources (render_gfx.c); part of @ref render_resources_fini.
++ */
++void
++render_resources_layer_mask_close(struct render_resources *r);
++
+ /*!
+  * Allocate pools and static resources.
+  *
+@@ -655,6 +786,16 @@ render_resources_get_pass_durations(struct render_resources *r,
+ bool
+ render_resources_get_timestamp_ticks(struct render_resources *r, uint64_t *out_start_ticks, uint64_t *out_end_ticks);
+ 
++/*!
++ * The GPU time of each layer's draws in the last frame (layer mesh path with its layer timestamps on): the first
++ * from the end of the squashing (so it holds the start of the render pass and any clear), the others from the end
++ * of the layer before. Returns how many were written (0: none, or not ready).
++ *
++ * @public @memberof render_resources
++ */
++uint32_t
++render_resources_get_layer_durations(struct render_resources *r, uint64_t out_ns[RENDER_LAYER_TIMESTAMP_MAX]);
++
+ 
+ /*
+  *
+@@ -756,6 +897,17 @@ struct render_gfx_render_pass
+ 
+ 		//! Pipeline layout used for mesh, with timewarp.
+ 		VkPipeline pipeline_timewarp;
++
++		//! The direct layer path (always with timewarp).
++		VkPipeline pipeline_layers;
++
++		/*!
++		 * The layer mesh path (always with timewarp), indexed by the
++		 * @ref render_gfx_mesh_layer_flags of the layer: 0-7 projection layers, 8-15 quads
++		 * (RENDER_GFX_MESH_LAYER_QUAD), 16-23 masked projection layers (RENDER_GFX_MESH_LAYER_MASKED,
++		 * created on first use). VK_NULL_HANDLE without dual source blending and clip distances.
++		 */
++		VkPipeline pipeline_layer[32];
+ 	} mesh;
+ 
+ 	struct
+@@ -882,6 +1034,9 @@ struct render_gfx
+ 
+ 	//! The current target we are rendering to, can change during command building.
+ 	struct render_gfx_target_resources *rtr;
++
++	//! The render area of the current render pass (the target's whole area unless begun with an area).
++	VkRect2D area;
+ };
+ 
+ /*!
+@@ -929,6 +1084,91 @@ render_gfx_fini(struct render_gfx *render);
+  *
+  * @relates render_gfx
+  */
++/*!
++ * One layer of the direct layer path, has to match MeshLayer in mesh_layers.inc.glsl (std140).
++ *
++ * @relates render_gfx
++ */
++struct render_gfx_mesh_layer_data
++{
++	//! [0]: 0 none, 1 projection, 2 quad; [1]: 1 = unpremultiplied alpha.
++	int32_t info[4];
++	struct xrt_normalized_rect post_transform;
++	struct xrt_colour_rgba_f32 color_scale;
++	struct xrt_colour_rgba_f32 color_bias;
++	//! Projection: timewarp at scanout begin; quad: view space to quad plane space.
++	struct xrt_matrix_4x4 m0;
++	//! Projection: timewarp at scanout end.
++	struct xrt_matrix_4x4 m1;
++	float quad_position[4];
++	float quad_normal[4];
++	float quad_extent[4];
++};
++
++/*!
++ * How the layer mesh path draws one layer.
++ *
++ * @relates render_gfx
++ */
++enum render_gfx_mesh_layer_flags
++{
++	//! Blended over what is in the target, per colour channel; without it the layer is written as it is.
++	RENDER_GFX_MESH_LAYER_BLEND = 1,
++	//! The image has unpremultiplied alpha: the colour is multiplied by it.
++	RENDER_GFX_MESH_LAYER_UNPREMULTIPLIED = 2,
++	//! The layer's colour scale and bias are applied.
++	RENDER_GFX_MESH_LAYER_SCALE_BIAS = 4,
++	/*!
++	 * A quad (mesh_layer_quad.vert/.frag): always blended; RENDER_GFX_MESH_LAYER_BLEND then says
++	 * whether the image's alpha is used, without it the quad is opaque.
++	 */
++	RENDER_GFX_MESH_LAYER_QUAD = 8,
++	/*!
++	 * A projection layer with alpha drawn only where its coverage mask has content
++	 * (mesh_layer_masked.vert, @ref render_gfx_mesh_layer_masked_alloc_and_write).
++	 */
++	RENDER_GFX_MESH_LAYER_MASKED = 16,
++};
++
++/*!
++ * UBO data of one layer and view on the layer mesh path, has to match mesh_layer.inc.glsl (std140).
++ *
++ * @relates render_gfx
++ */
++struct render_gfx_mesh_layer_ubo_data
++{
++	struct xrt_matrix_2x2 vertex_rot;
++	struct xrt_normalized_rect post_transform;
++	struct xrt_normalized_rect pre_transform;
++	//! [0]: 1 projection, 2 quad.
++	int32_t info[4];
++	//! Projection: timewarp at scanout begin; quad: view space to quad plane space.
++	struct xrt_matrix_4x4 m0;
++	//! Projection: timewarp at scanout end; quad: scanout end to scanout begin rotation.
++	struct xrt_matrix_4x4 m1;
++	float quad_position[4];
++	float quad_normal[4];
++	//! [0], [1]: extent in metres; [2]: how far outside the quad is still drawn (quad coordinates).
++	float quad_extent[4];
++	struct xrt_colour_rgba_f32 color_scale;
++	struct xrt_colour_rgba_f32 color_bias;
++};
++
++/*!
++ * UBO data of the direct layer path's distortion mesh, has to match mesh_layers.inc.glsl.
++ *
++ * @relates render_gfx
++ */
++struct render_gfx_mesh_layers_ubo_data
++{
++	struct xrt_matrix_2x2 vertex_rot;
++	struct xrt_normalized_rect pre_transform;
++	//! [0]: number of layers, [1]: quad filtering (0 one tap, 1 up to 2x2, 2 up to 4x4 per channel).
++	int32_t layer_count[4];
++	struct xrt_matrix_4x4 scanout_delta;
++	struct render_gfx_mesh_layer_data layers[RENDER_MESH_LAYERS_MAX];
++};
++
+ struct render_gfx_mesh_ubo_data
+ {
+ 	struct xrt_matrix_2x2 vertex_rot;
+@@ -1109,6 +1349,18 @@ render_gfx_begin_target(struct render_gfx *render,
+ void
+ render_gfx_end_target(struct render_gfx *render);
+ 
++/*!
++ * As @ref render_gfx_begin_target, with the render pass limited to @p area (inside the target): the load op and
++ * @ref render_gfx_clear_color_attachment act on that area only, pixels outside it keep their contents.
++ *
++ * @public @memberof render_gfx
++ */
++bool
++render_gfx_begin_target_area(struct render_gfx *render,
++                             struct render_gfx_target_resources *rtr,
++                             const VkClearColorValue *color,
++                             const VkRect2D *area);
++
+ /*!
+  * @pre successful @ref render_gfx_begin_target call
+  * @public @memberof render_gfx
+@@ -1146,6 +1398,121 @@ render_gfx_end_view(struct render_gfx *render);
+ void
+ render_gfx_mesh_draw(struct render_gfx *render, uint32_t mesh_index, VkDescriptorSet descriptor_set, bool do_timewarp);
+ 
++/*!
++ * Allocate and write the UBO and descriptor set of the direct layer path for one view:
++ * @p count (1..RENDER_MESH_LAYERS_MAX) samplers and image views, the unused slots repeat the
++ * first one.
++ *
++ * @public @memberof render_gfx
++ */
++XRT_CHECK_RESULT VkResult
++render_gfx_mesh_layers_alloc_and_write(struct render_gfx *render,
++                                       const struct render_gfx_mesh_layers_ubo_data *data,
++                                       const VkSampler samplers[RENDER_MESH_LAYERS_MAX],
++                                       const VkImageView image_views[RENDER_MESH_LAYERS_MAX],
++                                       uint32_t count,
++                                       VkDescriptorSet *out_descriptor_set);
++
++/*!
++ * Draw the distortion mesh of one view with the direct layer path's pipeline.
++ *
++ * @public @memberof render_gfx
++ */
++void
++render_gfx_mesh_layers_draw(struct render_gfx *render, uint32_t mesh_index, VkDescriptorSet descriptor_set);
++
++/*!
++ * Allocate and write the UBO and descriptor set of one layer and view on the layer mesh path.
++ *
++ * @public @memberof render_gfx
++ */
++XRT_CHECK_RESULT VkResult
++render_gfx_mesh_layer_alloc_and_write(struct render_gfx *render,
++                                      const struct render_gfx_mesh_layer_ubo_data *data,
++                                      VkSampler src_sampler,
++                                      VkImageView src_image_view,
++                                      VkDescriptorSet *out_descriptor_set);
++
++/*!
++ * Draw the distortion mesh of one view for one layer (the layer mesh path); @p flags from
++ * @ref render_gfx_mesh_layer_flags.
++ *
++ * @pre successful @ref render_gfx_mesh_layer_alloc_and_write and @ref render_gfx_begin_view calls
++ * @public @memberof render_gfx
++ */
++void
++render_gfx_mesh_layer_draw(struct render_gfx *render,
++                           uint32_t mesh_index,
++                           uint32_t flags,
++                           VkDescriptorSet descriptor_set);
++
++/*!
++ * Allocate and write the UBO and descriptor set of one projection layer and view drawn with its coverage mask
++ * (RENDER_GFX_MESH_LAYER_MASKED): as @ref render_gfx_mesh_layer_alloc_and_write plus the mask of @p mask_slot
++ * (@ref render_gfx_layer_mask_make).
++ *
++ * @public @memberof render_gfx
++ */
++XRT_CHECK_RESULT VkResult
++render_gfx_mesh_layer_masked_alloc_and_write(struct render_gfx *render,
++                                             const struct render_gfx_mesh_layer_ubo_data *data,
++                                             VkSampler src_sampler,
++                                             VkImageView src_image_view,
++                                             uint32_t mask_slot,
++                                             VkDescriptorSet *out_descriptor_set);
++
++/*!
++ * Record the coverage mask of one layer image (layer_mask.comp) into a free mask slot: the slot's words are
++ * cleared, then one work group per 32 x 32 texel tile marks the tiles with content. Outside any render pass,
++ * before @ref render_gfx_layer_mask_barrier. Returns false when no mask can be made (no slot left, the image
++ * too large, the pipeline not available): the layer is then drawn whole.
++ *
++ * @public @memberof render_gfx
++ */
++bool
++render_gfx_layer_mask_make(struct render_gfx *render,
++                           VkImageView src_image_view,
++                           uint32_t width,
++                           uint32_t height,
++                           uint32_t *out_slot,
++                           uint32_t *out_tiles_x,
++                           uint32_t *out_tiles_y);
++
++/*!
++ * Make the masks recorded so far visible to the vertex shaders of the following draws.
++ *
++ * @public @memberof render_gfx
++ */
++void
++render_gfx_layer_mask_barrier(struct render_gfx *render);
++
++/*!
++ * A mip-mapped copy of a quad layer's image (array layer @p array_index of @p src, released by the client as
++ * @p stamp): the copy made for that release if there is one, else one is made now (blits recorded outside any
++ * render pass; @p src needs transfer-source usage). Returns the view (with or without the image's alpha) or
++ * VK_NULL_HANDLE when no copy can be had: the quad is then sampled from its own image.
++ *
++ * @public @memberof render_gfx
++ */
++VkImageView
++render_gfx_quad_mip_view(struct render_gfx *render,
++                         VkImage src,
++                         VkFormat format,
++                         uint32_t width,
++                         uint32_t height,
++                         uint32_t array_index,
++                         uint64_t stamp,
++                         bool alpha);
++
++/*!
++ * Start a frame of @ref render_gfx_quad_mip_view calls: counts the frame and destroys copies retired long
++ * enough ago.
++ *
++ * @public @memberof render_gfx
++ */
++void
++render_gfx_quad_mips_frame(struct render_gfx *render);
++
+ /*!
+  * Does the render pass of the current target clear it at the start?
+  *
+@@ -1163,6 +1530,14 @@ render_gfx_target_is_cleared(struct render_gfx *render);
+ void
+ render_gfx_mark_squash_end(struct render_gfx *render);
+ 
++/*!
++ * Writes the end-of-layer timestamp @p index (0 .. RENDER_LAYER_TIMESTAMP_MAX - 1) into the command buffer.
++ *
++ * @public @memberof render_gfx
++ */
++void
++render_gfx_mark_layer_end(struct render_gfx *render, uint32_t index);
++
+ /*!
+  * Dispatch a cylinder layer shader into the current target and view.
+  *
+diff --git a/src/xrt/auxiliary/render/render_resources.c b/src/xrt/auxiliary/render/render_resources.c
+index 20d1a708..9f65b5b2 100644
+--- a/src/xrt/auxiliary/render/render_resources.c
++++ b/src/xrt/auxiliary/render/render_resources.c
+@@ -16,6 +16,7 @@
+ #include "math/m_vec2.h"
+ 
+ #include "vk/vk_mini_helpers.h"
++#include "util/u_misc.h"
+ 
+ #include "render/render_interface.h"
+ 
+@@ -23,6 +24,8 @@
+ #include "cache/render_shader_specialization_helpers.h"
+ 
+ 
++#include <math.h>
++#include <stdlib.h>
+ #include <stdio.h>
+ 
+ 
+@@ -74,6 +77,45 @@ create_gfx_ubo_and_src_descriptor_set_layout(struct vk_bundle *vk,
+ }
+ 
+ 
++XRT_CHECK_RESULT static VkResult
++create_mesh_layers_descriptor_set_layout(struct vk_bundle *vk, VkDescriptorSetLayout *out_descriptor_set_layout)
++{
++	VkResult ret;
++
++	VkDescriptorSetLayoutBinding set_layout_bindings[2] = {
++	    {
++	        .binding = 0,
++	        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++	        .descriptorCount = RENDER_MESH_LAYERS_MAX,
++	        .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
++	    },
++	    {
++	        .binding = 1,
++	        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
++	        .descriptorCount = 1,
++	        .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
++	    },
++	};
++
++	VkDescriptorSetLayoutCreateInfo set_layout_info = {
++	    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
++	    .bindingCount = ARRAY_SIZE(set_layout_bindings),
++	    .pBindings = set_layout_bindings,
++	};
++
++	VkDescriptorSetLayout descriptor_set_layout = VK_NULL_HANDLE;
++	ret = vk->vkCreateDescriptorSetLayout(vk->device,              //
++	                                      &set_layout_info,        //
++	                                      NULL,                    //
++	                                      &descriptor_set_layout); //
++	VK_CHK_AND_RET(ret, "vkCreateDescriptorSetLayout");
++
++	*out_descriptor_set_layout = descriptor_set_layout;
++
++	return VK_SUCCESS;
++}
++
++
+ /*
+  *
+  * Mesh
+@@ -413,6 +455,75 @@ teardown_scratch_color_image(struct vk_bundle *vk, struct render_scratch_color_i
+ }
+ 
+ 
++/*!
++ * Per vertex: the largest distance, in mesh texture coordinates, from the vertex's green channel to any point of
++ * a triangle of the vertex, in any colour channel (each point of a triangle lies within the triangle's extent of
++ * each of its vertices; the other channels are a fixed offset from the green one at each vertex). Triangles of
++ * the strips that repeat a vertex (the row joins) have no area and are left out. Returns an array of
++ * vertex_count floats (NULL when the mesh has no three-channel texture coordinates) and the largest value.
++ */
++static float *
++mesh_vertex_reach(const struct xrt_hmd_parts *parts, float *out_max)
++{
++	const float *v = parts->distortion.mesh.vertices;
++	uint32_t stride = parts->distortion.mesh.stride / sizeof(float);
++	uint32_t vertex_count = parts->distortion.mesh.vertex_count;
++	const int *idx = parts->distortion.mesh.indices;
++	bool strips = parts->distortion.mesh.index_count_total > 0;
++
++	*out_max = 0.0f;
++	if (v == NULL || stride < 8 || vertex_count == 0 || parts->distortion.mesh.uv_channels_count != 3) {
++		return NULL;
++	}
++
++	float *reach = U_TYPED_ARRAY_CALLOC(float, vertex_count);
++	if (reach == NULL) {
++		return NULL;
++	}
++
++	uint32_t views = strips ? parts->view_count : 1;
++	for (uint32_t view = 0; view < views && view < XRT_MAX_VIEWS; view++) {
++		uint32_t first = strips ? parts->distortion.mesh.index_offsets[view] : 0;
++		uint32_t n = strips ? parts->distortion.mesh.index_counts[view] : vertex_count;
++		for (uint32_t i = 0; i + 2 < n; i += strips ? 1 : 3) {
++			uint32_t t[3];
++			bool bad = false;
++			for (uint32_t k = 0; k < 3; k++) {
++				t[k] = strips ? (uint32_t)idx[first + i + k] : first + i + k;
++				bad = bad || t[k] >= vertex_count;
++			}
++			if (bad || t[0] == t[1] || t[1] == t[2] || t[0] == t[2]) {
++				continue;
++			}
++			// The triangle's extent over all three channels (uv at floats 2..7).
++			float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
++			for (uint32_t k = 0; k < 3; k++) {
++				const float *p = v + (size_t)t[k] * stride;
++				for (uint32_t c = 0; c < 3; c++) {
++					for (uint32_t a = 0; a < 2; a++) {
++						float x = p[2 + 2 * c + a];
++						lo[a] = x < lo[a] ? x : lo[a];
++						hi[a] = x > hi[a] ? x : hi[a];
++					}
++				}
++			}
++			// From each vertex's green channel to the far side of that extent.
++			for (uint32_t k = 0; k < 3; k++) {
++				const float *p = v + (size_t)t[k] * stride;
++				for (uint32_t a = 0; a < 2; a++) {
++					float g = p[4 + a];
++					float d = fmaxf(g - lo[a], hi[a] - g);
++					reach[t[k]] = d > reach[t[k]] ? d : reach[t[k]];
++					*out_max = d > *out_max ? d : *out_max;
++				}
++			}
++		}
++	}
++
++	return reach;
++}
++
++
+ /*
+  *
+  * 'Exported' renderer functions.
+@@ -452,6 +563,7 @@ render_resources_init(struct render_resources *r,
+ 		r->mesh.index_counts[i] = parts->distortion.mesh.index_counts[i];
+ 		r->mesh.index_offsets[i] = parts->distortion.mesh.index_offsets[i];
+ 	}
++	r->mesh.vertex_reach_uv = mesh_vertex_reach(parts, &r->mesh.max_reach_uv);
+ 	r->compute.src_binding = 0;
+ 	r->compute.distortion_binding = 1;
+ 	r->compute.target_binding = 2;
+@@ -497,6 +609,35 @@ render_resources_init(struct render_resources *r,
+ 
+ 	VK_NAME_SAMPLER(vk, r->samplers.clamp_to_border_black, "render_resources sampler clamp_to_border_black");
+ 
++	// As the samplers above, transparent outside the image.
++	VkSamplerCreateInfo transparent_info = {
++	    .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
++	    .magFilter = VK_FILTER_LINEAR,
++	    .minFilter = VK_FILTER_LINEAR,
++	    .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
++	    .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
++	    .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
++	    .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
++	    .borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
++	    .unnormalizedCoordinates = VK_FALSE,
++	};
++	ret = vk->vkCreateSampler(vk->device, &transparent_info, NULL, &r->samplers.clamp_to_border_transparent);
++	VK_CHK_WITH_RET(ret, "vkCreateSampler", false);
++
++	VK_NAME_SAMPLER(vk, r->samplers.clamp_to_border_transparent,
++	                "render_resources sampler clamp_to_border_transparent");
++
++	// Trilinear, for quad images with compositor-made mip levels (render_gfx_quad_mip_view).
++	VkSamplerCreateInfo mip_info = transparent_info;
++	mip_info.maxLod = VK_LOD_CLAMP_NONE;
++	ret = vk->vkCreateSampler(vk->device, &mip_info, NULL, &r->quad_mips.clamp_to_border_transparent);
++	VK_CHK_WITH_RET(ret, "vkCreateSampler", false);
++	mip_info.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
++	mip_info.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
++	mip_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
++	ret = vk->vkCreateSampler(vk->device, &mip_info, NULL, &r->quad_mips.clamp_to_edge);
++	VK_CHK_WITH_RET(ret, "vkCreateSampler", false);
++
+ 
+ 	/*
+ 	 * Command buffer pool, needs to go first.
+@@ -646,9 +787,20 @@ render_resources_init(struct render_resources *r,
+ 		// One UBO per mesh shader.
+ 		buffer_count += RENDER_MAX_LAYER_RUNS_COUNT(r);
+ 
++		// The direct layer path's UBO per view, larger than one alignment unit.
++		const uint32_t mesh_layers_ubo_units =
++		    (sizeof(struct render_gfx_mesh_layers_ubo_data) + RENDER_ALWAYS_SAFE_UBO_ALIGNMENT - 1) /
++		    RENDER_ALWAYS_SAFE_UBO_ALIGNMENT;
++		buffer_count += RENDER_MAX_LAYER_RUNS_COUNT(r) * mesh_layers_ubo_units;
++
+ 		// We currently use the aligmnent as max UBO size.
+ 		static_assert(sizeof(struct render_gfx_mesh_ubo_data) <= RENDER_ALWAYS_SAFE_UBO_ALIGNMENT, "MAX");
+ 
++		// The layer mesh path draws instead of the layer shaders: one set and two UBO units per layer
++		// and view out of theirs, of which only half can then be in use.
++		static_assert(sizeof(struct render_gfx_mesh_layer_ubo_data) <= 2 * RENDER_ALWAYS_SAFE_UBO_ALIGNMENT,
++		              "MAX");
++
+ 		// Calculate size.
+ 		VkDeviceSize size = buffer_count * RENDER_ALWAYS_SAFE_UBO_ALIGNMENT;
+ 
+@@ -665,6 +817,36 @@ render_resources_init(struct render_resources *r,
+ 		    vk,                  // vk_bundle
+ 		    &r->gfx.shared_ubo); // buffer
+ 		VK_CHK_WITH_RET(ret, "render_buffer_map", false);
++
++		// The direct layer path: one set per view.
++		struct vk_descriptor_pool_info mesh_layers_pool_info = {
++		    .uniform_per_descriptor_count = 1,
++		    .sampler_per_descriptor_count = RENDER_MESH_LAYERS_MAX,
++		    .storage_image_per_descriptor_count = 0,
++		    .storage_buffer_per_descriptor_count = 0,
++		    .descriptor_count = RENDER_MAX_LAYER_RUNS_COUNT(r),
++		    .freeable = false,
++		};
++
++		ret = vk_create_descriptor_pool(              //
++		    vk,                                       // vk_bundle
++		    &mesh_layers_pool_info,                   // info
++		    &r->gfx.mesh_layers.descriptor_pool);     // out_descriptor_pool
++		VK_CHK_WITH_RET(ret, "vk_create_descriptor_pool", false);
++
++		VK_NAME_DESCRIPTOR_POOL(vk, r->gfx.mesh_layers.descriptor_pool,
++		                        "render_resources mesh layers descriptor pool");
++
++		ret = create_mesh_layers_descriptor_set_layout(   //
++		    vk,                                           // vk_bundle
++		    &r->gfx.mesh_layers.descriptor_set_layout);   // out_descriptor_set_layout
++		VK_CHK_WITH_RET(ret, "create_mesh_layers_descriptor_set_layout", false);
++
++		ret = vk_create_pipeline_layout(               //
++		    vk,                                        // vk_bundle
++		    r->gfx.mesh_layers.descriptor_set_layout,  // descriptor_set_layout
++		    &r->gfx.mesh_layers.pipeline_layout);      // out_pipeline_layout
++		VK_CHK_WITH_RET(ret, "vk_create_pipeline_layout", false);
+ 	}
+ 
+ 
+@@ -990,7 +1172,7 @@ render_resources_init(struct render_resources *r,
+ 	    .pNext = NULL,
+ 	    .flags = 0, // Reserved.
+ 	    .queryType = VK_QUERY_TYPE_TIMESTAMP,
+-	    .queryCount = RENDER_TIMESTAMP_QUERY_COUNT, // Start, end, end of squashing
++	    .queryCount = RENDER_TIMESTAMP_QUERY_COUNT + RENDER_LAYER_TIMESTAMP_MAX, // Start, end, end of squashing, layers
+ 	    .pipelineStatistics = 0, // Not used.
+ 	};
+ 
+@@ -1025,6 +1207,13 @@ render_resources_fini(struct render_resources *r)
+ 	D(Sampler, r->samplers.repeat);
+ 	D(Sampler, r->samplers.clamp_to_edge);
+ 	D(Sampler, r->samplers.clamp_to_border_black);
++	render_resources_quad_mips_close(r);
++	render_resources_layer_mask_close(r);
++	free(r->mesh.vertex_reach_uv);
++	r->mesh.vertex_reach_uv = NULL;
++	D(Sampler, r->quad_mips.clamp_to_edge);
++	D(Sampler, r->quad_mips.clamp_to_border_transparent);
++	D(Sampler, r->samplers.clamp_to_border_transparent);
+ 
+ 	D(ImageView, r->mock.color.image_view);
+ 	D(Image, r->mock.color.image);
+@@ -1033,6 +1222,10 @@ render_resources_fini(struct render_resources *r)
+ 	render_buffer_fini(vk, &r->gfx.shared_ubo);
+ 	D(DescriptorPool, r->gfx.ubo_and_src_descriptor_pool);
+ 
++	D(DescriptorPool, r->gfx.mesh_layers.descriptor_pool);
++	D(DescriptorSetLayout, r->gfx.mesh_layers.descriptor_set_layout);
++	D(PipelineLayout, r->gfx.mesh_layers.pipeline_layout);
++
+ 	D(DescriptorSetLayout, r->gfx.layer.shared.descriptor_set_layout);
+ 	D(PipelineLayout, r->gfx.layer.shared.pipeline_layout);
+ 
+@@ -1222,6 +1415,53 @@ render_resources_get_pass_durations(struct render_resources *r,
+ 	return true;
+ }
+ 
++uint32_t
++render_resources_get_layer_durations(struct render_resources *r, uint64_t out_ns[RENDER_LAYER_TIMESTAMP_MAX])
++{
++	struct vk_bundle *vk = r->vk;
++	uint32_t n = r->layer_timestamps;
++	if (n == 0 || n > RENDER_LAYER_TIMESTAMP_MAX) {
++		return 0;
++	}
++
++	// The squash end (query 2) and the n layer ends after the first three; no wait, as above.
++	uint64_t split = 0;
++	uint64_t ts[RENDER_LAYER_TIMESTAMP_MAX] = {0};
++	VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT;
++	VkResult ret = vk->vkGetQueryPoolResults(vk->device, r->query_pool, 2, 1, sizeof(split), &split,
++	                                         sizeof(uint64_t), flags);
++	if (ret != VK_SUCCESS) {
++		return 0;
++	}
++	ret = vk->vkGetQueryPoolResults(vk->device, r->query_pool, RENDER_TIMESTAMP_QUERY_COUNT, n,
++	                                sizeof(uint64_t) * n, ts, sizeof(uint64_t), flags);
++	if (ret != VK_SUCCESS) {
++		return 0;
++	}
++
++	double period = vk->features.timestamp_period;
++	uint64_t prev = split;
++	for (uint32_t i = 0; i < n; i++) {
++		if (ts[i] < prev) {
++			return 0;
++		}
++		out_ns[i] = (uint64_t)((double)(ts[i] - prev) * period);
++		prev = ts[i];
++	}
++
++	// One render pass per view: layer k's time is the sum of its draws in every pass.
++	uint32_t passes = r->layer_timestamp_passes;
++	if (passes > 1 && n % passes == 0) {
++		uint32_t per = n / passes;
++		for (uint32_t k = 0; k < per; k++) {
++			for (uint32_t p = 1; p < passes; p++) {
++				out_ns[k] += out_ns[p * per + k];
++			}
++		}
++		n = per;
++	}
++	return n;
++}
+ 
+ 
+ /*
+diff --git a/src/xrt/auxiliary/render/shaders/CMakeLists.txt b/src/xrt/auxiliary/render/shaders/CMakeLists.txt
+index ba04049a..1a34ab23 100644
+--- a/src/xrt/auxiliary/render/shaders/CMakeLists.txt
++++ b/src/xrt/auxiliary/render/shaders/CMakeLists.txt
+@@ -8,7 +8,7 @@
+ 
+ include(ShaderSpecialization)
+ 
+-set(DEPENDS blit.inc.glsl hsv.inc.glsl layer_defines.inc.glsl srgb.inc.glsl)
++set(DEPENDS blit.inc.glsl hsv.inc.glsl layer_defines.inc.glsl mesh_layer.inc.glsl mesh_layers.inc.glsl srgb.inc.glsl)
+ 
+ set(SHADERS
+     blit.comp
+@@ -16,8 +16,16 @@ set(SHADERS
+     clear.comp
+     distortion.comp
+     layer.comp
++    layer_mask.comp
+     mesh.frag
+     mesh.vert
++    mesh_layer.frag
++    mesh_layer.vert
++    mesh_layer_masked.vert
++    mesh_layer_quad.frag
++    mesh_layer_quad.vert
++    mesh_layers.frag
++    mesh_layers.vert
+     layer_cylinder.frag
+     layer_cylinder.vert
+     layer_equirect2.frag
+diff --git a/src/xrt/auxiliary/render/shaders/layer_mask.comp b/src/xrt/auxiliary/render/shaders/layer_mask.comp
+new file mode 100644
+index 00000000..70ac8c5a
+--- /dev/null
++++ b/src/xrt/auxiliary/render/shaders/layer_mask.comp
+@@ -0,0 +1,67 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++//
++// Coverage of one projection layer's image in tiles of 32 x 32 texels: one work group per tile, each of its
++// 64 invocations looks at 4 x 4 texels with four bilinear lookups at the corners shared by 2 x 2 texels
++// (the filter's weights there are 1/4 each, so a lookup is non-zero in a channel exactly when one of the
++// four texels is). A tile with any texel whose colour or alpha is not zero gets 1 in its word of the
++// mask, the others 0. Premultiplied colour with zero alpha (additive light) counts
++// as content. Every tile's word is written (0 or 1) by the group's first invocation, so the mask needs no
++// clearing. Used by mesh_layer_masked.vert to leave the empty parts of a layer undrawn.
++
++#version 460
++
++layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++
++layout (binding = 0) uniform sampler2D source;
++layout (binding = 1, std430) writeonly buffer Mask
++{
++	uint words[];
++} mask;
++
++layout (push_constant) uniform Params
++{
++	// Image size in texels (xy), tiles per row (z), first word of this mask in the buffer (w).
++	ivec4 size_tiles_offset;
++} params;
++
++shared uint tile_content;
++
++void main()
++{
++	ivec2 size = params.size_tiles_offset.xy;
++	ivec2 tile = ivec2(gl_WorkGroupID.xy);
++	// The top-left texel of this invocation's 4 x 4 block.
++	ivec2 base = tile * 32 + ivec2(gl_LocalInvocationID.xy) * 4;
++	vec2 inv = 1.0 / vec2(size);
++
++	if (gl_LocalInvocationIndex == 0) {
++		tile_content = 0u;
++	}
++	barrier();
++
++	bool any_content = false;
++	for (int y = 0; y < 2; y++) {
++		for (int x = 0; x < 2; x++) {
++			ivec2 t = base + ivec2(2 * x, 2 * y);
++			if (t.x >= size.x || t.y >= size.y) {
++				continue;
++			}
++			// The corner between texels t and t + 1: outside the image the sampler's border is transparent
++			// black (clamp to border), which adds nothing.
++			vec4 c = textureLod(source, (vec2(t) + 1.0) * inv, 0.0);
++			any_content = any_content || any(notEqual(c, vec4(0.0)));
++		}
++	}
++
++	if (any_content) {
++		atomicOr(tile_content, 1u);
++	}
++	barrier();
++
++	if (gl_LocalInvocationIndex == 0) {
++		uint index = uint(params.size_tiles_offset.w) + gl_WorkGroupID.y * uint(params.size_tiles_offset.z) +
++		             gl_WorkGroupID.x;
++		mask.words[index] = tile_content;
++	}
++}
+diff --git a/src/xrt/auxiliary/render/shaders/mesh_layer.frag b/src/xrt/auxiliary/render/shaders/mesh_layer.frag
+new file mode 100644
+index 00000000..fcf5afda
+--- /dev/null
++++ b/src/xrt/auxiliary/render/shaders/mesh_layer.frag
+@@ -0,0 +1,48 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++//
++// Layer mesh path, a layer that is blended or needs more than its three lookups: one lookup per
++// colour channel at that channel's distorted position; each channel is blended with the alpha found
++// at its own position (dual source blending: out_color + destination * (1 - out_factor)), so the
++// chromatic aberration correction also holds for the layer's outline and its transparent parts.
++
++#version 450
++#extension GL_GOOGLE_include_directive : require
++
++#include "mesh_layer.inc.glsl"
++
++// Unpremultiplied alpha: the colour is multiplied here, the blend state is the premultiplied one.
++layout (constant_id = 1) const bool unpremultiplied = false;
++// The layer's colour scale and bias.
++layout (constant_id = 2) const bool scale_bias = false;
++
++layout (binding = 0) uniform sampler2D tex_sampler;
++
++layout (location = 0)  in vec2 in_ruv;
++layout (location = 1)  in vec2 in_guv;
++layout (location = 2)  in vec2 in_buv;
++layout (location = 0, index = 0) out vec4 out_color;
++layout (location = 0, index = 1) out vec4 out_factor;
++
++
++void main()
++{
++	vec4 cr = texture(tex_sampler, in_ruv);
++	vec4 cg = texture(tex_sampler, in_guv);
++	vec4 cb = texture(tex_sampler, in_buv);
++
++	vec3 c = vec3(cr.r, cg.g, cb.b);
++	vec3 a = vec3(cr.a, cg.a, cb.a);
++
++	if (scale_bias) {
++		c = clamp(c * ubo.color_scale.rgb + ubo.color_bias.rgb, 0.0, 1.0);
++		a = clamp(a * ubo.color_scale.a + ubo.color_bias.a, 0.0, 1.0);
++	}
++
++	if (unpremultiplied) {
++		c *= a;
++	}
++
++	out_color = vec4(c, a.g);
++	out_factor = vec4(a, a.g);
++}
+diff --git a/src/xrt/auxiliary/render/shaders/mesh_layer.inc.glsl b/src/xrt/auxiliary/render/shaders/mesh_layer.inc.glsl
+new file mode 100644
+index 00000000..213b5ec0
+--- /dev/null
++++ b/src/xrt/auxiliary/render/shaders/mesh_layer.inc.glsl
+@@ -0,0 +1,29 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++//
++// Shared by mesh_layer.vert and mesh_layer.frag: one layer drawn by the distortion mesh.
++// Has to match struct render_gfx_mesh_layer_ubo_data in render_interface.h.
++
++layout (binding = 1, std140) uniform Config
++{
++	vec4 vertex_rot;
++	// Sub image and flip: uv * zw + xy.
++	vec4 post_transform;
++	// Target uv -> tangent space.
++	vec4 pre_transform;
++	// x: 1 projection, 2 quad.
++	ivec4 info;
++	// Projection: target tangent space at scanout begin -> layer clip space.
++	// Quad: view space at scanout begin -> quad plane space.
++	mat4 m0;
++	// Projection: the same at scanout end.
++	// Quad: rotation taking a view direction at scanout end to the view at scanout begin.
++	mat4 m1;
++	// Quad: centre and normal in view space at scanout begin; extent in metres (xy) and how far
++	// outside the quad the mesh is still drawn, in quad coordinates (z).
++	vec4 quad_position;
++	vec4 quad_normal;
++	vec4 quad_extent;
++	vec4 color_scale;
++	vec4 color_bias;
++} ubo;
+diff --git a/src/xrt/auxiliary/render/shaders/mesh_layer.vert b/src/xrt/auxiliary/render/shaders/mesh_layer.vert
+new file mode 100644
+index 00000000..cafdcbbb
+--- /dev/null
++++ b/src/xrt/auxiliary/render/shaders/mesh_layer.vert
+@@ -0,0 +1,55 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++//
++// Layer mesh path, a projection layer: the distortion mesh drawn once per layer, straight into the
++// target, with the one projection layer fast path's timewarp per vertex and colour channel, so the
++// fragment shader is three texture lookups, as on the fast path. Quads: mesh_layer_quad.vert.
++
++#version 450
++#extension GL_GOOGLE_include_directive : require
++
++#include "mesh_layer.inc.glsl"
++
++layout (location = 0)  in vec4 in_pos_ruv;
++layout (location = 1)  in vec4 in_guv_buv;
++layout (location = 0) out vec2 out_r_uv;
++layout (location = 1) out vec2 out_g_uv;
++layout (location = 2) out vec2 out_b_uv;
++
++out gl_PerVertex
++{
++	vec4 gl_Position;
++};
++
++vec2 to_tangent(vec2 uv)
++{
++	vec2 t = fma(uv, ubo.pre_transform.zw, ubo.pre_transform.xy);
++	t.y = -t.y; // Flip to OpenXR coordinate system.
++	return t;
++}
++
++// The timewarp of the one projection layer fast path (mesh.vert).
++vec2 projection_uv(vec2 uv, float f)
++{
++	vec4 v = vec4(to_tangent(uv), -1.0, 1.0);
++	v = ubo.m0 * v * (1.0 - f) + ubo.m1 * v * f;
++	vec2 p = v.xy * (1.0 / max(v.w, 0.00001)) * 0.5 + 0.5;
++	return fma(p, ubo.post_transform.zw, ubo.post_transform.xy);
++}
++
++void main()
++{
++	mat2x2 rot = {
++		ubo.vertex_rot.xy,
++		ubo.vertex_rot.zw,
++	};
++
++	vec2 pos = rot * in_pos_ruv.xy;
++	float f = pos.y * 0.5 + 0.5; // Scanout fraction.
++
++	out_r_uv = projection_uv(in_pos_ruv.zw, f);
++	out_g_uv = projection_uv(in_guv_buv.xy, f);
++	out_b_uv = projection_uv(in_guv_buv.zw, f);
++
++	gl_Position = vec4(pos, 0.0, 1.0);
++}
+diff --git a/src/xrt/auxiliary/render/shaders/mesh_layer_masked.vert b/src/xrt/auxiliary/render/shaders/mesh_layer_masked.vert
+new file mode 100644
+index 00000000..c5ac2751
+--- /dev/null
++++ b/src/xrt/auxiliary/render/shaders/mesh_layer_masked.vert
+@@ -0,0 +1,104 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++//
++// Layer mesh path, a projection layer with alpha drawn only where its image has content: as
++// mesh_layer.vert, plus one clip distance per vertex from the layer's coverage mask (layer_mask.comp,
++// tiles of 32 x 32 texels). A vertex is inside (+1) when any tile within its reach of its green channel's
++// position has content, outside (-1) otherwise. The reach is the vertex's own (reach[], the farthest any
++// point of its triangles gets from its green channel in any colour channel, in mesh coordinates, made on
++// the CPU from the mesh) in texels (quad_position.xy: texels per mesh unit, with room for the timewarp and
++// the layer's field of view). So a triangle with one vertex outside has no content anywhere and clipping
++// any part of it changes nothing, and a triangle with content keeps all three vertices inside and is drawn
++// whole.
++//
++// Mask parameters in the UBO (unused by projection layers otherwise): info.y the mask's first word,
++// info.z tiles per row (low 16 bits) and rows (high 16 bits), info.w the largest radius in tiles (a vertex
++// that would need more is always inside); quad_extent.xy the image's size in texels.
++
++#version 450
++#extension GL_GOOGLE_include_directive : require
++
++#include "mesh_layer.inc.glsl"
++
++layout (binding = 2, std430) readonly buffer Mask
++{
++	uint words[];
++} mask;
++
++layout (binding = 3, std430) readonly buffer Reach
++{
++	float uv[];
++} reach;
++
++layout (location = 0)  in vec4 in_pos_ruv;
++layout (location = 1)  in vec4 in_guv_buv;
++layout (location = 0) out vec2 out_r_uv;
++layout (location = 1) out vec2 out_g_uv;
++layout (location = 2) out vec2 out_b_uv;
++
++out gl_PerVertex
++{
++	vec4 gl_Position;
++	float gl_ClipDistance[1];
++};
++
++vec2 to_tangent(vec2 uv)
++{
++	vec2 t = fma(uv, ubo.pre_transform.zw, ubo.pre_transform.xy);
++	t.y = -t.y; // Flip to OpenXR coordinate system.
++	return t;
++}
++
++// The timewarp of the one projection layer fast path (mesh.vert).
++vec2 projection_uv(vec2 uv, float f)
++{
++	vec4 v = vec4(to_tangent(uv), -1.0, 1.0);
++	v = ubo.m0 * v * (1.0 - f) + ubo.m1 * v * f;
++	vec2 p = v.xy * (1.0 / max(v.w, 0.00001)) * 0.5 + 0.5;
++	return fma(p, ubo.post_transform.zw, ubo.post_transform.xy);
++}
++
++float coverage(vec2 uv)
++{
++	ivec2 tiles = ivec2(ubo.info.z & 0xffff, ubo.info.z >> 16);
++	// The vertex's reach in texels, plus one for the bilinear footprint: the texels it spans, then tiles.
++	vec2 texels = reach.uv[gl_VertexIndex] * ubo.quad_position.xy + 1.0;
++	vec2 p = uv * ubo.quad_extent.xy;
++	if (any(greaterThan(texels, vec2(32.0 * float(ubo.info.w))))) {
++		return 1.0;
++	}
++	// Far outside the image (NaN or huge after the timewarp): nothing to show there.
++	vec2 lo_f = clamp(floor((p - texels) / 32.0), vec2(-1e6), vec2(1e6));
++	vec2 hi_f = clamp(floor((p + texels) / 32.0), vec2(-1e6), vec2(1e6));
++	ivec2 lo = max(ivec2(lo_f), ivec2(0));
++	ivec2 hi = min(ivec2(hi_f), tiles - 1);
++
++	for (int y = lo.y; y <= hi.y; y++) {
++		for (int x = lo.x; x <= hi.x; x++) {
++			if (mask.words[ubo.info.y + y * tiles.x + x] != 0u) {
++				return 1.0;
++			}
++		}
++	}
++
++	return -1.0;
++}
++
++void main()
++{
++	mat2x2 rot = {
++		ubo.vertex_rot.xy,
++		ubo.vertex_rot.zw,
++	};
++
++	vec2 pos = rot * in_pos_ruv.xy;
++	float f = pos.y * 0.5 + 0.5; // Scanout fraction.
++
++	out_r_uv = projection_uv(in_pos_ruv.zw, f);
++	out_g_uv = projection_uv(in_guv_buv.xy, f);
++	out_b_uv = projection_uv(in_guv_buv.zw, f);
++
++	gl_Position = vec4(pos, 0.0, 1.0);
++
++	gl_ClipDistance[0] = coverage(out_g_uv);
++}
+diff --git a/src/xrt/auxiliary/render/shaders/mesh_layer_quad.frag b/src/xrt/auxiliary/render/shaders/mesh_layer_quad.frag
+new file mode 100644
+index 00000000..2fbf371a
+--- /dev/null
++++ b/src/xrt/auxiliary/render/shaders/mesh_layer_quad.frag
+@@ -0,0 +1,56 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++//
++// Layer mesh path, a quad layer (mesh_layer_quad.vert): the three homogeneous coordinates divided, then
++// as mesh_layer.frag: one lookup per colour channel, each channel blended with the alpha found at its
++// own position (dual source blending: out_color + destination * (1 - out_factor)). A quad written as it
++// is (no alpha, no colour scale or bias) has a factor of 1: the blend then replaces the destination.
++
++#version 450
++#extension GL_GOOGLE_include_directive : require
++
++#include "mesh_layer.inc.glsl"
++
++// Unpremultiplied alpha: the colour is multiplied here, the blend state is the premultiplied one.
++layout (constant_id = 1) const bool unpremultiplied = false;
++// The layer's colour scale and bias.
++layout (constant_id = 2) const bool scale_bias = false;
++// Written as it is: opaque, the alpha is not used.
++layout (constant_id = 3) const bool opaque = false;
++
++layout (binding = 0) uniform sampler2D tex_sampler;
++
++layout (location = 0) noperspective in vec3 in_r_uvw;
++layout (location = 1) noperspective in vec3 in_g_uvw;
++layout (location = 2) noperspective in vec3 in_b_uvw;
++layout (location = 0, index = 0) out vec4 out_color;
++layout (location = 0, index = 1) out vec4 out_factor;
++
++vec2 divide(vec3 h)
++{
++	// w <= 0 only for a channel behind the eye next to one in front (at the plane's horizon, far
++	// outside the quad): any coordinate outside the image will do there.
++	return h.xy / max(h.z, 1e-20);
++}
++
++void main()
++{
++	vec4 cr = texture(tex_sampler, divide(in_r_uvw));
++	vec4 cg = texture(tex_sampler, divide(in_g_uvw));
++	vec4 cb = texture(tex_sampler, divide(in_b_uvw));
++
++	vec3 c = vec3(cr.r, cg.g, cb.b);
++	vec3 a = opaque ? vec3(1.0) : vec3(cr.a, cg.a, cb.a);
++
++	if (scale_bias) {
++		c = clamp(c * ubo.color_scale.rgb + ubo.color_bias.rgb, 0.0, 1.0);
++		a = clamp(a * ubo.color_scale.a + ubo.color_bias.a, 0.0, 1.0);
++	}
++
++	if (unpremultiplied) {
++		c *= a;
++	}
++
++	out_color = vec4(c, a.g);
++	out_factor = vec4(a, a.g);
++}
+diff --git a/src/xrt/auxiliary/render/shaders/mesh_layer_quad.vert b/src/xrt/auxiliary/render/shaders/mesh_layer_quad.vert
+new file mode 100644
+index 00000000..815fb59c
+--- /dev/null
++++ b/src/xrt/auxiliary/render/shaders/mesh_layer_quad.vert
+@@ -0,0 +1,89 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++//
++// Layer mesh path, a quad layer: the distortion mesh drawn once for the quad, straight into the target.
++// Per vertex and colour channel the ray through the vertex is intersected with the quad's plane.
++//
++// Everything is kept homogeneous, with the inverse of the ray parameter (1/s, positive in front of the
++// eye, zero where the ray runs parallel to the plane, negative behind) as the weight: the quad
++// coordinates times 1/s and 1/s itself are affine in the ray direction, and the direction is affine in
++// the panel position inside a mesh cell, so both are interpolated exactly in screen space and the
++// fragment shader divides. gl_Position.w stays 1: nothing is clipped or interpolated across the plane's
++// horizon (1/s = 0), where a clip-space w of s would change sign through infinity and the rasteriser's
++// clipping would keep the wrong side of a mesh cell (a cell that straddles the horizon would grow into a
++// large wedge of the screen, sampled from the quad's mirror image behind the eye).
++
++#version 450
++#extension GL_GOOGLE_include_directive : require
++
++#include "mesh_layer.inc.glsl"
++
++layout (location = 0)  in vec4 in_pos_ruv;
++layout (location = 1)  in vec4 in_guv_buv;
++layout (location = 0) noperspective out vec3 out_r_uvw;
++layout (location = 1) noperspective out vec3 out_g_uvw;
++layout (location = 2) noperspective out vec3 out_b_uvw;
++
++out gl_PerVertex
++{
++	vec4 gl_Position;
++	float gl_ClipDistance[5];
++};
++
++vec2 to_tangent(vec2 uv)
++{
++	vec2 t = fma(uv, ubo.pre_transform.zw, ubo.pre_transform.xy);
++	t.y = -t.y; // Flip to OpenXR coordinate system.
++	return t;
++}
++
++// The ray through the vertex against the quad's plane, homogeneous: xy = the quad coordinates ([0, 1]
++// inside, bottom-up, before the sub image) times w, w = 1/s (s = the ray parameter, the distance
++// along -z).
++vec3 quad_hit(vec2 uv, float f)
++{
++	vec3 d = vec3(to_tangent(uv), -1.0);
++	d = mix(d, mat3(ubo.m1) * d, f);
++
++	// The plane's distance from the eye along its normal; negative for a quad facing the eye (the
++	// others are not drawn).
++	float c = dot(ubo.quad_position.xyz, ubo.quad_normal.xyz);
++	float w = dot(d, ubo.quad_normal.xyz) / c;
++
++	// (m0 * (s * d, 1)).xy * w = (m0 * (d, w)).xy: m0 is affine.
++	vec2 ps = (ubo.m0 * vec4(d, w)).xy;
++	return vec3(ps / ubo.quad_extent.xy + 0.5 * w, w);
++}
++
++void main()
++{
++	mat2x2 rot = {
++		ubo.vertex_rot.xy,
++		ubo.vertex_rot.zw,
++	};
++
++	vec2 pos = rot * in_pos_ruv.xy;
++	float f = pos.y * 0.5 + 0.5; // Scanout fraction.
++
++	vec3 hr = quad_hit(in_pos_ruv.zw, f);
++	vec3 hg = quad_hit(in_guv_buv.xy, f);
++	vec3 hb = quad_hit(in_guv_buv.zw, f);
++
++	// The sub image, homogeneous: uv * w = p * w * zw + xy * w.
++	out_r_uvw = vec3(fma(hr.xy, ubo.post_transform.zw, ubo.post_transform.xy * hr.z), hr.z);
++	out_g_uvw = vec3(fma(hg.xy, ubo.post_transform.zw, ubo.post_transform.xy * hg.z), hg.z);
++	out_b_uvw = vec3(fma(hb.xy, ubo.post_transform.zw, ubo.post_transform.xy * hb.z), hb.z);
++
++	gl_Position = vec4(pos, 0.0, 1.0);
++
++	// Drawn only where one of the three channels hits the quad in front of the eye (plus the margin in
++	// quad_extent.z: room for the sampler's border on a layer with alpha), so the cost follows the
++	// quad's footprint on the panel. Each distance is a quad coordinate test times w > 0: affine, so
++	// the clipping between the vertices is exact; the last one removes everything behind the eye.
++	float m = ubo.quad_extent.z;
++	gl_ClipDistance[0] = max(hr.x + m * hr.z, max(hg.x + m * hg.z, hb.x + m * hb.z));
++	gl_ClipDistance[1] = max((1.0 + m) * hr.z - hr.x, max((1.0 + m) * hg.z - hg.x, (1.0 + m) * hb.z - hb.x));
++	gl_ClipDistance[2] = max(hr.y + m * hr.z, max(hg.y + m * hg.z, hb.y + m * hb.z));
++	gl_ClipDistance[3] = max((1.0 + m) * hr.z - hr.y, max((1.0 + m) * hg.z - hg.y, (1.0 + m) * hb.z - hb.y));
++	gl_ClipDistance[4] = max(hr.z, max(hg.z, hb.z));
++}
+diff --git a/src/xrt/auxiliary/render/shaders/mesh_layers.frag b/src/xrt/auxiliary/render/shaders/mesh_layers.frag
+new file mode 100644
+index 00000000..ed29a063
+--- /dev/null
++++ b/src/xrt/auxiliary/render/shaders/mesh_layers.frag
+@@ -0,0 +1,241 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++//
++// Direct layer path: every projection and quad layer is sampled per colour channel at the
++// distorted position and blended in submission order, so the layers reach the panel with one
++// resample and no scratch image is written or read.
++
++#version 450
++#extension GL_GOOGLE_include_directive : require
++
++#include "mesh_layers.inc.glsl"
++
++layout (binding = 0) uniform sampler2D images[MESH_LAYERS_MAX];
++
++layout (location = 0) in vec4 in_r_g;
++layout (location = 1) in vec4 in_b_f;
++layout (location = 0) out vec4 out_color;
++
++// A quad image minified by more than this many texels per panel pixel is sampled 2x2 per channel,
++// beyond the second limit 4x4 per channel (each channel at its own distorted position, so the
++// chromatic aberration stays corrected; the footprint is the green channel's).
++const float QUAD_SUPERSAMPLE_TEXELS = 1.5;
++const float QUAD_SUPERSAMPLE_4X4_TEXELS = 3.0;
++
++// Projection layer: the timewarp of the one projection layer fast path (mesh.vert), per
++// fragment. False outside the layer's field of view (the squasher draws nothing there).
++bool projection_uv(int i, vec2 t, float f, out vec2 uv)
++{
++	vec4 v = vec4(t, -1.0, 1.0);
++	v = ubo.layers[i].m0 * v * (1.0 - f) + ubo.layers[i].m1 * v * f;
++	vec2 p = v.xy * (1.0 / max(v.w, 0.00001)) * 0.5 + 0.5;
++	uv = fma(p, ubo.layers[i].post_transform.zw, ubo.layers[i].post_transform.xy);
++	return v.w > 0.0 && all(greaterThanEqual(p, vec2(0.0))) && all(lessThanEqual(p, vec2(1.0)));
++}
++
++// Quad layer: the ray through the fragment against the quad's plane (as layer.comp does), in
++// the view at scanout begin; the scanout correction is the squasher's (a lerp towards the view
++// at scanout end). ps = the hit in the plane (metres); false for a back face or behind the eye.
++bool quad_plane(int i, vec2 t, float f, out vec2 ps)
++{
++	ps = vec2(0.0);
++	vec3 d = vec3(t, -1.0);
++	d = mix(d, mat3(ubo.scanout_delta) * d, f);
++
++	vec3 n = ubo.layers[i].quad_normal.xyz;
++	vec3 q = ubo.layers[i].quad_position.xyz;
++	float denom = dot(d, n);
++	if (denom >= -0.00001) {
++		return false;
++	}
++	float s = dot(q, n) / denom;
++	if (s < 0.0) {
++		return false;
++	}
++	ps = (ubo.layers[i].m0 * vec4(s * d, 1.0)).xy;
++	return true;
++}
++
++// Plane position (metres) -> quad coordinates p in [0, 1] (bottom-up, before the sub image).
++vec2 quad_p(int i, vec2 ps)
++{
++	return ps / ubo.layers[i].quad_extent.xy + 0.5;
++}
++
++vec2 quad_uv_from_p(int i, vec2 p)
++{
++	return fma(p, ubo.layers[i].post_transform.zw, ubo.layers[i].post_transform.xy);
++}
++
++vec4 shade(int i, vec4 c)
++{
++	return clamp(c * ubo.layers[i].color_scale + ubo.layers[i].color_bias, 0.0, 1.0);
++}
++
++// How much of the panel pixel the quad covers at p: a ramp one pixel wide (pix = the pixel's extent
++// in p) across each edge, so the quad's outline is antialiased instead of cut per pixel; a hard
++// edge when the footprint is unknown (pix = 0).
++float quad_coverage(vec2 p, vec2 pix)
++{
++	vec2 e = 0.5 - abs(p - 0.5); // > 0 inside
++	vec2 cov = (pix.x > 0.0 && pix.y > 0.0) ? clamp(e / pix + 0.5, 0.0, 1.0) : step(0.0, e);
++	return cov.x * cov.y;
++}
++
++// Coverage applied as the squasher's blending would see it: premultiplied scales every channel,
++// unpremultiplied only alpha.
++vec4 apply_coverage(int i, vec4 c, float k)
++{
++	if (ubo.layers[i].info.y != 0) {
++		return vec4(c.rgb, c.a * k);
++	}
++	return c * k;
++}
++
++// One channel of layer i at tangent position t: x = colour, y = alpha; (0, 0) where the layer
++// does not cover the fragment. For quads, ss_x / ss_y (uv offsets, zero = one tap) give the 2x2
++// supersampling of a minified image: without mipmaps a single bilinear tap per channel aliases,
++// and each channel aliasing at its own position shows as colour moire; pix = the pixel's extent
++// in quad coordinates for the edge coverage.
++vec2 sample_channel(int i, sampler2D img, vec2 t, float f, int ch, vec2 ss_x, vec2 ss_y, vec2 pix)
++{
++	vec4 c;
++	if (ubo.layers[i].info.x == MESH_LAYER_PROJECTION) {
++		vec2 uv;
++		if (!projection_uv(i, t, f, uv)) {
++			return vec2(0.0);
++		}
++		c = shade(i, texture(img, uv));
++	} else {
++		vec2 ps;
++		if (!quad_plane(i, t, f, ps)) {
++			return vec2(0.0);
++		}
++		vec2 p = quad_p(i, ps);
++		float k = quad_coverage(p, pix);
++		if (k <= 0.0) {
++			return vec2(0.0);
++		}
++		vec2 uv = quad_uv_from_p(i, p);
++		if (ss_x == vec2(0.0) && ss_y == vec2(0.0)) {
++			c = texture(img, uv);
++		} else {
++			c = 0.25 * (texture(img, uv + ss_x + ss_y) + texture(img, uv + ss_x - ss_y) +
++			            texture(img, uv - ss_x + ss_y) + texture(img, uv - ss_x - ss_y));
++		}
++		c = apply_coverage(i, shade(i, c), k);
++	}
++	return vec2(c[ch], c.a);
++}
++
++float blend(int i, float accum, vec2 ca)
++{
++	if (ubo.layers[i].info.y != 0) {
++		return mix(accum, ca.x, ca.y); // Unpremultiplied: blend factor src.a.
++	}
++	return accum * (1.0 - ca.y) + ca.x; // Premultiplied: blend factor 1.
++}
++
++// The quad's footprint of one panel pixel at the green channel's position: the supersampling
++// offsets (a quarter of the pixel's extent in uv along each screen axis, zero if not minified)
++// and the pixel's extent in quad coordinates (pix, for the edge coverage). False when the green
++// channel's ray misses the quad by more than a margin for the other two channels (chromatic
++// aberration): the layer is skipped for this fragment.
++bool quad_footprint(int i, sampler2D img, vec2 t, vec2 dtx, vec2 dty, float f, out vec2 ss_x, out vec2 ss_y,
++                    out bool wide, out vec2 pix)
++{
++	ss_x = vec2(0.0);
++	ss_y = vec2(0.0);
++	pix = vec2(0.0);
++	wide = false;
++	if (ubo.layers[i].info.x != MESH_LAYER_QUAD) {
++		return true;
++	}
++	vec2 p0, px, py;
++	if (!quad_plane(i, t, f, p0) || any(greaterThan(abs(p0), ubo.layers[i].quad_extent.xy * 0.55))) {
++		return false;
++	}
++	if (!quad_plane(i, t + dtx, f, px) || !quad_plane(i, t + dty, f, py)) {
++		return true;
++	}
++	vec2 q0 = quad_p(i, p0);
++	vec2 qx = quad_p(i, px) - q0;
++	vec2 qy = quad_p(i, py) - q0;
++	pix = abs(qx) + abs(qy);
++	vec2 dx = qx * ubo.layers[i].post_transform.zw;
++	vec2 dy = qy * ubo.layers[i].post_transform.zw;
++	vec2 size = vec2(textureSize(img, 0));
++	float texels = max(length(dx * size), length(dy * size));
++	int aa = ubo.layer_count.y; // 0: one tap, 1: up to 2x2, 2: up to 4x4 per channel
++	if (aa >= 2 && texels > QUAD_SUPERSAMPLE_4X4_TEXELS) {
++		ss_x = dx;
++		ss_y = dy;
++		wide = true;
++	} else if (aa >= 1 && texels > QUAD_SUPERSAMPLE_TEXELS) {
++		ss_x = 0.25 * dx;
++		ss_y = 0.25 * dy;
++	}
++	return true;
++}
++
++// A strongly minified quad: 4x4 taps over the pixel's footprint (dx, dy = its extent in uv) at the
++// channel's position t; 0 where the quad is missed.
++vec4 quad_wide(int i, sampler2D img, vec2 t, float f, vec2 dx, vec2 dy, vec2 pix)
++{
++	vec2 ps;
++	if (!quad_plane(i, t, f, ps)) {
++		return vec4(0.0);
++	}
++	vec2 p = quad_p(i, ps);
++	float k = quad_coverage(p, pix);
++	if (k <= 0.0) {
++		return vec4(0.0);
++	}
++	vec2 uv = quad_uv_from_p(i, p);
++	vec4 c = vec4(0.0);
++	for (int y = 0; y < 4; y++) {
++		for (int x = 0; x < 4; x++) {
++			vec2 o = (float(x) - 1.5) * 0.25 * dx + (float(y) - 1.5) * 0.25 * dy;
++			c += texture(img, uv + o);
++		}
++	}
++	return apply_coverage(i, shade(i, c * (1.0 / 16.0)), k);
++}
++
++// Constant sampler indices: no dynamic indexing of the sampler array.
++#define DO_LAYER(I)                                                                                \
++	if ((I) < ubo.layer_count.x && ubo.layers[I].info.x != MESH_LAYER_NONE) {                  \
++		vec2 ss_x, ss_y;                                                                   \
++		vec2 pix;                                                                          \
++		bool wide;                                                                         \
++		if (!quad_footprint(I, images[I], in_r_g.zw, dtx, dty, f, ss_x, ss_y, wide, pix)) { \
++			/* Missed: nothing to blend. */                                            \
++		} else if (wide) {                                                                 \
++			r = blend(I, r, quad_wide(I, images[I], in_r_g.xy, f, ss_x, ss_y, pix).ra); \
++			g = blend(I, g, quad_wide(I, images[I], in_r_g.zw, f, ss_x, ss_y, pix).ga); \
++			b = blend(I, b, quad_wide(I, images[I], in_b_f.xy, f, ss_x, ss_y, pix).ba); \
++		} else {                                                                           \
++			r = blend(I, r, sample_channel(I, images[I], in_r_g.xy, f, 0, ss_x, ss_y, pix)); \
++			g = blend(I, g, sample_channel(I, images[I], in_r_g.zw, f, 1, ss_x, ss_y, pix)); \
++			b = blend(I, b, sample_channel(I, images[I], in_b_f.xy, f, 2, ss_x, ss_y, pix)); \
++		}                                                                                  \
++	}
++
++void main()
++{
++	float f = in_b_f.z;
++	float r = 0.0;
++	float g = 0.0;
++	float b = 0.0;
++
++	// Screen-space steps of the green channel's tangent position (uniform control flow).
++	vec2 dtx = dFdx(in_r_g.zw);
++	vec2 dty = dFdy(in_r_g.zw);
++
++	DO_LAYER(0)
++	DO_LAYER(1)
++	DO_LAYER(2)
++	DO_LAYER(3)
++
++	out_color = vec4(r, g, b, 1.0);
++}
+diff --git a/src/xrt/auxiliary/render/shaders/mesh_layers.inc.glsl b/src/xrt/auxiliary/render/shaders/mesh_layers.inc.glsl
+new file mode 100644
+index 00000000..f2fe9490
+--- /dev/null
++++ b/src/xrt/auxiliary/render/shaders/mesh_layers.inc.glsl
+@@ -0,0 +1,42 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++//
++// Shared by mesh_layers.vert and mesh_layers.frag: the distortion mesh composing up to
++// MESH_LAYERS_MAX projection and quad layers per fragment, without a scratch image.
++// Has to match struct render_gfx_mesh_layers_ubo_data in render_interface.h.
++
++#define MESH_LAYERS_MAX 4
++
++#define MESH_LAYER_NONE 0
++#define MESH_LAYER_PROJECTION 1
++#define MESH_LAYER_QUAD 2
++
++struct MeshLayer
++{
++	// x: MESH_LAYER_*, y: 1 = unpremultiplied alpha.
++	ivec4 info;
++	// Sub image and flip: uv * zw + xy.
++	vec4 post_transform;
++	vec4 color_scale;
++	vec4 color_bias;
++	// Projection: target tangent space at scanout begin (m0) / end (m1) -> layer clip space.
++	// Quad: m0 = view space at scanout begin -> quad plane space, m1 unused.
++	mat4 m0;
++	mat4 m1;
++	// Quad: centre and normal in view space at scanout begin, extent in metres (xy).
++	vec4 quad_position;
++	vec4 quad_normal;
++	vec4 quad_extent;
++};
++
++layout (binding = 1, std140) uniform Config
++{
++	vec4 vertex_rot;
++	// Target uv -> tangent space.
++	vec4 pre_transform;
++	// x: number of layers, y: quad filtering (0 one tap, 1 up to 2x2, 2 up to 4x4 per channel).
++	ivec4 layer_count;
++	// Rotation taking a view direction at scanout end to the view at scanout begin (quads).
++	mat4 scanout_delta;
++	MeshLayer layers[MESH_LAYERS_MAX];
++} ubo;
+diff --git a/src/xrt/auxiliary/render/shaders/mesh_layers.vert b/src/xrt/auxiliary/render/shaders/mesh_layers.vert
+new file mode 100644
+index 00000000..8167dc6b
+--- /dev/null
++++ b/src/xrt/auxiliary/render/shaders/mesh_layers.vert
+@@ -0,0 +1,43 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++//
++// Distortion mesh for the direct layer path: passes on the tangent space position of each
++// colour channel and the scanout fraction; the fragment shader samples the layers.
++
++#version 450
++#extension GL_GOOGLE_include_directive : require
++
++#include "mesh_layers.inc.glsl"
++
++layout (location = 0)  in vec4 in_pos_ruv;
++layout (location = 1)  in vec4 in_guv_buv;
++layout (location = 0) out vec4 out_r_g;
++layout (location = 1) out vec4 out_b_f;
++
++out gl_PerVertex
++{
++	vec4 gl_Position;
++};
++
++vec2 to_tangent(vec2 uv)
++{
++	vec2 t = fma(uv, ubo.pre_transform.zw, ubo.pre_transform.xy);
++	t.y = -t.y; // Flip to OpenXR coordinate system.
++	return t;
++}
++
++void main()
++{
++	mat2x2 rot = {
++		ubo.vertex_rot.xy,
++		ubo.vertex_rot.zw,
++	};
++
++	vec2 pos = rot * in_pos_ruv.xy;
++	gl_Position = vec4(pos, 0.0f, 1.0f);
++
++	float scanout_fraction = pos.y * 0.5 + 0.5;
++
++	out_r_g = vec4(to_tangent(in_pos_ruv.zw), to_tangent(in_guv_buv.xy));
++	out_b_f = vec4(to_tangent(in_guv_buv.zw), scanout_fraction, 0.0);
++}
+diff --git a/src/xrt/auxiliary/render/shaders/render_shaders.c b/src/xrt/auxiliary/render/shaders/render_shaders.c
+index 4fbf3853..082bb2a3 100644
+--- a/src/xrt/auxiliary/render/shaders/render_shaders.c
++++ b/src/xrt/auxiliary/render/shaders/render_shaders.c
+@@ -41,6 +41,14 @@
+ #include "layer_quad.frag.h"
+ #include "mesh.frag.h"
+ #include "mesh.vert.h"
++#include "mesh_layer.frag.h"
++#include "mesh_layer.vert.h"
++#include "mesh_layer_masked.vert.h"
++#include "layer_mask.comp.h"
++#include "mesh_layer_quad.frag.h"
++#include "mesh_layer_quad.vert.h"
++#include "mesh_layers.frag.h"
++#include "mesh_layers.vert.h"
+ 
+ #if defined(__GNUC__)
+ #pragma GCC diagnostic pop
+@@ -114,6 +122,14 @@ render_shaders_load(struct render_shaders *s, struct vk_bundle *vk)
+ 
+ 	LOAD(mesh_vert);
+ 	LOAD(mesh_frag);
++	LOAD(mesh_layers_vert);
++	LOAD(mesh_layer_vert);
++	LOAD(mesh_layer_masked_vert);
++	LOAD(layer_mask_comp);
++	LOAD(mesh_layer_frag);
++	LOAD(mesh_layer_quad_vert);
++	LOAD(mesh_layer_quad_frag);
++	LOAD(mesh_layers_frag);
+ 
+ 	LOAD(layer_cylinder_frag);
+ 	LOAD(layer_cylinder_vert);
+@@ -139,6 +155,14 @@ render_shaders_fini(struct render_shaders *s, struct vk_bundle *vk)
+ 	D(ShaderModule, s->layer_comp);
+ 	D(ShaderModule, s->mesh_vert);
+ 	D(ShaderModule, s->mesh_frag);
++	D(ShaderModule, s->mesh_layers_vert);
++	D(ShaderModule, s->mesh_layer_vert);
++	D(ShaderModule, s->mesh_layer_masked_vert);
++	D(ShaderModule, s->layer_mask_comp);
++	D(ShaderModule, s->mesh_layer_frag);
++	D(ShaderModule, s->mesh_layer_quad_vert);
++	D(ShaderModule, s->mesh_layer_quad_frag);
++	D(ShaderModule, s->mesh_layers_frag);
+ 
+ 	D(ShaderModule, s->layer_cylinder_frag);
+ 	D(ShaderModule, s->layer_cylinder_vert);
+diff --git a/src/xrt/auxiliary/render/shaders/render_shaders_interface.h b/src/xrt/auxiliary/render/shaders/render_shaders_interface.h
+index 3b18f97a..b6199cd3 100644
+--- a/src/xrt/auxiliary/render/shaders/render_shaders_interface.h
++++ b/src/xrt/auxiliary/render/shaders/render_shaders_interface.h
+@@ -33,6 +33,15 @@ struct render_shaders
+ 	VkShaderModule mesh_vert;
+ 	VkShaderModule mesh_frag;
+ 
++	VkShaderModule mesh_layers_vert;
++	VkShaderModule mesh_layer_vert;
++	VkShaderModule mesh_layer_masked_vert;
++	VkShaderModule layer_mask_comp;
++	VkShaderModule mesh_layer_frag;
++	VkShaderModule mesh_layer_quad_vert;
++	VkShaderModule mesh_layer_quad_frag;
++	VkShaderModule mesh_layers_frag;
++
+ 
+ 	/*
+ 	 * New layer renderer.
+diff --git a/src/xrt/auxiliary/vk/vk_bundle_init.c b/src/xrt/auxiliary/vk/vk_bundle_init.c
+index 78ef50d8..bfeb5163 100644
+--- a/src/xrt/auxiliary/vk/vk_bundle_init.c
++++ b/src/xrt/auxiliary/vk/vk_bundle_init.c
+@@ -794,6 +794,10 @@ filter_device_features(struct vk_bundle *vk,
+ 
+ 	CHECK(shader_image_gather_extended, physical_device_features.features.shaderImageGatherExtended);
+ 
++	CHECK(dual_src_blend, physical_device_features.features.dualSrcBlend);
++
++	CHECK(shader_clip_distance, physical_device_features.features.shaderClipDistance);
++
+ 	CHECK(shader_storage_image_write_without_format,
+ 	      physical_device_features.features.shaderStorageImageWriteWithoutFormat);
+ 
+@@ -960,6 +964,8 @@ vk_create_device(struct vk_bundle *vk,
+ 	struct vk_device_features device_features = {0};
+ 	filter_device_features(vk, vk->physical_device, optional_device_features, &device_features);
+ 	vk->features.timeline_semaphore = device_features.timeline_semaphore;
++	vk->features.dual_src_blend = device_features.dual_src_blend;
++	vk->features.shader_clip_distance = device_features.shader_clip_distance;
+ 	vk->features.synchronization_2 = device_features.synchronization_2;
+ 	vk->features.present_id = device_features.present_id;
+ 	vk->features.present_id2 = device_features.present_id2;
+@@ -1135,6 +1141,8 @@ vk_create_device(struct vk_bundle *vk,
+ 
+ 	VkPhysicalDeviceFeatures enabled_features = {
+ 	    .shaderImageGatherExtended = device_features.shader_image_gather_extended,
++	    .dualSrcBlend = device_features.dual_src_blend,
++	    .shaderClipDistance = device_features.shader_clip_distance,
+ 	    .shaderStorageImageWriteWithoutFormat = device_features.shader_storage_image_write_without_format,
+ 	};
+ 
+diff --git a/src/xrt/auxiliary/vk/vk_helpers.h b/src/xrt/auxiliary/vk/vk_helpers.h
+index f7f1d46e..815c1a8d 100644
+--- a/src/xrt/auxiliary/vk/vk_helpers.h
++++ b/src/xrt/auxiliary/vk/vk_helpers.h
+@@ -199,6 +199,12 @@ struct vk_bundle
+ 		//! Were timeline semaphore requested, available, and enabled?
+ 		bool timeline_semaphore;
+ 
++		//! Was dual source blending requested, available, and enabled?
++		bool dual_src_blend;
++
++		//! Were shader clip distances requested, available, and enabled?
++		bool shader_clip_distance;
++
+ 		//! Was synchronization2 requested, available, and enabled?
+ 		bool synchronization_2;
+ 
+@@ -723,6 +729,8 @@ struct vk_device_features
+ {
+ 	bool shader_image_gather_extended;
+ 	bool shader_storage_image_write_without_format;
++	bool dual_src_blend;
++	bool shader_clip_distance;
+ 	bool null_descriptor;
+ 	bool timeline_semaphore;
+ 	bool synchronization_2;
+diff --git a/src/xrt/compositor/main/comp_compositor.c b/src/xrt/compositor/main/comp_compositor.c
+index beee4f48..61fd1d3e 100644
+--- a/src/xrt/compositor/main/comp_compositor.c
++++ b/src/xrt/compositor/main/comp_compositor.c
+@@ -65,6 +65,7 @@
+ #include "util/u_verify.h"
+ 
+ #include "util/comp_vulkan.h"
++#include "util/comp_render.h"
+ #include "main/comp_compositor.h"
+ #include "main/comp_frame.h"
+ #include "main/comp_stage_bounds.h"
+@@ -95,6 +96,19 @@
+ #define WINDOW_TITLE "Monado"
+ 
+ DEBUG_GET_ONCE_BOOL_OPTION(disable_deferred, "XRT_COMPOSITOR_DISABLE_DEFERRED", false)
++// Several layers composed by the distortion mesh itself instead of squashed into scratch images first:
++// every layer sampled per fragment. Far too slow on a mobile GPU.
++DEBUG_GET_ONCE_BOOL_OPTION(direct_layers, "OQVR_COMP_DIRECT_LAYERS", false)
++// Several layers drawn by one distortion mesh draw each, blended into the target.
++DEBUG_GET_ONCE_BOOL_OPTION(layer_mesh, "OQVR_COMP_LAYER_MESH", false)
++// One projection layer through the layer paths instead of the fast path (host tests of the per-channel distortion).
++DEBUG_GET_ONCE_BOOL_OPTION(no_fast_path, "OQVR_COMP_NO_FAST_PATH", false)
++/*
++ * Layers nobody can see are left out before a path is chosen: those under a later projection layer that is
++ * written as it is (no alpha, no colour scale or bias: it writes every pixel), and those whose colour scale
++ * and bias are all zero (they add nothing to the target).
++ */
++DEBUG_GET_ONCE_BOOL_OPTION(layer_skip, "OQVR_COMP_LAYER_SKIP", false)
+ /*
+  * The stationary boundary's radius in metres around the STAGE origin (comp_stage_bounds.h): STAGE bounds = the
+  * inscribed square. 0 (default) = no bounds (XR_SPACE_BOUNDS_UNAVAILABLE), as upstream.
+@@ -334,6 +348,74 @@ can_do_one_projection_layer_fast_path(struct comp_compositor *c)
+ 	       type == XRT_LAYER_PROJECTION_DEPTH;
+ }
+ 
++static bool
++is_layer_scale_bias_zero(const struct xrt_layer_data *data)
++{
++	if ((data->flags & XRT_LAYER_COMPOSITION_COLOR_BIAS_SCALE) == 0) {
++		return false;
++	}
++	const struct xrt_colour_rgba_f32 *s = &data->color_scale;
++	const struct xrt_colour_rgba_f32 *b = &data->color_bias;
++	return s->r == 0.0f && s->g == 0.0f && s->b == 0.0f && s->a == 0.0f && //
++	       b->r == 0.0f && b->g == 0.0f && b->b == 0.0f && b->a == 0.0f;
++}
++
++static bool
++is_layer_covering(const struct xrt_layer_data *data)
++{
++	if (data->type != XRT_LAYER_PROJECTION && data->type != XRT_LAYER_PROJECTION_DEPTH) {
++		return false;
++	}
++	if ((data->flags & XRT_LAYER_COMPOSITION_BLEND_TEXTURE_SOURCE_ALPHA_BIT) != 0 ||
++	    (data->flags & XRT_LAYER_COMPOSITION_COLOR_BIAS_SCALE) != 0 ||
++	    (data->flags & XRT_LAYER_COMPOSITION_INVERTED_ALPHA_BIT) != 0) {
++		return false;
++	}
++	if (data->type == XRT_LAYER_PROJECTION && data->proj.chroma_key.curve > 0.0f) {
++		return false;
++	}
++	if (data->type == XRT_LAYER_PROJECTION_DEPTH && data->depth.chroma_key.curve > 0.0f) {
++		return false;
++	}
++	return true;
++}
++
++/*!
++ * Drop the layers nobody can see (layer_skip): returns how many were dropped. The layer list keeps its order;
++ * a frame keeps at least one layer.
++ */
++static uint32_t
++skip_hidden_layers(struct comp_layer_accum *cla)
++{
++	uint32_t count = cla->layer_count;
++	if (count < 2) {
++		return 0;
++	}
++
++	// Everything under the last layer that covers the view.
++	uint32_t first = 0;
++	for (uint32_t i = count; i-- > 1;) {
++		if (is_layer_covering(&cla->layers[i].data)) {
++			first = i;
++			break;
++		}
++	}
++
++	uint32_t n = 0;
++	for (uint32_t i = first; i < count; i++) {
++		if (is_layer_scale_bias_zero(&cla->layers[i].data) && !(n == 0 && i == count - 1)) {
++			continue;
++		}
++		if (n != i) {
++			cla->layers[n] = cla->layers[i];
++		}
++		n++;
++	}
++	cla->layer_count = n;
++
++	return count - n;
++}
++
+ static XRT_CHECK_RESULT xrt_result_t
+ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sync_handle)
+ {
+@@ -343,6 +425,14 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
+ 
+ 	COMP_SPEW(c, "LAYER_COMMIT at %8.3fms", ts_ms());
+ 
++	if (debug_get_bool_option_layer_skip()) {
++		uint32_t skipped = skip_hidden_layers(&c->base.layer_accum);
++		if (skipped > 0 && !c->layer_skip_logged) {
++			COMP_INFO(c, "Layers nobody can see left out (OQVR_COMP_LAYER_SKIP): %u in this frame", skipped);
++			c->layer_skip_logged = true;
++		}
++	}
++
+ 	/*
+ 	 * We have a fast path for single projection layer that goes directly
+ 	 * to the distortion shader, so no need to use the layer renderer.
+@@ -354,6 +444,29 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
+ 	    can_do_one_projection_layer_fast_path(c); //
+ 	c->base.frame_params.one_projection_layer_fast_path = fast_path;
+ 
++	// Graphics path, more than the fast path can take: the distortion mesh samples every layer.
++	c->base.frame_params.direct_layers =                                                       //
++	    !fast_path &&                                                                          //
++	    !c->peek &&                                                                            //
++	    !c->mirroring_to_debug_gui &&                                                          //
++	    !c->settings.use_compute &&                                                            //
++	    !c->debug.atw_off &&                                                                   //
++	    debug_get_bool_option_direct_layers() &&                                               //
++	    comp_render_gfx_can_direct_layers(c->base.layer_accum.layers, c->base.layer_accum.layer_count); //
++
++	// The same, by one distortion mesh draw per layer; wins over the direct layer path.
++	c->base.frame_params.mesh_layers =  //
++	    !fast_path &&                   //
++	    !c->peek &&                     //
++	    !c->mirroring_to_debug_gui &&   //
++	    !c->settings.use_compute &&     //
++	    !c->debug.atw_off &&            //
++	    debug_get_bool_option_layer_mesh() && //
++	    comp_render_gfx_can_mesh_layers(&c->base.vk, c->base.layer_accum.layers, c->base.layer_accum.layer_count);
++	if (c->base.frame_params.mesh_layers) {
++		c->base.frame_params.direct_layers = false;
++	}
++
+ 
+ 	u_graphics_sync_unref(&sync_handle);
+ 
+@@ -1335,6 +1448,7 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
+ 
+ 	u_var_add_ro_f32(c, &c->compositor_frame_times.fps, "FPS (Compositor)");
+ 	u_var_add_bool(c, &c->debug.atw_off, "Debug: ATW OFF");
++	c->debug.disable_fast_path = debug_get_bool_option_no_fast_path();
+ 	u_var_add_bool(c, &c->debug.disable_fast_path, "Debug: Disable fast path");
+ 	u_var_add_f32_timing(c, c->compositor_frame_times.debug_var, "Frame Times (Compositor)");
+ 
+diff --git a/src/xrt/compositor/main/comp_compositor.h b/src/xrt/compositor/main/comp_compositor.h
+index 8f1f1276..201b9325 100644
+--- a/src/xrt/compositor/main/comp_compositor.h
++++ b/src/xrt/compositor/main/comp_compositor.h
+@@ -130,6 +130,9 @@ struct comp_compositor
+ 	//! Are we mirroring any of the views to the debug gui? If so, turn off the fast path.
+ 	bool mirroring_to_debug_gui;
+ 
++	//! The layer skip (OQVR_COMP_LAYER_SKIP) has logged that it left a layer out.
++	bool layer_skip_logged;
++
+ 	//! On screen window to display the content of the HMD.
+ 	struct comp_window_peek *peek;
+ 
+diff --git a/src/xrt/compositor/main/comp_renderer.c b/src/xrt/compositor/main/comp_renderer.c
+index 55ca07d7..381be8a8 100644
+--- a/src/xrt/compositor/main/comp_renderer.c
++++ b/src/xrt/compositor/main/comp_renderer.c
+@@ -52,6 +52,12 @@
+ #include <assert.h>
+ #include <math.h>
+ 
++/*!
++ * The same switch as comp_render_gfx.c's (OQVR_COMP_LAYER_TIMES): with it on, the "oqvr-kms: layers:" line prints
++ * every second, also when no frame was timed (then it says which paths the frames took instead).
++ */
++DEBUG_GET_ONCE_BOOL_OPTION(renderer_layer_times, "OQVR_COMP_LAYER_TIMES", false)
++
+ DEBUG_GET_ONCE_LOG_OPTION(comp_frame_lag_level, "XRT_COMP_FRAME_LAG_LOG_AS_LEVEL", U_LOGGING_WARN)
+ #define LOG_FRAME_LAG(...) U_LOG_IFL(debug_get_log_option_comp_frame_lag_level(), u_log_get_global_level(), __VA_ARGS__)
+ 
+@@ -179,12 +185,15 @@ struct comp_renderer
+ 	{
+ 		int64_t sec_start_ns;
+ 		uint32_t sec_index;
+-		uint32_t frames[3]; // fast, squash, empty (no layer: nothing submitted or composited)
++		uint32_t frames[5]; // fast, squash, direct, mesh, empty (no layer: nothing submitted or composited)
+ 		uint64_t layers_sum;
+ 		uint32_t n;
+ 		double gpu_ms_sum, gpu_ms_max;
+ 		double squash_ms_sum, squash_ms_max;
+ 		double dist_ms_sum, dist_ms_max;
++		// Per-layer split (OQVR_COMP_LAYER_TIMES on the layer mesh path): frames timed and the sums.
++		uint32_t layer_n, layer_count;
++		double layer_ms_sum[RENDER_LAYER_TIMESTAMP_MAX];
+ 	} pass_stats;
+ };
+ 
+@@ -192,14 +201,16 @@ enum comp_renderer_path
+ {
+ 	COMP_RENDERER_PATH_FAST = 0,
+ 	COMP_RENDERER_PATH_SQUASH = 1,
++	COMP_RENDERER_PATH_DIRECT = 2,
++	COMP_RENDERER_PATH_MESH = 3,
+ 	//! No client layer this frame (no session visible, or the client sent none): the compositor's black frame.
+-	COMP_RENDERER_PATH_EMPTY = 2,
++	COMP_RENDERER_PATH_EMPTY = 4,
+ };
+ 
+ /*!
+  * Adds the last frame's pass times to the per-second statistics and prints the line once a second:
+  * frames per path, layers per frame, and the GPU time of the compositor's command buffer split into
+- * layer squashing (0 on the fast path) and distortion. A frame without any layer is counted as
++ * layer squashing (0 on the fast and direct paths) and distortion. A frame without any layer is counted as
+  * "empty", not as a fast-path frame: a run whose sessions are not visible (the wearer absent) reads empty=all.
+  */
+ static void
+@@ -226,19 +237,48 @@ renderer_pass_stats(struct comp_renderer *r, enum comp_renderer_path path, uint3
+ 		r->pass_stats.squash_ms_max = fmax(r->pass_stats.squash_ms_max, squash_ms);
+ 		r->pass_stats.dist_ms_max = fmax(r->pass_stats.dist_ms_max, dist_ms);
+ 	}
++	uint64_t layer_ns[RENDER_LAYER_TIMESTAMP_MAX];
++	uint32_t ln = render_resources_get_layer_durations(&r->c->nr, layer_ns);
++	if (ln > 0) {
++		r->pass_stats.layer_n++;
++		if (ln > r->pass_stats.layer_count) {
++			r->pass_stats.layer_count = ln;
++		}
++		for (uint32_t i = 0; i < ln; i++) {
++			r->pass_stats.layer_ms_sum[i] += (double)layer_ns[i] / 1e6;
++		}
++	}
+ 
+ 	if (now_ns - r->pass_stats.sec_start_ns < 1000000000LL) {
+ 		return;
+ 	}
+ 
+-	uint32_t frames = r->pass_stats.frames[0] + r->pass_stats.frames[1] + r->pass_stats.frames[2];
++	uint32_t frames = r->pass_stats.frames[0] + r->pass_stats.frames[1] + r->pass_stats.frames[2] +
++	                  r->pass_stats.frames[3] + r->pass_stats.frames[4];
+ 	double n = r->pass_stats.n > 0 ? (double)r->pass_stats.n : 1.0;
+-	printf("oqvr-kms: comp: t=%u frames=%u fast=%u squash=%u layers_avg=%.2f gpu_ms_avg=%.2f max=%.2f "
+-	       "squash_ms_avg=%.2f max=%.2f dist_ms_avg=%.2f max=%.2f timed=%u empty=%u\n",
++	printf("oqvr-kms: comp: t=%u frames=%u fast=%u squash=%u direct=%u layers_avg=%.2f gpu_ms_avg=%.2f max=%.2f "
++	       "squash_ms_avg=%.2f max=%.2f dist_ms_avg=%.2f max=%.2f timed=%u mesh=%u empty=%u\n",
+ 	       r->pass_stats.sec_index, frames, r->pass_stats.frames[0], r->pass_stats.frames[1],
+-	       frames > 0 ? (double)r->pass_stats.layers_sum / (double)frames : 0.0, r->pass_stats.gpu_ms_sum / n,
+-	       r->pass_stats.gpu_ms_max, r->pass_stats.squash_ms_sum / n, r->pass_stats.squash_ms_max,
+-	       r->pass_stats.dist_ms_sum / n, r->pass_stats.dist_ms_max, r->pass_stats.n, r->pass_stats.frames[2]);
++	       r->pass_stats.frames[2], frames > 0 ? (double)r->pass_stats.layers_sum / (double)frames : 0.0,
++	       r->pass_stats.gpu_ms_sum / n, r->pass_stats.gpu_ms_max, r->pass_stats.squash_ms_sum / n,
++	       r->pass_stats.squash_ms_max, r->pass_stats.dist_ms_sum / n, r->pass_stats.dist_ms_max,
++	       r->pass_stats.n, r->pass_stats.frames[3], r->pass_stats.frames[4]);
++	if (r->pass_stats.layer_n > 0) {
++		// Layer 0's time starts at the end of the squashing: it holds the render pass's start and any clear.
++		char ms[RENDER_LAYER_TIMESTAMP_MAX * 8 + 1] = {0};
++		int o = 0;
++		for (uint32_t i = 0; i < r->pass_stats.layer_count && o < (int)sizeof(ms) - 8; i++) {
++			o += snprintf(ms + o, sizeof(ms) - (size_t)o, "%s%.2f", i ? "," : "",
++			              r->pass_stats.layer_ms_sum[i] / (double)r->pass_stats.layer_n);
++		}
++		printf("oqvr-kms: layers: t=%u timed=%u ms_avg=%s\n", r->pass_stats.sec_index, r->pass_stats.layer_n, ms);
++	} else if (debug_get_bool_option_renderer_layer_times()) {
++		// Asked for, nothing to time: say why instead of staying silent (only the layer mesh path is timed).
++		printf("oqvr-kms: layers: t=%u timed=0 ms_avg=- (no frame on the layer mesh path: empty=%u fast=%u squash=%u "
++		       "direct=%u)\n",
++		       r->pass_stats.sec_index, r->pass_stats.frames[4], r->pass_stats.frames[0],
++		       r->pass_stats.frames[1], r->pass_stats.frames[2]);
++	}
+ 	fflush(stdout);
+ 
+ 	uint32_t sec_index = r->pass_stats.sec_index + 1;
+@@ -1203,6 +1243,12 @@ comp_renderer_draw(struct comp_renderer *r)
+ 	bool fast_path = c->base.frame_params.one_projection_layer_fast_path;
+ 	bool do_timewarp = !c->debug.atw_off;
+ 
++	// The direct layer path needs no scratch images either (graphics only, decided at commit).
++	bool direct_layers = !fast_path && c->base.frame_params.direct_layers && !r->settings->use_compute;
++
++	// Nor does the layer mesh path.
++	bool mesh_layers = !fast_path && c->base.frame_params.mesh_layers && !r->settings->use_compute;
++
+ 	// Consistency check.
+ 	assert(!fast_path || c->base.layer_accum.layer_count >= 1);
+ 
+@@ -1213,9 +1259,12 @@ comp_renderer_draw(struct comp_renderer *r)
+ 	    &c->nr,           //
+ 	    view_count,       //
+ 	    do_timewarp,      //
+-	    fast_path,        //
++	    fast_path || direct_layers || mesh_layers, //
+ 	    &c->scratch);     //
+ 
++	frame_state.data.direct_layers = direct_layers;
++	frame_state.data.mesh_layers = mesh_layers;
++
+ 	bool use_compute = r->settings->use_compute;
+ 	struct render_gfx render_g = {0};
+ 	struct render_compute render_c = {0};
+@@ -1347,6 +1396,8 @@ comp_renderer_draw(struct comp_renderer *r)
+ 		if (!use_compute) {
+ 			uint32_t layer_count = c->base.layer_accum.layer_count;
+ 			enum comp_renderer_path path = layer_count == 0 ? COMP_RENDERER_PATH_EMPTY
++			                               : mesh_layers    ? COMP_RENDERER_PATH_MESH
++			                               : direct_layers  ? COMP_RENDERER_PATH_DIRECT
+ 			                               : fast_path      ? COMP_RENDERER_PATH_FAST
+ 			                                                : COMP_RENDERER_PATH_SQUASH;
+ 			renderer_pass_stats(r, path, layer_count);
+diff --git a/src/xrt/compositor/util/comp_base.h b/src/xrt/compositor/util/comp_base.h
+index 010c346b..1e4f78ec 100644
+--- a/src/xrt/compositor/util/comp_base.h
++++ b/src/xrt/compositor/util/comp_base.h
+@@ -31,6 +31,12 @@ struct comp_frame_params
+ 	//! Special case one layer projection/projection-depth fast-path.
+ 	bool one_projection_layer_fast_path;
+ 
++	//! Graphics path: the distortion mesh composes the layers itself, no scratch images.
++	bool direct_layers;
++
++	//! Graphics path: one distortion mesh draw per layer into the target, no scratch images.
++	bool mesh_layers;
++
+ 	//! fov as reported by device for the current submit.
+ 	struct xrt_fov fovs[XRT_MAX_VIEWS];
+ 	//! absolute pose as reported by device for the current submit.
+diff --git a/src/xrt/compositor/util/comp_render.h b/src/xrt/compositor/util/comp_render.h
+index eabea207..363cde56 100644
+--- a/src/xrt/compositor/util/comp_render.h
++++ b/src/xrt/compositor/util/comp_render.h
+@@ -186,6 +186,18 @@ struct comp_render_dispatch_data
+ 	//! Very often true, can be disabled for debugging.
+ 	bool do_timewarp;
+ 
++	/*!
++	 * The distortion mesh samples every layer itself (the direct layer path, graphics only):
++	 * no scratch images, see @ref comp_render_gfx_can_direct_layers.
++	 */
++	bool direct_layers;
++
++	/*!
++	 * One distortion mesh draw per layer into the target (the layer mesh path, graphics only):
++	 * no scratch images, see @ref comp_render_gfx_can_mesh_layers.
++	 */
++	bool mesh_layers;
++
+ 	struct
+ 	{
+ 		//! Has this struct been setup to use the target.
+@@ -453,6 +465,27 @@ comp_render_gfx_layers(struct render_gfx *render,
+                        const struct comp_render_dispatch_data *d,
+                        VkImageLayout transition_to);
+ 
++/*!
++ * Can the distortion mesh compose these layers itself (the direct layer path)? True for 1 to
++ * RENDER_MESH_LAYERS_MAX projection (also with depth, no chroma key, not view space) and quad
++ * layers; anything else goes through the layer squasher.
++ *
++ * @ingroup comp_render
++ */
++bool
++comp_render_gfx_can_direct_layers(const struct comp_layer *layers, uint32_t layer_count);
++
++/*!
++ * Can the layer mesh path draw these layers (one distortion mesh draw per layer, blended into the
++ * target)? True for 1 to 16 projection (also with depth, no chroma key, not view space) and quad
++ * layers, where only the first layer may be a projection layer without alpha, on a device with dual
++ * source blending and clip distances; anything else goes through the layer squasher.
++ *
++ * @ingroup comp_render
++ */
++bool
++comp_render_gfx_can_mesh_layers(struct vk_bundle *vk, const struct comp_layer *layers, uint32_t layer_count);
++
+ /*!
+  * Writes the needed commands to the @ref render_gfx to do a full composition with distortion.
+  *
+diff --git a/src/xrt/compositor/util/comp_render_gfx.c b/src/xrt/compositor/util/comp_render_gfx.c
+index 513138b3..91bf37dc 100644
+--- a/src/xrt/compositor/util/comp_render_gfx.c
++++ b/src/xrt/compositor/util/comp_render_gfx.c
+@@ -16,6 +16,8 @@
+ #include "math/m_mathinclude.h"
+ 
+ #include "util/u_trace_marker.h"
++#include "util/u_debug.h"
++#include "util/u_logging.h"
+ 
+ #include "vk/vk_helpers.h"
+ 
+@@ -688,6 +690,778 @@ crg_distortion_fast_path(struct render_gfx *render,
+ }
+ 
+ 
++/*
++ *
++ * Direct layer path: the distortion mesh samples every layer itself.
++ *
++ */
++
++static_assert(sizeof(struct render_gfx_mesh_layer_data) == 240, "std140 layout of MeshLayer");
++
++/*
++ * Filtering of minified quads without mipmaps: 0 one bilinear tap per channel (aliases), 1 up to 2x2
++ * taps per channel (default), 2 up to 4x4 taps per channel beyond 3 texels per panel pixel.
++ */
++DEBUG_GET_ONCE_NUM_OPTION(direct_layers_aa, "OQVR_COMP_DIRECT_LAYERS_AA", 1)
++static_assert(sizeof(struct render_gfx_mesh_layers_ubo_data) == 112 + 240 * RENDER_MESH_LAYERS_MAX,
++              "std140 layout of the mesh layers UBO");
++
++bool
++comp_render_gfx_can_direct_layers(const struct comp_layer *layers, uint32_t layer_count)
++{
++	if (layer_count < 1 || layer_count > RENDER_MESH_LAYERS_MAX) {
++		return false;
++	}
++
++	for (uint32_t i = 0; i < layer_count; i++) {
++		const struct xrt_layer_data *data = &layers[i].data;
++
++		if (is_layer_alpha_inverted(data)) {
++			return false;
++		}
++
++		switch (data->type) {
++		case XRT_LAYER_PROJECTION:
++			if (data->proj.chroma_key.curve > 0.0f || is_layer_view_space(data)) {
++				return false;
++			}
++			break;
++		case XRT_LAYER_PROJECTION_DEPTH:
++			if (data->depth.chroma_key.curve > 0.0f || is_layer_view_space(data)) {
++				return false;
++			}
++			break;
++		case XRT_LAYER_QUAD: break;
++		default: return false;
++		}
++	}
++
++	return true;
++}
++
++static void
++mesh_layer_projection(const struct comp_layer *layer,
++                      const struct comp_render_view_data *view,
++                      uint32_t view_index,
++                      VkSampler clamp_to_border_black,
++                      struct render_gfx_mesh_layer_data *out,
++                      VkSampler *out_sampler,
++                      VkImageView *out_image_view)
++{
++	const struct xrt_layer_data *layer_data = &layer->data;
++	const struct xrt_layer_projection_view_data *vd = NULL;
++	const struct xrt_layer_depth_data *dvd = NULL;
++
++	if (layer_data->type == XRT_LAYER_PROJECTION) {
++		view_index_to_projection_data(view_index, layer_data, &vd);
++	} else {
++		view_index_to_depth_data(view_index, layer_data, &vd, &dvd);
++	}
++
++	uint32_t sc_array_index = is_view_index_right(view_index) ? 1 : 0;
++	const struct comp_swapchain_image *image = get_layer_image(layer, sc_array_index, vd->sub.image_index);
++
++	*out_sampler = clamp_to_border_black;
++	*out_image_view = get_image_view(image, layer_data->flags, vd->sub.array_index);
++
++	out->info[0] = 1;
++	out->info[1] = is_layer_unpremultiplied(layer_data) ? 1 : 0;
++
++	set_post_transform_rect(layer_data, &vd->sub.norm_rect, false, &out->post_transform);
++	apply_bias_and_scale_from_layer(layer_data, &out->color_scale, &out->color_bias);
++
++	// The fast path's timewarp (crg_distortion_common), per fragment in the shader.
++	render_calc_time_warp_matrix(&vd->pose, &vd->fov, &view->world_pose_scanout_begin, &out->m0);
++	render_calc_time_warp_matrix(&vd->pose, &vd->fov, &view->world_pose_scanout_end, &out->m1);
++}
++
++static void
++mesh_layer_quad(const struct comp_layer *layer,
++                const struct xrt_matrix_4x4 *eye_view_mat,
++                const struct xrt_matrix_4x4 *world_view_mat,
++                VkSampler clamp_to_edge,
++                struct render_gfx_mesh_layer_data *out,
++                VkSampler *out_sampler,
++                VkImageView *out_image_view)
++{
++	const struct xrt_layer_data *layer_data = &layer->data;
++	const struct xrt_layer_quad_data *q = &layer_data->quad;
++	const struct comp_swapchain_image *image = get_layer_image(layer, 0, q->sub.image_index);
++
++	*out_sampler = clamp_to_edge;
++	*out_image_view = get_image_view(image, layer_data->flags, q->sub.array_index);
++
++	out->info[0] = 2;
++	out->info[1] = is_layer_unpremultiplied(layer_data) ? 1 : 0;
++
++	// As the compute layer squasher (do_cs_quad_layer): the plane's v runs bottom-up.
++	set_post_transform_rect(layer_data, &q->sub.norm_rect, true, &out->post_transform);
++	apply_bias_and_scale_from_layer(layer_data, &out->color_scale, &out->color_bias);
++
++	const struct xrt_matrix_4x4 *view_mat = is_layer_view_space(layer_data) ? eye_view_mat : world_view_mat;
++
++	struct xrt_vec3 position = XRT_STRUCT_INIT;
++	math_matrix_4x4_transform_vec3(view_mat, &q->pose.position, &position);
++
++	// The neutral quad faces +z; the normal's tip transformed as a point, minus the centre.
++	struct xrt_vec3 normal = {0, 0, 1};
++	math_quat_rotate_vec3(&q->pose.orientation, &normal, &normal);
++	math_vec3_accum(&q->pose.position, &normal);
++	math_matrix_4x4_transform_vec3(view_mat, &normal, &normal);
++	math_vec3_subtract(&position, &normal);
++
++	struct xrt_vec3 scale = {1.f, 1.f, 1.f};
++	struct xrt_matrix_4x4 model, plane_in_view;
++	math_matrix_4x4_model(&q->pose, &scale, &model);
++	math_matrix_4x4_multiply(view_mat, &model, &plane_in_view);
++	math_matrix_4x4_inverse(&plane_in_view, &out->m0);
++
++	out->quad_position[0] = position.x;
++	out->quad_position[1] = position.y;
++	out->quad_position[2] = position.z;
++	out->quad_normal[0] = normal.x;
++	out->quad_normal[1] = normal.y;
++	out->quad_normal[2] = normal.z;
++	out->quad_extent[0] = q->size.x;
++	out->quad_extent[1] = q->size.y;
++}
++
++static void
++crg_distortion_direct_layers(struct render_gfx *render,
++                             const struct comp_layer *layers,
++                             uint32_t layer_count,
++                             const struct comp_render_dispatch_data *d)
++{
++	struct vk_bundle *vk = render->r->vk;
++	VkSampler clamp_to_edge = render->r->samplers.clamp_to_edge;
++	VkSampler clamp_to_border_black = render->r->samplers.clamp_to_border_black;
++	VkDescriptorSet descriptor_sets[XRT_MAX_VIEWS] = {0};
++	VkResult ret;
++
++	for (uint32_t i = 0; i < d->target.view_count; i++) {
++		const struct comp_render_view_data *view = &d->views[i];
++		struct render_gfx_mesh_layers_ubo_data data = {
++		    .vertex_rot = view->target.gfx.vertex_rot,
++		    .pre_transform = view->pre_transform,
++		};
++		VkSampler samplers[RENDER_MESH_LAYERS_MAX] = {0};
++		VkImageView image_views[RENDER_MESH_LAYERS_MAX] = {0};
++
++		// View matrices at scanout begin, as the squasher's.
++		struct xrt_matrix_4x4 world_view_mat, eye_view_mat;
++		math_matrix_4x4_view_from_pose(&view->world_pose_scanout_begin, &world_view_mat);
++		math_matrix_4x4_view_from_pose(&view->eye_pose, &eye_view_mat);
++
++		// Directions at scanout end into the view at scanout begin (the squasher's scanout lerp).
++		struct xrt_quat begin_inv, delta;
++		math_quat_invert(&view->world_pose_scanout_begin.orientation, &begin_inv);
++		math_quat_rotate(&begin_inv, &view->world_pose_scanout_end.orientation, &delta);
++		struct xrt_pose delta_pose = {.orientation = delta, .position = XRT_VEC3_ZERO};
++		struct xrt_vec3 one = {1.f, 1.f, 1.f};
++		math_matrix_4x4_model(&delta_pose, &one, &data.scanout_delta);
++
++		for (uint32_t k = 0; k < layer_count; k++) {
++			const struct xrt_layer_data *layer_data = &layers[k].data;
++			struct render_gfx_mesh_layer_data *out = &data.layers[k];
++
++			if (layer_data->type == XRT_LAYER_QUAD) {
++				mesh_layer_quad(&layers[k], &eye_view_mat, &world_view_mat, clamp_to_edge, out,
++				                &samplers[k], &image_views[k]);
++				if (!is_layer_view_visible(layer_data, i)) {
++					out->info[0] = 0; // Not shown in this view, the image stays bound.
++				}
++			} else {
++				mesh_layer_projection(&layers[k], view, i, clamp_to_border_black, out, &samplers[k],
++				                      &image_views[k]);
++			}
++		}
++		data.layer_count[0] = (int32_t)layer_count;
++		data.layer_count[1] = (int32_t)debug_get_num_option_direct_layers_aa();
++
++		ret = render_gfx_mesh_layers_alloc_and_write( //
++		    render,                                   //
++		    &data,                                    //
++		    samplers,                                 //
++		    image_views,                              //
++		    layer_count,                              //
++		    &descriptor_sets[i]);                     //
++		VK_CHK_WITH_GOTO(ret, "render_gfx_mesh_layers_alloc_and_write", err_no_memory);
++
++		VK_NAME_DESCRIPTOR_SET(vk, descriptor_sets[i], "render_gfx mesh layers descriptor set");
++	}
++
++	render_gfx_mark_squash_end(render);
++
++	render_gfx_begin_target(       //
++	    render,                    //
++	    d->target.gfx.rtr,         //
++	    &background_color_active); //
++
++	for (uint32_t i = 0; i < d->target.view_count; i++) {
++		render_gfx_begin_view(                 //
++		    render,                            //
++		    i,                                 // view_index
++		    &d->views[i].target.viewport_data, //
++		    &d->views[i].target.scissor_data); //
++
++		render_gfx_mesh_layers_draw(render, i, descriptor_sets[i]);
++
++		render_gfx_end_view(render);
++	}
++
++	render_gfx_end_target(render);
++
++	return;
++
++err_no_memory:
++	// Allocator reset at end of frame, nothing to clean up.
++	VK_ERROR(vk, "Could not allocate the direct layer path's UBOs or descriptor sets!");
++}
++
++
++/*
++ *
++ * Layer mesh path: the distortion mesh drawn once per layer into the target.
++ *
++ */
++
++static_assert(sizeof(struct render_gfx_mesh_layer_ubo_data) == 272, "std140 layout of mesh_layer.inc.glsl's Config");
++
++//! Layers the layer mesh path takes per frame.
++#define CRG_MESH_LAYERS_MAX 16
++
++/*
++ * How far outside a quad with alpha the mesh is still drawn, in quad coordinates: more than half a
++ * texel of any image a quad layer is likely to have, so the sampler's transparent border is reached.
++ */
++#define CRG_MESH_QUAD_MARGIN 0.01f
++
++static bool
++has_layer_alpha(const struct xrt_layer_data *data)
++{
++	return (data->flags & XRT_LAYER_COMPOSITION_BLEND_TEXTURE_SOURCE_ALPHA_BIT) != 0;
++}
++
++static bool
++is_color_scale_bias_identity(const struct xrt_layer_data *data)
++{
++	struct xrt_colour_rgba_f32 scale, bias;
++	apply_bias_and_scale_from_layer(data, &scale, &bias);
++
++	return scale.r == 1.0f && scale.g == 1.0f && scale.b == 1.0f && scale.a == 1.0f && //
++	       bias.r == 0.0f && bias.g == 0.0f && bias.b == 0.0f && bias.a == 0.0f;
++}
++
++bool
++comp_render_gfx_can_mesh_layers(struct vk_bundle *vk, const struct comp_layer *layers, uint32_t layer_count)
++{
++	if (!vk->features.dual_src_blend || !vk->features.shader_clip_distance) {
++		return false;
++	}
++
++	if (layer_count < 1 || layer_count > CRG_MESH_LAYERS_MAX) {
++		return false;
++	}
++
++	for (uint32_t i = 0; i < layer_count; i++) {
++		const struct xrt_layer_data *data = &layers[i].data;
++
++		if (is_layer_alpha_inverted(data)) {
++			return false;
++		}
++
++		switch (data->type) {
++		case XRT_LAYER_PROJECTION:
++			if (data->proj.chroma_key.curve > 0.0f || is_layer_view_space(data)) {
++				return false;
++			}
++			break;
++		case XRT_LAYER_PROJECTION_DEPTH:
++			if (data->depth.chroma_key.curve > 0.0f || is_layer_view_space(data)) {
++				return false;
++			}
++			break;
++		case XRT_LAYER_QUAD: break;
++		default: return false;
++		}
++
++		/*
++		 * A projection layer without alpha is black outside its field of view, as the first layer
++		 * on the cleared target is; above other layers it would have to leave them visible there.
++		 */
++		if (i > 0 && data->type != XRT_LAYER_QUAD && !has_layer_alpha(data)) {
++			return false;
++		}
++	}
++
++	return true;
++}
++
++/*
++ * Quad images get mip levels made by the compositor (a copy per released image, render_gfx_quad_mip_view),
++ * sampled trilinearly: a quad image denser than the panel is then read from the level that matches.
++ */
++DEBUG_GET_ONCE_BOOL_OPTION(quad_mips, "OQVR_COMP_QUAD_MIPS", false)
++
++/*
++ * Projection layers with alpha above the first are drawn only where their image has content: a coverage mask
++ * per layer and view (layer_mask.comp) decides per mesh vertex (mesh_layer_masked.vert).
++ */
++DEBUG_GET_ONCE_BOOL_OPTION(layer_mask, "OQVR_COMP_LAYER_MASK", false)
++
++/*!
++ * OQVR_COMP_LAYER_TIMES=1: a GPU timestamp after each layer's draws on the layer mesh path (both views), so the
++ * per-layer cost shows in the "oqvr-kms: layers:" line. Each timestamp waits for the draws before it: the total rises a
++ * little and the layers' draws no longer overlap; read it as a split of the pass, not as a free measurement.
++ */
++DEBUG_GET_ONCE_BOOL_OPTION(layer_times, "OQVR_COMP_LAYER_TIMES", false)
++
++/*!
++ * OQVR_COMP_PASS_PER_VIEW=1: the layer mesh path draws each view in its own render pass, limited to that view's
++ * part of the target, so a pass holds one draw per layer instead of one per layer and view. Turnip renders a pass
++ * with fewer than five draws directly to memory and leaves larger ones to its autotuner, which takes three layers
++ * over two views (six draws) to tiled rendering; tiled, the per-layer timestamps no longer split the pass either.
++ * The same pixels either way (the views do not overlap); used only when the views tile the target exactly.
++ */
++DEBUG_GET_ONCE_BOOL_OPTION(pass_per_view, "OQVR_COMP_PASS_PER_VIEW", false)
++
++//! Largest neighbourhood a vertex looks at in the mask, in tiles each way; a vertex that needs more is drawn.
++#define CRG_MASK_RADIUS_MAX 8
++
++/*!
++ * The views' parts of the target as render areas, when they cover the target's render area exactly once (every
++ * view inside it, no two overlapping, the areas adding up to it); false otherwise.
++ */
++static bool
++view_areas_tile_target(const struct comp_render_dispatch_data *d,
++                       const VkRect2D *target,
++                       VkRect2D out_areas[XRT_MAX_VIEWS])
++{
++	uint32_t n = d->target.view_count;
++	if (n < 2 || n > XRT_MAX_VIEWS) {
++		return false;
++	}
++
++	int64_t tx0 = target->offset.x, ty0 = target->offset.y;
++	int64_t tx1 = tx0 + target->extent.width, ty1 = ty0 + target->extent.height;
++	int64_t sum = 0;
++	for (uint32_t i = 0; i < n; i++) {
++		const render_scissor_data_t *sc = &d->views[i].target.scissor_data;
++		int64_t x0 = sc->x, y0 = sc->y, x1 = x0 + sc->w, y1 = y0 + sc->h;
++		if (sc->w == 0 || sc->h == 0 || x0 < tx0 || y0 < ty0 || x1 > tx1 || y1 > ty1) {
++			return false;
++		}
++		for (uint32_t j = 0; j < i; j++) {
++			const VkRect2D *o = &out_areas[j];
++			int64_t ox0 = o->offset.x, oy0 = o->offset.y;
++			int64_t ox1 = ox0 + o->extent.width, oy1 = oy0 + o->extent.height;
++			if (x0 < ox1 && ox0 < x1 && y0 < oy1 && oy0 < y1) {
++				return false;
++			}
++		}
++		out_areas[i] = (VkRect2D){
++		    .offset = {(int32_t)sc->x, (int32_t)sc->y},
++		    .extent = {sc->w, sc->h},
++		};
++		sum += (x1 - x0) * (y1 - y0);
++	}
++
++	return sum == (tx1 - tx0) * (ty1 - ty0);
++}
++
++/*!
++ * Texels of the layer's image per unit of mesh texture coordinates, per axis, for one projection layer view
++ * (false when it cannot be known): from the target's field of view to the layer's, to the sub image's texels,
++ * with a quarter more for the timewarp's change of scale. A vertex's reach (render_resources::mesh::
++ * vertex_reach_uv) times this is how far around it the vertex shader looks in the mask.
++ */
++static bool
++mask_scale(const struct comp_render_view_data *view,
++           const struct xrt_layer_projection_view_data *vd,
++           const struct render_gfx_mesh_layer_data *ld,
++           uint32_t width,
++           uint32_t height,
++           float out_scale[2])
++{
++	float lw = tanf(vd->fov.angle_right) - tanf(vd->fov.angle_left);
++	float lh = tanf(vd->fov.angle_up) - tanf(vd->fov.angle_down);
++	if (!(lw > 0.0f) || !(lh > 0.0f)) {
++		return false;
++	}
++
++	out_scale[0] = fabsf(view->pre_transform.w) / lw * 1.25f * fabsf(ld->post_transform.w) * (float)width;
++	out_scale[1] = fabsf(view->pre_transform.h) / lh * 1.25f * fabsf(ld->post_transform.h) * (float)height;
++
++	return out_scale[0] > 0.0f && out_scale[1] > 0.0f && out_scale[0] < 1e6f && out_scale[1] < 1e6f;
++}
++
++/*!
++ * The swapchain image of a quad as a mip-mapped copy when the switch is on and the image allows it.
++ */
++static void
++quad_mip_levels(struct render_gfx *render, const struct comp_layer *layer, VkSampler *sampler, VkImageView *view)
++{
++	const struct xrt_layer_data *layer_data = &layer->data;
++	const struct xrt_layer_quad_data *q = &layer_data->quad;
++	struct comp_swapchain *sc = (struct comp_swapchain *)comp_layer_get_swapchain(layer, 0);
++	const struct xrt_swapchain_create_info *info = &sc->vkic.info;
++	uint32_t index = q->sub.image_index;
++
++	if ((info->bits & XRT_SWAPCHAIN_USAGE_TRANSFER_SRC) == 0 || (info->create & XRT_SWAPCHAIN_CREATE_SAMPLE_AS_SRGB) ||
++	    info->face_count != 1 || info->mip_count != 1 || info->sample_count != 1 || index >= sc->vkic.image_count ||
++	    q->sub.array_index >= info->array_size) {
++		return;
++	}
++
++	uint64_t stamp = __atomic_load_n(&sc->images[index].release_stamp, __ATOMIC_ACQUIRE);
++	bool alpha = has_layer_alpha(layer_data);
++
++	VkImageView mip_view = render_gfx_quad_mip_view( //
++	    render,                                      //
++	    sc->vkic.images[index].handle,               //
++	    (VkFormat)info->format,                      //
++	    info->width,                                 //
++	    info->height,                                //
++	    q->sub.array_index,                          //
++	    stamp,                                       //
++	    alpha);                                      //
++	if (mip_view == VK_NULL_HANDLE) {
++		return;
++	}
++
++	*view = mip_view;
++	*sampler = alpha ? render->r->quad_mips.clamp_to_border_transparent : render->r->quad_mips.clamp_to_edge;
++}
++
++static void
++crg_distortion_mesh_layers(struct render_gfx *render,
++                           const struct comp_layer *layers,
++                           uint32_t layer_count,
++                           const struct comp_render_dispatch_data *d)
++{
++	struct vk_bundle *vk = render->r->vk;
++	VkSampler clamp_to_edge = render->r->samplers.clamp_to_edge;
++	VkSampler clamp_to_border_black = render->r->samplers.clamp_to_border_black;
++	VkSampler clamp_to_border_transparent = render->r->samplers.clamp_to_border_transparent;
++	VkDescriptorSet descriptor_sets[XRT_MAX_VIEWS][CRG_MESH_LAYERS_MAX] = {0};
++	uint32_t flags[CRG_MESH_LAYERS_MAX] = {0};
++	uint32_t draw_flag[XRT_MAX_VIEWS][CRG_MESH_LAYERS_MAX] = {0};
++	bool draw[XRT_MAX_VIEWS][CRG_MESH_LAYERS_MAX] = {0};
++	VkResult ret;
++
++	assert(layer_count <= CRG_MESH_LAYERS_MAX);
++
++	/*
++	 * A projection layer as the first layer writes every pixel of the target: over black, blending it is
++	 * the same as writing its (premultiplied) colour, so it is not blended and nothing is cleared for it.
++	 */
++	bool first_covers = layers[0].data.type != XRT_LAYER_QUAD;
++
++	bool quad_mips = debug_get_bool_option_quad_mips();
++	if (quad_mips) {
++		render_gfx_quad_mips_frame(render);
++	}
++
++	/*
++	 * Coverage masks: for every projection layer that is blended (alpha, no colour scale or bias, which
++	 * could make an empty texel visible) and view, before the pass. Views that sample the same image view
++	 * share one mask.
++	 */
++	int32_t mask_slot[XRT_MAX_VIEWS][CRG_MESH_LAYERS_MAX];
++	uint32_t mask_tiles[XRT_MAX_VIEWS][CRG_MESH_LAYERS_MAX];
++	uint32_t mask_size[XRT_MAX_VIEWS][CRG_MESH_LAYERS_MAX][2];
++	bool any_mask = false;
++	for (uint32_t k = 0; k < layer_count; k++) {
++		for (uint32_t i = 0; i < d->target.view_count; i++) {
++			mask_slot[i][k] = -1;
++		}
++		const struct xrt_layer_data *layer_data = &layers[k].data;
++		if (!debug_get_bool_option_layer_mask() || layer_data->type == XRT_LAYER_QUAD || (k == 0 && first_covers) ||
++		    !has_layer_alpha(layer_data) || !is_color_scale_bias_identity(layer_data)) {
++			continue;
++		}
++		VkImageView seen[XRT_MAX_VIEWS] = {0};
++		for (uint32_t i = 0; i < d->target.view_count; i++) {
++			const struct xrt_layer_projection_view_data *vd = NULL;
++			const struct xrt_layer_depth_data *dvd = NULL;
++			if (layer_data->type == XRT_LAYER_PROJECTION) {
++				view_index_to_projection_data(i, layer_data, &vd);
++			} else {
++				view_index_to_depth_data(i, layer_data, &vd, &dvd);
++			}
++			uint32_t sc_array_index = is_view_index_right(i) ? 1 : 0;
++			const struct comp_swapchain *sc =
++			    (struct comp_swapchain *)comp_layer_get_swapchain(&layers[k], sc_array_index);
++			const struct comp_swapchain_image *image = &sc->images[vd->sub.image_index];
++			VkImageView src = image->views.alpha[vd->sub.array_index];
++			uint32_t w = sc->vkic.info.width, h = sc->vkic.info.height;
++
++			for (uint32_t j = 0; j < i; j++) {
++				if (seen[j] == src && mask_slot[j][k] >= 0) {
++					mask_slot[i][k] = mask_slot[j][k];
++					mask_tiles[i][k] = mask_tiles[j][k];
++					mask_size[i][k][0] = w;
++					mask_size[i][k][1] = h;
++				}
++			}
++			seen[i] = src;
++			if (mask_slot[i][k] >= 0) {
++				continue;
++			}
++
++			uint32_t slot = 0, tx = 0, ty = 0;
++			if (render_gfx_layer_mask_make(render, src, w, h, &slot, &tx, &ty)) {
++				mask_slot[i][k] = (int32_t)slot;
++				mask_tiles[i][k] = tx | (ty << 16);
++				mask_size[i][k][0] = w;
++				mask_size[i][k][1] = h;
++				any_mask = true;
++			}
++		}
++	}
++	if (any_mask) {
++		render_gfx_layer_mask_barrier(render);
++	}
++
++	for (uint32_t i = 0; i < d->target.view_count; i++) {
++		const struct comp_render_view_data *view = &d->views[i];
++
++		// View matrices at scanout begin, as the squasher's.
++		struct xrt_matrix_4x4 world_view_mat, eye_view_mat;
++		math_matrix_4x4_view_from_pose(&view->world_pose_scanout_begin, &world_view_mat);
++		math_matrix_4x4_view_from_pose(&view->eye_pose, &eye_view_mat);
++
++		// Directions at scanout end into the view at scanout begin (the squasher's scanout lerp).
++		struct xrt_quat begin_inv, delta;
++		math_quat_invert(&view->world_pose_scanout_begin.orientation, &begin_inv);
++		math_quat_rotate(&begin_inv, &view->world_pose_scanout_end.orientation, &delta);
++		struct xrt_pose delta_pose = {.orientation = delta, .position = XRT_VEC3_ZERO};
++		struct xrt_vec3 one = {1.f, 1.f, 1.f};
++		struct xrt_matrix_4x4 scanout_delta;
++		math_matrix_4x4_model(&delta_pose, &one, &scanout_delta);
++
++		for (uint32_t k = 0; k < layer_count; k++) {
++			const struct xrt_layer_data *layer_data = &layers[k].data;
++			bool alpha = has_layer_alpha(layer_data);
++
++			struct render_gfx_mesh_layer_data ld = XRT_STRUCT_INIT;
++			VkSampler sampler = VK_NULL_HANDLE;
++			VkImageView image_view = VK_NULL_HANDLE;
++
++			if (layer_data->type == XRT_LAYER_QUAD) {
++				if (!is_layer_view_visible(layer_data, i)) {
++					continue;
++				}
++				mesh_layer_quad(&layers[k], &eye_view_mat, &world_view_mat, clamp_to_edge, &ld,
++				                &sampler, &image_view);
++
++				// Seen from behind (or edge on): not drawn.
++				float qn = ld.quad_position[0] * ld.quad_normal[0] +
++				           ld.quad_position[1] * ld.quad_normal[1] +
++				           ld.quad_position[2] * ld.quad_normal[2];
++				if (qn >= -0.00001f) {
++					continue;
++				}
++
++				// Scanout correction of the rays.
++				ld.m1 = scanout_delta;
++				ld.quad_extent[2] = alpha ? CRG_MESH_QUAD_MARGIN : 0.0f;
++			} else {
++				mesh_layer_projection(&layers[k], view, i, clamp_to_border_black, &ld, &sampler,
++				                      &image_view);
++			}
++
++			// With alpha: transparent outside the image. Without: the quad's edge texels or black.
++			if (alpha) {
++				sampler = clamp_to_border_transparent;
++			}
++
++			// The same with the compositor's mip levels.
++			if (quad_mips && layer_data->type == XRT_LAYER_QUAD) {
++				quad_mip_levels(render, &layers[k], &sampler, &image_view);
++			}
++
++			// A colour scale or bias can make a layer without alpha translucent.
++			bool scale_bias = !is_color_scale_bias_identity(layer_data);
++			bool translucent = alpha || scale_bias;
++
++			flags[k] = 0;
++			if (layer_data->type == XRT_LAYER_QUAD) {
++				// Always blended (its clip distances decide where it is drawn); BLEND: its alpha is used.
++				flags[k] |= RENDER_GFX_MESH_LAYER_QUAD;
++				if (alpha) {
++					flags[k] |= RENDER_GFX_MESH_LAYER_BLEND;
++				}
++			} else if (translucent && !(k == 0 && first_covers)) {
++				flags[k] |= RENDER_GFX_MESH_LAYER_BLEND;
++			}
++			if (translucent && is_layer_unpremultiplied(layer_data)) {
++				flags[k] |= RENDER_GFX_MESH_LAYER_UNPREMULTIPLIED;
++			}
++			if (scale_bias) {
++				flags[k] |= RENDER_GFX_MESH_LAYER_SCALE_BIAS;
++			}
++
++			// Drawn where its mask has content: the mask's place and the radius a vertex looks around.
++			int32_t mask_info[3] = {0, 0, 0};
++			bool masked = false;
++			if (mask_slot[i][k] >= 0 && (flags[k] & RENDER_GFX_MESH_LAYER_BLEND) != 0) {
++				const struct xrt_layer_projection_view_data *vd = NULL;
++				const struct xrt_layer_depth_data *dvd = NULL;
++				if (layer_data->type == XRT_LAYER_PROJECTION) {
++					view_index_to_projection_data(i, layer_data, &vd);
++				} else {
++					view_index_to_depth_data(i, layer_data, &vd, &dvd);
++				}
++				float scale[2];
++				if (mask_scale(view, vd, &ld, mask_size[i][k][0], mask_size[i][k][1], scale)) {
++					static bool logged = false;
++					if (!logged) {
++						U_LOG_I("Layer mask: image %ux%u, %u x %u tiles, mesh reach at most %.4f "
++						        "(%.0f texels)",
++						        mask_size[i][k][0], mask_size[i][k][1], mask_tiles[i][k] & 0xffff,
++						        mask_tiles[i][k] >> 16, render->r->mesh.max_reach_uv,
++						        render->r->mesh.max_reach_uv * fmaxf(scale[0], scale[1]));
++						logged = true;
++					}
++					masked = true;
++					mask_info[0] = mask_slot[i][k] * RENDER_LAYER_MASK_WORDS;
++					mask_info[1] = (int32_t)mask_tiles[i][k];
++					mask_info[2] = CRG_MASK_RADIUS_MAX;
++					ld.quad_extent[0] = (float)mask_size[i][k][0];
++					ld.quad_extent[1] = (float)mask_size[i][k][1];
++					ld.quad_position[0] = scale[0];
++					ld.quad_position[1] = scale[1];
++				}
++			}
++			uint32_t draw_flags = flags[k] | (masked ? RENDER_GFX_MESH_LAYER_MASKED : 0);
++
++			struct render_gfx_mesh_layer_ubo_data data = {
++			    .vertex_rot = view->target.gfx.vertex_rot,
++			    .post_transform = ld.post_transform,
++			    .pre_transform = view->pre_transform,
++			    .info = {ld.info[0], mask_info[0], mask_info[1], mask_info[2]},
++			    .m0 = ld.m0,
++			    .m1 = ld.m1,
++			    .quad_position = {ld.quad_position[0], ld.quad_position[1], ld.quad_position[2], 0},
++			    .quad_normal = {ld.quad_normal[0], ld.quad_normal[1], ld.quad_normal[2], 0},
++			    .quad_extent = {ld.quad_extent[0], ld.quad_extent[1], ld.quad_extent[2], 0},
++			    .color_scale = ld.color_scale,
++			    .color_bias = ld.color_bias,
++			};
++
++			if (masked) {
++				ret = render_gfx_mesh_layer_masked_alloc_and_write( //
++				    render,                                         //
++				    &data,                                          //
++				    sampler,                                        //
++				    image_view,                                     //
++				    (uint32_t)mask_slot[i][k],                      //
++				    &descriptor_sets[i][k]);                        //
++				VK_CHK_WITH_GOTO(ret, "render_gfx_mesh_layer_masked_alloc_and_write", err_no_memory);
++			} else {
++				ret = render_gfx_mesh_layer_alloc_and_write( //
++				    render,                                  //
++				    &data,                                   //
++				    sampler,                                 //
++				    image_view,                              //
++				    &descriptor_sets[i][k]);                 //
++				VK_CHK_WITH_GOTO(ret, "render_gfx_mesh_layer_alloc_and_write", err_no_memory);
++			}
++			draw_flag[i][k] = draw_flags;
++
++			VK_NAME_DESCRIPTOR_SET(vk, descriptor_sets[i][k], "render_gfx mesh layer descriptor set");
++
++			draw[i][k] = true;
++		}
++	}
++
++	render_gfx_mark_squash_end(render);
++
++	VkRect2D areas[XRT_MAX_VIEWS];
++	if (debug_get_bool_option_pass_per_view() &&
++	    view_areas_tile_target(d, &d->target.gfx.rtr->render_area, areas)) {
++		if (debug_get_bool_option_layer_times() && layer_count * d->target.view_count <= RENDER_LAYER_TIMESTAMP_MAX) {
++			render->r->layer_timestamp_passes = d->target.view_count;
++		}
++
++		// One pass per view, each with that view's draws in layer order.
++		for (uint32_t i = 0; i < d->target.view_count; i++) {
++			render_gfx_begin_target_area(  //
++			    render,                    //
++			    d->target.gfx.rtr,         //
++			    &background_color_active,  //
++			    &areas[i]);                //
++
++			if (!first_covers && !render_gfx_target_is_cleared(render)) {
++				render_gfx_clear_color_attachment(render, &background_color_active);
++			}
++
++			for (uint32_t k = 0; k < layer_count; k++) {
++				if (draw[i][k]) {
++					render_gfx_begin_view(                 //
++					    render,                            //
++					    i,                                 // view_index
++					    &d->views[i].target.viewport_data, //
++					    &d->views[i].target.scissor_data); //
++
++					render_gfx_mesh_layer_draw(render, i, draw_flag[i][k], descriptor_sets[i][k]);
++
++					render_gfx_end_view(render);
++				}
++				if (debug_get_bool_option_layer_times()) {
++					render_gfx_mark_layer_end(render, i * layer_count + k);
++				}
++			}
++
++			render_gfx_end_target(render);
++		}
++
++		return;
++	}
++
++	render_gfx_begin_target(       //
++	    render,                    //
++	    d->target.gfx.rtr,         //
++	    &background_color_active); //
++
++	// Black under the layers, unless the pass has cleared the target or the first layer writes all of it.
++	if (!first_covers && !render_gfx_target_is_cleared(render)) {
++		render_gfx_clear_color_attachment(render, &background_color_active);
++	}
++
++	// Layer by layer over both views: a first projection layer's two draws fill the target, the others blend.
++	for (uint32_t k = 0; k < layer_count; k++) {
++		for (uint32_t i = 0; i < d->target.view_count; i++) {
++			if (!draw[i][k]) {
++				continue;
++			}
++
++			render_gfx_begin_view(                 //
++			    render,                            //
++			    i,                                 // view_index
++			    &d->views[i].target.viewport_data, //
++			    &d->views[i].target.scissor_data); //
++
++			render_gfx_mesh_layer_draw(render, i, draw_flag[i][k], descriptor_sets[i][k]);
++
++			render_gfx_end_view(render);
++		}
++		if (debug_get_bool_option_layer_times()) {
++			render_gfx_mark_layer_end(render, k);
++		}
++	}
++
++	render_gfx_end_target(render);
++
++	return;
++
++err_no_memory:
++	// Allocator reset at end of frame, nothing to clean up.
++	VK_ERROR(vk, "Could not allocate the layer mesh path's UBOs or descriptor sets!");
++}
++
++
+ /*
+  *
+  * 'Exported' function(s).
+@@ -925,7 +1699,23 @@ comp_render_gfx_dispatch(struct render_gfx *render,
+ 	// We want to read from the images afterwards.
+ 	VkImageLayout transition_to = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+ 
+-	if (fast_path && layer->data.type == XRT_LAYER_PROJECTION) {
++	if (d->mesh_layers && layer_count > 0) {
++		// One distortion mesh draw per layer, straight into the target.
++		crg_distortion_mesh_layers( //
++		    render,                 //
++		    layers,                 //
++		    layer_count,            //
++		    d);                     //
++
++	} else if (d->direct_layers && layer_count > 0) {
++		// Every layer straight from its swapchain in the distortion mesh.
++		crg_distortion_direct_layers( //
++		    render,                   //
++		    layers,                   //
++		    layer_count,              //
++		    d);                       //
++
++	} else if (fast_path && layer->data.type == XRT_LAYER_PROJECTION) {
+ 		// Fast path.
+ 		const struct xrt_layer_projection_data *proj = &layer->data.proj;
+ 		const struct xrt_layer_projection_view_data *vds[XRT_MAX_VIEWS];
+diff --git a/src/xrt/compositor/util/comp_swapchain.c b/src/xrt/compositor/util/comp_swapchain.c
+index 940d5d70..502a5ae9 100644
+--- a/src/xrt/compositor/util/comp_swapchain.c
++++ b/src/xrt/compositor/util/comp_swapchain.c
+@@ -25,11 +25,17 @@
+ 
+ #include "util/comp_swapchain.h"
+ 
++#include "util/u_debug.h"
++
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <errno.h>
+ 
+ 
++// The layer mesh path's mip-mapped quad copies (comp_render_gfx.c reads the same switch).
++DEBUG_GET_ONCE_BOOL_OPTION(quad_mips, "OQVR_COMP_QUAD_MIPS", false)
++
++
+ /*
+  *
+  * Swapchain member functions.
+@@ -205,6 +211,12 @@ swapchain_release_image(struct xrt_swapchain *xsc, uint32_t index)
+ 
+ 	VK_TRACE(sc->vk, "RELEASE_IMAGE");
+ 
++	static uint64_t release_counter = 0;
++	if (index < XRT_MAX_SWAPCHAIN_IMAGES) {
++		uint64_t stamp = __atomic_add_fetch(&release_counter, 1, __ATOMIC_RELAXED);
++		__atomic_store_n(&sc->images[index].release_stamp, stamp, __ATOMIC_RELEASE);
++	}
++
+ 	int res = u_index_fifo_push(&sc->fifo, index);
+ 
+ 	if (res >= 0) {
+@@ -703,6 +715,11 @@ comp_swapchain_get_create_properties(const struct xrt_swapchain_create_info *inf
+ 	xsccp->image_count = image_count;
+ 	xsccp->extra_bits = XRT_SWAPCHAIN_USAGE_SAMPLED;
+ 
++	// Quad images with compositor-made mip levels are copied by the GPU (comp_render_gfx.c).
++	if (debug_get_bool_option_quad_mips()) {
++		xsccp->extra_bits |= XRT_SWAPCHAIN_USAGE_TRANSFER_SRC;
++	}
++
+ 	return XRT_SUCCESS;
+ }
+ 
+diff --git a/src/xrt/compositor/util/comp_swapchain.h b/src/xrt/compositor/util/comp_swapchain.h
+index b452392c..b53181d0 100644
+--- a/src/xrt/compositor/util/comp_swapchain.h
++++ b/src/xrt/compositor/util/comp_swapchain.h
+@@ -73,6 +73,13 @@ struct comp_swapchain_image
+ 
+ 	//! A mutex per swapchain image that is used with @ref use_cond.
+ 	struct os_mutex use_mutex;
++
++	/*!
++	 * Set at every release of the image from one counter shared by all swapchains (atomic accesses): the
++	 * same value means the same content, so the renderer can keep things it derives from an image (quad
++	 * mip levels). 0 = never released.
++	 */
++	uint64_t release_stamp;
+ };
+ 
+ /*!
+diff --git a/src/xrt/compositor/util/comp_vulkan.c b/src/xrt/compositor/util/comp_vulkan.c
+index d50a2305..21faa796 100644
+--- a/src/xrt/compositor/util/comp_vulkan.c
++++ b/src/xrt/compositor/util/comp_vulkan.c
+@@ -442,6 +442,8 @@ create_device(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_args)
+ 
+ 	struct vk_device_features device_features = {
+ 	    .shader_image_gather_extended = true,
++	    .dual_src_blend = true,
++	    .shader_clip_distance = true,
+ 	    .shader_storage_image_write_without_format = true,
+ 	    .storage_buffer_8bit_access = true,
+ 	    .null_descriptor = only_compute_queue,
+-- 
+2.53.0
+

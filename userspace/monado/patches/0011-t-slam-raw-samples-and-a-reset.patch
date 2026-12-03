@@ -1,0 +1,222 @@
+From 339805affe1c1d6f7cb146b4e9e1eefbb3dc70da Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:33:00 +1100
+Subject: [PATCH 11/24] t/slam: raw samples and a reset
+
+t_slam_pop_samples hands a caller the SLAM system's poses as they came
+out, with its velocity estimate and feature count, so it can judge the
+tracking's health pose by pose. t_slam_reset asks the system to start
+over; later poses carry the new generation.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ src/xrt/auxiliary/tracking/t_tracker_slam.cpp | 111 ++++++++++++++++++
+ src/xrt/auxiliary/tracking/t_tracking.h       |  32 +++++
+ 2 files changed, 143 insertions(+)
+
+diff --git a/src/xrt/auxiliary/tracking/t_tracker_slam.cpp b/src/xrt/auxiliary/tracking/t_tracker_slam.cpp
+index ee6fe0e0..84b13b4a 100644
+--- a/src/xrt/auxiliary/tracking/t_tracker_slam.cpp
++++ b/src/xrt/auxiliary/tracking/t_tracker_slam.cpp
+@@ -204,6 +204,16 @@ public:
+ 
+ 	virtual ~CSVWriter() {}
+ 
++	//! Replace the column names, before the first row only (the file's header is written with it).
++	void
++	set_columns(const vector<string> &cn)
++	{
++		unique_lock lock(mutex);
++		if (!created) {
++			column_names = cn;
++		}
++	}
++
+ 	void
+ 	push(const RowType &row)
+ 	{
+@@ -300,6 +310,18 @@ struct TrackerSlam
+ 	//! Last received masks info
+ 	std::array<struct xrt_device_masks_sample, XRT_TRACKING_MAX_MASK_SINKS> last_masks;
+ 
++	//! The raw poses for t_slam_pop_samples, and the resets (t_slam_reset).
++	struct
++	{
++		Mutex mutex;
++		deque<t_slam_sample> pending;
++		uint64_t requested = 0;     //!< Generation asked for by the last reset
++		uint64_t effective = 0;     //!< Generation of the poses from @ref from_ts on
++		int frames_left = 0;        //!< Frame sets still to pass before the reset surely took effect
++		timepoint_ns from_ts = 0;   //!< First frame set certainly processed after the reset
++		uint64_t before_from = 0;   //!< Generation of the poses before @ref from_ts
++	} samples;
++
+ 	// Prediction
+ 
+ 	//! Type of prediction to use
+@@ -809,9 +831,31 @@ flush_poses(TrackerSlam &t)
+ 		auto tss = timing_ui_push(t, pose, nts);
+ 		t.slam_times_writer->push(tss);
+ 
++		int features = -1;
+ 		if (t.features.enabled) {
+ 			vector feat_count = features_ui_push(t, pose, nts);
+ 			t.slam_features_writer->push({nts, feat_count});
++			if (!feat_count.empty()) {
++				features = 0;
++				for (int c : feat_count) {
++					features += c;
++				}
++			}
++		}
++
++		{
++			unique_lock lock(t.samples.mutex);
++			bool after = t.samples.from_ts != 0 && nts >= t.samples.from_ts;
++			t_slam_sample s = {};
++			s.timestamp_ns = nts;
++			s.pose = rel.pose;
++			s.linear_velocity = nvel;
++			s.features = features;
++			s.generation = after ? t.samples.effective : t.samples.before_from;
++			t.samples.pending.push_back(s);
++			while (t.samples.pending.size() > 256) {
++				t.samples.pending.pop_front();
++			}
+ 		}
+ 
+ 		t.vit.pose_destroy(pose);
+@@ -1196,6 +1240,39 @@ t_slam_get_tracked_pose(struct xrt_tracked_slam *xts, timepoint_ns when_ns, stru
+ 	}
+ }
+ 
++extern "C" uint32_t
++t_slam_pop_samples(struct xrt_tracked_slam *xts, struct t_slam_sample *out, uint32_t max)
++{
++	auto &t = *container_of(xts, TrackerSlam, base);
++
++	flush_poses(t);
++
++	unique_lock lock(t.samples.mutex);
++	uint32_t n = 0;
++	while (n < max && !t.samples.pending.empty()) {
++		out[n++] = t.samples.pending.front();
++		t.samples.pending.pop_front();
++	}
++	return n;
++}
++
++extern "C" uint64_t
++t_slam_reset(struct xrt_tracked_slam *xts)
++{
++	auto &t = *container_of(xts, TrackerSlam, base);
++
++	if (t.vit.tracker_reset == NULL || t.vit.tracker_reset(t.tracker) != VIT_SUCCESS) {
++		SLAM_WARN("The SLAM system cannot reset");
++		return 0;
++	}
++
++	unique_lock lock(t.samples.mutex);
++	t.samples.requested++;
++	t.samples.frames_left = 2;
++	SLAM_INFO("Reset asked for (generation %" PRIu64 ")", t.samples.requested);
++	return t.samples.requested;
++}
++
+ //! Receive and register ground truth to use for trajectory error metrics.
+ extern "C" void
+ t_slam_gt_sink_push(struct xrt_pose_sink *sink, xrt_pose_sample *sample)
+@@ -1356,6 +1433,17 @@ receive_frame(TrackerSlam &t, struct xrt_frame *frame, uint32_t cam_index)
+ 		XRT_TRACE_IDENT(slam_push);
+ 		t.vit.tracker_push_img_sample(t.tracker, &sample);
+ 	}
++
++	// A reset takes effect in the system's own thread before the next frame set it takes: the first set
++	// pushed after the request may still be in progress with the old state, the second surely is not.
++	if (cam_index == t.cam_count - 1) {
++		unique_lock lock(t.samples.mutex);
++		if (t.samples.frames_left > 0 && --t.samples.frames_left == 0) {
++			t.samples.before_from = t.samples.effective;
++			t.samples.effective = t.samples.requested;
++			t.samples.from_ts = ts;
++		}
++	}
+ }
+ 
+ #define DEFINE_RECEIVE_CAM(cam_id)                                                                                     \
+@@ -1571,6 +1659,29 @@ t_slam_create(struct xrt_frame_context *xfctx,
+ 
+ 	setup_ui(t);
+ 
++	// The per-pose feature counts are always asked for when the system offers them: t_slam_pop_samples
++	// passes them on (the caller judges the tracking by them).
++	if (!write_csvs && config->features_stat && t.exts.has_pose_features &&
++	    t.vit.tracker_enable_extension(t.tracker, VIT_TRACKER_EXTENSION_POSE_FEATURES, true) == VIT_SUCCESS) {
++		t.features.enabled = true;
++	}
++
++	// With the CSV files on, also record the per-pose timing and feature counts the tracker offers (otherwise
++	// only the debug UI's buttons turn these extensions on); the timing file gets the tracker's column names.
++	if (write_csvs) {
++		if (config->timing_stat && t.exts.has_pose_timing &&
++		    t.vit.tracker_enable_extension(t.tracker, VIT_TRACKER_EXTENSION_POSE_TIMING, true) == VIT_SUCCESS) {
++			t.timing.enabled = true;
++		}
++		if (config->features_stat && t.exts.has_pose_features &&
++		    t.vit.tracker_enable_extension(t.tracker, VIT_TRACKER_EXTENSION_POSE_FEATURES, true) == VIT_SUCCESS) {
++			t.features.enabled = true;
++		}
++		t.slam_times_writer->set_columns(t.timing.columns);
++		SLAM_INFO("CSV files in %s (pose timing %s, feature counts %s)", dir.c_str(),
++		          t.timing.enabled ? "on" : "off", t.features.enabled ? "on" : "off");
++	}
++
+ 	// Setup OpenVR groundtruth tracker
+ 	if (config->openvr_groundtruth_device > 0) {
+ 		enum openvr_device dev_class = openvr_device(config->openvr_groundtruth_device);
+diff --git a/src/xrt/auxiliary/tracking/t_tracking.h b/src/xrt/auxiliary/tracking/t_tracking.h
+index acf88a4a..ed4194e6 100644
+--- a/src/xrt/auxiliary/tracking/t_tracking.h
++++ b/src/xrt/auxiliary/tracking/t_tracking.h
+@@ -753,6 +753,38 @@ t_slam_create(struct xrt_frame_context *xfctx,
+ int
+ t_slam_start(struct xrt_tracked_slam *xts);
+ 
++/*!
++ * One pose of the SLAM system as it came out of it (no prediction or filter), for a caller that judges the
++ * tracking's health pose by pose.
++ */
++struct t_slam_sample
++{
++	int64_t timestamp_ns;
++	struct xrt_pose pose;            //!< In the tracker's world
++	struct xrt_vec3 linear_velocity; //!< The system's own velocity estimate
++	int features;                    //!< Features in all cameras together; -1 when the system does not say
++	uint64_t generation;             //!< How many resets (t_slam_reset) took effect before this pose
++};
++
++/*!
++ * The poses the SLAM system produced since the last call, oldest first, at most @p max (older ones are
++ * dropped when more than the history holds). Returns the count written to @p out.
++ *
++ * @public @memberof xrt_tracked_slam
++ */
++uint32_t
++t_slam_pop_samples(struct xrt_tracked_slam *xts, struct t_slam_sample *out, uint32_t max);
++
++/*!
++ * Ask the SLAM system to start over (it forgets its map and state and initialises again on the next
++ * frames). The poses of the restarted system carry the next generation (@ref t_slam_sample). Returns
++ * that generation, or 0 when the system cannot reset.
++ *
++ * @public @memberof xrt_tracked_slam
++ */
++uint64_t
++t_slam_reset(struct xrt_tracked_slam *xts);
++
+ /*
+  *
+  * Camera calibration
+-- 
+2.53.0
+

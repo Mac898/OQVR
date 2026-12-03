@@ -1,0 +1,213 @@
+From 20443d25a975551eba9ba561b71ae9108373904a Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:33:01 +1100
+Subject: [PATCH 18/24] d/quest2: recording switches for the controllers' LED
+ sets and IMU
+
+Measurement:
+- OQVR_CAM_DUMP_SLOTS=led records only the camera sets with the
+  controllers' LED exposure and drops the tracking-slot sets before
+  they are written; mav0/led_slots.txt marks the dataset.
+- OQVR_CTRL_IMU_DUMP=/tmp/<file> writes every controller IMU sample as the
+  3DoF filter gets it, as CSV, for an offline replay.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ src/xrt/drivers/quest2/q2_controller.c | 35 +++++++++++++++
+ src/xrt/drivers/quest2/q2_tracker.c    | 61 ++++++++++++++++++++++++++
+ 2 files changed, 96 insertions(+)
+
+diff --git a/src/xrt/drivers/quest2/q2_controller.c b/src/xrt/drivers/quest2/q2_controller.c
+index 67476d46..3b393ef0 100644
+--- a/src/xrt/drivers/quest2/q2_controller.c
++++ b/src/xrt/drivers/quest2/q2_controller.c
+@@ -104,6 +104,7 @@ DEBUG_GET_ONCE_NUM_OPTION(q2_ctrl_6dof_hold_ms, "OQVR_CTRL_6DOF_HOLD_MS", 150)
+ DEBUG_GET_ONCE_NUM_OPTION(q2_ctrl_6dof_imu_ms, "OQVR_CTRL_6DOF_IMU_MS", 300)
+ DEBUG_GET_ONCE_OPTION(q2_ctrl_6dof_grip, "OQVR_CTRL_6DOF_GRIP", "cal")
+ DEBUG_GET_ONCE_BOOL_OPTION(q2_ctrl_led_schedule, "OQVR_CTRL_LED_SCHEDULE", false)
++DEBUG_GET_ONCE_OPTION(q2_ctrl_imu_dump, "OQVR_CTRL_IMU_DUMP", NULL)
+ DEBUG_GET_ONCE_OPTION(q2_ctrl_grip, "OQVR_CTRL_GRIP", NULL)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2_ctrl_haptics, "OQVR_CTRL_HAPTICS", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2_ctrl_6dof_tilt_check, "OQVR_CTRL_6DOF_TILT_CHECK", true)
+@@ -111,6 +112,9 @@ DEBUG_GET_ONCE_BOOL_OPTION(q2_ctrl_6dof_tilt_check, "OQVR_CTRL_6DOF_TILT_CHECK",
+ //! The shortest haptic pulse (Monado's CV1 Touch driver uses the same, rift_radio.c).
+ #define HAPTIC_MIN_NS 5000000LL
+ 
++//! OQVR_CTRL_IMU_DUMP: at most this many rows (both hands; ~120 s at 500 Hz each, ~8 MB)
++#define IMU_DUMP_MAX_ROWS 120000
++
+ #define SAY(...)                                                                                                       \
+ 	do {                                                                                                           \
+ 		printf("oqvr-hmd: ctrl: " __VA_ARGS__);                                                                \
+@@ -198,6 +202,10 @@ struct q2_ctrl_sys
+ 	bool led_started, led_joinable;
+ 	pthread_t led_thread;
+ 
++	//! OQVR_CTRL_IMU_DUMP: every controller IMU sample as the 3DoF filter gets it (time, hand, accel, gyro: the
++	//! CSV for an offline replay of the orientation), under lock.
++	FILE *imu_dump;
++	uint64_t imu_dump_rows;
+ 
+ 	enum q2_ctrl_grip_mode grip_mode;
+ 
+@@ -647,6 +655,11 @@ imu_cb(void *user, int hand, int64_t ts_ns, const float accel[3], const float gy
+ 		os_mutex_unlock(&sys->lock);
+ 		return;
+ 	}
++	if (sys->imu_dump != NULL && sys->imu_dump_rows < IMU_DUMP_MAX_ROWS) {
++		fprintf(sys->imu_dump, "%" PRId64 ",%d,%.5f,%.5f,%.5f,%.6f,%.6f,%.6f\n", ts_ns, hand, accel[0], accel[1],
++		        accel[2], gyro[0], gyro[1], gyro[2]);
++		sys->imu_dump_rows++;
++	}
+ 	os_mutex_lock(&c->lock);
+ 	bool was_started = c->orient.started;
+ 	q2_ctrl_orient_imu(&c->orient, ts_ns, accel, gyro);
+@@ -1100,6 +1113,11 @@ q2_controller_destroy(struct xrt_device *xdev)
+ #endif
+ 		hap_close(sys);           // a pulse still on gets its 0 while the link runs
+ 		q2_ctrl_stop(&sys->link); // beacon stop, reader joined, devices closed
++		if (sys->imu_dump != NULL) {
++			SAY("IMU dump: %" PRIu64 " rows%s\n", sys->imu_dump_rows,
++			    sys->imu_dump_rows >= IMU_DUMP_MAX_ROWS ? " (the cap: later samples not written)" : "");
++			fclose(sys->imu_dump);
++		}
+ 		os_mutex_destroy(&sys->lock);
+ 		sys_free(sys);
+ 	}
+@@ -1275,6 +1293,23 @@ q2_controllers_create(struct xrt_device *head, struct xrt_device **out_left, str
+ 	        ? "gravity (recentred once in a hand, pointing level-ish, it and the head steady 0.5 s; a hold "
+ 	          "recentres both)"
+ 	        : "identity (recentred after 1 s)");
++	const char *dump = debug_get_option_q2_ctrl_imu_dump();
++	if (dump != NULL) {
++		// a file under /tmp only (RAM), without quotes or a parent step
++		FILE *f = NULL;
++		if (strncmp(dump, "/tmp/", 5) == 0 && strlen(dump) < 200 && strstr(dump, "..") == NULL &&
++		    strpbrk(dump, "\"'") == NULL) {
++			f = fopen(dump, "w");
++		}
++		if (f != NULL) {
++			fprintf(f, "#t_ns,hand,ax,ay,az,gx,gy,gz\n");
++		}
++		os_mutex_lock(&sys->lock);
++		sys->imu_dump = f;
++		os_mutex_unlock(&sys->lock);
++		SAY("IMU dump: %s %s (OQVR_CTRL_IMU_DUMP, at most %d rows)\n", f != NULL ? "to" : "not written: cannot write",
++		    dump, IMU_DUMP_MAX_ROWS);
++	}
+ 	static const char *const mode_names[] = {"system (right Meta button)", "any (right Meta or left menu)",
+ 	                                         "off"};
+ 	SAY("recentre: %s held %lld ms recentres LOCAL, LOCAL_FLOOR and STAGE (OQVR_STAGE_RECENTRE)\n",
+diff --git a/src/xrt/drivers/quest2/q2_tracker.c b/src/xrt/drivers/quest2/q2_tracker.c
+index 64e98c7c..22743f40 100644
+--- a/src/xrt/drivers/quest2/q2_tracker.c
++++ b/src/xrt/drivers/quest2/q2_tracker.c
+@@ -17,6 +17,7 @@
+ #include "q2_ae.h"
+ #include "q2_calib.h"
+ #include "q2_cam.h"
++#include "q2_led_slots.h"
+ #include "q2_slam_guard.h"
+ #include "q2_slam_feed.h"
+ #ifdef XRT_MODULE_CONSTELLATION_TRACKING
+@@ -62,6 +63,9 @@ DEBUG_GET_ONCE_NUM_OPTION(q2_cam_ts_offset_us, "OQVR_CAM_TS_OFFSET_US", 0)
+ DEBUG_GET_ONCE_NUM_OPTION(q2_cam_sync_us, "OQVR_CAM_SYNC_US", 5000)
+ DEBUG_GET_ONCE_OPTION(q2_cam_dump, "OQVR_CAM_DUMP", NULL)
+ DEBUG_GET_ONCE_NUM_OPTION(q2_cam_dump_max_mb, "OQVR_CAM_DUMP_MAX_MB", 256)
++// OQVR_CAM_DUMP_SLOTS: all = every set; led = only the sets with the controllers' LED exposure (the controller LED
++// capture: half of the 60 Hz stream; the tracking-slot sets are dropped before anything is written).
++DEBUG_GET_ONCE_OPTION(q2_cam_dump_slots, "OQVR_CAM_DUMP_SLOTS", "all")
+ DEBUG_GET_ONCE_OPTION(q2_imu_offset, "OQVR_HMD_IMU_OFFSET", "none")
+ DEBUG_GET_ONCE_FLOAT_OPTION(q2_replay_speed, "OQVR_CAM_REPLAY_SPEED", 1.0f)
+ DEBUG_GET_ONCE_OPTION(q2_cam_sof, "OQVR_CAM_SOF", "auto")
+@@ -174,6 +178,10 @@ struct q2_tracker
+ 	FILE *dump_imu;
+ 	uint64_t dump_bytes, dump_max_bytes, dump_sets;
+ 	bool dump_full;
++	bool dump_led_only;           //!< OQVR_CAM_DUMP_SLOTS=led
++	struct q2_led_slots dump_led; //!< its classifier (the camera thread only)
++	int64_t dump_first_ns, dump_first_led_ns;
++	uint64_t dump_seen, dump_dropped_track;
+ };
+ 
+ #define SAY(...)                                                                                                       \
+@@ -287,9 +295,45 @@ dump_file_bytes(uint64_t len)
+ 	return (len + 4095) & ~(uint64_t)4095;
+ }
+ 
++//! OQVR_CAM_DUMP_SLOTS=led: true if the set is to be dropped (a tracking-slot set). Camera thread only.
++static bool
++dump_drop(struct q2_tracker *t, const struct q2_cam_set *set)
++{
++	if (!t->dump_led_only || set->count < 1) {
++		return false;
++	}
++	const struct q2_cam_frame *f0 = &set->f[0];
++	t->dump_seen++;
++	if (t->dump_first_ns == 0) {
++		t->dump_first_ns = set->ts_ns;
++	}
++	if (!q2_led_slots_classify(&t->dump_led, set->ts_ns, f0->exp_us, f0->data, f0->w, f0->h, f0->stride)) {
++		t->dump_dropped_track++;
++		return true;
++	}
++	if (t->dump_first_led_ns == 0) {
++		t->dump_first_led_ns = set->ts_ns;
++		double after = (double)(set->ts_ns - t->dump_first_ns) / 1e9;
++		SAY("dump: LED-slot sets only (OQVR_CAM_DUMP_SLOTS=led): the first after %" PRIu64 " sets (%.2f s, %s)\n",
++		    t->dump_seen - 1, after, f0->exp_us >= 0 ? "by exposure" : "by the learned slot parity");
++		char p[400];
++		snprintf(p, sizeof(p), "%s/mav0/led_slots.txt", t->dump);
++		FILE *f = fopen(p, "a");
++		if (f != NULL) {
++			fprintf(f, "first_set_ns %" PRId64 "\nfirst_led_ns %" PRId64 "\nsets_before %" PRIu64 "\nby %s\n",
++			        t->dump_first_ns, set->ts_ns, t->dump_seen - 1, f0->exp_us >= 0 ? "exposure" : "parity");
++			fclose(f);
++		}
++	}
++	return false;
++}
++
+ static void
+ dump_set(struct q2_tracker *t, const struct q2_cam_set *set)
+ {
++	if (dump_drop(t, set)) {
++		return;
++	}
+ 	// The size cap (OQVR_CAM_DUMP_MAX_MB): the whole set fits or the dump ends here (frames and IMU together, so
+ 	// the recording stays consistent). Counted as the disk use `du` reports on the device's tmpfs: each image file
+ 	// takes whole 4 KiB pages (a 640x480 PGM, 307215 bytes, takes 76 = 311296), plus its CSV line.
+@@ -589,6 +633,13 @@ dump_open(struct q2_tracker *t, const char *dir, int hz, char *err, size_t errle
+ 	// Less 1 MiB for the directories and the CSV files' last pages, so `du -sk` stays within the cap.
+ 	t->dump_max_bytes = ((uint64_t)mb << 20) - (1u << 20);
+ 	snprintf(t->dump, sizeof(t->dump), "%s", dir);
++	const char *slots = debug_get_option_q2_cam_dump_slots();
++	if (strcmp(slots, "led") == 0) {
++		t->dump_led_only = true;
++		q2_led_slots_init(&t->dump_led, Q2_LED_SLOTS_AUTO, 1000000000LL / hz);
++	} else if (strcmp(slots, "all") != 0) {
++		return fail(err, errlen, "OQVR_CAM_DUMP_SLOTS=%s is not all or led", slots);
++	}
+ 	char p[400];
+ 	for (int i = 0; i < t->count; i++) {
+ 		snprintf(p, sizeof(p), "mav0/cam%d/data", i);
+@@ -612,6 +663,16 @@ dump_open(struct q2_tracker *t, const char *dir, int hz, char *err, size_t errle
+ 	}
+ 	fprintf(t->dump_imu, "#timestamp [ns],w_RS_S_x [rad s^-1],w_RS_S_y [rad s^-1],w_RS_S_z [rad s^-1],"
+ 	                     "a_RS_S_x [m s^-2],a_RS_S_y [m s^-2],a_RS_S_z [m s^-2]\n");
++	if (t->dump_led_only) {
++		// Tells a reader of the recording that every set in it is an LED set.
++		snprintf(p, sizeof(p), "%s/mav0/led_slots.txt", dir);
++		FILE *f = fopen(p, "w");
++		if (f == NULL) {
++			return fail(err, errlen, "OQVR_CAM_DUMP: cannot write %s", p);
++		}
++		fprintf(f, "slots led\nperiod_ns %" PRId64 "\n", (int64_t)(1000000000LL / hz));
++		fclose(f);
++	}
+ 	return true;
+ }
+ 
+-- 
+2.53.0
+

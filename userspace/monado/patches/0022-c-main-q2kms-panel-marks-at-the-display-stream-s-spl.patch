@@ -1,0 +1,227 @@
+From 58d0fa7d8bff17ca1f87ed493f287eea7f2c071e Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:33:02 +1100
+Subject: [PATCH 22/24] c/main: q2kms panel marks at the display stream's
+ splits
+
+Measurement: OQVR_KMS_PANEL_MARKS=1 draws dashed lines where the display
+stream is split (the DSI links' halves at column 960, the compression
+slices at 480 and 1440). =2 adds white one-pixel lines written into the
+panel without distortion or colour correction.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ src/xrt/compositor/main/comp_window_q2kms.c | 130 +++++++++++++++++++-
+ 1 file changed, 127 insertions(+), 3 deletions(-)
+
+diff --git a/src/xrt/compositor/main/comp_window_q2kms.c b/src/xrt/compositor/main/comp_window_q2kms.c
+index 491b3eda..93197c9a 100644
+--- a/src/xrt/compositor/main/comp_window_q2kms.c
++++ b/src/xrt/compositor/main/comp_window_q2kms.c
+@@ -47,11 +47,18 @@
+  *                            (util/u_rt_sched.h; default 1); 0 = normal scheduling on all CPUs
+  *   OQVR_KMS_TRACE_DUMP=path    also write the per-frame timeline as CSV at the end (comp_q2kms_trace.h)
+  *   OQVR_KMS_UBWC=1             render straight into UBWC-compressed display buffers (no copy; see above); not with
+- *                            OQVR_KMS_ALIGN, which draws into the buffers with the CPU (default 0)
++ *                            OQVR_KMS_ALIGN or OQVR_KMS_PANEL_MARKS, which draw into the buffers with the CPU (default 0)
+  *   OQVR_KMS_NO_CLEAR=1         the render pass does not clear the target first (the distortion mesh writes
+  *                            every pixel; a frame without layers is cleared by a draw instead)
+  *   OQVR_KMS_PACE_FIT=1         each frame aims at the first vblank its measured time can make and wakes up that
+  *                            time plus the margin before it, or at once (comp_q2kms_pace.h `fit`); default 0
++ *   OQVR_KMS_PANEL_MARKS=1      dashed lines along the panel columns where the display stream is split (the bonded
++ *                            DSI links' halves at column 960, the compression slices at 480 and 1440), drawn into
++ *                            every frame: in the wearer's view they are horizontal lines across both eyes
++ *   OQVR_KMS_PANEL_MARKS=2      as 1, plus white one-pixel test lines written straight into the panel (no distortion,
++ *                            no colour correction): per eye along the panel columns 160, 320 and 480 either side
++ *                            of the lens centre (horizontal in the view, in pairs above and below it) and one along
++ *                            the lens centre's row across all columns (vertical in the view, through both splits)
+  *
+  * Output: "oqvr-kms: ..." lines on stdout. If it has to stop the process it prints "exit: <n> (...)" and
+  * exits with one of the result codes of comp_q2kms_drm.h.
+@@ -102,6 +109,7 @@ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_no_clear, "OQVR_KMS_NO_CLEAR", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_ubwc, "OQVR_KMS_UBWC", false)
+ DEBUG_GET_ONCE_OPTION(q2kms_trace_dump, "OQVR_KMS_TRACE_DUMP", NULL)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_pace_fit, "OQVR_KMS_PACE_FIT", false)
++DEBUG_GET_ONCE_NUM_OPTION(q2kms_panel_marks, "OQVR_KMS_PANEL_MARKS", 0)
+ /*
+  * OQVR_KMS_FENCE_IDLE=1: the present's fence covers every submission the compositor made, so the renderer skips its
+  * wait for an idle queue after the flip. That wait is an empty submit; a GPU that switches between contexts only at
+@@ -135,6 +143,15 @@ struct q2kms_target
+ 	int64_t frame_interval_ns;
+ 	int divisor;
+ 	bool align;
++	//! 0 off, 1 the split marks, 2 the split marks and the uncorrected test lines (OQVR_KMS_PANEL_MARKS).
++	int panel_marks;
++	//! The test lines' centres per eye (screen col, row) and their region (rows), from the driver's marks.
++	struct
++	{
++		float col, row;
++		int row0, rows;
++	} line_eye[2];
++	int line_eyes;
+ 	struct u_panel_mark marks[U_PANEL_MARKS_MAX];
+ 	int mark_count;
+ 
+@@ -224,6 +241,8 @@ struct q2kms_target
+ 	uint64_t imu_frames;
+ };
+ 
++static void
++panel_lines_setup(struct q2kms_target *t);
+ 
+ static inline struct q2kms_target *
+ q2kms_target(struct comp_target *ct)
+@@ -801,7 +820,7 @@ target_create_images(struct comp_target *ct,
+ 	VkExtent2D extent = {Q2KMS_MODE_W, Q2KMS_MODE_H};
+ 	VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+ 
+-	t->kms.map_rw = t->align;
++	t->kms.map_rw = t->align || t->panel_marks;
+ 	const VkImageUsageFlags rusage = create_info->image_usage;
+ 
+ 	// UBWC: the display's buffers at the compressed size, its TEST_ONLY check, then the GPU's import; any step
+@@ -810,7 +829,8 @@ target_create_images(struct comp_target *ct,
+ 	t->kms.ubwc = false;
+ 	if (debug_get_bool_option_q2kms_ubwc()) {
+ 		if (t->kms.map_rw) {
+-			SAY("ubwc: not taken: the marks are drawn into the display buffers by the CPU (OQVR_KMS_ALIGN)\n");
++			SAY("ubwc: not taken: the marks are drawn into the display buffers by the CPU (OQVR_KMS_ALIGN, "
++			    "OQVR_KMS_PANEL_MARKS)\n");
+ 		} else if (ubwc_supported(t, rusage)) {
+ 			t->kms.ubwc = true;
+ 		}
+@@ -974,6 +994,19 @@ target_create_images(struct comp_target *ct,
+ 	    t->qpool != VK_NULL_HANDLE ? "qwait_ms = its start minus its submit" : "no query pool: off",
+ 	    t->fence_idle ? "trusts the present's fence for an idle queue (OQVR_KMS_FENCE_IDLE)"
+ 	                  : "waits for an idle queue");
++	if (t->panel_marks) {
++		SAY("panel marks: dashed lines at columns 480 (yellow), 960 (magenta), 1440 (cyan) in every frame "
++		    "(writable display buffers; OQVR_KMS_PANEL_MARKS)\n");
++	}
++	if (t->panel_marks >= 2) {
++		panel_lines_setup(t);
++		for (int e = 0; e < t->line_eyes; e++) {
++			SAY("panel lines: rows %d-%d: white 1-px lines at columns %.0f +-160/320/480 and along row %.0f, "
++			    "written into the panel without the distortion or the colour correction (OQVR_KMS_PANEL_MARKS=2)\n",
++			    t->line_eye[e].row0, t->line_eye[e].row0 + t->line_eye[e].rows - 1, t->line_eye[e].col,
++			    t->line_eye[e].row);
++		}
++	}
+ }
+ 
+ static bool
+@@ -1146,6 +1179,87 @@ second_line(struct q2kms_target *t, int64_t now)
+ 	}
+ }
+ 
++/*!
++ * The test lines' centres: the driver's lens centre per eye (its long-cross marks, util/u_panel_marks.h), or fixed
++ * default centres (column 918, rows 925 and 2736) when the driver published none.
++ */
++static void
++panel_lines_setup(struct q2kms_target *t)
++{
++	struct u_panel_mark marks[U_PANEL_MARKS_MAX];
++	int n = u_panel_marks_get(marks, U_PANEL_MARKS_MAX);
++	t->line_eyes = 0;
++	for (int m = 0; m < n && t->line_eyes < 2; m++) {
++		if (marks[m].style != U_PANEL_MARK_LONG_CROSS || marks[m].region_rows <= 0) {
++			continue;
++		}
++		t->line_eye[t->line_eyes].col = marks[m].col;
++		t->line_eye[t->line_eyes].row = marks[m].row;
++		t->line_eye[t->line_eyes].row0 = marks[m].region_row0;
++		t->line_eye[t->line_eyes].rows = marks[m].region_rows;
++		t->line_eyes++;
++	}
++	if (t->line_eyes == 0) {
++		t->line_eye[0].col = 918.0f, t->line_eye[0].row = 925.0f;
++		t->line_eye[0].row0 = 0, t->line_eye[0].rows = Q2KMS_MODE_H / 2;
++		t->line_eye[1].col = 918.0f, t->line_eye[1].row = 2736.0f;
++		t->line_eye[1].row0 = Q2KMS_MODE_H / 2, t->line_eye[1].rows = Q2KMS_MODE_H / 2;
++		t->line_eyes = 2;
++	}
++}
++
++/*!
++ * White one-pixel lines straight into the panel, after the copy: no distortion and no colour correction, so
++ * through the lens they show the lens's own lateral colour (and anything the display path adds) next to the
++ * corrected picture. Per eye: along the panel columns 160, 320 and 480 either side of the lens centre (pairs of
++ * horizontal lines above and below the centre in the view: the same lens, the same distance) and one along the
++ * centre's row across all 1920 columns (a vertical line in the view through the link split at 960 and the
++ * compression slice edges at 480 and 1440: a step or a coloured stretch on it is the display path's).
++ */
++static void
++draw_panel_lines(struct q2kms_target *t, int i)
++{
++	for (int e = 0; e < t->line_eyes; e++) {
++		int c = (int)lroundf(t->line_eye[e].col), r = (int)lroundf(t->line_eye[e].row);
++		int r0 = t->line_eye[e].row0, r1 = t->line_eye[e].row0 + t->line_eye[e].rows;
++		for (int k = 1; k <= 3; k++) {
++			for (int sgn = -1; sgn <= 1; sgn += 2) {
++				int cc = c + sgn * 160 * k;
++				if (cc >= 0 && cc < Q2KMS_MODE_W) {
++					q2kms_fill_rect(&t->kms, i, cc, r0, 1, r1 - r0, 0xffffff);
++				}
++			}
++		}
++		if (r >= r0 && r < r1) {
++			q2kms_fill_rect(&t->kms, i, 0, r, Q2KMS_MODE_W, 1, 0xffffff);
++		}
++	}
++}
++
++/*!
++ * Where the display stream is split, drawn by the CPU into the display buffer after the GPU copy: the two DSI links
++ * carry columns 0-959 and 960-1919 of every row, and each link's compression codes two slices of 480 columns. Each
++ * line is a 3-column dashed line along all rows (dash 24 rows, gap 24), so the picture stays visible between dashes.
++ */
++static void
++draw_panel_marks(struct q2kms_target *t, int i)
++{
++	static const struct
++	{
++		int col;
++		uint32_t rgb;
++	} lines[] = {{480, 0xffff00}, {960, 0xff00ff}, {1440, 0x00ffff}};
++	for (size_t n = 0; n < sizeof(lines) / sizeof(lines[0]); n++) {
++		for (int r = 0; r < Q2KMS_MODE_H; r += 48) {
++			int h = r + 24 <= Q2KMS_MODE_H ? 24 : Q2KMS_MODE_H - r;
++			q2kms_fill_rect(&t->kms, i, lines[n].col - 1, r, 3, h, lines[n].rgb);
++		}
++	}
++#if defined(__aarch64__)
++	__asm__ volatile("dsb sy" ::: "memory");
++#endif
++}
++
+ //! The driver's alignment marks, drawn by the CPU into the display buffer after the GPU copy finished.
+ static void
+ draw_marks(struct q2kms_target *t, int i)
+@@ -1338,6 +1452,12 @@ target_present(struct comp_target *ct,
+ 	if (t->align && t->mark_count > 0) {
+ 		draw_marks(t, i);
+ 	}
++	if (t->panel_marks) {
++		if (t->panel_marks >= 2) {
++			draw_panel_lines(t, i);
++		}
++		draw_panel_marks(t, i);
++	}
+ 
+ 	int64_t t1 = os_monotonic_get_ns();
+ 	double ready_ms = t->cur_woke_ns != 0 ? (double)(t1 - t->cur_woke_ns) / 1e6 : 0.0;
+@@ -1766,6 +1886,10 @@ target_create(struct comp_compositor *c)
+ 	t->frame_interval_ns = interval;
+ 
+ 	t->align = debug_get_bool_option_q2_align();
++	t->panel_marks = (int)debug_get_num_option_q2kms_panel_marks();
++	if (t->panel_marks < 0 || t->panel_marks > 2) {
++		t->panel_marks = 0;
++	}
+ 	t->kms.events = true;
+ 	struct q2kms_pace_cfg pc = {
+ 	    .period_ns = Q2_PANEL_PERIOD_NS,
+-- 
+2.53.0
+

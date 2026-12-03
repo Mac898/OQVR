@@ -1,0 +1,246 @@
+From 426d472e349e3a86e8bc7a77c869d10e4a318a36 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:33:00 +1100
+Subject: [PATCH 04/24] u/rt_sched: real-time priority and CPU placement by
+ thread role
+
+One table says which SCHED_FIFO priority and which CPUs each of the
+headset's time-critical threads (compositor, watchdog, IMU reader, SLAM)
+gets, so the roles do not fight over the same cores. OQVR_SCHED_RT=0 leaves
+every thread at normal priority on all CPUs. Each call returns a line
+saying what it got.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ src/xrt/auxiliary/util/CMakeLists.txt |   2 +
+ src/xrt/auxiliary/util/u_rt_sched.c   | 113 ++++++++++++++++++++++++++
+ src/xrt/auxiliary/util/u_rt_sched.h   |  84 +++++++++++++++++++
+ 3 files changed, 199 insertions(+)
+ create mode 100644 src/xrt/auxiliary/util/u_rt_sched.c
+ create mode 100644 src/xrt/auxiliary/util/u_rt_sched.h
+
+diff --git a/src/xrt/auxiliary/util/CMakeLists.txt b/src/xrt/auxiliary/util/CMakeLists.txt
+index fab81030..7a0cb0ac 100644
+--- a/src/xrt/auxiliary/util/CMakeLists.txt
++++ b/src/xrt/auxiliary/util/CMakeLists.txt
+@@ -101,6 +101,8 @@ add_library(
+ 	u_prober.h
+ 	u_resampler.c
+ 	u_resampler.h
++	u_rt_sched.c
++	u_rt_sched.h
+ 	u_str_to_enum.c
+ 	u_str_to_enum.h
+ 	u_extension_list.cpp
+diff --git a/src/xrt/auxiliary/util/u_rt_sched.c b/src/xrt/auxiliary/util/u_rt_sched.c
+new file mode 100644
+index 00000000..8fe3305c
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_rt_sched.c
+@@ -0,0 +1,113 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Real-time scheduling and CPU placement, see u_rt_sched.h.
++ * @ingroup aux_util
++ */
++
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++
++#include "u_rt_sched.h"
++
++#include <errno.h>
++#include <pthread.h>
++#include <sched.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++static const struct
++{
++	const char *name;
++	int prio;
++	int cpu;
++} g_layout[U_RT_ROLE_COUNT] = {
++    [U_RT_COMPOSITOR] = {"compositor", 41, 7},
++    [U_RT_IMU] = {"imu reader", 42, 3},
++    [U_RT_WATCHDOG] = {"watchdog", 43, -1},
++};
++
++bool
++u_rt_sched_enabled(void)
++{
++	const char *s = getenv("OQVR_SCHED_RT");
++	if (s == NULL || s[0] == '\0') {
++		return true;
++	}
++	return !(strcmp(s, "0") == 0 || strcmp(s, "off") == 0 || strcmp(s, "false") == 0);
++}
++
++void
++u_rt_sched_plan(enum u_rt_role role, bool on, int ncpus, struct u_rt_plan *out)
++{
++	memset(out, 0, sizeof(*out));
++	out->cpu = -1;
++	if (role < 0 || role >= U_RT_ROLE_COUNT) {
++		out->name = "?";
++		return;
++	}
++	out->name = g_layout[role].name;
++	if (!on) {
++		return;
++	}
++	out->fifo = true;
++	out->prio = g_layout[role].prio;
++	if (g_layout[role].cpu >= 0 && g_layout[role].cpu < ncpus) {
++		out->cpu = g_layout[role].cpu;
++	}
++}
++
++const char *
++u_rt_sched_slam_cpus(bool on)
++{
++	return on ? "4-6" : "4-7";
++}
++
++bool
++u_rt_sched_apply(enum u_rt_role role, char *msg, size_t len)
++{
++	bool on = u_rt_sched_enabled();
++	long n = sysconf(_SC_NPROCESSORS_CONF);
++	int ncpus = n > 0 && n <= CPU_SETSIZE ? (int)n : 1;
++	struct u_rt_plan p;
++	u_rt_sched_plan(role, on, ncpus, &p);
++
++	pthread_t self = pthread_self();
++	int old_policy = 0;
++	struct sched_param old = {0};
++	pthread_getschedparam(self, &old_policy, &old);
++
++	struct sched_param sp = {.sched_priority = p.fifo ? p.prio : 0};
++	int rc_pol = pthread_setschedparam(self, p.fifo ? SCHED_FIFO : SCHED_OTHER, &sp);
++
++	cpu_set_t set;
++	CPU_ZERO(&set);
++	if (p.cpu >= 0) {
++		CPU_SET(p.cpu, &set);
++	} else {
++		for (int i = 0; i < ncpus; i++) {
++			CPU_SET(i, &set);
++		}
++	}
++	int rc_cpu = pthread_setaffinity_np(self, sizeof(set), &set);
++
++	int pol = 0;
++	struct sched_param now = {0};
++	pthread_getschedparam(self, &pol, &now);
++	char where[16];
++	if (p.cpu >= 0) {
++		snprintf(where, sizeof(where), "cpu %d", p.cpu);
++	} else {
++		snprintf(where, sizeof(where), "all cpus");
++	}
++	snprintf(msg, len, "sched: %s %s: %s %d (was %s %d)%s, %s%s", p.name, on ? "on" : "off",
++	         pol == SCHED_FIFO ? "fifo" : pol == SCHED_RR ? "rr" : "other", now.sched_priority,
++	         old_policy == SCHED_FIFO ? "fifo" : old_policy == SCHED_RR ? "rr" : "other", old.sched_priority,
++	         rc_pol == 0 ? "" : rc_pol == EPERM ? " [policy not permitted, kept]" : " [policy refused]", where,
++	         rc_cpu == 0 ? "" : " [placement refused]");
++	return rc_pol == 0 && rc_cpu == 0;
++}
+diff --git a/src/xrt/auxiliary/util/u_rt_sched.h b/src/xrt/auxiliary/util/u_rt_sched.h
+new file mode 100644
+index 00000000..ddf7bfa2
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_rt_sched.h
+@@ -0,0 +1,84 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Real-time scheduling and CPU placement of the latency-critical threads (Quest 2 layout).
++ *
++ * One switch, OQVR_SCHED_RT=1|0 (default 1). On, each role gets a fixed SCHED_FIFO priority and, where the CPU exists,
++ * one CPU of its own:
++ *
++ *   role        policy / priority   CPU      why
++ *   watchdog    SCHED_FIFO 43       any      sleeps in 50 ms ticks; must run even if a thread below it spins
++ *   IMU reader  SCHED_FIFO 42       3        short bursts at about 1 kHz; a late read is a stale head pose
++ *   compositor  SCHED_FIFO 41       7        the frame loop: sleeps until its wake-up, waits on fences and flips
++ *   SLAM        normal              4-6      Basalt's worker threads (OQVR_SLAM_CPUS overrides)
++ *   the rest    normal              any      client, cameras, controllers, the system
++ *
++ * CPU 7 is the prime core and CPU 3 a little one: with schedutil and no utilisation clamping, a runnable
++ * real-time thread takes its CPU's frequency domain to the maximum, so the 1 kHz reader sits on a little core
++ * (the little cluster's maximum costs least) and the compositor alone in the prime core's own domain, while
++ * SLAM keeps the three gold cores 4-6 to itself.
++ *
++ * All priorities are below the kernel's threaded interrupt handlers (SCHED_FIFO 50), so the display, GPU, SPI
++ * and syncboss interrupt threads still preempt them. None of these threads busy-waits: each blocks in poll(),
++ * a fence wait, a flip-event read or a sleep. The system-wide real-time limits (sched_rt_runtime_us, the
++ * throttling that leaves 5 % of every second to normal threads) are never touched.
++ *
++ * Off, every role is set to SCHED_OTHER on all CPUs (this undoes Monado's own SCHED_FIFO 99 request for its
++ * compositor thread and anything a thread inherited), and SLAM goes back to CPUs 4-7.
++ *
++ * Fails soft: without permission for SCHED_FIFO (not root, no CAP_SYS_NICE) the thread keeps its policy, the
++ * CPU placement is still applied, and the message says so.
++ *
++ * Plain C, no Monado types, so host tests can link it.
++ *
++ * @ingroup aux_util
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum u_rt_role
++{
++	U_RT_COMPOSITOR = 0,
++	U_RT_IMU = 1,
++	U_RT_WATCHDOG = 2,
++	U_RT_ROLE_COUNT,
++};
++
++struct u_rt_plan
++{
++	bool fifo;    //!< SCHED_FIFO at @ref prio, else SCHED_OTHER
++	int prio;     //!< SCHED_FIFO priority (0 for SCHED_OTHER)
++	int cpu;      //!< the one CPU to run on, or -1 for all
++	const char *name;
++};
++
++//! OQVR_SCHED_RT: true unless it is "0" or "off" (read every call; the callers read it once per thread).
++bool
++u_rt_sched_enabled(void);
++
++//! The plan for @p role with scheduling @p on, on a system with @p ncpus CPUs (a missing CPU = no pinning).
++void
++u_rt_sched_plan(enum u_rt_role role, bool on, int ncpus, struct u_rt_plan *out);
++
++//! The default SLAM CPU list for scheduling @p on ("4-6" on, "4-7" off).
++const char *
++u_rt_sched_slam_cpus(bool on);
++
++/*!
++ * Apply the plan for @p role (with OQVR_SCHED_RT) to the calling thread. Writes one line (no newline) describing
++ * what was applied or refused into @p msg. Returns true when both the policy and the placement were applied.
++ */
++bool
++u_rt_sched_apply(enum u_rt_role role, char *msg, size_t len);
++
++#ifdef __cplusplus
++}
++#endif
+-- 
+2.53.0
+

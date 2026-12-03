@@ -1,0 +1,732 @@
+From 006c3706096232f1f7720ef663a273ad17727321 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:33:02 +1100
+Subject: [PATCH 19/24] c/main, u/pacing: pacing experiments
+
+Measurement, all off by default:
+- OQVR_KMS_PACE_FIT=1 aims each frame at the first vblank its measured time
+  can make instead of at most one slot ahead.
+- OQVR_KMS_FENCE_IDLE=1 lets the renderer skip its wait for an idle queue
+  when the present's fence already covered all of its work.
+- OQVR_PACE_APP_RATES and OQVR_PACE_APP_RATE offer and set app frame rates
+  below the display's, the display keeping its own rate.
+- OQVR_PACE_APP_PHASE=1 wakes the client so that its GPU work follows the
+  compositor's submit, for GPUs that cannot preempt.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ src/xrt/auxiliary/util/u_pacing.h             |  67 ++++++
+ src/xrt/auxiliary/util/u_pacing_app.c         | 190 +++++++++++++++++-
+ src/xrt/compositor/main/comp_compositor.c     |  20 ++
+ src/xrt/compositor/main/comp_q2kms_pace.c     |  23 ++-
+ src/xrt/compositor/main/comp_q2kms_pace.h     |   6 +
+ src/xrt/compositor/main/comp_renderer.c       |  12 +-
+ src/xrt/compositor/main/comp_target.h         |  19 ++
+ src/xrt/compositor/main/comp_window_q2kms.c   |  34 +++-
+ .../compositor/multi/comp_multi_compositor.c  |  66 ++++++
+ 9 files changed, 430 insertions(+), 7 deletions(-)
+
+diff --git a/src/xrt/auxiliary/util/u_pacing.h b/src/xrt/auxiliary/util/u_pacing.h
+index 6f528500..c34c4c46 100644
+--- a/src/xrt/auxiliary/util/u_pacing.h
++++ b/src/xrt/auxiliary/util/u_pacing.h
+@@ -489,6 +489,18 @@ struct u_pacing_app
+ 	 * Destroy this u_pacing_app.
+ 	 */
+ 	void (*destroy)(struct u_pacing_app *upa);
++
++	/*!
++	 * Optional: pace the client at an app frame rate below the display's refresh rate, the display staying
++	 * at its own rate (the compositor re-projects the newest frame on every refresh). The predicted display
++	 * times stay on the display's refreshes and are spread as evenly as the two rates allow (90 on 120: one,
++	 * one, then two refreshes per frame); the predicted period is the app's. 0 = follow the display (the
++	 * default behaviour). NULL if the pacer does not support it.
++	 */
++	void (*set_app_rate)(struct u_pacing_app *upa, float app_rate_hz);
++
++	//! Optional: the app frame rate set with @ref set_app_rate, 0 if none. NULL if not supported.
++	float (*get_app_rate)(struct u_pacing_app *upa);
+ };
+ 
+ /*!
+@@ -633,6 +645,41 @@ u_pa_destroy(struct u_pacing_app **upa_ptr)
+ 	*upa_ptr = NULL;
+ }
+ 
++/*!
++ * @copydoc u_pacing_app::set_app_rate
++ *
++ * Helper for calling through the function pointer: returns false if the pacer does not support it.
++ *
++ * @public @memberof u_pacing_app
++ * @ingroup aux_pacing
++ */
++static inline bool
++u_pa_set_app_rate(struct u_pacing_app *upa, float app_rate_hz)
++{
++	if (upa == NULL || upa->set_app_rate == NULL) {
++		return false;
++	}
++	upa->set_app_rate(upa, app_rate_hz);
++	return true;
++}
++
++/*!
++ * @copydoc u_pacing_app::get_app_rate
++ *
++ * Helper for calling through the function pointer: 0 if the pacer does not support it.
++ *
++ * @public @memberof u_pacing_app
++ * @ingroup aux_pacing
++ */
++static inline float
++u_pa_get_app_rate(struct u_pacing_app *upa)
++{
++	if (upa == NULL || upa->get_app_rate == NULL) {
++		return 0.0f;
++	}
++	return upa->get_app_rate(upa);
++}
++
+ 
+ /*
+  *
+@@ -791,6 +838,26 @@ u_pc_fake_create(int64_t estimated_frame_period_ns, int64_t now_ns, struct u_pac
+ xrt_result_t
+ u_pa_factory_create(struct u_pacing_app_factory **out_upaf);
+ 
++/*!
++ * App frame rates below the display rate offered to clients (XR_FB_display_refresh_rate as app rates, the
++ * display staying at @p display_hz), from the OQVR_PACE_APP_RATES option: a comma list such as "60,72,90".
++ * Rates at or above the display rate, or outside 20..display, are left out. Writes at most @p max rates in
++ * ascending order and returns how many; 0 when the option is not set (the default: only the display rate).
++ *
++ * @ingroup aux_pacing
++ */
++uint32_t
++u_pa_app_rates(float display_hz, float *out_rates_hz, uint32_t max);
++
++/*!
++ * The app frame rate every new app pacer starts with (OQVR_PACE_APP_RATE, Hz), 0 when not set: the client
++ * follows the display rate until it asks for a rate itself.
++ *
++ * @ingroup aux_pacing
++ */
++float
++u_pa_default_app_rate(void);
++
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/src/xrt/auxiliary/util/u_pacing_app.c b/src/xrt/auxiliary/util/u_pacing_app.c
+index d5697ff4..0766d61a 100644
+--- a/src/xrt/auxiliary/util/u_pacing_app.c
++++ b/src/xrt/auxiliary/util/u_pacing_app.c
+@@ -19,6 +19,7 @@
+ #include "util/u_trace_marker.h"
+ 
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <assert.h>
+ 
+ DEBUG_GET_ONCE_LOG_OPTION(log_level, "U_PACING_APP_LOG", U_LOGGING_WARN)
+@@ -32,6 +33,25 @@ DEBUG_GET_ONCE_BOOL_OPTION(immediate_wait_frame_return_below_refresh,
+ DEBUG_GET_ONCE_BOOL_OPTION(align_predicted_display_time_to_app_period,
+                            "U_PACING_APP_ALIGN_PREDICTED_DISPLAY_TIME_TO_APP_PERIOD",
+                            false)
++/*
++ * App frame rates below the display rate (the display keeps its own rate and the compositor re-projects the
++ * newest frame on every refresh):
++ *   OQVR_PACE_APP_RATES=60,72,90   rates offered to clients next to the display rate (XR_FB_display_refresh_rate);
++ *                                 unset (default): only the display rate, as upstream
++ *   OQVR_PACE_APP_RATE=72          the rate every client starts with until it asks for one; 0/unset (default): the
++ *                                 display rate
++ *   OQVR_PACE_APP_PHASE=1          wake the client so that its GPU work is submitted right after the compositor's
++ *                                 submit for the refresh before the frame's own (for GPUs that cannot preempt:
++ *                                 the client's draw then has the whole gap between two compositor passes);
++ *                                 default 0: the client's GPU work is aimed to end just before the compositor
++ *                                 wakes, as upstream
++ *   OQVR_PACE_APP_PHASE_LAG_MS=2.0 phase mode: from the compositor's wake-up to the client's submit (the compositor
++ *                                 submits within about 0.5 ms; the rest absorbs its wake-up moving)
++ */
++DEBUG_GET_ONCE_OPTION(app_rates, "OQVR_PACE_APP_RATES", NULL)
++DEBUG_GET_ONCE_FLOAT_OPTION(app_rate, "OQVR_PACE_APP_RATE", 0.0f)
++DEBUG_GET_ONCE_BOOL_OPTION(app_phase, "OQVR_PACE_APP_PHASE", false)
++DEBUG_GET_ONCE_FLOAT_OPTION(app_phase_lag_ms, "OQVR_PACE_APP_PHASE_LAG_MS", 2.0f)
+ 
+ #define UPA_LOG_T(...) U_LOG_IFL_T(debug_get_log_option_log_level(), __VA_ARGS__)
+ #define UPA_LOG_D(...) U_LOG_IFL_D(debug_get_log_option_log_level(), __VA_ARGS__)
+@@ -172,6 +192,18 @@ struct pacing_app
+ 	} last_input;
+ 
+ 	int64_t last_returned_ns;
++
++	//! App frame rate below the display rate (set_app_rate), 0 = follow the display.
++	float app_rate_hz;
++
++	//! The app period of @ref app_rate_hz, 0 = none.
++	int64_t app_rate_period_ns;
++
++	//! App-rate mode: the last frame's time on the app's own even grid, before it was put on a refresh.
++	int64_t last_ideal_ns;
++
++	//! Phase mode (OQVR_PACE_APP_PHASE): submit right after the compositor's submit.
++	bool phase;
+ };
+ 
+ 
+@@ -315,16 +347,88 @@ calc_app_period(const struct pacing_app *pa, int64_t display_period_ns)
+ 		app_period_ns += display_period_ns;
+ 	}
+ 
++	// An app rate below the display rate: never faster than it (slower if the app needs more time).
++	if (pa->app_rate_period_ns > app_period_ns) {
++		app_period_ns = pa->app_rate_period_ns;
++	}
++
+ 	return app_period_ns;
+ }
+ 
++//! The refresh nearest to @p t_ns on the grid through @p base_ns with @p period_ns.
+ static int64_t
+-predict_display_time(const struct pacing_app *pa, int64_t now_ns, int64_t display_period_ns, int64_t app_period_ns)
++nearest_refresh(int64_t t_ns, int64_t base_ns, int64_t period_ns)
++{
++	int64_t d = t_ns - base_ns;
++	int64_t k = d >= 0 ? (d + period_ns / 2) / period_ns : -((-d + period_ns / 2) / period_ns);
++	return base_ns + k * period_ns;
++}
++
++/*!
++ * App-rate mode: the app's frames on its own even grid (app period apart), each put on the nearest refresh,
++ * at least one refresh after the last one returned and with time for the app and the compositor. 90 on 120
++ * gives one, one, two refreshes per frame; 60 on 120 two each. When a frame cannot make its grid slot the
++ * grid restarts from the refresh it got.
++ */
++static int64_t
++predict_display_time_app_rate(struct pacing_app *pa,
++                              int64_t now_ns,
++                              int64_t display_period_ns,
++                              int64_t app_period_ns,
++                              int64_t app_and_compositor_time_ns)
++{
++	int64_t base = last_sample_displayed(pa);
++	int64_t last = last_return_predicted_display(pa);
++	bool have_grid = pa->last_ideal_ns != 0 && last != 0;
++	int64_t ideal = have_grid ? pa->last_ideal_ns + app_period_ns : now_ns + app_and_compositor_time_ns;
++
++	int64_t want = nearest_refresh(ideal, base, display_period_ns);
++	int64_t val = want;
++	while (val <= last + display_period_ns / 2) {
++		val += display_period_ns;
++	}
++	while ((val - app_and_compositor_time_ns) <= now_ns) {
++		val += display_period_ns;
++	}
++
++	// On the grid, or restart it from here (first frame, a slow frame, a stall).
++	pa->last_ideal_ns = (have_grid && val == want) ? ideal : val;
++
++	return val;
++}
++
++/*!
++ * Phase mode: how long before its display time the app has to wake so that its GPU work is submitted right
++ * after the compositor's submit for the refresh before the frame's own.
++ */
++static int64_t
++phase_lead_ns(const struct pacing_app *pa, int64_t display_period_ns)
++{
++	int64_t lag_ns = (int64_t)(debug_get_float_option_app_phase_lag_ms() * (double)U_TIME_1MS_IN_NS);
++	return display_period_ns + pa->last_input.extra_ns - lag_ns + pa->app.cpu_time_ns + pa->app.draw_time_ns;
++}
++
++static int64_t
++predict_display_time(struct pacing_app *pa, int64_t now_ns, int64_t display_period_ns, int64_t app_period_ns)
+ {
+ 
+ 	// Total app and compositor time to produce a frame
+ 	int64_t app_and_compositor_time_ns = total_app_and_compositor_time_ns(pa);
+ 
++	// Phase mode: the app wakes a refresh ahead of the compositor pass that shows its frame.
++	if (pa->phase) {
++		int64_t lead_ns = phase_lead_ns(pa, display_period_ns);
++		if (lead_ns > app_and_compositor_time_ns) {
++			app_and_compositor_time_ns = lead_ns;
++		}
++	}
++
++	if (pa->app_rate_period_ns > 0 && app_period_ns == pa->app_rate_period_ns) {
++		return predict_display_time_app_rate(pa, now_ns, display_period_ns, app_period_ns,
++		                                     app_and_compositor_time_ns);
++	}
++	pa->last_ideal_ns = 0;
++
+ 	// Start from the last time that the driver displayed something.
+ 	int64_t val = last_sample_displayed(pa);
+ 
+@@ -510,6 +614,14 @@ pa_predict(struct u_pacing_app *upa,
+ 	 */
+ 	if (should_return_immediately(frame_time_ns, display_period_ns)) {
+ 		wake_up_time_ns = now_ns;
++	} else if (pa->phase) {
++		// Never later than the default wake-up: a client that needs more than the gap gets its usual lead.
++		int64_t lead_ns = phase_lead_ns(pa, display_period_ns);
++		int64_t std_ns = total_app_and_compositor_time_ns(pa);
++		wake_up_time_ns = predict_ns - (lead_ns > std_ns ? lead_ns : std_ns);
++		if (wake_up_time_ns < now_ns) {
++			wake_up_time_ns = now_ns;
++		}
+ 	} else {
+ 		wake_up_time_ns = predict_ns - total_app_and_compositor_time_ns(pa);
+ 	}
+@@ -735,6 +847,28 @@ pa_info(struct u_pacing_app *upa,
+ 	pa->last_input.extra_ns = extra_ns;
+ }
+ 
++static void
++pa_set_app_rate(struct u_pacing_app *upa, float app_rate_hz)
++{
++	struct pacing_app *pa = pacing_app(upa);
++
++	if (!(app_rate_hz >= 1.0f && app_rate_hz <= 1000.0f)) {
++		app_rate_hz = 0.0f;
++	}
++	pa->app_rate_hz = app_rate_hz;
++	pa->app_rate_period_ns = app_rate_hz > 0.0f ? (int64_t)((double)U_TIME_1S_IN_NS / (double)app_rate_hz) : 0;
++	pa->last_ideal_ns = 0;
++
++	U_LOG_I("App pacing: app rate %.1f Hz (%s), phase %s", app_rate_hz,
++	        app_rate_hz > 0.0f ? "the display keeps its own rate" : "follow the display", pa->phase ? "on" : "off");
++}
++
++static float
++pa_get_app_rate(struct u_pacing_app *upa)
++{
++	return pacing_app(upa)->app_rate_hz;
++}
++
+ static void
+ pa_destroy(struct u_pacing_app *upa)
+ {
+@@ -756,7 +890,10 @@ pa_create(int64_t session_id, struct u_pacing_app **out_upa)
+ 	pa->base.retired = pa_retired;
+ 	pa->base.info = pa_info;
+ 	pa->base.destroy = pa_destroy;
++	pa->base.set_app_rate = pa_set_app_rate;
++	pa->base.get_app_rate = pa_get_app_rate;
+ 	pa->session_id = session_id;
++	pa->phase = debug_get_bool_option_app_phase();
+ 	pa->app.cpu_time_ns = U_TIME_1MS_IN_NS * 2;
+ 	pa->app.draw_time_ns = U_TIME_1MS_IN_NS * 2;
+ 
+@@ -787,6 +924,10 @@ pa_create(int64_t session_id, struct u_pacing_app **out_upa)
+ 	u_var_add_ro_i64_ns(pa, &pa->app.draw_time_ns, "Draw time");
+ 	u_var_add_ro_i64_ns(pa, &pa->app.gpu_time_ns, "GPU time");
+ 
++	if (u_pa_default_app_rate() > 0.0f) {
++		pa_set_app_rate(&pa->base, u_pa_default_app_rate());
++	}
++
+ 	*out_upa = &pa->base;
+ 
+ 	return XRT_SUCCESS;
+@@ -831,3 +972,50 @@ u_pa_factory_create(struct u_pacing_app_factory **out_upaf)
+ 
+ 	return XRT_SUCCESS;
+ }
++
++uint32_t
++u_pa_app_rates(float display_hz, float *out_rates_hz, uint32_t max)
++{
++	const char *list = debug_get_option_app_rates();
++	if (list == NULL || out_rates_hz == NULL || max == 0) {
++		return 0;
++	}
++
++	uint32_t n = 0;
++	const char *p = list;
++	while (*p != '\0' && n < max) {
++		char *end = NULL;
++		double v = strtod(p, &end);
++		if (end == p) {
++			break; // Not a number: stop at what was read.
++		}
++		float hz = (float)v;
++		bool dup = false;
++		for (uint32_t i = 0; i < n; i++) {
++			dup = dup || out_rates_hz[i] == hz;
++		}
++		if (hz >= 20.0f && hz < display_hz - 0.5f && !dup) {
++			// Insert sorted.
++			uint32_t i = n;
++			while (i > 0 && out_rates_hz[i - 1] > hz) {
++				out_rates_hz[i] = out_rates_hz[i - 1];
++				i--;
++			}
++			out_rates_hz[i] = hz;
++			n++;
++		}
++		p = end;
++		while (*p == ',' || *p == ' ') {
++			p++;
++		}
++	}
++
++	return n;
++}
++
++float
++u_pa_default_app_rate(void)
++{
++	float hz = debug_get_float_option_app_rate();
++	return hz >= 1.0f && hz <= 1000.0f ? hz : 0.0f;
++}
+diff --git a/src/xrt/compositor/main/comp_compositor.c b/src/xrt/compositor/main/comp_compositor.c
+index cf4a5bd2..beee4f48 100644
+--- a/src/xrt/compositor/main/comp_compositor.c
++++ b/src/xrt/compositor/main/comp_compositor.c
+@@ -1372,6 +1372,26 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
+ 	}
+ #endif // XRT_OS_ANDROID
+ 
++	// App rates below the display rate (OQVR_PACE_APP_RATES), offered ahead of the display's own rates: the
++	// multi compositor paces a client that asks for one, the display keeps its rate.
++	if (sys_info->refresh_rate_count >= 1) {
++		float display_hz = sys_info->refresh_rates_hz[sys_info->refresh_rate_count - 1];
++		float app_hz[XRT_MAX_SUPPORTED_REFRESH_RATES];
++		uint32_t max = XRT_MAX_SUPPORTED_REFRESH_RATES - sys_info->refresh_rate_count;
++		uint32_t n = u_pa_app_rates(display_hz, app_hz, max);
++		if (n > 0) {
++			for (uint32_t i = sys_info->refresh_rate_count; i-- > 0;) {
++				sys_info->refresh_rates_hz[i + n] = sys_info->refresh_rates_hz[i];
++			}
++			for (uint32_t i = 0; i < n; i++) {
++				sys_info->refresh_rates_hz[i] = app_hz[i];
++			}
++			sys_info->refresh_rate_count += n;
++			COMP_INFO(c, "App rates offered below the display's %.1f Hz: %u (OQVR_PACE_APP_RATES)", display_hz,
++			          n);
++		}
++	}
++
+ 	// Needs to be delayed until after compositor's u_var has been setup.
+ 	if (!c->deferred_surface) {
+ 		comp_renderer_add_debug_vars(c->r);
+diff --git a/src/xrt/compositor/main/comp_q2kms_pace.c b/src/xrt/compositor/main/comp_q2kms_pace.c
+index cfc42e51..921be41b 100644
+--- a/src/xrt/compositor/main/comp_q2kms_pace.c
++++ b/src/xrt/compositor/main/comp_q2kms_pace.c
+@@ -57,7 +57,23 @@ q2kms_pace_predict(struct q2kms_pace *p,
+ 	int64_t target;
+ 
+ 	int64_t wake;
+-	if (p->have_vbl) {
++	if (p->have_vbl && p->cfg.fit) {
++		// The first vblank, at least N after the last flip, that the frame can make by its measured time; the margin
++		// only moves the wake-up earlier, never the vblank later (a frame that then misses is late once, which costs
++		// the same refresh a planned skip would have).
++		int64_t k = ceil_div(now_ns + p->comp_ns - p->vbl_ns, P);
++		if (k < N) {
++			k = N;
++		}
++		target = p->vbl_ns + k * P;
++		if (k > N) {
++			p->planned_skips++;
++		}
++		wake = target - (p->comp_ns + p->margin_ns);
++		if (wake < now_ns) {
++			wake = now_ns;
++		}
++	} else if (p->have_vbl) {
+ 		// The first vblank, at least N after the last flip, that leaves the compositor its time.
+ 		int64_t k = ceil_div(now_ns + need - p->vbl_ns, P);
+ 		if (k < N) {
+@@ -130,8 +146,9 @@ q2kms_pace_ready(struct q2kms_pace *p, int64_t when_ns)
+ 		}
+ 	}
+ 	int64_t mx = p->win_n >= 8 ? top[2] : top[0];
+-	// Never plan for more than the frame period itself: then every frame is late anyway.
+-	int64_t cap = p->cfg.divisor * p->period_ns;
++	// Never plan for more than the frame period itself: then every frame is late anyway. Fitting plans for the
++	// time as measured (up to four periods), so that a slow frame aims at the vblank it can make.
++	int64_t cap = (p->cfg.fit ? 4 : p->cfg.divisor) * p->period_ns;
+ 	p->comp_ns = mx < cap ? mx : cap;
+ 	if (c > p->comp_max_ns) {
+ 		p->comp_max_ns = c;
+diff --git a/src/xrt/compositor/main/comp_q2kms_pace.h b/src/xrt/compositor/main/comp_q2kms_pace.h
+index 6d281d4f..7a68fc59 100644
+--- a/src/xrt/compositor/main/comp_q2kms_pace.h
++++ b/src/xrt/compositor/main/comp_q2kms_pace.h
+@@ -39,6 +39,12 @@ struct q2kms_pace_cfg
+ 	int64_t margin_ns, margin_min_ns, margin_max_ns, margin_step_ns;
+ 	//! First guess of the compositor time (wake-up to ready).
+ 	int64_t comp_init_ns;
++	/*!
++	 * Aim each frame at the first vblank its measured time (wake-up to ready, without the margin) can make, and
++	 * wake up at that vblank less the time and the margin, or at once. Off: the plan is at most one slot long, so
++	 * a frame slower than the slot is planned late, and a plan made late in the slot skips a vblank.
++	 */
++	bool fit;
+ };
+ 
+ struct q2kms_pace
+diff --git a/src/xrt/compositor/main/comp_renderer.c b/src/xrt/compositor/main/comp_renderer.c
+index a3aa0fac..55ca07d7 100644
+--- a/src/xrt/compositor/main/comp_renderer.c
++++ b/src/xrt/compositor/main/comp_renderer.c
+@@ -1275,9 +1275,13 @@ comp_renderer_draw(struct comp_renderer *r)
+ 	// Clear the rendered frame.
+ 	comp_frame_clear_locked(&c->frame.rendering);
+ 
++	// Asked right after the present, before anything else is submitted.
++	bool queue_idle = present_success && comp_target_present_left_queue_idle(ct);
++
+ 	xrt_result_t xret = XRT_SUCCESS;
+ 	comp_mirror_fixup_ui_state(&r->mirror_to_debug_gui, c);
+ 	if (comp_mirror_is_ready_and_active(&r->mirror_to_debug_gui, c, predicted_display_time_ns)) {
++		queue_idle = false; // the mirror's blit is submitted after the present
+ 
+ 		uint32_t scratch_index = frame_state.scratch_state.views[0].index;
+ 		struct comp_scratch_single_images *view = &c->scratch.views[0].cssi;
+@@ -1308,8 +1312,14 @@ comp_renderer_draw(struct comp_renderer *r)
+ 	 * now be manipulated.
+ 	 *
+ 	 * This is done after a swap so isn't time critical.
++	 *
++	 * Unless the target's present already waited for a fence covering all of it: the wait for idle is an empty
++	 * submit, which on a GPU that switches between contexts only at submit boundaries queues behind whatever
++	 * other context (the client) is running, and delays the next frame's plan by that much.
+ 	 */
+-	renderer_wait_queue_idle(r);
++	if (!queue_idle) {
++		renderer_wait_queue_idle(r);
++	}
+ 
+ 	/*
+ 	 * Free any resources and finalize the scratch images,
+diff --git a/src/xrt/compositor/main/comp_target.h b/src/xrt/compositor/main/comp_target.h
+index e24c12b6..5d3190d2 100644
+--- a/src/xrt/compositor/main/comp_target.h
++++ b/src/xrt/compositor/main/comp_target.h
+@@ -354,6 +354,13 @@ struct comp_target
+ 	                       uint64_t gpu_end_ticks,
+ 	                       int64_t when_ns);
+ 
++	/*!
++	 * Optional (NULL: false). True when the frame's present waited for a fence that covers every submission the
++	 * compositor made to the queue, so the renderer need not wait for the queue to go idle afterwards. Asked once
++	 * per frame, right after the present.
++	 */
++	bool (*present_left_queue_idle)(struct comp_target *ct);
++
+ 	/*
+ 	 *
+ 	 * Misc functions.
+@@ -724,6 +731,18 @@ comp_target_info_gpu_ticks(
+ 	ct->info_gpu_ticks(ct, frame_id, gpu_start_ticks, gpu_end_ticks, when_ns);
+ }
+ 
++/*!
++ * @copydoc comp_target::present_left_queue_idle
++ *
++ * @public @memberof comp_target
++ * @ingroup comp_main
++ */
++static inline bool
++comp_target_present_left_queue_idle(struct comp_target *ct)
++{
++	return ct->present_left_queue_idle != NULL && ct->present_left_queue_idle(ct);
++}
++
+ /*!
+  * @copydoc comp_target::set_title
+  *
+diff --git a/src/xrt/compositor/main/comp_window_q2kms.c b/src/xrt/compositor/main/comp_window_q2kms.c
+index 1a981fe2..e241f052 100644
+--- a/src/xrt/compositor/main/comp_window_q2kms.c
++++ b/src/xrt/compositor/main/comp_window_q2kms.c
+@@ -38,6 +38,8 @@
+  *   OQVR_KMS_ALIGN=1               draw the driver's alignment marks (util/u_panel_marks.h) into every frame
+  *   OQVR_SCHED_RT=1|0             real-time priority and CPU of the compositor thread and the watchdog
+  *                            (util/u_rt_sched.h; default 1); 0 = normal scheduling on all CPUs
++ *   OQVR_KMS_PACE_FIT=1         each frame aims at the first vblank its measured time can make and wakes up that
++ *                            time plus the margin before it, or at once (comp_q2kms_pace.h `fit`); default 0
+  *
+  * Output: "oqvr-kms: ..." lines on stdout. If it has to stop the process it prints "exit: <n> (...)" and
+  * exits with one of the result codes of comp_q2kms_drm.h.
+@@ -79,6 +81,13 @@ DEBUG_GET_ONCE_NUM_OPTION(q2kms_max_seconds, "OQVR_KMS_MAX_SECONDS", 0)
+ DEBUG_GET_ONCE_NUM_OPTION(q2kms_stall_ms, "OQVR_KMS_STALL_MS", 5000)
+ DEBUG_GET_ONCE_FLOAT_OPTION(q2kms_display_offset_ms, "OQVR_KMS_DISPLAY_OFFSET_MS", -1.0f)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2_align, "OQVR_KMS_ALIGN", false)
++DEBUG_GET_ONCE_BOOL_OPTION(q2kms_pace_fit, "OQVR_KMS_PACE_FIT", false)
++/*
++ * OQVR_KMS_FENCE_IDLE=1: the present's fence covers every submission the compositor made, so the renderer skips its
++ * wait for an idle queue after the flip. That wait is an empty submit; a GPU that switches between contexts only at
++ * submit boundaries runs it after the client's job in flight, and the next frame's plan waits as long.
++ */
++DEBUG_GET_ONCE_BOOL_OPTION(q2kms_fence_idle, "OQVR_KMS_FENCE_IDLE", false)
+ 
+ //! Frames of the GPU clock fit (the release's end tick against the fence's return): the smallest offset wins.
+ #define Q2KMS_CLOCK_WINDOW 64
+@@ -181,6 +190,9 @@ struct q2kms_target
+ 	//! Per second: the renderer's tail after the flip (its idle wait and timestamp reads).
+ 	double sec_tail_ms_max;
+ 	double qwait_ms_max, tail_ms_max;
++	//! This frame's present waited for its fence (OQVR_KMS_FENCE_IDLE): read once by the renderer.
++	bool left_idle;
++	bool fence_idle;
+ 	//! The compositor thread's scheduling has been set (on its first frame).
+ 	bool sched_done;
+ 	uint64_t imu_frames;
+@@ -623,8 +635,14 @@ target_create_images(struct comp_target *ct,
+ 		t->mark_count = u_panel_marks_get(t->marks, U_PANEL_MARKS_MAX);
+ 		SAY("align: drawing %d marks into every frame (writable display buffers)\n", t->mark_count);
+ 	}
+-	SAY("gpu stamps: the render job's ticks placed by the release's fence (%s)\n",
+-	    t->qpool != VK_NULL_HANDLE ? "qwait_ms = its start minus its submit" : "no query pool: off");
++	if (t->pace.cfg.fit) {
++		SAY("pacing: fit (each frame aims at the first vblank its measured time can make; OQVR_KMS_PACE_FIT)\n");
++	}
++	t->fence_idle = debug_get_bool_option_q2kms_fence_idle();
++	SAY("gpu stamps: the render job's ticks placed by the release's fence (%s); after the flip the renderer %s\n",
++	    t->qpool != VK_NULL_HANDLE ? "qwait_ms = its start minus its submit" : "no query pool: off",
++	    t->fence_idle ? "trusts the present's fence for an idle queue (OQVR_KMS_FENCE_IDLE)"
++	                  : "waits for an idle queue");
+ }
+ 
+ static bool
+@@ -958,6 +976,7 @@ target_present(struct comp_target *ct,
+ 	int64_t fence_done_ns = os_monotonic_get_ns();
+ 	q2kms_trace_mark(&t->trace, fid, Q2KMS_TP_FENCE, fence_done_ns);
+ 	clock_fit_add(t, fence_done_ns);
++	t->left_idle = t->fence_idle;
+ 	double fence_ms = ms_since(t0);
+ 	double copy_gpu_ms = read_copy_gpu_ms(t);
+ 
+@@ -1226,6 +1245,15 @@ target_info_gpu_ticks(struct comp_target *ct,
+ 	render_done(t, frame_id, ms, s, e, when_ns);
+ }
+ 
++static bool
++target_present_left_queue_idle(struct comp_target *ct)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	bool idle = t->left_idle;
++	t->left_idle = false;
++	return idle;
++}
++
+ static VkResult
+ target_queue_supports_present(struct comp_target *ct, struct vk_bundle_queue *queue, VkBool32 *out_supported)
+ {
+@@ -1336,6 +1364,7 @@ target_create(struct comp_compositor *c)
+ 	t->base.update_timings = target_update_timings;
+ 	t->base.info_gpu = target_info_gpu;
+ 	t->base.info_gpu_ticks = target_info_gpu_ticks;
++	t->base.present_left_queue_idle = target_present_left_queue_idle;
+ 	t->base.set_title = target_set_title;
+ 	t->base.queue_supports_present = target_queue_supports_present;
+ 	t->base.is_shared_presentable_image = target_is_shared_presentable_image;
+@@ -1367,6 +1396,7 @@ target_create(struct comp_compositor *c)
+ 	    .margin_max_ns = 4000000,
+ 	    .margin_step_ns = 500000,
+ 	    .comp_init_ns = 6000000,
++	    .fit = debug_get_bool_option_q2kms_pace_fit(),
+ 	};
+ 	q2kms_pace_init(&t->pace, &pc, os_monotonic_get_ns());
+ 	q2kms_trace_init(&t->trace);
+diff --git a/src/xrt/compositor/multi/comp_multi_compositor.c b/src/xrt/compositor/multi/comp_multi_compositor.c
+index f4671381..b71cc472 100644
+--- a/src/xrt/compositor/multi/comp_multi_compositor.c
++++ b/src/xrt/compositor/multi/comp_multi_compositor.c
+@@ -843,6 +843,65 @@ multi_compositor_set_thread_hint(struct xrt_compositor *xc, enum xrt_thread_hint
+ 	return XRT_SUCCESS;
+ }
+ 
++/*
++ * App rates below the display rate (u_pa_app_rates: OQVR_PACE_APP_RATES). When they are offered, a request for
++ * one of them, or for the display rate, sets this client's app pacing and the display keeps its own rate; the
++ * client then reads its app rate back as its refresh rate. Without the option nothing changes.
++ */
++static bool
++app_rate_get(struct multi_compositor *mc, float *out_hz)
++{
++	os_mutex_lock(&mc->msc->list_and_timing_lock);
++	float hz = u_pa_get_app_rate(mc->upa);
++	os_mutex_unlock(&mc->msc->list_and_timing_lock);
++
++	if (hz <= 0.0f) {
++		return false;
++	}
++	*out_hz = hz;
++	return true;
++}
++
++static bool
++app_rate_request(struct multi_compositor *mc, struct xrt_compositor *xc, float hz)
++{
++	float display_hz = 0.0f;
++	xrt_result_t xret = xrt_comp_get_display_refresh_rate(&mc->msc->xcn->base, &display_hz);
++	if (xret != XRT_SUCCESS || display_hz <= 0.0f) {
++		return false;
++	}
++
++	float rates[XRT_MAX_SUPPORTED_REFRESH_RATES];
++	uint32_t n = u_pa_app_rates(display_hz, rates, ARRAY_SIZE(rates));
++	if (n == 0) {
++		return false;
++	}
++
++	bool is_display = fabsf(hz - display_hz) < 0.5f;
++	bool offered = is_display;
++	for (uint32_t i = 0; i < n; i++) {
++		offered = offered || fabsf(rates[i] - hz) < 0.01f;
++	}
++	if (!offered) {
++		return false;
++	}
++
++	os_mutex_lock(&mc->msc->list_and_timing_lock);
++	float from = u_pa_get_app_rate(mc->upa);
++	bool set = u_pa_set_app_rate(mc->upa, is_display ? 0.0f : hz);
++	os_mutex_unlock(&mc->msc->list_and_timing_lock);
++	if (!set) {
++		return false;
++	}
++
++	float to = is_display ? display_hz : hz;
++	from = from > 0.0f ? from : display_hz;
++	if (from != to) {
++		xrt_syscomp_notify_display_refresh_changed(&mc->msc->base, xc, from, to);
++	}
++	return true;
++}
++
+ static xrt_result_t
+ multi_compositor_get_display_refresh_rate(struct xrt_compositor *xc, float *out_display_refresh_rate_hz)
+ {
+@@ -850,6 +909,9 @@ multi_compositor_get_display_refresh_rate(struct xrt_compositor *xc, float *out_
+ 
+ 	struct multi_compositor *mc = multi_compositor(xc);
+ 
++	if (app_rate_get(mc, out_display_refresh_rate_hz)) {
++		return XRT_SUCCESS;
++	}
+ 	return xrt_comp_get_display_refresh_rate(&mc->msc->xcn->base, out_display_refresh_rate_hz);
+ }
+ 
+@@ -871,6 +933,10 @@ multi_compositor_request_display_refresh_rate(struct xrt_compositor *xc, float d
+ 
+ 	struct multi_compositor *mc = multi_compositor(xc);
+ 
++	if (app_rate_request(mc, xc, display_refresh_rate_hz)) {
++		return XRT_SUCCESS;
++	}
++
+ 	xrt_comp_request_display_refresh_rate(&mc->msc->xcn->base, display_refresh_rate_hz);
+ 
+ #ifdef XRT_OS_ANDROID
+-- 
+2.53.0
+

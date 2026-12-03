@@ -1,0 +1,4082 @@
+From 475f25a0f66f117913a4a15d9b364746c9d84dfe Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:33:00 +1100
+Subject: [PATCH 10/24] c/main: add the q2kms target for the Quest 2 panel on
+ msm-kms
+
+With msm's separate_gpu_kms the display and the GPU are two DRM devices.
+The display allocates two linear dumb buffers and exports them; the GPU
+imports them and the target copies each rendered frame into the back
+buffer, then flips the plane with a plane-only commit. No GPU memory is
+ever handed to the display, and the console's CRTC mode is left alone.
+
+Pacing follows the flip events' vblank timestamps: each frame aims at a
+real vblank with its measured time plus a margin, and the head pose is
+predicted for that vblank plus the panel's scan-to-light offset. A frame
+that misses lands one vblank later and raises the margin.
+
+The first present takes the plane over from the console; it is given
+back at the end and on every error path. A watchdog thread gives it back
+and ends the process when a present takes over 3 s, or when nothing is
+presented for OQVR_KMS_STALL_MS while a session runs. If the process dies,
+the kernel restores the console when the card's last file closes.
+
+Once a second the target prints the frame counts, lateness, fence and
+GPU times; at the end a per-frame timeline of the run. OQVR_KMS_FAKE=1 runs
+it without a card, for host tests.
+
+Selected with OQVR_KMS_ENABLE=1.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ src/xrt/compositor/main/CMakeLists.txt      |    6 +
+ src/xrt/compositor/main/comp_compositor.c   |   15 +
+ src/xrt/compositor/main/comp_q2kms_drm.c    | 1249 ++++++++++++++++
+ src/xrt/compositor/main/comp_q2kms_drm.h    |  244 ++++
+ src/xrt/compositor/main/comp_q2kms_pace.c   |  191 +++
+ src/xrt/compositor/main/comp_q2kms_pace.h   |  107 ++
+ src/xrt/compositor/main/comp_q2kms_trace.c  |  390 +++++
+ src/xrt/compositor/main/comp_q2kms_trace.h  |  116 ++
+ src/xrt/compositor/main/comp_renderer.c     |   90 +-
+ src/xrt/compositor/main/comp_target.h       |   32 +
+ src/xrt/compositor/main/comp_window.h       |   18 +
+ src/xrt/compositor/main/comp_window_q2kms.c | 1439 +++++++++++++++++++
+ 12 files changed, 3896 insertions(+), 1 deletion(-)
+ create mode 100644 src/xrt/compositor/main/comp_q2kms_drm.c
+ create mode 100644 src/xrt/compositor/main/comp_q2kms_drm.h
+ create mode 100644 src/xrt/compositor/main/comp_q2kms_pace.c
+ create mode 100644 src/xrt/compositor/main/comp_q2kms_pace.h
+ create mode 100644 src/xrt/compositor/main/comp_q2kms_trace.c
+ create mode 100644 src/xrt/compositor/main/comp_q2kms_trace.h
+ create mode 100644 src/xrt/compositor/main/comp_window_q2kms.c
+
+diff --git a/src/xrt/compositor/main/CMakeLists.txt b/src/xrt/compositor/main/CMakeLists.txt
+index cc7d3b52..a1942dcb 100644
+--- a/src/xrt/compositor/main/CMakeLists.txt
++++ b/src/xrt/compositor/main/CMakeLists.txt
+@@ -36,6 +36,12 @@ target_link_libraries(
+ 		aux_render_cache
+ 	)
+ 
++if(XRT_HAVE_LINUX AND NOT ANDROID)
++	target_sources(
++		comp_main PRIVATE comp_window_q2kms.c comp_q2kms_drm.c comp_q2kms_drm.h comp_q2kms_pace.c
++		comp_q2kms_pace.h comp_q2kms_trace.c comp_q2kms_trace.h
++		)
++endif()
+ if(XRT_HAVE_XCB)
+ 	target_sources(comp_main PRIVATE comp_window_xcb.c)
+ 	target_include_directories(comp_main SYSTEM PRIVATE ${XCB_INCLUDE_DIRS})
+diff --git a/src/xrt/compositor/main/comp_compositor.c b/src/xrt/compositor/main/comp_compositor.c
+index 90652452..cf4a5bd2 100644
+--- a/src/xrt/compositor/main/comp_compositor.c
++++ b/src/xrt/compositor/main/comp_compositor.c
+@@ -165,6 +165,12 @@ compositor_begin_session(struct xrt_compositor *xc, const struct xrt_begin_sessi
+ 	}
+ 	// clang-format on
+ 
++#if defined(XRT_OS_LINUX) && !defined(XRT_OS_ANDROID)
++	if (c->target != NULL && c->target->name != NULL && strcmp(c->target->name, "q2kms") == 0) {
++		comp_target_q2kms_session(c->target, true);
++	}
++#endif
++
+ 	return XRT_SUCCESS;
+ }
+ 
+@@ -174,6 +180,12 @@ compositor_end_session(struct xrt_compositor *xc)
+ 	struct comp_compositor *c = comp_compositor(xc);
+ 	COMP_DEBUG(c, "END_SESSION");
+ 
++#if defined(XRT_OS_LINUX) && !defined(XRT_OS_ANDROID)
++	if (c->target != NULL && c->target->name != NULL && strcmp(c->target->name, "q2kms") == 0) {
++		comp_target_q2kms_session(c->target, false);
++	}
++#endif
++
+ 	compositor_session_cleanup(c);
+ 
+ 	return XRT_SUCCESS;
+@@ -853,6 +865,9 @@ compositor_init_vulkan(struct comp_compositor *c)
+  */
+ 
+ const struct comp_target_factory *ctfs[] = {
++#if defined(XRT_OS_LINUX) && !defined(XRT_OS_ANDROID)
++    &comp_target_factory_q2kms,
++#endif
+ #if defined VK_USE_PLATFORM_WAYLAND_KHR && defined XRT_HAVE_WAYLAND_DIRECT
+     &comp_target_factory_direct_wayland,
+ #endif
+diff --git a/src/xrt/compositor/main/comp_q2kms_drm.c b/src/xrt/compositor/main/comp_q2kms_drm.c
+new file mode 100644
+index 00000000..1c38062c
+--- /dev/null
++++ b/src/xrt/compositor/main/comp_q2kms_drm.c
+@@ -0,0 +1,1249 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  KMS side of the q2kms target, see comp_q2kms_drm.h.
++ * @ingroup comp_main
++ */
++
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++
++#include "comp_q2kms_drm.h"
++
++#include <drm/drm_fourcc.h>
++#include <drm/msm_drm.h>
++#include <linux/udmabuf.h>
++
++#include <errno.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <poll.h>
++#include <time.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++
++
++#define MAX_CARDS 16
++#define REFRESH_TOL_MHZ 500
++#define PLANE_TYPE_PRIMARY 1
++#define COMMIT_TRIES 3
++
++// Adreno 650: MSM_PARAM_GPU_ID 650, MSM_PARAM_CHIP_ID 0x0605xxxx.
++#define A650_GPU_ID 650
++#define A650_CHIP(c) (((c) >> 8) == 0x060500ull)
++
++#define SAY(...)                                                                                                       \
++	do {                                                                                                           \
++		printf("oqvr-kms: " __VA_ARGS__);                                                                      \
++		fflush(stdout);                                                                                        \
++	} while (0)
++
++
++/*
++ *
++ * System calls.
++ *
++ */
++
++static int
++real_open(const char *path, int flags)
++{
++	return open(path, flags);
++}
++
++static int
++real_ioctl(int fd, unsigned long req, void *arg)
++{
++	return ioctl(fd, req, arg);
++}
++
++static int
++real_poll_in(int fd, int timeout_ms)
++{
++	struct pollfd p = {.fd = fd, .events = POLLIN};
++	int rc;
++	do {
++		rc = poll(&p, 1, timeout_ms);
++	} while (rc < 0 && errno == EINTR);
++	return rc;
++}
++
++const struct q2kms_sys q2kms_sys_real = {
++    .open = real_open,
++    .close = close,
++    .ioctl = real_ioctl,
++    .mmap = mmap,
++    .munmap = munmap,
++    .poll_in = real_poll_in,
++    .read = read,
++};
++
++static int64_t
++mono_ns(void)
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
++}
++
++static int
++xioctl(struct q2kms *k, int fd, unsigned long req, void *arg)
++{
++	int ret;
++	do {
++		ret = k->sys->ioctl(fd, req, arg);
++	} while (ret < 0 && errno == EINTR && req != DRM_IOCTL_MODE_ATOMIC);
++	return ret < 0 ? -errno : ret;
++}
++
++static uint64_t
++ptr64(const void *p)
++{
++	return (uint64_t)(uintptr_t)p;
++}
++
++
++/*
++ *
++ * Atomic requests.
++ *
++ */
++
++static void
++areq_add(struct q2kms_areq *r, uint32_t obj, uint32_t prop, uint64_t v)
++{
++	if (r->nprop >= 16) {
++		return;
++	}
++	if (!r->nobj || r->objs[r->nobj - 1] != obj) {
++		if (r->nobj >= 4) {
++			return;
++		}
++		r->objs[r->nobj] = obj;
++		r->counts[r->nobj] = 0;
++		r->nobj++;
++	}
++	r->counts[r->nobj - 1]++;
++	r->props[r->nprop] = prop;
++	r->vals[r->nprop] = v;
++	r->nprop++;
++}
++
++static int
++areq_commit(struct q2kms *k, struct q2kms_areq *r, uint32_t flags)
++{
++	struct drm_mode_atomic a;
++	memset(&a, 0, sizeof(a));
++	a.flags = flags;
++	a.count_objs = (uint32_t)r->nobj;
++	a.objs_ptr = ptr64(r->objs);
++	a.count_props_ptr = ptr64(r->counts);
++	a.props_ptr = ptr64(r->props);
++	a.prop_values_ptr = ptr64(r->vals);
++	a.user_data = 0x71326b6dULL;
++	return xioctl(k, k->fd, DRM_IOCTL_MODE_ATOMIC, &a);
++}
++
++static void
++build_plane(const struct q2kms *k, struct q2kms_areq *r, uint32_t fb_id)
++{
++	memset(r, 0, sizeof(*r));
++	areq_add(r, k->plane_id, k->p_plane[Q2KMS_PL_FB_ID], fb_id);
++	areq_add(r, k->plane_id, k->p_plane[Q2KMS_PL_CRTC_ID], k->crtc_id);
++	areq_add(r, k->plane_id, k->p_plane[Q2KMS_PL_SRC_X], 0);
++	areq_add(r, k->plane_id, k->p_plane[Q2KMS_PL_SRC_Y], 0);
++	areq_add(r, k->plane_id, k->p_plane[Q2KMS_PL_SRC_W], (uint64_t)Q2KMS_MODE_W << 16);
++	areq_add(r, k->plane_id, k->p_plane[Q2KMS_PL_SRC_H], (uint64_t)Q2KMS_MODE_H << 16);
++	areq_add(r, k->plane_id, k->p_plane[Q2KMS_PL_CRTC_X], 0);
++	areq_add(r, k->plane_id, k->p_plane[Q2KMS_PL_CRTC_Y], 0);
++	areq_add(r, k->plane_id, k->p_plane[Q2KMS_PL_CRTC_W], Q2KMS_MODE_W);
++	areq_add(r, k->plane_id, k->p_plane[Q2KMS_PL_CRTC_H], Q2KMS_MODE_H);
++}
++
++static void
++build_restore(const struct q2kms *k, struct q2kms_areq *r)
++{
++	memset(r, 0, sizeof(*r));
++	for (int i = Q2KMS_PL_FB_ID; i <= Q2KMS_PL_CRTC_H; i++) {
++		areq_add(r, k->plane_id, k->p_plane[i], k->orig[i]);
++	}
++}
++
++static void
++build_disable(const struct q2kms *k, struct q2kms_areq *r)
++{
++	memset(r, 0, sizeof(*r));
++	areq_add(r, k->conn_id, k->p_conn_crtc, 0);
++	areq_add(r, k->crtc_id, k->p_crtc_mode, 0);
++	areq_add(r, k->crtc_id, k->p_crtc_active, 0);
++	areq_add(r, k->plane_id, k->p_plane[Q2KMS_PL_FB_ID], 0);
++	areq_add(r, k->plane_id, k->p_plane[Q2KMS_PL_CRTC_ID], 0);
++}
++
++//! Commit with retries on EINTR/EAGAIN/EBUSY.
++static int
++commit_tries(struct q2kms *k, struct q2kms_areq *r, uint32_t flags, const char *what)
++{
++	int rc = -EINTR;
++	for (int t = 1; t <= COMMIT_TRIES; t++) {
++		rc = areq_commit(k, r, flags);
++		if (rc == 0 || (rc != -EINTR && rc != -EAGAIN && rc != -EBUSY)) {
++			break;
++		}
++		SAY("%s: try %d rc=%d, retrying\n", what, t, rc);
++	}
++	return rc;
++}
++
++
++/*
++ *
++ * Queries.
++ *
++ */
++
++static uint64_t
++mode_refresh_mhz(const struct drm_mode_modeinfo *m)
++{
++	uint64_t total = (uint64_t)m->htotal * m->vtotal;
++	if (!total) {
++		return 0;
++	}
++	return ((uint64_t)m->clock * 1000000ULL + total / 2) / total;
++}
++
++static const char *
++mode_check(const struct drm_mode_modeinfo *m)
++{
++	uint64_t mhz = mode_refresh_mhz(m);
++
++	if (!(m->type & DRM_MODE_TYPE_PREFERRED)) {
++		return "not the preferred mode";
++	}
++	if (m->hdisplay != Q2KMS_MODE_W || m->vdisplay != Q2KMS_MODE_H) {
++		return "size is not 1920x3664";
++	}
++	if (m->vrefresh != Q2KMS_MODE_HZ) {
++		return "vrefresh is not 120";
++	}
++	if (m->htotal < m->hdisplay || m->vtotal < m->vdisplay) {
++		return "totals smaller than the active area";
++	}
++	if (mhz < Q2KMS_MODE_HZ * 1000 - REFRESH_TOL_MHZ || mhz > Q2KMS_MODE_HZ * 1000 + REFRESH_TOL_MHZ) {
++		return "clock/htotal/vtotal is not 120 Hz";
++	}
++	if (m->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN | DRM_MODE_FLAG_DBLCLK)) {
++		return "interlaced, doublescan or doubleclock";
++	}
++	return NULL;
++}
++
++static bool
++same_timings(const struct drm_mode_modeinfo *a, const struct drm_mode_modeinfo *b)
++{
++	return a->clock == b->clock && a->hdisplay == b->hdisplay && a->hsync_start == b->hsync_start &&
++	       a->hsync_end == b->hsync_end && a->htotal == b->htotal && a->vdisplay == b->vdisplay &&
++	       a->vsync_start == b->vsync_start && a->vsync_end == b->vsync_end && a->vtotal == b->vtotal &&
++	       a->vrefresh == b->vrefresh &&
++	       (a->flags & ~DRM_MODE_FLAG_PIC_AR_MASK) == (b->flags & ~DRM_MODE_FLAG_PIC_AR_MASK);
++}
++
++//! Look up named properties of one object; returns how many are missing.
++static int
++obj_props(struct q2kms *k,
++          uint32_t obj,
++          uint32_t type,
++          const char *const *names,
++          int n,
++          uint32_t *ids,
++          uint64_t *vals)
++{
++	struct drm_mode_obj_get_properties q;
++	uint32_t *pids = NULL;
++	uint64_t *pvals = NULL;
++	int missing = 0;
++
++	for (int j = 0; j < n; j++) {
++		ids[j] = 0;
++		vals[j] = 0;
++	}
++	memset(&q, 0, sizeof(q));
++	q.obj_id = obj;
++	q.obj_type = type;
++	if (xioctl(k, k->fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &q) != 0 || q.count_props > 256) {
++		return n;
++	}
++	uint32_t cnt = q.count_props;
++	pids = calloc(cnt + 1, sizeof(*pids));
++	pvals = calloc(cnt + 1, sizeof(*pvals));
++	if (pids == NULL || pvals == NULL) {
++		goto out;
++	}
++	q.props_ptr = ptr64(pids);
++	q.prop_values_ptr = ptr64(pvals);
++	q.count_props = cnt;
++	if (xioctl(k, k->fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &q) != 0 || q.count_props > cnt) {
++		goto out;
++	}
++	for (uint32_t i = 0; i < q.count_props; i++) {
++		struct drm_mode_get_property p;
++		memset(&p, 0, sizeof(p));
++		p.prop_id = pids[i];
++		if (xioctl(k, k->fd, DRM_IOCTL_MODE_GETPROPERTY, &p) != 0) {
++			continue;
++		}
++		p.name[DRM_PROP_NAME_LEN - 1] = 0;
++		for (int j = 0; j < n; j++) {
++			if (!ids[j] && strcmp(p.name, names[j]) == 0) {
++				ids[j] = pids[i];
++				vals[j] = pvals[i];
++			}
++		}
++	}
++out:
++	for (int j = 0; j < n; j++) {
++		if (!ids[j]) {
++			SAY("error: object %u has no property %s\n", obj, names[j]);
++			missing++;
++		}
++	}
++	free(pids);
++	free(pvals);
++	return missing;
++}
++
++static int
++get_crtc(struct q2kms *k, uint32_t id, struct drm_mode_crtc *c)
++{
++	memset(c, 0, sizeof(*c));
++	c->crtc_id = id;
++	return xioctl(k, k->fd, DRM_IOCTL_MODE_GETCRTC, c);
++}
++
++static int
++plane_state(struct q2kms *k, uint32_t *fb_id, uint32_t *crtc_id)
++{
++	struct drm_mode_get_plane gp;
++	memset(&gp, 0, sizeof(gp));
++	gp.plane_id = k->plane_id;
++	int rc = xioctl(k, k->fd, DRM_IOCTL_MODE_GETPLANE, &gp);
++	if (rc == 0) {
++		*fb_id = gp.fb_id;
++		*crtc_id = gp.crtc_id;
++	}
++	return rc;
++}
++
++static int
++get_param(struct q2kms *k, int fd, uint32_t param, uint64_t *out)
++{
++	struct drm_msm_param p;
++	memset(&p, 0, sizeof(p));
++	p.pipe = MSM_PIPE_3D0;
++	p.param = param;
++	int rc = xioctl(k, fd, DRM_IOCTL_MSM_GET_PARAM, &p);
++	if (rc == 0) {
++		*out = p.value;
++	}
++	return rc;
++}
++
++static int
++driver_name(struct q2kms *k, int fd, char *name, size_t len)
++{
++	struct drm_version v;
++	memset(&v, 0, sizeof(v));
++	memset(name, 0, len);
++	v.name = name;
++	v.name_len = len - 1;
++	int rc = xioctl(k, fd, DRM_IOCTL_VERSION, &v);
++	name[len - 1] = 0;
++	return rc;
++}
++
++
++/*
++ *
++ * Probe.
++ *
++ */
++
++static int
++open_card(struct q2kms *k)
++{
++	for (int i = 0; i < MAX_CARDS; i++) {
++		char path[32], name[64];
++		snprintf(path, sizeof(path), "/dev/dri/card%d", i);
++		int fd = k->sys->open(path, O_RDWR | O_CLOEXEC);
++		if (fd < 0) {
++			continue;
++		}
++		if (driver_name(k, fd, name, sizeof(name)) != 0 || strcmp(name, "msm-kms") != 0) {
++			SAY("card: %s driver=%s skipped (not msm-kms)\n", path, name);
++			k->sys->close(fd);
++			continue;
++		}
++		SAY("card: %s driver=msm-kms\n", path);
++		return fd;
++	}
++	return -1;
++}
++
++static int
++open_render(struct q2kms *k)
++{
++	for (int i = 128; i < 136; i++) {
++		char path[32], name[64];
++		snprintf(path, sizeof(path), "/dev/dri/renderD%d", i);
++		int fd = k->sys->open(path, O_RDWR | O_CLOEXEC);
++		if (fd < 0) {
++			continue;
++		}
++		if (driver_name(k, fd, name, sizeof(name)) != 0 || strcmp(name, "msm") != 0) {
++			k->sys->close(fd);
++			continue;
++		}
++		uint64_t gpu_id = 0, chip = 0, faults = 0;
++		if (get_param(k, fd, MSM_PARAM_GPU_ID, &gpu_id) != 0 || get_param(k, fd, MSM_PARAM_CHIP_ID, &chip) != 0 ||
++		    get_param(k, fd, MSM_PARAM_FAULTS, &faults) != 0) {
++			SAY("refused: %s: msm parameters unreadable\n", path);
++			k->sys->close(fd);
++			return -1;
++		}
++		if (gpu_id != A650_GPU_ID || !A650_CHIP(chip)) {
++			SAY("refused: %s: gpu_id=%llu chip_id=0x%llx is not an Adreno 650\n", path,
++			    (unsigned long long)gpu_id, (unsigned long long)chip);
++			k->sys->close(fd);
++			return -1;
++		}
++		k->faults_start = faults;
++		SAY("render node: %s gpu_id=%llu chip_id=0x%llx faults=%llu\n", path, (unsigned long long)gpu_id,
++		    (unsigned long long)chip, (unsigned long long)faults);
++		return fd;
++	}
++	SAY("refused: no msm render node\n");
++	return -1;
++}
++
++void
++q2kms_init(struct q2kms *k, const struct q2kms_sys *sys, bool fake)
++{
++	memset(k, 0, sizeof(*k));
++	k->sys = sys != NULL ? sys : &q2kms_sys_real;
++	k->fake = fake;
++	k->fd = -1;
++	k->render_fd = -1;
++	k->shown = -1;
++	for (int i = 0; i < Q2KMS_NUM_FB; i++) {
++		k->fb[i].memfd = -1;
++	}
++}
++
++static const char *const plane_prop_names[Q2KMS_PL_N] = {
++    "FB_ID", "CRTC_ID", "SRC_X", "SRC_Y", "SRC_W", "SRC_H", "CRTC_X", "CRTC_Y", "CRTC_W", "CRTC_H", "type",
++};
++
++enum q2kms_rc
++q2kms_probe(struct q2kms *k)
++{
++	if (k->fake) {
++		SAY("fake display: no card, memfd buffers, commits recorded only\n");
++		return Q2KMS_OK;
++	}
++
++	k->fd = open_card(k);
++	if (k->fd < 0) {
++		SAY("refused: no msm-kms device in /dev/dri\n");
++		return Q2KMS_REFUSED;
++	}
++
++	struct drm_set_client_cap cc = {.capability = DRM_CLIENT_CAP_UNIVERSAL_PLANES, .value = 1};
++	if (xioctl(k, k->fd, DRM_IOCTL_SET_CLIENT_CAP, &cc) != 0) {
++		SAY("refused: universal planes not supported\n");
++		return Q2KMS_REFUSED;
++	}
++	cc.capability = DRM_CLIENT_CAP_ATOMIC;
++	if (xioctl(k, k->fd, DRM_IOCTL_SET_CLIENT_CAP, &cc) != 0) {
++		SAY("refused: atomic modesetting not supported\n");
++		return Q2KMS_REFUSED;
++	}
++	struct drm_get_cap cap = {.capability = DRM_CAP_DUMB_BUFFER};
++	if (xioctl(k, k->fd, DRM_IOCTL_GET_CAP, &cap) != 0 || !cap.value) {
++		SAY("refused: no dumb buffers\n");
++		return Q2KMS_REFUSED;
++	}
++
++	enum q2kms_rc ret = Q2KMS_SETUP;
++	uint32_t crtcs[32], conns[32], encs_res[32];
++	struct drm_mode_card_res res;
++	memset(&res, 0, sizeof(res));
++	if (xioctl(k, k->fd, DRM_IOCTL_MODE_GETRESOURCES, &res) != 0 || res.count_crtcs > 32 ||
++	    res.count_connectors > 32 || res.count_encoders > 32) {
++		SAY("error: getresources\n");
++		return Q2KMS_SETUP;
++	}
++	res.crtc_id_ptr = ptr64(crtcs);
++	res.connector_id_ptr = ptr64(conns);
++	res.encoder_id_ptr = ptr64(encs_res);
++	res.count_fbs = 0;
++	if (xioctl(k, k->fd, DRM_IOCTL_MODE_GETRESOURCES, &res) != 0 || res.count_crtcs > 32 ||
++	    res.count_connectors > 32 || res.count_encoders > 32) {
++		SAY("error: getresources\n");
++		return Q2KMS_SETUP;
++	}
++
++	// Exactly one connected DSI connector; its preferred mode; its encoders' CRTCs.
++	int found = 0;
++	uint32_t possible = 0;
++	for (uint32_t i = 0; i < res.count_connectors; i++) {
++		struct drm_mode_modeinfo modes[16];
++		uint32_t encs[8];
++		struct drm_mode_get_connector c;
++		memset(&c, 0, sizeof(c));
++		c.connector_id = conns[i];
++		if (xioctl(k, k->fd, DRM_IOCTL_MODE_GETCONNECTOR, &c) != 0) {
++			SAY("error: getconnector %u\n", conns[i]);
++			return Q2KMS_SETUP;
++		}
++		if (c.connector_type != DRM_MODE_CONNECTOR_DSI || c.connection != 1) {
++			continue;
++		}
++		if (c.count_modes > 16 || c.count_encoders > 8) {
++			SAY("refused: connector %u has %u modes, %u encoders\n", conns[i], c.count_modes,
++			    c.count_encoders);
++			return Q2KMS_REFUSED;
++		}
++		uint32_t nm = c.count_modes, ne = c.count_encoders;
++		memset(&c, 0, sizeof(c));
++		c.connector_id = conns[i];
++		c.count_modes = nm;
++		c.count_encoders = ne;
++		c.modes_ptr = ptr64(modes);
++		c.encoders_ptr = ptr64(encs);
++		if (xioctl(k, k->fd, DRM_IOCTL_MODE_GETCONNECTOR, &c) != 0 || c.count_modes > nm ||
++		    c.count_encoders > ne) {
++			SAY("error: getconnector %u\n", conns[i]);
++			return Q2KMS_SETUP;
++		}
++		found++;
++		k->conn_id = conns[i];
++		uint32_t m;
++		for (m = 0; m < c.count_modes; m++) {
++			if (modes[m].type & DRM_MODE_TYPE_PREFERRED) {
++				break;
++			}
++		}
++		if (m == c.count_modes) {
++			SAY("refused: connector %u has no preferred mode\n", k->conn_id);
++			return Q2KMS_REFUSED;
++		}
++		k->mode = modes[m];
++		possible = 0;
++		for (uint32_t e = 0; e < c.count_encoders; e++) {
++			struct drm_mode_get_encoder enc;
++			memset(&enc, 0, sizeof(enc));
++			enc.encoder_id = encs[e];
++			if (xioctl(k, k->fd, DRM_IOCTL_MODE_GETENCODER, &enc) != 0) {
++				SAY("error: getencoder %u\n", encs[e]);
++				return Q2KMS_SETUP;
++			}
++			possible |= enc.possible_crtcs;
++		}
++	}
++	if (found != 1) {
++		SAY("refused: %d connected DSI connectors, need exactly 1\n", found);
++		return Q2KMS_REFUSED;
++	}
++	const char *why = mode_check(&k->mode);
++	SAY("mode: %ux%u@%u clock=%u h=%u/%u/%u/%u v=%u/%u/%u/%u\n", k->mode.hdisplay, k->mode.vdisplay,
++	    k->mode.vrefresh, k->mode.clock, k->mode.hdisplay, k->mode.hsync_start, k->mode.hsync_end,
++	    k->mode.htotal, k->mode.vdisplay, k->mode.vsync_start, k->mode.vsync_end, k->mode.vtotal);
++	if (why != NULL) {
++		SAY("refused: mode is not 1920x3664@120: %s\n", why);
++		return Q2KMS_REFUSED;
++	}
++
++	int crtc_index = -1;
++	for (uint32_t i = 0; i < res.count_crtcs && i < 32; i++) {
++		if (possible & (1u << i)) {
++			crtc_index = (int)i;
++			k->crtc_id = crtcs[i];
++			break;
++		}
++	}
++	if (crtc_index < 0) {
++		SAY("refused: no CRTC for connector %u\n", k->conn_id);
++		return Q2KMS_REFUSED;
++	}
++
++	// The CRTC must be on and active in exactly the panel mode (the console drives it).
++	struct drm_mode_crtc crtc;
++	if (get_crtc(k, k->crtc_id, &crtc) != 0) {
++		SAY("error: getcrtc %u\n", k->crtc_id);
++		return Q2KMS_SETUP;
++	}
++	const char *const crtc_names[2] = {"MODE_ID", "ACTIVE"};
++	uint32_t crtc_ids[2];
++	uint64_t crtc_vals[2];
++	if (obj_props(k, k->crtc_id, DRM_MODE_OBJECT_CRTC, crtc_names, 2, crtc_ids, crtc_vals) != 0) {
++		return Q2KMS_SETUP;
++	}
++	k->p_crtc_mode = crtc_ids[0];
++	k->p_crtc_active = crtc_ids[1];
++	SAY("crtc: id=%u index=%d enabled=%d active=%d\n", k->crtc_id, crtc_index, crtc.mode_valid ? 1 : 0,
++	    crtc_vals[1] ? 1 : 0);
++	if (!crtc.mode_valid || !crtc_vals[1]) {
++		SAY("refused: CRTC %u is not enabled and active (the console must drive the panel)\n", k->crtc_id);
++		return Q2KMS_REFUSED;
++	}
++	if (!same_timings(&crtc.mode, &k->mode)) {
++		SAY("refused: the active mode is not the panel mode\n");
++		return Q2KMS_REFUSED;
++	}
++
++	// The primary XRGB8888 plane that shows the console's framebuffer on that CRTC.
++	uint32_t planes[64];
++	struct drm_mode_get_plane_res pr;
++	memset(&pr, 0, sizeof(pr));
++	if (xioctl(k, k->fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pr) != 0 || pr.count_planes > 64) {
++		SAY("error: getplaneresources\n");
++		return Q2KMS_SETUP;
++	}
++	pr.plane_id_ptr = ptr64(planes);
++	if (xioctl(k, k->fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pr) != 0 || pr.count_planes > 64) {
++		SAY("error: getplaneresources\n");
++		return Q2KMS_SETUP;
++	}
++	for (uint32_t i = 0; i < pr.count_planes && !k->plane_id; i++) {
++		uint32_t fmts[128];
++		struct drm_mode_get_plane gp;
++		memset(&gp, 0, sizeof(gp));
++		gp.plane_id = planes[i];
++		if (xioctl(k, k->fd, DRM_IOCTL_MODE_GETPLANE, &gp) != 0) {
++			continue;
++		}
++		if (!(gp.possible_crtcs & (1u << crtc_index)) || gp.crtc_id != k->crtc_id || !gp.fb_id ||
++		    gp.count_format_types > 128) {
++			continue;
++		}
++		gp.format_type_ptr = ptr64(fmts);
++		bool xrgb = false;
++		uint32_t nf = gp.count_format_types;
++		if (xioctl(k, k->fd, DRM_IOCTL_MODE_GETPLANE, &gp) == 0 && gp.count_format_types <= nf) {
++			for (uint32_t j = 0; j < gp.count_format_types; j++) {
++				xrgb |= fmts[j] == DRM_FORMAT_XRGB8888;
++			}
++		}
++		if (!xrgb) {
++			continue;
++		}
++		uint32_t ids[Q2KMS_PL_N];
++		uint64_t vals[Q2KMS_PL_N];
++		if (obj_props(k, planes[i], DRM_MODE_OBJECT_PLANE, plane_prop_names, Q2KMS_PL_N, ids, vals) != 0) {
++			continue;
++		}
++		if (vals[Q2KMS_PL_TYPE] != PLANE_TYPE_PRIMARY) {
++			continue;
++		}
++		k->plane_id = planes[i];
++		memcpy(k->p_plane, ids, sizeof(ids));
++		memcpy(k->orig, vals, sizeof(vals));
++	}
++	if (!k->plane_id) {
++		SAY("refused: no active primary XRGB8888 plane on CRTC %u\n", k->crtc_id);
++		return Q2KMS_REFUSED;
++	}
++
++	const char *const conn_names[1] = {"CRTC_ID"};
++	uint32_t conn_ids[1];
++	uint64_t conn_vals[1];
++	if (obj_props(k, k->conn_id, DRM_MODE_OBJECT_CONNECTOR, conn_names, 1, conn_ids, conn_vals) != 0) {
++		return Q2KMS_SETUP;
++	}
++	k->p_conn_crtc = conn_ids[0];
++	if (conn_vals[0] != k->crtc_id) {
++		SAY("refused: connector %u is not on CRTC %u\n", k->conn_id, k->crtc_id);
++		return Q2KMS_REFUSED;
++	}
++	SAY("takeover: console fb=%llu src=%llux%llu crtc=%llux%llu+%llu+%llu plane=%u connector=%u\n",
++	    (unsigned long long)k->orig[Q2KMS_PL_FB_ID], (unsigned long long)(k->orig[Q2KMS_PL_SRC_W] >> 16),
++	    (unsigned long long)(k->orig[Q2KMS_PL_SRC_H] >> 16), (unsigned long long)k->orig[Q2KMS_PL_CRTC_W],
++	    (unsigned long long)k->orig[Q2KMS_PL_CRTC_H], (unsigned long long)k->orig[Q2KMS_PL_CRTC_X],
++	    (unsigned long long)k->orig[Q2KMS_PL_CRTC_Y], k->plane_id, k->conn_id);
++
++	k->render_fd = open_render(k);
++	if (k->render_fd < 0) {
++		return Q2KMS_REFUSED;
++	}
++
++	// Prebuild the requests the watchdog may need.
++	build_restore(k, &k->restore_req);
++	build_disable(k, &k->disable_req);
++
++	SAY("probe: ok\n");
++	ret = Q2KMS_OK;
++	return ret;
++}
++
++
++/*
++ *
++ * Buffers.
++ *
++ */
++
++/*!
++ * Fake mode for host tests only (OQVR_KMS_FAKE_UDMABUF=1): export each memfd as a dma-buf through /dev/udmabuf, for
++ * Vulkan drivers that import only real dma-bufs (radv); lavapipe takes the memfd itself.
++ */
++static bool
++fake_udmabuf(void)
++{
++	const char *v = getenv("OQVR_KMS_FAKE_UDMABUF");
++	return v != NULL && strcmp(v, "1") == 0;
++}
++
++static int
++fake_udmabuf_export(const struct q2kms_fb *f)
++{
++	int dev = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
++	if (dev < 0) {
++		return -1;
++	}
++	struct udmabuf_create c = {
++	    .memfd = (uint32_t)f->memfd,
++	    .flags = UDMABUF_FLAGS_CLOEXEC,
++	    .offset = 0,
++	    .size = f->size,
++	};
++	int fd = ioctl(dev, UDMABUF_CREATE, &c);
++	close(dev);
++	return fd;
++}
++
++static enum q2kms_rc
++create_fake_fb(struct q2kms *k, struct q2kms_fb *f, int i)
++{
++	char name[32];
++	snprintf(name, sizeof(name), "q2kms-fb%d", i);
++	f->pitch = Q2KMS_MODE_W * 4;
++	f->size = (uint64_t)f->pitch * Q2KMS_MODE_H;
++	f->memfd = memfd_create(name, MFD_CLOEXEC | MFD_ALLOW_SEALING);
++	if (f->memfd < 0 || ftruncate(f->memfd, (off_t)f->size) != 0) {
++		SAY("error: memfd for fake buffer %d\n", i);
++		return Q2KMS_SETUP;
++	}
++	// Host tests on a GPU that imports only real dma-bufs (radv): the memfd sealed against shrinking, so
++	// udmabuf can wrap it at export.
++	if (fake_udmabuf() && fcntl(f->memfd, F_ADD_SEALS, F_SEAL_SHRINK) != 0) {
++		SAY("error: sealing fake buffer %d for udmabuf\n", i);
++		return Q2KMS_SETUP;
++	}
++	f->fb_id = 1000 + (uint32_t)i;
++	void *map = mmap(NULL, f->size, PROT_READ | PROT_WRITE, MAP_SHARED, f->memfd, 0);
++	if (map == MAP_FAILED) {
++		SAY("error: mmap fake buffer %d\n", i);
++		return Q2KMS_SETUP;
++	}
++	f->map = map;
++	SAY("fb: id=%u %ux%u XRGB8888 pitch=%u size=%llu (memfd)\n", f->fb_id, Q2KMS_MODE_W, Q2KMS_MODE_H, f->pitch,
++	    (unsigned long long)f->size);
++	return Q2KMS_OK;
++}
++
++enum q2kms_rc
++q2kms_create_fbs(struct q2kms *k)
++{
++	for (int i = 0; i < Q2KMS_NUM_FB; i++) {
++		struct q2kms_fb *f = &k->fb[i];
++		if (k->fake) {
++			enum q2kms_rc rc = create_fake_fb(k, f, i);
++			if (rc != Q2KMS_OK) {
++				return rc;
++			}
++			continue;
++		}
++
++		struct drm_mode_create_dumb cd;
++		memset(&cd, 0, sizeof(cd));
++		cd.width = Q2KMS_MODE_W;
++		cd.height = Q2KMS_MODE_H;
++		cd.bpp = 32;
++		int rc = xioctl(k, k->fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd);
++		if (rc != 0) {
++			SAY("error: create dumb rc=%d\n", rc);
++			return Q2KMS_SETUP;
++		}
++		f->handle = cd.handle;
++		f->pitch = cd.pitch;
++		f->size = cd.size;
++		if (cd.pitch < Q2KMS_MODE_W * 4 || cd.pitch % 4 || cd.size < (uint64_t)cd.pitch * Q2KMS_MODE_H) {
++			SAY("error: dumb buffer too small pitch=%u size=%llu\n", cd.pitch, (unsigned long long)cd.size);
++			return Q2KMS_SETUP;
++		}
++		struct drm_mode_map_dumb md;
++		memset(&md, 0, sizeof(md));
++		md.handle = f->handle;
++		rc = xioctl(k, k->fd, DRM_IOCTL_MODE_MAP_DUMB, &md);
++		if (rc != 0) {
++			SAY("error: map dumb rc=%d\n", rc);
++			return Q2KMS_SETUP;
++		}
++		int prot = k->map_rw ? PROT_READ | PROT_WRITE : PROT_READ;
++		void *map = k->sys->mmap(NULL, f->size, prot, MAP_SHARED, k->fd, (off_t)md.offset);
++		if (map == MAP_FAILED) {
++			SAY("error: mmap rc=%d\n", -errno);
++			return Q2KMS_SETUP;
++		}
++		f->map = map;
++
++		struct drm_mode_fb_cmd2 fb;
++		memset(&fb, 0, sizeof(fb));
++		fb.width = Q2KMS_MODE_W;
++		fb.height = Q2KMS_MODE_H;
++		fb.pixel_format = DRM_FORMAT_XRGB8888;
++		fb.handles[0] = f->handle;
++		fb.pitches[0] = f->pitch;
++		rc = xioctl(k, k->fd, DRM_IOCTL_MODE_ADDFB2, &fb);
++		if (rc != 0) {
++			SAY("error: addfb2 rc=%d\n", rc);
++			return Q2KMS_SETUP;
++		}
++		f->fb_id = fb.fb_id;
++		SAY("fb: id=%u %ux%u XRGB8888 pitch=%u size=%llu\n", f->fb_id, Q2KMS_MODE_W, Q2KMS_MODE_H, f->pitch,
++		    (unsigned long long)f->size);
++	}
++	return Q2KMS_OK;
++}
++
++void
++q2kms_destroy_fbs(struct q2kms *k)
++{
++	for (int i = 0; i < Q2KMS_NUM_FB; i++) {
++		struct q2kms_fb *f = &k->fb[i];
++		if (k->fake) {
++			if (f->map != NULL) {
++				munmap(f->map, f->size);
++			}
++			if (f->memfd >= 0) {
++				close(f->memfd);
++			}
++			memset(f, 0, sizeof(*f));
++			f->memfd = -1;
++			continue;
++		}
++		if (f->fb_id) {
++			uint32_t id = f->fb_id;
++			int rc = xioctl(k, k->fd, DRM_IOCTL_MODE_RMFB, &id);
++			if (rc != 0) {
++				SAY("cleanup: rmfb rc=%d\n", rc);
++			}
++		}
++		if (f->map != NULL) {
++			k->sys->munmap(f->map, f->size);
++		}
++		if (f->handle) {
++			struct drm_mode_destroy_dumb d = {.handle = f->handle};
++			int rc = xioctl(k, k->fd, DRM_IOCTL_MODE_DESTROY_DUMB, &d);
++			if (rc != 0) {
++				SAY("cleanup: destroy dumb rc=%d\n", rc);
++			}
++		}
++		memset(f, 0, sizeof(*f));
++		f->memfd = -1;
++	}
++}
++
++enum q2kms_rc
++q2kms_export(struct q2kms *k, int i, int *out_fd)
++{
++	if (i < 0 || i >= Q2KMS_NUM_FB) {
++		return Q2KMS_SETUP;
++	}
++	if (k->fake) {
++		int fd = fake_udmabuf() ? fake_udmabuf_export(&k->fb[i]) : fcntl(k->fb[i].memfd, F_DUPFD_CLOEXEC, 3);
++		if (fd < 0) {
++			SAY("error: dup of fake buffer %d\n", i);
++			return Q2KMS_SETUP;
++		}
++		*out_fd = fd;
++		return Q2KMS_OK;
++	}
++	struct drm_prime_handle ph;
++	memset(&ph, 0, sizeof(ph));
++	ph.handle = k->fb[i].handle;
++	ph.flags = DRM_CLOEXEC | DRM_RDWR;
++	ph.fd = -1;
++	int rc = xioctl(k, k->fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &ph);
++	if (rc != 0) {
++		SAY("error: prime export of handle %u rc=%d\n", k->fb[i].handle, rc);
++		return Q2KMS_SETUP;
++	}
++	*out_fd = ph.fd;
++	return Q2KMS_OK;
++}
++
++enum q2kms_rc
++q2kms_read_pixels(struct q2kms *k, int i, const uint32_t *cols, const uint32_t *rows, uint32_t *out, int n)
++{
++	const struct q2kms_fb *f = &k->fb[i];
++	if (i < 0 || i >= Q2KMS_NUM_FB || f->map == NULL) {
++		return Q2KMS_SETUP;
++	}
++	for (int j = 0; j < n; j++) {
++		uint32_t c = cols[j] < Q2KMS_MODE_W ? cols[j] : Q2KMS_MODE_W - 1;
++		uint32_t r = rows[j] < Q2KMS_MODE_H ? rows[j] : Q2KMS_MODE_H - 1;
++		const volatile uint32_t *px = (const volatile uint32_t *)(f->map + (uint64_t)r * f->pitch + c * 4u);
++		out[j] = *px;
++	}
++	return Q2KMS_OK;
++}
++
++
++/*
++ *
++ * Flip timing.
++ *
++ */
++
++//! Fake mode: wait for the next emulated 120 Hz vblank and record it.
++static void
++fake_vblank(struct q2kms *k)
++{
++	const int64_t period = 1000000000LL / Q2KMS_MODE_HZ;
++	int64_t now = mono_ns();
++	if (k->fake_vbl0_ns == 0) {
++		k->fake_vbl0_ns = now;
++	}
++	uint64_t seq = (uint64_t)((now - k->fake_vbl0_ns) / period) + 1;
++	int64_t t = k->fake_vbl0_ns + (int64_t)seq * period;
++	struct timespec ts = {.tv_sec = t / 1000000000LL, .tv_nsec = t % 1000000000LL};
++	while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {
++	}
++	k->have_vbl = true;
++	k->vbl_ns = t;
++	k->vbl_seq = seq;
++	k->events_read++;
++}
++
++/*!
++ * After a blocking commit with DRM_MODE_PAGE_FLIP_EVENT: the event is already queued. Read every pending
++ * event (at most a short wait) and keep the newest flip-complete timestamp of our CRTC.
++ */
++static void
++read_flip_event(struct q2kms *k)
++{
++	k->have_vbl = false;
++	if (k->sys->poll_in == NULL || k->sys->read == NULL) {
++		return;
++	}
++	int wait_ms = 20;
++	for (int rounds = 0; rounds < 4; rounds++) {
++		if (k->sys->poll_in(k->fd, wait_ms) <= 0) {
++			break;
++		}
++		uint8_t buf[1024];
++		ssize_t n = k->sys->read(k->fd, buf, sizeof(buf));
++		if (n <= 0) {
++			break;
++		}
++		size_t off = 0;
++		while (off + sizeof(struct drm_event) <= (size_t)n) {
++			struct drm_event ev;
++			memcpy(&ev, buf + off, sizeof(ev));
++			if (ev.length < sizeof(ev) || off + ev.length > (size_t)n) {
++				break;
++			}
++			if (ev.type == DRM_EVENT_FLIP_COMPLETE && ev.length >= sizeof(struct drm_event_vblank)) {
++				struct drm_event_vblank vb;
++				memcpy(&vb, buf + off, sizeof(vb));
++				if (vb.crtc_id == 0 || vb.crtc_id == k->crtc_id) {
++					k->have_vbl = true;
++					k->vbl_ns = (int64_t)vb.tv_sec * 1000000000LL + (int64_t)vb.tv_usec * 1000LL;
++					k->vbl_seq = vb.sequence;
++				}
++			}
++			off += ev.length;
++		}
++		if (k->have_vbl) {
++			break;
++		}
++		wait_ms = 5;
++	}
++	if (k->have_vbl) {
++		k->events_read++;
++	} else {
++		k->events_missing++;
++		if (k->events_missing == 1) {
++			SAY("flip event: none after the commit; pacing on the nominal grid\n");
++		}
++	}
++}
++
++//! A plane-only commit, with a page-flip event if they are on. EINVAL with the event: once more without
++//! it, and no events from then on.
++static int
++commit_plane(struct q2kms *k, struct q2kms_areq *r, const char *what)
++{
++	if (!k->events) {
++		return commit_tries(k, r, 0, what);
++	}
++	int rc = commit_tries(k, r, DRM_MODE_PAGE_FLIP_EVENT, what);
++	if (rc == -EINVAL) {
++		SAY("%s: rc=%d with a flip event: again without it, events off\n", what, rc);
++		k->events = false;
++		return commit_tries(k, r, 0, what);
++	}
++	if (rc == 0) {
++		read_flip_event(k);
++	}
++	return rc;
++}
++
++int64_t
++q2kms_active_scan_ns(const struct q2kms *k)
++{
++	if (k->fake) {
++		return (1000000000LL / Q2KMS_MODE_HZ) * Q2KMS_MODE_H / 3700;
++	}
++	if (k->mode.vtotal == 0 || k->mode.vdisplay == 0) {
++		return 0;
++	}
++	return (1000000000LL / Q2KMS_MODE_HZ) * k->mode.vdisplay / k->mode.vtotal;
++}
++
++enum q2kms_rc
++q2kms_fill_rect(struct q2kms *k, int i, int col, int row, int w, int h, uint32_t xrgb)
++{
++	if (i < 0 || i >= Q2KMS_NUM_FB || k->fb[i].map == NULL || !(k->map_rw || k->fake)) {
++		return Q2KMS_SETUP;
++	}
++	struct q2kms_fb *f = &k->fb[i];
++	int c0 = col < 0 ? 0 : col, r0 = row < 0 ? 0 : row;
++	int c1 = col + w > Q2KMS_MODE_W ? Q2KMS_MODE_W : col + w;
++	int r1 = row + h > Q2KMS_MODE_H ? Q2KMS_MODE_H : row + h;
++	for (int r = r0; r < r1; r++) {
++		volatile uint32_t *px = (volatile uint32_t *)(f->map + (uint64_t)r * f->pitch);
++		for (int c = c0; c < c1; c++) {
++			px[c] = xrgb;
++		}
++	}
++	return Q2KMS_OK;
++}
++
++
++/*
++ *
++ * Display changes.
++ *
++ */
++
++enum q2kms_rc
++q2kms_takeover(struct q2kms *k, int i)
++{
++	if (k->fake) {
++		k->taken_over = true;
++		k->shown = i;
++		k->commits++;
++		if (k->events) {
++			fake_vblank(k);
++		}
++		SAY("takeover committed rc=0 (fake)\n");
++		return Q2KMS_OK;
++	}
++
++	int rc = xioctl(k, k->fd, DRM_IOCTL_SET_MASTER, NULL);
++	if (rc != 0) {
++		SAY("refused: not master rc=%d\n", rc);
++		return Q2KMS_REFUSED;
++	}
++	k->master = true;
++
++	struct q2kms_areq r;
++	build_plane(k, &r, k->fb[i].fb_id);
++	rc = areq_commit(k, &r, DRM_MODE_ATOMIC_TEST_ONLY);
++	SAY("takeover test rc=%d\n", rc);
++	if (rc != 0) {
++		return Q2KMS_SETUP;
++	}
++
++	k->taken_over = true; // from here on the restore runs whatever the commit returns
++	rc = commit_plane(k, &r, "takeover");
++	SAY("takeover committed rc=%d\n", rc);
++	if (rc != 0) {
++		return Q2KMS_COMMIT;
++	}
++	k->shown = i;
++	k->commits++;
++	return Q2KMS_OK;
++}
++
++enum q2kms_rc
++q2kms_flip(struct q2kms *k, int i)
++{
++	if (!k->taken_over || k->restored) {
++		return Q2KMS_RUN;
++	}
++	if (k->fake) {
++		k->shown = i;
++		k->commits++;
++		if (k->events) {
++			fake_vblank(k);
++		}
++		return Q2KMS_OK;
++	}
++	struct q2kms_areq r;
++	build_plane(k, &r, k->fb[i].fb_id);
++	int rc = commit_plane(k, &r, "flip");
++	if (rc != 0) {
++		SAY("flip failed rc=%d\n", rc);
++		return Q2KMS_RUN;
++	}
++	k->shown = i;
++	k->commits++;
++	return Q2KMS_OK;
++}
++
++void
++q2kms_fake_snapshot(struct q2kms *k, int i)
++{
++	if (!k->fake || k->fake_dump == NULL || i < 0 || i >= Q2KMS_NUM_FB || k->fb[i].map == NULL) {
++		return;
++	}
++	const struct q2kms_fb *f = &k->fb[i];
++	const uint32_t *px = (const uint32_t *)f->map;
++	uint32_t right = px[(Q2KMS_MODE_H / 4) * (f->pitch / 4) + Q2KMS_MODE_W / 2] & 0xffffff;
++	uint32_t left = px[(Q2KMS_MODE_H * 3 / 4) * (f->pitch / 4) + Q2KMS_MODE_W / 2] & 0xffffff;
++	if (right == 0 || left == 0) {
++		return;
++	}
++	if (k->fake_snap == NULL) {
++		k->fake_snap = malloc(f->size);
++		if (k->fake_snap == NULL) {
++			return;
++		}
++	}
++	memcpy(k->fake_snap, f->map, f->size);
++}
++
++static void
++fake_dump(struct q2kms *k)
++{
++	if (k->fake_dump == NULL) {
++		return;
++	}
++	const uint8_t *src = k->fake_snap;
++	if (src == NULL) {
++		if (k->shown < 0) {
++			return;
++		}
++		src = k->fb[k->shown].map;
++	}
++	uint32_t pitch = Q2KMS_MODE_W * 4;
++	FILE *out = fopen(k->fake_dump, "wb");
++	if (out == NULL) {
++		SAY("error: cannot write %s\n", k->fake_dump);
++		return;
++	}
++	fprintf(out, "P6\n%d %d\n255\n", Q2KMS_MODE_W, Q2KMS_MODE_H);
++	uint8_t *row = malloc(Q2KMS_MODE_W * 3);
++	for (int y = 0; row != NULL && y < Q2KMS_MODE_H; y++) {
++		const uint32_t *px = (const uint32_t *)(src + (uint64_t)y * pitch);
++		for (int x = 0; x < Q2KMS_MODE_W; x++) {
++			row[x * 3 + 0] = (uint8_t)(px[x] >> 16);
++			row[x * 3 + 1] = (uint8_t)(px[x] >> 8);
++			row[x * 3 + 2] = (uint8_t)(px[x]);
++		}
++		fwrite(row, 1, Q2KMS_MODE_W * 3, out);
++	}
++	free(row);
++	fclose(out);
++	SAY("fake: %s frame written to %s\n", k->fake_snap ? "last lit" : "last shown", k->fake_dump);
++}
++
++enum q2kms_rc
++q2kms_restore(struct q2kms *k)
++{
++	if (!k->taken_over || k->restored) {
++		return Q2KMS_OK;
++	}
++	k->restored = true;
++	if (k->fake) {
++		fake_dump(k);
++		k->shown = -1;
++		SAY("restore committed rc=0 (fake)\n");
++		return Q2KMS_OK;
++	}
++
++	int rc = commit_tries(k, &k->restore_req, 0, "restore");
++	SAY("restore committed rc=%d\n", rc);
++	if (rc == 0) {
++		uint32_t fb = 0, crtc = 0;
++		int arc = plane_state(k, &fb, &crtc);
++		SAY("plane after restore: rc=%d fb=%u crtc=%u\n", arc, fb, crtc);
++		if (arc == 0 && fb == k->orig[Q2KMS_PL_FB_ID] && crtc == k->crtc_id) {
++			k->shown = -1;
++			return Q2KMS_OK;
++		}
++	}
++	SAY("restore failed: disabling the CRTC instead\n");
++	rc = commit_tries(k, &k->disable_req, DRM_MODE_ATOMIC_ALLOW_MODESET, "disable");
++	SAY("disable committed rc=%d\n", rc);
++	return Q2KMS_RESTORE;
++}
++
++int
++q2kms_emergency_restore(struct q2kms *k, const char **out_what)
++{
++	*out_what = "none";
++	if (!k->taken_over) {
++		return 0;
++	}
++	if (k->fake) {
++		// Test mode: no card; the restore is only recorded, as every other commit.
++		*out_what = "restore (fake)";
++		return 0;
++	}
++	*out_what = "restore";
++	int rc = areq_commit(k, &k->restore_req, 0);
++	if (rc != 0) {
++		*out_what = "disable";
++		rc = areq_commit(k, &k->disable_req, DRM_MODE_ATOMIC_ALLOW_MODESET);
++	}
++	return rc;
++}
++
++int
++q2kms_gpu_faults(struct q2kms *k, uint64_t *out)
++{
++	*out = 0;
++	if (k->fake || k->render_fd < 0) {
++		return 0;
++	}
++	return get_param(k, k->render_fd, MSM_PARAM_FAULTS, out);
++}
++
++void
++q2kms_close(struct q2kms *k)
++{
++	q2kms_destroy_fbs(k);
++	if (k->master) {
++		xioctl(k, k->fd, DRM_IOCTL_DROP_MASTER, NULL);
++		k->master = false;
++	}
++	free(k->fake_snap);
++	k->fake_snap = NULL;
++	if (k->render_fd >= 0) {
++		k->sys->close(k->render_fd);
++		k->render_fd = -1;
++	}
++	if (k->fd >= 0) {
++		k->sys->close(k->fd);
++		k->fd = -1;
++	}
++}
+diff --git a/src/xrt/compositor/main/comp_q2kms_drm.h b/src/xrt/compositor/main/comp_q2kms_drm.h
+new file mode 100644
+index 00000000..74406fd9
+--- /dev/null
++++ b/src/xrt/compositor/main/comp_q2kms_drm.h
+@@ -0,0 +1,244 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  KMS side of the q2kms target: the Quest 2 panel on the msm-kms card, taken over from the console.
++ *
++ * Plain C on the kernel UAPI (no libdrm, no Monado types) so a host test can drive it against a fake
++ * msm-kms device through @ref q2kms_sys.
++ *
++ * What it does on the card, and nothing else:
++ *  - probe (read-only): the msm-kms card, one connected DSI connector whose preferred mode is
++ *    1920x3664@120, the CRTC driving it active in exactly that mode, a primary XRGB8888 plane that shows a
++ *    framebuffer (the console's), and the msm render node of an Adreno 650;
++ *  - two dumb buffers (display-allocated, linear XRGB8888) with framebuffers, exported as dma-bufs;
++ *  - SET_MASTER, a TEST_ONLY then a real plane-only commit that swaps one of them in (no modeset, no
++ *    connector or CRTC property, no backlight), plane-only flips, and the console's framebuffer put back at
++ *    the end (checked by readback), or the CRTC disabled if that fails.
++ *
++ * In fake mode (no card) the buffers are memfds, commits only record the shown index (and wait for an
++ * emulated 120 Hz vblank), and the last shown buffer can be written to a PPM file.
++ *
++ * Flips ask for a page-flip event (DRM_MODE_PAGE_FLIP_EVENT) and read its vblank timestamp after the
++ * blocking commit returned; that timestamp paces the compositor.
++ *
++ * @ingroup comp_main
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <sys/types.h>
++
++#include <drm/drm.h>
++#include <drm/drm_mode.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define Q2KMS_MODE_W 1920
++#define Q2KMS_MODE_H 3664
++#define Q2KMS_MODE_HZ 120
++#define Q2KMS_NUM_FB 2
++
++//! Result codes; also the process exit codes when the target has to stop the process.
++enum q2kms_rc
++{
++	Q2KMS_OK = 0,
++	Q2KMS_REFUSED = 2,     //!< not the expected card, connector, mode, CRTC, plane or GPU
++	Q2KMS_SETUP = 3,       //!< KMS set-up error before any display change
++	Q2KMS_COMMIT = 4,      //!< the takeover commit failed (display put back)
++	Q2KMS_RUN = 5,         //!< a flip failed (display put back)
++	Q2KMS_SIGNAL = 6,      //!< unused here
++	Q2KMS_WATCHDOG = 7,    //!< the watchdog fired (display put back)
++	Q2KMS_RESTORE = 8,     //!< the restore and the disable failed, or the readback disagrees
++	Q2KMS_GPU = 9,         //!< GPU error or fault count grew (display put back)
++};
++
++//! System calls, replaceable by a test.
++struct q2kms_sys
++{
++	int (*open)(const char *path, int flags);
++	int (*close)(int fd);
++	int (*ioctl)(int fd, unsigned long req, void *arg);
++	void *(*mmap)(void *addr, size_t len, int prot, int flags, int fd, off_t off);
++	int (*munmap)(void *addr, size_t len);
++	//! Optional (NULL: no flip events): poll for readability with a timeout in ms, and read.
++	int (*poll_in)(int fd, int timeout_ms);
++	ssize_t (*read)(int fd, void *buf, size_t len);
++};
++
++extern const struct q2kms_sys q2kms_sys_real;
++
++enum q2kms_plane_prop
++{
++	Q2KMS_PL_FB_ID,
++	Q2KMS_PL_CRTC_ID,
++	Q2KMS_PL_SRC_X,
++	Q2KMS_PL_SRC_Y,
++	Q2KMS_PL_SRC_W,
++	Q2KMS_PL_SRC_H,
++	Q2KMS_PL_CRTC_X,
++	Q2KMS_PL_CRTC_Y,
++	Q2KMS_PL_CRTC_W,
++	Q2KMS_PL_CRTC_H,
++	Q2KMS_PL_TYPE,
++	Q2KMS_PL_N,
++};
++
++//! A prebuilt atomic request (also used from the watchdog thread).
++struct q2kms_areq
++{
++	uint32_t objs[4], counts[4], props[16];
++	uint64_t vals[16];
++	int nobj, nprop;
++};
++
++struct q2kms_fb
++{
++	uint32_t handle, fb_id, pitch;
++	uint64_t size;
++	int memfd; //!< fake mode only
++	uint8_t *map;
++};
++
++struct q2kms
++{
++	const struct q2kms_sys *sys;
++	bool fake;
++	const char *fake_dump; //!< fake mode: write the last frame with content here at the restore (PPM)
++	uint8_t *fake_snap;    //!< fake mode: copy of the last shown frame whose eye centres were not black
++
++	int fd;        //!< the msm-kms card
++	int render_fd; //!< the msm render node (fault counter)
++	uint64_t faults_start;
++
++	uint32_t conn_id, crtc_id, plane_id;
++	struct drm_mode_modeinfo mode;
++	uint32_t p_plane[Q2KMS_PL_N];
++	uint32_t p_crtc_active, p_crtc_mode, p_conn_crtc;
++	uint64_t orig[Q2KMS_PL_N]; //!< the console's plane state
++
++	struct q2kms_fb fb[Q2KMS_NUM_FB];
++
++	bool master;
++	bool taken_over; //!< a commit that shows our buffer was made
++	bool restored;
++	int shown; //!< index of our buffer on the plane, -1 for the console's
++	uint64_t commits;
++
++	struct q2kms_areq restore_req; //!< the console's plane state, prebuilt at takeover
++	struct q2kms_areq disable_req; //!< plane, CRTC and connector off, prebuilt at takeover
++
++	//! Map the buffers writable too (the alignment overlay draws into them); set before q2kms_create_fbs.
++	bool map_rw;
++	//! Ask for a page-flip event on the takeover and every flip, and read its vblank timestamp.
++	bool events;
++	//! The last flip's vblank (CLOCK_MONOTONIC ns) and sequence, valid if have_vbl.
++	bool have_vbl;
++	int64_t vbl_ns;
++	uint64_t vbl_seq;
++	uint64_t events_read, events_missing;
++	//! Fake mode: the emulated vblank grid's origin.
++	int64_t fake_vbl0_ns;
++};
++
++/*!
++ * Initialise (no system calls). @p sys NULL = the real system calls.
++ */
++void
++q2kms_init(struct q2kms *k, const struct q2kms_sys *sys, bool fake);
++
++/*!
++ * Open and check the card and the render node; no display change. Prints why it refuses.
++ */
++enum q2kms_rc
++q2kms_probe(struct q2kms *k);
++
++/*!
++ * Create the dumb buffers and their framebuffers; no display change.
++ */
++enum q2kms_rc
++q2kms_create_fbs(struct q2kms *k);
++
++/*!
++ * Remove the framebuffers and free the dumb buffers (or memfds); no display change. Safe before the takeover only.
++ */
++void
++q2kms_destroy_fbs(struct q2kms *k);
++
++/*!
++ * Export buffer @p i as a dma-buf (read/write, close-on-exec). The caller owns the fd.
++ */
++enum q2kms_rc
++q2kms_export(struct q2kms *k, int i, int *out_fd);
++
++/*!
++ * Read @p n pixels (XRGB8888 values) at (column, row) positions of buffer @p i through its mapping.
++ */
++enum q2kms_rc
++q2kms_read_pixels(struct q2kms *k, int i, const uint32_t *cols, const uint32_t *rows, uint32_t *out, int n);
++
++/*!
++ * Become master, test and commit the plane swap that shows buffer @p i on the console's CRTC.
++ */
++enum q2kms_rc
++q2kms_takeover(struct q2kms *k, int i);
++
++/*!
++ * Show buffer @p i (blocking plane-only commit).
++ */
++enum q2kms_rc
++q2kms_flip(struct q2kms *k, int i);
++
++/*!
++ * Fill a rectangle of buffer @p i (clipped to the buffer) with an XRGB8888 value through its writable
++ * mapping. Returns Q2KMS_SETUP if the buffer is not mapped writable.
++ */
++enum q2kms_rc
++q2kms_fill_rect(struct q2kms *k, int i, int col, int row, int w, int h, uint32_t xrgb);
++
++/*!
++ * The active scan time of the mode in ns (vdisplay / vtotal of the frame period), 0 if unknown.
++ */
++int64_t
++q2kms_active_scan_ns(const struct q2kms *k);
++
++/*!
++ * Put the console's framebuffer back and check it; if that fails, disable the CRTC. Idempotent.
++ */
++enum q2kms_rc
++q2kms_restore(struct q2kms *k);
++
++/*!
++ * The prebuilt restore commit (then the prebuilt disable if it fails), for the watchdog. Returns the
++ * ioctl result of the last commit tried.
++ */
++int
++q2kms_emergency_restore(struct q2kms *k, const char **out_what);
++
++/*!
++ * Current GPU fault count from the render node (MSM_PARAM_FAULTS); 0 in fake mode.
++ */
++int
++q2kms_gpu_faults(struct q2kms *k, uint64_t *out);
++
++/*!
++ * Fake mode with a dump file only: keep a copy of buffer @p i if both eye centres have content (the frames
++ * after the session ended are black). No-op otherwise.
++ */
++void
++q2kms_fake_snapshot(struct q2kms *k, int i);
++
++/*!
++ * Remove framebuffers, free the dumb buffers, close the card and the render node.
++ */
++void
++q2kms_close(struct q2kms *k);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/compositor/main/comp_q2kms_pace.c b/src/xrt/compositor/main/comp_q2kms_pace.c
+new file mode 100644
+index 00000000..cfc42e51
+--- /dev/null
++++ b/src/xrt/compositor/main/comp_q2kms_pace.c
+@@ -0,0 +1,191 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Frame pacing of the q2kms target on the panel's vblanks, see comp_q2kms_pace.h.
++ * @ingroup comp_main
++ */
++
++#include "comp_q2kms_pace.h"
++
++#include <math.h>
++#include <string.h>
++
++void
++q2kms_pace_init(struct q2kms_pace *p, const struct q2kms_pace_cfg *cfg, int64_t now_ns)
++{
++	memset(p, 0, sizeof(*p));
++	p->cfg = *cfg;
++	if (p->cfg.divisor < 1) {
++		p->cfg.divisor = 1;
++	}
++	p->period_ns = cfg->period_ns;
++	p->margin_ns = cfg->margin_ns;
++	p->comp_ns = cfg->comp_init_ns;
++	p->grid0_ns = now_ns;
++}
++
++static int64_t
++ceil_div(int64_t a, int64_t b)
++{
++	if (a <= 0) {
++		return 0;
++	}
++	return (a + b - 1) / b;
++}
++
++void
++q2kms_pace_predict(struct q2kms_pace *p,
++                   int64_t now_ns,
++                   int64_t *out_frame_id,
++                   int64_t *out_wake_up_ns,
++                   int64_t *out_desired_present_ns,
++                   int64_t *out_present_slop_ns,
++                   int64_t *out_predicted_display_ns,
++                   int64_t *out_period_ns)
++{
++	const int64_t P = p->period_ns;
++	const int64_t N = p->cfg.divisor;
++	// Plan at most one frame slot ahead (less a guard). A longer plan aims past the next vblank on purpose: a
++	// skipped vblank that is never counted late, while the frame itself would have been ready in time. A frame
++	// that really is slower is late once and raises the margin instead.
++	int64_t need = p->comp_ns + p->margin_ns;
++	const int64_t need_max = N * P - P / 16;
++	if (need > need_max) {
++		need = need_max;
++	}
++	int64_t target;
++
++	int64_t wake;
++	if (p->have_vbl) {
++		// The first vblank, at least N after the last flip, that leaves the compositor its time.
++		int64_t k = ceil_div(now_ns + need - p->vbl_ns, P);
++		if (k < N) {
++			k = N;
++		}
++		target = p->vbl_ns + k * P;
++		if (k > N) {
++			p->planned_skips++;
++		}
++		wake = target - need;
++	} else {
++		int64_t k = ceil_div(now_ns + need - p->grid0_ns, P);
++		target = p->grid0_ns + k * P;
++		if (p->cur_desired_ns != 0) {
++			while (target < p->cur_desired_ns + N * P) {
++				target += P;
++			}
++		}
++		wake = target - need;
++	}
++
++	p->frame_id++;
++	p->frames++;
++	p->cur_desired_ns = target;
++	p->cur_display_ns = target + p->cfg.display_offset_ns;
++	p->cur_woke_ns = 0;
++	p->cur_ready_ns = 0;
++
++	*out_frame_id = p->frame_id;
++	*out_wake_up_ns = wake;
++	*out_desired_present_ns = target;
++	*out_present_slop_ns = P / 4;
++	*out_predicted_display_ns = p->cur_display_ns;
++	*out_period_ns = N * P;
++}
++
++void
++q2kms_pace_woke(struct q2kms_pace *p, int64_t frame_id, int64_t when_ns)
++{
++	if (frame_id == p->frame_id) {
++		p->cur_woke_ns = when_ns;
++	}
++}
++
++void
++q2kms_pace_ready(struct q2kms_pace *p, int64_t when_ns)
++{
++	p->cur_ready_ns = when_ns;
++	if (p->cur_woke_ns == 0 || when_ns < p->cur_woke_ns) {
++		return;
++	}
++	int64_t c = when_ns - p->cur_woke_ns;
++	p->window[p->win_i] = c;
++	p->win_i = (p->win_i + 1) % Q2KMS_PACE_WINDOW;
++	if (p->win_n < Q2KMS_PACE_WINDOW) {
++		p->win_n++;
++	}
++	// The third largest of the window (the largest once the window holds fewer than 8): one stray slow frame (a
++	// late wake-up, 12-44 ms on the device) does not move the plan for the next 32 frames; a frame that still
++	// misses is late once and raises the margin.
++	int64_t top[3] = {0, 0, 0};
++	for (int i = 0; i < p->win_n; i++) {
++		int64_t w = p->window[i];
++		if (w > top[0]) {
++			top[2] = top[1], top[1] = top[0], top[0] = w;
++		} else if (w > top[1]) {
++			top[2] = top[1], top[1] = w;
++		} else if (w > top[2]) {
++			top[2] = w;
++		}
++	}
++	int64_t mx = p->win_n >= 8 ? top[2] : top[0];
++	// Never plan for more than the frame period itself: then every frame is late anyway.
++	int64_t cap = p->cfg.divisor * p->period_ns;
++	p->comp_ns = mx < cap ? mx : cap;
++	if (c > p->comp_max_ns) {
++		p->comp_max_ns = c;
++	}
++}
++
++bool
++q2kms_pace_flipped(struct q2kms_pace *p, int64_t vbl_ns, uint64_t seq)
++{
++	const int64_t P = p->period_ns;
++	bool late = p->cur_desired_ns != 0 && vbl_ns > p->cur_desired_ns + P / 2;
++
++	p->flips++;
++	if (late) {
++		p->late++;
++		p->margin_ns += p->cfg.margin_step_ns;
++		if (p->margin_ns > p->cfg.margin_max_ns) {
++			p->margin_ns = p->cfg.margin_max_ns;
++		}
++	} else {
++		p->margin_ns -= p->cfg.margin_step_ns / 16;
++		if (p->margin_ns < p->cfg.margin_min_ns) {
++			p->margin_ns = p->cfg.margin_min_ns;
++		}
++		if (p->cur_desired_ns != 0) {
++			double err = fabs((double)(vbl_ns - p->cur_desired_ns)) / 1e6;
++			if (err > p->display_err_ms_max) {
++				p->display_err_ms_max = err;
++			}
++		}
++	}
++
++	if (!p->have_vbl) {
++		p->first_vbl_ns = vbl_ns;
++		p->first_seq = seq;
++	} else {
++		if (seq > p->vbl_seq) {
++			uint64_t gap = seq - p->vbl_seq;
++			if (gap > (uint64_t)p->cfg.divisor) {
++				p->skipped_vblanks += gap - (uint64_t)p->cfg.divisor;
++			}
++		}
++		// The period from the vblank counter, once it spans a second; within 2 % of the nominal.
++		if (seq > p->first_seq && seq - p->first_seq >= 120) {
++			int64_t est = (vbl_ns - p->first_vbl_ns) / (int64_t)(seq - p->first_seq);
++			int64_t lo = p->cfg.period_ns - p->cfg.period_ns / 50;
++			int64_t hi = p->cfg.period_ns + p->cfg.period_ns / 50;
++			if (est >= lo && est <= hi) {
++				p->period_ns = est;
++			}
++		}
++	}
++	p->have_vbl = true;
++	p->vbl_ns = vbl_ns;
++	p->vbl_seq = seq;
++	return late;
++}
+diff --git a/src/xrt/compositor/main/comp_q2kms_pace.h b/src/xrt/compositor/main/comp_q2kms_pace.h
+new file mode 100644
+index 00000000..6d281d4f
+--- /dev/null
++++ b/src/xrt/compositor/main/comp_q2kms_pace.h
+@@ -0,0 +1,107 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Frame pacing of the q2kms target on the panel's vblanks.
++ *
++ * Plain C (no Monado types) so a host test can drive it. The target tells it when the compositor woke up,
++ * when a frame was ready to be committed (rendered and copied), and the vblank timestamp at which each flip
++ * landed (from the page-flip event). From that it predicts, for the next frame, the vblank to aim for, when
++ * to wake up so the frame is ready before it (the measured compositor time plus a margin), and the display
++ * time (vblank + the panel's scan-to-light offset).
++ *
++ * Without vblank timestamps (no flip events) it paces on a fixed grid of the nominal period, as Monado's
++ * fake pacer does.
++ *
++ * @ingroup comp_main
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define Q2KMS_PACE_WINDOW 32
++
++struct q2kms_pace_cfg
++{
++	//! Nominal panel refresh period.
++	int64_t period_ns;
++	//! Present every this many vblanks (1..4).
++	int divisor;
++	//! From the flip's vblank timestamp to the time the frame is seen (the backlight flashes).
++	int64_t display_offset_ns;
++	//! Margin between "ready" and the vblank: start, bounds, step up on a late frame.
++	int64_t margin_ns, margin_min_ns, margin_max_ns, margin_step_ns;
++	//! First guess of the compositor time (wake-up to ready).
++	int64_t comp_init_ns;
++};
++
++struct q2kms_pace
++{
++	struct q2kms_pace_cfg cfg;
++
++	int64_t period_ns; //!< measured (from the vblank sequence), else nominal
++	int64_t margin_ns;
++	int64_t comp_ns; //!< the largest compositor time of the last window
++
++	bool have_vbl;
++	int64_t vbl_ns; //!< the last flip's vblank
++	uint64_t vbl_seq;
++	int64_t first_vbl_ns;
++	uint64_t first_seq;
++	int64_t grid0_ns; //!< no vblank yet: the fake grid's origin
++
++	int64_t window[Q2KMS_PACE_WINDOW];
++	int win_n, win_i;
++
++	// The frame in flight.
++	int64_t frame_id;
++	int64_t cur_desired_ns, cur_display_ns, cur_woke_ns, cur_ready_ns;
++
++	// Statistics since the start (the target prints them).
++	uint64_t frames, flips, late, skipped_vblanks;
++	//! Frames planned more than the divisor's vblanks after the last flip (a planned skip).
++	uint64_t planned_skips;
++	int64_t comp_max_ns;
++	double display_err_ms_max; //!< |actual vblank - desired| over the flips that were on time (should be ~0)
++};
++
++void
++q2kms_pace_init(struct q2kms_pace *p, const struct q2kms_pace_cfg *cfg, int64_t now_ns);
++
++/*!
++ * Prediction for the next frame.
++ */
++void
++q2kms_pace_predict(struct q2kms_pace *p,
++                   int64_t now_ns,
++                   int64_t *out_frame_id,
++                   int64_t *out_wake_up_ns,
++                   int64_t *out_desired_present_ns,
++                   int64_t *out_present_slop_ns,
++                   int64_t *out_predicted_display_ns,
++                   int64_t *out_period_ns);
++
++//! The compositor woke up for frame @p frame_id.
++void
++q2kms_pace_woke(struct q2kms_pace *p, int64_t frame_id, int64_t when_ns);
++
++//! The frame is rendered and copied: the commit is next.
++void
++q2kms_pace_ready(struct q2kms_pace *p, int64_t when_ns);
++
++/*!
++ * The flip landed at vblank @p vbl_ns (sequence @p seq). Returns true if it was later than desired (a late
++ * frame: the previous one stayed on the panel one or more extra refreshes).
++ */
++bool
++q2kms_pace_flipped(struct q2kms_pace *p, int64_t vbl_ns, uint64_t seq);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/compositor/main/comp_q2kms_trace.c b/src/xrt/compositor/main/comp_q2kms_trace.c
+new file mode 100644
+index 00000000..e88be7fd
+--- /dev/null
++++ b/src/xrt/compositor/main/comp_q2kms_trace.c
+@@ -0,0 +1,390 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Per-frame timeline of the q2kms target, see comp_q2kms_trace.h.
++ * @ingroup comp_main
++ */
++
++#include "comp_q2kms_trace.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++void
++q2kms_trace_init(struct q2kms_trace *tr)
++{
++	memset(tr, 0, sizeof(*tr));
++	for (int i = 0; i < Q2KMS_TRACE_FRAMES; i++) {
++		tr->f[i].frame_id = -1;
++	}
++}
++
++static struct q2kms_trace_frame *
++slot(struct q2kms_trace *tr, int64_t frame_id)
++{
++	if (frame_id < 0) {
++		return NULL;
++	}
++	struct q2kms_trace_frame *f = &tr->f[frame_id % Q2KMS_TRACE_FRAMES];
++	if (f->frame_id != frame_id) {
++		if (frame_id < f->frame_id) {
++			return NULL; // a stamp for a frame the ring already dropped
++		}
++		if (f->frame_id >= 0) {
++			tr->overwritten++;
++		}
++		memset(f, 0, sizeof(*f));
++		f->frame_id = frame_id;
++	}
++	if (frame_id > tr->last_id) {
++		tr->last_id = frame_id;
++	}
++	return f;
++}
++
++void
++q2kms_trace_mark(struct q2kms_trace *tr, int64_t frame_id, enum q2kms_tp tp, int64_t ns)
++{
++	struct q2kms_trace_frame *f = slot(tr, frame_id);
++	if (f != NULL && tp >= 0 && tp < Q2KMS_TP_COUNT) {
++		f->t[tp] = ns;
++	}
++}
++
++int64_t
++q2kms_trace_get(const struct q2kms_trace *tr, int64_t frame_id, enum q2kms_tp tp)
++{
++	if (frame_id < 0 || tp < 0 || tp >= Q2KMS_TP_COUNT) {
++		return 0;
++	}
++	const struct q2kms_trace_frame *f = &tr->f[frame_id % Q2KMS_TRACE_FRAMES];
++	return f->frame_id == frame_id ? f->t[tp] : 0;
++}
++
++void
++q2kms_trace_set_late(struct q2kms_trace *tr, int64_t frame_id, bool late)
++{
++	struct q2kms_trace_frame *f = slot(tr, frame_id);
++	if (f != NULL) {
++		f->late = late;
++	}
++}
++
++void
++q2kms_trace_set_imu(struct q2kms_trace *tr, int64_t frame_id, const struct q2kms_trace_imu *imu)
++{
++	struct q2kms_trace_frame *f = slot(tr, frame_id);
++	if (f != NULL && imu != NULL) {
++		f->imu = *imu;
++		f->has_imu = true;
++	}
++}
++
++/*
++ * The stages: from point a to point b of the same frame. A frame missing either point is left out of that stage.
++ */
++struct stage
++{
++	const char *name;
++	enum q2kms_tp a, b;
++};
++
++static const struct stage stages[] = {
++    {"wake_late", Q2KMS_TP_PLAN_WAKE, Q2KMS_TP_WOKE},     // the sleep overshoot
++    {"woke_begin", Q2KMS_TP_WOKE, Q2KMS_TP_BEGIN},        // layer transfer, begin_frame
++    {"begin_sub", Q2KMS_TP_BEGIN, Q2KMS_TP_SUB_BEGIN},    // CPU: waits + command recording
++    {"submit", Q2KMS_TP_SUB_BEGIN, Q2KMS_TP_SUB_END},     // the queue submit call
++    {"queue_wait", Q2KMS_TP_SUB_END, Q2KMS_TP_GPU_START}, // GPU busy with other work (the client)
++    {"render_gpu", Q2KMS_TP_GPU_START, Q2KMS_TP_GPU_END}, // the distortion pass on the GPU
++    {"sub_present", Q2KMS_TP_SUB_END, Q2KMS_TP_PRESENT},  // CPU between the render submit and the present
++    {"present_fence", Q2KMS_TP_PRESENT, Q2KMS_TP_FENCE},  // copy submitted to fence: render tail + copy
++    {"gpuend_fence", Q2KMS_TP_GPU_END, Q2KMS_TP_FENCE},   // the copy after the render pass
++    {"fence_flip", Q2KMS_TP_FENCE, Q2KMS_TP_FLIP},        // the blocking commit
++    {"ready", Q2KMS_TP_WOKE, Q2KMS_TP_FENCE},             // what the pacer measures
++    {"woke_vbl", Q2KMS_TP_WOKE, Q2KMS_TP_VBLANK},         // wake to the vblank it landed on
++    {"vbl_err", Q2KMS_TP_DESIRED, Q2KMS_TP_VBLANK},       // landed minus aimed
++    {"lead", Q2KMS_TP_PLAN_WAKE, Q2KMS_TP_DESIRED},       // how far ahead of its vblank the frame was planned
++    {"plan_ahead", Q2KMS_TP_PREDICT, Q2KMS_TP_DESIRED},   // from making the plan to the vblank it aims at
++    {"flip_done", Q2KMS_TP_FLIP, Q2KMS_TP_DONE},          // the renderer's tail after the flip (idle wait, stamps)
++};
++
++#define NSTAGES (int)(sizeof(stages) / sizeof(stages[0]))
++
++static int
++cmp_i64(const void *a, const void *b)
++{
++	int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
++	return (x > y) - (x < y);
++}
++
++static void
++dist_line(FILE *out, const char *prefix, const char *set, const char *name, int64_t *buf, int n)
++{
++	if (n == 0) {
++		fprintf(out, "%strace %s %s: n=0\n", prefix, set, name);
++		return;
++	}
++	qsort(buf, (size_t)n, sizeof(int64_t), cmp_i64);
++	double p50 = (double)buf[n / 2] / 1e6;
++	double p90 = (double)buf[(int)((int64_t)n * 90 / 100)] / 1e6;
++	double p99 = (double)buf[(int)((int64_t)n * 99 / 100)] / 1e6;
++	double mn = (double)buf[0] / 1e6, mx = (double)buf[n - 1] / 1e6;
++	fprintf(out, "%strace %s %s: n=%d min=%.2f p50=%.2f p90=%.2f p99=%.2f max=%.2f ms\n", prefix, set, name, n, mn,
++	        p50, p90, p99, mx);
++}
++
++static void
++stage_line(const struct q2kms_trace *tr, FILE *out, const char *prefix, const char *set, const struct stage *s,
++           int only_late, int64_t *buf)
++{
++	int n = 0;
++	for (int i = 0; i < Q2KMS_TRACE_FRAMES; i++) {
++		const struct q2kms_trace_frame *f = &tr->f[i];
++		if (f->frame_id < 0 || (only_late && !f->late)) {
++			continue;
++		}
++		int64_t ta = f->t[s->a], tb = f->t[s->b];
++		if (ta == 0 || tb == 0) {
++			continue;
++		}
++		buf[n++] = tb - ta;
++	}
++	dist_line(out, prefix, set, s->name, buf, n);
++}
++
++/*
++ * The IMU side of each frame.
++ */
++
++enum imu_value
++{
++	IMU_AGE,
++	IMU_HORIZON,
++	IMU_GAP,
++	IMU_DELIVER,
++	IMU_VALUES,
++};
++
++static const char *const imu_names[IMU_VALUES] = {"imu_age", "imu_horizon", "imu_gap", "imu_deliver"};
++
++static int64_t
++imu_value(const struct q2kms_trace_frame *f, enum imu_value v)
++{
++	switch (v) {
++	case IMU_AGE: return f->imu.age_ns;
++	case IMU_HORIZON: return f->imu.horizon_ns;
++	case IMU_GAP: return f->imu.gap_ns;
++	case IMU_DELIVER: return f->imu.deliver_ns;
++	default: return 0;
++	}
++}
++
++static void
++imu_line(const struct q2kms_trace *tr, FILE *out, const char *prefix, const char *set, enum imu_value v,
++         int only_late, int64_t *buf)
++{
++	int n = 0;
++	for (int i = 0; i < Q2KMS_TRACE_FRAMES; i++) {
++		const struct q2kms_trace_frame *f = &tr->f[i];
++		if (f->frame_id < 0 || !f->has_imu || (only_late && !f->late)) {
++			continue;
++		}
++		if ((v == IMU_GAP || v == IMU_DELIVER) && imu_value(f, v) == 0) {
++			continue; // unknown
++		}
++		buf[n++] = imu_value(f, v);
++	}
++	dist_line(out, prefix, set, imu_names[v], buf, n);
++}
++
++//! IMU events of a frame: bit 0 gap, bit 1 age, bit 2 a time step since the previous frame with an IMU pose.
++static int
++imu_events(const struct q2kms_trace_frame *f, const struct q2kms_trace_frame *prev)
++{
++	int e = 0;
++	if ((double)f->imu.gap_ns >= Q2KMS_TRACE_IMU_GAP_MS * 1e6) {
++		e |= 1;
++	}
++	if ((double)f->imu.age_ns >= Q2KMS_TRACE_IMU_AGE_MS * 1e6) {
++		e |= 2;
++	}
++	if (prev != NULL && f->imu.bumps > prev->imu.bumps) {
++		e |= 4;
++	}
++	return e;
++}
++
++struct imu_table
++{
++	int frames, late;               //!< frames with an IMU pose, and the missed ones among them
++	int ev[3], ev_late[3];          //!< per event kind: frames, missed frames
++	int any, any_late;              //!< any event
++	int quiet, quiet_late;          //!< no event
++};
++
++static void
++imu_table_fill(const struct q2kms_trace *tr, struct imu_table *t)
++{
++	memset(t, 0, sizeof(*t));
++	const struct q2kms_trace_frame *prev = NULL;
++	for (int64_t id = tr->last_id - Q2KMS_TRACE_FRAMES + 1; id <= tr->last_id; id++) {
++		if (id < 0) {
++			continue;
++		}
++		const struct q2kms_trace_frame *f = &tr->f[id % Q2KMS_TRACE_FRAMES];
++		if (f->frame_id != id || !f->has_imu) {
++			continue;
++		}
++		int e = imu_events(f, prev);
++		prev = f;
++		t->frames++;
++		t->late += f->late ? 1 : 0;
++		for (int k = 0; k < 3; k++) {
++			if (e & (1 << k)) {
++				t->ev[k]++;
++				t->ev_late[k] += f->late ? 1 : 0;
++			}
++		}
++		if (e != 0) {
++			t->any++;
++			t->any_late += f->late ? 1 : 0;
++		} else {
++			t->quiet++;
++			t->quiet_late += f->late ? 1 : 0;
++		}
++	}
++}
++
++static double
++pct(int a, int b)
++{
++	return b > 0 ? 100.0 * (double)a / (double)b : 0.0;
++}
++
++static void
++imu_report(const struct q2kms_trace *tr, FILE *out, const char *prefix, int64_t *buf, int late)
++{
++	struct imu_table t;
++	imu_table_fill(tr, &t);
++	fprintf(out, "%strace imu: frames with an IMU head pose=%d (missed %d)\n", prefix, t.frames, t.late);
++	if (t.frames == 0) {
++		return;
++	}
++	for (int v = 0; v < IMU_VALUES; v++) {
++		imu_line(tr, out, prefix, "all", (enum imu_value)v, 0, buf);
++	}
++	if (late > 0) {
++		for (int v = 0; v < IMU_VALUES; v++) {
++			imu_line(tr, out, prefix, "miss", (enum imu_value)v, 1, buf);
++		}
++	}
++	static const char *const kinds[3] = {"gap", "age", "time step"};
++	fprintf(out,
++	        "%strace imu vs miss: IMU event (gap>=%.0f ms, age>=%.0f ms or a time step) frames=%d missed=%d "
++	        "(%.1f %%); no event frames=%d missed=%d (%.1f %%); missed frames with an event %d of %d (%.1f %%)\n",
++	        prefix, Q2KMS_TRACE_IMU_GAP_MS, Q2KMS_TRACE_IMU_AGE_MS, t.any, t.any_late, pct(t.any_late, t.any),
++	        t.quiet, t.quiet_late, pct(t.quiet_late, t.quiet), t.any_late, t.late, pct(t.any_late, t.late));
++	for (int k = 0; k < 3; k++) {
++		fprintf(out, "%strace imu vs miss: %s frames=%d missed=%d (%.1f %%)\n", prefix, kinds[k], t.ev[k],
++		        t.ev_late[k], pct(t.ev_late[k], t.ev[k]));
++	}
++	uint64_t b0 = 0, b1 = 0;
++	bool have = false;
++	for (int64_t id = tr->last_id - Q2KMS_TRACE_FRAMES + 1; id <= tr->last_id; id++) {
++		if (id < 0) {
++			continue;
++		}
++		const struct q2kms_trace_frame *f = &tr->f[id % Q2KMS_TRACE_FRAMES];
++		if (f->frame_id != id || !f->has_imu) {
++			continue;
++		}
++		if (!have) {
++			b0 = f->imu.bumps;
++			have = true;
++		}
++		b1 = f->imu.bumps;
++	}
++	fprintf(out, "%strace imu: sample times moved forward by the reader during the trace=%llu\n", prefix,
++	        (unsigned long long)(b1 - b0));
++}
++
++void
++q2kms_trace_report(const struct q2kms_trace *tr, FILE *out, const char *prefix)
++{
++	int64_t *buf = malloc(sizeof(int64_t) * Q2KMS_TRACE_FRAMES);
++	if (buf == NULL) {
++		return;
++	}
++	int frames = 0, late = 0;
++	for (int i = 0; i < Q2KMS_TRACE_FRAMES; i++) {
++		if (tr->f[i].frame_id >= 0) {
++			frames++;
++			late += tr->f[i].late ? 1 : 0;
++		}
++	}
++	fprintf(out, "%strace: frames=%d miss=%d overwritten=%llu\n", prefix, frames, late,
++	        (unsigned long long)tr->overwritten);
++	for (int s = 0; s < NSTAGES; s++) {
++		stage_line(tr, out, prefix, "all", &stages[s], 0, buf);
++	}
++	if (late > 0) {
++		for (int s = 0; s < NSTAGES; s++) {
++			stage_line(tr, out, prefix, "miss", &stages[s], 1, buf);
++		}
++	}
++	// Across frames: a frame's vblank to the next frame's plan, and its renderer's end to that plan. The pacer
++	// aims a frame at a vblank by (plan - last vblank + its compositor time), so this gap is taken from every
++	// frame's budget.
++	for (int which = 0; which < 2; which++) {
++		int n = 0;
++		for (int64_t id = tr->last_id - Q2KMS_TRACE_FRAMES + 2; id <= tr->last_id; id++) {
++			if (id < 1) {
++				continue;
++			}
++			const struct q2kms_trace_frame *a = &tr->f[(id - 1) % Q2KMS_TRACE_FRAMES];
++			const struct q2kms_trace_frame *b = &tr->f[id % Q2KMS_TRACE_FRAMES];
++			int64_t ta = a->t[which == 0 ? Q2KMS_TP_VBLANK : Q2KMS_TP_DONE];
++			int64_t tb = b->t[Q2KMS_TP_PREDICT];
++			if (a->frame_id != id - 1 || b->frame_id != id || ta == 0 || tb == 0) {
++				continue;
++			}
++			buf[n++] = tb - ta;
++		}
++		dist_line(out, prefix, "all", which == 0 ? "vbl_plan" : "done_plan", buf, n);
++	}
++	imu_report(tr, out, prefix, buf, late);
++	free(buf);
++
++	// The first missed frames (late, or a vblank skipped before them), raw: each point in ms after the planned wake-up (- = missing).
++	int shown = 0;
++	for (int64_t id = tr->last_id - Q2KMS_TRACE_FRAMES + 1; id <= tr->last_id && shown < 12; id++) {
++		if (id < 0) {
++			continue;
++		}
++		const struct q2kms_trace_frame *f = &tr->f[id % Q2KMS_TRACE_FRAMES];
++		if (f->frame_id != id || !f->late || f->t[Q2KMS_TP_PLAN_WAKE] == 0) {
++			continue;
++		}
++		char line[512];
++		int o = snprintf(line, sizeof(line), "%strace miss frame %lld:", prefix, (long long)id);
++		static const char *names[Q2KMS_TP_COUNT] = {"plan", "woke", "begin", "subb", "sube", "gpus",
++		                                             "gpue", "pres", "fence", "flip", "vbl",  "want", "pred", "done"};
++		for (int p = 1; p < Q2KMS_TP_COUNT && o < (int)sizeof(line) - 24; p++) {
++			if (f->t[p] == 0) {
++				o += snprintf(line + o, sizeof(line) - (size_t)o, " %s=-", names[p]);
++			} else {
++				o += snprintf(line + o, sizeof(line) - (size_t)o, " %s=%.2f", names[p],
++				              (double)(f->t[p] - f->t[Q2KMS_TP_PLAN_WAKE]) / 1e6);
++			}
++		}
++		if (f->has_imu && o < (int)sizeof(line) - 80) {
++			o += snprintf(line + o, sizeof(line) - (size_t)o, " imu_age=%.2f hor=%.2f gap=%.2f dlv=%.2f",
++			              (double)f->imu.age_ns / 1e6, (double)f->imu.horizon_ns / 1e6,
++			              (double)f->imu.gap_ns / 1e6, (double)f->imu.deliver_ns / 1e6);
++		}
++		fprintf(out, "%s\n", line);
++		shown++;
++	}
++	fflush(out);
++}
+diff --git a/src/xrt/compositor/main/comp_q2kms_trace.h b/src/xrt/compositor/main/comp_q2kms_trace.h
+new file mode 100644
+index 00000000..64b69f19
+--- /dev/null
++++ b/src/xrt/compositor/main/comp_q2kms_trace.h
+@@ -0,0 +1,116 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Per-frame timeline of the q2kms target: where a frame's time goes from the planned wake-up to the flip.
++ *
++ * Plain C (no Monado types) so a host test can drive it. The target stamps each point of a frame (by frame id)
++ * into a ring; at the end it prints, per stage, the median / 90th / 99th percentile / max over the run, the same
++ * split over the missed frames only (late, or a vblank skipped before the flip), and the first missed frames' raw
++ * timelines.
++ *
++ * Per frame it also keeps the IMU state of the head pose the frame was warped with (from the driver, see
++ * util/u_pose_probe.h): the newest sample's age when the pose was asked for, the prediction horizon (asked-for time
++ * minus the sample's time), the gap between the newest two samples, how long ago the reader last delivered, and
++ * whether the reader had to move a sample time forward since the previous frame. At the end: their distributions
++ * over all frames and over the missed frames, and a table of missed frames against IMU events (a gap of at least
++ * Q2KMS_TRACE_IMU_GAP_MS, an age of at least Q2KMS_TRACE_IMU_AGE_MS, or a time step), so a run says whether late
++ * frames and IMU stalls coincide.
++ *
++ * @ingroup comp_main
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define Q2KMS_TRACE_FRAMES 8192
++//! An IMU gap (newest two samples) of at least this counts as an IMU event; nominal spacing is about 1 ms.
++#define Q2KMS_TRACE_IMU_GAP_MS 3.0
++//! A newest-sample age at the pose query of at least this counts as an IMU event.
++#define Q2KMS_TRACE_IMU_AGE_MS 5.0
++
++enum q2kms_tp
++{
++	Q2KMS_TP_PLAN_WAKE, //!< the wake-up the pacer asked for
++	Q2KMS_TP_WOKE,      //!< the compositor thread woke up
++	Q2KMS_TP_BEGIN,     //!< the renderer began the frame
++	Q2KMS_TP_SUB_BEGIN, //!< the render submit began (CPU)
++	Q2KMS_TP_SUB_END,   //!< the render submit returned
++	Q2KMS_TP_GPU_START, //!< the render pass started on the GPU (calibrated timestamp)
++	Q2KMS_TP_GPU_END,   //!< the render pass ended on the GPU
++	Q2KMS_TP_PRESENT,   //!< the target's present was called (the copy is recorded and submitted)
++	Q2KMS_TP_FENCE,     //!< the copy's fence signalled: the frame is ready to commit
++	Q2KMS_TP_FLIP,      //!< the commit returned (the flip landed)
++	Q2KMS_TP_VBLANK,    //!< the vblank the flip landed on
++	Q2KMS_TP_DESIRED,   //!< the vblank the pacer aimed for
++	Q2KMS_TP_PREDICT,   //!< when the pacer made the plan (the compositor thread asked for the next frame)
++	Q2KMS_TP_DONE,      //!< the renderer finished the frame after its flip (its idle wait and timestamp reads)
++	Q2KMS_TP_COUNT,
++};
++
++//! The IMU state of a frame's head pose (all ns; from the driver's pose probe).
++struct q2kms_trace_imu
++{
++	int64_t age_ns;     //!< pose query time minus the newest sample's time
++	int64_t horizon_ns; //!< asked-for (display) time minus the newest sample's time
++	int64_t gap_ns;     //!< newest sample minus the one before it (0: unknown)
++	int64_t deliver_ns; //!< pose query time minus the reader's last delivery (0: unknown)
++	uint64_t bumps;     //!< the reader's running count of sample times moved forward
++	// The pose (see util/u_pose_probe.h): absolute times, so a script can rebuild the head's path from the fusion
++	// states of later frames and compare each frame's pose with it.
++	int src;            //!< 0 not recorded, 1 the IMU fusion, 2 the SLAM tracker
++	int64_t at_ns;      //!< the asked-for (display) time (CLOCK_MONOTONIC)
++	int64_t sample_ns;  //!< the newest sample's time (CLOCK_MONOTONIC)
++	int64_t span_ns;    //!< the fusion's extrapolation after its limits (-1: the pose is not the fusion's)
++	float orient[4];    //!< the orientation returned (x, y, z, w)
++	float fused[4];     //!< the fusion's orientation at sample_ns (x, y, z, w)
++	float fused_w[3];   //!< the fusion's angular velocity at sample_ns (rad/s)
++};
++
++struct q2kms_trace_frame
++{
++	int64_t frame_id;
++	int64_t t[Q2KMS_TP_COUNT];
++	bool late; //!< missed: late, or a vblank skipped before it
++	bool has_imu;
++	struct q2kms_trace_imu imu;
++};
++
++struct q2kms_trace
++{
++	struct q2kms_trace_frame f[Q2KMS_TRACE_FRAMES];
++	int64_t last_id;
++	uint64_t overwritten;
++};
++
++void
++q2kms_trace_init(struct q2kms_trace *tr);
++
++//! Stamp point @p tp of frame @p frame_id (a new id takes the oldest slot of the ring).
++void
++q2kms_trace_mark(struct q2kms_trace *tr, int64_t frame_id, enum q2kms_tp tp, int64_t ns);
++
++void
++q2kms_trace_set_late(struct q2kms_trace *tr, int64_t frame_id, bool late);
++//! Point @p tp of frame @p frame_id, 0 when it was not stamped or the frame is no longer in the ring.
++int64_t
++q2kms_trace_get(const struct q2kms_trace *tr, int64_t frame_id, enum q2kms_tp tp);
++
++//! The IMU state of the head pose frame @p frame_id was warped with.
++void
++q2kms_trace_set_imu(struct q2kms_trace *tr, int64_t frame_id, const struct q2kms_trace_imu *imu);
++
++//! Print the stage breakdown; every line starts with @p prefix.
++void
++q2kms_trace_report(const struct q2kms_trace *tr, FILE *out, const char *prefix);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/compositor/main/comp_renderer.c b/src/xrt/compositor/main/comp_renderer.c
+index 14456782..a3aa0fac 100644
+--- a/src/xrt/compositor/main/comp_renderer.c
++++ b/src/xrt/compositor/main/comp_renderer.c
+@@ -170,8 +170,83 @@ struct comp_renderer
+ 	bool shared_present_semaphore_wait_once;
+ 
+ 	//! @}
++
++	/*!
++	 * Per-second GPU time of the compositor's own command buffer by path (graphics only, raw
++	 * timestamps): the "oqvr-kms: comp:" line.
++	 */
++	struct
++	{
++		int64_t sec_start_ns;
++		uint32_t sec_index;
++		uint32_t frames[3]; // fast, squash, empty (no layer: nothing submitted or composited)
++		uint64_t layers_sum;
++		uint32_t n;
++		double gpu_ms_sum, gpu_ms_max;
++		double squash_ms_sum, squash_ms_max;
++		double dist_ms_sum, dist_ms_max;
++	} pass_stats;
++};
++
++enum comp_renderer_path
++{
++	COMP_RENDERER_PATH_FAST = 0,
++	COMP_RENDERER_PATH_SQUASH = 1,
++	//! No client layer this frame (no session visible, or the client sent none): the compositor's black frame.
++	COMP_RENDERER_PATH_EMPTY = 2,
+ };
+ 
++/*!
++ * Adds the last frame's pass times to the per-second statistics and prints the line once a second:
++ * frames per path, layers per frame, and the GPU time of the compositor's command buffer split into
++ * layer squashing (0 on the fast path) and distortion. A frame without any layer is counted as
++ * "empty", not as a fast-path frame: a run whose sessions are not visible (the wearer absent) reads empty=all.
++ */
++static void
++renderer_pass_stats(struct comp_renderer *r, enum comp_renderer_path path, uint32_t layer_count)
++{
++	int64_t now_ns = os_monotonic_get_ns();
++	if (r->pass_stats.sec_start_ns == 0) {
++		r->pass_stats.sec_start_ns = now_ns;
++	}
++
++	r->pass_stats.frames[path]++;
++	r->pass_stats.layers_sum += layer_count;
++
++	uint64_t total_ns = 0, squash_ns = 0, dist_ns = 0;
++	if (render_resources_get_pass_durations(&r->c->nr, &total_ns, &squash_ns, &dist_ns)) {
++		double gpu_ms = (double)total_ns / 1e6;
++		double squash_ms = (double)squash_ns / 1e6;
++		double dist_ms = (double)dist_ns / 1e6;
++		r->pass_stats.n++;
++		r->pass_stats.gpu_ms_sum += gpu_ms;
++		r->pass_stats.squash_ms_sum += squash_ms;
++		r->pass_stats.dist_ms_sum += dist_ms;
++		r->pass_stats.gpu_ms_max = fmax(r->pass_stats.gpu_ms_max, gpu_ms);
++		r->pass_stats.squash_ms_max = fmax(r->pass_stats.squash_ms_max, squash_ms);
++		r->pass_stats.dist_ms_max = fmax(r->pass_stats.dist_ms_max, dist_ms);
++	}
++
++	if (now_ns - r->pass_stats.sec_start_ns < 1000000000LL) {
++		return;
++	}
++
++	uint32_t frames = r->pass_stats.frames[0] + r->pass_stats.frames[1] + r->pass_stats.frames[2];
++	double n = r->pass_stats.n > 0 ? (double)r->pass_stats.n : 1.0;
++	printf("oqvr-kms: comp: t=%u frames=%u fast=%u squash=%u layers_avg=%.2f gpu_ms_avg=%.2f max=%.2f "
++	       "squash_ms_avg=%.2f max=%.2f dist_ms_avg=%.2f max=%.2f timed=%u empty=%u\n",
++	       r->pass_stats.sec_index, frames, r->pass_stats.frames[0], r->pass_stats.frames[1],
++	       frames > 0 ? (double)r->pass_stats.layers_sum / (double)frames : 0.0, r->pass_stats.gpu_ms_sum / n,
++	       r->pass_stats.gpu_ms_max, r->pass_stats.squash_ms_sum / n, r->pass_stats.squash_ms_max,
++	       r->pass_stats.dist_ms_sum / n, r->pass_stats.dist_ms_max, r->pass_stats.n, r->pass_stats.frames[2]);
++	fflush(stdout);
++
++	uint32_t sec_index = r->pass_stats.sec_index + 1;
++	U_ZERO(&r->pass_stats);
++	r->pass_stats.sec_index = sec_index;
++	r->pass_stats.sec_start_ns = now_ns;
++}
++
+ 
+ /*
+  *
+@@ -1249,10 +1324,23 @@ comp_renderer_draw(struct comp_renderer *r)
+ 		 */
+ 
+ 		uint64_t gpu_start_ns, gpu_end_ns;
+-		if (render_resources_get_timestamps(&c->nr, &gpu_start_ns, &gpu_end_ns)) {
++		if (ct->info_gpu_ticks != NULL) {
++			// The target places the device's ticks in time itself.
++			if (render_resources_get_timestamp_ticks(&c->nr, &gpu_start_ns, &gpu_end_ns)) {
++				comp_target_info_gpu_ticks(ct, frame_id, gpu_start_ns, gpu_end_ns, os_monotonic_get_ns());
++			}
++		} else if (render_resources_get_timestamps(&c->nr, &gpu_start_ns, &gpu_end_ns)) {
+ 			uint64_t now_ns = os_monotonic_get_ns();
+ 			comp_target_info_gpu(ct, frame_id, gpu_start_ns, gpu_end_ns, now_ns);
+ 		}
++
++		if (!use_compute) {
++			uint32_t layer_count = c->base.layer_accum.layer_count;
++			enum comp_renderer_path path = layer_count == 0 ? COMP_RENDERER_PATH_EMPTY
++			                               : fast_path      ? COMP_RENDERER_PATH_FAST
++			                                                : COMP_RENDERER_PATH_SQUASH;
++			renderer_pass_stats(r, path, layer_count);
++		}
+ 	}
+ 
+ 
+diff --git a/src/xrt/compositor/main/comp_target.h b/src/xrt/compositor/main/comp_target.h
+index c5f9d763..e24c12b6 100644
+--- a/src/xrt/compositor/main/comp_target.h
++++ b/src/xrt/compositor/main/comp_target.h
+@@ -337,6 +337,23 @@ struct comp_target
+ 	void (*info_gpu)(
+ 	    struct comp_target *ct, int64_t frame_id, int64_t gpu_start_ns, int64_t gpu_end_ns, int64_t when_ns);
+ 
++	/*!
++	 * Optional (NULL: not used). The GPU timestamps of the frame's render work in the device's own ticks
++	 * (VkPhysicalDeviceLimits::timestampPeriod ns each), for a target that places them in time itself; when set,
++	 * the renderer calls this instead of @ref info_gpu, also where the device has no calibrated timestamps.
++	 *
++	 * @param[in] ct              The compositor target.
++	 * @param[in] frame_id        The frame ID to record for.
++	 * @param[in] gpu_start_ticks When the GPU work started, in device ticks.
++	 * @param[in] gpu_end_ticks   When the GPU work stopped, in device ticks.
++	 * @param[in] when_ns         When the information was collected (@ref os_monotonic_get_ns).
++	 */
++	void (*info_gpu_ticks)(struct comp_target *ct,
++	                       int64_t frame_id,
++	                       uint64_t gpu_start_ticks,
++	                       uint64_t gpu_end_ticks,
++	                       int64_t when_ns);
++
+ 	/*
+ 	 *
+ 	 * Misc functions.
+@@ -692,6 +709,21 @@ comp_target_info_gpu(
+ 	ct->info_gpu(ct, frame_id, gpu_start_ns, gpu_end_ns, when_ns);
+ }
+ 
++/*!
++ * @copydoc comp_target::info_gpu_ticks
++ *
++ * @public @memberof comp_target
++ * @ingroup comp_main
++ */
++static inline void
++comp_target_info_gpu_ticks(
++    struct comp_target *ct, int64_t frame_id, uint64_t gpu_start_ticks, uint64_t gpu_end_ticks, int64_t when_ns)
++{
++	COMP_TRACE_MARKER();
++
++	ct->info_gpu_ticks(ct, frame_id, gpu_start_ticks, gpu_end_ticks, when_ns);
++}
++
+ /*!
+  * @copydoc comp_target::set_title
+  *
+diff --git a/src/xrt/compositor/main/comp_window.h b/src/xrt/compositor/main/comp_window.h
+index eb41c3c3..6ea41957 100644
+--- a/src/xrt/compositor/main/comp_window.h
++++ b/src/xrt/compositor/main/comp_window.h
+@@ -34,6 +34,24 @@ extern "C" {
+  */
+ extern const struct comp_target_factory comp_target_factory_debug_image;
+ 
++#if defined(XRT_OS_LINUX) && !defined(XRT_OS_ANDROID)
++/*!
++ * Quest 2 panel target (msm-kms dumb buffers written by the GPU), selected with OQVR_KMS_ENABLE=1.
++ *
++ * @ingroup comp_main
++ */
++extern const struct comp_target_factory comp_target_factory_q2kms;
++
++/*!
++ * Tell a q2kms target whether the native session runs: its watchdog counts a stall (no present) only while one
++ * does. @p ct must be a q2kms target (its name is "q2kms").
++ *
++ * @ingroup comp_main
++ */
++void
++comp_target_q2kms_session(struct comp_target *ct, bool running);
++#endif
++
+ #ifdef VK_USE_PLATFORM_XCB_KHR
+ 
+ /*!
+diff --git a/src/xrt/compositor/main/comp_window_q2kms.c b/src/xrt/compositor/main/comp_window_q2kms.c
+new file mode 100644
+index 00000000..1a981fe2
+--- /dev/null
++++ b/src/xrt/compositor/main/comp_window_q2kms.c
+@@ -0,0 +1,1439 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Compositor target for the Quest 2 panel: display-allocated KMS buffers written by the GPU.
++ *
++ * With msm's separate_gpu_kms the display (msm-kms card) and the GPU (msm render node) are two DRM
++ * devices. This target keeps the buffer direction the display already uses: the display allocates two
++ * linear dumb buffers, exports them as dma-bufs, and the GPU (Vulkan) imports them as transfer-target
++ * buffers. Monado's renderer draws into two GPU-owned images; at present the target copies the image into
++ * the back display buffer on the GPU, waits for the fence (explicit synchronisation, at most 2 s), and
++ * flips the plane with a blocking plane-only commit. No GPU-allocated memory is ever given to the display.
++ *
++ * Pacing: every commit asks for a page-flip event; its vblank timestamp tells the pacer
++ * (comp_q2kms_pace.h) which vblank the frame landed on, so the next frame aims at a real vblank with the
++ * measured compositor time plus a margin, and Monado predicts the head pose for that vblank plus the
++ * panel's scan-to-light offset. A frame that is not ready in time lands one vblank later: the panel shows
++ * the previous frame once more (counted as "late"), and the margin grows.
++ *
++ * The first present takes over the console's CRTC (plane-only, no modeset); the console's framebuffer is
++ * put back when the target is destroyed and on every error path. A watchdog thread puts it back and ends the
++ * process when the compositor is no longer alive: a present that has not finished after 3 s, or no present
++ * for OQVR_KMS_STALL_MS while a session runs (the compositor's own begin and end of session tell the target;
++ * between sessions nothing is presented and nothing is counted). There is no time limit unless one is asked
++ * for. If the process dies (any signal, including SIGKILL), its last close of the card makes the kernel put
++ * the console back (drm_release -> drm_lastclose -> drm_client_dev_restore with fbdev emulation).
++ *
++ * Environment:
++ *   OQVR_KMS_ENABLE=1   select this target
++ *   OQVR_KMS_MAX_SECONDS=N      a time limit from the takeover for tests (default 0 = none; else 5..86400): the
++ *                            watchdog restores and exits when it passes
++ *   OQVR_KMS_STALL_MS=N         liveness: no present for this long while a session runs = stalled (default 5000,
++ *                            1000..60000): the watchdog restores and exits
++ *   OQVR_KMS_FAKE=1             test mode without a card: memfd buffers, commits recorded only
++ *   OQVR_KMS_FAKE_DUMP=path     test mode: write the last frame with content as PPM at the restore
++ *   OQVR_KMS_DISPLAY_OFFSET_MS  vblank to "seen" (default: 3/4 of the mode's active scan, the midpoint between
++ *                            the two halves' backlight flashes)
++ *   OQVR_KMS_ALIGN=1               draw the driver's alignment marks (util/u_panel_marks.h) into every frame
++ *   OQVR_SCHED_RT=1|0             real-time priority and CPU of the compositor thread and the watchdog
++ *                            (util/u_rt_sched.h; default 1); 0 = normal scheduling on all CPUs
++ *
++ * Output: "oqvr-kms: ..." lines on stdout. If it has to stop the process it prints "exit: <n> (...)" and
++ * exits with one of the result codes of comp_q2kms_drm.h.
++ *
++ * @ingroup comp_main
++ */
++
++#include "xrt/xrt_compiler.h"
++
++#include "os/os_time.h"
++
++#include "util/u_debug.h"
++#include "util/u_misc.h"
++#include "util/u_panel_marks.h"
++#include "util/u_pose_probe.h"
++#include "util/u_rt_sched.h"
++
++#include "vk/vk_cmd.h"
++#include "vk/vk_helpers.h"
++
++#include "main/comp_window.h"
++#include "main/comp_q2kms_drm.h"
++#include "main/comp_q2kms_pace.h"
++#include "main/comp_q2kms_trace.h"
++
++#include <errno.h>
++#include <math.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++
++
++DEBUG_GET_ONCE_BOOL_OPTION(q2kms_enable, "OQVR_KMS_ENABLE", false)
++DEBUG_GET_ONCE_BOOL_OPTION(q2kms_fake, "OQVR_KMS_FAKE", false)
++DEBUG_GET_ONCE_OPTION(q2kms_fake_dump, "OQVR_KMS_FAKE_DUMP", NULL)
++DEBUG_GET_ONCE_NUM_OPTION(q2kms_max_seconds, "OQVR_KMS_MAX_SECONDS", 0)
++DEBUG_GET_ONCE_NUM_OPTION(q2kms_stall_ms, "OQVR_KMS_STALL_MS", 5000)
++DEBUG_GET_ONCE_FLOAT_OPTION(q2kms_display_offset_ms, "OQVR_KMS_DISPLAY_OFFSET_MS", -1.0f)
++DEBUG_GET_ONCE_BOOL_OPTION(q2_align, "OQVR_KMS_ALIGN", false)
++
++//! Frames of the GPU clock fit (the release's end tick against the fence's return): the smallest offset wins.
++#define Q2KMS_CLOCK_WINDOW 64
++
++#define Q2_PANEL_PERIOD_NS (1000000000LL / Q2KMS_MODE_HZ)
++#define FENCE_TIMEOUT_NS 2000000000ULL
++#define PRESENT_STUCK_NS 3000000000LL
++#define WATCHDOG_TICK_US 50000
++
++#define SAY(...)                                                                                                       \
++	do {                                                                                                           \
++		printf("oqvr-kms: " __VA_ARGS__);                                                                      \
++		fflush(stdout);                                                                                        \
++	} while (0)
++
++struct q2kms_target
++{
++	struct comp_target base;
++
++	struct q2kms kms;
++
++	struct q2kms_pace pace;
++	//! Per-frame timeline, printed at the end (large: the target is heap-allocated).
++	struct q2kms_trace trace;
++	int64_t frame_interval_ns;
++	int divisor;
++	bool align;
++	struct u_panel_mark marks[U_PANEL_MARKS_MAX];
++	int mark_count;
++
++	bool has_init_vulkan;
++	bool created;
++	VkFormat format;
++
++	struct comp_target_image images[Q2KMS_NUM_FB];
++	VkDeviceMemory image_mem[Q2KMS_NUM_FB];
++	VkBuffer buf[Q2KMS_NUM_FB];
++	VkDeviceMemory buf_mem[Q2KMS_NUM_FB];
++	bool released[Q2KMS_NUM_FB];
++
++	VkCommandPool pool;
++	VkCommandBuffer cmd;
++	VkFence fence;
++	VkQueryPool qpool;
++	uint32_t qfam;
++
++	int next;
++	int acquired;
++
++	// Run state.
++	int64_t takeover_ns;
++	//! The time limit (OQVR_KMS_MAX_SECONDS), 0 = none.
++	int64_t deadline_ns;
++	_Atomic int64_t present_since_ns;
++	//! Liveness: the end of the last present (or the start of the session), and whether a session runs.
++	_Atomic int64_t last_present_ns;
++	_Atomic int session_running;
++	int64_t stall_ns;
++	_Atomic int dying;
++	pthread_t watchdog;
++	bool watchdog_running;
++	_Atomic int watchdog_stop;
++
++	// Statistics.
++	uint64_t presents, flips;
++	double fence_ms_max, flip_ms_max, copy_gpu_ms_max, render_gpu_ms_max, ready_ms_max, wake_late_ms_max;
++	uint64_t sec_presents, sec_late, late_total;
++	double sec_fence_ms_max, sec_flip_ms_max, sec_copy_gpu_ms_max, sec_render_gpu_ms_max, sec_ready_ms_max;
++	double sec_render_gpu_ms_sum;
++	uint64_t sec_render_gpu_n;
++	int64_t sec_start_ns;
++	int sec_index;
++	uint64_t faults_last;
++	//! Histogram of the compositor time (wake-up to ready), ms: <4, <6, <8.3, <12.5, <16.7, >=16.7.
++	uint64_t hist[6];
++	//! The frame with the longest fence wait: when (s after the takeover) and its parts.
++	double worst_t_s, worst_fence_ms, worst_submit_ms, worst_copy_gpu_ms, worst_wake_late_ms, worst_render_gpu_ms;
++	// The frame in flight.
++	int64_t cur_wake_plan_ns, cur_woke_ns;
++	//! The frame allocate_frame predicted, handed back by calc_frame_pacing.
++	struct
++	{
++		int64_t frame_id, wake_up_time_ns, desired_present_time_ns, present_slop_ns, predicted_display_time_ns;
++	} planned;
++	double last_render_gpu_ms;
++	/*!
++	 * The GPU's ticks placed in CLOCK_MONOTONIC without calibrated timestamps: each frame the release command
++	 * buffer's last timestamp (query 2) is set against the time the fence wait returned, which is never earlier;
++	 * the smallest difference over the window is the offset (off by the fence's wake-up latency, tens of us).
++	 */
++	struct
++	{
++		int64_t off_ns[Q2KMS_CLOCK_WINDOW];
++		int n, i;
++		int64_t best_ns;
++	} clk;
++	//! Per second: the wait of the compositor's render job between its submit and its start on the GPU.
++	double sec_qwait_ms_sum, sec_qwait_ms_max;
++	uint64_t sec_qwait_n;
++	//! Per second: the renderer's tail after the flip (its idle wait and timestamp reads).
++	double sec_tail_ms_max;
++	double qwait_ms_max, tail_ms_max;
++	//! The compositor thread's scheduling has been set (on its first frame).
++	bool sched_done;
++	uint64_t imu_frames;
++};
++
++
++static inline struct q2kms_target *
++q2kms_target(struct comp_target *ct)
++{
++	return (struct q2kms_target *)ct;
++}
++
++static double
++ms_since(int64_t t0)
++{
++	return (double)(os_monotonic_get_ns() - t0) / 1e6;
++}
++
++
++/*
++ *
++ * Stopping the process with the display put back.
++ *
++ */
++
++static void
++stop_watchdog(struct q2kms_target *t)
++{
++	if (!t->watchdog_running) {
++		return;
++	}
++	atomic_store(&t->watchdog_stop, 1);
++	pthread_join(t->watchdog, NULL);
++	t->watchdog_running = false;
++}
++
++static const char *
++exit_name(int code)
++{
++	switch (code) {
++	case Q2KMS_REFUSED: return "refused";
++	case Q2KMS_SETUP: return "setup error";
++	case Q2KMS_COMMIT: return "takeover failed";
++	case Q2KMS_RUN: return "run error";
++	case Q2KMS_WATCHDOG: return "watchdog";
++	case Q2KMS_RESTORE: return "restore failed";
++	case Q2KMS_GPU: return "gpu error";
++	default: return "error";
++	}
++}
++
++//! Called from the compositor thread: restore (normal path, with readback) and exit.
++static void __attribute__((noreturn))
++fatal(struct q2kms_target *t, int code, const char *why)
++{
++	if (atomic_exchange(&t->dying, 1)) {
++		// The watchdog is already on it.
++		for (;;) {
++			pause();
++		}
++	}
++	SAY("stop: %s\n", why);
++	stop_watchdog(t);
++	if (q2kms_restore(&t->kms) != Q2KMS_OK) {
++		code = Q2KMS_RESTORE;
++	}
++	printf("exit: %d (%s)\n", code, exit_name(code));
++	fflush(stdout);
++	_exit(code);
++}
++
++static void *
++watchdog_thread(void *arg)
++{
++	struct q2kms_target *t = arg;
++
++	// Its own scheduling, not the compositor thread's it was created from (util/u_rt_sched.h).
++	char msg[200];
++	u_rt_sched_apply(U_RT_WATCHDOG, msg, sizeof(msg));
++	SAY("%s\n", msg);
++
++	while (!atomic_load(&t->watchdog_stop)) {
++		usleep(WATCHDOG_TICK_US);
++
++		int64_t now = os_monotonic_get_ns();
++		int64_t since = atomic_load(&t->present_since_ns);
++		int64_t last = atomic_load(&t->last_present_ns);
++		const char *why = NULL;
++		char buf[96];
++		if (since != 0 && now - since > PRESENT_STUCK_NS) {
++			why = "a present did not finish within 3 s";
++		} else if (since == 0 && atomic_load(&t->session_running) && last != 0 && now - last > t->stall_ns) {
++			snprintf(buf, sizeof(buf), "no present for %.1f s while a session runs (the compositor stalled)",
++			         (double)(now - last) / 1e9);
++			why = buf;
++		} else if (t->deadline_ns != 0 && now > t->deadline_ns) {
++			why = "the time limit (OQVR_KMS_MAX_SECONDS) passed";
++		}
++		if (why == NULL) {
++			continue;
++		}
++		if (atomic_exchange(&t->dying, 1)) {
++			return NULL;
++		}
++		const char *what = NULL;
++		int rc = q2kms_emergency_restore(&t->kms, &what);
++		SAY("watchdog: %s\n", why);
++		SAY("emergency %s committed rc=%d\n", what, rc);
++		int code = rc == 0 ? Q2KMS_WATCHDOG : Q2KMS_RESTORE;
++		printf("exit: %d (%s)\n", code, exit_name(code));
++		fflush(stdout);
++		_exit(code);
++	}
++	return NULL;
++}
++
++
++/*
++ *
++ * Vulkan helpers.
++ *
++ */
++
++static bool
++import_buffer(struct q2kms_target *t, int i, int fd)
++{
++	struct vk_bundle *vk = &t->base.c->base.vk;
++	const struct q2kms_fb *f = &t->kms.fb[i];
++	VkResult ret;
++
++	PFN_vkGetMemoryFdPropertiesKHR get_fd_props =
++	    (PFN_vkGetMemoryFdPropertiesKHR)vk->vkGetDeviceProcAddr(vk->device, "vkGetMemoryFdPropertiesKHR");
++	if (get_fd_props == NULL) {
++		SAY("error: vkGetMemoryFdPropertiesKHR missing\n");
++		close(fd);
++		return false;
++	}
++
++	VkExternalMemoryBufferCreateInfo ebi = {
++	    .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
++	    .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++	};
++	VkBufferCreateInfo bci = {
++	    .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++	    .pNext = &ebi,
++	    .size = (VkDeviceSize)f->pitch * Q2KMS_MODE_H,
++	    .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++	    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++	};
++	off_t real = lseek(fd, 0, SEEK_END);
++	if (real < 0 || (uint64_t)real < bci.size) {
++		SAY("error: import %d: dma-buf size %lld < %llu\n", i, (long long)real,
++		    (unsigned long long)bci.size);
++		close(fd);
++		return false;
++	}
++
++	ret = vk->vkCreateBuffer(vk->device, &bci, NULL, &t->buf[i]);
++	if (ret != VK_SUCCESS) {
++		SAY("error: import %d: vkCreateBuffer: %s\n", i, vk_str_result(ret));
++		close(fd);
++		return false;
++	}
++	VkMemoryRequirements req;
++	vk->vkGetBufferMemoryRequirements(vk->device, t->buf[i], &req);
++	VkMemoryFdPropertiesKHR fp = {.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
++	ret = get_fd_props(vk->device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fp);
++	if (ret != VK_SUCCESS) {
++		SAY("error: import %d: vkGetMemoryFdPropertiesKHR: %s\n", i, vk_str_result(ret));
++		close(fd);
++		return false;
++	}
++	uint32_t bits = req.memoryTypeBits & fp.memoryTypeBits;
++	if (bits == 0 || req.size > (uint64_t)real) {
++		SAY("error: import %d: no memory type (buffer 0x%x, dma-buf 0x%x) or size %llu > %lld\n", i,
++		    req.memoryTypeBits, fp.memoryTypeBits, (unsigned long long)req.size, (long long)real);
++		close(fd);
++		return false;
++	}
++	uint32_t mt = 0;
++	while (!(bits & (1u << mt))) {
++		mt++;
++	}
++	VkMemoryDedicatedAllocateInfo ded = {
++	    .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++	    .buffer = t->buf[i],
++	};
++	VkImportMemoryFdInfoKHR imp = {
++	    .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
++	    .pNext = &ded,
++	    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++	    .fd = fd,
++	};
++	VkMemoryAllocateInfo mai = {
++	    .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++	    .pNext = &imp,
++	    .allocationSize = req.size,
++	    .memoryTypeIndex = mt,
++	};
++	ret = vk->vkAllocateMemory(vk->device, &mai, NULL, &t->buf_mem[i]);
++	if (ret != VK_SUCCESS) {
++		SAY("error: import %d: vkAllocateMemory(import): %s\n", i, vk_str_result(ret));
++		close(fd);
++		return false;
++	}
++	// The fd now belongs to the memory object.
++	ret = vk->vkBindBufferMemory(vk->device, t->buf[i], t->buf_mem[i], 0);
++	if (ret != VK_SUCCESS) {
++		SAY("error: import %d: vkBindBufferMemory: %s\n", i, vk_str_result(ret));
++		return false;
++	}
++	t->released[i] = false;
++	SAY("buffer %d imported: dma-buf %lld bytes pitch=%u memory type %u\n", i, (long long)real, f->pitch, mt);
++	return true;
++}
++
++static void
++free_vulkan(struct q2kms_target *t)
++{
++	if (!t->has_init_vulkan) {
++		return;
++	}
++	struct vk_bundle *vk = &t->base.c->base.vk;
++
++	vk->vkDeviceWaitIdle(vk->device);
++	if (t->fence != VK_NULL_HANDLE) {
++		vk->vkDestroyFence(vk->device, t->fence, NULL);
++		t->fence = VK_NULL_HANDLE;
++	}
++	if (t->qpool != VK_NULL_HANDLE) {
++		vk->vkDestroyQueryPool(vk->device, t->qpool, NULL);
++		t->qpool = VK_NULL_HANDLE;
++	}
++	if (t->pool != VK_NULL_HANDLE) {
++		vk->vkDestroyCommandPool(vk->device, t->pool, NULL);
++		t->pool = VK_NULL_HANDLE;
++		t->cmd = VK_NULL_HANDLE;
++	}
++	for (int i = 0; i < Q2KMS_NUM_FB; i++) {
++		if (t->buf[i] != VK_NULL_HANDLE) {
++			vk->vkDestroyBuffer(vk->device, t->buf[i], NULL);
++			t->buf[i] = VK_NULL_HANDLE;
++		}
++		if (t->buf_mem[i] != VK_NULL_HANDLE) {
++			vk->vkFreeMemory(vk->device, t->buf_mem[i], NULL);
++			t->buf_mem[i] = VK_NULL_HANDLE;
++		}
++		if (t->images[i].view != VK_NULL_HANDLE) {
++			vk->vkDestroyImageView(vk->device, t->images[i].view, NULL);
++			t->images[i].view = VK_NULL_HANDLE;
++		}
++		if (t->images[i].handle != VK_NULL_HANDLE) {
++			vk->vkDestroyImage(vk->device, t->images[i].handle, NULL);
++			t->images[i].handle = VK_NULL_HANDLE;
++		}
++		if (t->image_mem[i] != VK_NULL_HANDLE) {
++			vk->vkFreeMemory(vk->device, t->image_mem[i], NULL);
++			t->image_mem[i] = VK_NULL_HANDLE;
++		}
++	}
++	t->created = false;
++	t->base.images = NULL;
++	t->base.image_count = 0;
++}
++
++
++/*
++ *
++ * Target members.
++ *
++ */
++
++static bool
++target_init_pre_vulkan(struct comp_target *ct)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++
++	enum q2kms_rc rc = q2kms_probe(&t->kms);
++	if (rc != Q2KMS_OK) {
++		SAY("probe failed (%d): no display change\n", rc);
++		return false;
++	}
++	t->faults_last = t->kms.faults_start;
++
++	// Seen at: the midpoint between the two halves' backlight flashes, which fire after each half is
++	// scanned, i.e. at 1/2 and 1/1 of the active scan after the vblank timestamp (start of scan-out).
++	float off_ms = debug_get_float_option_q2kms_display_offset_ms();
++	if (off_ms >= 0.0f && off_ms <= 20.0f) {
++		t->pace.cfg.display_offset_ns = (int64_t)(off_ms * 1e6f);
++	} else {
++		int64_t active = q2kms_active_scan_ns(&t->kms);
++		t->pace.cfg.display_offset_ns = active > 0 ? active * 3 / 4 : Q2_PANEL_PERIOD_NS * 3 / 4;
++	}
++	return true;
++}
++
++static bool
++target_init_post_vulkan(struct comp_target *ct, uint32_t preferred_width, uint32_t preferred_height)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	struct vk_bundle *vk = &t->base.c->base.vk;
++
++	if (!vk->has_EXT_external_memory_dma_buf) {
++		SAY("refused: the Vulkan device has no VK_EXT_external_memory_dma_buf\n");
++		return false;
++	}
++	t->has_init_vulkan = true;
++	return true;
++}
++
++static bool
++target_check_ready(struct comp_target *ct)
++{
++	return true;
++}
++
++static VkFormat
++pick_format(const struct comp_target_create_images_info *info)
++{
++	// The copy into an XRGB8888 buffer keeps the bytes: only B8G8R8A8 formats fit.
++	for (uint32_t i = 0; i < info->format_count; i++) {
++		if (info->formats[i] == VK_FORMAT_B8G8R8A8_SRGB) {
++			return VK_FORMAT_B8G8R8A8_SRGB;
++		}
++	}
++	for (uint32_t i = 0; i < info->format_count; i++) {
++		if (info->formats[i] == VK_FORMAT_B8G8R8A8_UNORM) {
++			return VK_FORMAT_B8G8R8A8_UNORM;
++		}
++	}
++	return VK_FORMAT_UNDEFINED;
++}
++
++static void
++target_create_images(struct comp_target *ct,
++                     const struct comp_target_create_images_info *create_info,
++                     struct vk_bundle_queue *present_queue)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	struct vk_bundle *vk = &t->base.c->base.vk;
++	VkResult ret;
++
++	assert(t->has_init_vulkan);
++	if (t->created) {
++		return; // Fixed size, nothing to recreate.
++	}
++
++	if (create_info->image_usage & VK_IMAGE_USAGE_STORAGE_BIT) {
++		fatal(t, Q2KMS_SETUP, "the compute path is not supported (views are rotated)");
++	}
++	t->format = pick_format(create_info);
++	if (t->format == VK_FORMAT_UNDEFINED) {
++		fatal(t, Q2KMS_SETUP, "no B8G8R8A8 format offered by the compositor");
++	}
++	t->qfam = present_queue->family_index;
++
++	VkExtent2D extent = {Q2KMS_MODE_W, Q2KMS_MODE_H};
++	VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++
++	t->kms.map_rw = t->align;
++	if (q2kms_create_fbs(&t->kms) != Q2KMS_OK) {
++		fatal(t, Q2KMS_SETUP, "display buffers");
++	}
++
++	VkImageUsageFlags usage = create_info->image_usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++	for (int i = 0; i < Q2KMS_NUM_FB; i++) {
++		ret = vk_create_image_simple(vk, extent, t->format, usage, &t->image_mem[i], &t->images[i].handle);
++		if (ret != VK_SUCCESS) {
++			fatal(t, Q2KMS_GPU, "vk_create_image_simple failed");
++		}
++		ret = vk_create_view(vk, t->images[i].handle, VK_IMAGE_VIEW_TYPE_2D, t->format, range, &t->images[i].view);
++		if (ret != VK_SUCCESS) {
++			fatal(t, Q2KMS_GPU, "vk_create_view failed");
++		}
++	}
++	for (int i = 0; i < Q2KMS_NUM_FB; i++) {
++		int fd = -1;
++		if (q2kms_export(&t->kms, i, &fd) != Q2KMS_OK) {
++			fatal(t, Q2KMS_SETUP, "display buffer export");
++		}
++		if (!import_buffer(t, i, fd)) {
++			fatal(t, Q2KMS_GPU, "display buffer import");
++		}
++	}
++	SAY("%d display buffers shared with the GPU (display-allocated, GPU-written; GPU copy)\n", Q2KMS_NUM_FB);
++
++	VkCommandPoolCreateInfo pci = {
++	    .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
++	    .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
++	    .queueFamilyIndex = t->qfam,
++	};
++	ret = vk->vkCreateCommandPool(vk->device, &pci, NULL, &t->pool);
++	if (ret != VK_SUCCESS) {
++		fatal(t, Q2KMS_GPU, "vkCreateCommandPool failed");
++	}
++	VkCommandBufferAllocateInfo cai = {
++	    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
++	    .commandPool = t->pool,
++	    .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
++	    .commandBufferCount = 1,
++	};
++	ret = vk->vkAllocateCommandBuffers(vk->device, &cai, &t->cmd);
++	if (ret != VK_SUCCESS) {
++		fatal(t, Q2KMS_GPU, "vkAllocateCommandBuffers failed");
++	}
++	VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
++	ret = vk->vkCreateFence(vk->device, &fci, NULL, &t->fence);
++	if (ret != VK_SUCCESS) {
++		fatal(t, Q2KMS_GPU, "vkCreateFence failed");
++	}
++	if (vk->features.timestamp_valid_bits > 0 && vk->features.timestamp_period > 0.0f) {
++		VkQueryPoolCreateInfo qci = {
++		    .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
++		    .queryType = VK_QUERY_TYPE_TIMESTAMP,
++		    .queryCount = 3, // the copy's start and end, the release's end (the clock fit)
++		};
++		if (vk->vkCreateQueryPool(vk->device, &qci, NULL, &t->qpool) != VK_SUCCESS) {
++			t->qpool = VK_NULL_HANDLE;
++		}
++	}
++
++	t->created = true;
++	t->next = 0;
++	t->acquired = -1;
++	t->base.image_count = Q2KMS_NUM_FB;
++	t->base.images = t->images;
++	t->base.width = Q2KMS_MODE_W;
++	t->base.height = Q2KMS_MODE_H;
++	t->base.format = t->format;
++	t->base.final_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++	t->base.present_load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
++	t->base.surface_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++	SAY("images: %d x %ux%u format %d, compositor at %.2f Hz (panel 120 Hz / %d)\n", Q2KMS_NUM_FB, Q2KMS_MODE_W,
++	    Q2KMS_MODE_H, t->format, 1e9 / (double)t->frame_interval_ns, t->divisor);
++	SAY("pacing: on the flip events' vblanks, display offset %.2f ms (active scan %.2f ms), margin %.1f ms, "
++	    "gpu timestamps %s\n",
++	    (double)t->pace.cfg.display_offset_ns / 1e6, (double)q2kms_active_scan_ns(&t->kms) / 1e6,
++	    (double)t->pace.margin_ns / 1e6, t->qpool != VK_NULL_HANDLE ? "on" : "off");
++	if (t->align) {
++		t->mark_count = u_panel_marks_get(t->marks, U_PANEL_MARKS_MAX);
++		SAY("align: drawing %d marks into every frame (writable display buffers)\n", t->mark_count);
++	}
++	SAY("gpu stamps: the render job's ticks placed by the release's fence (%s)\n",
++	    t->qpool != VK_NULL_HANDLE ? "qwait_ms = its start minus its submit" : "no query pool: off");
++}
++
++static bool
++target_has_images(struct comp_target *ct)
++{
++	return q2kms_target(ct)->created;
++}
++
++static VkResult
++target_acquire(struct comp_target *ct, uint32_t *out_index)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	t->acquired = t->next;
++	t->next = (t->next + 1) % Q2KMS_NUM_FB;
++	*out_index = (uint32_t)t->acquired;
++	return VK_SUCCESS;
++}
++
++static VkResult
++record_copy(struct q2kms_target *t, int i)
++{
++	struct vk_bundle *vk = &t->base.c->base.vk;
++	VkResult ret;
++
++	// The pool has RESET_COMMAND_BUFFER: begin resets the buffer (its last submit was waited for).
++	VkCommandBufferBeginInfo bi = {
++	    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++	    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
++	};
++	ret = vk->vkBeginCommandBuffer(t->cmd, &bi);
++	if (ret != VK_SUCCESS) {
++		return ret;
++	}
++
++	// The renderer's pass (earlier on this queue) left the image in TRANSFER_SRC_OPTIMAL.
++	VkImageMemoryBarrier ib = {
++	    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++	    .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
++	    .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
++	    .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++	    .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++	    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++	    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++	    .image = t->images[i].handle,
++	    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
++	};
++	VkBufferMemoryBarrier acq = {
++	    .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
++	    .srcAccessMask = 0,
++	    .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++	    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
++	    .dstQueueFamilyIndex = t->qfam,
++	    .buffer = t->buf[i],
++	    .size = VK_WHOLE_SIZE,
++	};
++	vk->vkCmdPipelineBarrier(t->cmd,                                         //
++	                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | //
++	                             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,          //
++	                         VK_PIPELINE_STAGE_TRANSFER_BIT,                 //
++	                         0, 0, NULL,                                     //
++	                         t->released[i] ? 1 : 0, &acq,                   //
++	                         1, &ib);                                        //
++
++	if (t->qpool != VK_NULL_HANDLE) {
++		vk->vkCmdResetQueryPool(t->cmd, t->qpool, 0, 3);
++		vk->vkCmdWriteTimestamp(t->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, t->qpool, 0);
++	}
++	VkBufferImageCopy cp = {
++	    .bufferRowLength = t->kms.fb[i].pitch / 4,
++	    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
++	    .imageExtent = {Q2KMS_MODE_W, Q2KMS_MODE_H, 1},
++	};
++	vk->vkCmdCopyImageToBuffer(t->cmd, t->images[i].handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->buf[i], 1,
++	                           &cp);
++	if (t->qpool != VK_NULL_HANDLE) {
++		vk->vkCmdWriteTimestamp(t->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, t->qpool, 1);
++	}
++
++	// Release to the external owner (the display).
++	VkBufferMemoryBarrier rel = {
++	    .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
++	    .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++	    .dstAccessMask = 0,
++	    .srcQueueFamilyIndex = t->qfam,
++	    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
++	    .buffer = t->buf[i],
++	    .size = VK_WHOLE_SIZE,
++	};
++	vk->vkCmdPipelineBarrier(t->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
++	                         NULL, 1, &rel, 0, NULL);
++	if (t->qpool != VK_NULL_HANDLE) {
++		vk->vkCmdWriteTimestamp(t->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, t->qpool, 2);
++	}
++
++	return vk->vkEndCommandBuffer(t->cmd);
++}
++
++static void
++sample_line(struct q2kms_target *t, int i, const char *tag)
++{
++	// The middle of each eye's half: right eye rows 0-1831, left eye rows 1832-3663.
++	const uint32_t cols[2] = {Q2KMS_MODE_W / 2, Q2KMS_MODE_W / 2};
++	const uint32_t rows[2] = {Q2KMS_MODE_H / 4, Q2KMS_MODE_H * 3 / 4};
++	uint32_t px[2] = {0, 0};
++	if (q2kms_read_pixels(&t->kms, i, cols, rows, px, 2) == Q2KMS_OK) {
++		SAY("%s buffer=%d right_mid=0x%06x left_mid=0x%06x\n", tag, i, px[0] & 0xffffff, px[1] & 0xffffff);
++	}
++}
++
++static void
++second_line(struct q2kms_target *t, int64_t now)
++{
++	if (now - t->sec_start_ns < 1000000000LL) {
++		return;
++	}
++	t->sec_index++;
++	uint64_t faults = 0;
++	q2kms_gpu_faults(&t->kms, &faults);
++	SAY("t=%d presents=%llu late=%llu ready_ms_max=%.1f fence_ms_max=%.1f copy_gpu_ms_max=%.1f "
++	    "render_gpu_ms_avg=%.1f max=%.1f flip_ms_max=%.1f faults=%llu qwait_ms_avg=%.2f max=%.2f tail_ms_max=%.2f\n",
++	    t->sec_index, (unsigned long long)t->sec_presents, (unsigned long long)t->sec_late, t->sec_ready_ms_max,
++	    t->sec_fence_ms_max, t->sec_copy_gpu_ms_max,
++	    t->sec_render_gpu_n ? t->sec_render_gpu_ms_sum / (double)t->sec_render_gpu_n : 0.0,
++	    t->sec_render_gpu_ms_max, t->sec_flip_ms_max, (unsigned long long)faults,
++	    t->sec_qwait_n ? t->sec_qwait_ms_sum / (double)t->sec_qwait_n : 0.0, t->sec_qwait_ms_max,
++	    t->sec_tail_ms_max);
++	t->sec_start_ns = now;
++	t->sec_presents = 0;
++	t->sec_late = 0;
++	t->sec_fence_ms_max = 0;
++	t->sec_flip_ms_max = 0;
++	t->sec_copy_gpu_ms_max = 0;
++	t->sec_render_gpu_ms_max = 0;
++	t->sec_render_gpu_ms_sum = 0;
++	t->sec_render_gpu_n = 0;
++	t->sec_ready_ms_max = 0;
++	t->sec_qwait_ms_sum = 0;
++	t->sec_qwait_ms_max = 0;
++	t->sec_qwait_n = 0;
++	t->sec_tail_ms_max = 0;
++	if (faults != t->faults_last) {
++		char why[96];
++		snprintf(why, sizeof(why), "gpu faults grew %llu -> %llu", (unsigned long long)t->faults_last,
++		         (unsigned long long)faults);
++		fatal(t, Q2KMS_GPU, why);
++	}
++}
++
++//! The driver's alignment marks, drawn by the CPU into the display buffer after the GPU copy finished.
++static void
++draw_marks(struct q2kms_target *t, int i)
++{
++	struct q2kms *k = &t->kms;
++	for (int m = 0; m < t->mark_count; m++) {
++		const struct u_panel_mark *mk = &t->marks[m];
++		int c = (int)lroundf(mk->col), r = (int)lroundf(mk->row);
++		uint32_t px = mk->rgb & 0xffffff;
++		if (mk->style == U_PANEL_MARK_SMALL_CROSS) {
++			q2kms_fill_rect(k, i, c - 25, r - 1, 51, 3, px);
++			q2kms_fill_rect(k, i, c - 1, r - 25, 3, 51, px);
++			continue;
++		}
++		int r0 = mk->region_row0, r1 = mk->region_row0 + mk->region_rows;
++		// The wearer's horizontal line through the centre runs along the rows (fixed column) of the eye's
++		// half; the vertical one along the columns (fixed row).
++		q2kms_fill_rect(k, i, c - 1, r0, 3, r1 - r0, px);
++		q2kms_fill_rect(k, i, 0, r - 1, Q2KMS_MODE_W, 3, px);
++		if (mk->tick_px < 4.0f) {
++			continue;
++		}
++		for (int n = 1; n < 80; n++) {
++			int len = n % 5 == 0 ? 20 : 8;
++			int d = (int)lroundf((float)n * mk->tick_px);
++			for (int sgn = -1; sgn <= 1; sgn += 2) {
++				int rr = r + sgn * d;
++				if (rr >= r0 && rr < r1) {
++					q2kms_fill_rect(k, i, c - len, rr - 1, 2 * len + 1, 3, px);
++				}
++				int cc = c + sgn * d;
++				if (cc >= 0 && cc < Q2KMS_MODE_W) {
++					q2kms_fill_rect(k, i, cc - 1, r - len, 3, 2 * len + 1, px);
++				}
++			}
++		}
++	}
++#if defined(__aarch64__)
++	__asm__ volatile("dsb sy" ::: "memory");
++#else
++	__atomic_thread_fence(__ATOMIC_SEQ_CST);
++#endif
++}
++
++/*!
++ * One sample of the GPU clock fit: the release command buffer's last timestamp (query 2), written just before its
++ * fence signals, against @p fence_done_ns, when the fence wait returned (never earlier than the stamp). The offset
++ * kept is the smallest of the window; a jump of the GPU's counter clears the window.
++ */
++static void
++clock_fit_add(struct q2kms_target *t, int64_t fence_done_ns)
++{
++	struct vk_bundle *vk = &t->base.c->base.vk;
++	if (t->qpool == VK_NULL_HANDLE) {
++		return;
++	}
++	uint64_t tick = 0;
++	VkResult ret = vk->vkGetQueryPoolResults(vk->device, t->qpool, 2, 1, sizeof(tick), &tick, sizeof(uint64_t),
++	                                         VK_QUERY_RESULT_64_BIT);
++	if (ret != VK_SUCCESS || tick == 0) {
++		return;
++	}
++	int64_t off = fence_done_ns - (int64_t)((double)tick * (double)vk->features.timestamp_period);
++	if (t->clk.n > 0 && (off < t->clk.best_ns - 50000000LL || off > t->clk.best_ns + 50000000LL)) {
++		t->clk.n = 0; // the counter jumped (or the first samples were wild): start again
++		t->clk.i = 0;
++	}
++	t->clk.off_ns[t->clk.i] = off;
++	t->clk.i = (t->clk.i + 1) % Q2KMS_CLOCK_WINDOW;
++	if (t->clk.n < Q2KMS_CLOCK_WINDOW) {
++		t->clk.n++;
++	}
++	int64_t best = t->clk.off_ns[0];
++	for (int k = 1; k < t->clk.n; k++) {
++		if (t->clk.off_ns[k] < best) {
++			best = t->clk.off_ns[k];
++		}
++	}
++	t->clk.best_ns = best;
++}
++
++static double
++read_copy_gpu_ms(struct q2kms_target *t)
++{
++	struct vk_bundle *vk = &t->base.c->base.vk;
++	if (t->qpool == VK_NULL_HANDLE) {
++		return 0.0;
++	}
++	uint64_t ts[2] = {0, 0};
++	VkResult ret = vk->vkGetQueryPoolResults(vk->device, t->qpool, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
++	                                         VK_QUERY_RESULT_64_BIT);
++	if (ret != VK_SUCCESS) {
++		return 0.0;
++	}
++	uint64_t ticks = ts[1] - ts[0];
++	if (vk->features.timestamp_valid_bits < 64) {
++		ticks &= (1ULL << vk->features.timestamp_valid_bits) - 1;
++	}
++	return (double)ticks * (double)vk->features.timestamp_period / 1e6;
++}
++
++static void
++hist_add(struct q2kms_target *t, double ms)
++{
++	static const double edges[5] = {4.0, 6.0, 8.33, 12.5, 16.7};
++	int b = 0;
++	while (b < 5 && ms >= edges[b]) {
++		b++;
++	}
++	t->hist[b]++;
++}
++
++static VkResult
++target_present(struct comp_target *ct,
++               struct vk_bundle_queue *present_queue,
++               uint32_t index,
++               uint64_t timeline_semaphore_value,
++               int64_t desired_present_time_ns,
++               int64_t present_slop_ns)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	struct vk_bundle *vk = &t->base.c->base.vk;
++	VkResult ret;
++	int i = (int)index;
++
++	assert(i == t->acquired);
++	t->acquired = -1;
++
++	int64_t t0 = os_monotonic_get_ns();
++	atomic_store(&t->present_since_ns, t0);
++	const int64_t fid = t->pace.frame_id;
++	q2kms_trace_mark(&t->trace, fid, Q2KMS_TP_PRESENT, t0);
++	// The IMU state of the head pose this frame was warped with (the renderer asked on this thread).
++	struct u_pose_probe probe;
++	if (u_pose_probe_take(&probe) && probe.sample_ns != 0) {
++		struct q2kms_trace_imu ti = {
++		    .age_ns = probe.query_ns - probe.sample_ns,
++		    .horizon_ns = probe.at_ns - probe.sample_ns,
++		    .gap_ns = probe.prev_sample_ns != 0 ? probe.sample_ns - probe.prev_sample_ns : 0,
++		    .deliver_ns = probe.deliver_ns != 0 ? probe.query_ns - probe.deliver_ns : 0,
++		    .bumps = probe.bumps,
++		    .src = probe.src,
++		    .at_ns = probe.at_ns,
++		    .sample_ns = probe.sample_ns,
++		    .span_ns = probe.span_ns,
++		};
++		for (int k = 0; k < 4; k++) {
++			ti.orient[k] = probe.orient[k];
++			ti.fused[k] = probe.fused[k];
++		}
++		for (int k = 0; k < 3; k++) {
++			ti.fused_w[k] = probe.fused_w[k];
++		}
++		q2kms_trace_set_imu(&t->trace, fid, &ti);
++		t->imu_frames++;
++	}
++
++	ret = record_copy(t, i);
++	if (ret != VK_SUCCESS) {
++		fatal(t, Q2KMS_GPU, "recording the copy failed");
++	}
++	ret = vk->vkResetFences(vk->device, 1, &t->fence);
++	if (ret != VK_SUCCESS) {
++		fatal(t, Q2KMS_GPU, "vkResetFences failed");
++	}
++	VkSubmitInfo si = {
++	    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++	    .commandBufferCount = 1,
++	    .pCommandBuffers = &t->cmd,
++	};
++	ret = vk_cmd_submit_locked(vk, present_queue, 1, &si, t->fence);
++	if (ret != VK_SUCCESS) {
++		fatal(t, Q2KMS_GPU, "the copy submit failed");
++	}
++	double submit_ms = ms_since(t0);
++	ret = vk->vkWaitForFences(vk->device, 1, &t->fence, VK_TRUE, FENCE_TIMEOUT_NS);
++	if (ret == VK_TIMEOUT) {
++		fatal(t, Q2KMS_GPU, "gpu: fence not signalled after 2000 ms");
++	} else if (ret != VK_SUCCESS) {
++		fatal(t, Q2KMS_GPU, "vkWaitForFences failed (device lost?)");
++	}
++	t->released[i] = true;
++	int64_t fence_done_ns = os_monotonic_get_ns();
++	q2kms_trace_mark(&t->trace, fid, Q2KMS_TP_FENCE, fence_done_ns);
++	clock_fit_add(t, fence_done_ns);
++	double fence_ms = ms_since(t0);
++	double copy_gpu_ms = read_copy_gpu_ms(t);
++
++	if (t->align && t->mark_count > 0) {
++		draw_marks(t, i);
++	}
++
++	int64_t t1 = os_monotonic_get_ns();
++	double ready_ms = t->cur_woke_ns != 0 ? (double)(t1 - t->cur_woke_ns) / 1e6 : 0.0;
++	double wake_late_ms = (t->cur_woke_ns != 0 && t->cur_wake_plan_ns != 0)
++	                          ? (double)(t->cur_woke_ns - t->cur_wake_plan_ns) / 1e6
++	                          : 0.0;
++	q2kms_pace_ready(&t->pace, t1);
++	if (!t->kms.taken_over) {
++		sample_line(t, i, "first frame");
++		enum q2kms_rc rc = q2kms_takeover(&t->kms, i);
++		if (rc != Q2KMS_OK) {
++			fatal(t, rc, "takeover failed");
++		}
++		t->takeover_ns = os_monotonic_get_ns();
++		int64_t max_s = debug_get_num_option_q2kms_max_seconds();
++		t->deadline_ns = max_s > 0 ? t->takeover_ns + max_s * 1000000000LL : 0;
++		t->stall_ns = debug_get_num_option_q2kms_stall_ms() * 1000000LL;
++		atomic_store(&t->last_present_ns, t->takeover_ns);
++		t->sec_start_ns = t->takeover_ns;
++		atomic_store(&t->watchdog_stop, 0);
++		if (pthread_create(&t->watchdog, NULL, watchdog_thread, t) == 0) {
++			t->watchdog_running = true;
++		} else {
++			fatal(t, Q2KMS_SETUP, "the watchdog thread did not start");
++		}
++		if (max_s > 0) {
++			SAY("watchdog: on: a present over 3 s, no present for %d ms while a session runs, or the time "
++			    "limit %d s from the takeover\n",
++			    (int)debug_get_num_option_q2kms_stall_ms(), (int)max_s);
++		} else {
++			SAY("watchdog: on: a present over 3 s or no present for %d ms while a session runs; no time "
++			    "limit\n",
++			    (int)debug_get_num_option_q2kms_stall_ms());
++		}
++		SAY("flip events: %s\n", t->kms.have_vbl ? "on (vblank timestamps)" : "off (nominal grid)");
++	} else {
++		enum q2kms_rc rc = q2kms_flip(&t->kms, i);
++		if (rc != Q2KMS_OK) {
++			fatal(t, rc, "flip failed");
++		}
++	}
++	double flip_ms = ms_since(t1);
++	q2kms_trace_mark(&t->trace, fid, Q2KMS_TP_FLIP, os_monotonic_get_ns());
++	uint64_t skipped_before = t->pace.skipped_vblanks;
++	bool late = false;
++	if (t->kms.have_vbl && q2kms_pace_flipped(&t->pace, t->kms.vbl_ns, t->kms.vbl_seq)) {
++		t->sec_late++;
++		t->late_total++;
++		late = true;
++	}
++	if (t->kms.have_vbl) {
++		q2kms_trace_mark(&t->trace, fid, Q2KMS_TP_VBLANK, t->kms.vbl_ns);
++		q2kms_trace_set_late(&t->trace, fid, late || t->pace.skipped_vblanks != skipped_before);
++	}
++
++	t->presents++;
++	t->sec_presents++;
++	q2kms_fake_snapshot(&t->kms, i);
++	t->fence_ms_max = fmax(t->fence_ms_max, fence_ms);
++	t->flip_ms_max = fmax(t->flip_ms_max, flip_ms);
++	t->copy_gpu_ms_max = fmax(t->copy_gpu_ms_max, copy_gpu_ms);
++	t->ready_ms_max = fmax(t->ready_ms_max, ready_ms);
++	t->wake_late_ms_max = fmax(t->wake_late_ms_max, wake_late_ms);
++	t->sec_fence_ms_max = fmax(t->sec_fence_ms_max, fence_ms);
++	t->sec_flip_ms_max = fmax(t->sec_flip_ms_max, flip_ms);
++	t->sec_copy_gpu_ms_max = fmax(t->sec_copy_gpu_ms_max, copy_gpu_ms);
++	t->sec_ready_ms_max = fmax(t->sec_ready_ms_max, ready_ms);
++	if (ready_ms > 0.0) {
++		hist_add(t, ready_ms);
++	}
++	if (fence_ms >= t->worst_fence_ms) {
++		t->worst_fence_ms = fence_ms;
++		t->worst_t_s = t->takeover_ns ? (double)(t1 - t->takeover_ns) / 1e9 : 0.0;
++		t->worst_submit_ms = submit_ms;
++		t->worst_copy_gpu_ms = copy_gpu_ms;
++		t->worst_wake_late_ms = wake_late_ms;
++		t->worst_render_gpu_ms = t->last_render_gpu_ms;
++	}
++
++	int64_t now = os_monotonic_get_ns();
++	if (now - t->sec_start_ns >= 1000000000LL) {
++		sample_line(t, i, "sample");
++	}
++	second_line(t, now);
++
++	atomic_store(&t->last_present_ns, os_monotonic_get_ns());
++	atomic_store(&t->present_since_ns, 0);
++	return VK_SUCCESS;
++}
++
++static VkResult
++target_wait_for_present(struct comp_target *ct, time_duration_ns timeout_ns)
++{
++	return VK_ERROR_EXTENSION_NOT_PRESENT;
++}
++
++static void
++target_flush(struct comp_target *ct)
++{
++	// No-op.
++}
++
++/*
++ * Upstream's compositor asks for a frame id first (allocate_frame), may pass the device's present-to-photons offset
++ * (update_present_offset), then asks for the frame's times (calc_frame_pacing). The q2kms pacer predicts the id and
++ * the times in one step, at allocate_frame; calc_frame_pacing hands back that prediction. The offset is the
++ * pacer's own (the panel's scan-out model), so it is not used.
++ */
++static void
++target_allocate_frame(struct comp_target *ct, int64_t *out_frame_id)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	int64_t period_ns = 0;
++	int64_t *out_wake_up_time_ns = &t->planned.wake_up_time_ns;
++	int64_t *out_desired_present_time_ns = &t->planned.desired_present_time_ns;
++	int64_t *out_present_slop_ns = &t->planned.present_slop_ns;
++	int64_t *out_predicted_display_time_ns = &t->planned.predicted_display_time_ns;
++
++	if (!t->sched_done) {
++		// The first frame, on the compositor thread: its priority and CPU (Monado asked for SCHED_FIFO 99 on
++		// this thread already; this replaces it, or with OQVR_SCHED_RT=0 undoes it).
++		char msg[200];
++		u_rt_sched_apply(U_RT_COMPOSITOR, msg, sizeof(msg));
++		SAY("%s\n", msg);
++		t->sched_done = true;
++	}
++	// A new frame: a head pose query left from before it is not this frame's.
++	struct u_pose_probe stale;
++	(void)u_pose_probe_take(&stale);
++
++	int64_t predict_ns = os_monotonic_get_ns();
++	q2kms_pace_predict(&t->pace, predict_ns, out_frame_id, out_wake_up_time_ns, out_desired_present_time_ns,
++	                   out_present_slop_ns, out_predicted_display_time_ns, &period_ns);
++	q2kms_trace_mark(&t->trace, *out_frame_id, Q2KMS_TP_PREDICT, predict_ns);
++	t->cur_wake_plan_ns = *out_wake_up_time_ns;
++	t->cur_woke_ns = 0;
++	q2kms_trace_mark(&t->trace, *out_frame_id, Q2KMS_TP_PLAN_WAKE, *out_wake_up_time_ns);
++	q2kms_trace_mark(&t->trace, *out_frame_id, Q2KMS_TP_DESIRED, *out_desired_present_time_ns);
++	t->planned.frame_id = *out_frame_id;
++}
++
++static void
++target_update_present_offset(struct comp_target *ct, int64_t frame_id, int64_t present_to_display_offset_ns)
++{
++	(void)ct;
++	(void)frame_id;
++	(void)present_to_display_offset_ns; // the pacer's scan-out model gives the display time
++}
++
++static void
++target_calc_frame_pacing(struct comp_target *ct,
++                         int64_t frame_id,
++                         int64_t *out_wake_up_time_ns,
++                         int64_t *out_desired_present_time_ns,
++                         int64_t *out_present_slop_ns,
++                         int64_t *out_predicted_display_time_ns)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	(void)frame_id; // always the frame allocate_frame just predicted
++	*out_wake_up_time_ns = t->planned.wake_up_time_ns;
++	*out_desired_present_time_ns = t->planned.desired_present_time_ns;
++	*out_present_slop_ns = t->planned.present_slop_ns;
++	*out_predicted_display_time_ns = t->planned.predicted_display_time_ns;
++}
++
++static void
++target_mark_timing_point(struct comp_target *ct, enum comp_target_timing_point point, int64_t frame_id, int64_t when_ns)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++
++	switch (point) {
++	case COMP_TARGET_TIMING_POINT_WAKE_UP:
++		q2kms_pace_woke(&t->pace, frame_id, when_ns);
++		t->cur_woke_ns = when_ns;
++		q2kms_trace_mark(&t->trace, frame_id, Q2KMS_TP_WOKE, when_ns);
++		break;
++	case COMP_TARGET_TIMING_POINT_BEGIN: q2kms_trace_mark(&t->trace, frame_id, Q2KMS_TP_BEGIN, when_ns); break;
++	case COMP_TARGET_TIMING_POINT_SUBMIT_BEGIN:
++		q2kms_trace_mark(&t->trace, frame_id, Q2KMS_TP_SUB_BEGIN, when_ns);
++		break;
++	case COMP_TARGET_TIMING_POINT_SUBMIT_END:
++		q2kms_trace_mark(&t->trace, frame_id, Q2KMS_TP_SUB_END, when_ns);
++		break;
++	default: break;
++	}
++}
++
++static VkResult
++target_update_timings(struct comp_target *ct)
++{
++	return VK_SUCCESS;
++}
++
++/*!
++ * The renderer is done with frame @p frame_id (after the flip): its tail, and, when the render job's start is known
++ * in CLOCK_MONOTONIC, how long the job waited on the GPU after its submit (other contexts' work in flight).
++ */
++static void
++render_done(struct q2kms_target *t, int64_t frame_id, double ms, int64_t gpu_start_ns, int64_t gpu_end_ns,
++            int64_t when_ns)
++{
++	q2kms_trace_mark(&t->trace, frame_id, Q2KMS_TP_DONE, when_ns);
++	int64_t flip_ns = q2kms_trace_get(&t->trace, frame_id, Q2KMS_TP_FLIP);
++	if (flip_ns != 0 && when_ns >= flip_ns) {
++		double tail = (double)(when_ns - flip_ns) / 1e6;
++		t->sec_tail_ms_max = fmax(t->sec_tail_ms_max, tail);
++		t->tail_ms_max = fmax(t->tail_ms_max, tail);
++	}
++
++	if (ms >= 0.0 && ms <= 1000.0) {
++		t->last_render_gpu_ms = ms;
++		t->render_gpu_ms_max = fmax(t->render_gpu_ms_max, ms);
++		t->sec_render_gpu_ms_max = fmax(t->sec_render_gpu_ms_max, ms);
++		t->sec_render_gpu_ms_sum += ms;
++		t->sec_render_gpu_n++;
++	}
++
++	if (gpu_start_ns == 0 || gpu_end_ns < gpu_start_ns) {
++		return;
++	}
++	q2kms_trace_mark(&t->trace, frame_id, Q2KMS_TP_GPU_START, gpu_start_ns);
++	q2kms_trace_mark(&t->trace, frame_id, Q2KMS_TP_GPU_END, gpu_end_ns);
++	int64_t sub_ns = q2kms_trace_get(&t->trace, frame_id, Q2KMS_TP_SUB_END);
++	if (sub_ns != 0) {
++		// The fit's error can put the start a little before the submit's return: that is no wait.
++		double w = gpu_start_ns > sub_ns ? (double)(gpu_start_ns - sub_ns) / 1e6 : 0.0;
++		if (w < 1000.0) {
++			t->sec_qwait_ms_sum += w;
++			t->sec_qwait_ms_max = fmax(t->sec_qwait_ms_max, w);
++			t->sec_qwait_n++;
++			t->qwait_ms_max = fmax(t->qwait_ms_max, w);
++		}
++	}
++}
++
++static void
++target_info_gpu(struct comp_target *ct, int64_t frame_id, int64_t gpu_start_ns, int64_t gpu_end_ns, int64_t when_ns)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	// Monado's own GPU time of the frame's render pass (distortion of the client's layers), calibrated.
++	render_done(t, frame_id, (double)(gpu_end_ns - gpu_start_ns) / 1e6, gpu_start_ns, gpu_end_ns, when_ns);
++}
++
++static void
++target_info_gpu_ticks(struct comp_target *ct,
++                      int64_t frame_id,
++                      uint64_t gpu_start_ticks,
++                      uint64_t gpu_end_ticks,
++                      int64_t when_ns)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	struct vk_bundle *vk = &t->base.c->base.vk;
++	double period = (double)vk->features.timestamp_period;
++	double ms = (double)(gpu_end_ticks - gpu_start_ticks) * period / 1e6;
++	int64_t s = 0, e = 0;
++	if (t->clk.n >= 8) {
++		s = (int64_t)((double)gpu_start_ticks * period) + t->clk.best_ns;
++		e = (int64_t)((double)gpu_end_ticks * period) + t->clk.best_ns;
++	}
++	render_done(t, frame_id, ms, s, e, when_ns);
++}
++
++static VkResult
++target_queue_supports_present(struct comp_target *ct, struct vk_bundle_queue *queue, VkBool32 *out_supported)
++{
++	*out_supported = VK_TRUE;
++	return VK_SUCCESS;
++}
++
++static void
++target_set_title(struct comp_target *ct, const char *title)
++{
++	// No-op.
++}
++
++static bool
++target_is_shared_presentable_image(struct comp_target *ct)
++{
++	return false;
++}
++
++static void
++target_destroy(struct comp_target *ct)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++
++	if (atomic_load(&t->dying)) {
++		return;
++	}
++	stop_watchdog(t);
++
++	if (t->kms.taken_over) {
++		enum q2kms_rc rc = q2kms_restore(&t->kms);
++		SAY("total: presents=%llu fence_ms_max=%.1f flip_ms_max=%.1f commits=%llu seconds=%.1f\n",
++		    (unsigned long long)t->presents, t->fence_ms_max, t->flip_ms_max,
++		    (unsigned long long)t->kms.commits, (double)(os_monotonic_get_ns() - t->takeover_ns) / 1e9);
++		SAY("timing: late=%llu skipped_vblanks=%llu planned_skips=%llu ready_ms_max=%.1f copy_gpu_ms_max=%.1f "
++		    "render_gpu_ms_max=%.1f wake_late_ms_max=%.1f margin_ms=%.1f period_us=%.1f events=%llu/%llu\n",
++		    (unsigned long long)t->late_total, (unsigned long long)t->pace.skipped_vblanks,
++		    (unsigned long long)t->pace.planned_skips, t->ready_ms_max,
++		    t->copy_gpu_ms_max, t->render_gpu_ms_max, t->wake_late_ms_max, (double)t->pace.margin_ns / 1e6,
++		    (double)t->pace.period_ns / 1e3, (unsigned long long)t->kms.events_read,
++		    (unsigned long long)(t->kms.events_read + t->kms.events_missing));
++		SAY("timing: qwait_ms_max=%.2f tail_ms_max=%.2f (the render job's wait on the GPU after its submit; the "
++		    "renderer's tail after the flip)\n",
++		    t->qwait_ms_max, t->tail_ms_max);
++		SAY("ready_ms histogram: <4:%llu <6:%llu <8.3:%llu <12.5:%llu <16.7:%llu >=16.7:%llu\n",
++		    (unsigned long long)t->hist[0], (unsigned long long)t->hist[1], (unsigned long long)t->hist[2],
++		    (unsigned long long)t->hist[3], (unsigned long long)t->hist[4], (unsigned long long)t->hist[5]);
++		SAY("worst fence: t=%.2f s fence_ms=%.1f submit_ms=%.1f copy_gpu_ms=%.1f render_gpu_ms(prev)=%.1f "
++		    "wake_late_ms=%.1f\n",
++		    t->worst_t_s, t->worst_fence_ms, t->worst_submit_ms, t->worst_copy_gpu_ms, t->worst_render_gpu_ms,
++		    t->worst_wake_late_ms);
++		q2kms_trace_report(&t->trace, stdout, "oqvr-kms: ");
++		if (rc != Q2KMS_OK) {
++			atomic_store(&t->dying, 1);
++			printf("exit: %d (%s)\n", Q2KMS_RESTORE, exit_name(Q2KMS_RESTORE));
++			fflush(stdout);
++			_exit(Q2KMS_RESTORE);
++		}
++	} else {
++		SAY("no display change was made\n");
++	}
++
++	uint64_t faults = 0;
++	if (q2kms_gpu_faults(&t->kms, &faults) == 0 && !t->kms.fake) {
++		SAY("gpu: faults=%llu (%s)\n", (unsigned long long)faults,
++		    faults == t->kms.faults_start ? "unchanged" : "grew");
++	}
++
++	free_vulkan(t);
++	q2kms_close(&t->kms);
++	SAY("closed\n");
++
++	free(t);
++}
++
++void
++comp_target_q2kms_session(struct comp_target *ct, bool running)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	if (running) {
++		// A new session: the liveness clock starts now, not at the last present of the one before.
++		atomic_store(&t->last_present_ns, os_monotonic_get_ns());
++	}
++	if (atomic_exchange(&t->session_running, running ? 1 : 0) != (running ? 1 : 0) && t->kms.taken_over) {
++		SAY("session %s: the liveness rule is %s\n", running ? "begins" : "ended", running ? "on" : "paused");
++	}
++}
++
++static struct comp_target *
++target_create(struct comp_compositor *c)
++{
++	struct q2kms_target *t = U_TYPED_CALLOC(struct q2kms_target);
++
++	t->base.name = "q2kms";
++	t->base.init_pre_vulkan = target_init_pre_vulkan;
++	t->base.init_post_vulkan = target_init_post_vulkan;
++	t->base.check_ready = target_check_ready;
++	t->base.create_images = target_create_images;
++	t->base.has_images = target_has_images;
++	t->base.acquire = target_acquire;
++	t->base.present = target_present;
++	t->base.wait_for_present = target_wait_for_present;
++	t->base.flush = target_flush;
++	t->base.allocate_frame = target_allocate_frame;
++	t->base.update_present_offset = target_update_present_offset;
++	t->base.calc_frame_pacing = target_calc_frame_pacing;
++	t->base.mark_timing_point = target_mark_timing_point;
++	t->base.update_timings = target_update_timings;
++	t->base.info_gpu = target_info_gpu;
++	t->base.info_gpu_ticks = target_info_gpu_ticks;
++	t->base.set_title = target_set_title;
++	t->base.queue_supports_present = target_queue_supports_present;
++	t->base.is_shared_presentable_image = target_is_shared_presentable_image;
++	t->base.destroy = target_destroy;
++	t->base.c = c;
++	t->base.wait_for_present_supported = false;
++
++	q2kms_init(&t->kms, NULL, debug_get_bool_option_q2kms_fake());
++	t->kms.fake_dump = debug_get_option_q2kms_fake_dump();
++	t->acquired = -1;
++	atomic_store(&t->session_running, 1);
++
++	// The frame interval comes from the HMD: a whole number of panel periods.
++	int64_t interval = (int64_t)c->settings.nominal_frame_interval_ns;
++	t->divisor = (int)((interval + Q2_PANEL_PERIOD_NS / 2) / Q2_PANEL_PERIOD_NS);
++	if (t->divisor < 1) {
++		t->divisor = 1;
++	}
++	t->frame_interval_ns = interval;
++
++	t->align = debug_get_bool_option_q2_align();
++	t->kms.events = true;
++	struct q2kms_pace_cfg pc = {
++	    .period_ns = Q2_PANEL_PERIOD_NS,
++	    .divisor = t->divisor,
++	    .display_offset_ns = 0,
++	    .margin_ns = 2000000,
++	    .margin_min_ns = 1000000,
++	    .margin_max_ns = 4000000,
++	    .margin_step_ns = 500000,
++	    .comp_init_ns = 6000000,
++	};
++	q2kms_pace_init(&t->pace, &pc, os_monotonic_get_ns());
++	q2kms_trace_init(&t->trace);
++
++	return &t->base;
++}
++
++
++/*
++ *
++ * Factory.
++ *
++ */
++
++static bool
++factory_detect(const struct comp_target_factory *ctf, struct comp_compositor *c)
++{
++	return debug_get_bool_option_q2kms_enable();
++}
++
++static bool
++factory_create_target(const struct comp_target_factory *ctf, struct comp_compositor *c, struct comp_target **out_ct)
++{
++	if (c->settings.use_compute) {
++		SAY("refused: the compute path cannot rotate views; set XRT_COMPOSITOR_COMPUTE=0\n");
++		return false;
++	}
++	int64_t interval = (int64_t)c->settings.nominal_frame_interval_ns;
++	int64_t div = (interval + Q2_PANEL_PERIOD_NS / 2) / Q2_PANEL_PERIOD_NS;
++	if (div < 1 || div > 4) {
++		SAY("refused: frame interval %lld ns is not 1..4 panel periods\n", (long long)interval);
++		return false;
++	}
++	int64_t max_s = debug_get_num_option_q2kms_max_seconds();
++	if (max_s != 0 && (max_s < 5 || max_s > 86400)) {
++		SAY("refused: OQVR_KMS_MAX_SECONDS=%lld is not 0 (no limit) or 5..86400\n", (long long)max_s);
++		return false;
++	}
++	int64_t stall_ms = debug_get_num_option_q2kms_stall_ms();
++	if (stall_ms < 1000 || stall_ms > 60000) {
++		SAY("refused: OQVR_KMS_STALL_MS=%lld is not 1000..60000\n", (long long)stall_ms);
++		return false;
++	}
++
++	struct comp_target *ct = target_create(c);
++	if (ct == NULL) {
++		return false;
++	}
++	*out_ct = ct;
++	return true;
++}
++
++static const char *q2kms_device_extensions[] = {
++    VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
++};
++
++const struct comp_target_factory comp_target_factory_q2kms = {
++    .name = "Quest 2 panel (msm-kms buffers, GPU copy)",
++    .identifier = "q2kms",
++    .requires_vulkan_for_create = false,
++    .is_deferred = false,
++    .no_wsi = true,
++    .required_instance_version = 0,
++    .required_instance_extensions = NULL,
++    .required_instance_extension_count = 0,
++    .optional_device_extensions = q2kms_device_extensions,
++    .optional_device_extension_count = ARRAY_SIZE(q2kms_device_extensions),
++    .detect = factory_detect,
++    .create_target = factory_create_target,
++};
+-- 
+2.53.0
+

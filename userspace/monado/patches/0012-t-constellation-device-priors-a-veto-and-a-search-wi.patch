@@ -1,0 +1,1858 @@
+From c5d185c24d0dd54244941f33c3fc05685c266df2 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:33:00 +1100
+Subject: [PATCH 12/24] t/constellation: device priors, a veto, and a search
+ with the device's up
+
+A device can give the tracker its own pose prior and reject a pose in
+its push callback (another camera or its IMU contradicts it); a rejected
+pose leaves nothing behind and the search goes on.
+
+The full search can use the device's up direction from its IMU: pairs
+of blobs and LEDs fix the pose with gravity, which is far cheaper than
+the blind search, and a time budget per sample bounds it. Three-LED
+fits count only when a second camera confirms them.
+
+The processing threads keep counts and times for a per-camera status
+line, and Ceres' per-iteration log is off: with miniglog every iteration
+went to stderr.
+
+A processing thread takes a sample that came in during its last run at
+once. Before, that sample's wake-up was lost: it waited for the next
+one, which then replaced it, a frame late and counted as dropped.
+
+A blob matches an LED only up to a size the device can set
+(max_blob_size_radii, in LED radii; 0 keeps 4). LEDs that bloom well past
+their own size, as short exposures of bright LEDs do, were otherwise
+never matched.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ src/xrt/include/tracking/t_constellation.h    |  11 +
+ .../constellation/correspondence_search.c     | 760 ++++++++++++++----
+ .../constellation/correspondence_search.h     | 106 +++
+ .../constellation/optimizer/sensor_fusion.cpp |   6 +-
+ src/xrt/tracking/constellation/pose_metrics.c |   8 +-
+ .../constellation/t_constellation_tracker.cpp | 356 +++++++-
+ .../constellation/t_constellation_tracker.h   |  86 ++
+ .../t_constellation_tracker_internal.hpp      |  16 +-
+ 8 files changed, 1147 insertions(+), 202 deletions(-)
+
+diff --git a/src/xrt/include/tracking/t_constellation.h b/src/xrt/include/tracking/t_constellation.h
+index aaeb8930..000078da 100644
+--- a/src/xrt/include/tracking/t_constellation.h
++++ b/src/xrt/include/tracking/t_constellation.h
+@@ -300,6 +300,11 @@ struct t_constellation_tracker_led_model_match_parameters
+ 	 * has @ref min_leds_for_correspondence_search_without_prior LEDs matched.
+ 	 */
+ 	uint32_t min_leds_for_correspondence_search_with_prior;
++	/*!
++	 * A blob matches an LED only if its width and height are at most this many times the LED's expected radius
++	 * in pixels (0: 4). Cameras whose LED blobs bloom well past the LED's own size need more.
++	 */
++	float max_blob_size_radii;
+ };
+ 
+ /*!
+@@ -402,6 +407,12 @@ struct t_constellation_tracker_sample
+ 	struct t_constellation_tracker_sample_metrics metrics;
+ 	//! The LEDs that were observed in this solve.
+ 	struct t_constellation_tracker_observed_led leds[XRT_CONSTELLATION_MAX_LEDS_PER_DEVICE];
++	/*!
++	 * Set by the device in its push callback when it rejects the pose (for example because another camera or
++	 * its IMU contradicts it): the tracker then keeps nothing of it (no last known pose, no blob labels) and
++	 * goes on searching as if it had not been found. False on entry.
++	 */
++	bool rejected;
+ };
+ 
+ /*!
+diff --git a/src/xrt/tracking/constellation/correspondence_search.c b/src/xrt/tracking/constellation/correspondence_search.c
+index 7f082c22..47c92fdf 100644
+--- a/src/xrt/tracking/constellation/correspondence_search.c
++++ b/src/xrt/tracking/constellation/correspondence_search.c
+@@ -106,6 +106,34 @@
+ 
+ #define MAX_LED_SEARCH_DEPTH 8
+ 
++//! A search stops for a strong match (when asked to), or at its time budget.
++static inline bool
++cs_stop(const struct correspondence_search *cs, const struct cs_model_info *mi)
++{
++	if ((mi->match_flags & POSE_MATCH_STRONG) && (mi->search_flags & CS_FLAG_STOP_FOR_STRONG_MATCH)) {
++		/*
++		 * The pair search is cheap enough to go on past a strong match of only the with-prior count of LEDs (with
++		 * down known, four): a wrong fit of four LEDs found first would otherwise end the search before the right
++		 * one of more. It stops for a strong match of the without-prior count.
++		 */
++		if (!(mi->search_flags & CS_FLAG_GRAVITY_PAIRS) ||
++		    mi->best_score.matched_blobs >=
++		        mi->model->led_model->match_parameters.min_leds_for_correspondence_search_without_prior) {
++			return true;
++		}
++	}
++	return cs->budget_hit;
++}
++
++//! Look at the clock every 64 calls: past the deadline, the search stops (cs_stop).
++static inline void
++cs_tick(struct correspondence_search *cs, unsigned int count)
++{
++	if (cs->deadline_ns != 0 && (count & 63u) == 0 && os_monotonic_get_ns() > cs->deadline_ns) {
++		cs->budget_hit = true;
++	}
++}
++
+ #if CHECK_ALL_PROJECTIONS
+ static void
+ project_led_point(struct xrt_vec3 *led_pos,
+@@ -205,12 +233,40 @@ correspondence_search_project_pose(struct correspondence_search *cs,
+ 		}
+ 	}
+ 
++	// The device's down direction, when known without a pose prior: the pose must turn it onto the camera's down
++	if (mi->search_flags & CS_FLAG_GRAVITY_DIRECTION) {
++		struct xrt_vec3 d;
++		math_quat_rotate_vec3(&pose->orientation, &mi->down_in_model, &d);
++		float c = d.x * mi->down_in_camera.x + d.y * mi->down_in_camera.y + d.z * mi->down_in_camera.z;
++		if (c < mi->down_cos_tolerance) {
++			mi->down_rejected++;
++			return false;
++		}
++	}
++
+ 	struct pose_metrics score;
+ 
+ 	bool success;
+ 	// Check how many LEDs have matching blobs in this pose, if there's enough we have a good match
+ 	// @todo: It would be better to be able to pass a list of undistorted blob points
+-	if (mi->search_flags & CS_FLAG_HAVE_POSE_PRIOR) {
++	if ((mi->search_flags & CS_FLAG_GRAVITY_DIRECTION) && !(mi->search_flags & CS_FLAG_UP_PRUNES_ONLY)) {
++		// The direction test above is the prior: the pose matches "itself" in position and orientation
++		static const struct xrt_vec3 any = {1.0f, 1.0f, 1.0f};
++		success = pose_metrics_evaluate_pose_with_prior( //
++		    &score,                                      //
++		    pose,                                        //
++		    false,                                       //
++		    pose,                                        //
++		    &any,                                        //
++		    &any,                                        //
++		    cs->blobs,                                   //
++		    cs->num_points,                              //
++		    leds,                                        //
++		    model->device_id,                            //
++		    cs->device_ids_by_distance,                  //
++		    cs->calib,                                   //
++		    NULL);                                       //
++	} else if (mi->search_flags & CS_FLAG_HAVE_POSE_PRIOR) {
+ 		success = pose_metrics_evaluate_pose_with_prior( //
+ 		    &score,                                      //
+ 		    pose,                                        //
+@@ -243,6 +299,47 @@ correspondence_search_project_pose(struct correspondence_search *cs,
+ 		return false;
+ 	}
+ 
++	/*
++	 * A fit of three LEDs, with a prior and down known: kept aside (not as the best pose) when its tilt agrees with
++	 * down within the tight tolerance and it agrees with the prior. Distinct ones are counted: two different
++	 * three-LED fits in one search make it ambiguous.
++	 */
++	if ((mi->search_flags & CS_FLAG_ACCEPT_3_WITH_GRAVITY) && mi->have_down && score.matched_blobs == 3 &&
++	    POSE_HAS_FLAGS(&score, POSE_MATCH_GOOD | POSE_MATCH_DEGENERATE | POSE_MATCH_POSITION | POSE_MATCH_ORIENT) &&
++	    mi->cur_blobs[0] != NULL) {
++		struct xrt_vec3 g = {(float)mi->pair_down_model[0], (float)mi->pair_down_model[1],
++		                     (float)mi->pair_down_model[2]};
++		struct xrt_vec3 dg;
++		math_quat_rotate_vec3(&pose->orientation, &g, &dg);
++		double c = dg.x * mi->pair_down_cam[0] + dg.y * mi->pair_down_cam[1] + dg.z * mi->pair_down_cam[2];
++		float tilt = cs->three_led_tilt_rad > 0.0f ? cs->three_led_tilt_rad : DEG_TO_RAD(6.0f);
++		bool close = m_vec3_len(score.pos_error) <= THREE_LED_MAX_POS_M &&
++		             m_vec3_len(score.orient_error) <= DEG_TO_RAD(THREE_LED_MAX_ROT_DEG);
++		if (c >= cos(tilt) && close) {
++			if (mi->three_fits == 0) {
++				mi->three_fits = 1;
++				mi->best3_pose = *pose;
++				mi->best3_score = score;
++				memcpy(mi->best3_blobs, mi->cur_blobs, sizeof(mi->best3_blobs));
++			} else {
++				// the same blobs and about the same pose (found again from another anchor): the same fit
++				int same = 0;
++				for (int i = 0; i < 3; i++) {
++					for (int j = 0; j < 3; j++) {
++						same += mi->cur_blobs[i] == mi->best3_blobs[j];
++					}
++				}
++				struct xrt_quat dq;
++				math_quat_unrotate(&pose->orientation, &mi->best3_pose.orientation, &dq);
++				float dang = 2.0f * acosf(fminf(1.0f, fabsf(dq.w)));
++				float dpos = m_vec3_len(m_vec3_sub(pose->position, mi->best3_pose.position));
++				if (same != 3 || dpos > 0.01f || dang > DEG_TO_RAD(5.0f)) {
++					mi->three_fits++;
++				}
++			}
++		}
++	}
++
+ 	/*
+ 	 * If this pose is any good, test it further.
+ 	 * Block degenerate solves from being considered since those are always "good" or "strong" by construction.
+@@ -371,6 +468,7 @@ check_led_against_model_subset(struct correspondence_search *cs,
+ 	y3 = blobs[2]->point_homog;
+ 
+ 	cs->num_trials++;
++	cs_tick(cs, cs->num_trials);
+ 
+ #if 0 // enable this code to be able to trigger a log if a checked pose contains a set of wanted LED->Blob associations.
+ 	struct
+@@ -405,177 +503,99 @@ check_led_against_model_subset(struct correspondence_search *cs,
+ 		x[i][1] = model_leds[i]->position.y;
+ 		x[i][2] = model_leds[i]->position.z;
+ 	}
+-	xcheck = &model_leds[3]->position;
++	xcheck = model_leds[3] != NULL ? &model_leds[3]->position : NULL;
+ 
+ 	// @todo It would be better if this spat out quaternions, then we wouldn't need to convert below
+ 	int valid = lambdatwist_p3p(y1, y2, y3, x[0], x[1], x[2], Rs, Ts);
+ 
+ 	if (!valid) {
+-		CS_FULL_DEBUG(
+-		    cs, "model %d failed to find a valid P3P solution for LED %d %d %d (%d) and blob %d %d %d (%d)",
+-		    mi->id, model_leds[0]->id, model_leds[1]->id, model_leds[2]->id, model_leds[3]->id,
+-		    blobs[0]->blob->blob_id, blobs[1]->blob->blob_id, blobs[2]->blob->blob_id, blobs[3]->blob->blob_id);
+ 		return;
+ 	}
+ 
+-	for (int i = 0; i < valid; i++) {
+-		struct xrt_pose pose;
+-		struct xrt_vec3 checkpos, checkdir;
+-
+-		// Construct quat and trans for this pose
+-		quat_from_rotation_matrix(&pose.orientation, Rs[i]);
+-
+-		pose.position.x = Ts[i][0];
+-		pose.position.y = Ts[i][1];
+-		pose.position.z = Ts[i][2];
++	/*
++	 * The checks below work on the rotation matrix (x_cam = R x_model + T); the quaternion is made only for a
++	 * solution that passes them. With down known (the direction test, or the pair search), a solution whose tilt
++	 * is off is dropped first: the same test the full pose check makes, before the work.
++	 */
++	const bool early_down = mi->have_down && (mi->search_flags & (CS_FLAG_GRAVITY_DIRECTION | CS_FLAG_GRAVITY_PAIRS));
+ 
+-		if (pose.position.z < CLOSEST_ACCEPTABLE_POSE_M || pose.position.z > FARTHEST_ACCEPTABLE_POSE_M) {
+-			CS_FULL_DEBUG(cs,
+-			              "model %d failed to find a valid P3P solution for LED %d %d %d (%d) and blob %d "
+-			              "%d %d (%d) - pose out of range Z @ %f metres",
+-			              mi->id, model_leds[0]->id, model_leds[1]->id, model_leds[2]->id,
+-			              model_leds[3]->id, blobs[0]->blob->blob_id, blobs[1]->blob->blob_id,
+-			              blobs[2]->blob->blob_id, blobs[3]->blob->blob_id, pose.position.z);
++	for (int i = 0; i < valid; i++) {
++		const double *R = Rs[i];
++		const double *T = Ts[i];
+ 
+-			// The object is unlikely to be < 5cm or > 15m from the camera
++		// The object is unlikely to be < 5cm or > 15m from the camera
++		if (T[2] < CLOSEST_ACCEPTABLE_POSE_M || T[2] > FARTHEST_ACCEPTABLE_POSE_M) {
+ 			continue;
+ 		}
+ 
+-#if 1
+-		math_quat_normalize(&pose.orientation);
+-#else
+-		// The quaternion produced should already be normalised, but sometimes it's not!
+-		l = math_quat_len(&pose.orientation);
+-		assert(l > 0.9999 && l < 1.0001);
+-#endif
+-
+-		bool checks_failed = false;
+-		struct xrt_vec3 tmp;
+-
+-		for (int p = 0; p < 3; p++) {
+-			struct xrt_vec3 tmpblob;
+-
+-			// This pose must yield a projection of the anchor point, or something is really wrong
+-			math_quat_rotate_vec3(&pose.orientation, &model_leds[p]->position, &checkpos);
+-			math_vec3_accum(&pose.position, &checkpos);
+-
+-			// And should be camera facing in this pose
+-			math_quat_rotate_vec3(&pose.orientation, &model_leds[p]->normal, &checkdir);
+-			math_vec3_normalize(&checkpos);
+-
+-			double facing_dot = m_vec3_dot(checkpos, checkdir);
+-
+-			// Require only that the anchor LED not be actively facing away from the camera
+-			// (that it's at worst perpendicular). Controller LEDs can be visible at that angle
+-			if (facing_dot > 0.0) {
+-				CS_FULL_DEBUG(cs,
+-				              "model %d failed to find a valid P3P solution for LED %d %d %d (%d) and "
+-				              "blob %d %d %d (%d) - LED not facing camera (dot %f)",
+-				              mi->id, model_leds[0]->id, model_leds[1]->id, model_leds[2]->id,
+-				              model_leds[3]->id, blobs[0]->blob->blob_id, blobs[1]->blob->blob_id,
+-				              blobs[2]->blob->blob_id, blobs[3]->blob->blob_id, facing_dot);
+-
+-				// LED not facing the camera -> invalid pose
+-				checks_failed = true;
+-				break;
++		if (early_down) {
++			const double *g = mi->pair_down_model;
++			const double *d = mi->pair_down_cam;
++			double c = d[0] * (R[0] * g[0] + R[1] * g[1] + R[2] * g[2]) +
++			           d[1] * (R[3] * g[0] + R[4] * g[1] + R[5] * g[2]) +
++			           d[2] * (R[6] * g[0] + R[7] * g[1] + R[8] * g[2]);
++			if (c < mi->pair_cos_tol) {
++				if (mi->search_flags & CS_FLAG_GRAVITY_DIRECTION) {
++					mi->down_rejected++;
++				}
++				continue;
+ 			}
++		}
+ 
+-			tmpblob.x = blobs[p]->point_homog[0];
+-			tmpblob.y = blobs[p]->point_homog[1];
+-			tmpblob.z = blobs[p]->point_homog[2];
+-
+-			// Calculate the image plane projection of the anchor LED position and check it's within 2.5mm
+-			// of where it should be, to catch spurious failures in lambdatwist
+-			math_vec3_scalar_mul(1.0 / checkpos.z, &checkpos);
+-			tmp = m_vec3_sub(checkpos, tmpblob);
+-			float l_sq = m_vec3_len_sqrd(tmp);
+-			if (l_sq > ANCHOR_LED_MAX_DISTANCE_M_SQ) {
+-				CS_FULL_DEBUG(cs,
+-				              "Error pose candidate orient %f %f %f %f pos %f %f %f "
+-				              "LED %d @ %f %f %f projected to %f %f %f (err %f)",
+-				              pose.orientation.x, pose.orientation.y, pose.orientation.z,
+-				              pose.orientation.w, pose.position.x, pose.position.y, pose.position.z, p,
+-				              tmpblob.x, tmpblob.y, tmpblob.z, checkpos.x, checkpos.y, checkpos.z, l);
+-				checks_failed = true;
+-				break; // @todo: Figure out why this happened
++		// The anchor LED: camera facing in this pose (at worst perpendicular: controller LEDs can be visible at
++		// that angle), and projected back within 2.5 mm (homogeneous) of its blob, to catch spurious failures in
++		// lambdatwist
++		{
++			const struct xrt_vec3 *xp = &model_leds[0]->position;
++			const struct xrt_vec3 *np = &model_leds[0]->normal;
++			double P[3], N[3];
++			for (int r = 0; r < 3; r++) {
++				P[r] = R[3 * r] * xp->x + R[3 * r + 1] * xp->y + R[3 * r + 2] * xp->z + T[r];
++				N[r] = R[3 * r] * np->x + R[3 * r + 1] * np->y + R[3 * r + 2] * np->z;
++			}
++			if (P[0] * N[0] + P[1] * N[1] + P[2] * N[2] > 0.0) {
++				continue;
++			}
++			if (P[2] <= 0.0) {
++				continue;
++			}
++			double ex = P[0] / P[2] - blobs[0]->point_homog[0];
++			double ey = P[1] / P[2] - blobs[0]->point_homog[1];
++			double ez = 1.0 - blobs[0]->point_homog[2];
++			if (ex * ex + ey * ey + ez * ez > ANCHOR_LED_MAX_DISTANCE_M_SQ) {
++				continue;
+ 			}
+-
+-#if CHECK_ALL_PROJECTIONS
+-			struct xrt_vec2 reprojected;
+-
+-			project_led_point(&model_leds[p]->position, &pose, cs->calib, &reprojected);
+-			double xdiff = reprojected.x - blobs[p]->blob->center_undistorted.x;
+-			double ydiff = reprojected.y - blobs[p]->blob->center_undistorted.y;
+-
+-			CS_DEBUG(cs, "Blob %d @ %f,%f should match LED %d projection %f %f (err %f)", p,
+-			         blobs[p]->blob->center_undistorted.x, blobs[p]->blob->center_undistorted.y,
+-			         model_leds[p]->id, reprojected.x, reprojected.y, sqrt(xdiff * xdiff + ydiff * ydiff));
+-#else
+-			break;
+-#endif
+ 		}
+ 
+-		if (checks_failed) {
+-			continue;
++		// Check against the 4th point (when there is one) to check the proposed P3P solution: it must project
++		// within its blob
++		if (xcheck != NULL) {
++			double P[3];
++			for (int r = 0; r < 3; r++) {
++				P[r] = R[3 * r] * xcheck->x + R[3 * r + 1] * xcheck->y + R[3 * r + 2] * xcheck->z + T[r];
++			}
++			if (P[2] <= 0.0) {
++				continue;
++			}
++			double ex = P[0] / P[2] - blobs[3]->point_homog[0];
++			double ey = P[1] / P[2] - blobs[3]->point_homog[1];
++			double ez = 1.0 - blobs[3]->point_homog[2];
++			if (sqrt(ex * ex + ey * ey + ez * ez) > blobs[3]->max_dist) {
++				continue;
++			}
+ 		}
+ 
+-		// Check against the 4th point to check the proposed P3P solution
+-		math_quat_rotate_vec3(&pose.orientation, xcheck, &checkpos);
+-		math_vec3_accum(&pose.position, &checkpos);
+-		math_vec3_scalar_mul(1.0 / checkpos.z, &checkpos);
+-
+-		// Subtract projected point from undistorted 4th reference point to check error
+-		struct xrt_vec3 checkblob;
+-		checkblob.x = blobs[3]->point_homog[0];
+-		checkblob.y = blobs[3]->point_homog[1];
+-		checkblob.z = blobs[3]->point_homog[2];
+-
+-		tmp = m_vec3_sub(checkpos, checkblob);
+-		float distance = m_vec3_len(tmp);
+-
+-#if 0
+-		// Convert back to pixels for the debug output
+-		math_vec3_scalar_mul(cs->calib->calib.fx, &checkpos);
+-		math_vec3_scalar_mul(cs->calib->calib.fx, &checkblob);
+-
+-		CS_DEBUG(cs, "model %u pose candidate orient %f %f %f %f pos %f %f %f", mi->id, pose.orientation.x,
+-		         pose.orientation.y, pose.orientation.z, pose.orientation.w, pose.position.x, pose.position.y,
+-		         pose.position.z);
+-		CS_DEBUG(cs, "4th point @ %f %f offset %f (undistorted) pixels from %f %f (blob_size %f)", checkpos.x,
+-		         checkpos.y, distance * cs->calib->calib.fx, checkblob.x, checkblob.y,
+-		         blobs[3]->max_dist * cs->calib->calib.fx);
++		struct xrt_pose pose;
++		quat_from_rotation_matrix(&pose.orientation, Rs[i]);
++		pose.position.x = T[0];
++		pose.position.y = T[1];
++		pose.position.z = T[2];
++		math_quat_normalize(&pose.orientation);
+ 
+-#endif
+-		// Check that the 4th point projected to within its blob
+-		if (distance <= blobs[3]->max_dist) {
+-			CS_FULL_DEBUG(
+-			    cs,
+-			    "model %d found a valid P3P solution for LED %d %d %d (%d) and blob %d %d %d (%d) - "
+-			    "4th point projected within blob (err %f <= %f)",
+-			    mi->id, model_leds[0]->id, model_leds[1]->id, model_leds[2]->id, model_leds[3]->id,
+-			    blobs[0]->blob->blob_id, blobs[1]->blob->blob_id, blobs[2]->blob->blob_id,
+-			    blobs[3]->blob->blob_id, distance, blobs[3]->max_dist);
+-
+-			if (correspondence_search_project_pose(cs, model, &pose, mi, depth) || 1) {
+-#if 0
+-				CS_DEBUG(cs,
+-				         "  P4P points %f,%f,%f -> %f %f"
+-				         "         %f,%f,%f -> %f %f"
+-				         "         %f,%f,%f -> %f %f"
+-				         "         %f,%f,%f -> %f %f",
+-				         x[0][0], x[0][1], x[0][2], y1[0], y1[1], x[1][0], x[1][1], x[1][2], y2[0],
+-				         y2[1], x[2][0], x[2][1], x[2][2], y3[0], y3[1], xcheck->x, xcheck->y,
+-				         xcheck->z, checkblob.x, checkblob.y);
+-#endif
+-			}
+-		} else {
+-			CS_FULL_DEBUG(cs,
+-			              "model %d failed to find a valid P3P solution for LED %d %d %d (%d) and blob %d "
+-			              "%d %d (%d) - 4th point projected outside blob (err %f > %f),",
+-			              mi->id, model_leds[0]->id, model_leds[1]->id, model_leds[2]->id,
+-			              model_leds[3]->id, blobs[0]->blob->blob_id, blobs[1]->blob->blob_id,
+-			              blobs[2]->blob->blob_id, blobs[3]->blob->blob_id, distance, blobs[3]->max_dist);
++		for (int k = 0; k < 3; k++) {
++			mi->cur_blobs[k] = blobs[k]->blob;
+ 		}
++		correspondence_search_project_pose(cs, model, &pose, mi, depth);
+ 	}
+ }
+ 
+@@ -599,7 +619,7 @@ select_k_blobs_from_n(struct correspondence_search *cs,
+ 		check_led_against_model_subset(cs, mi, result_list, model_leds, depth);
+ 
+ 		// Short circuit if we found a strong pose match already
+-		if ((mi->match_flags & POSE_MATCH_STRONG) && (mi->search_flags & CS_FLAG_STOP_FOR_STRONG_MATCH)) {
++		if (cs_stop(cs, mi)) {
+ 			return;
+ 		}
+ 
+@@ -623,7 +643,7 @@ select_k_blobs_from_n(struct correspondence_search *cs,
+ 	                      depth);
+ 
+ 	// Short circuit if we found a strong pose match already
+-	if ((mi->match_flags & POSE_MATCH_STRONG) && (mi->search_flags & CS_FLAG_STOP_FOR_STRONG_MATCH)) {
++	if (cs_stop(cs, mi)) {
+ 		return;
+ 	}
+ 
+@@ -681,6 +701,9 @@ check_led_match(struct correspondence_search *cs,
+ 		struct cs_image_point *anchor = cs->points + b;
+ 		mi->blob_index = b;
+ 		check_leds_against_anchor(cs, mi, model_leds, anchor);
++		if (cs_stop(cs, mi)) {
++			break;
++		}
+ 	}
+ }
+ 
+@@ -705,7 +728,7 @@ select_k_leds_from_n(struct correspondence_search *cs,
+ 		check_led_match(cs, mi, result_list, depth);
+ 
+ 		// Short circuit if we found a strong pose match already
+-		if ((mi->match_flags & POSE_MATCH_STRONG) && (mi->search_flags & CS_FLAG_STOP_FOR_STRONG_MATCH)) {
++		if (cs_stop(cs, mi)) {
+ 			return;
+ 		}
+ 
+@@ -719,7 +742,7 @@ select_k_leds_from_n(struct correspondence_search *cs,
+ 		check_led_match(cs, mi, swap_list, depth);
+ 
+ 		// Short circuit if we found a strong pose match already
+-		if ((mi->match_flags & POSE_MATCH_STRONG) && (mi->search_flags & CS_FLAG_STOP_FOR_STRONG_MATCH)) {
++		if (cs_stop(cs, mi)) {
+ 			return;
+ 		}
+ 
+@@ -742,7 +765,7 @@ select_k_leds_from_n(struct correspondence_search *cs,
+ 	select_k_leds_from_n(cs, mi, result_list, output_list + 1, candidate_list + 1, k - 1, n - 1, depth);
+ 
+ 	// Short circuit if we found a strong pose match already
+-	if ((mi->match_flags & POSE_MATCH_STRONG) && (mi->search_flags & CS_FLAG_STOP_FOR_STRONG_MATCH)) {
++	if (cs_stop(cs, mi)) {
+ 		return;
+ 	}
+ 
+@@ -781,6 +804,321 @@ generate_led_match_candidates(struct correspondence_search *cs,
+ 	                     max_search_depth, mi->min_led_depth);
+ }
+ 
++/*
++ * CS_FLAG_GRAVITY_PAIRS: hypotheses from pairs, with down known.
++ *
++ * Down known in the model and in the camera fixes the pose's tilt: what is left is the turn about down and the
++ * position, four unknowns, which two blob<->LED pairs give (the up-aware two-point solve). For the anchor blob a and
++ * one of its neighbours b, and an LED L0 and one of its neighbours L1: with the model turned so that its down is the
++ * camera's (q = Rt p), the LEDs sit at depths s0, s1 along the two rays A, B (homogeneous, z = 1) with
++ *
++ *   (s1 B - s0 A) . d = (q1 - q0) . d          (a turn about d keeps the height difference)
++ *   |s1 B - s0 A|     = |q1 - q0|              (and the length)
++ *
++ * a line and a conic in (s0, s1): up to two solutions. The turn about d takes the horizontal part of q1 - q0 onto
++ * that of s1 B - s0 A. The other neighbours of L0 are projected with this pose; a third blob near the anchor that
++ * lies within a radius of one of them (the blob noise and size, plus the tilt error allowed times the LED's
++ * distance from L0) makes a triple, which goes to the exact P3P solve and every check of the triple search
++ * (check_led_against_model_subset, with a fourth such blob as its fourth point when there is one). So only
++ * triples that already agree with down and with each other are solved, instead of every combination.
++ */
++
++struct gp_led
++{
++	double q[3]; //!< position, turned so that the model's down is the camera's
++	double n[3]; //!< normal, turned the same way
++};
++
++static inline double
++gp_dot(const double a[3], const double b[3])
++{
++	return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
++}
++
++//! The smallest rotation (row-major) that takes the unit vector a onto the unit vector b.
++static void
++gp_rot_from_to(const double a[3], const double b[3], double R[9])
++{
++	double c = gp_dot(a, b);
++	if (c < -0.999999) {
++		// opposite: half a turn about any axis perpendicular to a
++		double p[3] = {1.0, 0.0, 0.0};
++		if (fabs(a[0]) > 0.9) {
++			p[0] = 0.0;
++			p[1] = 1.0;
++		}
++		double ax[3] = {a[1] * p[2] - a[2] * p[1], a[2] * p[0] - a[0] * p[2], a[0] * p[1] - a[1] * p[0]};
++		double l = sqrt(gp_dot(ax, ax));
++		for (int i = 0; i < 3; i++) {
++			ax[i] /= l;
++		}
++		for (int r = 0; r < 3; r++) {
++			for (int k = 0; k < 3; k++) {
++				R[3 * r + k] = 2.0 * ax[r] * ax[k] - (r == k ? 1.0 : 0.0);
++			}
++		}
++		return;
++	}
++	double v[3] = {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
++	double k = 1.0 / (1.0 + c);
++	R[0] = v[0] * v[0] * k + c;
++	R[1] = v[0] * v[1] * k - v[2];
++	R[2] = v[0] * v[2] * k + v[1];
++	R[3] = v[1] * v[0] * k + v[2];
++	R[4] = v[1] * v[1] * k + c;
++	R[5] = v[1] * v[2] * k - v[0];
++	R[6] = v[2] * v[0] * k - v[1];
++	R[7] = v[2] * v[1] * k + v[0];
++	R[8] = v[2] * v[2] * k + c;
++}
++
++static inline void
++gp_mul(const double R[9], const double x[3], double out[3])
++{
++	out[0] = R[0] * x[0] + R[1] * x[1] + R[2] * x[2];
++	out[1] = R[3] * x[0] + R[4] * x[1] + R[5] * x[2];
++	out[2] = R[6] * x[0] + R[7] * x[1] + R[8] * x[2];
++}
++
++/*!
++ * The depths (s0, s1) of the two-point solve: rays A, B (z = 1), down d (unit), LED offset w (turned). Returns how
++ * many solutions (0-2) have both depths within the search's range.
++ */
++static int
++gp_depths(const double A[3], const double B[3], const double d[3], const double w[3], double s0[2], double s1[2])
++{
++	const double al = gp_dot(A, d);
++	const double be = gp_dot(B, d);
++	const double wd = gp_dot(w, d);
++	const double ww = gp_dot(w, w);
++	const double AA = gp_dot(A, A);
++	const double BB = gp_dot(B, B);
++	const double AB = gp_dot(A, B);
++
++	// the line -al s0 + be s1 = wd, as p + t u
++	const double nn = al * al + be * be;
++	if (nn < 1e-8) {
++		return 0;
++	}
++	const double p0 = -al * wd / nn;
++	const double p1 = be * wd / nn;
++	const double u0 = be;
++	const double u1 = al;
++
++	// BB s1^2 - 2 AB s0 s1 + AA s0^2 = ww along the line
++	const double a2 = AA * u0 * u0 - 2.0 * AB * u0 * u1 + BB * u1 * u1;
++	const double a1 = 2.0 * (AA * p0 * u0 - AB * (p0 * u1 + p1 * u0) + BB * p1 * u1);
++	const double a0 = AA * p0 * p0 - 2.0 * AB * p0 * p1 + BB * p1 * p1 - ww;
++	if (a2 < 1e-12) {
++		return 0;
++	}
++	double disc = a1 * a1 - 4.0 * a2 * a0;
++	if (disc < 0.0) {
++		return 0;
++	}
++	disc = sqrt(disc);
++	int n = 0;
++	for (int k = 0; k < 2; k++) {
++		const double t = (-a1 + (k == 0 ? disc : -disc)) / (2.0 * a2);
++		const double a = p0 + t * u0;
++		const double b = p1 + t * u1;
++		if (a < CLOSEST_ACCEPTABLE_POSE_M || b < CLOSEST_ACCEPTABLE_POSE_M || a > FARTHEST_ACCEPTABLE_POSE_M ||
++		    b > FARTHEST_ACCEPTABLE_POSE_M) {
++			continue;
++		}
++		s0[n] = a;
++		s1[n] = b;
++		n++;
++		if (disc == 0.0) {
++			break;
++		}
++	}
++	return n;
++}
++
++struct gp_match
++{
++	struct cs_image_point *blob;
++	struct t_constellation_tracker_led *led;
++	double d2;
++};
++
++static void
++search_gravity_pairs(struct correspondence_search *cs, struct cs_model_info *mi)
++{
++	const struct t_constellation_search_model *model = mi->model;
++	struct t_constellation_tracker_led_model *lm = model->led_model;
++	const double *d = mi->pair_down_cam;
++
++	if (lm->led_count > MAX_OBJECT_LEDS) {
++		return;
++	}
++
++	double Rt[9];
++	gp_rot_from_to(mi->pair_down_model, d, Rt);
++	struct gp_led leds[MAX_OBJECT_LEDS];
++	for (uint32_t i = 0; i < lm->led_count; i++) {
++		const double p[3] = {lm->leds[i].position.x, lm->leds[i].position.y, lm->leds[i].position.z};
++		const double n[3] = {lm->leds[i].normal.x, lm->leds[i].normal.y, lm->leds[i].normal.z};
++		gp_mul(Rt, p, leds[i].q);
++		gp_mul(Rt, n, leds[i].n);
++	}
++
++	const double tilt = cs->pair_tilt_rad > 0.0f ? cs->pair_tilt_rad : DEG_TO_RAD(10.0);
++	const double tilt_tan = tan(tilt);
++	const double fx = cs->calib->calib_pinhole.fx > 0.0f ? cs->calib->calib_pinhole.fx : 1.0;
++	const double base = 2.0 / fx; // 2 px of blob noise
++
++	const int bd = mi->max_blob_depth;
++	const int ld = mi->max_led_depth;
++
++	for (int b = 0; b < cs->num_points; b++) {
++		struct cs_image_point *a = cs->points + b;
++		const int nb = MIN(a->num_neighbours, bd);
++		if (nb < 2) {
++			continue; // a pair and at least one third blob
++		}
++		mi->blob_index = b;
++		const double *A = a->point_homog;
++		const double Al = sqrt(gp_dot(A, A));
++
++		for (int i1 = 0; i1 < nb; i1++) {
++			struct cs_image_point *p1 = a->neighbours[i1];
++			const double *B = p1->point_homog;
++			const double Bl = sqrt(gp_dot(B, B));
++
++			for (int l = 0; l < model->num_points; l++) {
++				struct t_constellation_search_led_candidate *c = model->points[l];
++				const struct gp_led *L0 = &leds[c->led - lm->leds];
++				const int nl = MIN((int)c->num_neighbours, ld);
++				mi->led_index = l;
++
++				for (int j = 0; j < nl; j++) {
++					const struct gp_led *L1 = &leds[c->neighbours[j] - lm->leds];
++					const double w[3] = {L1->q[0] - L0->q[0], L1->q[1] - L0->q[1], L1->q[2] - L0->q[2]};
++					const double wd = gp_dot(w, d);
++					const double wp[3] = {w[0] - wd * d[0], w[1] - wd * d[1], w[2] - wd * d[2]};
++					const double wp2 = gp_dot(wp, wp);
++					// a pair along down leaves the turn about it open: the other pairs of these LEDs cover it
++					if (wp2 < 0.04 * gp_dot(w, w) || wp2 < 1e-8) {
++						continue;
++					}
++
++					cs->num_pairs++;
++					cs_tick(cs, cs->num_pairs);
++					if (cs_stop(cs, mi)) {
++						return;
++					}
++
++					double s0[2], s1[2];
++					const int ns = gp_depths(A, B, d, w, s0, s1);
++					for (int k = 0; k < ns; k++) {
++						// the turn about d: the horizontal part of w onto that of s1 B - s0 A
++						const double u[3] = {s1[k] * B[0] - s0[k] * A[0], s1[k] * B[1] - s0[k] * A[1],
++						                     s1[k] * B[2] - s0[k] * A[2]};
++						const double ud = gp_dot(u, d);
++						const double up[3] = {u[0] - ud * d[0], u[1] - ud * d[1], u[2] - ud * d[2]};
++						const double cr[3] = {wp[1] * up[2] - wp[2] * up[1], wp[2] * up[0] - wp[0] * up[2],
++						                      wp[0] * up[1] - wp[1] * up[0]};
++						const double norm = sqrt(wp2 * gp_dot(up, up));
++						if (norm < 1e-12) {
++							continue;
++						}
++						const double co = gp_dot(wp, up) / norm;
++						const double si = gp_dot(cr, d) / norm;
++						// Rodrigues about d: cos I + sin [d]x + (1 - cos) d d^T
++						double Ry[9];
++						for (int r = 0; r < 3; r++) {
++							for (int q = 0; q < 3; q++) {
++								Ry[3 * r + q] = (1.0 - co) * d[r] * d[q] + (r == q ? co : 0.0);
++							}
++						}
++						Ry[1] -= si * d[2];
++						Ry[2] += si * d[1];
++						Ry[3] += si * d[2];
++						Ry[5] -= si * d[0];
++						Ry[6] -= si * d[1];
++						Ry[7] += si * d[0];
++
++						// the pair's LEDs must face the camera (loosely: the tilt is not exact yet)
++						double n0[3], n1[3];
++						gp_mul(Ry, L0->n, n0);
++						gp_mul(Ry, L1->n, n1);
++						if (gp_dot(n0, A) > 0.25 * Al || gp_dot(n1, B) > 0.25 * Bl) {
++							continue;
++						}
++
++						// the other neighbours of L0: where they land, and the blobs there
++						struct gp_match m[MAX_LED_SEARCH_DEPTH * MAX_BLOB_SEARCH_DEPTH];
++						int nm = 0;
++						const int nk = MIN((int)c->num_neighbours, MAX_LED_SEARCH_DEPTH);
++						for (int kk = 0; kk < nk; kk++) {
++							if (kk == j) {
++								continue;
++							}
++							struct t_constellation_tracker_led *led = c->neighbours[kk];
++							const struct gp_led *Lk = &leds[led - lm->leds];
++							const double dq[3] = {Lk->q[0] - L0->q[0], Lk->q[1] - L0->q[1],
++							                      Lk->q[2] - L0->q[2]};
++							double P[3], N[3];
++							gp_mul(Ry, dq, P);
++							for (int r = 0; r < 3; r++) {
++								P[r] += s0[k] * A[r];
++							}
++							if (P[2] < CLOSEST_ACCEPTABLE_POSE_M) {
++								continue;
++							}
++							gp_mul(Ry, Lk->n, N);
++							const double pl = sqrt(gp_dot(P, P));
++							if (gp_dot(P, N) > (0.25 - cos(led->visibility_angle)) * pl) {
++								continue; // faces away
++							}
++							const double x = P[0] / P[2];
++							const double y = P[1] / P[2];
++							const double r = base + tilt_tan * sqrt(gp_dot(dq, dq)) / P[2];
++							for (int e = 0; e < nb; e++) {
++								if (e == i1) {
++									continue;
++								}
++								struct cs_image_point *pe = a->neighbours[e];
++								const double ex = pe->point_homog[0] - x;
++								const double ey = pe->point_homog[1] - y;
++								const double rr = r + pe->max_dist;
++								const double d2 = ex * ex + ey * ey;
++								if (d2 < rr * rr) {
++									m[nm++] = (struct gp_match){pe, led, d2};
++								}
++							}
++						}
++
++						// each as the third point, the best other (another blob, another LED) as the fourth
++						for (int t = 0; t < nm; t++) {
++							int best = -1;
++							for (int o = 0; o < nm; o++) {
++								if (m[o].blob == m[t].blob || m[o].led == m[t].led) {
++									continue;
++								}
++								if (best < 0 || m[o].d2 < m[best].d2) {
++									best = o;
++								}
++							}
++							struct cs_image_point *bl[4] = {a, p1, m[t].blob,
++							                                best >= 0 ? m[best].blob : NULL};
++							struct t_constellation_tracker_led *ls[4] = {
++							    c->led, c->neighbours[j], m[t].led, best >= 0 ? m[best].led : NULL};
++							mi->led_depth = j + 1;
++							check_led_against_model_subset(cs, mi, bl, ls, i1 + 1);
++							if (cs_stop(cs, mi)) {
++								return;
++							}
++						}
++					}
++				}
++			}
++		}
++	}
++}
++
+ static bool
+ search_pose_for_model(struct correspondence_search *cs, struct cs_model_info *mi)
+ {
+@@ -793,6 +1131,11 @@ search_pose_for_model(struct correspondence_search *cs, struct cs_model_info *mi
+ 
+ 	// Clear stats
+ 	cs->num_trials = cs->num_pose_checks = 0;
++	cs->num_pairs = 0;
++	cs->budget_hit = false;
++	cs->deadline_ns = cs->budget_ns > 0 ? os_monotonic_get_ns() + cs->budget_ns : 0;
++	mi->three_fits = 0;
++	mi->cur_blobs[0] = NULL;
+ 
+ 	// Configure search params from the flags
+ 	if (mi->search_flags & CS_FLAG_SHALLOW_SEARCH) {
+@@ -863,6 +1206,10 @@ search_pose_for_model(struct correspondence_search *cs, struct cs_model_info *mi
+ 
+ 	// Start correspondence search for this model.
+ 	// At this stage, each image point has a list of the nearest neighbours filtered for this model
++	if ((mi->search_flags & CS_FLAG_GRAVITY_PAIRS) && mi->have_down) {
++		search_gravity_pairs(cs, mi);
++		return (mi->match_flags & POSE_MATCH_GOOD);
++	}
+ 	for (l = 0; l < model->num_points; l++) {
+ 		struct t_constellation_search_led_candidate *c = model->points[l];
+ 		mi->led_index = l;
+@@ -870,7 +1217,7 @@ search_pose_for_model(struct correspondence_search *cs, struct cs_model_info *mi
+ 		generate_led_match_candidates(cs, mi, c);
+ 
+ 		// Stop early with a strong match if requested
+-		if ((mi->match_flags & POSE_MATCH_STRONG) && (mi->search_flags & CS_FLAG_STOP_FOR_STRONG_MATCH)) {
++		if (cs_stop(cs, mi)) {
+ 			break;
+ 		}
+ 	}
+@@ -1007,9 +1354,54 @@ correspondence_search_find_one_pose(struct correspondence_search *cs,
+ 
+ 		math_quat_decompose_swing_twist(&inout_pose->orientation, gravity_vector, &mi.gravity_swing,
+ 		                                &pose_gravity_twist);
++
++		// down in the model: the camera's down brought into the model frame by the prior's orientation
++		if (search_flags & (CS_FLAG_GRAVITY_PAIRS | CS_FLAG_ACCEPT_3_WITH_GRAVITY)) {
++			struct xrt_vec3 dc = m_vec3_normalize(*gravity_vector);
++			struct xrt_quat inv = inout_pose->orientation;
++			math_quat_normalize(&inv);
++			inv.x = -inv.x;
++			inv.y = -inv.y;
++			inv.z = -inv.z;
++			struct xrt_vec3 dm;
++			math_quat_rotate_vec3(&inv, &dc, &dm);
++			mi.have_down = true;
++			mi.pair_down_cam[0] = dc.x;
++			mi.pair_down_cam[1] = dc.y;
++			mi.pair_down_cam[2] = dc.z;
++			mi.pair_down_model[0] = dm.x;
++			mi.pair_down_model[1] = dm.y;
++			mi.pair_down_model[2] = dm.z;
++			// the prior's own gravity error may be claimed small: not tighter than 10 degrees
++			mi.pair_cos_tol = cos(fmax(gravity_tolerance_rad, DEG_TO_RAD(10.0)));
++		}
++	}
++	// down from the device's own IMU, when the caller gives it: preferred to the prior's orientation
++	if (cs->ext_down && (search_flags & (CS_FLAG_GRAVITY_PAIRS | CS_FLAG_ACCEPT_3_WITH_GRAVITY))) {
++		mi.have_down = true;
++		memcpy(mi.pair_down_cam, cs->ext_down_cam, sizeof(mi.pair_down_cam));
++		memcpy(mi.pair_down_model, cs->ext_down_model, sizeof(mi.pair_down_model));
++		mi.pair_cos_tol = cos(cs->ext_down_tol_rad);
++	}
++	if (!mi.have_down) {
++		mi.search_flags &= ~(CS_FLAG_GRAVITY_PAIRS | CS_FLAG_ACCEPT_3_WITH_GRAVITY);
++	}
++	if ((search_flags & CS_FLAG_HAVE_POSE_PRIOR) == 0) {
++		mi.search_flags &= ~CS_FLAG_ACCEPT_3_WITH_GRAVITY;
+ 	}
+ 
+-	if (search_pose_for_model(cs, &mi) && (mi.match_flags & POSE_MATCH_GOOD)) {
++	bool found = search_pose_for_model(cs, &mi) && (mi.match_flags & POSE_MATCH_GOOD);
++	cs->last_three_fits = mi.three_fits;
++	cs->last_three_used = false;
++	if (!found && (mi.search_flags & CS_FLAG_ACCEPT_3_WITH_GRAVITY) && mi.three_fits == 1) {
++		// no pose of four or more LEDs: the one three-LED fit that agrees with down and the prior
++		*inout_pose = mi.best3_pose;
++		*out_score = mi.best3_score;
++		cs->last_three_used = true;
++		return true;
++	}
++
++	if (found) {
+ 		*inout_pose = mi.best_pose;
+ 		*out_score = mi.best_score;
+ 
+@@ -1027,3 +1419,57 @@ correspondence_search_find_one_pose(struct correspondence_search *cs,
+ 
+ 	return false;
+ }
++
++bool
++correspondence_search_find_one_pose_gravity(struct correspondence_search *cs,
++                                            const struct t_constellation_search_model *model,
++                                            enum correspondence_search_flags search_flags,
++                                            const struct xrt_vec3 *down_in_model,
++                                            const struct xrt_vec3 *down_in_camera,
++                                            float tolerance_rad,
++                                            struct xrt_pose *out_pose,
++                                            struct pose_metrics *out_score,
++                                            uint32_t *out_rejected)
++{
++	assert(out_pose != NULL);
++	assert(out_score != NULL);
++
++	if ((search_flags & (CS_FLAG_SHALLOW_SEARCH | CS_FLAG_DEEP_SEARCH)) == 0) {
++		search_flags |= CS_FLAG_SHALLOW_SEARCH | CS_FLAG_DEEP_SEARCH;
++	}
++	// no pose prior and no swing test here: the direction test replaces both
++	search_flags &= ~(CS_FLAG_HAVE_POSE_PRIOR | CS_FLAG_MATCH_GRAVITY);
++	search_flags |= CS_FLAG_GRAVITY_DIRECTION;
++
++	struct cs_model_info mi = {
++	    .id = model->device_id,
++	    .model = model,
++	    .best_pose = XRT_POSE_IDENTITY,
++	    .match_flags = 0,
++	    .search_flags = search_flags,
++	};
++	mi.down_in_model = m_vec3_normalize(*down_in_model);
++	mi.down_in_camera = m_vec3_normalize(*down_in_camera);
++	mi.down_cos_tolerance = cosf(tolerance_rad);
++	mi.have_down = true;
++	mi.pair_down_cam[0] = mi.down_in_camera.x;
++	mi.pair_down_cam[1] = mi.down_in_camera.y;
++	mi.pair_down_cam[2] = mi.down_in_camera.z;
++	mi.pair_down_model[0] = mi.down_in_model.x;
++	mi.pair_down_model[1] = mi.down_in_model.y;
++	mi.pair_down_model[2] = mi.down_in_model.z;
++	mi.pair_cos_tol = mi.down_cos_tolerance;
++	mi.search_flags &= ~CS_FLAG_ACCEPT_3_WITH_GRAVITY;
++	cs->last_three_fits = 0;
++	cs->last_three_used = false;
++
++	bool found = search_pose_for_model(cs, &mi) && (mi.match_flags & POSE_MATCH_GOOD);
++	if (out_rejected != NULL) {
++		*out_rejected = mi.down_rejected;
++	}
++	if (found) {
++		*out_pose = mi.best_pose;
++		*out_score = mi.best_score;
++	}
++	return found;
++}
+diff --git a/src/xrt/tracking/constellation/correspondence_search.h b/src/xrt/tracking/constellation/correspondence_search.h
+index 2832f513..a148879c 100644
+--- a/src/xrt/tracking/constellation/correspondence_search.h
++++ b/src/xrt/tracking/constellation/correspondence_search.h
+@@ -23,6 +23,13 @@ extern "C" {
+ 
+ #define MAX_BLOB_SEARCH_DEPTH 5
+ 
++//! This search has CS_FLAG_GRAVITY_PAIRS, CS_FLAG_ACCEPT_3_WITH_GRAVITY and the time budget.
++#define CS_HAVE_GRAVITY_PAIRS 1
++
++//! CS_FLAG_ACCEPT_3_WITH_GRAVITY: a three-LED fit must lie this close to the prior (position, metres; rotation)
++#define THREE_LED_MAX_POS_M 0.08f
++#define THREE_LED_MAX_ROT_DEG 10.0f
++
+ //! Lambdatwist can sometimes have spurious failures, the anchor LED must be within 2.5mm to be accepted
+ #define ANCHOR_LED_MAX_DISTANCE_M_SQ (0.025 * 0.025)
+ 
+@@ -41,6 +48,34 @@ enum correspondence_search_flags
+ 	CS_FLAG_HAVE_POSE_PRIOR = 0x10,
+ 	//! Use the provided gravity vector to check pose verticality. Depends on CS_FLAG_HAVE_POSE_PRIOR.
+ 	CS_FLAG_MATCH_GRAVITY = 0x20,
++	/*!
++	 * The device's own "down" direction is known in its model frame (its IMU) and in the camera frame (the camera's
++	 * pose in a gravity-aligned world), but not its position or heading: candidate poses must map the one onto the
++	 * other within a tolerance, and a pose that does counts as matching a prior (the with-prior LED count). Set by
++	 * correspondence_search_find_one_pose_gravity.
++	 */
++	CS_FLAG_GRAVITY_DIRECTION = 0x40,
++	/*!
++	 * With a known down direction (CS_FLAG_GRAVITY_DIRECTION, or CS_FLAG_MATCH_GRAVITY with its prior): generate
++	 * the hypotheses from pairs instead of triples. Down fixes the pose's tilt, so one blob pair and one LED pair
++	 * give the pose up to its noise (the up-aware two-point solve); the other LEDs near the anchor are projected
++	 * with it, and only a third blob that lies where one of them lands makes a triple for the exact P3P solve and
++	 * the triple search's checks. Far fewer P3P solves than the blind triple search, the same checks on each.
++	 */
++	CS_FLAG_GRAVITY_PAIRS = 0x80,
++	/*!
++	 * With CS_FLAG_HAVE_POSE_PRIOR and a known down direction: a pose that fits only three LEDs (a P3P solve that
++	 * reproduces its own points) is kept as a last resort when its tilt agrees with down within a tight tolerance
++	 * (@ref correspondence_search::three_led_tilt_rad), it agrees with the prior (position and orientation within
++	 * the prior's error bounds) and no other three-LED fit of different blobs does (else it is ambiguous). It is
++	 * returned only when no pose of four or more LEDs was found, flagged POSE_MATCH_GOOD | POSE_MATCH_DEGENERATE.
++	 */
++	CS_FLAG_ACCEPT_3_WITH_GRAVITY = 0x100,
++	/*!
++	 * With CS_FLAG_GRAVITY_DIRECTION: the direction test only prunes the candidates; a pose needs the LED count of a
++	 * search without a prior (it does not count as matching a prior).
++	 */
++	CS_FLAG_UP_PRUNES_ONLY = 0x200,
+ };
+ 
+ struct cs_image_point
+@@ -89,6 +124,26 @@ struct cs_model_info
+ 	struct xrt_vec3 gravity_vector;
+ 	struct xrt_quat gravity_swing;
+ 	float gravity_tolerance_rad;
++
++	/* Used when CS_FLAG_GRAVITY_DIRECTION is set: down in the model frame and in the camera frame (unit) */
++	struct xrt_vec3 down_in_model;
++	struct xrt_vec3 down_in_camera;
++	float down_cos_tolerance;
++	uint32_t down_rejected; //!< candidate poses the direction test turned away
++
++	/* CS_FLAG_GRAVITY_PAIRS: down in the camera and in the model (unit), the tolerance of the final check */
++	bool have_down;
++	double pair_down_cam[3];
++	double pair_down_model[3];
++	double pair_cos_tol;
++
++	/* CS_FLAG_ACCEPT_3_WITH_GRAVITY: the best three-LED fit, and how many distinct ones were seen */
++	struct xrt_pose best3_pose;
++	struct pose_metrics best3_score;
++	struct t_blob *best3_blobs[3];
++	uint32_t three_fits;
++	//! the blobs of the triple whose pose is being checked
++	struct t_blob *cur_blobs[3];
+ };
+ 
+ struct correspondence_search
+@@ -102,6 +157,38 @@ struct correspondence_search
+ 
+ 	unsigned int num_trials;
+ 	unsigned int num_pose_checks;
++	//! CS_FLAG_GRAVITY_PAIRS: two-point hypotheses tried (of the last search)
++	unsigned int num_pairs;
++
++	/*!
++	 * Time budget of one search call in ns (0: none). A search that reaches it stops where it is and returns the
++	 * best pose found so far (if any is good enough), and sets @ref budget_hit.
++	 */
++	int64_t budget_ns;
++	//! The last search stopped at its budget
++	bool budget_hit;
++	//! CS_FLAG_ACCEPT_3_WITH_GRAVITY: distinct three-LED fits of the last search, and whether one was returned
++	uint32_t last_three_fits;
++	bool last_three_used;
++	int64_t deadline_ns;
++
++	/*!
++	 * CS_FLAG_GRAVITY_PAIRS: how far (radians) down may be off for the projection of the other LEDs (the radius a
++	 * third blob is looked for in grows with it). 0: 10 degrees.
++	 */
++	float pair_tilt_rad;
++	//! CS_FLAG_ACCEPT_3_WITH_GRAVITY: the tilt tolerance of a three-LED fit (radians). 0: 6 degrees.
++	float three_led_tilt_rad;
++
++	/*!
++	 * correspondence_search_find_one_pose with CS_FLAG_GRAVITY_PAIRS or CS_FLAG_ACCEPT_3_WITH_GRAVITY: down given
++	 * from outside (the device's own IMU), in the camera and in the model frame (unit), and how far off it may be;
++	 * used instead of the prior's orientation. Set by the caller for one call (ext_down false: none).
++	 */
++	bool ext_down;
++	double ext_down_cam[3];
++	double ext_down_model[3];
++	float ext_down_tol_rad;
+ 
+ 	struct camera_model *calib;
+ 
+@@ -135,6 +222,25 @@ correspondence_search_find_one_pose(struct correspondence_search *cs,
+                                     float gravity_tolerance_rad,
+                                     struct pose_metrics *out_score);
+ 
++/*!
++ * A brute-force search like @ref correspondence_search_find_one_pose without a pose prior, but with the device's
++ * down direction known in its model frame (@p down_in_model, from its IMU) and in the camera frame
++ * (@p down_in_camera): every candidate pose must turn the one onto the other within @p tolerance_rad, and a
++ * candidate that does is scored as matching a prior (it may be accepted with the with-prior LED count). Its
++ * heading about the down direction and its position stay free. @p out_rejected (optional): candidates the test
++ * turned away.
++ */
++bool
++correspondence_search_find_one_pose_gravity(struct correspondence_search *cs,
++                                            const struct t_constellation_search_model *model,
++                                            enum correspondence_search_flags search_flags,
++                                            const struct xrt_vec3 *down_in_model,
++                                            const struct xrt_vec3 *down_in_camera,
++                                            float tolerance_rad,
++                                            struct xrt_pose *out_pose,
++                                            struct pose_metrics *out_score,
++                                            uint32_t *out_rejected);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/xrt/tracking/constellation/optimizer/sensor_fusion.cpp b/src/xrt/tracking/constellation/optimizer/sensor_fusion.cpp
+index 6367fa6d..74b9c158 100644
+--- a/src/xrt/tracking/constellation/optimizer/sensor_fusion.cpp
++++ b/src/xrt/tracking/constellation/optimizer/sensor_fusion.cpp
+@@ -3208,7 +3208,11 @@ SensorFusion::tickLocked(bool have_new_input)
+ 	// We require Eigen's sparse backend, see root CMakeLists.txt which enforces we have this backend.
+ 	options.sparse_linear_algebra_library_type = ceres::SparseLinearAlgebraLibraryType::EIGEN_SPARSE;
+ 	options.minimizer_progress_to_stdout = false;
+-	options.logging_type = ceres::LoggingType::PER_MINIMIZER_ITERATION;
++	/*
++	 * No per-iteration log: with miniglog (no glog to filter verbosity) every iteration of every solve went to
++	 * stderr, tens of lines per solve at tens of solves per second.
++	 */
++	options.logging_type = ceres::LoggingType::SILENT;
+ 
+ 	/*!
+ 	 * Leave two threads for other work/games, but take as much as we can for latency. Every solver shares a context
+diff --git a/src/xrt/tracking/constellation/pose_metrics.c b/src/xrt/tracking/constellation/pose_metrics.c
+index 2d427fd0..f2899dc2 100644
+--- a/src/xrt/tracking/constellation/pose_metrics.c
++++ b/src/xrt/tracking/constellation/pose_metrics.c
+@@ -45,6 +45,7 @@ static int
+ find_best_matching_led(struct pose_metrics_visible_led_info *led_points,
+                        int num_leds,
+                        struct t_blob *blob,
++                       double max_size_radii,
+                        double *out_sqerror)
+ {
+ 	double best_z;
+@@ -63,8 +64,8 @@ find_best_matching_led(struct pose_metrics_visible_led_info *led_points,
+ 		// If the blob is much larger than the LED in either dimension, don't match.
+ 		// @note: We're technically comparing distorted size to undistorted size, but that's a fine enough
+ 		// approximation.
+-		if (blob->size.x > led_info->led_radius_px_undistorted * 4 ||
+-		    blob->size.y > led_info->led_radius_px_undistorted * 4) {
++		if (blob->size.x > led_info->led_radius_px_undistorted * max_size_radii ||
++		    blob->size.y > led_info->led_radius_px_undistorted * max_size_radii) {
+ 			continue;
+ 		}
+ 
+@@ -337,6 +338,8 @@ pose_metrics_match_pose_to_blobs(const struct xrt_pose *pose,
+ 	}
+ 
+ 	uint32_t distance_priority = get_distance_priority(device_id, device_ids_by_distance);
++	const float radii = led_model->match_parameters.max_blob_size_radii;
++	const double max_size_radii = radii > 0.0f ? (double)radii : 4.0;
+ 
+ 	const struct pose_rect *bounds = &match_info->bounds;
+ 	LOG_SPEW("Bounding box for pose is %f,%f -> %f,%f", bounds->left, bounds->top, bounds->right, bounds->bottom);
+@@ -369,6 +372,7 @@ pose_metrics_match_pose_to_blobs(const struct xrt_pose *pose,
+ 		int match_led_index = find_best_matching_led(match_info->visible_leds,     //
+ 		                                             match_info->num_visible_leds, //
+ 		                                             b,                            //
++		                                             max_size_radii,               //
+ 		                                             &sqerror);
+ 
+ 		if (match_led_index < 0) {
+diff --git a/src/xrt/tracking/constellation/t_constellation_tracker.cpp b/src/xrt/tracking/constellation/t_constellation_tracker.cpp
+index fea29fff..f49462bd 100644
+--- a/src/xrt/tracking/constellation/t_constellation_tracker.cpp
++++ b/src/xrt/tracking/constellation/t_constellation_tracker.cpp
+@@ -26,6 +26,7 @@
+ 
+ #include <atomic>
+ #include <algorithm>
++#include <chrono>
+ #include <limits>
+ #include <string>
+ #include <cstring>
+@@ -374,6 +375,7 @@ Camera::deferSampleToSlowThread(CameraSample &sample)
+ 	os_thread_helper_lock(&this->slow_processing_thread);
+ 	{
+ 		if (this->slow_processing_thread_data.sample.has_value()) {
++			this->stats.slow_dropped.fetch_add(1, std::memory_order_relaxed);
+ 			// Warn that we're dropping a frame.
+ 			CT_WARN(this->tracker,
+ 			        "Dropping slow sample %" PRIu64 " at ts %" PRIi64 ". Tracker is likely running slow.",
+@@ -434,14 +436,13 @@ Camera::tryDevicePose(Device *device,
+ 	bool was_strong = POSE_HAS_FLAGS(&score, POSE_MATCH_STRONG);
+ 
+ 	if (was_good || was_strong) {
+-		this->pushPose(               //
++		return this->pushPose(        //
+ 		    sample,                   //
+ 		    device_state,             //
+ 		    device,                   //
+ 		    score,                    //
+ 		    Tcv_cam_device_candidate, //
+ 		    false);                   // was_optimized
+-		return true;
+ 	}
+ 
+ 	return false;
+@@ -552,19 +553,23 @@ Camera::tryDeviceBlobRecovery(Device *device,
+ 	 */
+ 	constexpr bool kAlwaysTrustRansac = true;
+ 
+-	if ((kAlwaysTrustRansac && score.matched_blobs > 4) || POSE_HAS_FLAGS(&score, POSE_MATCH_GOOD)) {
++	/*
++	 * With a prior the recovered pose must agree with it (the score was evaluated with prior_must_match): a
++	 * RANSAC solve on blobs labelled in an earlier frame can land on a mirror or flipped solution that the
++	 * prior already rules out. Without a prior the RANSAC assessment is trusted as above.
++	 */
++	bool trust_ransac = kAlwaysTrustRansac && score.matched_blobs > 4 && !Tcv_cam_device_prior.has_value();
++	if (trust_ransac || POSE_HAS_FLAGS(&score, POSE_MATCH_GOOD)) {
+ 		CT_DEBUG(tracker, "Camera %p RANSAC-PnP recovered pose was good enough for device %d from %u blobs",
+ 		         (void *)this, device->id, sample.blob_count);
+ 
+-		this->pushPose(     //
+-		    sample,         //
+-		    device_state,   //
+-		    device,         //
+-		    score,          //
+-		    Tcv_cam_device, //
+-		    true);          // was_optimized
+-
+-		return true;
++		return this->pushPose( //
++		    sample,            //
++		    device_state,      //
++		    device,            //
++		    score,             //
++		    Tcv_cam_device,    //
++		    true);             // was_optimized
+ 	} else {
+ 		CT_DEBUG(tracker, "Camera %p RANSAC-PnP recovered pose for device %d from %u blobs was not good enough",
+ 		         (void *)this, device->id, sample.blob_count);
+@@ -644,6 +649,10 @@ Camera::handleProcessingComplete(CameraSample &sample, const std::span<Device *>
+ 	}
+ }
+ 
++//! With a device's up direction (gravity_up): a prior no camera confirmed for this long is not trusted by the full
++//! search, which then searches with the up direction alone.
++static constexpr int64_t kGravityAfterLossMs = 250;
++
+ void
+ Camera::processSampleSlow(CameraSample &sample)
+ {
+@@ -675,6 +684,12 @@ Camera::processSampleSlow(CameraSample &sample)
+ 
+ 	bool any_shallow_failed = false;
+ 
++	// The sample's time budget, shared by its searches (search_budget_ms; 0: none)
++	const int64_t budget_ns = (int64_t)tracker->params.search_budget_ms * U_TIME_1MS_IN_NS;
++	const int64_t deadline_ns = budget_ns > 0 ? (int64_t)os_monotonic_get_ns() + budget_ns : 0;
++	// devices the pair search already searched at full depth in the first pass
++	std::array<bool, XRT_CONSTELLATION_MAX_DEVICES> searched_full{};
++
+ 	for (int pass = 0; pass < 2; pass++) {
+ 		for (uint32_t device_iter = 0; device_iter < device_count; device_iter++) {
+ 			Device *device = devices[device_iter];
+@@ -683,6 +698,9 @@ Camera::processSampleSlow(CameraSample &sample)
+ 			if (!device->enabled.load()) {
+ 				continue;
+ 			}
++			if (searched_full[device_iter]) {
++				continue;
++			}
+ 
+ 			// Do a shallow search first go around
+ 			correspondence_search_flags search_flags =
+@@ -785,25 +803,152 @@ Camera::processSampleSlow(CameraSample &sample)
+ 				}
+ 			}
+ 
+-			pose_metrics score;
+-			bool found_pose = correspondence_search_find_one_pose( //
+-			    data.cs,                                           //
+-			    device->search_model,                              //
+-			    search_flags,                                      //
+-			    &Tcv_cam_device,                                   //
+-			    &device->prior_pos_error,                          //
+-			    &device->prior_rot_error,                          //
+-			    &cv_camera_gravity_vector,                         //
+-			    device->gravity_error_rad,                         //
+-			    &score);                                           //
+-			if (found_pose) {
+-				this->pushPose(sample,         //
+-				               device_state,   //
+-				               device,         //
+-				               score,          //
+-				               Tcv_cam_device, //
+-				               false);         // was_optimized
++			/*
++			 * No pose prior, but the device knows which way is up in its own frame (its IMU): the search
++			 * keeps only poses that agree with it (heading and position free), so the first lock knows
++			 * which way is down and a mirror-image fit of a few LEDs no longer passes as easily.
++			 */
++			xrt_vec3 up_in_model = {0.0f, 1.0f, 0.0f};
++			float up_tolerance_rad = 0.0f;
++			bool have_up = Txr_world_cam.has_value() && device->params.gravity_up != nullptr &&
++			               device->params.gravity_up(device->params.gravity_user, sample.timestamp_ns,
++			                                         &up_in_model, &up_tolerance_rad);
++			bool use_gravity_direction = (search_flags & CS_FLAG_HAVE_POSE_PRIOR) == 0 && have_up;
++
++			/*
++			 * With down known, the pair search instead of the triple search: cheap enough for one pass at full
++			 * depth (the deep pass is not run again for this device). A prior with down may also give a fit of
++			 * three LEDs (accept_three_with_gravity).
++			 */
++			const bool pairs = tracker->params.gravity_pairs;
++			const bool three = tracker->params.accept_three_with_gravity;
++			// with a prior, down from the device's own IMU (its up) when it has one, else from the prior
++			data.cs->ext_down = false;
++			if ((pairs || three) && have_up && (search_flags & CS_FLAG_HAVE_POSE_PRIOR) != 0) {
++				xrt_pose Tcv_world_cam;
++				math_pose_convert_from_opencv(&Txr_world_cam.value(), &Tcv_world_cam);
++				xrt_vec3 dc;
++				get_pose_gravity_vector(Tcv_world_cam, dc);
++				xrt_vec3 dm = {-up_in_model.x, up_in_model.y, up_in_model.z};
++				dc = m_vec3_normalize(dc);
++				dm = m_vec3_normalize(dm);
++				data.cs->ext_down = true;
++				data.cs->ext_down_cam[0] = dc.x;
++				data.cs->ext_down_cam[1] = dc.y;
++				data.cs->ext_down_cam[2] = dc.z;
++				data.cs->ext_down_model[0] = dm.x;
++				data.cs->ext_down_model[1] = dm.y;
++				data.cs->ext_down_model[2] = dm.z;
++				data.cs->ext_down_tol_rad = up_tolerance_rad;
++			}
++			const bool prior_down = (search_flags & CS_FLAG_MATCH_GRAVITY) != 0 || data.cs->ext_down;
++			if (pairs && (prior_down || use_gravity_direction)) {
++				search_flags = (correspondence_search_flags)(search_flags | CS_FLAG_GRAVITY_PAIRS |
++				                                             CS_FLAG_SHALLOW_SEARCH | CS_FLAG_DEEP_SEARCH);
++				searched_full[device_iter] = true;
++			}
++			if (three && prior_down && (search_flags & CS_FLAG_HAVE_POSE_PRIOR) != 0) {
++				search_flags = (correspondence_search_flags)(search_flags | CS_FLAG_ACCEPT_3_WITH_GRAVITY);
++			}
+ 
++			// What is left of the sample's budget: none, and the search is skipped
++			auto budget_left = [&]() -> bool {
++				if (deadline_ns == 0) {
++					data.cs->budget_ns = 0;
++					return true;
++				}
++				int64_t left = deadline_ns - (int64_t)os_monotonic_get_ns();
++				if (left <= 0) {
++					this->stats.budget_skipped.fetch_add(1, std::memory_order_relaxed);
++					return false;
++				}
++				data.cs->budget_ns = left;
++				return true;
++			};
++			auto count_search = [&](correspondence_search_flags flags, bool found) {
++				this->stats.searches.fetch_add(1, std::memory_order_relaxed);
++				if (flags & CS_FLAG_GRAVITY_PAIRS) {
++					this->stats.pair_searches.fetch_add(1, std::memory_order_relaxed);
++				}
++				if (data.cs->budget_hit) {
++					this->stats.budget_stops.fetch_add(1, std::memory_order_relaxed);
++				}
++				if (found && data.cs->last_three_used) {
++					this->stats.three_fits.fetch_add(1, std::memory_order_relaxed);
++				}
++				if (!found && data.cs->last_three_fits > 1) {
++					this->stats.three_ambiguous.fetch_add(1, std::memory_order_relaxed);
++				}
++			};
++
++			pose_metrics score;
++			bool found_pose = false;
++			if (!use_gravity_direction && budget_left()) {
++				found_pose = correspondence_search_find_one_pose( //
++				    data.cs,                                      //
++				    device->search_model,                         //
++				    search_flags,                                 //
++				    &Tcv_cam_device,                              //
++				    &device->prior_pos_error,                     //
++				    &device->prior_rot_error,                     //
++				    &cv_camera_gravity_vector,                    //
++				    device->gravity_error_rad,                    //
++				    &score);                                      //
++				count_search(search_flags, found_pose);
++			}
++			/*
++			 * A prior that no camera has confirmed for a while (the fusion dead-reckoning a lost device) does
++			 * not find it again: search as before the first lock, with the device's up only.
++			 */
++			if (!found_pose && !use_gravity_direction && have_up) {
++				std::lock_guard<os::Mutex> lock(device->data_lock);
++				const auto &last = device->locked_data.last_known_pose;
++				use_gravity_direction =
++				    !last.has_value() ||
++				    sample.timestamp_ns - last->timestamp_ns > (U_TIME_1MS_IN_NS * kGravityAfterLossMs);
++			}
++			if (use_gravity_direction && budget_left()) {
++				// the up-only search has no prior: no three-LED fits
++				correspondence_search_flags gflags = (correspondence_search_flags)(
++				    search_flags & ~(CS_FLAG_ACCEPT_3_WITH_GRAVITY | CS_FLAG_HAVE_POSE_PRIOR | CS_FLAG_MATCH_GRAVITY));
++				if (pairs) {
++					gflags = (correspondence_search_flags)(gflags | CS_FLAG_GRAVITY_PAIRS | CS_FLAG_SHALLOW_SEARCH |
++					                                       CS_FLAG_DEEP_SEARCH);
++					searched_full[device_iter] = true;
++				}
++				if (device->params.gravity_up_prunes_only) {
++					gflags = (correspondence_search_flags)(gflags | CS_FLAG_UP_PRUNES_ONLY);
++				}
++				xrt_pose Tcv_world_cam;
++				math_pose_convert_from_opencv(&Txr_world_cam.value(), &Tcv_world_cam);
++				// OpenCV axes: the world's +Y (down) in the camera; the model's down = the OpenXR up flipped
++				xrt_vec3 down_in_camera;
++				get_pose_gravity_vector(Tcv_world_cam, down_in_camera);
++				xrt_vec3 down_in_model = {-up_in_model.x, up_in_model.y, up_in_model.z};
++				uint32_t rejected = 0;
++				found_pose = correspondence_search_find_one_pose_gravity( //
++				    data.cs,                                              //
++				    device->search_model,                                 //
++				    gflags,                                               //
++				    &down_in_model,                                       //
++				    &down_in_camera,                                      //
++				    up_tolerance_rad,                                     //
++				    &Tcv_cam_device,                                      //
++				    &score,                                               //
++				    &rejected);                                           //
++				count_search(gflags, found_pose);
++				device->gravity_searches.fetch_add(1);
++				device->gravity_rejected.fetch_add(rejected);
++				if (found_pose) {
++					device->gravity_found.fetch_add(1);
++				}
++			}
++			if (found_pose && this->pushPose(sample,         //
++			                                 device_state,   //
++			                                 device,         //
++			                                 score,          //
++			                                 Tcv_cam_device, //
++			                                 false)) {       // was_optimized
+ 				// We found a pose for this device in this sample
+ 				device_state.needs_slow_processing = false;
+ 			} else {
+@@ -862,12 +1007,37 @@ Camera::processSampleFast(CameraSample &sample)
+ 	// Figure out where all the devices are first, so we can then sort it.
+ 	for (std::unique_ptr<Device> &device : tracker->devices) {
+ 		xrt_space_relation device_predicted_relation = XRT_SPACE_RELATION_ZERO; //< AKA "the prior"
+-		device->sensor_fusion->getKeyframeTrackedPose(sample.timestamp_ns, device_predicted_relation);
++		const xrt_space_relation_flags pose_valid = (xrt_space_relation_flags)(
++		    XRT_SPACE_RELATION_POSITION_VALID_BIT | XRT_SPACE_RELATION_ORIENTATION_VALID_BIT);
++		bool prior_pose_valid = false;
++		if (device->params.override_source != nullptr) {
++			t_constellation_tracker_tracking_source_get_tracked_pose( //
++			    device->params.override_source,                       //
++			    sample.timestamp_ns,                                  //
++			    &device_predicted_relation);                          //
++			prior_pose_valid = (device_predicted_relation.relation_flags & pose_valid) == pose_valid;
++			if (!prior_pose_valid) {
++				device_predicted_relation = XRT_SPACE_RELATION_ZERO;
++			}
++		}
++		if (!prior_pose_valid && !device->params.prior_source_first) {
++			device->sensor_fusion->getKeyframeTrackedPose(sample.timestamp_ns, device_predicted_relation);
++			prior_pose_valid = (device_predicted_relation.relation_flags & pose_valid) == pose_valid;
++		}
+ 
+-		bool prior_pose_valid =
+-		    (device_predicted_relation.relation_flags &
+-		     (XRT_SPACE_RELATION_POSITION_VALID_BIT | XRT_SPACE_RELATION_ORIENTATION_VALID_BIT)) ==
+-		    (XRT_SPACE_RELATION_POSITION_VALID_BIT | XRT_SPACE_RELATION_ORIENTATION_VALID_BIT);
++		/*
++		 * The device's own prior source, when it has one: used when the fusion has no pose for this time (or
++		 * always, with prior_source_first). This is where a prior from outside the tracker enters the search,
++		 * for example a pose from another tracking system or a fit over several cameras.
++		 */
++		if (!prior_pose_valid && device->params.prior_source != nullptr) {
++			device_predicted_relation = XRT_SPACE_RELATION_ZERO;
++			t_constellation_tracker_tracking_source_get_tracked_pose( //
++			    device->params.prior_source,                          //
++			    sample.timestamp_ns,                                  //
++			    &device_predicted_relation);                          //
++			prior_pose_valid = (device_predicted_relation.relation_flags & pose_valid) == pose_valid;
++		}
+ 
+ 		std::optional<xrt_space_relation> Tcv_cam_device_predicted = std::nullopt; //< AKA "the prior"
+ 		// Whether the prior pose is actually valid and we have a pose for the camera
+@@ -1039,7 +1209,7 @@ Camera::processSampleFast(CameraSample &sample)
+ 	return need_slow_search;
+ }
+ 
+-void
++bool
+ Camera::pushPose(CameraSample &camera_sample,
+                  DeviceState &device_state,
+                  Device *device,
+@@ -1121,7 +1291,7 @@ Camera::pushPose(CameraSample &camera_sample,
+ 		// If after RANSAC and optimization no blobs remain, skip, so that we aren't putting an invalid pose
+ 		// into the fusion/latest field.
+ 		if (num_blobs_for_device(camera_sample, device->id) == 0) {
+-			return;
++			return false;
+ 		}
+ 
+ 		// We need to re-evaluate the pose after optimization, since the reprojection error may have changed.
+@@ -1148,7 +1318,8 @@ Camera::pushPose(CameraSample &camera_sample,
+ 	std::shared_ptr<CameraMosaic> mosaic = this->mosaic.lock();
+ 	U_ASSERT_WEAK_PTR_RET(mosaic,
+ 	                      "Camera mosaic was destroyed while processing a sample, this should never happen since "
+-	                      "the mosaic owns the camera");
++	                      "the mosaic owns the camera",
++	                      false);
+ 
+ 	float average_brightness = 0.0f;
+ 	uint32_t used_blobs = 0;
+@@ -1194,6 +1365,7 @@ Camera::pushPose(CameraSample &camera_sample,
+ 	    .average_brightness = average_brightness,
+ 	    .metrics = metrics,
+ 	    .leds = {},
++	    .rejected = false,
+ 	};
+ 	if (Txr_world_device.has_value()) {
+ 		sample.world_pose = Txr_world_device.value();
+@@ -1223,6 +1395,22 @@ Camera::pushPose(CameraSample &camera_sample,
+ 	// Push the sample now that the data is filled out.
+ 	t_constellation_tracker_device_push_sample(device->device, &sample);
+ 
++	if (sample.rejected) {
++		// The device ruled the pose out: unlabel its blobs here, keep no found or last known pose (so the fusion
++		// never sees it), and let the caller go on as if nothing was found (the next fast option or the slow
++		// search).
++		for (uint32_t i = 0; i < camera_sample.blob_count; i++) {
++			t_blob &b = camera_sample.blobs[i];
++			if (b.matched_device_id == device->id) {
++				b.matched_device_led_id = XRT_CONSTELLATION_INVALID_LED_ID;
++				b.matched_device_id = XRT_CONSTELLATION_INVALID_DEVICE_ID;
++			}
++		}
++		device_state.found_pose.reset();
++		CT_DEBUG(tracker, "Pose for device %d rejected by the device", device->id);
++		return false;
++	}
++
+ 	if (Txr_world_device.has_value()) {
+ 		std::unique_lock<os::Mutex> lock(device->data_lock);
+ 
+@@ -1241,6 +1429,7 @@ Camera::pushPose(CameraSample &camera_sample,
+ 	}
+ 
+ 	CT_DEBUG(tracker, "Found pose for device %d", device->id);
++	return true;
+ }
+ 
+ /*
+@@ -1677,6 +1866,22 @@ ConstellationTracker::getTrackedPose(t_constellation_device_id_t device_id,
+ 
+ using namespace xrt::tracking::constellation;
+ 
++//! One processing run of a camera thread: counted, its wall time summed and the largest kept.
++static void
++count_run(std::atomic<uint64_t> &runs,
++          std::atomic<uint64_t> &sum_ns,
++          std::atomic<uint64_t> &max_ns,
++          std::chrono::steady_clock::time_point t0)
++{
++	auto d = std::chrono::steady_clock::now() - t0;
++	uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(d).count();
++	runs.fetch_add(1, std::memory_order_relaxed);
++	sum_ns.fetch_add(ns, std::memory_order_relaxed);
++	uint64_t prev = max_ns.load(std::memory_order_relaxed);
++	while (ns > prev && !max_ns.compare_exchange_weak(prev, ns, std::memory_order_relaxed)) {
++	}
++}
++
+ void *
+ constellation_tracker_camera_slow_thread(void *ptr)
+ {
+@@ -1684,7 +1889,10 @@ constellation_tracker_camera_slow_thread(void *ptr)
+ 
+ 	os_thread_helper_lock(&camera->slow_processing_thread);
+ 	while (os_thread_helper_is_running_locked(&camera->slow_processing_thread)) {
+-		os_thread_helper_wait_locked(&camera->slow_processing_thread);
++		// A sample that came in during the last run is taken at once: its signal found no waiter.
++		if (!camera->slow_processing_thread_data.sample.has_value()) {
++			os_thread_helper_wait_locked(&camera->slow_processing_thread);
++		}
+ 
+ 		std::optional<CameraSample> maybe_sample = camera->slow_processing_thread_data.sample;
+ 		camera->slow_processing_thread_data.sample.reset();
+@@ -1692,7 +1900,9 @@ constellation_tracker_camera_slow_thread(void *ptr)
+ 		os_thread_helper_unlock(&camera->slow_processing_thread);
+ 
+ 		if (auto sample = maybe_sample) {
++			auto t0 = std::chrono::steady_clock::now();
+ 			camera->processSampleSlow(*sample);
++			count_run(camera->stats.slow_runs, camera->stats.slow_ns, camera->stats.slow_max_ns, t0);
+ 		}
+ 
+ 		os_thread_helper_lock(&camera->slow_processing_thread);
+@@ -1709,7 +1919,10 @@ constellation_tracker_camera_fast_thread(void *ptr)
+ 
+ 	os_thread_helper_lock(&camera->fast_processing_thread);
+ 	while (os_thread_helper_is_running_locked(&camera->fast_processing_thread)) {
+-		os_thread_helper_wait_locked(&camera->fast_processing_thread);
++		// As the slow thread: never wait with a sample pending.
++		if (!camera->fast_processing_thread_data.sample.has_value()) {
++			os_thread_helper_wait_locked(&camera->fast_processing_thread);
++		}
+ 
+ 		std::optional<CameraSample> maybe_sample = camera->fast_processing_thread_data.sample;
+ 		camera->fast_processing_thread_data.sample.reset();
+@@ -1717,7 +1930,10 @@ constellation_tracker_camera_fast_thread(void *ptr)
+ 		os_thread_helper_unlock(&camera->fast_processing_thread);
+ 
+ 		if (auto sample = maybe_sample) {
+-			if (camera->processSampleFast(*sample)) {
++			auto t0 = std::chrono::steady_clock::now();
++			bool slow = camera->processSampleFast(*sample);
++			count_run(camera->stats.fast_runs, camera->stats.fast_ns, camera->stats.fast_max_ns, t0);
++			if (slow) {
+ 				CT_TRACE(camera->tracker,
+ 				         "Fast processing for camera %p failed, deferring to slow thread",
+ 				         (void *)camera);
+@@ -1773,6 +1989,7 @@ constellation_tracker_camera_push_blobs(t_blob_sink *tbs, t_blob_observation *tb
+ 		os_thread_helper_lock(&camera->fast_processing_thread);
+ 		{
+ 			if (camera->fast_processing_thread_data.sample.has_value()) {
++				camera->stats.fast_dropped.fetch_add(1, std::memory_order_relaxed);
+ 				// Warn that we're dropping a frame
+ 				CT_WARN(tracker,
+ 				        "Dropping fast sample %" PRIu64 " at ts %" PRIi64
+@@ -1907,3 +2124,60 @@ t_constellation_tracker_get_tracked_pose(struct t_constellation_tracker *raw_tra
+ 
+ 	return 0;
+ }
++
++int
++t_constellation_tracker_get_gravity_stats(struct t_constellation_tracker *raw_tracker,
++                                          t_constellation_device_id_t device,
++                                          uint64_t *out_searches,
++                                          uint64_t *out_found,
++                                          uint64_t *out_rejected)
++{
++	ConstellationTracker *tracker = ConstellationTracker::Get(raw_tracker);
++
++	std::shared_lock lock(tracker->device_lock);
++	for (const auto &d : tracker->devices) {
++		if (d->id != device) {
++			continue;
++		}
++		if (out_searches != NULL) {
++			*out_searches = d->gravity_searches.load();
++		}
++		if (out_found != NULL) {
++			*out_found = d->gravity_found.load();
++		}
++		if (out_rejected != NULL) {
++			*out_rejected = d->gravity_rejected.load();
++		}
++		return 0;
++	}
++	return -1;
++}
++
++int
++t_constellation_tracker_get_camera_stats(struct t_constellation_tracker *raw_tracker,
++                                         uint32_t mosaic,
++                                         uint32_t camera,
++                                         struct t_constellation_tracker_camera_stats *out)
++{
++	ConstellationTracker *tracker = ConstellationTracker::Get(raw_tracker);
++
++	if (mosaic >= tracker->mosaics.size() || camera >= tracker->mosaics[mosaic]->cameras.size()) {
++		return -1;
++	}
++	auto &st = tracker->mosaics[mosaic]->cameras[camera]->stats;
++	out->fast_runs = st.fast_runs.load(std::memory_order_relaxed);
++	out->fast_ns = st.fast_ns.load(std::memory_order_relaxed);
++	out->fast_max_ns = st.fast_max_ns.exchange(0, std::memory_order_relaxed);
++	out->fast_dropped = st.fast_dropped.load(std::memory_order_relaxed);
++	out->slow_runs = st.slow_runs.load(std::memory_order_relaxed);
++	out->slow_ns = st.slow_ns.load(std::memory_order_relaxed);
++	out->slow_max_ns = st.slow_max_ns.exchange(0, std::memory_order_relaxed);
++	out->slow_dropped = st.slow_dropped.load(std::memory_order_relaxed);
++	out->searches = st.searches.load(std::memory_order_relaxed);
++	out->pair_searches = st.pair_searches.load(std::memory_order_relaxed);
++	out->budget_stops = st.budget_stops.load(std::memory_order_relaxed);
++	out->budget_skipped = st.budget_skipped.load(std::memory_order_relaxed);
++	out->three_fits = st.three_fits.load(std::memory_order_relaxed);
++	out->three_ambiguous = st.three_ambiguous.load(std::memory_order_relaxed);
++	return 0;
++}
+diff --git a/src/xrt/tracking/constellation/t_constellation_tracker.h b/src/xrt/tracking/constellation/t_constellation_tracker.h
+index 6a41899f..2b6f68f3 100644
+--- a/src/xrt/tracking/constellation/t_constellation_tracker.h
++++ b/src/xrt/tracking/constellation/t_constellation_tracker.h
+@@ -89,6 +89,41 @@ struct t_constellation_tracker_device_params
+ 	 * The calibration details for the pushed IMU samples.
+ 	 */
+ 	struct xrt_imu_noise_calibration imu_calibration;
++
++	/*!
++	 * Optional: a pose prior from outside the tracker (the device's pose in the mosaics' world at a time), asked
++	 * for every sample the fusion has no pose for (for example before the first lock, or without IMU samples).
++	 * May be NULL. Called on the tracker's threads with the tracker's device list locked: it must not call back
++	 * into the tracker.
++	 */
++	struct t_constellation_tracker_tracking_source *prior_source;
++
++	//! Ask @ref prior_source first, and the fusion not at all (for comparisons).
++	bool prior_source_first;
++
++	/*!
++	 * Optional: the world's up (+Y of the mosaics' world, which must then be gravity-aligned) in the device's LED
++	 * model frame at a time, from the device's own IMU orientation, and how far it may be off (radians). Asked by
++	 * the full search when there is no pose prior (before the first lock, or after a loss): its candidate poses
++	 * must then agree with this direction (correspondence_search_find_one_pose_gravity), and one that does is
++	 * accepted with the with-prior LED count. Heading and position stay free. May be NULL; returns false when the
++	 * device has no orientation for that time. Called on the tracker's threads with the device list locked: it must
++	 * not call back into the tracker.
++	 */
++	bool (*gravity_up)(void *user, int64_t when_ns, struct xrt_vec3 *out_up_in_model, float *out_tolerance_rad);
++	void *gravity_user;
++	/*!
++	 * With gravity_up: the up only prunes the search's candidates (and gives the pair search its down), a pose
++	 * found with it alone needs the without-prior LED count (CS_FLAG_UP_PRUNES_ONLY).
++	 */
++	bool gravity_up_prunes_only;
++
++	/*!
++	 * Optional: a prior asked before the fusion, for samples it has a pose for (for example a fit over several
++	 * cameras of this very exposure while the device is lost): when it answers, it is the prior, even where the
++	 * fusion still predicts a pose. May be NULL. Same calling rules as @ref prior_source.
++	 */
++	struct t_constellation_tracker_tracking_source *override_source;
+ };
+ 
+ enum t_constellation_tracker_flags
+@@ -110,6 +145,24 @@ struct t_constellation_tracker_params
+ 	enum t_constellation_tracker_flags flags;
+ 	struct t_constellation_tracker_camera_mosaic mosaics[XRT_CONSTELLATION_MAX_TRACKING_MOSAICS];
+ 	size_t num_mosaics;
++
++	/*!
++	 * The slow thread's time budget per camera sample (ms, 0: none): its full searches share it, a search that
++	 * reaches it stops with the best pose found so far, and searches left when it is spent are skipped (counted in
++	 * @ref t_constellation_tracker_camera_stats).
++	 */
++	uint32_t search_budget_ms;
++	/*!
++	 * Full searches with a known down direction (a device's gravity_up, or a prior with MATCH_GRAVITY) use the
++	 * pair search (CS_FLAG_GRAVITY_PAIRS, correspondence_search.h), in one pass at full depth.
++	 */
++	bool gravity_pairs;
++	/*!
++	 * With a prior and a known down direction, a full search may return a fit of only three LEDs
++	 * (CS_FLAG_ACCEPT_3_WITH_GRAVITY): the device's sample then has metrics.matched_blob_count 3, and the device
++	 * decides (it may reject it).
++	 */
++	bool accept_three_with_gravity;
+ };
+ 
+ /*!
+@@ -138,6 +191,39 @@ t_constellation_tracker_get_tracked_pose(struct t_constellation_tracker *tracker
+                                          timepoint_ns when_ns,
+                                          struct xrt_space_relation *out_relation);
+ 
++/*!
++ * The full searches a device ran with its own up direction (@ref t_constellation_tracker_device_params::gravity_up),
++ * how many found a pose, and the candidate poses the direction test turned away. Any output may be NULL.
++ */
++int
++t_constellation_tracker_get_gravity_stats(struct t_constellation_tracker *tracker,
++                                          t_constellation_device_id_t device,
++                                          uint64_t *out_searches,
++                                          uint64_t *out_found,
++                                          uint64_t *out_rejected);
++
++/*!
++ * What one camera's two processing threads did: samples processed by the fast path (from the prior) and by the slow
++ * search, their summed and largest wall time, and the samples each dropped because its thread was still busy with
++ * the one before. Counts and sums run from the tracker's start; the largest times are since the previous call.
++ */
++struct t_constellation_tracker_camera_stats
++{
++	uint64_t fast_runs, fast_ns, fast_max_ns, fast_dropped;
++	uint64_t slow_runs, slow_ns, slow_max_ns, slow_dropped;
++	//! full search calls, of them the pair search; stopped at the budget; skipped (budget spent)
++	uint64_t searches, pair_searches, budget_stops, budget_skipped;
++	//! three-LED fits a search returned (t_constellation_tracker_params::accept_three_with_gravity), and searches
++	//! that saw two or more distinct ones (ambiguous: none returned)
++	uint64_t three_fits, three_ambiguous;
++};
++
++int
++t_constellation_tracker_get_camera_stats(struct t_constellation_tracker *tracker,
++                                         uint32_t mosaic,
++                                         uint32_t camera,
++                                         struct t_constellation_tracker_camera_stats *out);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/xrt/tracking/constellation/t_constellation_tracker_internal.hpp b/src/xrt/tracking/constellation/t_constellation_tracker_internal.hpp
+index d29e3625..60377c6d 100644
+--- a/src/xrt/tracking/constellation/t_constellation_tracker_internal.hpp
++++ b/src/xrt/tracking/constellation/t_constellation_tracker_internal.hpp
+@@ -262,6 +262,15 @@ public: // Fields
+ 
+ 	std::atomic<uint32_t> shallow_searches_failed{0};
+ 
++	//! t_constellation_tracker_get_camera_stats: the processing threads' counts and times.
++	struct
++	{
++		std::atomic<uint64_t> fast_runs{0}, fast_ns{0}, fast_max_ns{0}, fast_dropped{0};
++		std::atomic<uint64_t> slow_runs{0}, slow_ns{0}, slow_max_ns{0}, slow_dropped{0};
++		std::atomic<uint64_t> searches{0}, pair_searches{0}, budget_stops{0}, budget_skipped{0};
++		std::atomic<uint64_t> three_fits{0}, three_ambiguous{0};
++	} stats;
++
+ public: // Methods (t_constellation_tracker.cpp)
+ 	static Camera *
+ 	Get(t_blob_sink *tbs)
+@@ -321,7 +330,8 @@ public: // Methods (t_constellation_tracker.cpp)
+ 	bool
+ 	processSampleFast(CameraSample &sample);
+ 
+-	void
++	//! False when the device rejected the pose (t_constellation_tracker_sample::rejected): nothing of it is kept
++	bool
+ 	pushPose(CameraSample &camera_sample,
+ 	         DeviceState &device_state,
+ 	         Device *device,
+@@ -396,6 +406,10 @@ public: // Fields
+ 	xrt_vec3 prior_rot_error{MIN_ROT_ERROR, MIN_ROT_ERROR, MIN_ROT_ERROR};
+ 	float gravity_error_rad{MIN_ROT_ERROR}; /* Gravity vector uncertainty in radians 0..M_PI */
+ 
++	//! Full searches run with the device's own up direction (params.gravity_up), those that found a pose, and the
++	//! candidate poses the direction test turned away.
++	std::atomic<uint64_t> gravity_searches{0}, gravity_found{0}, gravity_rejected{0};
++
+ 	mutable os::Mutex data_lock;
+ 	struct
+ 	{
+-- 
+2.53.0
+

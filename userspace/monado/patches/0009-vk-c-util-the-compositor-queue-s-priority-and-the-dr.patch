@@ -1,0 +1,278 @@
+From e91dc2df64bfaffb9d9497aecf9332146cdbe493 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:33:00 +1100
+Subject: [PATCH 09/24] vk, c/util: the compositor queue's priority and the
+ driver's own messages
+
+OQVR_COMP_QUEUE_PRIO=high|medium picks the global priority the compositor's
+queue asks for. high, the default, is Monado's order (REALTIME first).
+medium puts the compositor level with the application, for an msm
+kernel whose priority mapping is upside down. vk_bundle records the
+priority it got.
+
+The Vulkan driver's warnings and errors are printed as oqvr-comp lines
+through VK_EXT_debug_utils, also in release builds, so a device lost
+comes with the driver's reason (OQVR_COMP_VK_DRIVER_LOG=0 turns it off).
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ src/xrt/auxiliary/vk/vk_bundle_init.c     |   2 +
+ src/xrt/auxiliary/vk/vk_helpers.h         |   2 +
+ src/xrt/compositor/main/comp_compositor.c |   7 ++
+ src/xrt/compositor/util/comp_vulkan.c     | 132 +++++++++++++++++++++-
+ src/xrt/compositor/util/comp_vulkan.h     |   7 ++
+ 5 files changed, 149 insertions(+), 1 deletion(-)
+
+diff --git a/src/xrt/auxiliary/vk/vk_bundle_init.c b/src/xrt/auxiliary/vk/vk_bundle_init.c
+index b6a9dc43..78ef50d8 100644
+--- a/src/xrt/auxiliary/vk/vk_bundle_init.c
++++ b/src/xrt/auxiliary/vk/vk_bundle_init.c
+@@ -1240,6 +1240,8 @@ vk_create_device(struct vk_bundle *vk,
+ 
+ 	VK_CHK_WITH_GOTO(ret, "vkCreateDevice", err_destroy);
+ 
++	vk->queue_global_priority = priority_info.globalPriority;
++
+ 	VK_INFO(vk, "Created device and %s queue with %s.", only_compute ? "COMPUTE" : "GRAPHICS",
+ 	        vk_str_queue_global_priority(priority_info.globalPriority));
+ 
+diff --git a/src/xrt/auxiliary/vk/vk_helpers.h b/src/xrt/auxiliary/vk/vk_helpers.h
+index d75d96b7..f7f1d46e 100644
+--- a/src/xrt/auxiliary/vk/vk_helpers.h
++++ b/src/xrt/auxiliary/vk/vk_helpers.h
+@@ -87,6 +87,8 @@ struct vk_bundle
+ 	VkPhysicalDevice physical_device;
+ 	int physical_device_index;
+ 	VkDevice device;
++	//! The global priority the device's queues were created with (set by vk_create_device).
++	VkQueueGlobalPriorityEXT queue_global_priority;
+ 
+ 	/*!
+ 	 * @brief queues - a free list of **unique** queues
+diff --git a/src/xrt/compositor/main/comp_compositor.c b/src/xrt/compositor/main/comp_compositor.c
+index eb08ed71..90652452 100644
+--- a/src/xrt/compositor/main/comp_compositor.c
++++ b/src/xrt/compositor/main/comp_compositor.c
+@@ -474,6 +474,7 @@ compositor_destroy(struct xrt_compositor *xc)
+ 	vk_deinit_mutex(vk);
+ 
+ 	if (vk->instance != VK_NULL_HANDLE) {
++		comp_vulkan_driver_log_fini(vk);
+ 		vk->vkDestroyInstance(vk->instance, NULL);
+ 		vk->instance = VK_NULL_HANDLE;
+ 	}
+@@ -730,6 +731,12 @@ compositor_init_vulkan(struct comp_compositor *c)
+ 		    optional_instance_extensions,              //
+ 		    ARRAY_SIZE(optional_instance_extensions)); //
+ 	}
++#if defined VK_EXT_debug_utils
++	else {
++		// Also in release builds: the driver's own messages (OQVR_COMP_VK_DRIVER_LOG, comp_vulkan.c) need it.
++		u_extension_list_builder_append(optional_instance_ext_builder, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
++	}
++#endif
+ 
+ 	if (!select_instances_extensions(c, required_instance_ext_builder, optional_instance_ext_builder)) {
+ 		COMP_ERROR(c, "Failed to select additional instance extensions.");
+diff --git a/src/xrt/compositor/util/comp_vulkan.c b/src/xrt/compositor/util/comp_vulkan.c
+index eddae3d0..d50a2305 100644
+--- a/src/xrt/compositor/util/comp_vulkan.c
++++ b/src/xrt/compositor/util/comp_vulkan.c
+@@ -13,13 +13,91 @@
+ 
+ #include "os/os_time.h"
+ 
++#include <stdio.h>
+ #include <string.h>
+ 
++#include "util/u_debug.h"
+ #include "util/u_handles.h"
+ #include "util/u_trace_marker.h"
+ 
+ #include "util/comp_vulkan.h"
+ 
++#include <stdatomic.h>
++
++/*
++ * OQVR_COMP_VK_DRIVER_LOG (default on): the Vulkan driver's own messages about the compositor's device (Mesa reports why it
++ * declared a device lost, e.g. "submit failed: <errno>", "BO map failed: <errno>" or "GPU faulted or hung", only
++ * through VK_EXT_debug_utils) on stdout as `oqvr-comp: driver ...` lines, at most DRIVER_LOG_MAX. Warnings and errors
++ * only; nothing is changed in what the driver does.
++ */
++DEBUG_GET_ONCE_BOOL_OPTION(q2_vk_driver_log, "OQVR_COMP_VK_DRIVER_LOG", true)
++#define DRIVER_LOG_MAX 64
++
++#ifdef VK_EXT_debug_utils
++static VkDebugUtilsMessengerEXT driver_log_messenger = VK_NULL_HANDLE;
++static atomic_int driver_log_lines;
++
++static VKAPI_ATTR VkBool32 VKAPI_CALL
++driver_log_message(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
++                   VkDebugUtilsMessageTypeFlagsEXT types,
++                   const VkDebugUtilsMessengerCallbackDataEXT *data,
++                   void *user)
++{
++	(void)types;
++	(void)user;
++	int n = atomic_fetch_add(&driver_log_lines, 1);
++	if (n < DRIVER_LOG_MAX && data != NULL && data->pMessage != NULL) {
++		printf("oqvr-comp: driver %s: %s%s\n",
++		       (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) ? "error" : "warning", data->pMessage,
++		       n == DRIVER_LOG_MAX - 1 ? " (the last driver line printed)" : "");
++		fflush(stdout);
++	}
++	return VK_FALSE;
++}
++
++static void
++driver_log_init(struct vk_bundle *vk)
++{
++	PFN_vkCreateDebugUtilsMessengerEXT create = (PFN_vkCreateDebugUtilsMessengerEXT)vk->vkGetInstanceProcAddr(
++	    vk->instance, "vkCreateDebugUtilsMessengerEXT");
++	if (create == NULL) {
++		printf("oqvr-comp: driver log: off (no VK_EXT_debug_utils on the instance)\n");
++		return;
++	}
++	VkDebugUtilsMessengerCreateInfoEXT ci = {
++	    .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
++	    .messageSeverity =
++	        VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
++	    .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
++	                   VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
++	                   VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT,
++	    .pfnUserCallback = driver_log_message,
++	};
++	VkResult ret = create(vk->instance, &ci, NULL, &driver_log_messenger);
++	printf("oqvr-comp: driver log: %s (OQVR_COMP_VK_DRIVER_LOG: the driver's warnings and errors, at most %d lines)\n",
++	       ret == VK_SUCCESS ? "on" : "off (messenger not created)", DRIVER_LOG_MAX);
++	fflush(stdout);
++}
++#endif
++
++void
++comp_vulkan_driver_log_fini(struct vk_bundle *vk)
++{
++#ifdef VK_EXT_debug_utils
++	if (driver_log_messenger == VK_NULL_HANDLE || vk->instance == VK_NULL_HANDLE) {
++		return;
++	}
++	PFN_vkDestroyDebugUtilsMessengerEXT destroy = (PFN_vkDestroyDebugUtilsMessengerEXT)vk->vkGetInstanceProcAddr(
++	    vk->instance, "vkDestroyDebugUtilsMessengerEXT");
++	if (destroy != NULL) {
++		destroy(vk->instance, driver_log_messenger, NULL);
++	}
++	driver_log_messenger = VK_NULL_HANDLE;
++#else
++	(void)vk;
++#endif
++}
++
+ 
+ /*
+  *
+@@ -300,6 +378,11 @@ create_instance(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_arg
+ 	// Needs to be filled in before getting functions.
+ 	vk_fill_in_has_instance_extensions(vk, instance_ext_list);
+ 
++#ifdef VK_EXT_debug_utils
++	bool driver_log = debug_get_bool_option_q2_vk_driver_log() &&
++	                  u_extension_list_contains(instance_ext_list, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
++#endif
++
+ 	u_extension_list_destroy(&instance_ext_list);
+ 
+ 	ret = vk_get_instance_functions(vk);
+@@ -308,9 +391,42 @@ create_instance(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_arg
+ 		return ret;
+ 	}
+ 
++#ifdef VK_EXT_debug_utils
++	if (driver_log) {
++		driver_log_init(vk);
++	}
++#endif
++
+ 	return ret;
+ }
+ 
++/*
++ * OQVR_COMP_QUEUE_PRIO=high|medium (default high): which global priority the compositor's queue asks for.
++ *
++ * Turnip turns REALTIME into msm submit-queue priority 0, HIGH into 1, MEDIUM and LOW into 2 (with the three
++ * priorities msm gives a one-ring GPU such as the a650). On msm without preemption a queue's priority only orders
++ * the jobs that wait in the kernel's scheduler before they go into the one ring.
++ *
++ *   high    Monado's order: REALTIME, else HIGH, else MEDIUM. Right on a kernel whose msm maps priority 0 to the
++ *           first-served scheduler run queue: the compositor's jobs are picked before the application's.
++ *   medium  MEDIUM: level with the application. The better choice on an msm whose mapping is upside down
++ *           (mainline 6.18 msm_gpu_convert_priority), where REALTIME lands on the last-served run queue.
++ */
++DEBUG_GET_ONCE_OPTION(q2_queue_prio, "OQVR_COMP_QUEUE_PRIO", "high")
++
++//! The queue's global priority as the log names it (vk_create_device picks the priority).
++static const char *
++q2_prio_str(VkQueueGlobalPriorityEXT prio)
++{
++	switch (prio) {
++	case VK_QUEUE_GLOBAL_PRIORITY_REALTIME_EXT: return "QUEUE_GLOBAL_PRIORITY_REALTIME";
++	case VK_QUEUE_GLOBAL_PRIORITY_HIGH_EXT: return "QUEUE_GLOBAL_PRIORITY_HIGH";
++	case VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_EXT: return "QUEUE_GLOBAL_PRIORITY_MEDIUM";
++	case VK_QUEUE_GLOBAL_PRIORITY_LOW_EXT: return "QUEUE_GLOBAL_PRIORITY_LOW";
++	default: return "QUEUE_GLOBAL_PRIORITY_UNKNOWN";
++	}
++}
++
+ static VkResult
+ create_device(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_args)
+ {
+@@ -345,14 +461,28 @@ create_device(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_args)
+ 		return ret;
+ 	}
+ 
++	const char *gp = debug_get_option_q2_queue_prio();
++	bool gp_medium = strcmp(gp, "medium") == 0;
++	if (!gp_medium && strcmp(gp, "high") != 0) {
++		printf("oqvr-kms: gpu queue: OQVR_COMP_QUEUE_PRIO=%s is not high or medium: high\n", gp);
++	}
++
++	// vk_create_device tries REALTIME, HIGH, MEDIUM in turn when asked for realtime, else MEDIUM only.
+ 	ret = vk_create_device(                  //
+ 	    vk,                                  //
+ 	    gpu_index,                           //
+ 	    only_compute_queue,                  // compute_only
+-	    true,                                // realtime_priority
++	    !gp_medium,                          // realtime_priority
+ 	    vk_args->required_device_extensions, //
+ 	    vk_args->optional_device_extensions, //
+ 	    &device_features);                   // optional_device_features
++	if (ret == VK_SUCCESS) {
++		printf("oqvr-kms: gpu queue: compositor %s queue %s (OQVR_COMP_QUEUE_PRIO=%s: %s)\n",
++		       only_compute_queue ? "compute" : "graphics", q2_prio_str(vk->queue_global_priority),
++		       gp_medium ? "medium" : "high",
++		       gp_medium ? "level with the application's queue" : "the highest the driver gives, REALTIME first");
++		fflush(stdout);
++	}
+ 	if (ret != VK_SUCCESS) {
+ 		VK_ERROR_RET(vk, "vk_create_device", "Failed to create Vulkan device.", ret);
+ 		return ret;
+diff --git a/src/xrt/compositor/util/comp_vulkan.h b/src/xrt/compositor/util/comp_vulkan.h
+index 1b49a20f..5ceef32a 100644
+--- a/src/xrt/compositor/util/comp_vulkan.h
++++ b/src/xrt/compositor/util/comp_vulkan.h
+@@ -126,6 +126,13 @@ struct comp_vulkan_formats
+ #endif
+ };
+ 
++/*!
++ * Destroy the driver-log messenger (OQVR_COMP_VK_DRIVER_LOG) made at the instance's creation, if any; before
++ * vkDestroyInstance.
++ */
++void
++comp_vulkan_driver_log_fini(struct vk_bundle *vk);
++
+ /*!
+  * Fills in a @ref comp_vulkan_formats struct with the supported formats, use
+  * @ref comp_vulkan_formats_copy_to_info to fill a compositor info struct.
+-- 
+2.53.0
+

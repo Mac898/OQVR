@@ -1,0 +1,597 @@
+From 37ca46a083f1d6e64cf1023dc36a247a5b9fa39e Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:33:02 +1100
+Subject: [PATCH 21/24] c/main: q2kms zero-copy and UBWC scanout, no clear
+
+Experiments, all off by default:
+- OQVR_KMS_ZERO_COPY=1 renders straight into the display buffers (linear
+  images on the imported dma-bufs) instead of copying.
+- OQVR_KMS_UBWC=1 allocates the display buffers at the UBWC size with
+  compressed framebuffers and renders into them; anything that does not
+  fit falls back to the linear buffers and the copy.
+- OQVR_KMS_NO_CLEAR=1 drops the render pass's clear on load.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ src/xrt/compositor/main/CMakeLists.txt      |   2 +-
+ src/xrt/compositor/main/comp_q2kms_ubwc.h   |  60 +++
+ src/xrt/compositor/main/comp_window_q2kms.c | 394 +++++++++++++++++++-
+ 3 files changed, 435 insertions(+), 21 deletions(-)
+ create mode 100644 src/xrt/compositor/main/comp_q2kms_ubwc.h
+
+diff --git a/src/xrt/compositor/main/CMakeLists.txt b/src/xrt/compositor/main/CMakeLists.txt
+index a1942dcb..97af3fd2 100644
+--- a/src/xrt/compositor/main/CMakeLists.txt
++++ b/src/xrt/compositor/main/CMakeLists.txt
+@@ -39,7 +39,7 @@ target_link_libraries(
+ if(XRT_HAVE_LINUX AND NOT ANDROID)
+ 	target_sources(
+ 		comp_main PRIVATE comp_window_q2kms.c comp_q2kms_drm.c comp_q2kms_drm.h comp_q2kms_pace.c
+-		comp_q2kms_pace.h comp_q2kms_trace.c comp_q2kms_trace.h
++		comp_q2kms_pace.h comp_q2kms_trace.c comp_q2kms_trace.h comp_q2kms_ubwc.h
+ 		)
+ endif()
+ if(XRT_HAVE_XCB)
+diff --git a/src/xrt/compositor/main/comp_q2kms_ubwc.h b/src/xrt/compositor/main/comp_q2kms_ubwc.h
+new file mode 100644
+index 00000000..fcfeffbb
+--- /dev/null
++++ b/src/xrt/compositor/main/comp_q2kms_ubwc.h
+@@ -0,0 +1,60 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  The UBWC (compressed) layout of one RGBA8888-class image, as the display and the GPU both lay it out.
++ *
++ * One buffer: the metadata plane at offset 0, the pixel plane right after it. The display driver computes this
++ * from the format alone (Linux drivers/gpu/drm/msm/disp/dpu1/dpu_formats.c and msm_media_info.h, COLOR_FMT_RGBA8888_UBWC:
++ * pixel stride align(w * 4, 256), pixel rows align(h, 16), metadata stride align(ceil(w / 16), 64), metadata rows
++ * align(ceil(h / 4), 16), each plane rounded up to 4096 bytes); the Vulkan driver (Mesa's freedreno layout,
++ * fd6_layout.c) puts its metadata first and the pixels at the metadata size for an explicit single-plane layout with
++ * the same pitch. The display does not check the buffer against this size, so the buffer must be allocated at least
++ * this large. Plain C, no dependencies: also included by host tests.
++ *
++ * @ingroup comp_main
++ */
++
++#pragma once
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct q2kms_ubwc_layout
++{
++	uint32_t pitch;      //!< pixel plane row pitch, bytes
++	uint32_t rows;       //!< pixel plane rows
++	uint32_t meta_pitch; //!< metadata plane row pitch, bytes
++	uint32_t meta_rows;  //!< metadata plane rows
++	uint64_t meta_size;  //!< metadata plane bytes (= the pixel plane's offset)
++	uint64_t pixel_size; //!< pixel plane bytes
++	uint64_t total;      //!< the whole buffer
++};
++
++static inline uint32_t
++q2kms_ubwc_align(uint32_t v, uint32_t a)
++{
++	return (v + a - 1) / a * a;
++}
++
++//! The layout of a @p w x @p h image with 4 bytes per pixel.
++static inline struct q2kms_ubwc_layout
++q2kms_ubwc_layout_rgba8888(uint32_t w, uint32_t h)
++{
++	struct q2kms_ubwc_layout l;
++	l.pitch = q2kms_ubwc_align(w * 4u, 256u);
++	l.rows = q2kms_ubwc_align(h, 16u);
++	l.meta_pitch = q2kms_ubwc_align((w + 15u) / 16u, 64u);
++	l.meta_rows = q2kms_ubwc_align((h + 3u) / 4u, 16u);
++	l.meta_size = q2kms_ubwc_align(l.meta_pitch * l.meta_rows, 4096u);
++	l.pixel_size = ((uint64_t)l.pitch * l.rows + 4095u) / 4096u * 4096u;
++	l.total = l.meta_size + l.pixel_size;
++	return l;
++}
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/compositor/main/comp_window_q2kms.c b/src/xrt/compositor/main/comp_window_q2kms.c
+index 285bb1a8..491b3eda 100644
+--- a/src/xrt/compositor/main/comp_window_q2kms.c
++++ b/src/xrt/compositor/main/comp_window_q2kms.c
+@@ -10,6 +10,11 @@
+  * buffers. Monado's renderer draws into two GPU-owned images; at present the target copies the image into
+  * the back display buffer on the GPU, waits for the fence (explicit synchronisation, at most 2 s), and
+  * flips the plane with a blocking plane-only commit. No GPU-allocated memory is ever given to the display.
++ * With OQVR_KMS_UBWC=1 the display allocates the buffers at the size of a UBWC-compressed image instead
++ * (comp_q2kms_ubwc.h), its framebuffers carry DRM_FORMAT_MOD_QCOM_COMPRESSED, and the GPU imports them as
++ * images with that modifier and an explicit layout: the renderer's pass writes the compressed scanout image
++ * itself, with no copy. Anything that does not fit (the Vulkan device, the display's TEST_ONLY check, the
++ * import) falls back to the linear buffers and the copy, said in one line.
+  *
+  * Pacing: every commit asks for a page-flip event; its vblank timestamp tells the pacer
+  * (comp_q2kms_pace.h) which vblank the frame landed on, so the next frame aims at a real vblank with the
+@@ -41,6 +46,10 @@
+  *   OQVR_SCHED_RT=1|0             real-time priority and CPU of the compositor thread and the watchdog
+  *                            (util/u_rt_sched.h; default 1); 0 = normal scheduling on all CPUs
+  *   OQVR_KMS_TRACE_DUMP=path    also write the per-frame timeline as CSV at the end (comp_q2kms_trace.h)
++ *   OQVR_KMS_UBWC=1             render straight into UBWC-compressed display buffers (no copy; see above); not with
++ *                            OQVR_KMS_ALIGN, which draws into the buffers with the CPU (default 0)
++ *   OQVR_KMS_NO_CLEAR=1         the render pass does not clear the target first (the distortion mesh writes
++ *                            every pixel; a frame without layers is cleared by a draw instead)
+  *   OQVR_KMS_PACE_FIT=1         each frame aims at the first vblank its measured time can make and wakes up that
+  *                            time plus the margin before it, or at once (comp_q2kms_pace.h `fit`); default 0
+  *
+@@ -67,6 +76,9 @@
+ #include "main/comp_q2kms_drm.h"
+ #include "main/comp_q2kms_pace.h"
+ #include "main/comp_q2kms_trace.h"
++#include "main/comp_q2kms_ubwc.h"
++
++#include <drm/drm_fourcc.h>
+ 
+ #include <errno.h>
+ #include <math.h>
+@@ -85,6 +97,9 @@ DEBUG_GET_ONCE_NUM_OPTION(q2kms_stall_ms, "OQVR_KMS_STALL_MS", 5000)
+ DEBUG_GET_ONCE_NUM_OPTION(q2kms_fake_stall_s, "OQVR_KMS_FAKE_STALL_S", 0)
+ DEBUG_GET_ONCE_FLOAT_OPTION(q2kms_display_offset_ms, "OQVR_KMS_DISPLAY_OFFSET_MS", -1.0f)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2_align, "OQVR_KMS_ALIGN", false)
++DEBUG_GET_ONCE_BOOL_OPTION(q2kms_zero_copy, "OQVR_KMS_ZERO_COPY", false)
++DEBUG_GET_ONCE_BOOL_OPTION(q2kms_no_clear, "OQVR_KMS_NO_CLEAR", false)
++DEBUG_GET_ONCE_BOOL_OPTION(q2kms_ubwc, "OQVR_KMS_UBWC", false)
+ DEBUG_GET_ONCE_OPTION(q2kms_trace_dump, "OQVR_KMS_TRACE_DUMP", NULL)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_pace_fit, "OQVR_KMS_PACE_FIT", false)
+ /*
+@@ -132,6 +147,10 @@ struct q2kms_target
+ 	VkBuffer buf[Q2KMS_NUM_FB];
+ 	VkDeviceMemory buf_mem[Q2KMS_NUM_FB];
+ 	bool released[Q2KMS_NUM_FB];
++	//! The renderer draws straight into the display buffers (linear images on the imported dma-bufs): no copy.
++	bool zero_copy;
++	//! ... and those images are UBWC-compressed (OQVR_KMS_UBWC): zero_copy is set too.
++	bool ubwc;
+ 
+ 	VkCommandPool pool;
+ 	VkCommandBuffer cmd;
+@@ -533,6 +552,229 @@ pick_format(const struct comp_target_create_images_info *info)
+ 	return VK_FORMAT_UNDEFINED;
+ }
+ 
++/*!
++ * Whether the Vulkan device can render into an imported dma-buf image with DRM_FORMAT_MOD_QCOM_COMPRESSED in
++ * t->format with @p usage: the modifier listed for the format with one memory plane and the colour attachment
++ * feature, and the image format (with the modifier, as a dma-buf import) supported. Says why not.
++ */
++static bool
++ubwc_supported(struct q2kms_target *t, VkImageUsageFlags usage)
++{
++	struct vk_bundle *vk = &t->base.c->base.vk;
++	if (!vk->has_EXT_image_drm_format_modifier) {
++		SAY("ubwc: not taken: the Vulkan device has no VK_EXT_image_drm_format_modifier\n");
++		return false;
++	}
++	if (vk->vkGetPhysicalDeviceFormatProperties2 == NULL || vk->vkGetPhysicalDeviceImageFormatProperties2 == NULL) {
++		SAY("ubwc: not taken: no vkGetPhysicalDevice*FormatProperties2\n");
++		return false;
++	}
++	VkDrmFormatModifierPropertiesEXT mods[16];
++	VkDrmFormatModifierPropertiesListEXT ml = {
++	    .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
++	    .drmFormatModifierCount = 16,
++	    .pDrmFormatModifierProperties = mods,
++	};
++	VkFormatProperties2 fp = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = &ml};
++	vk->vkGetPhysicalDeviceFormatProperties2(vk->physical_device, t->format, &fp);
++	const VkDrmFormatModifierPropertiesEXT *m = NULL;
++	for (uint32_t i = 0; i < ml.drmFormatModifierCount && i < 16; i++) {
++		if (mods[i].drmFormatModifier == DRM_FORMAT_MOD_QCOM_COMPRESSED) {
++			m = &mods[i];
++		}
++	}
++	if (m == NULL) {
++		SAY("ubwc: not taken: format %d has no DRM_FORMAT_MOD_QCOM_COMPRESSED (%u modifiers listed)\n", t->format,
++		    ml.drmFormatModifierCount);
++		return false;
++	}
++	VkFormatFeatureFlags need = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
++	if (usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) {
++		need |= VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT;
++	}
++	if (m->drmFormatModifierPlaneCount != 1 || (m->drmFormatModifierTilingFeatures & need) != need) {
++		SAY("ubwc: not taken: QCOM_COMPRESSED with %u memory planes, features 0x%x (need 1 plane, 0x%x)\n",
++		    m->drmFormatModifierPlaneCount, m->drmFormatModifierTilingFeatures, need);
++		return false;
++	}
++	VkPhysicalDeviceImageDrmFormatModifierInfoEXT mi = {
++	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
++	    .drmFormatModifier = DRM_FORMAT_MOD_QCOM_COMPRESSED,
++	    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++	};
++	VkPhysicalDeviceExternalImageFormatInfo ei = {
++	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
++	    .pNext = &mi,
++	    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++	};
++	VkPhysicalDeviceImageFormatInfo2 ii = {
++	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
++	    .pNext = &ei,
++	    .format = t->format,
++	    .type = VK_IMAGE_TYPE_2D,
++	    .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
++	    .usage = usage,
++	};
++	VkExternalImageFormatProperties ep = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
++	VkImageFormatProperties2 ip = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, .pNext = &ep};
++	VkResult ret = vk->vkGetPhysicalDeviceImageFormatProperties2(vk->physical_device, &ii, &ip);
++	if (ret != VK_SUCCESS || ip.imageFormatProperties.maxExtent.width < Q2KMS_MODE_W ||
++	    ip.imageFormatProperties.maxExtent.height < Q2KMS_MODE_H ||
++	    !(ep.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)) {
++		SAY("ubwc: not taken: image format query %s (max %ux%u, external features 0x%x)\n", vk_str_result(ret),
++		    ip.imageFormatProperties.maxExtent.width, ip.imageFormatProperties.maxExtent.height,
++		    ep.externalMemoryProperties.externalMemoryFeatures);
++		return false;
++	}
++	return true;
++}
++
++/*
++ * Zero-copy: an image on the display buffer's dma-buf, so the distortion pass writes the scanout memory itself.
++ * Linear: only taken when the driver's row pitch for the linear image equals the display buffer's pitch and the
++ * memory fits. UBWC (@p ubwc): an image with DRM_FORMAT_MOD_QCOM_COMPRESSED and the explicit layout of
++ * comp_q2kms_ubwc.h (one memory plane at offset 0, the pixel pitch), taken when the driver accepts it, reports
++ * that pitch and its memory fits the buffer. Else false (the caller falls back to the copy). Takes the fd in every
++ * case.
++ */
++static bool
++import_image(struct q2kms_target *t, int i, int fd, VkImageUsageFlags usage, bool ubwc)
++{
++	struct vk_bundle *vk = &t->base.c->base.vk;
++	const struct q2kms_fb *f = &t->kms.fb[i];
++	const struct q2kms_ubwc_layout ul = q2kms_ubwc_layout_rgba8888(Q2KMS_MODE_W, Q2KMS_MODE_H);
++	const char *what = ubwc ? "ubwc" : "zero-copy";
++	VkResult ret;
++
++	PFN_vkGetMemoryFdPropertiesKHR get_fd_props =
++	    (PFN_vkGetMemoryFdPropertiesKHR)vk->vkGetDeviceProcAddr(vk->device, "vkGetMemoryFdPropertiesKHR");
++	off_t real = lseek(fd, 0, SEEK_END);
++	if (get_fd_props == NULL || real <= 0) {
++		close(fd);
++		return false;
++	}
++	VkSubresourceLayout plane = {.offset = 0, .rowPitch = ul.pitch};
++	VkImageDrmFormatModifierExplicitCreateInfoEXT mex = {
++	    .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
++	    .drmFormatModifier = DRM_FORMAT_MOD_QCOM_COMPRESSED,
++	    .drmFormatModifierPlaneCount = 1,
++	    .pPlaneLayouts = &plane,
++	};
++	VkExternalMemoryImageCreateInfo emi = {
++	    .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++	    .pNext = ubwc ? &mex : NULL,
++	    .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++	};
++	VkImageCreateInfo ici = {
++	    .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++	    .pNext = &emi,
++	    .imageType = VK_IMAGE_TYPE_2D,
++	    .format = t->format,
++	    .extent = {Q2KMS_MODE_W, Q2KMS_MODE_H, 1},
++	    .mipLevels = 1,
++	    .arrayLayers = 1,
++	    .samples = VK_SAMPLE_COUNT_1_BIT,
++	    .tiling = ubwc ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : VK_IMAGE_TILING_LINEAR,
++	    .usage = usage,
++	    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++	    .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++	};
++	ret = vk->vkCreateImage(vk->device, &ici, NULL, &t->images[i].handle);
++	if (ret != VK_SUCCESS) {
++		SAY("%s %d: vkCreateImage(%s): %s\n", what, i, ubwc ? "QCOM_COMPRESSED, explicit layout" : "linear",
++		    vk_str_result(ret));
++		close(fd);
++		return false;
++	}
++	VkImageSubresource sub = {ubwc ? VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT : VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
++	VkSubresourceLayout lay;
++	vk->vkGetImageSubresourceLayout(vk->device, t->images[i].handle, &sub, &lay);
++	VkMemoryRequirements req;
++	vk->vkGetImageMemoryRequirements(vk->device, t->images[i].handle, &req);
++	VkMemoryFdPropertiesKHR fp = {.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
++	ret = get_fd_props(vk->device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fp);
++	uint32_t bits = req.memoryTypeBits & fp.memoryTypeBits;
++	uint32_t want_pitch = ubwc ? ul.pitch : f->pitch;
++	if (ret != VK_SUCCESS || lay.offset != 0 || lay.rowPitch != want_pitch || req.size > (uint64_t)real ||
++	    bits == 0) {
++		SAY("%s %d: not taken (row pitch %llu vs %u, offset %llu, size %llu vs %lld, memory types 0x%x)\n", what, i,
++		    (unsigned long long)lay.rowPitch, want_pitch, (unsigned long long)lay.offset,
++		    (unsigned long long)req.size, (long long)real, bits);
++		vk->vkDestroyImage(vk->device, t->images[i].handle, NULL);
++		t->images[i].handle = VK_NULL_HANDLE;
++		close(fd);
++		return false;
++	}
++	uint32_t mt = 0;
++	while (!(bits & (1u << mt))) {
++		mt++;
++	}
++	VkMemoryDedicatedAllocateInfo ded = {
++	    .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++	    .image = t->images[i].handle,
++	};
++	VkImportMemoryFdInfoKHR imp = {
++	    .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
++	    .pNext = &ded,
++	    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++	    .fd = fd,
++	};
++	VkMemoryAllocateInfo mai = {
++	    .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++	    .pNext = &imp,
++	    .allocationSize = req.size,
++	    .memoryTypeIndex = mt,
++	};
++	ret = vk->vkAllocateMemory(vk->device, &mai, NULL, &t->image_mem[i]);
++	if (ret != VK_SUCCESS) {
++		SAY("%s %d: vkAllocateMemory(import): %s\n", what, i, vk_str_result(ret));
++		close(fd);
++		return false; // the image is destroyed by the caller's fallback
++	}
++	// The fd now belongs to the memory object.
++	ret = vk->vkBindImageMemory(vk->device, t->images[i].handle, t->image_mem[i], 0);
++	if (ret != VK_SUCCESS) {
++		SAY("%s %d: vkBindImageMemory: %s\n", what, i, vk_str_result(ret));
++		return false;
++	}
++	VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++	ret = vk_create_view(vk, t->images[i].handle, VK_IMAGE_VIEW_TYPE_2D, t->format, range, &t->images[i].view);
++	if (ret != VK_SUCCESS) {
++		SAY("%s %d: vk_create_view failed\n", what, i);
++		return false;
++	}
++	t->released[i] = false;
++	if (ubwc) {
++		SAY("ubwc %d: compressed image on the display buffer (QCOM_COMPRESSED, plane 0 offset %llu pitch %llu, "
++		    "memory %llu of %lld bytes (layout %llu), memory type %u)\n",
++		    i, (unsigned long long)lay.offset, (unsigned long long)lay.rowPitch, (unsigned long long)req.size,
++		    (long long)real, (unsigned long long)ul.total, mt);
++	} else {
++		SAY("zero-copy %d: linear image on the display buffer (row pitch %u, memory type %u)\n", i, f->pitch, mt);
++	}
++	return true;
++}
++
++static void
++drop_images(struct q2kms_target *t)
++{
++	struct vk_bundle *vk = &t->base.c->base.vk;
++	for (int i = 0; i < Q2KMS_NUM_FB; i++) {
++		if (t->images[i].view != VK_NULL_HANDLE) {
++			vk->vkDestroyImageView(vk->device, t->images[i].view, NULL);
++			t->images[i].view = VK_NULL_HANDLE;
++		}
++		if (t->images[i].handle != VK_NULL_HANDLE) {
++			vk->vkDestroyImage(vk->device, t->images[i].handle, NULL);
++			t->images[i].handle = VK_NULL_HANDLE;
++		}
++		if (t->image_mem[i] != VK_NULL_HANDLE) {
++			vk->vkFreeMemory(vk->device, t->image_mem[i], NULL);
++			t->image_mem[i] = VK_NULL_HANDLE;
++		}
++	}
++}
++
+ static void
+ target_create_images(struct comp_target *ct,
+                      const struct comp_target_create_images_info *create_info,
+@@ -560,31 +802,106 @@ target_create_images(struct comp_target *ct,
+ 	VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+ 
+ 	t->kms.map_rw = t->align;
+-	if (q2kms_create_fbs(&t->kms) != Q2KMS_OK) {
++	const VkImageUsageFlags rusage = create_info->image_usage;
++
++	// UBWC: the display's buffers at the compressed size, its TEST_ONLY check, then the GPU's import; any step
++	// that does not fit puts the linear buffers back (before anything was shown).
++	t->ubwc = false;
++	t->kms.ubwc = false;
++	if (debug_get_bool_option_q2kms_ubwc()) {
++		if (t->kms.map_rw) {
++			SAY("ubwc: not taken: the marks are drawn into the display buffers by the CPU (OQVR_KMS_ALIGN)\n");
++		} else if (ubwc_supported(t, rusage)) {
++			t->kms.ubwc = true;
++		}
++	}
++	if (t->kms.ubwc) {
++		const char *why = NULL;
++		int trc = 0;
++		if (q2kms_create_fbs(&t->kms) != Q2KMS_OK) {
++			why = "the display did not create the compressed buffers";
++		} else if (q2kms_test_fbs(&t->kms, &trc) != Q2KMS_OK) {
++			why = "the display's TEST_ONLY check refused the compressed buffers";
++		} else {
++			bool ok = true;
++			for (int i = 0; i < Q2KMS_NUM_FB && ok; i++) {
++				int fd = -1;
++				if (q2kms_export(&t->kms, i, &fd) != Q2KMS_OK) {
++					fatal(t, Q2KMS_SETUP, "display buffer export");
++				}
++				ok = import_image(t, i, fd, rusage, true);
++			}
++			if (!ok) {
++				drop_images(t);
++				why = "the Vulkan import of the compressed buffers failed";
++			}
++		}
++		if (why != NULL) {
++			SAY("ubwc: not taken: %s (rc=%d): linear display buffers instead\n", why, trc);
++			q2kms_destroy_fbs(&t->kms);
++			t->kms.ubwc = false;
++		} else {
++			t->ubwc = true;
++			t->zero_copy = true;
++			uint64_t hbb = 0, swz = 0, mtm = 0;
++			if (q2kms_gpu_ubwc_params(&t->kms, &hbb, &swz, &mtm) == 0) {
++				SAY("ubwc: the GPU's UBWC parameters: highest bank bit %llu, swizzle 0x%llx, macrotile mode %llu "
++				    "(the display uses the same SoC table)\n",
++				    (unsigned long long)hbb, (unsigned long long)swz, (unsigned long long)mtm);
++			}
++		}
++	}
++	if (!t->ubwc && q2kms_create_fbs(&t->kms) != Q2KMS_OK) {
+ 		fatal(t, Q2KMS_SETUP, "display buffers");
+ 	}
+ 
+-	VkImageUsageFlags usage = create_info->image_usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+-	for (int i = 0; i < Q2KMS_NUM_FB; i++) {
+-		ret = vk_create_image_simple(vk, extent, t->format, usage, &t->image_mem[i], &t->images[i].handle);
+-		if (ret != VK_SUCCESS) {
+-			fatal(t, Q2KMS_GPU, "vk_create_image_simple failed");
++	// Zero-copy first: the renderer's pass writes the display buffers directly.
++	if (!t->ubwc) {
++		t->zero_copy = false;
++	}
++	if (!t->ubwc && debug_get_bool_option_q2kms_zero_copy()) {
++		bool ok = true;
++		for (int i = 0; i < Q2KMS_NUM_FB && ok; i++) {
++			int fd = -1;
++			if (q2kms_export(&t->kms, i, &fd) != Q2KMS_OK) {
++				fatal(t, Q2KMS_SETUP, "display buffer export");
++			}
++			ok = import_image(t, i, fd, rusage, false);
+ 		}
+-		ret = vk_create_view(vk, t->images[i].handle, VK_IMAGE_VIEW_TYPE_2D, t->format, range, &t->images[i].view);
+-		if (ret != VK_SUCCESS) {
+-			fatal(t, Q2KMS_GPU, "vk_create_view failed");
++		if (ok) {
++			t->zero_copy = true;
++		} else {
++			drop_images(t);
++			SAY("zero-copy: not available, the GPU copy is used\n");
+ 		}
+ 	}
+-	for (int i = 0; i < Q2KMS_NUM_FB; i++) {
+-		int fd = -1;
+-		if (q2kms_export(&t->kms, i, &fd) != Q2KMS_OK) {
+-			fatal(t, Q2KMS_SETUP, "display buffer export");
++	if (!t->zero_copy) {
++		VkImageUsageFlags usage = create_info->image_usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++		for (int i = 0; i < Q2KMS_NUM_FB; i++) {
++			ret = vk_create_image_simple(vk, extent, t->format, usage, &t->image_mem[i],
++			                             &t->images[i].handle);
++			if (ret != VK_SUCCESS) {
++				fatal(t, Q2KMS_GPU, "vk_create_image_simple failed");
++			}
++			ret = vk_create_view(vk, t->images[i].handle, VK_IMAGE_VIEW_TYPE_2D, t->format, range,
++			                     &t->images[i].view);
++			if (ret != VK_SUCCESS) {
++				fatal(t, Q2KMS_GPU, "vk_create_view failed");
++			}
+ 		}
+-		if (!import_buffer(t, i, fd)) {
+-			fatal(t, Q2KMS_GPU, "display buffer import");
++		for (int i = 0; i < Q2KMS_NUM_FB; i++) {
++			int fd = -1;
++			if (q2kms_export(&t->kms, i, &fd) != Q2KMS_OK) {
++				fatal(t, Q2KMS_SETUP, "display buffer export");
++			}
++			if (!import_buffer(t, i, fd)) {
++				fatal(t, Q2KMS_GPU, "display buffer import");
++			}
+ 		}
+ 	}
+-	SAY("%d display buffers shared with the GPU (display-allocated, GPU-written; GPU copy)\n", Q2KMS_NUM_FB);
++	SAY("%d display buffers shared with the GPU (display-allocated, GPU-written; %s)\n", Q2KMS_NUM_FB,
++	    t->ubwc ? "UBWC: rendered in place, compressed, no copy"
++	            : t->zero_copy ? "zero-copy: rendered in place" : "GPU copy");
+ 
+ 	VkCommandPoolCreateInfo pci = {
+ 	    .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+@@ -621,6 +938,10 @@ target_create_images(struct comp_target *ct,
+ 		}
+ 	}
+ 
++	if (t->ubwc) {
++		SAY("sample lines: off (the compressed buffers have no CPU mapping)\n");
++	}
++
+ 	t->created = true;
+ 	t->next = 0;
+ 	t->acquired = -1;
+@@ -629,8 +950,11 @@ target_create_images(struct comp_target *ct,
+ 	t->base.width = Q2KMS_MODE_W;
+ 	t->base.height = Q2KMS_MODE_H;
+ 	t->base.format = t->format;
+-	t->base.final_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+-	t->base.present_load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
++	t->base.final_layout = t->zero_copy ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++	// The distortion mesh writes every pixel of both views: the clear at the start of the pass is spare
++	// work wherever it is not free (a pass rendered straight to memory fills the whole image first).
++	t->base.present_load_op =
++	    debug_get_bool_option_q2kms_no_clear() ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR;
+ 	t->base.surface_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+ 	SAY("images: %d x %ux%u format %d, compositor at %.2f Hz (panel 120 Hz / %d)\n", Q2KMS_NUM_FB, Q2KMS_MODE_W,
+ 	    Q2KMS_MODE_H, t->format, 1e9 / (double)t->frame_interval_ns, t->divisor);
+@@ -684,6 +1008,30 @@ record_copy(struct q2kms_target *t, int i)
+ 		return ret;
+ 	}
+ 
++	if (t->zero_copy) {
++		// The renderer's pass (earlier on this queue) wrote the display buffer itself and left it in GENERAL:
++		// make the writes available and release the image to the display. The fence on this submit marks the
++		// end of the pass.
++		VkImageMemoryBarrier rel = {
++		    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++		    .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
++		    .dstAccessMask = 0,
++		    .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
++		    .newLayout = VK_IMAGE_LAYOUT_GENERAL,
++		    .srcQueueFamilyIndex = t->qfam,
++		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
++		    .image = t->images[i].handle,
++		    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
++		};
++		vk->vkCmdPipelineBarrier(t->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
++		                         VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &rel);
++		if (t->qpool != VK_NULL_HANDLE) {
++			vk->vkCmdResetQueryPool(t->cmd, t->qpool, 2, 1);
++			vk->vkCmdWriteTimestamp(t->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, t->qpool, 2);
++		}
++		return vk->vkEndCommandBuffer(t->cmd);
++	}
++
+ 	// The renderer's pass (earlier on this queue) left the image in TRANSFER_SRC_OPTIMAL.
+ 	VkImageMemoryBarrier ib = {
+ 	    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+@@ -883,7 +1231,7 @@ static double
+ read_copy_gpu_ms(struct q2kms_target *t)
+ {
+ 	struct vk_bundle *vk = &t->base.c->base.vk;
+-	if (t->qpool == VK_NULL_HANDLE) {
++	if (t->qpool == VK_NULL_HANDLE || t->zero_copy) {
+ 		return 0.0;
+ 	}
+ 	uint64_t ts[2] = {0, 0};
+@@ -1483,10 +1831,16 @@ factory_create_target(const struct comp_target_factory *ctf, struct comp_composi
+ 
+ static const char *q2kms_device_extensions[] = {
+     VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
++    // UBWC scanout (OQVR_KMS_UBWC): images with an explicit DRM format modifier, and what that extension needs below
++    // Vulkan 1.2.
++    VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
++    VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME,
++    VK_KHR_BIND_MEMORY_2_EXTENSION_NAME,
++    VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME,
+ };
+ 
+ const struct comp_target_factory comp_target_factory_q2kms = {
+-    .name = "Quest 2 panel (msm-kms buffers, GPU copy)",
++    .name = "Quest 2 panel (msm-kms buffers, rendered in place or GPU copy)",
+     .identifier = "q2kms",
+     .requires_vulkan_for_create = false,
+     .is_deferred = false,
+-- 
+2.53.0
+

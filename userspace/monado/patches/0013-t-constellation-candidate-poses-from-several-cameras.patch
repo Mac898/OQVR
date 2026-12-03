@@ -1,0 +1,2237 @@
+From 0156a68917f1c22394fdb527f3680f274407d472 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:33:01 +1100
+Subject: [PATCH 13/24] t/constellation: candidate poses from several cameras
+ jointly
+
+The tracker solves each camera on its own and needs about five LEDs in
+one camera to find a pose without a prior. A controller at arm's length
+often shows three or four LEDs to each of two cameras: too few for
+either, plenty together. Blobs are matched and triangulated across
+camera pairs, LED model triples (pairs, with the device's up direction)
+give candidate poses, and each candidate is refined and scored by
+reprojection into every camera. The best go to the tracker as priors.
+Plain C without Monado types.
+
+The single-pose test says why a pose failed (too few LEDs, the residual,
+gravity), with the counts filled in either way.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ src/xrt/tracking/constellation/CMakeLists.txt |    2 +
+ .../constellation/t_constellation_seed.c      | 1972 +++++++++++++++++
+ .../constellation/t_constellation_seed.h      |  210 ++
+ 3 files changed, 2184 insertions(+)
+ create mode 100644 src/xrt/tracking/constellation/t_constellation_seed.c
+ create mode 100644 src/xrt/tracking/constellation/t_constellation_seed.h
+
+diff --git a/src/xrt/tracking/constellation/CMakeLists.txt b/src/xrt/tracking/constellation/CMakeLists.txt
+index 19ddfa61..6ae6ae17 100644
+--- a/src/xrt/tracking/constellation/CMakeLists.txt
++++ b/src/xrt/tracking/constellation/CMakeLists.txt
+@@ -20,6 +20,8 @@ add_library(
+ 	t_constellation_tracker_internal.hpp
+ 	t_constellation_tracker.cpp
+ 	t_constellation_tracker.h
++	t_constellation_seed.c
++	t_constellation_seed.h
+ 	t_led_sync_refinement.h
+ 	t_rift_blobwatch.c
+ 	t_rift_blobwatch.h
+diff --git a/src/xrt/tracking/constellation/t_constellation_seed.c b/src/xrt/tracking/constellation/t_constellation_seed.c
+new file mode 100644
+index 00000000..fa7b48f4
+--- /dev/null
++++ b/src/xrt/tracking/constellation/t_constellation_seed.c
+@@ -0,0 +1,1972 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Constellation tracking: candidate poses from several cameras jointly (t_constellation_seed.h).
++ * @ingroup aux_tracking
++ */
++
++#include "t_constellation_seed.h"
++
++#include <float.h>
++#include <math.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define MAX_MATCHES 1024
++#define MAX_HYP 256 //!< distinct transforms kept per model before the reprojection test
++#define MAX_VERIFY 32 //!< transforms per model and point cluster taken to the reprojection test, at most
++#define MAX_ALL 128   //!< verified candidates per call, at most
++#define CLUSTER_LINK_M 0.06 //!< points closer than this belong to one cluster (one device, as a rule)
++#define MAX_PAIRS (CSTL_SEED_MAX_CAMS * CSTL_SEED_MAX_LEDS)
++#define DEG (M_PI / 180.0)
++
++#ifndef M_PI
++#define M_PI 3.14159265358979323846
++#endif
++
++void
++cstl_seed_params_default(struct cstl_seed_params *p)
++{
++	p->ray_px = 1.5;
++	p->ray_min_mm = 1.0;
++	p->min_depth_m = 0.05;
++	p->max_depth_m = 2.5;
++	p->size_ratio = 0.0;
++	p->dist_tol_mm = 4.0;
++	p->inlier_mm = 6.0;
++	p->visibility_deg = 80.0;
++	p->gate_px = 4.0;
++	p->max_rms_px = 2.0;
++	p->min_leds = 5;
++	p->min_points = 3;
++	p->verify_top = 8;
++	p->gravity_pairs = true;
++	p->hinge = true;
++	p->merge_px = 3.0;
++	p->hinge_max_points = 4;
++}
++
++/*
++ * Small vector and matrix helpers (row-major 3x3).
++ */
++
++static inline double
++dot3(const double a[3], const double b[3])
++{
++	return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
++}
++
++static inline double
++norm3(const double a[3])
++{
++	return sqrt(dot3(a, a));
++}
++
++static inline void
++sub3(const double a[3], const double b[3], double o[3])
++{
++	o[0] = a[0] - b[0];
++	o[1] = a[1] - b[1];
++	o[2] = a[2] - b[2];
++}
++
++static inline void
++cross3(const double a[3], const double b[3], double o[3])
++{
++	o[0] = a[1] * b[2] - a[2] * b[1];
++	o[1] = a[2] * b[0] - a[0] * b[2];
++	o[2] = a[0] * b[1] - a[1] * b[0];
++}
++
++static inline void
++mat_vec(const double m[9], const double v[3], double o[3])
++{
++	o[0] = m[0] * v[0] + m[1] * v[1] + m[2] * v[2];
++	o[1] = m[3] * v[0] + m[4] * v[1] + m[5] * v[2];
++	o[2] = m[6] * v[0] + m[7] * v[1] + m[8] * v[2];
++}
++
++static inline void
++mat_t_vec(const double m[9], const double v[3], double o[3])
++{
++	o[0] = m[0] * v[0] + m[3] * v[1] + m[6] * v[2];
++	o[1] = m[1] * v[0] + m[4] * v[1] + m[7] * v[2];
++	o[2] = m[2] * v[0] + m[5] * v[1] + m[8] * v[2];
++}
++
++static void
++mat_mul(const double a[9], const double b[9], double o[9])
++{
++	double r[9];
++	for (int i = 0; i < 3; i++) {
++		for (int j = 0; j < 3; j++) {
++			r[i * 3 + j] = a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] + a[i * 3 + 2] * b[6 + j];
++		}
++	}
++	memcpy(o, r, sizeof(r));
++}
++
++static void
++quat_to_mat(const double q[4], double m[9]) // x y z w, unit
++{
++	double x = q[0], y = q[1], z = q[2], w = q[3];
++	m[0] = 1 - 2 * (y * y + z * z);
++	m[1] = 2 * (x * y - z * w);
++	m[2] = 2 * (x * z + y * w);
++	m[3] = 2 * (x * y + z * w);
++	m[4] = 1 - 2 * (x * x + z * z);
++	m[5] = 2 * (y * z - x * w);
++	m[6] = 2 * (x * z - y * w);
++	m[7] = 2 * (y * z + x * w);
++	m[8] = 1 - 2 * (x * x + y * y);
++}
++
++static void
++mat_to_quat(const double m[9], double q[4])
++{
++	double tr = m[0] + m[4] + m[8];
++	if (tr > 0) {
++		double s = sqrt(tr + 1.0) * 2;
++		q[3] = 0.25 * s;
++		q[0] = (m[7] - m[5]) / s;
++		q[1] = (m[2] - m[6]) / s;
++		q[2] = (m[3] - m[1]) / s;
++	} else if (m[0] > m[4] && m[0] > m[8]) {
++		double s = sqrt(1.0 + m[0] - m[4] - m[8]) * 2;
++		q[3] = (m[7] - m[5]) / s;
++		q[0] = 0.25 * s;
++		q[1] = (m[1] + m[3]) / s;
++		q[2] = (m[2] + m[6]) / s;
++	} else if (m[4] > m[8]) {
++		double s = sqrt(1.0 + m[4] - m[0] - m[8]) * 2;
++		q[3] = (m[2] - m[6]) / s;
++		q[0] = (m[1] + m[3]) / s;
++		q[1] = 0.25 * s;
++		q[2] = (m[5] + m[7]) / s;
++	} else {
++		double s = sqrt(1.0 + m[8] - m[0] - m[4]) * 2;
++		q[3] = (m[3] - m[1]) / s;
++		q[0] = (m[2] + m[6]) / s;
++		q[1] = (m[5] + m[7]) / s;
++		q[2] = 0.25 * s;
++	}
++	double n = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
++	for (int i = 0; i < 4; i++) {
++		q[i] /= n;
++	}
++	if (q[3] < 0) {
++		for (int i = 0; i < 4; i++) {
++			q[i] = -q[i];
++		}
++	}
++}
++
++//! Rotation matrix of a rotation vector (Rodrigues).
++static void
++rotvec_to_mat(const double w[3], double m[9])
++{
++	double th = norm3(w);
++	if (th < 1e-12) {
++		double r[9] = {1, -w[2], w[1], w[2], 1, -w[0], -w[1], w[0], 1};
++		memcpy(m, r, sizeof(r));
++		return;
++	}
++	double h = 0.5 * th, s = sin(h) / th;
++	double q[4] = {w[0] * s, w[1] * s, w[2] * s, cos(h)};
++	quat_to_mat(q, m);
++}
++
++static double
++angle_between_deg(const double a[3], const double b[3])
++{
++	double na = norm3(a), nb = norm3(b);
++	if (na < 1e-12 || nb < 1e-12) {
++		return 180.0;
++	}
++	double c = dot3(a, b) / (na * nb);
++	c = c > 1 ? 1 : (c < -1 ? -1 : c);
++	return acos(c) / DEG;
++}
++
++//! Solve the n x n system a x = b in place (Gaussian elimination, partial pivoting). False when singular.
++static bool
++solve_n(double *a, double *b, int n)
++{
++	for (int c = 0; c < n; c++) {
++		int piv = c;
++		for (int r = c + 1; r < n; r++) {
++			if (fabs(a[r * n + c]) > fabs(a[piv * n + c])) {
++				piv = r;
++			}
++		}
++		if (fabs(a[piv * n + c]) < 1e-15) {
++			return false;
++		}
++		if (piv != c) {
++			for (int k = 0; k < n; k++) {
++				double t = a[c * n + k];
++				a[c * n + k] = a[piv * n + k];
++				a[piv * n + k] = t;
++			}
++			double t = b[c];
++			b[c] = b[piv];
++			b[piv] = t;
++		}
++		for (int r = c + 1; r < n; r++) {
++			double f = a[r * n + c] / a[c * n + c];
++			for (int k = c; k < n; k++) {
++				a[r * n + k] -= f * a[c * n + k];
++			}
++			b[r] -= f * b[c];
++		}
++	}
++	for (int r = n - 1; r >= 0; r--) {
++		double s = b[r];
++		for (int k = r + 1; k < n; k++) {
++			s -= a[r * n + k] * b[k];
++		}
++		b[r] = s / a[r * n + r];
++	}
++	return true;
++}
++
++//! The eigenvector of the largest eigenvalue of a symmetric 4x4 matrix (cyclic Jacobi).
++static void
++sym4_top_eigvec(double a[16], double out[4])
++{
++	double v[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
++	for (int sweep = 0; sweep < 30; sweep++) {
++		double off = 0;
++		for (int p = 0; p < 4; p++) {
++			for (int q = p + 1; q < 4; q++) {
++				off += a[p * 4 + q] * a[p * 4 + q];
++			}
++		}
++		if (off < 1e-24) {
++			break;
++		}
++		for (int p = 0; p < 4; p++) {
++			for (int q = p + 1; q < 4; q++) {
++				double apq = a[p * 4 + q];
++				if (fabs(apq) < 1e-30) {
++					continue;
++				}
++				double theta = (a[q * 4 + q] - a[p * 4 + p]) / (2 * apq);
++				double t = (theta >= 0 ? 1.0 : -1.0) / (fabs(theta) + sqrt(theta * theta + 1));
++				double c = 1 / sqrt(t * t + 1), s = t * c;
++				for (int k = 0; k < 4; k++) {
++					double akp = a[k * 4 + p], akq = a[k * 4 + q];
++					a[k * 4 + p] = c * akp - s * akq;
++					a[k * 4 + q] = s * akp + c * akq;
++				}
++				for (int k = 0; k < 4; k++) {
++					double apk = a[p * 4 + k], aqk = a[q * 4 + k];
++					a[p * 4 + k] = c * apk - s * aqk;
++					a[q * 4 + k] = s * apk + c * aqk;
++				}
++				for (int k = 0; k < 4; k++) {
++					double vkp = v[k * 4 + p], vkq = v[k * 4 + q];
++					v[k * 4 + p] = c * vkp - s * vkq;
++					v[k * 4 + q] = s * vkp + c * vkq;
++				}
++			}
++		}
++	}
++	int best = 0;
++	for (int i = 1; i < 4; i++) {
++		if (a[i * 4 + i] > a[best * 4 + best]) {
++			best = i;
++		}
++	}
++	for (int k = 0; k < 4; k++) {
++		out[k] = v[k * 4 + best];
++	}
++}
++
++/*!
++ * The rigid transform (proper rotation) taking src[i] onto dst[i] in the least-squares sense (Horn's
++ * quaternion method). Returns the RMS residual in metres.
++ */
++static double
++rigid_fit(const double (*src)[3], const double (*dst)[3], int n, double R[9], double t[3])
++{
++	double cs[3] = {0}, cd[3] = {0};
++	for (int i = 0; i < n; i++) {
++		for (int k = 0; k < 3; k++) {
++			cs[k] += src[i][k] / n;
++			cd[k] += dst[i][k] / n;
++		}
++	}
++	double S[9] = {0};
++	for (int i = 0; i < n; i++) {
++		double a[3], b[3];
++		sub3(src[i], cs, a);
++		sub3(dst[i], cd, b);
++		for (int r = 0; r < 3; r++) {
++			for (int c = 0; c < 3; c++) {
++				S[r * 3 + c] += a[r] * b[c];
++			}
++		}
++	}
++	double sxx = S[0], sxy = S[1], sxz = S[2], syx = S[3], syy = S[4], syz = S[5], szx = S[6], szy = S[7],
++	       szz = S[8];
++	double N[16] = {sxx + syy + szz, syz - szy,        szx - sxz,        sxy - syx,        //
++	                syz - szy,       sxx - syy - szz,  sxy + syx,        szx + sxz,        //
++	                szx - sxz,       sxy + syx,        -sxx + syy - szz, syz + szy,        //
++	                sxy - syx,       szx + sxz,        syz + szy,        -sxx - syy + szz};
++	double e[4];
++	sym4_top_eigvec(N, e); // w x y z
++	double q[4] = {e[1], e[2], e[3], e[0]};
++	double qn = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
++	for (int k = 0; k < 4; k++) {
++		q[k] /= qn;
++	}
++	quat_to_mat(q, R);
++	double rc[3];
++	mat_vec(R, cs, rc);
++	sub3(cd, rc, t);
++	double ss = 0;
++	for (int i = 0; i < n; i++) {
++		double x[3];
++		mat_vec(R, src[i], x);
++		for (int k = 0; k < 3; k++) {
++			double d = x[k] + t[k] - dst[i][k];
++			ss += d * d;
++		}
++	}
++	return sqrt(ss / n);
++}
++
++static double
++rot_diff_deg(const double A[9], const double B[9]);
++
++/*
++ * Camera model.
++ */
++
++static double
++radial(const struct cstl_seed_camera *c, double th)
++{
++	double t2 = th * th, p = 1, tk = 1;
++	for (int i = 0; i < 6; i++) {
++		tk *= t2;
++		p += c->k[i] * tk;
++	}
++	return th * p;
++}
++
++static bool
++project_cam(const struct cstl_seed_camera *c, const double pc[3], double *u, double *v)
++{
++	double n = norm3(pc);
++	if (n < 1e-9 || pc[2] <= 0.01 * n) {
++		return false;
++	}
++	double r = hypot(pc[0], pc[1]);
++	double s;
++	if (r < 1e-12) {
++		s = 1.0 / pc[2];
++	} else {
++		s = radial(c, atan2(r, pc[2])) / r;
++	}
++	*u = c->fx * pc[0] * s + c->cx;
++	*v = c->fy * pc[1] * s + c->cy;
++	return *u >= 0 && *v >= 0 && *u < c->width && *v < c->height;
++}
++
++bool
++cstl_seed_project(const struct cstl_seed_camera *c, const double p_device[3], double *u, double *v)
++{
++	double d[3], pc[3];
++	sub3(p_device, c->t, d);
++	mat_t_vec(c->R, d, pc);
++	return project_cam(c, pc, u, v);
++}
++
++void
++cstl_seed_unproject(const struct cstl_seed_camera *c, double u, double v, double ray[3])
++{
++	double mx = (u - c->cx) / c->fx, my = (v - c->cy) / c->fy;
++	double rd = hypot(mx, my);
++	double th = rd;
++	for (int it = 0; it < 30; it++) {
++		double t2 = th * th, p = 1, dp = 1, tk = 1;
++		for (int i = 0; i < 6; i++) {
++			tk *= t2;
++			p += c->k[i] * tk;
++			dp += (2 * i + 3) * c->k[i] * tk;
++		}
++		double step = (th * p - rd) / dp;
++		th -= step;
++		if (fabs(step) < 1e-12) {
++			break;
++		}
++	}
++	double vc[3];
++	if (rd < 1e-12) {
++		vc[0] = 0;
++		vc[1] = 0;
++		vc[2] = 1;
++	} else {
++		double s = sin(th) / rd;
++		vc[0] = mx * s;
++		vc[1] = my * s;
++		vc[2] = cos(th);
++	}
++	mat_vec(c->R, vc, ray);
++}
++
++/*
++ * The search.
++ */
++
++struct match
++{
++	uint8_t ca, cb;
++	uint16_t ia, ib;
++	double q; //!< ray distance / tolerance
++};
++
++struct point
++{
++	int16_t blob[CSTL_SEED_MAX_CAMS]; //!< blob seen per camera, -1 none
++	int nobs;
++	double p[3];
++	double tol;     //!< the match tolerance at its depth (m)
++	double unc;     //!< how far the point may be off along its viewing direction (m): tol / sin(ray angle) / 2
++	double view[3]; //!< unit viewing direction (from the observing cameras' centroid)
++};
++
++struct hyp
++{
++	double R[9], t[3];
++	uint32_t inliers;
++	double rms; //!< m
++	uint64_t mask;
++	int8_t pt_led[CSTL_SEED_MAX_POINTS];
++	int quick;  //!< the rough 2-D test's rank: 2 x LEDs near a blob - LEDs expected but missing
++	bool taken; //!< taken to the reprojection test
++};
++
++struct ctx
++{
++	const struct cstl_seed_params *p;
++	const struct cstl_seed_camera *cams;
++	const struct cstl_seed_view *views;
++	int ncams;
++	uint32_t nb[CSTL_SEED_MAX_CAMS];
++	double ray[CSTL_SEED_MAX_CAMS][CSTL_SEED_MAX_BLOBS][3];
++	struct point pts[CSTL_SEED_MAX_POINTS];
++	int npts;
++	int16_t owner[CSTL_SEED_MAX_CAMS][CSTL_SEED_MAX_BLOBS];
++	int8_t cluster[CSTL_SEED_MAX_POINTS];
++	int nclusters;
++	double cos_vis;
++};
++
++//! Single-linkage clusters of the points (CLUSTER_LINK_M).
++static void
++make_clusters(struct ctx *x)
++{
++	int parent[CSTL_SEED_MAX_POINTS];
++	for (int i = 0; i < x->npts; i++) {
++		parent[i] = i;
++	}
++	for (int i = 0; i < x->npts; i++) {
++		for (int j = i + 1; j < x->npts; j++) {
++			double d[3];
++			sub3(x->pts[i].p, x->pts[j].p, d);
++			if (norm3(d) > CLUSTER_LINK_M) {
++				continue;
++			}
++			int a = i, b = j;
++			while (parent[a] != a) {
++				a = parent[a];
++			}
++			while (parent[b] != b) {
++				b = parent[b];
++			}
++			parent[a] = b;
++		}
++	}
++	int id[CSTL_SEED_MAX_POINTS];
++	x->nclusters = 0;
++	for (int i = 0; i < x->npts; i++) {
++		id[i] = -1;
++	}
++	for (int i = 0; i < x->npts; i++) {
++		int r = i;
++		while (parent[r] != r) {
++			r = parent[r];
++		}
++		if (id[r] < 0) {
++			id[r] = x->nclusters++;
++		}
++		x->cluster[i] = (int8_t)id[r];
++	}
++}
++
++//! The cluster most of a transform's inlier points belong to.
++static int
++hyp_cluster(const struct ctx *x, uint64_t mask)
++{
++	int count[CSTL_SEED_MAX_POINTS] = {0}, best = 0;
++	for (int i = 0; i < x->npts; i++) {
++		if ((mask >> i) & 1) {
++			count[x->cluster[i]]++;
++		}
++	}
++	for (int c = 1; c < x->nclusters; c++) {
++		if (count[c] > count[best]) {
++			best = c;
++		}
++	}
++	return best;
++}
++
++static double
++tol_at(const struct ctx *x, int cam, double depth)
++{
++	double t = x->p->ray_px * depth / x->cams[cam].fx;
++	double m = x->p->ray_min_mm / 1000.0;
++	return t > m ? t : m;
++}
++
++//! Closest distance of two rays, and the depths along each.
++static double
++ray_pair(const double c1[3], const double d1[3], const double c2[3], const double d2[3], double *s, double *u)
++{
++	double w[3];
++	sub3(c1, c2, w);
++	double a = dot3(d1, d1), b = dot3(d1, d2), c = dot3(d2, d2), d = dot3(d1, w), e = dot3(d2, w);
++	double den = a * c - b * b;
++	if (den < 1e-12) {
++		*s = *u = -1;
++		return INFINITY;
++	}
++	*s = (b * e - c * d) / den;
++	*u = (a * e - b * d) / den;
++	double p[3], q[3];
++	for (int k = 0; k < 3; k++) {
++		p[k] = c1[k] + *s * d1[k];
++		q[k] = c2[k] + *u * d2[k];
++	}
++	double r[3];
++	sub3(p, q, r);
++	return norm3(r);
++}
++
++static double
++ray_point_dist(const double c[3], const double d[3], const double p[3], double *depth)
++{
++	double w[3];
++	sub3(p, c, w);
++	double s = dot3(w, d);
++	*depth = s;
++	double q[3] = {w[0] - s * d[0], w[1] - s * d[1], w[2] - s * d[2]};
++	return norm3(q);
++}
++
++static void
++triangulate(struct ctx *x, struct point *pt)
++{
++	double A[9] = {0}, b[3] = {0};
++	for (int c = 0; c < x->ncams; c++) {
++		if (pt->blob[c] < 0) {
++			continue;
++		}
++		const double *d = x->ray[c][pt->blob[c]];
++		const double *o = x->cams[c].t;
++		double M[9];
++		for (int r = 0; r < 3; r++) {
++			for (int k = 0; k < 3; k++) {
++				M[r * 3 + k] = (r == k ? 1.0 : 0.0) - d[r] * d[k];
++			}
++		}
++		for (int r = 0; r < 9; r++) {
++			A[r] += M[r];
++		}
++		double mo[3];
++		mat_vec(M, o, mo);
++		for (int r = 0; r < 3; r++) {
++			b[r] += mo[r];
++		}
++	}
++	if (solve_n(A, b, 3)) {
++		memcpy(pt->p, b, sizeof(b));
++	}
++	double depth = 0;
++	int n = 0;
++	for (int c = 0; c < x->ncams; c++) {
++		if (pt->blob[c] >= 0) {
++			double w[3];
++			sub3(pt->p, x->cams[c].t, w);
++			double t = tol_at(x, c, norm3(w));
++			depth = n == 0 || t > depth ? t : depth;
++			n++;
++		}
++	}
++	pt->tol = depth;
++	// depth uncertainty: a lateral error of tol/2 per ray, over the sine of the widest angle between its rays
++	double smax = 0, centre[3] = {0};
++	for (int a = 0; a < x->ncams; a++) {
++		if (pt->blob[a] < 0) {
++			continue;
++		}
++		for (int k = 0; k < 3; k++) {
++			centre[k] += x->cams[a].t[k] / n;
++		}
++		for (int b = a + 1; b < x->ncams; b++) {
++			if (pt->blob[b] < 0) {
++				continue;
++			}
++			double cr[3];
++			cross3(x->ray[a][pt->blob[a]], x->ray[b][pt->blob[b]], cr);
++			smax = fmax(smax, norm3(cr));
++		}
++	}
++	pt->unc = fmin(0.5 * pt->tol / fmax(smax, 0.02), 0.03);
++	sub3(pt->p, centre, pt->view);
++	double nv = norm3(pt->view);
++	for (int k = 0; k < 3; k++) {
++		pt->view[k] = nv > 1e-9 ? pt->view[k] / nv : 0;
++	}
++}
++
++//! How far two points' distance may be off: the tolerance plus their depth uncertainties along the line.
++static double
++pair_tol(const struct point *a, const struct point *b, double base)
++{
++	double d[3];
++	sub3(a->p, b->p, d);
++	double n = norm3(d);
++	if (n < 1e-9) {
++		return base + a->unc + b->unc;
++	}
++	return base + (a->unc * fabs(dot3(d, a->view)) + b->unc * fabs(dot3(d, b->view))) / n;
++}
++
++//! Is a model LED at @p q within reach of point @p pt (lateral within lim, along the view within lim + unc)?
++static double
++point_led_dist(const struct point *pt, const double q[3], double lim)
++{
++	double d[3];
++	sub3(pt->p, q, d);
++	double along = dot3(d, pt->view);
++	double lat2 = dot3(d, d) - along * along;
++	double lat = sqrt(fmax(lat2, 0));
++	double al = fmax(fabs(along) - pt->unc, 0);
++	double e = sqrt(lat * lat + al * al);
++	return e < lim ? norm3(d) : INFINITY;
++}
++
++//! Is the point consistent with the ray of blob @p i in camera @p c?
++static bool
++fits_ray(struct ctx *x, const struct point *pt, int c, int i)
++{
++	double depth;
++	double d = ray_point_dist(x->cams[c].t, x->ray[c][i], pt->p, &depth);
++	if (depth < x->p->min_depth_m || depth > x->p->max_depth_m) {
++		return false;
++	}
++	double t = tol_at(x, c, depth);
++	double cr[3];
++	cross3(x->ray[c][i], pt->view, cr);
++	return d < (t > pt->tol ? t : pt->tol) * 1.5 + pt->unc * norm3(cr);
++}
++
++static int
++cmp_match(const void *a, const void *b)
++{
++	double qa = ((const struct match *)a)->q, qb = ((const struct match *)b)->q;
++	return qa < qb ? -1 : (qa > qb ? 1 : 0);
++}
++
++static uint32_t
++build_points(struct ctx *x)
++{
++	static const int none = -1;
++	struct match m[MAX_MATCHES];
++	int nm = 0;
++	for (int a = 0; a < x->ncams; a++) {
++		for (int b = a + 1; b < x->ncams; b++) {
++			const struct cstl_seed_camera *ca = &x->cams[a], *cb = &x->cams[b];
++			for (uint32_t i = 0; i < x->nb[a]; i++) {
++				for (uint32_t j = 0; j < x->nb[b]; j++) {
++					double s, u;
++					double d = ray_pair(ca->t, x->ray[a][i], cb->t, x->ray[b][j], &s, &u);
++					if (!(s > x->p->min_depth_m && u > x->p->min_depth_m && s < x->p->max_depth_m &&
++					      u < x->p->max_depth_m)) {
++						continue;
++					}
++					double ta = tol_at(x, a, s), tb = tol_at(x, b, u);
++					double tol = ta > tb ? ta : tb;
++					if (d >= tol) {
++						continue;
++					}
++					if (x->p->size_ratio > 0) {
++						double sa = x->views[a].blobs[i].size, sb = x->views[b].blobs[j].size;
++						if (sa > 0 && sb > 0 &&
++						    (sa > sb * x->p->size_ratio || sb > sa * x->p->size_ratio)) {
++							continue;
++						}
++					}
++					if (nm < MAX_MATCHES) {
++						m[nm++] = (struct match){(uint8_t)a, (uint8_t)b, (uint16_t)i, (uint16_t)j, d / tol};
++					}
++				}
++			}
++		}
++	}
++	qsort(m, nm, sizeof(m[0]), cmp_match);
++
++	for (int c = 0; c < x->ncams; c++) {
++		for (int i = 0; i < CSTL_SEED_MAX_BLOBS; i++) {
++			x->owner[c][i] = (int16_t)none;
++		}
++	}
++	x->npts = 0;
++	// one-to-one per camera pair: a blob pairs with one blob of each other camera
++	uint8_t used[CSTL_SEED_MAX_CAMS][CSTL_SEED_MAX_CAMS][CSTL_SEED_MAX_BLOBS / 8 + 1];
++	memset(used, 0, sizeof(used));
++	for (int k = 0; k < nm; k++) {
++		int a = m[k].ca, b = m[k].cb, i = m[k].ia, j = m[k].ib;
++		if ((used[a][b][i / 8] >> (i % 8)) & 1 || (used[b][a][j / 8] >> (j % 8)) & 1) {
++			continue;
++		}
++		used[a][b][i / 8] |= (uint8_t)(1u << (i % 8));
++		used[b][a][j / 8] |= (uint8_t)(1u << (j % 8));
++		int pa = x->owner[a][i], pb = x->owner[b][j];
++		if (pa < 0 && pb < 0) {
++			if (x->npts >= CSTL_SEED_MAX_POINTS) {
++				continue;
++			}
++			struct point *pt = &x->pts[x->npts];
++			for (int c = 0; c < CSTL_SEED_MAX_CAMS; c++) {
++				pt->blob[c] = -1;
++			}
++			pt->blob[a] = (int16_t)i;
++			pt->blob[b] = (int16_t)j;
++			pt->nobs = 2;
++			triangulate(x, pt);
++			x->owner[a][i] = (int16_t)x->npts;
++			x->owner[b][j] = (int16_t)x->npts;
++			x->npts++;
++		} else if (pa >= 0 && pb < 0) {
++			struct point *pt = &x->pts[pa];
++			if (pt->blob[b] < 0 && fits_ray(x, pt, b, j)) {
++				pt->blob[b] = (int16_t)j;
++				pt->nobs++;
++				triangulate(x, pt);
++				x->owner[b][j] = (int16_t)pa;
++			}
++		} else if (pb >= 0 && pa < 0) {
++			struct point *pt = &x->pts[pb];
++			if (pt->blob[a] < 0 && fits_ray(x, pt, a, i)) {
++				pt->blob[a] = (int16_t)i;
++				pt->nobs++;
++				triangulate(x, pt);
++				x->owner[a][i] = (int16_t)pb;
++			}
++		} else if (pa != pb) {
++			struct point *p1 = &x->pts[pa], *p2 = &x->pts[pb];
++			bool clash = false;
++			for (int c = 0; c < x->ncams; c++) {
++				clash |= p1->blob[c] >= 0 && p2->blob[c] >= 0;
++			}
++			double d[3];
++			sub3(p1->p, p2->p, d);
++			double tol = fmax((p1->tol > p2->tol ? p1->tol : p2->tol) * 2, p1->unc + p2->unc);
++			if (clash || norm3(d) > tol) {
++				continue;
++			}
++			// merge p2 into p1, move the last point into p2's slot
++			for (int c = 0; c < x->ncams; c++) {
++				if (p2->blob[c] >= 0) {
++					p1->blob[c] = p2->blob[c];
++					x->owner[c][p2->blob[c]] = (int16_t)pa;
++				}
++			}
++			p1->nobs += p2->nobs;
++			triangulate(x, p1);
++			int last = x->npts - 1;
++			if (pb != last) {
++				x->pts[pb] = x->pts[last];
++				for (int c = 0; c < x->ncams; c++) {
++					if (x->pts[pb].blob[c] >= 0) {
++						x->owner[c][x->pts[pb].blob[c]] = (int16_t)pb;
++					}
++				}
++			}
++			x->npts--;
++		}
++	}
++	return (uint32_t)nm;
++}
++
++//! Does LED normal n (device frame) at p face every camera that sees point pt?
++static bool
++faces_point_cams(const struct ctx *x, const struct point *pt, const double p[3], const double n[3])
++{
++	for (int c = 0; c < x->ncams; c++) {
++		if (pt->blob[c] < 0) {
++			continue;
++		}
++		double to[3];
++		sub3(x->cams[c].t, p, to);
++		if (dot3(n, to) < x->cos_vis * norm3(to)) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static void
++xform(const double R[9], const double t[3], const double v[3], double o[3])
++{
++	mat_vec(R, v, o);
++	o[0] += t[0];
++	o[1] += t[1];
++	o[2] += t[2];
++}
++
++/*!
++ * The rough 2-D test: over all cameras, LEDs facing a camera and in its image (@p expected) and of them those
++ * within @p gate of a blob not taken yet (returned). In LED order, not an optimal assignment.
++ */
++static int
++quick_count(const struct ctx *x, const struct cstl_seed_model *m, const double R[9], const double t[3], double gate,
++            int *expected)
++{
++	int n = 0, e = 0;
++	double g2 = gate * gate;
++	uint64_t used[CSTL_SEED_MAX_CAMS][CSTL_SEED_MAX_BLOBS / 64];
++	memset(used, 0, sizeof(used));
++	for (uint32_t l = 0; l < m->count; l++) {
++		double pw[3], nw[3];
++		xform(R, t, m->pos[l], pw);
++		mat_vec(R, m->normal[l], nw);
++		for (int c = 0; c < x->ncams; c++) {
++			const struct cstl_seed_camera *cam = &x->cams[c];
++			double to[3];
++			sub3(cam->t, pw, to);
++			if (dot3(nw, to) < x->cos_vis * norm3(to)) {
++				continue;
++			}
++			double u, v;
++			if (!cstl_seed_project(cam, pw, &u, &v)) {
++				continue;
++			}
++			e++;
++			int best = -1;
++			double bd = g2;
++			for (uint32_t b = 0; b < x->nb[c]; b++) {
++				double du = x->views[c].blobs[b].x - u, dv = x->views[c].blobs[b].y - v;
++				double d2 = du * du + dv * dv;
++				if (d2 < bd && !((used[c][b / 64] >> (b % 64)) & 1)) {
++					bd = d2;
++					best = (int)b;
++				}
++			}
++			if (best >= 0) {
++				used[c][best / 64] |= 1ull << (best % 64);
++				n++;
++			}
++		}
++	}
++	*expected = e;
++	return n;
++}
++
++//! The rank of a transform from the rough test, as the score: matched - missing / 2 (doubled, integer).
++static int
++quick_rank(int matched, int expected)
++{
++	return 2 * matched - (expected - matched);
++}
++
++//! Inliers of a transform: each point to its nearest facing LED within inlier_mm, one point per LED.
++static uint32_t
++assign_inliers(const struct ctx *x, const struct cstl_seed_model *m, const double R[9], const double t[3],
++               int8_t pt_led[CSTL_SEED_MAX_POINTS], double *rms)
++{
++	double tm[CSTL_SEED_MAX_LEDS][3], nm[CSTL_SEED_MAX_LEDS][3];
++	for (uint32_t l = 0; l < m->count; l++) {
++		xform(R, t, m->pos[l], tm[l]);
++		mat_vec(R, m->normal[l], nm[l]);
++	}
++	double lim = x->p->inlier_mm / 1000.0;
++	int8_t led_pt[CSTL_SEED_MAX_LEDS];
++	double led_d[CSTL_SEED_MAX_LEDS];
++	for (uint32_t l = 0; l < m->count; l++) {
++		led_pt[l] = -1;
++		led_d[l] = INFINITY;
++	}
++	for (int i = 0; i < x->npts; i++) {
++		pt_led[i] = -1;
++		int best = -1;
++		double bd = INFINITY;
++		for (uint32_t l = 0; l < m->count; l++) {
++			double dd = point_led_dist(&x->pts[i], tm[l], lim);
++			if (dd < bd) {
++				bd = dd;
++				best = (int)l;
++			}
++		}
++		if (best < 0 || !faces_point_cams(x, &x->pts[i], tm[best], nm[best])) {
++			continue;
++		}
++		if (bd < led_d[best]) {
++			if (led_pt[best] >= 0) {
++				pt_led[led_pt[best]] = -1;
++			}
++			led_pt[best] = (int8_t)i;
++			led_d[best] = bd;
++			pt_led[i] = (int8_t)best;
++		}
++	}
++	uint32_t n = 0;
++	double ss = 0;
++	for (uint32_t l = 0; l < m->count; l++) {
++		if (led_pt[l] >= 0) {
++			n++;
++			ss += led_d[l] * led_d[l];
++		}
++	}
++	*rms = n ? sqrt(ss / n) : INFINITY;
++	return n;
++}
++
++struct hyp_set
++{
++	struct hyp h[MAX_HYP];
++	int n;
++	uint32_t scored;
++	uint64_t strong; //!< points already inliers of a transform with STRONG_INLIERS or more
++};
++
++#define STRONG_INLIERS 6
++#define ALT_MARGIN 3.0 //!< another pose of one model on the same blobs is kept within this score of the best
++
++//! Is @p a ranked below @p b (fewer LEDs near blobs, then fewer 3-D inliers, then a larger residual)?
++static bool
++hyp_worse(const struct hyp *a, const struct hyp *b)
++{
++	if (a->quick != b->quick) {
++		return a->quick < b->quick;
++	}
++	if (a->inliers != b->inliers) {
++		return a->inliers < b->inliers;
++	}
++	return a->rms > b->rms;
++}
++
++static bool
++same_assignment(const struct hyp *a, uint64_t mask, const int8_t *pt_led, int npts)
++{
++	if (a->mask != mask) {
++		return false;
++	}
++	for (int i = 0; i < npts; i++) {
++		if (a->pt_led[i] != pt_led[i]) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static void
++ray_refine(const struct ctx *x, const struct cstl_seed_model *m, double R[9], double t[3], const int8_t *pt_led);
++
++//! Score a transform on the 3-D points; keep it when it is one of the best distinct ones.
++static void
++consider(struct ctx *x, const struct cstl_seed_model *m, const struct cstl_seed_gravity *g, double R[9], double t[3],
++         uint32_t min_inliers, struct hyp_set *hs)
++{
++	hs->scored++;
++	if (g != NULL && g->valid) {
++		double gm[3];
++		mat_vec(R, g->in_model, gm);
++		if (angle_between_deg(gm, g->in_device) > g->tol_deg) {
++			return;
++		}
++	}
++	int8_t pt_led[CSTL_SEED_MAX_POINTS];
++	double rms;
++	uint32_t n = assign_inliers(x, m, R, t, pt_led, &rms);
++	if (n < min_inliers) {
++		return;
++	}
++	// refit on the inliers
++	double src[CSTL_SEED_MAX_LEDS][3], dst[CSTL_SEED_MAX_LEDS][3];
++	int k = 0;
++	uint64_t mask = 0;
++	for (int i = 0; i < x->npts; i++) {
++		if (pt_led[i] >= 0) {
++			memcpy(src[k], m->pos[pt_led[i]], sizeof(src[k]));
++			memcpy(dst[k], x->pts[i].p, sizeof(dst[k]));
++			k++;
++			mask |= 1ull << i;
++		}
++	}
++	double R2[9], t2[3];
++	if (k >= 3) {
++		rms = rigid_fit((const double(*)[3])src, (const double(*)[3])dst, k, R2, t2);
++		if (g != NULL && g->valid) {
++			double gm[3];
++			mat_vec(R2, g->in_model, gm);
++			if (angle_between_deg(gm, g->in_device) > g->tol_deg) {
++				memcpy(R2, R, sizeof(R2));
++				memcpy(t2, t, sizeof(t2));
++			}
++		}
++	} else {
++		memcpy(R2, R, sizeof(R2));
++		memcpy(t2, t, sizeof(t2));
++	}
++	if (n >= STRONG_INLIERS) {
++		hs->strong |= mask;
++	}
++	for (int i = 0; i < hs->n; i++) {
++		if (same_assignment(&hs->h[i], mask, pt_led, x->npts)) {
++			return; // the same LEDs on the same points: it refines to the same pose
++		}
++	}
++	// the 3-D fit carries the points' depth errors: refine on their rays (blob pixels) before the rough test
++	if (k >= 3) {
++		ray_refine(x, m, R2, t2, pt_led);
++	}
++	int qe;
++	int qm = quick_count(x, m, R2, t2, x->p->gate_px, &qe);
++	int quick = quick_rank(qm, qe);
++	int slot = hs->n;
++	if (hs->n >= MAX_HYP) {
++		// replace the worst (fewest LEDs near blobs, then fewest inliers, then largest residual)
++		slot = 0;
++		for (int i = 1; i < hs->n; i++) {
++			if (hyp_worse(&hs->h[i], &hs->h[slot])) {
++				slot = i;
++			}
++		}
++		struct hyp probe = {.inliers = n, .rms = rms, .quick = quick};
++		if (!hyp_worse(&hs->h[slot], &probe)) {
++			return;
++		}
++	} else {
++		hs->n++;
++	}
++	struct hyp *h = &hs->h[slot];
++	memcpy(h->R, R2, sizeof(R2));
++	memcpy(h->t, t2, sizeof(t2));
++	h->inliers = n;
++	h->rms = rms;
++	h->mask = mask;
++	memcpy(h->pt_led, pt_led, sizeof(h->pt_led));
++	h->quick = quick;
++}
++
++static void
++search_triples(struct ctx *x, const struct cstl_seed_model *m, const struct cstl_seed_gravity *g, double dm[][CSTL_SEED_MAX_LEDS],
++               double diam, struct hyp_set *hs)
++{
++	double tol = x->p->dist_tol_mm / 1000.0;
++	double pd[CSTL_SEED_MAX_POINTS][CSTL_SEED_MAX_POINTS];
++	for (int i = 0; i < x->npts; i++) {
++		for (int j = 0; j < x->npts; j++) {
++			double d[3];
++			sub3(x->pts[i].p, x->pts[j].p, d);
++			pd[i][j] = norm3(d);
++		}
++	}
++	double ptol[CSTL_SEED_MAX_POINTS][CSTL_SEED_MAX_POINTS];
++	for (int i = 0; i < x->npts; i++) {
++		for (int j = 0; j < x->npts; j++) {
++			ptol[i][j] = pair_tol(&x->pts[i], &x->pts[j], tol);
++		}
++	}
++	uint32_t min_in = x->p->min_points < 3 ? 3 : x->p->min_points;
++	const double min_side = 0.008, min_height = 0.004;
++	for (int i = 0; i < x->npts; i++) {
++		for (int j = i + 1; j < x->npts; j++) {
++			if (pd[i][j] > diam + ptol[i][j] || pd[i][j] < min_side) {
++				continue;
++			}
++			for (int k = j + 1; k < x->npts; k++) {
++				// three points a strong transform already explains: nothing new to learn
++				if ((hs->strong >> i) & (hs->strong >> j) & (hs->strong >> k) & 1) {
++					continue;
++				}
++				if (pd[i][k] > diam + ptol[i][k] || pd[j][k] > diam + ptol[j][k] || pd[i][k] < min_side ||
++				    pd[j][k] < min_side) {
++					continue;
++				}
++				// not collinear: the triangle's height over its longest side
++				double e1[3], e2[3], cr[3];
++				sub3(x->pts[j].p, x->pts[i].p, e1);
++				sub3(x->pts[k].p, x->pts[i].p, e2);
++				cross3(e1, e2, cr);
++				double longest = fmax(pd[i][j], fmax(pd[i][k], pd[j][k]));
++				if (norm3(cr) / longest < min_height) {
++					continue;
++				}
++				for (uint32_t a = 0; a < m->count; a++) {
++					for (uint32_t b = 0; b < m->count; b++) {
++						if (a == b || fabs(dm[a][b] - pd[i][j]) > ptol[i][j]) {
++							continue;
++						}
++						for (uint32_t c = 0; c < m->count; c++) {
++							if (c == a || c == b || fabs(dm[a][c] - pd[i][k]) > ptol[i][k] ||
++							    fabs(dm[b][c] - pd[j][k]) > ptol[j][k]) {
++								continue;
++							}
++							double src[3][3], dst[3][3], R[9], t[3];
++							memcpy(src[0], m->pos[a], sizeof(src[0]));
++							memcpy(src[1], m->pos[b], sizeof(src[1]));
++							memcpy(src[2], m->pos[c], sizeof(src[2]));
++							memcpy(dst[0], x->pts[i].p, sizeof(dst[0]));
++							memcpy(dst[1], x->pts[j].p, sizeof(dst[1]));
++							memcpy(dst[2], x->pts[k].p, sizeof(dst[2]));
++							rigid_fit((const double(*)[3])src, (const double(*)[3])dst, 3, R, t);
++							// the three seed LEDs must face the cameras that see them
++							int idx[3] = {i, j, k};
++							uint32_t led[3] = {a, b, c};
++							bool ok = true;
++							for (int q = 0; q < 3 && ok; q++) {
++								double pw[3], nw[3];
++								xform(R, t, m->pos[led[q]], pw);
++								mat_vec(R, m->normal[led[q]], nw);
++								ok = faces_point_cams(x, &x->pts[idx[q]], pw, nw);
++							}
++							if (ok) {
++								consider(x, m, g, R, t, min_in, hs);
++							}
++						}
++					}
++				}
++			}
++		}
++	}
++}
++
++/*!
++ * Two points on two LEDs leave one free turn about the line through them: sweep it and score each turn by the
++ * LEDs that land near blobs in any camera (the cameras that see too few LEDs to triangulate count here). The best
++ * turn per point pair and LED pair becomes a transform.
++ */
++static void
++search_hinge(struct ctx *x, const struct cstl_seed_model *m, const struct cstl_seed_gravity *g,
++             double dm[][CSTL_SEED_MAX_LEDS], double diam, struct hyp_set *hs)
++{
++	double tol = x->p->dist_tol_mm / 1000.0;
++	const int steps = 60; // 6 degrees
++	uint32_t min_in = 2;
++	double gate = x->p->gate_px;
++	int csize[CSTL_SEED_MAX_POINTS] = {0};
++	for (int i = 0; i < x->npts; i++) {
++		csize[x->cluster[i]]++;
++	}
++	for (int i = 0; i < x->npts; i++) {
++		for (int j = 0; j < x->npts; j++) {
++			// only where the points are too few for the triples to be sure: within a small cluster
++			if (i == j || x->cluster[i] != x->cluster[j] || csize[x->cluster[i]] > (int)x->p->hinge_max_points) {
++				continue;
++			}
++			double vd[3];
++			sub3(x->pts[j].p, x->pts[i].p, vd);
++			double dij = norm3(vd);
++			double tij = pair_tol(&x->pts[i], &x->pts[j], tol);
++			if (dij > diam + tij || dij < 0.010) {
++				continue;
++			}
++			double ud[3] = {vd[0] / dij, vd[1] / dij, vd[2] / dij};
++			for (uint32_t a = 0; a < m->count; a++) {
++				for (uint32_t b = a + 1; b < m->count; b++) {
++					if (fabs(dm[a][b] - dij) > tij) {
++						continue;
++					}
++					double vm[3], um[3];
++					sub3(m->pos[b], m->pos[a], vm);
++					double nm = norm3(vm);
++					for (int q = 0; q < 3; q++) {
++						um[q] = vm[q] / nm;
++					}
++					// the smallest rotation taking um to ud
++					double ax[3], R0[9];
++					cross3(um, ud, ax);
++					double sn = norm3(ax), cs = dot3(um, ud);
++					if (sn < 1e-9) {
++						if (cs > 0) {
++							double I[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
++							memcpy(R0, I, sizeof(I));
++						} else {
++							double pz[3] = {0, 0, 1}, px[3] = {1, 0, 0}, w[3];
++							cross3(um, fabs(um[2]) < 0.9 ? pz : px, w);
++							double nw = norm3(w);
++							for (int q = 0; q < 3; q++) {
++								w[q] *= M_PI / nw;
++							}
++							rotvec_to_mat(w, R0);
++						}
++					} else {
++						double ang = atan2(sn, cs);
++						for (int q = 0; q < 3; q++) {
++							ax[q] *= ang / sn;
++						}
++						rotvec_to_mat(ax, R0);
++					}
++					double mid_m[3], mid_d[3];
++					for (int q = 0; q < 3; q++) {
++						mid_m[q] = 0.5 * (m->pos[a][q] + m->pos[b][q]);
++						mid_d[q] = 0.5 * (x->pts[i].p[q] + x->pts[j].p[q]);
++					}
++					int best_q = INT32_MIN, best_k = -1, best_m = 0;
++					double bestR[9], bestT[3];
++					for (int k = 0; k < steps; k++) {
++						double w[3] = {ud[0] * 2 * M_PI * k / steps, ud[1] * 2 * M_PI * k / steps,
++						               ud[2] * 2 * M_PI * k / steps};
++						double Rk[9], R[9], rm[3], t[3];
++						rotvec_to_mat(w, Rk);
++						mat_mul(Rk, R0, R);
++						mat_vec(R, mid_m, rm);
++						sub3(mid_d, rm, t);
++						double pa[3], pb[3], na[3], nb[3];
++						xform(R, t, m->pos[a], pa);
++						xform(R, t, m->pos[b], pb);
++						mat_vec(R, m->normal[a], na);
++						mat_vec(R, m->normal[b], nb);
++						if (!faces_point_cams(x, &x->pts[i], pa, na) ||
++						    !faces_point_cams(x, &x->pts[j], pb, nb)) {
++							continue;
++						}
++						int qe;
++						int qm = quick_count(x, m, R, t, gate, &qe);
++						int qk = quick_rank(qm, qe);
++						if (qk > best_q) {
++							best_q = qk;
++							best_k = k;
++							best_m = qm;
++							memcpy(bestR, R, sizeof(R));
++							memcpy(bestT, t, sizeof(t));
++						}
++					}
++					(void)best_k;
++					// the two points' own blobs count four; more is evidence from the other LEDs
++					if (best_m >= (int)x->p->min_leds && best_m > x->pts[i].nobs + x->pts[j].nobs) {
++						consider(x, m, g, bestR, bestT, min_in, hs);
++					}
++				}
++			}
++		}
++	}
++}
++
++//! With gravity: rotations from one point pair and the gravity direction (two directions fix a rotation).
++static void
++search_gravity_pairs(struct ctx *x, const struct cstl_seed_model *m, const struct cstl_seed_gravity *g,
++                     double dm[][CSTL_SEED_MAX_LEDS], double diam, struct hyp_set *hs)
++{
++	double tol = x->p->dist_tol_mm / 1000.0;
++	double gm[3], gd[3];
++	double ngm = norm3(g->in_model), ngd = norm3(g->in_device);
++	if (ngm < 1e-9 || ngd < 1e-9) {
++		return;
++	}
++	for (int k = 0; k < 3; k++) {
++		gm[k] = g->in_model[k] / ngm;
++		gd[k] = g->in_device[k] / ngd;
++	}
++	uint32_t min_in = 2; // two points and gravity fix a pose
++	for (int i = 0; i < x->npts; i++) {
++		for (int j = 0; j < x->npts; j++) {
++			if (i == j) {
++				continue;
++			}
++			double vd[3];
++			sub3(x->pts[j].p, x->pts[i].p, vd);
++			double dij = norm3(vd);
++			double tij = pair_tol(&x->pts[i], &x->pts[j], tol);
++			if (dij > diam + tij || dij < 0.010) {
++				continue;
++			}
++			double cd = dot3(vd, gd) / dij;
++			for (uint32_t a = 0; a < m->count; a++) {
++				for (uint32_t b = a + 1; b < m->count; b++) {
++					// unordered model pair against the ordered point pair (j > i covers the other order)
++					if (fabs(dm[a][b] - dij) > tij) {
++						continue;
++					}
++					double vm[3];
++					sub3(m->pos[b], m->pos[a], vm);
++					double cm = dot3(vm, gm) / norm3(vm);
++					// the elevation against gravity must agree within the gravity and distance tolerances
++					double slack = sin(g->tol_deg * DEG) + (tij + x->pts[i].unc + x->pts[j].unc) / dij;
++					if (fabs(cm - cd) > slack) {
++						continue;
++					}
++					// TRIAD: frame (g, v perpendicular, cross) in both, R = F E^T
++					double e2[3], f2[3], e3[3], f3[3];
++					for (int q = 0; q < 3; q++) {
++						e2[q] = vm[q] - dot3(vm, gm) * gm[q];
++						f2[q] = vd[q] - dot3(vd, gd) * gd[q];
++					}
++					double ne = norm3(e2), nf = norm3(f2);
++					if (ne < 1e-4 || nf < 1e-4) {
++						continue; // the pair is along gravity: its turn about gravity is free
++					}
++					for (int q = 0; q < 3; q++) {
++						e2[q] /= ne;
++						f2[q] /= nf;
++					}
++					cross3(gm, e2, e3);
++					cross3(gd, f2, f3);
++					double R[9];
++					for (int r = 0; r < 3; r++) {
++						for (int c = 0; c < 3; c++) {
++							R[r * 3 + c] = gd[r] * gm[c] + f2[r] * e2[c] + f3[r] * e3[c];
++						}
++					}
++					double mid_m[3], mid_d[3], rm[3], t[3];
++					for (int q = 0; q < 3; q++) {
++						mid_m[q] = 0.5 * (m->pos[a][q] + m->pos[b][q]);
++						mid_d[q] = 0.5 * (x->pts[i].p[q] + x->pts[j].p[q]);
++					}
++					mat_vec(R, mid_m, rm);
++					sub3(mid_d, rm, t);
++					double pa[3], pb[3], na[3], nb[3];
++					xform(R, t, m->pos[a], pa);
++					xform(R, t, m->pos[b], pb);
++					mat_vec(R, m->normal[a], na);
++					mat_vec(R, m->normal[b], nb);
++					if (!faces_point_cams(x, &x->pts[i], pa, na) || !faces_point_cams(x, &x->pts[j], pb, nb)) {
++						continue;
++					}
++					consider(x, m, g, R, t, min_in, hs);
++				}
++			}
++		}
++	}
++}
++
++struct pairing
++{
++	int n;
++	uint8_t cam[MAX_PAIRS];
++	uint8_t led[MAX_PAIRS];
++	uint16_t blob[MAX_PAIRS];
++	uint32_t expected;
++	uint32_t exp_cam[CSTL_SEED_MAX_CAMS], got_cam[CSTL_SEED_MAX_CAMS];
++};
++
++struct cand_pair
++{
++	double d;
++	uint8_t led;
++	uint16_t blob;
++};
++
++static int
++cmp_cand_pair(const void *a, const void *b)
++{
++	double da = ((const struct cand_pair *)a)->d, db = ((const struct cand_pair *)b)->d;
++	return da < db ? -1 : (da > db ? 1 : 0);
++}
++
++//! Pair each LED facing a camera and in its image with the nearest free blob within @p gate.
++static void
++pair_leds(const struct ctx *x, const struct cstl_seed_model *m, const double R[9], const double t[3], double gate,
++          struct pairing *pr)
++{
++	pr->n = 0;
++	pr->expected = 0;
++	for (int c = 0; c < x->ncams; c++) {
++		const struct cstl_seed_camera *cam = &x->cams[c];
++		struct cand_pair cp[CSTL_SEED_MAX_LEDS * 8];
++		int ncp = 0;
++		double luv[CSTL_SEED_MAX_LEDS][2];
++		uint32_t facing = 0;
++		pr->exp_cam[c] = 0;
++		pr->got_cam[c] = 0;
++		for (uint32_t l = 0; l < m->count; l++) {
++			double pw[3], nw[3], to[3];
++			xform(R, t, m->pos[l], pw);
++			mat_vec(R, m->normal[l], nw);
++			sub3(cam->t, pw, to);
++			if (dot3(nw, to) < x->cos_vis * norm3(to)) {
++				continue;
++			}
++			double u, v;
++			if (!cstl_seed_project(cam, pw, &u, &v)) {
++				continue;
++			}
++			pr->exp_cam[c]++;
++			facing |= 1u << l;
++			luv[l][0] = u;
++			luv[l][1] = v;
++			int added = 0;
++			for (uint32_t b = 0; b < x->nb[c] && added < 8; b++) {
++				double d = hypot(x->views[c].blobs[b].x - u, x->views[c].blobs[b].y - v);
++				if (d < gate && ncp < (int)(sizeof(cp) / sizeof(cp[0]))) {
++					cp[ncp++] = (struct cand_pair){d, (uint8_t)l, (uint16_t)b};
++					added++;
++				}
++			}
++		}
++		pr->expected += pr->exp_cam[c];
++		qsort(cp, ncp, sizeof(cp[0]), cmp_cand_pair);
++		uint32_t led_used = 0;
++		int16_t led_blob[CSTL_SEED_MAX_LEDS];
++		uint8_t blob_used[CSTL_SEED_MAX_BLOBS / 8 + 1] = {0};
++		for (int k = 0; k < ncp; k++) {
++			int l = cp[k].led, b = cp[k].blob;
++			if ((led_used >> l) & 1 || (blob_used[b / 8] >> (b % 8)) & 1) {
++				continue;
++			}
++			led_used |= 1u << l;
++			led_blob[l] = (int16_t)b;
++			blob_used[b / 8] |= (uint8_t)(1u << (b % 8));
++			pr->cam[pr->n] = (uint8_t)c;
++			pr->led[pr->n] = (uint8_t)l;
++			pr->blob[pr->n] = (uint16_t)b;
++			pr->n++;
++			pr->got_cam[c]++;
++		}
++		// two LEDs that land closer than merge_px make one blob: the second shares the first one's blob
++		uint32_t paired = led_used;
++		for (uint32_t l = 0; l < m->count && x->p->merge_px > 0; l++) {
++			if (!((facing >> l) & 1) || ((paired >> l) & 1)) {
++				continue;
++			}
++			for (uint32_t l2 = 0; l2 < m->count; l2++) {
++				if (!((led_used >> l2) & 1)) {
++					continue;
++				}
++				const struct cstl_seed_blob *bb = &x->views[c].blobs[led_blob[l2]];
++				if (hypot(luv[l][0] - luv[l2][0], luv[l][1] - luv[l2][1]) < x->p->merge_px &&
++				    hypot(luv[l][0] - bb->x, luv[l][1] - bb->y) < gate) {
++					paired |= 1u << l;
++					pr->cam[pr->n] = (uint8_t)c;
++					pr->led[pr->n] = (uint8_t)l;
++					pr->blob[pr->n] = (uint16_t)led_blob[l2];
++					pr->n++;
++					pr->got_cam[c]++;
++					break;
++				}
++			}
++		}
++	}
++}
++
++static double
++residuals(const struct ctx *x, const struct cstl_seed_model *m, const double R[9], const double t[3],
++          const struct pairing *pr, double *r)
++{
++	double ss = 0;
++	for (int k = 0; k < pr->n; k++) {
++		const struct cstl_seed_camera *cam = &x->cams[pr->cam[k]];
++		double pw[3], d[3], pc[3];
++		xform(R, t, m->pos[pr->led[k]], pw);
++		sub3(pw, cam->t, d);
++		mat_t_vec(cam->R, d, pc);
++		double u = cam->cx, v = cam->cy;
++		if (pc[2] > 1e-6) {
++			double rr = hypot(pc[0], pc[1]);
++			double s = rr < 1e-12 ? 1.0 / pc[2] : radial(cam, atan2(rr, pc[2])) / rr;
++			u = cam->fx * pc[0] * s + cam->cx;
++			v = cam->fy * pc[1] * s + cam->cy;
++		} else {
++			u += 1e3;
++			v += 1e3;
++		}
++		r[2 * k] = u - x->views[pr->cam[k]].blobs[pr->blob[k]].x;
++		r[2 * k + 1] = v - x->views[pr->cam[k]].blobs[pr->blob[k]].y;
++		ss += r[2 * k] * r[2 * k] + r[2 * k + 1] * r[2 * k + 1];
++	}
++	return ss;
++}
++
++static void
++apply_delta(const double R[9], const double t[3], const double dx[6], double R2[9], double t2[3])
++{
++	double dR[9];
++	rotvec_to_mat(dx, dR);
++	mat_mul(dR, R, R2);
++	// rotate about the model origin's position: t stays, plus the translation step
++	t2[0] = t[0] + dx[3];
++	t2[1] = t[1] + dx[4];
++	t2[2] = t[2] + dx[5];
++}
++
++//! Levenberg-Marquardt on the pixel residuals of the fixed pairing. Returns the RMS in pixels.
++static double
++refine(const struct ctx *x, const struct cstl_seed_model *m, double R[9], double t[3], const struct pairing *pr,
++       int iters)
++{
++	double r[2 * MAX_PAIRS], r2[2 * MAX_PAIRS];
++	int nr = 2 * pr->n;
++	double cost = residuals(x, m, R, t, pr, r);
++	if (pr->n < 3) {
++		return pr->n ? sqrt(cost / pr->n) : INFINITY;
++	}
++	double lambda = 1e-3;
++	for (int it = 0; it < iters; it++) {
++		double J[2 * MAX_PAIRS][6];
++		for (int q = 0; q < 6; q++) {
++			double dx[6] = {0};
++			const double eps = 1e-6;
++			dx[q] = eps;
++			double Rq[9], tq[3];
++			apply_delta(R, t, dx, Rq, tq);
++			residuals(x, m, Rq, tq, pr, r2);
++			for (int k = 0; k < nr; k++) {
++				J[k][q] = (r2[k] - r[k]) / eps;
++			}
++		}
++		double H[36] = {0}, g[6] = {0};
++		for (int k = 0; k < nr; k++) {
++			for (int a = 0; a < 6; a++) {
++				g[a] -= J[k][a] * r[k];
++				for (int b = 0; b < 6; b++) {
++					H[a * 6 + b] += J[k][a] * J[k][b];
++				}
++			}
++		}
++		bool improved = false;
++		for (int tries = 0; tries < 6 && !improved; tries++) {
++			double A[36], dx[6];
++			memcpy(A, H, sizeof(A));
++			memcpy(dx, g, sizeof(dx));
++			for (int a = 0; a < 6; a++) {
++				A[a * 6 + a] += lambda * (H[a * 6 + a] + 1e-9);
++			}
++			if (!solve_n(A, dx, 6)) {
++				lambda *= 10;
++				continue;
++			}
++			double Rn[9], tn[3];
++			apply_delta(R, t, dx, Rn, tn);
++			double c2 = residuals(x, m, Rn, tn, pr, r2);
++			if (c2 < cost) {
++				memcpy(R, Rn, sizeof(Rn));
++				memcpy(t, tn, sizeof(tn));
++				memcpy(r, r2, sizeof(double) * nr);
++				bool small = cost - c2 < 1e-10 * (cost + 1e-12);
++				cost = c2;
++				lambda = fmax(lambda * 0.3, 1e-7);
++				improved = true;
++				if (small) {
++					it = iters;
++				}
++			} else {
++				lambda *= 10;
++			}
++		}
++		if (!improved) {
++			break;
++		}
++	}
++	return sqrt(cost / pr->n);
++}
++
++//! Re-orthonormalise a rotation (through its quaternion).
++static void
++orthonormalise(double R[9])
++{
++	double q[4];
++	mat_to_quat(R, q);
++	quat_to_mat(q, R);
++}
++
++//! Refine a transform on the pixels of its 3-D inliers' blobs (the pairs are known: point -> LED, blob -> point).
++static void
++ray_refine(const struct ctx *x, const struct cstl_seed_model *m, double R[9], double t[3], const int8_t *pt_led)
++{
++	struct pairing pr;
++	pr.n = 0;
++	for (int i = 0; i < x->npts; i++) {
++		if (pt_led[i] < 0) {
++			continue;
++		}
++		for (int c = 0; c < x->ncams && pr.n < MAX_PAIRS; c++) {
++			if (x->pts[i].blob[c] >= 0) {
++				pr.cam[pr.n] = (uint8_t)c;
++				pr.led[pr.n] = (uint8_t)pt_led[i];
++				pr.blob[pr.n] = (uint16_t)x->pts[i].blob[c];
++				pr.n++;
++			}
++		}
++	}
++	refine(x, m, R, t, &pr, 5);
++	orthonormalise(R);
++}
++
++static int
++cmp_hyp(const void *a, const void *b)
++{
++	const struct hyp *ha = a, *hb = b;
++	if (ha->quick != hb->quick) {
++		return hb->quick - ha->quick;
++	}
++	if (ha->inliers != hb->inliers) {
++		return ha->inliers > hb->inliers ? -1 : 1;
++	}
++	return ha->rms < hb->rms ? -1 : (ha->rms > hb->rms ? 1 : 0);
++}
++
++static int
++cmp_cand(const void *a, const void *b)
++{
++	double sa = ((const struct cstl_seed_candidate *)a)->score, sb = ((const struct cstl_seed_candidate *)b)->score;
++	return sa > sb ? -1 : (sa < sb ? 1 : 0);
++}
++
++static double
++rot_diff_deg(const double A[9], const double B[9])
++{
++	double tr = 0; // trace(A B^T)
++	for (int i = 0; i < 3; i++) {
++		for (int k = 0; k < 3; k++) {
++			tr += A[i * 3 + k] * B[i * 3 + k];
++		}
++	}
++	double c = (tr - 1) / 2;
++	c = c > 1 ? 1 : (c < -1 ? -1 : c);
++	return acos(c) / DEG;
++}
++
++static uint32_t
++shared_blobs(const struct cstl_seed_candidate *a, const struct cstl_seed_candidate *b, int ncams, uint32_t nb[])
++{
++	uint32_t n = 0;
++	for (int c = 0; c < ncams; c++) {
++		for (uint32_t i = 0; i < nb[c]; i++) {
++			n += a->led_of_blob[c][i] >= 0 && b->led_of_blob[c][i] >= 0;
++		}
++	}
++	return n;
++}
++
++/*!
++ * The reprojection test of one pose: pair, refine, pair again (three rounds, the first with twice the gate),
++ * then the counts and the score. False when the pose fails min_leds, max_rms_px or the gravity tolerance.
++ */
++static bool
++verify_pose(const struct ctx *x, const struct cstl_seed_model *m, int mi, const struct cstl_seed_gravity *g,
++            const double R_in[9], const double t_in[3], struct cstl_seed_candidate *cd)
++{
++	const struct cstl_seed_params *p = x->p;
++	double R[9], t[3];
++	memcpy(R, R_in, sizeof(R));
++	memcpy(t, t_in, sizeof(t));
++	struct pairing pr;
++	for (int round = 0; round < 3; round++) {
++		pair_leds(x, m, R, t, round == 0 ? 2 * p->gate_px : p->gate_px, &pr);
++		refine(x, m, R, t, &pr, 8);
++		orthonormalise(R);
++	}
++	pair_leds(x, m, R, t, p->gate_px, &pr);
++	double rr[2 * MAX_PAIRS];
++	double rms = pr.n ? sqrt(residuals(x, m, R, t, &pr, rr) / pr.n) : INFINITY;
++	memset(cd, 0, sizeof(*cd));
++	cd->leds_expected = pr.expected;
++	cd->leds_matched = (uint32_t)pr.n;
++	cd->rms_px = rms;
++	if (pr.n < (int)p->min_leds || !(rms <= p->max_rms_px)) {
++		cd->fail = pr.n < (int)p->min_leds ? CSTL_SEED_FAIL_FEW : CSTL_SEED_FAIL_RMS;
++		return false;
++	}
++	double gerr = NAN;
++	if (g != NULL) {
++		double gm[3];
++		mat_vec(R, g->in_model, gm);
++		gerr = angle_between_deg(gm, g->in_device);
++		if (gerr > g->tol_deg) {
++			cd->fail = CSTL_SEED_FAIL_TILT;
++			return false;
++		}
++	}
++	cd->model = mi;
++	memcpy(cd->R, R, sizeof(R));
++	memcpy(cd->t, t, sizeof(t));
++	mat_to_quat(R, cd->quat);
++	for (int c = 0; c < x->ncams; c++) {
++		cd->cams_seen += pr.got_cam[c] > 0;
++		cd->cams_refuting += pr.exp_cam[c] >= 3 && pr.got_cam[c] * 3 <= pr.exp_cam[c];
++	}
++	cd->gravity_err_deg = gerr;
++	cd->score = (double)pr.n - 0.5 * (double)(pr.expected - (uint32_t)pr.n) - 2.0 * rms - 2.0 * cd->cams_refuting;
++	cd->rival_score = -INFINITY;
++	memset(cd->led_of_blob, -1, sizeof(cd->led_of_blob));
++	for (int k = 0; k < pr.n; k++) {
++		cd->led_of_blob[pr.cam[k]][pr.blob[k]] = (int8_t)pr.led[k];
++	}
++	return true;
++}
++
++//! Set up the per-call context: the cameras, the blobs (capped), their rays.
++static void
++ctx_init(struct ctx *x, const struct cstl_seed_params *p, const struct cstl_seed_camera *cams,
++         const struct cstl_seed_view *views, int ncams, bool rays)
++{
++	x->p = p;
++	x->cams = cams;
++	x->views = views;
++	x->ncams = ncams;
++	x->cos_vis = cos(p->visibility_deg * DEG);
++	x->npts = 0;
++	for (int c = 0; c < ncams; c++) {
++		x->nb[c] = views[c].count < CSTL_SEED_MAX_BLOBS ? views[c].count : CSTL_SEED_MAX_BLOBS;
++		for (uint32_t i = 0; rays && i < x->nb[c]; i++) {
++			cstl_seed_unproject(&cams[c], views[c].blobs[i].x, views[c].blobs[i].y, x->ray[c][i]);
++		}
++	}
++}
++
++bool
++cstl_seed_verify(const struct cstl_seed_params *p,
++                 const struct cstl_seed_camera *cams,
++                 const struct cstl_seed_view *views,
++                 int ncams,
++                 const struct cstl_seed_model *model,
++                 const struct cstl_seed_gravity *gravity,
++                 const double R[9],
++                 const double t[3],
++                 struct cstl_seed_candidate *out)
++{
++	if (ncams > CSTL_SEED_MAX_CAMS) {
++		ncams = CSTL_SEED_MAX_CAMS;
++	}
++	struct ctx *xv = malloc(sizeof(*xv));
++	if (xv == NULL) {
++		return false;
++	}
++	ctx_init(xv, p, cams, views, ncams, false);
++	const struct cstl_seed_gravity *g = gravity != NULL && gravity->valid ? gravity : NULL;
++	bool ok = verify_pose(xv, model, 0, g, R, t, out);
++	free(xv);
++	return ok;
++}
++
++#define ASSIGN_TOP 4 //!< candidates per model the joint assignment looks at
++
++/*!
++ * One candidate per model at most, no two of them on the same blobs (two shared blobs or more), the highest
++ * total score (a model left out adds nothing): marks them assigned. Exhaustive over the best ASSIGN_TOP
++ * candidates of each model.
++ */
++static void
++assign(struct cstl_seed_candidate *c, int n, int nmodels, int ncams, uint32_t nb[])
++{
++	int idx[CSTL_SEED_MAX_MODELS][ASSIGN_TOP], cnt[CSTL_SEED_MAX_MODELS] = {0};
++	for (int i = 0; i < n; i++) {
++		c[i].assigned = false;
++		int m = c[i].model;
++		if (m >= 0 && m < nmodels && cnt[m] < ASSIGN_TOP) {
++			idx[m][cnt[m]++] = i;
++		}
++	}
++	int choice[CSTL_SEED_MAX_MODELS] = {0}, best[CSTL_SEED_MAX_MODELS] = {0};
++	double best_sum = -INFINITY;
++	// odometer over (cnt[m] + 1) choices per model; choice 0 = none
++	for (;;) {
++		double sum = 0;
++		bool ok = true;
++		for (int a = 0; a < nmodels && ok; a++) {
++			if (choice[a] == 0) {
++				continue;
++			}
++			const struct cstl_seed_candidate *ca = &c[idx[a][choice[a] - 1]];
++			if (ca->score <= 0) {
++				ok = false;
++				break;
++			}
++			sum += ca->score;
++			for (int b = 0; b < a && ok; b++) {
++				if (choice[b] != 0 && shared_blobs(ca, &c[idx[b][choice[b] - 1]], ncams, nb) >= 2) {
++					ok = false;
++				}
++			}
++		}
++		if (ok && sum > best_sum) {
++			best_sum = sum;
++			memcpy(best, choice, sizeof(best));
++		}
++		int a = 0;
++		while (a < nmodels && ++choice[a] > cnt[a]) {
++			choice[a] = 0;
++			a++;
++		}
++		if (a == nmodels) {
++			break;
++		}
++	}
++	for (int a = 0; a < nmodels; a++) {
++		if (best[a] != 0) {
++			c[idx[a][best[a] - 1]].assigned = true;
++		}
++	}
++}
++
++int
++cstl_seed_poses(const struct cstl_seed_params *p,
++                const struct cstl_seed_camera *cams,
++                const struct cstl_seed_view *views,
++                int ncams,
++                const struct cstl_seed_model *models,
++                int nmodels,
++                const struct cstl_seed_gravity *gravity,
++                struct cstl_seed_candidate *out,
++                int max_out,
++                struct cstl_seed_stats *stats)
++{
++	struct cstl_seed_stats st;
++	memset(&st, 0, sizeof(st));
++	if (ncams > CSTL_SEED_MAX_CAMS) {
++		ncams = CSTL_SEED_MAX_CAMS;
++	}
++	if (nmodels > CSTL_SEED_MAX_MODELS) {
++		nmodels = CSTL_SEED_MAX_MODELS;
++	}
++	struct work
++	{
++		struct ctx x;
++		struct hyp_set hs;
++		struct cstl_seed_candidate all[MAX_ALL];
++		bool keep[MAX_ALL];
++	} *w = malloc(sizeof(struct work));
++	if (w == NULL) {
++		return 0;
++	}
++	struct ctx *x = &w->x;
++	struct cstl_seed_candidate *all_ = w->all;
++	ctx_init(x, p, cams, views, ncams, true);
++	for (int c = 0; c < ncams; c++) {
++		st.blobs += x->nb[c];
++	}
++	st.pair_matches = build_points(x);
++	st.points = (uint32_t)x->npts;
++	make_clusters(x);
++	for (int i = 0; i < x->npts; i++) {
++		st.multi_points += x->pts[i].nobs >= 3;
++	}
++
++	int nall = 0;
++	uint32_t vt = p->verify_top ? p->verify_top : 1;
++	if (vt > MAX_VERIFY) {
++		vt = MAX_VERIFY;
++	}
++	for (int mi = 0; mi < nmodels; mi++) {
++		const struct cstl_seed_model *m = &models[mi];
++		const struct cstl_seed_gravity *g = gravity != NULL && gravity[mi].valid ? &gravity[mi] : NULL;
++		if (m->count < 3 || m->count > CSTL_SEED_MAX_LEDS) {
++			continue;
++		}
++		double dm[CSTL_SEED_MAX_LEDS][CSTL_SEED_MAX_LEDS];
++		double diam = 0;
++		for (uint32_t a = 0; a < m->count; a++) {
++			for (uint32_t b = 0; b < m->count; b++) {
++				double d[3];
++				sub3(m->pos[a], m->pos[b], d);
++				dm[a][b] = norm3(d);
++				diam = fmax(diam, dm[a][b]);
++			}
++		}
++		struct hyp_set *hs = &w->hs;
++		hs->n = 0;
++		hs->scored = 0;
++		hs->strong = 0;
++		if (x->npts >= 3) {
++			search_triples(x, m, g, dm, diam, hs);
++		}
++		if (g != NULL && p->gravity_pairs && x->npts >= 2) {
++			search_gravity_pairs(x, m, g, dm, diam, hs);
++		}
++		if (p->hinge && x->npts >= 2) {
++			search_hinge(x, m, g, dm, diam, hs);
++		}
++		st.transforms += hs->scored;
++		qsort(hs->h, hs->n, sizeof(hs->h[0]), cmp_hyp);
++		int nv[CSTL_SEED_MAX_POINTS] = {0}, csize[CSTL_SEED_MAX_POINTS] = {0};
++		for (int i = 0; i < x->npts; i++) {
++			csize[x->cluster[i]]++;
++		}
++		for (int i = 0; i < hs->n && nall < MAX_ALL; i++) {
++			const struct hyp *h = &hs->h[i];
++			int cl = hyp_cluster(x, h->mask);
++			hs->h[i].taken = false;
++			// the budget grows with the cluster: two devices close together make one cluster
++			if (nv[cl] >= (int)vt * (1 + (csize[cl] - 1) / 8)) {
++				continue;
++			}
++			// one transform per pose: skip those near a better one already taken
++			bool dup = false;
++			for (int k = 0; k < i && !dup; k++) {
++				if (!hs->h[k].taken) {
++					continue;
++				}
++				double d[3];
++				sub3(h->t, hs->h[k].t, d);
++				dup = norm3(d) < 0.02 && rot_diff_deg(h->R, hs->h[k].R) < 10;
++			}
++			hs->h[i].taken = !dup;
++			if (dup) {
++				continue;
++			}
++			nv[cl]++;
++			st.verified++;
++			if (verify_pose(x, m, mi, g, h->R, h->t, &all_[nall])) {
++				all_[nall].points = h->inliers;
++				all_[nall].rms_3d_mm = h->rms * 1000.0;
++				nall++;
++			}
++		}
++	}
++
++	qsort(all_, nall, sizeof(all_[0]), cmp_cand);
++	// drop near-duplicates of one model: the same pose, or the same blobs taken by a better candidate
++	bool *keep = w->keep;
++	for (int i = 0; i < nall; i++) {
++		keep[i] = true;
++		for (int j = 0; j < i && keep[i]; j++) {
++			if (!keep[j] || all_[j].model != all_[i].model) {
++				continue;
++			}
++			double d[3];
++			sub3(all_[i].t, all_[j].t, d);
++			if (norm3(d) < 0.03 && rot_diff_deg(all_[i].R, all_[j].R) < 15) {
++				keep[i] = false;
++			} else if (shared_blobs(&all_[i], &all_[j], ncams, x->nb) * 2 >= all_[i].leds_matched &&
++			           all_[i].score < all_[j].score - ALT_MARGIN) {
++				keep[i] = false; // a clearly worse reading of the same blobs (a close one stays: a flip)
++			}
++		}
++	}
++	// the rival: the best other-model candidate on half of this one's blobs (among all verified ones)
++	for (int i = 0; i < nall; i++) {
++		if (!keep[i]) {
++			continue;
++		}
++		for (int j = 0; j < nall; j++) {
++			if (all_[j].model == all_[i].model) {
++				continue;
++			}
++			if (shared_blobs(&all_[i], &all_[j], ncams, x->nb) * 2 >= all_[i].leds_matched &&
++			    all_[j].score > all_[i].rival_score) {
++				all_[i].rival_score = all_[j].score;
++			}
++		}
++	}
++	int n = 0;
++	for (int i = 0; i < nall && n < max_out; i++) {
++		if (keep[i]) {
++			out[n++] = all_[i];
++		}
++	}
++	assign(out, n, nmodels, ncams, x->nb);
++	st.candidates = (uint32_t)n;
++	if (stats != NULL) {
++		*stats = st;
++	}
++	free(w);
++	return n;
++}
+diff --git a/src/xrt/tracking/constellation/t_constellation_seed.h b/src/xrt/tracking/constellation/t_constellation_seed.h
+new file mode 100644
+index 00000000..373b0968
+--- /dev/null
++++ b/src/xrt/tracking/constellation/t_constellation_seed.h
+@@ -0,0 +1,210 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Constellation tracking: candidate poses of LED devices from the blobs of several cameras jointly.
++ *
++ * The constellation tracker solves each camera on its own and needs about five LEDs in one camera to find a
++ * pose without a prior. A device held at arm's length in front of an inside-out headset often shows three or
++ * four LEDs to each of two or more cameras: too few for any one camera, plenty together. This module searches
++ * across cameras:
++ *
++ *  1. every blob becomes a ray in the device (head) frame; for every pair of cameras, blob pairs whose rays
++ *     pass within a pixel-sized distance of each other (the epipolar constraint, scaled by depth) are matched,
++ *     one to one, closest first;
++ *  2. matches that share a blob are merged across camera pairs, and each point is triangulated over all its
++ *     rays (least squares);
++ *  3. for each LED model, triples of points whose distances match a triple of model LEDs give a rigid
++ *     transform (Horn's method); the LED normals must face the cameras that see each point, and with a gravity
++ *     reference (the device's IMU) the model's down must agree with the head's; with gravity, pairs of points
++ *     also give a transform (two directions fix a rotation); without gravity, two points leave one turn about
++ *     the line through them, swept in steps and scored by the LEDs that land on blobs in any camera. Every
++ *     transform is ranked by the LEDs near blobs over all cameras, then by its 3-D inliers;
++ *  4. the best transforms per model are verified by reprojection into every camera, including cameras that see
++ *     too few LEDs to triangulate: each LED that faces a camera and falls into its image is paired with the
++ *     nearest blob, the pose is refined over all pairs of all cameras (Gauss-Newton on the pixel residuals),
++ *     re-paired and refined again;
++ *  5. the candidates get a score (LEDs on blobs, minus half the LEDs expected but missing, minus twice the
++ *     residual in pixels, minus cameras that contradict them); near-duplicates of one model are dropped; each candidate carries the
++ *     best score of another model's candidate on the same blobs (a mirror-image model fitting the same LEDs),
++ *     so the caller can demand a margin; a joint assignment marks at most one candidate per model, none two
++ *     on the same blobs, with the highest total score (two mirror-image controllers in view).
++ *
++ * The output is a list of candidate poses, best first, for the tracker to use as pose priors. Plain C99 and
++ * libm, no Monado types: a host test can drive it, and any tracker can call it.
++ *
++ * Frames: the device frame is the headset's (the frame of the camera extrinsics); camera frames use the OpenCV
++ * axes (x right, y down, z forward); a model frame is the frame of the LED model's positions. Units: metres,
++ * pixels, degrees where named.
++ * @ingroup aux_tracking
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define CSTL_SEED_MAX_CAMS 8
++#define CSTL_SEED_MAX_LEDS 32
++#define CSTL_SEED_MAX_BLOBS 128 //!< per camera; blobs beyond are ignored
++#define CSTL_SEED_MAX_MODELS 4
++#define CSTL_SEED_MAX_POINTS 64 //!< triangulated points per call; the closest matches are kept
++
++//! A camera: pinhole with a radial fisheye polynomial (Kannala-Brandt), and where it sits on the device.
++struct cstl_seed_camera
++{
++	int width, height;
++	double fx, fy, cx, cy;
++	/*!
++	 * theta_d = theta * (1 + k[0] theta^2 + k[1] theta^4 + ... + k[5] theta^12): KB4 uses k[0..3] (the rest 0),
++	 * the radial part of Fisheye62 all six.
++	 */
++	double k[6];
++	double R[9]; //!< device_from_camera rotation, row-major (camera axes: OpenCV)
++	double t[3]; //!< the camera centre in the device frame
++};
++
++//! A blob: centre in pixels (distorted image), and its size (pixels or radius; 0 = unknown).
++struct cstl_seed_blob
++{
++	float x, y;
++	float size;
++};
++
++//! The blobs one camera saw in the LED exposure (all cameras exposed at the same instant).
++struct cstl_seed_view
++{
++	const struct cstl_seed_blob *blobs;
++	uint32_t count;
++};
++
++//! An LED model: positions and outward unit normals in the model frame.
++struct cstl_seed_model
++{
++	uint32_t count;
++	double pos[CSTL_SEED_MAX_LEDS][3];
++	double normal[CSTL_SEED_MAX_LEDS][3];
++};
++
++//! Optional gravity for one model: the same physical direction (e.g. down) seen in the model and device frames.
++struct cstl_seed_gravity
++{
++	bool valid;
++	double in_model[3];  //!< from the device's IMU, through the model-from-IMU rotation (need not be unit)
++	double in_device[3]; //!< from the head's tracking (need not be unit)
++	double tol_deg;      //!< allowed angle between the two after the pose's rotation
++};
++
++struct cstl_seed_params
++{
++	double ray_px;         //!< two rays match when they pass within this many pixels' width at their depth (1.5)
++	double ray_min_mm;     //!< ... but never tighter than this (1.0)
++	double min_depth_m;    //!< a point must lie this far in front of both cameras (0.05)
++	double max_depth_m;    //!< ... and no farther (2.5)
++	double size_ratio;     //!< blobs of two cameras match only within this size ratio (0 = no test; 0)
++	double dist_tol_mm;    //!< a point distance matches a model LED distance within this (4.0)
++	double inlier_mm;      //!< a point is on an LED of a transformed model within this (6.0)
++	double visibility_deg; //!< an LED is seen within this angle of its normal (80)
++	double gate_px;        //!< reprojection: an LED is on a blob within this (4.0)
++	double max_rms_px;     //!< a candidate's residual over all pairs after refinement (2.0)
++	uint32_t min_leds;     //!< a candidate pairs at least this many LEDs with blobs over all cameras (5)
++	uint32_t min_points;   //!< a transform from point triples needs this many 3-D inliers (3; pairs need 2)
++	uint32_t verify_top;   //!< transforms per model and point cluster taken to the reprojection test (8, max 32)
++	bool gravity_pairs;    //!< with gravity, also try transforms from two points (true)
++	bool hinge;            //!< also try two points and a sweep of the turn about their line, scored in 2-D (true)
++	double merge_px;       //!< two LEDs projected closer than this may share one blob (3.0; 0 = never)
++	uint32_t hinge_max_points; //!< ... only in point clusters of at most this many points (4)
++};
++
++void
++cstl_seed_params_default(struct cstl_seed_params *p);
++
++//! One candidate pose.
++struct cstl_seed_candidate
++{
++	int model;               //!< index into the models given
++	double R[9];             //!< device_from_model rotation, row-major
++	double t[3];             //!< the model origin in the device frame
++	double quat[4];          //!< the same rotation as x, y, z, w
++	uint32_t points;         //!< triangulated points on its LEDs
++	double rms_3d_mm;        //!< their residual at the 3-D fit
++	uint32_t leds_expected;  //!< over all cameras: LEDs facing a camera and inside its image
++	uint32_t leds_matched;   //!< ... of them on a blob
++	double rms_px;           //!< over the matched ones, after the refinement
++	uint32_t cams_seen;      //!< cameras with at least one LED on a blob
++	uint32_t cams_refuting;  //!< cameras expecting 3 or more LEDs with a third or fewer on blobs
++	double gravity_err_deg;  //!< angle to the gravity reference (NAN without one)
++	double score;            //!< higher is better (matched - 0.5 missing - 2 rms_px - 2 refuting)
++	double rival_score;      //!< best score of another model's candidate sharing half its blobs (-INFINITY: none)
++	bool assigned;           //!< chosen by the joint assignment: one per model, not on each other's blobs
++	//! cstl_seed_verify: why it failed (CSTL_SEED_FAIL_*; 0 = it passed); the counts and rms_px are filled either way
++	uint32_t fail;
++	int8_t led_of_blob[CSTL_SEED_MAX_CAMS][CSTL_SEED_MAX_BLOBS]; //!< the LED each blob is paired with, or -1
++};
++
++#define CSTL_SEED_FAIL_FEW 1  //!< fewer than min_leds LEDs on blobs
++#define CSTL_SEED_FAIL_RMS 2  //!< residual over max_rms_px
++#define CSTL_SEED_FAIL_TILT 3 //!< outside the gravity tolerance
++
++//! What a call did (optional output).
++struct cstl_seed_stats
++{
++	uint32_t blobs;        //!< blobs used over all cameras
++	uint32_t pair_matches; //!< blob pairs matched over all camera pairs
++	uint32_t points;       //!< triangulated points after the merge
++	uint32_t multi_points; //!< ... of them seen by three or more cameras
++	uint32_t transforms;   //!< transforms scored on the 3-D points
++	uint32_t verified;     //!< transforms taken to the reprojection test
++	uint32_t candidates;   //!< candidates written
++};
++
++/*!
++ * Candidate poses of the @p nmodels LED models from the blobs of @p ncams cameras taken at one instant.
++ * @p gravity: NULL or one entry per model. Writes up to @p max_out candidates to @p out, best score first,
++ * and returns how many. No state is kept between calls; the working memory (about 230 KiB) is allocated and
++ * freed per call, so concurrent calls from different threads are safe.
++ */
++int
++cstl_seed_poses(const struct cstl_seed_params *p,
++                const struct cstl_seed_camera *cams,
++                const struct cstl_seed_view *views,
++                int ncams,
++                const struct cstl_seed_model *models,
++                int nmodels,
++                const struct cstl_seed_gravity *gravity,
++                struct cstl_seed_candidate *out,
++                int max_out,
++                struct cstl_seed_stats *stats);
++
++/*!
++ * The reprojection test of one given pose (device_from_model @p R, @p t) of @p model: pair its LEDs with the
++ * blobs of every camera, refine, pair again; fills @p out (model index 0, points 0) as for a candidate. False
++ * when it fails min_leds, max_rms_px or the gravity tolerance: then only out->fail, the LED counts and rms_px
++ * are set. For a tracker's own pose or a predicted one.
++ */
++bool
++cstl_seed_verify(const struct cstl_seed_params *p,
++                 const struct cstl_seed_camera *cams,
++                 const struct cstl_seed_view *views,
++                 int ncams,
++                 const struct cstl_seed_model *model,
++                 const struct cstl_seed_gravity *gravity,
++                 const double R[9],
++                 const double t[3],
++                 struct cstl_seed_candidate *out);
++
++//! Project a device-frame point into camera @p c (radial model above). False when behind or out of the image.
++bool
++cstl_seed_project(const struct cstl_seed_camera *c, const double p_device[3], double *u, double *v);
++
++//! The unit ray in the device frame through pixel (@p u, @p v) of camera @p c.
++void
++cstl_seed_unproject(const struct cstl_seed_camera *c, double u, double v, double ray_device[3]);
++
++#ifdef __cplusplus
++}
++#endif
+-- 
+2.53.0
+
