@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Runs inside an emulated arm64 Alpine container (stable tag, see build.sh) (see build.sh).
+# Runs inside an emulated arm64 Alpine container (stable tag, see build.sh).
 # Builds a clean rootfs in /build with apk --root, strips storage-writing tools,
 # and packs /out/<name>.tar.gz plus a manifest and sha256.
 # Usage: build-in-container.sh <name>
@@ -64,6 +64,9 @@ done
 mkdir -p "$ROOT/usr/local/bin"
 sh /recipe/vkcompute/build.sh /recipe/vkcompute "$ROOT/usr/local/bin/vk-compute-smoke" --test
 
+# udhcpc script for the Wi-Fi interface: the leased address only, no routes or DNS (rootfs/udhcpc).
+install -D -m 0755 /recipe/udhcpc/wlan-lease.script "$ROOT/usr/local/share/udhcpc/wlan-lease.script"
+
 echo quest2-stage2 > "$ROOT/etc/hostname"
 cat > "$ROOT/etc/profile.d/stage2.sh" <<'EOF'
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -75,6 +78,7 @@ rm -rf "$ROOT/var/cache/apk"/* "$ROOT/tmp"/* 2>/dev/null || true
 	echo "# $NAME  built $(date -u +%Y-%m-%dT%H:%M:%SZ) from $MIRROR/$BRANCH"
 	echo "# removed (storage-writing tools):$removed"
 	echo "# /usr/local/bin/vk-compute-smoke sha256 $(sha256sum "$ROOT/usr/local/bin/vk-compute-smoke" | cut -d' ' -f1)"
+	echo "# /usr/local/share/udhcpc/wlan-lease.script sha256 $(sha256sum "$ROOT/usr/local/share/udhcpc/wlan-lease.script" | cut -d' ' -f1)"
 	apk --root "$ROOT" info -v 2>/dev/null | sort
 } > "$OUT/$NAME.manifest.txt"
 
