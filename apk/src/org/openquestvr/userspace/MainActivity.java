@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The open-quest-vr panel: options, the root password, the Wi-Fi network and the optics file for Linux, a live status
+// The open-quest-vr panel: options, the root password, the Wi-Fi network, the optics file and SSH (the user's public
+// key, the headset's host key, extra source subnets) for Linux, a live status
 // area, the Android version check against the pre-approved list shipped in the APK, the root request through Magisk's
 // su, and the Launch (Launcher, with the root script assets/oqvr/bin/launch.sh). The file collection and the
 // after-boot report come in later builds.
@@ -65,7 +66,9 @@ public class MainActivity extends Activity {
     private Button launchButton;
     private EditText ssidField;
     private EditText wpaField;
+    private EditText fromField;
     private static final int PICK_OPTICS = 1;
+    private static final int PICK_KEY = 2;
     private static final int OPTICS_MAX = 65536;
 
     @Override
@@ -173,6 +176,58 @@ public class MainActivity extends Activity {
         opticsRow.addView(opticsClear);
         root.addView(opticsRow);
 
+        TextView sshTitle = new TextView(this);
+        sshTitle.setText("SSH for Linux (root over Wi-Fi)");
+        sshTitle.setPadding(0, dp(12), 0, 0);
+        root.addView(sshTitle);
+        TextView sshHelp = new TextView(this);
+        sshHelp.setText("Load your public key (an ssh-ed25519 .pub file); the app then makes the headset's host key "
+                + "once and shows it here to pin on your PC. Extra subnets: up to 4 private subnets (A.B.C.D/N) that "
+                + "may also connect, besides the one the headset joins; empty: that one only. They only widen who may "
+                + "connect: a login still needs your key or the root password.");
+        sshHelp.setTextSize(12);
+        root.addView(sshHelp);
+        LinearLayout keyRow = new LinearLayout(this);
+        keyRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button keyLoad = new Button(this);
+        keyLoad.setText("Load public key");
+        keyLoad.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                pick(PICK_KEY, "SSH key");
+            }
+        });
+        keyRow.addView(keyLoad);
+        Button keyForget = new Button(this);
+        keyForget.setText("Remove SSH keys");
+        keyForget.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                new File(userDir(), SshSettings.KEYS).delete();
+                new File(userDir(), SshSettings.HOST).delete();
+                say("SSH for Linux: no keys (Linux starts no SSH server); the next key gets a new host key");
+            }
+        });
+        keyRow.addView(keyForget);
+        root.addView(keyRow);
+        LinearLayout fromRow = new LinearLayout(this);
+        fromRow.setOrientation(LinearLayout.HORIZONTAL);
+        fromField = new EditText(this);
+        fromField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        fromField.setHint("extra subnets, e.g. 192.168.2.0/24");
+        fromField.setText(oneLine(readSmall(new File(userDir(), SshSettings.FROM))));
+        fromRow.addView(fromField, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        Button fromSave = new Button(this);
+        fromSave.setText("Save");
+        fromSave.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                saveFrom(fromField.getText().toString());
+            }
+        });
+        fromRow.addView(fromSave);
+        root.addView(fromRow);
+
         LinearLayout buttons = new LinearLayout(this);
         buttons.setOrientation(LinearLayout.HORIZONTAL);
         buttons.setPadding(0, dp(12), 0, dp(12));
@@ -234,6 +289,7 @@ public class MainActivity extends Activity {
         }
         say("Wi-Fi for Linux: " + (WifiCredential.isSet(userDir()) ? "saved" : "none"));
         say("optics: " + (new File(userDir(), "optics.json").isFile() ? "your file" : "the image's default"));
+        saySsh();
         if (getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(Launcher.PREF_PENDING, false)) {
             say("a launch was prepared before: removing its staged files");
             background(new Runnable() {
@@ -302,37 +358,57 @@ public class MainActivity extends Activity {
 
     // The optics file (schema oqvr-optics-1) through Android's document picker; no storage permission needed.
     private void pickOptics() {
+        pick(PICK_OPTICS, "optics");
+    }
+
+    private void pick(int request, String what) {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType("*/*");
         try {
-            startActivityForResult(i, PICK_OPTICS);
+            startActivityForResult(i, request);
         } catch (ActivityNotFoundException e) {
-            say("optics: this headset has no document picker");
+            say(what + ": this headset has no document picker");
         }
+    }
+
+    // The picked document's bytes, at most max.
+    private ByteArrayOutputStream readPicked(Intent data, int max) throws IOException {
+        InputStream in = getContentResolver().openInputStream(data.getData());
+        if (in == null) {
+            throw new IOException("cannot open it");
+        }
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        byte[] b = new byte[8192];
+        int n;
+        try {
+            while ((n = in.read(b)) > 0) {
+                buf.write(b, 0, n);
+                if (buf.size() > max) {
+                    throw new IOException("larger than " + max + " bytes");
+                }
+            }
+        } finally {
+            in.close();
+        }
+        return buf;
     }
 
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request != PICK_OPTICS || result != RESULT_OK || data == null || data.getData() == null) {
+        if (result != RESULT_OK || data == null || data.getData() == null) {
+            return;
+        }
+        if (request == PICK_KEY) {
+            loadKey(data);
+            return;
+        }
+        if (request != PICK_OPTICS) {
             return;
         }
         try {
-            InputStream in = getContentResolver().openInputStream(data.getData());
-            ByteArrayOutputStream buf = new ByteArrayOutputStream();
-            byte[] b = new byte[8192];
-            int n;
-            try {
-                while ((n = in.read(b)) > 0) {
-                    buf.write(b, 0, n);
-                    if (buf.size() > OPTICS_MAX) {
-                        throw new IOException("larger than " + OPTICS_MAX + " bytes");
-                    }
-                }
-            } finally {
-                in.close();
-            }
+            ByteArrayOutputStream buf = readPicked(data, OPTICS_MAX);
             JSONObject o = new JSONObject(buf.toString("UTF-8"));
             if (!"oqvr-optics-1".equals(o.optString("schema"))) {
                 throw new IOException("not an optics file (schema oqvr-optics-1)");
@@ -355,6 +431,96 @@ public class MainActivity extends Activity {
             say("optics: your file (" + buf.size() + " bytes)");
         } catch (Exception e) {
             say("optics: not loaded: " + e.getMessage());
+        }
+    }
+
+    // The user's public key(s) -> authorized_keys, and the host key made once if there is none yet. Only public keys
+    // are shown (fingerprints, and the host key's line for known_hosts); the host key's private half stays in the
+    // settings directory and goes only into the launch's archive.
+    private void loadKey(Intent data) {
+        try {
+            String keys = SshSettings.authorizedKeys(readPicked(data, 2 * SshSettings.KEYS_BYTES).toString("UTF-8"));
+            SshSettings.store(userDir(), SshSettings.KEYS, keys.getBytes("US-ASCII"));
+            for (String f : SshSettings.keyFingerprints(keys)) {
+                say("SSH for Linux: key " + f);
+            }
+            if (hostBlob() == null) {
+                SshSettings.store(userDir(), SshSettings.HOST, SshSettings.newHostKeyFile(new SecureRandom()));
+                say("SSH for Linux: made the headset's host key");
+            }
+            saySsh();
+        } catch (Exception e) {
+            say("SSH for Linux: key not loaded: " + e.getMessage());
+        }
+    }
+
+    // The host key's public blob, or null if there is no valid host key.
+    private byte[] hostBlob() {
+        File f = new File(userDir(), SshSettings.HOST);
+        if (!f.isFile() || f.length() > 4096) {
+            return null;
+        }
+        try {
+            FileInputStream in = new FileInputStream(f);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] b = new byte[4096];
+            int n;
+            try {
+                while ((n = in.read(b)) > 0) {
+                    out.write(b, 0, n);
+                }
+            } finally {
+                in.close();
+            }
+            return SshSettings.hostPublicBlob(out.toByteArray());
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private void saySsh() {
+        boolean keys = new File(userDir(), SshSettings.KEYS).isFile();
+        byte[] host = hostBlob();
+        if (!keys || host == null) {
+            say("SSH for Linux: off (" + (!keys ? "no public key loaded" : "no host key: load the key again") + ")");
+        } else {
+            say("SSH for Linux: on; host key " + SshSettings.fingerprint(host));
+            say("  known_hosts: <headset address> " + SshSettings.publicLine(host));
+        }
+        String from = oneLine(readSmall(new File(userDir(), SshSettings.FROM)));
+        say("SSH sources: the headset's own subnet" + (from.isEmpty() ? " only" : ", " + from));
+    }
+
+    private void saveFrom(String text) {
+        try {
+            String f = SshSettings.fromText(text);
+            if (f.isEmpty()) {
+                new File(userDir(), SshSettings.FROM).delete();
+            } else {
+                SshSettings.store(userDir(), SshSettings.FROM, f.getBytes("US-ASCII"));
+            }
+            fromField.setText(oneLine(f));
+            say("SSH sources: the headset's own subnet" + (f.isEmpty() ? " only" : ", " + oneLine(f)));
+        } catch (IllegalArgumentException e) {
+            say("SSH sources: not saved: " + e.getMessage());
+        } catch (IOException e) {
+            say("SSH sources: not saved (" + e.getMessage() + ")");
+        }
+    }
+
+    private static String oneLine(String s) {
+        return s.trim().replace('\n', ' ');
+    }
+
+    // A small settings file's text, or "" if it is missing or unreadable.
+    private static String readSmall(File f) {
+        if (!f.isFile() || f.length() > 4096) {
+            return "";
+        }
+        try {
+            return readAll(new FileInputStream(f));
+        } catch (IOException e) {
+            return "";
         }
     }
 

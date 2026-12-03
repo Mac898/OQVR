@@ -40,6 +40,18 @@ release that still packages `dx` and the platform jar.
   once `wpa_supplicant` has read it. Without one, Linux starts without Wi-Fi (no radio is powered).
 - **Optics file**: "Load optics file" takes a calibration file (schema `oqvr-optics-1`) through Android's document
   picker; "Use the image's optics" drops it, and the image's default applies.
+- **SSH for Linux**: "Load public key" takes an OpenSSH public key file (`ssh-ed25519` lines only, the one key type
+  the headset's dropbear accepts; options in the file are refused) through the document picker and keeps it as
+  `authorized_keys` with `no-port-forwarding,no-agent-forwarding,no-X11-forwarding` in front of each key. With the
+  first key the app makes the headset's host key (ed25519 from `SecureRandom`, in dropbear's file format, checked
+  against RFC 8032's test vectors at every build) and keeps it for later launches; the status area shows its
+  fingerprint and the `ssh-ed25519 ...` line to put in the PC's `known_hosts`. "Remove SSH keys" drops both (the next
+  key gets a new host key). Without them Linux starts no SSH server. **Extra subnets** (`ssh_from`): up to four
+  private subnets `A.B.C.D/N` that may also connect, besides the subnet the headset joins, for a PC on another subnet
+  of the same network; empty means that subnet only. The app checks them with the headset's own rules (a subnet with
+  no host bits, prefix 8 to 32, inside 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16, clear of the USB link
+  10.42.0.0/24) before it saves them. They only widen which addresses may open a connection to port 22; a login still
+  needs the key or the root password.
 - **Launch** (needs root through Magisk, a set root password, and a build with boot files). See below.
 - **Remove staged files**: deletes the launch's files from `/data/local/tmp` (root-owned) and drops the wake lock;
   the app does this by itself the next time it opens after a launch, and turns Android Wi-Fi back on if the launch
@@ -61,7 +73,8 @@ release that still packages `dx` and the platform jar.
 The app does what needs no root itself and runs the rest through Magisk's `su` as `assets/oqvr/bin/launch.sh`
 (Android's `mksh`), in three calls; every line it prints shows in the status area.
 
-1. **The settings.** `client` (`lobby` or `none`), `optics.json`, `root_hash` and `wpa_supplicant.conf` from
+1. **The settings.** `client` (`lobby` or `none`), `optics.json`, `root_hash`, `wpa_supplicant.conf`,
+   `authorized_keys`, `host_ed25519` and `ssh_from` from
    `files/oqvr-user/` go into a small cpio archive (newc, gzip; `/etc/oqvr/user` 0700, each file 0600, owner root),
    padded with zeros to the slot. The kernel unpacks it after the initramfs, so the files exist only in Linux's RAM.
    The app also writes the plan: where each boot file sits in the installed APK.

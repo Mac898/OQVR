@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The launch's pure parts on the plain JDK: the WPA key derivation against IEEE 802.11i's test vectors, the user
-// settings archive read back by a small cpio reader, the device tree read and written back unchanged and with the
+// The launch's pure parts on the plain JDK: the WPA key derivation against IEEE 802.11i's test vectors, the SSH
+// settings (ed25519 against RFC 8032's vectors, ssh_from, authorized_keys), the user settings archive read back by a
+// small cpio reader, the device tree read and written back unchanged and with the
 // secure-range node added, the range merge, and the manifest text. Run by in-container.sh before the APK is built;
 // any failure fails the build.
 package org.openquestvr.userspace;
@@ -103,6 +104,126 @@ public final class LaunchPartsTest {
         } catch (IOException e) {
             expect(true, "");
         }
+    }
+
+    private static String hex(byte[] b) {
+        StringBuilder s = new StringBuilder();
+        for (byte x : b) {
+            s.append(String.format("%02x", x & 0xff));
+        }
+        return s.toString();
+    }
+
+    private static byte[] unhex(String h) {
+        byte[] b = new byte[h.length() / 2];
+        for (int i = 0; i < b.length; i++) {
+            b[i] = (byte) Integer.parseInt(h.substring(2 * i, 2 * i + 2), 16);
+        }
+        return b;
+    }
+
+    private static boolean fromRefused(String text) {
+        try {
+            SshSettings.fromText(text);
+            return false;
+        } catch (IllegalArgumentException e) {
+            return true;
+        }
+    }
+
+    private static boolean keysRefused(String text) {
+        try {
+            SshSettings.authorizedKeys(text);
+            return false;
+        } catch (IllegalArgumentException e) {
+            return true;
+        }
+    }
+
+    // The SSH settings: ed25519 public keys from RFC 8032 7.1's test vectors, dropbear's host key layout, the public
+    // key line and fingerprint, ssh_from with oqvr-ssh's rules, authorized_keys, base64, and the bundle's order.
+    private static void ssh(File tmp) throws Exception {
+        String[][] v = {
+            {"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+                "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"},
+            {"4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+                "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"},
+            {"c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+                "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"}};
+        for (String[] t : v) {
+            expect(hex(SshSettings.ed25519Public(unhex(t[0]))).equals(t[1]), "ed25519 public of " + t[0]);
+        }
+        byte[] f = SshSettings.hostKeyFile(unhex(v[0][0]));
+        expect(hex(f).equals("0000000b7373682d65643235353139" + "00000040" + v[0][0] + v[0][1]), "host key file");
+        byte[] blob = SshSettings.hostPublicBlob(f);
+        expect(blob != null && hex(blob).equals("0000000b7373682d65643235353139" + "00000020" + v[0][1]), "host blob");
+        expect(SshSettings.publicLine(blob).equals(
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea"), "public line");
+        expect(SshSettings.fingerprint(blob).matches("SHA256:[A-Za-z0-9+/]{43}"), "fingerprint shape");
+        f[f.length - 1] ^= 1;
+        expect(SshSettings.hostPublicBlob(f) == null, "a host key whose public half does not match is refused");
+        expect(SshSettings.hostPublicBlob(new byte[83]) == null, "zeros are no host key");
+        byte[] n1 = SshSettings.newHostKeyFile(new java.security.SecureRandom());
+        byte[] n2 = SshSettings.newHostKeyFile(new java.security.SecureRandom());
+        expect(n1.length == 83 && SshSettings.hostPublicBlob(n1) != null && !Arrays.equals(n1, n2), "new host keys");
+
+        expect(SshSettings.fromText("").equals("") && SshSettings.fromText("  \n ").equals(""), "ssh_from empty");
+        expect(SshSettings.fromText("192.168.2.0/24, 10.0.1.0/24\n172.16.0.0/12 10.1.2.3/32")
+                .equals("192.168.2.0/24\n10.0.1.0/24\n172.16.0.0/12\n10.1.2.3/32\n"), "ssh_from four");
+        expect(fromRefused("10.0.1.0/24 10.0.2.0/24 10.0.3.0/24 10.0.4.0/24 10.0.5.0/24"), "five refused");
+        expect(fromRefused("10.0.1.1/24"), "host bits refused");
+        expect(fromRefused("8.8.8.0/24"), "public refused");
+        expect(fromRefused("10.0.0.0/7"), "prefix 7 refused");
+        expect(fromRefused("10.0.0.0/33") && fromRefused("10.0.0.0/08") && fromRefused("10.0.0.0"), "prefix shape");
+        expect(fromRefused("10.42.0.0/24") && fromRefused("10.42.0.128/25") && fromRefused("10.0.0.0/8"),
+                "USB link overlap refused");
+        expect(!fromRefused("10.42.1.0/24") && !fromRefused("10.43.0.0/16"), "next to the USB link accepted");
+        expect(fromRefused("192.168.01.0/24") && fromRefused("192.168.256.0/24") && fromRefused("*"), "octets");
+        expect(fromRefused("172.15.0.0/16") && fromRefused("172.32.0.0/16") && !fromRefused("172.31.0.0/16"),
+                "172.16/12 bounds");
+        expect(fromRefused("192.0.0.0/8"), "wider than 192.168/16 refused");
+
+        String pub = SshSettings.publicLine(blob);
+        String ak = SshSettings.authorizedKeys("# mine\n\n" + pub + " me@pc\r\n" + pub + "\n");
+        expect(ak.equals(SshSettings.KEY_OPTIONS + " " + pub + " me@pc\n" + SshSettings.KEY_OPTIONS + " " + pub + "\n"),
+                "authorized_keys text");
+        expect(SshSettings.keyFingerprints(ak).size() == 2
+                && SshSettings.keyFingerprints(ak).get(0).equals(SshSettings.fingerprint(blob)), "key fingerprints");
+        expect(keysRefused("") && keysRefused("# only a comment\n"), "no key refused");
+        expect(keysRefused("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ== x"), "rsa refused");
+        expect(keysRefused("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1E"),
+                "short key refused");
+        expect(keysRefused("command=\"x\" " + pub), "options refused");
+        expect(keysRefused(pub + " a\u0001b"), "control character refused");
+        expect(keysRefused("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea==="),
+                "bad base64 refused");
+        expect(SshSettings.base64(new byte[0]).equals("") && SshSettings.base64("f".getBytes(A)).equals("Zg==")
+                && SshSettings.base64("fo".getBytes(A)).equals("Zm8=")
+                && SshSettings.base64("foobar".getBytes(A)).equals("Zm9vYmFy"), "base64 vectors");
+        expect(Arrays.equals(SshSettings.base64Decode("Zm8="), "fo".getBytes(A))
+                && SshSettings.base64Decode("Zm9=") == null && SshSettings.base64Decode("Zm8") == null, "base64 decode");
+
+        File d = new File(tmp, "ssh-user");
+        d.mkdirs();
+        write(new File(d, "client"), "none\n");
+        SshSettings.store(d, SshSettings.FROM, SshSettings.fromText("10.0.1.0/24").getBytes(A));
+        SshSettings.store(d, SshSettings.HOST, SshSettings.hostKeyFile(unhex(v[1][0])));
+        SshSettings.store(d, SshSettings.KEYS, ak.getBytes(A));
+        expect(!new File(d, SshSettings.FROM + ".tmp").exists(), "store leaves no temporary file");
+        byte[] slot = UserBundle.build(d, 32768);
+        GZIPInputStream z = new GZIPInputStream(new ByteArrayInputStream(slot));
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = z.read(buf)) > 0) {
+            o.write(buf, 0, n);
+        }
+        Map<String, Object[]> m = readCpio(o.toByteArray());
+        expect(new ArrayList<String>(m.keySet()).equals(Arrays.asList("etc/oqvr/user", "etc/oqvr/user/client",
+                "etc/oqvr/user/authorized_keys", "etc/oqvr/user/host_ed25519", "etc/oqvr/user/ssh_from")),
+                "ssh bundle names " + m.keySet());
+        expect(new String((byte[]) m.get("etc/oqvr/user/ssh_from")[1], A).equals("10.0.1.0/24\n"), "ssh_from content");
+        expect((Integer) m.get("etc/oqvr/user/host_ed25519")[0] == 0100600, "host key mode");
     }
 
     private static void write(File f, String s) throws IOException {
@@ -213,6 +334,7 @@ public final class LaunchPartsTest {
         File tmp = Files.createTempDirectory("launchparts").toFile();
         wpa();
         bundle(tmp);
+        ssh(tmp);
         fdt();
         manifest();
         if (failures > 0) {

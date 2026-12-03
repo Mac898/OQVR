@@ -27,11 +27,11 @@ VERSION_NAME=${VERSION_NAME:-0.0.0-dev}
 W=$(mktemp -d)
 mkdir -p "$W/classes" "$W/dex" "$W/assets/oqvr" "$W/test"
 
-# The password hash against known crypt strings and the launch's pure parts (Wi-Fi key, settings archive, device
-# tree, manifest), on the plain JDK (test/ never goes into the APK).
+# The password hash against known crypt strings and the launch's pure parts (Wi-Fi key, SSH settings, settings
+# archive, device tree, manifest), on the plain JDK (test/ never goes into the APK).
 P=/recipe/src/org/openquestvr/userspace
 javac -nowarn -encoding UTF-8 -d "$W/test" "$P/Sha512Crypt.java" "$P/RootPassword.java" "$P/Fdt.java" \
-	"$P/UserBundle.java" "$P/WifiCredential.java" "$P/LaunchManifest.java" $(find /recipe/test -name '*.java' | sort)
+	"$P/UserBundle.java" "$P/SshSettings.java" "$P/WifiCredential.java" "$P/LaunchManifest.java" $(find /recipe/test -name '*.java' | sort)
 java -Djava.io.tmpdir="$W" -cp "$W/test" org.openquestvr.userspace.Sha512CryptTest
 java -Djava.io.tmpdir="$W" -cp "$W/test" org.openquestvr.userspace.LaunchPartsTest
 
