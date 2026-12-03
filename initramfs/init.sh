@@ -163,6 +163,13 @@ fi
 exec >"$LOG_OUT" 2>&1
 
 log() { echo "oqvr-init: [${UP:-?}s] $*"; }
+# logk: a log line at the kernel's error level, for the return and reset lines the host checks in the pstore console
+# after the return. A running client lowers the console level for its run (`dmesg -n 4`: only errors and worse are
+# drawn); a line written at the default level is then still in the kernel log but never reaches a console, so not
+# console-ramoops either. A test run (LOG_OUT a file) gets the plain line.
+logk() {
+	if [ "$LOG_OUT" = /dev/kmsg ]; then echo "<3>oqvr-init: [${UP:-?}s] $*"; else log "$*"; fi
+}
 # Downstream-kernel hook only. Never present on mainline; guarded so it is a no-op.
 bootdone() { [ -w "$R/proc/qkx_bootdone" ] && echo "$1" > "$R/proc/qkx_bootdone"; }
 
@@ -338,7 +345,7 @@ force_reset() {
 	echo "$1 (uptime ${UP}s)" > "$R/tmp/oqvr/boot-reset/reason"
 	# LED: red fast blink. Only a /tmp write here; led_worker applies it within ~1 s.
 	echo reset 2>/dev/null > "$R/tmp/oqvr/boot-reset/led"
-	log "RESET: $1"
+	logk "RESET: $1"
 	pmsg_put "reset: $1"
 	bootdone r
 	dev=$(find_wdt)
@@ -400,8 +407,8 @@ sleep_wake() {
 # Only the first caller goes on (mkdir lock); a later one logs and holds, since the first one's own
 # WARM_WAIT fallback to force_reset still covers the reset. The kernel trigger /proc/oqvr_boot_warm_reset
 # (quest2-warm-reset driver) reads `armed` or `refused`; missing, unreadable or not `armed`: log why and
-# force_reset at once. Armed: one OQVR-BOOT-WARM-MARKER <boot_id> <uptime> line to /dev/kmsg (so it lands in
-# console-ramoops), then a background child syncs and writes `r` to the trigger: PON warm reset + PS_HOLD
+# force_reset at once. Armed: one OQVR-BOOT-WARM-MARKER <boot_id> <uptime> line to /dev/kmsg at the error level (logk,
+# so it lands in console-ramoops whatever console level a client set), then a background child syncs and writes `r` to the trigger: PON warm reset + PS_HOLD
 # drop, with the driver's short APSS WDT bite as backstop. No reboot(2) and no device_shutdown, so the
 # fan keeps its duty until the reset. The child keeps a hung sync from holding this shell; if the write
 # fails or returns, the device is still up WARM_WAIT s later and force_reset runs (once the kernel has
@@ -436,8 +443,8 @@ warm_return() {
 	echo "$1 (uptime ${UP}s)" 2>/dev/null > "$R/tmp/oqvr/boot-warm"
 	led_stage reset
 	pmsg_put "return: $1"
-	log "OQVR-BOOT-WARM-MARKER ${bid:-no-boot-id} ${upf:-no-uptime}"
-	log "warm reset: sync, then r to /proc/oqvr_boot_warm_reset (PON WARM + PS_HOLD); watchdog fallback in ${WARM_WAIT}s"
+	logk "OQVR-BOOT-WARM-MARKER ${bid:-no-boot-id} ${upf:-no-uptime}"
+	logk "warm reset: sync, then r to /proc/oqvr_boot_warm_reset (PON WARM + PS_HOLD); watchdog fallback in ${WARM_WAIT}s"
 	(sync; printf r > "$R/proc/oqvr_boot_warm_reset") < /dev/null &
 	# Wait WARM_WAIT s of uptime in 1 s steps: a single `sleep 10` returns early when the
 	# child exits (SIGCHLD interrupts BusyBox's in-shell sleep). At most 2 x WARM_WAIT
@@ -1415,7 +1422,7 @@ deadman() {
 	while :; do
 		uptime_s
 		if [ -e "$R/tmp/oqvr/boot-return" ]; then
-			log "return-android: request /tmp/oqvr/boot-return seen"
+			logk "return-android: request /tmp/oqvr/boot-return seen"
 			warm_return "return-android requested"
 		fi
 		raw=

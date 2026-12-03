@@ -156,7 +156,9 @@ final class Launcher {
             }
             Fdt fdt = Fdt.parse(dtbIn);
             fdt.checkLaunchNodes(ent.len.get(INITRAMFS)[0] + ent.slot);
-            List<long[]> blocks = Fdt.mergeRanges(ionsec);
+            Fdt.Joined joined = fdt.joinBlocks(Fdt.mergeRanges(ionsec));
+            out.say("launch: " + joined.line());
+            List<long[]> blocks = joined.blocks;
             fdt.addIonsec(blocks);
             byte[] dtb = fdt.toBytes();
             Fdt.parse(dtb).checkLaunchNodes(ent.len.get(INITRAMFS)[0] + ent.slot);

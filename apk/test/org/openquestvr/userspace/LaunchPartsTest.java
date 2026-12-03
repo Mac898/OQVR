@@ -167,6 +167,12 @@ public final class LaunchPartsTest {
         expect(m.get(0)[0] == 0xa0000000L && m.get(0)[1] == 0xa0200000L, "block 0");
         expect(m.get(1)[0] == 0x1d6400000L && m.get(1)[1] == 0x1d6600000L, "block 1");
         expect(m.get(2)[0] == 0x1db200000L && m.get(2)[1] == 0x1db400000L, "block 2");
+        try {
+            Fdt.parse(in).joinBlocks(m);
+            expect(false, "a device tree without /memory must be refused by the join");
+        } catch (IOException e) {
+            expect(e.getMessage().startsWith("ionsec: cannot read /memory"), "join without /memory: " + e.getMessage());
+        }
         Fdt f = Fdt.parse(in);
         f.addIonsec(m);
         byte[] out = f.toBytes();

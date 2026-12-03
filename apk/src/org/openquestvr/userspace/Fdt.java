@@ -7,7 +7,8 @@
 // blob is written packed), so it can be checked against fdtput on a PC.
 //
 // The ranges arrive as the kernel module prints them (`0x<start>-0x<end>`, end inclusive) and are merged into
-// 2 MiB-aligned blocks, because early memblock cannot grow its region array and every no-map range costs a split.
+// 2 MiB-aligned blocks, because early memblock cannot grow its region array and every no-map range costs a split;
+// then the closest neighbours are joined until at most MAX_BLOCKS remain (joinBlocks).
 package org.openquestvr.userspace;
 
 import java.io.ByteArrayOutputStream;
@@ -333,6 +334,163 @@ final class Fdt {
             }
         }
         return out;
+    }
+
+    // At most this many secure-range blocks: the next kernel's early memblock array (128 regions, no resize before
+    // paging) must still hold the DT's own no-map nodes and the splits every block costs.
+    static final int MAX_BLOCKS = 40;
+    // The loader's window (kernel, initrd, device tree): the next kernel has it reserved before it marks these blocks.
+    static final long WINDOW_LO = 0x90000000L, WINDOW_HI = 0x93400000L;
+
+    static final class Joined {
+        final List<long[]> blocks;
+        final int before;
+        final long addedMiB;
+
+        Joined(List<long[]> blocks, int before, long addedMiB) {
+            this.blocks = blocks;
+            this.before = before;
+            this.addedMiB = addedMiB;
+        }
+
+        String line() {
+            return "merged " + before + " blocks to " + blocks.size() + " (+" + addedMiB + " MiB no-map)";
+        }
+    }
+
+    // A child as libfdt finds it by name: the exact name, or, for a name without a unit address, the first child
+    // whose name is that name followed by '@'.
+    private static Node kidLike(Node n, String name) {
+        if (n == null) {
+            return null;
+        }
+        for (Node k : n.kids) {
+            if (k.name.equals(name) || (name.indexOf('@') < 0 && k.name.startsWith(name + "@"))) {
+                return k;
+            }
+        }
+        return null;
+    }
+
+    // A reg property read as (2 address, 2 size) cell tuples: {start, end} pairs, end exclusive; empty if absent.
+    private static List<long[]> regPairs(Node n) {
+        List<long[]> out = new ArrayList<long[]>();
+        Prop p = n == null ? null : n.prop("reg");
+        if (p == null) {
+            return out;
+        }
+        ByteBuffer v = ByteBuffer.wrap(p.value);
+        for (int i = 0; i + 16 <= p.value.length; i += 16) {
+            long a = v.getLong(i);
+            out.add(new long[] {a, a + v.getLong(i + 8)});
+        }
+        return out;
+    }
+
+    private static boolean hit(long a, long b, List<long[]> rs) {
+        for (long[] r : rs) {
+            if (a < r[1] && r[0] < b) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // The 2 MiB blocks (mergeRanges) joined until at most MAX_BLOCKS remain: each time the two neighbours with the
+    // smallest gap, where the gap lies inside one /memory range and touches nothing this device tree reserves (the
+    // loader's window, /chosen's initrd, /memreserve/, every /reserved-memory child, no-map or not). A joined gap
+    // becomes no-map too: only more memory is withheld, never less, and every secure range stays inside a block.
+    // Refuses (IOException, before anything is loaded) when no joinable gap is left above MAX_BLOCKS, or when a
+    // block overlaps a range the next kernel has reserved already (it would refuse that block whole and leave its
+    // secure pages mapped). The same rule and messages as the host's jump script.
+    Joined joinBlocks(List<long[]> merged) throws IOException {
+        List<long[]> m = new ArrayList<long[]>();
+        long s0 = 0;
+        for (long[] b : merged) {
+            m.add(new long[] {b[0], b[1]});
+            s0 += b[1] - b[0];
+        }
+        int n0 = m.size();
+        List<long[]> mem = new ArrayList<long[]>(regPairs(kidLike(root, "memory")));
+        Collections.sort(mem, new Comparator<long[]>() {
+            @Override
+            public int compare(long[] x, long[] y) {
+                return x[0] != y[0] ? Long.compare(x[0], y[0]) : Long.compare(x[1], y[1]);
+            }
+        });
+        List<long[]> memj = new ArrayList<long[]>();
+        for (long[] r : mem) {
+            if (!memj.isEmpty() && r[0] <= memj.get(memj.size() - 1)[1]) {
+                long[] last = memj.get(memj.size() - 1);
+                last[1] = Math.max(last[1], r[1]);
+            } else {
+                memj.add(new long[] {r[0], r[1]});
+            }
+        }
+        List<long[]> busy = new ArrayList<long[]>();
+        busy.add(new long[] {WINDOW_LO, WINDOW_HI});
+        Node ch = kidLike(root, "chosen");
+        Prop is = ch == null ? null : ch.prop("linux,initrd-start");
+        Prop ie = ch == null ? null : ch.prop("linux,initrd-end");
+        if (is != null && ie != null && is.value.length == 8 && ie.value.length == 8) {
+            busy.add(new long[] {cellsToLong(is.value), cellsToLong(ie.value)});
+        }
+        ByteBuffer rv = ByteBuffer.wrap(rsvmap);
+        for (int o = 0; o + 16 <= rsvmap.length; o += 16) {
+            long a = rv.getLong(o), n = rv.getLong(o + 8);
+            if (a == 0 && n == 0) {
+                break;
+            }
+            busy.add(new long[] {a, a + n});
+        }
+        Node rm = node("/reserved-memory");
+        if (memj.isEmpty() || rm == null) {
+            throw new IOException("ionsec: cannot read /memory or /reserved-memory from the device tree");
+        }
+        List<long[]> nomap = new ArrayList<long[]>();
+        for (Node k : rm.kids) {
+            if (k.name.equals("qkx-ionsec")) {
+                continue;
+            }
+            (k.prop("no-map") != null ? nomap : busy).addAll(regPairs(k));
+        }
+        List<long[]> walls = new ArrayList<long[]>(busy);
+        walls.addAll(nomap);
+        while (m.size() > MAX_BLOCKS) {
+            int best = -1;
+            long bestGap = 0;
+            for (int i = 0; i + 1 < m.size(); i++) {
+                long a = m.get(i)[1], b = m.get(i + 1)[0];
+                boolean inMem = false;
+                for (long[] r : memj) {
+                    inMem |= r[0] <= a && b <= r[1];
+                }
+                if (!inMem || hit(a, b, walls)) {
+                    continue;
+                }
+                if (best < 0 || b - a < bestGap) {
+                    best = i;
+                    bestGap = b - a;
+                }
+            }
+            if (best < 0) {
+                throw new IOException("ionsec: cannot merge " + n0 + " blocks to <= " + MAX_BLOCKS
+                        + " (no joinable gap left at " + m.size() + ")");
+            }
+            m.get(best)[1] = m.remove(best + 1)[1];
+        }
+        StringBuilder bad = new StringBuilder();
+        long s1 = 0;
+        for (long[] b : m) {
+            s1 += b[1] - b[0];
+            if (hit(b[0], b[1], busy)) {
+                bad.append(' ').append("0x").append(Long.toHexString(b[0])).append("-0x").append(Long.toHexString(b[1]));
+            }
+        }
+        if (bad.length() > 0) {
+            throw new IOException("ionsec: block(s) overlap a reserved range and would stay mapped:" + bad);
+        }
+        return new Joined(m, n0, (s1 - s0) >> 20);
     }
 
     // /reserved-memory/qkx-ionsec with the merged blocks (2 address and 2 size cells). Refuses if the node exists
