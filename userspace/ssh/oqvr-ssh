@@ -1,0 +1,353 @@
+#!/bin/sh
+# oqvr-ssh: root SSH to the headset over Wi-Fi (a key, or the user's password), behind the wlan0 ingress filter. BusyBox sh; runs from /tmp/oqvr/ssh
+# (this bundle) with the private keys in /tmp/oqvr/ssh-key. Every subcommand prints OQVR_SSH_* lines and exits 0 or 1.
+#
+#   oqvr-ssh filter    load share/wlan0-in.nft (one transaction) and check the live table equals share/wlan0-in.list.
+#                   Run before the Wi-Fi association, before anything could answer on wlan0.
+#   oqvr-ssh up GW [SRC ...]
+#                   refuses unless: the filter is live as built, wlan0 has exactly one IPv4 address, GW is a host of
+#                   that subnet (not the address itself), HOST_NET does not overlap the USB link, no dropbear runs and
+#                   both keys are present. Then: route HOST_NET via GW dev wlan0 (none if HOST_NET is on the wlan0
+#                   subnet), /root/.ssh/authorized_keys, dropbear on <wlan0 address>:22 bound to wlan0 only (password
+#                   logins only if root's shadow entry is a SHA-512 crypt hash), and a listener check (exactly one :22 listener, on that address).
+#                   A bundle built with HOST_NET=lease has no subnet of its own: up puts wlan0's leased subnet (its
+#                   address and prefix from DHCP) into the filter's set `lan`, plus each SRC, the setting: extra
+#                   source subnets A.B.C.D/N (a PC on another routed subnet of the same network). Each SRC must be a
+#                   subnet (no host bits), prefix 8..32, inside the private ranges 10/8, 172.16/12 or 192.168/16, and
+#                   must not overlap the USB link; one bad SRC refuses the whole up, before anything changes. A
+#                   subnet inside another one given is left out; a SRC off wlan0's subnet is routed via GW dev wlan0
+#                   (the routes are listed in routes, for down). Then the live table must equal share/wlan0-in.list
+#                   (the rules as built) once the set's elements are taken out, and the elements must be exactly the
+#                   ones put there. A SRC only ever adds addresses that may open new SSH connections to dropbear:
+#                   every rule, port and chain stays as built (telnet included: no rule accepts port 23 from any
+#                   address). down empties the set and removes the routes again.
+#   oqvr-ssh status    filter check (lease: the set exactly as up put it, in lan), dropbear pid, the :22 listeners,
+#                   the routes, the filter's drop counters.
+#   oqvr-ssh down      stop every dropbear process (SIGTERM; this ends SSH sessions, so run it over USB), remove the route
+#                   and authorized_keys, delete the host key from RAM. The filter stays loaded.
+#   oqvr-ssh return    the cable-out end of a session: detaches (setsid, log in /tmp/oqvr/ssh/return.log, each step also
+#                   in the kernel log so the pstore console log shows it in Android), prints OQVR_SSH_RETURN_STARTED and
+#                   returns at once; then, ~3 s later: oqvr-ssh down; stop wpa_supplicant and udhcpc; wlan0 down;
+#                   rmmod ath11k_pci; only if that worked rmmod pci_pwrctrl_pwrseq (never the other order); the
+#                   context-fault count (<= 1 new, not rising 10 s later; logged, not a stop); battery capacity and
+#                   temperature; then the init's return request /tmp/oqvr/boot-return (its warm reset path). The SSH link
+#                   ends at the first step; the outcome is read afterwards in Android (pstore) or over USB.
+# Never touches usb0, the telnet shell or anything outside /tmp/oqvr/ssh, /tmp/oqvr/ssh-key and /root/.ssh (and, for return
+# only, the two Wi-Fi modules, /dev/kmsg and /tmp/oqvr/boot-return).
+set -u
+B=/tmp/oqvr/ssh
+K=/tmp/oqvr/ssh-key
+NFT=$B/bin/nft
+DB=$B/bin/dropbear
+PIDF=$B/dropbear.pid
+LOG=$B/dropbear.log
+TABLE="inet oqvr_wlan"
+USB_NET=10.42.0.0
+USB_BITS=24
+OCTET='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+HOST_NET=
+ROUTES=$B/routes
+LAN=$B/lan
+. $B/share/oqvr-ssh.conf
+# The placeholder subnet in share/wlan0-in.lease.list (HOST_NET=lease: 192.0.2.0/24, as a sed pattern), replaced by the
+# leased one.
+LEASE_PLACEHOLDER_RE='192\.0\.2\.0/24'
+
+say() { echo "OQVR_SSH_$*"; }
+die() { say "$*"; exit 1; }
+
+# dotted quad -> integer; exit 1 unless exactly one (no leading zeros)
+ip4() {
+	echo "$1" | grep -Eq "^($OCTET\.){3}$OCTET\$" || return 1
+	local IFS=.
+	set -- $1
+	echo $(( ($1 << 24) | ($2 << 16) | ($3 << 8) | $4 ))
+}
+
+mask() {
+	if [ "$1" -eq 0 ]; then echo 0; else echo $(( (0xffffffff << (32 - $1)) & 0xffffffff )); fi
+}
+
+# A/N -> "net bits" integers; exit 1 unless a valid prefix
+cidr() {
+	case $1 in */*) ;; *) return 1 ;; esac
+	local a n
+	a=$(ip4 "${1%/*}") || return 1
+	n=${1#*/}
+	case $n in ''|*[!0-9]*) return 1 ;; esac
+	[ "$n" -ge 8 ] && [ "$n" -le 32 ] || return 1
+	echo "$a $n"
+}
+
+# is A/N inside the private ranges (10/8, 172.16/12, 192.168/16)?
+private() {
+	inside "$1" "$2" "$(ip4 10.0.0.0)" 8 || inside "$1" "$2" "$(ip4 172.16.0.0)" 12 ||
+		inside "$1" "$2" "$(ip4 192.168.0.0)" 16
+}
+
+# is A/N inside B/M (N >= M and the same network at M)?
+inside() {
+	[ "$2" -ge "$4" ] && [ $(( $1 & $(mask "$4") )) -eq $(( $3 & $(mask "$4") )) ]
+}
+
+# integer -> dotted quad
+quad() {
+	echo "$(( ($1 >> 24) & 255 )).$(( ($1 >> 16) & 255 )).$(( ($1 >> 8) & 255 )).$(( $1 & 255 ))"
+}
+
+# do A/N and B/M overlap?
+overlap() {
+	local m
+	m=$2
+	[ "$4" -lt "$m" ] && m=$4
+	[ $(( $1 & $(mask "$m") )) -eq $(( $3 & $(mask "$m") )) ]
+}
+
+# The live set elements (HOST_NET=lease): one A.B.C.D/N per line, sorted; a host prints without /32.
+set_elements() {
+	echo "$1" | awk '/^[ \t]*elements = \{/ { on = 1 } on { print } on && /\}/ { on = 0 }' |
+		sed 's/elements = {//; s/}//; s/,/ /g' | tr -s ' \t' '\n\n' | grep . |
+		sed '/\//!s/$/\/32/' | sort
+}
+
+# filter_check [ELEMENTS]: the live table equals share/wlan0-in.list once the set's elements are taken out (the rules
+# exactly as built, whatever the set holds); with ELEMENTS (HOST_NET=lease, sorted A.B.C.D/N lines) the set holds
+# exactly those, without it (or empty) the set is empty
+filter_check() {
+	local got rules have
+	got=$($NFT -s list table $TABLE 2>&1) || { say "FILTER_BAD not loaded ($(echo "$got" | head -n 1))"; return 1; }
+	rules=$(echo "$got" | awk '/^[ \t]*elements = \{/ { on = 1 } !on { print } on && /\}/ { on = 0 }')
+	if [ "$rules" != "$(cat $B/share/wlan0-in.list)" ]; then
+		say "FILTER_BAD the live table differs from share/wlan0-in.list:"
+		echo "$got"
+		return 1
+	fi
+	have=$(set_elements "$got")
+	if [ "$have" != "${1:-}" ]; then
+		say "FILTER_BAD the set lan holds '$(echo $have)', not '$(echo ${1:-})'"
+		return 1
+	fi
+	say FILTER_OK
+}
+
+listeners() {
+	netstat -ltn 2>/dev/null | awk '$1 ~ /^tcp/ && $4 ~ /:22$/ {print $4}'
+}
+
+# live dropbear processes (a zombie waiting for its parent to reap it is not running)
+dropbear_pids() {
+	local p
+	for p in $(pidof dropbear 2>/dev/null); do
+		[ "$(cut -d' ' -f3 /proc/$p/stat 2>/dev/null)" = Z ] || echo $p
+	done
+}
+
+hostnet() {
+	if [ "$HOST_NET" = lease ]; then
+		[ -s $B/share/wlan0-in.lease.list ] || die "CONF_BAD HOST_NET=lease without share/wlan0-in.lease.list"
+		return 0
+	fi
+	set -- $(cidr "$HOST_NET") || die "CONF_BAD HOST_NET '$HOST_NET'"
+	[ $# = 2 ] || die "CONF_BAD HOST_NET '$HOST_NET'"
+	HN=$1 HB=$2
+	overlap "$HN" "$HB" "$(ip4 $USB_NET)" $USB_BITS && die "REFUSED HOST_NET $HOST_NET overlaps the USB link $USB_NET/$USB_BITS"
+	return 0
+}
+
+cmd_filter() {
+	[ -x $NFT ] || die "FILTER_BAD no $NFT"
+	$NFT -f $B/share/wlan0-in.nft || die "FILTER_BAD nft -f failed (rc $?)"
+	filter_check || exit 1
+}
+
+cmd_up() {
+	[ $# -ge 1 ] || die "REFUSED usage: oqvr-ssh up GW [SRC ...]"
+	gw=$1
+	shift
+	g=$(ip4 "$gw") || die "REFUSED gateway '$gw' is not an IPv4 address"
+	hostnet
+	[ $# = 0 ] || [ "$HOST_NET" = lease ] || die "REFUSED extra sources need a HOST_NET=lease bundle"
+	srcs=
+	for src in "$@"; do
+		set -- $(cidr "$src") || die "REFUSED source '$src' is not A.B.C.D/N with N 8..32"
+		[ $# = 2 ] || die "REFUSED source '$src' is not A.B.C.D/N with N 8..32"
+		[ $(( $1 & $(mask "$2") )) -eq "$1" ] || die "REFUSED source '$src' has host bits set (not a subnet)"
+		private "$1" "$2" || die "REFUSED source '$src' is not inside 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16"
+		overlap "$1" "$2" "$(ip4 $USB_NET)" $USB_BITS && die "REFUSED source '$src' overlaps the USB link $USB_NET/$USB_BITS"
+		srcs="$srcs $1/$2"
+	done
+	filter_check || die "REFUSED no SSH without the wlan0 filter"
+	addrs=$(ip -4 addr show dev wlan0 2>/dev/null | awk '$1 == "inet" {print $2}')
+	[ "$(echo "$addrs" | grep -c .)" = 1 ] || die "REFUSED wlan0 has $(echo "$addrs" | grep -c .) IPv4 addresses (want 1)"
+	set -- $(cidr "$addrs") || die "REFUSED wlan0 address '$addrs'"
+	[ $# = 2 ] || die "REFUSED wlan0 address '$addrs'"
+	a=$1 n=$2
+	addr=${addrs%/*}
+	overlap "$a" "$n" "$(ip4 $USB_NET)" $USB_BITS && die "REFUSED wlan0 $addrs overlaps the USB link"
+	[ $(( g & $(mask "$n") )) -eq $(( a & $(mask "$n") )) ] || die "REFUSED gateway $gw is not on wlan0's subnet $addrs"
+	[ "$g" -ne "$a" ] || die "REFUSED gateway $gw is wlan0's own address"
+	[ -z "$(dropbear_pids)" ] || die "REFUSED dropbear already runs (pid $(dropbear_pids | tr '\n' ' ')); oqvr-ssh down first"
+	[ -s $K/host_ed25519 ] && [ -s $K/authorized_keys ] || die "REFUSED keys missing in $K"
+	if [ "$HOST_NET" = lease ]; then
+		[ -z "$(set_elements "$($NFT -s list table $TABLE)")" ] || die "REFUSED the set lan is not empty, oqvr-ssh down first"
+		# The leased subnet (wlan0's own: on-link, no route) and the extra sources into the filter's set, a subnet
+		# inside another one left out; the filter then checked with exactly those.
+		m=$(( a & $(mask "$n") ))
+		all="$m/$n$srcs"
+		els=
+		for x in $all; do
+			xi=${x%/*} xn=${x#*/} keep=yes
+			for y in $all; do
+				[ "$y" = "$x" ] && continue
+				yi=${y%/*} yn=${y#*/}
+				# x inside y, and not the same subnet (a duplicate keeps its first copy only)
+				if inside "$xi" "$xn" "$yi" "$yn"; then
+					if [ "$xn" -ne "$yn" ] || [ "$xi" -ne "$yi" ]; then keep=no; fi
+				fi
+			done
+			e="$(quad "$xi")/$xn"
+			[ $keep = yes ] && ! echo "$els" | grep -qx "$e" && els="$els
+$e"
+		done
+		els=$(echo "$els" | grep . | sort)
+		list=$(echo $els | sed 's/ /, /g')
+		$NFT add element $TABLE lan "{ $list }" || { $NFT flush set $TABLE lan; die "FILTER_BAD nft add element lan { $list } failed (emptied)"; }
+		filter_check "$els" || { $NFT flush set $TABLE lan; die "FILTER_BAD the set lan is not { $list } alone (emptied)"; }
+		echo "$els" > $LAN
+		lan="$(quad "$m")/$n"
+		route="onlink (lease $lan)"
+		: > $ROUTES
+		for src in $srcs; do
+			si=${src%/*} sn=${src#*/}
+			inside "$si" "$sn" "$a" "$n" && continue   # on wlan0's own subnet: no route
+			dst="$(quad "$si")/$sn"
+			if ! ip route replace "$dst" via "$gw" dev wlan0; then
+				cmd_down >/dev/null
+				die "ROUTE_BAD ip route replace $dst via $gw dev wlan0 failed (set emptied, routes removed)"
+			fi
+			echo "$dst" >> $ROUTES
+			route="$route, $dst via $gw"
+		done
+		route="$route; set { $list }"
+	else
+		route=onlink
+		if ! overlap "$HN" "$HB" "$a" "$n"; then
+			ip route replace "$HOST_NET" via "$gw" dev wlan0 || die "ROUTE_BAD ip route replace $HOST_NET via $gw failed"
+			route="$HOST_NET via $gw"
+		fi
+	fi
+	mkdir -p /root/.ssh && chmod 700 /root/.ssh && cp $K/authorized_keys /root/.ssh/authorized_keys &&
+		chmod 600 /root/.ssh/authorized_keys || die "KEYS_BAD authorized_keys not installed"
+	chmod 700 $K && chmod 600 $K/host_ed25519 || die "KEYS_BAD host key mode"
+	# Password logins only for root's own SHA-512 crypt hash (set by the user); a locked or empty field: keys only.
+	pw=-s auth=key
+	awk -F: '$1 == "root" { r = ($2 ~ /^\$6\$/) } END { exit !r }' /etc/shadow 2>/dev/null && pw= auth=key+password
+	rm -f $PIDF
+	$DB -r $K/host_ed25519 -p "$addr:22" -l wlan0 -P $PIDF $pw -j -k -T 3 -K 15 -I 900 </dev/null >>$LOG 2>&1 ||
+		die "START_BAD dropbear rc $? ($(tail -n 1 $LOG))"
+	i=0
+	while [ $i -lt 10 ] && [ -z "$(listeners)" ]; do sleep 1; i=$((i + 1)); done
+	l=$(listeners)
+	if [ "$l" != "$addr:22" ]; then
+		say "LISTEN_BAD :22 listeners '$(echo $l)' (want $addr:22 only); stopping dropbear"
+		cmd_down >/dev/null
+		exit 1
+	fi
+	say "UP addr=$addr gw=$gw route=$route pid=$(cat $PIDF 2>/dev/null) listen=$l auth=$auth"
+}
+
+cmd_status() {
+	rc=0
+	if [ "$HOST_NET" = lease ]; then
+		els=$(cat $LAN 2>/dev/null)
+		filter_check "$els" || rc=1
+		say "SET lan { $(echo $els | sed 's/ /, /g') } routes: $(cat $ROUTES 2>/dev/null | tr '\n' ' ')"
+	else
+		filter_check || rc=1
+	fi
+	say "PIDS dropbear=$(dropbear_pids | tr '\n' ,) pidfile=$(cat $PIDF 2>/dev/null)"
+	say "LISTEN $(listeners | tr '\n' ' ')"
+	say "ROUTE $(ip -4 route 2>/dev/null | grep "^$HOST_NET " | tr '\n' ' ')"
+	say "DROPS $($NFT list table $TABLE 2>/dev/null | grep -o 'counter packets [0-9]* bytes [0-9]*' | tr '\n' ' ')"
+	return $rc
+}
+
+cmd_down() {
+	p=$(dropbear_pids)
+	[ -n "$p" ] && kill -TERM $p 2>/dev/null
+	i=0
+	while [ $i -lt 5 ] && [ -n "$(dropbear_pids)" ]; do sleep 1; i=$((i + 1)); done
+	gone=yes
+	[ -n "$(dropbear_pids)" ] && gone=no
+	if [ "$HOST_NET" = lease ]; then
+		$NFT flush set $TABLE lan 2>/dev/null
+		for dst in $(cat $ROUTES 2>/dev/null); do
+			ip route del "$dst" dev wlan0 2>/dev/null
+		done
+		rm -f $ROUTES $LAN
+	else
+		[ -n "$HOST_NET" ] && ip route del "$HOST_NET" dev wlan0 2>/dev/null
+	fi
+	rm -f /root/.ssh/authorized_keys $PIDF $K/host_ed25519 $K/authorized_keys $K/SHA256SUMS
+	rmdir /root/.ssh $K 2>/dev/null
+	say "DOWN dropbear_gone=$gone listen=$(listeners | tr '\n' ' ') keys=$(ls $K 2>/dev/null | tr '\n' ' ')"
+	[ $gone = yes ]
+}
+
+klog() {
+	echo "oqvr-ssh: $*"
+	echo "oqvr-ssh: $*" > /dev/kmsg 2>/dev/null
+}
+
+faults() {
+	dmesg | grep -c 'Unhandled context fault'
+}
+
+cmd_return_bg() {
+	sleep 3
+	klog "return: start (cable-out Wi-Fi teardown, then the warm return)"
+	f0=$(faults)
+	cmd_down | while read -r l; do klog "$l"; done
+	for p in wpa_supplicant udhcpc; do
+		pids=$(pidof $p)
+		[ -n "$pids" ] && kill -TERM $pids
+	done
+	i=0
+	while [ $i -lt 5 ] && [ -n "$(pidof wpa_supplicant udhcpc)" ]; do sleep 1; i=$((i + 1)); done
+	klog "return: wpa_supplicant/udhcpc left: '$(pidof wpa_supplicant udhcpc)'"
+	ip link set wlan0 down 2>/dev/null
+	klog "return: wlan0 $(cat /sys/class/net/wlan0/operstate 2>/dev/null || echo gone)"
+	t0=$(cut -d' ' -f1 /proc/uptime)
+	if rmmod ath11k_pci; then
+		klog "return: rmmod ath11k_pci ok (uptime $t0 -> $(cut -d' ' -f1 /proc/uptime))"
+		if rmmod pci_pwrctrl_pwrseq; then klog "return: rmmod pci_pwrctrl_pwrseq ok"; else klog "return: rmmod pci_pwrctrl_pwrseq FAILED rc $?"; fi
+	else
+		klog "return: rmmod ath11k_pci FAILED rc $?: pci_pwrctrl_pwrseq left loaded (never unloaded first)"
+	fi
+	f1=$(faults)
+	sleep 10
+	f2=$(faults)
+	v=ok
+	[ $((f1 - f0)) -le 1 ] && [ "$f2" -eq "$f1" ] || v=CHECK
+	klog "return: context faults before=$f0 after=$f1 +10s=$f2 ($v)"
+	klog "return: battery $(cat /sys/class/power_supply/battery/capacity 2>/dev/null)% temp $(cat /sys/class/power_supply/battery/temp 2>/dev/null)"
+	klog "return: requesting the warm return (/tmp/oqvr/boot-return)"
+	touch /tmp/oqvr/boot-return
+}
+
+cmd_return() {
+	[ -e /tmp/oqvr/boot-deadman ] || die "REFUSED not the mainline init (no /tmp/oqvr/boot-deadman): no return request possible"
+	[ -e /tmp/oqvr/boot-return ] && die "REFUSED a return is already requested"
+	setsid sh $B/bin/oqvr-ssh return-bg </dev/null >$B/return.log 2>&1 &
+	say "RETURN_STARTED log=$B/return.log (the link drops in ~3 s; outcome: pstore in Android, or this log over USB)"
+}
+
+case ${1:-} in
+filter) cmd_filter ;;
+return) cmd_return ;;
+return-bg) cmd_return_bg ;;
+up) shift; cmd_up "$@" ;;
+status) cmd_status ;;
+down) cmd_down ;;
+*) die "REFUSED usage: oqvr-ssh filter|up GW [SRC ...]|status|down|return" ;;
+esac
