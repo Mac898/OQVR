@@ -372,6 +372,34 @@ final class Fdt {
         return null;
     }
 
+    // The device tree's fixed reserved-memory regions for launch.sh's comparison with the running Android's: a header
+    // line, then `r BASE SIZE NAME` (hex, no prefix) for each /reserved-memory child with a reg, unless its status
+    // says disabled. The cells must be 2 and 2 (as the launch nodes are checked).
+    String reservedList() throws IOException {
+        Node rm = node("/reserved-memory");
+        if (rm == null) {
+            throw new IOException("no /reserved-memory");
+        }
+        StringBuilder s = new StringBuilder("oqvr-reserved 1\n");
+        for (Node k : rm.kids) {
+            Prop st = k.prop("status");
+            if (st != null) {
+                String v = new String(st.value, ASCII).replace("\0", "");
+                if (!v.equals("okay") && !v.equals("ok")) {
+                    continue;
+                }
+            }
+            if (!k.name.matches("[A-Za-z0-9,._+@-]{1,64}")) {
+                throw new IOException("unexpected reserved-memory node name");
+            }
+            for (long[] r : regPairs(k)) {
+                s.append("r ").append(Long.toHexString(r[0])).append(' ').append(Long.toHexString(r[1] - r[0]))
+                        .append(' ').append(k.name).append('\n');
+            }
+        }
+        return s.toString();
+    }
+
     // A reg property read as (2 address, 2 size) cell tuples: {start, end} pairs, end exclusive; empty if absent.
     private static List<long[]> regPairs(Node n) {
         List<long[]> out = new ArrayList<long[]>();

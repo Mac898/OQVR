@@ -16,8 +16,11 @@
 #   file ASSET OFF            each boot file's offset in the APK (its length and sha256 come from entries.txt)
 #   wifi_off 1|0              turn Android Wi-Fi off before the launch (the app's option)
 # and, before `jump`, the files it made from them: boot.dtb (the APK's DTB with the secure ranges reserved),
-# user.gz (the user's settings, a gzip'd cpio padded to the slot entries.txt names) and manifest.json (the
-# userdata handoff's manifest), each listed in the plan as `made NAME LEN SHA256`.
+# user.gz (the user's settings, a gzip'd cpio padded to the slot entries.txt names), manifest.json (the
+# userdata handoff's manifest) and, if the user's firmware and calibration go along, user-files.cpio (the loader's
+# extra file), each listed in the plan as `made NAME LEN SHA256`. Before `check` it writes reserved.txt: the APK's
+# device tree's fixed reserved-memory regions, which check and prepare compare with the running Android's (a
+# difference is a warning, never a stop).
 #
 # Every line it prints for the app: `OQVR_LAUNCH ok|warn|stop|info STEP TEXT`, `OQVR_FACT KEY VALUE`,
 # `OQVR_IONSEC START-END`, and last `OQVR_LAUNCH_END RC`. A stop ends the verb with RC 1 before anything is armed;
@@ -40,6 +43,8 @@ WIN_LO=90000000              # the loader's window (Image, metadata, initramfs, 
 WIN_HI=93400000
 DTB_MAX=2093056              # the loader's DTB limit with the handoff: 2 MiB - 4 KiB
 MANIFEST_MAX=65536
+EXTRA_MAX=67108864           # the loader's limit for its extra file (the user's files)
+RM=/sys/firmware/devicetree/base/reserved-memory
 
 R=
 if [ -n "${OQVR_TEST_ROOT:-}" ]; then
@@ -182,6 +187,60 @@ check_platform() {
 	fact wifi "$(wifi_state)"
 }
 
+# The fixed reserved-memory regions of the running Android's device tree (a reg, status okay) against the launch
+# device tree's (<work>/reserved.txt, `r BASE SIZE NAME`, made by the app from the APK's boot.dtb): a region Android
+# reserves that the launch device tree's regions do not cover means this Android build differs from the tested one,
+# and Linux would use that memory as RAM. Reads only; a warning, never a stop.
+check_resmem() {
+	ref=$WORK/reserved.txt
+	if [ ! -f "$ref" ] || [ "$(head -n 1 "$ref")" != "oqvr-reserved 1" ]; then
+		say warn resmem "no list of the launch device tree's reserved regions: not compared"
+		return 0
+	fi
+	d=$R$RM
+	cells=$(od -An -v -tx1 "$d/#address-cells" "$d/#size-cells" 2>/dev/null | tr -d ' \n')
+	if [ "$cells" != 0000000200000002 ]; then
+		say warn resmem "Android's reserved-memory node is missing or not 2+2 cells: not compared"
+		return 0
+	fi
+	live=$(for n in "$d"/*; do
+		[ -f "$n/reg" ] || continue
+		st=
+		[ -f "$n/status" ] && st=$(tr -d '\0' < "$n/status")
+		case $st in '' | okay | ok) ;; *) continue ;; esac
+		echo "live ${n##*/} $(od -An -v -tx1 "$n/reg" | tr -s ' \n' '  ')"
+	done)
+	set -- $( { grep '^r ' "$ref"; echo "$live"; } | awk '
+	function hex(s,   i, c, v) { v = 0; s = tolower(s)
+		for (i = 1; i <= length(s); i++) { c = index("0123456789abcdef", substr(s, i, 1)); if (!c) return -1; v = v * 16 + c - 1 }
+		return v }
+	function short(s) { sub(/^0+/, "", s); return s == "" ? "0" : s }
+	$1 == "r" && NF == 4 { no++; ob[no] = hex($2); oe[no] = hex($2) + hex($3); next }
+	$1 == "live" { nb = NF - 2
+		if (nb % 16) { odd++; next }
+		for (k = 0; k < nb; k += 16) { a = ""; s = ""
+			for (j = 0; j < 8; j++) { a = a $(3 + k + j); s = s $(11 + k + j) }
+			nl++; ln[nl] = $2; la[nl] = a; ls[nl] = s; lb[nl] = hex(a); le[nl] = hex(a) + hex(s) } }
+	END { miss = 0; out = ""
+		for (i = 1; i <= nl; i++) { if (le[i] <= lb[i]) continue
+			cur = lb[i]; moved = 1
+			while (cur < le[i] && moved) { moved = 0
+				for (k = 1; k <= no; k++) if (ob[k] <= cur && oe[k] > cur) { cur = oe[k]; moved = 1 } }
+			if (cur < le[i]) { miss++; if (miss <= 4) out = out " " ln[i] "=0x" short(la[i]) "+0x" short(ls[i]) } }
+		print nl + 0, no + 0, miss + odd, out }')
+	total=${1:-0} ours=${2:-0} miss=${3:-0}
+	shift 3 2>/dev/null
+	fact resmem "android $total, launch dtb $ours, not covered $miss $*"
+	if [ "$ours" = 0 ]; then
+		say warn resmem "the launch device tree's list is empty: not compared"
+	elif [ "$miss" = 0 ]; then
+		say ok resmem "Android's $total fixed reserved regions all lie in the launch device tree's reserved memory"
+	else
+		say warn resmem "this Android build reserves memory the launch device tree does not ($miss: $*): it differs from the tested build, and Linux would use that memory as RAM"
+	fi
+	return 0
+}
+
 checks() {
 	check_root
 	check_android
@@ -301,7 +360,7 @@ display_off() {
 	return 1
 }
 
-STAGED="qkx-Image qkx-initramfs qkx-initramfs.base qkx-boot.dtb qkx-manifest.json qkx.ko qkx_marker.ko ion_secmap.ko qkx-params.tmp qkx-user.tmp"
+STAGED="qkx-Image qkx-initramfs qkx-initramfs.base qkx-boot.dtb qkx-manifest.json qkx.ko qkx_marker.ko ion_secmap.ko qkx-params.tmp qkx-user.tmp qkx-user.cpio"
 undo() {
 	# writes: drops the qkx wake lock; removes the staged files
 	echo qkx > "$R/sys/power/wake_unlock" 2>/dev/null
@@ -318,6 +377,7 @@ v_check() {
 	read_plan
 	checks
 	read_entries
+	check_resmem
 	say ok check "ready to launch"
 }
 
@@ -325,6 +385,7 @@ v_prepare() {
 	read_plan
 	checks
 	read_entries
+	check_resmem
 	wifi_off
 	quiesce
 	CHANGED=1
@@ -357,7 +418,8 @@ loader_params() {
 	for w in $PARAMS; do
 		case $w in
 		execute=1) have_exec=1 ;;
-		image=* | initrd=* | dtb=* | handoff=* | apk=* | apk_*=* | key_selftest=* | raw_read_ok=* | test_* | \
+		image=* | initrd=* | dtb=* | handoff=* | apk=* | apk_*=* | extra=* | extra_*=* | key_selftest=* | \
+		raw_read_ok=* | test_* | \
 		preflight_only=* | warm_reset_test=* | watchdog_control=* | post_shutdown_probe=* | bypass_resolve_only=*)
 			nogo params "loader-params.txt sets $w" ;;
 		esac
@@ -392,6 +454,26 @@ v_jump() {
 		nogo stage "initramfs: write failed"
 	rm -f "$TT/qkx-user.tmp" "$TT/qkx-initramfs.base"
 	[ "$(size_of "$TT/qkx-initramfs")" = $((base + USER_SLOT)) ] || nogo stage "initramfs: wrong length"
+	# The user's files (this headset's firmware and calibration), if the app made them: the loader's extra file,
+	# mapped beside the APK; the manifest must name it with this size and sha256.
+	EXTRA=
+	set -- $(made user-files.cpio)
+	if [ -n "${1:-}" ]; then
+		awk -v n="$1" -v m="$EXTRA_MAX" 'BEGIN { exit !(n + 0 > 0 && n + 0 <= m + 0) }' ||
+			nogo stage "user-files.cpio is not 1 byte to 64 MiB"
+		stage_made user-files.cpio qkx-user.cpio
+		set -- $(stat -c '%i %s' "$TT/qkx-user.cpio" 2>/dev/null)
+		XINO=${1:-} XSIZE=${2:-}
+		[ -n "$XINO" ] && [ -n "$XSIZE" ] || nogo stage "qkx-user.cpio: stat failed"
+		awk -v i="$XINO" 'BEGIN { exit !(i + 0 < 536870912) }' || nogo stage "qkx-user.cpio: inode $XINO too large for the handoff"
+		XSHA=$(sha_of "$TT/qkx-user.cpio")
+		tr -d '\n' < "$TT/qkx-manifest.json" | grep -q "\"name\": \"qkx-user.cpio\", *\"size\": $XSIZE, *\"sha256\": \"$XSHA\"" ||
+			nogo stage "the manifest does not name the user's files with their size and sha256"
+		EXTRA="extra=$T/qkx-user.cpio extra_ino=$XINO extra_size=$XSIZE"
+		say ok files "the user's files staged ($XSIZE bytes)"
+	else
+		say info files "no user's files: Linux uses what its image carries"
+	fi
 	# The loader and the APK's files once more, right before the load.
 	for a in kernel.img:qkx-Image quest_kexec.ko:qkx.ko marker_read.ko:qkx_marker.ko; do
 		set -- $(entry "oqvr/boot/${a%%:*}")
@@ -408,7 +490,7 @@ v_jump() {
 	rmmod marker_read > /dev/null 2>&1
 	# writes: the loader; with execute=1 it does not return when the jump happens
 	insmod "$TT/qkx.ko" image=$T/qkx-Image initrd=$T/qkx-initramfs dtb=$T/qkx-boot.dtb $PARAMS handoff=1 \
-		apk_package=$PKG apk="$APK" apk_ino="$INO" apk_size="$SIZE" apk_manifest=$T/qkx-manifest.json
+		apk_package=$PKG apk="$APK" apk_ino="$INO" apk_size="$SIZE" apk_manifest=$T/qkx-manifest.json $EXTRA
 	rc=$?
 	dmesg 2>/dev/null | grep quest_kexec | tail -n 5 | sed 's/^/OQVR_FACT loader /'
 	rmmod quest_kexec > /dev/null 2>&1

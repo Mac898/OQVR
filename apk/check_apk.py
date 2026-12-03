@@ -11,12 +11,14 @@ Checks (exit 1 on the first failure):
   - each entry's bytes read at its offset in the file have the sha256 of the entry as unzipped
   - each --expect NAME=FILE: the entry exists, is stored and has FILE's sha256
   - an APK signing block sits right before the central directory
-  - assets/oqvr/bin/{launch,after,collect}.sh are stored; with boot files, assets/oqvr/boot/ holds exactly the boot files and
-    entries.txt, all stored, and entries.txt names every boot file, the script and each assets/qkx/ image with its
-    true length and sha256; loader-params.txt is one line with execute=1
+  - assets/oqvr/bin/{launch,after,collect,userfiles,wifinets}.sh are stored; with boot files, assets/oqvr/boot/ holds
+    exactly the boot files and entries.txt, all stored, and entries.txt names every boot file, the scripts, each
+    assets/qkx/ image and the firmware list (if any) with its true length and sha256; loader-params.txt is one line
+    with execute=1
 Writes entries.json (every entry: name, method, offset, length, sha256) and the handoff manifest (format
-qkx-apk-manifest version 1: the APK's size and sha256, the signer, and each assets/qkx/ image with its offset, length
-and sha256), the form the headset's userdata handoff and its start-up script read.
+qkx-apk-manifest version 1: the APK's size and sha256, the signer, each assets/qkx/ image (role payload) and the
+firmware list assets/oqvr/firmware.txt (role asset) with offset, length and sha256), the form the headset's userdata
+handoff and its start-up script read.
 """
 import argparse
 import hashlib
@@ -66,7 +68,8 @@ def eocd(f, size):
     return n, cd_size, cd_off
 
 
-SCRIPTS = ("launch.sh", "after.sh", "collect.sh")
+SCRIPTS = ("launch.sh", "after.sh", "collect.sh", "userfiles.sh", "wifinets.sh")
+FW_LIST = "assets/oqvr/firmware.txt"
 BOOT_FILES = ("kernel.img", "initramfs.img", "boot.dtb", "quest_kexec.ko", "marker_read.ko", "ion_secmap.ko",
               "loader-params.txt")
 
@@ -104,7 +107,7 @@ def check_launch_assets(z, by_name):
                 fail(f"entries.txt: bad line {l!r}")
             listed[w[1]] = (int(w[2]), w[3])
     want = {"assets/oqvr/boot/" + f for f in BOOT_FILES} | {"assets/oqvr/bin/" + s for s in SCRIPTS} | \
-        {n for n in by_name if n.startswith("assets/qkx/")}
+        {n for n in by_name if n.startswith("assets/qkx/") or n == FW_LIST}
     if {"assets/" + n for n in listed} != want:
         fail(f"entries.txt lists {sorted(listed)}, the APK has {sorted(want)}")
     for n, (length, sha) in listed.items():
@@ -184,10 +187,10 @@ def main():
             fail("assets/oqvr/versions.json is not a versions list")
         check_launch_assets(z, {r["name"]: r for r in rows})
     apk_sha = sha256_file(a.apk)
-    payloads = [{"name": r["name"], "role": "payload",
+    payloads = [{"name": r["name"], "role": "payload" if r["name"].startswith("assets/qkx/") else "asset",
                  "fs_type": "squashfs" if r["name"].endswith(".sqfs") else "raw",
                  "offset": r["offset"], "length": r["length"], "sha256": r["sha256"]}
-                for r in rows if r["name"].startswith("assets/qkx/")]
+                for r in rows if r["name"].startswith("assets/qkx/") or (r["name"] == FW_LIST and r["offset"])]
     manifest = {"format": "qkx-apk-manifest", "version": 1, "package": a.package, "versionCode": a.version_code,
                 "versionName": a.version_name, "signer_cert_sha256": a.signer.strip().lower(), "block_size": ALIGN,
                 "apks": [{"name": "base.apk", "size": size, "sha256": apk_sha, "entries": payloads}]}
@@ -199,7 +202,8 @@ def main():
         with open(a.manifest, "w") as f:
             json.dump(manifest, f, indent=1)
             f.write("\n")
-    print(f"check_apk: ok {len(rows)} entries, {len(payloads)} image(s), {size} bytes, versions rows "
+    images = sum(1 for p in payloads if p["role"] == "payload")
+    print(f"check_apk: ok {len(rows)} entries, {images} image(s), {size} bytes, versions rows "
           f"{len(v['approved'])}")
 
 

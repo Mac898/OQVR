@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // The userdata handoff's manifest (format qkx-apk-manifest, version 1), made on the headset from the installed APK:
-// its size and sha256, the signer, and each assets/qkx/ image with its offset, length and sha256. The loader copies
-// it verbatim into the handoff's metadata region and oqvr-bringup reads the image entry from there. The text is
+// its size and sha256, the signer, each assets/qkx/ image and the firmware list (assets/oqvr/firmware.txt, if the
+// build has one) with offset, length and sha256, and the loader's extra file (the user's files) if the launch carries
+// one. The loader copies it verbatim into the handoff's metadata region and oqvr-bringup reads the image, the firmware
+// list and the extra file's sha256 from there. The text is
 // laid out exactly as apk/check_apk.py writes it on the build host (json.dump, indent 1), so the two can be compared
 // byte for byte.
 package org.openquestvr.userspace;
@@ -26,8 +28,28 @@ final class LaunchManifest {
     private LaunchManifest() {
     }
 
+    // One more file the loader maps beside the APK (its extra file): an `apks` element after base.apk with no entries.
+    static final class Extra {
+        final String name;
+        final long size;
+        final String sha256;
+
+        Extra(String name, long size, String sha256) {
+            this.name = name;
+            this.size = size;
+            this.sha256 = sha256;
+        }
+    }
+
     static String json(String pkg, long versionCode, String versionName, String signerSha256, long apkSize,
             String apkSha256, List<Entry> payloads) {
+        return json(pkg, versionCode, versionName, signerSha256, apkSize, apkSha256, payloads,
+                new java.util.ArrayList<Extra>());
+    }
+
+    // An entry under assets/qkx/ is a payload (a root image); any other listed entry (the firmware list) an asset.
+    static String json(String pkg, long versionCode, String versionName, String signerSha256, long apkSize,
+            String apkSha256, List<Entry> payloads, List<Extra> extras) {
         StringBuilder s = new StringBuilder();
         s.append("{\n \"format\": \"qkx-apk-manifest\",\n \"version\": 1,\n");
         s.append(" \"package\": ").append(str(pkg)).append(",\n");
@@ -44,7 +66,8 @@ final class LaunchManifest {
             s.append(i == 0 ? "\n" : ",\n");
             s.append("    {\n");
             s.append("     \"name\": ").append(str(e.name)).append(",\n");
-            s.append("     \"role\": \"payload\",\n");
+            s.append("     \"role\": ").append(str(e.name.startsWith("assets/qkx/") ? "payload" : "asset"))
+                    .append(",\n");
             s.append("     \"fs_type\": ").append(str(e.name.endsWith(".sqfs") ? "squashfs" : "raw")).append(",\n");
             s.append("     \"offset\": ").append(e.offset).append(",\n");
             s.append("     \"length\": ").append(e.length).append(",\n");
@@ -52,7 +75,14 @@ final class LaunchManifest {
             s.append("    }");
         }
         s.append(payloads.isEmpty() ? "]\n" : "\n   ]\n");
-        s.append("  }\n ]\n}\n");
+        s.append("  }");
+        for (Extra x : extras) {
+            s.append(",\n  {\n   \"name\": ").append(str(x.name)).append(",\n");
+            s.append("   \"size\": ").append(x.size).append(",\n");
+            s.append("   \"sha256\": ").append(str(x.sha256)).append(",\n");
+            s.append("   \"entries\": []\n  }");
+        }
+        s.append("\n ]\n}\n");
         return s.toString();
     }
 

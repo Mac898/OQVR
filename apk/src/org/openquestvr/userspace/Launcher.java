@@ -99,8 +99,13 @@ final class Launcher {
         return e;
     }
 
-    // The launch, from a background thread. Returns only when nothing was launched.
-    void launch(File userDir, boolean lobby, boolean wifiOff) {
+    static final String FW_LIST = "oqvr/firmware.txt";
+    // The loader's extra file as the handoff names it (the basename of the path launch.sh stages it at).
+    static final String EXTRA_NAME = "qkx-user.cpio";
+
+    // The launch, from a background thread. Returns only when nothing was launched. usbShell: the Linux side's USB
+    // debug shell (usb_shell in the settings); carryFiles: this headset's firmware and calibration go to Linux.
+    void launch(File userDir, boolean lobby, boolean wifiOff, boolean usbShell, boolean carryFiles) {
         File work = new File(ctx.getFilesDir(), "launch");
         boolean prepared = false;
         try {
@@ -110,6 +115,7 @@ final class Launcher {
                 return;
             }
             writeSmall(new File(userDir, "client"), lobby ? "lobby\n" : "none\n");
+            writeSmall(new File(userDir, "usb_shell"), usbShell ? "on\n" : "off\n");
             Entries ent = entries();
             if (!work.isDirectory() && !work.mkdirs()) {
                 throw new IOException("cannot make the work directory");
@@ -119,6 +125,12 @@ final class Launcher {
             }
             byte[] user = UserBundle.build(userDir, ent.slot);
             writeBytes(new File(work, "user.gz"), user);
+            // The fixed reserved-memory regions of the APK's device tree, for launch.sh's comparison with Android's.
+            byte[] dtb0 = readAll(ctx.getAssets().open(DTB), 4 << 20);
+            if (!sha256(dtb0).equals(ent.sha.get(DTB))) {
+                throw new IOException("the APK's boot.dtb differs from entries.txt");
+            }
+            writeSmall(new File(work, "reserved.txt"), Fdt.parse(dtb0).reservedList());
             StringBuilder plan = new StringBuilder();
             plan.append("apk ").append(ctx.getApplicationInfo().sourceDir).append('\n');
             long[] eo = offset(ENTRIES, -1);
@@ -140,6 +152,10 @@ final class Launcher {
                 out.say("launch: stopped by a check; nothing was changed");
                 return;
             }
+            UserFiles.Result files = carryFiles ? userFiles(work) : null;
+            if (!carryFiles) {
+                out.say("launch: this headset's firmware and calibration stay on Android (option off)");
+            }
             out.say("launch: preparing");
             prefs.edit().putBoolean(PREF_PENDING, true).putBoolean(PREF_WIFI_WAS_ON, false).commit();
             prepared = true;
@@ -154,11 +170,7 @@ final class Launcher {
             }
 
             // The device tree: the APK's, checked, with the secure ranges reserved.
-            byte[] dtbIn = readAll(ctx.getAssets().open(DTB), 4 << 20);
-            if (!sha256(dtbIn).equals(ent.sha.get(DTB))) {
-                throw new IOException("the APK's boot.dtb differs from entries.txt");
-            }
-            Fdt fdt = Fdt.parse(dtbIn);
+            Fdt fdt = Fdt.parse(dtb0);
             fdt.checkLaunchNodes(ent.len.get(INITRAMFS)[0] + ent.slot);
             Fdt.Joined joined = fdt.joinBlocks(Fdt.mergeRanges(ionsec));
             out.say("launch: " + joined.line());
@@ -169,26 +181,42 @@ final class Launcher {
             writeBytes(new File(work, "boot.dtb"), dtb);
             out.say("launch: " + ionsec.size() + " secure ranges reserved as " + blocks.size() + " blocks");
 
-            // The handoff's manifest: this APK and its root image.
+            // The handoff's manifest: this APK, its root image and firmware list (in APK order), and the user's files.
             List<LaunchManifest.Entry> payloads = new ArrayList<LaunchManifest.Entry>();
+            int images = 0;
             for (String a : ent.len.keySet()) {
-                if (a.startsWith("qkx/")) {
+                if (a.startsWith("qkx/") || a.equals(FW_LIST)) {
                     long len = ent.len.get(a)[0];
                     payloads.add(new LaunchManifest.Entry("assets/" + a, offset(a, len)[0], len, ent.sha.get(a)));
+                    images += a.startsWith("qkx/") ? 1 : 0;
                 }
             }
-            if (payloads.size() != 1) {
-                throw new IOException("the APK carries " + payloads.size() + " root images, not one");
+            if (images != 1) {
+                throw new IOException("the APK carries " + images + " root images, not one");
+            }
+            java.util.Collections.sort(payloads, new java.util.Comparator<LaunchManifest.Entry>() {
+                @Override
+                public int compare(LaunchManifest.Entry x, LaunchManifest.Entry y) {
+                    return x.offset < y.offset ? -1 : x.offset > y.offset ? 1 : 0;
+                }
+            });
+            List<LaunchManifest.Extra> extras = new ArrayList<LaunchManifest.Extra>();
+            if (files != null) {
+                extras.add(new LaunchManifest.Extra(EXTRA_NAME, files.size, files.sha256));
             }
             PackageInfo pi = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(),
                     PackageManager.GET_SIGNATURES);
             String manifest = LaunchManifest.json(ctx.getPackageName(), pi.versionCode, pi.versionName,
                     sha256(pi.signatures[0].toByteArray()), Long.parseLong(fact("apk_size")), fact("apk_sha256"),
-                    payloads);
+                    payloads, extras);
             writeBytes(new File(work, "manifest.json"), manifest.getBytes("UTF-8"));
 
             StringBuilder made = new StringBuilder();
             made.append("wifi_was_on ").append(wifiWasOn ? 1 : 0).append('\n');
+            if (files != null) {
+                made.append("made ").append(UserFiles.NAME).append(' ').append(files.size).append(' ')
+                        .append(files.sha256).append('\n');
+            }
             for (String n : new String[] {"boot.dtb", "manifest.json", "user.gz"}) {
                 File f = new File(work, n);
                 made.append("made ").append(n).append(' ').append(f.length()).append(' ')
@@ -208,9 +236,49 @@ final class Launcher {
                 cleanup(true);
             }
         } finally {
-            for (String n : new String[] {"user.gz", "boot.dtb", "manifest.json"}) {
+            for (String n : new String[] {"user.gz", "boot.dtb", "manifest.json", "reserved.txt", UserFiles.NAME}) {
                 new File(work, n).delete();
             }
+        }
+    }
+
+    // This headset's firmware and calibration: userfiles.sh (root) copies them into files/collect, then they are
+    // packed for the loader's extra file. Anything wrong here is a warning: the launch goes on without them (Linux
+    // then uses what its image carries and says what is missing). Returns null when nothing is carried.
+    private UserFiles.Result userFiles(File work) {
+        File collect = new File(ctx.getFilesDir(), "collect");
+        try {
+            script("collect.sh");
+            String o = AfterReturn.Root.capture(script("userfiles.sh"), "copy " + collect.getAbsolutePath() + " "
+                    + android.os.Process.myUid(), 1 << 16);
+            int skipped = 0;
+            for (String l : o.split("\n")) {
+                if (l.startsWith("OQVR_USERFILES copied ")) {
+                    String[] w = l.split(" ");
+                    out.say("files: copied " + w[2] + " firmware and " + (Integer.parseInt(w[3])
+                            + Integer.parseInt(w[4])) + " calibration files (" + (Long.parseLong(w[5]) >> 10)
+                            + " KiB)");
+                } else if (l.startsWith("OQVR_USERFILES skip ") && skipped++ < 8) {
+                    out.say("WARNING files: left out " + l.substring(20));
+                } else if (l.startsWith("OQVR_USERFILES stop ") || l.startsWith("OQVR_USERFILES warn ")) {
+                    out.say("WARNING files: " + l.substring(20));
+                }
+            }
+            if (!o.contains("OQVR_USERFILES_END 0")) {
+                out.say("WARNING files: the copy did not finish; Linux starts without this headset's own files");
+                return null;
+            }
+            UserFiles.Result r = UserFiles.build(collect, new File(work, UserFiles.NAME));
+            if (r == null) {
+                out.say("WARNING files: none collected; Linux starts without this headset's own files");
+            } else {
+                out.say("files: " + r.files + " files packed for Linux (" + (r.size >> 10) + " KiB)");
+            }
+            return r;
+        } catch (Exception e) {
+            out.say("WARNING files: not carried (" + e.getMessage() + "); Linux starts without them");
+            new File(work, UserFiles.NAME).delete();
+            return null;
         }
     }
 

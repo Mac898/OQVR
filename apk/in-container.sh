@@ -34,7 +34,8 @@ mkdir -p "$W/classes" "$W/dex" "$W/assets/oqvr" "$W/test"
 P=/recipe/src/org/openquestvr/userspace
 javac -nowarn -encoding UTF-8 -d "$W/test" "$P/Sha512Crypt.java" "$P/RootPassword.java" "$P/Fdt.java" \
 	"$P/UserBundle.java" "$P/SshSettings.java" "$P/WifiCredential.java" "$P/LaunchManifest.java" \
-	"$P/Redact.java" "$P/Report.java" "$P/Collect.java" $(find /recipe/test -name '*.java' | sort)
+	"$P/Redact.java" "$P/Report.java" "$P/Collect.java" "$P/UserFiles.java" "$P/WifiSaved.java" \
+	$(find /recipe/test -name '*.java' | sort)
 java -Djava.io.tmpdir="$W" -cp "$W/test" org.openquestvr.userspace.Sha512CryptTest
 java -Djava.io.tmpdir="$W" -cp "$W/test" org.openquestvr.userspace.LaunchPartsTest
 java -Djava.io.tmpdir="$W" -cp "$W/test" org.openquestvr.userspace.ReportTest
@@ -54,7 +55,7 @@ find "$W/classes" -exec touch -h -d @0 {} +
 # each script against it before it runs one.
 cp "${VERSIONS_IN:-/recipe/versions.json}" "$W/assets/oqvr/versions.json"
 mkdir -p "$W/assets/oqvr/bin"
-for s in launch.sh after.sh collect.sh; do cp "/recipe/$s" "$W/assets/oqvr/bin/$s"; done
+for s in launch.sh after.sh collect.sh userfiles.sh wifinets.sh; do cp "/recipe/$s" "$W/assets/oqvr/bin/$s"; done
 [ -f /in/firmware.txt ] && cp /in/firmware.txt "$W/assets/oqvr/firmware.txt"
 if [ -f /in/rootfs.sqfs ]; then
 	mkdir -p "$W/assets/qkx"
@@ -67,7 +68,8 @@ if [ -d /in/boot ]; then
 	{
 		echo "oqvr-boot-entries 1"
 		echo "user_slot ${USER_SLOT:-32768}"
-		(cd "$W/assets" && find oqvr/boot oqvr/bin qkx -type f 2>/dev/null | LC_ALL=C sort | while read -r f; do
+		(cd "$W/assets" && find oqvr/boot oqvr/bin oqvr/firmware.txt qkx -type f 2>/dev/null | LC_ALL=C sort |
+			while read -r f; do
 			echo "file $f $(stat -c %s "$f") $(sha256sum "$f" | cut -d' ' -f1)"
 		done)
 	} > "$W/entries.txt"

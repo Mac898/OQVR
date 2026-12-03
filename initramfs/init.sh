@@ -47,6 +47,10 @@
 #     the read-only root image, Wi-Fi and SSH (oqvr-bringup's header has the stages and their checks);
 #   - the USB shell is open unless oqvr_boot_console= is on the command line: then it asks for root's password (the
 #     image's root is locked; oqvr-bringup installs the hash the user set);
+#   - the user's USB shell switch: /etc/oqvr/user/usb_shell reading `off` (the launcher app's setting) means no telnet
+#     shell on the USB link on a boot that runs on its own (the gadget and its address stay, nothing listens); any
+#     other value or no file: the shell as above. A host-driven boot always has it. The way back to Android (the power
+#     key, the return request, the monitor, the watchdog) and the logs (pstore) never depend on it;
 #   - the power key's soft sleep (oqvr-sleepkey: oqvr-sleepd and its hook oqvr-sleep, in this archive): started by the
 #     init only when the headset runs on its own and the command line has oqvr_sleep_mode= with `on` (off by default;
 #     the words: below); a host-driven boot leaves it to the host;
@@ -491,6 +495,8 @@ led_stage() { echo "$1" 2>/dev/null > "$R/tmp/oqvr/led-state"; }
 svc_up() {
 	sv_t=
 	sv_s=
+	# The user turned the USB shell off: an SSH server alone is the ready state.
+	[ -e "$R/tmp/oqvr/usb-shell-off" ] && sv_t=1
 	for sv_p in "$R"/proc/[0-9]*/stat; do
 		sv_l=
 		read -r sv_l 2>/dev/null < "$sv_p" || continue
@@ -2050,6 +2056,13 @@ echo $! > "$R/tmp/monitor.pid"
 if [ -n "$dm_set" ]; then MODE=host; else MODE=autonomous; fi
 echo "$MODE" > "$R/tmp/oqvr/boot-mode"
 stage init ok "mode=$MODE release=$(uname -r)"
+# The user's USB shell switch (autonomous boots only; the settings arrive with the initramfs, in /etc/oqvr/user).
+USB_SHELL=on
+if [ "$MODE" = autonomous ]; then
+	us=
+	read -r us 2>/dev/null < "$R/etc/oqvr/user/usb_shell"
+	[ "$us" = off ] && USB_SHELL=off
+fi
 
 g=$R/config/usb_gadget/qkx
 mkdir -p "$g/strings/0x409" "$g/configs/c.1/strings/0x409" "$g/functions/ecm.usb0"
@@ -2139,9 +2152,14 @@ for arg in $(cat "$R/proc/cmdline" 2>/dev/null); do
 	case $arg in oqvr_boot_console=*) CONSOLE=/bin/login; [ "$arg" = oqvr_boot_console=login ] || log "unknown $arg: login" ;; esac
 done
 set +f
-log "USB console: $CONSOLE"
-(while :; do telnetd -F -l $CONSOLE -b 10.42.0.2:23; log "telnetd exited ($?); restarting"; sleep 1; done) &
-echo $! > "$R/tmp/telnet.pid"
+if [ "$USB_SHELL" = off ]; then
+	: > "$R/tmp/oqvr/usb-shell-off"
+	stage usbshell off "the user's setting (/etc/oqvr/user/usb_shell): no telnet shell on the USB link"
+else
+	log "USB console: $CONSOLE"
+	(while :; do telnetd -F -l $CONSOLE -b 10.42.0.2:23; log "telnetd exited ($?); restarting"; sleep 1; done) &
+	echo $! > "$R/tmp/telnet.pid"
+fi
 fi
 
 # Autonomous mode: the bring-up (oqvr-bringup, the generated plan in /etc/oqvr) in the background, once the USB shell is up
@@ -2230,7 +2248,9 @@ done
 led_stage green-hb
 stage usb configured
 uptime_s
-if [ "$DEADMAN" -eq 0 ]; then
+if [ "$USB_SHELL" = off ]; then
+	log "ready: USB link up, no shell (the user's setting)"
+elif [ "$DEADMAN" -eq 0 ]; then
 	log "ready: telnet 10.42.0.2 (dead-man off)"
 else
 	log "ready: telnet 10.42.0.2 (dead-man: reset ${DEADMAN}s after the last tools/dev heartbeat)"

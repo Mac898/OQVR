@@ -84,7 +84,9 @@ python3 -I "$HERE/check_apk.py" "$OUT/open-quest-vr.apk" --package org.openquest
 	--signer "$(cat "$OUT/signer-cert.sha256")" --version-code "${VERSION_CODE:-1}" \
 	--version-name "${VERSION_NAME:-0.0.0-dev}" ${ROOTFS:+--expect assets/qkx/rootfs.sqfs="$ROOTFS"} \
 	--expect assets/oqvr/bin/launch.sh="$HERE/launch.sh" --expect assets/oqvr/bin/after.sh="$HERE/after.sh" \
-	--expect assets/oqvr/bin/collect.sh="$HERE/collect.sh" ${FIRMWARE:+--expect assets/oqvr/firmware.txt="$FIRMWARE"} "$@" \
+	--expect assets/oqvr/bin/collect.sh="$HERE/collect.sh" --expect assets/oqvr/bin/userfiles.sh="$HERE/userfiles.sh" \
+	--expect assets/oqvr/bin/wifinets.sh="$HERE/wifinets.sh" \
+	${FIRMWARE:+--expect assets/oqvr/firmware.txt="$FIRMWARE"} "$@" \
 	--entries "$OUT/entries.json" --manifest "$OUT/handoff-manifest.json"
 (cd "$OUT" && sha256sum open-quest-vr.apk > open-quest-vr.apk.sha256 && cat open-quest-vr.apk.sha256)
 ls -l "$OUT/open-quest-vr.apk" | awk '{print "build.sh: " $5 " bytes"}'

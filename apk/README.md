@@ -25,7 +25,11 @@ release that still packages `dx` and the platform jar.
 
 - **Options** (kept in the app's private storage): start the lobby after Linux boots (**on** by default), turn Android
   Wi-Fi off before the launch (on), turn it back on after the return if the launch turned it off (on), make a report
-  after the return (on), and do the clean-up and report when Android starts (on; off: when the app next opens).
+  after the return (on), do the clean-up and report when Android starts (on; off: when the app next opens), give Linux
+  this headset's own firmware and calibration (on; see "This headset's firmware and calibration for Linux"), and the
+  **USB debug shell on Linux** (on: the developer default; Linux's root telnet shell on the USB cable's network link,
+  as before; off: `usb_shell` reads `off` in the settings and Linux starts no shell on that link. The way back to
+  Android, the power key, the device monitor and the logs never depend on it).
 - **Root password for Linux.** The root images have root locked, so Linux takes the password set here: the SSH
   server and the USB console (with `oqvr_boot_console=login` on the command line) accept it for `root`. An empty field
   makes 12 random digits (`SecureRandom`), shown once in a dialog with a Copy button that screenshots and casting do
@@ -39,6 +43,12 @@ release that still packages `dx` and the platform jar.
   PBKDF2-HMAC-SHA1 over the network name, as `wpa_passphrase` makes it, checked against IEEE 802.11i's test vectors at
   every build) in a `wpa_supplicant.conf` network block, mode 0600, in `files/oqvr-user/`. Linux deletes its RAM copy
   once `wpa_supplicant` has read it. Without one, Linux starts without Wi-Fi (no radio is powered).
+  **Use one of Android's saved networks**: `wifinets.sh list` (root, through `su`) reads Android's own Wi-Fi store
+  (`/data/misc/apexdata/com.android.wifi/WifiConfigStore.xml`, or `/data/misc/wifi/` on older builds) and prints the
+  saved networks' names and kinds only; you pick one in a list, then `wifinets.sh psk N` prints that one network's
+  saved passphrase, which goes straight into the same derived key as a typed one and is never shown, logged or put
+  in a report. WPA2 personal networks only (WPA3/SAE, open and enterprise networks are listed but cannot be picked;
+  a passphrase Android keeps encrypted cannot be read: type it). The script only reads.
 - **Optics file**: "Load optics file" takes a calibration file (schema `oqvr-optics-1`) through Android's document
   picker; "Use the image's optics" drops it, and the image's default applies.
 - **SSH for Linux**: "Load public key" takes an OpenSSH public key file (`ssh-ed25519` lines only, the one key type
@@ -60,6 +70,9 @@ release that still packages `dx` and the platform jar.
   `/sdcard/Android/data/org.openquestvr.userspace/files/` (take it off with `adb pull` or a file manager), "Delete
   reports" deletes them all. See "The report".
 - **Check firmware and calibration**: the scan of `collect.sh` (see "The firmware and calibration scan").
+- **Reserved memory**: `launch.sh check` and `prepare` compare the running Android's fixed reserved-memory regions
+  with the launch device tree's and warn (never stop) when this Android reserves memory Linux would use as RAM: a sign
+  that the Android build differs from the tested one.
 - **Live status**: one line per check, with the time.
 - **Android version check**: the build fingerprint, the kernel release (`uname -r`) and the sha256 of `/proc/version`
   against `assets/oqvr/versions.json`, the list of pre-approved versions. A version that is not on the list gets this
@@ -78,15 +91,19 @@ The app does what needs no root itself and runs the rest through Magisk's `su` a
 (Android's `mksh`), in three calls; every line it prints shows in the status area.
 
 1. **The settings.** `client` (`lobby` or `none`), `optics.json`, `root_hash`, `wpa_supplicant.conf`,
-   `authorized_keys`, `host_ed25519` and `ssh_from` from
+   `authorized_keys`, `host_ed25519`, `ssh_from` and `usb_shell` (`on` or `off`) from
    `files/oqvr-user/` go into a small cpio archive (newc, gzip; `/etc/oqvr/user` 0700, each file 0600, owner root),
    padded with zeros to the slot. The kernel unpacks it after the initramfs, so the files exist only in Linux's RAM.
-   The app also writes the plan: where each boot file sits in the installed APK.
+   The app also writes the plan (where each boot file sits in the installed APK) and `reserved.txt`, the fixed
+   reserved-memory regions of the APK's device tree.
 2. **`launch.sh check`** (changes nothing). Stops on: not root; Android not fully started; a pending userdata
    checkpoint; battery below 40 % or above 42.0 C, or unreadable; the loader's window 0x90000000-0x93400000 not plain
    System RAM in `/proc/iomem`; the installed APK not one plain `base.apk` on f2fs (split, incremental, another path
    than the app's own, an inode of 2^29 or more). Warns on: the file-encryption keyring property unlike the tested
-   build; the two devices the loader bypasses missing. Reports the APK's size, inode and sha256.
+   build; the two devices the loader bypasses missing; a fixed reserved-memory region of the running Android that
+   the launch device tree's reserved memory does not cover (read from `/sys/firmware/devicetree/base/reserved-memory`;
+   the regions are named). Reports the APK's size, inode and sha256.
+   Then, with the firmware option on, `userfiles.sh copy` (see "This headset's firmware and calibration for Linux").
 3. **`launch.sh prepare`**: the checks again; Android Wi-Fi off (if the option is on; up to 10 s, else a warning);
    the display power domain on (the wake key once if it is off; stop if it stays off); the syncboss link idle
    (interrupts 615 and 617 still over a second, else stop); `stop vendor.catty-1-0` with nothing holding ttyHS14
@@ -97,14 +114,18 @@ The app does what needs no root itself and runs the rest through Magisk's `su` a
 4. **In the app**: the APK's `boot.dtb` (checked against `entries.txt`, with the handoff's reservations and the
    initrd range checked) gets `/reserved-memory/qkx-ionsec`, the ranges merged into 2 MiB blocks, no-map (`Fdt.java`:
    the same bytes as `fdtput` makes); the handoff's manifest is written (`LaunchManifest.java`: the same text as
-   `check_apk.py` writes for this APK).
+   `check_apk.py` writes for this APK, plus the user's files as a second file when they go along); the user's files
+   are packed (`UserFiles.java`).
 5. **`launch.sh jump`**: the checks again; the loader's parameters from `assets/oqvr/boot/loader-params.txt`
    (refused if they set the file paths, the handoff, a test or dry-run mode, or lack `execute=1`); the three app-made
    files checked against the plan's sha256 and staged; the manifest must name this APK's size and sha256; the
-   initramfs = the APK's + the settings slot, of exactly that length; the staged kernel and modules checked once more;
+   initramfs = the APK's + the settings slot, of exactly that length; the user's files, if any, staged as
+   `/data/local/tmp/qkx-user.cpio` (at most 64 MiB; the manifest must name them with their size and sha256; an
+   inode below 2^29); the staged kernel and modules checked once more;
    `sync`; the display off (the VR power manager's automation off, the sleep key; stop if it does not sleep); the
    previous retained log cleared (`qkx_marker.ko clear=1`); then `insmod quest_kexec.ko` with the files, the
-   parameters and the handoff's (`handoff=1 apk_package= apk= apk_ino= apk_size= apk_manifest=`). When the jump
+   parameters and the handoff's (`handoff=1 apk_package= apk= apk_ino= apk_size= apk_manifest=`, and with the
+   user's files `extra=/data/local/tmp/qkx-user.cpio extra_ino= extra_size=`). When the jump
    happens, nothing returns. When the loader returns, nothing was launched: the script removes the staged files,
    drops the wake lock, wakes the display and turns Wi-Fi back on.
 
@@ -158,14 +179,32 @@ the modem partition as Android mounts it), its size and sha256; for each per-uni
 contents. Never read: `/persist/secnvm/`, `/persist/certificates/`, any block device. The app compares the firmware
 with the list of files the APK's image carries (`assets/oqvr/firmware.txt`, made at build time from the image;
 `FIRMWARE=` in `build.sh`) and warns, naming what is affected, when a file differs or is missing; it never stops a
-launch. The scan runs on the button and in every report. Copying the files into a bundle for an image without
-firmware needs a way to hand that bundle to Linux, which the loader does not have yet.
+launch. The scan runs on the button and in every report.
+
+## This headset's firmware and calibration for Linux
+
+With the option on (the default), each launch runs `assets/oqvr/bin/userfiles.sh copy` through `su`: it runs
+`collect.sh scan` and copies the firmware files that scan found (only from under `/vendor`, each checked against the
+scan's sha256 after the copy) and the per-unit calibration files (at most 1 MiB each, plus at most 32 files of
+`/persist/calibration/online/`) into the app's own `files/collect/` (built as `collect.new`, then renamed; given to the
+app's uid, 0700/0600, labelled like the app's files directory). At most 64 MiB in all; a file over a limit is left
+out and named. Never `/persist/secnvm/`, `/persist/certificates/` or a block device, never a file's contents in the
+output. The app packs `files/collect/` as one plain newc cpio (`UserFiles.java`: `firmware/NAME` and `persist/PATH`
+members only, sorted, root, 0700/0600, no links or devices) and the launch hands it to the loader as its extra file
+`/data/local/tmp/qkx-user.cpio`. The loader maps it beside the APK (the same checks as the APK: same file-encryption
+key, f2fs, not inline, its inode and size), and Linux's bring-up (stage `files`, see `docs/initramfs.md`) checks its
+sha256 against the handoff manifest and every member's name and type before it unpacks it into RAM, then uses a
+firmware file only if the APK's `assets/oqvr/firmware.txt` lists that file with that sha256 (it goes to `/lib/firmware`
+in Linux's RAM root; the image's own copy, if it has one, is found first), and puts the calibration in
+`/tmp/oqvr/persist`. Anything else is left out and named in the stage line. Nothing on Linux writes storage. The
+copies stay in the app's storage (refreshed at each launch) until the app is uninstalled; option off: nothing is
+copied and Linux uses what its image carries.
 
 ## Uninstalling
 
 "Remove staged files" first (it removes the root-owned files in `/data/local/tmp`, which `adb` cannot), then
 `adb uninstall org.openquestvr.userspace`: Android deletes the app, its private storage (the settings, the host key,
-the status log, the reports) and its folder under `/sdcard/Android/data/`. Nothing else is left by the app: runtime
+the copies of the firmware and calibration, the status log, the reports) and its folder under `/sdcard/Android/data/`. Nothing else is left by the app: runtime
 changes (stopped services, the wake lock) end at the next Android start, and Android Wi-Fi is back on after the
 return when the option is on. The root grant is kept in Magisk's own list, which Magisk manages.
 
@@ -197,14 +236,16 @@ would mean the release checklist ran on it); `VERSIONS=file` builds with another
   them from the installed APK at their offsets). No zip64 (the APK stays below 4 GiB). `aapt` unpacks `.gz` assets,
   so the initramfs is carried as `initramfs.img`.
 - `assets/oqvr/boot/entries.txt` (with boot files): `oqvr-boot-entries 1`, `user_slot N`, then `file ASSET LENGTH
-  SHA256` for every boot file, the three root scripts (`launch.sh`, `after.sh`, `collect.sh`) and the root image.
+  SHA256` for every boot file, the five root scripts (`launch.sh`, `after.sh`, `collect.sh`, `userfiles.sh`,
+  `wifinets.sh`), the firmware list (if the build has one) and the root image.
   The app checks each script against it before it runs one.
 - Signed with APK Signature Scheme v2 only (no v1, no v3), checked with `apksigner verify`.
 - `check_apk.py` then re-reads every entry from the file's raw bytes at its offset and compares the sha256 with the
   unzipped entry, and checks the alignment, the signing block, the versions list and `entries.txt` against the real
   entries (and that `loader-params.txt` is one line with `execute=1`). It writes `entries.json` (every
   entry with its offset, length, sha256) and `handoff-manifest.json`: the APK's size and sha256, the signer, and the
-  root image's offset, length and sha256, the form the headset's userdata handoff and `oqvr-bringup` read.
+  root image's and the firmware list's offset, length and sha256, the form the headset's userdata handoff and
+  `oqvr-bringup` read.
 
 ## Signing keys
 

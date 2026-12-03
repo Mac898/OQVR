@@ -30,6 +30,16 @@
 #            the image's. Then the user's defaults: a file of USER_DEFAULTS missing from /etc/oqvr/user is copied
 #            there from the image's opt/oqvr/user-default/ (the client choice and the optics file; a Wi-Fi credential
 #            or an SSH key never has a default).
+#   files    (auto) the headset's own firmware and calibration that the launcher app collected on Android and the
+#            loader carried as the handoff's extra file (USER_FILES, a newc cpio; the handoff's qkx-apk<N>): its
+#            sha256 against the manifest, every name and type checked before anything is unpacked (firmware/NAME and
+#            persist/PATH, regular files and directories only), unpacked into RAM. Each firmware file is used only if
+#            the APK's list of the firmware the image was tested with (FW_LIST, its sha256 from the manifest) has
+#            NAME with that sha256: it goes to /lib/firmware/NAME in the RAM root, where the kernel's firmware search
+#            looks after firmware_class.path (the image's own copy, if it has one, comes first). Anything else is
+#            left out and named. The per-unit calibration goes to /tmp/oqvr/persist (RAM; the stage-2 programs see
+#            it through the /tmp bind). No extra file: SKIP. Nothing is written to storage; a failure here stops
+#            nothing else (a group whose firmware is missing fails on its own).
 #   rootpw   (auto) the root password: /etc/oqvr/user/root_hash, a SHA-512 crypt hash the user's app made, becomes
 #            root's entry in this RAM root's /etc/shadow, which the SSH server and the USB console's login read.
 #            No file: SKIP; anything but such a hash: FAIL. Either way root stays locked (the archive's `*`).
@@ -68,6 +78,12 @@ HANDOFF_WAIT=660
 ASSOC_WAIT=30
 CTRLCAL_WAIT=60
 ENTRY=assets/qkx/rootfs.sqfs
+# The user's files: the loader's extra file, its size limit (the loader's), the APK's firmware list, the archive's
+# member limit.
+USER_FILES=qkx-user.cpio
+USER_FILES_MAX=67108864
+USER_FILES_MEMBERS=512
+FW_LIST=assets/oqvr/firmware.txt
 # The user's files that may come from the image's defaults when /etc/oqvr/user lacks them (never a credential or a key).
 USER_DEFAULTS="client optics.json"
 # At most this many extra SSH source subnets (/etc/oqvr/user/ssh_from), and its size limit in bytes.
@@ -275,11 +291,13 @@ needs() {
 }
 
 # --- the root image ----------------------------------------------------------------------------------------------
-# The handoff manifest's entry ENTRY: ENT_OFF, ENT_LEN, ENT_SHA (one JSON object per line once braces split it).
+# The handoff manifest's entry NAME of type FS_TYPE (default: ENTRY, squashfs): ENT_OFF, ENT_LEN, ENT_SHA (one JSON
+# object per line once braces split it).
 manifest_entry() {
 	ENT_OFF= ENT_LEN= ENT_SHA=
 	e=$(tr -d '\r\n' < "$R/sys/kernel/quest2_handoff/manifest" 2>/dev/null | tr '{}' '\n\n' |
-		grep "\"name\"[[:space:]]*:[[:space:]]*\"$ENTRY\"" | grep "\"fs_type\"[[:space:]]*:[[:space:]]*\"squashfs\"")
+		grep "\"name\"[[:space:]]*:[[:space:]]*\"${1:-$ENTRY}\"" |
+		grep "\"fs_type\"[[:space:]]*:[[:space:]]*\"${2:-squashfs}\"")
 	[ "$(echo "$e" | grep -c .)" = 1 ] || return 1
 	ENT_OFF=$(echo "$e" | sed -n 's/.*"offset"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
 	ENT_LEN=$(echo "$e" | sed -n 's/.*"length"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
@@ -337,6 +355,114 @@ root_image() {
 	[ -e "$R/lib/modules/$REL" ] || ln -s "$S2/lib/modules/$REL" "$R/lib/modules/$REL"
 	[ -d "$R/tmp/oqvr/ssh" ] || cp -a "$S2/opt/oqvr/ssh" "$R/tmp/oqvr/ssh" 2>/dev/null
 	stage root ok "image ${ENT_SHA%"${ENT_SHA#????????????}"} read-only"
+}
+
+# The handoff manifest's file NAME (an `apks` element: the loader's extra file): F_SIZE, F_SHA.
+manifest_file() {
+	F_SIZE= F_SHA=
+	e=$(tr -d '\r\n' < "$R/sys/kernel/quest2_handoff/manifest" 2>/dev/null | tr '{}' '\n\n' |
+		grep "\"name\"[[:space:]]*:[[:space:]]*\"$1\"" | grep '"entries"')
+	[ "$(echo "$e" | grep -c .)" = 1 ] || return 1
+	F_SIZE=$(echo "$e" | sed -n 's/.*"size"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+	F_SHA=$(echo "$e" | sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p')
+	[ -n "$F_SIZE" ] && [ "$F_SIZE" -gt 0 ] && [ -n "$F_SHA" ]
+}
+
+# The dm device (dm-N) whose dm name is $1, if it reads read-only.
+dm_of() {
+	DM=
+	for d in "$R"/sys/block/dm-*; do
+		[ "$(cat "$d/dm/name" 2>/dev/null)" = "$1" ] && DM=${d##*/}
+	done
+	[ -n "$DM" ] && [ "$(cat "$R/sys/block/$DM/ro" 2>/dev/null)" = 1 ]
+}
+
+# The user's files (the stage `files` in the header). Works in UF (RAM), removed at the end whatever happens.
+user_files() {
+	ho=$R/sys/kernel/quest2_handoff
+	idx=$(sed -n "s/^file \([0-9]\) name $USER_FILES ino .*/\1/p" "$ho/status" 2>/dev/null | head -n 1)
+	[ -n "$idx" ] || { stage files SKIP "no user files in this launch (none collected)"; return 0; }
+	grep -q "^file $idx name $USER_FILES .* device qkx-apk$idx\$" "$ho/status" ||
+		{ stage files FAIL "the handoff did not set up $USER_FILES"; return 1; }
+	dm_of "qkx-apk$idx" || { stage files FAIL "no read-only qkx-apk$idx device"; return 1; }
+	udm=$DM
+	manifest_file "$USER_FILES" || { stage files FAIL "the manifest does not list $USER_FILES once"; return 1; }
+	[ "$F_SIZE" -le "$USER_FILES_MAX" ] || { stage files FAIL "$USER_FILES is over $USER_FILES_MAX bytes"; return 1; }
+	UF=$R/tmp/oqvr/userfiles
+	[ ! -e "$UF" ] || { stage files FAIL "the work directory already exists"; return 1; }
+	( umask 077 && mkdir -p "$UF/in" ) || { stage files FAIL "no work directory"; return 1; }
+	user_files_in "$udm"
+	r=$?
+	uf_clean
+	return $r
+}
+
+# The work directory removed file by file, then its directories, never past its own filesystem (no recursive rm).
+uf_clean() {
+	find "$UF" -xdev -type f -exec rm -f {} \; 2>/dev/null
+	find "$UF" -xdev -depth -type d -exec rmdir {} \; 2>/dev/null
+}
+
+user_files_in() {
+	# writes: the archive copied into RAM once (tmpfs); only that copy is checked and used
+	head -c "$F_SIZE" "$R/dev/$1" > "$UF/a.cpio" || { stage files FAIL "read failed"; return 1; }
+	got=$(sha256sum "$UF/a.cpio")
+	[ "${got%% *}" = "$F_SHA" ] || { stage files FAIL "$USER_FILES sha256 differs from the manifest"; return 1; }
+	l=$(cpio -tv < "$UF/a.cpio" 2>/dev/null) || { stage files FAIL "$USER_FILES is not a cpio archive"; return 1; }
+	[ "$(echo "$l" | grep -c .)" -le "$USER_FILES_MEMBERS" ] ||
+		{ stage files FAIL "more than $USER_FILES_MEMBERS members"; return 1; }
+	# `cpio -tv`: MODE UID/GID SIZE DATE TIME NAME, six fields (a name with a blank has more: refused)
+	bad=$(echo "$l" | awk '{ t = substr($1, 1, 1); n = $NF
+		if (t != "-" && t != "d") { print "type " t " " n; exit }
+		if (NF != 6) { print "name " n; exit }
+		if (n !~ /^(firmware|persist)(\/[A-Za-z0-9._-]+)*$/ || n ~ /(^|\/)\.\.?(\/|$)/) { print "name " n; exit } }')
+	[ -z "$bad" ] || { stage files FAIL "refused: $(printf '%s' "$bad" | cut -c 1-80)"; return 1; }
+	# writes: the checked archive unpacked into RAM
+	(cd "$UF/in" && cpio -i -d < "$UF/a.cpio" 2>/dev/null) || { stage files FAIL "unpack failed"; return 1; }
+	rm -f "$UF/a.cpio"
+
+	nfw=0 nok=0 left=
+	if [ -d "$UF/in/firmware" ]; then
+		fwl=
+		if dm_of qkx-apk0 && manifest_entry "$FW_LIST" raw; then
+			tail -c +$((ENT_OFF + 1)) "$R/dev/$DM" 2>/dev/null | head -c "$ENT_LEN" > "$UF/fw.txt"
+			got=$(sha256sum "$UF/fw.txt")
+			[ "${got%% *}" = "$ENT_SHA" ] && [ "$(head -n 1 "$UF/fw.txt")" = "oqvr-firmware 1" ] && fwl=$UF/fw.txt
+		fi
+		for f in $(cd "$UF/in/firmware" && find . -type f | sed 's#^\./##' | sort); do
+			nfw=$((nfw + 1))
+			want=
+			[ -n "$fwl" ] && want=$(awk -v n="$f" '$1 == "fw" && $2 == n { print $3; exit }' "$fwl")
+			got=$(sha256sum "$UF/in/firmware/$f")
+			got=${got%% *}
+			if [ -z "$want" ] || [ "$got" != "$want" ]; then
+				left="$left ${f##*/}"
+				continue
+			fi
+			d=$R/lib/firmware/$f
+			if [ -e "$d" ]; then
+				# The initramfs's own copy (the GPU's): kept as built.
+				nok=$((nok + 1))
+				continue
+			fi
+			# writes: one checked firmware file into the RAM root's /lib/firmware
+			mkdir -p "${d%/*}" && mv "$UF/in/firmware/$f" "$d" && nok=$((nok + 1)) || left="$left ${f##*/}"
+		done
+		[ -n "$fwl" ] || left=" (no firmware list in the APK: none used)$left"
+	fi
+	ncal=0
+	if [ -d "$UF/in/persist" ]; then
+		if [ -e "$R/tmp/oqvr/persist" ]; then
+			left="$left (calibration: /tmp/oqvr/persist already exists)"
+		else
+			# writes: the per-unit calibration into RAM (/tmp/oqvr/persist, root only)
+			mv "$UF/in/persist" "$R/tmp/oqvr/persist" && chmod 700 "$R/tmp/oqvr/persist" &&
+				ncal=$(find "$R/tmp/oqvr/persist" -type f | grep -c .)
+		fi
+	fi
+	d="firmware $nok of $nfw in /lib/firmware, calibration $ncal files in /tmp/oqvr/persist"
+	[ -z "$left" ] || d="$d; left out:$(printf '%s' "$left" | cut -c 1-160)"
+	stage files ok "$d"
 }
 
 # A file of USER_DEFAULTS missing from /etc/oqvr/user, copied there from the image's opt/oqvr/user-default/ (RAM only).
@@ -506,6 +632,7 @@ group ufs
 if [ "$MODE" = auto ]; then
 	if needs root ufs; then root_image; fi
 	[ "$(status_of root)" = ok ] && user_defaults
+	if needs files root; then user_files; fi
 	root_password
 	tree=root
 else

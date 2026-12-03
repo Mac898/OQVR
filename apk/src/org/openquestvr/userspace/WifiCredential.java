@@ -24,7 +24,10 @@ final class WifiCredential {
 
     // null if the pair is usable, else why not.
     static String check(String ssid, String passphrase) {
-        byte[] s = ssid.getBytes(Charset.forName("UTF-8"));
+        return check(ssid.getBytes(Charset.forName("UTF-8")), passphrase);
+    }
+
+    static String check(byte[] s, String passphrase) {
         if (s.length < 1 || s.length > 32) {
             return "the network name must be 1 to 32 bytes";
         }
@@ -38,6 +41,11 @@ final class WifiCredential {
     }
 
     static byte[] psk(String ssid, String passphrase) throws GeneralSecurityException {
+        return psk(ssid.getBytes(Charset.forName("UTF-8")), passphrase);
+    }
+
+    // The salt is the network name's bytes (a name Android saved as hex bytes is taken as those bytes).
+    static byte[] psk(byte[] salt, String passphrase) throws GeneralSecurityException {
         if (passphrase.matches("[0-9a-fA-F]{64}")) {
             byte[] k = new byte[32];
             for (int i = 0; i < 32; i++) {
@@ -45,7 +53,6 @@ final class WifiCredential {
             }
             return k;
         }
-        byte[] salt = ssid.getBytes(Charset.forName("UTF-8"));
         Mac mac = Mac.getInstance("HmacSHA1");
         mac.init(new SecretKeySpec(passphrase.getBytes(Charset.forName("US-ASCII")), "HmacSHA1"));
         byte[] out = new byte[32];
@@ -76,12 +83,20 @@ final class WifiCredential {
     }
 
     static String conf(String ssid, String passphrase) throws GeneralSecurityException {
-        return "network={\n\tssid=" + hex(ssid.getBytes(Charset.forName("UTF-8"))) + "\n\tscan_ssid=1\n"
+        return conf(ssid.getBytes(Charset.forName("UTF-8")), passphrase);
+    }
+
+    static String conf(byte[] ssid, String passphrase) throws GeneralSecurityException {
+        return "network={\n\tssid=" + hex(ssid) + "\n\tscan_ssid=1\n"
                 + "\tkey_mgmt=WPA-PSK\n\tpsk=" + hex(psk(ssid, passphrase)) + "\n}\n";
     }
 
     // Written to a temp file (0600) and renamed over the old one.
     static void store(File dir, String ssid, String passphrase) throws IOException, GeneralSecurityException {
+        store(dir, ssid.getBytes(Charset.forName("UTF-8")), passphrase);
+    }
+
+    static void store(File dir, byte[] ssid, String passphrase) throws IOException, GeneralSecurityException {
         String text = conf(ssid, passphrase);
         if (!dir.isDirectory() && !dir.mkdirs()) {
             throw new IOException("cannot make " + dir.getName());

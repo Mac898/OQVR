@@ -3,7 +3,8 @@
 // The launch's pure parts on the plain JDK: the WPA key derivation against IEEE 802.11i's test vectors, the SSH
 // settings (ed25519 against RFC 8032's vectors, ssh_from, authorized_keys), the user settings archive read back by a
 // small cpio reader, the device tree read and written back unchanged and with the
-// secure-range node added, the range merge, and the manifest text. Run by in-container.sh before the APK is built;
+// secure-range node added, the range merge, the reserved-memory list, the manifest text (also with the firmware list
+// and the loader's extra file), the user's files archive and the parsing of Android's saved Wi-Fi networks. Run by in-container.sh before the APK is built;
 // any failure fails the build.
 package org.openquestvr.userspace;
 
@@ -280,6 +281,8 @@ public final class LaunchPartsTest {
     private static void fdt() throws Exception {
         byte[] in = sampleDtb();
         expect(Arrays.equals(Fdt.parse(in).toBytes(), in), "device tree round trip");
+        expect(Fdt.parse(in).reservedList().equals("oqvr-reserved 1\nr 80000000 600000 a@80000000\n"),
+                "reserved-memory list: " + Fdt.parse(in).reservedList());
         List<String> r = new ArrayList<String>(Arrays.asList(
                 "0x00000001d654e000-0x00000001d6550000", "0x00000001d6400000-0x00000001d64fffff",
                 "0x00000000a0000000-0x00000000a01fffff", "0x00000001db204000-0x00000001db205000"));
@@ -330,6 +333,96 @@ public final class LaunchPartsTest {
         expect(j.equals(want), "manifest text");
     }
 
+    // The firmware list as an asset and the loader's extra file as a second `apks` element (json.dump, indent 1).
+    private static void manifestExtra() {
+        List<LaunchManifest.Entry> e = new ArrayList<LaunchManifest.Entry>();
+        e.add(new LaunchManifest.Entry("assets/oqvr/firmware.txt", 4096, 10, "aa"));
+        e.add(new LaunchManifest.Entry("assets/qkx/rootfs.sqfs", 8192, 100, "ab"));
+        List<LaunchManifest.Extra> x = new ArrayList<LaunchManifest.Extra>();
+        x.add(new LaunchManifest.Extra("qkx-user.cpio", 512, "cc"));
+        String j = LaunchManifest.json("p.q", 3, "v", "CD", 999, "ef", e, x);
+        String want = "{\n \"format\": \"qkx-apk-manifest\",\n \"version\": 1,\n \"package\": \"p.q\",\n"
+                + " \"versionCode\": 3,\n \"versionName\": \"v\",\n \"signer_cert_sha256\": \"cd\",\n"
+                + " \"block_size\": 4096,\n \"apks\": [\n  {\n   \"name\": \"base.apk\",\n   \"size\": 999,\n"
+                + "   \"sha256\": \"ef\",\n   \"entries\": [\n    {\n     \"name\": \"assets/oqvr/firmware.txt\",\n"
+                + "     \"role\": \"asset\",\n     \"fs_type\": \"raw\",\n     \"offset\": 4096,\n"
+                + "     \"length\": 10,\n     \"sha256\": \"aa\"\n    },\n    {\n     \"name\": \"assets/qkx/rootfs.sqfs\",\n"
+                + "     \"role\": \"payload\",\n     \"fs_type\": \"squashfs\",\n     \"offset\": 8192,\n"
+                + "     \"length\": 100,\n     \"sha256\": \"ab\"\n    }\n   ]\n  },\n  {\n   \"name\": \"qkx-user.cpio\",\n"
+                + "   \"size\": 512,\n   \"sha256\": \"cc\",\n   \"entries\": []\n  }\n ]\n}\n";
+        expect(j.equals(want), "manifest text with the firmware list and the extra file");
+    }
+
+    // The user's files: sorted newc members under firmware/ and persist/ only, 0700/0600, uid 0, a 512-byte end;
+    // a bad name, a link or nothing to carry refused or null.
+    private static void userFiles(File tmp) throws Exception {
+        File src = new File(tmp, "collect");
+        for (String d : new String[] {"firmware/qcom", "firmware/ath11k/QCA6390/hw2.0", "persist/calibration"}) {
+            new File(src, d).mkdirs();
+        }
+        write(new File(src, "firmware/qcom/a650_sqe.fw"), "SQE");
+        write(new File(src, "firmware/ath11k/QCA6390/hw2.0/amss.bin"), "AMSS!");
+        write(new File(src, "persist/calibration/imu_calibration.json"), "{}");
+        File out = new File(tmp, "u.cpio");
+        UserFiles.Result r = UserFiles.build(src, out);
+        byte[] b = Files.readAllBytes(out.toPath());
+        expect(r != null && r.files == 3 && r.size == b.length && b.length % 4096 == 0 && b.length >= 8192,
+                "user files: 3 files, 4 KiB multiple of at least 8 KiB");
+        StringBuilder h = new StringBuilder();
+        for (byte x : java.security.MessageDigest.getInstance("SHA-256").digest(b)) {
+            h.append(String.format("%02x", x & 0xff));
+        }
+        expect(r != null && r.sha256.equals(h.toString()), "user files: the sha256 of the bytes written");
+        String text = new String(b, "ISO-8859-1");
+        int a = text.indexOf("firmware/ath11k\0"), q = text.indexOf("firmware/qcom/a650_sqe.fw\0");
+        int p = text.indexOf("persist/calibration/imu_calibration.json\0");
+        expect(a > 0 && q > a && p > q && text.contains("TRAILER!!!\0"), "user files: sorted members, trailer");
+        expect(text.startsWith("070701") && text.substring(14, 22).equals("000041c0"), "user files: dirs 0700");
+        expect(UserFiles.nameOk("firmware/qcom/x.fw") && !UserFiles.nameOk("firmware/../x")
+                && !UserFiles.nameOk("etc/x") && !UserFiles.nameOk("firmware/a b") && !UserFiles.nameOk("firmware"),
+                "user files: name rules");
+        write(new File(src, "persist/bad name"), "x");
+        try {
+            UserFiles.build(src, out);
+            expect(false, "user files: a bad name must be refused");
+        } catch (IOException e) {
+            expect(true, "");
+        }
+        new File(src, "persist/bad name").delete();
+        Files.createSymbolicLink(new File(src, "persist/link").toPath(), new File(src, "firmware/qcom/a650_sqe.fw")
+                .toPath());
+        try {
+            UserFiles.build(src, out);
+            expect(false, "user files: a link must be refused");
+        } catch (IOException e) {
+            expect(true, "");
+        }
+        expect(UserFiles.build(new File(tmp, "empty"), out) == null, "user files: nothing collected -> null");
+    }
+
+    // Android's saved networks: names and kinds only from `list`, the one passphrase from `psk N`, XML escapes,
+    // quoted and hex SSIDs; an unfinished output gives nothing.
+    private static void wifiSaved() throws Exception {
+        String list = "OQVR_WIFI net 1 psk &quot;Home &amp; Co&quot;\nOQVR_WIFI net 2 sae &quot;Six&quot;\n"
+                + "OQVR_WIFI net 3 psk 4142\nOQVR_WIFI net 4 open &quot;Cafe&quot;\nOQVR_WIFI_END 0\n";
+        List<WifiSaved.Net> n = WifiSaved.list(list);
+        expect(n.size() == 4 && n.get(0).label.equals("Home & Co") && n.get(0).usable(), "wifi saved: quoted name");
+        expect(!n.get(1).usable() && n.get(1).kind.equals("sae"), "wifi saved: sae not usable");
+        expect(n.get(2).usable() && n.get(2).label.equals("AB"), "wifi saved: hex name");
+        expect(WifiSaved.list(list.replace("OQVR_WIFI_END 0\n", "")).isEmpty(), "wifi saved: unfinished -> none");
+        String psk = "OQVR_WIFI_PSK 1 &quot;pa&lt;ss&quot;word&quot;\nOQVR_WIFI_END 0\n";
+        expect("pa<ss\"word".equals(WifiSaved.passphrase(psk, 1)), "wifi saved: passphrase unescaped");
+        expect(WifiSaved.passphrase(psk, 2) == null, "wifi saved: another index -> none");
+        String hex = "OQVR_WIFI_PSK 3 " + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" + "\n";
+        expect(WifiSaved.passphrase(hex, 3).length() == 64, "wifi saved: raw key");
+        expect(WifiSaved.passphrase("OQVR_WIFI_PSK 1 &bogus;\n", 1) == null, "wifi saved: bad escape refused");
+        expect(WifiSaved.passphrase(psk + psk, 1) == null, "wifi saved: two lines refused");
+        byte[] ssid = WifiSaved.ssid("&quot;Home &amp; Co&quot;");
+        expect(WifiCredential.conf(ssid, "pa<ss\"word").equals(WifiCredential.conf("Home & Co", "pa<ss\"word")),
+                "wifi saved: same network block as typed");
+        expect(WifiSaved.ssid("&quot;&quot;") == null && WifiSaved.ssid("xyz") == null, "wifi saved: bad names");
+    }
+
     public static void main(String[] args) throws Exception {
         File tmp = Files.createTempDirectory("launchparts").toFile();
         wpa();
@@ -337,6 +430,9 @@ public final class LaunchPartsTest {
         ssh(tmp);
         fdt();
         manifest();
+        manifestExtra();
+        userFiles(tmp);
+        wifiSaved();
         if (failures > 0) {
             System.out.println("LaunchPartsTest: " + failures + " failure(s)");
             System.exit(1);

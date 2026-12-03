@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The open-quest-vr panel: options, the root password, the Wi-Fi network, the optics file and SSH (the user's public
-// key, the headset's host key, extra source subnets) for Linux, a live status
+// The open-quest-vr panel: options (among them the USB debug shell on Linux and carrying this headset's firmware and
+// calibration to Linux), the root password, the Wi-Fi network (typed, or one of Android's saved networks: WifiSaved),
+// the optics file and SSH (the user's public key, the headset's host key, extra source subnets) for Linux, a live status
 // area (also kept in the app's log for the report), the Android version check against the pre-approved list shipped
 // in the APK, the root request through Magisk's su, the Launch (Launcher, with the root script
 // assets/oqvr/bin/launch.sh), the clean-up and report after the return (AfterReturn, BootReceiver), the firmware and
@@ -47,6 +48,7 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 
 import org.json.JSONObject;
@@ -56,6 +58,8 @@ public class MainActivity extends Activity {
     static final String OPT_LOBBY = "lobby_autostart";
     static final String OPT_WIFI_OFF = "wifi_off_before_launch";
     static final String OPT_REPORT = AfterReturn.OPT_REPORT;
+    static final String OPT_USB_SHELL = "usb_debug_shell";
+    static final String OPT_FILES = "carry_firmware_calibration";
 
     private TextView status;
     private ScrollView statusScroll;
@@ -102,6 +106,11 @@ public class MainActivity extends Activity {
                 "Make a report after the return (kept in the app; you download it; nothing is uploaded)", true));
         root.addView(option(prefs, AfterReturn.OPT_AT_BOOT,
                 "Do the clean-up and report when Android starts (off: when this app opens)", true));
+        root.addView(option(prefs, OPT_FILES,
+                "Give Linux this headset's own firmware and calibration (copied from Android at each launch; only "
+                        + "files matching the build's list are used)", true));
+        root.addView(option(prefs, OPT_USB_SHELL,
+                "USB debug shell on Linux (a root shell over the USB cable's network; off: none)", true));
 
         TextView pwTitle = new TextView(this);
         pwTitle.setText("Root password for Linux (SSH and the USB console, user root)");
@@ -158,6 +167,15 @@ public class MainActivity extends Activity {
         });
         wifiRow.addView(wifiForget);
         root.addView(wifiRow);
+        Button wifiPick = new Button(this);
+        wifiPick.setText("Use one of Android's saved networks");
+        wifiPick.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                pickSavedWifi();
+            }
+        });
+        root.addView(wifiPick);
 
         LinearLayout opticsRow = new LinearLayout(this);
         opticsRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -404,11 +422,13 @@ public class MainActivity extends Activity {
         final SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         final boolean lobby = prefs.getBoolean(OPT_LOBBY, true);
         final boolean wifiOff = prefs.getBoolean(OPT_WIFI_OFF, true);
+        final boolean usbShell = prefs.getBoolean(OPT_USB_SHELL, true);
+        final boolean files = prefs.getBoolean(OPT_FILES, true);
         launchButton.setEnabled(false);
         background(new Runnable() {
             @Override
             public void run() {
-                launcher().launch(userDir(), lobby, wifiOff);
+                launcher().launch(userDir(), lobby, wifiOff, usbShell, files);
                 ui.post(new Runnable() {
                     @Override
                     public void run() {
@@ -435,6 +455,80 @@ public class MainActivity extends Activity {
                 try {
                     WifiCredential.store(userDir(), ssid, pass);
                     say("Wi-Fi for Linux: saved");
+                } catch (Exception e) {
+                    say("Wi-Fi for Linux: not saved (" + e.getClass().getSimpleName() + ")");
+                }
+            }
+        });
+    }
+
+    // One of the networks Android has saved: the names come from wifinets.sh (root, Android's own Wi-Fi store); the
+    // user picks one, then only that network's passphrase is read, turned into the key off the UI thread and
+    // dropped. Neither the passphrase nor the network's name goes to the status, the log or a report.
+    private void pickSavedWifi() {
+        background(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    String o = AfterReturn.Root.capture(launcher().script("wifinets.sh"), "list", 1 << 16);
+                    final List<WifiSaved.Net> nets = WifiSaved.list(o);
+                    if (nets.isEmpty()) {
+                        say("Wi-Fi for Linux: no saved networks of Android this app can read (type one above)");
+                        return;
+                    }
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            chooseSavedWifi(nets);
+                        }
+                    });
+                } catch (Exception e) {
+                    say("Wi-Fi for Linux: Android's saved networks not read (" + e.getClass().getSimpleName() + ")");
+                }
+            }
+        });
+    }
+
+    private void chooseSavedWifi(final List<WifiSaved.Net> nets) {
+        String[] labels = new String[nets.size()];
+        for (int i = 0; i < labels.length; i++) {
+            WifiSaved.Net n = nets.get(i);
+            labels[i] = n.label + (n.usable() ? "" : n.kind.equals("psk") || n.kind.equals("unreadable")
+                    ? " (passphrase not readable: type it above)" : " (" + n.kind + ": not supported)");
+        }
+        new AlertDialog.Builder(this).setTitle("Android's saved networks")
+                .setItems(labels, new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface d, int which) {
+                        useSavedWifi(nets.get(which));
+                    }
+                }).setNegativeButton("Cancel", null).show();
+    }
+
+    private void useSavedWifi(final WifiSaved.Net n) {
+        if (!n.usable()) {
+            say("Wi-Fi for Linux: not saved (that network is " + n.kind + "; WPA2 personal networks only)");
+            return;
+        }
+        background(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    String o = AfterReturn.Root.capture(launcher().script("wifinets.sh"), "psk " + n.index, 1 << 16);
+                    String pass = WifiSaved.passphrase(o, n.index);
+                    o = null;
+                    if (pass == null) {
+                        say("Wi-Fi for Linux: that network's passphrase could not be read; type it above");
+                        return;
+                    }
+                    String why = WifiCredential.check(n.ssid, pass);
+                    if (why != null) {
+                        say("Wi-Fi for Linux: not saved: " + why);
+                        return;
+                    }
+                    WifiCredential.store(userDir(), n.ssid, pass);
+                    pass = null;
+                    say("Wi-Fi for Linux: saved (one of Android's saved networks)");
                 } catch (Exception e) {
                     say("Wi-Fi for Linux: not saved (" + e.getClass().getSimpleName() + ")");
                 }
