@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The Launch: the app's half (what needs no root) around the root script assets/oqvr/bin/launch.sh, run through
+// Magisk's su in four steps:
+//   1. the user's settings packed for Linux (UserBundle) and the plan written: where the boot files sit in the
+//      installed APK (their lengths and sha256 are in the APK's own assets/oqvr/boot/entries.txt);
+//   2. `launch.sh check`: root, Android's state, the battery, the loader's memory window, the installed APK;
+//   3. `launch.sh prepare`: the same checks, Android Wi-Fi off, the quiesce, the boot files copied out of the APK,
+//      the secure ION ranges; then here the APK's device tree with those ranges reserved (Fdt) and the userdata
+//      handoff's manifest (LaunchManifest);
+//   4. `launch.sh jump`: those files staged and checked, the display off, the loader. When the jump happens the
+//      process never returns; when it returns, nothing was launched and the script has undone what it could.
+// Every line the script prints goes to the live status area. The app keeps a note that a launch was prepared, so the
+// next time it opens (after the return to Android) it removes the staged files and turns Wi-Fi back on if the
+// launch turned it off.
+package org.openquestvr.userspace;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.res.AssetFileDescriptor;
+
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+final class Launcher {
+    interface Say {
+        void say(String line);
+    }
+
+    static final String ENTRIES = "oqvr/boot/entries.txt";
+    static final String[] BOOT = {"oqvr/boot/kernel.img", "oqvr/boot/initramfs.img", "oqvr/boot/quest_kexec.ko",
+        "oqvr/boot/marker_read.ko", "oqvr/boot/ion_secmap.ko", "oqvr/boot/loader-params.txt"};
+    static final String DTB = "oqvr/boot/boot.dtb";
+    static final String INITRAMFS = "oqvr/boot/initramfs.img";
+    static final String PREF_PENDING = "launch_pending";
+    static final String PREF_WIFI_WAS_ON = "launch_wifi_was_on";
+
+    private final Context ctx;
+    private final Say out;
+    private final SharedPreferences prefs;
+    private final Map<String, String> facts = new HashMap<String, String>();
+    private final List<String> ionsec = new ArrayList<String>();
+
+    Launcher(Context ctx, SharedPreferences prefs, Say out) {
+        this.ctx = ctx;
+        this.prefs = prefs;
+        this.out = out;
+    }
+
+    // Whether this APK carries the boot files at all (a build without them is the app alone).
+    static boolean available(Context ctx) {
+        try {
+            ctx.getAssets().open(ENTRIES).close();
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    static final class Entries {
+        int slot = -1;
+        final Map<String, long[]> len = new HashMap<String, long[]>();
+        final Map<String, String> sha = new HashMap<String, String>();
+    }
+
+    Entries entries() throws IOException {
+        String text = new String(readAll(ctx.getAssets().open(ENTRIES), 1 << 16), "US-ASCII");
+        String[] lines = text.split("\n");
+        if (lines.length == 0 || !lines[0].equals("oqvr-boot-entries 1")) {
+            throw new IOException("entries.txt has an unknown format");
+        }
+        Entries e = new Entries();
+        for (String l : lines) {
+            String[] w = l.trim().split(" +");
+            if (w.length == 2 && w[0].equals("user_slot")) {
+                e.slot = Integer.parseInt(w[1]);
+            } else if (w.length == 4 && w[0].equals("file")) {
+                e.len.put(w[1], new long[] {Long.parseLong(w[2])});
+                e.sha.put(w[1], w[3]);
+            }
+        }
+        if (e.slot <= 0) {
+            throw new IOException("entries.txt names no user slot");
+        }
+        return e;
+    }
+
+    // The launch, from a background thread. Returns only when nothing was launched.
+    void launch(File userDir, boolean lobby, boolean wifiOff) {
+        File work = new File(ctx.getFilesDir(), "launch");
+        boolean prepared = false;
+        try {
+            File script = installScript();
+            if (!RootPassword.isSet(userDir)) {
+                out.say("launch: stopped: no root password is set (set one above first)");
+                return;
+            }
+            writeSmall(new File(userDir, "client"), lobby ? "lobby\n" : "none\n");
+            Entries ent = entries();
+            if (!work.isDirectory() && !work.mkdirs()) {
+                throw new IOException("cannot make the work directory");
+            }
+            for (File f : work.listFiles()) {
+                f.delete();
+            }
+            byte[] user = UserBundle.build(userDir, ent.slot);
+            writeBytes(new File(work, "user.gz"), user);
+            StringBuilder plan = new StringBuilder();
+            plan.append("apk ").append(ctx.getApplicationInfo().sourceDir).append('\n');
+            long[] eo = offset(ENTRIES, -1);
+            plan.append("entries ").append(eo[0]).append(' ').append(eo[1]).append('\n');
+            for (String a : BOOT) {
+                long[] len = ent.len.get(a);
+                if (len == null) {
+                    throw new IOException(a + " is not in entries.txt");
+                }
+                plan.append("file ").append(a).append(' ').append(offset(a, len[0])[0]).append('\n');
+            }
+            plan.append("wifi_off ").append(wifiOff ? 1 : 0).append('\n');
+            writeSmall(new File(work, "plan"), plan.toString());
+
+            out.say("launch: checks (root through Magisk)");
+            if (su(script, "check " + work.getAbsolutePath()) != 0) {
+                out.say("launch: stopped by a check; nothing was changed");
+                return;
+            }
+            out.say("launch: preparing");
+            prefs.edit().putBoolean(PREF_PENDING, true).putBoolean(PREF_WIFI_WAS_ON, false).commit();
+            prepared = true;
+            int rc = su(script, "prepare " + work.getAbsolutePath());
+            boolean wifiWasOn = "1".equals(facts.get("wifi_was_on"));
+            prefs.edit().putBoolean(PREF_WIFI_WAS_ON, wifiWasOn).commit();
+            if (rc != 0) {
+                prefs.edit().putBoolean(PREF_PENDING, false).commit();
+                out.say("launch: stopped while preparing; what could be undone was undone");
+                return;
+            }
+
+            // The device tree: the APK's, checked, with the secure ranges reserved.
+            byte[] dtbIn = readAll(ctx.getAssets().open(DTB), 4 << 20);
+            if (!sha256(dtbIn).equals(ent.sha.get(DTB))) {
+                throw new IOException("the APK's boot.dtb differs from entries.txt");
+            }
+            Fdt fdt = Fdt.parse(dtbIn);
+            fdt.checkLaunchNodes(ent.len.get(INITRAMFS)[0] + ent.slot);
+            List<long[]> blocks = Fdt.mergeRanges(ionsec);
+            fdt.addIonsec(blocks);
+            byte[] dtb = fdt.toBytes();
+            Fdt.parse(dtb).checkLaunchNodes(ent.len.get(INITRAMFS)[0] + ent.slot);
+            writeBytes(new File(work, "boot.dtb"), dtb);
+            out.say("launch: " + ionsec.size() + " secure ranges reserved as " + blocks.size() + " blocks");
+
+            // The handoff's manifest: this APK and its root image.
+            List<LaunchManifest.Entry> payloads = new ArrayList<LaunchManifest.Entry>();
+            for (String a : ent.len.keySet()) {
+                if (a.startsWith("qkx/")) {
+                    long len = ent.len.get(a)[0];
+                    payloads.add(new LaunchManifest.Entry("assets/" + a, offset(a, len)[0], len, ent.sha.get(a)));
+                }
+            }
+            if (payloads.size() != 1) {
+                throw new IOException("the APK carries " + payloads.size() + " root images, not one");
+            }
+            PackageInfo pi = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(),
+                    PackageManager.GET_SIGNATURES);
+            String manifest = LaunchManifest.json(ctx.getPackageName(), pi.versionCode, pi.versionName,
+                    sha256(pi.signatures[0].toByteArray()), Long.parseLong(fact("apk_size")), fact("apk_sha256"),
+                    payloads);
+            writeBytes(new File(work, "manifest.json"), manifest.getBytes("UTF-8"));
+
+            StringBuilder made = new StringBuilder();
+            made.append("wifi_was_on ").append(wifiWasOn ? 1 : 0).append('\n');
+            for (String n : new String[] {"boot.dtb", "manifest.json", "user.gz"}) {
+                File f = new File(work, n);
+                made.append("made ").append(n).append(' ').append(f.length()).append(' ')
+                        .append(sha256(readAll(new java.io.FileInputStream(f), 4 << 20))).append('\n');
+            }
+            appendSmall(new File(work, "plan"), made.toString());
+
+            out.say("launch: jumping. The display goes dark and Linux starts; hold the power key 3-6 s to return");
+            rc = su(script, "jump " + work.getAbsolutePath());
+            prefs.edit().putBoolean(PREF_PENDING, false).commit();
+            out.say("launch: did not happen (" + rc + "); see the lines above");
+        } catch (Exception e) {
+            out.say("launch: stopped: " + e.getMessage());
+            if (prepared) {
+                cleanup();
+            }
+        } finally {
+            for (String n : new String[] {"user.gz", "boot.dtb", "manifest.json"}) {
+                new File(work, n).delete();
+            }
+        }
+    }
+
+    // After a launch: the staged files removed and Android Wi-Fi back on if the launch turned it off.
+    void cleanup() {
+        boolean wifi = prefs.getBoolean(PREF_WIFI_WAS_ON, false);
+        try {
+            su(installScript(), "cleanup" + (wifi ? " wifi-on" : ""));
+            prefs.edit().putBoolean(PREF_PENDING, false).putBoolean(PREF_WIFI_WAS_ON, false).commit();
+        } catch (Exception e) {
+            out.say("cleanup: failed: " + e.getMessage());
+        }
+    }
+
+    private String fact(String k) throws IOException {
+        String v = facts.get(k);
+        if (v == null || v.isEmpty()) {
+            throw new IOException("the script did not report " + k);
+        }
+        return v;
+    }
+
+    // An asset's place in the installed APK: {offset, length}. It must be stored (not compressed) and, when want is
+    // given, of that length.
+    private long[] offset(String asset, long want) throws IOException {
+        AssetFileDescriptor fd = ctx.getAssets().openFd(asset);
+        try {
+            if (want >= 0 && fd.getLength() != want) {
+                throw new IOException(asset + " is " + fd.getLength() + " bytes, entries.txt says " + want);
+            }
+            return new long[] {fd.getStartOffset(), fd.getLength()};
+        } finally {
+            fd.close();
+        }
+    }
+
+    private File installScript() throws IOException {
+        File bin = new File(ctx.getFilesDir(), "bin");
+        if (!bin.isDirectory() && !bin.mkdirs()) {
+            throw new IOException("cannot make " + bin);
+        }
+        File f = new File(bin, "launch.sh");
+        byte[] s = readAll(ctx.getAssets().open("oqvr/bin/launch.sh"), 1 << 20);
+        if (available(ctx) && !sha256(s).equals(entries().sha.get("oqvr/bin/launch.sh"))) {
+            throw new IOException("the APK's launch.sh differs from entries.txt");
+        }
+        writeBytes(f, s);
+        return f;
+    }
+
+    // One root step: every line goes to the status area (protocol lines in short form). Returns the script's result.
+    private int su(File script, String args) throws IOException, InterruptedException {
+        ProcessBuilder pb = new ProcessBuilder("su", "-c", "sh " + script.getAbsolutePath() + " " + args);
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        p.getOutputStream().close();
+        BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), "UTF-8"));
+        int end = -1;
+        String line;
+        while ((line = r.readLine()) != null) {
+            if (line.startsWith("OQVR_LAUNCH_END ")) {
+                end = Integer.parseInt(line.substring(16).trim());
+            } else if (line.startsWith("OQVR_LAUNCH ")) {
+                String[] w = line.split(" ", 4);
+                String level = w.length > 1 ? w[1] : "";
+                String tag = level.equals("stop") ? "STOP " : level.equals("warn") ? "WARNING " : "";
+                out.say(tag + (w.length > 2 ? w[2] : "") + ": " + (w.length > 3 ? w[3] : ""));
+            } else if (line.startsWith("OQVR_FACT ")) {
+                String[] w = line.split(" ", 3);
+                if (w.length == 3) {
+                    facts.put(w[1], w[2]);
+                    if (w[1].equals("battery") || w[1].equals("kernel") || w[1].equals("loader")) {
+                        out.say(w[1] + ": " + w[2]);
+                    }
+                }
+            } else if (line.startsWith("OQVR_IONSEC ")) {
+                ionsec.add(line.substring(12).trim());
+            } else if (!line.trim().isEmpty()) {
+                out.say("  " + line);
+            }
+        }
+        int rc = p.waitFor();
+        return end >= 0 ? end : (rc == 0 ? 1 : rc);
+    }
+
+    static String sha256(byte[] b) {
+        try {
+            byte[] d = MessageDigest.getInstance("SHA-256").digest(b);
+            StringBuilder s = new StringBuilder();
+            for (byte x : d) {
+                s.append(String.format(Locale.ROOT, "%02x", x & 0xff));
+            }
+            return s.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static byte[] readAll(InputStream in, int limit) throws IOException {
+        try {
+            ByteArrayOutputStream o = new ByteArrayOutputStream();
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                o.write(buf, 0, n);
+                if (o.size() > limit) {
+                    throw new IOException("a file is larger than expected");
+                }
+            }
+            return o.toByteArray();
+        } finally {
+            in.close();
+        }
+    }
+
+    // App-private files: readable and writable by this app only.
+    private static void writeBytes(File f, byte[] b) throws IOException {
+        File tmp = new File(f.getPath() + ".new");
+        FileOutputStream o = new FileOutputStream(tmp);
+        try {
+            tmp.setReadable(false, false);
+            tmp.setWritable(false, false);
+            tmp.setReadable(true, true);
+            tmp.setWritable(true, true);
+            o.write(b);
+            o.getFD().sync();
+        } finally {
+            o.close();
+        }
+        if (!tmp.renameTo(f)) {
+            tmp.delete();
+            throw new IOException("cannot write " + f.getName());
+        }
+    }
+
+    private static void writeSmall(File f, String s) throws IOException {
+        File d = f.getParentFile();
+        if (!d.isDirectory() && !d.mkdirs()) {
+            throw new IOException("cannot make " + d.getName());
+        }
+        writeBytes(f, s.getBytes("UTF-8"));
+    }
+
+    private static void appendSmall(File f, String s) throws IOException {
+        byte[] old = readAll(new java.io.FileInputStream(f), 1 << 16);
+        byte[] add = s.getBytes("UTF-8");
+        byte[] all = new byte[old.length + add.length];
+        System.arraycopy(old, 0, all, 0, old.length);
+        System.arraycopy(add, 0, all, old.length, add.length);
+        writeBytes(f, all);
+    }
+}

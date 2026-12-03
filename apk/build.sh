@@ -1,0 +1,82 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# build.sh: the open-quest-vr APK in a pinned Debian container (rootless podman), then a host check of every entry.
+#
+#   [OUT=dir] [ROOTFS=rootfs.sqfs] [VERSIONS=versions.json] [KEYSTORE=keystore.p12 KS_PASS=passfile] apk/build.sh
+#
+#   OUT        output directory (default apk/out): open-quest-vr.apk, .sha256, entries.json, handoff-manifest.json,
+#              BUILD-INFO.txt, signer-cert.sha256; test-key/ when no KEYSTORE is given
+#   ROOTFS     the release root image (rootfs/build-image.py) to carry as assets/qkx/rootfs.sqfs, stored, 4 KiB aligned
+#   VERSIONS   the pre-approved Android versions list (default: apk/versions.json, empty)
+#   KEYSTORE   a PKCS#12 signing key and KS_PASS a file holding its password. The release key is its owner's and
+#              never enters a repository. Without one, a test key is made once in OUT/test-key and reused (an APK
+#              signed with it must be uninstalled before one signed with another key can be installed)
+#   BOOT       a directory with the Launch's boot files: kernel.img (the Linux Image), initramfs.img, boot.dtb
+#              (with the handoff's reservations and /chosen's initrd range sized for the initramfs plus USER_SLOT),
+#              quest_kexec.ko, marker_read.ko, ion_secmap.ko (the kexec loader's modules for this Android kernel) and
+#              loader-params.txt (one line: the loader's parameters). Without it the app cannot launch
+#   USER_SLOT  bytes kept after the initramfs for the user's settings (default 32768)
+#   RELEASE=1  a release: KEYSTORE and KS_PASS are required, must lie outside any git work tree and outside OUT, must
+#              not be readable by group or others, and RELEASE_SIGNER (the release certificate's sha256, as
+#              `keytool -list -v` or `apksigner verify --print-certs` print it) must equal the signer of the result
+#   VERSION_CODE, VERSION_NAME   the app's version (default 1, 0.0.0-dev)
+#   IMAGE, DEBIAN_SNAPSHOT       the container (Debian 11 by digest) and its package snapshot
+#
+# Debian 11 is the newest Debian that packages dx and the platform android.jar; the snapshot keeps it buildable.
+set -eu
+HERE=$(cd "$(dirname "$0")" && pwd)
+OUT=${OUT:-$HERE/out}
+IMAGE=${IMAGE:-docker.io/library/debian@sha256:c0a2ad73611131275b0e9a2e7544cfe3725f4268d4085d8c6f61fdd55aef7917}
+DEBIAN_SNAPSHOT=${DEBIAN_SNAPSHOT-20260824T000000Z}
+USER_SLOT=${USER_SLOT:-32768}
+mkdir -p "$OUT"
+OUT=$(cd "$OUT" && pwd)
+KEYKIND=given
+if [ "${RELEASE:-}" = 1 ]; then
+	"$HERE/release-key-check.sh" "${KEYSTORE:-}" "${KS_PASS:-}" "$OUT" "${RELEASE_SIGNER:-}"
+	KEYKIND=release
+fi
+rm -f "$OUT/open-quest-vr.apk" "$OUT/open-quest-vr.apk.sha256" "$OUT/entries.json" "$OUT/handoff-manifest.json"
+
+set --
+if [ -n "${BOOT:-}" ]; then
+	for f in kernel.img initramfs.img boot.dtb quest_kexec.ko marker_read.ko ion_secmap.ko loader-params.txt; do
+		[ -f "$BOOT/$f" ] || { echo "build.sh: BOOT lacks $f"; exit 1; }
+	done
+	set -- "$@" -v "$(cd "$BOOT" && pwd)":/in/boot:ro
+fi
+if [ -n "${ROOTFS:-}" ]; then
+	[ -f "$ROOTFS" ] || { echo "build.sh: no root image at $ROOTFS"; exit 1; }
+	set -- "$@" -v "$(cd "$(dirname "$ROOTFS")" && pwd)/$(basename "$ROOTFS")":/in/rootfs.sqfs:ro
+fi
+if [ -n "${VERSIONS:-}" ]; then
+	python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1])); assert v["format"]=="open-quest-vr-versions" and isinstance(v["approved"],list) and v["untested_warning"]' "$VERSIONS"
+	set -- "$@" -v "$(cd "$(dirname "$VERSIONS")" && pwd)/$(basename "$VERSIONS")":/in/versions.json:ro -e VERSIONS_IN=/in/versions.json
+fi
+if [ -n "${KEYSTORE:-}" ]; then
+	[ -f "$KEYSTORE" ] && [ -f "${KS_PASS:-}" ] || { echo "build.sh: KEYSTORE needs KS_PASS (a file with its password)"; exit 1; }
+	set -- "$@" -v "$(cd "$(dirname "$KEYSTORE")" && pwd)/$(basename "$KEYSTORE")":/key/keystore.p12:ro \
+		-v "$(cd "$(dirname "$KS_PASS")" && pwd)/$(basename "$KS_PASS")":/key/pass:ro
+fi
+podman run --rm --pull=missing "$@" -e IMAGE_REF="$IMAGE" -e DEBIAN_SNAPSHOT="$DEBIAN_SNAPSHOT" \
+	-e VERSION_CODE="${VERSION_CODE:-1}" -e VERSION_NAME="${VERSION_NAME:-0.0.0-dev}" -e USER_SLOT="$USER_SLOT" \
+	-e KEYKIND="$KEYKIND" -v "$HERE":/recipe:ro -v "$OUT":/out "$IMAGE" sh /recipe/in-container.sh
+
+if [ "$KEYKIND" = release ]; then
+	got=$(tr 'A-F' 'a-f' < "$OUT/signer-cert.sha256" | tr -d ' :\n')
+	want=$(echo "$RELEASE_SIGNER" | tr 'A-F' 'a-f' | tr -d ' :')
+	[ "$got" = "$want" ] || { rm -f "$OUT/open-quest-vr.apk"; echo "build.sh: signed by $got, not RELEASE_SIGNER"; exit 1; }
+fi
+set --
+if [ -n "${BOOT:-}" ]; then
+	for f in kernel.img initramfs.img boot.dtb quest_kexec.ko marker_read.ko ion_secmap.ko loader-params.txt; do
+		set -- "$@" --expect "assets/oqvr/boot/$f=$BOOT/$f"
+	done
+fi
+python3 -I "$HERE/check_apk.py" "$OUT/open-quest-vr.apk" --package org.openquestvr.userspace \
+	--signer "$(cat "$OUT/signer-cert.sha256")" --version-code "${VERSION_CODE:-1}" \
+	--version-name "${VERSION_NAME:-0.0.0-dev}" ${ROOTFS:+--expect assets/qkx/rootfs.sqfs="$ROOTFS"} \
+	--expect assets/oqvr/bin/launch.sh="$HERE/launch.sh" "$@" \
+	--entries "$OUT/entries.json" --manifest "$OUT/handoff-manifest.json"
+(cd "$OUT" && sha256sum open-quest-vr.apk > open-quest-vr.apk.sha256 && cat open-quest-vr.apk.sha256)
+ls -l "$OUT/open-quest-vr.apk" | awk '{print "build.sh: " $5 " bytes"}'

@@ -1,0 +1,586 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The open-quest-vr panel: options, the root password, the Wi-Fi network and the optics file for Linux, a live status
+// area, the Android version check against the pre-approved list shipped in the APK, the root request through Magisk's
+// su, and the Launch (Launcher, with the root script assets/oqvr/bin/launch.sh). The file collection and the
+// after-boot report come in later builds.
+//
+// Root: the app only asks Magisk's su for a grant (Magisk shows its own prompt). It never installs or changes Magisk
+// and never touches the boot image; how Magisk got onto the headset is the owner's business.
+// No permissions are declared: the app cannot use the network, so nothing is ever uploaded.
+package org.openquestvr.userspace;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.content.res.AssetFileDescriptor;
+import android.graphics.Typeface;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.InputType;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.CompoundButton;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Switch;
+import android.widget.TextView;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+public class MainActivity extends Activity {
+    static final String PREFS = "options";
+    static final String OPT_LOBBY = "lobby_autostart";
+    static final String OPT_WIFI_OFF = "wifi_off_before_launch";
+    static final String OPT_REPORT = "report_after_return";
+
+    private TextView status;
+    private ScrollView statusScroll;
+    private Button rootButton;
+    private EditText pwField;
+    private Button pwButton;
+    private Handler ui;
+    private Button launchButton;
+    private EditText ssidField;
+    private EditText wpaField;
+    private static final int PICK_OPTICS = 1;
+    private static final int OPTICS_MAX = 65536;
+
+    @Override
+    protected void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        ui = new Handler(Looper.getMainLooper());
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+
+        int pad = dp(16);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(pad, pad, pad, pad);
+
+        TextView title = new TextView(this);
+        title.setText("open-quest-vr");
+        title.setTextSize(24);
+        root.addView(title);
+
+        TextView sub = new TextView(this);
+        sub.setText("Native Linux on this headset, started from Android through Magisk's root. Nothing is written "
+                + "to the headset's storage; Linux runs from RAM and returns to Android.");
+        sub.setPadding(0, dp(4), 0, dp(12));
+        root.addView(sub);
+
+        root.addView(option(prefs, OPT_LOBBY, "Start the lobby after Linux boots", true));
+        root.addView(option(prefs, OPT_WIFI_OFF, "Turn Android Wi-Fi off before the launch", true));
+        root.addView(option(prefs, OPT_REPORT, "Collect a report after the return (you download it; nothing is uploaded)", true));
+
+        TextView pwTitle = new TextView(this);
+        pwTitle.setText("Root password for Linux (SSH and the USB console, user root)");
+        pwTitle.setPadding(0, dp(12), 0, 0);
+        root.addView(pwTitle);
+        LinearLayout pwRow = new LinearLayout(this);
+        pwRow.setOrientation(LinearLayout.HORIZONTAL);
+        pwField = new EditText(this);
+        pwField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        pwField.setHint("empty: a random 12-digit one");
+        pwRow.addView(pwField, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        pwButton = new Button(this);
+        pwButton.setText("Set root password");
+        pwButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                setPassword(pwField.getText().toString());
+            }
+        });
+        pwRow.addView(pwButton);
+        root.addView(pwRow);
+
+        TextView wifiTitle = new TextView(this);
+        wifiTitle.setText("Wi-Fi network for Linux (WPA2 personal; only the derived key is kept)");
+        wifiTitle.setPadding(0, dp(12), 0, 0);
+        root.addView(wifiTitle);
+        LinearLayout wifiRow = new LinearLayout(this);
+        wifiRow.setOrientation(LinearLayout.HORIZONTAL);
+        ssidField = new EditText(this);
+        ssidField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        ssidField.setHint("network name");
+        wifiRow.addView(ssidField, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        wpaField = new EditText(this);
+        wpaField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        wpaField.setHint("passphrase");
+        wifiRow.addView(wpaField, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        Button wifiSave = new Button(this);
+        wifiSave.setText("Save");
+        wifiSave.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                saveWifi();
+            }
+        });
+        wifiRow.addView(wifiSave);
+        Button wifiForget = new Button(this);
+        wifiForget.setText("Forget");
+        wifiForget.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                WifiCredential.forget(userDir());
+                say("Wi-Fi for Linux: none (Linux starts without Wi-Fi)");
+            }
+        });
+        wifiRow.addView(wifiForget);
+        root.addView(wifiRow);
+
+        LinearLayout opticsRow = new LinearLayout(this);
+        opticsRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button opticsLoad = new Button(this);
+        opticsLoad.setText("Load optics file");
+        opticsLoad.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                pickOptics();
+            }
+        });
+        opticsRow.addView(opticsLoad);
+        Button opticsClear = new Button(this);
+        opticsClear.setText("Use the image's optics");
+        opticsClear.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                new File(userDir(), "optics.json").delete();
+                say("optics: the image's default");
+            }
+        });
+        opticsRow.addView(opticsClear);
+        root.addView(opticsRow);
+
+        LinearLayout buttons = new LinearLayout(this);
+        buttons.setOrientation(LinearLayout.HORIZONTAL);
+        buttons.setPadding(0, dp(12), 0, dp(12));
+        rootButton = new Button(this);
+        rootButton.setText("Ask Magisk for root");
+        rootButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                askRoot();
+            }
+        });
+        buttons.addView(rootButton);
+        launchButton = new Button(this);
+        final boolean canLaunch = Launcher.available(this);
+        launchButton.setText(canLaunch ? "Launch" : "Launch (no boot files in this build)");
+        launchButton.setEnabled(canLaunch);
+        launchButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                launch();
+            }
+        });
+        buttons.addView(launchButton);
+        Button clean = new Button(this);
+        clean.setText("Remove staged files");
+        clean.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                background(new Runnable() {
+                    @Override
+                    public void run() {
+                        launcher().cleanup();
+                    }
+                });
+            }
+        });
+        buttons.addView(clean);
+        root.addView(buttons);
+
+        TextView statusTitle = new TextView(this);
+        statusTitle.setText("Status");
+        statusTitle.setTextSize(18);
+        root.addView(statusTitle);
+
+        status = new TextView(this);
+        status.setTypeface(Typeface.MONOSPACE);
+        status.setTextIsSelectable(true);
+        statusScroll = new ScrollView(this);
+        statusScroll.addView(status);
+        root.addView(statusScroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        setContentView(root);
+        checkHeadset();
+        if (RootPassword.isSet(userDir())) {
+            say("root password: set (only its hash is stored)");
+        } else {
+            say("root password: none yet, generating one");
+            setPassword("");
+        }
+        say("Wi-Fi for Linux: " + (WifiCredential.isSet(userDir()) ? "saved" : "none"));
+        say("optics: " + (new File(userDir(), "optics.json").isFile() ? "your file" : "the image's default"));
+        if (getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(Launcher.PREF_PENDING, false)) {
+            say("a launch was prepared before: removing its staged files");
+            background(new Runnable() {
+                @Override
+                public void run() {
+                    launcher().cleanup();
+                }
+            });
+        }
+    }
+
+    private Launcher launcher() {
+        return new Launcher(this, getSharedPreferences(PREFS, MODE_PRIVATE), new Launcher.Say() {
+            @Override
+            public void say(String line) {
+                MainActivity.this.say(line);
+            }
+        });
+    }
+
+    private void background(Runnable r) {
+        new Thread(r).start();
+    }
+
+    private void launch() {
+        final SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        final boolean lobby = prefs.getBoolean(OPT_LOBBY, true);
+        final boolean wifiOff = prefs.getBoolean(OPT_WIFI_OFF, true);
+        launchButton.setEnabled(false);
+        background(new Runnable() {
+            @Override
+            public void run() {
+                launcher().launch(userDir(), lobby, wifiOff);
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        launchButton.setEnabled(true);
+                    }
+                });
+            }
+        });
+    }
+
+    // The passphrase is turned into the key off the UI thread (4096 rounds) and never kept.
+    private void saveWifi() {
+        final String ssid = ssidField.getText().toString();
+        final String pass = wpaField.getText().toString();
+        String why = WifiCredential.check(ssid, pass);
+        if (why != null) {
+            say("Wi-Fi for Linux: not saved: " + why);
+            return;
+        }
+        wpaField.setText("");
+        background(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    WifiCredential.store(userDir(), ssid, pass);
+                    say("Wi-Fi for Linux: saved");
+                } catch (Exception e) {
+                    say("Wi-Fi for Linux: not saved (" + e.getClass().getSimpleName() + ")");
+                }
+            }
+        });
+    }
+
+    // The optics file (schema oqvr-optics-1) through Android's document picker; no storage permission needed.
+    private void pickOptics() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        try {
+            startActivityForResult(i, PICK_OPTICS);
+        } catch (ActivityNotFoundException e) {
+            say("optics: this headset has no document picker");
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != PICK_OPTICS || result != RESULT_OK || data == null || data.getData() == null) {
+            return;
+        }
+        try {
+            InputStream in = getContentResolver().openInputStream(data.getData());
+            ByteArrayOutputStream buf = new ByteArrayOutputStream();
+            byte[] b = new byte[8192];
+            int n;
+            try {
+                while ((n = in.read(b)) > 0) {
+                    buf.write(b, 0, n);
+                    if (buf.size() > OPTICS_MAX) {
+                        throw new IOException("larger than " + OPTICS_MAX + " bytes");
+                    }
+                }
+            } finally {
+                in.close();
+            }
+            JSONObject o = new JSONObject(buf.toString("UTF-8"));
+            if (!"oqvr-optics-1".equals(o.optString("schema"))) {
+                throw new IOException("not an optics file (schema oqvr-optics-1)");
+            }
+            File dir = userDir();
+            if (!dir.isDirectory() && !dir.mkdirs()) {
+                throw new IOException("cannot make the settings directory");
+            }
+            File tmp = new File(dir, "optics.json.new");
+            FileOutputStream out = new FileOutputStream(tmp);
+            try {
+                out.write(buf.toByteArray());
+            } finally {
+                out.close();
+            }
+            if (!tmp.renameTo(new File(dir, "optics.json"))) {
+                tmp.delete();
+                throw new IOException("cannot store it");
+            }
+            say("optics: your file (" + buf.size() + " bytes)");
+        } catch (Exception e) {
+            say("optics: not loaded: " + e.getMessage());
+        }
+    }
+
+    // The files the launch hands to Linux as its user settings.
+    private File userDir() {
+        return new File(getFilesDir(), "oqvr-user");
+    }
+
+    // An empty entry makes a random 12-digit password, shown once. Only the hash is kept; the plain password is never
+    // written, logged or put in the status area. Hashing takes a moment (100000 rounds), so it runs off the UI thread.
+    private void setPassword(String entered) {
+        final boolean generated = entered.isEmpty();
+        final SecureRandom rng = new SecureRandom();
+        final String pw = generated ? RootPassword.generate(rng) : entered;
+        String why = RootPassword.check(pw);
+        if (why != null) {
+            say("root password: not set: " + why);
+            return;
+        }
+        pwField.setText("");
+        pwButton.setEnabled(false);
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String result;
+                boolean ok = false;
+                try {
+                    RootPassword.store(userDir(), RootPassword.hash(pw, rng));
+                    ok = true;
+                    result = "root password: set" + (generated ? " (generated; shown once)" : "")
+                            + "; only its hash is stored";
+                } catch (Exception e) {
+                    result = "root password: not stored (" + e.getMessage() + "); the previous one, if any, stays";
+                }
+                say(result);
+                final boolean show = ok && generated;
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        pwButton.setEnabled(true);
+                        if (show) {
+                            showOnce(pw);
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+
+    // The generated password in a dialog kept out of screenshots and casting, with a Copy button.
+    private void showOnce(final String pw) {
+        final AlertDialog d = new AlertDialog.Builder(this)
+                .setTitle("Root password for Linux")
+                .setMessage(pw + "\n\nLog in as root with it over SSH or at the USB console. It is shown only now: "
+                        + "write it down or copy it. You can set another one at any time.")
+                .setPositiveButton("Done", null)
+                .setNeutralButton("Copy", null)
+                .setCancelable(false)
+                .create();
+        d.getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
+        d.show();
+        d.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                ClipboardManager cb = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                cb.setPrimaryClip(ClipData.newPlainText("root password", pw));
+                say("root password: copied to the clipboard");
+            }
+        });
+    }
+
+    private int dp(int v) {
+        return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    private Switch option(final SharedPreferences prefs, final String key, String label, boolean dflt) {
+        Switch s = new Switch(this);
+        s.setText(label);
+        s.setChecked(prefs.getBoolean(key, dflt));
+        s.setPadding(0, dp(6), 0, dp(6));
+        s.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton b, boolean on) {
+                prefs.edit().putBoolean(key, on).apply();
+                say("option " + key + " = " + (on ? "on" : "off"));
+            }
+        });
+        return s;
+    }
+
+    // One line in the live status area, from any thread.
+    void say(final String line) {
+        final String stamp = new SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(new Date());
+        ui.post(new Runnable() {
+            @Override
+            public void run() {
+                status.append(stamp + "  " + line + "\n");
+                statusScroll.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        statusScroll.fullScroll(View.FOCUS_DOWN);
+                    }
+                });
+            }
+        });
+    }
+
+    private static String readAll(InputStream in) throws IOException {
+        try {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+            return out.toString("UTF-8");
+        } finally {
+            in.close();
+        }
+    }
+
+    private static String sha256(String s) {
+        try {
+            byte[] d = MessageDigest.getInstance("SHA-256").digest(s.getBytes("UTF-8"));
+            StringBuilder b = new StringBuilder();
+            for (byte x : d) {
+                b.append(String.format(Locale.ROOT, "%02x", x & 0xff));
+            }
+            return b.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    // The Android version against the pre-approved list (assets/oqvr/versions.json). Never blocks: an unlisted
+    // version gets the warning text from the list itself.
+    private void checkHeadset() {
+        String kernel = System.getProperty("os.version", "");
+        String procVersion = null;
+        try {
+            procVersion = readAll(new FileInputStream("/proc/version"));
+        } catch (IOException e) {
+            procVersion = null;
+        }
+        String procSha = procVersion == null ? "" : sha256(procVersion);
+        say("app " + versionName() + ", Android " + Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT + ")");
+        say("build " + Build.FINGERPRINT);
+        say("kernel " + kernel + (procVersion == null ? " (/proc/version not readable)" : ""));
+        try {
+            JSONObject v = new JSONObject(readAll(getAssets().open("oqvr/versions.json")));
+            JSONArray rows = v.optJSONArray("approved");
+            JSONObject hit = null;
+            for (int i = 0; rows != null && i < rows.length() && hit == null; i++) {
+                JSONObject r = rows.getJSONObject(i);
+                String fp = r.optString("fingerprint", "");
+                String rel = r.optString("kernel_release", "");
+                String vsha = r.optString("kernel_version_sha256", "");
+                boolean kernelMatch = !rel.isEmpty() && rel.equals(kernel)
+                        && (vsha.isEmpty() || vsha.equals(procSha));
+                if ((!fp.isEmpty() && fp.equals(Build.FINGERPRINT)) || kernelMatch) {
+                    hit = r;
+                }
+            }
+            if (hit != null) {
+                say("version: pre-approved (" + hit.optString("status", "listed") + ", loader "
+                        + hit.optString("loader", "default") + ")");
+            } else {
+                say("WARNING " + v.optString("untested_warning",
+                        "Untested Android version: the kexec loader has not been checked against this kernel; "
+                        + "a launch may fail at the jump."));
+            }
+        } catch (Exception e) {
+            say("WARNING the pre-approved versions list could not be read (" + e.getClass().getSimpleName()
+                    + "): treat this version as untested");
+        }
+        try {
+            AssetFileDescriptor fd = getAssets().openFd("qkx/rootfs.sqfs");
+            say("release image: " + fd.getLength() + " bytes in this APK");
+            fd.close();
+        } catch (IOException e) {
+            say("release image: not in this APK");
+        }
+        say("root: not asked yet (press \"Ask Magisk for root\")");
+    }
+
+    private String versionName() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception e) {
+            return "?";
+        }
+    }
+
+    // Root through Magisk: run `su -c id`; Magisk shows its grant prompt the first time and remembers the answer.
+    private void askRoot() {
+        rootButton.setEnabled(false);
+        say("root: asking su (Magisk shows its prompt the first time)");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String result;
+                try {
+                    Process p = Runtime.getRuntime().exec(new String[] {"su", "-c", "id"});
+                    p.getOutputStream().close();
+                    String out = readAll(p.getInputStream()).trim();
+                    readAll(p.getErrorStream());
+                    int rc = p.waitFor();
+                    if (rc == 0 && out.startsWith("uid=0")) {
+                        result = "root: granted (" + out.split(" ")[0] + ")";
+                    } else {
+                        result = "root: refused or failed (su exit " + rc + "); allow this app in Magisk and try again";
+                    }
+                } catch (IOException e) {
+                    result = "root: no su on this headset. Root through Magisk is needed; setting up Magisk is up to "
+                            + "you (this app never installs Magisk or changes the boot image)";
+                } catch (InterruptedException e) {
+                    result = "root: interrupted";
+                }
+                say(result);
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        rootButton.setEnabled(true);
+                    }
+                });
+            }
+        }).start();
+    }
+}

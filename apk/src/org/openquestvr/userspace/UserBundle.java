@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The user's settings for Linux, carried in RAM: a small cpio archive (newc, gzip'd) that the launch appends to the
+// APK's initramfs. The kernel unpacks it after the main archive, so the files land in /etc/oqvr/user of the RAM root,
+// where oqvr-bringup reads them (client, optics.json, root_hash, wpa_supplicant.conf). It is padded with zeros to a
+// fixed slot (the kernel skips zero padding between archives), so the initramfs always has the length the APK's
+// device tree names and nothing in the device tree changes per user.
+//
+// Only the known names are taken, each a regular file of bounded size; the directory is 0700 and every file 0600,
+// owned by root. Nothing here is logged.
+package org.openquestvr.userspace;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.Charset;
+import java.util.zip.GZIPOutputStream;
+
+final class UserBundle {
+    static final String DIR = "etc/oqvr/user";
+    // The files oqvr-bringup reads, in archive order, with their size limits.
+    static final String[] NAMES = {"client", "optics.json", "root_hash", "wpa_supplicant.conf"};
+    static final int[] LIMITS = {64, 65536, 256, 4096};
+    static final int S_IFDIR = 0040000, S_IFREG = 0100000;
+
+    private UserBundle() {
+    }
+
+    // The padded archive of the files of src that are in NAMES (missing ones are left out: the image's defaults or
+    // a SKIP stand in for them).
+    static byte[] build(File src, int slot) throws IOException {
+        ByteArrayOutputStream cpio = new ByteArrayOutputStream();
+        int ino = 1;
+        entry(cpio, ino++, DIR, S_IFDIR | 0700, new byte[0]);
+        for (int i = 0; i < NAMES.length; i++) {
+            File f = new File(src, NAMES[i]);
+            if (!f.isFile()) {
+                continue;
+            }
+            if (f.length() > LIMITS[i]) {
+                throw new IOException(NAMES[i] + " is larger than " + LIMITS[i] + " bytes");
+            }
+            entry(cpio, ino++, DIR + "/" + NAMES[i], S_IFREG | 0600, read(f, LIMITS[i]));
+        }
+        entry(cpio, 0, "TRAILER!!!", 0, new byte[0]);
+        while (cpio.size() % 512 != 0) {
+            cpio.write(0);
+        }
+        ByteArrayOutputStream gz = new ByteArrayOutputStream();
+        GZIPOutputStream z = new GZIPOutputStream(gz);
+        z.write(cpio.toByteArray());
+        z.close();
+        byte[] packed = gz.toByteArray();
+        if (packed.length > slot) {
+            throw new IOException("the settings take " + packed.length + " bytes, more than the " + slot + "-byte slot");
+        }
+        byte[] out = new byte[slot];
+        System.arraycopy(packed, 0, out, 0, packed.length);
+        return out;
+    }
+
+    private static void entry(ByteArrayOutputStream out, int ino, String name, int mode, byte[] data) {
+        byte[] n = (name + "\0").getBytes(Charset.forName("US-ASCII"));
+        int[] fields = {ino, mode, 0, 0, 1, 0, data.length, 0, 0, 0, 0, n.length, 0};
+        StringBuilder h = new StringBuilder("070701");
+        for (int f : fields) {
+            h.append(String.format(java.util.Locale.ROOT, "%08x", f));
+        }
+        byte[] hb = h.toString().getBytes(Charset.forName("US-ASCII"));
+        out.write(hb, 0, hb.length);
+        out.write(n, 0, n.length);
+        while (out.size() % 4 != 0) {
+            out.write(0);
+        }
+        out.write(data, 0, data.length);
+        while (out.size() % 4 != 0) {
+            out.write(0);
+        }
+    }
+
+    private static byte[] read(File f, int limit) throws IOException {
+        InputStream in = new FileInputStream(f);
+        try {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+                if (out.size() > limit) {
+                    throw new IOException(f.getName() + " grew past " + limit + " bytes");
+                }
+            }
+            return out.toByteArray();
+        } finally {
+            in.close();
+        }
+    }
+}

@@ -1,0 +1,112 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# in-container.sh: runs in the pinned Debian container (apk/build.sh). Builds and signs the APK from /recipe into /out
+# with Debian's own Android tools only: javac (OpenJDK 11), dx (dalvik-exchange), aapt, zipalign, apksigner and the
+# platform android.jar (android-sdk-platform-23). No Google SDK download, no licence to accept.
+#   /recipe  this directory (read only)       /out  the output directory
+#   /in/rootfs.sqfs  optional root image       /in/versions.json  optional versions list (default: the recipe's)
+#   /in/boot/        optional boot files (kernel.img, initramfs.img, boot.dtb, quest_kexec.ko, marker_read.ko,
+#                    ion_secmap.ko, loader-params.txt) for the Launch; USER_SLOT the user settings' slot in bytes
+#   /key/keystore.p12 + /key/pass              optional signing key; without it a test key is made once in /out/test-key
+set -eu
+[ -n "${DEBIAN_SNAPSHOT:-}" ] && {
+	printf 'deb http://snapshot.debian.org/archive/debian/%s bullseye main\n' "$DEBIAN_SNAPSHOT" > /etc/apt/sources.list
+	printf 'deb http://snapshot.debian.org/archive/debian-security/%s bullseye-security main\n' "$DEBIAN_SNAPSHOT" >> /etc/apt/sources.list
+	rm -f /etc/apt/sources.list.d/*
+}
+export DEBIAN_FRONTEND=noninteractive
+apt-get -o Acquire::Check-Valid-Until=false -qq update > /dev/null
+apt-get -qq install --no-install-recommends openjdk-11-jdk-headless android-sdk-platform-23 dalvik-exchange aapt \
+	zipalign apksigner > /dev/null
+JAR=/usr/lib/android-sdk/platforms/android-23/android.jar
+DX=$(command -v dalvik-exchange || command -v dx)
+[ -f "$JAR" ] && [ -n "$DX" ] || { echo "in-container: android.jar or dx missing"; exit 1; }
+
+VERSION_CODE=${VERSION_CODE:-1}
+VERSION_NAME=${VERSION_NAME:-0.0.0-dev}
+W=$(mktemp -d)
+mkdir -p "$W/classes" "$W/dex" "$W/assets/oqvr" "$W/test"
+
+# The password hash against known crypt strings and the launch's pure parts (Wi-Fi key, settings archive, device
+# tree, manifest), on the plain JDK (test/ never goes into the APK).
+P=/recipe/src/org/openquestvr/userspace
+javac -nowarn -encoding UTF-8 -d "$W/test" "$P/Sha512Crypt.java" "$P/RootPassword.java" "$P/Fdt.java" \
+	"$P/UserBundle.java" "$P/WifiCredential.java" "$P/LaunchManifest.java" $(find /recipe/test -name '*.java' | sort)
+java -Djava.io.tmpdir="$W" -cp "$W/test" org.openquestvr.userspace.Sha512CryptTest
+java -Djava.io.tmpdir="$W" -cp "$W/test" org.openquestvr.userspace.LaunchPartsTest
+
+# Compile against the platform jar (compile only: the headset's framework is used at run time).
+find /recipe/src -name '*.java' | sort > "$W/sources"
+javac -nowarn -source 1.7 -target 1.7 -encoding UTF-8 -bootclasspath "$JAR" -d "$W/classes" @"$W/sources" 2>&1 |
+	grep -v -e 'bootstrap class path' -e 'source value 7 is obsolete' -e 'target value 7 is obsolete' \
+	-e 'To suppress warnings about obsolete' -e '^[0-9]* warning' || true
+[ -n "$(find "$W/classes" -name '*.class')" ] || { echo "in-container: javac produced nothing"; exit 1; }
+find "$W/classes" -exec touch -h -d @0 {} +
+"$DX" --dex --min-sdk-version=26 --output="$W/dex/classes.dex" "$W/classes"
+
+# Assets: the versions list and the launch script always; the root image and the boot files if given (all stored,
+# 4 KiB aligned below). With boot files, entries.txt lists the length and sha256 of every other launch asset: the
+# root script checks each file it copies out of the installed APK against it.
+cp "${VERSIONS_IN:-/recipe/versions.json}" "$W/assets/oqvr/versions.json"
+mkdir -p "$W/assets/oqvr/bin"
+cp /recipe/launch.sh "$W/assets/oqvr/bin/launch.sh"
+if [ -f /in/rootfs.sqfs ]; then
+	mkdir -p "$W/assets/qkx"
+	cp /in/rootfs.sqfs "$W/assets/qkx/rootfs.sqfs"
+fi
+BOOT_FILES="kernel.img initramfs.img boot.dtb quest_kexec.ko marker_read.ko ion_secmap.ko loader-params.txt"
+if [ -d /in/boot ]; then
+	mkdir -p "$W/assets/oqvr/boot"
+	for f in $BOOT_FILES; do cp "/in/boot/$f" "$W/assets/oqvr/boot/$f"; done
+	{
+		echo "oqvr-boot-entries 1"
+		echo "user_slot ${USER_SLOT:-32768}"
+		(cd "$W/assets" && find oqvr/boot oqvr/bin qkx -type f 2>/dev/null | LC_ALL=C sort | while read -r f; do
+			echo "file $f $(stat -c %s "$f") $(sha256sum "$f" | cut -d' ' -f1)"
+		done)
+	} > "$W/entries.txt"
+	mv "$W/entries.txt" "$W/assets/oqvr/boot/entries.txt"
+fi
+find "$W/assets" -exec touch -h -d @0 {} +
+
+aapt package -f -M /recipe/AndroidManifest.xml -I "$JAR" -A "$W/assets" -F "$W/unsigned.apk" \
+	--version-code "$VERSION_CODE" --version-name "$VERSION_NAME" -0 sqfs -0 json -0 sh -0 img -0 dtb -0 ko \
+	-0 txt
+(cd "$W/dex" && aapt add "$W/unsigned.apk" classes.dex > /dev/null)
+# Every stored entry starts on a 4 KiB boundary (the userdata handoff maps the image's blocks in place).
+zipalign -f 4096 "$W/unsigned.apk" "$W/aligned.apk"
+zipalign -c 4096 "$W/aligned.apk"
+
+if [ -f /key/keystore.p12 ]; then
+	KS=/key/keystore.p12 PASS=/key/pass KEYKIND=${KEYKIND:-given}
+else
+	KS=/out/test-key/keystore.p12 PASS=/out/test-key/pass KEYKIND=test
+	if [ ! -f "$KS" ]; then
+		mkdir -p /out/test-key
+		chmod 700 /out/test-key
+		( umask 077; head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$PASS" )
+		keytool -genkeypair -keystore "$KS" -storetype PKCS12 -storepass:file "$PASS" -alias test -keyalg EC \
+			-keysize 256 -sigalg SHA256withECDSA -validity 10000 -dname "CN=open-quest-vr test key (not for release)" \
+			> /dev/null 2>&1
+		chmod 600 "$KS"
+		echo "in-container: made a test signing key in the output's test-key/ (never commit it)"
+	fi
+fi
+apksigner sign --ks "$KS" --ks-pass "file:$PASS" --min-sdk-version 29 --v1-signing-enabled false \
+	--v2-signing-enabled true --v3-signing-enabled false --out "$W/signed.apk" "$W/aligned.apk"
+apksigner verify --min-sdk-version 29 -v --print-certs "$W/signed.apk" > "$W/verify.txt"
+grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$W/verify.txt"
+zipalign -c 4096 "$W/signed.apk"
+
+cp "$W/signed.apk" /out/open-quest-vr.apk
+grep -i 'certificate SHA-256 digest' "$W/verify.txt" | head -1 | sed 's/.*: //' > /out/signer-cert.sha256
+{
+	echo "open-quest-vr APK, version $VERSION_NAME ($VERSION_CODE), package org.openquestvr.userspace"
+	echo "image: ${IMAGE_REF:-unknown}; snapshot: ${DEBIAN_SNAPSHOT:-none}"
+	echo "signing key: $KEYKIND; signer certificate sha256: $(cat /out/signer-cert.sha256)"
+	echo "tools:"
+	dpkg-query -W openjdk-11-jdk-headless android-sdk-platform-23 dalvik-exchange aapt zipalign apksigner | sed 's/^/  /'
+	echo "apksigner verify:"
+	sed 's/^/  /' "$W/verify.txt"
+} > /out/BUILD-INFO.txt
+rm -rf "$W"
