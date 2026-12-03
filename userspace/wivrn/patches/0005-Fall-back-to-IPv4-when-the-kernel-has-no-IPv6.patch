@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:25:45 +1100
+Subject: [PATCH 05/15] Fall back to IPv4 when the kernel has no IPv6
+
+socket(AF_INET6) fails with EAFNOSUPPORT on a kernel without IPv6, so
+the stream socket could not be created. Create an AF_INET socket then.
+bind and connect accept IPv4-mapped and unspecified IPv6 addresses on
+it, and received IPv4 peers are reported as IPv4-mapped, so callers keep
+using sockaddr_in6. Dual-stack hosts are unchanged.
+
+Log the stream socket's address family after the handshake.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ client/wivrn_client.cpp  | 12 +++++++
+ common/wivrn_sockets.cpp | 71 +++++++++++++++++++++++++++++++++++++---
+ 2 files changed, 79 insertions(+), 4 deletions(-)
+
+diff --git a/client/wivrn_client.cpp b/client/wivrn_client.cpp
+index 0d99cdda..be722f37 100644
+--- a/client/wivrn_client.cpp
++++ b/client/wivrn_client.cpp
+@@ -68,8 +68,18 @@ auto & port(sockaddr_in6 & sa)
+ {
+ 	return sa.sin6_port;
+ }
++
++void log_stream_socket(int fd, int port)
++{
++	sockaddr_storage local{};
++	socklen_t len = sizeof(local);
++	if (getsockname(fd, (sockaddr *)&local, &len) < 0)
++		return;
++	spdlog::info("Stream socket: UDP over {}, server port {}", local.ss_family == AF_INET ? "IPv4" : "IPv6", port);
++}
+ } // namespace
+ 
++
+ template <typename T>
+ void wivrn_session::handshake(T address, bool tcp_only, crypto::key & headset_keypair, std::function<std::string(int fd)> pin_enter)
+ {
+@@ -133,6 +143,7 @@ void wivrn_session::handshake(T address, bool tcp_only, crypto::key & headset_ke
+ 
+ 				stream.connect(address);
+ 				init_stream(stream);
++				log_stream_socket(stream.get_fd(), h.stream_port);
+ 			}
+ 			break;
+ 		}
+@@ -185,6 +196,7 @@ void wivrn_session::handshake(T address, bool tcp_only, crypto::key & headset_ke
+ 				port(address) = htons(h.stream_port);
+ 				stream.connect(address);
+ 				init_stream(stream);
++				log_stream_socket(stream.get_fd(), h.stream_port);
+ 			}
+ 			break;
+ 		}
+diff --git a/common/wivrn_sockets.cpp b/common/wivrn_sockets.cpp
+index bc1341d6..8da8d405 100644
+--- a/common/wivrn_sockets.cpp
++++ b/common/wivrn_sockets.cpp
+@@ -66,9 +66,50 @@ wivrn::fd_base::~fd_base()
+ 		::close(fd);
+ }
+ 
++namespace
++{
++int socket_family(int fd)
++{
++	int family = AF_UNSPEC;
++	socklen_t len = sizeof(family);
++	if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &family, &len) < 0)
++		return AF_UNSPEC;
++	return family;
++}
++
++// An IPv4 socket cannot take an IPv6 address: convert v4-mapped (::ffff:a.b.c.d) and unspecified (::) addresses
++bool to_ipv4(const sockaddr_in6 & in, sockaddr_in & out)
++{
++	if (not IN6_IS_ADDR_V4MAPPED(&in.sin6_addr) and not IN6_IS_ADDR_UNSPECIFIED(&in.sin6_addr))
++		return false;
++	out = {};
++	out.sin_family = AF_INET;
++	out.sin_port = in.sin6_port;
++	if (IN6_IS_ADDR_V4MAPPED(&in.sin6_addr))
++		memcpy(&out.sin_addr, in.sin6_addr.s6_addr + 12, sizeof(out.sin_addr));
++	else
++		out.sin_addr.s_addr = htonl(INADDR_ANY);
++	return true;
++}
++
++sockaddr_in6 to_ipv6(const sockaddr_in & in)
++{
++	sockaddr_in6 out{};
++	out.sin6_family = AF_INET6;
++	out.sin6_port = in.sin_port;
++	out.sin6_addr.s6_addr[10] = 0xff;
++	out.sin6_addr.s6_addr[11] = 0xff;
++	memcpy(out.sin6_addr.s6_addr + 12, &in.sin_addr, sizeof(in.sin_addr));
++	return out;
++}
++} // namespace
++
+ wivrn::UDP::UDP()
+ {
+ 	fd = socket(AF_INET6, SOCK_DGRAM, 0);
++	// IPv6 not available (e.g. kernel without IPv6): fall back to IPv4
++	if (fd < 0 and errno == EAFNOSUPPORT)
++		fd = socket(AF_INET, SOCK_DGRAM, 0);
+ 	if (fd < 0)
+ 		throw std::system_error{errno, std::generic_category()};
+ 	fcntl(fd, F_SETFD, FD_CLOEXEC);
+@@ -81,12 +122,27 @@ wivrn::UDP::UDP(int fd)
+ 
+ void wivrn::UDP::bind(sockaddr_in6 address)
+ {
++	sockaddr_in address4;
++	if (socket_family(fd) == AF_INET and to_ipv4(address, address4))
++	{
++		if (::bind(fd, (sockaddr *)&address4, sizeof(address4)) < 0)
++			throw std::system_error{errno, std::generic_category()};
++		return;
++	}
++
+ 	if (::bind(fd, (sockaddr *)&address, sizeof(address)) < 0)
+ 		throw std::system_error{errno, std::generic_category()};
+ }
+ 
+ void wivrn::UDP::connect(sockaddr_in6 sa)
+ {
++	sockaddr_in sa4;
++	if (socket_family(fd) == AF_INET and to_ipv4(sa, sa4))
++	{
++		connect(sa4);
++		return;
++	}
++
+ 	if (::connect(fd, (sockaddr *)&sa, sizeof(sa)) < 0)
+ 		throw std::system_error{errno, std::generic_category()};
+ }
+@@ -232,18 +288,25 @@ wivrn::TCPListener::TCPListener(int port)
+ 
+ std::pair<wivrn::deserialization_packet, sockaddr_in6> wivrn::UDP::receive_from_raw()
+ {
+-	sockaddr_in6 addr;
+-	socklen_t addrlen = sizeof(addr);
++	sockaddr_storage storage{};
++	socklen_t addrlen = sizeof(storage);
+ 
+-	ssize_t peeked = recvfrom(fd, nullptr, 0, MSG_PEEK | MSG_TRUNC, (sockaddr *)&addr, &addrlen);
++	ssize_t peeked = recvfrom(fd, nullptr, 0, MSG_PEEK | MSG_TRUNC, nullptr, nullptr);
+ 	if (peeked < 0)
+ 		throw std::system_error{errno, std::generic_category()};
+ 
+ 	auto buffer = std::make_shared_for_overwrite<uint8_t[]>(peeked);
+-	ssize_t received = recvfrom(fd, buffer.get(), peeked, 0, (sockaddr *)&addr, &addrlen);
++	ssize_t received = recvfrom(fd, buffer.get(), peeked, 0, (sockaddr *)&storage, &addrlen);
+ 	if (received < 0)
+ 		throw std::system_error{errno, std::generic_category()};
+ 
++	// Report IPv4 peers (IPv4 socket) as v4-mapped addresses
++	sockaddr_in6 addr{};
++	if (storage.ss_family == AF_INET)
++		addr = to_ipv6(*(sockaddr_in *)&storage);
++	else
++		memcpy(&addr, &storage, std::min<size_t>(addrlen, sizeof(addr)));
++
+ 	std::span message{buffer.get(), (size_t)received};
+ 
+ 	if (encrypted)
+-- 
+2.53.0
+

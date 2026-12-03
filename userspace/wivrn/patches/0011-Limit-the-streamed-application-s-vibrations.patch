@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:25:50 +1100
+Subject: [PATCH 11/15] Limit the streamed application's vibrations
+
+OQVR_HAPTIC_MAX (0..1) caps the amplitude passed on and
+OQVR_HAPTIC_HANDS (left, right, both) picks the hands; an unparsable
+value passes nothing. Every vibration the application left on is
+stopped when the stream loses focus and when it ends, so a paused or
+crashed application cannot leave a controller buzzing.
+OQVR_HAPTIC_HOVER=0 turns off the GUI's hover pulse. The defaults keep
+upstream behaviour.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ client/render/imgui_impl.cpp     |  9 +++-
+ client/scenes/stream.cpp         |  4 ++
+ client/scenes/stream.h           |  3 ++
+ client/scenes/stream_actions.cpp | 80 ++++++++++++++++++++++++++++++++
+ 4 files changed, 95 insertions(+), 1 deletion(-)
+
+diff --git a/client/render/imgui_impl.cpp b/client/render/imgui_impl.cpp
+index 5b2684ae..da41ecd5 100644
+--- a/client/render/imgui_impl.cpp
++++ b/client/render/imgui_impl.cpp
+@@ -17,6 +17,8 @@
+  */
+ 
+ #include "imgui_impl.h"
++#include <cstdlib>
++#include <string_view>
+ #include "implot.h"
+ 
+ #include "application.h"
+@@ -848,7 +850,12 @@ void imgui_context::new_frame(XrTime display_time)
+ 
+ std::vector<std::pair<int, XrCompositionLayerQuad>> imgui_context::end_frame()
+ {
+-	if (hovered_item != hovered_item_prev && hovered_item != 0)
++	// OQVR_HAPTIC_HOVER=0: no vibration when the pointer moves onto an item
++	static const bool hover_haptic = [] {
++		const char * s = std::getenv("OQVR_HAPTIC_HOVER");
++		return not(s and std::string_view(s) == "0");
++	}();
++	if (hover_haptic && hovered_item != hovered_item_prev && hovered_item != 0)
+ 	{
+ 		size_t controller = get_focused_controller();
+ 		if (auto haptic_output = controllers[controller].first.haptic_output; haptic_output != XR_NULL_HANDLE)
+diff --git a/client/scenes/stream.cpp b/client/scenes/stream.cpp
+index b44d9655..26909ea6 100644
+--- a/client/scenes/stream.cpp
++++ b/client/scenes/stream.cpp
+@@ -615,6 +615,7 @@ void scenes::stream::on_focused()
+ 
+ void scenes::stream::on_unfocused()
+ {
++	stop_haptics(); // the stream is no longer the scene shown: nothing it asked for keeps vibrating
+ 	renderer->wait_idle(); // Must be before the scene data because the renderer uses its descriptor sets;
+ 	world.clear();
+ 	input.reset();
+@@ -636,6 +637,9 @@ scenes::stream::~stream()
+ 
+ 	if (network_thread.joinable())
+ 		network_thread.join();
++
++	// No more requests from the server: what the application left on stops with the stream.
++	stop_haptics();
+ }
+ 
+ void scenes::stream::push_blit_handle(shard_accumulator * decoder, std::shared_ptr<shard_accumulator::blit_handle> handle)
+diff --git a/client/scenes/stream.h b/client/scenes/stream.h
+index 14086ccd..70dbce13 100644
+--- a/client/scenes/stream.h
++++ b/client/scenes/stream.h
+@@ -138,6 +138,7 @@ private:
+ 		float amplitude;
+ 	};
+ 	std::unordered_multimap<device_id, haptics_action> haptics_actions;
++	std::mutex haptics_mutex; // haptics_actions' amplitudes: the network thread and the stream's end
+ 	std::vector<std::tuple<device_id, XrAction, XrActionType>> input_actions;
+ 
+ 	std::atomic<state> state_ = state::initializing;
+@@ -280,6 +281,8 @@ public:
+ 	void operator()(to_headset::server_message &&);
+ 	void operator()(to_headset::video_stream_data_shard &&);
+ 	void operator()(to_headset::haptics &&);
++	// Stop every vibration the streamed application left on (the stream's end).
++	void stop_haptics();
+ 	void operator()(to_headset::timesync_query &&);
+ 	void operator()(to_headset::tracking_control &&);
+ 	void operator()(to_headset::feature_control &&);
+diff --git a/client/scenes/stream_actions.cpp b/client/scenes/stream_actions.cpp
+index 25a449dc..2799a8d0 100644
+--- a/client/scenes/stream_actions.cpp
++++ b/client/scenes/stream_actions.cpp
+@@ -21,9 +21,11 @@
+ #include "stream.h"
+ #include <algorithm>
+ #include <array>
++#include <cstdlib>
+ #include <optional>
+ #include <ranges>
+ #include <spdlog/spdlog.h>
++#include <string_view>
+ 
+ namespace
+ {
+@@ -96,6 +98,63 @@ constexpr std::array frame_gamepad_ids = {
+         device_id::GAMEPAD_THUMBSTICK_RIGHT_X,
+         device_id::GAMEPAD_THUMBSTICK_RIGHT_Y,
+ };
++
++// The streamed application's vibrations under the launcher's limits, read once: OQVR_HAPTIC_MAX the highest
++// amplitude passed on (0..1, default 1), OQVR_HAPTIC_HANDS the hands that get any (left, right or both, default
++// both). A value that does not parse lets nothing through.
++struct haptic_limits
++{
++	float max = 1;
++	bool left = true;
++	bool right = true;
++};
++
++const haptic_limits & get_haptic_limits()
++{
++	static const haptic_limits limits = [] {
++		haptic_limits l;
++		if (const char * s = std::getenv("OQVR_HAPTIC_MAX"); s and *s)
++		{
++			char * end = nullptr;
++			float v = std::strtof(s, &end);
++			if (end != s and *end == 0 and v >= 0 and v <= 1)
++				l.max = v;
++			else
++			{
++				spdlog::warn("haptics: OQVR_HAPTIC_MAX={} is not 0..1: no vibration is passed on", s);
++				l.max = 0;
++			}
++		}
++		if (const char * s = std::getenv("OQVR_HAPTIC_HANDS"); s and *s)
++		{
++			std::string_view h = s;
++			l.left = h == "left" or h == "both";
++			l.right = h == "right" or h == "both";
++			if (not l.left and not l.right)
++				spdlog::warn("haptics: OQVR_HAPTIC_HANDS={} is not left, right or both: no vibration is passed on", s);
++		}
++		spdlog::info("haptics: the streamed application's vibrations at amplitude <= {}, hands: {}{}", l.max, l.left ? "left " : "", l.right ? "right" : "");
++		return l;
++	}();
++	return limits;
++}
++
++bool haptic_hand_allowed(const haptic_limits & l, device_id id)
++{
++	switch (id)
++	{
++		case device_id::LEFT_CONTROLLER_HAPTIC:
++		case device_id::LEFT_TRIGGER_HAPTIC:
++		case device_id::LEFT_THUMB_HAPTIC:
++			return l.left;
++		case device_id::RIGHT_CONTROLLER_HAPTIC:
++		case device_id::RIGHT_TRIGGER_HAPTIC:
++		case device_id::RIGHT_THUMB_HAPTIC:
++			return l.right;
++		default:
++			return l.left and l.right;
++	}
++}
+ } // namespace
+ 
+ bool scenes::stream::chord_state::check(XrTime now)
+@@ -244,6 +303,14 @@ void scenes::stream::operator()(to_headset::haptics && haptics)
+ 				break;
+ 		}
+ 	}
++	// Outside the launcher's limits a request is a stop; a negative or NaN amplitude is a stop too.
++	const auto & limits = get_haptic_limits();
++	if (not haptic_hand_allowed(limits, haptics.id) or not(haptics.amplitude > 0))
++		haptics.amplitude = 0;
++	else
++		haptics.amplitude = std::min(haptics.amplitude, limits.max);
++
++	std::lock_guard lock(haptics_mutex);
+ 	auto range = haptics_actions.equal_range(haptics.id);
+ 	for (auto it = range.first; it != range.second; ++it)
+ 	{
+@@ -261,3 +328,16 @@ void scenes::stream::operator()(to_headset::haptics && haptics)
+ 			application::haptic_stop(action, XR_NULL_PATH);
+ 	}
+ }
++
++void scenes::stream::stop_haptics()
++{
++	std::lock_guard lock(haptics_mutex);
++	for (auto & [id, h]: haptics_actions)
++	{
++		if (h.amplitude != 0)
++		{
++			application::haptic_stop(h.action, XR_NULL_PATH);
++			h.amplitude = 0;
++		}
++	}
++}
+-- 
+2.53.0
+

@@ -1,0 +1,422 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:25:50 +1100
+Subject: [PATCH 13/15] server: Send PipeWire speaker data off the real-time
+ thread
+
+The process callback sent each buffer on the TCP control channel from
+PipeWire's real-time thread, a blocking send under the socket's lock,
+so a slow network stalled the player's whole graph. Copy the buffer
+into a ring and send it from a thread created with the stream context's
+thread utilities, asking for real-time priority like the data thread.
+A full ring drops the newest buffer and counts it.
+
+Ask a 256-frame latency (OQVR_AUDIO_PW_QUANTUM, 64..2048): PipeWire runs a
+graph at a power of two no larger than the smallest latency asked, so
+the previous 240 ran it at 128 frames. Do not suspend the sink while
+idle. Log one line per 5 s of sound and one per stretch of 100 ms or
+more without buffers.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ server/audio/audio_pipewire.cpp | 295 +++++++++++++++++++++++++++++---
+ 1 file changed, 275 insertions(+), 20 deletions(-)
+
+diff --git a/server/audio/audio_pipewire.cpp b/server/audio/audio_pipewire.cpp
+index 7c5d2ffd..48b33b03 100644
+--- a/server/audio/audio_pipewire.cpp
++++ b/server/audio/audio_pipewire.cpp
+@@ -22,8 +22,18 @@
+ #include "os/os_time.h"
+ #include "util/u_logging.h"
+ #include "utils/ring_buffer.h"
++#include <array>
++#include <atomic>
++#include <charconv>
++#include <cmath>
++#include <cstdlib>
++#include <cerrno>
++#include <cstring>
+ #include <magic_enum.hpp>
+ #include <memory>
++#include <pipewire/thread.h>
++#include <thread>
++#include <vector>
+ #include <pipewire/pipewire.h>
+ #include <spa/param/audio/format-utils.h>
+ 
+@@ -46,6 +56,52 @@ struct deleter
+ 	}
+ };
+ 
++// The latency the server's nodes ask of the graph, in frames at 48 kHz (scaled for other rates): OQVR_AUDIO_PW_QUANTUM,
++// 64..2048, default 256. PipeWire runs a graph at a power-of-two quantum at most the smallest latency asked, so the
++// former 240 (5 ms) ran the player's whole graph at 128 frames (2.67 ms).
++uint32_t quantum_frames(uint32_t rate)
++{
++	uint32_t q = 256;
++	if (const char * e = std::getenv("OQVR_AUDIO_PW_QUANTUM"))
++	{
++		uint32_t v = 0;
++		auto [ptr, ec] = std::from_chars(e, e + strlen(e), v);
++		if (ec == std::errc() and *ptr == 0 and v >= 64 and v <= 2048)
++			q = v;
++		else
++			U_LOG_W("OQVR_AUDIO_PW_QUANTUM=%s ignored (64..2048 frames)", e);
++	}
++	return std::max<uint32_t>(16, uint64_t(q) * rate / 48000);
++}
++
++// Speaker buffers handed from PipeWire's real-time thread to the sender thread. One producer (the process callback),
++// one consumer (the sender); a full ring drops the newest buffer and counts it.
++struct speaker_ring
++{
++	static constexpr size_t slots = 128;
++	static constexpr size_t slot_bytes = 16384;
++	struct slot
++	{
++		int64_t mono_ns = 0;
++		uint32_t size = 0;
++		std::array<uint8_t, slot_bytes> data;
++	};
++	std::vector<slot> ring = std::vector<slot>(slots);
++	std::atomic<uint64_t> head{0}; // written by the producer
++	std::atomic<uint64_t> tail{0}; // written by the consumer
++	std::atomic<uint32_t> seq{0};  // bumped and notified by the producer (and by the destructor)
++};
++
++// What the speaker stream did, for one log line per window. Written by the real-time thread (relaxed atomics), read
++// and reset by the sender thread.
++struct speaker_stats
++{
++	std::atomic<uint64_t> callbacks{0}, frames{0}, quiet{0}, empty{0}, no_data{0}, ring_drops{0}, oversize{0};
++	std::atomic<uint32_t> min_frames{UINT32_MAX}, max_frames{0};
++	std::atomic<int64_t> max_interval_ns{0};
++	std::atomic<int64_t> last_ns{0};
++};
++
+ struct pipewire_device : public audio_device
+ {
+ 	to_headset::audio_stream_description desc;
+@@ -56,8 +112,15 @@ struct pipewire_device : public audio_device
+ 	std::unique_ptr<pw_stream, deleter> speaker;
+ 	pw_stream_events speaker_events{
+ 	        .version = PW_VERSION_STREAM_EVENTS,
++	        .state_changed = &pipewire_device::speaker_state_changed,
+ 	        .process = &pipewire_device::speaker_process,
+ 	};
++	speaker_ring spk_ring;
++	speaker_stats spk_stats;
++	std::atomic<bool> spk_exit{false};
++	spa_thread_utils * spk_utils = nullptr;
++	spa_thread * spk_sender = nullptr;
++	int spk_state_lines = 0;
+ 
+ 	utils::ring_buffer<audio_data, 100> mic_samples;
+ 	std::atomic<size_t> mic_buffer_size_bytes;
+@@ -72,6 +135,52 @@ struct pipewire_device : public audio_device
+ 	std::jthread thread;
+ 
+ 	static void speaker_process(void * self_v);
++	static void speaker_state_changed(void * self_v, pw_stream_state old, pw_stream_state state, const char * error);
++	void speaker_sender();
++	static void * speaker_sender_main(void * self_v)
++	{
++		((pipewire_device *)self_v)->speaker_sender();
++		return nullptr;
++	}
++	void start_sender()
++	{
++		// Started with the thread utilities of the stream's context, which the client's module-rt provides (RTKit),
++		// so that it gets real-time priority the way the stream's data thread does: sending must not wait behind
++		// ordinary processes when the PC is busy. Without them: an ordinary thread.
++		const spa_dict_item items[] = {{SPA_KEY_THREAD_NAME, "wivrn-spk-send"}};
++		const spa_dict props = SPA_DICT_INIT_ARRAY(items);
++		pw_context * context = pw_core_get_context(pw_stream_get_core(speaker.get()));
++		spk_utils = context ? (spa_thread_utils *)pw_context_get_object(context, SPA_TYPE_INTERFACE_ThreadUtils) : nullptr;
++		spk_sender = spk_utils ? spa_thread_utils_create(spk_utils, &props, &pipewire_device::speaker_sender_main, this)
++		                       : pw_thread_utils_create(&props, &pipewire_device::speaker_sender_main, this);
++		if (not spk_sender)
++		{
++			U_LOG_W("pipewire speaker: could not start the sender thread");
++			return;
++		}
++		int min = 0, max = 0;
++		int res = -ENOTSUP;
++		if (spk_utils and spa_thread_utils_get_rt_range(spk_utils, nullptr, &min, &max) >= 0)
++			res = spa_thread_utils_acquire_rt(spk_utils, spk_sender, max);
++		if (res < 0)
++			U_LOG_W("pipewire speaker: the sender thread runs without real-time priority (%s)", strerror(-res));
++		else
++			U_LOG_I("pipewire speaker: the sender thread runs at real-time priority %d (range %d..%d)", max, min, max);
++	}
++	void stop_sender()
++	{
++		spk_exit = true;
++		spk_ring.seq.fetch_add(1);
++		spk_ring.seq.notify_all();
++		if (spk_sender)
++		{
++			if (spk_utils)
++				spa_thread_utils_join(spk_utils, spk_sender, nullptr);
++			else
++				pw_thread_utils_join(spk_sender, nullptr);
++		}
++		spk_sender = nullptr;
++	}
+ 	static void mic_process(void * self_v);
+ 	static void mic_state_changed(void * self_v, pw_stream_state old, pw_stream_state state, const char * error);
+ 
+@@ -81,6 +190,7 @@ struct pipewire_device : public audio_device
+ 
+ 	~pipewire_device()
+ 	{
++		stop_sender();
+ 		pw_main_loop_quit(pw_loop.get());
+ 	};
+ 
+@@ -104,9 +214,8 @@ struct pipewire_device : public audio_device
+ 			        .sample_rate = info.speaker->sample_rate,
+ 			};
+ 
+-			// Calculate quantum size: 5ms buffer for low latency while maintaining stability
+-			// Smaller buffers (<5ms) risk underruns, larger ones (>10ms) add perceptible latency
+-			uint32_t quantum_size = (desc.speaker->sample_rate * 5) / 1000;
++			// The latency asked of the graph: quantum_frames (256 frames at 48 kHz unless OQVR_AUDIO_PW_QUANTUM)
++			uint32_t quantum_size = quantum_frames(desc.speaker->sample_rate);
+ 
+ 			std::string rate_str = std::format("1/{}", desc.speaker->sample_rate);
+ 			std::string latency_str = std::format("{}/{}", quantum_size, desc.speaker->sample_rate);
+@@ -134,6 +243,10 @@ struct pipewire_device : public audio_device
+ 			                // Declare target latency to help PipeWire optimize buffering
+ 			                PW_KEY_NODE_LATENCY,
+ 			                latency_str.c_str(),
++			                // Not suspended by the session manager while idle: a paused player's return does not
++			                // wait for the sink to be set up again
++			                "session.suspend-timeout-seconds",
++			                "0",
+ 			                NULL),
+ 			        &speaker_events,
+ 			        this));
+@@ -173,7 +286,8 @@ struct pipewire_device : public audio_device
+ 			            params,
+ 			            1) < 0)
+ 				throw std::runtime_error("failed to connect speaker stream");
+-			U_LOG_I("pipewire speaker stream created (quantum: %u frames, %.2f ms)", quantum_size, (quantum_size * 1000.0) / desc.speaker->sample_rate);
++			U_LOG_I("pipewire speaker stream created (quantum: %u frames, %.2f ms; the graph runs at the power of two at most that)", quantum_size, (quantum_size * 1000.0) / desc.speaker->sample_rate);
++			start_sender();
+ 		}
+ 
+ 		if (info.microphone)
+@@ -183,9 +297,7 @@ struct pipewire_device : public audio_device
+ 			        .sample_rate = info.microphone->sample_rate,
+ 			};
+ 
+-			// Calculate quantum size: 5ms buffer for low latency while maintaining stability
+-			// Smaller buffers (<5ms) risk underruns, larger ones (>10ms) add perceptible latency
+-			uint32_t quantum_size = (desc.microphone->sample_rate * 5) / 1000;
++			uint32_t quantum_size = quantum_frames(desc.microphone->sample_rate);
+ 
+ 			std::string rate_str = std::format("1/{}", desc.microphone->sample_rate);
+ 			std::string latency_str = std::format("{}/{}", quantum_size, desc.microphone->sample_rate);
+@@ -292,7 +404,7 @@ void pipewire_device::mic_process(void * self_v)
+ #endif
+ 	if (num_frames == 0)
+ 	{
+-		uint32_t quantum_size = (self->desc.microphone->sample_rate * 5) / 1000;
++		uint32_t quantum_size = quantum_frames(self->desc.microphone->sample_rate);
+ 		num_frames = std::min<size_t>(quantum_size, data.maxsize / frame_size);
+ 	}
+ 	data.chunk->offset = 0;
+@@ -377,7 +489,15 @@ void pipewire_device::mic_state_changed(void * self_v, pw_stream_state old, pw_s
+ 
+ void pipewire_device::speaker_process(void * self_v)
+ {
++	// PipeWire's real-time thread: no network, no locks. The buffer is copied into the ring for the sender thread.
+ 	auto self = (pipewire_device *)self_v;
++	auto & st = self->spk_stats;
++	const int64_t now = os_monotonic_get_ns();
++	const int64_t last = st.last_ns.exchange(now, std::memory_order_relaxed);
++	if (last and now - last > st.max_interval_ns.load(std::memory_order_relaxed))
++		st.max_interval_ns.store(now - last, std::memory_order_relaxed);
++	st.callbacks.fetch_add(1, std::memory_order_relaxed);
++
+ 	auto buffer = pw_stream_dequeue_buffer(self->speaker.get());
+ 	if (not buffer)
+ 	{
+@@ -386,25 +506,160 @@ void pipewire_device::speaker_process(void * self_v)
+ 	}
+ 
+ 	const auto & data = buffer->buffer->datas[0];
+-	if (not data.data)
+-		return;
+-
+-	try
++	if (not data.data or not data.chunk)
+ 	{
+-		self->session.send_control(audio_data{
+-		        .timestamp = self->session.get_offset().to_headset(os_monotonic_get_ns()),
+-		        .payload = std::span(
+-		                (uint8_t *)data.data + data.chunk->offset,
+-		                data.chunk->size),
+-		});
++		st.no_data.fetch_add(1, std::memory_order_relaxed);
++		pw_stream_queue_buffer(self->speaker.get(), buffer);
++		return;
+ 	}
+-	catch (std::exception & e)
++	const uint32_t offset = std::min(data.chunk->offset, data.maxsize);
++	uint32_t size = std::min(data.chunk->size, data.maxsize - offset);
++	const uint32_t frame_size = self->desc.speaker->num_channels * sizeof(int16_t);
++	if (size == 0)
++		st.empty.fetch_add(1, std::memory_order_relaxed);
++	else
+ 	{
+-		U_LOG_D("Failed to send audio data: %s", e.what());
++		if (size > speaker_ring::slot_bytes)
++		{
++			st.oversize.fetch_add(1, std::memory_order_relaxed);
++			size = speaker_ring::slot_bytes - speaker_ring::slot_bytes % frame_size;
++		}
++		const auto * src = (const uint8_t *)data.data + offset;
++		const uint32_t frames = size / frame_size;
++		st.frames.fetch_add(frames, std::memory_order_relaxed);
++		if (frames < st.min_frames.load(std::memory_order_relaxed))
++			st.min_frames.store(frames, std::memory_order_relaxed);
++		if (frames > st.max_frames.load(std::memory_order_relaxed))
++			st.max_frames.store(frames, std::memory_order_relaxed);
++
++		auto & r = self->spk_ring;
++		const uint64_t h = r.head.load(std::memory_order_relaxed);
++		if (h - r.tail.load(std::memory_order_acquire) >= speaker_ring::slots)
++			st.ring_drops.fetch_add(1, std::memory_order_relaxed);
++		else
++		{
++			auto & slot = r.ring[h % speaker_ring::slots];
++			slot.mono_ns = now;
++			slot.size = size;
++			memcpy(slot.data.data(), src, size);
++			r.head.store(h + 1, std::memory_order_release);
++			r.seq.fetch_add(1, std::memory_order_release);
++			r.seq.notify_one();
++		}
+ 	}
+ 	pw_stream_queue_buffer(self->speaker.get(), buffer);
+ }
+ 
++void pipewire_device::speaker_state_changed(void * self_v, pw_stream_state old, pw_stream_state state, const char * error)
++{
++	auto self = (pipewire_device *)self_v;
++	if (self->spk_state_lines++ < 200)
++		U_LOG_I("pipewire speaker: stream %s -> %s%s%s", magic_enum::enum_name(old).data(), magic_enum::enum_name(state).data(), error ? ": " : "", error ? error : "");
++}
++
++// Sends the speaker buffers on the control channel (the blocking TCP send runs here, not in PipeWire's real-time
++// thread, so a slow network never stalls the player's graph), and logs what the stream did: one line per 5 s window
++// with buffers, and one line for each stretch of 100 ms or more between buffers (the sink was not scheduled: the
++// player paused, was unlinked or moved, or the graph stopped).
++void pipewire_device::speaker_sender()
++{
++	auto & r = spk_ring;
++	auto & st = spk_stats;
++	const double ms_per_frame = 1000.0 / desc.speaker->sample_rate;
++	int64_t window_start = os_monotonic_get_ns();
++	int64_t send_max_ns = 0, sent = 0, send_errors = 0;
++	uint64_t quiet = 0;
++	int64_t last_mono = 0;        // capture time of the last buffer
++	int64_t quiet_since_mono = -1; // capture time of the first buffer of the current quiet run (below -60 dBFS)
++	int gap_lines = 0;
++	int window_lines = 0;
++	std::vector<uint8_t> payload;
++	while (not spk_exit.load())
++	{
++		const uint32_t seen = r.seq.load(std::memory_order_acquire);
++		bool did = false;
++		while (not spk_exit.load() and r.tail.load(std::memory_order_relaxed) != r.head.load(std::memory_order_acquire))
++		{
++			const uint64_t t = r.tail.load(std::memory_order_relaxed);
++			auto & slot = r.ring[t % speaker_ring::slots];
++			const int64_t mono = slot.mono_ns;
++			payload.assign(slot.data.begin(), slot.data.begin() + slot.size);
++			r.tail.store(t + 1, std::memory_order_release);
++			did = true;
++
++			int peak = 0;
++			const auto * s16 = (const int16_t *)payload.data();
++			for (size_t i = 0; i < payload.size() / sizeof(int16_t); ++i)
++				peak = std::max(peak, std::abs(int(s16[i])));
++			if (last_mono and mono - last_mono >= 100'000'000 and gap_lines < 300)
++			{
++				++gap_lines;
++				const std::string back = peak > 0 ? std::format("{:.0f} dBFS", 20 * std::log10(peak / 32768.0)) : std::string("-inf");
++				U_LOG_I("pipewire speaker: no buffer for %.0f ms (the sink was not scheduled: the player paused, unlinked or "
++				        "moved, or the graph stopped); %.0f ms of quiet buffers (below -60 dBFS) before it; back with peak %s",
++				        (mono - last_mono) * 1e-6,
++				        quiet_since_mono >= 0 ? (last_mono - quiet_since_mono) * 1e-6 : 0.0,
++				        back.c_str());
++			}
++			if (peak >= 33)
++				quiet_since_mono = -1;
++			else
++			{
++				++quiet;
++				if (quiet_since_mono < 0)
++					quiet_since_mono = mono;
++			}
++			last_mono = mono;
++
++			const int64_t t0 = os_monotonic_get_ns();
++			try
++			{
++				session.send_control(audio_data{
++				        .timestamp = session.get_offset().to_headset(mono),
++				        .payload = std::span(payload.data(), payload.size()),
++				});
++				++sent;
++			}
++			catch (std::exception & e)
++			{
++				++send_errors;
++				U_LOG_D("Failed to send audio data: %s", e.what());
++			}
++			send_max_ns = std::max(send_max_ns, os_monotonic_get_ns() - t0);
++		}
++
++		const int64_t now = os_monotonic_get_ns();
++		if (did and now - window_start >= 5'000'000'000)
++		{
++			const uint64_t cb = st.callbacks.exchange(0, std::memory_order_relaxed);
++			const uint64_t fr = st.frames.exchange(0, std::memory_order_relaxed);
++			const uint64_t em = st.empty.exchange(0, std::memory_order_relaxed);
++			const uint64_t nd = st.no_data.exchange(0, std::memory_order_relaxed);
++			const uint64_t dr = st.ring_drops.exchange(0, std::memory_order_relaxed);
++			const uint64_t ov = st.oversize.exchange(0, std::memory_order_relaxed);
++			const uint32_t mn = st.min_frames.exchange(UINT32_MAX, std::memory_order_relaxed);
++			const uint32_t mx = st.max_frames.exchange(0, std::memory_order_relaxed);
++			const int64_t mi = st.max_interval_ns.exchange(0, std::memory_order_relaxed);
++			// one line per window (at most 2000 a session, about 2.8 h of sound); a window spans pauses
++			if (window_lines++ < 2000)
++			{
++				const std::string cut = ov ? std::format(", {} buffers cut to a ring slot", ov) : std::string();
++				U_LOG_I("pipewire speaker: window %.1f s: process calls %lu, %.0f ms of sound in buffers of %u..%u frames, "
++				        "quiet buffers %lu, empty %lu, no data %lu, longest between calls %.1f ms; sent %ld, longest send "
++				        "%.2f ms, send errors %ld, ring drops %lu%s",
++				        (now - window_start) * 1e-9, (unsigned long)cb, fr * ms_per_frame, mn == UINT32_MAX ? 0 : mn, mx,
++				        (unsigned long)quiet, (unsigned long)em, (unsigned long)nd, mi * 1e-6, (long)sent, send_max_ns * 1e-6,
++				        (long)send_errors, (unsigned long)dr, cut.c_str());
++			}
++			window_start = now;
++			sent = send_errors = send_max_ns = 0;
++			quiet = 0;
++		}
++		if (not did and not spk_exit.load())
++			r.seq.wait(seen, std::memory_order_acquire);
++	}
++}
++
+ void pipewire_device::process_mic_data(wivrn::audio_data && sample)
+ {
+ 	auto size = sample.payload.size_bytes();
+-- 
+2.53.0
+

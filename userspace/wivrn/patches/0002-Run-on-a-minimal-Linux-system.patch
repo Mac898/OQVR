@@ -1,0 +1,221 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:25:45 +1100
+Subject: [PATCH 02/15] Run on a minimal Linux system
+
+Generate only the message and information locale facets. The others
+are built through iconv, which throws on a system without locale data
+or gconv modules, so the client never started.
+
+SIGTERM and SIGHUP end the main loop like SIGINT, so a service manager
+stops the client cleanly. The clean exit gets 10 s, then the process
+exits at once.
+
+OQVR_STREAM_WORKER_CPUS takes a CPU list ("0-3", "0-2,5") for the threads
+started through named_thread and the V4L2 decoder workers, to keep them
+off the cores the compositor and render loop use. Unset or malformed
+means no restriction. Not applied on Android.
+
+Allocate one spare timestamp query. lavapipe writes a timestamp
+recorded after a multiview pass once per view, so the last one landed
+past the pool. This keeps the client usable on lavapipe for host tests.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ client/application.cpp               | 36 +++++++++++++++-
+ client/decoder/v4l2/v4l2_decoder.cpp |  2 +
+ client/render/scene_renderer.cpp     |  4 +-
+ common/utils/named_thread.h          | 63 ++++++++++++++++++++++++++--
+ 4 files changed, 100 insertions(+), 5 deletions(-)
+
+diff --git a/client/application.cpp b/client/application.cpp
+index 93c4f091..1b49c690 100644
+--- a/client/application.cpp
++++ b/client/application.cpp
+@@ -63,6 +63,7 @@
+ #else
+ #include "utils/xdg_base_directory.h"
+ #include <signal.h>
++#include <unistd.h>
+ #endif
+ 
+ using namespace std::chrono_literals;
+@@ -1543,6 +1544,12 @@ void application::initialize()
+ 
+ void application::load_locale()
+ {
++	// Only what the client uses: the translations (message) and the language (information), for char. The other
++	// categories (wchar_t number formatting and parsing, codecvt) convert through iconv, which has nothing to
++	// work with on a system without locale data and gconv modules: generating them throws "Invalid or unsupported
++	// charset" there and the client never starts.
++	gen.categories(boost::locale::category_t::message | boost::locale::category_t::information);
++	gen.characters(boost::locale::char_facet_t::char_f);
+ 	gen.add_messages_domain("wivrn");
+ 	std::locale loc = gen("");
+ 
+@@ -1956,18 +1963,45 @@ void application::run()
+ 	application_thread.join();
+ }
+ #else
++namespace
++{
++// The first SIGINT, SIGTERM or SIGHUP ends the main loop: the session, the decoders, audio and the runtime (with its
++// display, cameras and IMU) are torn down as on any normal exit. That clean end gets STOP_TIMEOUT_S; past it the
++// process exits at once (the kernel then puts the console back and releases the devices as the files close).
++constexpr unsigned STOP_TIMEOUT_S = 10;
++std::atomic<int> stop_signal{0};
++} // namespace
++
+ void application::run()
+ {
+ 	struct sigaction act{};
+-	act.sa_handler = [](int) {
++	act.sa_handler = [](int sig) {
++		if (stop_signal.exchange(sig) != 0)
++			return;
+ 		instance().exit_requested = true;
++		alarm(STOP_TIMEOUT_S);
+ 	};
++	sigemptyset(&act.sa_mask);
+ 	sigaction(SIGINT, &act, nullptr);
++	sigaction(SIGTERM, &act, nullptr);
++	sigaction(SIGHUP, &act, nullptr);
++	struct sigaction alrm{};
++	alrm.sa_handler = [](int) {
++		static const char m[] = "wivrn-client: the clean end took longer than the stop timeout: exit now\n";
++		if (write(STDERR_FILENO, m, sizeof(m) - 1) < 0)
++		{
++		}
++		_exit(124);
++	};
++	sigemptyset(&alrm.sa_mask);
++	sigaction(SIGALRM, &alrm, nullptr);
+ 
+ 	while (!is_exit_requested())
+ 	{
+ 		loop();
+ 	}
++	if (int sig = stop_signal.load())
++		spdlog::info("Stopped by signal {} ({}): clean end, at most {} s", sig, strsignal(sig), STOP_TIMEOUT_S);
+ }
+ #endif
+ 
+diff --git a/client/decoder/v4l2/v4l2_decoder.cpp b/client/decoder/v4l2/v4l2_decoder.cpp
+index 25043a90..b4aa3b97 100644
+--- a/client/decoder/v4l2/v4l2_decoder.cpp
++++ b/client/decoder/v4l2/v4l2_decoder.cpp
+@@ -13,6 +13,7 @@
+ #include "application.h"
+ #include "scenes/stream.h"
+ #include "spdlog/spdlog.h"
++#include "utils/named_thread.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -814,6 +815,7 @@ void decoder::rethrow_worker_exception()
+ 
+ void decoder::worker_loop(std::stop_token stop_token)
+ {
++	utils::apply_worker_cpus(pthread_self());
+ 	try
+ 	{
+ 		while (!stop_token.stop_requested())
+diff --git a/client/render/scene_renderer.cpp b/client/render/scene_renderer.cpp
+index 17703f46..70986d23 100644
+--- a/client/render/scene_renderer.cpp
++++ b/client/render/scene_renderer.cpp
+@@ -307,7 +307,9 @@ scene_renderer::scene_renderer(
+ 	        device,
+ 	        vk::QueryPoolCreateInfo{
+ 	                .queryType = vk::QueryType::eTimestamp,
+-	                .queryCount = uint32_t(2 * frames_in_flight),
++	                // one spare: lavapipe keeps the last render pass's view mask and writes a timestamp
++	                // after a multiview pass once per view, past the last frame's second query
++	                .queryCount = uint32_t(2 * frames_in_flight + 1),
+ 	        });
+ 
+ 	std::array layouts{*layout_0};
+diff --git a/common/utils/named_thread.h b/common/utils/named_thread.h
+index 7acd470c..01fd46f3 100644
+--- a/common/utils/named_thread.h
++++ b/common/utils/named_thread.h
+@@ -20,16 +20,73 @@
+ #pragma once
+ 
+ #include <pthread.h>
++#include <sched.h>
++#include <cstdlib>
++#include <functional>
++#include <optional>
++#include <string>
+ #include <thread>
+ #include <utility>
+ 
+ namespace utils
+ {
++// CPU list such as "0-3", "4-6" or "0-2,5"; empty, malformed or naming no CPU: nullopt.
++inline std::optional<cpu_set_t> parse_cpu_list(const char * list)
++{
++	if (list == nullptr or *list == '\0')
++		return std::nullopt;
++	cpu_set_t set;
++	CPU_ZERO(&set);
++	const char * p = list;
++	while (*p)
++	{
++		char * end;
++		long first = std::strtol(p, &end, 10);
++		if (end == p or first < 0 or first >= CPU_SETSIZE)
++			return std::nullopt;
++		long last = first;
++		p = end;
++		if (*p == '-')
++		{
++			++p;
++			last = std::strtol(p, &end, 10);
++			if (end == p or last < first or last >= CPU_SETSIZE)
++				return std::nullopt;
++			p = end;
++		}
++		for (long cpu = first; cpu <= last; ++cpu)
++			CPU_SET(cpu, &set);
++		if (*p == ',' and p[1] != '\0')
++			++p;
++		else if (*p != '\0')
++			return std::nullopt;
++	}
++	if (CPU_COUNT(&set) == 0)
++		return std::nullopt;
++	return set;
++}
++
++// OQVR_STREAM_WORKER_CPUS (a CPU list): the CPUs WiVRn's worker threads may run on (network, tracking, decoder, audio,
++// discovery). The thread that drives the OpenXR runtime is not affected. Unset or malformed: no restriction.
++inline void apply_worker_cpus(pthread_t thread)
++{
++#ifndef __ANDROID__
++	static const std::optional<cpu_set_t> cpus = parse_cpu_list(std::getenv("OQVR_STREAM_WORKER_CPUS"));
++	if (cpus)
++		pthread_setaffinity_np(thread, sizeof(cpu_set_t), &*cpus);
++#endif
++}
++
+ template <typename... Args>
+ std::thread named_thread(const std::string & name, Args &&... args)
+ {
+-	std::thread t{std::forward<Args>(args)...};
+-	pthread_setname_np(t.native_handle(), name.substr(0, 15).c_str());
+-	return t;
++	// name and CPUs are set by the new thread itself, before it runs anything (threads it starts inherit both)
++	return std::thread{
++	        [name = name.substr(0, 15)](auto &&... a) {
++		        pthread_setname_np(pthread_self(), name.c_str());
++		        apply_worker_cpus(pthread_self());
++		        std::invoke(std::forward<decltype(a)>(a)...);
++	        },
++	        std::forward<Args>(args)...};
+ }
+ } // namespace utils
+-- 
+2.53.0
+

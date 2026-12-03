@@ -1,0 +1,426 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:25:50 +1100
+Subject: [PATCH 14/15] ALSA: measurement aids for the speaker path
+
+Not needed to play sound; used to tell network, server and client
+faults apart.
+
+- OQVR_AUDIO_TONE=<Hz> plays a sine instead of the stream's sound, with
+  the same device settings and period loop, so the network and the
+  server are out of the path.
+- OQVR_AUDIO_CHECK=<Hz> checks every period written to the card for
+  discontinuities in a sine of that frequency from the server, per
+  channel: chk_left, chk_right and chk_client (in or right after a
+  period the client filled or trimmed) in the audio statistics, the
+  time of each in the log.
+- One log line per gap of 100 ms or more in the stream, on how its first
+  200 ms arrived.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ client/audio/alsa/audio.cpp    | 202 ++++++++++++++++++++++++++++++---
+ client/audio/alsa/audio.h      |  27 +++++
+ client/decoder/frame_stats.cpp |   2 +-
+ client/decoder/frame_stats.h   |   3 +
+ 4 files changed, 217 insertions(+), 17 deletions(-)
+
+diff --git a/client/audio/alsa/audio.cpp b/client/audio/alsa/audio.cpp
+index 3d110f14..9dad77bd 100644
+--- a/client/audio/alsa/audio.cpp
++++ b/client/audio/alsa/audio.cpp
+@@ -183,6 +183,79 @@ std::string describe(const std::string & device, const pcm_setup & s)
+ 	                   s.buffer * 1000.0 / s.rate);
+ }
+ 
++// OQVR_AUDIO_CHECK: discontinuities in a sine of known frequency, per channel. A sampled sine obeys
++// x[n] = 2 cos(w) x[n-1] - x[n-2]; the residual stays within a few steps of rounding while the signal is a clean
++// sine, and jumps to the order of the amplitude at a gap, a dropped piece or a repeated one. Only counts and times
++// are kept.
++class tone_check
++{
++	double c2;
++	unsigned channels;
++	std::vector<double> p1, p2, amp;
++	std::vector<int> quiet; // samples since the last residual over the threshold, per channel
++	uint64_t frames = 0;
++	unsigned logged = 0;
++	int64_t start_ns;
++	bool prev_client = false; // the previous period was client-made: its return edge falls in this period's first samples
++
++	static int64_t mono_ns()
++	{
++		timespec ts{};
++		clock_gettime(CLOCK_MONOTONIC, &ts);
++		return int64_t(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
++	}
++
++public:
++	tone_check(unsigned hz, unsigned rate, unsigned channels) :
++	        c2(2 * std::cos(2 * M_PI * hz / rate)), channels(channels), p1(channels), p2(channels), amp(channels), quiet(channels, 1000), start_ns(mono_ns())
++	{}
++
++	// One period as written to the device; client_made: the client put silence in it or dropped data just before.
++	void period(const int16_t * buf, size_t n_frames, bool client_made)
++	{
++		for (size_t f = 0; f < n_frames; ++f, ++frames)
++		{
++			for (unsigned c = 0; c < channels; ++c)
++			{
++				const double x = buf[f * channels + c];
++				// amplitude: a slow peak follower (about 50 ms)
++				amp[c] = std::max(std::abs(x), amp[c] * 0.9996);
++				const double r = x - (c2 * p1[c] - p2[c]);
++				p2[c] = p1[c];
++				p1[c] = x;
++				if (frames < 2)
++					continue;
++				const double threshold = std::max(64.0, 0.05 * amp[c]);
++				const bool by_client = client_made or (prev_client and f < 2);
++				if (std::abs(r) > threshold and amp[c] > 500)
++				{
++					if (quiet[c] >= 8)
++					{
++						if (by_client)
++							fs::audio_count(fs::audio_counter::chk_client);
++						else
++							fs::audio_count(c == 0 ? fs::audio_counter::chk_left : fs::audio_counter::chk_right);
++						if (logged < 200)
++						{
++							++logged;
++							spdlog::info("ALSA check: channel {} discontinuity at {:.3f} s (residual {:.0f} of amplitude {:.0f}){}",
++							             c == 0 ? std::string("L") : c == 1 ? std::string("R") : std::to_string(c),
++							             double(mono_ns() - start_ns) * 1e-9,
++							             r,
++							             amp[c],
++							             by_client ? ", in a period the client filled or after a drop" : "");
++						}
++					}
++					quiet[c] = 0;
++				}
++				else if (quiet[c] < 1000)
++					++quiet[c];
++			}
++		}
++		prev_client = client_made;
++	}
++};
++
+ // Recovery after an error from a read or write: true if the stream can go on.
+ bool recover(snd_pcm_t * pcm, int err, const char * name)
+ {
+@@ -242,6 +315,73 @@ void audio::operator()(wivrn::audio_data && data)
+ 		return;
+ 
+ 	const auto size = data.payload.size_bytes();
++	{
++		// One log line per gap in the stream (100 ms or more without a packet): how the first 200 ms after it
++		// arrived. Stamped over much more time than it arrived in: held on the way; stamped over less time than it
++		// lasts: the PC made it faster than real time.
++		const int64_t now = instance.now();
++		const size_t frames = size / (desc.speaker->num_channels * sizeof(int16_t));
++		const double ms_per_frame = 1000.0 / desc.speaker->sample_rate;
++		int peak = 0;
++		{
++			const auto * s = reinterpret_cast<const int16_t *>(data.payload.data());
++			for (size_t i = 0; i < size / sizeof(int16_t); ++i)
++				peak = std::max(peak, std::abs(int(s[i])));
++		}
++		auto & r = rx;
++		auto report = [&]() {
++			if (r.logged < 100)
++			{
++				++r.logged;
++				spdlog::info("ALSA speaker: stream {} {:.0f} ms: first {:.0f} ms of it ({} packets of {}..{} frames) arrived "
++				             "within {:.1f} ms, stamped over {:.1f} ms; the first packet {:.1f} ms old on arrival; "
++				             "peak {} in it; {:.0f} ms of silence (below -60 dBFS) before the gap",
++				             r.gap_ns < 0 ? "started after" : "back after a gap of",
++				             r.gap_ns < 0 ? 0.0 : r.gap_ns * 1e-6,
++				             r.frames * ms_per_frame,
++				             r.packets,
++				             r.min_frames,
++				             r.max_frames,
++				             (r.last_ns - r.first_ns) * 1e-6,
++				             (r.last_stamp - r.first_stamp) * 1e-6,
++				             r.first_age_ns * 1e-6,
++				             r.peak > 0 ? std::format("{:.0f} dBFS", 20 * std::log10(r.peak / 32768.0)) : std::string("-inf"),
++				             r.quiet_before_ns * 1e-6);
++			}
++			r.open = false;
++		};
++		if (r.open and now - r.first_ns > 200'000'000)
++			report();
++		if (r.last_ns == 0 or now - r.last_ns >= 100'000'000)
++		{
++			if (r.open)
++				report();
++			r = arrivals{.gap_ns = r.last_ns == 0 ? -1 : now - r.last_ns,
++			             .quiet_before_ns = rx_quiet_since >= 0 and r.last_ns > 0 ? r.last_ns - rx_quiet_since : 0,
++			             .logged = r.logged};
++			rx_quiet_since = -1;
++			r.open = true;
++			r.first_ns = now;
++			r.first_stamp = data.timestamp;
++			r.first_age_ns = now - data.timestamp;
++			r.min_frames = frames;
++		}
++		if (r.open)
++		{
++			++r.packets;
++			r.frames += frames;
++			r.min_frames = std::min(r.min_frames, frames);
++			r.max_frames = std::max(r.max_frames, frames);
++			r.last_stamp = data.timestamp;
++			r.peak = std::max(r.peak, peak);
++		}
++		// the silence before a gap: since the arrival of the first of the quiet packets that ended the stream
++		if (peak >= 33)
++			rx_quiet_since = -1;
++		else if (rx_quiet_since < 0)
++			rx_quiet_since = now;
++		r.last_ns = now;
++	}
+ 	speaker_buffer_size_bytes.fetch_add(size, std::memory_order_relaxed);
+ 	if (not speaker_samples.write(std::move(data)))
+ 	{
+@@ -369,6 +509,18 @@ void audio::speaker_loop()
+ 	auto last_xrun = std::chrono::steady_clock::now();
+ 	const auto start_time = last_xrun;
+ 
++	const unsigned tone_hz = env_uint("OQVR_AUDIO_TONE", 0, 0, 20000);
++	const unsigned check_hz = env_uint("OQVR_AUDIO_CHECK", 0, 0, 20000);
++	std::optional<tone_check> check;
++	if (check_hz)
++		check.emplace(check_hz, setup.rate, setup.channels);
++	double tone_phase = 0;
++	const double tone_step = 2 * M_PI * tone_hz / setup.rate;
++	if (tone_hz)
++		spdlog::info("ALSA speaker: test tone {} Hz on every channel instead of the stream's sound", tone_hz);
++	if (check_hz)
++		spdlog::info("ALSA speaker: checking the stream's {} Hz sine for discontinuities", check_hz);
++	bool dropped_before = false;
+ 	bool fade_in_next = false; // jit: the last period ended in silence the client added: fade the data back in
+ 	size_t fade_in_frames = fade_frames; // the length of that fade (edge: longer after a restart)
+ 	uint64_t total_trim = 0;
+@@ -430,15 +582,15 @@ void audio::speaker_loop()
+ 		if (not running)
+ 		{
+ 			// edge: the first packet is enough; the device starts on silence and the stream waits at the live edge
+-			const size_t prefill = edge_ms ? 1 : prefill_now();
++			const size_t prefill = edge_ms and not tone_hz ? 1 : prefill_now();
+ 			std::unique_lock lock(speaker_mutex);
+ 			speaker_cv.wait_for(lock, std::chrono::milliseconds(100), [&]() {
+-				return exiting or speaker_buffer_size_bytes.load(std::memory_order_relaxed) >= prefill;
++				return exiting or tone_hz or speaker_buffer_size_bytes.load(std::memory_order_relaxed) >= prefill;
+ 			});
+-			if (exiting or speaker_buffer_size_bytes.load(std::memory_order_relaxed) < prefill)
++			if (exiting or (not tone_hz and speaker_buffer_size_bytes.load(std::memory_order_relaxed) < prefill))
+ 				continue;
+ 			lock.unlock();
+-			if (edge_ms)
++			if (edge_ms and not tone_hz)
+ 			{
+ 				edge_wait = true;
+ 				primed = prime_failed;
+@@ -462,7 +614,7 @@ void audio::speaker_loop()
+ 		}
+ 
+ 		bool edge_silence = false; // edge: this period is silence while the stream waits at the live edge
+-		if (jit)
++		if (jit and not tone_hz)
+ 		{
+ 			if (floor_frames > floor_set and std::chrono::steady_clock::now() - last_xrun > std::chrono::seconds(60))
+ 			{
+@@ -606,7 +758,7 @@ void audio::speaker_loop()
+ 		// the edge level for a second is cut back to the edge level
+ 		size_t cut_keep = std::numeric_limits<size_t>::max();
+ 		bool latency_cut = false;
+-		if (edge_ms and not edge_silence)
++		if (edge_ms and not tone_hz and not edge_silence)
+ 		{
+ 			const size_t queued = speaker_buffer_size_bytes.load(std::memory_order_relaxed);
+ 			if (queued > high_watermark)
+@@ -666,6 +818,7 @@ void audio::speaker_loop()
+ 					total_cut += done;
+ 				fs::audio_count(fs::audio_counter::spk_drop, done);
+ 			}
++			dropped_before = true;
+ 			take(period_bytes);
+ 			if (old_ts != std::numeric_limits<int64_t>::min())
+ 				first_ts = old_ts;
+@@ -681,25 +834,26 @@ void audio::speaker_loop()
+ 				}
+ 			}
+ 		}
+-		else if (jit and speaker_buffer_size_bytes.load(std::memory_order_relaxed) > high_watermark and
++		else if (jit and not tone_hz and speaker_buffer_size_bytes.load(std::memory_order_relaxed) > high_watermark and
+ 		         speaker_samples.size() > 1)
+ 		{
+ 			// Fade out the next millisecond of the stream, drop to the lower mark, fade the rest back in.
+ 			take(std::min(period_bytes, fade_frames * frame_size));
+ 			const size_t before = written / frame_size;
+ 			fade(0, before, false);
+-			drop_to_target();
++			if (drop_to_target())
++				dropped_before = true;
+ 			take(period_bytes);
+ 			fade(before, std::min(fade_frames, written / frame_size - before), true);
+ 		}
+ 		else
+ 		{
+ 			take(period_bytes);
+-			if (jit and fade_in_next and written > 0)
++			if (jit and not tone_hz and fade_in_next and written > 0)
+ 				fade(0, std::min(fade_in_frames, written / frame_size), true);
+ 			fade_in_frames = fade_frames;
+ 		}
+-		if (jit and written < period_bytes and written > 0)
++		if (jit and not tone_hz and written < period_bytes and written > 0)
+ 		{
+ 			// The data ran out: fade its last millisecond out instead of stepping to silence.
+ 			const size_t n = std::min(fade_frames, written / frame_size);
+@@ -709,7 +863,7 @@ void audio::speaker_loop()
+ 		if (written < period_bytes)
+ 			std::memset(buf.data() + written, 0, period_bytes - written);
+ 
+-		if (written > 0)
++		if (written > 0 and not tone_hz)
+ 		{
+ 			// stream data that carries no sound (below -60 dBFS): the PC sending silence
+ 			const auto * s = reinterpret_cast<const int16_t *>(buf.data());
+@@ -719,6 +873,22 @@ void audio::speaker_loop()
+ 			if (peak < 33)
+ 				fs::audio_count(fs::audio_counter::spk_quiet, written / frame_size);
+ 		}
++		if (tone_hz)
++		{
++			// the stream's sound was taken from the queue as usual (its counters stay), then replaced
++			auto * out = reinterpret_cast<int16_t *>(buf.data());
++			for (size_t f = 0; f < setup.period; ++f)
++			{
++				const auto v = int16_t(std::lround(8231 * std::sin(tone_phase)));
++				tone_phase = std::fmod(tone_phase + tone_step, 2 * M_PI);
++				for (unsigned c = 0; c < setup.channels; ++c)
++					out[f * setup.channels + c] = v;
++			}
++			written = period_bytes;
++		}
++		if (check)
++			check->period(reinterpret_cast<const int16_t *>(buf.data()), setup.period, written < period_bytes or dropped_before);
++		dropped_before = false;
+ 
+ 		if (written == 0)
+ 		{
+@@ -729,7 +899,7 @@ void audio::speaker_loop()
+ 				// Nothing came for the idle time: stop the device (what it still holds is silence) until data comes
+ 				// again. edge: prepare it at once, so that the next start does not pay for it with the stream waiting.
+ 				snd_pcm_drop(pcm.get());
+-				if (edge_ms)
++				if (edge_ms and not tone_hz)
+ 				{
+ 					if (int err = snd_pcm_prepare(pcm.get()); err < 0)
+ 						spdlog::warn("ALSA speaker: prepare at the stop: {} (again at the next start)", snd_strerror(err));
+@@ -740,7 +910,7 @@ void audio::speaker_loop()
+ 				running = false;
+ 				continue;
+ 			}
+-			if (edge_ms and not edge_wait and empty_periods >= 2)
++			if (edge_ms and not tone_hz and not edge_wait and empty_periods >= 2)
+ 			{
+ 				// a gap while playing: the device runs on (silence at the floor); the data comes back at the live edge
+ 				edge_wait = true;
+@@ -791,7 +961,7 @@ void audio::speaker_loop()
+ 				++total_xrun;
+ 				fs::audio_count(fs::audio_counter::spk_xrun);
+ 			}
+-			if (r == -EPIPE and jit)
++			if (r == -EPIPE and jit and not tone_hz)
+ 			{
+ 				// The device ran dry: raise the floor, restart from a stopped device (the rest of this period goes
+ 				// into it) and let it play only once the floor and a period are queued again.
+@@ -847,8 +1017,8 @@ void audio::speaker_loop()
+ 		fs::tick(); // the period report also when no video frames are rendered (the stream scene calls it too)
+ 
+ 		// (jit: the drop is made inside the next period, between two fades)
+-		if (not jit and speaker_buffer_size_bytes.load(std::memory_order_relaxed) > high_watermark)
+-			drop_to_target();
++		if ((not jit or tone_hz) and speaker_buffer_size_bytes.load(std::memory_order_relaxed) > high_watermark and drop_to_target())
++			dropped_before = true;
+ 	}
+ 
+ 	snd_pcm_drop(pcm.get());
+diff --git a/client/audio/alsa/audio.h b/client/audio/alsa/audio.h
+index b3e114e1..82dd288f 100644
+--- a/client/audio/alsa/audio.h
++++ b/client/audio/alsa/audio.h
+@@ -50,6 +50,16 @@
+ //                               (counted in spk_drop, the latency cuts logged).
+ //   OQVR_AUDIO_IDLE_MS=<ms>     speaker: the device is stopped after this long without stream data (default 200,
+ //                               with OQVR_AUDIO_EDGE_MS 5000; 50..60000)
++//   OQVR_AUDIO_TONE=<Hz>       speaker test: play a sine of that frequency on every channel (-12 dBFS) instead of the
++//                               stream's sound (which is received and discarded), with the same device settings and
++//                               period loop: the network and the server are out of the path (0 or unset: off)
++//   OQVR_AUDIO_CHECK=<Hz>       speaker check: the server plays a sine of that frequency; every period written to the
++//                               device is checked for discontinuities per channel (a sine predicts its next sample from
++//                               the two before it); counts in the audio stats (chk_left, chk_right: in the stream's
++//                               own data; chk_client: in a period the client filled with silence or after it dropped
++//                               data, and the first two samples after such a period: the edge where the data comes
++//                               back) and one log line per discontinuity (time and size only, up to 200). No sound is
++//                               kept (0 or unset: off)
+ // Samples are S16_LE interleaved, as on the wire. The speaker plays the server's channels; the microphone is captured
+ // with the device's channel count (2 preferred) and mixed down to the mono stream sent to the server.
+ 
+@@ -107,6 +117,23 @@ class audio
+ 	std::thread capture_thread;
+ 	std::thread microphone_thread;
+ 
++	// the network thread's view of the stream's arrivals, for the log line after a gap
++	struct arrivals
++	{
++		int64_t last_ns = 0;       // arrival of the previous packet (instance time)
++		int64_t first_ns = 0;      // arrival of the first packet after the gap
++		int64_t gap_ns = 0;        // the gap before it
++		int64_t first_stamp = 0;   // its server time stamp (headset clock)
++		int64_t last_stamp = 0;
++		int64_t first_age_ns = 0;  // its age on arrival
++		int64_t quiet_before_ns = 0; // how long the stream carried only silence (below -60 dBFS) before the gap
++		size_t packets = 0, frames = 0, min_frames = 0, max_frames = 0;
++		int peak = 0;              // the peak sample in the first 200 ms
++		unsigned logged = 0;
++		bool open = false;
++	} rx;
++	int64_t rx_quiet_since = -1; // arrival of the first of the quiet packets at the end of the stream so far
++
+ 	std::atomic<bool> exiting = false;
+ 	std::atomic<bool> mic_running = false;
+ 
+diff --git a/client/decoder/frame_stats.cpp b/client/decoder/frame_stats.cpp
+index d811f17e..b0f06c48 100644
+--- a/client/decoder/frame_stats.cpp
++++ b/client/decoder/frame_stats.cpp
+@@ -123,7 +123,7 @@ struct counters
+ };
+ 
+ constexpr int n_audio = int(audio_counter::count);
+-constexpr const char * audio_names[n_audio] = {"spk_frames", "spk_silence", "spk_short", "spk_xrun", "spk_drop", "mic_frames", "mic_xrun", "mic_drop", "spk_quiet"};
++constexpr const char * audio_names[n_audio] = {"spk_frames", "spk_silence", "spk_short", "spk_xrun", "spk_drop", "mic_frames", "mic_xrun", "mic_drop", "chk_left", "chk_right", "chk_client", "spk_quiet"};
+ 
+ struct period
+ {
+diff --git a/client/decoder/frame_stats.h b/client/decoder/frame_stats.h
+index 21da9bf9..3f4a9dd9 100644
+--- a/client/decoder/frame_stats.h
++++ b/client/decoder/frame_stats.h
+@@ -125,6 +125,9 @@ enum class audio_counter : int
+ 	mic_frames,
+ 	mic_xrun,
+ 	mic_drop,
++	chk_left,   // OQVR_AUDIO_CHECK: discontinuities in the stream's data, left channel
++	chk_right,  // right channel
++	chk_client, // in periods the client filled with silence (a gap in the data) or after it dropped data
+ 	spk_quiet,  // stream frames played in periods whose stream data peaks below -60 dBFS (the PC sending silence)
+ 	count,
+ };
+-- 
+2.53.0
+

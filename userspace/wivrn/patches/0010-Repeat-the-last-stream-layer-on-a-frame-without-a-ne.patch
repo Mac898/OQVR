@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:25:50 +1100
+Subject: [PATCH 10/15] Repeat the last stream layer on a frame without a new
+ picture
+
+A frame whose pictures were all shown before was discarded, expecting
+the runtime to keep showing the last frame. Monado's multi compositor
+retires the layers on a discard, so every repeated frame and every hold
+for a keyframe showed black. OQVR_STREAM_REPEAT=submit, the default off
+Android, ends such a frame with the last stream layer again, from the
+swapchain image released last. render draws it again; discard keeps
+the previous behaviour.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ client/scenes/stream.cpp | 59 ++++++++++++++++++++++++++++++++++++++--
+ client/scenes/stream.h   | 16 +++++++++++
+ 2 files changed, 72 insertions(+), 3 deletions(-)
+
+diff --git a/client/scenes/stream.cpp b/client/scenes/stream.cpp
+index 93767c9d..b44d9655 100644
+--- a/client/scenes/stream.cpp
++++ b/client/scenes/stream.cpp
+@@ -43,9 +43,11 @@
+ #include "utils/ranges.h"
+ #include "wivrn_packets.h"
+ #include <algorithm>
++#include <cstdlib>
+ #include <cmath>
+ #include <mutex>
+ #include <ranges>
++#include <string_view>
+ #include <thread>
+ #include <vulkan/vulkan_raii.hpp>
+ 
+@@ -211,6 +213,25 @@ scenes::stream::stream(std::string server_name, scene & parent_scene) :
+ 	const auto & view = system.stereo_view();
+ 	width = view.recommendedImageRectWidth;
+ 	height = view.recommendedImageRectHeight;
++
++#ifndef __ANDROID__
++	repeat = repeat_mode::submit;
++#endif
++	if (const char * v = std::getenv("OQVR_STREAM_REPEAT"); v and *v)
++	{
++		const std::string_view s = v;
++		if (s == "submit")
++			repeat = repeat_mode::submit;
++		else if (s == "render")
++			repeat = repeat_mode::render;
++		else if (s == "discard")
++			repeat = repeat_mode::discard;
++		else
++			spdlog::warn("OQVR_STREAM_REPEAT={} ignored (submit|render|discard)", s);
++	}
++	if (application::get_hmd_traits().discard_frame)
++		spdlog::info("Stream: a frame with no new picture {}",
++		             repeat == repeat_mode::submit ? "submits the last stream layer again" : repeat == repeat_mode::render ? "is rendered again" : "is discarded");
+ }
+ 
+ static from_headset::visibility_mask_changed::masks get_visibility_mask(xr::instance & inst, xr::session & session, int view)
+@@ -1071,9 +1092,37 @@ void scenes::stream::render(const XrFrameState & frame_state)
+ 	wivrn::frame_stats::rendered(stats_any_image, stats_any_new);
+ 
+ 	// Allow the headset to time warp if we are redisplaying a frame
+-	if ((not application::get_hmd_traits().discard_frame) or
+-	    std::ranges::any_of(current_blit_handles, [](const auto & h) { return h and h->feedback.times_displayed < 2; }) or
+-	    is_gui_interactable())
++	const bool full_render = (not application::get_hmd_traits().discard_frame) or repeat == repeat_mode::render or
++	                         std::ranges::any_of(current_blit_handles, [](const auto & h) { return h and h->feedback.times_displayed < 2; }) or
++	                         is_gui_interactable();
++	if (not full_render and repeat == repeat_mode::submit and last_layer_valid)
++	{
++		// No new picture: the same stream layer as the last frame, from the swapchain image released last (nothing
++		// acquired or drawn). A discarded frame would make the runtime drop what it shows (a black frame on Monado).
++		render_start(last_layer_alpha, frame_state.predictedDisplayTime);
++		if (auto layer = foveation_center.get_layer())
++			add_projection_layer(layer->flags, layer->space, layer->views);
++		add_projection_layer(
++		        last_layer_alpha ? XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT : 0,
++		        application::space(xr::spaces::world),
++		        last_layer_view);
++		if (const configuration::openxr_post_processing_settings openxr_post_processing = application::get_config().openxr_post_processing;
++		    (openxr_post_processing.sharpening | openxr_post_processing.super_sampling) > 0)
++			set_layer_settings(openxr_post_processing.sharpening | openxr_post_processing.super_sampling);
++		draw_gui(frame_state.predictedDisplayTime, frame_state.predictedDisplayPeriod);
++		try
++		{
++			render_end();
++		}
++		catch (std::system_error & e)
++		{
++			if (e.code().category() == xr::error_category() and e.code().value() == XR_ERROR_POSE_INVALID)
++				spdlog::info("Invalid pose submitted");
++			else
++				throw;
++		}
++	}
++	else if (full_render)
+ 	{
+ 		assert(swapchain);
+ 
+@@ -1224,6 +1273,9 @@ void scenes::stream::render(const XrFrameState & frame_state)
+ 		        use_alpha ? XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT : 0,
+ 		        application::space(xr::spaces::world),
+ 		        layer_view);
++		last_layer_view = layer_view;
++		last_layer_alpha = use_alpha;
++		last_layer_valid = true;
+ 
+ 		if (const configuration::openxr_post_processing_settings openxr_post_processing = application::get_config().openxr_post_processing;
+ 		    (openxr_post_processing.sharpening | openxr_post_processing.super_sampling) > 0)
+@@ -1374,6 +1426,7 @@ void scenes::stream::setup_reprojection_swapchain(uint32_t swapchain_width, uint
+ {
+ 	assert(swapchain_width);
+ 	assert(swapchain_height);
++	last_layer_valid = false; // the new swapchain has no released image yet
+ 	device.waitIdle();
+ 	spdlog::info("swapchain setup, refresh rate {}", video_stream_description->refresh_rate);
+ 	session.set_refresh_rate(video_stream_description->refresh_rate);
+diff --git a/client/scenes/stream.h b/client/scenes/stream.h
+index 44b56e82..14086ccd 100644
+--- a/client/scenes/stream.h
++++ b/client/scenes/stream.h
+@@ -154,6 +154,22 @@ private:
+ 	client_foveation::center foveation_center;
+ 	xr::swapchain swapchain;
+ 
++	// A frame with no new picture (all images already shown): discard it (upstream; the runtime is expected to keep
++	// showing the last frame), render it again, or submit the last stream layer again without rendering. Monado
++	// drops its last frame when the application discards one, so the default off Android is submit
++	// (OQVR_STREAM_REPEAT=submit|render|discard).
++	enum class repeat_mode
++	{
++		discard,
++		render,
++		submit,
++	};
++	repeat_mode repeat = repeat_mode::discard;
++	// The stream layer of the last rendered frame (its swapchain image is the one released last)
++	std::array<XrCompositionLayerProjectionView, view_count> last_layer_view{};
++	bool last_layer_valid = false;
++	bool last_layer_alpha = false;
++
+ 	std::optional<audio> audio_handle;
+ 
+ 	std::optional<xr::hand_tracker> left_hand;
+-- 
+2.53.0
+

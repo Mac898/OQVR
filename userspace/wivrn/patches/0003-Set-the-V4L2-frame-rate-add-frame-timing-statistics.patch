@@ -1,0 +1,1017 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:25:45 +1100
+Subject: [PATCH 03/15] Set the V4L2 frame rate, add frame timing statistics
+
+venus sizes its clocks for 30 fps until told otherwise and admits a
+session at STREAMON from the summed load of all sessions, so two eye
+streams at 120 fps must start at the default rate. Set the stream's
+frame rate with VIDIOC_S_PARM just before the first coded frame
+(OQVR_STREAM_V4L2_FPS overrides it, 0 leaves it unset). For the same reason
+the stream scene frees its old decoders before it creates new ones.
+
+OQVR_STREAM_FRAME_STATS=<seconds> logs per-eye timings (rx, queue, decode,
+wait, display, headset, encode, send, net, e2e) once per period and a
+full report at the end of the stream. OQVR_STREAM_FRAME_STATS_FILE and
+OQVR_STREAM_FRAME_CSV write the report and per-frame values to files.
+Histograms run to 2 s, so a bad clock offset estimate does not put
+every value in the overflow bin.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ client/decoder/decoder.h                 |   4 +
+ client/decoder/ffmpeg/ffmpeg_decoder.cpp |   6 +
+ client/decoder/frame_stats.cpp           | 518 +++++++++++++++++++++++
+ client/decoder/frame_stats.h             |  90 ++++
+ client/decoder/shard_accumulator.cpp     |   9 +
+ client/decoder/v4l2/v4l2_decoder.cpp     |  62 ++-
+ client/decoder/v4l2/v4l2_decoder.h       |   8 +-
+ client/scenes/stream.cpp                 |  26 ++
+ 8 files changed, 717 insertions(+), 6 deletions(-)
+ create mode 100644 client/decoder/frame_stats.cpp
+ create mode 100644 client/decoder/frame_stats.h
+
+diff --git a/client/decoder/decoder.h b/client/decoder/decoder.h
+index 0d0b35c8..fc90896c 100644
+--- a/client/decoder/decoder.h
++++ b/client/decoder/decoder.h
+@@ -53,6 +53,10 @@ public:
+ 		// transfers between Vulkan and external engine
+ 		uint32_t foreign_queue_family = vk::QueueFamilyIgnored;
+ #endif
++		// CLOCK_MONOTONIC ns for frame_stats (0: not known): frame complete, handed to the decoder, decoded
++		int64_t stats_complete_ns = 0;
++		int64_t stats_queued_ns = 0;
++		int64_t stats_decoded_ns = 0;
+ 	};
+ 
+ public:
+diff --git a/client/decoder/ffmpeg/ffmpeg_decoder.cpp b/client/decoder/ffmpeg/ffmpeg_decoder.cpp
+index ee4edcf1..3612455e 100644
+--- a/client/decoder/ffmpeg/ffmpeg_decoder.cpp
++++ b/client/decoder/ffmpeg/ffmpeg_decoder.cpp
+@@ -19,6 +19,7 @@
+ 
+ #include "ffmpeg_decoder.h"
+ 
++#include "decoder/frame_stats.h"
+ #include "scenes/stream.h"
+ #include "spdlog/spdlog.h"
+ #include <algorithm>
+@@ -218,6 +219,7 @@ void decoder::push_data(std::span<std::span<const uint8_t>> data, uint64_t frame
+ void decoder::frame_completed(const wivrn::from_headset::feedback & feedback, const wivrn::to_headset::video_stream_data_shard::view_info_t & view_info)
+ {
+ 	spdlog::trace("ffmpeg decoder:frame_completed {}", frame_index);
++	const int64_t queued_ns = frame_stats::now_ns();
+ 	AVPacket packet{};
+ 	packet.pts = AV_NOPTS_VALUE;
+ 	packet.dts = AV_NOPTS_VALUE;
+@@ -296,6 +298,7 @@ void decoder::frame_completed(const wivrn::from_headset::feedback & feedback, co
+ 	res = sws_scale(sws.get(), frame->data, frame->linesize, 0, frame->height, &out, &dstStride);
+ 	if (res == 0)
+ 		throw std::runtime_error{"sws_scale failed"};
++	frame_stats::decoded(feedback.stream_index, true);
+ 
+ 	auto handle = std::make_shared<ffmpeg_blit_handle>(
+ 	        feedback,
+@@ -306,6 +309,9 @@ void decoder::frame_completed(const wivrn::from_headset::feedback & feedback, co
+ 	        decoded_images[index].current_layout,
+ 	        index,
+ 	        this);
++	handle->stats_complete_ns = queued_ns; // decoded on the thread that completed the frame
++	handle->stats_queued_ns = queued_ns;
++	handle->stats_decoded_ns = frame_stats::now_ns();
+ 
+ 	if (auto scene = weak_scene.lock())
+ 		scene->push_blit_handle(accumulator, std::move(handle));
+diff --git a/client/decoder/frame_stats.cpp b/client/decoder/frame_stats.cpp
+new file mode 100644
+index 00000000..e440b383
+--- /dev/null
++++ b/client/decoder/frame_stats.cpp
+@@ -0,0 +1,518 @@
++/*
++ * WiVRn VR streaming
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++#include "frame_stats.h"
++
++#include <algorithm>
++#include <array>
++#include <cerrno>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <ctime>
++#include <limits>
++#include <mutex>
++#include <string>
++
++namespace wivrn::frame_stats
++{
++namespace
++{
++constexpr int n_stages = int(stage::count);
++constexpr const char * stage_names[n_stages] = {"rx", "queue", "decode", "wait", "display", "headset", "encode", "send", "net", "e2e"};
++
++// Histogram: 0.05 ms bins from -25 ms to +100 ms, 1 ms bins from 100 ms to 2 s, plus one bin below and one above.
++constexpr int64_t bin_ns = 50'000;
++constexpr int64_t lo_ns = -25'000'000;
++constexpr int64_t hi_ns = 100'000'000;
++constexpr int64_t coarse_bin_ns = 1'000'000;
++constexpr int64_t coarse_hi_ns = 2'000'000'000;
++constexpr int n_fine = int((hi_ns - lo_ns) / bin_ns);
++constexpr int n_coarse = int((coarse_hi_ns - hi_ns) / coarse_bin_ns);
++constexpr int n_bins = n_fine + n_coarse + 2;
++
++struct dist
++{
++	std::array<uint32_t, n_bins> bins{};
++	uint64_t n = 0;
++	double sum_ms = 0;
++	int64_t min = std::numeric_limits<int64_t>::max();
++	int64_t max = std::numeric_limits<int64_t>::min();
++
++	void add(int64_t v)
++	{
++		int b;
++		if (v < lo_ns)
++			b = 0;
++		else if (v < hi_ns)
++			b = 1 + int((v - lo_ns) / bin_ns);
++		else if (v < coarse_hi_ns)
++			b = 1 + n_fine + int((v - hi_ns) / coarse_bin_ns);
++		else
++			b = n_bins - 1;
++		++bins[b];
++		++n;
++		sum_ms += double(v) * 1e-6;
++		min = std::min(min, v);
++		max = std::max(max, v);
++	}
++
++	void merge(const dist & o)
++	{
++		for (int i = 0; i < n_bins; ++i)
++			bins[i] += o.bins[i];
++		n += o.n;
++		sum_ms += o.sum_ms;
++		min = std::min(min, o.min);
++		max = std::max(max, o.max);
++	}
++
++	// Upper edge of the bin holding the q-quantile, in ms (exact min/max at the ends).
++	double quantile_ms(double q) const
++	{
++		if (!n)
++			return 0;
++		uint64_t want = uint64_t(q * double(n - 1)) + 1;
++		uint64_t seen = 0;
++		for (int i = 0; i < n_bins; ++i)
++		{
++			seen += bins[i];
++			if (seen >= want)
++			{
++				if (i == 0)
++					return double(min) * 1e-6;
++				if (i == n_bins - 1)
++					return double(max) * 1e-6;
++				int64_t edge_ns = i <= n_fine ? lo_ns + int64_t(i) * bin_ns
++				                              : hi_ns + int64_t(i - n_fine) * coarse_bin_ns;
++				return std::clamp(double(edge_ns) * 1e-6, double(min) * 1e-6, double(max) * 1e-6);
++			}
++		}
++		return double(max) * 1e-6;
++	}
++};
++
++struct counters
++{
++	uint64_t bytes = 0;
++	uint64_t incomplete = 0;
++	uint64_t decoded = 0;
++	uint64_t errors = 0;
++	uint64_t shown = 0;
++	uint64_t unshown = 0;
++};
++
++struct period
++{
++	std::array<std::array<dist, n_stages>, 2> d; // eye 0, eye 1
++	std::array<counters, 3> c;                    // eye 0, eye 1, alpha
++	uint64_t rendered = 0;
++	uint64_t rendered_new = 0;
++	uint64_t rendered_repeat = 0;
++	uint64_t rendered_none = 0;
++	int64_t start_ns = 0;
++
++	void reset(int64_t now)
++	{
++		*this = period{};
++		start_ns = now;
++	}
++};
++
++struct state_t
++{
++	std::mutex mutex;
++	bool checked = false;
++	bool on = false;
++	int64_t period_ns = 10'000'000'000;
++	std::string file;
++	FILE * csv = nullptr;
++	bool csv_header = false;
++	period window;
++	period total;
++	bool active = false;
++	int64_t next_report_ns = 0;
++	std::string info = "stream=unknown";
++};
++
++state_t & st()
++{
++	static state_t * s = new state_t; // never destroyed: used until the process ends
++	return *s;
++}
++
++const char * codec_name(wivrn::video_codec c)
++{
++	switch (c)
++	{
++		case wivrn::video_codec::h264:
++			return "h264";
++		case wivrn::video_codec::h265:
++			return "h265";
++		case wivrn::video_codec::av1:
++			return "av1";
++		case wivrn::video_codec::raw:
++			return "raw";
++	}
++	return "?";
++}
++
++void check_env(state_t & s)
++{
++	if (s.checked)
++		return;
++	s.checked = true;
++	const char * p = std::getenv("OQVR_STREAM_FRAME_STATS");
++	if (!p || !*p)
++		return;
++	char * end = nullptr;
++	long secs = std::strtol(p, &end, 10);
++	if (*end || secs < 1 || secs > 3600)
++	{
++		std::fprintf(stdout, "wivrn-stats: OQVR_STREAM_FRAME_STATS=%s ignored (seconds 1..3600)\n", p);
++		return;
++	}
++	s.on = true;
++	s.period_ns = int64_t(secs) * 1'000'000'000;
++	if (const char * f = std::getenv("OQVR_STREAM_FRAME_STATS_FILE"); f && *f)
++		s.file = f;
++	if (const char * f = std::getenv("OQVR_STREAM_FRAME_CSV"); f && *f)
++	{
++		s.csv = std::fopen(f, "w");
++		if (!s.csv)
++			std::fprintf(stdout, "wivrn-stats: cannot write %s: %s\n", f, std::strerror(errno));
++	}
++}
++
++// Starts the counting at the first event of a stream.
++void activate(state_t & s, int64_t now)
++{
++	if (s.active)
++		return;
++	s.active = true;
++	s.window.reset(now);
++	s.total.reset(now);
++	s.next_report_ns = now + s.period_ns;
++}
++
++double mbps(uint64_t bytes, int64_t ns)
++{
++	return ns > 0 ? double(bytes) * 8e3 / double(ns) : 0;
++}
++
++void print_line(FILE * out, const char * set, const char * name, const dist & d)
++{
++	if (!d.n)
++	{
++		std::fprintf(out, "wivrn-stats: %s %s: n=0\n", set, name);
++		return;
++	}
++	std::fprintf(out,
++	             "wivrn-stats: %s %s: n=%llu mean=%.2f min=%.2f p50=%.2f p90=%.2f p99=%.2f max=%.2f ms\n",
++	             set,
++	             name,
++	             (unsigned long long)d.n,
++	             d.sum_ms / double(d.n),
++	             double(d.min) * 1e-6,
++	             d.quantile_ms(0.5),
++	             d.quantile_ms(0.9),
++	             d.quantile_ms(0.99),
++	             double(d.max) * 1e-6);
++}
++
++void print_full(FILE * out, const state_t & s, const period & p, const char * set, int64_t now)
++{
++	const double secs = double(now - p.start_ns) * 1e-9;
++	std::fprintf(out, "wivrn-stats: %s %s seconds=%.1f\n", set, s.info.c_str(), secs);
++	for (int e = 0; e < 3; ++e)
++	{
++		const auto & c = p.c[e];
++		std::fprintf(out,
++		             "wivrn-stats: %s frames %s: rx_mbps=%.1f decoded=%llu errors=%llu incomplete=%llu shown=%llu unshown=%llu\n",
++		             set,
++		             e == 0 ? "eye0" : e == 1 ? "eye1"
++		                                      : "alpha",
++		             mbps(c.bytes, now - p.start_ns),
++		             (unsigned long long)c.decoded,
++		             (unsigned long long)c.errors,
++		             (unsigned long long)c.incomplete,
++		             (unsigned long long)c.shown,
++		             (unsigned long long)c.unshown);
++	}
++	std::fprintf(out,
++	             "wivrn-stats: %s render: frames=%llu new=%llu repeat=%llu none=%llu fps=%.1f\n",
++	             set,
++	             (unsigned long long)p.rendered,
++	             (unsigned long long)p.rendered_new,
++	             (unsigned long long)p.rendered_repeat,
++	             (unsigned long long)p.rendered_none,
++	             secs > 0 ? double(p.rendered) / secs : 0);
++	for (int i = 0; i < n_stages; ++i)
++	{
++		dist both = p.d[0][i];
++		both.merge(p.d[1][i]);
++		print_line(out, set, stage_names[i], both);
++	}
++	for (int e = 0; e < 2; ++e)
++		for (stage i: {stage::decode, stage::headset})
++		{
++			std::string name = std::string(stage_names[int(i)]) + (e ? " eye1" : " eye0");
++			print_line(out, set, name.c_str(), p.d[e][int(i)]);
++		}
++}
++
++void print_window(const state_t & s, const period & p, int64_t now)
++{
++	const double secs = double(now - p.start_ns) * 1e-9;
++	dist dec = p.d[0][int(stage::decode)], hs = p.d[0][int(stage::headset)], e2e = p.d[0][int(stage::e2e)];
++	dec.merge(p.d[1][int(stage::decode)]);
++	hs.merge(p.d[1][int(stage::headset)]);
++	e2e.merge(p.d[1][int(stage::e2e)]);
++	std::fprintf(stdout,
++	             "wivrn-stats: window seconds=%.1f %s rx_mbps=%.1f shown=%llu/%llu render_fps=%.1f new=%llu repeat=%llu "
++	             "incomplete=%llu errors=%llu decode_p50=%.2f decode_p99=%.2f headset_p50=%.2f headset_p99=%.2f "
++	             "e2e_p50=%.2f ms\n",
++	             secs,
++	             s.info.c_str(),
++	             mbps(p.c[0].bytes + p.c[1].bytes + p.c[2].bytes, now - p.start_ns),
++	             (unsigned long long)p.c[0].shown,
++	             (unsigned long long)p.c[1].shown,
++	             secs > 0 ? double(p.rendered) / secs : 0,
++	             (unsigned long long)p.rendered_new,
++	             (unsigned long long)p.rendered_repeat,
++	             (unsigned long long)(p.c[0].incomplete + p.c[1].incomplete),
++	             (unsigned long long)(p.c[0].errors + p.c[1].errors),
++	             dec.quantile_ms(0.5),
++	             dec.quantile_ms(0.99),
++	             hs.quantile_ms(0.5),
++	             hs.quantile_ms(0.99),
++	             e2e.quantile_ms(0.5));
++	std::fflush(stdout);
++}
++
++void write_file(const state_t & s, int64_t now)
++{
++	if (s.file.empty())
++		return;
++	std::string tmp = s.file + ".tmp";
++	FILE * f = std::fopen(tmp.c_str(), "w");
++	if (!f)
++		return;
++	print_full(f, s, s.total, "total", now);
++	std::fclose(f);
++	std::rename(tmp.c_str(), s.file.c_str());
++}
++} // namespace
++
++int64_t now_ns()
++{
++	timespec ts{};
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return int64_t(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
++}
++
++bool enabled()
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	check_env(s);
++	return s.on;
++}
++
++void stream_info(const wivrn::to_headset::video_stream_description & d)
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	check_env(s);
++	if (!s.on)
++		return;
++	char buf[160];
++	std::snprintf(buf,
++	              sizeof(buf),
++	              "codec=%s/%s size=%ux%u frame_rate=%.2f refresh=%.2f",
++	              codec_name(d.codec[0]),
++	              codec_name(d.codec[1]),
++	              unsigned(d.width),
++	              unsigned(d.height),
++	              double(d.frame_rate),
++	              double(d.refresh_rate));
++	s.info = buf;
++	std::fprintf(stdout, "wivrn-stats: stream %s period_s=%.0f\n", buf, double(s.period_ns) * 1e-9);
++	std::fflush(stdout);
++}
++
++void received(uint8_t stream, size_t bytes)
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	check_env(s);
++	if (!s.on || stream > 2)
++		return;
++	activate(s, now_ns());
++	s.window.c[stream].bytes += bytes;
++	s.total.c[stream].bytes += bytes;
++}
++
++void incomplete(uint8_t stream)
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	if (!s.on || !s.active || stream > 2)
++		return;
++	++s.window.c[stream].incomplete;
++	++s.total.c[stream].incomplete;
++}
++
++void decoded(uint8_t stream, bool ok)
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	if (!s.on || !s.active || stream > 2)
++		return;
++	if (ok)
++	{
++		++s.window.c[stream].decoded;
++		++s.total.c[stream].decoded;
++	}
++	else
++	{
++		++s.window.c[stream].errors;
++		++s.total.c[stream].errors;
++	}
++}
++
++void unshown(uint8_t stream)
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	if (!s.on || !s.active || stream > 2)
++		return;
++	++s.window.c[stream].unshown;
++	++s.total.c[stream].unshown;
++}
++
++void shown(const wivrn::from_headset::feedback & fb, int64_t complete_ns, int64_t queued_ns, int64_t decoded_ns, int64_t blit_ns)
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	if (!s.on || !s.active || fb.stream_index > 2)
++		return;
++	++s.window.c[fb.stream_index].shown;
++	++s.total.c[fb.stream_index].shown;
++	if (fb.stream_index > 1)
++		return;
++
++	std::array<int64_t, n_stages> v;
++	std::array<bool, n_stages> ok{};
++	auto set = [&](stage i, int64_t from, int64_t to) {
++		if (from && to)
++		{
++			v[int(i)] = to - from;
++			ok[int(i)] = true;
++		}
++	};
++	set(stage::rx, fb.received_first_packet, fb.received_last_packet);
++	set(stage::queue, complete_ns, queued_ns);
++	set(stage::decode, queued_ns, decoded_ns);
++	set(stage::wait, decoded_ns, blit_ns);
++	set(stage::display, fb.blitted, fb.displayed);
++	set(stage::headset, fb.received_last_packet, fb.displayed);
++	set(stage::encode, fb.encode_begin, fb.encode_end);
++	set(stage::send, fb.send_begin, fb.send_end);
++	set(stage::net, fb.send_end, fb.received_last_packet);
++	set(stage::e2e, fb.encode_begin, fb.displayed);
++
++	for (int i = 0; i < n_stages; ++i)
++		if (ok[i])
++		{
++			s.window.d[fb.stream_index][i].add(v[i]);
++			s.total.d[fb.stream_index][i].add(v[i]);
++		}
++
++	if (s.csv)
++	{
++		if (!s.csv_header)
++		{
++			std::fprintf(s.csv, "frame,eye");
++			for (auto n: stage_names)
++				std::fprintf(s.csv, ",%s_ns", n);
++			std::fprintf(s.csv, ",displayed_xr\n");
++			s.csv_header = true;
++		}
++		std::fprintf(s.csv, "%llu,%u", (unsigned long long)fb.frame_index, unsigned(fb.stream_index));
++		for (int i = 0; i < n_stages; ++i)
++		{
++			if (ok[i])
++				std::fprintf(s.csv, ",%lld", (long long)v[i]);
++			else
++				std::fprintf(s.csv, ",");
++		}
++		std::fprintf(s.csv, ",%lld\n", (long long)fb.displayed);
++	}
++}
++
++void rendered(bool any_image, bool any_new)
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	if (!s.on || !s.active)
++		return;
++	for (period * p: {&s.window, &s.total})
++	{
++		++p->rendered;
++		if (!any_image)
++			++p->rendered_none;
++		else if (any_new)
++			++p->rendered_new;
++		else
++			++p->rendered_repeat;
++	}
++}
++
++void tick()
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	if (!s.on || !s.active)
++		return;
++	const int64_t now = now_ns();
++	if (now < s.next_report_ns)
++		return;
++	s.next_report_ns = now + s.period_ns;
++	print_window(s, s.window, now);
++	write_file(s, now);
++	if (s.csv)
++		std::fflush(s.csv);
++	s.window.reset(now);
++}
++
++void finish()
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	if (!s.on || !s.active)
++		return;
++	const int64_t now = now_ns();
++	print_window(s, s.window, now);
++	print_full(stdout, s, s.total, "total", now);
++	std::fflush(stdout);
++	write_file(s, now);
++	if (s.csv)
++		std::fflush(s.csv);
++	s.active = false;
++}
++} // namespace wivrn::frame_stats
+diff --git a/client/decoder/frame_stats.h b/client/decoder/frame_stats.h
+new file mode 100644
+index 00000000..253c2f01
+--- /dev/null
++++ b/client/decoder/frame_stats.h
+@@ -0,0 +1,90 @@
++/*
++ * WiVRn VR streaming
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++// Per-frame timing of the video path on the headset, summarised while the stream runs.
++//
++// Each eye frame is followed from its first network shard to the display time it was submitted for:
++//   rx       first shard received -> last shard received (headset clock)
++//   queue    frame complete -> handed to the decoder (V4L2 OUTPUT queued; software: decode start)
++//   decode   handed to the decoder -> decoded picture returned (V4L2 CAPTURE dequeued)
++//   wait     decoded -> first used by the renderer (the frame the stream scene blits)
++//   display  first used by the renderer -> the predicted display time of that frame
++//   headset  last shard received -> predicted display time (everything on the headset)
++//   encode   server encode begin -> end; send: server send begin -> end (server clock, mapped to the headset's)
++//   net      server send end -> last shard received (depends on the clock offset estimate)
++//   e2e      server encode begin -> predicted display time (same caveat)
++// queue, decode and wait use CLOCK_MONOTONIC; the others use the XrTime stamps of the feedback packet.
++//
++// Enabled by OQVR_STREAM_FRAME_STATS=<seconds> (the report period, 1..3600). Every period one compact line of the last
++// period goes to stdout ("wivrn-stats: window ..."); the full report since the stream start (distributions of every
++// stage, per eye and both eyes) is printed at the end of the stream and, when OQVR_STREAM_FRAME_STATS_FILE is set, also
++// rewritten to that file every period (so a process killed from outside still leaves it).
++// OQVR_STREAM_FRAME_CSV=<path> writes one line per eye frame (all stages, ns), flushed every period.
++
++#pragma once
++
++#include "wivrn_packets.h"
++
++#include <cstddef>
++#include <cstdint>
++
++namespace wivrn::frame_stats
++{
++enum class stage : int
++{
++	rx,
++	queue,
++	decode,
++	wait,
++	display,
++	headset,
++	encode,
++	send,
++	net,
++	e2e,
++	count,
++};
++
++bool enabled();
++
++int64_t now_ns(); // CLOCK_MONOTONIC
++
++// The stream's parameters, for the report header.
++void stream_info(const wivrn::to_headset::video_stream_description & description);
++
++// A shard's payload bytes (received bitrate).
++void received(uint8_t stream, size_t bytes);
++// A frame whose shards did not all arrive before a later frame took its place.
++void incomplete(uint8_t stream);
++// The decoder returned a picture (ok) or an error buffer (!ok).
++void decoded(uint8_t stream, bool ok);
++// A decoded frame replaced before the renderer used it.
++void unshown(uint8_t stream);
++
++// The renderer used an eye frame for the first time: the per-frame timings.
++// complete/queued/decoded/blit: CLOCK_MONOTONIC ns (0 = unknown); the rest from the feedback (XrTime).
++void shown(const wivrn::from_headset::feedback & feedback, int64_t complete_ns, int64_t queued_ns, int64_t decoded_ns, int64_t blit_ns);
++
++// One rendered frame of the stream scene: whether its eye images were new, repeated, or missing.
++void rendered(bool any_image, bool any_new);
++
++// Called from the render loop: prints and writes the period report when it is due.
++void tick();
++
++// End of a stream: the full report on stdout (and the file), then reset.
++void finish();
++} // namespace wivrn::frame_stats
+diff --git a/client/decoder/shard_accumulator.cpp b/client/decoder/shard_accumulator.cpp
+index 690c643b..30f5011f 100644
+--- a/client/decoder/shard_accumulator.cpp
++++ b/client/decoder/shard_accumulator.cpp
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "shard_accumulator.h"
++#include "frame_stats.h"
+ #include "scenes/stream.h" // IWYU pragma: keep
+ #include "spdlog/spdlog.h"
+ #include "xr/instance.h"
+@@ -112,6 +113,7 @@ void shard_accumulator::advance()
+ void shard_accumulator::push_shard(video_stream_data_shard && shard)
+ {
+ 	assert(current.frame_index() + 1 == next.frame_index());
++	frame_stats::received(current.feedback.stream_index, shard.payload.size());
+ 
+ 	auto frame_diff = shard.frame_idx - current.frame_index();
+ 	if (shard.frame_idx < current.frame_index())
+@@ -130,6 +132,8 @@ void shard_accumulator::push_shard(video_stream_data_shard && shard)
+ 		if (is_complete(next))
+ 		{
+ 			debug_why_not_sent(current);
++			if (not current.empty())
++				frame_stats::incomplete(current.feedback.stream_index);
+ 			send_feedback(current.feedback);
+ 
+ 			advance();
+@@ -140,6 +144,8 @@ void shard_accumulator::push_shard(video_stream_data_shard && shard)
+ 	else if (frame_diff == 2)
+ 	{
+ 		debug_why_not_sent(current);
++		if (not current.empty())
++			frame_stats::incomplete(current.feedback.stream_index);
+ 		send_feedback(current.feedback);
+ 
+ 		advance();
+@@ -149,6 +155,9 @@ void shard_accumulator::push_shard(video_stream_data_shard && shard)
+ 	else
+ 	{
+ 		// We have lost more than one frame
++		for (const auto * set: {&current, &next})
++			if (not set->empty())
++				frame_stats::incomplete(set->feedback.stream_index);
+ 		send_feedback(current.feedback);
+ 		send_feedback(next.feedback);
+ 
+diff --git a/client/decoder/v4l2/v4l2_decoder.cpp b/client/decoder/v4l2/v4l2_decoder.cpp
+index b4aa3b97..1b2307e8 100644
+--- a/client/decoder/v4l2/v4l2_decoder.cpp
++++ b/client/decoder/v4l2/v4l2_decoder.cpp
+@@ -11,6 +11,7 @@
+ #include "v4l2_decoder.h"
+ 
+ #include "application.h"
++#include "decoder/frame_stats.h"
+ #include "scenes/stream.h"
+ #include "spdlog/spdlog.h"
+ #include "utils/named_thread.h"
+@@ -18,6 +19,8 @@
+ #include <algorithm>
+ #include <array>
+ #include <cerrno>
++#include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <fcntl.h>
+ #include <filesystem>
+@@ -260,7 +263,9 @@ decoder::decoder(vk::raii::Device & device,
+         accumulator(accumulator),
+         extent{description.width, description.height / (stream_index == 2 ? 2u : 1u)},
+         codec_type(description.codec[stream_index]),
+-        vk_queue_family_index(vk_queue_family_index)
++        vk_queue_family_index(vk_queue_family_index),
++        stream_index(stream_index),
++        frame_rate(description.frame_rate)
+ {
+ 	require_dmabuf_extensions();
+ 
+@@ -366,7 +371,43 @@ void decoder::setup_output_queue()
+ 		}
+ 		free_output_buffers.push_back(i);
+ 	}
+-} // namespace wivrn::v4l2
++}
++
++// The stateful decoder sizes its clock and bandwidth votes from the frame rate it is told (VIDIOC_S_PARM; venus
++// assumes 30 fps until then). Set just before the first coded frame is queued, not at setup: venus admits a
++// session at STREAMON(OUTPUT) from the summed per-macroblock cycles of the sessions already running and refuses
++// one that does not fit its top clock, without dividing by its pipes; two eye streams at 90 or 120 fps (plus the
++// alpha session) fail that check although the core decodes them, so all sessions start at the default rate and
++// the real rate follows. The driver then caps the requested clock at its top operating point.
++// OQVR_STREAM_V4L2_FPS: a number overrides the stream's frame rate, 0 leaves the driver's default.
++void decoder::set_frame_rate()
++{
++	frame_rate_set = true;
++	float fps = frame_rate;
++	if (const char * e = std::getenv("OQVR_STREAM_V4L2_FPS"); e && *e)
++		fps = std::strtof(e, nullptr);
++	if (!(fps > 0) || fps > 1000)
++	{
++		spdlog::info("V4L2 decoder stream {}: frame rate not set (driver default)", stream_index);
++		return;
++	}
++
++	v4l2_streamparm parm{};
++	parm.type = output_type;
++	parm.parm.output.capability = V4L2_CAP_TIMEPERFRAME;
++	parm.parm.output.timeperframe.numerator = 1000;
++	parm.parm.output.timeperframe.denominator = uint32_t(std::lround(fps * 1000));
++	if (xioctl(fd.get_fd(), VIDIOC_S_PARM, &parm) < 0)
++	{
++		spdlog::warn("V4L2 decoder stream {}: VIDIOC_S_PARM({} fps) failed: {}", stream_index, fps, std::strerror(errno));
++		return;
++	}
++	spdlog::info("V4L2 decoder stream {}: frame rate {} fps (driver: {}/{} s)",
++	             stream_index,
++	             fps,
++	             parm.parm.output.timeperframe.numerator,
++	             parm.parm.output.timeperframe.denominator);
++}
+ 
+ void decoder::import_capture_buffer(unsigned int index, const std::vector<size_t> & plane_lengths)
+ {
+@@ -767,9 +808,13 @@ void decoder::queue_output_buffer(const ready_output & ready)
+ 	planes[0].length = mapped.length;
+ 	buf.flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+ 	u64_to_timestamp(ready.pending.timestamp, buf.timestamp);
++	if (!frame_rate_set)
++		set_frame_rate();
++	const int64_t queued_ns = frame_stats::now_ns();
+ 	ioctl_or_throw(fd.get_fd(), VIDIOC_QBUF, &buf, "VIDIOC_QBUF(OUTPUT)");
+ 	++queued_output_count;
+ 	pending_frames.push_back(ready.pending);
++	pending_frames.back().queued_ns = queued_ns;
+ }
+ 
+ void decoder::queue_ready_frames()
+@@ -895,7 +940,7 @@ decoder::pending_frame decoder::take_pending(uint64_t timestamp)
+ 	return result;
+ }
+ 
+-void decoder::submit_capture(unsigned int capture_index, uint64_t timestamp)
++void decoder::submit_capture(unsigned int capture_index, uint64_t timestamp, int64_t decoded_ns)
+ {
+ 	if (capture_index >= capture_buffers.size())
+ 		throw std::runtime_error("Invalid iris CAPTURE buffer index");
+@@ -911,6 +956,9 @@ void decoder::submit_capture(unsigned int capture_index, uint64_t timestamp)
+ 
+ 	auto handle = std::make_shared<v4l2_blit_handle>(
+ 	        pending.feedback, pending.view_info, *capture.image_view, *capture.image, vk::Extent2D{capture_width, capture_height}, capture.current_layout, capture_index, this);
++	handle->stats_complete_ns = pending.complete_ns;
++	handle->stats_queued_ns = pending.queued_ns;
++	handle->stats_decoded_ns = decoded_ns;
+ 	if (auto scene = weak_scene.lock())
+ 		scene->push_blit_handle(accumulator, std::move(handle));
+ }
+@@ -928,13 +976,17 @@ void decoder::drain_capture()
+ 			throw std::runtime_error("VIDIOC_DQBUF(CAPTURE) failed: " + std::string(std::strerror(errno)));
+ 		}
+ 
++		const int64_t decoded_ns = frame_stats::now_ns();
+ 		const uint64_t timestamp = timestamp_to_u64(buf.timestamp);
+ 		if (!(buf.flags & V4L2_BUF_FLAG_ERROR))
+ 		{
+-			submit_capture(buf.index, timestamp);
++			if (timestamp)
++				frame_stats::decoded(stream_index, true);
++			submit_capture(buf.index, timestamp, decoded_ns);
+ 		}
+ 		else
+ 		{
++			frame_stats::decoded(stream_index, false);
+ 			spdlog::warn("iris decoder returned CAPTURE buffer {} with V4L2_BUF_FLAG_ERROR", buf.index);
+ 			if (timestamp)
+ 			{
+@@ -1021,7 +1073,7 @@ void decoder::frame_completed(const wivrn::from_headset::feedback & feedback,
+ 	ready_output ready;
+ 	ready.buffer_index = assembling->buffer_index;
+ 	ready.bytes_used = assembling->bytes_used;
+-	ready.pending = {.timestamp = next_timestamp++, .feedback = feedback, .view_info = view_info};
++	ready.pending = {.timestamp = next_timestamp++, .feedback = feedback, .view_info = view_info, .complete_ns = frame_stats::now_ns()};
+ 	assembling.reset();
+ 
+ 	{
+diff --git a/client/decoder/v4l2/v4l2_decoder.h b/client/decoder/v4l2/v4l2_decoder.h
+index e02eabc9..70031b7c 100644
+--- a/client/decoder/v4l2/v4l2_decoder.h
++++ b/client/decoder/v4l2/v4l2_decoder.h
+@@ -76,6 +76,8 @@ private:
+ 		uint64_t timestamp = 0;
+ 		wivrn::from_headset::feedback feedback;
+ 		wivrn::to_headset::video_stream_data_shard::view_info_t view_info;
++		int64_t complete_ns = 0; // frame_stats: CLOCK_MONOTONIC when the frame was complete
++		int64_t queued_ns = 0;   // and when its OUTPUT buffer was queued
+ 	};
+ 
+ 	struct ready_output
+@@ -133,9 +135,13 @@ private:
+ 	const vk::Extent2D extent;
+ 	const wivrn::video_codec codec_type;
+ 	const uint32_t vk_queue_family_index;
++	const uint8_t stream_index;
++	const float frame_rate;
++	bool frame_rate_set = false;
+ 
+ 	void setup_device(wivrn::fd_base device_fd);
+ 	void setup_output_queue();
++	void set_frame_rate();
+ 	void setup_capture_queue();
+ 	void teardown_capture_queue();
+ 	void setup_ycbcr_sampler();
+@@ -153,7 +159,7 @@ private:
+ 	void worker_loop(std::stop_token stop_token);
+ 	void wake_worker();
+ 	void rethrow_worker_exception();
+-	void submit_capture(unsigned int capture_index, uint64_t timestamp);
++	void submit_capture(unsigned int capture_index, uint64_t timestamp, int64_t decoded_ns);
+ 	pending_frame take_pending(uint64_t timestamp);
+ 
+ public:
+diff --git a/client/scenes/stream.cpp b/client/scenes/stream.cpp
+index b7f28d4f..533a41b6 100644
+--- a/client/scenes/stream.cpp
++++ b/client/scenes/stream.cpp
+@@ -33,6 +33,7 @@
+ #include "application.h"
+ #include "audio/audio.h"
+ #include "boost/pfr/core.hpp"
++#include "decoder/frame_stats.h"
+ #include "decoder/shard_accumulator.h"
+ #include "inplace_vector.hpp"
+ #include "spdlog/spdlog.h"
+@@ -605,6 +606,7 @@ void scenes::stream::on_unfocused()
+ scenes::stream::~stream()
+ {
+ 	exit();
++	wivrn::frame_stats::finish();
+ 
+ 	if (tracking_thread && tracking_thread->joinable())
+ 		tracking_thread->join();
+@@ -640,6 +642,7 @@ void scenes::stream::push_blit_handle(shard_accumulator * decoder, std::shared_p
+ 
+ 	if (handle and not handle->feedback.blitted)
+ 	{
++		wivrn::frame_stats::unshown(handle->feedback.stream_index);
+ 		send_feedback(handle->feedback);
+ 	}
+ }
+@@ -835,6 +838,8 @@ void scenes::stream::render(const XrFrameState & frame_state)
+ 	if (state_ == state::shutdown)
+ 		application::pop_scene();
+ 
++	wivrn::frame_stats::tick();
++
+ 	display_time_phase = frame_state.predictedDisplayPeriod ? frame_state.predictedDisplayTime % frame_state.predictedDisplayPeriod : 0;
+ 	display_time_period = frame_state.predictedDisplayPeriod;
+ 	real_display_period = last_display_time ? frame_state.predictedDisplayTime - last_display_time : frame_state.predictedDisplayPeriod;
+@@ -929,6 +934,9 @@ void scenes::stream::render(const XrFrameState & frame_state)
+ 
+ 	bool use_alpha = false;
+ 	auto now = instance.now();
++	const int64_t stats_now_ns = wivrn::frame_stats::now_ns();
++	bool stats_any_image = false;
++	bool stats_any_new = false;
+ 
+ 	std::array<stream_defoveator::input, view_count> images;
+ 	for (size_t i = 0; i < view_count + use_alpha; ++i)
+@@ -946,6 +954,16 @@ void scenes::stream::render(const XrFrameState & frame_state)
+ 			set_state(state::stalled);
+ 		++blit_handle->feedback.times_displayed;
+ 		blit_handle->feedback.displayed = frame_state.predictedDisplayTime;
++		stats_any_image = true;
++		if (blit_handle->feedback.times_displayed == 1)
++		{
++			stats_any_new = true;
++			wivrn::frame_stats::shown(blit_handle->feedback,
++			                          blit_handle->stats_complete_ns,
++			                          blit_handle->stats_queued_ns,
++			                          blit_handle->stats_decoded_ns,
++			                          stats_now_ns);
++		}
+ 
+ 		use_alpha = blit_handle->view_info.alpha;
+ 
+@@ -1035,6 +1053,8 @@ void scenes::stream::render(const XrFrameState & frame_state)
+ 		}
+ 	}
+ 
++	wivrn::frame_stats::rendered(stats_any_image, stats_any_new);
++
+ 	// Allow the headset to time warp if we are redisplaying a frame
+ 	if ((not application::get_hmd_traits().discard_frame) or
+ 	    std::ranges::any_of(current_blit_handles, [](const auto & h) { return h and h->feedback.times_displayed < 2; }) or
+@@ -1316,6 +1336,12 @@ void scenes::stream::setup(const to_headset::video_stream_description & descript
+ 		return;
+ 	spdlog::info("Creating decoders, size {}x{}", description.width, description.height);
+ 	video_stream_description = description;
++	wivrn::frame_stats::stream_info(description);
++
++	// Free the previous decoders first: a hardware decoder admits a new session from the load of the sessions
++	// still open (venus, see v4l2_decoder.cpp set_frame_rate).
++	for (auto & item: decoders)
++		item = accumulator_images{};
+ 
+ 	for (const auto & [stream_index, item]: utils::enumerate(decoders))
+ 	{
+-- 
+2.53.0
+

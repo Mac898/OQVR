@@ -1,0 +1,849 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:25:45 +1100
+Subject: [PATCH 07/15] Bound the decoder backlog, cap the bitrate at decode
+ speed
+
+A hardware decoder slower than the stream (venus above about
+220 Mbit/s) makes every frame wait behind the ones before it. The delay
+grew to about 280 ms and the reorder window gave up complete frames.
+
+- OQVR_STREAM_DECODE_BOUND_MS (default 0, off): a frame that has waited that
+  long for room in the decoder makes the client skip the backlog to its
+  newest keyframe, or drop it and hold the last good picture until the
+  requested keyframe. skipped= in the statistics.
+- OQVR_STREAM_DECODE_DEPTH (default 8): frames inside the V4L2 decoder at once.
+- OQVR_STREAM_DECODE_CEILING=1 (default off): while the decoder is overloaded,
+  ask the server for 85 % of the coded rate it managed, and 10 % more
+  after 20 s without overload, up to the configured bitrate.
+  ceiling_mbps= in the statistics.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ client/decoder/decoder.h             |   8 +
+ client/decoder/frame_stats.cpp       |  21 ++-
+ client/decoder/frame_stats.h         |   3 +
+ client/decoder/rate_ceiling.cpp      | 215 +++++++++++++++++++++++++++
+ client/decoder/rate_ceiling.h        |  97 ++++++++++++
+ client/decoder/shard_accumulator.cpp |  88 ++++++++++-
+ client/decoder/shard_accumulator.h   |  11 +-
+ client/decoder/v4l2/v4l2_decoder.cpp |  41 ++++-
+ client/decoder/v4l2/v4l2_decoder.h   |   8 +
+ client/scenes/stream.cpp             |  16 ++
+ 10 files changed, 499 insertions(+), 9 deletions(-)
+ create mode 100644 client/decoder/rate_ceiling.cpp
+ create mode 100644 client/decoder/rate_ceiling.h
+
+diff --git a/client/decoder/decoder.h b/client/decoder/decoder.h
+index 635cb9dd..5b477688 100644
+--- a/client/decoder/decoder.h
++++ b/client/decoder/decoder.h
+@@ -89,6 +89,14 @@ public:
+ 	// will not have.
+ 	virtual void frame_lost(uint64_t frame_index) {}
+ 
++	// Whether a frame's first data starts a keyframe (one the decoder can start from without earlier frames). The
++	// shard accumulator's decode bound (OQVR_STREAM_DECODE_BOUND_MS) skips a backlog to the newest such frame. false:
++	// not known (the bound then skips everything and the decoder waits for a requested keyframe).
++	virtual bool starts_keyframe(std::span<const uint8_t> first_data)
++	{
++		return false;
++	}
++
+ 	static const std::vector<wivrn::video_codec_capability> & supported_codecs();
+ 	static bool supports_10bit(wivrn::video_codec codec);
+ };
+diff --git a/client/decoder/frame_stats.cpp b/client/decoder/frame_stats.cpp
+index 27d5d5c5..cb727da1 100644
+--- a/client/decoder/frame_stats.cpp
++++ b/client/decoder/frame_stats.cpp
+@@ -16,6 +16,7 @@
+  */
+ 
+ #include "frame_stats.h"
++#include "rate_ceiling.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -116,6 +117,7 @@ struct counters
+ 	uint64_t kf_req = 0;
+ 	uint64_t late = 0;
+ 	uint64_t held = 0;
++	uint64_t skipped = 0;
+ 	uint64_t shown = 0;
+ 	uint64_t unshown = 0;
+ };
+@@ -247,7 +249,7 @@ void print_full(FILE * out, const state_t & s, const period & p, const char * se
+ 		const auto & c = p.c[e];
+ 		std::fprintf(out,
+ 		             "wivrn-stats: %s frames %s: rx_mbps=%.1f decoded=%llu errors=%llu lost=%llu kf_req=%llu late=%llu held=%llu "
+-		             "incomplete=%llu shown=%llu unshown=%llu\n",
++		             "incomplete=%llu shown=%llu unshown=%llu skipped=%llu\n",
+ 		             set,
+ 		             e == 0 ? "eye0" : e == 1 ? "eye1"
+ 		                                      : "alpha",
+@@ -260,7 +262,8 @@ void print_full(FILE * out, const state_t & s, const period & p, const char * se
+ 		             (unsigned long long)c.held,
+ 		             (unsigned long long)c.incomplete,
+ 		             (unsigned long long)c.shown,
+-		             (unsigned long long)c.unshown);
++		             (unsigned long long)c.unshown,
++		             (unsigned long long)c.skipped);
+ 	}
+ 	std::fprintf(out,
+ 	             "wivrn-stats: %s render: frames=%llu new=%llu repeat=%llu none=%llu fps=%.1f\n",
+@@ -293,7 +296,7 @@ void print_window(const state_t & s, const period & p, int64_t now)
+ 	e2e.merge(p.d[1][int(stage::e2e)]);
+ 	std::fprintf(stdout,
+ 	             "wivrn-stats: window seconds=%.1f %s rx_mbps=%.1f shown=%llu/%llu render_fps=%.1f new=%llu repeat=%llu "
+-	             "incomplete=%llu errors=%llu lost=%llu kf_req=%llu late=%llu held=%llu decode_p50=%.2f decode_p99=%.2f headset_p50=%.2f headset_p99=%.2f "
++	             "incomplete=%llu errors=%llu lost=%llu kf_req=%llu late=%llu held=%llu skipped=%llu ceiling_mbps=%.0f decode_p50=%.2f decode_p99=%.2f headset_p50=%.2f headset_p99=%.2f "
+ 	             "e2e_p50=%.2f ms\n",
+ 	             secs,
+ 	             s.info.c_str(),
+@@ -309,6 +312,8 @@ void print_window(const state_t & s, const period & p, int64_t now)
+ 	             (unsigned long long)(p.c[0].kf_req + p.c[1].kf_req),
+ 	             (unsigned long long)(p.c[0].late + p.c[1].late),
+ 	             (unsigned long long)(p.c[0].held + p.c[1].held),
++	             (unsigned long long)(p.c[0].skipped + p.c[1].skipped),
++	             rate_ceiling::current_bps() * 1e-6,
+ 	             dec.quantile_ms(0.5),
+ 	             dec.quantile_ms(0.99),
+ 	             hs.quantile_ms(0.5),
+@@ -448,6 +453,16 @@ void held(uint8_t stream)
+ 	++s.total.c[stream].held;
+ }
+ 
++void skipped(uint8_t stream)
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	if (!s.on || !s.active || stream > 2)
++		return;
++	++s.window.c[stream].skipped;
++	++s.total.c[stream].skipped;
++}
++
+ void unshown(uint8_t stream)
+ {
+ 	auto & s = st();
+diff --git a/client/decoder/frame_stats.h b/client/decoder/frame_stats.h
+index 3f5501c3..c377c9e3 100644
+--- a/client/decoder/frame_stats.h
++++ b/client/decoder/frame_stats.h
+@@ -84,6 +84,9 @@ void late(uint8_t stream);
+ // A frame not shown because an earlier frame of its stream was lost and no keyframe has followed yet (the last
+ // good picture stays on screen; OQVR_STREAM_HOLD_MS).
+ void held(uint8_t stream);
++// A frame skipped by the decode bound (OQVR_STREAM_DECODE_BOUND_MS): it waited too long for a decoder that is slower than
++// the stream.
++void skipped(uint8_t stream);
+ 
+ // The renderer used an eye frame for the first time: the per-frame timings.
+ // complete/queued/decoded/blit: CLOCK_MONOTONIC ns (0 = unknown); the rest from the feedback (XrTime).
+diff --git a/client/decoder/rate_ceiling.cpp b/client/decoder/rate_ceiling.cpp
+new file mode 100644
+index 00000000..3f0149b8
+--- /dev/null
++++ b/client/decoder/rate_ceiling.cpp
+@@ -0,0 +1,215 @@
++/*
++ * WiVRn VR streaming
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++#include "rate_ceiling.h"
++
++#include "spdlog/spdlog.h"
++
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <vector>
++
++namespace wivrn::rate_ceiling
++{
++
++logic::logic(uint32_t configured_bps, double frame_period_ms) :
++        configured_(configured_bps), target_(configured_bps), period_ms_(frame_period_ms)
++{
++}
++
++bool logic::overloaded(const window & w) const
++{
++	return w.skipped > 0 or (w.decoded_frames > 0 and w.decode_p50_ms > 2 * period_ms_);
++}
++
++std::optional<uint32_t> logic::update(const window & w, int64_t now_ns)
++{
++	if (w.seconds <= 0)
++		return std::nullopt;
++	const bool over = overloaded(w);
++	if (over)
++		last_overload_ns_ = now_ns;
++	if (now_ns - last_change_ns_ < hold_ns)
++		return std::nullopt; // the keyframe after a change makes the next window unrepresentative
++
++	if (over)
++	{
++		// While overloaded the decoder returns what it can: its speed for this content. A window in which it had
++		// little to do (a hold waiting for a keyframe) says nothing about its speed.
++		if (w.seconds < 0.5 or w.decoded_frames < 30)
++			return std::nullopt;
++		speed_bps_ = double(w.decoded_bytes) * 8 / w.seconds;
++		double want = speed_bps_ * share;
++		want = std::max(want, double(target_) / 2); // at most half per step
++		want = std::max(want, double(floor_bps));
++		if (want >= double(target_) * 0.95)
++			return std::nullopt;
++		target_ = uint32_t(want);
++		last_change_ns_ = now_ns;
++		return target_;
++	}
++
++	if (target_ < configured_ and now_ns - last_overload_ns_ >= raise_after_ns and now_ns - last_change_ns_ >= raise_after_ns)
++	{
++		// Up to the share of the speed last measured; past it only once the content has been easier for a while
++		// (the speed depends on the content).
++		double up = std::min(double(configured_), double(target_) * raise_step);
++		if (speed_bps_ > 0 and now_ns - last_overload_ns_ < probe_after_ns)
++			up = std::min(up, speed_bps_ * share);
++		if (up <= double(target_) * 1.01)
++			return std::nullopt;
++		target_ = uint32_t(up);
++		last_change_ns_ = now_ns;
++		return target_;
++	}
++	return std::nullopt;
++}
++
++namespace
++{
++struct state_t
++{
++	std::mutex mutex;
++	bool checked = false;
++	bool on = false;
++	std::optional<logic> rule;
++	window w;
++	std::vector<int64_t> decode_ns;
++	int64_t window_start_ns = 0;
++};
++
++state_t & st()
++{
++	static state_t * s = new state_t; // never destroyed: used until the process ends
++	return *s;
++}
++
++void check_env(state_t & s)
++{
++	if (s.checked)
++		return;
++	s.checked = true;
++	const char * e = std::getenv("OQVR_STREAM_DECODE_CEILING");
++	s.on = e and std::strcmp(e, "1") == 0;
++}
++
++void reset_window(state_t & s, int64_t now)
++{
++	s.w = {};
++	s.decode_ns.clear();
++	s.window_start_ns = now;
++}
++} // namespace
++
++bool enabled()
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	check_env(s);
++	return s.on;
++}
++
++void start(uint32_t configured_bps, float frame_rate)
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	check_env(s);
++	if (not s.on)
++		return;
++	const double period_ms = frame_rate > 0 ? 1000.0 / frame_rate : 1000.0 / 60;
++	s.rule.emplace(configured_bps, period_ms);
++	reset_window(s, 0);
++	spdlog::info("Decode ceiling on: from {:.0f} Mbit/s, overload above {:.1f} ms decode (median), {:.0f} % of the measured speed",
++	             configured_bps * 1e-6,
++	             2 * period_ms,
++	             logic::share * 100);
++}
++
++void stop()
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	s.rule.reset();
++}
++
++void decoded(size_t bytes, int64_t decode_ns)
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	if (not s.rule)
++		return;
++	s.w.decoded_bytes += bytes;
++	++s.w.decoded_frames;
++	if (s.decode_ns.size() < 4096)
++		s.decode_ns.push_back(decode_ns);
++}
++
++void skipped(unsigned n)
++{
++	if (not n)
++		return;
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	if (not s.rule)
++		return;
++	s.w.skipped += n;
++}
++
++std::optional<uint32_t> poll(int64_t now_ns)
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	if (not s.rule)
++		return std::nullopt;
++	if (s.window_start_ns == 0)
++	{
++		reset_window(s, now_ns);
++		return std::nullopt;
++	}
++	if (now_ns - s.window_start_ns < 1'000'000'000)
++		return std::nullopt;
++	s.w.seconds = double(now_ns - s.window_start_ns) * 1e-9;
++	if (not s.decode_ns.empty())
++	{
++		auto mid = s.decode_ns.begin() + s.decode_ns.size() / 2;
++		std::nth_element(s.decode_ns.begin(), mid, s.decode_ns.end());
++		s.w.decode_p50_ms = double(*mid) * 1e-6;
++	}
++	const window w = s.w;
++	reset_window(s, now_ns);
++	auto change = s.rule->update(w, now_ns);
++	if (change)
++		spdlog::info("Decode ceiling: asking for {:.0f} Mbit/s (decoder {}: {:.0f} Mbit/s returned, decode median {:.1f} ms, {} skipped)",
++		             *change * 1e-6,
++		             s.rule->overloaded(w) ? "overloaded" : "keeping up for 20 s",
++		             double(w.decoded_bytes) * 8e-6 / w.seconds,
++		             w.decode_p50_ms,
++		             w.skipped);
++	return change;
++}
++
++uint32_t current_bps()
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	if (not s.rule or s.rule->target() >= s.rule->configured())
++		return 0;
++	return s.rule->target();
++}
++} // namespace wivrn::rate_ceiling
+diff --git a/client/decoder/rate_ceiling.h b/client/decoder/rate_ceiling.h
+new file mode 100644
+index 00000000..e36499c3
+--- /dev/null
++++ b/client/decoder/rate_ceiling.h
+@@ -0,0 +1,97 @@
++/*
++ * WiVRn VR streaming
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++// A bitrate ceiling from the decoder's measured speed (OQVR_STREAM_DECODE_CEILING=1, default off).
++//
++// A hardware decoder has a limit in coded bits per second that depends on the content (entropy decoding); a stream
++// above it makes every frame wait for the ones before it, and the delay grows. Each second the client looks at
++// what the decoder did: when it was overloaded (the median time from handing a frame to the decoder to getting the
++// picture back is over two frame periods, or the decode bound had to skip frames), the coded bits it returned per
++// second are its speed for this content, and the client asks the server for 85 % of that (the same settings packet
++// the in-stream bitrate control sends). After 20 s without overload it asks for 10 % more, up to the bitrate it
++// started with, but not above 85 % of the speed last measured until 120 s have passed without overload (the speed
++// depends on the content). The server starts a keyframe at every change, so changes are at least 3 s apart.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++
++namespace wivrn::rate_ceiling
++{
++struct window
++{
++	double seconds = 0;
++	uint64_t decoded_bytes = 0;  // coded bytes of the frames the decoder returned (all streams)
++	uint64_t decoded_frames = 0; // and how many
++	double decode_p50_ms = 0;    // handed to the decoder -> picture returned, median
++	uint64_t skipped = 0;        // frames the decode bound skipped
++};
++
++// The rule, without I/O or clock (host-testable).
++class logic
++{
++public:
++	static constexpr double share = 0.85;
++	static constexpr uint32_t floor_bps = 20'000'000;
++	static constexpr int64_t hold_ns = 3'000'000'000;
++	static constexpr int64_t raise_after_ns = 20'000'000'000;
++	static constexpr double raise_step = 1.10;
++	static constexpr int64_t probe_after_ns = 120'000'000'000;
++
++	logic(uint32_t configured_bps, double frame_period_ms);
++
++	bool overloaded(const window & w) const;
++	// One window ending at now_ns: the new bitrate to ask for, when a change is due.
++	std::optional<uint32_t> update(const window & w, int64_t now_ns);
++
++	uint32_t target() const
++	{
++		return target_;
++	}
++	uint32_t configured() const
++	{
++		return configured_;
++	}
++	double last_speed_bps() const
++	{
++		return speed_bps_;
++	}
++
++private:
++	uint32_t configured_;
++	uint32_t target_;
++	double period_ms_;
++	int64_t last_change_ns_ = INT64_MIN / 2;
++	int64_t last_overload_ns_ = INT64_MIN / 2;
++	double speed_bps_ = 0;
++};
++
++bool enabled();
++// A stream starts (the bitrate the client asked for, the stream's frame rate) / ends.
++void start(uint32_t configured_bps, float frame_rate);
++void stop();
++// From the decoder (any thread): a picture returned for a frame of `bytes` coded bytes, decode_ns after it was
++// handed over.
++void decoded(size_t bytes, int64_t decode_ns);
++// From the shard accumulator (any thread): frames skipped by the decode bound.
++void skipped(unsigned n);
++// From the render loop: closes a window each second; the bitrate to send to the server when one is due.
++std::optional<uint32_t> poll(int64_t now_ns);
++// The ceiling in force, for the stats line (0: none, the stream runs at the bitrate it started with).
++uint32_t current_bps();
++} // namespace wivrn::rate_ceiling
+diff --git a/client/decoder/shard_accumulator.cpp b/client/decoder/shard_accumulator.cpp
+index 37481daa..be07ea61 100644
+--- a/client/decoder/shard_accumulator.cpp
++++ b/client/decoder/shard_accumulator.cpp
+@@ -19,6 +19,7 @@
+ 
+ #include "shard_accumulator.h"
+ #include "frame_stats.h"
++#include "rate_ceiling.h"
+ #include "scenes/stream.h" // IWYU pragma: keep
+ #include "spdlog/spdlog.h"
+ #include "xr/instance.h"
+@@ -130,6 +131,26 @@ int64_t shard_accumulator::reorder_window_ns()
+ 	return value;
+ }
+ 
++int64_t shard_accumulator::decode_bound_ns()
++{
++	static const int64_t value = [] {
++		long ms = 0;
++		if (const char * e = std::getenv("OQVR_STREAM_DECODE_BOUND_MS"); e and *e)
++		{
++			char * end = nullptr;
++			long v = std::strtol(e, &end, 10);
++			if (*end == 0 and v >= 0 and v <= 500)
++				ms = v;
++			else
++				spdlog::warn("OQVR_STREAM_DECODE_BOUND_MS={} ignored (0..500 ms)", e);
++		}
++		if (ms)
++			spdlog::info("Decode bound: {} ms (a backlog for a decoder that is too slow is skipped to its newest keyframe)", ms);
++		return int64_t(ms) * 1'000'000;
++	}();
++	return value;
++}
++
+ void shard_accumulator::advance()
+ {
+ 	if (ahead.empty())
+@@ -188,6 +209,65 @@ void shard_accumulator::give_up_current()
+ 	advance();
+ }
+ 
++// The decode bound: the current frame has waited bound_ns (from its first shard) and the decoder still has no room.
++bool shard_accumulator::over_bound(int64_t now) const
++{
++	return bound_ns and not current_started and not current.empty() and current.first_ns and now - current.first_ns >= bound_ns;
++}
++
++// The decoder is slower than the stream: rather than let the delay grow (every frame waits for the ones before it),
++// skip to the newest keyframe the backlog holds; without one, give up everything up to the newest complete frame
++// (the frames still arriving after it stay) and let the decoder hold the last good picture until the keyframe that
++// the feedback of the skipped frames asks the server for.
++void shard_accumulator::skip_backlog(int64_t now)
++{
++	size_t drop = 0; // frames to give up: current, then ahead[0], ahead[1] ...
++	bool keyframe = false;
++	for (size_t i = ahead.size(); i-- > 0;)
++	{
++		if (is_complete(ahead[i]) and decoder_->starts_keyframe(ahead[i].data.front()->payload))
++		{
++			drop = i + 1;
++			keyframe = true;
++			break;
++		}
++	}
++	if (not keyframe)
++	{
++		drop = 1;
++		for (size_t i = ahead.size(); i-- > 0;)
++		{
++			if (is_complete(ahead[i]))
++			{
++				drop = i + 2;
++				break;
++			}
++		}
++	}
++	const uint64_t first = current.frame_index();
++	const double waited_ms = double(now - current.first_ns) * 1e-6;
++	unsigned skipped = 0;
++	for (size_t i = 0; i < drop; ++i)
++	{
++		if (not current.empty())
++		{
++			++skipped;
++			frame_stats::skipped(stream_index);
++			decoder_->frame_lost(current.frame_index());
++		}
++		send_feedback(current.feedback);
++		advance();
++	}
++	rate_ceiling::skipped(skipped);
++	spdlog::info("decode bound: frame {} waited {:.0f} ms for the decoder: frames {}..{} skipped ({} with data), {}",
++	             first,
++	             waited_ms,
++	             first,
++	             first + drop - 1,
++	             skipped,
++	             keyframe ? "going on at a keyframe" : "waiting for a keyframe");
++}
++
+ // Hands over what can go to the decoder now, in order, and gives up the current frame when the rule says so. A frame
+ // starts going to the decoder (from its first shard) only when the decoder has a free input buffer, so the frames
+ // held back by a late one wait here instead of being dropped by the decoder when they all come at once.
+@@ -198,7 +278,13 @@ void shard_accumulator::drain()
+ 		if (not current_started and not current.empty() and current.data.front())
+ 		{
+ 			if (not decoder_->can_take_frame())
+-				return; // again at the next shard
++			{
++				const int64_t now = frame_stats::now_ns();
++				if (not over_bound(now))
++					return; // again at the next shard
++				skip_backlog(now);
++				continue;
++			}
+ 			current_started = true;
+ 			const uint64_t index = current.frame_index();
+ 			try_submit_frame(uint16_t(0));
+diff --git a/client/decoder/shard_accumulator.h b/client/decoder/shard_accumulator.h
+index 6519d0a2..f673bed0 100644
+--- a/client/decoder/shard_accumulator.h
++++ b/client/decoder/shard_accumulator.h
+@@ -87,6 +87,7 @@ private:
+ 	xr::instance & instance;
+ 	const uint8_t stream_index;
+ 	const int64_t reorder_ns;
++	const int64_t bound_ns;
+ 	int64_t first_ahead_complete_ns = 0; // the earliest complete_ns in ahead (0: none complete)
+ 	int64_t moved_on_ns = 0;             // the earliest first_ns in ahead: when the stream moved past current
+ 	bool current_started = false;       // the current frame's first shards have gone to the decoder
+@@ -106,7 +107,8 @@ public:
+ 	        weak_scene(scene),
+ 	        instance(instance),
+ 	        stream_index(stream_index),
+-	        reorder_ns(reorder_window_ns())
++	        reorder_ns(reorder_window_ns()),
++	        bound_ns(decode_bound_ns())
+ 	{
+ 	}
+ 
+@@ -114,6 +116,11 @@ public:
+ 	// 80; 0 = the upstream rule).
+ 	static int64_t reorder_window_ns();
+ 
++	// OQVR_STREAM_DECODE_BOUND_MS: how long a frame may wait here for the decoder (it has no room: the decoder is slower
++	// than the stream) before the backlog is skipped to its newest keyframe, or given up with a keyframe request
++	// when it has none (0..500 ms, default 0 = off: frames wait, the delay grows while the decoder is too slow).
++	static int64_t decode_bound_ns();
++
+ 	void push_shard(wivrn::to_headset::video_stream_data_shard &&);
+ 
+ 	vk::Sampler sampler()
+@@ -131,6 +138,8 @@ private:
+ 	void give_up_current();
+ 	shard_set & ahead_set(uint64_t frame_index);
+ 	bool should_give_up_current(int64_t now) const;
++	bool over_bound(int64_t now) const;
++	void skip_backlog(int64_t now);
+ 	void drain();
+ };
+ } // namespace wivrn
+diff --git a/client/decoder/v4l2/v4l2_decoder.cpp b/client/decoder/v4l2/v4l2_decoder.cpp
+index 8833402c..ef9a8002 100644
+--- a/client/decoder/v4l2/v4l2_decoder.cpp
++++ b/client/decoder/v4l2/v4l2_decoder.cpp
+@@ -12,6 +12,7 @@
+ 
+ #include "application.h"
+ #include "decoder/frame_stats.h"
++#include "decoder/rate_ceiling.h"
+ #include "scenes/stream.h"
+ #include "spdlog/spdlog.h"
+ #include "utils/named_thread.h"
+@@ -80,9 +81,28 @@ int64_t hold_ns_from_env()
+ 	return int64_t(ms) * 1'000'000;
+ }
+ 
++// OQVR_STREAM_DECODE_DEPTH: how many frames may be inside the decoder (handed over, picture not yet returned) before the
++// shard accumulator keeps the next ones (1..8, default 8 = every input buffer). A smaller depth bounds the time a frame
++// spends queued in a decoder that is slower than the stream; the decode bound (OQVR_STREAM_DECODE_BOUND_MS) then limits
++// the wait in the accumulator.
++unsigned decode_depth_from_env()
++{
++	unsigned depth = output_buffer_count;
++	if (const char * e = std::getenv("OQVR_STREAM_DECODE_DEPTH"); e && *e)
++	{
++		char * end = nullptr;
++		long v = std::strtol(e, &end, 10);
++		if (*end == 0 && v >= 1 && v <= long(output_buffer_count))
++			depth = unsigned(v);
++		else
++			spdlog::warn("OQVR_STREAM_DECODE_DEPTH={} ignored (1..{})", e, output_buffer_count);
++	}
++	return depth;
++}
++
+ // Whether an Annex B access unit starts a keyframe: its first NAL unit other than an access unit delimiter or SEI
+ // is a parameter set or an IRAP slice (the server sends the parameter sets in front of every IDR picture).
+-bool starts_keyframe(std::span<const uint8_t> d, wivrn::video_codec codec)
++bool is_keyframe_start(std::span<const uint8_t> d, wivrn::video_codec codec)
+ {
+ 	size_t i = 0;
+ 	for (int nal = 0; nal < 8; ++nal)
+@@ -328,7 +348,8 @@ decoder::decoder(vk::raii::Device & device,
+         stream_index(stream_index),
+         frame_rate(description.frame_rate),
+         keyframe_requests(keyframe_requests_enabled()),
+-        hold_ns(hold_ns_from_env())
++        hold_ns(hold_ns_from_env()),
++        depth(decode_depth_from_env())
+ {
+ 	require_dmabuf_extensions();
+ 
+@@ -1125,6 +1146,7 @@ void decoder::drop_older_pending(uint64_t timestamp)
+ 		frame_index = pending_frames.front().feedback.frame_index;
+ 		frame_stats::lost(stream_index);
+ 		pending_frames.pop_front();
++		frames_in_decoder.fetch_sub(1, std::memory_order_relaxed);
+ 	}
+ 	if (any)
+ 	{
+@@ -1135,10 +1157,17 @@ void decoder::drop_older_pending(uint64_t timestamp)
+ 
+ bool decoder::can_take_frame()
+ {
++	if (frames_in_decoder.load(std::memory_order_relaxed) >= depth)
++		return false;
+ 	std::scoped_lock lock(output_mutex);
+ 	return !free_output_buffers.empty();
+ }
+ 
++bool decoder::starts_keyframe(std::span<const uint8_t> first_data)
++{
++	return is_keyframe_start(first_data, codec_type);
++}
++
+ void decoder::frame_lost(uint64_t frame_index)
+ {
+ 	if (assembling && assembling->frame_index == frame_index)
+@@ -1167,6 +1196,7 @@ std::optional<decoder::pending_frame> decoder::take_pending(uint64_t timestamp)
+ 	auto it = std::ranges::find(pending_frames, timestamp, &pending_frame::timestamp);
+ 	pending_frame result = *it;
+ 	pending_frames.erase(it);
++	frames_in_decoder.fetch_sub(1, std::memory_order_relaxed);
+ 	return result;
+ }
+ 
+@@ -1187,6 +1217,7 @@ void decoder::submit_capture(unsigned int capture_index, uint64_t timestamp, int
+ 		return;
+ 	}
+ 	const pending_frame & pending = *taken;
++	rate_ceiling::decoded(pending.bytes, decoded_ns - pending.queued_ns);
+ 	{
+ 		std::unique_lock lock(keyframe_mutex);
+ 		if (hold_output_from && pending.timestamp >= hold_output_from)
+@@ -1258,6 +1289,7 @@ void decoder::drain_capture()
+ 				{
+ 					failed = *it;
+ 					pending_frames.erase(it);
++					frames_in_decoder.fetch_sub(1, std::memory_order_relaxed);
+ 				}
+ 			}
+ 			queue_capture_buffer(buf.index);
+@@ -1292,7 +1324,7 @@ void decoder::push_data(std::span<std::span<const uint8_t>> data, uint64_t frame
+ 			return;
+ 
+ 		// the first data of a frame (the shard accumulator hands them over from shard 0)
+-		const bool keyframe = !data.empty() && starts_keyframe(data.front(), codec_type);
++		const bool keyframe = !data.empty() && is_keyframe_start(data.front(), codec_type);
+ 		if (held_before_decoder(keyframe, frame_index))
+ 		{
+ 			dropped_frame_index = frame_index;
+@@ -1382,7 +1414,7 @@ void decoder::frame_completed(const wivrn::from_headset::feedback & feedback,
+ 	ready_output ready;
+ 	ready.buffer_index = assembling->buffer_index;
+ 	ready.bytes_used = assembling->bytes_used;
+-	ready.pending = {.timestamp = next_timestamp++, .feedback = feedback, .view_info = view_info, .complete_ns = frame_stats::now_ns(), .keyframe = keyframe};
++	ready.pending = {.timestamp = next_timestamp++, .feedback = feedback, .view_info = view_info, .complete_ns = frame_stats::now_ns(), .keyframe = keyframe, .bytes = assembling->bytes_used};
+ 	assembling.reset();
+ 	{
+ 		std::scoped_lock lock(keyframe_mutex);
+@@ -1391,6 +1423,7 @@ void decoder::frame_completed(const wivrn::from_headset::feedback & feedback,
+ 			keyframe_outstanding = false;
+ 	}
+ 
++	frames_in_decoder.fetch_add(1, std::memory_order_relaxed);
+ 	{
+ 		std::scoped_lock lock(input_mutex);
+ 		input_queue.push_back(std::move(ready));
+diff --git a/client/decoder/v4l2/v4l2_decoder.h b/client/decoder/v4l2/v4l2_decoder.h
+index 5f2ddf9b..ff9cbcc7 100644
+--- a/client/decoder/v4l2/v4l2_decoder.h
++++ b/client/decoder/v4l2/v4l2_decoder.h
+@@ -13,6 +13,7 @@
+ #include "decoder/decoder.h"
+ #include "wivrn_sockets.h"
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <deque>
+ #include <exception>
+@@ -79,6 +80,7 @@ private:
+ 		int64_t complete_ns = 0; // frame_stats: CLOCK_MONOTONIC when the frame was complete
+ 		int64_t queued_ns = 0;   // and when its OUTPUT buffer was queued
+ 		bool keyframe = false;   // the frame starts with a parameter set or an IRAP picture
++		size_t bytes = 0;        // its coded size (the decode ceiling's speed measurement)
+ 	};
+ 
+ 	struct ready_output
+@@ -168,6 +170,11 @@ private:
+ 	// Pictures returned with a timestamp of no frame in flight (dropped), and when the last was logged.
+ 	uint64_t unknown_pictures = 0;
+ 	int64_t unknown_log_ns = 0;
++
++	// Frames handed over (frame_completed) whose picture has not come back or been given up yet, and how many may be
++	// (OQVR_STREAM_DECODE_DEPTH).
++	std::atomic<unsigned> frames_in_decoder{0};
++	const unsigned depth;
+ 	bool held_before_decoder(bool keyframe, uint64_t frame_index);
+ 
+ 	void setup_device(wivrn::fd_base device_fd);
+@@ -217,6 +224,7 @@ public:
+ 	}
+ 
+ 	bool can_take_frame() override;
++	bool starts_keyframe(std::span<const uint8_t> first_data) override;
+ 	void frame_lost(uint64_t frame_index) override;
+ 
+ 	static bool available_for(wivrn::video_codec codec);
+diff --git a/client/scenes/stream.cpp b/client/scenes/stream.cpp
+index 533a41b6..93767c9d 100644
+--- a/client/scenes/stream.cpp
++++ b/client/scenes/stream.cpp
+@@ -34,6 +34,7 @@
+ #include "audio/audio.h"
+ #include "boost/pfr/core.hpp"
+ #include "decoder/frame_stats.h"
++#include "decoder/rate_ceiling.h"
+ #include "decoder/shard_accumulator.h"
+ #include "inplace_vector.hpp"
+ #include "spdlog/spdlog.h"
+@@ -607,6 +608,7 @@ scenes::stream::~stream()
+ {
+ 	exit();
+ 	wivrn::frame_stats::finish();
++	wivrn::rate_ceiling::stop();
+ 
+ 	if (tracking_thread && tracking_thread->joinable())
+ 		tracking_thread->join();
+@@ -839,6 +841,19 @@ void scenes::stream::render(const XrFrameState & frame_state)
+ 		application::pop_scene();
+ 
+ 	wivrn::frame_stats::tick();
++	if (auto bitrate = wivrn::rate_ceiling::poll(wivrn::frame_stats::now_ns()))
++	{
++		// The same packet as the in-stream bitrate control, with the ceiling in place of the configured bitrate.
++		const auto & config = application::get_config();
++		network_session->send_control(from_headset::settings_changed{
++		        .preferred_refresh_rate = config.preferred_refresh_rate,
++		        .minimum_refresh_rate = config.minimum_refresh_rate.value_or(0),
++		        .fps_divider = config.fps_divider,
++		        .bitrate_bps = *bitrate,
++		        .mirror_gamepad = config.forward_gamepad,
++		        .enabled_body_parts = config.body_part_mask,
++		});
++	}
+ 
+ 	display_time_phase = frame_state.predictedDisplayPeriod ? frame_state.predictedDisplayTime % frame_state.predictedDisplayPeriod : 0;
+ 	display_time_period = frame_state.predictedDisplayPeriod;
+@@ -1337,6 +1352,7 @@ void scenes::stream::setup(const to_headset::video_stream_description & descript
+ 	spdlog::info("Creating decoders, size {}x{}", description.width, description.height);
+ 	video_stream_description = description;
+ 	wivrn::frame_stats::stream_info(description);
++	wivrn::rate_ceiling::start(application::get_config().bitrate_bps, description.frame_rate);
+ 
+ 	// Free the previous decoders first: a hardware decoder admits a new session from the load of the sessions
+ 	// still open (venus, see v4l2_decoder.cpp set_frame_rate).
+-- 
+2.53.0
+

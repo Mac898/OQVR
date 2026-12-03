@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:25:45 +1100
+Subject: [PATCH 04/15] V4L2: retry a refused start, do not spin on EPOLLERR
+
+venus refuses STREAMON(OUTPUT) with EINVAL when the started sessions'
+summed load does not fit its top clock, and whether a session starting
+at the same moment counts depends on timing. Close the node and start
+over up to five times, 100 to 800 ms apart, then fail the stream with a
+clear error instead of running with one eye.
+
+v4l2_m2m_poll() returns EPOLLERR at once while no OUTPUT buffer is
+queued and the CAPTURE queue is idle. The worker asked for POLLIN only,
+so it spun on a full core before the first frame, and for the whole
+session on a stream that never gets data (the alpha stream of an opaque
+application). After a poll that reports only EPOLLERR, wait for events
+and the eventfd only: nothing can complete in the driver in that state.
+
+Name the worker threads v4l2_decN.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ client/decoder/v4l2/v4l2_decoder.cpp | 61 +++++++++++++++++++++++++++-
+ client/decoder/v4l2/v4l2_decoder.h   |  1 +
+ 2 files changed, 60 insertions(+), 2 deletions(-)
+
+diff --git a/client/decoder/v4l2/v4l2_decoder.cpp b/client/decoder/v4l2/v4l2_decoder.cpp
+index 1b2307e8..e97d857b 100644
+--- a/client/decoder/v4l2/v4l2_decoder.cpp
++++ b/client/decoder/v4l2/v4l2_decoder.cpp
+@@ -26,7 +26,11 @@
+ #include <filesystem>
+ #include <linux/videodev2.h>
+ #include <poll.h>
++#include <pthread.h>
+ #include <stdexcept>
++#include <system_error>
++#include <thread>
++#include <chrono>
+ #include <sys/eventfd.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+@@ -269,7 +273,36 @@ decoder::decoder(vk::raii::Device & device,
+ {
+ 	require_dmabuf_extensions();
+ 
+-	setup_device(find_device(codec_type));
++	// venus admits a session at STREAMON(OUTPUT) only if the summed load of the sessions already started fits its
++	// top clock (pm_helpers.c decide_core); a session of another process that is starting at the same moment may
++	// or may not be counted yet. A refusal is EINVAL: start over on a fresh node a few times, then give up with a
++	// clear error (the stream must not run with one eye).
++	constexpr int attempts = 5;
++	for (int attempt = 1;; ++attempt)
++	{
++		try
++		{
++			setup_device(find_device(codec_type));
++			if (attempt > 1)
++				spdlog::info("V4L2 decoder stream {}: started on attempt {}", stream_index, attempt);
++			break;
++		}
++		catch (const std::system_error & e)
++		{
++			if (e.code().value() != EINVAL or output_streaming or attempt == attempts)
++			{
++				spdlog::error("V4L2 decoder stream {}: cannot start ({}), attempt {}/{}", stream_index, e.what(), attempt, attempts);
++				throw;
++			}
++			spdlog::warn("V4L2 decoder stream {}: {} refused (EINVAL: the driver's load admission), retry {}/{}",
++			             stream_index,
++			             e.what(),
++			             attempt,
++			             attempts - 1);
++			reset_device();
++			std::this_thread::sleep_for(std::chrono::milliseconds(100 << (attempt - 1)));
++		}
++	}
+ 	int raw_wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+ 	if (raw_wake_fd < 0)
+ 		throw std::runtime_error("eventfd failed for iris decoder: " + std::string(std::strerror(errno)));
+@@ -303,6 +336,20 @@ decoder::~decoder()
+ 	capture_buffers.clear();
+ }
+ 
++// Back to the state before setup_device, after a failed start (the node is closed, which ends its session).
++void decoder::reset_device()
++{
++	capture_buffers.clear();
++	ycbcr_sampler = nullptr;
++	ycbcr_conversion = nullptr;
++	capture_vk_format = vk::Format::eUndefined;
++	output_buffers.clear();
++	free_output_buffers.clear();
++	capture_streaming = false;
++	output_streaming = false;
++	fd = wivrn::fd_base{};
++}
++
+ void decoder::setup_device(wivrn::fd_base device_fd)
+ {
+ 	fd = std::move(device_fd);
+@@ -860,7 +907,13 @@ void decoder::rethrow_worker_exception()
+ 
+ void decoder::worker_loop(std::stop_token stop_token)
+ {
++	pthread_setname_np(pthread_self(), ("v4l2_dec" + std::to_string(stream_index)).c_str());
+ 	utils::apply_worker_cpus(pthread_self());
++	// v4l2_m2m_poll() reports EPOLLERR, without sleeping, while there is nothing to wait for: no OUTPUT buffer
++	// queued and the CAPTURE queue not streaming or empty (before the first data, or a stream that gets no data,
++	// such as the alpha stream of an opaque application). Nothing can then complete in the driver, so the next
++	// poll waits only for an event and for the wake-up that new data or a released CAPTURE buffer sends.
++	bool idle = false;
+ 	try
+ 	{
+ 		while (!stop_token.stop_requested())
+@@ -876,8 +929,9 @@ void decoder::worker_loop(std::stop_token stop_token)
+ 			if (stop_token.stop_requested())
+ 				break;
+ 
++			const short data_events = idle ? 0 : static_cast<short>(POLLIN | (queued_output_count ? POLLOUT : 0));
+ 			std::array<pollfd, 2> pfds{{
+-			        {.fd = fd.get_fd(), .events = static_cast<short>(POLLIN | POLLPRI | (queued_output_count ? POLLOUT : 0))},
++			        {.fd = fd.get_fd(), .events = static_cast<short>(POLLPRI | data_events)},
+ 			        {.fd = wake_fd.get_fd(), .events = POLLIN},
+ 			}};
+ 
+@@ -888,6 +942,9 @@ void decoder::worker_loop(std::stop_token stop_token)
+ 			if (result < 0)
+ 				throw std::runtime_error("poll failed for iris decoder: " + std::string(std::strerror(errno)));
+ 
++			idle = (pfds[0].revents & POLLERR) and not(pfds[0].revents & (POLLIN | POLLOUT | POLLPRI)) and
++			       not(pfds[1].revents & POLLIN);
++
+ 			if (pfds[1].revents & POLLIN)
+ 			{
+ 				uint64_t value;
+diff --git a/client/decoder/v4l2/v4l2_decoder.h b/client/decoder/v4l2/v4l2_decoder.h
+index 70031b7c..1d1a05ad 100644
+--- a/client/decoder/v4l2/v4l2_decoder.h
++++ b/client/decoder/v4l2/v4l2_decoder.h
+@@ -140,6 +140,7 @@ private:
+ 	bool frame_rate_set = false;
+ 
+ 	void setup_device(wivrn::fd_base device_fd);
++	void reset_device();
+ 	void setup_output_queue();
+ 	void set_frame_rate();
+ 	void setup_capture_queue();
+-- 
+2.53.0
+

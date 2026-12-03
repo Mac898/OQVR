@@ -1,0 +1,627 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:25:50 +1100
+Subject: [PATCH 08/15] Add lobby render cost switches
+
+The lobby draws an environment model, two projection layers and the
+GUI at full size, which a phone-class GPU next to the compositor cannot
+always afford. OQVR_LOBBY_ENV, OQVR_LOBBY_LAYERS, OQVR_LOBBY_SCALE,
+OQVR_LOBBY_GUI_SCALE and OQVR_LOBBY_GUI_CACHE turn each cost down
+(client/scenes/lobby_perf.h); the defaults are upstream's behaviour.
+The GUI swapchain image is acquired only when the GUI is drawn.
+OQVR_LOBBY_STATS logs the lobby's frame rate and GPU times.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ client/render/imgui_impl.cpp     | 113 ++++++++++++++++++++++++++----
+ client/render/imgui_impl.h       |  47 ++++++++++++-
+ client/render/scene_renderer.cpp |   3 +-
+ client/scenes/lobby.cpp          | 116 ++++++++++++++++++++++++++-----
+ client/scenes/lobby.h            |  17 +++++
+ client/scenes/lobby_perf.h       |  72 +++++++++++++++++++
+ 6 files changed, 331 insertions(+), 37 deletions(-)
+ create mode 100644 client/scenes/lobby_perf.h
+
+diff --git a/client/render/imgui_impl.cpp b/client/render/imgui_impl.cpp
+index bdf43c69..5b2684ae 100644
+--- a/client/render/imgui_impl.cpp
++++ b/client/render/imgui_impl.cpp
+@@ -317,8 +317,8 @@ imgui_context::imgui_frame & imgui_context::get_frame(vk::Image destination)
+ 	                .renderPass = *renderpass,
+ 	                .attachmentCount = 1,
+ 	                .pAttachments = &*frame.image_view_framebuffer,
+-	                .width = size.width,
+-	                .height = size.height,
++	                .width = fb_size.width,
++	                .height = fb_size.height,
+ 	                .layers = 1,
+ 	        });
+ 
+@@ -333,7 +333,8 @@ imgui_context::imgui_context(
+         std::span<controller> controllers_,
+         xr::swapchain && swapchain_,
+         std::vector<viewport> layers,
+-        std::shared_ptr<image_cache_type> image_cache) :
++        std::shared_ptr<image_cache_type> image_cache,
++        float framebuffer_scale) :
+         imgui_textures(
+                 physical_device,
+                 device,
+@@ -343,7 +344,9 @@ imgui_context::imgui_context(
+         queue_family_index(queue_family_index),
+         renderpass(create_renderpass(device, swapchain_.format(), true)),
+         command_buffers(swapchain_.images().size()),
+-        size(swapchain_.extent().width, swapchain_.extent().height),
++        size(uint32_t(swapchain_.extent().width / framebuffer_scale + 0.5f), uint32_t(swapchain_.extent().height / framebuffer_scale + 0.5f)),
++        fb_size(swapchain_.extent().width, swapchain_.extent().height),
++        fb_scale(framebuffer_scale),
+         format(swapchain_.format()),
+         layers_(std::move(layers)),
+         swapchain(std::move(swapchain_)),
+@@ -368,6 +371,14 @@ imgui_context::imgui_context(
+ 		cb.fence = device.createFence(vk::FenceCreateInfo{.flags = vk::FenceCreateFlagBits::eSignaled});
+ 	}
+ 
++	query_pool = vk::raii::QueryPool(
++	        device,
++	        vk::QueryPoolCreateInfo{
++	                .queryType = vk::QueryType::eTimestamp,
++	                .queryCount = uint32_t(2 * command_buffers.size()),
++	        });
++	query_filled.assign(command_buffers.size(), false);
++
+ 	ImGui_ImplVulkan_InitInfo init_info = {
+ 	        .Instance = *application::get_vulkan_instance(),
+ 	        .PhysicalDevice = *physical_device,
+@@ -820,7 +831,7 @@ void imgui_context::new_frame(XrTime display_time)
+ 	ImGui_ImplVulkan_NewFrame();
+ 
+ 	io.DisplaySize = ImVec2(size.width, size.height);
+-	io.DisplayFramebufferScale = ImVec2(1, 1);
++	io.DisplayFramebufferScale = ImVec2(fb_scale, fb_scale);
+ 
+ 	// See ImGui_ImplSDL2_ProcessEvent
+ 
+@@ -831,9 +842,6 @@ void imgui_context::new_frame(XrTime display_time)
+ 		ImGui::ShowDemoWindow(&show_demo_window);
+ #endif
+ 
+-	image_index = swapchain.acquire();
+-	swapchain.wait();
+-
+ 	hovered_item_prev = hovered_item;
+ 	hovered_item = 0;
+ }
+@@ -847,8 +855,6 @@ std::vector<std::pair<int, XrCompositionLayerQuad>> imgui_context::end_frame()
+ 			application::haptic_start(haptic_output, XR_NULL_PATH, 10'000'000, 1000, 1);
+ 	}
+ 
+-	vk::Image destination = swapchain.image(image_index);
+-
+ 	ImGui::SetCurrentContext(context);
+ 	ImPlot::SetCurrentContext(plot_context);
+ 
+@@ -959,6 +965,68 @@ std::vector<std::pair<int, XrCompositionLayerQuad>> imgui_context::end_frame()
+ 
+ 	ImGui::Render();
+ 
++	bool render = true;
++	if (skip_unchanged)
++	{
++		size_t hash = draw_data_hash(ImGui::GetDrawData());
++		render = not have_rendered or hash != last_draw_hash or hash == 0;
++		last_draw_hash = hash;
++	}
++
++	if (render)
++	{
++		renders++;
++		have_rendered = true;
++		render_draw_data();
++	}
++	else
++		skips++;
++
++	return make_quads();
++}
++
++// 0 if the frame must be rendered anyway (texture uploads pending)
++size_t imgui_context::draw_data_hash(ImDrawData * draw_data)
++{
++	if (draw_data->Textures)
++	{
++		for (ImTextureData * tex: *draw_data->Textures)
++		{
++			if (tex->Status != ImTextureStatus_OK)
++				return 0;
++		}
++	}
++
++	std::hash<std::string_view> h;
++	size_t hash = 0x9e3779b97f4a7c15;
++	auto mix = [&](const void * data, size_t bytes) {
++		hash ^= h(std::string_view(reinterpret_cast<const char *>(data), bytes)) + 0x9e3779b97f4a7c15 + (hash << 6) + (hash >> 2);
++	};
++	mix(&draw_data->DisplaySize, sizeof(draw_data->DisplaySize));
++	for (const ImDrawList * list: draw_data->CmdLists)
++	{
++		mix(list->VtxBuffer.Data, list->VtxBuffer.size_in_bytes());
++		mix(list->IdxBuffer.Data, list->IdxBuffer.size_in_bytes());
++		for (const ImDrawCmd & cmd: list->CmdBuffer)
++		{
++			mix(&cmd.ClipRect, sizeof(cmd.ClipRect));
++			mix(&cmd.TexRef, sizeof(cmd.TexRef));
++			mix(&cmd.VtxOffset, sizeof(cmd.VtxOffset));
++			mix(&cmd.IdxOffset, sizeof(cmd.IdxOffset));
++			mix(&cmd.ElemCount, sizeof(cmd.ElemCount));
++			if (cmd.UserCallback)
++				return 0;
++		}
++	}
++	return hash == 0 ? 1 : hash;
++}
++
++void imgui_context::render_draw_data()
++{
++	image_index = swapchain.acquire();
++	swapchain.wait();
++	vk::Image destination = swapchain.image(image_index);
++
+ 	current_command_buffer = (current_command_buffer + 1) % command_buffers.size();
+ 
+ 	auto & f = get_frame(destination);
+@@ -969,7 +1037,17 @@ std::vector<std::pair<int, XrCompositionLayerQuad>> imgui_context::end_frame()
+ 		throw std::runtime_error("vkWaitForfences: " + vk::to_string(result));
+ 	device.resetFences(*fence);
+ 
++	uint32_t q = 2 * current_command_buffer;
++	if (query_filled[current_command_buffer])
++	{
++		auto [res, timestamps] = query_pool.getResults<uint64_t>(q, 2, 2 * sizeof(uint64_t), sizeof(uint64_t), vk::QueryResultFlagBits::e64);
++		if (res == vk::Result::eSuccess)
++			gpu_time_ms = (timestamps[1] - timestamps[0]) * application::get_physical_device_properties().limits.timestampPeriod / 1e6;
++	}
++
+ 	cb.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
++	cb.resetQueryPool(*query_pool, q, 2);
++	cb.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, *query_pool, q);
+ 
+ 	vk::ClearValue clear{vk::ClearColorValue(0, 0, 0, 0)};
+ 
+@@ -977,7 +1055,7 @@ std::vector<std::pair<int, XrCompositionLayerQuad>> imgui_context::end_frame()
+ 	                           .renderPass = *renderpass,
+ 	                           .framebuffer = *f.framebuffer,
+ 	                           .renderArea = {
+-	                                   .extent = size,
++	                                   .extent = fb_size,
+ 	                           },
+ 	                           .clearValueCount = 1,
+ 	                           .pClearValues = &clear},
+@@ -990,6 +1068,7 @@ std::vector<std::pair<int, XrCompositionLayerQuad>> imgui_context::end_frame()
+ 	}
+ 
+ 	cb.endRenderPass();
++	cb.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *query_pool, q + 1);
+ 
+ 	cb.end();
+ 
+@@ -998,9 +1077,13 @@ std::vector<std::pair<int, XrCompositionLayerQuad>> imgui_context::end_frame()
+ 	                             .pCommandBuffers = &*cb,
+ 	                     },
+ 	                     *fence);
++	query_filled[current_command_buffer] = true;
+ 
+ 	swapchain.release();
++}
+ 
++std::vector<std::pair<int, XrCompositionLayerQuad>> imgui_context::make_quads()
++{
+ 	std::vector<std::pair<int, XrCompositionLayerQuad>> quads;
+ 	quads.reserve(layers_.size());
+ 
+@@ -1062,12 +1145,12 @@ std::vector<std::pair<int, XrCompositionLayerQuad>> imgui_context::end_frame()
+ 		                        .swapchain = swapchain,
+ 		                        .imageRect = {
+ 		                                .offset = {
+-		                                        .x = int(all_windows_rect.Min.x),
+-		                                        .y = int(all_windows_rect.Min.y),
++		                                        .x = int(all_windows_rect.Min.x * fb_scale),
++		                                        .y = int(all_windows_rect.Min.y * fb_scale),
+ 		                                },
+ 		                                .extent = {
+-		                                        .width = int(all_windows_rect.Max.x - all_windows_rect.Min.x),
+-		                                        .height = int(all_windows_rect.Max.y - all_windows_rect.Min.y),
++		                                        .width = int((all_windows_rect.Max.x - all_windows_rect.Min.x) * fb_scale),
++		                                        .height = int((all_windows_rect.Max.y - all_windows_rect.Min.y) * fb_scale),
+ 		                                }},
+ 		                },
+ 		                .pose = {
+diff --git a/client/render/imgui_impl.h b/client/render/imgui_impl.h
+index 420f52da..bbb81e80 100644
+--- a/client/render/imgui_impl.h
++++ b/client/render/imgui_impl.h
+@@ -171,14 +171,29 @@ private:
+ 		return command_buffers[current_command_buffer];
+ 	}
+ 
+-	vk::Extent2D size;
++	vk::Extent2D size;    // layout size (imgui coordinates, viewports' vp_origin/vp_size)
++	vk::Extent2D fb_size; // swapchain size: size x framebuffer_scale
++	float fb_scale = 1;
+ 	vk::Format format;
+ 	vk::ClearValue clear_value = {vk::ClearColorValue{0, 0, 0, 0}};
+ 
+ 	std::vector<viewport> layers_;
+ 
+ 	xr::swapchain swapchain;
+-	int image_index;
++	int image_index = -1;
++
++	// Skip the render when the draw data is the same as the last rendered one: the quads keep showing the
++	// swapchain image released last
++	bool skip_unchanged = false;
++	bool have_rendered = false;
++	size_t last_draw_hash = 0;
++	uint64_t renders = 0;
++	uint64_t skips = 0;
++
++	// GPU time of the render, two timestamps per command buffer
++	vk::raii::QueryPool query_pool = nullptr;
++	std::vector<bool> query_filled;
++	double gpu_time_ms = 0;
+ 
+ 	ImGuiContext * context;
+ 	ImPlotContext * plot_context;
+@@ -206,6 +221,9 @@ private:
+ 	void initialize_fonts();
+ 
+ 	std::vector<controller_state> read_controllers_state(XrTime display_time);
++	static size_t draw_data_hash(ImDrawData * draw_data);
++	void render_draw_data();
++	std::vector<std::pair<int, XrCompositionLayerQuad>> make_quads();
+ 	size_t choose_focused_controller(const std::vector<controller_state> & new_states) const;
+ 
+ public:
+@@ -217,10 +235,33 @@ public:
+ 	        std::span<controller> controllers,
+ 	        xr::swapchain && swapchain,
+ 	        std::vector<viewport> layers,
+-	        std::shared_ptr<imgui_textures::image_cache_type> image_cache);
++	        std::shared_ptr<imgui_textures::image_cache_type> image_cache,
++	        float framebuffer_scale = 1);
+ 
+ 	~imgui_context();
+ 
++	void set_skip_unchanged(bool value)
++	{
++		skip_unchanged = value;
++	}
++	// Counters since the start: frames rendered, frames skipped (unchanged); GPU time of the last render read back
++	uint64_t render_count() const
++	{
++		return renders;
++	}
++	uint64_t skip_count() const
++	{
++		return skips;
++	}
++	double last_gpu_time_ms() const
++	{
++		return gpu_time_ms;
++	}
++	vk::Extent2D framebuffer_size() const
++	{
++		return fb_size;
++	}
++
+ 	std::span<viewport> layers()
+ 	{
+ 		return layers_;
+diff --git a/client/render/scene_renderer.cpp b/client/render/scene_renderer.cpp
+index 70986d23..537f6d92 100644
+--- a/client/render/scene_renderer.cpp
++++ b/client/render/scene_renderer.cpp
+@@ -783,7 +783,8 @@ void scene_renderer::end_frame()
+ {
+ 	auto & f = current_frame();
+ 
+-	f.cb.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, *query_pool, current_frame_index * 2 + 1);
++	// Bottom of pipe: a top-of-pipe timestamp can be written before the render passes above have finished
++	f.cb.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *query_pool, current_frame_index * 2 + 1);
+ 	f.cb.end();
+ 
+ 	queue.lock()->submit(vk::SubmitInfo{
+diff --git a/client/scenes/lobby.cpp b/client/scenes/lobby.cpp
+index 885be005..eca0d45e 100644
+--- a/client/scenes/lobby.cpp
++++ b/client/scenes/lobby.cpp
+@@ -27,6 +27,7 @@
+ #include "imgui.h"
+ #include "openxr/openxr.h"
+ #include "protocol_version.h"
++#include "lobby_perf.h"
+ #include "render/animation.h"
+ #include "render/scene_components.h"
+ #include "stream.h"
+@@ -145,8 +146,19 @@ scenes::lobby::lobby() :
+         scene_impl<lobby>(supported_color_formats, supported_depth_formats)
+ {
+ 	const auto & view = system.stereo_view();
+-	width = view.recommendedImageRectWidth;
+-	height = view.recommendedImageRectHeight;
++	const auto & perf = lobby_perf_options::get();
++	width = std::max<uint32_t>(16, view.recommendedImageRectWidth * perf.scale_pct / 100);
++	height = std::max<uint32_t>(16, view.recommendedImageRectHeight * perf.scale_pct / 100);
++	spdlog::info("Lobby: projection {}x{} ({}% of {}x{}), environment {}, {} projection layer(s), GUI {}%{}",
++	             width,
++	             height,
++	             perf.scale_pct,
++	             view.recommendedImageRectWidth,
++	             view.recommendedImageRectHeight,
++	             perf.environment ? "on" : "off",
++	             perf.one_layer ? 1 : 2,
++	             perf.gui_scale_pct,
++	             perf.gui_cache ? ", drawn only when changed" : "");
+ 
+ 	spdlog::info("Using formats {} and {}", vk::to_string(swapchain_format), vk::to_string(depth_format));
+ 
+@@ -1084,7 +1096,8 @@ void scenes::lobby::render(const XrFrameState & frame_state)
+ 
+ 	renderer::animate(world, frame_state.predictedDisplayPeriod * 1.0e-9);
+ 
+-	world.get<components::node>(lobby_entity).visible = not application::get_config().passthrough_enabled;
++	const auto & perf = lobby_perf_options::get();
++	world.get<components::node>(lobby_entity).visible = not application::get_config().passthrough_enabled and perf.environment;
+ 
+ 	render_start(application::get_config().passthrough_enabled, frame_state.predictedDisplayTime);
+ 
+@@ -1096,9 +1109,12 @@ void scenes::lobby::render(const XrFrameState & frame_state)
+ 	        width,
+ 	        height,
+ 	        composition_layer_depth_test_supported,
+-	        composition_layer_depth_test_supported ? layer_lobby | layer_controllers : layer_lobby,
++	        perf.one_layer                          ? layer_lobby | layer_controllers | layer_rays
++	        : composition_layer_depth_test_supported ? layer_lobby | layer_controllers
++	                                                 : layer_lobby,
+ 	        clear_color,
+ 	        true);
++	uint32_t projection_layers = 1;
+ 
+ 	if (composition_layer_depth_test_supported)
+ 		set_depth_test(true, XR_COMPARE_OP_ALWAYS_FB);
+@@ -1114,18 +1130,22 @@ void scenes::lobby::render(const XrFrameState & frame_state)
+ 		}
+ 	}
+ 
+-	render_world(
+-	        XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+-	        world_space,
+-	        views,
+-	        width,
+-	        height,
+-	        composition_layer_depth_test_supported,
+-	        composition_layer_depth_test_supported ? layer_rays : layer_rays | layer_controllers,
+-	        {0, 0, 0, 0});
+-
+-	if (composition_layer_depth_test_supported)
+-		set_depth_test(true, XR_COMPARE_OP_LESS_OR_EQUAL_FB);
++	if (not perf.one_layer)
++	{
++		render_world(
++		        XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
++		        world_space,
++		        views,
++		        width,
++		        height,
++		        composition_layer_depth_test_supported,
++		        composition_layer_depth_test_supported ? layer_rays : layer_rays | layer_controllers,
++		        {0, 0, 0, 0});
++		projection_layers++;
++
++		if (composition_layer_depth_test_supported)
++			set_depth_test(true, XR_COMPARE_OP_LESS_OR_EQUAL_FB);
++	}
+ 
+ 	for (auto & [z_index, layer]: imgui_layers)
+ 	{
+@@ -1133,13 +1153,69 @@ void scenes::lobby::render(const XrFrameState & frame_state)
+ 			add_quad_layer(layer.layerFlags, layer.space, layer.eyeVisibility, layer.subImage, layer.pose, layer.size);
+ 	}
+ 
++	uint32_t layer_count = layers.size();
+ 	render_end();
+ 
++	if (perf.stats_s > 0)
++		perf_stats_frame(frame_state, layer_count, projection_layers);
++
+ #if WIVRN_FEATURE_RENDERDOC
+ 	renderdoc_end(*vk_instance);
+ #endif
+ }
+ 
++void scenes::lobby::perf_stats_frame(const XrFrameState & frame_state, uint32_t layer_count, uint32_t projection_layers)
++{
++	auto & st = perf_stats;
++	int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++	if (st.start_ns == 0)
++	{
++		st.start_ns = now;
++		st.gui_renders = imgui_ctx->render_count();
++		st.gui_skips = imgui_ctx->skip_count();
++	}
++
++	// Times of the frame submitted two frames ago (the renderer's and the GUI's timestamp queries)
++	double scene_ms = renderer->get_gpu_time() * 1000;
++	st.frames++;
++	st.layers += layer_count;
++	st.projection_layers += projection_layers;
++	st.scene_gpu_ms_sum += scene_ms;
++	st.scene_gpu_ms_max = std::max(st.scene_gpu_ms_max, scene_ms);
++	st.gui_gpu_ms_max = std::max(st.gui_gpu_ms_max, imgui_ctx->last_gpu_time_ms());
++	if (st.last_display_time)
++		st.display_period_max_ns = std::max<int64_t>(st.display_period_max_ns, frame_state.predictedDisplayTime - st.last_display_time);
++	st.last_display_time = frame_state.predictedDisplayTime;
++
++	double elapsed_s = (now - st.start_ns) * 1e-9;
++	if (elapsed_s < lobby_perf_options::get().stats_s)
++		return;
++
++	auto fb = imgui_ctx->framebuffer_size();
++	spdlog::info("lobby-stats: seconds={:.1f} frames={} fps={:.1f} display_step_max_ms={:.1f} scene_gpu_ms_avg={:.2f} max={:.2f} "
++	             "gui_gpu_ms_max={:.2f} gui_drawn={} gui_skipped={} layers_avg={:.1f} projection_layers={:.1f} projection={}x{} gui={}x{}",
++	             elapsed_s,
++	             st.frames,
++	             st.frames / elapsed_s,
++	             st.display_period_max_ns * 1e-6,
++	             st.scene_gpu_ms_sum / st.frames,
++	             st.scene_gpu_ms_max,
++	             st.gui_gpu_ms_max,
++	             imgui_ctx->render_count() - st.gui_renders,
++	             imgui_ctx->skip_count() - st.gui_skips,
++	             double(st.layers) / st.frames,
++	             double(st.projection_layers) / st.frames,
++	             width,
++	             height,
++	             fb.width,
++	             fb.height);
++
++	st = {};
++	st.start_ns = now;
++	st.gui_renders = imgui_ctx->render_count();
++	st.gui_skips = imgui_ctx->skip_count();
++}
++
+ void scenes::lobby::on_focused()
+ {
+ 	recenter_gui = true;
+@@ -1290,7 +1366,9 @@ void scenes::lobby::on_focused()
+ 	        },
+ 	};
+ 
+-	xr::swapchain swapchain_imgui(instance, session, device, swapchain_format, 3000, 1500);
++	const auto & perf = lobby_perf_options::get();
++	const float gui_scale = perf.gui_scale_pct / 100.f;
++	xr::swapchain swapchain_imgui(instance, session, device, swapchain_format, int32_t(3000 * gui_scale + 0.5f), int32_t(1500 * gui_scale + 0.5f));
+ 
+ 	imgui_ctx.emplace(
+ 	        physical_device,
+@@ -1300,7 +1378,9 @@ void scenes::lobby::on_focused()
+ 	        imgui_inputs,
+ 	        std::move(swapchain_imgui),
+ 	        vps,
+-	        image_cache);
++	        image_cache,
++	        gui_scale);
++	imgui_ctx->set_skip_unchanged(perf.gui_cache);
+ 
+ 	auto t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+ 	auto tm = std::localtime(&t);
+diff --git a/client/scenes/lobby.h b/client/scenes/lobby.h
+index 924af2e6..270e9d68 100644
+--- a/client/scenes/lobby.h
++++ b/client/scenes/lobby.h
+@@ -96,6 +96,23 @@ class lobby : public scene_impl<lobby>
+ 	uint32_t width;
+ 	uint32_t height;
+ 
++	// lobby-stats (OQVR_LOBBY_STATS): per-period counters
++	struct
++	{
++		int64_t start_ns = 0;
++		uint32_t frames = 0;
++		uint32_t layers = 0;
++		uint32_t projection_layers = 0;
++		double scene_gpu_ms_sum = 0;
++		double scene_gpu_ms_max = 0;
++		double gui_gpu_ms_max = 0;
++		uint64_t gui_renders = 0;
++		uint64_t gui_skips = 0;
++		XrTime last_display_time = 0;
++		int64_t display_period_max_ns = 0;
++	} perf_stats;
++	void perf_stats_frame(const XrFrameState & frame_state, uint32_t layers, uint32_t projection_layers);
++
+ #if WIVRN_CLIENT_DEBUG_MENU
+ 	// GUI debug
+ 	entt::entity xyz_axes_left_controller;
+diff --git a/client/scenes/lobby_perf.h b/client/scenes/lobby_perf.h
+new file mode 100644
+index 00000000..5a3c06cd
+--- /dev/null
++++ b/client/scenes/lobby_perf.h
+@@ -0,0 +1,72 @@
++/*
++ * WiVRn VR streaming
++ * Copyright (C) 2026  mac
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cstdlib>
++#include <string>
++
++// Lobby render cost switches, read once from the environment. The defaults are upstream's behaviour.
++//
++//   OQVR_LOBBY_ENV=1|0          0: no environment model (only the sky colour is cleared)
++//   OQVR_LOBBY_LAYERS=2|1       1: rays and controllers drawn into the environment's projection layer, so the
++//                                frame has one projection layer instead of two (the second is a full-size,
++//                                mostly transparent layer kept for drawing rays above the GUI quads)
++//   OQVR_LOBBY_SCALE=50..100    size of the lobby's projection swapchains in % of the recommended view size
++//   OQVR_LOBBY_GUI_SCALE=50..100  size of the GUI swapchain in % of its 3000x1500 layout (the GUI is drawn at
++//                                that density; quads keep their size in the world)
++//   OQVR_LOBBY_GUI_CACHE=0|1    1: the GUI is drawn only when its draw data changed; the quads keep showing the
++//                                image released last
++//   OQVR_LOBBY_STATS=0..60      period in seconds of a "lobby-stats:" line (0: off)
++struct lobby_perf_options
++{
++	bool environment = true;
++	bool one_layer = false;
++	int scale_pct = 100;
++	int gui_scale_pct = 100;
++	bool gui_cache = false;
++	int stats_s = 0;
++
++	static int env_int(const char * name, int def, int min, int max)
++	{
++		const char * v = std::getenv(name);
++		if (not v or not *v)
++			return def;
++		char * end = nullptr;
++		long n = std::strtol(v, &end, 10);
++		if (end == v or *end)
++			return def;
++		return std::clamp<long>(n, min, max);
++	}
++
++	static const lobby_perf_options & get()
++	{
++		static const lobby_perf_options o = [] {
++			lobby_perf_options o;
++			o.environment = env_int("OQVR_LOBBY_ENV", 1, 0, 1) != 0;
++			o.one_layer = env_int("OQVR_LOBBY_LAYERS", 2, 1, 2) == 1;
++			o.scale_pct = env_int("OQVR_LOBBY_SCALE", 100, 50, 100);
++			o.gui_scale_pct = env_int("OQVR_LOBBY_GUI_SCALE", 100, 50, 100);
++			o.gui_cache = env_int("OQVR_LOBBY_GUI_CACHE", 0, 0, 1) != 0;
++			o.stats_s = env_int("OQVR_LOBBY_STATS", 0, 0, 60);
++			return o;
++		}();
++		return o;
++	}
++};
+-- 
+2.53.0
+

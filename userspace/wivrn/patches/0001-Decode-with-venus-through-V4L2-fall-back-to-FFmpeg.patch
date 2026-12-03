@@ -1,0 +1,321 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:25:45 +1100
+Subject: [PATCH 01/15] Decode with venus through V4L2, fall back to FFmpeg
+
+The SM8250 video core runs under the venus driver, which refuses
+G_FMT on the CAPTURE queue until it has parsed the stream headers. Set
+the CAPTURE queue up after the first source change for every codec.
+
+WIVRN_FFMPEG_FALLBACK builds the FFmpeg decoder next to the V4L2 one and
+uses it for codecs no V4L2 decoder handles; OQVR_STREAM_DECODER=v4l2|ffmpeg
+forces one. The FFmpeg decoder uses slice threads only
+(OQVR_STREAM_FFMPEG_THREADS, default 4) with low delay, and advertises only the
+codecs libavcodec can decode.
+
+Full-range streams decode as YUVJ420P, which swscale's NEON converters
+do not handle. Convert from the plain YUV format with the range set
+explicitly (BT.709, as the V4L2 path does) to RGBA.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ CMakeLists.txt                           |  3 +-
+ client/CMakeLists.txt                    |  6 ++
+ client/decoder/decoder.cpp               | 79 ++++++++++++++++++++++++
+ client/decoder/ffmpeg/ffmpeg_decoder.cpp | 49 +++++++++++++--
+ client/decoder/v4l2/v4l2_decoder.cpp     | 20 +++++-
+ common/wivrn_config.h.in                 |  1 +
+ 6 files changed, 149 insertions(+), 9 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9e471835..9f174609 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -58,6 +58,7 @@ if(CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64" AND NOT ANDROID)
+ endif()
+ option(WIVRN_USE_V4L2 "Enable V4L2 hardware video decoder" ${_WIVRN_USE_V4L2_DEFAULT})
+ unset(_WIVRN_USE_V4L2_DEFAULT)
++option(WIVRN_FFMPEG_FALLBACK "With WIVRN_USE_V4L2, also build the ffmpeg software decoder, used when no V4L2 decoder handles a codec" OFF)
+ 
+ if(WIVRN_OPTIMIZE_SHADERS AND WIVRN_DEBUG_SHADERS)
+     message(FATAL_ERROR "WIVRN_OPTIMIZE_SHADERS and WIVRN_DEBUG_SHADERS are incompatible")
+@@ -207,7 +208,7 @@ if (WIVRN_BUILD_CLIENT)
+ endif()
+ 
+ if (WIVRN_BUILD_CLIENT AND NOT ANDROID)
+-    if(NOT WIVRN_USE_V4L2)
++    if(NOT WIVRN_USE_V4L2 OR WIVRN_FFMPEG_FALLBACK)
+         pkg_check_modules(LIBAV_CLIENT REQUIRED IMPORTED_TARGET libavcodec libavutil libswscale)
+     endif()
+     find_package(Fontconfig REQUIRED)
+diff --git a/client/CMakeLists.txt b/client/CMakeLists.txt
+index fd5cf163..db6ef29c 100644
+--- a/client/CMakeLists.txt
++++ b/client/CMakeLists.txt
+@@ -114,6 +114,12 @@ else()
+         file(GLOB CLIENT_V4L2_SOURCE CONFIGURE_DEPENDS
+             "decoder/v4l2/*.cpp")
+         list(APPEND PLATFORM_SOURCE ${CLIENT_V4L2_SOURCE})
++        if(WIVRN_FFMPEG_FALLBACK)
++            target_link_libraries(wivrn PkgConfig::LIBAV_CLIENT)
++            file(GLOB CLIENT_FFMPEG_SOURCE CONFIGURE_DEPENDS
++                "decoder/ffmpeg/*.cpp")
++            list(APPEND PLATFORM_SOURCE ${CLIENT_FFMPEG_SOURCE})
++        endif()
+     else()
+         target_link_libraries(wivrn PkgConfig::LIBAV_CLIENT)
+         file(GLOB PLATFORM_SOURCE CONFIGURE_DEPENDS
+diff --git a/client/decoder/decoder.cpp b/client/decoder/decoder.cpp
+index 9b673380..c6c09670 100644
+--- a/client/decoder/decoder.cpp
++++ b/client/decoder/decoder.cpp
+@@ -22,13 +22,64 @@
+ #include "decoder/android/android_decoder.h"
+ #elif WIVRN_USE_V4L2
+ #include "decoder/v4l2/v4l2_decoder.h"
++#if WIVRN_FFMPEG_FALLBACK
++#include "decoder/ffmpeg/ffmpeg_decoder.h"
++#endif
+ #else
+ #include "decoder/ffmpeg/ffmpeg_decoder.h"
+ #endif
+ #include "decoder/raw_decoder.h"
+ 
++#if WIVRN_USE_V4L2 && WIVRN_FFMPEG_FALLBACK
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++#include <spdlog/spdlog.h>
++#endif
++
+ wivrn::decoder::~decoder() = default;
+ 
++#if WIVRN_USE_V4L2 && WIVRN_FFMPEG_FALLBACK
++namespace
++{
++// OQVR_STREAM_DECODER=v4l2: hardware only; =ffmpeg: software only; unset or anything else: V4L2 where a V4L2 decoder
++// handles the codec, the ffmpeg software decoder otherwise.
++enum class decoder_choice
++{
++	automatic,
++	v4l2,
++	ffmpeg,
++};
++
++decoder_choice choice()
++{
++	static const decoder_choice value = [] {
++		const char * env = std::getenv("OQVR_STREAM_DECODER");
++		if (env and std::strcmp(env, "v4l2") == 0)
++			return decoder_choice::v4l2;
++		if (env and std::strcmp(env, "ffmpeg") == 0)
++			return decoder_choice::ffmpeg;
++		return decoder_choice::automatic;
++	}();
++	return value;
++}
++
++bool use_v4l2(wivrn::video_codec codec)
++{
++	switch (choice())
++	{
++		case decoder_choice::v4l2:
++			return true;
++		case decoder_choice::ffmpeg:
++			return false;
++		case decoder_choice::automatic:
++			break;
++	}
++	return wivrn::v4l2::decoder::available_for(codec);
++}
++} // namespace
++#endif
++
+ std::shared_ptr<wivrn::decoder> wivrn::decoder::make(
+         vk::raii::Device & device,
+         vk::raii::PhysicalDevice & phys_dev,
+@@ -52,6 +103,15 @@ std::shared_ptr<wivrn::decoder> wivrn::decoder::make(
+ 			        scene,
+ 			        acc);
+ #elif WIVRN_USE_V4L2
++#if WIVRN_FFMPEG_FALLBACK
++			if (not use_v4l2(description.codec[stream_index]))
++			{
++				spdlog::info("stream {}: ffmpeg software decoder", stream_index);
++				return std::make_shared<wivrn::ffmpeg::decoder>(
++				        device, phys_dev, description, stream_index, scene, acc);
++			}
++			spdlog::info("stream {}: V4L2 decoder", stream_index);
++#endif
+ 			return std::make_shared<wivrn::v4l2::decoder>(
+ 			        device, phys_dev, vk_queue_family_index, description, stream_index, scene, acc);
+ #else
+@@ -77,7 +137,21 @@ static std::vector<wivrn::video_codec_capability> supported_codecs_()
+ #ifdef __ANDROID__
+ 	wivrn::android::decoder::supported_codecs(codecs);
+ #elif WIVRN_USE_V4L2
++#if WIVRN_FFMPEG_FALLBACK
++	if (choice() != decoder_choice::ffmpeg)
++		wivrn::v4l2::decoder::supported_codecs(codecs);
++	if (choice() != decoder_choice::v4l2)
++	{
++		// hardware codecs first, then the software ones not already listed
++		std::vector<wivrn::video_codec> sw;
++		wivrn::ffmpeg::decoder::supported_codecs(sw);
++		for (auto codec: sw)
++			if (std::ranges::find(codecs, codec) == codecs.end())
++				codecs.push_back(codec);
++	}
++#else
+ 	wivrn::v4l2::decoder::supported_codecs(codecs);
++#endif
+ #else
+ 	wivrn::ffmpeg::decoder::supported_codecs(codecs);
+ #endif
+@@ -101,6 +175,11 @@ bool wivrn::decoder::supports_10bit(wivrn::video_codec codec)
+ #ifdef __ANDROID__
+ 	return codec == wivrn::video_codec::h265 or codec == wivrn::video_codec::av1;
+ #elif WIVRN_USE_V4L2
++#if WIVRN_FFMPEG_FALLBACK
++	// software fallback: 8-bit only, to keep the CPU decode and conversion cost down
++	if (codec != wivrn::video_codec::raw and not use_v4l2(codec))
++		return false;
++#endif
+ 	switch (codec)
+ 	{
+ 		case wivrn::video_codec::h265: {
+diff --git a/client/decoder/ffmpeg/ffmpeg_decoder.cpp b/client/decoder/ffmpeg/ffmpeg_decoder.cpp
+index 1320934e..ee4edcf1 100644
+--- a/client/decoder/ffmpeg/ffmpeg_decoder.cpp
++++ b/client/decoder/ffmpeg/ffmpeg_decoder.cpp
+@@ -21,7 +21,9 @@
+ 
+ #include "scenes/stream.h"
+ #include "spdlog/spdlog.h"
++#include <algorithm>
+ #include <cassert>
++#include <cstdlib>
+ #include <vulkan/vulkan.hpp>
+ 
+ extern "C"
+@@ -176,6 +178,16 @@ decoder::decoder(
+ 
+ 	codec.reset(avcodec_alloc_context3(avcodec));
+ 
++	// One packet in, one frame out (frame_completed expects the picture right after avcodec_send_packet), so
++	// only slice threads, which add no delay; the server's encoders cut each frame into slices.
++	// OQVR_STREAM_FFMPEG_THREADS: thread count (default 4, 1 = single-threaded).
++	codec->flags |= AV_CODEC_FLAG_LOW_DELAY;
++	codec->thread_type = FF_THREAD_SLICE;
++	codec->thread_count = 4;
++	if (const char * threads = std::getenv("OQVR_STREAM_FFMPEG_THREADS"))
++		codec->thread_count = std::clamp(std::atoi(threads), 1, 16);
++	spdlog::info("ffmpeg decoder {}: {} slice threads", avcodec->name, codec->thread_count);
++
+ 	int ret = avcodec_open2(codec.get(), avcodec, nullptr);
+ 	if (ret < 0)
+ 		throw std::runtime_error{"avcodec_open2 failed"};
+@@ -237,7 +249,34 @@ void decoder::frame_completed(const wivrn::from_headset::feedback & feedback, co
+ 
+ 	if (!sws)
+ 	{
+-		sws.reset(sws_getContext(frame->width, frame->height, (AVPixelFormat)frame->format, extent.width, extent.height, AV_PIX_FMT_RGB0, SWS_BILINEAR, nullptr, nullptr, nullptr));
++		// Full-range streams decode as the deprecated YUVJ formats, which swscale's SIMD converters (e.g. the
++		// aarch64 NEON YUV420P -> RGBA path) do not match: convert from the plain format with full range set
++		// explicitly, BT.709 like the V4L2 path, to RGBA (same memory layout as the RGBA8 image, alpha 255).
++		auto src_format = (AVPixelFormat)frame->format;
++		int full_range = frame->color_range == AVCOL_RANGE_JPEG;
++		switch (src_format)
++		{
++			case AV_PIX_FMT_YUVJ420P:
++				src_format = AV_PIX_FMT_YUV420P;
++				full_range = 1;
++				break;
++			case AV_PIX_FMT_YUVJ422P:
++				src_format = AV_PIX_FMT_YUV422P;
++				full_range = 1;
++				break;
++			case AV_PIX_FMT_YUVJ444P:
++				src_format = AV_PIX_FMT_YUV444P;
++				full_range = 1;
++				break;
++			default:
++				break;
++		}
++		sws.reset(sws_getContext(frame->width, frame->height, src_format, extent.width, extent.height, AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr));
++		if (sws)
++		{
++			const int * coefficients = sws_getCoefficients(SWS_CS_ITU709);
++			sws_setColorspaceDetails(sws.get(), coefficients, full_range, coefficients, 1, 0, 1 << 16, 1 << 16);
++		}
+ 	}
+ 
+ 	std::unique_lock lock(mutex);
+@@ -274,10 +313,10 @@ void decoder::frame_completed(const wivrn::from_headset::feedback & feedback, co
+ 
+ void decoder::supported_codecs(std::vector<wivrn::video_codec> & res)
+ {
+-	// As long as we do software decoding, prefer faster ones
+-	res.push_back(wivrn::video_codec::h264);
+-	res.push_back(wivrn::video_codec::h265);
+-	res.push_back(wivrn::video_codec::av1);
++	// As long as we do software decoding, prefer faster ones; only those this libavcodec can decode
++	for (auto c: {wivrn::video_codec::h264, wivrn::video_codec::h265, wivrn::video_codec::av1})
++		if (avcodec_find_decoder(codec_id(c)))
++			res.push_back(c);
+ }
+ 
+ } // namespace wivrn::ffmpeg
+diff --git a/client/decoder/v4l2/v4l2_decoder.cpp b/client/decoder/v4l2/v4l2_decoder.cpp
+index 278d431a..25043a90 100644
+--- a/client/decoder/v4l2/v4l2_decoder.cpp
++++ b/client/decoder/v4l2/v4l2_decoder.cpp
+@@ -84,8 +84,20 @@ bool is_iris_decoder(int fd)
+ 	if (xioctl(fd, VIDIOC_QUERYCAP, &caps) < 0)
+ 		return false;
+ 	const uint32_t capabilities = caps.capabilities & V4L2_CAP_DEVICE_CAPS ? caps.device_caps : caps.capabilities;
+-	return std::strcmp(reinterpret_cast<const char *>(caps.driver), "iris_driver") == 0 &&
+-	       (capabilities & V4L2_CAP_VIDEO_M2M_MPLANE) && (capabilities & V4L2_CAP_STREAMING);
++	// Qualcomm video cores: iris, or venus (the older driver, which also handles SM8250 when it is built).
++	// Both are stateful memory-to-memory decoders with NV12 CAPTURE buffers; the encoder node of either is
++	// skipped by the coded OUTPUT format check in find_device.
++	const char * driver = reinterpret_cast<const char *>(caps.driver);
++	const bool qcom = std::strcmp(driver, "iris_driver") == 0 || std::strcmp(driver, "qcom-venus") == 0;
++	return qcom && (capabilities & V4L2_CAP_VIDEO_M2M_MPLANE) && (capabilities & V4L2_CAP_STREAMING);
++}
++
++bool is_venus_decoder(int fd)
++{
++	v4l2_capability caps{};
++	if (xioctl(fd, VIDIOC_QUERYCAP, &caps) < 0)
++		return false;
++	return std::strcmp(reinterpret_cast<const char *>(caps.driver), "qcom-venus") == 0;
+ }
+ 
+ bool supports_format(int fd, v4l2_buf_type type, uint32_t pixel_format)
+@@ -296,7 +308,9 @@ void decoder::setup_device(wivrn::fd_base device_fd)
+ 	// H265 needs an initial header-parsing phase with only the coded OUTPUT queue active.
+ 	// setting up and streaming he placeholder queue can prevent iris from completing
+ 	// sequence initialization
+-	if (codec_type != wivrn::video_codec::h265)
++	// venus refuses G_FMT(CAPTURE) with -EINVAL until the stream headers are parsed (vdec_check_src_change with
++	// SOURCE_CHANGE subscribed), so it takes the same path for every codec.
++	if (codec_type != wivrn::video_codec::h265 && !is_venus_decoder(fd.get_fd()))
+ 	{
+ 		setup_capture_queue();
+ 		v4l2_buf_type capture = capture_type;
+diff --git a/common/wivrn_config.h.in b/common/wivrn_config.h.in
+index 2d7548b0..54cea88d 100644
+--- a/common/wivrn_config.h.in
++++ b/common/wivrn_config.h.in
+@@ -33,6 +33,7 @@ static const int64_t max_extrapolation_ns = 80'000'000;
+ #cmakedefine01 WIVRN_USE_VULKAN_ENCODE
+ #cmakedefine01 WIVRN_USE_X264
+ #cmakedefine01 WIVRN_USE_V4L2
++#cmakedefine01 WIVRN_FFMPEG_FALLBACK
+ 
+ #cmakedefine01 WIVRN_USE_PIPEWIRE
+ 
+-- 
+2.53.0
+

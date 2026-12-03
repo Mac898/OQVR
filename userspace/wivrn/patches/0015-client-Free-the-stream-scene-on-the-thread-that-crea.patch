@@ -1,0 +1,284 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 3 Dec 2026 18:09:37 +1100
+Subject: [PATCH 15/15] client: Free the stream scene on the thread that
+ created it
+
+A decoder worker or the network thread briefly holds a reference to the
+stream (a weak_ptr locked to hand it a picture or a feedback packet).
+When the application drops its own references at that moment, as at
+the end after SIGTERM, the stream's last reference goes on that thread:
+the stream is destroyed there, its decoder joins its own worker, and
+std::thread::join throws std::system_error (EDEADLK, "Resource deadlock
+avoided") out of a destructor, which aborts the process. Meanwhile the
+main thread has destroyed the OpenXR session the stream's tracking
+thread still uses.
+
+The stream's deleter now frees it at once on the thread that created
+it; on any other thread it queues the stream, and the main loop frees
+it at its next iteration. At exit, cleanup() waits up to 2 s after
+clearing the scene stack until no stream is left, so the stream and its
+threads end before the session.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ client/application.cpp              |   5 ++
+ client/scenes/stream.cpp            |  24 +++++-
+ client/scenes/stream.h              |   1 +
+ client/scenes/stream_release.h      |  29 +++++++
+ client/utils/owner_thread_release.h | 121 ++++++++++++++++++++++++++++
+ 5 files changed, 179 insertions(+), 1 deletion(-)
+ create mode 100644 client/scenes/stream_release.h
+ create mode 100644 client/utils/owner_thread_release.h
+
+diff --git a/client/application.cpp b/client/application.cpp
+index 1b49c690..c58806a1 100644
+--- a/client/application.cpp
++++ b/client/application.cpp
+@@ -21,6 +21,7 @@
+ 
+ #include "openxr/openxr.h"
+ #include "scene.h"
++#include "scenes/stream_release.h"
+ #include "spdlog/common.h"
+ #include "spdlog/spdlog.h"
+ #include "utils/class_from_member.h"
+@@ -1780,6 +1781,9 @@ void application::cleanup()
+ {
+ 	// Remove all scenes before destroying the allocator
+ 	scene_stack.clear();
++	// A stream still referenced by one of its own threads (a decoder reporting a picture) is freed here once that
++	// reference goes, while the session it uses still exists; its threads end with it.
++	scenes::free_released_streams(std::chrono::seconds(2));
+ 
+ 	// Empty the meta objects while the OpenXR instance still exists
+ 	for (auto i: scene::scene_registry)
+@@ -1809,6 +1813,7 @@ application::~application()
+ 
+ void application::loop()
+ {
++	scenes::free_released_streams();
+ 	poll_events();
+ 	battery_monitor->poll_batteries();
+ 
+diff --git a/client/scenes/stream.cpp b/client/scenes/stream.cpp
+index 26909ea6..c398afc3 100644
+--- a/client/scenes/stream.cpp
++++ b/client/scenes/stream.cpp
+@@ -40,6 +40,7 @@
+ #include "spdlog/spdlog.h"
+ #include "utils/i18n.h"
+ #include "utils/named_thread.h"
++#include "utils/owner_thread_release.h"
+ #include "utils/ranges.h"
+ #include "wivrn_packets.h"
+ #include <algorithm>
+@@ -262,9 +263,30 @@ static from_headset::visibility_mask_changed::masks get_visibility_mask(xr::inst
+ 	return res;
+ }
+ 
++namespace
++{
++utils::owner_thread_release & release()
++{
++	static utils::owner_thread_release r;
++	return r;
++}
++} // namespace
++
++bool scenes::free_released_streams(std::chrono::milliseconds wait)
++{
++	const size_t before = release().count_queued();
++	const bool none_left = release().release_queued(wait);
++	if (const size_t n = release().count_queued() - before)
++		spdlog::info("Freed {} stream scene(s) released on another thread", n);
++	if (not none_left)
++		spdlog::warn("{} stream scene(s) still referenced after {} ms", release().count_alive(), wait.count());
++	return none_left;
++}
++
+ std::shared_ptr<scenes::stream> scenes::stream::create(std::unique_ptr<wivrn_session> network_session, float guessed_fps, std::string server_name, scene & parent_scene)
+ {
+-	std::shared_ptr<stream> self{new stream{std::move(server_name), parent_scene}};
++	release().set_owner(std::this_thread::get_id());
++	std::shared_ptr<stream> self = release().adopt(new stream{std::move(server_name), parent_scene});
+ 	self->network_session = std::move(network_session);
+ 
+ 	self->network_session->send_control([&]() {
+diff --git a/client/scenes/stream.h b/client/scenes/stream.h
+index 70dbce13..f5775534 100644
+--- a/client/scenes/stream.h
++++ b/client/scenes/stream.h
+@@ -34,6 +34,7 @@
+ #include "wivrn_client.h"
+ #include "wivrn_packets.h"
+ #include "xr/space.h"
++#include "scenes/stream_release.h"
+ #include <mutex>
+ #include <optional>
+ #include <queue>
+diff --git a/client/scenes/stream_release.h b/client/scenes/stream_release.h
+new file mode 100644
+index 00000000..963c5a54
+--- /dev/null
++++ b/client/scenes/stream_release.h
+@@ -0,0 +1,29 @@
++/*
++ * WiVRn VR streaming
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <chrono>
++
++namespace scenes
++{
++// Frees the stream scenes whose last reference was dropped on another thread (a decoder or network thread that
++// reported to the stream): a stream joins those threads, so it is freed on the thread that created it, here. With a
++// wait, until no stream is left or the wait is over (at exit, before the session goes); returns whether none is
++// left.
++bool free_released_streams(std::chrono::milliseconds wait = std::chrono::milliseconds(0));
++} // namespace scenes
+diff --git a/client/utils/owner_thread_release.h b/client/utils/owner_thread_release.h
+new file mode 100644
+index 00000000..70e47812
+--- /dev/null
++++ b/client/utils/owner_thread_release.h
+@@ -0,0 +1,121 @@
++/*
++ * WiVRn VR streaming
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <cstddef>
++#include <functional>
++#include <memory>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++namespace utils
++{
++// Frees shared objects on the thread that owns them.
++//
++// An object whose destructor joins threads that can themselves hold a reference to it (a thread that locks a
++// weak_ptr to report to it) must not be freed on one of those threads: the last reference may be dropped there, and
++// joining the current thread throws std::system_error (EDEADLK) out of a destructor, which ends the process. It must
++// not outlive what it uses either (a session the owner tears down after it).
++//
++// adopt() hands out a shared_ptr whose deleter frees the object at once on the owner thread; on any other thread it
++// queues the object, and the owner frees it at its next release_queued(). release_queued(wait) also waits, up to
++// wait, until every adopted object is freed (a reference held by another thread is short-lived).
++class owner_thread_release
++{
++	std::thread::id owner;
++	std::mutex mutex;
++	std::vector<std::function<void()>> queued; // Locked by mutex
++	std::atomic<size_t> alive{0};
++	std::atomic<size_t> queued_total{0};
++
++	size_t free_queued()
++	{
++		std::vector<std::function<void()>> now;
++		{
++			std::scoped_lock lock(mutex);
++			now.swap(queued);
++		}
++		for (auto & f: now)
++			f();
++		return now.size();
++	}
++
++public:
++	explicit owner_thread_release(std::thread::id owner = std::this_thread::get_id()) :
++	        owner(owner) {}
++
++	owner_thread_release(const owner_thread_release &) = delete;
++	owner_thread_release & operator=(const owner_thread_release &) = delete;
++
++	// The owner is the thread that calls release_queued; adopt() may run on any thread.
++	void set_owner(std::thread::id id)
++	{
++		owner = id;
++	}
++
++	template <typename T>
++	std::shared_ptr<T> adopt(T * p)
++	{
++		++alive;
++		return std::shared_ptr<T>(p, [this](T * p) {
++			if (std::this_thread::get_id() == owner)
++			{
++				delete p;
++				--alive;
++				return;
++			}
++			++queued_total;
++			std::scoped_lock lock(mutex);
++			queued.emplace_back([this, p]() {
++				delete p;
++				--alive;
++			});
++		});
++	}
++
++	// Owner thread only. Frees the queued objects; with a wait, until none is left alive or the wait is over.
++	// Returns whether none is left alive.
++	bool release_queued(std::chrono::milliseconds wait = std::chrono::milliseconds(0))
++	{
++		const auto end = std::chrono::steady_clock::now() + wait;
++		while (true)
++		{
++			free_queued();
++			if (alive == 0)
++				return true;
++			if (std::chrono::steady_clock::now() >= end)
++				return false;
++			std::this_thread::sleep_for(std::chrono::milliseconds(1));
++		}
++	}
++
++	size_t count_alive() const
++	{
++		return alive;
++	}
++
++	// How many objects were released on another thread and freed by the owner.
++	size_t count_queued() const
++	{
++		return queued_total;
++	}
++};
++} // namespace utils
+-- 
+2.53.0
+

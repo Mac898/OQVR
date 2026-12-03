@@ -1,0 +1,1015 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:25:45 +1100
+Subject: [PATCH 06/15] Recover from late and lost frames
+
+At 200 to 300 Mbit/s over Wi-Fi, shards reported missing arrived 1 to
+56 ms later. Each such frame cost a keyframe and showed damaged
+pictures, and with an infinite GOP a frame the decoder dropped left the
+server predicting from a picture the client did not have.
+
+- Wait up to OQVR_STREAM_REORDER_MS (default 80, 0 for the previous rule) for
+  a frame's missing shards once a later frame has some, hold the later
+  frames and hand them to the decoder in order, each when it has a free
+  input buffer. A frame with no shard at all is still given up at once.
+- Ask for the 5 MB receive buffer with SO_RCVBUFFORCE first, since
+  net.core.rmem_max caps SO_RCVBUF, and log the size obtained.
+- When a frame is lost, dropped before the decoder or fails to decode,
+  send the feedback the server's keyframe logic acts on. One request is
+  open at a time, repeated after 500 ms; OQVR_STREAM_KEYFRAME_REQUEST=0 turns
+  it off.
+- Until that keyframe, keep showing the last good picture instead of
+  pictures predicted from a missing reference, which venus returns
+  without an error flag. At most OQVR_STREAM_HOLD_MS (default 500, 0 = off).
+- A picture the decoder returns after its frame was given up as lost,
+  or with a timestamp of no frame in flight, is dropped and counted
+  (logged at most once a second) instead of ending the stream; the
+  loss has already asked for a keyframe.
+- lost=, kf_req=, late= and held= in the statistics.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ client/decoder/decoder.h             |  12 ++
+ client/decoder/frame_stats.cpp       |  57 +++++-
+ client/decoder/frame_stats.h         |  10 +
+ client/decoder/shard_accumulator.cpp | 189 +++++++++++++++----
+ client/decoder/shard_accumulator.h   |  33 +++-
+ client/decoder/v4l2/v4l2_decoder.cpp | 272 ++++++++++++++++++++++++++-
+ client/decoder/v4l2/v4l2_decoder.h   |  38 +++-
+ client/wivrn_client.cpp              |   9 +-
+ common/wivrn_sockets.cpp             |   6 +
+ 9 files changed, 573 insertions(+), 53 deletions(-)
+
+diff --git a/client/decoder/decoder.h b/client/decoder/decoder.h
+index fc90896c..635cb9dd 100644
+--- a/client/decoder/decoder.h
++++ b/client/decoder/decoder.h
+@@ -77,6 +77,18 @@ public:
+ 
+ 	virtual vk::Sampler sampler() = 0;
+ 
++	// Whether the decoder can take a whole frame now. The shard accumulator asks before it hands over a frame it
++	// held back (frames completed while an earlier one was still incomplete), so a burst of them waits for free
++	// input buffers instead of being dropped.
++	virtual bool can_take_frame()
++	{
++		return true;
++	}
++
++	// The shard accumulator gave up a frame it had data of: the frames after it predict from a picture the decoder
++	// will not have.
++	virtual void frame_lost(uint64_t frame_index) {}
++
+ 	static const std::vector<wivrn::video_codec_capability> & supported_codecs();
+ 	static bool supports_10bit(wivrn::video_codec codec);
+ };
+diff --git a/client/decoder/frame_stats.cpp b/client/decoder/frame_stats.cpp
+index e440b383..27d5d5c5 100644
+--- a/client/decoder/frame_stats.cpp
++++ b/client/decoder/frame_stats.cpp
+@@ -112,6 +112,10 @@ struct counters
+ 	uint64_t incomplete = 0;
+ 	uint64_t decoded = 0;
+ 	uint64_t errors = 0;
++	uint64_t lost = 0;
++	uint64_t kf_req = 0;
++	uint64_t late = 0;
++	uint64_t held = 0;
+ 	uint64_t shown = 0;
+ 	uint64_t unshown = 0;
+ };
+@@ -242,13 +246,18 @@ void print_full(FILE * out, const state_t & s, const period & p, const char * se
+ 	{
+ 		const auto & c = p.c[e];
+ 		std::fprintf(out,
+-		             "wivrn-stats: %s frames %s: rx_mbps=%.1f decoded=%llu errors=%llu incomplete=%llu shown=%llu unshown=%llu\n",
++		             "wivrn-stats: %s frames %s: rx_mbps=%.1f decoded=%llu errors=%llu lost=%llu kf_req=%llu late=%llu held=%llu "
++		             "incomplete=%llu shown=%llu unshown=%llu\n",
+ 		             set,
+ 		             e == 0 ? "eye0" : e == 1 ? "eye1"
+ 		                                      : "alpha",
+ 		             mbps(c.bytes, now - p.start_ns),
+ 		             (unsigned long long)c.decoded,
+ 		             (unsigned long long)c.errors,
++		             (unsigned long long)c.lost,
++		             (unsigned long long)c.kf_req,
++		             (unsigned long long)c.late,
++		             (unsigned long long)c.held,
+ 		             (unsigned long long)c.incomplete,
+ 		             (unsigned long long)c.shown,
+ 		             (unsigned long long)c.unshown);
+@@ -284,7 +293,7 @@ void print_window(const state_t & s, const period & p, int64_t now)
+ 	e2e.merge(p.d[1][int(stage::e2e)]);
+ 	std::fprintf(stdout,
+ 	             "wivrn-stats: window seconds=%.1f %s rx_mbps=%.1f shown=%llu/%llu render_fps=%.1f new=%llu repeat=%llu "
+-	             "incomplete=%llu errors=%llu decode_p50=%.2f decode_p99=%.2f headset_p50=%.2f headset_p99=%.2f "
++	             "incomplete=%llu errors=%llu lost=%llu kf_req=%llu late=%llu held=%llu decode_p50=%.2f decode_p99=%.2f headset_p50=%.2f headset_p99=%.2f "
+ 	             "e2e_p50=%.2f ms\n",
+ 	             secs,
+ 	             s.info.c_str(),
+@@ -296,6 +305,10 @@ void print_window(const state_t & s, const period & p, int64_t now)
+ 	             (unsigned long long)p.rendered_repeat,
+ 	             (unsigned long long)(p.c[0].incomplete + p.c[1].incomplete),
+ 	             (unsigned long long)(p.c[0].errors + p.c[1].errors),
++	             (unsigned long long)(p.c[0].lost + p.c[1].lost),
++	             (unsigned long long)(p.c[0].kf_req + p.c[1].kf_req),
++	             (unsigned long long)(p.c[0].late + p.c[1].late),
++	             (unsigned long long)(p.c[0].held + p.c[1].held),
+ 	             dec.quantile_ms(0.5),
+ 	             dec.quantile_ms(0.99),
+ 	             hs.quantile_ms(0.5),
+@@ -395,6 +408,46 @@ void decoded(uint8_t stream, bool ok)
+ 	}
+ }
+ 
++void lost(uint8_t stream)
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	if (!s.on || !s.active || stream > 2)
++		return;
++	++s.window.c[stream].lost;
++	++s.total.c[stream].lost;
++}
++
++void keyframe_request(uint8_t stream)
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	if (!s.on || !s.active || stream > 2)
++		return;
++	++s.window.c[stream].kf_req;
++	++s.total.c[stream].kf_req;
++}
++
++void late(uint8_t stream)
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	if (!s.on || !s.active || stream > 2)
++		return;
++	++s.window.c[stream].late;
++	++s.total.c[stream].late;
++}
++
++void held(uint8_t stream)
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	if (!s.on || !s.active || stream > 2)
++		return;
++	++s.window.c[stream].held;
++	++s.total.c[stream].held;
++}
++
+ void unshown(uint8_t stream)
+ {
+ 	auto & s = st();
+diff --git a/client/decoder/frame_stats.h b/client/decoder/frame_stats.h
+index 253c2f01..3f5501c3 100644
+--- a/client/decoder/frame_stats.h
++++ b/client/decoder/frame_stats.h
+@@ -74,6 +74,16 @@ void incomplete(uint8_t stream);
+ void decoded(uint8_t stream, bool ok);
+ // A decoded frame replaced before the renderer used it.
+ void unshown(uint8_t stream);
++// A complete frame the decoder did not decode (dropped before it, or never returned by it).
++void lost(uint8_t stream);
++// A keyframe request sent to the server (after a lost frame or a decode error).
++void keyframe_request(uint8_t stream);
++// A frame that completed after a later frame had (its last shards came late): kept by the reorder window
++// (OQVR_STREAM_REORDER_MS) instead of being given up as incomplete.
++void late(uint8_t stream);
++// A frame not shown because an earlier frame of its stream was lost and no keyframe has followed yet (the last
++// good picture stays on screen; OQVR_STREAM_HOLD_MS).
++void held(uint8_t stream);
+ 
+ // The renderer used an eye frame for the first time: the per-frame timings.
+ // complete/queued/decoded/blit: CLOCK_MONOTONIC ns (0 = unknown); the rest from the feedback (XrTime).
+diff --git a/client/decoder/shard_accumulator.cpp b/client/decoder/shard_accumulator.cpp
+index 30f5011f..37481daa 100644
+--- a/client/decoder/shard_accumulator.cpp
++++ b/client/decoder/shard_accumulator.cpp
+@@ -23,6 +23,8 @@
+ #include "spdlog/spdlog.h"
+ #include "xr/instance.h"
+ 
++#include <cstdlib>
++
+ namespace wivrn
+ {
+ 
+@@ -39,6 +41,8 @@ void shard_set::reset(uint64_t frame_index)
+ {
+ 	min_for_reconstruction = -1;
+ 	data.clear();
++	first_ns = 0;
++	complete_ns = 0;
+ 
+ 	uint8_t stream_index = feedback.stream_index;
+ 	feedback = {};
+@@ -67,7 +71,10 @@ static bool is_complete(const shard_set & shards)
+ std::optional<uint16_t> shard_set::insert(data_shard && shard, xr::instance & instance)
+ {
+ 	if (empty())
++	{
+ 		feedback.received_first_packet = instance.now();
++		first_ns = frame_stats::now_ns();
++	}
+ 
+ 	auto idx = shard.shard_idx;
+ 	if (idx >= data.size())
+@@ -104,68 +111,164 @@ static void debug_why_not_sent(const shard_set & shards)
+ 	spdlog::info("frame {} was not sent with {} data shards, {}{} missing", frame_idx, data, end ? "" : "at least ", missing);
+ }
+ 
++int64_t shard_accumulator::reorder_window_ns()
++{
++	static const int64_t value = [] {
++		long ms = 80;
++		if (const char * e = std::getenv("OQVR_STREAM_REORDER_MS"); e and *e)
++		{
++			char * end = nullptr;
++			long v = std::strtol(e, &end, 10);
++			if (*end == 0 and v >= 0 and v <= 500)
++				ms = v;
++			else
++				spdlog::warn("OQVR_STREAM_REORDER_MS={} ignored (0..500 ms)", e);
++		}
++		spdlog::info("Shard reorder window: {} ms{}", ms, ms ? "" : " (a frame is given up as soon as a later one is complete)");
++		return int64_t(ms) * 1'000'000;
++	}();
++	return value;
++}
++
+ void shard_accumulator::advance()
+ {
+-	std::swap(current, next);
+-	next.reset(current.frame_index() + 1);
++	if (ahead.empty())
++		current.reset(current.frame_index() + 1);
++	else
++	{
++		current = std::move(ahead.front());
++		ahead.pop_front();
++	}
++	first_ahead_complete_ns = 0;
++	moved_on_ns = 0;
++	for (const auto & set: ahead)
++	{
++		if (set.complete_ns and (not first_ahead_complete_ns or set.complete_ns < first_ahead_complete_ns))
++			first_ahead_complete_ns = set.complete_ns;
++		if (set.first_ns and (not moved_on_ns or set.first_ns < moved_on_ns))
++			moved_on_ns = set.first_ns;
++	}
++	current_started = false;
++}
++
++shard_set & shard_accumulator::ahead_set(uint64_t frame_index)
++{
++	const size_t i = frame_index - current.frame_index() - 1;
++	while (ahead.size() <= i)
++	{
++		shard_set set(stream_index);
++		set.reset(current.frame_index() + 1 + ahead.size());
++		ahead.push_back(std::move(set));
++	}
++	return ahead[i];
++}
++
++bool shard_accumulator::should_give_up_current(int64_t now) const
++{
++	if (ahead.empty())
++		return false;
++	if (reorder_ns == 0)
++		return first_ahead_complete_ns or ahead.size() >= 2;
++	// No shard at all while a later frame is complete: most likely a frame number the server skipped (it does while
++	// it waits for the feedback of a keyframe), which never comes.
++	if (current.empty() and first_ahead_complete_ns)
++		return true;
++	return moved_on_ns and now - moved_on_ns >= reorder_ns;
++}
++
++void shard_accumulator::give_up_current()
++{
++	debug_why_not_sent(current);
++	if (not current.empty())
++	{
++		frame_stats::incomplete(stream_index);
++		decoder_->frame_lost(current.frame_index());
++	}
++	send_feedback(current.feedback);
++	advance();
++}
++
++// Hands over what can go to the decoder now, in order, and gives up the current frame when the rule says so. A frame
++// starts going to the decoder (from its first shard) only when the decoder has a free input buffer, so the frames
++// held back by a late one wait here instead of being dropped by the decoder when they all come at once.
++void shard_accumulator::drain()
++{
++	while (true)
++	{
++		if (not current_started and not current.empty() and current.data.front())
++		{
++			if (not decoder_->can_take_frame())
++				return; // again at the next shard
++			current_started = true;
++			const uint64_t index = current.frame_index();
++			try_submit_frame(uint16_t(0));
++			if (current.frame_index() != index)
++				continue; // it was complete: handed over, the next one is current
++		}
++		if (not should_give_up_current(frame_stats::now_ns()))
++			return;
++		give_up_current();
++	}
+ }
+ 
+ void shard_accumulator::push_shard(video_stream_data_shard && shard)
+ {
+-	assert(current.frame_index() + 1 == next.frame_index());
+-	frame_stats::received(current.feedback.stream_index, shard.payload.size());
++	frame_stats::received(stream_index, shard.payload.size());
+ 
+-	auto frame_diff = shard.frame_idx - current.frame_index();
+ 	if (shard.frame_idx < current.frame_index())
+ 	{
+ 		// frame is in the past, drop it
+ 		spdlog::info("Drop shard for old frame {} (current {})", shard.frame_idx, current.frame_index());
++		return;
+ 	}
+-	else if (frame_diff == 0)
++
++	const uint64_t frame_diff = shard.frame_idx - current.frame_index();
++	if (frame_diff == 0)
+ 	{
+ 		auto shard_idx = current.insert(std::move(shard), instance);
+-		try_submit_frame(shard_idx);
+-	}
+-	else if (frame_diff == 1)
+-	{
+-		next.insert(std::move(shard), instance);
+-		if (is_complete(next))
+-		{
+-			debug_why_not_sent(current);
+-			if (not current.empty())
+-				frame_stats::incomplete(current.feedback.stream_index);
+-			send_feedback(current.feedback);
+-
+-			advance();
+-
+-			try_submit_frame(0);
+-		}
++		if (current_started)
++			try_submit_frame(shard_idx);
+ 	}
+-	else if (frame_diff == 2)
++	else if (frame_diff > max_ahead)
+ 	{
++		// Far ahead of everything held: give it all up and start again at this frame.
+ 		debug_why_not_sent(current);
+ 		if (not current.empty())
+-			frame_stats::incomplete(current.feedback.stream_index);
++		{
++			frame_stats::incomplete(stream_index);
++			decoder_->frame_lost(current.frame_index());
++		}
+ 		send_feedback(current.feedback);
+-
+-		advance();
+-
++		for (auto & set: ahead)
++		{
++			if (set.empty())
++				continue;
++			debug_why_not_sent(set);
++			frame_stats::incomplete(stream_index);
++			send_feedback(set.feedback);
++		}
++		ahead.clear();
++		first_ahead_complete_ns = 0;
++		moved_on_ns = 0;
++		current_started = false;
++		current.reset(shard.frame_idx);
+ 		push_shard(std::move(shard));
++		return;
+ 	}
+ 	else
+ 	{
+-		// We have lost more than one frame
+-		for (const auto * set: {&current, &next})
+-			if (not set->empty())
+-				frame_stats::incomplete(set->feedback.stream_index);
+-		send_feedback(current.feedback);
+-		send_feedback(next.feedback);
+-
+-		current.reset(shard.frame_idx);
+-		next.reset(shard.frame_idx + 1);
+-
+-		push_shard(std::move(shard));
++		auto & set = ahead_set(shard.frame_idx);
++		set.insert(std::move(shard), instance);
++		if (not moved_on_ns)
++			moved_on_ns = set.first_ns;
++		if (not set.complete_ns and is_complete(set))
++		{
++			set.complete_ns = frame_stats::now_ns();
++			if (not first_ahead_complete_ns)
++				first_ahead_complete_ns = set.complete_ns;
++		}
+ 	}
++	drain();
+ }
+ 
+ void shard_accumulator::try_submit_frame(std::optional<uint16_t> shard_idx)
+@@ -200,6 +303,16 @@ void shard_accumulator::try_submit_frame(uint16_t shard_idx)
+ 	if (not frame_complete)
+ 		return;
+ 
++	if (moved_on_ns and not current.complete_ns)
++	{
++		// Shards of later frames came before this frame's last ones: kept by the reorder window (upstream's rule
++		// gives such a frame up once the next frame is complete or a shard two frames ahead arrives).
++		frame_stats::late(stream_index);
++		spdlog::info("frame {} complete {:.1f} ms after shards of a later frame: kept",
++		             current.frame_index(),
++		             double(frame_stats::now_ns() - moved_on_ns) * 1e-6);
++	}
++
+ 	current.feedback.received_last_packet = instance.now();
+ 	current.feedback.sent_to_decoder = current.feedback.received_last_packet;
+ 	data_shard::timing_info_t timing_info = data_shards.back()->timing_info.value_or(data_shard::timing_info_t{});
+diff --git a/client/decoder/shard_accumulator.h b/client/decoder/shard_accumulator.h
+index e3dc7228..6519d0a2 100644
+--- a/client/decoder/shard_accumulator.h
++++ b/client/decoder/shard_accumulator.h
+@@ -22,6 +22,8 @@
+ #include "decoder.h"
+ #include "wivrn_packets.h"
+ 
++#include <cstdint>
++#include <deque>
+ #include <memory>
+ #include <optional>
+ #include <vector>
+@@ -56,6 +58,8 @@ public:
+ 		std::optional<uint16_t> insert(data_shard &&, xr::instance & instance);
+ 
+ 		wivrn::from_headset::feedback feedback{};
++		int64_t first_ns = 0;    // CLOCK_MONOTONIC when its first shard arrived (0: none yet)
++		int64_t complete_ns = 0; // CLOCK_MONOTONIC when its last missing shard arrived (0: not complete)
+ 
+ 		explicit shard_set(uint8_t stream_index);
+ 		shard_set(const shard_set &) = default;
+@@ -70,10 +74,23 @@ public:
+ 	};
+ 
+ private:
++	// current: the frame being handed to the decoder (shards stream into it in order); ahead: the frames after it
++	// (ahead[i] is frame current + 1 + i) that already have shards. The current frame is given up when it has no
++	// shard at all and a later frame is complete (the server skips frame numbers while it waits for a keyframe's
++	// feedback), or reorder_ns after the first shard of a later frame arrived; until then later frames are held, and
++	// they go to the decoder in order once it completes (shards that come late, not lost, cost a short wait instead
++	// of a lost frame and a keyframe). reorder_ns 0: give it up as soon as a later frame is complete or a shard two
++	// frames ahead arrives (upstream's rule).
+ 	shard_set current;
+-	shard_set next;
++	std::deque<shard_set> ahead;
+ 	std::weak_ptr<scenes::stream> weak_scene;
+ 	xr::instance & instance;
++	const uint8_t stream_index;
++	const int64_t reorder_ns;
++	int64_t first_ahead_complete_ns = 0; // the earliest complete_ns in ahead (0: none complete)
++	int64_t moved_on_ns = 0;             // the earliest first_ns in ahead: when the stream moved past current
++	bool current_started = false;       // the current frame's first shards have gone to the decoder
++	static constexpr size_t max_ahead = 64;
+ 
+ public:
+ 	explicit shard_accumulator(
+@@ -86,13 +103,17 @@ public:
+ 	        uint8_t stream_index) :
+ 	        decoder_(decoder::make(device, physical_device, vk_queue_family_index, description, stream_index, scene, this)),
+ 	        current(stream_index),
+-	        next(stream_index),
+ 	        weak_scene(scene),
+-	        instance(instance)
++	        instance(instance),
++	        stream_index(stream_index),
++	        reorder_ns(reorder_window_ns())
+ 	{
+-		next.reset(1);
+ 	}
+ 
++	// OQVR_STREAM_REORDER_MS: how long a frame may stay incomplete after shards of a later frame arrive (0..500 ms, default
++	// 80; 0 = the upstream rule).
++	static int64_t reorder_window_ns();
++
+ 	void push_shard(wivrn::to_headset::video_stream_data_shard &&);
+ 
+ 	vk::Sampler sampler()
+@@ -107,5 +128,9 @@ private:
+ 	void try_submit_frame(uint16_t shard_idx);
+ 	void send_feedback(wivrn::from_headset::feedback & feedback);
+ 	void advance();
++	void give_up_current();
++	shard_set & ahead_set(uint64_t frame_index);
++	bool should_give_up_current(int64_t now) const;
++	void drain();
+ };
+ } // namespace wivrn
+diff --git a/client/decoder/v4l2/v4l2_decoder.cpp b/client/decoder/v4l2/v4l2_decoder.cpp
+index e97d857b..8833402c 100644
+--- a/client/decoder/v4l2/v4l2_decoder.cpp
++++ b/client/decoder/v4l2/v4l2_decoder.cpp
+@@ -44,6 +44,7 @@ constexpr auto output_type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+ constexpr auto capture_type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+ constexpr unsigned int output_buffer_count = 8;
+ constexpr unsigned int capture_buffer_count = 12;
++constexpr int64_t keyframe_retry_ns = 500'000'000; // a request the server has not answered with a keyframe
+ constexpr uint64_t drm_format_mod_linear = 0;
+ 
+ int xioctl(int fd, unsigned long request, void * arg)
+@@ -55,6 +56,62 @@ int xioctl(int fd, unsigned long request, void * arg)
+ 	return result;
+ }
+ 
++// OQVR_STREAM_KEYFRAME_REQUEST=0: never ask the server for a keyframe.
++bool keyframe_requests_enabled()
++{
++	const char * v = std::getenv("OQVR_STREAM_KEYFRAME_REQUEST");
++	return !(v && std::strcmp(v, "0") == 0);
++}
++
++// OQVR_STREAM_HOLD_MS: how long to keep the last good picture after a loss while waiting for a keyframe (0..900 ms, default
++// 500; 0 = show what the decoder returns).
++int64_t hold_ns_from_env()
++{
++	long ms = 500;
++	if (const char * e = std::getenv("OQVR_STREAM_HOLD_MS"); e && *e)
++	{
++		char * end = nullptr;
++		long v = std::strtol(e, &end, 10);
++		if (*end == 0 && v >= 0 && v <= 900)
++			ms = v;
++		else
++			spdlog::warn("OQVR_STREAM_HOLD_MS={} ignored (0..900 ms)", e);
++	}
++	return int64_t(ms) * 1'000'000;
++}
++
++// Whether an Annex B access unit starts a keyframe: its first NAL unit other than an access unit delimiter or SEI
++// is a parameter set or an IRAP slice (the server sends the parameter sets in front of every IDR picture).
++bool starts_keyframe(std::span<const uint8_t> d, wivrn::video_codec codec)
++{
++	size_t i = 0;
++	for (int nal = 0; nal < 8; ++nal)
++	{
++		while (i + 3 < d.size() && !(d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1))
++			++i;
++		if (i + 3 >= d.size())
++			return false;
++		i += 3;
++		const uint8_t header = d[i];
++		if (codec == wivrn::video_codec::h265)
++		{
++			const int type = (header >> 1) & 0x3f;
++			if (type == 35 || type == 39 || type == 40) // AUD, prefix and suffix SEI
++				continue;
++			return (type >= 16 && type <= 21) || (type >= 32 && type <= 34); // BLA/IDR/CRA, VPS/SPS/PPS
++		}
++		if (codec == wivrn::video_codec::h264)
++		{
++			const int type = header & 0x1f;
++			if (type == 9 || type == 6) // AUD, SEI
++				continue;
++			return type == 5 || type == 7 || type == 8; // IDR slice, SPS, PPS
++		}
++		return false;
++	}
++	return false;
++}
++
+ void ioctl_or_throw(int fd, unsigned long request, void * arg, const char * what)
+ {
+ 	if (xioctl(fd, request, arg) < 0)
+@@ -269,7 +326,9 @@ decoder::decoder(vk::raii::Device & device,
+         codec_type(description.codec[stream_index]),
+         vk_queue_family_index(vk_queue_family_index),
+         stream_index(stream_index),
+-        frame_rate(description.frame_rate)
++        frame_rate(description.frame_rate),
++        keyframe_requests(keyframe_requests_enabled()),
++        hold_ns(hold_ns_from_env())
+ {
+ 	require_dmabuf_extensions();
+ 
+@@ -987,11 +1046,125 @@ void decoder::worker_loop(std::stop_token stop_token)
+ 	}
+ }
+ 
+-decoder::pending_frame decoder::take_pending(uint64_t timestamp)
++void decoder::request_keyframe(uint64_t frame_index, bool keyframe, const char * why)
++{
++	if (!keyframe_requests)
++		return;
++	const int64_t now = frame_stats::now_ns();
++	{
++		std::scoped_lock lock(keyframe_mutex);
++		if (keyframe_outstanding && !keyframe && now - keyframe_request_ns < keyframe_retry_ns)
++			return;
++		keyframe_outstanding = true;
++		keyframe_request_ns = now;
++	}
++	frame_stats::keyframe_request(stream_index);
++	spdlog::info("V4L2 decoder stream {}: frame {}{} {}: asking the server for a keyframe",
++	             stream_index,
++	             frame_index,
++	             keyframe ? " (a keyframe)" : "",
++	             why);
++	// The server's keyframe logic (default_idr_handler::on_feedback) starts a new IDR picture on a feedback packet
++	// for a frame at or after the last decoded one that says the frame did not reach the decoder.
++	if (auto scene = weak_scene.lock())
++		scene->send_feedback(wivrn::from_headset::feedback{.frame_index = frame_index, .stream_index = stream_index});
++}
++
++void decoder::start_hold(uint64_t from_timestamp, const char * why)
++{
++	if (!hold_ns)
++		return;
++	std::scoped_lock lock(keyframe_mutex);
++	if (!hold_input && !hold_output_from)
++	{
++		hold_start_ns = frame_stats::now_ns();
++		spdlog::info("V4L2 decoder stream {}: holding the last good picture until a keyframe ({})", stream_index, why);
++	}
++	hold_input = true;
++	if (!hold_output_from || from_timestamp < hold_output_from)
++		hold_output_from = from_timestamp;
++}
++
++// Whether a frame that starts now is dropped before the decoder because of a hold (network thread).
++bool decoder::held_before_decoder(bool keyframe, uint64_t frame_index)
++{
++	std::scoped_lock lock(keyframe_mutex);
++	if (!hold_input)
++		return false;
++	if (keyframe)
++	{
++		hold_input = false; // decode it; the output side lets it through and ends the hold
++		return false;
++	}
++	const int64_t held_ns = frame_stats::now_ns() - hold_start_ns;
++	if (held_ns > hold_ns)
++	{
++		spdlog::warn("V4L2 decoder stream {}: no keyframe {:.0f} ms after a loss; showing frames again from frame {}",
++		             stream_index,
++		             held_ns * 1e-6,
++		             frame_index);
++		hold_input = false;
++		hold_output_from = 0;
++		return false;
++	}
++	return true;
++}
++
++// The decoder returns pictures in the order their frames were queued: frames queued before this one that it has
++// not returned are lost.
++void decoder::drop_older_pending(uint64_t timestamp)
+ {
++	bool any = false, keyframe = false;
++	uint64_t frame_index = 0, first_lost = 0;
++	while (!pending_frames.empty() && pending_frames.front().timestamp < timestamp)
++	{
++		if (!any)
++			first_lost = pending_frames.front().timestamp;
++		any = true;
++		keyframe = keyframe || pending_frames.front().keyframe;
++		frame_index = pending_frames.front().feedback.frame_index;
++		frame_stats::lost(stream_index);
++		pending_frames.pop_front();
++	}
++	if (any)
++	{
++		start_hold(first_lost + 1, "a frame not returned by the decoder");
++		request_keyframe(frame_index, keyframe, "not returned by the decoder");
++	}
++}
++
++bool decoder::can_take_frame()
++{
++	std::scoped_lock lock(output_mutex);
++	return !free_output_buffers.empty();
++}
++
++void decoder::frame_lost(uint64_t frame_index)
++{
++	if (assembling && assembling->frame_index == frame_index)
++		abandon_assembling_frame();
++	start_hold(next_timestamp, "a frame lost on the network");
++}
++
++// A picture whose timestamp matches no frame in flight (one already given up as lost, returned late) is dropped;
++// the loss has already asked for a keyframe.
++std::optional<decoder::pending_frame> decoder::take_pending(uint64_t timestamp)
++{
++	if (std::ranges::find(pending_frames, timestamp, &pending_frame::timestamp) == pending_frames.end())
++	{
++		++unknown_pictures;
++		const int64_t now = frame_stats::now_ns();
++		if (!unknown_log_ns || now - unknown_log_ns >= 1'000'000'000)
++		{
++			unknown_log_ns = now;
++			spdlog::warn("V4L2 decoder stream {}: dropped a picture with an unknown timestamp ({} so far)",
++			             stream_index,
++			             unknown_pictures);
++		}
++		return std::nullopt;
++	}
++	drop_older_pending(timestamp);
+ 	auto it = std::ranges::find(pending_frames, timestamp, &pending_frame::timestamp);
+-	if (it == pending_frames.end())
+-		throw std::runtime_error("iris decoder returned a frame with an unknown timestamp");
+ 	pending_frame result = *it;
+ 	pending_frames.erase(it);
+ 	return result;
+@@ -1007,7 +1180,38 @@ void decoder::submit_capture(unsigned int capture_index, uint64_t timestamp, int
+ 		return;
+ 	}
+ 
+-	pending_frame pending = take_pending(timestamp);
++	std::optional<pending_frame> taken = take_pending(timestamp);
++	if (!taken)
++	{
++		queue_capture_buffer(capture_index);
++		return;
++	}
++	const pending_frame & pending = *taken;
++	{
++		std::unique_lock lock(keyframe_mutex);
++		if (hold_output_from && pending.timestamp >= hold_output_from)
++		{
++			const int64_t held_ns = frame_stats::now_ns() - hold_start_ns;
++			if (pending.keyframe || held_ns > hold_ns)
++			{
++				hold_output_from = 0;
++				lock.unlock();
++				spdlog::info("V4L2 decoder stream {}: frame {}{}: showing frames again after {:.0f} ms",
++				             stream_index,
++				             pending.feedback.frame_index,
++				             pending.keyframe ? " (a keyframe)" : "",
++				             held_ns * 1e-6);
++			}
++			else
++			{
++				lock.unlock();
++				// a picture decoded from a missing reference: keep the last good one on screen
++				frame_stats::held(stream_index);
++				queue_capture_buffer(capture_index);
++				return;
++			}
++		}
++	}
+ 	auto & capture = capture_buffers[capture_index];
+ 	capture.held_by_vulkan = true;
+ 
+@@ -1045,13 +1249,31 @@ void decoder::drain_capture()
+ 		{
+ 			frame_stats::decoded(stream_index, false);
+ 			spdlog::warn("iris decoder returned CAPTURE buffer {} with V4L2_BUF_FLAG_ERROR", buf.index);
++			std::optional<pending_frame> failed;
+ 			if (timestamp)
+ 			{
++				drop_older_pending(timestamp);
+ 				auto it = std::ranges::find(pending_frames, timestamp, &pending_frame::timestamp);
+ 				if (it != pending_frames.end())
++				{
++					failed = *it;
+ 					pending_frames.erase(it);
++				}
+ 			}
+ 			queue_capture_buffer(buf.index);
++			// the pictures after a failed one predict from it
++			start_hold(timestamp ? timestamp + 1 : (pending_frames.empty() ? 1 : pending_frames.front().timestamp), "a decode error");
++			if (failed)
++				request_keyframe(failed->feedback.frame_index, failed->keyframe, "decode error");
++			else
++			{
++				uint64_t newest;
++				{
++					std::scoped_lock lock(keyframe_mutex);
++					newest = newest_frame_index;
++				}
++				request_keyframe(newest, false, "decode error (frame not known)");
++			}
+ 		}
+ 	}
+ }
+@@ -1069,16 +1291,27 @@ void decoder::push_data(std::span<std::span<const uint8_t>> data, uint64_t frame
+ 		if (dropped_frame_index && *dropped_frame_index == frame_index)
+ 			return;
+ 
++		// the first data of a frame (the shard accumulator hands them over from shard 0)
++		const bool keyframe = !data.empty() && starts_keyframe(data.front(), codec_type);
++		if (held_before_decoder(keyframe, frame_index))
++		{
++			dropped_frame_index = frame_index;
++			dropped_keyframe = false;
++			dropped_held = true;
++			return;
++		}
+ 		std::scoped_lock lock(output_mutex);
+ 		if (free_output_buffers.empty())
+ 		{
+ 			spdlog::warn("No free OUTPUT buffer for frame {}; dropping", frame_index);
+ 			dropped_frame_index = frame_index;
++			dropped_keyframe = keyframe;
++			dropped_held = false;
+ 			return;
+ 		}
+ 		const unsigned int index = free_output_buffers.back();
+ 		free_output_buffers.pop_back();
+-		assembling = {.buffer_index = index, .bytes_used = 0, .frame_index = frame_index};
++		assembling = {.buffer_index = index, .bytes_used = 0, .frame_index = frame_index, .keyframe = keyframe};
+ 	}
+ 
+ 	for (const auto & shard: data)
+@@ -1108,9 +1341,21 @@ void decoder::frame_completed(const wivrn::from_headset::feedback & feedback,
+                               const wivrn::to_headset::video_stream_data_shard::view_info_t & view_info)
+ {
+ 	rethrow_worker_exception();
++	// The shard accumulator reports every complete frame to the server as sent to the decoder; a frame that does
++	// not reach the decoder here asks for a keyframe.
+ 	if (dropped_frame_index && *dropped_frame_index == feedback.frame_index)
+ 	{
+ 		dropped_frame_index.reset();
++		if (dropped_held)
++		{
++			// a frame after a loss, not decoded: the server must still send a keyframe (asked again after 500 ms)
++			frame_stats::held(stream_index);
++			request_keyframe(feedback.frame_index, false, "held after a loss");
++			return;
++		}
++		frame_stats::lost(stream_index);
++		start_hold(next_timestamp, "a frame dropped before the decoder");
++		request_keyframe(feedback.frame_index, dropped_keyframe, "dropped (no free OUTPUT buffer)");
+ 		return;
+ 	}
+ 	if (dropped_frame_index)
+@@ -1119,19 +1364,32 @@ void decoder::frame_completed(const wivrn::from_headset::feedback & feedback,
+ 	if (!assembling.has_value())
+ 	{
+ 		spdlog::warn("frame_completed() while not assembling frame");
++		frame_stats::lost(stream_index);
++		start_hold(next_timestamp, "a frame not assembled");
++		request_keyframe(feedback.frame_index, false, "completed while not assembling");
+ 		return;
+ 	}
+ 	if (assembling->frame_index != feedback.frame_index)
+ 	{
+ 		spdlog::warn("frame {} completed while assembling frame {}", feedback.frame_index, assembling->frame_index);
++		frame_stats::lost(stream_index);
++		start_hold(next_timestamp, "a frame not assembled");
++		request_keyframe(feedback.frame_index, false, "completed while assembling another frame");
+ 		return;
+ 	}
+ 
++	const bool keyframe = assembling->keyframe;
+ 	ready_output ready;
+ 	ready.buffer_index = assembling->buffer_index;
+ 	ready.bytes_used = assembling->bytes_used;
+-	ready.pending = {.timestamp = next_timestamp++, .feedback = feedback, .view_info = view_info, .complete_ns = frame_stats::now_ns()};
++	ready.pending = {.timestamp = next_timestamp++, .feedback = feedback, .view_info = view_info, .complete_ns = frame_stats::now_ns(), .keyframe = keyframe};
+ 	assembling.reset();
++	{
++		std::scoped_lock lock(keyframe_mutex);
++		newest_frame_index = feedback.frame_index;
++		if (keyframe)
++			keyframe_outstanding = false;
++	}
+ 
+ 	{
+ 		std::scoped_lock lock(input_mutex);
+diff --git a/client/decoder/v4l2/v4l2_decoder.h b/client/decoder/v4l2/v4l2_decoder.h
+index 1d1a05ad..5f2ddf9b 100644
+--- a/client/decoder/v4l2/v4l2_decoder.h
++++ b/client/decoder/v4l2/v4l2_decoder.h
+@@ -78,6 +78,7 @@ private:
+ 		wivrn::to_headset::video_stream_data_shard::view_info_t view_info;
+ 		int64_t complete_ns = 0; // frame_stats: CLOCK_MONOTONIC when the frame was complete
+ 		int64_t queued_ns = 0;   // and when its OUTPUT buffer was queued
++		bool keyframe = false;   // the frame starts with a parameter set or an IRAP picture
+ 	};
+ 
+ 	struct ready_output
+@@ -92,6 +93,7 @@ private:
+ 		uint32_t buffer_index;
+ 		size_t bytes_used;
+ 		uint64_t frame_index;
++		bool keyframe;
+ 	};
+ 
+ 	vk::raii::Device & device;
+@@ -110,6 +112,8 @@ private:
+ 	std::mutex input_mutex;
+ 	std::optional<assembling_frame> assembling;
+ 	std::optional<uint64_t> dropped_frame_index;
++	bool dropped_keyframe = false;
++	bool dropped_held = false; // dropped_frame_index was held back after a loss, not dropped for want of a buffer
+ 	std::mutex output_mutex;
+ 	std::deque<unsigned int> recycle_capture_queue;
+ 	std::deque<unsigned int> recycle_capture_local;
+@@ -139,6 +143,33 @@ private:
+ 	const float frame_rate;
+ 	bool frame_rate_set = false;
+ 
++	// Keyframe requests: a frame the decoder lost (dropped, failed, or never returned) leaves the server's
++	// later frames predicting from a picture the decoder does not have, until the next keyframe; the server sends
++	// none by itself. One request (a feedback packet for the frame, not sent to the decoder) until a keyframe has
++	// reached the decoder or keyframe_retry_ns have passed; a lost keyframe always asks again.
++	const bool keyframe_requests;
++	std::mutex keyframe_mutex;
++	bool keyframe_outstanding = false;
++	int64_t keyframe_request_ns = 0;
++	uint64_t newest_frame_index = 0; // the newest frame handed to the decoder (an error without a known frame)
++
++	// Holding the last good picture (OQVR_STREAM_HOLD_MS, default 500, 0 = off): after a lost frame or a decode error the
++	// frames up to the next keyframe predict from a picture the decoder does not have and come out damaged (venus
++	// returns them without an error flag). They are not queued (input) or not shown (output, the ones already
++	// queued) until a keyframe; the renderer keeps re-projecting the last good picture. After hold_ns without a
++	// keyframe the hold ends and frames are shown again (the stream scene treats 1 s without a new picture as a
++	// stalled stream). Guarded by keyframe_mutex.
++	const int64_t hold_ns;
++	bool hold_input = false;            // drop non-keyframes before the decoder
++	uint64_t hold_output_from = 0;      // do not show non-keyframe pictures with this decoder timestamp or later (0: off)
++	int64_t hold_start_ns = 0;
++	void start_hold(uint64_t from_timestamp, const char * why);
++
++	// Pictures returned with a timestamp of no frame in flight (dropped), and when the last was logged.
++	uint64_t unknown_pictures = 0;
++	int64_t unknown_log_ns = 0;
++	bool held_before_decoder(bool keyframe, uint64_t frame_index);
++
+ 	void setup_device(wivrn::fd_base device_fd);
+ 	void reset_device();
+ 	void setup_output_queue();
+@@ -161,7 +192,9 @@ private:
+ 	void wake_worker();
+ 	void rethrow_worker_exception();
+ 	void submit_capture(unsigned int capture_index, uint64_t timestamp, int64_t decoded_ns);
+-	pending_frame take_pending(uint64_t timestamp);
++	std::optional<pending_frame> take_pending(uint64_t timestamp);
++	void drop_older_pending(uint64_t timestamp);
++	void request_keyframe(uint64_t frame_index, bool keyframe, const char * why);
+ 
+ public:
+ 	decoder(vk::raii::Device & device,
+@@ -183,6 +216,9 @@ public:
+ 		return *ycbcr_sampler;
+ 	}
+ 
++	bool can_take_frame() override;
++	void frame_lost(uint64_t frame_index) override;
++
+ 	static bool available_for(wivrn::video_codec codec);
+ 	static bool supports_10bit(wivrn::video_codec codec);
+ 	static void supported_codecs(std::vector<wivrn::video_codec> & result);
+diff --git a/client/wivrn_client.cpp b/client/wivrn_client.cpp
+index be722f37..c42c6d98 100644
+--- a/client/wivrn_client.cpp
++++ b/client/wivrn_client.cpp
+@@ -75,7 +75,14 @@ void log_stream_socket(int fd, int port)
+ 	socklen_t len = sizeof(local);
+ 	if (getsockname(fd, (sockaddr *)&local, &len) < 0)
+ 		return;
+-	spdlog::info("Stream socket: UDP over {}, server port {}", local.ss_family == AF_INET ? "IPv4" : "IPv6", port);
++	int rcvbuf = 0;
++	socklen_t rcvbuf_len = sizeof(rcvbuf);
++	if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, &rcvbuf_len) < 0)
++		rcvbuf = -1;
++	spdlog::info("Stream socket: UDP over {}, server port {}, receive buffer {} bytes",
++	             local.ss_family == AF_INET ? "IPv4" : "IPv6",
++	             port,
++	             rcvbuf);
+ }
+ } // namespace
+ 
+diff --git a/common/wivrn_sockets.cpp b/common/wivrn_sockets.cpp
+index 8da8d405..59fe2321 100644
+--- a/common/wivrn_sockets.cpp
++++ b/common/wivrn_sockets.cpp
+@@ -183,6 +183,12 @@ void wivrn::UDP::unsubscribe_multicast(in6_addr address)
+ 
+ void wivrn::UDP::set_receive_buffer_size(int size)
+ {
++	// SO_RCVBUF is capped at net.core.rmem_max (often 208 KiB, under 10 ms of a 200 Mbit/s stream); a process with
++	// CAP_NET_ADMIN may go past it with SO_RCVBUFFORCE.
++#ifdef SO_RCVBUFFORCE
++	if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &size, sizeof(size)) == 0)
++		return;
++#endif
+ 	setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
+ }
+ 
+-- 
+2.53.0
+

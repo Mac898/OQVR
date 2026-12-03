@@ -1,0 +1,1516 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 2 Dec 2026 17:25:50 +1100
+Subject: [PATCH 09/15] Add an ALSA audio backend
+
+A Linux client without PipeWire had no sound. WIVRN_USE_ALSA builds a
+backend that plays and records through ALSA directly, used when
+PipeWire is off. Devices come from OQVR_AUDIO_SPEAKER_DEV and OQVR_AUDIO_MIC_DEV
+(unset: not offered); the rate a device accepts is offered to the
+server, which converts. The capture device is open only while the
+server asks for the microphone. Timestamps are the instance clock less
+the device delay. Queued sound past OQVR_AUDIO_QUEUE_MS (default 50) is
+dropped back to 3/5 of it, as the PipeWire backend does.
+
+Filling a period as soon as the previous write returns puts silence in
+the middle of a sound whenever a packet is a little late.
+OQVR_AUDIO_JIT=1 makes each period only when the device has room for it
+and waits for stream data while the device still holds more than a
+floor (OQVR_AUDIO_FLOOR_MS, default 15). An underrun raises the floor by
+a period; it steps back after a minute without one. Gaps and drops fade
+over 1 ms.
+
+On a DSP-backed card, a restart after a pause paid the card's prepare
+with the stream waiting, and the card then took several periods at
+once, so the queue overflowed and the start of every sound was cut.
+OQVR_AUDIO_EDGE_MS prepares the card as soon as it stops, starts it on
+silence, waits until its position moves, drops the oldest queued sound
+down to the edge level and fades in over 5 ms. The card runs on silence
+through gaps shorter than OQVR_AUDIO_IDLE_MS.
+
+Audio counters (frames, silence, xruns, drops, quiet stream data,
+latency, device delay) go in the frame statistics.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ CMakeLists.txt                 |    6 +
+ client/CMakeLists.txt          |    5 +
+ client/audio/alsa/audio.cpp    | 1078 ++++++++++++++++++++++++++++++++
+ client/audio/alsa/audio.h      |  124 ++++
+ client/audio/audio.h           |    6 +
+ client/decoder/frame_stats.cpp |   78 +++
+ client/decoder/frame_stats.h   |   34 +
+ common/wivrn_config.h.in       |    1 +
+ 8 files changed, 1332 insertions(+)
+ create mode 100644 client/audio/alsa/audio.cpp
+ create mode 100644 client/audio/alsa/audio.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9f174609..ea526084 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -76,6 +76,7 @@ if(WIVRN_TRACE_MONADO AND NOT WIVRN_USE_PERFETTO)
+ endif()
+ 
+ option(WIVRN_USE_PIPEWIRE "Enable pipewire backend" ON)
++option(WIVRN_USE_ALSA "Enable the ALSA audio backend of the Linux client (used when PipeWire is off)" OFF)
+ 
+ set(OVR_COMPAT_SEARCH_PATH "/opt/xrizer:/usr/local/lib/OpenComposite:/usr/lib/OpenComposite:/opt/OpenComposite:/opt/opencomposite:/opt/VapoR:/usr/local/lib/VapoR"
+     CACHE STRING "List of places to search for the OpenVR compatibility layer, separated by :")
+@@ -194,6 +195,10 @@ if (WIVRN_USE_PIPEWIRE AND (WIVRN_BUILD_SERVER OR (WIVRN_BUILD_CLIENT AND NOT AN
+     pkg_check_modules(libpipewire REQUIRED IMPORTED_TARGET libpipewire-0.3)
+ endif()
+ 
++if (WIVRN_USE_ALSA AND WIVRN_BUILD_CLIENT AND NOT ANDROID AND NOT WIVRN_USE_PIPEWIRE)
++    pkg_check_modules(alsa REQUIRED IMPORTED_TARGET alsa)
++endif()
++
+ if (WIVRN_BUILD_CLIENT)
+     find_program(RSVG_CONVERT rsvg-convert REQUIRED)
+     find_program(KTX ktx REQUIRED)
+@@ -329,6 +334,7 @@ if (WIVRN_BUILD_SERVER OR WIVRN_BUILD_SERVER_LIBRARY)
+         message(STATUS "")
+         message(STATUS "Audio backends:")
+         message(STATUS "\tPipewire  : ${WIVRN_USE_PIPEWIRE}")
++        message(STATUS "\tALSA      : ${WIVRN_USE_ALSA}")
+     endif()
+ endif()
+ 
+diff --git a/client/CMakeLists.txt b/client/CMakeLists.txt
+index db6ef29c..ac9cd197 100644
+--- a/client/CMakeLists.txt
++++ b/client/CMakeLists.txt
+@@ -135,6 +135,11 @@ else()
+             "audio/linux/*.cpp")
+         list(APPEND PLATFORM_SOURCE ${CLIENT_PIPEWIRE_SOURCE})
+         target_link_libraries(wivrn PkgConfig::libpipewire)
++    elseif(WIVRN_USE_ALSA)
++        file(GLOB CLIENT_ALSA_SOURCE CONFIGURE_DEPENDS
++            "audio/alsa/*.cpp")
++        list(APPEND PLATFORM_SOURCE ${CLIENT_ALSA_SOURCE})
++        target_link_libraries(wivrn PkgConfig::alsa)
+     endif()
+ 
+     target_sources(wivrn PRIVATE ${PLATFORM_SOURCE})
+diff --git a/client/audio/alsa/audio.cpp b/client/audio/alsa/audio.cpp
+new file mode 100644
+index 00000000..3d110f14
+--- /dev/null
++++ b/client/audio/alsa/audio.cpp
+@@ -0,0 +1,1078 @@
++/*
++ * WiVRn VR streaming
++ * Copyright (C) 2026  WiVRn contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++#include "audio.h"
++
++#include "decoder/frame_stats.h"
++#include "utils/named_thread.h"
++#include "wivrn_client.h"
++#include "xr/instance.h"
++
++#include "spdlog/spdlog.h"
++
++#include <alsa/asoundlib.h>
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <ctime>
++#include <optional>
++#include <cstdlib>
++#include <cstring>
++#include <format>
++#include <limits>
++#include <memory>
++#include <span>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace wivrn::alsa_audio
++{
++namespace
++{
++namespace fs = wivrn::frame_stats;
++
++constexpr unsigned preferred_device_channels = 2;
++// Silence after which the playback device is stopped until stream data comes again.
++constexpr unsigned idle_ms = 200;
++
++struct pcm_deleter
++{
++	void operator()(snd_pcm_t * pcm) const noexcept
++	{
++		snd_pcm_close(pcm);
++	}
++};
++using pcm_ptr = std::unique_ptr<snd_pcm_t, pcm_deleter>;
++
++struct hw_deleter
++{
++	void operator()(snd_pcm_hw_params_t * p) const noexcept
++	{
++		snd_pcm_hw_params_free(p);
++	}
++};
++
++struct pcm_setup
++{
++	unsigned channels = 0;
++	unsigned rate = 0;
++	snd_pcm_uframes_t period = 0;
++	snd_pcm_uframes_t buffer = 0;
++};
++
++std::string env_device(const char * name)
++{
++	const char * v = std::getenv(name);
++	if (not v or not *v or std::string_view(v) == "off")
++		return {};
++	return v;
++}
++
++unsigned env_uint(const char * name, unsigned def, unsigned min, unsigned max)
++{
++	const char * v = std::getenv(name);
++	if (not v or not *v)
++		return def;
++	char * end = nullptr;
++	unsigned long x = std::strtoul(v, &end, 10);
++	if (*end or x < min or x > max)
++	{
++		spdlog::warn("ALSA: {}={} ignored ({}..{}), using {}", name, v, min, max, def);
++		return def;
++	}
++	return unsigned(x);
++}
++
++void check(int err, const char * what)
++{
++	if (err < 0)
++		throw std::runtime_error(std::format("{}: {}", what, snd_strerror(err)));
++}
++
++// Opens a PCM and sets S16_LE interleaved, the channel count and rate (exact, or the nearest the device accepts),
++// a period of period_ms and `periods` periods. commit = false only refines the configuration (nothing reaches the
++// driver's hardware setup), for the offer made to the server.
++pcm_ptr open_pcm(const std::string & device,
++                 snd_pcm_stream_t dir,
++                 unsigned channels,
++                 bool exact_channels,
++                 unsigned rate,
++                 bool exact_rate,
++                 unsigned period_ms,
++                 unsigned periods,
++                 bool commit,
++                 pcm_setup & out)
++{
++	snd_pcm_t * raw = nullptr;
++	// Non-blocking open: a busy device fails at once instead of waiting.
++	check(snd_pcm_open(&raw, device.c_str(), dir, SND_PCM_NONBLOCK), "open");
++	pcm_ptr pcm(raw);
++
++	snd_pcm_hw_params_t * hw_raw = nullptr;
++	check(snd_pcm_hw_params_malloc(&hw_raw), "hw_params_malloc");
++	std::unique_ptr<snd_pcm_hw_params_t, hw_deleter> hw(hw_raw);
++	check(snd_pcm_hw_params_any(raw, hw.get()), "no configuration");
++	// The offered rate must be one the device runs at, so plug devices must not resample either.
++	snd_pcm_hw_params_set_rate_resample(raw, hw.get(), 0);
++	check(snd_pcm_hw_params_set_access(raw, hw.get(), SND_PCM_ACCESS_RW_INTERLEAVED), "interleaved access refused");
++	check(snd_pcm_hw_params_set_format(raw, hw.get(), SND_PCM_FORMAT_S16_LE), "S16_LE refused");
++	if (exact_channels)
++		check(snd_pcm_hw_params_set_channels(raw, hw.get(), channels), std::format("{} channels refused", channels).c_str());
++	else
++		check(snd_pcm_hw_params_set_channels_near(raw, hw.get(), &channels), "channels refused");
++	if (exact_rate)
++		check(snd_pcm_hw_params_set_rate(raw, hw.get(), rate, 0), std::format("{} Hz refused", rate).c_str());
++	else
++	{
++		int d = 0;
++		check(snd_pcm_hw_params_set_rate_near(raw, hw.get(), &rate, &d), "rate refused");
++	}
++	snd_pcm_uframes_t period = std::max<snd_pcm_uframes_t>(16, snd_pcm_uframes_t(rate) * period_ms / 1000);
++	int d = 0;
++	check(snd_pcm_hw_params_set_period_size_near(raw, hw.get(), &period, &d), "period refused");
++	snd_pcm_uframes_t buffer = period * periods;
++	check(snd_pcm_hw_params_set_buffer_size_near(raw, hw.get(), &buffer), "buffer refused");
++	out.channels = channels;
++	out.rate = rate;
++	out.period = period;
++	out.buffer = buffer;
++	if (not commit)
++		return pcm;
++
++	check(snd_pcm_hw_params(raw, hw.get()), "hw_params");
++	snd_pcm_hw_params_get_period_size(hw.get(), &out.period, &d);
++	snd_pcm_hw_params_get_buffer_size(hw.get(), &out.buffer);
++
++	snd_pcm_sw_params_t * sw = nullptr;
++	snd_pcm_sw_params_alloca(&sw);
++	check(snd_pcm_sw_params_current(raw, sw), "sw_params_current");
++	check(snd_pcm_sw_params_set_avail_min(raw, sw, out.period), "avail_min");
++	// Playback starts once two periods are queued; capture is started explicitly.
++	check(snd_pcm_sw_params_set_start_threshold(raw, sw, dir == SND_PCM_STREAM_PLAYBACK ? std::min(out.buffer, 2 * out.period) : std::numeric_limits<snd_pcm_uframes_t>::max()),
++	      "start_threshold");
++	check(snd_pcm_sw_params(raw, sw), "sw_params");
++	return pcm;
++}
++
++std::string describe(const std::string & device, const pcm_setup & s)
++{
++	return std::format("{}: {} ch S16_LE {} Hz, period {} frames ({:.1f} ms), buffer {} frames ({:.1f} ms)",
++	                   device,
++	                   s.channels,
++	                   s.rate,
++	                   s.period,
++	                   s.period * 1000.0 / s.rate,
++	                   s.buffer,
++	                   s.buffer * 1000.0 / s.rate);
++}
++
++// Recovery after an error from a read or write: true if the stream can go on.
++bool recover(snd_pcm_t * pcm, int err, const char * name)
++{
++	err = snd_pcm_recover(pcm, err, 1);
++	if (err < 0)
++	{
++		spdlog::error("ALSA {}: cannot recover: {}", name, snd_strerror(err));
++		return false;
++	}
++	return true;
++}
++} // namespace
++
++audio::audio(
++        const wivrn::to_headset::audio_stream_description & desc,
++        wivrn_session & session,
++        xr::instance & instance) :
++        desc(desc),
++        session(session),
++        instance(instance),
++        speaker_device(env_device("OQVR_AUDIO_SPEAKER_DEV")),
++        microphone_device(env_device("OQVR_AUDIO_MIC_DEV")),
++        period_ms(env_uint("OQVR_AUDIO_PERIOD_MS", 10, 2, 50)),
++        periods(env_uint("OQVR_AUDIO_PERIODS", 4, 2, 8))
++{
++	if (desc.speaker and speaker_device.empty())
++		this->desc.speaker.reset();
++	if (desc.microphone and microphone_device.empty())
++		this->desc.microphone.reset();
++
++	if (this->desc.speaker)
++		speaker_thread = utils::named_thread("wivrn-alsa-spk", &audio::speaker_loop, this);
++	if (this->desc.microphone)
++	{
++		capture_thread = utils::named_thread("wivrn-alsa-mic", &audio::capture_loop, this);
++		microphone_thread = utils::named_thread("wivrn-mic-send", &audio::microphone_sender, this);
++	}
++	spdlog::info("ALSA audio: speaker {}, microphone {}",
++	             this->desc.speaker ? std::format("{} ({} ch, {} Hz)", speaker_device, this->desc.speaker->num_channels, this->desc.speaker->sample_rate) : "off",
++	             this->desc.microphone ? std::format("{} ({} ch, {} Hz; opened only while the server asks for it)", microphone_device, this->desc.microphone->num_channels, this->desc.microphone->sample_rate) : "off");
++}
++
++audio::~audio()
++{
++	exiting = true;
++	speaker_cv.notify_all();
++	capture_cv.notify_all();
++	microphone_cv.notify_all();
++	for (auto * t: {&speaker_thread, &capture_thread, &microphone_thread})
++		if (t->joinable())
++			t->join();
++}
++
++void audio::operator()(wivrn::audio_data && data)
++{
++	if (not desc.speaker)
++		return;
++
++	const auto size = data.payload.size_bytes();
++	speaker_buffer_size_bytes.fetch_add(size, std::memory_order_relaxed);
++	if (not speaker_samples.write(std::move(data)))
++	{
++		speaker_buffer_size_bytes.fetch_sub(size, std::memory_order_relaxed);
++		fs::audio_count(fs::audio_counter::spk_drop, size / (desc.speaker->num_channels * sizeof(int16_t)));
++	}
++	speaker_cv.notify_one();
++}
++
++void audio::set_mic_state(bool running)
++{
++	if (not desc.microphone)
++		return;
++	const bool old = mic_running.exchange(running);
++	if (old == running)
++		return;
++	spdlog::info("ALSA microphone: server asks to {}", running ? "start" : "stop");
++	capture_cv.notify_all();
++	microphone_cv.notify_all();
++}
++
++void audio::speaker_loop()
++{
++	const auto & dev = *desc.speaker;
++	pcm_setup setup;
++	pcm_ptr pcm;
++	try
++	{
++		pcm = open_pcm(speaker_device, SND_PCM_STREAM_PLAYBACK, dev.num_channels, true, dev.sample_rate, true, period_ms, periods, true, setup);
++		check(snd_pcm_nonblock(pcm.get(), 1), "nonblock");
++	}
++	catch (std::exception & e)
++	{
++		spdlog::error("ALSA speaker {}: {}; no sound", speaker_device, e.what());
++		return;
++	}
++	spdlog::info("ALSA speaker {}", describe(speaker_device, setup));
++
++	const size_t frame_size = dev.num_channels * sizeof(int16_t);
++	const size_t period_bytes = setup.period * frame_size;
++	const double ns_per_frame = 1e9 / setup.rate;
++	// The PipeWire backend's watermarks by default: more than 50 ms queued -> drop packets until about 30 ms remain
++	// (OQVR_AUDIO_QUEUE_MS sets the upper mark, the lower one is 3/5 of it).
++	const unsigned queue_ms = env_uint("OQVR_AUDIO_QUEUE_MS", 50, 20, 200);
++	const size_t high_watermark = frame_size * setup.rate * queue_ms / 1000;
++	const size_t target = frame_size * setup.rate * queue_ms * 3 / 5 / 1000;
++	spdlog::info("ALSA speaker: stream queue {} ms (trimmed back to {} ms)", queue_ms, queue_ms * 3 / 5);
++	// OQVR_AUDIO_JIT=1: each period is put together only when the device has room for it, and while the device still
++	// holds more than the guard (OQVR_AUDIO_GUARD_MS) the loop waits for stream data instead of padding the period
++	// with silence; a gap that cannot be avoided, and the cut where queued data is dropped, are faded out and back in
++	// over 1 ms. Off: a period is filled with what is queued at the moment the previous write returned.
++	const bool jit = env_uint("OQVR_AUDIO_JIT", 0, 0, 1) != 0;
++	const snd_pcm_sframes_t guard_frames = snd_pcm_sframes_t(setup.rate) * env_uint("OQVR_AUDIO_GUARD_MS", 5, 1, 50) / 1000;
++	// jit: the floor, the least the device should hold while the loop waits for stream data (OQVR_AUDIO_FLOOR_MS,
++	// default 15 ms, at most the buffer less a period). Below it the period is made with what is queued and silence,
++	// which adds that much latency instead of letting the device run dry. After an underrun the floor goes up by a
++	// period (to its limit), and back down by half a period after each minute without one, not below the setting;
++	// playback restarts only once the floor and a period are queued.
++	const snd_pcm_sframes_t floor_limit = snd_pcm_sframes_t(setup.buffer) - snd_pcm_sframes_t(setup.period);
++	const snd_pcm_sframes_t floor_set = std::min<snd_pcm_sframes_t>(
++	        floor_limit,
++	        std::max<snd_pcm_sframes_t>(guard_frames, snd_pcm_sframes_t(setup.rate) * env_uint("OQVR_AUDIO_FLOOR_MS", 15, 0, 100) / 1000));
++	snd_pcm_sframes_t floor_frames = floor_set;
++	const size_t fade_frames = std::max<size_t>(1, setup.rate / 1000);
++	// Playback starts when two periods of stream data are queued (OQVR_AUDIO_PREFILL_MS: that much instead).
++	const unsigned prefill_ms = env_uint("OQVR_AUDIO_PREFILL_MS", 0, 0, 200);
++	const size_t prefill_set = prefill_ms ? std::max<size_t>(period_bytes, frame_size * setup.rate * prefill_ms / 1000) : 2 * period_bytes;
++	auto prefill_now = [&]() {
++		return jit ? std::max(prefill_set, size_t(floor_frames) * frame_size + period_bytes) : prefill_set;
++	};
++	// OQVR_AUDIO_EDGE_MS (jit only): a (re)start begins at the live edge. The device starts on silence. The stream
++	// waits until the device position has moved a buffer and a period (at most 250 ms: a DSP-backed card takes
++	// nothing for tens of ms after a start, then several periods at once) and until EDGE_MS after the start level was
++	// queued. Then the oldest queued data is dropped so that device and queue hold the edge level, and the sound
++	// fades in over 5 ms. The device runs on silence through gaps shorter than OQVR_AUDIO_IDLE_MS and is prepared
++	// again as soon as it stops. Two empty periods while running make the next data a restart too. While playing,
++	// a total more than a period above the edge level for a second is cut back to it, and a queue past the upper
++	// mark is cut to the lower one, both with a 5 ms crossfade.
++	const unsigned edge_ms = jit ? env_uint("OQVR_AUDIO_EDGE_MS", 0, 0, 100) : 0;
++	const unsigned idle_ms_set = env_uint("OQVR_AUDIO_IDLE_MS", edge_ms ? 5000 : idle_ms, 50, 60000);
++	const unsigned idle_periods = std::max<unsigned>(1, uint64_t(idle_ms_set) * setup.rate / 1000 / setup.period);
++	const unsigned edge_keep_ms = env_uint("OQVR_AUDIO_EDGE_KEEP_MS", 0, 0, 200);
++	const size_t splice_frames = std::max<size_t>(1, setup.rate * 5 / 1000);
++	auto edge_keep = [&]() {
++		const size_t k = edge_keep_ms ? frame_size * setup.rate * edge_keep_ms / 1000 : prefill_now() + period_bytes;
++		return std::max(prefill_now(), std::min(k, high_watermark));
++	};
++	if (jit or prefill_ms)
++		spdlog::info("ALSA speaker: {}start after {:.1f} ms queued{}",
++		             jit ? "periods made when the device has room, silence only below the floor, 1 ms fades; " : "",
++		             prefill_now() * 1000.0 / frame_size / setup.rate,
++		             jit ? std::format(", floor {:.1f} ms (limit {:.1f} ms)", floor_frames * 1000.0 / setup.rate, floor_limit * 1000.0 / setup.rate) : std::string());
++	if (edge_ms)
++		spdlog::info("ALSA speaker: restarts at the live edge: the device started on silence, the stream {} ms after the "
++		             "start level once the device moves, the oldest dropped so that device and queue hold {:.1f} ms, 5 ms "
++		             "fade in; the device runs on silence through gaps up to {} ms and is prepared when it stops; a total "
++		             "over {:.1f} ms for 1 s is cut back; drops while playing crossfade over 5 ms",
++		             edge_ms,
++		             edge_keep() * 1000.0 / frame_size / setup.rate,
++		             idle_ms_set,
++		             (edge_keep() + period_bytes) * 1000.0 / frame_size / setup.rate);
++
++	// What the device still holds. The headset's DMA position moves a period at a time, so the reported delay
++	// stays a whole number of periods until the next step: take off the time since the position last moved.
++	uint64_t appl_frames = 0; // frames written since the device was last prepared
++	int64_t last_hw = -1;
++	auto last_hw_time = std::chrono::steady_clock::now();
++	auto device_fill = [&]() -> snd_pcm_sframes_t {
++		snd_pcm_sframes_t d = 0;
++		if (snd_pcm_delay(pcm.get(), &d) < 0 or d < 0)
++			return 0;
++		const auto now = std::chrono::steady_clock::now();
++		const int64_t hw = int64_t(appl_frames) - int64_t(d);
++		if (hw != last_hw)
++		{
++			last_hw = hw;
++			last_hw_time = now;
++			return d;
++		}
++		if (snd_pcm_state(pcm.get()) != SND_PCM_STATE_RUNNING)
++			return d;
++		const auto since = snd_pcm_sframes_t(double(std::chrono::duration_cast<std::chrono::nanoseconds>(now - last_hw_time).count()) / ns_per_frame);
++		return std::max<snd_pcm_sframes_t>(0, d - std::min<snd_pcm_sframes_t>(since, setup.period));
++	};
++	auto last_xrun = std::chrono::steady_clock::now();
++	const auto start_time = last_xrun;
++
++	bool fade_in_next = false; // jit: the last period ended in silence the client added: fade the data back in
++	size_t fade_in_frames = fade_frames; // the length of that fade (edge: longer after a restart)
++	uint64_t total_trim = 0;
++	unsigned edge_logged = 0;
++	std::vector<int16_t> splice(splice_frames * setup.channels);
++	// edge: the restart's state
++	using sclock = std::chrono::steady_clock;
++	bool edge_wait = false;     // the stream waits at the live edge; the device plays silence
++	bool primed = false;        // the device's position moves (or it ran through the gap)
++	bool prime_failed = false;  // an underrun while the device was starting: the next start does not wait for it
++	bool ran_through = false;   // this restart's device ran on through the gap
++	bool ready_set = false;     // the first packet after the gap came at ready_at - edge_ms
++	auto prime_start = sclock::now();
++	auto ready_at = prime_start;
++	bool excess_on = false;     // the total above the edge level since excess_since
++	auto excess_since = prime_start;
++	uint64_t total_cut = 0;
++	unsigned cut_logged = 0;
++	// The oldest queued stream data, dropped to the frame (whole packets and part of one); returns the bytes dropped.
++	auto discard = [&](size_t bytes) {
++		bytes -= bytes % frame_size;
++		size_t done = 0;
++		while (done < bytes)
++		{
++			if (speaker_current_offset >= speaker_current.payload.size_bytes())
++			{
++				auto next = speaker_samples.read();
++				if (not next)
++					break;
++				speaker_current = std::move(*next);
++				speaker_current_offset = 0;
++				continue;
++			}
++			const size_t n = std::min(speaker_current.payload.size_bytes() - speaker_current_offset, bytes - done);
++			speaker_current_offset += n;
++			done += n;
++			speaker_buffer_size_bytes.fetch_sub(n, std::memory_order_relaxed);
++		}
++		return done;
++	};
++	// Frames the device has played (or taken into the DSP) since it was last prepared.
++	auto consumed = [&]() -> int64_t {
++		snd_pcm_sframes_t d = 0;
++		if (snd_pcm_delay(pcm.get(), &d) < 0 or d < 0)
++			d = 0;
++		return std::max<int64_t>(0, int64_t(appl_frames) - int64_t(d));
++	};
++	auto since_start = [&]() {
++		return std::chrono::duration<double>(sclock::now() - start_time).count();
++	};
++
++	std::vector<uint8_t> buf(period_bytes);
++	bool running = false;
++	unsigned empty_periods = 0;
++	uint64_t total_frames = 0, total_silence = 0, total_short = 0, total_xrun = 0, total_drop = 0;
++
++	while (not exiting)
++	{
++		if (not running)
++		{
++			// edge: the first packet is enough; the device starts on silence and the stream waits at the live edge
++			const size_t prefill = edge_ms ? 1 : prefill_now();
++			std::unique_lock lock(speaker_mutex);
++			speaker_cv.wait_for(lock, std::chrono::milliseconds(100), [&]() {
++				return exiting or speaker_buffer_size_bytes.load(std::memory_order_relaxed) >= prefill;
++			});
++			if (exiting or speaker_buffer_size_bytes.load(std::memory_order_relaxed) < prefill)
++				continue;
++			lock.unlock();
++			if (edge_ms)
++			{
++				edge_wait = true;
++				primed = prime_failed;
++				prime_failed = false;
++				ran_through = false;
++				ready_set = false;
++				prime_start = sclock::now();
++			}
++			if (snd_pcm_state(pcm.get()) != SND_PCM_STATE_PREPARED)
++			{
++				if (int err = snd_pcm_prepare(pcm.get()); err < 0)
++				{
++					spdlog::error("ALSA speaker: prepare: {}; no sound", snd_strerror(err));
++					break;
++				}
++				appl_frames = 0;
++				last_hw = -1;
++			}
++			running = true;
++			empty_periods = 0;
++		}
++
++		bool edge_silence = false; // edge: this period is silence while the stream waits at the live edge
++		if (jit)
++		{
++			if (floor_frames > floor_set and std::chrono::steady_clock::now() - last_xrun > std::chrono::seconds(60))
++			{
++				floor_frames = std::max(floor_set, floor_frames - snd_pcm_sframes_t(setup.period / 2));
++				last_xrun = std::chrono::steady_clock::now();
++				spdlog::info("ALSA speaker: a minute without an underrun: floor back to {:.1f} ms", floor_frames * 1000.0 / setup.rate);
++			}
++			// Wait until the device has room for a whole period, then for stream data as long as the device still
++			// plays more than the floor: the period is made as late as it can be.
++			while (not exiting)
++			{
++				snd_pcm_sframes_t avail = snd_pcm_avail_update(pcm.get());
++				if (avail < 0 or snd_pcm_uframes_t(avail) >= setup.period)
++					break;
++				snd_pcm_wait(pcm.get(), 20);
++			}
++			if (edge_wait)
++			{
++				// The live edge: silence into the device (all it takes while it starts, then only at the floor) until
++				// it moves, EDGE_MS have passed since the start level came and the queue holds what the device lacks of
++				// the edge level; then drop the oldest down to that and play.
++				const auto now = sclock::now();
++				const snd_pcm_sframes_t fill = device_fill();
++				if (not primed and (consumed() >= int64_t(setup.buffer + setup.period) or now - prime_start >= std::chrono::milliseconds(250)))
++					primed = true;
++				const size_t queued = speaker_buffer_size_bytes.load(std::memory_order_relaxed);
++				// the edge time runs from the start level (the rest of a burst still arriving gets trimmed, not cut)
++				if (queued >= prefill_now() and not ready_set)
++				{
++					ready_set = true;
++					ready_at = now + std::chrono::milliseconds(edge_ms);
++				}
++				const size_t keep = edge_keep();
++				const size_t held = size_t(std::max<snd_pcm_sframes_t>(0, fill)) * frame_size;
++				const size_t want = keep > held ? keep - held : 0;
++				if (primed and ready_set and now >= ready_at and queued >= std::max(period_bytes, want))
++				{
++					const size_t done = discard(queued > want ? queued - want : 0);
++					total_trim += done / frame_size;
++					edge_wait = false;
++					excess_on = false;
++					fade_in_next = true;
++					fade_in_frames = splice_frames;
++					if (edge_logged < 100)
++					{
++						++edge_logged;
++						spdlog::info("ALSA speaker: restart at the live edge at {:.1f} s: {:.1f} ms queued, the oldest {:.1f} ms dropped before playing, "
++						             "{:.1f} ms kept, the device holding {:.1f} ms of silence{}",
++						             since_start(),
++						             queued * 1000.0 / frame_size / setup.rate,
++						             done * 1000.0 / frame_size / setup.rate,
++						             (queued - done) * 1000.0 / frame_size / setup.rate,
++						             fill * 1000.0 / setup.rate,
++						             ran_through ? std::string(", it ran on through the gap")
++						                         : std::format(", started {:.0f} ms before", std::chrono::duration<double, std::milli>(now - prime_start).count()));
++					}
++				}
++				else
++				{
++					if (primed and fill > floor_frames)
++					{
++						// wait for the device to reach the floor, for the first packet or for the edge time
++						auto wait = std::chrono::nanoseconds(int64_t(double(fill - floor_frames) * ns_per_frame));
++						if (queued > 0)
++							wait = std::min<std::chrono::nanoseconds>(wait, std::chrono::milliseconds(2));
++						std::unique_lock lock(speaker_mutex);
++						speaker_cv.wait_for(lock, wait, [&]() {
++							return exiting or (queued == 0 and speaker_buffer_size_bytes.load(std::memory_order_relaxed) > 0);
++						});
++						continue;
++					}
++					edge_silence = true;
++				}
++			}
++			while (not edge_wait and not exiting and speaker_buffer_size_bytes.load(std::memory_order_relaxed) < period_bytes)
++			{
++				const auto spare_ns = int64_t(double(device_fill() - floor_frames) * ns_per_frame);
++				if (spare_ns <= 0)
++					break;
++				std::unique_lock lock(speaker_mutex);
++				speaker_cv.wait_for(lock, std::chrono::nanoseconds(std::min<int64_t>(spare_ns, 2'000'000)), [&]() {
++					return exiting or speaker_buffer_size_bytes.load(std::memory_order_relaxed) >= period_bytes;
++				});
++			}
++		}
++
++		// One period from the queued stream data, silence where there is none.
++		size_t written = 0;
++		int64_t first_ts = std::numeric_limits<int64_t>::min();
++		auto take = [&](size_t limit) {
++			while (written < limit)
++			{
++				if (speaker_current_offset >= speaker_current.payload.size_bytes())
++				{
++					auto next = speaker_samples.read();
++					if (not next)
++						break;
++					speaker_current = std::move(*next);
++					speaker_current_offset = 0;
++					if (speaker_current.payload.empty())
++						continue;
++				}
++				if (written == 0)
++					first_ts = speaker_current.timestamp + int64_t(double(speaker_current_offset / frame_size) * ns_per_frame);
++				const size_t count = std::min(speaker_current.payload.size_bytes() - speaker_current_offset, limit - written);
++				std::memcpy(buf.data() + written, speaker_current.payload.data() + speaker_current_offset, count);
++				speaker_current_offset += count;
++				written += count;
++				speaker_buffer_size_bytes.fetch_sub(count, std::memory_order_relaxed);
++			}
++		};
++		// Drops whole queued packets (never the one being played) until about the lower mark remains.
++		auto drop_to_target = [&]() {
++			bool any = false;
++			while (speaker_buffer_size_bytes.load(std::memory_order_relaxed) > target and speaker_samples.size() > 1)
++			{
++				auto dropped = speaker_samples.read();
++				if (not dropped)
++					break;
++				const size_t n = dropped->payload.size_bytes();
++				speaker_buffer_size_bytes.fetch_sub(n, std::memory_order_relaxed);
++				total_drop += n / frame_size;
++				fs::audio_count(fs::audio_counter::spk_drop, n / frame_size);
++				any = true;
++			}
++			return any;
++		};
++		auto fade = [&](size_t from_frame, size_t n, bool in) {
++			auto * s = reinterpret_cast<int16_t *>(buf.data());
++			for (size_t f = 0; f < n; ++f)
++			{
++				const double g = in ? double(f + 1) / double(n + 1) : double(n - f) / double(n + 1);
++				for (unsigned c = 0; c < setup.channels; ++c)
++				{
++					auto & v = s[(from_frame + f) * setup.channels + c];
++					v = int16_t(std::lround(v * g));
++				}
++			}
++		};
++		// edge: a queue past the upper mark is cut to the lower one; a total (device and queue) more than a period above
++		// the edge level for a second is cut back to the edge level
++		size_t cut_keep = std::numeric_limits<size_t>::max();
++		bool latency_cut = false;
++		if (edge_ms and not edge_silence)
++		{
++			const size_t queued = speaker_buffer_size_bytes.load(std::memory_order_relaxed);
++			if (queued > high_watermark)
++				cut_keep = target;
++			else
++			{
++				const auto now = sclock::now();
++				const size_t held = size_t(std::max<snd_pcm_sframes_t>(0, device_fill())) * frame_size;
++				const size_t keep = edge_keep();
++				if (held + queued > keep + period_bytes)
++				{
++					if (not excess_on)
++					{
++						excess_on = true;
++						excess_since = now;
++					}
++					else if (now - excess_since >= std::chrono::seconds(1))
++					{
++						excess_on = false;
++						latency_cut = true;
++						cut_keep = keep > held + splice_frames * frame_size ? keep - held - splice_frames * frame_size : 0;
++						if (cut_logged < 100)
++						{
++							++cut_logged;
++							spdlog::info("ALSA speaker: latency cut at {:.1f} s: the device {:.1f} ms and the queue {:.1f} ms held over {:.1f} ms for 1 s: "
++							             "the oldest {:.1f} ms dropped, 5 ms crossfade",
++							             since_start(),
++							             held * 1000.0 / frame_size / setup.rate,
++							             queued * 1000.0 / frame_size / setup.rate,
++							             (keep + period_bytes) * 1000.0 / frame_size / setup.rate,
++							             (held + queued > keep ? held + queued - keep : 0) * 1000.0 / frame_size / setup.rate);
++						}
++					}
++				}
++				else
++					excess_on = false;
++			}
++		}
++		if (edge_silence)
++		{
++			// nothing taken: the stream waits at the live edge
++		}
++		else if (cut_keep != std::numeric_limits<size_t>::max())
++		{
++			// Keep the next 5 ms of the stream, drop the oldest of the rest down to cut_keep (to the frame), and
++			// crossfade the kept 5 ms into what follows the cut.
++			take(std::min(period_bytes, splice_frames * frame_size));
++			const size_t n_old = written / frame_size;
++			std::memcpy(splice.data(), buf.data(), written);
++			const int64_t old_ts = first_ts;
++			written = 0;
++			{
++				const size_t queued = speaker_buffer_size_bytes.load(std::memory_order_relaxed);
++				const size_t done = discard(queued > cut_keep ? queued - cut_keep : 0) / frame_size;
++				total_drop += done;
++				if (latency_cut)
++					total_cut += done;
++				fs::audio_count(fs::audio_counter::spk_drop, done);
++			}
++			take(period_bytes);
++			if (old_ts != std::numeric_limits<int64_t>::min())
++				first_ts = old_ts;
++			auto * out = reinterpret_cast<int16_t *>(buf.data());
++			const size_t n = std::min(n_old, written / frame_size);
++			for (size_t f = 0; f < n; ++f)
++			{
++				const double g = double(f + 1) / double(n + 1);
++				for (unsigned c = 0; c < setup.channels; ++c)
++				{
++					auto & v = out[f * setup.channels + c];
++					v = int16_t(std::lround(splice[f * setup.channels + c] * (1 - g) + v * g));
++				}
++			}
++		}
++		else if (jit and speaker_buffer_size_bytes.load(std::memory_order_relaxed) > high_watermark and
++		         speaker_samples.size() > 1)
++		{
++			// Fade out the next millisecond of the stream, drop to the lower mark, fade the rest back in.
++			take(std::min(period_bytes, fade_frames * frame_size));
++			const size_t before = written / frame_size;
++			fade(0, before, false);
++			drop_to_target();
++			take(period_bytes);
++			fade(before, std::min(fade_frames, written / frame_size - before), true);
++		}
++		else
++		{
++			take(period_bytes);
++			if (jit and fade_in_next and written > 0)
++				fade(0, std::min(fade_in_frames, written / frame_size), true);
++			fade_in_frames = fade_frames;
++		}
++		if (jit and written < period_bytes and written > 0)
++		{
++			// The data ran out: fade its last millisecond out instead of stepping to silence.
++			const size_t n = std::min(fade_frames, written / frame_size);
++			fade(written / frame_size - n, n, false);
++		}
++		fade_in_next = jit and written < period_bytes;
++		if (written < period_bytes)
++			std::memset(buf.data() + written, 0, period_bytes - written);
++
++		if (written > 0)
++		{
++			// stream data that carries no sound (below -60 dBFS): the PC sending silence
++			const auto * s = reinterpret_cast<const int16_t *>(buf.data());
++			int peak = 0;
++			for (size_t i = 0; i < written / sizeof(int16_t); ++i)
++				peak = std::max(peak, std::abs(int(s[i])));
++			if (peak < 33)
++				fs::audio_count(fs::audio_counter::spk_quiet, written / frame_size);
++		}
++
++		if (written == 0)
++		{
++			// (edge: silence while stream data waits at the live edge is not idle)
++			const bool waiting = edge_silence and speaker_buffer_size_bytes.load(std::memory_order_relaxed) > 0;
++			if (not waiting and ++empty_periods >= idle_periods)
++			{
++				// Nothing came for the idle time: stop the device (what it still holds is silence) until data comes
++				// again. edge: prepare it at once, so that the next start does not pay for it with the stream waiting.
++				snd_pcm_drop(pcm.get());
++				if (edge_ms)
++				{
++					if (int err = snd_pcm_prepare(pcm.get()); err < 0)
++						spdlog::warn("ALSA speaker: prepare at the stop: {} (again at the next start)", snd_strerror(err));
++					appl_frames = 0;
++					last_hw = -1;
++					edge_wait = false;
++				}
++				running = false;
++				continue;
++			}
++			if (edge_ms and not edge_wait and empty_periods >= 2)
++			{
++				// a gap while playing: the device runs on (silence at the floor); the data comes back at the live edge
++				edge_wait = true;
++				primed = true;
++				ran_through = true;
++				ready_set = false;
++			}
++		}
++		else
++		{
++			if (written < period_bytes)
++			{
++				++total_short;
++				fs::audio_count(fs::audio_counter::spk_short);
++			}
++			empty_periods = 0;
++		}
++
++		snd_pcm_sframes_t delay = 0;
++		if (snd_pcm_delay(pcm.get(), &delay) < 0 or delay < 0)
++			delay = 0;
++		int64_t latency = std::numeric_limits<int64_t>::min();
++		if (first_ts != std::numeric_limits<int64_t>::min())
++			latency = instance.now() + int64_t(double(delay) * ns_per_frame) - first_ts;
++
++		// Write the period (non-blocking; wait for room, checking for the exit).
++		snd_pcm_uframes_t done = 0;
++		bool fatal = false;
++		bool refill = false;
++		while (done < setup.period and not exiting)
++		{
++			snd_pcm_sframes_t r = snd_pcm_writei(pcm.get(), buf.data() + done * frame_size, setup.period - done);
++			if (r >= 0)
++			{
++				done += r;
++				appl_frames += r;
++				continue;
++			}
++			if (r == -EAGAIN)
++			{
++				int w = snd_pcm_wait(pcm.get(), 100);
++				if (w >= 0)
++					continue;
++				r = w;
++			}
++			if (r == -EPIPE)
++			{
++				++total_xrun;
++				fs::audio_count(fs::audio_counter::spk_xrun);
++			}
++			if (r == -EPIPE and jit)
++			{
++				// The device ran dry: raise the floor, restart from a stopped device (the rest of this period goes
++				// into it) and let it play only once the floor and a period are queued again.
++				const auto now = std::chrono::steady_clock::now();
++				floor_frames = std::min(floor_limit, floor_frames + snd_pcm_sframes_t(setup.period));
++				last_xrun = now;
++				snd_pcm_drop(pcm.get());
++				if (int err = snd_pcm_prepare(pcm.get()); err < 0)
++				{
++					spdlog::error("ALSA speaker: prepare after an underrun: {}; no sound", snd_strerror(err));
++					fatal = true;
++					break;
++				}
++				appl_frames = 0;
++				last_hw = -1;
++				refill = true;
++				// edge: an underrun while the device was starting: the restart does not wait for it a second time
++				prime_failed = edge_ms and edge_wait and not primed;
++				if (edge_ms)
++					spdlog::info("ALSA speaker: underrun at {:.1f} s: floor {:.1f} ms, playing again at the live edge{}",
++					             std::chrono::duration<double>(now - start_time).count(),
++					             floor_frames * 1000.0 / setup.rate,
++					             prime_failed ? std::string(" (the device's start not waited for)") : std::string());
++				else
++					spdlog::info("ALSA speaker: underrun at {:.1f} s: floor {:.1f} ms, playing again after {:.1f} ms queued",
++					             std::chrono::duration<double>(now - start_time).count(),
++					             floor_frames * 1000.0 / setup.rate,
++					             prefill_now() * 1000.0 / frame_size / setup.rate);
++				continue;
++			}
++			if (not recover(pcm.get(), int(r), "speaker"))
++			{
++				fatal = true;
++				break;
++			}
++			appl_frames = 0;
++			last_hw = -1;
++		}
++		if (fatal)
++			break;
++		if (refill)
++		{
++			running = false;
++			fade_in_next = true;
++		}
++
++		total_frames += setup.period;
++		total_silence += (period_bytes - written) / frame_size;
++		fs::audio_count(fs::audio_counter::spk_frames, setup.period);
++		if (written < period_bytes)
++			fs::audio_count(fs::audio_counter::spk_silence, (period_bytes - written) / frame_size);
++		fs::audio_speaker_period(latency, int64_t(double(delay) * ns_per_frame));
++		fs::tick(); // the period report also when no video frames are rendered (the stream scene calls it too)
++
++		// (jit: the drop is made inside the next period, between two fades)
++		if (not jit and speaker_buffer_size_bytes.load(std::memory_order_relaxed) > high_watermark)
++			drop_to_target();
++	}
++
++	snd_pcm_drop(pcm.get());
++	spdlog::info("ALSA speaker closed: frames={} silence={} short={} xrun={} drop={}{}", total_frames, total_silence, total_short, total_xrun, total_drop,
++	             edge_ms ? std::format(" trimmed_at_restart={} cut_for_latency={}", total_trim, total_cut) : std::string());
++}
++
++void audio::capture_loop()
++{
++	const auto & out = *desc.microphone;
++	while (not exiting)
++	{
++		{
++			std::unique_lock lock(capture_mutex);
++			capture_cv.wait(lock, [&]() { return exiting or mic_running; });
++		}
++		if (exiting)
++			break;
++
++		pcm_setup setup;
++		pcm_ptr pcm;
++		try
++		{
++			pcm = open_pcm(microphone_device, SND_PCM_STREAM_CAPTURE, preferred_device_channels, false, out.sample_rate, true, period_ms, periods, true, setup);
++			check(snd_pcm_nonblock(pcm.get(), 1), "nonblock");
++			check(snd_pcm_start(pcm.get()), "start");
++		}
++		catch (std::exception & e)
++		{
++			spdlog::error("ALSA microphone {}: {}; no microphone until the server asks again", microphone_device, e.what());
++			pcm.reset();
++			std::unique_lock lock(capture_mutex);
++			capture_cv.wait(lock, [&]() { return exiting or not mic_running; });
++			continue;
++		}
++		spdlog::info("ALSA microphone {} (sent as {} ch)", describe(microphone_device, setup), out.num_channels);
++
++		const unsigned in_ch = setup.channels;
++		const unsigned out_ch = out.num_channels;
++		const double ns_per_frame = 1e9 / setup.rate;
++		std::vector<int16_t> in(setup.period * in_ch);
++		uint64_t total_frames = 0, total_xrun = 0;
++
++		while (mic_running and not exiting)
++		{
++			snd_pcm_sframes_t r = snd_pcm_readi(pcm.get(), in.data(), setup.period);
++			if (r == -EAGAIN)
++			{
++				int w = snd_pcm_wait(pcm.get(), 100);
++				if (w >= 0)
++					continue;
++				r = w;
++			}
++			if (r < 0)
++			{
++				if (r == -EPIPE)
++				{
++					++total_xrun;
++					fs::audio_count(fs::audio_counter::mic_xrun);
++				}
++				if (not recover(pcm.get(), int(r), "microphone"))
++					break;
++				if (snd_pcm_state(pcm.get()) == SND_PCM_STATE_PREPARED)
++					snd_pcm_start(pcm.get());
++				continue;
++			}
++			if (r == 0)
++				continue;
++
++			// Time of the first frame read: now, less what is still in the device and the frames just read.
++			snd_pcm_sframes_t delay = 0;
++			if (snd_pcm_delay(pcm.get(), &delay) < 0 or delay < 0)
++				delay = 0;
++
++			wivrn::audio_data packet;
++			packet.timestamp = instance.now() - int64_t(double(delay + r) * ns_per_frame);
++			const size_t size = size_t(r) * out_ch * sizeof(int16_t);
++			packet.data.c = std::make_shared_for_overwrite<uint8_t[]>(size);
++			packet.payload = std::span(packet.data.c.get(), size);
++			auto * dst = reinterpret_cast<int16_t *>(packet.payload.data());
++			for (snd_pcm_sframes_t f = 0; f < r; ++f)
++			{
++				const int16_t * src = in.data() + f * in_ch;
++				if (out_ch == in_ch)
++					std::memcpy(dst + f * out_ch, src, in_ch * sizeof(int16_t));
++				else if (out_ch == 1)
++				{
++					int32_t sum = 0;
++					for (unsigned c = 0; c < in_ch; ++c)
++						sum += src[c];
++					dst[f] = int16_t(sum / int32_t(in_ch));
++				}
++				else
++					for (unsigned c = 0; c < out_ch; ++c)
++						dst[f * out_ch + c] = src[std::min(c, in_ch - 1)];
++			}
++			total_frames += r;
++			fs::audio_count(fs::audio_counter::mic_frames, r);
++			fs::tick();
++
++			microphone_buffer_size_bytes.fetch_add(size, std::memory_order_relaxed);
++			if (microphone_samples.write(std::move(packet)))
++				microphone_cv.notify_one();
++			else
++			{
++				microphone_buffer_size_bytes.fetch_sub(size, std::memory_order_relaxed);
++				fs::audio_count(fs::audio_counter::mic_drop, r);
++			}
++		}
++		snd_pcm_drop(pcm.get());
++		pcm.reset();
++		spdlog::info("ALSA microphone closed: frames={} xrun={}", total_frames, total_xrun);
++	}
++}
++
++void audio::microphone_sender()
++{
++	const size_t frame_size = desc.microphone->num_channels * sizeof(int16_t);
++	const size_t high_watermark = frame_size * desc.microphone->sample_rate * 50 / 1000;
++	const size_t target = frame_size * desc.microphone->sample_rate * 30 / 1000;
++
++	while (not exiting)
++	{
++		if (not mic_running)
++		{
++			while (auto dropped = microphone_samples.read())
++				microphone_buffer_size_bytes.fetch_sub(dropped->payload.size_bytes(), std::memory_order_relaxed);
++		}
++		else if (microphone_buffer_size_bytes.load(std::memory_order_relaxed) > high_watermark)
++		{
++			while (microphone_buffer_size_bytes.load(std::memory_order_relaxed) > target and microphone_samples.size() > 1)
++			{
++				auto dropped = microphone_samples.read();
++				if (not dropped)
++					break;
++				microphone_buffer_size_bytes.fetch_sub(dropped->payload.size_bytes(), std::memory_order_relaxed);
++				fs::audio_count(fs::audio_counter::mic_drop, dropped->payload.size_bytes() / frame_size);
++			}
++		}
++
++		while (mic_running)
++		{
++			auto packet = microphone_samples.read();
++			if (not packet)
++				break;
++			microphone_buffer_size_bytes.fetch_sub(packet->payload.size_bytes(), std::memory_order_relaxed);
++			try
++			{
++				session.send_control(std::move(*packet));
++			}
++			catch (const std::exception & e)
++			{
++				if (not exiting)
++					spdlog::debug("Failed to send microphone audio: {}", e.what());
++				exiting = true;
++				capture_cv.notify_all();
++				break;
++			}
++		}
++
++		std::unique_lock lock(microphone_mutex);
++		microphone_cv.wait_for(lock, std::chrono::milliseconds(20), [this]() {
++			return exiting or microphone_samples.size() != 0;
++		});
++	}
++}
++
++void audio::get_audio_description(wivrn::from_headset::headset_info_packet & info)
++{
++	const std::string speaker = env_device("OQVR_AUDIO_SPEAKER_DEV");
++	const std::string mic = env_device("OQVR_AUDIO_MIC_DEV");
++	const unsigned rate = env_uint("OQVR_AUDIO_RATE", 48000, 8000, 192000);
++	const unsigned period_ms = env_uint("OQVR_AUDIO_PERIOD_MS", 10, 2, 50);
++	const unsigned periods = env_uint("OQVR_AUDIO_PERIODS", 4, 2, 8);
++	std::string text;
++
++	if (speaker.empty())
++	{
++		spdlog::info("ALSA speaker off (OQVR_AUDIO_SPEAKER_DEV not set): no speaker offered to the server");
++		text += "speaker=off";
++	}
++	else
++	{
++		pcm_setup s;
++		try
++		{
++			open_pcm(speaker, SND_PCM_STREAM_PLAYBACK, preferred_device_channels, false, rate, false, period_ms, periods, false, s);
++			if (s.rate != rate)
++				spdlog::warn("ALSA speaker {}: {} Hz asked, the device runs {} Hz: offered as is (the server converts)", speaker, rate, s.rate);
++			info.speaker = {.num_channels = uint8_t(s.channels), .sample_rate = s.rate};
++			spdlog::info("ALSA speaker offered: {}", describe(speaker, s));
++			text += std::format("speaker={} ch={} rate={} period={} buffer={}", speaker, s.channels, s.rate, s.period, s.buffer);
++		}
++		catch (std::exception & e)
++		{
++			spdlog::warn("ALSA speaker {} refused ({}): no speaker offered to the server", speaker, e.what());
++			text += std::format("speaker={} refused", speaker);
++		}
++	}
++
++	if (mic.empty())
++	{
++		spdlog::info("ALSA microphone off (OQVR_AUDIO_MIC_DEV not set): no microphone offered to the server");
++		text += " mic=off";
++	}
++	else
++	{
++		pcm_setup s;
++		try
++		{
++			// Configuration space only: no capture runs until the server asks for the microphone.
++			open_pcm(mic, SND_PCM_STREAM_CAPTURE, preferred_device_channels, false, rate, false, period_ms, periods, false, s);
++			if (s.rate != rate)
++				spdlog::warn("ALSA microphone {}: {} Hz asked, the device runs {} Hz: offered as is", mic, rate, s.rate);
++			info.microphone = {.num_channels = 1, .sample_rate = s.rate};
++			spdlog::info("ALSA microphone offered (mono to the server): {}", describe(mic, s));
++			text += std::format(" mic={} ch={}->1 rate={} period={} buffer={}", mic, s.channels, s.rate, s.period, s.buffer);
++		}
++		catch (std::exception & e)
++		{
++			spdlog::warn("ALSA microphone {} refused ({}): no microphone offered to the server", mic, e.what());
++			text += std::format(" mic={} refused", mic);
++		}
++	}
++	fs::audio_info(text.c_str());
++}
++} // namespace wivrn::alsa_audio
+diff --git a/client/audio/alsa/audio.h b/client/audio/alsa/audio.h
+new file mode 100644
+index 00000000..b3e114e1
+--- /dev/null
++++ b/client/audio/alsa/audio.h
+@@ -0,0 +1,124 @@
++/*
++ * WiVRn VR streaming
++ * Copyright (C) 2026  WiVRn contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++// ALSA audio backend for the Linux client, for systems without PipeWire (one process, no sound server).
++//
++// Devices come from the environment; nothing is opened unless it is named:
++//   OQVR_AUDIO_SPEAKER_DEV=<pcm>    playback device (e.g. hw:0,0); unset, empty or "off": no speaker offered
++//   OQVR_AUDIO_MIC_DEV=<pcm>        capture device; unset, empty or "off": no microphone offered (the default). The
++//                               capture device is opened only while the server asks for the microphone.
++//   OQVR_AUDIO_RATE=<Hz>        rate asked of the devices (default 48000); the rate a device accepts is the one
++//                               offered to the server, which converts (no resampling in the client)
++//   OQVR_AUDIO_PERIOD_MS=<ms>   period (default 10, 2..50); OQVR_AUDIO_PERIODS=<n> periods per buffer (default 4, 2..8)
++//   OQVR_AUDIO_QUEUE_MS=<ms>    speaker: stream data queued beyond this is dropped back to 3/5 of it (default 50, as
++//                               the PipeWire backend: 50 -> 30 ms; 20..200)
++//   OQVR_AUDIO_JIT=0|1          speaker: 1 = a period is made only when the device has room for it, and while the
++//                               device still plays more than OQVR_AUDIO_GUARD_MS (default 5, 1..50) the loop waits for
++//                               stream data instead of padding the period with silence; a gap that cannot be avoided
++//                               and the cut of a drop are faded out and back in over 1 ms (default 0: a period is
++//                               filled with what is queued when the previous write returns, silence for the rest)
++//   OQVR_AUDIO_PREFILL_MS=<ms>  speaker: stream data queued before playback (re)starts (default 0 = two periods;
++//                               0..200)
++//   OQVR_AUDIO_EDGE_MS=<ms>     speaker, with OQVR_AUDIO_JIT=1: a restart after a pause starts at the live edge
++//                               (0 or unset: off; 1..100). The device is started on silence; the stream waits until
++//                               the device's position has moved a buffer and a period (at most 250 ms; some devices
++//                               take nothing for a while after a start, then several periods at once) and until this
++//                               long after the start level is queued (the rest of a burst); then the oldest queued data is
++//                               dropped (to the frame) before anything plays, so that the device and the queue together
++//                               hold the edge level, OQVR_AUDIO_EDGE_KEEP_MS (default 0 = the start level and a
++//                               period; never below the start level, at most the queue's upper mark), and the sound
++//                               fades in over 5 ms. The device runs on silence (at the floor) through a gap shorter
++//                               than OQVR_AUDIO_IDLE_MS, and two empty periods while playing make the data that comes
++//                               back a restart at the live edge too; a stopped device is prepared at once. While
++//                               playing, a total more than a period above the edge level for a second is cut back to
++//                               it, and a queue past its upper mark to the lower mark, both with a 5 ms crossfade
++//                               (counted in spk_drop, the latency cuts logged).
++//   OQVR_AUDIO_IDLE_MS=<ms>     speaker: the device is stopped after this long without stream data (default 200,
++//                               with OQVR_AUDIO_EDGE_MS 5000; 50..60000)
++// Samples are S16_LE interleaved, as on the wire. The speaker plays the server's channels; the microphone is captured
++// with the device's channel count (2 preferred) and mixed down to the mono stream sent to the server.
++
++#pragma once
++
++#include "utils/ring_buffer.h"
++#include "wivrn_packets.h"
++
++#include <atomic>
++#include <condition_variable>
++#include <cstddef>
++#include <cstdint>
++#include <mutex>
++#include <string>
++#include <thread>
++
++class wivrn_session;
++
++namespace xr
++{
++class instance;
++}
++
++namespace wivrn::alsa_audio
++{
++class audio
++{
++	void speaker_loop();
++	void capture_loop();
++	void microphone_sender();
++
++	to_headset::audio_stream_description desc;
++	wivrn_session & session;
++	xr::instance & instance;
++
++	std::string speaker_device;
++	std::string microphone_device;
++	unsigned period_ms;
++	unsigned periods;
++
++	utils::ring_buffer<wivrn::audio_data, 100> speaker_samples;
++	std::atomic<size_t> speaker_buffer_size_bytes = 0;
++	wivrn::audio_data speaker_current;
++	size_t speaker_current_offset = 0; // bytes of speaker_current already played
++	std::mutex speaker_mutex;
++	std::condition_variable speaker_cv;
++	std::thread speaker_thread;
++
++	utils::ring_buffer<wivrn::audio_data, 100> microphone_samples;
++	std::atomic<size_t> microphone_buffer_size_bytes = 0;
++	std::mutex microphone_mutex;
++	std::condition_variable microphone_cv;
++	std::mutex capture_mutex;
++	std::condition_variable capture_cv;
++	std::thread capture_thread;
++	std::thread microphone_thread;
++
++	std::atomic<bool> exiting = false;
++	std::atomic<bool> mic_running = false;
++
++public:
++	audio(const audio &) = delete;
++	audio & operator=(const audio &) = delete;
++	audio(const wivrn::to_headset::audio_stream_description &, wivrn_session &, xr::instance &);
++	~audio();
++
++	void operator()(wivrn::audio_data &&);
++	void set_mic_state(bool running);
++
++	static void get_audio_description(wivrn::from_headset::headset_info_packet & info);
++};
++} // namespace wivrn::alsa_audio
+diff --git a/client/audio/audio.h b/client/audio/audio.h
+index 8bfb6288..9332986f 100644
+--- a/client/audio/audio.h
++++ b/client/audio/audio.h
+@@ -33,6 +33,12 @@ namespace wivrn
+ {
+ using audio = ::wivrn::linux_audio::audio;
+ }
++#elif WIVRN_USE_ALSA
++#include "alsa/audio.h"
++namespace wivrn
++{
++using audio = ::wivrn::alsa_audio::audio;
++}
+ #else
+ 
+ #include "wivrn_client.h"
+diff --git a/client/decoder/frame_stats.cpp b/client/decoder/frame_stats.cpp
+index cb727da1..d811f17e 100644
+--- a/client/decoder/frame_stats.cpp
++++ b/client/decoder/frame_stats.cpp
+@@ -122,10 +122,17 @@ struct counters
+ 	uint64_t unshown = 0;
+ };
+ 
++constexpr int n_audio = int(audio_counter::count);
++constexpr const char * audio_names[n_audio] = {"spk_frames", "spk_silence", "spk_short", "spk_xrun", "spk_drop", "mic_frames", "mic_xrun", "mic_drop", "spk_quiet"};
++
+ struct period
+ {
+ 	std::array<std::array<dist, n_stages>, 2> d; // eye 0, eye 1
+ 	std::array<counters, 3> c;                    // eye 0, eye 1, alpha
++	std::array<uint64_t, n_audio> audio{};
++	dist spk_lat;
++	dist spk_delay;
++	bool any_audio = false;
+ 	uint64_t rendered = 0;
+ 	uint64_t rendered_new = 0;
+ 	uint64_t rendered_repeat = 0;
+@@ -153,6 +160,7 @@ struct state_t
+ 	bool active = false;
+ 	int64_t next_report_ns = 0;
+ 	std::string info = "stream=unknown";
++	std::string audio_info;
+ };
+ 
+ state_t & st()
+@@ -240,6 +248,8 @@ void print_line(FILE * out, const char * set, const char * name, const dist & d)
+ 	             double(d.max) * 1e-6);
+ }
+ 
++void print_audio(FILE * out, const period & p, const char * set, double secs);
++
+ void print_full(FILE * out, const state_t & s, const period & p, const char * set, int64_t now)
+ {
+ 	const double secs = double(now - p.start_ns) * 1e-9;
+@@ -285,6 +295,30 @@ void print_full(FILE * out, const state_t & s, const period & p, const char * se
+ 			std::string name = std::string(stage_names[int(i)]) + (e ? " eye1" : " eye0");
+ 			print_line(out, set, name.c_str(), p.d[e][int(i)]);
+ 		}
++	if (p.any_audio)
++	{
++		if (!s.audio_info.empty())
++			std::fprintf(out, "wivrn-stats: %s audio %s\n", set, s.audio_info.c_str());
++		print_audio(out, p, set, secs);
++		print_line(out, set, "audio spk_lat", p.spk_lat);
++		print_line(out, set, "audio spk_delay", p.spk_delay);
++	}
++}
++
++void print_audio(FILE * out, const period & p, const char * set, double secs)
++{
++	if (!p.any_audio)
++		return;
++	std::fprintf(out, "wivrn-stats: audio %s seconds=%.1f", set, secs);
++	for (int i = 0; i < n_audio; ++i)
++		std::fprintf(out, " %s=%llu", audio_names[i], (unsigned long long)p.audio[i]);
++	std::fprintf(out,
++	             " spk_lat_p50=%.2f spk_lat_p99=%.2f spk_lat_max=%.2f spk_delay_p50=%.2f spk_delay_max=%.2f ms\n",
++	             p.spk_lat.quantile_ms(0.5),
++	             p.spk_lat.quantile_ms(0.99),
++	             p.spk_lat.n ? double(p.spk_lat.max) * 1e-6 : 0.0,
++	             p.spk_delay.quantile_ms(0.5),
++	             p.spk_delay.n ? double(p.spk_delay.max) * 1e-6 : 0.0);
+ }
+ 
+ void print_window(const state_t & s, const period & p, int64_t now)
+@@ -319,6 +353,7 @@ void print_window(const state_t & s, const period & p, int64_t now)
+ 	             hs.quantile_ms(0.5),
+ 	             hs.quantile_ms(0.99),
+ 	             e2e.quantile_ms(0.5));
++	print_audio(stdout, p, "window", secs);
+ 	std::fflush(stdout);
+ }
+ 
+@@ -583,4 +618,47 @@ void finish()
+ 		std::fflush(s.csv);
+ 	s.active = false;
+ }
++void audio_count(audio_counter c, uint64_t n)
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	check_env(s);
++	if (!s.on || int(c) < 0 || int(c) >= n_audio)
++		return;
++	activate(s, now_ns());
++	for (period * p: {&s.window, &s.total})
++	{
++		p->audio[int(c)] += n;
++		p->any_audio = true;
++	}
++}
++
++void audio_speaker_period(int64_t latency_ns, int64_t device_delay_ns)
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	check_env(s);
++	if (!s.on)
++		return;
++	activate(s, now_ns());
++	for (period * p: {&s.window, &s.total})
++	{
++		if (latency_ns != std::numeric_limits<int64_t>::min())
++			p->spk_lat.add(latency_ns);
++		p->spk_delay.add(device_delay_ns);
++		p->any_audio = true;
++	}
++}
++
++void audio_info(const char * text)
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	check_env(s);
++	if (!s.on)
++		return;
++	s.audio_info = text;
++	std::fprintf(stdout, "wivrn-stats: audio %s\n", text);
++	std::fflush(stdout);
++}
+ } // namespace wivrn::frame_stats
+diff --git a/client/decoder/frame_stats.h b/client/decoder/frame_stats.h
+index c377c9e3..21da9bf9 100644
+--- a/client/decoder/frame_stats.h
++++ b/client/decoder/frame_stats.h
+@@ -34,6 +34,19 @@
+ // stage, per eye and both eyes) is printed at the end of the stream and, when OQVR_STREAM_FRAME_STATS_FILE is set, also
+ // rewritten to that file every period (so a process killed from outside still leaves it).
+ // OQVR_STREAM_FRAME_CSV=<path> writes one line per eye frame (all stages, ns), flushed every period.
++//
++// Audio (ALSA backend): a second line per period, "wivrn-stats: audio window ...", once any audio was counted:
++//   spk_frames      frames written to the playback device (stream data and silence)
++//   spk_silence     of those, frames of silence written because no stream data was queued
++//   spk_short       periods that ran out of stream data part way (network or server gap while playing)
++//   spk_xrun        device underruns (EPIPE from the playback device: the client was late)
++//   spk_drop        stream frames dropped because more than 50 ms were queued (trimmed back to 30 ms)
++//   spk_lat         server timestamp of a period's first frame -> its estimated time at the device output
++//                   (headset clock; depends on the clock offset estimate like net/e2e)
++//   spk_delay       frames queued in the device (snd_pcm_delay) when a period is written, in ms
++//   spk_quiet       stream frames played in periods whose stream data peaks below -60 dBFS (silence from the PC)
++//   mic_frames      frames read from the capture device; mic_xrun: device overruns; mic_drop: frames dropped
++//                   before sending (more than 50 ms queued)
+ 
+ #pragma once
+ 
+@@ -100,4 +113,25 @@ void tick();
+ 
+ // End of a stream: the full report on stdout (and the file), then reset.
+ void finish();
++
++// Audio counters (thread safe; cheap: one lock per call).
++enum class audio_counter : int
++{
++	spk_frames,
++	spk_silence,
++	spk_short,
++	spk_xrun,
++	spk_drop,
++	mic_frames,
++	mic_xrun,
++	mic_drop,
++	spk_quiet,  // stream frames played in periods whose stream data peaks below -60 dBFS (the PC sending silence)
++	count,
++};
++void audio_count(audio_counter c, uint64_t n = 1);
++// One playback period written: latency (server stamp -> device output, ns; INT64_MIN = unknown) and the device
++// queue in ns.
++void audio_speaker_period(int64_t latency_ns, int64_t device_delay_ns);
++// The devices and their settings, printed with the stream line.
++void audio_info(const char * text);
+ } // namespace wivrn::frame_stats
+diff --git a/common/wivrn_config.h.in b/common/wivrn_config.h.in
+index 54cea88d..1a9559e4 100644
+--- a/common/wivrn_config.h.in
++++ b/common/wivrn_config.h.in
+@@ -36,6 +36,7 @@ static const int64_t max_extrapolation_ns = 80'000'000;
+ #cmakedefine01 WIVRN_FFMPEG_FALLBACK
+ 
+ #cmakedefine01 WIVRN_USE_PIPEWIRE
++#cmakedefine01 WIVRN_USE_ALSA
+ 
+ #cmakedefine01 WIVRN_FEATURE_DEBUG_GUI
+ #cmakedefine01 WIVRN_FEATURE_RENDERDOC
+-- 
+2.53.0
+
