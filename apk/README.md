@@ -24,7 +24,8 @@ release that still packages `dx` and the platform jar.
 ## What the app does
 
 - **Options** (kept in the app's private storage): start the lobby after Linux boots (**on** by default), turn Android
-  Wi-Fi off before the launch (on), collect a report after the return (on; the report is not built yet).
+  Wi-Fi off before the launch (on), turn it back on after the return if the launch turned it off (on), make a report
+  after the return (on), and do the clean-up and report when Android starts (on; off: when the app next opens).
 - **Root password for Linux.** The root images have root locked, so Linux takes the password set here: the SSH
   server and the USB console (with `oqvr_boot_console=login` on the command line) accept it for `root`. An empty field
   makes 12 random digits (`SecureRandom`), shown once in a dialog with a Copy button that screenshots and casting do
@@ -53,9 +54,12 @@ release that still packages `dx` and the platform jar.
   10.42.0.0/24) before it saves them. They only widen which addresses may open a connection to port 22; a login still
   needs the key or the root password.
 - **Launch** (needs root through Magisk, a set root password, and a build with boot files). See below.
-- **Remove staged files**: deletes the launch's files from `/data/local/tmp` (root-owned) and drops the wake lock;
-  the app does this by itself the next time it opens after a launch, and turns Android Wi-Fi back on if the launch
-  turned it off.
+- **Remove staged files**: deletes the launch's files from `/data/local/tmp` (root-owned) and its work files in the
+  app's storage, and drops the wake lock. After a launch the app does this by itself (see "After the return").
+- **Reports**: "Make a report" makes one now, "Download report" copies the newest to
+  `/sdcard/Android/data/org.openquestvr.userspace/files/` (take it off with `adb pull` or a file manager), "Delete
+  reports" deletes them all. See "The report".
+- **Check firmware and calibration**: the scan of `collect.sh` (see "The firmware and calibration scan").
 - **Live status**: one line per check, with the time.
 - **Android version check**: the build fingerprint, the kernel release (`uname -r`) and the sha256 of `/proc/version`
   against `assets/oqvr/versions.json`, the list of pre-approved versions. A version that is not on the list gets this
@@ -65,8 +69,8 @@ release that still packages `dx` and the platform jar.
 - **Root through Magisk**: the "Ask Magisk for root" button runs `su -c id`; Magisk shows its own grant prompt the
   first time. The app never installs or changes Magisk and never touches the boot image: getting Magisk onto the
   headset is up to the headset's owner.
-- **No permissions**: the manifest asks for none, so the app cannot use the network. Reports will be downloaded by you
-  and sent by you; nothing is uploaded.
+- **One permission**: `RECEIVE_BOOT_COMPLETED`, for the clean-up and report after the return. No network permission:
+  the app cannot use the network. Reports are downloaded by you and sent by you; nothing is uploaded.
 
 ## The launch
 
@@ -110,6 +114,61 @@ stopped for the launch stay stopped until Android restarts. What is written: the
 Wi-Fi setting, and runtime state that a restart of Android resets. Never a partition, `/system`, `/vendor`,
 `/persist` or Magisk's files.
 
+## After the return
+
+When Android starts after a launch (the app's `BootReceiver`; or when the app next opens, if that option is off or
+root was not granted at boot), once per launch:
+
+1. `launch.sh cleanup [wifi-on]`: the staged files in `/data/local/tmp` removed, the wake lock dropped, Android Wi-Fi
+   turned back on if the launch turned it off (and the option is on).
+2. The launch's work files in the app's storage removed: the settings archive (it holds the derived Wi-Fi key, the
+   root password's hash and the SSH host key), the device tree and the manifest. The settings themselves stay in
+   `files/oqvr-user/` for the next launch.
+3. The report, if that option is on.
+
+The note that a launch was armed is cleared only when step 1 finished, so a refused root grant at boot is retried
+when the app opens.
+
+## The report
+
+`assets/oqvr/bin/after.sh report`, run through `su`, only reads and prints: the retained log of the last Linux
+session (`/sys/fs/pstore/{console,pmsg,dmesg}-ramoops-*`, at most 1 MiB each: the kernel console, the init's stage
+lines, a panic's dump), the power-on and power-off reasons (dmesg's lines and the PMIC's `power_on_reason` /
+`power_off_reason` under `/sys/bus/platform/devices/`), the boot reason and build properties, `uname -r`,
+`/proc/version`, `/proc/uptime` and the battery's level, temperature and status. The app adds its own status lines
+(kept in `files/report/app-status.log` and written before each step, so the launch's last lines survive the jump),
+the last launch's state (`files/report/launch-state.txt`: battery, kernel, the APK's size and sha256, Wi-Fi, the
+power-off reason before the jump, the loader's lines if it returned), the version check, the firmware and calibration
+scan, and the app's and image's versions (the sha256 of every entry in `entries.txt`). With no retained log the
+result says "no log from the last session (cold reset)": a watchdog reset or the long power-key hold clears it.
+
+Every file is redacted with the same rules as the headset's own `oqvr-report` (MAC and IP addresses except the USB
+link's, SSIDs, `.local` host names, `host=`/`server=` values, PINs; `Redact.java`, tested line for line against
+`oqvr-report --redact`), and the exact strings of the app's own secrets are replaced wherever they appear: the derived
+Wi-Fi key and the network name, the root password's hash, the SSH host key and the public keys. Calibration contents
+are never read into it. The zip (`oqvr-report-<date>-<time>.zip`, the last five kept) stays in the app's private
+storage until you download or delete it.
+
+## The firmware and calibration scan
+
+`assets/oqvr/bin/collect.sh scan`, through `su`, only reads: for each firmware file Linux loads (GPU, Wi-Fi, video,
+audio DSP and codec), where Android keeps it (`/vendor/firmware/`, `/vendor/etc/wifi/`, `/vendor/firmware_mnt/image/`,
+the modem partition as Android mounts it), its size and sha256; for each per-unit calibration file under `/persist/`
+(Wi-Fi MAC, cameras, IMU, magnetometer, display, microphone, IPD), whether it is there and its size, never its
+contents. Never read: `/persist/secnvm/`, `/persist/certificates/`, any block device. The app compares the firmware
+with the list of files the APK's image carries (`assets/oqvr/firmware.txt`, made at build time from the image;
+`FIRMWARE=` in `build.sh`) and warns, naming what is affected, when a file differs or is missing; it never stops a
+launch. The scan runs on the button and in every report. Copying the files into a bundle for an image without
+firmware needs a way to hand that bundle to Linux, which the loader does not have yet.
+
+## Uninstalling
+
+"Remove staged files" first (it removes the root-owned files in `/data/local/tmp`, which `adb` cannot), then
+`adb uninstall org.openquestvr.userspace`: Android deletes the app, its private storage (the settings, the host key,
+the status log, the reports) and its folder under `/sdcard/Android/data/`. Nothing else is left by the app: runtime
+changes (stopped services, the wake lock) end at the next Android start, and Android Wi-Fi is back on after the
+return when the option is on. The root grant is kept in Magisk's own list, which Magisk manages.
+
 ## Installing
 
 `apk/install.sh open-quest-vr.apk` runs `adb install --no-incremental -r` (the userdata handoff needs a plain,
@@ -127,7 +186,8 @@ deletes the app's settings.
 ```
 
 A headset matches a row by its kernel (`kernel_release`, and `kernel_version_sha256` when the row gives one) or by
-its fingerprint. The list here is empty; `VERSIONS=file` builds with another one.
+its fingerprint. The list here holds the one build this was tested on ("tested": Linux booted from it; "verified"
+would mean the release checklist ran on it); `VERSIONS=file` builds with another one.
 
 ## The APK's layout
 
@@ -137,7 +197,8 @@ its fingerprint. The list here is empty; `VERSIONS=file` builds with another one
   them from the installed APK at their offsets). No zip64 (the APK stays below 4 GiB). `aapt` unpacks `.gz` assets,
   so the initramfs is carried as `initramfs.img`.
 - `assets/oqvr/boot/entries.txt` (with boot files): `oqvr-boot-entries 1`, `user_slot N`, then `file ASSET LENGTH
-  SHA256` for every boot file, the launch script and the root image.
+  SHA256` for every boot file, the three root scripts (`launch.sh`, `after.sh`, `collect.sh`) and the root image.
+  The app checks each script against it before it runs one.
 - Signed with APK Signature Scheme v2 only (no v1, no v3), checked with `apksigner verify`.
 - `check_apk.py` then re-reads every entry from the file's raw bytes at its offset and compares the sha256 with the
   unzipped entry, and checks the alignment, the signing block, the versions list and `entries.txt` against the real

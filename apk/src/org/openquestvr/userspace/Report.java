@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The report after the return: after.sh's sections (the last Linux session's retained log, why the headset came back,
+// Android's build and the battery) plus the app's own files (its status lines, the last launch's state, the version
+// check, the firmware and calibration scan), each redacted (Redact), into one zip in the app's private storage. The
+// user downloads it ("Download report") and sends it if they want; the app never sends anything. Plain Java: tested on
+// the JDK.
+package org.openquestvr.userspace;
+
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.Reader;
+import java.nio.charset.Charset;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+
+final class Report {
+    static final int SECTION_MAX = 1 << 21;
+    private static final Charset UTF8 = Charset.forName("UTF-8");
+
+    private Report() {
+    }
+
+    // after.sh's output: NAME -> text. Lines outside a section and the done line are dropped; a section is capped.
+    static LinkedHashMap<String, String> parse(Reader in) throws IOException {
+        LinkedHashMap<String, String> out = new LinkedHashMap<String, String>();
+        BufferedReader r = new BufferedReader(in);
+        String name = null;
+        StringBuilder b = null;
+        String l;
+        while ((l = r.readLine()) != null) {
+            if (name == null) {
+                if (l.startsWith("OQVR_REPORT_BEGIN ")) {
+                    name = safeName(l.substring(18).trim());
+                    b = new StringBuilder();
+                } else if (l.startsWith("OQVR_REPORT_DONE ")) {
+                    out.put("after-sh-result", "after.sh " + l.substring(17).trim() + "\n");
+                }
+            } else if (l.equals("OQVR_REPORT_END " + name) || l.startsWith("OQVR_REPORT_END ")) {
+                if (!out.containsKey(name)) {
+                    out.put(name, b.toString());
+                }
+                name = null;
+            } else if (l.startsWith("|") && b.length() < SECTION_MAX) {
+                b.append(l, 1, l.length()).append('\n');
+            }
+        }
+        return out;
+    }
+
+    // Section and entry names: letters, digits, '-', '.', '_' only.
+    static String safeName(String n) {
+        String s = n.replaceAll("[^A-Za-z0-9._-]", "_");
+        return s.isEmpty() ? "unnamed" : s.length() > 64 ? s.substring(0, 64) : s;
+    }
+
+    // The one-line result for the status area and summary.txt.
+    static String summary(Map<String, String> sec) {
+        int files = 0;
+        StringBuilder console = new StringBuilder();
+        String pmsg = "";
+        for (Map.Entry<String, String> e : sec.entrySet()) {
+            if (e.getKey().startsWith("pstore-") && !e.getKey().equals("pstore-ls")
+                    && !e.getKey().equals("pstore-count")) {
+                files++;
+                if (e.getKey().startsWith("pstore-console") || e.getKey().startsWith("pstore-dmesg")) {
+                    console.append(e.getValue());
+                } else if (e.getKey().startsWith("pstore-pmsg")) {
+                    pmsg += e.getValue();
+                }
+            }
+        }
+        if (files == 0) {
+            return "no log from the last session (cold reset: a watchdog reset or the long power-key hold, or no "
+                    + "launch since Android started)";
+        }
+        String c = console.toString();
+        String how;
+        if (c.contains("Kernel panic")) {
+            how = "the last session ended in a kernel panic";
+        } else if (c.contains("OQVR-BOOT-WARM-MARKER")) {
+            how = "the last session returned to Android (warm reset)";
+        } else {
+            how = "a log from the last session, without the return marker";
+        }
+        String last = null;
+        String ret = null;
+        for (String l : pmsg.split("\n")) {
+            if (l.matches("oqvr [0-9]+ stage .*")) {
+                last = l.replaceFirst("^oqvr [0-9]+ ", "");
+            } else if (l.matches("oqvr [0-9]+ return: .*")) {
+                ret = l.replaceFirst("^oqvr [0-9]+ ", "");
+            }
+        }
+        return how + (ret != null ? "; " + ret : "") + (last != null ? "; last stage line: " + last : "");
+    }
+
+    // The zip: README.txt and summary.txt first, then every entry redacted, in the given order.
+    static byte[] zip(String folder, Map<String, String> entries, Redact r, long time) throws IOException {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        ZipOutputStream z = new ZipOutputStream(buf);
+        try {
+            for (Map.Entry<String, String> e : entries.entrySet()) {
+                ZipEntry ze = new ZipEntry(folder + "/" + safeName(e.getKey()) + ".txt");
+                ze.setTime(time);
+                z.putNextEntry(ze);
+                z.write(r.text(e.getValue()).getBytes(UTF8));
+                z.closeEntry();
+            }
+        } finally {
+            z.close();
+        }
+        return buf.toByteArray();
+    }
+
+    static String readme(String summary) {
+        return "open-quest-vr report, made by the app on the headset after the return to Android.\n"
+                + "Result: " + summary + "\n\n"
+                + "pstore-*: the last Linux session's retained log (kernel console, the init's lines, a panic's dump);\n"
+                + "power-reasons-*: why the headset came back; android, kernel, battery: the state now;\n"
+                + "app-status: the app's status lines (the launch's own lines included); launch-state: what the last\n"
+                + "launch recorded; versions: the Android version check; collect: the firmware and calibration scan.\n\n"
+                + "Redacted in every file: MAC and IP addresses, SSIDs, host names, PINs, and the app's own secrets\n"
+                + "(the Wi-Fi key and network name, the root password's hash, the SSH keys). Calibration contents are\n"
+                + "never read into it. The redaction works on patterns: look through it before you send it.\n"
+                + "Nothing was uploaded: the app has no network access.\n";
+    }
+
+    // The exact strings of the user's settings that must never appear in a report: the derived Wi-Fi key and the
+    // network name (hex and text), the root password's hash, the SSH host key (its file as hex, its seed as hex and
+    // base64) and the public keys' base64 (not secret, but not needed in a report either).
+    static List<String> secrets(File userDir) {
+        List<String> s = new ArrayList<String>();
+        String conf = small(new File(userDir, WifiCredential.FILE));
+        for (String l : conf.split("\n")) {
+            String t = l.trim();
+            if (t.startsWith("psk=")) {
+                s.add(t.substring(4).replace("\"", ""));
+            } else if (t.startsWith("ssid=")) {
+                String v = t.substring(5);
+                if (v.startsWith("\"") && v.endsWith("\"") && v.length() >= 2) {
+                    s.add(v.substring(1, v.length() - 1));
+                } else if (v.matches("([0-9a-fA-F]{2})+")) {
+                    s.add(v);
+                    byte[] raw = new byte[v.length() / 2];
+                    for (int i = 0; i < raw.length; i++) {
+                        raw[i] = (byte) Integer.parseInt(v.substring(2 * i, 2 * i + 2), 16);
+                    }
+                    s.add(new String(raw, UTF8));
+                }
+            }
+        }
+        String hash = small(new File(userDir, RootPassword.FILE)).trim();
+        if (!hash.isEmpty()) {
+            s.add(hash);
+            int d = hash.lastIndexOf('$');
+            if (d > 0 && d + 1 < hash.length()) {
+                s.add(hash.substring(d + 1));
+            }
+        }
+        byte[] host = bytes(new File(userDir, SshSettings.HOST), 4096);
+        if (host != null && host.length >= 64) {
+            s.add(WifiCredential.hex(host));
+            byte[] seed = new byte[32];
+            System.arraycopy(host, host.length - 64, seed, 0, 32);
+            s.add(WifiCredential.hex(seed));
+            s.add(SshSettings.base64(seed));
+            s.add(SshSettings.base64(host));
+        }
+        for (String l : small(new File(userDir, SshSettings.KEYS)).split("\n")) {
+            for (String w : l.trim().split(" +")) {
+                if (w.startsWith("AAAA") && w.length() > 20) {
+                    s.add(w);
+                }
+            }
+        }
+        return s;
+    }
+
+    private static String small(File f) {
+        byte[] b = bytes(f, 65536);
+        return b == null ? "" : new String(b, UTF8);
+    }
+
+    static byte[] bytes(File f, int max) {
+        if (!f.isFile() || f.length() > max) {
+            return null;
+        }
+        try {
+            InputStream in = new FileInputStream(f);
+            try {
+                ByteArrayOutputStream o = new ByteArrayOutputStream();
+                byte[] b = new byte[8192];
+                int n;
+                while ((n = in.read(b)) > 0) {
+                    o.write(b, 0, n);
+                }
+                return o.toByteArray();
+            } finally {
+                in.close();
+            }
+        } catch (IOException e) {
+            return null;
+        }
+    }
+}

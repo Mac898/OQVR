@@ -7,7 +7,10 @@
 #   OUT        output directory (default apk/out): open-quest-vr.apk, .sha256, entries.json, handoff-manifest.json,
 #              BUILD-INFO.txt, signer-cert.sha256; test-key/ when no KEYSTORE is given
 #   ROOTFS     the release root image (rootfs/build-image.py) to carry as assets/qkx/rootfs.sqfs, stored, 4 KiB aligned
-#   VERSIONS   the pre-approved Android versions list (default: apk/versions.json, empty)
+#   VERSIONS   the pre-approved Android versions list (default: apk/versions.json)
+#   FIRMWARE   the firmware files ROOTFS carries, for the app's scan of the headset's own (`oqvr-firmware 1`, then
+#              `fw NAME SHA256` lines, NAME relative to the image's firmware directory); without it the scan only
+#              lists what it finds
 #   KEYSTORE   a PKCS#12 signing key and KS_PASS a file holding its password. The release key is its owner's and
 #              never enters a repository. Without one, a test key is made once in OUT/test-key and reused (an APK
 #              signed with it must be uninstalled before one signed with another key can be installed)
@@ -53,6 +56,10 @@ if [ -n "${VERSIONS:-}" ]; then
 	python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1])); assert v["format"]=="open-quest-vr-versions" and isinstance(v["approved"],list) and v["untested_warning"]' "$VERSIONS"
 	set -- "$@" -v "$(cd "$(dirname "$VERSIONS")" && pwd)/$(basename "$VERSIONS")":/in/versions.json:ro -e VERSIONS_IN=/in/versions.json
 fi
+if [ -n "${FIRMWARE:-}" ]; then
+	python3 -I -c 'import re,sys; t=open(sys.argv[1]).read().splitlines(); assert t[0]=="oqvr-firmware 1" and all(re.fullmatch(r"fw [A-Za-z0-9_./-]+ [0-9a-f]{64}", l) for l in t[1:])' "$FIRMWARE"
+	set -- "$@" -v "$(cd "$(dirname "$FIRMWARE")" && pwd)/$(basename "$FIRMWARE")":/in/firmware.txt:ro
+fi
 if [ -n "${KEYSTORE:-}" ]; then
 	[ -f "$KEYSTORE" ] && [ -f "${KS_PASS:-}" ] || { echo "build.sh: KEYSTORE needs KS_PASS (a file with its password)"; exit 1; }
 	set -- "$@" -v "$(cd "$(dirname "$KEYSTORE")" && pwd)/$(basename "$KEYSTORE")":/key/keystore.p12:ro \
@@ -76,7 +83,8 @@ fi
 python3 -I "$HERE/check_apk.py" "$OUT/open-quest-vr.apk" --package org.openquestvr.userspace \
 	--signer "$(cat "$OUT/signer-cert.sha256")" --version-code "${VERSION_CODE:-1}" \
 	--version-name "${VERSION_NAME:-0.0.0-dev}" ${ROOTFS:+--expect assets/qkx/rootfs.sqfs="$ROOTFS"} \
-	--expect assets/oqvr/bin/launch.sh="$HERE/launch.sh" "$@" \
+	--expect assets/oqvr/bin/launch.sh="$HERE/launch.sh" --expect assets/oqvr/bin/after.sh="$HERE/after.sh" \
+	--expect assets/oqvr/bin/collect.sh="$HERE/collect.sh" ${FIRMWARE:+--expect assets/oqvr/firmware.txt="$FIRMWARE"} "$@" \
 	--entries "$OUT/entries.json" --manifest "$OUT/handoff-manifest.json"
 (cd "$OUT" && sha256sum open-quest-vr.apk > open-quest-vr.apk.sha256 && cat open-quest-vr.apk.sha256)
 ls -l "$OUT/open-quest-vr.apk" | awk '{print "build.sh: " $5 " bytes"}'

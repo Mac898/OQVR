@@ -5,6 +5,7 @@
 # platform android.jar (android-sdk-platform-23). No Google SDK download, no licence to accept.
 #   /recipe  this directory (read only)       /out  the output directory
 #   /in/rootfs.sqfs  optional root image       /in/versions.json  optional versions list (default: the recipe's)
+#   /in/firmware.txt optional list of the firmware files the root image carries (`oqvr-firmware 1`, `fw NAME SHA256`)
 #   /in/boot/        optional boot files (kernel.img, initramfs.img, boot.dtb, quest_kexec.ko, marker_read.ko,
 #                    ion_secmap.ko, loader-params.txt) for the Launch; USER_SLOT the user settings' slot in bytes
 #   /key/keystore.p12 + /key/pass              optional signing key; without it a test key is made once in /out/test-key
@@ -27,13 +28,16 @@ VERSION_NAME=${VERSION_NAME:-0.0.0-dev}
 W=$(mktemp -d)
 mkdir -p "$W/classes" "$W/dex" "$W/assets/oqvr" "$W/test"
 
-# The password hash against known crypt strings and the launch's pure parts (Wi-Fi key, SSH settings, settings
-# archive, device tree, manifest), on the plain JDK (test/ never goes into the APK).
+# The password hash against known crypt strings, the launch's pure parts (Wi-Fi key, SSH settings, settings
+# archive, device tree, manifest) and the report's (redaction, sections, scan), on the plain JDK (test/ never goes
+# into the APK).
 P=/recipe/src/org/openquestvr/userspace
 javac -nowarn -encoding UTF-8 -d "$W/test" "$P/Sha512Crypt.java" "$P/RootPassword.java" "$P/Fdt.java" \
-	"$P/UserBundle.java" "$P/SshSettings.java" "$P/WifiCredential.java" "$P/LaunchManifest.java" $(find /recipe/test -name '*.java' | sort)
+	"$P/UserBundle.java" "$P/SshSettings.java" "$P/WifiCredential.java" "$P/LaunchManifest.java" \
+	"$P/Redact.java" "$P/Report.java" "$P/Collect.java" $(find /recipe/test -name '*.java' | sort)
 java -Djava.io.tmpdir="$W" -cp "$W/test" org.openquestvr.userspace.Sha512CryptTest
 java -Djava.io.tmpdir="$W" -cp "$W/test" org.openquestvr.userspace.LaunchPartsTest
+java -Djava.io.tmpdir="$W" -cp "$W/test" org.openquestvr.userspace.ReportTest
 
 # Compile against the platform jar (compile only: the headset's framework is used at run time).
 find /recipe/src -name '*.java' | sort > "$W/sources"
@@ -44,12 +48,14 @@ javac -nowarn -source 1.7 -target 1.7 -encoding UTF-8 -bootclasspath "$JAR" -d "
 find "$W/classes" -exec touch -h -d @0 {} +
 "$DX" --dex --min-sdk-version=26 --output="$W/dex/classes.dex" "$W/classes"
 
-# Assets: the versions list and the launch script always; the root image and the boot files if given (all stored,
-# 4 KiB aligned below). With boot files, entries.txt lists the length and sha256 of every other launch asset: the
-# root script checks each file it copies out of the installed APK against it.
+# Assets: the versions list and the root scripts always; the root image, its firmware list and the boot files if
+# given (all stored, 4 KiB aligned below). With boot files, entries.txt lists the length and sha256 of every other
+# launch asset: the root script checks each file it copies out of the installed APK against it, and the app checks
+# each script against it before it runs one.
 cp "${VERSIONS_IN:-/recipe/versions.json}" "$W/assets/oqvr/versions.json"
 mkdir -p "$W/assets/oqvr/bin"
-cp /recipe/launch.sh "$W/assets/oqvr/bin/launch.sh"
+for s in launch.sh after.sh collect.sh; do cp "/recipe/$s" "$W/assets/oqvr/bin/$s"; done
+[ -f /in/firmware.txt ] && cp /in/firmware.txt "$W/assets/oqvr/firmware.txt"
 if [ -f /in/rootfs.sqfs ]; then
 	mkdir -p "$W/assets/qkx"
 	cp /in/rootfs.sqfs "$W/assets/qkx/rootfs.sqfs"

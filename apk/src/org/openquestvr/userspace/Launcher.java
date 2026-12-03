@@ -10,9 +10,10 @@
 //      handoff's manifest (LaunchManifest);
 //   4. `launch.sh jump`: those files staged and checked, the display off, the loader. When the jump happens the
 //      process never returns; when it returns, nothing was launched and the script has undone what it could.
-// Every line the script prints goes to the live status area. The app keeps a note that a launch was prepared, so the
-// next time it opens (after the return to Android) it removes the staged files and turns Wi-Fi back on if the
-// launch turned it off.
+// Every line the script prints goes to the live status area and the app's log (AppLog, kept across the jump for the
+// report); the facts it reports go to the launch's state file. The app keeps a note that a launch was prepared, so
+// after the return to Android (AfterReturn: at boot, or when the app opens) the staged files are removed, Wi-Fi is
+// turned back on if the launch turned it off, and the report is made.
 package org.openquestvr.userspace;
 
 import android.content.Context;
@@ -103,7 +104,7 @@ final class Launcher {
         File work = new File(ctx.getFilesDir(), "launch");
         boolean prepared = false;
         try {
-            File script = installScript();
+            File script = script("launch.sh");
             if (!RootPassword.isSet(userDir)) {
                 out.say("launch: stopped: no root password is set (set one above first)");
                 return;
@@ -133,7 +134,9 @@ final class Launcher {
             writeSmall(new File(work, "plan"), plan.toString());
 
             out.say("launch: checks (root through Magisk)");
-            if (su(script, "check " + work.getAbsolutePath()) != 0) {
+            int checked = su(script, "check " + work.getAbsolutePath());
+            AppLog.state(ctx.getFilesDir(), facts, "check");
+            if (checked != 0) {
                 out.say("launch: stopped by a check; nothing was changed");
                 return;
             }
@@ -141,6 +144,7 @@ final class Launcher {
             prefs.edit().putBoolean(PREF_PENDING, true).putBoolean(PREF_WIFI_WAS_ON, false).commit();
             prepared = true;
             int rc = su(script, "prepare " + work.getAbsolutePath());
+            AppLog.state(ctx.getFilesDir(), facts, "prepare");
             boolean wifiWasOn = "1".equals(facts.get("wifi_was_on"));
             prefs.edit().putBoolean(PREF_WIFI_WAS_ON, wifiWasOn).commit();
             if (rc != 0) {
@@ -192,14 +196,16 @@ final class Launcher {
             }
             appendSmall(new File(work, "plan"), made.toString());
 
+            AppLog.state(ctx.getFilesDir(), facts, "jump");
             out.say("launch: jumping. The display goes dark and Linux starts; hold the power key 3-6 s to return");
             rc = su(script, "jump " + work.getAbsolutePath());
+            AppLog.state(ctx.getFilesDir(), facts, "returned");
             prefs.edit().putBoolean(PREF_PENDING, false).commit();
             out.say("launch: did not happen (" + rc + "); see the lines above");
         } catch (Exception e) {
             out.say("launch: stopped: " + e.getMessage());
             if (prepared) {
-                cleanup();
+                cleanup(true);
             }
         } finally {
             for (String n : new String[] {"user.gz", "boot.dtb", "manifest.json"}) {
@@ -208,14 +214,22 @@ final class Launcher {
         }
     }
 
-    // After a launch: the staged files removed and Android Wi-Fi back on if the launch turned it off.
-    void cleanup() {
-        boolean wifi = prefs.getBoolean(PREF_WIFI_WAS_ON, false);
+    // After a launch: the staged files removed, Android Wi-Fi back on if the launch turned it off (and restoreWifi),
+    // and the launch's work files in the app's storage removed. The launch note is cleared only when the root script
+    // finished its clean-up. Returns whether it did.
+    boolean cleanup(boolean restoreWifi) {
+        boolean wifi = restoreWifi && prefs.getBoolean(PREF_WIFI_WAS_ON, false);
+        AfterReturn.removeWork(ctx);
         try {
-            su(installScript(), "cleanup" + (wifi ? " wifi-on" : ""));
+            if (su(script("launch.sh"), "cleanup" + (wifi ? " wifi-on" : "")) != 0) {
+                out.say("cleanup: the root script did not finish");
+                return false;
+            }
             prefs.edit().putBoolean(PREF_PENDING, false).putBoolean(PREF_WIFI_WAS_ON, false).commit();
+            return true;
         } catch (Exception e) {
             out.say("cleanup: failed: " + e.getMessage());
+            return false;
         }
     }
 
@@ -241,15 +255,17 @@ final class Launcher {
         }
     }
 
-    private File installScript() throws IOException {
+    // One of the APK's root scripts (launch.sh, after.sh, collect.sh) copied to the app's files to run with sh;
+    // checked against entries.txt when the build has boot files.
+    File script(String name) throws IOException {
         File bin = new File(ctx.getFilesDir(), "bin");
         if (!bin.isDirectory() && !bin.mkdirs()) {
             throw new IOException("cannot make " + bin);
         }
-        File f = new File(bin, "launch.sh");
-        byte[] s = readAll(ctx.getAssets().open("oqvr/bin/launch.sh"), 1 << 20);
-        if (available(ctx) && !sha256(s).equals(entries().sha.get("oqvr/bin/launch.sh"))) {
-            throw new IOException("the APK's launch.sh differs from entries.txt");
+        File f = new File(bin, name);
+        byte[] s = readAll(ctx.getAssets().open("oqvr/bin/" + name), 1 << 20);
+        if (available(ctx) && !sha256(s).equals(entries().sha.get("oqvr/bin/" + name))) {
+            throw new IOException("the APK's " + name + " differs from entries.txt");
         }
         writeBytes(f, s);
         return f;

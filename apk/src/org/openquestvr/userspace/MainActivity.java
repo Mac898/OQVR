@@ -2,13 +2,14 @@
 //
 // The open-quest-vr panel: options, the root password, the Wi-Fi network, the optics file and SSH (the user's public
 // key, the headset's host key, extra source subnets) for Linux, a live status
-// area, the Android version check against the pre-approved list shipped in the APK, the root request through Magisk's
-// su, and the Launch (Launcher, with the root script assets/oqvr/bin/launch.sh). The file collection and the
-// after-boot report come in later builds.
+// area (also kept in the app's log for the report), the Android version check against the pre-approved list shipped
+// in the APK, the root request through Magisk's su, the Launch (Launcher, with the root script
+// assets/oqvr/bin/launch.sh), the clean-up and report after the return (AfterReturn, BootReceiver), the firmware and
+// calibration scan (Collect) and the report's download.
 //
 // Root: the app only asks Magisk's su for a grant (Magisk shows its own prompt). It never installs or changes Magisk
 // and never touches the boot image; how Magisk got onto the headset is the owner's business.
-// No permissions are declared: the app cannot use the network, so nothing is ever uploaded.
+// The only permission is RECEIVE_BOOT_COMPLETED: the app cannot use the network, so nothing is ever uploaded.
 package org.openquestvr.userspace;
 
 import android.app.Activity;
@@ -48,14 +49,13 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
 
-import org.json.JSONArray;
 import org.json.JSONObject;
 
 public class MainActivity extends Activity {
     static final String PREFS = "options";
     static final String OPT_LOBBY = "lobby_autostart";
     static final String OPT_WIFI_OFF = "wifi_off_before_launch";
-    static final String OPT_REPORT = "report_after_return";
+    static final String OPT_REPORT = AfterReturn.OPT_REPORT;
 
     private TextView status;
     private ScrollView statusScroll;
@@ -88,14 +88,20 @@ public class MainActivity extends Activity {
         root.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("Native Linux on this headset, started from Android through Magisk's root. Nothing is written "
-                + "to the headset's storage; Linux runs from RAM and returns to Android.");
+        sub.setText("Developer build, experimental. Starts Linux on this headset from Android, with root from "
+                + "Magisk. Linux runs from RAM; hold the power key 3-6 s to return to Android. The launch stages its "
+                + "files in Android's /data/local/tmp and removes them after the return; no partition is written.");
         sub.setPadding(0, dp(4), 0, dp(12));
         root.addView(sub);
 
         root.addView(option(prefs, OPT_LOBBY, "Start the lobby after Linux boots", true));
         root.addView(option(prefs, OPT_WIFI_OFF, "Turn Android Wi-Fi off before the launch", true));
-        root.addView(option(prefs, OPT_REPORT, "Collect a report after the return (you download it; nothing is uploaded)", true));
+        root.addView(option(prefs, AfterReturn.OPT_WIFI_RESTORE,
+                "Turn Android Wi-Fi back on after the return (if the launch turned it off)", true));
+        root.addView(option(prefs, OPT_REPORT,
+                "Make a report after the return (kept in the app; you download it; nothing is uploaded)", true));
+        root.addView(option(prefs, AfterReturn.OPT_AT_BOOT,
+                "Do the clean-up and report when Android starts (off: when this app opens)", true));
 
         TextView pwTitle = new TextView(this);
         pwTitle.setText("Root password for Linux (SSH and the USB console, user root)");
@@ -251,35 +257,81 @@ public class MainActivity extends Activity {
             }
         });
         buttons.addView(launchButton);
-        Button clean = new Button(this);
-        clean.setText("Remove staged files");
-        clean.setOnClickListener(new View.OnClickListener() {
+        buttons.addView(button("Remove staged files", new Runnable() {
             @Override
-            public void onClick(View v) {
-                background(new Runnable() {
-                    @Override
-                    public void run() {
-                        launcher().cleanup();
-                    }
-                });
+            public void run() {
+                if (launcher().cleanup(getSharedPreferences(PREFS, MODE_PRIVATE)
+                        .getBoolean(AfterReturn.OPT_WIFI_RESTORE, true))) {
+                    say("staged files: removed");
+                }
             }
-        });
-        buttons.addView(clean);
+        }));
         root.addView(buttons);
+
+        LinearLayout reports = new LinearLayout(this);
+        reports.setOrientation(LinearLayout.HORIZONTAL);
+        reports.setPadding(0, 0, 0, dp(12));
+        reports.addView(button("Make a report", new Runnable() {
+            @Override
+            public void run() {
+                AfterReturn.make(MainActivity.this, sayer());
+            }
+        }));
+        reports.addView(button("Download report", new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    File f = AfterReturn.download(MainActivity.this);
+                    say("report: saved as " + f.getAbsolutePath() + " (copy it off with adb pull or a file manager)");
+                } catch (IOException e) {
+                    say("report: not saved: " + e.getMessage());
+                }
+            }
+        }));
+        reports.addView(button("Delete reports", new Runnable() {
+            @Override
+            public void run() {
+                say("reports: " + AfterReturn.deleteAll(MainActivity.this) + " deleted");
+            }
+        }));
+        reports.addView(button("Check firmware and calibration", new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Collect c = AfterReturn.scan(MainActivity.this, launcher());
+                    say(c.lines.get(0));
+                    for (String w : c.warnings) {
+                        say("WARNING " + w);
+                    }
+                } catch (Exception e) {
+                    say("scan: failed: " + e.getMessage());
+                }
+            }
+        }));
+        root.addView(reports);
+
+        // The settings scroll in the upper half, the status in the lower half.
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        ScrollView controls = new ScrollView(this);
+        controls.addView(root);
+        page.addView(controls, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         TextView statusTitle = new TextView(this);
         statusTitle.setText("Status");
         statusTitle.setTextSize(18);
-        root.addView(statusTitle);
+        statusTitle.setPadding(pad, dp(4), pad, 0);
+        page.addView(statusTitle);
 
         status = new TextView(this);
         status.setTypeface(Typeface.MONOSPACE);
         status.setTextIsSelectable(true);
+        status.setPadding(pad, 0, pad, pad);
         statusScroll = new ScrollView(this);
         statusScroll.addView(status);
-        root.addView(statusScroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        page.addView(statusScroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        setContentView(root);
+        setContentView(page);
         checkHeadset();
         if (RootPassword.isSet(userDir())) {
             say("root password: set (only its hash is stored)");
@@ -291,23 +343,57 @@ public class MainActivity extends Activity {
         say("optics: " + (new File(userDir(), "optics.json").isFile() ? "your file" : "the image's default"));
         saySsh();
         if (getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(Launcher.PREF_PENDING, false)) {
-            say("a launch was prepared before: removing its staged files");
+            say("a launch was armed before: its clean-up and report run now");
             background(new Runnable() {
                 @Override
                 public void run() {
-                    launcher().cleanup();
+                    AfterReturn.ifPending(MainActivity.this, sayer());
                 }
             });
         }
+        File last = AfterReturn.latest(this);
+        say("last report: " + (last == null ? "none" : last.getName() + " (\"Download report\" saves a copy)"));
     }
 
-    private Launcher launcher() {
-        return new Launcher(this, getSharedPreferences(PREFS, MODE_PRIVATE), new Launcher.Say() {
+    private Launcher.Say sayer() {
+        return new Launcher.Say() {
             @Override
             public void say(String line) {
                 MainActivity.this.say(line);
             }
+        };
+    }
+
+    private Launcher launcher() {
+        return new Launcher(this, getSharedPreferences(PREFS, MODE_PRIVATE), sayer());
+    }
+
+    // A button that runs its job off the UI thread, one run at a time.
+    private Button button(String label, final Runnable job) {
+        final Button b = new Button(this);
+        b.setText(label);
+        b.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                b.setEnabled(false);
+                background(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            job.run();
+                        } finally {
+                            ui.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    b.setEnabled(true);
+                                }
+                            });
+                        }
+                    }
+                });
+            }
         });
+        return b;
     }
 
     private void background(Runnable r) {
@@ -611,8 +697,9 @@ public class MainActivity extends Activity {
         return s;
     }
 
-    // One line in the live status area, from any thread.
+    // One line in the live status area and the app's log, from any thread.
     void say(final String line) {
+        AppLog.line(getFilesDir(), line);
         final String stamp = new SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(new Date());
         ui.post(new Runnable() {
             @Override
@@ -669,33 +756,13 @@ public class MainActivity extends Activity {
         say("app " + versionName() + ", Android " + Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT + ")");
         say("build " + Build.FINGERPRINT);
         say("kernel " + kernel + (procVersion == null ? " (/proc/version not readable)" : ""));
+        String json;
         try {
-            JSONObject v = new JSONObject(readAll(getAssets().open("oqvr/versions.json")));
-            JSONArray rows = v.optJSONArray("approved");
-            JSONObject hit = null;
-            for (int i = 0; rows != null && i < rows.length() && hit == null; i++) {
-                JSONObject r = rows.getJSONObject(i);
-                String fp = r.optString("fingerprint", "");
-                String rel = r.optString("kernel_release", "");
-                String vsha = r.optString("kernel_version_sha256", "");
-                boolean kernelMatch = !rel.isEmpty() && rel.equals(kernel)
-                        && (vsha.isEmpty() || vsha.equals(procSha));
-                if ((!fp.isEmpty() && fp.equals(Build.FINGERPRINT)) || kernelMatch) {
-                    hit = r;
-                }
-            }
-            if (hit != null) {
-                say("version: pre-approved (" + hit.optString("status", "listed") + ", loader "
-                        + hit.optString("loader", "default") + ")");
-            } else {
-                say("WARNING " + v.optString("untested_warning",
-                        "Untested Android version: the kexec loader has not been checked against this kernel; "
-                        + "a launch may fail at the jump."));
-            }
-        } catch (Exception e) {
-            say("WARNING the pre-approved versions list could not be read (" + e.getClass().getSimpleName()
-                    + "): treat this version as untested");
+            json = readAll(getAssets().open("oqvr/versions.json"));
+        } catch (IOException e) {
+            json = "";
         }
+        say(Versions.check(json, Build.FINGERPRINT, kernel, procSha));
         try {
             AssetFileDescriptor fd = getAssets().openFd("qkx/rootfs.sqfs");
             say("release image: " + fd.getLength() + " bytes in this APK");

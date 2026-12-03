@@ -11,7 +11,7 @@ Checks (exit 1 on the first failure):
   - each entry's bytes read at its offset in the file have the sha256 of the entry as unzipped
   - each --expect NAME=FILE: the entry exists, is stored and has FILE's sha256
   - an APK signing block sits right before the central directory
-  - assets/oqvr/bin/launch.sh is stored; with boot files, assets/oqvr/boot/ holds exactly the boot files and
+  - assets/oqvr/bin/{launch,after,collect}.sh are stored; with boot files, assets/oqvr/boot/ holds exactly the boot files and
     entries.txt, all stored, and entries.txt names every boot file, the script and each assets/qkx/ image with its
     true length and sha256; loader-params.txt is one line with execute=1
 Writes entries.json (every entry: name, method, offset, length, sha256) and the handoff manifest (format
@@ -66,6 +66,7 @@ def eocd(f, size):
     return n, cd_size, cd_off
 
 
+SCRIPTS = ("launch.sh", "after.sh", "collect.sh")
 BOOT_FILES = ("kernel.img", "initramfs.img", "boot.dtb", "quest_kexec.ko", "marker_read.ko", "ion_secmap.ko",
               "loader-params.txt")
 
@@ -74,9 +75,13 @@ def check_launch_assets(z, by_name):
     """The launch's assets: the root script, stored; with boot files, every one stored and listed in entries.txt with
     its true length and sha256 (the root script copies each out of the installed APK at its offset and checks it
     against that list), every assets/qkx/ image listed too, and nothing listed that is not in the APK."""
-    script = by_name.get("assets/oqvr/bin/launch.sh")
-    if script is None or script["method"] != "stored":
-        fail("assets/oqvr/bin/launch.sh missing or not stored")
+    for s in SCRIPTS:
+        script = by_name.get("assets/oqvr/bin/" + s)
+        if script is None or script["method"] != "stored":
+            fail(f"assets/oqvr/bin/{s} missing or not stored")
+    extra = [n for n in by_name if n.startswith("assets/oqvr/bin/") and n[len("assets/oqvr/bin/"):] not in SCRIPTS]
+    if extra:
+        fail(f"unexpected scripts {sorted(extra)}")
     ent = by_name.get("assets/oqvr/boot/entries.txt")
     boot = [n for n in by_name if n.startswith("assets/oqvr/boot/")]
     if ent is None:
@@ -98,7 +103,7 @@ def check_launch_assets(z, by_name):
             if len(w) != 4 or w[1] in listed:
                 fail(f"entries.txt: bad line {l!r}")
             listed[w[1]] = (int(w[2]), w[3])
-    want = {"assets/oqvr/boot/" + f for f in BOOT_FILES} | {"assets/oqvr/bin/launch.sh"} | \
+    want = {"assets/oqvr/boot/" + f for f in BOOT_FILES} | {"assets/oqvr/bin/" + s for s in SCRIPTS} | \
         {n for n in by_name if n.startswith("assets/qkx/")}
     if {"assets/" + n for n in listed} != want:
         fail(f"entries.txt lists {sorted(listed)}, the APK has {sorted(want)}")

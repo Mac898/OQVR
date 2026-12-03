@@ -1,0 +1,88 @@
+#!/system/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# collect.sh: what this headset has of the files Linux needs, read through Android's own mounts. The app
+# (Collect.java) runs it through Magisk's su:
+#
+#   su -c "sh <files>/bin/collect.sh scan"
+#
+# It only reads and prints; it writes nothing. For each firmware file of the fixed list below: its size and sha256
+# (the app compares them with the files the APK's image was built with and warns on a difference or a missing file;
+# never a stop). For each per-unit calibration file: present or missing and its size only (never its contents or a
+# hash of them). Never read: /persist/secnvm/, /persist/certificates/, any block device.
+#
+# Output: `OQVR_COLLECT fw NAME SIZE SHA256 PATH`, `OQVR_COLLECT fw-missing NAME`, `OQVR_COLLECT unit NAME SIZE`,
+# `OQVR_COLLECT unit-missing NAME`, `OQVR_COLLECT online COUNT`; last `OQVR_COLLECT_END RC`.
+#
+# Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) every device path is under it.
+umask 077
+R=
+if [ -n "${OQVR_TEST_ROOT:-}" ]; then
+	case $OQVR_TEST_ROOT in /?*) ;; *) echo "collect.sh: bad OQVR_TEST_ROOT" >&2; exit 2 ;; esac
+	[ -f "$OQVR_TEST_ROOT/OQVR_TEST_ROOT" ] || { echo "collect.sh: OQVR_TEST_ROOT has no marker file" >&2; exit 2; }
+	R=$OQVR_TEST_ROOT
+fi
+V=/vendor/firmware
+M=/vendor/firmware_mnt/image
+H=qcom/sm8250/oculus/hollywood
+Q=ath11k/QCA6390/hw2.0
+
+# The firmware, per Android build: NAME (its path under the image's firmware directory) and where Android keeps it,
+# first match wins.
+FIRMWARE="
+qcom/a650_sqe.fw $V/a650_sqe.fw
+qcom/a650_gmu.bin $V/a650_gmu.bin
+$H/a650_zap.mbn $V/a650_zap.elf
+$Q/amss.bin $M/qca6390/amss20.bin
+$Q/m3.bin $M/qca6390/m3.bin
+$Q/board.bin /vendor/etc/wifi/bdwlan.elf $M/qca6390/bdwlan.elf
+$H/CM710X.bin $V/CM710X.bin
+$H/venus.mdt $M/venus.mdt
+$H/adsp.mdt $M/adsp.mdt
+"
+for i in 00 01 02 03 04 05 06 07 08 09 10 19; do FIRMWARE="$FIRMWARE
+$H/venus.b$i $M/venus.b$i"; done
+for i in 00 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18; do FIRMWARE="$FIRMWARE
+$H/adsp.b$i $M/adsp.b$i"; done
+
+# The per-unit calibration (presence and size only).
+P=/persist
+UNIT="
+$P/wlan_mac.bin
+$P/calibration/camera_calibration.json
+$P/calibration/imu_calibration.json
+$P/calibration/mag_calibration.json
+$P/calibration/display/screen_offset.json
+$P/calibration/display/uniformity.json
+$P/calibration/audio/mic
+$P/IPD_MIN
+$P/IPD_MID
+$P/IPD_MAX
+"
+
+[ "$(id -u 2>/dev/null)" = 0 ] || { echo "OQVR_COLLECT_END 1"; exit 1; }
+[ "${1:-}" = scan ] || { echo "usage: collect.sh scan" >&2; exit 2; }
+
+echo "$FIRMWARE" | while read -r name paths; do
+	[ -n "$name" ] || continue
+	hit=
+	for p in $paths; do
+		if [ -f "$R$p" ]; then
+			set -- $(stat -c %s "$R$p" 2>/dev/null) $(sha256sum "$R$p" 2>/dev/null)
+			echo "OQVR_COLLECT fw $name ${1:-?} ${2:-?} $p"
+			hit=1
+			break
+		fi
+	done
+	[ -n "$hit" ] || echo "OQVR_COLLECT fw-missing $name"
+done
+echo "$UNIT" | while read -r p; do
+	[ -n "$p" ] || continue
+	if [ -f "$R$p" ]; then
+		echo "OQVR_COLLECT unit ${p#$P/} $(stat -c %s "$R$p" 2>/dev/null)"
+	else
+		echo "OQVR_COLLECT unit-missing ${p#$P/}"
+	fi
+done
+n=$(ls "$R$P/calibration/online" 2>/dev/null | grep -c .)
+echo "OQVR_COLLECT online ${n:-0}"
+echo "OQVR_COLLECT_END 0"
