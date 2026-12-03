@@ -1,11 +1,13 @@
-# Display and video decoder hardware
+# Display hardware
 
-Facts about the panel, the DSI links, the display controller and the Venus video decoder, taken from the
-downstream device tree and kernel source (`oculus-linux-kernel`, public) and from observation of a booted
-downstream kernel. For the GPU see [gpu.md](gpu.md).
+Facts about the panel, the DSI links and the display controller, taken from the
+downstream device tree and kernel source (`oculus-linux-kernel`, public), the project DTS and the kernel
+patches, and from observation of the device. For the GPU see [gpu.md](gpu.md), for the video decoder
+[video-decode.md](video-decode.md).
 
-**Current status on mainline:** none of the display or video nodes is enabled in this project's DTS. The
-display does not work yet. This page is a hardware reference only.
+**Current status on mainline:** the display works: both bonded DSI links at 120 Hz with DSC, scanned from
+the framebuffer console (and from Monado's direct mode, `userspace/monado`). The pieces are in the series
+(section 4). Powering the panel off and on works; see Screen off in section 4.
 
 Confidence labels: *confirmed* = in the booted DT or observed; *strong* = read from downstream source that
 parses the DT; *inferred* = reasoning.
@@ -27,12 +29,12 @@ Board identity: model `"Hollywood (DVT)"`, `qcom,msm-id = <0x164 0x20001>` (SM82
 4. **The panel's on-command sends display-on (0x29) before sleep-out (0x11)**, each followed by 120 ms.
    This is verbatim from the DT.
 5. **AVDD (5.5 V, TLMM gpio61) has no consumer downstream.** It is a boot-on fixed regulator that the
-   bootloader leaves on. The downstream kernel disabled it as unused about 32 s after boot, so a mainline
-   panel driver must own it explicitly.
+   bootloader leaves on. The downstream kernel disabled it as unused about 32 s after boot, so the mainline
+   panel driver owns it: it enables it first and drops it last.
 6. About 21 panel variants (Sharp, BOE, JDI, JDI-NVT at several rates) are described in the downstream DT.
    The one in use is selected by the bootloader command line (`msm_drm.dsi_display0=...sharp_4k_120Hz_dsc_dvt_video`).
    The DT's built-in default is a different (JDI) panel, so a given unit's panel identity is only known from
-   the boot arguments. Retail units may carry another vendor's panel. (confirmed for the one DVT unit)
+   the boot arguments. Retail units may carry another vendor's panel. (confirmed on one unit)
 
 ## 1. DSI links, PHY and PLL
 
@@ -108,7 +110,8 @@ level is written as 0.
   porches it computes a start line and a pulse length for each eye and sends them as DCS write 0xB9 (eight
   big-endian 16-bit values) to **both** links. At 120 Hz and level 1000 the illumination is about 294 lines
   (about 8 % of the 3686-line frame). A refresh-rate change must resend the timing.
-- The mapping from the 0..255 sysfs brightness to the 800..1200 level was not checked. (open)
+- The backlight core sends the level after enable and level 0 before disable; the level is the strobe's lit time
+  per frame in units of 1/12500 frame, 800 to 1200 (lower levels light at 800).
 
 ## 3. Display controller (MDSS / SDE = DPU 6.0)
 
@@ -122,25 +125,78 @@ level is written as 0.
 | Interfaces | 4 (0x6b000 DP, 0x6b800 DSI, 0x6c000 DSI, 0x6c800 DP), same as the mainline sm8250 catalogue |
 | Other | UBWC 4.0, highest bank bit 3, core clock max 460 MHz |
 
-A reserved 35 MiB continuous-splash region and a 1 MiB dynamic-fps region exist in the downstream DT. When the downstream kernel was kexec-started the splash was not adopted, and the display
-rails (LCDB) were off.
+A reserved 35 MiB continuous-splash region (Android's splash framebuffer, which the display subsystem may still
+scan out) and a 1 MiB dynamic-fps region exist in the downstream DT; the project DTS keeps both as no-map
+reservations. The display subsystem's stream entry in the apps SMMU is taken over when the SMMU probes
+([smmu.md](smmu.md)); `mdss` and `dispcc` are enabled and the `msm`
+module binds the display controller, both DSI hosts and their PHYs.
 
-## 4. Video decoder (Venus, "kona-vidc")
+## 4. The mainline stack
 
-| Item | Value |
+| Piece | What it does |
 |---|---|
-| Node | `vidc@aa00000`, IRIS2 / VPU 2, 4 VPP pipes |
-| Clocks and power | `gcc_video_axi0`, videocc core and vcodec clocks, `mvs0` and `mvs0c` GDSCs; allowed rates 240 / 338 / 366 / 444 MHz |
-| Firmware | Remote-processor image named `venus` (a 5 MiB reserved region). The blob is device-signed and is **not distributed here** |
-| Decode | H.264, HEVC, VP8, VP9, MPEG-2; up to 8192x8192, 138,240 macroblocks per frame, up to 960 fps, 220 Mb/s; UBWC output |
-| Encode | H.264, HEVC, VP8 |
+| `panel-oculus-hollywood-sharp` (`kernel/patches/0025-*`, `0026-*`) | The panel on two bonded DSI links: the supply and reset sequence of section 2 (AVDD first), the 14 on commands in low-power mode with the vendor data types, the PPS, the `0xB9` backlight command, the off commands. It never writes any other panel register and never talks to the backlight MCU. Parameters: `oqvr_panel_initial_level` (800-1200; the default 0 leaves the backlight dark) and `oqvr_panel_read_power_mode` |
+| `qcom-lcdb-regulator` (`0020-*`, `0021-*`) | Switches the 5.7 V `lab`/`ibb` rails; the boot firmware's voltages stay |
+| DSC and mode (`0022-*` to `0024-*`) | Two DSC slices per packet, the panel's own rate-control ranges, and the 120 Hz mode against the DPU core clock limit |
+| DSI controller and PHY (`0027-*`, `0029-*` to `0031-*`, `0034-*`, `0039-*` to `0042-*`) | The timing double-buffer mode, HS timer and timing flush the vendor driver writes; the 7 nm PHY FIFO resync after the link clocks run; reads on their own link in synchronised bonded mode; the PLL bias mux write at PHY enable; and `oqvr_disp_defer_video_en` |
+| DPU (`0024-*`, `0032-*`, `0033-*`, `0035-*` to `0038-*`) | Only the master interface's timing engine runs in split video mode, with the split flush; the programmable fetch starts a line later on SM8250; the pending frame is counted before kickoff |
+| fbdev (`0043-*`) | Unpins the fbdev buffer when it goes away |
 
-Upstream, `qcom,sm8250-venus` is handled by the `venus` driver (see [../upstream-state.md](../upstream-state.md)).
-No decoder works on mainline here yet.
+Effects observed without them: without the fetch delay both DSI controllers report FIFO underflow and overflow
+on the first line of the front porch; without the PLL bias mux write the PLL locks and LP transfers work, but the
+panel ignores the high-speed video stream and keeps a fixed image; without the PHY FIFO resync every lane's HS
+FIFO overflows and underflows from the first frame.
+
+`msm.oqvr_disp_defer_video_en=1` makes the DSI video engine start after the panel's on commands, right before the
+interface timing engine, as the vendor driver does; with it unset the engine starts with the controller, before
+the panel is initialised. The display stack loads `msm` with it set, and with `separate_gpu_kms=1`
+([gpu.md](gpu.md)).
+
+An LP DCS read of the panel (`oqvr_panel_read_power_mode`) returned `0x0c` before video and `0x1c` during video (out of sleep).
+Panel reads while video runs at 60 Hz raised ACK error reports in testing.
+
+### Screen off
+
+**Works.** The console blank powers the whole display path down, and the unblank brings it back. (observed
+over repeated off and on cycles)
+
+`ioctl(/dev/tty0, TIOCLINUX, TIOCL_BLANKSCREEN)` runs `do_blank_screen` (`drivers/tty/vt/vt.c`), `fbcon_blank`,
+`drm_fb_helper_blank` and `drm_client_modeset_dpms`. That commits an atomic state with the CRTC inactive.
+`TIOCL_UNBLANKSCREEN` commits it active again. There is no `/sys/class/graphics/fb0/blank`, because
+`CONFIG_FB_DEVICE` is off.
+
+Going inactive, in order:
+
+1. Backlight level 0 (`0xB9`), then the off commands in high-speed mode.
+2. The DSI hosts stop and the PHY PLL state is saved.
+3. The panel unprepares: `disp_en` (gpio135) low, reset (gpio6) asserted, 30 ms, then the supplies in reverse
+   order: blu-mcu (pm8150a_l11), ibb, lab, 15 ms, vddio (pm8150_l14), AVDD (gpio61). The LCDB module switches off once
+   both outputs are released.
+4. The DPU and MDSS runtime-suspend: clocks off, bus votes dropped, the MDSS GDSC off.
+
+Going active repeats the boot sequence and restores the 7 nm PLL from the saved state. Nothing redraws
+through the DPU while blanked. If another DRM master is open the DPMS request is skipped, so read the result
+from `/sys/class/drm/card0-DSI-1/dpms`.
+
+### Eye layout and the console
+
+The panel is a fast-switch LTPS LCD, 773 PPI, RGB stripe, with a split backlight (left and right LED bars) and
+continuous scan-out along the long side (Meta's Display Week 2022 talk on the Quest 2 display). Each eye is one
+half of the 3664 rows: **rows 0-1831 are the right eye, scanned first, and rows 1832-3663 the left eye**. (confirmed
+on the device: the unrotated console's top appeared on the right, and with fbcon rotation 3 short lines showed in the
+left lens only) The two backlight units correspond to the two `0xB9` payload units: the left unit starts half a
+panel height after the right one.
+
+The talk gives a usable area of about 1720 x 1890 pixels per eye, less than the 1832 x 1920 half-panel, because
+one panel serves three IPD settings. Each eye's centre then sits about 883 / 959 / 1035 rows from the middle row at the
+58 / 63 / 68 mm settings (inferred from the pixel pitch, assuming the lenses sit on the panel's centre line).
+
+fbcon rotation 3 (counter-clockwise) makes the console upright. `fb` is a module, so `fbcon=` options on the
+command line are ignored; the rotation is set at run time through `/sys/class/graphics/fbcon/rotate`. A
+console spanning all 3664 rows is partly outside the lens view (about the centre half is visible).
 
 ## 5. Open questions
 
-- Sequencing of AVDD against the other panel supplies; panel datasheet for the vendor registers.
+- Panel datasheet for the vendor registers.
 - Actual DSI bit clock (only computed).
 - Which panel vendor and revision retail units carry.
-- The sysfs brightness mapping.

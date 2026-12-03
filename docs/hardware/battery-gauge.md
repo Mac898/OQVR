@@ -1,7 +1,9 @@
 # Battery gauge (TI bq27z561), read-only
 
 This project reads the battery through the TI **bq27z561** fuel gauge on I2C, strictly read-only. There is no
-charger or PMIC-gauge driver: the battery does not charge while Linux runs (see [../safety.md](../safety.md)).
+mainline charger or PMIC-gauge driver. The charger status reader keeps the charger watchdog fed and uses this
+gauge's temperature and voltage as its guard inputs ([power-thermal.md](power-thermal.md) section 5,
+[../safety.md](../safety.md)).
 
 ## The hardware
 
@@ -37,20 +39,14 @@ now/full/design, cycle count, power, health. Units are uV, uA (negative = discha
 
 - `gpio-reserved-ranges` for TLMM is a deny-by-default list: pins that nothing uses are marked reserved so gpiolib never
   reads their control registers, and gpio8 and gpio9 are carved out for this bus. The list is in the DTS.
-- QUP wrapper 0 and `i2c4` are enabled with `clock-frequency = <100000>`; `dmas`, `power-domains`
-  and the wrapper's `iommus` are deleted for FIFO-only operation. The serial engine keeps its `qup-core` and
-  `qup-config` interconnect votes and has no memory path.
+- QUP wrapper 0 and `i2c4` are enabled with `clock-frequency = <100000>`; the serial engine's `dmas` and
+  `power-domains` are deleted for FIFO-only operation. It keeps its `qup-core` and `qup-config` interconnect
+  votes and has no memory path. The wrapper's own SMMU stream (SID 0x5a3) is taken over like the other attached
+  masters ([smmu.md](smmu.md)).
 - The adapter is `i2c-4` (from the `i2c4` alias in `sm8250.dtsi`), device `4-0055`, power supply
   `bq27z561-0`.
 
-Quick check on the device:
-
-```sh
-P=/sys/class/power_supply/bq27z561-0
-cat $P/uevent
-for f in status present voltage_now current_now capacity temp charge_now charge_full cycle_count; do
-  echo "$f=$(cat $P/$f 2>&1)"; done
-```
+The supply is `/sys/class/power_supply/bq27z561-0`; its `uevent` lists every property.
 
 `i2cset`, `i2ctransfer` and writes to `power_supply` attributes are not part of this setup; the stage-2
 rootfs and the initramfs leave the I2C tools out.
@@ -58,11 +54,13 @@ rootfs and the initramfs leave the I2C tools out.
 ## What the numbers mean
 
 - **Voltage, temperature and capacity** are meaningful.
-- **`current_now` read 0** on mainline while USB powered the headset and the battery was full (and `status`
-  read "Not charging"). The driver reads the same register (0x14) with the same scaling as downstream, and both
-  AverageCurrent and AveragePower read 0, so this is what the gauge reported, not a parse error. Likely
-  explanations, none confirmed: genuinely about zero net battery current on USB power at full charge; a small
-  gauge dead-band (a few mA); or a gauge sleep state.
-- Because USB is always connected during a session, true battery drain is masked. A real system-power figure
+- **`current_now`** is positive while charging. With the charger keepalive on and USB power it read about
+  +0.2 to +0.55 A with status "Charging". With a full battery on USB power and no charging it read 0 and `status`
+  read "Not charging"; the driver reads the same register (0x14) with the same scaling as
+  downstream, and both AverageCurrent and AveragePower read 0, so this was what the gauge reported, not a parse
+  error.
+- **`charge_now` can fail with `EINVAL`** (the downstream kernel showed the same on this gauge). `charge_full`
+  and `cycle_count` read normally.
+- While USB powers the headset, true battery drain is masked. A real system-power figure
   needs a host-side USB power meter. The downstream kernel showed about -157 mA at idle on the PMIC gauge,
   although its status said "Charging" (an observed mismatch; the downstream status string is misleading).

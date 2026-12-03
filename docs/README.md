@@ -1,17 +1,17 @@
 # Documentation
 
 Documentation for mainline Linux on the Meta Quest 2 (SM8250, board "hollywood"). It describes what exists
-today: how to boot the kernel, how the root filesystems are built, and the hardware facts the device tree is
-based on. [safety.md](safety.md) lists the risky areas of the hardware.
+today: how to boot the kernel, what runs on the headset after it boots, and the hardware facts the device tree
+is based on. [safety.md](safety.md) lists the risky areas of the hardware.
 
 | Page | What it covers |
 |---|---|
-| [safety.md](safety.md) | Risky areas: storage, MCU and radio firmware, charger and gauge, regulators and panel power, secure memory, the unauthenticated root shell |
-| [booting.md](booting.md) | Booting with quest-kexec (inputs, what the kernel expects), the USB Ethernet link and telnet shell, returning to Android |
-| [rootfs.md](rootfs.md) | The initramfs and the stage-2 rootfs: contents, how they are built, how to use them |
-| [led-diag-code.md](led-diag-code.md) | The init's LED blink code for boots with no USB link (decoder: `tools/led_code.py`) |
-| [design-decisions.md](design-decisions.md) | Why the return path, syncboss DMA, the read-only gauge, the apps SMMU inherit mode and the SCM patch look the way they do |
-| [upstream-state.md](upstream-state.md) | Survey of upstream (mainline and community) support for this hardware, as of 2026-10-11 |
+| [safety.md](safety.md) | Risky areas: storage, MCU and radio firmware, charger and gauge, regulators and panel power, secure memory, Wi-Fi power, the root shells |
+| [booting.md](booting.md) | Booting with quest-kexec (inputs, what the kernel expects of the loader), the apps SMMU inherit mode, the USB Ethernet link and telnet shell, the monitor, returning to Android |
+| [initramfs.md](initramfs.md) | The initramfs: contents, what the init does, the dead-man, the monitor and its rules, logs, the client supervisor, state files, log lines |
+| [rootfs.md](rootfs.md) | The stage-2 Alpine rootfs: contents, how it is entered on the headset |
+| [userspace.md](userspace.md) | Turnip, Monado, the camera and GPU tools, SSH over Wi-Fi |
+| [led-diag-code.md](led-diag-code.md) | The front LED stages and the init's blink code for boots with no USB device controller (decoder: `tools/led_code.py`) |
 | [hardware/](hardware/README.md) | Hardware reference, one page per topic |
 
 Hardware pages:
@@ -19,25 +19,44 @@ Hardware pages:
 | Page | Topic |
 |---|---|
 | [hardware/power-thermal.md](hardware/power-thermal.md) | PMICs, regulators, thermal, fan, charger, CPU clusters, reset |
-| [hardware/cpufreq-thermal.md](hardware/cpufreq-thermal.md) | CPU frequency control and throttling in the project kernel |
+| [hardware/fan.md](hardware/fan.md) | The four fan levels and the temperature they follow |
+| [hardware/cpufreq-thermal.md](hardware/cpufreq-thermal.md) | CPU frequency control, throttling and idle in the project kernel |
 | [hardware/battery-gauge.md](hardware/battery-gauge.md) | Read-only TI bq27z561 gauge |
-| [hardware/display-gpu-video.md](hardware/display-gpu-video.md) | Panel, DSI, display controller, Venus decoder |
-| [hardware/gpu.md](hardware/gpu.md) | Adreno 650: hardware, firmware, status |
-| [hardware/sensors-connectivity.md](hardware/sensors-connectivity.md) | syncboss, cameras, USB, I2C, audio, input |
+| [hardware/smmu.md](hardware/smmu.md) | The apps SMMU inherit mode and the streams the kernel takes over |
+| [hardware/storage.md](hardware/storage.md) | Read-only UFS and the userdata handoff |
+| [hardware/display.md](hardware/display.md) | Panel, DSI, display controller, screen off |
+| [hardware/gpu.md](hardware/gpu.md) | Adreno 650: hardware, firmware, zap shader, preemption |
+| [hardware/video-decode.md](hardware/video-decode.md) | Venus video decoder |
+| [hardware/audio.md](hardware/audio.md) | Speaker, headphones, microphones |
+| [hardware/sensors-connectivity.md](hardware/sensors-connectivity.md) | USB, I2C, input |
+| [hardware/syncboss.md](hardware/syncboss.md) | Sensor-hub MCU: link, framing, commands |
+| [hardware/cameras.md](hardware/cameras.md) | The four tracking cameras |
 | [hardware/imu-axes.md](hardware/imu-axes.md) | IMU axis frame |
 | [hardware/wifi.md](hardware/wifi.md) | QCA6390 Wi-Fi/Bluetooth |
 
 ## Status in one paragraph
 
-The mainline 6.18 kernel boots on the headset through quest-kexec and gives a USB Ethernet link with a
-BusyBox shell, all 8 CPU cores, cpufreq with thermal zones, the fan, a read-only battery gauge, the syncboss
-IMU stream (about 987 Hz) through kernel-managed SMMU translation, Linux-to-Linux kexec and a RAM-preserving
-return to Android. The display, GPU, Wi-Fi/Bluetooth, cameras, audio and video decode do not work yet.
+The mainline 6.18 kernel boots on the headset through quest-kexec. Working:
+
+- A USB Ethernet link with a BusyBox shell
+- All 8 CPU cores, cpufreq with thermal zones, the fan
+- A read-only battery gauge, and charging at a capped current
+- The syncboss IMU stream (about 987 Hz), the proximity sensor and the controller link
+- The power and volume keys
+- The display (bonded DSI, 120 Hz) and the GPU
+- Hardware video decode and audio
+- Wi-Fi
+- The four tracking cameras
+- Read-only UFS with the userdata handoff
+- Linux-to-Linux kexec and a RAM-preserving return to Android
+
+Bluetooth is not enabled.
 
 ## Conventions
 
-- Hardware facts are labelled *confirmed* (seen on the device or in the device tree it booted with), *strong*
-  (read from source) or *inferred* (reasoning). An inferred fact is never presented as confirmed.
+- Hardware facts are labelled *confirmed* (seen on the device or in the device tree it booted with), *observed*
+  (measured with this project's stack), *strong* (read from source) or *inferred* (reasoning). An inferred fact
+  is never presented as confirmed.
 - Downstream references of the form `oculus-linux-kernel: <path>` point into the public downstream kernel,
   <https://github.com/facebookincubator/oculus-linux-kernel>. The project's own device tree is
   `arch/arm64/boot/dts/qcom/sm8250-oculus-hollywood.dts`, shipped as a kernel patch.

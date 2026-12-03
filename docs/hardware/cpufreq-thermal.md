@@ -57,13 +57,15 @@ kernel-side cap; the maximum comes from the table. A cap is a runtime `scaling_m
 
 ## CPU thermal zones (step_wise)
 
-Cooling devices are `cpufreq-cpu0`, `cpufreq-cpu4`, `cpufreq-cpu7` (max state = table entries - 1) and the fan.
+Cooling devices are `cpufreq-cpu0`, `cpufreq-cpu4`, `cpufreq-cpu7` (max state = table entries - 1) and the fan, a
+four-level `pwm-fan` that follows its own derived zone ([fan.md](fan.md)); no CPU zone has a fan trip. The GPU
+zones keep the SoC's 85 C passive trip on the GPU, below the downstream 95 C one.
 
 | Zone | Trips (temp / hysteresis) | Cooling |
 |---|---|---|
-| gold and prime CPU zones | 70 C / 10 active; 90 C / 5 passive; 95 C / 2 passive; 110 C critical | 90 C: cpufreq clamp (gold 0..10, prime 0..17, the downstream values); 95 C: gold and prime cpufreq with no limit; 70 C: fan |
-| silver CPU zones | 70 C active; 90 C and 95 C passive; 110 C critical | fan, and the dtsi's silver maps |
-| cluster zones | 70 C active; 90 C hot; 110 C critical | fan only |
+| gold and prime CPU zones | 90 C / 5 passive; 95 C passive; 110 C critical | 90 C: cpufreq clamp (gold 0..10, prime 0..17, the downstream values); 95 C: gold and prime cpufreq with no limit |
+| silver CPU zones | 90 C and 95 C passive; 110 C critical | the dtsi's silver maps |
+| cluster zones | 90 C hot; 110 C critical | none |
 
 Gold state 10 is 1478400 kHz and prime state 17 is 1075200 kHz (assuming the downstream lists). Two downstream
 mechanisms are not carried over: the 75 C "notify" trip (it only toggled a skip row in the downstream table,
@@ -72,6 +74,25 @@ replaces it).
 
 ## Observed
 
-On the device: cpufreq works (a `scaling_max_freq` cap can be applied and lifted at runtime), the fan runs
-under direct control (about 8.7 krpm at full duty), and an 8-core load held for several minutes peaked at
-about 55-56 C.
+On the device: cpufreq works (a `scaling_max_freq` cap can be applied and lifted at runtime). An 8-core load
+held for several minutes peaked at about 55-56 C, and a 20 minute video stream peaked at about 69 C on a CPU
+zone. Neither reached a throttling trip. (observed)
+
+## CPU idle
+
+**Works for CPUs 0 to 6.** `cpuidle-psci` registers `wfi` and the per-CPU rail power-collapse state (PSCI
+`0x40000004`) with the downstream `rail-pc` latencies. All seven CPUs enter the state, and no request is
+rejected. (observed)
+
+- The three sleep states are marked `linux,default-off` in the DTS (a flag in
+  `drivers/cpuidle/dt_idle_states.c`). They show in sysfs and start disabled.
+  `cpuN/cpuidle/state1/disable` turns one on.
+- CPU 7 (prime) stays out, as with the downstream `qcom,lpm-disallowed-cpumask`. The driver fails as a whole
+  if a CPU has no state, so the DTS keeps CPU 7's state and it is left disabled at run time.
+- The cluster state (`llcc-off`, `0x4100c244`) is in the DTS, default-off. `ARM_PSCI_CPUIDLE_DOMAIN` is not
+  built, so no cluster request is made and no RPMh sleep/wake flush happens.
+- The switch to platform-coordinated mode at boot is refused (`failed to set PC mode: -3`). The default mode
+  stays.
+- The local timer stops in the deep state. The hrtimer broadcast covers it, and the CPU that owns the
+  broadcast stays awake. With only CPU 1 enabled, it never entered the state. (observed)
+- Suspend (s2idle, s2ram) is not used.

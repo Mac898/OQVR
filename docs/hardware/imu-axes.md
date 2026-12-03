@@ -14,7 +14,6 @@ degrees per second.
 
 The frame is right-handed (X x Y = Z). The accelerometer reports specific force: +1 g on the axis pointing up
 at rest. At rest the acceleration norm is about 0.9995 g and the gyro norm about 0.7 deg/s (uncalibrated bias).
-One unit's gyro bias was about (+0.52, -0.45, +0.13) deg/s.
 
 ## Conversion to OpenXR head space (x right, y up, z back)
 
@@ -27,6 +26,22 @@ z_xr = -Z_imu
 Apply it to both accelerometer and gyroscope; convert g to m/s^2 (x 9.80665) and deg/s to rad/s (x pi/180).
 Mounting offset and per-unit calibration (biases, misalignment, IMU-to-display extrinsics) are not known;
 per-unit calibration is stored on the device.
+
+## Sample timestamp (strong)
+
+The first 64 bits of an IMU sample are the MCU's microsecond clock. The low 16 bits step by about 1012-1013 per
+sample, the bits above step by one at each wrap of the low 16 bits, and the sum of the steps over a 15 s still
+capture matched the host's elapsed time within 34 ppm. A consumer can use it as the sample time. One capture;
+not checked against a second one.
+
+## Gyro scale and bias (strong)
+
+- The scale is 1.00 within about 1 %. Integrating the gyro between consecutive static holds (host read times as
+  the clock, bias removed) rotated the first hold's gravity vector onto the next one's within 0.17-0.86 degrees
+  over gyro paths of 394-3225 degrees; scales of 0.95 or 1.05 left 2.5-18 degrees. One hand-held capture.
+- The bias at rest on a table was about +0.52 / -0.45 / +0.13 deg/s on X / Y / Z with a standard deviation of
+  about 0.05 deg/s. A 3-DoF filter that corrects pitch and roll from gravity but not yaw drifts by about
+  0.5 deg/s in yaw until a bias estimate is applied.
 
 ## Open
 

@@ -39,9 +39,9 @@ SPMI arbiter `qcom,spmi-pmic-arb` at 0xc440000 (standard mainline `spmi_bus` nod
 
 | PMIC | SPMI IDs | Role on this board |
 |---|---|---|
-| pm8150 | 0, 1 | Primary PMIC: RTC, PON (power key, resin, system reset), temp-alarm, VADC, ADC_TM thermistors (xo, imu, rf-pa), GPIOs |
-| pm8150b | 2, 3 | Charger/fuel-gauge PMIC: SMB5 charger, Type-C and PD PHY, FG-GEN4 gauge, BCL, VADC/ADC_TM (battery and three PCB thermistors), LPG and `hr_led` |
-| pm8150l | 4, 5 | ID 4: BCL, VADC/ADC_TM (four camera thermistors), GPIOs. ID 5: **fan** (LPG PWM and tach supply), **LCDB** (display bias), RGB status LED (LPG channels 0-2), WLED/AMOLED blocks (unused) |
+| pm8150 | 0, 1 | Primary PMIC: RTC, PON (power key, resin, system reset), temp-alarm, VADC, ADC_TM thermistors (xo, imu, rf-pa), GPIOs. The project DTS enables ID 0 only as the register map of the warm-reset node |
+| pm8150b | 2, 3 | Charger/fuel-gauge PMIC: SMB5 charger, Type-C and PD PHY, FG-GEN4 gauge, BCL, VADC/ADC_TM (battery and three PCB thermistors), LPG and `hr_led`. ID 2 is bound by the charger status reader (section 5); nothing else on it is enabled |
+| pm8150l | 4, 5 | ID 4: BCL, VADC/ADC_TM (four camera thermistors), GPIOs. ID 5: **fan** (LPG PWM and tach supply), **LCDB** (display bias), RGB status LED (LPG channels 0-2), WLED/AMOLED blocks (unused). The project DTS uses only the GPIOs, the LPG and LCDB |
 | pmxprairie | 8, 9 | Modem PMIC; only a PON node, no regulators used |
 | pm8009 | 10, 11 | Not present (see above) |
 
@@ -78,10 +78,14 @@ Non-RPMh supplies:
 - `display_panel_avdd`: fixed 5.5 V regulator on TLMM gpio61 (active high, 233 us ramp). Nothing in the
   downstream display driver requests it; it was left on by the bootloader.
 - LCDB (pm8150l, 0xec00): LDO 5.7-5.8 V (110 mA limit), NCP 5.7-5.8 V (260 mA), boost 4.8-6.3 V (600 mA);
-  these are the panel's `lab`/`ibb` supplies. There is no mainline driver for the Qualcomm LCDB block
-  (inferred; not re-checked against 6.18).
+  these are the panel's `lab`/`ibb` supplies. Mainline has no driver for the Qualcomm LCDB block; the series
+  adds one that only switches the block on and off and reads the voltages back
+  (`kernel/patches/0021-*`). The 5.7 V rails keep the values the boot firmware programmed.
 - Arc levels (RPMh corner numbers: 16 retention, 64 min-svs, 128 low-svs, 256 svs, 384 nom, 416 turbo) become
-  `rpmhpd` in mainline.
+  `rpmhpd` in mainline. Android's votes on CX, MX, EBI, GFX, LCX and LMX stay: at `sync_state` `rpmhpd` would
+  lower every domain nobody voted for to its lowest corner, which the remote processors and DDR cannot take.
+  `oculus,keep-unvoted-domains` (`kernel/patches/0018-*`, `0019-*`) makes it skip domains this kernel never
+  voted for. Domains it did vote, such as MMCX for the display clock controller, are synced as before.
 
 ## 3. Thermal
 
@@ -110,7 +114,10 @@ Non-RPMh supplies:
 | video/camera/cwlan/ddr/... `-step` zones | passive 100 C | GPU, CDSP and NPU limits |
 
 Downstream governors `single_step` and `low_limits_cap` are Qualcomm-only and do not exist in mainline. The
-project DTS uses `step_wise` with the same trip temperatures; see [cpufreq-thermal.md](cpufreq-thermal.md).
+project DTS uses `step_wise` with the same CPU trip temperatures; see [cpufreq-thermal.md](cpufreq-thermal.md).
+The project DTS runs the fan from one derived zone, the highest 5 s mean over all 25 tsens zones, which
+includes the Wi-Fi, video, camera, memory, DSP, NPU and always-on sensors that stand in for the downstream
+skin and battery estimates ([fan.md](fan.md)).
 
 ## 4. Fan
 
@@ -124,9 +131,16 @@ project DTS uses `step_wise` with the same trip temperatures; see [cpufreq-therm
 | Display gating | downstream the fan is held at 0 RPM whenever the panel is off (`oculus,silent-rpm` is absent from the DT) |
 | Thermal binding | Downstream the fan never goes below state 4 (4000 RPM) once any zone is registered; trips above |
 
+Project DTS (`pwm-fan`): the fan is open loop with four duty values, 84 (the downstream cold-start value),
+138, 175 and full speed 255 (`cooling-levels = <84 138 175 255>`), so it never stops. PWM is LPG channel 5 of
+pm8150l (`pwms = <&pm8150l_lpg 4 40000>`, gpio10), the tach is gpio64 (rising edge, two pulses per
+revolution) and the supply is the pm8150l BOB rail. The levels, their trips and the measured duty-to-speed
+curve are in [fan.md](fan.md). `fan-shutdown-percent = <100>` leaves the fan at full speed across a shutdown
+or kexec.
+
 Observed on the device: the stock fan runs at about 4000 RPM at idle with the display on. On mainline the
-fan is driven from the LPG PWM with tach readback and a thermal binding; at full duty it reported about
-8.7 krpm. (observed)
+fan is driven from the LPG PWM with tach readback and a thermal binding; duty 84 reads about 4200 to 4600 RPM
+and duty 255 about 8.7 krpm. (observed)
 
 ## 5. Charger, gauge and battery
 
@@ -139,7 +153,25 @@ fan is driven from the LPG PWM with tach readback and a thermal binding; at full
 | TI bq27z561 | I2C `i2c@990000`, address 0x55. See [battery-gauge.md](battery-gauge.md) |
 | Dock / external battery | Vendor DT nodes `oculus,charging_dock` and `oculus,external_battery`; purpose inferred (strap or dock accessories) |
 
-This project does not run any charging software. **The battery does not charge while Linux runs.** See
+Mainline has no driver for the SMB5 charger or the FG-GEN4 gauge, and its SMB2 charger driver uses different
+register encodings (`qcom_smbx` would program a float voltage near 4.8 V instead of 4.40 V on this PMIC), so it
+is not bound. The charger keeps running on the configuration Android left, with its own state machine and
+hardware limits, but Android armed the charger watchdog and nothing services it under Linux: when it bites,
+charging stops.
+
+`drivers/misc/quest2-charger-status.c` (`kernel/patches/0055-*`, module `quest2-charger-status`) binds SPMI
+slave 2 directly. It reads 34 status and configuration registers of the charger peripherals (the `charger_regs`
+attribute, root only), requests no interrupt and has no child device. With the DT property
+`oculus,charging-keepalive` it also keeps charging going, writing three volatile registers: the fast-charge
+current to 0.5 A once, the watchdog pet every 30 s, and the charging-enable bit off, until reboot, when the
+battery temperature leaves 10..45 C, the battery voltage exceeds 4.40 V or the gauge cannot be read. It starts
+only if the float voltage still reads 4.40 V and the watchdog configuration still reads as Android left it
+(bark 128 s, bite 8 s later, the bite disables charging), so the hardware bite remains the backstop. Without the
+property it only reads. Float voltage, input current limits, JEITA thresholds, the safety timer and every
+non-volatile register (gauge SRAM, SDAM, ship mode) are untouched.
+
+Observed: with the keepalive the headset charges on USB at about 0.3-0.55 A in the fast-charge state, the
+watchdog does not bite, and the battery temperature stays flat over several minutes. See
 [../safety.md](../safety.md).
 
 ## 6. CPU clusters
@@ -154,7 +186,8 @@ All use PSCI (`arm,psci-1.0`, method `smc`). Frequency is controlled by the hard
 (`qcom,cpufreq-hw-epss` at 0x18591000/0x18592000/0x18593000, dcvsh interrupts SPI 30/31/19). Per-step
 voltages are in the hardware lookup table, not in the DT. Idle states downstream (`qcom,lpm-levels`):
 cluster `l3-wfi` and `llcc-off` (PSCI 0xc24), CPU `wfi` and `rail-pc` (PSCI 0x4). The downstream capture used
-`lpm_levels.sleep_disabled=1`.
+`lpm_levels.sleep_disabled=1`. The project kernel's use of the CPU states is in
+[cpufreq-thermal.md](cpufreq-thermal.md).
 
 ## 7. Watchdog, reset and power key
 
@@ -168,7 +201,7 @@ cluster `l3-wfi` and `llcc-off` (PSCI 0xc24), CPU `wfi` and `rail-pc` (PSCI 0x4)
 
 ## 8. What is not known
 
-- The RPM-to-PWM curve of the fan (only cold-start PWM 84 and full duty 255 are known).
+- What the charger does after a watchdog bite and a later pet, and its input current limit after the handoff.
 - The skin-temperature model coefficients.
 - Whether bq27z561 is the primary gauge or only the external-battery gauge (the downstream `battery`
   supply is the PMIC gauge).

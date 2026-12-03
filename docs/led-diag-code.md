@@ -1,13 +1,12 @@
 # LED diagnostic code
 
-When the headset boots Linux but the USB link never comes up, nobody can reach a shell. The initramfs init
-(`rootfs/mainline-init/init.sh`, see [rootfs.md](rootfs.md)) then plays a **blink code on the front status LED**
-that reports what the kernel managed to bring up, and finally resets the device. You film the LED and decode
-the video with `tools/led_code.py` (host side, Python).
+When the headset boots Linux but the kernel brings up no USB device controller, nobody can reach a shell. The
+initramfs init (`initramfs/init.sh`, see [initramfs.md](initramfs.md)) then plays a **blink code on the front
+status LED** that reports what the kernel managed to bring up, and finally resets the device. The code is read
+from a video of the LED with `tools/led_code.py` (host side, Python).
 
-The code, its timings and the decoder were exercised in tests (fake sysfs trees, the init under qemu-user).
-The device names it reads were derived from the DT; they were not all seen on a device when this was written
-(strong). The raw names are also logged to the kernel log so you can check them.
+The device names it reads were derived from the DT; they have not all been seen on a device (strong). The raw
+names are also logged to the kernel log.
 
 ## 1. Front LED stages (always on)
 
@@ -17,35 +16,36 @@ The device names it reads were derived from the DT; they were not all seen on a 
 | red solid | init running, waiting for a USB device controller (UDC) |
 | green solid | gadget bound to a UDC, waiting for the host to configure it |
 | green heartbeat | host configured the gadget: telnet is ready |
+| white solid | telnetd and an SSH server (dropbear or sshd) both run: ready, with or without the cable |
 | red fast blink (100/100 ms) | a reset is armed; the watchdog bites about 30 s later |
 | red slow blink (1 s) | a reset is wanted but there is no watchdog device: long-press power |
+
+White is red, green and blue solid. The init looks for the two servers itself, so white ends when either stops,
+however it was stopped. A reset stage wins over white, and white over the stages beneath it. Apart from the
+blink code, the init touches the blue LED only for white: it records blue's trigger first and puts it back when
+another stage replaces white.
 
 LED writes are done by a separate background process, so a failing or stuck LED write can never delay init
 or a reset.
 
 ## 2. When the code plays
 
-The code plays only when nobody can reach the shell:
+The code plays only when the init is about to reset because nobody can reach it:
 
 | Path | When | Then |
 |---|---|---|
 | 1 | no UDC 60 s after the UDC wait started | 3 cycles of the code, then the usual reset (red fast blink, bite about 30 s later) |
-| 2 | UDC bound but the host never configured it within 120 s | same |
 | 4 | a reset is wanted but there is no `qcom_wdt` | the code alternates with a 20 s slow red blink until you long-press power |
 | 3 | dead-man timer expired (no heartbeat from the host) | **no code**; the reset is immediate |
 
-There is no code when the link comes up. If there is no red/green/blue LED, or every LED write fails, the
-code is skipped and the reset is not delayed. Whenever the player runs (paths 1, 2, 4) it also logs one
-`usbdiag:` line to the kernel log (section 5).
+A UDC that is bound but never configured by a host plays no code and causes no reset: the init logs it once and
+keeps waiting. There is no code when the link comes up. If there is no red/green/blue LED, or every LED write
+fails, the code is skipped and the reset is not delayed. Whenever the player runs (paths 1 and 4) it also logs
+one `usbdiag:` line to the kernel log (section 3.2). With the dead-man on (`oqvr_boot_deadman`, minimum 120 s) the code
+is skipped when it would not finish 60 s before the deadline. The decoder also reads F1 = 2, a value this init
+does not play.
 
-## 3. Filming
-
-The code needs a video of the LED with the camera's exposure and focus fixed. It starts about 60 s after the
-LED turns red (init start) on the "no UDC" path and 120 s after the green LED appears on the "not configured"
-path; a typical code takes about 4-4.5 minutes in total (at most 8.5). Three cycles are played so one can be
-lost; one complete cycle is enough to decode.
-
-## 4. Symbols and fields
+## 3. Symbols and fields
 
 All channels run at half brightness (255 of 511) during the code. **White** = red + green + blue.
 
@@ -68,7 +68,7 @@ A cycle: `START F1 SEP F2 SEP F3 SEP F4 SEP F5 SEP F6 SEP F7 SEP F9 SEP F8 END` 
 | F3 | blue, 2 digits | number of deferred devices (capped at 98; 99 = could not read) |
 | F4, F5, F6 | green 2 digits, red 1 digit, blue 2 digits | the first three deferred devices: device index, reason category, supplier index (`00 0 00` = none) |
 | F7 | green, 3 digits | whole seconds of uptime when the init started (capped at 999) |
-| F9 | blue, 3 digits | USB discriminators (section 4.1) |
+| F9 | blue, 3 digits | USB discriminators (section 3.1) |
 | F8 | red, 1 digit | checksum: (F1 + flag values [red 0, green 1, blue 2] + every digit of F3-F7 and F9) mod 10 |
 
 Device and supplier index (99 = not in the table, 00 = none): 01 cmd-db, 02 rpmh-rsc, 03 RPMh clocks,
@@ -80,7 +80,7 @@ names are in `tools/led_code.py` (`TABLE`).
 Reason category: 0 empty, 1 waits for a DT supplier, 2 waits for a device-link supplier (supplier index = that
 device), 3 regulator/supply, 4 clock, 5 PHY, 6 interconnect, 7 power domain, 8 Command DB/RPMh, 9 other.
 
-### 4.1 F9: USB discriminators
+### 3.1 F9: USB discriminators
 
 Read-only sources: the first `/proc/interrupts` line ending in `dwc3`, `/sys/class/udc/a600000.usb/state`,
 and the dwc3 `regdump` debugfs file (read once per boot, with a 5 s limit).
@@ -94,76 +94,57 @@ and the dwc3 `regdump` debugfs file (read once per boot, with a 5 s limit).
 | F9 | Reading |
 |---|---|
 | `x x 2` or `x x 3` | AXI bus error on dwc3 DMA; the `BUSERR=` field of the `usbdiag:` line is the failing address |
-| `0 0 0` | no event in memory, no IRQ: the event-buffer DMA stalled (the signature of a stale SMMU translation for the USB controller, see [design-decisions.md](design-decisions.md)) |
+| `0 0 0` | no event in memory, no IRQ: the event-buffer DMA stalled (the signature of a stale SMMU translation for the USB controller, see [hardware/smmu.md](hardware/smmu.md)) |
 | `0 0 1` | events counted but no IRQ delivered |
 | `1 or more, 0, x` | IRQs arrive but no reset event was understood: events landed somewhere else |
 | `1 or more, 1-2, 0` | events work; endpoint-0 data path or PHY problem |
 | `2 or more, 3, 0` | configured (you would not see a code then) |
 | any 9 | that source was unreadable; on path 1 (no UDC) `9 9 9` is normal |
 
-### 4.2 The `usbdiag:` line
+### 3.2 The `usbdiag:` line
 
 ```
-lvr-init: [122s] usbdiag: t=122 irq=<n|na> state=<s> speed=<s> GSTS=<hex> BUSERR=<hi:lo> EVADR=<hi:lo> EVSIZ=<hex> EVCNT=<hex> DCTL=<hex> DEVTEN=<hex> DSTS=<hex> f9=<F9> regdump=<ok|missing|timeout|error|busy>
+oqvr-init: [122s] usbdiag: t=122 irq=<n|na> state=<s> speed=<s> GSTS=<hex> BUSERR=<hi:lo> EVADR=<hi:lo> EVSIZ=<hex> EVCNT=<hex> DCTL=<hex> DEVTEN=<hex> DSTS=<hex> f9=<F9> regdump=<ok|missing|timeout|error|busy>
 ```
 
 `na` means unavailable. `EVSIZ` bit 31 = event interrupt masked; `DCTL` bit 31 = run/stop; `DSTS` bits [21:18] link
 state and [2:0] speed.
 
-## 5. Example
+## 4. Example
 
-A device on path 2 with everything bound and no USB events (`F9 = 0 0 0`):
+A device on path 1 whose dwc3 glue device exists without a driver, waiting on a clock (`F9 = 9 9 9`: no UDC, so
+nothing to read):
 
 ```
 WHITE 2 s                                  START
-red ..                                     F1 = 2   UDC bound, host never configured it
-G G G G G G G G G G R G                    F2       all bound; QMP PHY absent (expected)
-blue - blue -                              F3 = 00  nothing deferred
-(green - green - red - blue - blue -) x3   F4-F6 = 00 0 00
+red .                                      F1 = 1   no UDC
+G G G G G G G G B R R R                    F2       dwc3 glue has no driver; dwc3 core, QMP PHY, UDC absent
+blue - blue .                              F3 = 01  one deferred device
+green . green ..... red .... blue - blue ....... F4 = 15 4 07   dwc3 glue, waits for a clock, supplier GCC
+(green - green - red - blue - blue -) x2   F5, F6 = 00 0 00
 green - green - green .                    F7 = 001 init started at uptime 1 s
-blue - blue - blue -                       F9 = 000
-red ....                                   F8 = 4   checksum
+blue ......... blue ......... blue .........   F9 = 999
+red .......                                F8 = 7   checksum
 dark 3 s                                   END
 ```
 
-(`.` short flash, `-` long flash; each field is followed by a SEP.) Checksum: 2 + (10 x 1 + 0 + 1) + 0 + 0 + 0 +
-1 + 0 = 14, so F8 = 4. The kernel log carries the same information:
+(`.` short flash, `-` long flash; each field is followed by a SEP.) Checksum: 1 + (8 x 1 + 2 + 0 + 0 + 0) +
+(0 + 1) + (1 + 5 + 4 + 0 + 7) + 0 + 1 + 27 = 57, so F8 = 7. The kernel log carries the same information:
 
 ```
-lvr-init: [122s] ledcode v2 path=2 flags=GGGGGGGGGGRG ndef=0 d=00.0.00,00.0.00,00.0.00 up=1 usb=000 sum=4
+oqvr-init: [62s] ledcode v2 path=1 flags=GGGGGGGGBRRR ndef=1 d=15.4.07,00.0.00,00.0.00 up=1 usb=999 sum=7
 ```
 
-## 6. Decoding a video
+## 5. Decoding
 
-```
-python3 -I tools/led_code.py video CLIP.mp4 --roi X,Y,W,H [--dump frames.csv]
-```
+`tools/led_code.py` has three subcommands (the header of the file documents their options):
 
-`--roi` is a box around the LED in pixels. The tool uses ffmpeg to get the mean colour of that box for every
-frame, sets a threshold per channel halfway between its darkest and brightest value (override with
-`--thr R,G,B`), classifies each frame as dark/red/green/blue/white, and decodes every cycle that starts with
-a START. It prints each field with device names and `checksum OK` when F8 matches. If colours come out wrong
-(camera white balance), look at `--dump` and set `--thr`.
-
-Without video, write colour changes by hand (seconds, colour from then on) and run
-`tools/led_code.py decode EVENTS.txt`:
-
-```
-0.00 white
-2.00 dark
-3.50 red
-3.75 dark
-```
-
-`tools/led_code.py encode --path 1 --flags GBRRRBBBBRRR --ndef 10 --entries 07.1.03,11.0.00,14.1.03 --up 63 --usb 999`
-prints the exact timeline for any code, for comparison.
-
-## 7. Timing
-
-The code delays the reset by at most 510 s, and never later than 60 s before the dead-man deadline
-(`lvr_deadman`, default 600 s, minimum 120 s). With `lvr_deadman=120` there is no time for the code and the
-reset comes as before. Typical reset times on a USB-only boot (init at uptime 0-2 s): about uptime 351-356 s
-on the "not configured" path (bite 30 s later), about 314 s on the "no UDC" path.
+- `video` takes a recording of the LED and a pixel box around it, classifies each frame as dark, red, green,
+  blue or white, and decodes every cycle that starts with a START. It prints each field with device names and
+  `checksum OK` when F8 matches. Camera white balance can shift the colours; the per-channel thresholds can be
+  overridden.
+- `decode` takes a list of colour changes (seconds, colour from then on) instead of a video.
+- `encode` prints the exact timeline for a given set of fields, for comparison.
 
 The init reads only read-only sources: platform device `driver` links, `/sys/class/udc`, `/proc/interrupts`,
 and the `devices_deferred` and dwc3 `regdump` files on a read-only debugfs mount. It never reads
