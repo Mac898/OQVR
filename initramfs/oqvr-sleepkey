@@ -1,0 +1,208 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# oqvr-sleepkey: the power key's soft sleep, kept running: oqvr-sleepd with the oqvr-sleep hook, restarted if it ends.
+#
+#   oqvr-sleepkey start [ARGS...]    start the supervisor in the background (its own session); ARGS go to oqvr-sleepd
+#                                  (e.g. --observe, --seconds N). Refused while one runs. The init runs
+#                                  `oqvr-sleepkey start` when the headset runs on its own and the command line has
+#                                  oqvr_sleep_mode=1; a shell or the host tools may run it on any boot.
+#   oqvr-sleepkey stop               stop the supervisor and the daemon (SIGTERM; a sleeping headset is woken by the
+#                                  daemon before it exits)
+#   oqvr-sleepkey status             one line: the supervisor, the daemon, the switches, the daemon's state
+#   oqvr-sleepkey probe [SECONDS]    reads only, for measuring what draws power: over SECONDS (default 30, 5..300)
+#                                  the gauge's mean current, the interrupts that fired most, each CPU's idle-state
+#                                  entries, the clusters' and devfreq devices' frequencies, the display, Wi-Fi and
+#                                  fan state. Writes nothing but its output
+#   oqvr-sleepkey run [ARGS...]      the supervisor itself (what start runs)
+#
+# What the daemon and the hook do: oqvr-sleepd.c and oqvr-sleep (a short press sleeps and wakes; a 3-6 s hold returns to
+# Android; no window past 6 s). This program adds no device write of its own: it starts processes and reads files.
+# The hook's switches pass through from the environment (OQVR_SLEEP_BLANK, _CPUIDLE, _CUE, _LED, _FASTCHECK, _CURSOR,
+# _CPUFREQ, _FAN: oqvr-sleep's header); the daemon's defaults are the release ones (the init's return request
+# /tmp/oqvr/boot-return, the window 3-6 s).
+# Restarts: after a daemon exit the supervisor waits RESTART_WAIT s and starts it again; after RESTART_MAX exits
+# in a row that each came within QUICK s of their start it gives up (logged, and in pmsg): a daemon that cannot
+# open the power key would otherwise spin. While asleep the hook's guard wakes the headset when the daemon ends.
+# Logs: /tmp/oqvr/log/sleepkey.log (this program and the daemon; bounded, one older file kept), the hook's own
+# /tmp/oqvr/sleep/log; start, stop and give-up lines also go to pmsg.
+#
+# Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) every path is under it; the daemon is
+# $OQVR_SLEEP_KEY_DAEMON if set.
+set -u
+RESTART_WAIT=5
+RESTART_MAX=5
+QUICK=10
+LOG_MAX=262144
+
+R=
+if [ -n "${OQVR_TEST_ROOT:-}" ]; then
+	case $OQVR_TEST_ROOT in /?*) ;; *) echo "oqvr-sleepkey: bad OQVR_TEST_ROOT" >&2; exit 2 ;; esac
+	[ -f "$OQVR_TEST_ROOT/OQVR_TEST_ROOT" ] || { echo "oqvr-sleepkey: OQVR_TEST_ROOT has no marker file" >&2; exit 2; }
+	R=$OQVR_TEST_ROOT
+	RESTART_WAIT=${OQVR_SLEEP_KEY_RESTART_WAIT:-$RESTART_WAIT}
+	QUICK=${OQVR_SLEEP_KEY_QUICK:-$QUICK}
+fi
+BIN=$(cd "$(dirname "$0")" && pwd)
+DAEMON=$BIN/oqvr-sleepd
+HOOK=$BIN/oqvr-sleep
+[ -n "$R" ] && DAEMON=${OQVR_SLEEP_KEY_DAEMON:-$DAEMON}
+D=$R/tmp/oqvr/sleep
+LOGDIR=$R/tmp/oqvr/log
+LOG=$LOGDIR/sleepkey.log
+PIDF=$D/key.pid
+STOPF=$D/key.stop
+mkdir -p "$D" "$LOGDIR" 2>/dev/null
+
+up() { UPF=; read -r UPF _ 2>/dev/null < "$R/proc/uptime"; }
+note() {
+	up
+	echo "oqvr-sleepkey: [${UPF:-?}] $*"
+}
+# pnote TEXT: note, plus one pmsg record (the init's "oqvr <uptime> <text>" form).
+pnote() {
+	note "$*"
+	p=$R/dev/pmsg0
+	if [ -c "$p" ] || { [ -n "$R" ] && [ -f "$p" ]; }; then
+		echo "oqvr ${UPF%%.*} sleepkey: $(printf '%s' "$*" | tr -c ' -~' '?')" >> "$p" 2>/dev/null
+	fi
+}
+rotate() {
+	s=$(wc -c < "$LOG" 2>/dev/null)
+	[ -n "$s" ] && [ "$s" -gt "$LOG_MAX" ] && mv -f "$LOG" "$LOG.1"
+	return 0
+}
+# 0 if pid $1 is alive and not a zombie.
+alive() {
+	[ -n "$1" ] && kill -0 "$1" 2>/dev/null || return 1
+	st=
+	read -r st < "$R/proc/$1/stat" 2>/dev/null || return 0
+	case ${st##*) } in Z* | X*) return 1 ;; esac
+	return 0
+}
+sup_pid() { SP=; read -r SP _ 2>/dev/null < "$PIDF"; alive "$SP"; }
+
+run() {
+	echo "$$" > "$PIDF"
+	rm -f "$STOPF"
+	DPID=
+	trap 'touch "$STOPF"; [ -n "$DPID" ] && kill -TERM "$DPID" 2>/dev/null' TERM INT HUP
+	quick=0
+	pnote "supervisor $$ up: $DAEMON $* (led=${OQVR_SLEEP_LED:-1} blank=${OQVR_SLEEP_BLANK:-1} cpuidle=${OQVR_SLEEP_CPUIDLE:-1} cue=${OQVR_SLEEP_CUE:-1} fan=${OQVR_SLEEP_FAN:-1} dpms=${OQVR_SLEEP_DPMS:-1})"
+	while :; do
+		[ -e "$STOPF" ] && break
+		up
+		t0=${UPF%%.*}
+		rotate
+		"$DAEMON" --hook "$HOOK" --state-dir "$D" "$@" >> "$LOG" 2>&1 < /dev/null &
+		DPID=$!
+		note "oqvr-sleepd $DPID started"
+		# wait returns early on a trapped signal: wait again until the daemon has really ended.
+		wait "$DPID"
+		rc=$?
+		while alive "$DPID"; do wait "$DPID"; rc=$?; done
+		DPID=
+		[ -e "$STOPF" ] && { note "oqvr-sleepd ended (rc $rc) on stop"; break; }
+		up
+		if [ $((${UPF%%.*} - t0)) -lt "$QUICK" ]; then quick=$((quick + 1)); else quick=1; fi
+		if [ "$quick" -ge "$RESTART_MAX" ]; then
+			pnote "oqvr-sleepd ended $quick times within ${QUICK}s of its start (last rc $rc): giving up; the power key's sleep and 3-6 s return are off until oqvr-sleepkey start"
+			break
+		fi
+		note "oqvr-sleepd ended (rc $rc); starting it again in ${RESTART_WAIT}s"
+		sleep "$RESTART_WAIT"
+	done
+	rm -f "$PIDF" "$STOPF"
+	pnote "supervisor $$ ends"
+	exit 0
+}
+
+probe() {
+	n=${1:-30}
+	case $n in '' | *[!0-9]*) echo "oqvr-sleepkey: probe SECONDS must be 5..300" >&2; exit 2 ;; esac
+	{ [ "$n" -ge 5 ] && [ "$n" -le 300 ]; } || { echo "oqvr-sleepkey: probe SECONDS must be 5..300" >&2; exit 2; }
+	S=$R/sys
+	bat=
+	for b in "$S"/class/power_supply/bq27z561-0 "$S"/class/power_supply/battery; do [ -e "$b/current_now" ] && bat=$b && break; done
+	idle_snap() { for c in "$S"/devices/system/cpu/cpu[0-7]; do for st in "$c"/cpuidle/state*; do [ -e "$st/usage" ] && echo "${c##*/}.${st##*/} $(cat "$st/usage" 2>/dev/null)"; done; done; }
+	irq_snap() { awk 'NR > 1 { s = 0; for (i = 2; i <= NF && $i ~ /^[0-9]+$/; i++) s += $i; n = $1; sub(/:$/, "", n); d = ""; for (j = i; j <= NF; j++) d = d " " $j; print n, s, d }' "$R/proc/interrupts" 2>/dev/null; }
+	idle_snap > "$D/probe.idle0"
+	irq_snap > "$D/probe.irq0"
+	s=0
+	k=0
+	i=0
+	while [ "$i" -lt "$n" ]; do
+		v=
+		[ -n "$bat" ] && read -r v 2>/dev/null < "$bat/current_now"
+		case $v in -* | [0-9]*) s=$((s + v)); k=$((k + 1)) ;; esac
+		sleep 1
+		i=$((i + 1))
+	done
+	idle_snap > "$D/probe.idle1"
+	irq_snap > "$D/probe.irq1"
+	if [ "$k" -gt 0 ]; then echo "PROBE_I_AVG_UA=$((s / k)) samples=$k of ${n}s ($(cat "$bat/status" 2>/dev/null))"; else echo "PROBE_I_AVG_UA=unreadable"; fi
+	echo "PROBE_IRQ top 12 over ${n}s (name count description):"
+	awk 'NR == FNR { a[$1] = $2; next } { d = $2 - a[$1]; if (d > 0) { $2 = d; print } }' "$D/probe.irq0" "$D/probe.irq1" |
+		sort -k2,2nr | head -n 12 | sed 's/^/  /'
+	echo "PROBE_IDLE entries over ${n}s:"
+	awk 'NR == FNR { a[$1] = $2; next } { printf " %s=%d", $1, $2 - a[$1] } END { print "" }' "$D/probe.idle0" "$D/probe.idle1"
+	f=
+	for p in "$S"/devices/system/cpu/cpufreq/policy*; do [ -e "$p/scaling_cur_freq" ] && f="$f ${p##*/}=$(cat "$p/scaling_cur_freq" 2>/dev/null)/$(cat "$p/scaling_max_freq" 2>/dev/null)"; done
+	echo "PROBE_CPUFREQ cur/max:${f:- none}"
+	f=
+	for p in "$S"/class/devfreq/*; do [ -e "$p/cur_freq" ] && f="$f ${p##*/}=$(cat "$p/cur_freq" 2>/dev/null)"; done
+	echo "PROBE_DEVFREQ:${f:- none}"
+	echo "PROBE_DISPLAY backlight=$(cat "$S"/class/backlight/*/brightness 2>/dev/null | head -n 1) cursor_blink=$(cat "$S/class/graphics/fbcon/cursor_blink" 2>/dev/null)"
+	echo "PROBE_WIFI wlan0=$(cat "$S/class/net/wlan0/operstate" 2>/dev/null || echo none)"
+	f=
+	for h in "$S"/class/hwmon/hwmon*; do [ "$(cat "$h/name" 2>/dev/null)" = pwmfan ] && f="pwm=$(cat "$h/pwm1" 2>/dev/null) rpm=$(cat "$h/fan1_input" 2>/dev/null)"; done
+	echo "PROBE_FAN ${f:-none}"
+	rm -f "$D"/probe.idle0 "$D"/probe.idle1 "$D"/probe.irq0 "$D"/probe.irq1
+}
+
+case ${1:-} in
+start)
+	shift
+	if sup_pid; then echo "oqvr-sleepkey: already running (supervisor $SP)"; exit 1; fi
+	if [ ! -x "$DAEMON" ]; then
+		pnote "no oqvr-sleepd at $DAEMON: the power key's sleep is not started"
+		exit 1
+	fi
+	# A sleep-colour request left by a hook that never woke (no mark): drop it, so the LED shows the real state.
+	[ -e "$D/asleep" ] || rm -f "$R/tmp/oqvr/led-sleep"
+	setsid "$0" run "$@" >> "$LOG" 2>&1 < /dev/null &
+	n=0
+	while [ "$n" -lt 20 ] && ! sup_pid; do sleep 0.1; n=$((n + 1)); done
+	if sup_pid; then echo "OQVR_SLEEP_KEY_STARTED supervisor=$SP"; exit 0; fi
+	echo "OQVR_SLEEP_KEY_FAILED (see $LOG)"
+	exit 1
+	;;
+stop)
+	if ! sup_pid; then echo "oqvr-sleepkey: not running"; exit 0; fi
+	touch "$STOPF"
+	kill -TERM "$SP" 2>/dev/null
+	n=0
+	while [ "$n" -lt 400 ] && alive "$SP"; do sleep 0.1; n=$((n + 1)); done
+	if alive "$SP"; then echo "OQVR_SLEEP_KEY_STOP_PENDING supervisor=$SP"; exit 1; fi
+	echo "OQVR_SLEEP_KEY_STOPPED"
+	exit 0
+	;;
+status)
+	st=
+	read -r st 2>/dev/null < "$D/state"
+	if sup_pid; then s="running supervisor=$SP"; else s="not running"; fi
+	echo "OQVR_SLEEP_KEY $s daemon=$([ -x "$DAEMON" ] && echo present || echo absent) state=${st:-none} mark=$([ -e "$D/asleep" ] && echo asleep || echo awake)"
+	exit 0
+	;;
+probe)
+	probe "${2:-30}"
+	exit 0
+	;;
+run)
+	shift
+	run "$@"
+	;;
+*)
+	echo "usage: oqvr-sleepkey start [ARGS...]|stop|status|probe [SECONDS]" >&2
+	exit 2
+	;;
+esac

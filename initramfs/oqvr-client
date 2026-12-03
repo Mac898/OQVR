@@ -1,0 +1,202 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# oqvr-client: start and stop the headset's streaming client under supervision.
+#
+#   oqvr-client start [COMMAND...]   start COMMAND (run with sh -c) and supervise it; without
+#                                  COMMAND the last one given. Refused while a supervised client still runs.
+#   oqvr-client stop [REASON]        one SIGTERM to the client, never SIGKILL. The supervised client if there is
+#                                  one, otherwise every display client found by name (below). Returns at once.
+#   oqvr-client status               one line: running PID, stopped REASON, exited RC or none
+#   oqvr-client alive                exit 0 if a client runs (supervised or found by name), else 1
+#
+# A client that ends, for whatever reason, is never started again by this program: only the next `start` (the
+# user's power-key press through oqvr-sleep, or a shell) starts it. The monitor in the init uses `stop` when a rule
+# asks for the load to go away and `alive` to wait (bounded) for it.
+# Display clients by name (a process this program did not start, e.g. one started from a shell): comm
+# wivrn-client, oqvr-xrtest, oqvr-gpu, deqp-vk, or ld-linux-aarch6 (a client run through its bundle's
+# loader). Each pid gets at most one signal from `stop`.
+#
+# Files (under /tmp/oqvr/client): cmd (the start command), state, pid (the client), sup (the supervisor), stop (a
+# pending stop request with its reason), signalled (pids already sent SIGTERM). The client's output goes to
+# /tmp/oqvr/log/client.log, bounded to CLIENT_LOG_MAX bytes (one older file kept).
+#
+# Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) every path is under it, and signals
+# to processes this program did not start are recorded in signalled, not sent.
+set -u
+CLIENT_LOG_MAX=1048576
+NAMES="wivrn-client oqvr-xrtest oqvr-gpu deqp-vk ld-linux-aarch6"
+
+R=
+if [ -n "${OQVR_TEST_ROOT:-}" ]; then
+	case $OQVR_TEST_ROOT in /?*) ;; *) echo "oqvr-client: bad OQVR_TEST_ROOT" >&2; exit 2 ;; esac
+	[ -f "$OQVR_TEST_ROOT/OQVR_TEST_ROOT" ] || { echo "oqvr-client: OQVR_TEST_ROOT has no marker file" >&2; exit 2; }
+	R=$OQVR_TEST_ROOT
+fi
+D=$R/tmp/oqvr/client
+LOGDIR=$R/tmp/oqvr/log
+mkdir -p "$D" "$LOGDIR" 2>/dev/null
+
+up() { UPF=; read -r UPF _ 2>/dev/null < "$R/proc/uptime"; }
+note() {
+	up
+	echo "oqvr-client: [${UPF:-?}] $*" >> "$LOGDIR/client-events" 2>/dev/null
+	# The kernel log (and so the pstore console) gets the same line, on the device only.
+	[ -z "$R" ] && [ -w /dev/kmsg ] && echo "oqvr-client: $*" > /dev/kmsg 2>/dev/null
+	return 0
+}
+
+# 0 if pid $1 is alive and not a zombie, in the process table $2 (default: the test root's).
+alive_pid() {
+	case $1 in ''|*[!0-9]*) return 1 ;; esac
+	ap=
+	read -r ap 2>/dev/null < "${2-$R/proc}/$1/stat" || return 1
+	ap=${ap##*) }
+	case $ap in Z*|X*) return 1 ;; esac
+	return 0
+}
+# The same for a process this program started (always the real process table).
+alive_own() { alive_pid "$1" /proc; }
+
+# BYNAME = pids (> 1) of display clients found by comm name, not the supervised one.
+by_name() {
+	BYNAME=
+	sp=
+	read -r sp 2>/dev/null < "$D/pid"
+	for f in "$R"/proc/[0-9]*/stat; do
+		l=
+		read -r l 2>/dev/null < "$f" || continue
+		p=${l%% *}
+		[ "$p" -gt 1 ] 2>/dev/null || continue
+		[ "$p" = "$sp" ] && continue
+		c=${l#*(}
+		c=${c%%)*}
+		for n in $NAMES; do
+			if [ "$c" = "$n" ]; then
+				alive_pid "$p" && BYNAME="$BYNAME $p"
+				break
+			fi
+		done
+	done
+	BYNAME=${BYNAME# }
+}
+
+sup_alive() { s=; read -r s 2>/dev/null < "$D/sup"; alive_own "$s"; }
+
+# term PID OWN: one SIGTERM, recorded; OWN=1 for the supervised client (always sent, also in test mode).
+term() {
+	grep -qx "$1" "$D/signalled" 2>/dev/null && return 0
+	echo "$1" >> "$D/signalled"
+	if [ "$2" = 1 ]; then
+		kill -TERM "$1" 2>/dev/null
+	elif [ -z "$R" ]; then
+		kill -TERM "$1" 2>/dev/null
+	fi
+	return 0
+}
+
+supervise() {
+	trap '' HUP INT
+	trap 'echo "oqvr-client: TERM" > "$D/stop"' TERM
+	rm -f "$D/stop" "$D/signalled"
+	# The client is this shell's child (exec: the pid is the client's own); the signal goes to that pid.
+	sh -c "exec $CMD" >> "$LOGDIR/client.log" 2>&1 < /dev/null &
+	cpid=$!
+	echo "$cpid" > "$D/pid"
+	echo "running $cpid" > "$D/state"
+	note "started pid $cpid: $CMD"
+	sent=
+	why=
+	while :; do
+		if [ -z "$sent" ] && [ -e "$D/stop" ]; then
+			why=
+			read -r why 2>/dev/null < "$D/stop"
+			term "$cpid" 1
+			sent=1
+			note "SIGTERM to pid $cpid (${why:-no reason})"
+		fi
+		alive_own "$cpid" || break
+		sz=$(wc -c < "$LOGDIR/client.log" 2>/dev/null)
+		if [ "${sz:-0}" -gt "$CLIENT_LOG_MAX" ] 2>/dev/null; then
+			cp -f "$LOGDIR/client.log" "$LOGDIR/client.log.1" 2>/dev/null
+			: > "$LOGDIR/client.log"
+		fi
+		sleep 1
+	done
+	wait "$cpid" 2>/dev/null
+	rc=$?
+	if [ -n "$sent" ]; then
+		echo "stopped ${why:-no reason} (rc $rc)" > "$D/state"
+		note "pid $cpid ended after the stop request (rc $rc); not restarted"
+	else
+		echo "exited $rc" > "$D/state"
+		note "pid $cpid exited by itself (rc $rc); not restarted"
+	fi
+	rm -f "$D/pid" "$D/stop" "$D/sup"
+}
+
+case ${1:-} in
+__supervise)
+	read -r CMD 2>/dev/null < "$D/cmd"
+	supervise
+	exit 0
+	;;
+start)
+	shift
+	[ "${1:-}" = -- ] && shift
+	if sup_alive; then
+		echo "oqvr-client: a supervised client runs already ($(cat "$D/state" 2>/dev/null))" >&2
+		exit 1
+	fi
+	if [ $# -gt 0 ]; then
+		CMD=$*
+		echo "$CMD" > "$D/cmd"
+	else
+		CMD=
+		read -r CMD 2>/dev/null < "$D/cmd"
+		[ -n "$CMD" ] || { echo "oqvr-client: no command given and none saved" >&2; exit 1; }
+	fi
+	# The supervisor is its own process (a new sh), so it keeps none of the caller's descriptors open.
+	sh "$0" __supervise < /dev/null > /dev/null 2>&1 &
+	echo "$!" > "$D/sup"
+	exit 0
+	;;
+stop)
+	shift
+	why=${*:-no reason given}
+	if sup_alive; then
+		echo "$why" > "$D/stop"
+		note "stop requested: $why"
+	fi
+	by_name
+	for p in $BYNAME; do
+		if ! grep -qx "$p" "$D/signalled" 2>/dev/null; then
+			note "SIGTERM to display client pid $p (not supervised): $why"
+			term "$p" 0
+		fi
+	done
+	exit 0
+	;;
+status)
+	st=
+	read -r st 2>/dev/null < "$D/state"
+	if sup_alive; then echo "${st:-starting}"; else
+		case $st in running*) st="none (supervisor gone)" ;; esac
+		echo "${st:-none}"
+	fi
+	by_name
+	[ -n "$BYNAME" ] && echo "unsupervised: $BYNAME"
+	exit 0
+	;;
+alive)
+	sp=
+	read -r sp 2>/dev/null < "$D/pid"
+	sup_alive && alive_own "$sp" && exit 0
+	by_name
+	[ -n "$BYNAME" ] && exit 0
+	exit 1
+	;;
+*)
+	echo "usage: oqvr-client start [COMMAND...] | stop [REASON] | status | alive" >&2
+	exit 2
+	;;
+esac

@@ -11,6 +11,11 @@ KX_VER=2.0.32
 KX_URL=https://cdn.kernel.org/pub/linux/utils/kernel/kexec/kexec-tools-$KX_VER.tar.xz
 KX_SHA256=8f81422a5fd2362cf6cb001b511e535565ed0f32c2f4451fb5eb68fed6710a5d
 JOBS=${BUILD_JOBS:-4}
+# Reproducible output: no build timestamp in the BusyBox banner (KCONFIG_NOTIMESTAMP) and a fixed
+# SOURCE_DATE_EPOCH for anything else that would embed the build time. With the same base image
+# (pinned by digest in build-static-tools.sh) and the same apk toolchain versions (listed in
+# build-info.txt), two builds give the same bytes.
+export KCONFIG_NOTIMESTAMP=1 SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-1700000000} TZ=UTC LC_ALL=C
 SRC=/build
 OUT=/out
 
@@ -63,6 +68,7 @@ cp build/sbin/kexec "$OUT/kexec"
 	echo "built $(date -u +%Y-%m-%dT%H:%M:%SZ) in $(. /etc/os-release; echo "$PRETTY_NAME") $(uname -m)"
 	echo "busybox $BB_VER source sha256 $BB_SHA256"
 	echo "kexec-tools $KX_VER source sha256 $KX_SHA256"
+	echo "toolchain: $(apk info -v 2>/dev/null | grep -E '^(gcc|binutils|musl-dev|linux-headers|make)-[0-9]' | sort | tr '\n' ' ')"
 	( cd "$OUT" && sha256sum busybox kexec )
 	file_out=$(readelf -h "$OUT/busybox" | grep -E 'Machine|Type' | tr -s ' ' | tr '\n' ';')
 	echo "busybox ELF: $file_out"

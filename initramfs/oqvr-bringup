@@ -1,0 +1,495 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# oqvr-bringup: bring the headset up without a host, from a generated plan.
+#
+#   oqvr-bringup auto       the whole bring-up (the init starts it when no host drives the boot): the modules, the
+#                         root image from the userdata handoff, Wi-Fi and SSH if the user gave a credential, and
+#                         the client if asked for
+#   oqvr-bringup modules    the module groups only (display, ufs, cameras, decoder, audio, gpu) from the boot set
+#                         and /lib/modules/<release>: a host-driven boot runs this to test the same loads
+#   oqvr-bringup status     one line per stage of this boot
+#
+# The plan (/etc/oqvr/bringup.plan, generated, never edited by hand) lists every module in load order with its
+# file, sha256 pin, parameters and preconditions, exactly as the host tools load them one by one; for each module
+# this program does what the host's module-load command does: the release check, the file's sha256 against its
+# pin, the `loaded:` preconditions, nothing if it is already loaded, then one insmod with the listed parameters.
+# A `bound:` precondition is waited for (BOUND_WAIT s) instead of failing at once. A failed load is never retried:
+# it fails its group, the group's later modules and the groups that need it are skipped, the rest go on.
+#
+# Stages, in order (each ends in one line `stage NAME ok|FAIL|SKIP DETAIL t=<uptime>s` in the kernel log, so on
+# the console and in the pstore console, in /tmp/oqvr/log/stages and in pmsg; the init writes its own the same way):
+#   display  the display modules from the initramfs's boot set. Check: after the LCDB regulator loads, its probe
+#            snapshot shows the module off and ready, else the panel is not loaded (the panel's supplies are only
+#            switched from a known state).
+#   ufs      the UFS modules from the boot set. Check: every disk and partition reads ro=1, else the headset
+#            returns to Android (the storage must never be writable).
+#   root     (auto) the release image: the userdata handoff's read-only decrypted APK (qkx-apk0), the image entry
+#            named in the handoff manifest attached read-only, its sha256 against the manifest (and the plan's pin
+#            if it has one), then a read-only mount at /stage2. Check: the sha256 (the modules and firmware the
+#            kernel reads from the image are exactly the release's). The module tree /lib/modules/<release> is
+#            the image's. Then the user's defaults: a file of USER_DEFAULTS missing from /etc/oqvr/user is copied
+#            there from the image's opt/oqvr/user-default/ (the client choice and the optics file; a Wi-Fi credential
+#            or an SSH key never has a default).
+#   rootpw   (auto) the root password: /etc/oqvr/user/root_hash, a SHA-512 crypt hash the user's app made, becomes
+#            root's entry in this RAM root's /etc/shadow, which the SSH server and the USB console's login read.
+#            No file: SKIP; anything but such a hash: FAIL. Either way root stays locked (the archive's `*`).
+#   cameras, wifi, decoder, audio, gpu   the rest of the plan, in that order. The wifi group loads only when
+#            /etc/oqvr/user holds a Wi-Fi credential (else `stage wifi SKIP no credential`: no radio powered for
+#            nothing). Wi-Fi check: the wlan0 filter is live as built (`oqvr-ssh filter`) before any Wi-Fi module
+#            loads (the root telnet shell must never be reachable over Wi-Fi; telnet also binds the USB address
+#            only).
+#   net, ssh (auto, in the background while the decoder, audio and gpu groups load) the association with the
+#            credential in /etc/oqvr/user (the user's own configuration in RAM, to come from the launcher's APK; empty
+#            until then: these stages SKIP), moved to RAM in the chroot and deleted once wpa_supplicant has read
+#            it, a DHCP lease, then dropbear on the wlan0 address (`oqvr-ssh up`).
+#   ctrlcal  (auto, in the background after the cameras group) the controllers' calibration into RAM
+#            (oqvr-ctrlcal read: the image's oqvr-pulsar, read-only calibration reads, bounded, at most once unless no
+#            controller was awake), for the controllers' 6DoF tracker. No controller reporting: SKIP (a client asking
+#            for controller 6DoF reads again). It never stops anything else.
+#   client   (auto, in the background beside net) only if /etc/oqvr/user/client says `lobby`: the image's lobby
+#            program (opt/oqvr/lobby, the WiVRn lobby) through oqvr-client once the display, the GPU and the root image
+#            are up and the ctrlcal stage has ended (at most CTRLCAL_WAIT s: the two never share the MCU device); it
+#            does not wait for the network (the lobby runs without one). Nothing else starts by itself.
+# Only the two checks marked above can stop anything beyond their own group, and the UFS one is the return to
+# Android. Nothing here holds the init: the shell on USB, the monitor, the watchdog petter and the way back to
+# Android (the return request, the power key's long press) run on their own whatever stage this is in.
+# Every line that changes the device's state is marked `# writes:` for the review.
+#
+# Never logged: the Wi-Fi credential or its contents, keys. Test mode: with OQVR_TEST_ROOT (a directory holding
+# the file OQVR_TEST_ROOT) every path is under it.
+set -u
+BOUND_WAIT=10
+UFS_WAIT=30
+HANDOFF_WAIT=660
+ASSOC_WAIT=30
+CTRLCAL_WAIT=60
+ENTRY=assets/qkx/rootfs.sqfs
+# The user's files that may come from the image's defaults when /etc/oqvr/user lacks them (never a credential or a key).
+USER_DEFAULTS="client optics.json"
+S2_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+R=
+if [ -n "${OQVR_TEST_ROOT:-}" ]; then
+	case $OQVR_TEST_ROOT in /?*) ;; *) echo "oqvr-bringup: bad OQVR_TEST_ROOT" >&2; exit 2 ;; esac
+	[ -f "$OQVR_TEST_ROOT/OQVR_TEST_ROOT" ] || { echo "oqvr-bringup: OQVR_TEST_ROOT has no marker file" >&2; exit 2; }
+	R=$OQVR_TEST_ROOT
+	UFS_WAIT=${OQVR_TEST_UFS_WAIT:-$UFS_WAIT}
+fi
+PLAN=$R/etc/oqvr/bringup.plan
+BOOT=$R/lib/oqvr-boot
+USERCFG=$R/etc/oqvr/user
+S2=$R/stage2
+ST=$R/tmp/oqvr/boot-bringup
+LOGDIR=$R/tmp/oqvr/log
+
+# --- output ---------------------------------------------------------------------------------------------------
+kmsg() {
+	if [ -z "$R" ]; then echo "oqvr-bringup: $*" > /dev/kmsg 2>/dev/null; else echo "oqvr-bringup: $*" >> "$R/console.log"; fi
+}
+uptime_f() { UPF=; read -r UPF _ 2>/dev/null < "$R/proc/uptime"; }
+# stage NAME STATUS [DETAIL]: the line, its copies, and the status file the later stages read.
+stage() {
+	uptime_f
+	l="stage $1 $2${3:+ $3} t=${UPF:-?}s"
+	l=$(printf '%s' "$l" | tr -c ' -~' '?')
+	kmsg "$l"
+	echo "$l"
+	echo "$l" >> "$LOGDIR/stages" 2>/dev/null
+	p=$R/dev/pmsg0
+	if [ -c "$p" ] || { [ -n "$R" ] && [ -f "$p" ]; }; then
+		echo "oqvr ${UPF%%.*} $l" >> "$p" 2>/dev/null
+	fi
+	echo "$2${3:+ $3}" > "$ST/$1.status"
+}
+status_of() { s=; read -r s _ 2>/dev/null < "$ST/$1.status"; echo "${s:-none}"; }
+
+# --- the plan ---------------------------------------------------------------------------------------------------
+REL=
+plan_load() {
+	[ -r "$PLAN" ] || { kmsg "no plan at $PLAN"; return 1; }
+	REL=$(awk '$1 == "release" { print $2; exit }' "$PLAN")
+	run=
+	read -r run 2>/dev/null < "$R/proc/sys/kernel/osrelease"
+	if [ -z "$REL" ] || [ "$run" != "$REL" ]; then
+		kmsg "plan release ${REL:-none} is not the running kernel ${run:-?}: nothing loaded"
+		return 1
+	fi
+}
+pin() { awk -v k="$1" '$1 == "pin" && $2 == k { print $3; exit }' "$PLAN"; }
+
+# 0 once platform device $1 has a driver, waiting up to BOUND_WAIT s.
+bound() {
+	bn=0
+	while [ ! -e "$R/sys/bus/platform/devices/$1/driver" ]; do
+		[ "$bn" -ge $((BOUND_WAIT * 5)) ] && return 1
+		sleep 0.2
+		bn=$((bn + 1))
+	done
+	return 0
+}
+is_loaded() { grep -q "^$1 " "$R/proc/modules" 2>/dev/null; }
+
+# modload GROUP LABEL PATH TOKENS...: the host's module-load checks, then one insmod. 0 = loaded or already
+# loaded; 1 = not loaded (MOD_WHY says why).
+modload() {
+	g=$1 label=$2 path=$3
+	shift 3
+	name=${path##*/}
+	name=$(echo "${name%.ko}" | tr - _)
+	f=$BOOT/$path
+	[ -f "$f" ] || f=$R/lib/modules/$REL/$path
+	[ -f "$f" ] || { MOD_WHY="MOD_NO_KO $path"; return 1; }
+	sha=
+	params=
+	for w in "$@"; do
+		case $w in
+		sha256:*) sha=${w#sha256:} ;;
+		loaded:*|bound:*) ;;
+		*=*) params="$params $w" ;;
+		esac
+	done
+	sha256sum "$f" 2>/dev/null | grep -q "^$sha " || { MOD_WHY="MOD_SHA_BAD $path"; return 1; }
+	for w in "$@"; do
+		case $w in
+		loaded:*) is_loaded "${w#loaded:}" || { MOD_WHY="MOD_NEED_MISSING $w"; return 1; } ;;
+		bound:*) bound "${w#bound:}" || { MOD_WHY="MOD_NEED_MISSING $w (after ${BOUND_WAIT}s)"; return 1; } ;;
+		esac
+	done
+	if is_loaded "$name"; then
+		echo "MOD $g $label already"
+		return 0
+	fi
+	# writes: one module load, the plan's file (sha256 checked above) with the plan's parameters only
+	insmod "$f"$params 2>> "$ST/insmod.err"
+	r=$?
+	echo "MOD $g $label rc=$r"
+	[ "$r" = 0 ] && return 0
+	MOD_WHY="MOD_INSMOD $name rc=$r"
+	return 1
+}
+
+# The LCDB regulator's probe snapshot, from every kernel log line that names the LCDB device since boot (not a
+# window of the newest lines: later lines of other drivers cannot push it out): one snapshot, MODULE_EN 0x46 = 00,
+# MODULE_RDY 0x45 bit 7 set, no refusal line (the lcdbr class of /etc/klog-patterns: already enabled, not ready,
+# ...), no supply fault line (lcdbf) and no probe failure. Fail-safe: anything else means no panel load.
+LCDB_DEV=lcdb@ec00
+gate_lcdb() {
+	t=$(dmesg 2>/dev/null | grep -F "$LCDB_DEV")
+	[ "$(echo "$t" | grep -c 'registers at probe: ')" = 1 ] || { GATE_WHY="LCDB probe snapshot missing or repeated"; return 1; }
+	pr=$(sed -n 's/^lcdbr cs //p' "$R/etc/klog-patterns" 2>/dev/null)
+	pf=$(sed -n 's/^lcdbf cs //p' "$R/etc/klog-patterns" 2>/dev/null)
+	[ -n "$pr" ] && [ -n "$pf" ] || { GATE_WHY="no /etc/klog-patterns (lcdbr, lcdbf)"; return 1; }
+	if echo "$t" | grep -qE "$pr|$pf|probe failed|probe of [^ ]+ failed"; then
+		GATE_WHY="LCDB probe line: refused, faulted or failed"
+		return 1
+	fi
+	s=" $(echo "$t" | sed -n 's/.*registers at probe: //p') "
+	case $s in *" 46=00 "*) ;; *) GATE_WHY="LCDB MODULE_EN 0x46 not 00 at probe"; return 1 ;; esac
+	r45=${s##* 45=}
+	r45=${r45%% *}
+	case $r45 in [89a-f][0-9a-f]) return 0 ;; esac
+	GATE_WHY="LCDB MODULE_RDY 0x45 bit 7 clear at probe"
+	return 1
+}
+
+# Every UFS disk and partition reads ro=1 (sda waited for up to UFS_WAIT s). UFS_RW=1 if one reads writable.
+check_ufs_ro() {
+	UFS_RW=
+	un=0
+	while [ ! -e "$R/sys/block/sda" ]; do
+		[ "$un" -ge "$UFS_WAIT" ] && { GATE_WHY="no sda after ${UFS_WAIT}s"; return 1; }
+		sleep 1
+		un=$((un + 1))
+	done
+	for b in "$R"/sys/block/sd* "$R"/sys/block/sd*/sd*; do
+		[ -e "$b/ro" ] || continue
+		ro=
+		read -r ro < "$b/ro"
+		[ "$ro" = 1 ] || { UFS_RW=1; GATE_WHY="${b##*/} reads ro=${ro:-?}"; return 1; }
+	done
+	return 0
+}
+
+# `oqvr-ssh filter` from the bundle in /tmp/oqvr/ssh after its pinned SHA256SUMS check: the host's ssh.filter line.
+gate_wlan_filter() {
+	[ -d "$R/tmp/oqvr/ssh" ] || { GATE_WHY="no oqvr-ssh bundle"; return 1; }
+	# writes: the wlan0 ingress filter (one nftables table; the host's ssh.filter line)
+	o=$(cd "$R/tmp/oqvr" && sha256sum ssh/SHA256SUMS | grep -q "^$(pin oqvr-ssh-sums) " && sha256sum -c -s ssh/SHA256SUMS &&
+		ssh/bin/oqvr-ssh filter 2>&1)
+	echo "$o" | grep -qx OQVR_SSH_FILTER_OK && return 0
+	GATE_WHY="the wlan0 filter is not live as built ($(echo "$o" | grep '^OQVR_SSH_' | tail -n 1))"
+	return 1
+}
+
+# group NAME: the plan's lines of group NAME in order; one stage line.
+group() {
+	g=$1
+	n=0
+	ok=1
+	why=
+	while read -r kind pg rest <&3; do
+		[ "$pg" = "$g" ] || continue
+		case $kind in
+		mod)
+			# shellcheck disable=SC2086
+			if ! modload "$g" $rest < /dev/null; then ok=; why="${rest%% *}: $MOD_WHY"; break; fi
+			n=$((n + 1))
+			;;
+		gate|check)
+			case $rest in
+			lcdb) gate_lcdb ;;
+			ro) check_ufs_ro ;;
+			wlan-filter) gate_wlan_filter < /dev/null ;;
+			*) GATE_WHY="unknown $kind $rest"; false ;;
+			esac || { ok=; why=$GATE_WHY; break; }
+			;;
+		esac
+	done 3< "$PLAN"
+	if [ -n "$ok" ]; then
+		stage "$g" ok "$n modules"
+		return 0
+	fi
+	stage "$g" FAIL "$why"
+	if [ "$g" = ufs ] && [ -n "${UFS_RW:-}" ]; then
+		# writes: the init's return request (a /tmp file; the init then does its warm return to Android)
+		: > "$R/tmp/oqvr/boot-return"
+	fi
+	return 1
+}
+
+# needs NAME STAGE...: 0 if every STAGE is ok, else a SKIP line for NAME.
+needs() {
+	nm=$1
+	shift
+	[ -e "$R/tmp/oqvr/boot-return" ] && { stage "$nm" SKIP "a return to Android is requested"; return 1; }
+	for x in "$@"; do
+		[ "$(status_of "$x")" = ok ] || { stage "$nm" SKIP "needs $x ($(status_of "$x"))"; return 1; }
+	done
+}
+
+# --- the root image ----------------------------------------------------------------------------------------------
+# The handoff manifest's entry ENTRY: ENT_OFF, ENT_LEN, ENT_SHA (one JSON object per line once braces split it).
+manifest_entry() {
+	ENT_OFF= ENT_LEN= ENT_SHA=
+	e=$(tr -d '\r\n' < "$R/sys/kernel/quest2_handoff/manifest" 2>/dev/null | tr '{}' '\n\n' |
+		grep "\"name\"[[:space:]]*:[[:space:]]*\"$ENTRY\"" | grep "\"fs_type\"[[:space:]]*:[[:space:]]*\"squashfs\"")
+	[ "$(echo "$e" | grep -c .)" = 1 ] || return 1
+	ENT_OFF=$(echo "$e" | sed -n 's/.*"offset"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+	ENT_LEN=$(echo "$e" | sed -n 's/.*"length"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+	ENT_SHA=$(echo "$e" | sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p')
+	[ -n "$ENT_OFF" ] && [ -n "$ENT_LEN" ] && [ "$ENT_LEN" -gt 0 ] && [ -n "$ENT_SHA" ]
+}
+
+root_image() {
+	ho=$R/sys/kernel/quest2_handoff
+	while :; do
+		st=$(sed -n 's/^state //p' "$ho/status" 2>/dev/null)
+		case $st in "waiting for the userdata partition") ;; *) break ;; esac
+		uptime_f
+		[ "${UPF%%.*}" -ge "$HANDOFF_WAIT" ] && break
+		sleep 1
+	done
+	[ "$st" = "done; keys wiped" ] || { stage root FAIL "handoff: ${st:-no status}"; return 1; }
+	dm=
+	for d in "$R"/sys/block/dm-*; do
+		[ "$(cat "$d/dm/name" 2>/dev/null)" = qkx-apk0 ] && dm=${d##*/}
+	done
+	[ -n "$dm" ] || { stage root FAIL "no qkx-apk0 device"; return 1; }
+	[ "$(cat "$R/sys/block/$dm/ro" 2>/dev/null)" = 1 ] || { stage root FAIL "qkx-apk0 is not read-only"; return 1; }
+	manifest_entry || { stage root FAIL "the manifest has no single squashfs entry $ENTRY"; return 1; }
+	want=$(pin root)
+	if [ -n "$want" ] && [ "$want" != "$ENT_SHA" ]; then
+		stage root FAIL "the manifest's image is not this release's"
+		return 1
+	fi
+	loop=$(pin handoff-loop)
+	lp=$R/dev/$loop
+	[ "$(cat "$R/sys/block/$loop/size" 2>/dev/null)" = 0 ] || { stage root FAIL "$loop is not free"; return 1; }
+	# writes: a read-only loop device over the read-only qkx-apk0 at the image's offset (RAM state only)
+	losetup -r -o "$ENT_OFF" "$lp" "$R/dev/$dm" || { stage root FAIL "losetup rc=$?"; return 1; }
+	[ "$(cat "$R/sys/block/$loop/ro" 2>/dev/null)" = 1 ] || { stage root FAIL "$loop is not read-only"; return 1; }
+	got=$(head -c "$ENT_LEN" "$lp" | sha256sum)
+	[ "${got%% *}" = "$ENT_SHA" ] || { stage root FAIL "image sha256 differs from the manifest"; return 1; }
+	mkdir -p "$S2"
+	# writes: the image mounted read-only (squashfs; RAM state only)
+	mount -t squashfs -o ro "$lp" "$S2" || { stage root FAIL "mount rc=$?"; return 1; }
+	# writes: a RAM /run in it (tmpfs)
+	mount -t tmpfs -o size=16m,mode=0755 oqvr-run "$S2/run" || { stage root FAIL "tmpfs on /run failed"; return 1; }
+	for d in proc sys dev tmp; do
+		# writes: the stage-2 binds of /proc, /sys, /dev and /tmp, as the host's s2-up makes them
+		mount -o rbind "/$d" "$S2/$d" || { stage root FAIL "bind /$d failed"; return 1; }
+	done
+	# writes: the binds made private (unmounting them never propagates back), as s2-up
+	mount --make-rprivate "$S2" || { stage root FAIL "rprivate failed"; return 1; }
+	if grep " $S2/" "$R/proc/mounts" 2>/dev/null | grep -q -e ' debugfs ' -e " $S2/sys/kernel/debug "; then
+		stage root FAIL "debugfs under the image"
+		return 1
+	fi
+	[ -d "$S2/lib/modules/$REL/kernel" ] || { stage root FAIL "the image has no modules for $REL"; return 1; }
+	mkdir -p "$R/lib/modules"
+	[ -e "$R/lib/modules/$REL" ] || ln -s "$S2/lib/modules/$REL" "$R/lib/modules/$REL"
+	[ -d "$R/tmp/oqvr/ssh" ] || cp -a "$S2/opt/oqvr/ssh" "$R/tmp/oqvr/ssh" 2>/dev/null
+	stage root ok "image ${ENT_SHA%"${ENT_SHA#????????????}"} read-only"
+}
+
+# A file of USER_DEFAULTS missing from /etc/oqvr/user, copied there from the image's opt/oqvr/user-default/ (RAM only).
+user_defaults() {
+	ud=$S2/opt/oqvr/user-default
+	[ -d "$ud" ] || return 0
+	mkdir -p "$USERCFG" || return 0
+	took=
+	for f in $USER_DEFAULTS; do
+		[ -f "$ud/$f" ] && [ ! -e "$USERCFG/$f" ] || continue
+		# writes: one default file into the user's configuration in RAM (/etc/oqvr/user)
+		cp "$ud/$f" "$USERCFG/$f" && took="$took $f"
+	done
+	[ -n "$took" ] && kmsg "user defaults from the image:$took"
+	return 0
+}
+
+# The user's root password hash into root's /etc/shadow entry (RAM). Only a SHA-512 crypt string is taken: the
+# salt and hash alphabets leave no room for a field separator or a second line. Never logged.
+root_password() {
+	h=
+	[ -f "$USERCFG/root_hash" ] || { stage rootpw SKIP "no root_hash in /etc/oqvr/user: root stays locked"; return 0; }
+	[ "$(grep -c '' "$USERCFG/root_hash")" = 1 ] && read -r h < "$USERCFG/root_hash"
+	echo "$h" | grep -Eqx '\$6\$(rounds=[1-9][0-9]{3,8}\$)?[./0-9A-Za-z]{1,16}\$[./0-9A-Za-z]{86}' ||
+		{ stage rootpw FAIL "root_hash is not one SHA-512 crypt hash: root stays locked"; return 1; }
+	# writes: root's password hash into the RAM /etc/shadow (the initramfs's own file, never storage)
+	( umask 077 && echo "root:$h::0:::::" > "$R/etc/shadow.new" && mv "$R/etc/shadow.new" "$R/etc/shadow" ) ||
+		{ rm -f "$R/etc/shadow.new"; stage rootpw FAIL "the shadow file was not written"; return 1; }
+	stage rootpw ok "root password set"
+}
+
+# --- network, ssh, client ---------------------------------------------------------------------------------------
+s2() { chroot "$S2" /bin/sh -c "export PATH=$S2_PATH HOME=/root TERM=vt100; $1"; }
+
+net() {
+	[ -f "$USERCFG/wpa_supplicant.conf" ] || { stage net SKIP "no Wi-Fi credential in /etc/oqvr/user"; return 1; }
+	needs net wifi root || return 1
+	# The credential moves to the chroot's RAM /run and is deleted there once wpa_supplicant has read it.
+	( umask 077 && mkdir -m 700 -p "$S2/run/oqvr-wifi" && cp "$USERCFG/wpa_supplicant.conf" "$S2/run/oqvr-wifi/wpa.conf" &&
+		chmod 600 "$S2/run/oqvr-wifi/wpa.conf" ) || { stage net FAIL "credential not placed"; return 1; }
+	rm -f "$USERCFG/wpa_supplicant.conf"
+	# writes: wpa_supplicant on wlan0 (the host's association line 1)
+	o=$(s2 'wpa_supplicant -B -D nl80211 -i wlan0 -c /run/oqvr-wifi/wpa.conf -C /run/wpa_supplicant -P /run/wpa_supplicant.pid >/dev/null 2>&1; echo WPA_RC=$?; rm -f /run/oqvr-wifi/wpa.conf; rmdir /run/oqvr-wifi && echo CRED_GONE')
+	echo "$o" | grep -q '^WPA_RC=0$' || { rm -f "$S2/run/oqvr-wifi/wpa.conf"; stage net FAIL "wpa_supplicant did not start"; return 1; }
+	told=
+	while :; do
+		o=$(s2 'i=0; while [ $i -lt 30 ]; do wpa_cli -p /run/wpa_supplicant -i wlan0 status 2>/dev/null | grep -qx wpa_state=COMPLETED && break; i=$((i + 1)); sleep 1; done; echo WAITED=$i; wpa_cli -p /run/wpa_supplicant -i wlan0 status | grep -E '"'"'^(wpa_state|key_mgmt|pairwise_cipher|group_cipher|freq|mode)='"'"'; echo END')
+		echo "$o" | grep -qx wpa_state=COMPLETED && break
+		[ -n "$told" ] || stage net wait "no association after ${ASSOC_WAIT}s; wpa_supplicant keeps trying"
+		told=1
+	done
+	while :; do
+		# writes: the leased address on wlan0 (the host's association line 3; no route, no DNS)
+		o=$(s2 'udhcpc -i wlan0 -n -q -t 5 -T 3 -s /usr/local/share/udhcpc/wlan-lease.script; echo UDHCPC_RC=$?')
+		echo "$o" | grep -q '^UDHCPC_RC=0$' && break
+		[ -n "$told" ] && [ "$told" = lease ] || stage net wait "no DHCP lease yet; asking again"
+		told=lease
+		sleep 10
+	done
+	GW=$(s2 'cat /run/wlan-lease.gw' | head -n 1)
+	ADDR=$(s2 'ip -4 addr show dev wlan0' | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -n 1)
+	stage net ok "wlan0 ${ADDR:-?}"
+	ssh_up
+}
+
+ssh_up() {
+	[ -f "$USERCFG/authorized_keys" ] && [ -f "$USERCFG/host_ed25519" ] ||
+		{ stage ssh SKIP "no SSH keys in /etc/oqvr/user"; return 1; }
+	( umask 077 && mkdir -p "$R/tmp/oqvr/ssh-key" && cp "$USERCFG/host_ed25519" "$USERCFG/authorized_keys" "$R/tmp/oqvr/ssh-key/" ) ||
+		{ stage ssh FAIL "keys not placed"; return 1; }
+	case $GW in [0-9]*.[0-9]*.[0-9]*.[0-9]*) ;; *) stage ssh FAIL "no gateway from the lease"; return 1 ;; esac
+	# writes: dropbear on the wlan0 address, the route to the bundle's host subnet (the host's ssh.up line)
+	o=$(cd "$R/tmp/oqvr" && sha256sum ssh/SHA256SUMS | grep -q "^$(pin oqvr-ssh-sums) " && sha256sum -c -s ssh/SHA256SUMS &&
+		ssh/bin/oqvr-ssh up "$GW" 2>&1)
+	a=$(echo "$o" | sed -n 's/^OQVR_SSH_UP addr=\([^ ]*\).*/\1/p' | tail -n 1)
+	[ -n "$a" ] || { stage ssh FAIL "$(echo "$o" | grep '^OQVR_SSH_' | tail -n 1)"; return 1; }
+	stage ssh ok "dropbear on $a:22"
+}
+
+# The controllers' calibration read (oqvr-ctrlcal, bounded by its own limits), once the image is up.
+ctrlcal() {
+	needs ctrlcal root || return 1
+	# writes: the controllers' calibration read (oqvr-ctrlcal read: oqvr-pulsar --cal-read, MCU commands and read-only
+	# controller register reads; the blobs in RAM)
+	o=$(oqvr-ctrlcal read < /dev/null 2>&1 | grep '^CTRLCAL ' | tail -n 1)
+	d=${o#CTRLCAL * }
+	case $o in
+	"CTRLCAL ok "*) stage ctrlcal ok "$d" ;;
+	"CTRLCAL none "*|"CTRLCAL SKIP "*) stage ctrlcal SKIP "$d" ;;
+	"") stage ctrlcal FAIL "no result from oqvr-ctrlcal" ;;
+	*) stage ctrlcal FAIL "$d" ;;
+	esac
+}
+
+client() {
+	c=
+	read -r c 2>/dev/null < "$USERCFG/client"
+	[ "$c" = lobby ] || { stage client SKIP "not asked for (/etc/oqvr/user/client)"; return 0; }
+	while [ "$(status_of gpu)" = none ]; do sleep 1; done
+	cw=0
+	while [ "$(status_of ctrlcal)" = none ] && [ "$cw" -lt "$CTRLCAL_WAIT" ]; do sleep 1; cw=$((cw + 1)); done
+	needs client display gpu root || return 1
+	[ -x "$S2/opt/oqvr/lobby" ] || { stage client SKIP "the image has no opt/oqvr/lobby"; return 1; }
+	# writes: starts the image's lobby program under oqvr-client (display, GPU, decoder: as a client started from
+	# a shell; it reads the user's optics file from /etc/oqvr/user itself)
+	oqvr-client start "$S2/opt/oqvr/lobby" > /dev/null 2>&1
+	stage client ok "$(oqvr-client status 2>/dev/null)"
+}
+
+# --- main -------------------------------------------------------------------------------------------------------
+case ${1:-} in
+auto|modules) MODE=$1 ;;
+status)
+	for f in "$ST"/*.status; do [ -e "$f" ] && echo "$(basename "$f" .status) $(cat "$f")"; done
+	exit 0
+	;;
+*) echo "usage: oqvr-bringup auto|modules|status" >&2; exit 2 ;;
+esac
+mkdir -p "$ST" "$LOGDIR"
+if [ -e "$ST/started" ]; then
+	kmsg "already ran on this boot; nothing loaded"
+	echo "BRINGUP_REFUSED already ran"
+	exit 1
+fi
+echo "$MODE" > "$ST/started"
+plan_load || { stage bringup FAIL "no usable plan"; exit 1; }
+group display
+group ufs
+if [ "$MODE" = auto ]; then
+	if needs root ufs; then root_image; fi
+	[ "$(status_of root)" = ok ] && user_defaults
+	root_password
+	tree=root
+else
+	if [ -d "$R/lib/modules/$REL/kernel" ]; then echo ok > "$ST/tree.status"; else echo FAIL > "$ST/tree.status"; fi
+	tree=tree
+fi
+needs cameras "$tree" && group cameras
+if [ "$MODE" = auto ]; then
+	if needs wifi "$tree"; then
+		if [ -f "$USERCFG/wpa_supplicant.conf" ]; then group wifi; else stage wifi SKIP "no credential"; fi
+	fi
+	# The network, the controllers' calibration and the client (if asked for) in the background, each on its own: the
+	# association waits for the access point, the client for the GPU group and the calibration read; none holds the
+	# remaining groups.
+	net > /dev/null &
+	ctrlcal > /dev/null &
+	client > /dev/null &
+else
+	stage wifi SKIP "modules mode (the host's wifi-ssh step)"
+fi
+needs decoder "$tree" && group decoder
+needs audio "$tree" && group audio
+needs gpu "$tree" display && group gpu
+bad=0
+for x in display ufs root cameras wifi decoder audio gpu; do
+	[ "$MODE" = modules ] && { [ "$x" = root ] || [ "$x" = wifi ]; } && continue
+	[ "$(status_of "$x")" = ok ] || bad=$((bad + 1))
+done
+stage bringup done "mode=$MODE, $bad group(s) not ok"
+echo BRINGUP_DONE
+wait
+exit 0

@@ -1,0 +1,147 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# oqvr-report: collect the headset's logs and state into one redacted tarball, for sending with a bug report.
+#
+#   oqvr-report [OUTDIR]        writes OUTDIR/oqvr-report-<uptime>.tar.gz (default OUTDIR /tmp) and prints its path;
+#                             copy it off with scp. Nothing is sent anywhere by this program.
+#   oqvr-report --redact        filter stdin to stdout with the same redaction (for checking it)
+#
+# What goes in: a fixed list, nothing else. The boot-stage lines, the monitor's samples, the kernel log and the
+# kernel-log counters, the client's output and events, the sleep state, the init's state files, the kernel
+# command line and version, memory and load, the thermal zones, the fan, the battery's readings and the charger's
+# keepalive status, the network interfaces and the process list.
+# What never goes in: Wi-Fi credentials (no wpa_supplicant configuration, key or credential file is read), SSH
+# keys, camera frames or any image, files the list does not name.
+# Redacted in every file: MAC addresses, IPv4 addresses (except 0.0.0.0, 127.0.0.1, the USB link 10.42.0.1 and
+# 10.42.0.2 and the netmasks 255.255.255.x), IPv6 addresses, SSIDs, `.local` host names, host=/server=/hostname=
+# values and PIN numbers. The redaction works on patterns: look through the tarball before you send it.
+#
+# Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) every path is under it.
+set -u
+R=
+if [ -n "${OQVR_TEST_ROOT:-}" ]; then
+	case $OQVR_TEST_ROOT in /?*) ;; *) echo "oqvr-report: bad OQVR_TEST_ROOT" >&2; exit 2 ;; esac
+	[ -f "$OQVR_TEST_ROOT/OQVR_TEST_ROOT" ] || { echo "oqvr-report: OQVR_TEST_ROOT has no marker file" >&2; exit 2; }
+	R=$OQVR_TEST_ROOT
+fi
+
+redact() {
+	awk -v sq="'" '
+	# Replace every match of re in s, judged by keep(match) (1 = leave it), with repl.
+	function sweep(s, re, kind,    out, m, pre, ok) {
+		out = ""
+		while (match(s, re)) {
+			m = substr(s, RSTART, RLENGTH)
+			pre = RSTART > 1 ? substr(s, RSTART - 1, 1) : ""
+			post = substr(s, RSTART + RLENGTH, 1)
+			ok = 0
+			if (kind == "v4") {
+				if (pre ~ /[0-9.]/ || post ~ /[0-9]/ || (post == "." && substr(s, RSTART + RLENGTH + 1, 1) ~ /[0-9]/)) ok = 1
+				else if (m == "0.0.0.0" || m == "127.0.0.1" || m == "10.42.0.1" || m == "10.42.0.2" || m ~ /^255\.255\.255\.[0-9]+$/) ok = 1
+				out = out substr(s, 1, RSTART - 1) (ok ? m : "<ipv4>")
+			} else if (kind == "v6") {
+				if (pre ~ /[0-9A-Za-z_]/ || post ~ /[G-Zg-z_]/) ok = 1
+				else if (index(m, "::") == 0 && gsub(/:/, ":", m) < 5) ok = 1
+				else if (m !~ /[0-9A-Fa-f][0-9A-Fa-f]/) ok = 1
+				out = out substr(s, 1, RSTART - 1) (ok ? substr(s, RSTART, RLENGTH) : "<ipv6>")
+			} else {
+				out = out substr(s, 1, RSTART - 1) kind
+			}
+			s = substr(s, RSTART + RLENGTH)
+		}
+		return out s
+	}
+	{
+		s = $0
+		gsub(/[Ss][Ss][Ii][Dd]="[^"]*"/, "ssid=\"<ssid>\"", s)
+		gsub("[Ss][Ss][Ii][Dd] " sq "[^" sq "]*" sq, "SSID " sq "<ssid>" sq, s)
+		gsub(/[Ss][Ss][Ii][Dd](=|: ).*$/, "ssid=<ssid>", s)
+		s = sweep(s, "[0-9A-Fa-f][0-9A-Fa-f]([:-][0-9A-Fa-f][0-9A-Fa-f])([:-][0-9A-Fa-f][0-9A-Fa-f])([:-][0-9A-Fa-f][0-9A-Fa-f])([:-][0-9A-Fa-f][0-9A-Fa-f])([:-][0-9A-Fa-f][0-9A-Fa-f])", "xx:xx:xx:xx:xx:xx")
+		s = sweep(s, "[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+", "v4")
+		s = sweep(s, "[0-9A-Fa-f]*:[0-9A-Fa-f:]*", "v6")
+		s = sweep(s, "[A-Za-z0-9][A-Za-z0-9-]*\\.local", "<host>.local")
+		s = sweep(s, "([Hh][Oo][Ss][Tt]|[Ss][Ee][Rr][Vv][Ee][Rr]|[Hh][Oo][Ss][Tt][Nn][Aa][Mm][Ee])[=:] ?[^ ,;\"" sq "]+", "host=<host>")
+		s = sweep(s, "[Pp][Ii][Nn]([=:] ?| )[0-9][0-9][0-9][0-9]+", "PIN <pin>")
+		print s
+	}'
+}
+
+if [ "${1:-}" = --redact ]; then
+	redact
+	exit 0
+fi
+case ${1:-} in -*) echo "usage: oqvr-report [OUTDIR] | --redact" >&2; exit 2 ;; esac
+OUT=${1:-$R/tmp}
+UPS=
+read -r UPS _ 2>/dev/null < "$R/proc/uptime"
+UPS=${UPS%%.*}
+NAME=oqvr-report-${UPS:-0}
+W=$OUT/$NAME.d
+rm -rf "$W"
+mkdir -p "$W/$NAME" || exit 1
+D=$W/$NAME
+
+# put NAME FILE: FILE (if readable) redacted into the report as NAME.
+put() { [ -r "$2" ] && [ -f "$2" ] && redact < "$2" > "$D/$1" 2>/dev/null; return 0; }
+# run NAME CMD...: the output of a read-only command, redacted.
+run() { n=$1; shift; "$@" 2>&1 | redact > "$D/$n"; return 0; }
+
+for f in stages monitor monitor.1 klog.count client.log client.log.1 client-events bringup.log sleepkey.log sleepkey.log.1; do
+	put "$f" "$R/tmp/oqvr/log/$f"
+done
+put kernel.log "$R/tmp/kernel.log"
+put kernel.log.1 "$R/tmp/kernel.log.1"
+for f in boot-mode boot-deadman boot-deadline boot-warm boot-usbdiag boot-wdt boot-mon-alive; do put "$f" "$R/tmp/oqvr/$f"; done
+put boot-reset-reason "$R/tmp/oqvr/boot-reset/reason"
+put sleep-state "$R/tmp/oqvr/sleep/state"
+put sleep-log "$R/tmp/oqvr/sleep/log"
+put client-state "$R/tmp/oqvr/client/state"
+put client-cmd "$R/tmp/oqvr/client/cmd"
+for f in cmdline version uptime loadavg meminfo interrupts oqvr_boot_warm_reset; do put "proc-$f" "$R/proc/$f"; done
+
+{
+	for z in "$R"/sys/class/thermal/thermal_zone*; do
+		[ -e "$z/temp" ] || continue
+		t=; v=
+		read -r t 2>/dev/null < "$z/type"
+		read -r v 2>/dev/null < "$z/temp"
+		echo "${z##*/} ${t:-?} ${v:-?}"
+	done
+	for h in "$R"/sys/class/hwmon/hwmon*; do
+		n=
+		read -r n 2>/dev/null < "$h/name"
+		[ "$n" = pwmfan ] || continue
+		r=; p=
+		read -r r 2>/dev/null < "$h/fan1_input"
+		read -r p 2>/dev/null < "$h/pwm1"
+		echo "fan rpm=${r:-?} pwm=${p:-?}"
+	done
+	for b in "$R"/sys/class/power_supply/*; do
+		[ -e "$b/type" ] || continue
+		y=
+		read -r y 2>/dev/null < "$b/type"
+		[ "$y" = Battery ] || continue
+		for a in status capacity temp voltage_now current_now charge_full charge_full_design cycle_count health; do
+			v=
+			read -r v 2>/dev/null < "$b/$a"
+			echo "${b##*/} $a=${v:-?}"
+		done
+	done
+	for k in "$R"/sys/bus/spmi/drivers/quest2-charger-status/*/charger_keepalive; do
+		[ -r "$k" ] && sed 's/^/keepalive /' "$k"
+	done
+} 2>/dev/null | redact > "$D/sensors"
+if [ -z "$R" ]; then
+	run uname uname -a
+	run ifconfig ifconfig -a
+	run ps ps -o pid,ppid,stat,time,comm,args
+	run df df -k /tmp
+fi
+cat > "$D/README" <<EOF
+oqvr-report of a Quest 2 running the mainline userspace, at uptime ${UPS:-?} s.
+The fixed list of files and command outputs, redacted (MAC, IP addresses, SSIDs, host names, PINs).
+Look through it before you send it.
+EOF
+(cd "$W" && tar -czf "$OUT/$NAME.tar.gz" "$NAME") || { rm -rf "$W"; exit 1; }
+rm -rf "$W"
+echo "$OUT/$NAME.tar.gz"

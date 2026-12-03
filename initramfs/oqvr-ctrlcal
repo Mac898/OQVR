@@ -1,0 +1,151 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# oqvr-ctrlcal: each Touch controller's calibration read into RAM, so the controllers' 6DoF tracker can load their LED
+# models without a host.
+#
+#   oqvr-ctrlcal read     read the calibration unless /tmp/oqvr/ctrlcal already holds a blob. Prints one line
+#                         `CTRLCAL ok|none|SKIP|FAIL DETAIL`; exit 0 when /tmp/oqvr/ctrlcal holds a blob afterwards,
+#                         else 1 (the caller then goes on without the calibration: no controller 6DoF)
+#   oqvr-ctrlcal status   this boot's reads and the number of blobs (read only)
+#
+# The read is oqvr-pulsar's calibration read and nothing else: `oqvr-pulsar --seconds 1 --cal-read --cal-out
+# /tmp/oqvr/ctrlcal` (the MCU's mode read, beacon start, the controllers' device list and information registers, the
+# calibration register 0x2b of each reporting controller in 32-byte relay reads, beacon stop). Nothing is written to a
+# controller and nothing to storage: the blobs (<id>.bin, mode 600) and the log /tmp/oqvr/pulsarcal.log (the blobs'
+# shape and CRC only, never their contents) are in RAM.
+# Which oqvr-pulsar: /tmp/oqvr/oqvr-pulsar (fetched by a host), else the root image's /stage2/opt/oqvr/bin/oqvr-pulsar.
+# When /etc/oqvr/bringup.plan has a line `pin oqvr-pulsar HEX`, the binary's sha256 must equal it.
+#
+# Bounds (a failed or slow read never holds a client up for long, and never repeats by itself):
+#   - one read at a time (a lock in /tmp/oqvr); a second caller waits at most LOCK_WAIT s for the first, then uses
+#     its result;
+#   - a read runs at most READ_MAX s, then gets SIGTERM (oqvr-pulsar stops the beacon and exits) and, 5 s later,
+#     SIGKILL;
+#   - no read while another program holds the MCU device (/dev/syncboss0), or after the syncboss driver has logged a
+#     refused or failed transfer on this boot (/tmp/kernel.log);
+#   - at most MAX_READS reads per boot, and none after a read that failed for another reason than no controller
+#     reporting (the controllers asleep: the next caller may read again once they are awake).
+# Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) every path is under it.
+set -u
+READ_MAX=30
+LOCK_WAIT=40
+MAX_READS=3
+# The syncboss driver's lines that end the controller reads for this boot (refused, dropped or failed transfers).
+STOP_RE='refused write of|dropping command|MCU not awake|MCU did not go to sleep|ready IRQ storm|consecutive failed transactions|stream failed|bad frame from MCU|spi_sync_locked'
+
+R=
+if [ -n "${OQVR_TEST_ROOT:-}" ]; then
+	case $OQVR_TEST_ROOT in /?*) ;; *) echo "oqvr-ctrlcal: bad OQVR_TEST_ROOT" >&2; exit 2 ;; esac
+	[ -f "$OQVR_TEST_ROOT/OQVR_TEST_ROOT" ] || { echo "oqvr-ctrlcal: OQVR_TEST_ROOT has no marker file" >&2; exit 2; }
+	R=$OQVR_TEST_ROOT
+	READ_MAX=${OQVR_TEST_READ_MAX:-$READ_MAX}
+	LOCK_WAIT=${OQVR_TEST_LOCK_WAIT:-$LOCK_WAIT}
+fi
+T=$R/tmp/oqvr
+D=$T/ctrlcal
+STATE=$T/ctrlcal.state
+LOCK=$T/ctrlcal.lock
+LOG=$T/pulsarcal.log
+MCU=$R/dev/syncboss0
+PLAN=$R/etc/oqvr/bringup.plan
+
+blobs() { n=0; for f in "$D"/*.bin; do [ -f "$f" ] && n=$((n + 1)); done; echo $n; }
+reads() { grep -c '^read ' "$STATE" 2>/dev/null || echo 0; }
+uptime_s() { u=; read -r u _ 2>/dev/null < "$R/proc/uptime"; echo "${u%%.*}"; }
+# say STATUS DETAIL: the one result line; exit 0 when a blob is there.
+say() {
+	echo "CTRLCAL $1${2:+ $2}"
+	[ "$(blobs)" -gt 0 ] && exit 0
+	exit 1
+}
+# record RESULT DETAIL: one line per read in the state file.
+record() { echo "read $1 t=$(uptime_s)s${2:+ $2}" >> "$STATE"; }
+
+case ${1:-} in
+read) ;;
+status)
+	echo "CTRLCAL_STATUS blobs=$(blobs) reads=$(reads)"
+	cat "$STATE" 2>/dev/null
+	exit 0
+	;;
+*) echo "usage: oqvr-ctrlcal read|status" >&2; exit 2 ;;
+esac
+
+mkdir -p "$T" || say FAIL "cannot make $T"
+[ "$(blobs)" -gt 0 ] && say ok "$(blobs) blob(s) already in RAM"
+
+# One reader at a time: the lock is held on fd 9 until this script exits (a crashed reader frees it).
+exec 9>> "$LOCK" || say FAIL "cannot open the lock"
+w=0
+until flock -n 9; do
+	[ "$w" -ge "$LOCK_WAIT" ] && say SKIP "another read still holds the lock after ${LOCK_WAIT}s"
+	sleep 1
+	w=$((w + 1))
+done
+[ "$(blobs)" -gt 0 ] && say ok "$(blobs) blob(s) read by another caller"
+
+last=$(sed -n 's/^read \([^ ]*\) .*/\1/p' "$STATE" 2>/dev/null | tail -n 1)
+case ${last:-none} in
+none) ;;
+nocontroller) [ "$(reads)" -lt "$MAX_READS" ] || say SKIP "$MAX_READS reads on this boot, none found a controller" ;;
+*) say SKIP "not again on this boot after a read that ended in: $(tail -n 1 "$STATE")" ;;
+esac
+if cat "$R/tmp/kernel.log.1" "$R/tmp/kernel.log" 2>/dev/null | grep -qE "$STOP_RE"; then
+	say SKIP "the syncboss driver logged a refused or failed transfer on this boot: no controller read"
+fi
+[ -c "$MCU" ] || { [ -n "$R" ] && [ -f "$MCU" ]; } || say SKIP "no MCU device ($MCU)"
+if fuser "$MCU" > /dev/null 2>&1; then
+	say SKIP "the MCU device is in use by another program (a client running?): no read"
+fi
+P=
+for c in "$T/oqvr-pulsar" "$R/stage2/opt/oqvr/bin/oqvr-pulsar"; do
+	[ -x "$c" ] && { P=$c; break; }
+done
+[ -n "$P" ] || say SKIP "no oqvr-pulsar (/tmp/oqvr/oqvr-pulsar or the image's /opt/oqvr/bin/oqvr-pulsar)"
+want=$(awk '$1 == "pin" && $2 == "oqvr-pulsar" { print $3; exit }' "$PLAN" 2>/dev/null)
+if [ -n "$want" ]; then
+	got=$(sha256sum "$P" 2>/dev/null)
+	[ "${got%% *}" = "$want" ] || say FAIL "$P is not the plan's oqvr-pulsar (sha256 differs): no read"
+fi
+
+( umask 077 && mkdir -p "$D" ) || say FAIL "cannot make $D"
+record started
+# writes: the MCU's controller link for the read (oqvr-pulsar --cal-read: mode read, beacon start and stop, read-only
+# register reads of each reporting controller); the blobs and the log in RAM only
+"$P" --seconds 1 --cal-read --cal-out "$D" > "$LOG" 2>&1 < /dev/null &
+pid=$!
+n=0
+while kill -0 "$pid" 2>/dev/null && [ "$n" -lt $((READ_MAX * 2)) ]; do
+	sleep 0.5
+	n=$((n + 1))
+done
+late=
+if kill -0 "$pid" 2>/dev/null; then
+	late=1
+	kill -TERM "$pid" 2>/dev/null
+	n=0
+	while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 10 ]; do
+		sleep 0.5
+		n=$((n + 1))
+	done
+	kill -KILL "$pid" 2>/dev/null
+fi
+wait "$pid"
+rc=$?
+sed -i '$d' "$STATE"
+nb=$(blobs)
+seen=$(sed -n 's/.* \([0-9]*\) controller(s) reporting$/\1/p' "$LOG" | tail -n 1)
+if [ -n "$late" ]; then
+	record timeout "oqvr-pulsar ran past ${READ_MAX}s (stopped; rc=$rc)"
+	say FAIL "the read ran past ${READ_MAX}s and was stopped; $nb blob(s)"
+elif [ "$nb" -gt 0 ]; then
+	record ok "$nb blob(s) from ${seen:-?} controller(s), oqvr-pulsar rc=$rc"
+	say ok "$nb blob(s) from ${seen:-?} controller(s) reporting (oqvr-pulsar rc=$rc)"
+elif [ "${seen:-}" = 0 ]; then
+	record nocontroller "no controller reporting (asleep?), oqvr-pulsar rc=$rc"
+	say none "no controller reporting: wake the controllers (press a button); the next client start reads again"
+else
+	why=$(grep -E 'refused|no reply|write failed|stopped at|open ' "$LOG" | tail -n 1 | cut -c1-120)
+	record fail "oqvr-pulsar rc=$rc, ${seen:-no} controller(s) reporting${why:+: $why}"
+	say FAIL "no blob (oqvr-pulsar rc=$rc, ${seen:-no} controller(s) reporting)${why:+: $why}"
+fi
