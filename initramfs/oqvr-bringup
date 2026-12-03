@@ -41,7 +41,11 @@
 #   net, ssh (auto, in the background while the decoder, audio and gpu groups load) the association with the
 #            credential in /etc/oqvr/user (the user's own configuration in RAM, to come from the launcher's APK; empty
 #            until then: these stages SKIP), moved to RAM in the chroot and deleted once wpa_supplicant has read
-#            it, a DHCP lease, then dropbear on the wlan0 address (`oqvr-ssh up`).
+#            it, a DHCP lease, then dropbear on the wlan0 address (`oqvr-ssh up`). SSH answers the leased subnet, plus
+#            the user's extra source subnets in /etc/oqvr/user/ssh_from if any (0..4 subnets A.B.C.D/N, separated by
+#            blanks or new lines: a PC on another routed subnet of the same network), passed to `oqvr-ssh up` as
+#            SRC, which checks each one fully. A setting that is not that shape, or that oqvr-ssh refuses, is left
+#            out as a whole: SSH then answers the leased subnet only, and the ssh stage's line says why.
 #   ctrlcal  (auto, in the background after the cameras group) the controllers' calibration into RAM
 #            (oqvr-ctrlcal read: the image's oqvr-ctrllink, read-only calibration reads, bounded, at most once unless no
 #            controller was awake), for the controllers' 6DoF tracker. No controller reporting: SKIP (a client asking
@@ -66,6 +70,9 @@ CTRLCAL_WAIT=60
 ENTRY=assets/qkx/rootfs.sqfs
 # The user's files that may come from the image's defaults when /etc/oqvr/user lacks them (never a credential or a key).
 USER_DEFAULTS="client optics.json"
+# At most this many extra SSH source subnets (/etc/oqvr/user/ssh_from), and its size limit in bytes.
+SSH_FROM_MAX=4
+SSH_FROM_BYTES=256
 S2_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 R=
@@ -395,18 +402,56 @@ net() {
 	ssh_up
 }
 
+# The user's extra SSH source subnets -> SSH_FROM (blank-separated; empty: none) and, if the setting is left out,
+# SSH_FROM_WHY. Only the shape is checked here (a short file of at most SSH_FROM_MAX words A.B.C.D/N); oqvr-ssh up
+# checks each subnet fully and refuses the whole up before it changes anything.
+ssh_from() {
+	SSH_FROM= SSH_FROM_WHY=
+	f=$USERCFG/ssh_from
+	[ -f "$f" ] || return 0
+	n=$(wc -c < "$f" 2>/dev/null) || n=
+	[ -n "$n" ] && [ "$n" -le $SSH_FROM_BYTES ] 2>/dev/null ||
+		{ SSH_FROM_WHY="ssh_from ignored: not a file of at most $SSH_FROM_BYTES bytes"; return 0; }
+	w=$(tr ' \t\r' '\n\n\n' < "$f" | grep -v '^$')
+	[ -n "$w" ] || return 0
+	[ "$(printf '%s\n' "$w" | grep -c .)" -le $SSH_FROM_MAX ] ||
+		{ SSH_FROM_WHY="ssh_from ignored: more than $SSH_FROM_MAX subnets"; return 0; }
+	! printf '%s\n' "$w" | grep -qvE '^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$' ||
+		{ SSH_FROM_WHY="ssh_from ignored: not A.B.C.D/N words"; return 0; }
+	SSH_FROM=$(printf '%s\n' "$w" | tr '\n' ' ')
+	SSH_FROM=${SSH_FROM% }
+}
+
+# oqvr-ssh up GW [SRC ...] from the bundle in /tmp/oqvr/ssh after its pinned SHA256SUMS check (output in o).
+ssh_up_cmd() {
+	# The host's ssh.up line, the sources after the gateway as a host-driven boot passes them.
+	# writes: dropbear on the wlan0 address, the routes (host subnet, extra sources), the filter set's elements
+	o=$(cd "$R/tmp/oqvr" && sha256sum ssh/SHA256SUMS | grep -q "^$(pin oqvr-ssh-sums) " && sha256sum -c -s ssh/SHA256SUMS &&
+		ssh/bin/oqvr-ssh up "$GW" "$@" 2>&1)
+}
+
 ssh_up() {
 	[ -f "$USERCFG/authorized_keys" ] && [ -f "$USERCFG/host_ed25519" ] ||
 		{ stage ssh SKIP "no SSH keys in /etc/oqvr/user"; return 1; }
 	( umask 077 && mkdir -p "$R/tmp/oqvr/ssh-key" && cp "$USERCFG/host_ed25519" "$USERCFG/authorized_keys" "$R/tmp/oqvr/ssh-key/" ) ||
 		{ stage ssh FAIL "keys not placed"; return 1; }
 	case $GW in [0-9]*.[0-9]*.[0-9]*.[0-9]*) ;; *) stage ssh FAIL "no gateway from the lease"; return 1 ;; esac
-	# writes: dropbear on the wlan0 address, the route to the bundle's host subnet (the host's ssh.up line)
-	o=$(cd "$R/tmp/oqvr" && sha256sum ssh/SHA256SUMS | grep -q "^$(pin oqvr-ssh-sums) " && sha256sum -c -s ssh/SHA256SUMS &&
-		ssh/bin/oqvr-ssh up "$GW" 2>&1)
+	ssh_from
+	# SSH_FROM holds only digits, dots, slashes and blanks (checked above): split into words, nothing to glob.
+	ssh_up_cmd $SSH_FROM
+	if [ -n "$SSH_FROM" ] && echo "$o" | grep -qE '^OQVR_SSH_REFUSED (source |extra sources )'; then
+		# oqvr-ssh refused a source before changing anything: up again on the leased subnet only.
+		SSH_FROM_WHY="ssh_from ignored: $(echo "$o" | grep '^OQVR_SSH_REFUSED ' | tail -n 1 | cut -c 18-120)"
+		SSH_FROM=
+		ssh_up_cmd
+	fi
 	a=$(echo "$o" | sed -n 's/^OQVR_SSH_UP addr=\([^ ]*\).*/\1/p' | tail -n 1)
-	[ -n "$a" ] || { stage ssh FAIL "$(echo "$o" | grep '^OQVR_SSH_' | tail -n 1)"; return 1; }
-	stage ssh ok "dropbear on $a:22"
+	[ -n "$a" ] || { stage ssh FAIL "$(echo "$o" | grep '^OQVR_SSH_' | tail -n 1)${SSH_FROM_WHY:+ ($SSH_FROM_WHY)}"; return 1; }
+	if [ -n "$SSH_FROM" ]; then
+		stage ssh ok "dropbear on $a:22 (sources: the leased subnet, $SSH_FROM)"
+	else
+		stage ssh ok "dropbear on $a:22${SSH_FROM_WHY:+ ($SSH_FROM_WHY; the leased subnet only)}"
+	fi
 }
 
 # The controllers' calibration read (oqvr-ctrlcal, bounded by its own limits), once the image is up.
