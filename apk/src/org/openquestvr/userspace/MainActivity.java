@@ -63,6 +63,7 @@ public class MainActivity extends Activity {
     static final String OPT_USB_SHELL = "usb_debug_shell";
     static final String OPT_FILES = "carry_firmware_calibration";
     static final String OPT_LOBBY_CTRL = "lobby_controllers";
+    static final String OPT_LOBBY_6DOF = "lobby_6dof";
 
     private TextView status;
     private ScrollView statusScroll;
@@ -104,6 +105,9 @@ public class MainActivity extends Activity {
         root.addView(option(prefs, OPT_LOBBY, "Start the lobby after Linux boots", true));
         root.addView(option(prefs, OPT_LOBBY_CTRL,
                 "Controllers in the lobby (point at a PC server, the keyboard and the pairing PIN; off: none)", true));
+        root.addView(option(prefs, OPT_LOBBY_6DOF,
+                "6DoF tracking in the lobby (head and controllers, from this headset's own calibration: needs the "
+                        + "firmware and calibration option below; off, or no calibration: 3DoF)", true));
         root.addView(option(prefs, OPT_WIFI_OFF, "Turn Android Wi-Fi off before the launch", true));
         root.addView(option(prefs, AfterReturn.OPT_WIFI_RESTORE,
                 "Turn Android Wi-Fi back on after the return (if the launch turned it off)", true));
@@ -472,11 +476,12 @@ public class MainActivity extends Activity {
         final boolean usbShell = prefs.getBoolean(OPT_USB_SHELL, false);
         final boolean files = prefs.getBoolean(OPT_FILES, true);
         final boolean lobbyCtrl = prefs.getBoolean(OPT_LOBBY_CTRL, true);
+        final boolean lobby6dof = prefs.getBoolean(OPT_LOBBY_6DOF, true);
         launchButton.setEnabled(false);
         background(new Runnable() {
             @Override
             public void run() {
-                launcher().launch(userDir(), lobby, wifiOff, usbShell, files, lobbyCtrl);
+                launcher().launch(userDir(), lobby, wifiOff, usbShell, files, lobbyCtrl, lobby6dof);
                 ui.post(new Runnable() {
                     @Override
                     public void run() {

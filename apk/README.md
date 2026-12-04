@@ -31,7 +31,9 @@ release that still packages `dx` and the platform jar.
 
 - **Options** (kept in the app's private storage): start the lobby after Linux boots (**on** by default), the
   controllers in the lobby (on: `lobby_controllers` reads `on` and the lobby starts with the Touch controllers, to
-  point at a server, the keyboard and the pairing PIN keypad; off: none), turn Android
+  point at a server, the keyboard and the pairing PIN keypad; off: none), 6DoF tracking in the lobby (**on**:
+  `lobby_6dof` reads `on`; with this headset's own calibration, which the firmware and calibration option carries,
+  the lobby tracks the head with SLAM and the controllers with their LEDs; off, or no usable calibration: 3DoF), turn Android
   Wi-Fi off before the launch (on), turn it back on after the return if the launch turned it off (on), make a report
   after the return (on), do the clean-up and report when Android starts (on; off: when the app next opens), give Linux
   this headset's own firmware and calibration (on; see "This headset's firmware and calibration for Linux"), and the
@@ -114,8 +116,8 @@ The app does what needs no root itself and runs the rest through Magisk's `su` a
 1. **The settings.** (The generated root password's Copy button marks the copy sensitive, so clipboard previews
    hide it, and clears it after 60 s unless something else was copied since.) `client` (`lobby` or `none`),
    `optics.json`, `root_hash`, `wpa_supplicant.conf`,
-   `authorized_keys`, `host_ed25519`, `ssh_from`, `usb_shell` (`on` or `off`), `wivrn_key` and `lobby_controllers`
-   (`on` or `off`) from
+   `authorized_keys`, `host_ed25519`, `ssh_from`, `usb_shell` (`on` or `off`), `wivrn_key`, `lobby_controllers`
+   and `lobby_6dof` (each `on` or `off`) from
    `files/oqvr-user/` go into a small cpio archive (newc, gzip; `/etc/oqvr/user` 0700, each file 0600, owner root),
    padded with zeros to the slot. The kernel unpacks it after the initramfs, so the files exist only in Linux's RAM.
    The app also writes the plan (where each boot file sits in the installed APK) and `reserved.txt`, the fixed

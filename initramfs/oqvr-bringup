@@ -48,6 +48,14 @@
 #            to /tmp/oqvr/wv-cache/config/wivrn/private_key.pem (RAM, mode 600, directories 700), where the client
 #            reads its key. Only a file of that shape is taken; no file or another shape: the client makes a new key in
 #            RAM as before (a PIN pairing then lasts for this boot only). One kernel log line, never the key.
+#   tcal     (auto, in the background from here on) the headset's own tracking calibration for head SLAM and the
+#            controllers' LED tracker: the two factory files the files stage put in /tmp/oqvr/persist/calibration
+#            (camera_calibration.json, imu_calibration.json) copied into RAM, checked by the image's oqvr-tcal (in
+#            the image's chroot: the rules the Monado driver loads them by, this headset model's layout, the driver's
+#            KB4 conversion; the copy is what is checked), then moved to /tmp/oqvr/tcal with a SHA256SUMS, where the
+#            client's start script points the driver (OQVR_HMD_CALIB_DIR; the driver converts them itself at start).
+#            No files from the app: SKIP; refused: FAIL with the reason, nothing placed. Either way the lobby's
+#            tracking stays 3DoF, as before. Never a stop for anything else.
 #   cameras, wifi, decoder, audio, gpu   the rest of the plan, in that order. The wifi group loads only when
 #            /etc/oqvr/user holds a Wi-Fi credential (else `stage wifi SKIP no credential`: no radio powered for
 #            nothing). Wi-Fi check: the wlan0 filter is live as built (`oqvr-ssh filter`) before any Wi-Fi module
@@ -68,8 +76,9 @@
 #            for controller 6DoF reads again). It never stops anything else.
 #   client   (auto, in the background beside net) only if /etc/oqvr/user/client says `lobby`: the image's lobby
 #            program (opt/oqvr/lobby, the WiVRn lobby) through oqvr-client once the display, the GPU and the root image
-#            are up and the ctrlcal stage has ended (at most CTRLCAL_WAIT s: the two never share the MCU device); it
-#            does not wait for the network (the lobby runs without one). Nothing else starts by itself.
+#            are up and the ctrlcal stage has ended (at most CTRLCAL_WAIT s: the two never share the MCU device) and
+#            the tcal stage has ended (at most TCAL_WAIT s: the lobby picks 6DoF or 3DoF from its result); it does
+#            not wait for the network (the lobby runs without one). Nothing else starts by itself.
 # Only the two checks marked above can stop anything beyond their own group, and the UFS one is the return to
 # Android. Nothing here holds the init: the shell on USB, the monitor, the watchdog petter and the way back to
 # Android (the return request, the power key's long press) run on their own whatever stage this is in.
@@ -96,6 +105,15 @@ USER_DEFAULTS="client optics.json"
 # (XDG_CONFIG_HOME/wivrn of the client's start script).
 WV_KEY_BYTES=1024
 WV_KEY_DIR=tmp/oqvr/wv-cache/config/wivrn
+# The tracking calibration: the factory files the files stage delivers, where the client's start script reads them
+# (its TCAL, the driver's OQVR_HMD_CALIB_DIR), the size limit of each (the driver's), the image's checker, and how
+# long the client waits for the check.
+TCAL_SRC=tmp/oqvr/persist/calibration
+TCAL_DIR=tmp/oqvr/tcal
+TCAL_FILES="camera_calibration.json imu_calibration.json"
+TCAL_BYTES=1048576
+TCAL_CHECK=/opt/oqvr/bin/oqvr-tcal
+TCAL_WAIT=60
 # At most this many extra SSH source subnets (/etc/oqvr/user/ssh_from), and its size limit in bytes.
 SSH_FROM_MAX=4
 SSH_FROM_BYTES=256
@@ -545,6 +563,50 @@ wivrn_key() {
 	return 0
 }
 
+# --- the tracking calibration -----------------------------------------------------------------------------------
+# The stage `tcal` in the header. The check runs in the image's chroot (its python3) on the copy in TCAL_DIR.new;
+# only a copy it passed becomes TCAL_DIR.
+tcal() {
+	f=$(status_of files)
+	[ "$f" = ok ] || { stage tcal SKIP "no calibration from the app (files $f): the lobby's tracking stays 3DoF"; return 0; }
+	for x in $TCAL_FILES; do
+		[ -f "$R/$TCAL_SRC/$x" ] || { stage tcal SKIP "no $x from the app: the lobby's tracking stays 3DoF"; return 0; }
+	done
+	[ ! -e "$R/$TCAL_DIR" ] || { stage tcal SKIP "/$TCAL_DIR already exists (left as it is)"; return 0; }
+	[ ! -e "$R/$TCAL_DIR.new" ] ||
+		{ stage tcal FAIL "/$TCAL_DIR.new already exists: the lobby's tracking stays 3DoF"; return 1; }
+	[ -f "$S2$TCAL_CHECK" ] || { stage tcal SKIP "the image has no $TCAL_CHECK: the lobby's tracking stays 3DoF"; return 0; }
+	for x in $TCAL_FILES; do
+		n=$(wc -c < "$R/$TCAL_SRC/$x" 2>/dev/null) || n=
+		[ -n "$n" ] && [ "$n" -gt 0 ] && [ "$n" -le $TCAL_BYTES ] 2>/dev/null ||
+			{ stage tcal FAIL "$x is not 1..$TCAL_BYTES bytes: the lobby's tracking stays 3DoF"; return 1; }
+	done
+	# writes: the two files copied into RAM for the check (/tmp/oqvr/tcal.new, root only)
+	( umask 077 && mkdir "$R/$TCAL_DIR.new" && cd "$R/$TCAL_SRC" && cp $TCAL_FILES "$R/$TCAL_DIR.new/" ) ||
+		{ tcal_clean; stage tcal FAIL "copy failed: the lobby's tracking stays 3DoF"; return 1; }
+	o=$(s2 "timeout 120 python3 -I $TCAL_CHECK check /$TCAL_DIR.new" 2>/dev/null | grep '^OQVR_TCAL ' | tail -n 1)
+	case $o in
+	"OQVR_TCAL ok "*) ;;
+	"OQVR_TCAL refused "*)
+		tcal_clean
+		stage tcal FAIL "refused: $(printf '%s' "${o#OQVR_TCAL refused }" | cut -c 1-120): the lobby's tracking stays 3DoF"
+		return 1 ;;
+	*) tcal_clean; stage tcal FAIL "no result from $TCAL_CHECK: the lobby's tracking stays 3DoF"; return 1 ;;
+	esac
+	# writes: the checked files where the client's start script reads them (/tmp/oqvr/tcal), with their sums in the
+	# calibration bundle's form (paths tcal/NAME relative to /tmp/oqvr)
+	mv "$R/$TCAL_DIR.new" "$R/$TCAL_DIR" &&
+		(cd "$R/${TCAL_DIR%/*}" && sha256sum $(for x in $TCAL_FILES; do echo "tcal/$x"; done) > tcal/SHA256SUMS) ||
+		{ stage tcal FAIL "not placed: the lobby's tracking stays 3DoF"; return 1; }
+	stage tcal ok "the headset's own calibration checked into /$TCAL_DIR (head SLAM, controller 6DoF)"
+}
+
+tcal_clean() {
+	for x in $TCAL_FILES; do rm -f "$R/$TCAL_DIR.new/$x"; done
+	rmdir "$R/$TCAL_DIR.new" 2>/dev/null
+	return 0
+}
+
 # --- network, ssh, client ---------------------------------------------------------------------------------------
 s2() { chroot "$S2" /bin/sh -c "export PATH=$S2_PATH HOME=/root TERM=vt100; $1"; }
 
@@ -653,6 +715,8 @@ client() {
 	while [ "$(status_of gpu)" = none ]; do sleep 1; done
 	cw=0
 	while [ "$(status_of ctrlcal)" = none ] && [ "$cw" -lt "$CTRLCAL_WAIT" ]; do sleep 1; cw=$((cw + 1)); done
+	tw=0
+	while [ "$(status_of tcal)" = none ] && [ "$tw" -lt "$TCAL_WAIT" ]; do sleep 1; tw=$((tw + 1)); done
 	needs client display gpu root || return 1
 	[ -x "$S2/opt/oqvr/lobby" ] || { stage client SKIP "the image has no opt/oqvr/lobby"; return 1; }
 	# writes: starts the image's lobby program under oqvr-client (display, GPU, decoder: as a client started from
@@ -686,6 +750,7 @@ if [ "$MODE" = auto ]; then
 	if needs files root; then user_files; fi
 	root_password
 	wivrn_key
+	tcal > /dev/null &
 	tree=root
 else
 	if [ -d "$R/lib/modules/$REL/kernel" ]; then echo ok > "$ST/tree.status"; else echo FAIL > "$ST/tree.status"; fi

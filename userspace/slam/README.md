@@ -65,3 +65,23 @@ default `/tmp/oqvr/slam-run`), with `OQVR_SLAM_THREADS` threads (default 2) on `
 program that starts them on the sensor hub (`OQVR_CAM_CTL`; [../oqvr-cam](../oqvr-cam/README.md) sends the
 commands). Every switch is described at the top of `src/xrt/drivers/quest2/q2_tracker.h` and in
 `doc/quest2-native-linux.md` of the patched Monado tree. The calibration is per headset: never put it into a bundle.
+
+## The calibration check: `oqvr-tcal`
+
+A calibration file the driver cannot load makes the whole runtime refuse to start, so a client asked for SLAM with a
+bad file would show nothing. `oqvr-tcal` (Python, standard library only; the root image carries it at
+`opt/oqvr/bin/oqvr-tcal`) says beforehand whether the driver will load a directory's two files and whether they look
+like this headset model's:
+
+```
+oqvr-tcal check DIR [--step N] [--derived FILE]     # one line OQVR_TCAL ok ... (exit 0) or OQVR_TCAL refused WHY (1)
+```
+
+It applies the driver's own loading rules (`q2_calib.c`: sections, camera ids, models, sizes, ranges, rigid
+transforms, finite numbers; stricter on NaN and repeated keys), this model's layout (four forward cameras upper left,
+lower left, lower right, upper right, mirrored in pairs within 5 mm; wide-angle fisheye lenses; the IMU's
+rectification within 5 degrees and 5 % of the fixed axis swap, the runtime's own limit), and the driver's KB4
+conversion on the same pixel grid, which must follow the lens model within 0.25 px up to 75 degrees and 0.2 px on
+average. Its output line names no calibration value; `--derived` writes the converted numbers for an offline
+comparison with the driver's. The bring-up's `tcal` stage ([../../docs/initramfs.md](../../docs/initramfs.md)) runs it
+on the files the app carries and places only a checked copy where the lobby's runtime reads it.

@@ -139,10 +139,11 @@ final class Launcher {
 
     // The launch, from a background thread. Returns only when nothing was launched. usbShell: the Linux side's USB
     // debug shell (usb_shell in the settings); carryFiles: this headset's firmware and calibration go to Linux;
-    // lobbyControllers: the lobby starts with the controllers (lobby_controllers on|off). The streaming client's
+    // lobbyControllers: the lobby starts with the controllers (lobby_controllers on|off); lobby6dof: the lobby tracks
+    // in 6DoF when Linux has this headset's checked calibration (lobby_6dof on|off). The streaming client's
     // pairing key (WivrnKey) is made here once if there is none, so every launch carries the same key.
     void launch(File userDir, boolean lobby, boolean wifiOff, boolean usbShell, boolean carryFiles,
-            boolean lobbyControllers) {
+            boolean lobbyControllers, boolean lobby6dof) {
         File work = new File(ctx.getFilesDir(), "launch");
         boolean prepared = false;
         try {
@@ -154,6 +155,7 @@ final class Launcher {
             writeSmall(new File(userDir, "client"), lobby ? "lobby\n" : "none\n");
             writeSmall(new File(userDir, "usb_shell"), usbShell ? "on\n" : "off\n");
             writeSmall(new File(userDir, "lobby_controllers"), lobbyControllers ? "on\n" : "off\n");
+            writeSmall(new File(userDir, "lobby_6dof"), lobby6dof ? "on\n" : "off\n");
             if (WivrnKey.privateKey(Report.bytes(new File(userDir, WivrnKey.FILE), WivrnKey.BYTES)) == null) {
                 SshSettings.store(userDir, WivrnKey.FILE, WivrnKey.newKeyFile(new java.security.SecureRandom()));
                 out.say("launch: made the streaming pairing key (a PC pairs this headset once with a PIN)");

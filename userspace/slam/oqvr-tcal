@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""oqvr-tcal: check a headset's own tracking calibration before head SLAM and the controllers' LED tracker use it.
+
+    oqvr-tcal check DIR [--step N] [--derived FILE]
+
+DIR holds camera_calibration.json and imu_calibration.json: the files the headset keeps for its four tracking cameras
+and its IMU (Android's /persist/calibration). The Monado quest2 driver reads these two files itself
+(OQVR_HMD_CALIB_DIR) and turns them into Basalt's calibration (a KB4 lens model fitted to each camera's Fisheye62,
+T_imu_cam from the two DeviceFrom* matrices); the LED tracker uses the same cameras. A file the driver cannot load makes
+the whole runtime refuse to start, so a client asked for 6DoF with a bad file would show nothing. This program says
+beforehand whether the driver will load the files and whether they look like this headset model's:
+
+  1. the driver's own rules, the same ones in the same order: each file a JSON object of at most 1 MiB; the first
+     CameraCalibration and the first ImuCalibration section of the two files; camera Ids "0".."3", each once, all
+     four; ImageSize 640x480; PinholeSymmetric [f, cx, cy] with 100 < f < 500 and the principal point within 40 px
+     of the centre; Fisheye62 with 8 coefficients; DeviceFromCamera and DeviceFromImu rigid (last row 0 0 0 1,
+     rotation orthonormal and det 1 within 1e-6, translation within 0.5 m); per IMU sensor a 3x3
+     RectificationMatrix and an Offset (Constant [3] or TemperaturePiecewiseLinear [1..64 rows of 4]); every number
+     finite. Stricter than the driver's JSON reader: NaN/Infinity and repeated keys are refused.
+  2. this headset model's layout (what the factory files of a Quest 2 show; a file from another model, a damaged
+     file or one with swapped sections fails here): every camera looks forward and sits in front of the device
+     origin; camera 0 upper left, 1 lower left, 2 lower right, 3 upper right; the pairs 0/3 and 1/2 mirror each other
+     across x = 0 within 5 mm; a wide-angle fisheye (horizontal field 120..180 deg, vertical 90..150 deg, corners
+     beyond 80 deg); the Fisheye62 radial increasing to at least 90 deg off-axis (the image corners
+     reach about 100 deg; the driver takes a corner past the turning point as the turning point); each IMU sensor's rectification
+     within 5 deg and 5 % of the fixed axis swap (the runtime's own limit for the 3DoF head path).
+  3. the conversion: the driver's KB4 fit (the same pixel grid, every --step px, default 4 as the driver; the same
+     normal equations), which must follow the Fisheye62 radial within 0.25 px up to 75 deg off-axis and within
+     0.2 px on average over the image, and stay increasing over the image.
+
+Output: one line `OQVR_TCAL ok ...` (exit 0) or `OQVR_TCAL refused REASON` (exit 1); usage errors exit 2. The line
+names no calibration value (per-unit data stays out of the logs). --derived FILE writes the converted numbers (per
+camera f, cx, cy, KB4, T_imu_cam; the IMU's sensors) as JSON for an offline comparison; never on the headset.
+Reads only; writes nothing but --derived. Python standard library only (the root image has no numpy).
+"""
+import json
+import math
+import os
+import sys
+
+MAX_BYTES = 1 << 20
+FILES = ("camera_calibration.json", "imu_calibration.json")
+LIMIT_SAMPLES = 4000
+LIMIT_DEG = 120.0
+BISECT_ITERS = 60
+NOMINAL = (0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0)  # raw (X up, Y right, Z forward) -> x right, y up, z back
+
+
+class Refused(Exception):
+    pass
+
+
+def refuse(why):
+    raise Refused(why)
+
+
+# ---- JSON as the driver reads it --------------------------------------------------------------------------------
+
+def _no_constant(name):
+    refuse(f"{name} in the JSON")
+
+
+def _pairs(pairs):
+    seen = set()
+    for k, _ in pairs:
+        if k in seen:
+            refuse(f"the key {k!r} twice in one object")
+        seen.add(k)
+    return dict(pairs)
+
+
+def load_json(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        refuse(f"no {os.path.basename(path)}")
+    if not os.path.isfile(path):
+        refuse(f"{os.path.basename(path)} is not a regular file")
+    if st.st_size <= 0 or st.st_size > MAX_BYTES:
+        refuse(f"{os.path.basename(path)}: size {st.st_size} out of range")
+    with open(path, "rb") as f:
+        raw = f.read(MAX_BYTES + 1)
+    try:
+        d = json.loads(raw.decode("utf-8"), parse_constant=_no_constant, object_pairs_hook=_pairs)
+    except Refused:
+        raise
+    except (ValueError, UnicodeDecodeError):
+        refuse(f"{os.path.basename(path)}: not JSON")
+    if not isinstance(d, dict):
+        refuse(f"{os.path.basename(path)}: not a JSON object")
+    return d
+
+
+def numbers(v, n):
+    """The n finite numbers of a JSON array, or None (as the driver's get_numbers)."""
+    if not isinstance(v, list) or len(v) != n:
+        return None
+    out = []
+    for x in v:
+        if isinstance(x, bool) or not isinstance(x, (int, float)):
+            return None
+        x = float(x)
+        if not math.isfinite(x):
+            return None
+        out.append(x)
+    return out
+
+
+def is_model(o, want):
+    return isinstance(o, dict) and o.get("Model") == want
+
+
+# ---- the lens models --------------------------------------------------------------------------------------------
+
+def f62_radial(k, th):
+    t2 = th * th
+    poly = 0.0
+    for i in range(5, -1, -1):
+        poly = (poly + k[i]) * t2
+    return th * (1.0 + poly)
+
+
+def kb4_radial(k, th):
+    t2 = th * th
+    return th * (1.0 + t2 * (k[0] + t2 * (k[1] + t2 * (k[2] + t2 * k[3]))))
+
+
+def radial_limit(k):
+    """The largest angle (below 120 deg) up to which the Fisheye62 radial increases (the driver's sampling)."""
+    lim = math.radians(LIMIT_DEG)
+    th = [lim * i / (LIMIT_SAMPLES - 1) for i in range(LIMIT_SAMPLES)]
+    y = [f62_radial(k, t) for t in th]
+    for i in range(LIMIT_SAMPLES):
+        if i == 0:
+            d = (y[1] - y[0]) / (th[1] - th[0])
+        elif i == LIMIT_SAMPLES - 1:
+            d = (y[i] - y[i - 1]) / (th[i] - th[i - 1])
+        else:
+            d = (y[i + 1] - y[i - 1]) / (th[i + 1] - th[i - 1])
+        if d <= 0.0:
+            return th[i - 1 if i > 0 else LIMIT_SAMPLES - 1]
+    return th[-1]
+
+
+def invert_radial(k, limit, td):
+    lo, hi = 0.0, limit
+    for _ in range(BISECT_ITERS):
+        mid = 0.5 * (lo + hi)
+        if f62_radial(k, mid) > td:
+            hi = mid
+        else:
+            lo = mid
+    return 0.5 * (lo + hi)
+
+
+def solve4(a, b):
+    a = [row[:] for row in a]
+    b = b[:]
+    for c in range(4):
+        p = max(range(c, 4), key=lambda r: abs(a[r][c]))
+        if abs(a[p][c]) < 1e-300:
+            return None
+        a[c], a[p] = a[p], a[c]
+        b[c], b[p] = b[p], b[c]
+        for r in range(c + 1, 4):
+            m = a[r][c] / a[c][c]
+            for j in range(c, 4):
+                a[r][j] -= m * a[c][j]
+            b[r] -= m * b[c]
+    x = [0.0] * 4
+    for r in range(3, -1, -1):
+        s = b[r]
+        for j in range(r + 1, 4):
+            s -= a[r][j] * x[j]
+        x[r] = s / a[r][r]
+    return x
+
+
+def fit_kb4(cam, step):
+    """The driver's KB4 radial fit (q2_calib.c fit_kb4): rays through every step-th pixel centre, theta from the
+    Fisheye62 radial, least squares of theta_d - theta on theta^3..theta^9 (columns scaled by their norms).
+    Returns (kb4, mean error px, max error up to 75 deg px, max error px, largest theta, radial limit)."""
+    k, f, cx, cy, w, h = cam["f62"], cam["f"], cam["cx"], cam["cy"], cam["w"], cam["h"]
+    limit = radial_limit(k)
+    th, td = [], []
+    v = 0.5
+    while v < h:
+        u = 0.5
+        while u < w:
+            d = math.hypot(u - cx, v - cy) / f
+            td.append(d)
+            th.append(invert_radial(k, limit, d))
+            u += step
+        v += step
+    cols = []
+    scale = [0.0] * 4
+    for t in th:
+        p, c = t * t * t, []
+        for j in range(4):
+            c.append(p)
+            scale[j] += p * p
+            p *= t * t
+        cols.append(c)
+    scale = [math.sqrt(s) for s in scale]
+    ata = [[0.0] * 4 for _ in range(4)]
+    atb = [0.0] * 4
+    for c, t, d in zip(cols, th, td):
+        cs = [c[j] / scale[j] for j in range(4)]
+        rhs = d - t
+        for r in range(4):
+            atb[r] += cs[r] * rhs
+            row = ata[r]
+            for j in range(4):
+                row[j] += cs[r] * cs[j]
+    x = solve4(ata, atb)
+    if x is None:
+        refuse(f"camera {cam['id']}: KB4 fit: singular system")
+    kb4 = [x[j] / scale[j] for j in range(4)]
+    t75 = math.radians(75.0)
+    tot = m75 = mall = 0.0
+    for t in th:
+        e = abs(kb4_radial(kb4, t) - f62_radial(k, t)) * f
+        tot += e
+        mall = max(mall, e)
+        if t <= t75:
+            m75 = max(m75, e)
+    return kb4, tot / len(th), m75, mall, max(th), limit
+
+
+# ---- 4x4 / 3x3 helpers ------------------------------------------------------------------------------------------
+
+def check_rigid(m, what):
+    if m[12] != 0.0 or m[13] != 0.0 or m[14] != 0.0 or m[15] != 1.0:
+        refuse(f"{what}: last row is not 0 0 0 1")
+    for r in range(3):
+        for c in range(3):
+            s = sum(m[r * 4 + j] * m[c * 4 + j] for j in range(3))
+            if abs(s - (1.0 if r == c else 0.0)) > 1e-6:
+                refuse(f"{what}: rotation is not orthonormal")
+    det = (m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8])
+           + m[2] * (m[4] * m[9] - m[5] * m[8]))
+    if abs(det - 1.0) > 1e-6:
+        refuse(f"{what}: rotation determinant is not 1")
+    for r in range(3):
+        if abs(m[r * 4 + 3]) > 0.5:
+            refuse(f"{what}: translation beyond 0.5 m")
+
+
+def inv_rigid(m):
+    r = [[m[i * 4 + j] for j in range(3)] for i in range(3)]
+    t = [m[3], m[7], m[11]]
+    o = [0.0] * 16
+    for i in range(3):
+        for j in range(3):
+            o[i * 4 + j] = r[j][i]
+        o[i * 4 + 3] = -sum(r[j][i] * t[j] for j in range(3))
+    o[15] = 1.0
+    return o
+
+
+def mul4(a, b):
+    return [sum(a[i * 4 + k] * b[k * 4 + j] for k in range(4)) for i in range(4) for j in range(4)]
+
+
+def rect_deviation(rect):
+    """The runtime's q2_calib_rect_deviation: m = rect . NOMINAL^T, the largest column-norm deviation from 1, then
+    the rotation angle of m with unit columns (trace = 1 + 2 cos angle), in degrees."""
+    m = [sum(rect[i * 3 + k] * NOMINAL[j * 3 + k] for k in range(3)) for i in range(3) for j in range(3)]
+    dev = 0.0
+    for c in range(3):
+        n = math.sqrt(sum(m[r * 3 + c] ** 2 for r in range(3)))
+        dev = max(dev, abs(n - 1.0))
+        if n > 0.0:
+            for r in range(3):
+                m[r * 3 + c] /= n
+    cs = max(-1.0, min(1.0, (m[0] + m[4] + m[8] - 1.0) * 0.5))
+    return math.degrees(math.acos(cs)), dev
+
+
+# ---- the checks -------------------------------------------------------------------------------------------------
+
+def parse_cameras(arr):
+    if not isinstance(arr, list):
+        refuse("CameraCalibration is not an array")
+    cams = {}
+    for c in arr:
+        cid = c.get("Id") if isinstance(c, dict) else None
+        if not (isinstance(cid, str) and len(cid) == 1 and "0" <= cid <= "3"):
+            refuse('camera Id is not "0".."3"')
+        n = int(cid)
+        if n in cams:
+            refuse(f"camera {n} twice")
+        size = numbers(c.get("ImageSize"), 2)
+        dfc = numbers(c.get("DeviceFromCamera"), 16)
+        if size is None or dfc is None:
+            refuse(f"camera {n}: ImageSize/DeviceFromCamera missing or malformed")
+        p, d = c.get("Projection"), c.get("Distortion")
+        proj = numbers(p.get("Coefficients"), 3) if is_model(p, "PinholeSymmetric") else None
+        if proj is None:
+            refuse(f"camera {n}: Projection is not PinholeSymmetric with 3 coefficients")
+        f62 = numbers(d.get("Coefficients"), 8) if is_model(d, "Fisheye62") else None
+        if f62 is None:
+            refuse(f"camera {n}: Distortion is not Fisheye62 with 8 coefficients")
+        w, h = int(size[0]), int(size[1])
+        if (w, h) != (640, 480):
+            refuse(f"camera {n}: image {w}x{h} is not 640x480")
+        f, cx, cy = proj
+        if not (100.0 < f < 500.0) or abs(cx - 320.0) > 40.0 or abs(cy - 240.0) > 40.0:
+            refuse(f"camera {n}: f/cx/cy out of range")
+        check_rigid(dfc, f"camera {n} DeviceFromCamera")
+        cams[n] = {"id": n, "w": w, "h": h, "f": f, "cx": cx, "cy": cy, "f62": f62, "dfc": dfc}
+    for n in range(4):
+        if n not in cams:
+            refuse(f"camera {n} missing")
+    return cams
+
+
+def parse_sensor(s, name):
+    rect = numbers(s.get("RectificationMatrix"), 9) if isinstance(s, dict) else None
+    if rect is None:
+        refuse(f"{name}: RectificationMatrix missing or malformed")
+    o = s.get("Offset")
+    if is_model(o, "Constant"):
+        off = numbers(o.get("ConstantOffset"), 3)
+        if off is None:
+            refuse(f"{name}: ConstantOffset malformed")
+    elif is_model(o, "TemperaturePiecewiseLinear"):
+        tab = o.get("TemperatureOffsetPairs")
+        if not isinstance(tab, list) or not 1 <= len(tab) <= 64:
+            refuse(f"{name}: TemperatureOffsetPairs malformed")
+        rows = [numbers(r, 4) for r in tab]
+        if any(r is None for r in rows):
+            refuse(f"{name}: TemperatureOffsetPairs row malformed")
+        off = [sum(r[k + 1] for r in rows) / len(rows) for k in range(3)]
+    else:
+        refuse(f"{name}: unknown Offset model")
+    return {"rect": rect, "offset": off}
+
+
+def parse_imu(imu):
+    dfi = numbers(imu.get("DeviceFromImu"), 16) if isinstance(imu, dict) else None
+    if dfi is None:
+        refuse("DeviceFromImu missing or malformed")
+    check_rigid(dfi, "DeviceFromImu")
+    return {"dfi": dfi, "gyro": parse_sensor(imu.get("Gyroscope"), "Gyroscope"),
+            "accel": parse_sensor(imu.get("Accelerometer"), "Accelerometer")}
+
+
+def check(d, step):
+    """Refused(reason) or the converted numbers."""
+    cams = imu = None
+    for name in FILES:                       # the driver's order: the first section of each kind wins
+        j = load_json(os.path.join(d, name))
+        if "CameraCalibration" in j and cams is None:
+            cams = parse_cameras(j["CameraCalibration"])
+        if "ImuCalibration" in j and imu is None:
+            imu = parse_imu(j["ImuCalibration"])
+    if cams is None:
+        refuse("no CameraCalibration section")
+    if imu is None:
+        refuse("no ImuCalibration section")
+    # The 3DoF head path reads the IMU section from imu_calibration.json alone: it must be the one SLAM uses.
+    if "ImuCalibration" not in load_json(os.path.join(d, FILES[1])):
+        refuse("imu_calibration.json has no ImuCalibration section")
+    if "ImuCalibration" in load_json(os.path.join(d, FILES[0])):
+        refuse("camera_calibration.json carries an ImuCalibration section too")
+
+    # 2. this headset model's layout
+    for name in ("gyro", "accel"):
+        ang, dev = rect_deviation(imu[name]["rect"])
+        if ang > 5.0 or dev > 0.05:
+            refuse(f"{name} rectification is not the axis swap within 5 deg and 5 %")
+    for n, c in cams.items():
+        m = c["dfc"]
+        axis = (m[2], m[6], m[10])
+        if axis[2] >= 0.0:
+            refuse(f"camera {n} does not look forward")
+        if m[11] >= 0.0:
+            refuse(f"camera {n} is not in front of the device origin")
+        c["axis"] = axis
+        c["pos"] = (m[3], m[7], m[11])
+    up = sorted(n for n, c in cams.items() if c["pos"][1] > 0)
+    left = sorted(n for n, c in cams.items() if c["pos"][0] < 0)
+    if up != [0, 3] or left != [0, 1]:
+        refuse("the camera layout is not upper left 0, lower left 1, lower right 2, upper right 3")
+    for a, b in ((0, 3), (1, 2)):
+        pa, pb = cams[a]["pos"], cams[b]["pos"]
+        if abs(pa[0] + pb[0]) > 0.005 or abs(pa[1] - pb[1]) > 0.005 or abs(pa[2] - pb[2]) > 0.005:
+            refuse(f"cameras {a} and {b} do not mirror each other within 5 mm")
+
+    # 3. the conversion (the driver's KB4 fit), with the field-of-view and monotonic checks
+    out = {"cameras": {}, "imu": {}}
+    ifd = inv_rigid(imu["dfi"])
+    worst75 = worstmean = 0.0
+    for n in range(4):
+        c = cams[n]
+        kb4, emean, e75, eall, tmax, limit = fit_kb4(c, step)
+        k = c["f62"]
+        if limit < math.radians(90.0):
+            refuse(f"camera {n}: the Fisheye62 radial stops increasing before 90 deg off-axis")
+        lim = limit
+
+        def ang(px):
+            return invert_radial(k, lim, px / c["f"])
+        fov_h = math.degrees(ang(c["cx"]) + ang(c["w"] - c["cx"]))
+        fov_v = math.degrees(ang(c["cy"]) + ang(c["h"] - c["cy"]))
+        if not (120.0 < fov_h < 180.0 and 90.0 < fov_v < 150.0 and math.degrees(tmax) > 80.0):
+            refuse(f"camera {n}: not this headset's wide-angle fisheye")
+        if not (e75 < 0.25 and emean < 0.2):
+            refuse(f"camera {n}: KB4 does not follow the Fisheye62 radial (the SLAM lens model)")
+        prev = 0.0
+        for i in range(1, 401):
+            t = tmax * i / 400.0
+            v = kb4_radial(kb4, t)
+            if v <= prev:
+                refuse(f"camera {n}: KB4 radial not increasing over the image")
+            prev = v
+        worst75, worstmean = max(worst75, e75), max(worstmean, emean)
+        out["cameras"][str(n)] = {"f": c["f"], "cx": c["cx"], "cy": c["cy"], "kb4": kb4,
+                                  "kb4_err_mean_px": emean, "kb4_err_max75_px": e75, "kb4_err_max_px": eall,
+                                  "T_imu_cam": mul4(ifd, c["dfc"])}
+    out["imu"] = {"device_from_imu": imu["dfi"], "gyro": imu["gyro"], "accel": imu["accel"]}
+    out["fit"] = {"step": step, "worst_max75_px": worst75, "worst_mean_px": worstmean}
+    return out
+
+
+def main(argv):
+    args = argv[1:]
+    if len(args) < 2 or args[0] != "check":
+        sys.stderr.write("usage: oqvr-tcal check DIR [--step N] [--derived FILE]\n")
+        return 2
+    d, step, derived = args[1], 4, None
+    rest = args[2:]
+    while rest:
+        if rest[0] == "--step" and len(rest) > 1 and rest[1] in ("1", "2", "4", "8", "16"):
+            step = int(rest[1])
+        elif rest[0] == "--derived" and len(rest) > 1:
+            derived = rest[1]
+        else:
+            sys.stderr.write("usage: oqvr-tcal check DIR [--step 1|2|4|8|16] [--derived FILE]\n")
+            return 2
+        rest = rest[2:]
+    try:
+        out = check(d, step)
+    except Refused as e:
+        print(f"OQVR_TCAL refused {e}")
+        return 1
+    if derived:
+        with open(derived, "w") as f:
+            json.dump(out, f, indent=1, sort_keys=True)
+    print("OQVR_TCAL ok 4 cameras and the IMU as the runtime loads them, this headset model's layout, the KB4 fit")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
