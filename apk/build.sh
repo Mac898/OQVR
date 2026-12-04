@@ -16,10 +16,15 @@
 #              signed with it must be uninstalled before one signed with another key can be installed)
 #   BOOT       a directory with the Launch's boot files: kernel.img (the Linux Image), initramfs.img, boot.dtb
 #              (with the handoff's reservations and /chosen's initrd range sized for the initramfs plus USER_SLOT),
-#              marker_read.ko, ion_secmap.ko, loader-params.txt (one line: the loader's parameters) and the kexec
-#              loader: either several, as loaders.json plus loaders/<group>.ko (one build per Android kernel group;
-#              the map picks by `uname -r`), or one, as quest_kexec.ko (its map is made from LOADER_KERNELS or the
-#              versions list's rows with loader "default"). See loader_map.py. Without it the app cannot launch
+#              loader-params.txt (one line: the loader's parameters) and the kexec loader with its two helper modules
+#              (ion_secmap.ko, marker_read.ko, built for the same kernel): either several, one set per Android kernel
+#              group (the map picks by `uname -r`), as loaders.json plus loaders/<group>.ko and helpers/<group>/, or
+#              from a kernel build's map (LOADER_BUILD_MAP), or one, as quest_kexec.ko, marker_read.ko and
+#              ion_secmap.ko (its map is made from LOADER_KERNELS or the versions list's rows with loader "default").
+#              See loader_map.py. Without it the app cannot launch
+#   LOADER_BUILD_MAP  a kernel build's loader directory (its loaders.json, schema 1, and <group>/quest_kexec.ko,
+#              ion_secmap.ko, marker_read.ko): the loaders and helpers come from there, each group's review must have
+#              passed; ALLOW_UNREVIEWED=1 for a development build (the map then names the unreviewed groups)
 #   LOADER_KERNELS  with one loader: the `uname -r` patterns it is for (PATTERN[=PROC_VERSION_SHA256], spaces between)
 #   USER_SLOT  bytes kept after the initramfs for the user's settings (default 32768)
 #   RELEASE=1  a release: KEYSTORE and KS_PASS are required, must lie outside any git work tree and outside OUT, must
@@ -50,7 +55,8 @@ rm -rf "$STAGE"
 if [ -n "${BOOT:-}" ]; then
 	# The boot files and the loader map, checked and staged (every loader against the map's sha256).
 	python3 -I "$HERE/loader_map.py" "$BOOT" "$STAGE" --versions "${VERSIONS:-$HERE/versions.json}" \
-		${LOADER_KERNELS:+--kernels "$LOADER_KERNELS"}
+		${LOADER_KERNELS:+--kernels "$LOADER_KERNELS"} ${LOADER_BUILD_MAP:+--build-map "$LOADER_BUILD_MAP"} \
+		${ALLOW_UNREVIEWED:+--allow-unreviewed}
 	set -- "$@" -v "$STAGE":/in/boot:ro
 fi
 if [ -n "${ROOTFS:-}" ]; then

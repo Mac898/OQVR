@@ -12,10 +12,11 @@ Checks (exit 1 on the first failure):
   - each --expect NAME=FILE: the entry exists, is stored and has FILE's sha256
   - an APK signing block sits right before the central directory
   - assets/oqvr/bin/{launch,after,collect,userfiles,wifinets}.sh are stored; with boot files, assets/oqvr/boot/ holds
-    exactly the boot files, the loader map (loaders.json, loaders.txt), the loaders it names and entries.txt, all
-    stored, and entries.txt names every boot file, the scripts, each assets/qkx/ image and the firmware list (if any)
-    with its true length and sha256; loader-params.txt is one line with execute=1; loaders.txt and loaders.json name
-    the same loaders and kernels, and each loader's sha256 is the map's
+    exactly the boot files, the loader map (loaders.json, loaders.txt), the loaders and helper modules it names and
+    entries.txt, all stored, and entries.txt names every boot file, the scripts, each assets/qkx/ image and the
+    firmware list (if any) with its true length and sha256; loader-params.txt is one line with execute=1; loaders.txt
+    (format 2) and loaders.json (version 2) name the same loaders, helpers and kernels, every group has both helpers,
+    and each file's sha256 is the map's
 Writes entries.json (every entry: name, method, offset, length, sha256) and the handoff manifest (format
 qkx-apk-manifest version 1: the APK's size and sha256, the signer, each assets/qkx/ image (role payload) and the
 firmware list assets/oqvr/firmware.txt (role asset) with offset, length and sha256), the form the headset's userdata
@@ -71,29 +72,46 @@ def eocd(f, size):
 
 SCRIPTS = ("launch.sh", "after.sh", "collect.sh", "userfiles.sh", "wifinets.sh")
 FW_LIST = "assets/oqvr/firmware.txt"
-BOOT_FILES = ("kernel.img", "initramfs.img", "boot.dtb", "marker_read.ko", "ion_secmap.ko", "loader-params.txt",
-              "loaders.json", "loaders.txt")
+BOOT_FILES = ("kernel.img", "initramfs.img", "boot.dtb", "loader-params.txt", "loaders.json", "loaders.txt")
+HELPERS = ("ion_secmap", "marker_read")
 
 
 def check_loader_map(z, by_name):
-    """loaders.txt (the root script's map) = loaders.json; every loader it names is in the APK with that sha256.
-    Returns the loaders' asset names."""
+    """loaders.txt (the root script's map, format 2) = loaders.json (version 2); every loader and helper module it
+    names is in the APK with that sha256, every group has both helpers (its own, or the top-level pair of the one-loader
+    layout). Returns the asset names of the loaders and helpers."""
     try:
         m = json.loads(z.read("assets/oqvr/boot/loaders.json"))
         lines = z.read("assets/oqvr/boot/loaders.txt").decode("ascii").splitlines()
     except (KeyError, ValueError, UnicodeDecodeError):
         fail("the loader map is missing or unreadable")
-    if not lines or lines[0] != "oqvr-loaders 1":
-        fail("loaders.txt: bad first line")
-    want = ["group %s oqvr/boot/%s %s" % (g["name"], g["file"], g["sha256"]) for g in m.get("groups", [])] + \
-        ["kernel %s %s %s" % (k["release"], k["kernel_version_sha256"] or "-", k["group"]) for k in m.get("kernels", [])]
+    if not lines or lines[0] != "oqvr-loaders 2":
+        fail("loaders.txt: bad first line (format 2 needed)")
+    if not isinstance(m, dict) or m.get("format") != "open-quest-vr-loaders" or m.get("version") != 2:
+        fail("loaders.json: not an open-quest-vr-loaders version 2 map")
+    want, files = [], []
+    try:
+        for g in m["groups"]:
+            want.append("group %s oqvr/boot/%s %s" % (g["name"], g["file"], g["sha256"]))
+            files.append((f"loader {g['name']}", g["file"], g["sha256"]))
+            if sorted(g["helpers"]) != sorted(HELPERS):
+                fail(f"group {g['name']}: needs exactly the helpers {', '.join(HELPERS)}")
+            for k in HELPERS:
+                h = g["helpers"][k]
+                if h["file"] not in (f"helpers/{g['name']}/{k}.ko", f"{k}.ko"):
+                    fail(f"group {g['name']}: helper {k} at {h['file']}")
+                want.append("helper %s %s oqvr/boot/%s %s" % (g["name"], k, h["file"], h["sha256"]))
+                files.append((f"group {g['name']} helper {k}", h["file"], h["sha256"]))
+        want += ["kernel %s %s %s" % (k["release"], k["kernel_version_sha256"] or "-", k["group"]) for k in m["kernels"]]
+    except (KeyError, TypeError):
+        fail("loaders.json: a group or kernel row lacks a field")
     if lines[1:] != want:
         fail("loaders.txt differs from loaders.json")
     assets = set()
-    for g in m["groups"]:
-        n = "assets/oqvr/boot/" + g["file"]
-        if n not in by_name or by_name[n]["sha256"] != g["sha256"]:
-            fail(f"loader {g['name']}: {n} missing or not the map's sha256")
+    for what, f, sha in files:
+        n = "assets/oqvr/boot/" + f
+        if n not in by_name or by_name[n]["sha256"] != sha:
+            fail(f"{what}: {n} missing or not the map's sha256")
         assets.add(n)
     return assets
 

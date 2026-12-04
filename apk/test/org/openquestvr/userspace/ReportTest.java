@@ -88,6 +88,36 @@ public final class ReportTest {
         eq(r.text("a\u0000b\u001bc\td\n"), "abc\td\n", "control characters dropped");
     }
 
+    // Short network names (whole words only), the escaped forms logs print, the install path, the inode numbers, the
+    // SSH fingerprints.
+    private static void more() throws Exception {
+        File d = Files.createTempDirectory("oqvr-report-more").toFile();
+        WifiCredential.store(d, "ab", "correct horse battery");
+        Redact r = new Redact(Report.secrets(d));
+        eq(r.text("joined ab ok; tab and abc stay\n"), "joined <secret> ok; tab and abc stay\n", "a short SSID");
+        eq(r.text("ssid hex 6162 / 6162\n"), "ssid hex <secret> / <secret>\n", "a short SSID's hex");
+        File e = Files.createTempDirectory("oqvr-report-more").toFile();
+        WifiCredential.store(e, "Caf\u00e9 \"5\"", "correct horse battery");
+        r = new Redact(Report.secrets(e));
+        String esc = r.text("CTRL-EVENT-X net Caf\\xc3\\xa9 \\\"5\\\" reason\n"
+                + "scan: Caf\\xc3\\xa9 \"5\"\nHEX 436166C3A920223522\n");
+        expect(!esc.contains("Caf"), "escaped SSID forms redacted: " + esc);
+        expect(!esc.contains("436166C3A920223522"), "upper-case hex redacted: " + esc);
+        String inst = new Redact(new ArrayList<String>()).text(
+                "apk /data/app/~~Zx9_kQ1-Ab==/org.openquestvr.userspace-Q2k==/base.apk\napk_ino 123456\n"
+                + "OQVR_LAUNCH ok apk installed base.apk, 100 bytes, inode 4711\n"
+                + "quest_kexec: handoff: extra ino=99 size=5 apk_ino=77\n");
+        eq(inst, "apk /data/app/<install>\napk_ino <ino>\nOQVR_LAUNCH ok apk installed base.apk, 100 bytes, inode <ino>\n"
+                + "quest_kexec: handoff: extra ino=<ino> size=5 apk_ino=<ino>\n", "install path and inodes");
+        byte[] host = SshSettings.newHostKeyFile(new SecureRandom());
+        SshSettings.store(d, SshSettings.HOST, host);
+        String fp = SshSettings.fingerprint(SshSettings.hostPublicBlob(host));
+        String line = SshSettings.publicLine(SshSettings.hostPublicBlob(host));
+        r = new Redact(Report.secrets(d));
+        String out = r.text("host key " + fp + "\nknown_hosts: x " + line + "\nbare " + fp.substring(7) + "\n");
+        expect(!out.contains(fp.substring(7)) && !out.contains(line.substring(12)), "host key fingerprint redacted: " + out);
+    }
+
     private static String repeat(String x, int n) {
         StringBuilder b = new StringBuilder();
         for (int i = 0; i < n; i++) {
@@ -167,6 +197,7 @@ public final class ReportTest {
     public static void main(String[] a) throws Exception {
         patterns();
         secrets();
+        more();
         sections();
         collect();
         System.out.println(failures == 0 ? "ReportTest: PASS" : "ReportTest: " + failures + " FAILED");

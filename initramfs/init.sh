@@ -50,9 +50,11 @@
 #   - the user's USB shell switch, off by default: on a boot that runs on its own and carries the user's settings
 #     (/etc/oqvr/user, which every launch from the launcher app brings) the telnet shell on the USB link starts only
 #     if /etc/oqvr/user/usb_shell reads `on` (the app's setting); `off`, any other value or no file: no shell (the
-#     gadget and its address stay, nothing listens). A boot without the user's settings (not started by the app) and
-#     a host-driven boot always have the shell as above. The way back to Android (the power
-#     key, the return request, the monitor, the watchdog) and the logs (pstore) never depend on it;
+#     gadget and its address stay, nothing listens). Fail closed: when the userdata handoff's manifest says the launch
+#     carried the user's settings (`user_bundle`, an app launch) but /etc/oqvr/user is missing or the kernel logged
+#     that the initramfs did not unpack, there is no shell either. A boot without the user's settings that never
+#     expected them (not started by the app) and a host-driven boot always have the shell as above. The way back to
+#     Android (the power key, the return request, the monitor, the watchdog) and the logs (pstore) never depend on it;
 #   - the power key's soft sleep (oqvr-sleepkey: oqvr-sleepd and its hook oqvr-sleep, in this archive): started by the
 #     init only when the headset runs on its own and the command line has oqvr_sleep_mode= with `on` (off by default;
 #     the words: below); a host-driven boot leaves it to the host;
@@ -2059,9 +2061,19 @@ if [ -n "$dm_set" ]; then MODE=host; else MODE=autonomous; fi
 echo "$MODE" > "$R/tmp/oqvr/boot-mode"
 stage init ok "mode=$MODE release=$(uname -r)"
 # The user's USB shell switch, off by default (autonomous boots that carry the user's settings only; they arrive
-# with the initramfs, in /etc/oqvr/user): the shell only if usb_shell reads `on`.
+# with the initramfs, in /etc/oqvr/user): the shell only if usb_shell reads `on`. An app launch names the settings in
+# the handoff's manifest (user_bundle): if they were expected but are missing, or the initramfs did not unpack, the
+# switch cannot be read and the shell stays off.
 USB_SHELL=on
-if [ "$MODE" = autonomous ] && [ -d "$R/etc/oqvr/user" ]; then
+USB_SHELL_WHY="the user's setting (/etc/oqvr/user/usb_shell)"
+USB_SHELL_READY="the user's setting"
+USER_EXPECTED=
+[ "$MODE" = autonomous ] && grep -q '"user_bundle"' "$R/sys/kernel/quest2_handoff/manifest" 2>/dev/null && USER_EXPECTED=1
+if [ -n "$USER_EXPECTED" ] && { [ ! -d "$R/etc/oqvr/user" ] || dmesg 2>/dev/null | grep -q 'Initramfs unpacking failed'; }; then
+	USB_SHELL=off
+	USB_SHELL_WHY="the launch's user settings did not arrive (/etc/oqvr/user missing or the initramfs did not unpack)"
+	USB_SHELL_READY="the user's settings did not arrive"
+elif [ "$MODE" = autonomous ] && [ -d "$R/etc/oqvr/user" ]; then
 	us=
 	read -r us 2>/dev/null < "$R/etc/oqvr/user/usb_shell"
 	[ "$us" = on ] || USB_SHELL=off
@@ -2157,7 +2169,7 @@ done
 set +f
 if [ "$USB_SHELL" = off ]; then
 	: > "$R/tmp/oqvr/usb-shell-off"
-	stage usbshell off "the user's setting (/etc/oqvr/user/usb_shell): no telnet shell on the USB link"
+	stage usbshell off "$USB_SHELL_WHY: no telnet shell on the USB link"
 else
 	log "USB console: $CONSOLE"
 	(while :; do telnetd -F -l $CONSOLE -b 10.42.0.2:23; log "telnetd exited ($?); restarting"; sleep 1; done) &
@@ -2252,7 +2264,7 @@ led_stage green-hb
 stage usb configured
 uptime_s
 if [ "$USB_SHELL" = off ]; then
-	log "ready: USB link up, no shell (the user's setting)"
+	log "ready: USB link up, no shell ($USB_SHELL_READY)"
 elif [ "$DEADMAN" -eq 0 ]; then
 	log "ready: telnet 10.42.0.2 (dead-man off)"
 else

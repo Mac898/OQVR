@@ -29,17 +29,26 @@
 # `OQVR_IONSEC START-END`, and last `OQVR_LAUNCH_END RC`. A stop ends the verb with RC 1 before anything is armed;
 # after `prepare` has changed something, a stop also undoes what it can (cleanup) and says what stays.
 #
-# What it writes: the loader's input files directly under /data/local/tmp (the only place the loader opens them;
-# root, 0600, removed by cleanup); Android's Wi-Fi setting (off, and back on by cleanup when it was on); runtime
-# state that a restart of Android resets (stopped services, a wake lock, the display asleep, loaded modules). Never
-# a partition, /system, /vendor, /persist or Magisk's files. The Wi-Fi credential and the password hash in user.gz
-# are never printed.
+# What it writes: root's own staging directory /data/local/tmp/qkx-stage (0700: every file is copied, checked and
+# loaded there, named relative to it, so no one else can plant a link or swap a file between a check and its use);
+# the loader's input files directly under /data/local/tmp (the only place the loader opens them, by name: each moved
+# there from the staging directory in one rename and checked again right before the loader; root, 0600, removed by
+# cleanup); Android's Wi-Fi setting (off, and back on by cleanup when it was on); runtime state that a restart of
+# Android resets (stopped services, a wake lock, the VR power manager's automation, the display asleep, loaded
+# modules). Never a partition, /system, /vendor, /persist or Magisk's files. The Wi-Fi credential and the password
+# hash in user.gz are never printed.
 #
-# The loader: the APK carries one kexec loader build per Android kernel group and a map (oqvr/boot/loaders.txt) from
-# `uname -r` patterns (and optionally the sha256 of /proc/version) to them. The script takes the map's matching
-# loaders in order and runs each in its self-check mode (selfcheck_only=1: the loader checks its parameters and this
-# kernel, then returns an error with nothing opened, staged or changed; it never stays loaded); the first that
-# passes is the one used. No matching loader, or none that passes, is a stop before anything changes.
+# /data/local/tmp belongs to Android's shell user (0771), so that user can rename or replace any name in it; the
+# loader takes its inputs only from there. What stays: the time between the last check of those names and the
+# loader opening them (no wait in between). The extra file is also bound to its inode (extra_ino), the APK to its
+# own (apk_ino); the kernel, initramfs, device tree and manifest are bound by that last check only.
+#
+# The loader: the APK carries one kexec loader build per Android kernel group, with that group's two helper modules
+# (ion_secmap.ko, marker_read.ko), and a map (oqvr/boot/loaders.txt) from `uname -r` patterns (and optionally the
+# sha256 of /proc/version) to them. The script takes the map's matching loaders in order and runs each in its
+# self-check mode (selfcheck_only=1: the loader checks its parameters and this kernel, then returns an error with
+# nothing opened, staged or changed; it never stays loaded); the first that passes is the one used, with its group's
+# helpers. No matching loader, or none that passes, is a stop before anything changes.
 #
 # Android's shell is mksh: its arithmetic is 32-bit, so every address and large number is compared in awk.
 # Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) every device path is under it.
@@ -56,6 +65,12 @@ EXTRA_MAX=67108864           # the loader's limit for its extra file (the user's
 RM=/sys/firmware/devicetree/base/reserved-memory
 LOADER_MAP=oqvr/boot/loaders.txt
 MAX_CANDIDATES=4             # the most loaders tried on one kernel
+SD_NAME=qkx-stage            # root's staging directory under /data/local/tmp
+# The loader's inputs under /data/local/tmp (published from the staging directory), the files only ever kept in the
+# staging directory, and the names earlier versions of this script staged directly under /data/local/tmp.
+PUBLISHED="qkx-Image qkx-initramfs qkx-boot.dtb qkx-manifest.json qkx-user.cpio"
+STAGE_FILES="$PUBLISHED qkx.ko qkx-probe.ko qkx_marker.ko ion_secmap.ko qkx-params.txt qkx-initramfs.base qkx-user.gz"
+LEGACY="qkx.ko qkx-probe.ko qkx_marker.ko ion_secmap.ko qkx-initramfs.base qkx-params.tmp qkx-user.tmp"
 UNSUPPORTED="this Quest OS build is not supported yet: report it (on Discord, with the app's report) so a loader can be added"
 
 R=
@@ -65,17 +80,24 @@ if [ -n "${OQVR_TEST_ROOT:-}" ]; then
 	R=$OQVR_TEST_ROOT
 fi
 TT=$R$T
+STAGE_DIR=$TT/$SD_NAME
+OWNER=0                      # the staging directory's and the staged files' owner (test mode: the test's user)
+[ -n "$R" ] && OWNER=${OQVR_TEST_OWNER:-0}
 
 say() { echo "OQVR_LAUNCH $1 $2 $3"; }
 fact() { echo "OQVR_FACT $1 $2"; }
 CHANGED=
+IN_STAGE=
+AUTOMATION_OFF=
+DISPLAY_SLEPT=
 WIFI_WAS_ON=0
 nogo() {
 	say stop "$1" "$2"
-	rm -f "$TT/qkx-probe.ko" "$TT/qkx-probe.ko.tmp"
 	if [ -n "$CHANGED" ]; then
 		undo
 		say info undo "staged files removed, wake lock dropped; services stopped for the launch (tracking, cameras) stay stopped until Android restarts"
+	elif [ -n "$IN_STAGE" ]; then
+		remove_staged
 	fi
 	echo "OQVR_LAUNCH_END 1"
 	exit 1
@@ -108,23 +130,94 @@ entry() { echo "$ENTRIES" | awk -v a="$1" '$1 == "file" && $2 == a { print $3, $
 sha_of() { sha256sum "$1" 2>/dev/null | { read -r s _; echo "$s"; }; }
 size_of() { stat -c %s "$1" 2>/dev/null; }
 
-# One boot file out of the APK into /data/local/tmp/DEST, checked against entries.txt.
+# --- root's staging directory ----------------------------------------------------------------------------------
+# /data/local/tmp/qkx-stage, root's alone (0700): made if missing (refused if it is a link or not root's 0700
+# directory), entered, and its physical path checked after the cd. From then on every staged file is named relative
+# to it, so a rename of the path by someone else cannot redirect a write or a load.
+TTP=$(cd "$TT" 2>/dev/null && pwd -P)
+enter_stage() {
+	[ -n "$TTP" ] || nogo stagedir "$T is missing"
+	if [ -L "$STAGE_DIR" ]; then
+		nogo stagedir "$T/$SD_NAME is a link, not root's directory: remove it and try again"
+	elif [ ! -e "$STAGE_DIR" ]; then
+		# writes: root's staging directory under /data/local/tmp (0700; removed by cleanup)
+		mkdir -m 700 "$STAGE_DIR" 2>/dev/null || nogo stagedir "cannot make $T/$SD_NAME"
+	fi
+	cd "$STAGE_DIR" 2>/dev/null || nogo stagedir "cannot enter $T/$SD_NAME"
+	[ "$(pwd -P)" = "$TTP/$SD_NAME" ] || { cd /; nogo stagedir "$T/$SD_NAME moved while it was entered"; }
+	[ "$(stat -c '%u %a' . 2>/dev/null)" = "$OWNER 700" ] ||
+		{ cd /; nogo stagedir "$T/$SD_NAME is not root's 0700 directory: remove it and try again"; }
+	IN_STAGE=1
+}
+
+# Every staged file and the staging directory removed (also the names earlier versions used); the directory only if
+# it is still root's 0700 directory at its place (a link there is removed, never followed).
+remove_staged() {
+	cd / 2>/dev/null
+	IN_STAGE=
+	for f in $PUBLISHED $LEGACY; do rm -f "${TT:?}/$f" "${TT:?}/$f.tmp" 2>/dev/null; done
+	if [ -L "$STAGE_DIR" ]; then
+		rm -f "${STAGE_DIR:?}"
+	elif [ -d "$STAGE_DIR" ]; then
+		if (cd "$STAGE_DIR" 2>/dev/null && [ "$(pwd -P)" = "$TTP/$SD_NAME" ] &&
+			[ "$(stat -c '%u %a' . 2>/dev/null)" = "$OWNER 700" ] &&
+			for f in $STAGE_FILES; do rm -f "./$f" "./$f.tmp"; done); then
+			rmdir "$STAGE_DIR" 2>/dev/null
+		fi
+	fi
+}
+
+# What remains of a launch under /data/local/tmp (names), empty when nothing does.
+remains() {
+	for f in $PUBLISHED $LEGACY $SD_NAME; do
+		if [ -e "$TT/$f" ] || [ -L "$TT/$f" ]; then printf '%s ' "$f"; fi
+	done
+}
+
+# A staged file (in the staging directory) is a regular file with this sha256.
+sha_is() { [ -f "$1" ] && [ ! -L "$1" ] && [ "$(sha_of "$1")" = "$2" ]; }
+
+# One boot file out of the APK into the staging directory as DEST, checked against entries.txt (and against WANT,
+# the loader map's sha256, when given).
 copy_entry() {
-	asset=$1 dest=$2
+	asset=$1 dest=$2 want=${3:-}
 	off=$(awk -v a="$asset" '$1 == "file" && $2 == a { print $3; exit }' "$WORK/plan")
 	set -- $(entry "$asset")
 	len=${1:-} sha=${2:-}
 	case $off in '' | *[!0-9]*) nogo copy "$asset: no offset in the plan" ;; esac
 	[ -n "$len" ] && [ -n "$sha" ] || nogo copy "$asset: not in entries.txt"
-	# writes: a loader input file under /data/local/tmp (root, 0600; removed by cleanup)
-	apk_range "$off" "$len" > "$TT/$dest.tmp" || nogo copy "$asset: read failed"
-	[ "$(sha_of "$TT/$dest.tmp")" = "$sha" ] || { rm -f "$TT/$dest.tmp"; nogo copy "$asset: sha256 differs from entries.txt"; }
-	mv "$TT/$dest.tmp" "$TT/$dest" || nogo copy "$asset: mv failed"
+	[ -z "$want" ] || [ "$want" = "$sha" ] || nogo copy "$asset: its sha256 in entries.txt is not the loader map's"
+	rm -f "./$dest" "./$dest.tmp"
+	# writes: a boot file in root's staging directory (0600; removed by cleanup)
+	apk_range "$off" "$len" > "./$dest.tmp" || nogo copy "$asset: read failed"
+	[ "$(sha_of "./$dest.tmp")" = "$sha" ] || { rm -f "./$dest.tmp"; nogo copy "$asset: sha256 differs from entries.txt"; }
+	mv -f "./$dest.tmp" "./$dest" || nogo copy "$asset: mv failed"
+}
+
+# A staged file moved to the loader's path /data/local/tmp/NAME (the loader opens its inputs only there, by name,
+# without following a link): one rename on the same filesystem, then the name checked.
+publish() {
+	if [ -d "$TT/$1" ] && [ ! -L "$TT/$1" ]; then nogo stage "$T/$1 is a directory: remove it and try again"; fi
+	# writes: a loader input under /data/local/tmp (root, 0600; removed by cleanup)
+	mv -f "./$1" "$TT/$1" || nogo stage "$1: mv failed"
+	published_ok "$1" "$2"
+}
+
+# /data/local/tmp/NAME is still the file staged: a regular file (not a link), root's, 0600, with this sha256.
+published_ok() {
+	[ ! -L "$TT/$1" ] && [ -f "$TT/$1" ] && [ "$(stat -c '%u %a' "$TT/$1" 2>/dev/null)" = "$OWNER 600" ] &&
+		[ "$(sha_of "$TT/$1")" = "$2" ] || nogo stage "$T/$1 changed after it was staged"
 }
 
 # --- the loader map and the loader's self-check ----------------------------------------------------------------
-# The map out of the APK, checked against entries.txt, then the loaders for this kernel: LOADERS becomes
-# `GROUP ASSET SHA256 ...` in the map's order (at most MAX_CANDIDATES), each checked against entries.txt too.
+# The map out of the APK (format 2), checked against entries.txt:
+#   oqvr-loaders 2
+#   group NAME ASSET SHA256                      the group's loader
+#   helper NAME ion_secmap|marker_read ASSET SHA256   the group's two helper modules (both required)
+#   kernel PATTERN VSHA|- NAME                   `uname -r` patterns (`*` any run of characters) to groups, in order
+# then the loaders for this kernel: LOADERS becomes `GROUP ASSET SHA256 IS_ASSET IS_SHA256 MR_ASSET MR_SHA256 ...`
+# (the loader, ion_secmap, marker_read) in the map's order (at most MAX_CANDIDATES), each file checked against
+# entries.txt and the plan too.
 select_loader() {
 	off=$(awk -v a="$LOADER_MAP" '$1 == "file" && $2 == a { print $3; exit }' "$WORK/plan")
 	set -- $(entry "$LOADER_MAP")
@@ -141,43 +234,54 @@ select_loader() {
 	function g2re(p,   i, c, r) { r = "^"
 		for (i = 1; i <= length(p); i++) { c = substr(p, i, 1); r = r (c == "*" ? ".*" : (c == "." || c == "+") ? "[" c "]" : c) }
 		return r "$" }
-	NR == 1 { if ($0 != "oqvr-loaders 1") bad = "first line"; next }
+	NR == 1 { if ($0 != "oqvr-loaders 2") bad = "first line (an older or newer map format)"; next }
 	$1 == "group" && NF == 4 && $2 ~ /^[A-Za-z0-9_.-]+$/ && !($2 in asset) && hex64($4) &&
 		($3 == "oqvr/boot/quest_kexec.ko" || $3 ~ /^oqvr\/boot\/loaders\/[A-Za-z0-9_.-]+\.ko$/) { asset[$2] = $3; gsha[$2] = $4; next }
+	$1 == "helper" && NF == 5 && ($2 in asset) && ($3 == "ion_secmap" || $3 == "marker_read") && !(($2 SUBSEP $3) in hasset) &&
+		($4 == "oqvr/boot/" $3 ".ko" || $4 == "oqvr/boot/helpers/" $2 "/" $3 ".ko") && hex64($5) {
+		hasset[$2, $3] = $4; hsha[$2, $3] = $5; next }
 	$1 == "kernel" && NF == 4 && $2 ~ /^[A-Za-z0-9._+*-]+$/ && ($3 == "-" || hex64($3)) { nk++; kp[nk] = $2; kv[nk] = $3; kg[nk] = $4; next }
 	{ if (bad == "") bad = "line " NR }
 	END { if (bad != "") { print "BAD", bad; exit }
+		for (g in asset) if (!((g SUBSEP "ion_secmap") in hasset) || !((g SUBSEP "marker_read") in hasset)) {
+			print "BAD", "group " g " lacks a helper"; exit }
 		out = "OK"; n = 0
 		for (i = 1; i <= nk; i++) {
 			if (!(kg[i] in asset)) { print "BAD", "kernel row " i " names no group"; exit }
 			if (rel !~ g2re(kp[i]) || (kv[i] != "-" && kv[i] != pv) || (kg[i] in used) || n >= max) continue
-			used[kg[i]] = 1; n++; out = out " " kg[i] " " asset[kg[i]] " " gsha[kg[i]] }
+			used[kg[i]] = 1; n++; g = kg[i]
+			out = out " " g " " asset[g] " " gsha[g] " " hasset[g, "ion_secmap"] " " hsha[g, "ion_secmap"] \
+				" " hasset[g, "marker_read"] " " hsha[g, "marker_read"] }
 		print out }')
 	set -- $LOADERS
-	[ "${1:-}" = OK ] || nogo loader "the loader map is malformed (${2:-?} ${3:-} ${4:-} ${5:-})"
+	[ "${1:-}" = OK ] || nogo loader "the loader map is malformed (${2:-?} ${3:-} ${4:-} ${5:-} ${6:-})"
 	shift
 	fact kernel_version_sha256 "${PVSHA:--}"
 	[ $# -gt 0 ] || nogo loader "no loader in this app is for kernel $REL: $UNSUPPORTED. Nothing was changed"
 	LOADERS="$*"
 	groups=
-	while [ $# -ge 3 ]; do
-		ent=$(entry "$2")
-		[ "${ent#* }" = "$3" ] || nogo loader "loader $1: its sha256 in entries.txt is not the map's"
-		awk -v a="$2" '$1 == "file" && $2 == a { f = 1 } END { exit !f }' "$WORK/plan" ||
-			nogo loader "loader $1: no offset in the plan"
-		groups="$groups $1"
-		shift 3
+	while [ $# -ge 7 ]; do
+		g=$1
+		for a in "$2 $3" "$4 $5" "$6 $7"; do
+			ent=$(entry "${a%% *}")
+			[ "${ent#* }" = "${a#* }" ] || nogo loader "loader $g: the sha256 of ${a%% *} in entries.txt is not the map's"
+			awk -v a="${a%% *}" '$1 == "file" && $2 == a { f = 1 } END { exit !f }' "$WORK/plan" ||
+				nogo loader "loader $g: no offset for ${a%% *} in the plan"
+		done
+		groups="$groups $g"
+		shift 7
 	done
 	fact loader_candidates "${groups# }"
 	say ok loader "kernel $REL: loader${groups}"
 }
 
-# The loader at $1 in its self-check mode, with the jump's own parameters (and any more given after $1). Passes when
-# the insmod fails (the module never stays), the loader logged exactly one new "selfcheck returned" line and it says
-# 0. A kernel that refuses the module (another kernel group's symbol versions) logs no such line: a fail.
+# The loader KO (in the staging directory) in its self-check mode, with the jump's own parameters (and any more given
+# after its sha256 SHA). Passes when the insmod fails (the module never stays), the loader logged exactly one new
+# "selfcheck returned" line and it says 0. A kernel that refuses the module (another kernel group's symbol versions)
+# logs no such line: a fail. The file's sha256 is checked right before the insmod.
 selfcheck() {
-	ko=$1
-	shift
+	ko=$1 kosha=$2
+	shift 2
 	SC_WHY=
 	# The parameter must be the loader's own: the kernel ignores an unknown parameter, and the full line would then
 	# run the loader for real.
@@ -185,6 +289,7 @@ selfcheck() {
 		{ SC_WHY="the loader has no self-check mode"; return 1; }
 	[ -e "$R/sys/module/quest_kexec" ] && { SC_WHY="a loader is already loaded"; return 1; }
 	before=$(dmesg 2>/dev/null | grep -c 'quest_kexec: selfcheck returned ')
+	sha_is "$ko" "$kosha" || { SC_WHY="the loader changed since it was copied"; return 1; }
 	# runs: the loader in its self-check mode; it returns an error with nothing opened, staged or changed
 	insmod "$ko" image=$T/qkx-Image initrd=$T/qkx-initramfs dtb=$T/qkx-boot.dtb $PARAMS handoff=1 \
 		apk_package=$PKG apk="$APK" apk_ino="$INO" apk_size="$SIZE" apk_manifest=$T/qkx-manifest.json "$@" \
@@ -212,34 +317,41 @@ selfcheck() {
 	return 1
 }
 
-# prepare: the map's loaders for this kernel, each copied out of the APK and self-checked; the first that passes
-# becomes qkx.ko. Nothing else has changed yet; a stop removes the copy.
+# The chosen group's files: LOADER_GROUP, LOADER_SHA, IS_ASSET, IS_SHA (ion_secmap), MR_ASSET, MR_SHA (marker_read).
+pick() { LOADER_GROUP=$1 LOADER_SHA=$3 IS_ASSET=$4 IS_SHA=$5 MR_ASSET=$6 MR_SHA=$7; }
+
+# prepare: the map's loaders for this kernel, each copied out of the APK into the staging directory and
+# self-checked; the first that passes becomes qkx.ko, and its group's helpers are copied next to it (ion_secmap.ko,
+# qkx_marker.ko), each checked against the map. Nothing else has changed yet; a stop removes the copies.
 probe_loaders() {
 	set -- $LOADERS
-	while [ $# -ge 3 ]; do
-		copy_entry "$2" qkx-probe.ko
-		[ "$(sha_of "$TT/qkx-probe.ko")" = "$3" ] || nogo loader "loader $1: sha256 differs from the map"
-		if selfcheck "$TT/qkx-probe.ko"; then
-			mv "$TT/qkx-probe.ko" "$TT/qkx.ko" || nogo loader "mv failed"
+	while [ $# -ge 7 ]; do
+		copy_entry "$2" qkx-probe.ko "$3"
+		if selfcheck ./qkx-probe.ko "$3"; then
+			mv -f ./qkx-probe.ko ./qkx.ko || nogo loader "mv failed"
+			pick "$@"
 			fact loader "$1 $3"
 			say ok selfcheck "loader $1 passed its self-check on kernel $REL"
+			copy_entry "$IS_ASSET" ion_secmap.ko "$IS_SHA"
+			copy_entry "$MR_ASSET" qkx_marker.ko "$MR_SHA"
+			fact helpers "$LOADER_GROUP $IS_SHA $MR_SHA"
 			return 0
 		fi
 		fact selfcheck_failed "$1: $SC_WHY"
 		say info selfcheck "loader $1: $SC_WHY"
-		rm -f "$TT/qkx-probe.ko"
-		shift 3
+		rm -f ./qkx-probe.ko
+		shift 7
 	done
 	nogo selfcheck "no loader in this app passed its self-check on kernel $REL: $UNSUPPORTED. Nothing was changed"
 }
 
-# jump: the staged qkx.ko must be one of the map's loaders for this kernel.
+# jump: the staged qkx.ko must be one of the map's loaders for this kernel; its group's helpers come with it.
 staged_loader() {
-	s=$(sha_of "$TT/qkx.ko")
+	s=$(sha_of ./qkx.ko)
 	set -- $LOADERS
-	while [ $# -ge 3 ]; do
-		[ "$s" = "$3" ] && { LOADER_SHA=$3; LOADER_GROUP=$1; return 0; }
-		shift 3
+	while [ $# -ge 7 ]; do
+		[ -n "$s" ] && [ "$s" = "$3" ] && { pick "$@"; return 0; }
+		shift 7
 	done
 	nogo stage "qkx.ko is not a loader for kernel $REL: run prepare again"
 }
@@ -465,19 +577,41 @@ quiesce() {
 	say ok wakelock "held"
 }
 
-# The secure ION ranges, captured as late as possible: ion_secmap.ko prints them and refuses to stay loaded.
+# The secure ION ranges, captured as late as possible: ion_secmap.ko (the chosen group's) prints them between
+# `ionsec: begin` and `ionsec: total` and refuses to stay loaded. Only this load's block counts: exactly one new
+# `begin` line since the load, a complete block after it; anything else (the kernel refused the module, a log that
+# wrapped, a block cut short) is a stop.
 ionsec() {
-	insmod "$TT/ion_secmap.ko" > /dev/null 2>&1
-	n=0
-	for r in $(dmesg 2>/dev/null | tac | sed '/ionsec: begin/q' | grep -o 'ionsec: 0x[0-9a-f]*-0x[0-9a-f]*' | sed 's/ionsec: //'); do
-		echo "OQVR_IONSEC $r"
-		n=$((n + 1))
-	done
-	[ "$n" -gt 0 ] || nogo ionsec "ion_secmap returned no ranges: the jump could touch secure memory"
-	say ok ionsec "$n secure ranges"
+	[ -e "$R/sys/module/ion_secmap" ] && nogo ionsec "ion_secmap is already loaded"
+	nb=$(dmesg 2>/dev/null | grep -c 'ionsec: begin')
+	sha_is ./ion_secmap.ko "$IS_SHA" || nogo ionsec "ion_secmap.ko changed since it was copied"
+	# runs: ion_secmap lists the secure ranges in the kernel log and refuses to stay loaded
+	insmod ./ion_secmap.ko > /dev/null 2>&1
+	rc=$?
+	if [ -e "$R/sys/module/ion_secmap" ]; then
+		rmmod ion_secmap > /dev/null 2>&1
+		nogo ionsec "ion_secmap stayed loaded (insmod rc $rc): the secure ranges are unknown"
+	fi
+	log=$(dmesg 2>/dev/null)
+	na=$(echo "$log" | grep -c 'ionsec: begin')
+	[ "$na" = $((nb + 1)) ] ||
+		nogo ionsec "ion_secmap did not run (insmod rc $rc; the kernel refused it, or the log wrapped): the secure ranges are unknown"
+	ranges=$(echo "$log" | awk '
+		/ionsec: begin/ { out = ""; done = 0; next }
+		/ionsec: total / { done = 1; next }
+		!done && match($0, /ionsec: 0x[0-9a-f]+-0x[0-9a-f]+/) { out = out substr($0, RSTART + 8, RLENGTH - 8) " " }
+		END { print (done ? "OK " out : "CUT") }')
+	set -- $ranges
+	[ "${1:-}" = OK ] || nogo ionsec "ion_secmap's list was cut short: the secure ranges are unknown"
+	shift
+	[ $# -gt 0 ] || nogo ionsec "ion_secmap returned no ranges: the jump could touch secure memory"
+	for r in "$@"; do echo "OQVR_IONSEC $r"; done
+	say ok ionsec "$# secure ranges"
 }
 
 display_off() {
+	AUTOMATION_OFF=1
+	DISPLAY_SLEPT=1
 	# writes: the VR power manager's automation off and the sleep key: Android blanks the display itself
 	am broadcast -a com.oculus.vrpowermanager.automation_disable > /dev/null 2>&1
 	input keyevent 223 > /dev/null 2>&1
@@ -495,11 +629,16 @@ display_off() {
 	return 1
 }
 
-STAGED="qkx-Image qkx-initramfs qkx-initramfs.base qkx-boot.dtb qkx-manifest.json qkx.ko qkx-probe.ko qkx_marker.ko ion_secmap.ko qkx-params.tmp qkx-user.tmp qkx-user.cpio"
 undo() {
-	# writes: drops the qkx wake lock; removes the staged files
+	# writes: drops the qkx wake lock; removes the staged files and the staging directory
 	echo qkx > "$R/sys/power/wake_unlock" 2>/dev/null
-	for f in $STAGED; do rm -f "$TT/$f" "$TT/$f.tmp"; done
+	remove_staged
+	if [ -n "$AUTOMATION_OFF" ]; then
+		# writes: the VR power manager's automation back on (display_off turned it off)
+		am broadcast -a com.oculus.vrpowermanager.automation_enable > /dev/null 2>&1
+	fi
+	# writes: the wake key, after a stop once the display went to sleep (does nothing on an awake display)
+	[ -n "$DISPLAY_SLEPT" ] && input keyevent 224 > /dev/null 2>&1
 	if [ "$WIFI_WAS_ON" = 1 ]; then
 		# writes: Android's Wi-Fi setting back on
 		cmd wifi set-wifi-enabled enabled > /dev/null 2>&1 || svc wifi enable > /dev/null 2>&1
@@ -523,6 +662,20 @@ v_prepare() {
 	read_entries
 	select_loader
 	check_resmem
+	enter_stage
+	# What an earlier launch left (loader inputs, staged files) goes before anything is probed.
+	left=
+	for f in $PUBLISHED $LEGACY; do
+		if [ -e "$TT/$f" ] || [ -L "$TT/$f" ]; then left="$left $f"; fi
+	done
+	for f in $STAGE_FILES; do
+		if [ -e "./$f" ] || [ -e "./$f.tmp" ]; then left="$left $SD_NAME/$f"; fi
+	done
+	if [ -n "$left" ]; then
+		for f in $PUBLISHED $LEGACY; do rm -f "${TT:?}/$f" "${TT:?}/$f.tmp"; done
+		for f in $STAGE_FILES; do rm -f "./$f" "./$f.tmp"; done
+		say info stage "removed an earlier launch's files:$left"
+	fi
 	loader_params
 	probe_loaders
 	wifi_off
@@ -530,39 +683,45 @@ v_prepare() {
 	CHANGED=1
 	copy_entry oqvr/boot/kernel.img qkx-Image
 	copy_entry oqvr/boot/initramfs.img qkx-initramfs.base
-	copy_entry oqvr/boot/marker_read.ko qkx_marker.ko
-	copy_entry oqvr/boot/ion_secmap.ko ion_secmap.ko
 	say ok copy "boot files copied out of the APK and checked"
 	ionsec
 	say ok prepare "prepared"
 }
 
 made() { awk -v n="$1" '$1 == "made" && $2 == n { print $3, $4; exit }' "$WORK/plan"; }
+# One of the app's files (<work>/NAME) copied into the staging directory as DEST, then checked there against the
+# plan's length and sha256 (the app's copy is never used after the check).
 stage_made() {
 	set -- "$1" "$2" $(made "$1")
 	[ -n "${3:-}" ] && [ -n "${4:-}" ] || nogo stage "$1: not in the plan"
-	[ "$(size_of "$WORK/$1")" = "$3" ] && [ "$(sha_of "$WORK/$1")" = "$4" ] || nogo stage "$1 differs from the plan"
-	# writes: a loader input file under /data/local/tmp (root, 0600; removed by cleanup)
-	cp "$WORK/$1" "$TT/$2.tmp" && mv "$TT/$2.tmp" "$TT/$2" || nogo stage "$1: copy failed"
-	[ "$(sha_of "$TT/$2")" = "$4" ] || nogo stage "$2: sha256 after the copy differs"
+	[ -f "$WORK/$1" ] && [ ! -L "$WORK/$1" ] || nogo stage "$1: not a plain file in the work directory"
+	rm -f "./$2"
+	# writes: a copy in root's staging directory (0600; removed by cleanup)
+	cat < "$WORK/$1" > "./$2" || nogo stage "$1: copy failed"
+	[ "$(size_of "./$2")" = "$3" ] && [ "$(sha_of "./$2")" = "$4" ] || nogo stage "$1 differs from the plan"
 }
 
-# The loader's parameters as built into the APK (the reviewed jump line), plus the handoff's.
+# The loader's parameters as built into the APK (the reviewed jump line), plus the handoff's. A parameter name is
+# compared with `-` read as `_` (the kernel treats the two as the same in parameter names); a bare name counts too
+# (a bool parameter without a value is set).
 loader_params() {
-	copy_entry oqvr/boot/loader-params.txt qkx-params.tmp
-	PARAMS=$(head -n 1 "$TT/qkx-params.tmp")
-	rm -f "$TT/qkx-params.tmp"
+	copy_entry oqvr/boot/loader-params.txt qkx-params.txt
+	PARAMS=$(head -n 1 ./qkx-params.txt)
+	rm -f ./qkx-params.txt
 	echo "$PARAMS" | grep -q '[^A-Za-z0-9_=,./ -]' && nogo params "loader-params.txt has unexpected characters"
+	nexec=0
 	for w in $PARAMS; do
-		case $w in
-		execute=1) have_exec=1 ;;
-		image=* | initrd=* | dtb=* | handoff=* | apk=* | apk_*=* | extra=* | extra_*=* | key_selftest=* | \
-		raw_read_ok=* | test_* | selfcheck_only=* | \
-		preflight_only=* | warm_reset_test=* | watchdog_control=* | post_shutdown_probe=* | bypass_resolve_only=*)
+		n=$(echo "${w%%=*}" | tr - _)
+		case $n in
+		execute)
+			[ "$w" = execute=1 ] || nogo params "loader-params.txt sets $w"
+			nexec=$((nexec + 1)) ;;
+		image | initrd | dtb | handoff | apk | apk_* | extra | extra_* | key_selftest | raw_read_ok | test_* | \
+		selfcheck_only | preflight_only | warm_reset_test | watchdog_control | post_shutdown_probe | bypass_resolve_only)
 			nogo params "loader-params.txt sets $w" ;;
 		esac
 	done
-	[ "${have_exec:-}" = 1 ] || nogo params "loader-params.txt lacks execute=1"
+	[ "$nexec" = 1 ] || nogo params "loader-params.txt lacks execute=1 (once)"
 }
 
 v_jump() {
@@ -572,68 +731,100 @@ v_jump() {
 	checks
 	read_entries
 	select_loader
+	enter_stage
 	for f in qkx-Image qkx-initramfs.base qkx.ko qkx_marker.ko; do
-		[ -f "$TT/$f" ] || nogo stage "$f missing: run prepare first"
+		[ -f "./$f" ] || nogo stage "$f missing: run prepare first"
 	done
 	staged_loader
 	loader_params
 	stage_made boot.dtb qkx-boot.dtb
 	stage_made manifest.json qkx-manifest.json
-	[ "$(size_of "$TT/qkx-boot.dtb")" -le "$DTB_MAX" ] || nogo stage "the DTB is over the handoff's limit"
-	[ "$(size_of "$TT/qkx-manifest.json")" -le "$MANIFEST_MAX" ] || nogo stage "the manifest is over 64 KiB"
-	grep -q "\"sha256\": \"$APK_SHA\"" "$TT/qkx-manifest.json" || nogo stage "the manifest does not name this APK's sha256"
-	grep -q "\"size\": $SIZE," "$TT/qkx-manifest.json" || nogo stage "the manifest does not name this APK's size"
+	[ "$(size_of ./qkx-boot.dtb)" -le "$DTB_MAX" ] || nogo stage "the DTB is over the handoff's limit"
+	[ "$(size_of ./qkx-manifest.json)" -le "$MANIFEST_MAX" ] || nogo stage "the manifest is over 64 KiB"
+	grep -q "\"sha256\": \"$APK_SHA\"" ./qkx-manifest.json || nogo stage "the manifest does not name this APK's sha256"
+	grep -q "\"size\": $SIZE," ./qkx-manifest.json || nogo stage "the manifest does not name this APK's size"
 	# The initramfs: the APK's archive, then the user's settings in their fixed slot (the DTB's initrd end is set
 	# for exactly this length).
 	set -- $(made user.gz)
 	[ "${1:-}" = "$USER_SLOT" ] || nogo stage "user.gz is not the $USER_SLOT-byte slot"
-	stage_made user.gz qkx-user.tmp
-	base=$(size_of "$TT/qkx-initramfs.base")
-	# writes: the loader's initramfs under /data/local/tmp (root, 0600; removed by cleanup)
-	cat "$TT/qkx-initramfs.base" "$TT/qkx-user.tmp" > "$TT/qkx-initramfs.tmp" && mv "$TT/qkx-initramfs.tmp" "$TT/qkx-initramfs" ||
-		nogo stage "initramfs: write failed"
-	rm -f "$TT/qkx-user.tmp" "$TT/qkx-initramfs.base"
-	[ "$(size_of "$TT/qkx-initramfs")" = $((base + USER_SLOT)) ] || nogo stage "initramfs: wrong length"
+	stage_made user.gz qkx-user.gz
+	# An app launch names the settings in the manifest (Linux then keeps its USB shell off if they do not arrive):
+	# it must be this slot.
+	if grep -q '"user_bundle"' ./qkx-manifest.json; then
+		tr -d '\n' < ./qkx-manifest.json |
+			grep -q "\"user_bundle\": { *\"size\": $USER_SLOT, *\"sha256\": \"$(sha_of ./qkx-user.gz)\" *}" ||
+			nogo stage "the manifest's user_bundle is not this user.gz"
+	fi
+	base=$(size_of ./qkx-initramfs.base)
+	rm -f ./qkx-initramfs
+	# writes: the loader's initramfs in root's staging directory (0600)
+	cat ./qkx-initramfs.base ./qkx-user.gz > ./qkx-initramfs || nogo stage "initramfs: write failed"
+	rm -f ./qkx-user.gz ./qkx-initramfs.base
+	[ "$(size_of ./qkx-initramfs)" = $((base + USER_SLOT)) ] || nogo stage "initramfs: wrong length"
 	# The user's files (this headset's firmware and calibration), if the app made them: the loader's extra file,
 	# mapped beside the APK; the manifest must name it with this size and sha256.
 	EXTRA=
+	XSHA=
 	set -- $(made user-files.cpio)
 	if [ -n "${1:-}" ]; then
 		awk -v n="$1" -v m="$EXTRA_MAX" 'BEGIN { exit !(n + 0 > 0 && n + 0 <= m + 0) }' ||
 			nogo stage "user-files.cpio is not 1 byte to 64 MiB"
 		stage_made user-files.cpio qkx-user.cpio
-		set -- $(stat -c '%i %s' "$TT/qkx-user.cpio" 2>/dev/null)
-		XINO=${1:-} XSIZE=${2:-}
-		[ -n "$XINO" ] && [ -n "$XSIZE" ] || nogo stage "qkx-user.cpio: stat failed"
-		awk -v i="$XINO" 'BEGIN { exit !(i + 0 < 536870912) }' || nogo stage "qkx-user.cpio: inode $XINO too large for the handoff"
-		XSHA=$(sha_of "$TT/qkx-user.cpio")
-		tr -d '\n' < "$TT/qkx-manifest.json" | grep -q "\"name\": \"qkx-user.cpio\", *\"size\": $XSIZE, *\"sha256\": \"$XSHA\"" ||
+		XSIZE=$(size_of ./qkx-user.cpio)
+		XSHA=$(sha_of ./qkx-user.cpio)
+		tr -d '\n' < ./qkx-manifest.json | grep -q "\"name\": \"qkx-user.cpio\", *\"size\": $XSIZE, *\"sha256\": \"$XSHA\"" ||
 			nogo stage "the manifest does not name the user's files with their size and sha256"
+	fi
+	# The APK's files and the loader once more, in the staging directory.
+	set -- $(entry oqvr/boot/kernel.img)
+	KSHA=${2:-x}
+	sha_is ./qkx-Image "$KSHA" || nogo stage "qkx-Image changed since prepare"
+	sha_is ./qkx_marker.ko "$MR_SHA" || nogo stage "qkx_marker.ko changed since prepare"
+	sha_is ./qkx.ko "$LOADER_SHA" || nogo stage "qkx.ko changed since prepare"
+	ISHA=$(sha_of ./qkx-initramfs)
+	DSHA=$(sha_of ./qkx-boot.dtb)
+	MSHA=$(sha_of ./qkx-manifest.json)
+	# Out to the loader's paths, each checked there.
+	publish qkx-Image "$KSHA"
+	publish qkx-initramfs "$ISHA"
+	publish qkx-boot.dtb "$DSHA"
+	publish qkx-manifest.json "$MSHA"
+	if [ -n "$XSHA" ]; then
+		publish qkx-user.cpio "$XSHA"
+		set -- $(stat -c '%i %s' "$TT/qkx-user.cpio" 2>/dev/null)
+		XINO=${1:-}
+		[ -n "$XINO" ] && [ "${2:-}" = "$XSIZE" ] || nogo stage "qkx-user.cpio: stat failed"
+		awk -v i="$XINO" 'BEGIN { exit !(i + 0 < 536870912) }' || nogo stage "qkx-user.cpio: inode $XINO too large for the handoff"
 		EXTRA="extra=$T/qkx-user.cpio extra_ino=$XINO extra_size=$XSIZE"
 		say ok files "the user's files staged ($XSIZE bytes)"
 	else
+		rm -f "${TT:?}/qkx-user.cpio"
 		say info files "no user's files: Linux uses what its image carries"
 	fi
-	# The loader and the APK's files once more, right before the load.
-	for a in kernel.img:qkx-Image marker_read.ko:qkx_marker.ko; do
-		set -- $(entry "oqvr/boot/${a%%:*}")
-		[ "$(sha_of "$TT/${a#*:}")" = "${2:-x}" ] || nogo stage "${a#*:} changed since prepare"
-	done
-	[ "$(sha_of "$TT/qkx.ko")" = "$LOADER_SHA" ] || nogo stage "qkx.ko changed since prepare"
 	sync
 	say ok stage "loader inputs staged and checked"
 	# The loader's self-check once more, with the jump's whole line, right before the display goes off.
-	selfcheck "$TT/qkx.ko" $EXTRA || nogo selfcheck "loader $LOADER_GROUP: $SC_WHY: $UNSUPPORTED. Nothing was launched"
+	selfcheck ./qkx.ko "$LOADER_SHA" $EXTRA || nogo selfcheck "loader $LOADER_GROUP: $SC_WHY: $UNSUPPORTED. Nothing was launched"
 	say ok selfcheck "loader $LOADER_GROUP passed its self-check with the jump's parameters"
 	fact reset_reason "$(dmesg 2>/dev/null | grep -iE 'Power-off reason' | tail -n 1 | sed 's/^\[[^]]*\] *//')"
 
 	say info jump "the display goes dark now; to return to Android later, hold the power key 3-6 s"
 	display_off || { input keyevent 224 > /dev/null 2>&1; nogo display "the display did not go to sleep"; }
+	sha_is ./qkx_marker.ko "$MR_SHA" || { input keyevent 224 > /dev/null 2>&1; nogo stage "qkx_marker.ko changed"; }
 	# writes: clears the previous retained log (the marker module stays loaded only for this)
-	insmod "$TT/qkx_marker.ko" clear=1 > /dev/null 2>&1
+	insmod ./qkx_marker.ko clear=1 > /dev/null 2>&1
 	rmmod marker_read > /dev/null 2>&1
+	# The loader's inputs checked one last time, right before the loader opens them.
+	for a in "qkx-Image $KSHA" "qkx-initramfs $ISHA" "qkx-boot.dtb $DSHA" "qkx-manifest.json $MSHA" ${XSHA:+"qkx-user.cpio $XSHA"}; do
+		published_ok "${a%% *}" "${a#* }"
+	done
+	if [ -n "$XSHA" ]; then
+		set -- $(stat -c '%i %s' "$TT/qkx-user.cpio" 2>/dev/null)
+		[ "${1:-}" = "$XINO" ] || nogo stage "qkx-user.cpio was replaced"
+	fi
+	sha_is ./qkx.ko "$LOADER_SHA" || nogo stage "qkx.ko changed"
 	# writes: the loader; with execute=1 it does not return when the jump happens
-	insmod "$TT/qkx.ko" image=$T/qkx-Image initrd=$T/qkx-initramfs dtb=$T/qkx-boot.dtb $PARAMS handoff=1 \
+	insmod ./qkx.ko image=$T/qkx-Image initrd=$T/qkx-initramfs dtb=$T/qkx-boot.dtb $PARAMS handoff=1 \
 		apk_package=$PKG apk="$APK" apk_ino="$INO" apk_size="$SIZE" apk_manifest=$T/qkx-manifest.json $EXTRA
 	rc=$?
 	dmesg 2>/dev/null | grep quest_kexec | tail -n 5 | sed 's/^/OQVR_FACT loader /'
@@ -642,9 +833,19 @@ v_jump() {
 	nogo jump "the loader returned (insmod rc $rc) without jumping: nothing was launched"
 }
 
+# After a launch that did not happen, a verb that ended part-way, and after the return to Android: everything staged
+# removed, the wake lock dropped, the VR power manager's automation back on, Android Wi-Fi on if asked. RC 1 (and the
+# names) when something stays, so the app keeps its note and tries again.
 v_cleanup() {
 	[ "${1:-}" = wifi-on ] && WIFI_WAS_ON=1
+	AUTOMATION_OFF=1
 	undo
+	left=$(remains)
+	if [ -n "$left" ]; then
+		say warn cleanup "not removed: $left(under $T)"
+		echo "OQVR_LAUNCH_END 1"
+		exit 1
+	fi
 	say ok cleanup "staged files removed"
 }
 

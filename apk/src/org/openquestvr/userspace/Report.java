@@ -136,9 +136,10 @@ final class Report {
     }
 
     // The exact strings of the user's settings that must never appear in a report: the derived Wi-Fi key and the
-    // network name (hex and text), the root password's hash, the SSH host key (its file as hex, its seed as hex and
-    // base64), the public keys' base64 (not secret, but not needed in a report either) and the WiVRn pairing key's
-    // encodings with its public key's (WivrnKey.secrets).
+    // network name (ssidForms: hex, text, the escaped forms logs print), the root password's hash, the SSH host key
+    // (its file as hex, its seed as hex and base64, its public blob and fingerprint), the public keys' base64 and
+    // fingerprints (not secret, but they identify the user) and the WiVRn pairing key's encodings with its public
+    // key's (WivrnKey.secrets).
     static List<String> secrets(File userDir) {
         List<String> s = new ArrayList<String>();
         String conf = small(new File(userDir, WifiCredential.FILE));
@@ -149,14 +150,13 @@ final class Report {
             } else if (t.startsWith("ssid=")) {
                 String v = t.substring(5);
                 if (v.startsWith("\"") && v.endsWith("\"") && v.length() >= 2) {
-                    s.add(v.substring(1, v.length() - 1));
+                    s.addAll(ssidForms(v.substring(1, v.length() - 1).getBytes(UTF8)));
                 } else if (v.matches("([0-9a-fA-F]{2})+")) {
-                    s.add(v);
                     byte[] raw = new byte[v.length() / 2];
                     for (int i = 0; i < raw.length; i++) {
                         raw[i] = (byte) Integer.parseInt(v.substring(2 * i, 2 * i + 2), 16);
                     }
-                    s.add(new String(raw, UTF8));
+                    s.addAll(ssidForms(raw));
                 }
             }
         }
@@ -176,16 +176,86 @@ final class Report {
             s.add(WifiCredential.hex(seed));
             s.add(SshSettings.base64(seed));
             s.add(SshSettings.base64(host));
+            byte[] blob = SshSettings.hostPublicBlob(host);
+            if (blob != null) {
+                s.add(SshSettings.base64(blob));
+                s.addAll(fingerprintForms(SshSettings.fingerprint(blob)));
+            }
         }
         s.addAll(WivrnKey.secrets(bytes(new File(userDir, WivrnKey.FILE), WivrnKey.BYTES)));
-        for (String l : small(new File(userDir, SshSettings.KEYS)).split("\n")) {
+        String keys = small(new File(userDir, SshSettings.KEYS));
+        for (String l : keys.split("\n")) {
             for (String w : l.trim().split(" +")) {
                 if (w.startsWith("AAAA") && w.length() > 20) {
                     s.add(w);
                 }
             }
         }
+        for (String f : SshSettings.keyFingerprints(keys)) {
+            s.addAll(fingerprintForms(f));
+        }
         return s;
+    }
+
+    // "SHA256:x" and x alone.
+    private static List<String> fingerprintForms(String f) {
+        List<String> l = new ArrayList<String>();
+        l.add(f);
+        if (f.startsWith("SHA256:")) {
+            l.add(f.substring(7));
+        }
+        return l;
+    }
+
+    // A network name as logs can print it: the hex (lower and upper case), the text, wpa_supplicant's escaped form
+    // (printf_encode: \xNN for bytes outside printable ASCII, \" \\ \e \n \r \t) and iw's (\xNN for anything not
+    // printable, a backslash, or a space at either end).
+    static List<String> ssidForms(byte[] raw) {
+        List<String> l = new ArrayList<String>();
+        if (raw.length == 0) {
+            return l;
+        }
+        String hex = WifiCredential.hex(raw);
+        l.add(hex);
+        l.add(hex.toUpperCase(java.util.Locale.ROOT));
+        l.add(new String(raw, UTF8));
+        StringBuilder wpa = new StringBuilder();
+        StringBuilder iw = new StringBuilder();
+        for (int i = 0; i < raw.length; i++) {
+            int c = raw[i] & 0xff;
+            String x = String.format(java.util.Locale.ROOT, "\\x%02x", c);
+            switch (c) {
+            case '"':
+                wpa.append("\\\"");
+                break;
+            case '\\':
+                wpa.append("\\\\");
+                break;
+            case 033:
+                wpa.append("\\e");
+                break;
+            case '\n':
+                wpa.append("\\n");
+                break;
+            case '\r':
+                wpa.append("\\r");
+                break;
+            case '\t':
+                wpa.append("\\t");
+                break;
+            default:
+                wpa.append(c >= 32 && c < 127 ? String.valueOf((char) c) : x);
+            }
+            boolean plain = c > 32 && c < 127 && c != '\\';
+            boolean space = c == ' ' && i != 0 && i != raw.length - 1;
+            iw.append(plain || space ? String.valueOf((char) c) : x);
+        }
+        for (String f : new String[] {wpa.toString(), iw.toString()}) {
+            if (!l.contains(f)) {
+                l.add(f);
+            }
+        }
+        return l;
     }
 
     private static String small(File f) {

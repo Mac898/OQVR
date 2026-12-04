@@ -14,7 +14,9 @@
 // Every line the script prints goes to the live status area and the app's log (AppLog, kept across the jump for the
 // report); the facts it reports go to the launch's state file. The app keeps a note that a launch was prepared, so
 // after the return to Android (AfterReturn: at boot, or when the app opens) the staged files are removed, Wi-Fi is
-// turned back on if the launch turned it off, and the report is made.
+// turned back on if the launch turned it off, and the report is made. A prepare or jump that ends without the
+// script's END line (su refused or killed part-way) gets `launch.sh cleanup` at once; the note stays until a clean-up
+// finished.
 package org.openquestvr.userspace;
 
 import android.content.Context;
@@ -45,19 +47,28 @@ final class Launcher {
     }
 
     static final String ENTRIES = "oqvr/boot/entries.txt";
-    static final String[] BOOT = {"oqvr/boot/kernel.img", "oqvr/boot/initramfs.img", "oqvr/boot/marker_read.ko",
-        "oqvr/boot/ion_secmap.ko", "oqvr/boot/loader-params.txt", "oqvr/boot/loaders.txt"};
+    static final String[] BOOT = {"oqvr/boot/kernel.img", "oqvr/boot/initramfs.img", "oqvr/boot/loader-params.txt",
+        "oqvr/boot/loaders.txt"};
     // The loader map for the app's own version check (the root script reads loaders.txt, the same map in lines).
     static final String LOADER_MAP = "oqvr/boot/loaders.json";
 
-    // The boot files the plan names: the fixed ones, then every kexec loader the APK carries (one per Android kernel
-    // group under oqvr/boot/loaders/, or the single oqvr/boot/quest_kexec.ko). The root script picks one by the
-    // kernel's release and its self-check.
+    // Whether an entries.txt name is a kexec loader or a helper module the root script may stage: a loader per
+    // Android kernel group under oqvr/boot/loaders/ (or the single oqvr/boot/quest_kexec.ko), and each group's
+    // ion_secmap.ko and marker_read.ko under oqvr/boot/helpers/GROUP/ (or the single layout's top-level pair).
+    static boolean loaderAsset(String a) {
+        return a.equals("oqvr/boot/quest_kexec.ko") || a.equals("oqvr/boot/ion_secmap.ko")
+                || a.equals("oqvr/boot/marker_read.ko")
+                || a.matches("oqvr/boot/loaders/[A-Za-z0-9_.-]+\\.ko")
+                || a.matches("oqvr/boot/helpers/[A-Za-z0-9_.-]+/(ion_secmap|marker_read)\\.ko");
+    }
+
+    // The boot files the plan names: the fixed ones, then every kexec loader and helper module the APK carries. The
+    // root script picks a loader by the kernel's release and its self-check, and stages that group's helpers.
     static List<String> bootAssets(Entries ent) {
         List<String> l = new ArrayList<String>(Arrays.asList(BOOT));
         List<String> loaders = new ArrayList<String>();
         for (String a : ent.len.keySet()) {
-            if (a.equals("oqvr/boot/quest_kexec.ko") || (a.startsWith("oqvr/boot/loaders/") && a.endsWith(".ko"))) {
+            if (loaderAsset(a)) {
                 loaders.add(a);
             }
         }
@@ -75,6 +86,8 @@ final class Launcher {
     private final SharedPreferences prefs;
     private final Map<String, String> facts = new HashMap<String, String>();
     private final List<String> ionsec = new ArrayList<String>();
+    // Whether the last root step printed its END line (false: su refused, or the script killed part-way).
+    private boolean ended;
 
     Launcher(Context ctx, SharedPreferences prefs, Say out) {
         this.ctx = ctx;
@@ -192,6 +205,11 @@ final class Launcher {
             AppLog.state(ctx.getFilesDir(), facts, "prepare");
             boolean wifiWasOn = "1".equals(facts.get("wifi_was_on"));
             prefs.edit().putBoolean(PREF_WIFI_WAS_ON, wifiWasOn).commit();
+            if (!ended) {
+                out.say("launch: the prepare step did not finish; cleaning up");
+                cleanup(true);
+                return;
+            }
             if (rc != 0) {
                 prefs.edit().putBoolean(PREF_PENDING, false).commit();
                 out.say("launch: stopped while preparing; what could be undone was undone");
@@ -237,7 +255,7 @@ final class Launcher {
                     PackageManager.GET_SIGNATURES);
             String manifest = LaunchManifest.json(ctx.getPackageName(), pi.versionCode, pi.versionName,
                     sha256(pi.signatures[0].toByteArray()), Long.parseLong(fact("apk_size")), fact("apk_sha256"),
-                    payloads, extras);
+                    payloads, extras, new LaunchManifest.Settings(user.length, sha256(user)));
             writeBytes(new File(work, "manifest.json"), manifest.getBytes("UTF-8"));
 
             StringBuilder made = new StringBuilder();
@@ -257,6 +275,11 @@ final class Launcher {
             out.say("launch: jumping. The display goes dark and Linux starts; hold the power key 3-6 s to return");
             rc = su(script, "jump " + work.getAbsolutePath());
             AppLog.state(ctx.getFilesDir(), facts, "returned");
+            if (!ended) {
+                out.say("launch: the jump step did not finish; cleaning up");
+                cleanup(true);
+                return;
+            }
             prefs.edit().putBoolean(PREF_PENDING, false).commit();
             out.say("launch: did not happen (" + rc + "); see the lines above");
         } catch (Exception e) {
@@ -311,9 +334,10 @@ final class Launcher {
         }
     }
 
-    // After a launch: the staged files removed, Android Wi-Fi back on if the launch turned it off (and restoreWifi),
-    // and the launch's work files in the app's storage removed. The launch note is cleared only when the root script
-    // finished its clean-up. Returns whether it did.
+    // After a launch: the staged files removed, the wake lock dropped, the VR power manager's automation back on,
+    // Android Wi-Fi back on if the launch turned it off (and restoreWifi), and the launch's work files in the app's
+    // storage removed. The launch note is cleared only when the root script finished its clean-up with nothing left
+    // behind (RC 0). Returns whether it did.
     boolean cleanup(boolean restoreWifi) {
         boolean wifi = restoreWifi && prefs.getBoolean(PREF_WIFI_WAS_ON, false);
         AfterReturn.removeWork(ctx);
@@ -368,8 +392,10 @@ final class Launcher {
         return f;
     }
 
-    // One root step: every line goes to the status area (protocol lines in short form). Returns the script's result.
+    // One root step: every line goes to the status area (protocol lines in short form). Returns the script's result;
+    // `ended` says whether its END line came.
     private int su(File script, String args) throws IOException, InterruptedException {
+        ended = false;
         ProcessBuilder pb = new ProcessBuilder("su", "-c", "sh " + script.getAbsolutePath() + " " + args);
         pb.redirectErrorStream(true);
         Process p;
@@ -405,6 +431,7 @@ final class Launcher {
             }
         }
         int rc = p.waitFor();
+        ended = end >= 0;
         if (end < 0) {
             out.say("STOP root: su refused or failed (exit " + rc + "): root through Magisk is required to launch; "
                     + "allow this app in Magisk and try again");

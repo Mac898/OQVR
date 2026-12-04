@@ -18,6 +18,7 @@ import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.ClipData;
+import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.SharedPreferences;
@@ -27,6 +28,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PersistableBundle;
 import android.text.InputType;
 import android.view.View;
 import android.view.WindowManager;
@@ -291,10 +293,12 @@ public class MainActivity extends Activity {
         final boolean canLaunch = Launcher.available(this);
         launchButton.setText(canLaunch ? "Launch" : "Launch (no boot files in this build)");
         launchButton.setEnabled(canLaunch);
+        // A touch through an overlay drawn over the app (another app's window) never launches.
+        launchButton.setFilterTouchesWhenObscured(true);
         launchButton.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                launch();
+                confirmLaunch();
             }
         });
         buttons.addView(launchButton);
@@ -441,6 +445,24 @@ public class MainActivity extends Activity {
 
     private void background(Runnable r) {
         new Thread(r).start();
+    }
+
+    // The launch only after a confirmation in a dialog (its button also ignores touches through an overlay).
+    private void confirmLaunch() {
+        AlertDialog d = new AlertDialog.Builder(this)
+                .setTitle("Launch Linux now?")
+                .setMessage("Android stops its tracking and cameras, the display goes dark and Linux starts from RAM. "
+                        + "To return to Android, hold the power key 3-6 s.")
+                .setPositiveButton("Launch", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface dialog, int which) {
+                        launch();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .create();
+        d.show();
+        d.getButton(AlertDialog.BUTTON_POSITIVE).setFilterTouchesWhenObscured(true);
     }
 
     private void launch() {
@@ -641,14 +663,16 @@ public class MainActivity extends Activity {
     }
 
     // The user's public key(s) -> authorized_keys, and the host key made once if there is none yet. Only public keys
-    // are shown (fingerprints, and the host key's line for known_hosts); the host key's private half stays in the
-    // settings directory and goes only into the launch's archive.
+    // are shown (fingerprints, and the host key's line for known_hosts), on the screen only (show: never in the app's
+    // log, so never in a report); the host key's private half stays in the settings directory and goes only into the
+    // launch's archive.
     private void loadKey(Intent data) {
         try {
             String keys = SshSettings.authorizedKeys(readPicked(data, 2 * SshSettings.KEYS_BYTES).toString("UTF-8"));
             SshSettings.store(userDir(), SshSettings.KEYS, keys.getBytes("US-ASCII"));
+            say("SSH for Linux: " + SshSettings.keyFingerprints(keys).size() + " key(s) loaded");
             for (String f : SshSettings.keyFingerprints(keys)) {
-                say("SSH for Linux: key " + f);
+                show("SSH for Linux: key " + f);
             }
             if (hostBlob() == null) {
                 SshSettings.store(userDir(), SshSettings.HOST, SshSettings.newHostKeyFile(new SecureRandom()));
@@ -690,8 +714,9 @@ public class MainActivity extends Activity {
         if (!keys || host == null) {
             say("SSH for Linux: off (" + (!keys ? "no public key loaded" : "no host key: load the key again") + ")");
         } else {
-            say("SSH for Linux: on; host key " + SshSettings.fingerprint(host));
-            say("  known_hosts: <headset address> " + SshSettings.publicLine(host));
+            say("SSH for Linux: on (the host key to pin is shown on the screen only)");
+            show("  host key " + SshSettings.fingerprint(host));
+            show("  known_hosts: <headset address> " + SshSettings.publicLine(host));
         }
         String from = oneLine(readSmall(new File(userDir(), SshSettings.FROM)));
         say("SSH sources: the headset's own subnet" + (from.isEmpty() ? " only" : ", " + from));
@@ -790,7 +815,8 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-    // The generated password in a dialog kept out of screenshots and casting, with a Copy button.
+    // The generated password in a dialog kept out of screenshots and casting, with a Copy button: the copy is marked
+    // sensitive (clipboard previews hide it) and cleared after CLIP_CLEAR_MS unless something else was copied since.
     private void showOnce(final String pw) {
         final AlertDialog d = new AlertDialog.Builder(this)
                 .setTitle("Root password for Linux")
@@ -805,11 +831,54 @@ public class MainActivity extends Activity {
         d.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                ClipboardManager cb = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-                cb.setPrimaryClip(ClipData.newPlainText("root password", pw));
-                say("root password: copied to the clipboard");
+                final ClipboardManager cb = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                ClipData clip = ClipData.newPlainText("root password", pw);
+                markSensitive(clip.getDescription());
+                cb.setPrimaryClip(clip);
+                say("root password: copied to the clipboard (cleared in " + CLIP_CLEAR_MS / 1000 + " s)");
+                ui.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        clearClip(cb, pw);
+                    }
+                }, CLIP_CLEAR_MS);
             }
         });
+    }
+
+    static final long CLIP_CLEAR_MS = 60000;
+    // ClipDescription.EXTRA_IS_SENSITIVE (API 33; older Android ignores it). setExtras is API 24, after the
+    // android.jar this builds against, so it is called by name.
+    static final String EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE";
+
+    static void markSensitive(ClipDescription d) {
+        try {
+            PersistableBundle b = new PersistableBundle();
+            b.putBoolean(EXTRA_IS_SENSITIVE, true);
+            ClipDescription.class.getMethod("setExtras", PersistableBundle.class).invoke(d, b);
+        } catch (Exception e) {
+            // an Android without extras: the copy still works, unmarked
+        }
+    }
+
+    // The password off the clipboard, unless the clipboard now holds something else (or cannot be read: then cleared).
+    private static void clearClip(ClipboardManager cb, String pw) {
+        try {
+            ClipData now = cb.getPrimaryClip();
+            if (now != null && now.getItemCount() > 0) {
+                CharSequence t = now.getItemAt(0).getText();
+                if (t != null && !pw.contentEquals(t)) {
+                    return;
+                }
+            }
+            try {
+                ClipboardManager.class.getMethod("clearPrimaryClip").invoke(cb);
+            } catch (Exception e) {
+                cb.setPrimaryClip(ClipData.newPlainText("", ""));
+            }
+        } catch (RuntimeException e) {
+            // best effort
+        }
     }
 
     private int dp(int v) {
@@ -834,6 +903,11 @@ public class MainActivity extends Activity {
     // One line in the live status area and the app's log, from any thread.
     void say(final String line) {
         AppLog.line(getFilesDir(), line);
+        show(line);
+    }
+
+    // One line in the live status area only (never in the app's log, so never in a report), from any thread.
+    void show(final String line) {
         final String stamp = new SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(new Date());
         ui.post(new Runnable() {
             @Override

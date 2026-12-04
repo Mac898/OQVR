@@ -9,12 +9,15 @@ RELEASE=1 KEYSTORE=~/keys/release.p12 KS_PASS=~/keys/pass RELEASE_SIGNER=<cert s
 apk/install.sh out/open-quest-vr.apk           # adb install, then check that the installed file is this one
 ```
 
-`BOOT` is a directory with `kernel.img` (the Linux Image), `initramfs.img`, `boot.dtb`, `marker_read.ko`,
-`ion_secmap.ko`, `loader-params.txt` (one line, the loader's parameters) and the kexec loader: several builds, one per
-Android kernel group, as `loaders.json` plus `loaders/<group>.ko`, or a single `quest_kexec.ko` (its map is made from
-`LOADER_KERNELS` or from the versions list's rows with `"loader": "default"`). `loader_map.py` checks every loader
-against the map's sha256 and stages them with `loaders.txt`, the same map in lines for the root script (see "The
-loader map"). The device tree must already carry the userdata handoff's two reservations and a
+`BOOT` is a directory with `kernel.img` (the Linux Image), `initramfs.img`, `boot.dtb`, `loader-params.txt` (one
+line, the loader's parameters) and the kexec loader with its two helper modules (`ion_secmap.ko`, `marker_read.ko`:
+built for the same kernel as the loader, since the kernel refuses a module built for another): several sets, one per
+Android kernel group, as `loaders.json` plus `loaders/<group>.ko` and `helpers/<group>/`, or taken from a kernel
+build's map with `LOADER_BUILD_MAP=dir` (its `loaders.json`, schema 1, and `<group>/{quest_kexec,ion_secmap,
+marker_read}.ko`; every group's review must have passed, `ALLOW_UNREVIEWED=1` for a development build), or a single
+`quest_kexec.ko` with `marker_read.ko` and `ion_secmap.ko` (its map is made from `LOADER_KERNELS` or from the versions
+list's rows with `"loader": "default"`). `loader_map.py` checks every loader and helper against the map's sha256 and
+stages them with `loaders.txt`, the same map in lines for the root script (see "The loader map"). The device tree must already carry the userdata handoff's two reservations and a
 `/chosen` initrd range of the initramfs's length plus `USER_SLOT` bytes (default 32768): the launch appends the user's
 settings in that slot.
 
@@ -69,14 +72,17 @@ release that still packages `dx` and the platform jar.
   `authorized_keys` with `no-port-forwarding,no-agent-forwarding,no-X11-forwarding` in front of each key. With the
   first key the app makes the headset's host key (ed25519 from `SecureRandom`, in dropbear's file format, checked
   against RFC 8032's test vectors at every build) and keeps it for later launches; the status area shows its
-  fingerprint and the `ssh-ed25519 ...` line to put in the PC's `known_hosts`. "Remove SSH keys" drops both (the next
+  fingerprint and the `ssh-ed25519 ...` line to put in the PC's `known_hosts`, on the screen only (the fingerprints
+  never go into the app's log or a report). "Remove SSH keys" drops both (the next
   key gets a new host key). Without them Linux starts no SSH server. **Extra subnets** (`ssh_from`): up to four
   private subnets `A.B.C.D/N` that may also connect, besides the subnet the headset joins, for a PC on another subnet
   of the same network; empty means that subnet only. The app checks them with the headset's own rules (a subnet with
   no host bits, prefix 8 to 32, inside 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16, clear of the USB link
   10.42.0.0/24) before it saves them. They only widen which addresses may open a connection to port 22; a login still
   needs the key or the root password.
-- **Launch** (needs root through Magisk, a set root password, and a build with boot files). See below.
+- **Launch** (needs root through Magisk, a set root password, and a build with boot files): asks for a confirmation
+  first; the button and the confirmation ignore touches that pass through another app's window drawn over this one.
+  See below.
 - **Remove staged files**: deletes the launch's files from `/data/local/tmp` (root-owned) and its work files in the
   app's storage, and drops the wake lock. After a launch the app does this by itself (see "After the return").
 - **Reports**: "Make a report" makes one now, "Download report" copies the newest to
@@ -105,7 +111,9 @@ release that still packages `dx` and the platform jar.
 The app does what needs no root itself and runs the rest through Magisk's `su` as `assets/oqvr/bin/launch.sh`
 (Android's `mksh`), in three calls; every line it prints shows in the status area.
 
-1. **The settings.** `client` (`lobby` or `none`), `optics.json`, `root_hash`, `wpa_supplicant.conf`,
+1. **The settings.** (The generated root password's Copy button marks the copy sensitive, so clipboard previews
+   hide it, and clears it after 60 s unless something else was copied since.) `client` (`lobby` or `none`),
+   `optics.json`, `root_hash`, `wpa_supplicant.conf`,
    `authorized_keys`, `host_ed25519`, `ssh_from`, `usb_shell` (`on` or `off`), `wivrn_key` and `lobby_controllers`
    (`on` or `off`) from
    `files/oqvr-user/` go into a small cpio archive (newc, gzip; `/etc/oqvr/user` 0700, each file 0600, owner root),
@@ -121,56 +129,75 @@ The app does what needs no root itself and runs the rest through Magisk's `su` a
    the regions are named). Reports the APK's size, inode and sha256. Stops when no loader in the APK is for this
    kernel (`uname -r` against the loader map): "this Quest OS build is not supported yet: report it".
    Then, with the firmware option on, `userfiles.sh copy` (see "This headset's firmware and calibration for Linux").
-3. **`launch.sh prepare`**: the checks again; the loader's self-check: each loader the map gives for this kernel,
-   in order, copied out of the APK, checked against the map's sha256 and loaded with the jump's parameters plus
+3. **`launch.sh prepare`**: the checks again; root's staging directory `/data/local/tmp/qkx-stage` made (0700;
+   refused if a link or someone else's directory is there) and entered, and what an earlier launch left there or
+   under `/data/local/tmp` removed; the loader's parameters checked (as in `jump`); the loader's self-check: each
+   loader the map gives for this kernel, in order, copied out of the APK into the staging directory, checked against
+   the map's sha256 and loaded with the jump's parameters plus
    `selfcheck_only=1` (it checks the parameters and this kernel and returns an error with nothing opened, staged or
-   changed; a loader without that parameter is never loaded); the first that passes becomes the launch's loader, none
-   is a stop before anything changes; Android Wi-Fi off (if the option is on; up to 10 s, else a warning);
+   changed; a loader without that parameter is never loaded); the first that passes becomes the launch's loader and
+   its group's `ion_secmap.ko` and `marker_read.ko` are copied next to it (each against the map), none is a stop
+   before anything changes; Android Wi-Fi off (if the option is on; up to 10 s, else a warning);
    the display power domain on (the wake key once if it is off; stop if it stays off); the syncboss link idle
    (interrupts 615 and 617 still over a second, else stop); `stop vendor.catty-1-0` with nothing holding ttyHS14
    (else stop); `stop trackingservice` and `stop cameraserver` (a warning if they do not stop); the `qkx` wake lock;
-   the kernel, initramfs and two modules copied out of the installed APK at their offsets into `/data/local/tmp`
-   (root, 0600) and each checked against `assets/oqvr/boot/entries.txt`; `ion_secmap.ko` loaded once for the secure
-   ION ranges (none: stop).
+   the kernel and initramfs copied out of the installed APK at their offsets into the staging directory (root, 0600)
+   and each checked against `assets/oqvr/boot/entries.txt`; `ion_secmap.ko` (its sha256 checked right before) loaded
+   once for the secure ION ranges: only the block this load printed counts (exactly one new `ionsec: begin`, ended by
+   `ionsec: total`); a module the kernel refused, a block cut short, one that stays loaded or no ranges: stop.
 4. **In the app**: the APK's `boot.dtb` (checked against `entries.txt`, with the handoff's reservations and the
    initrd range checked) gets `/reserved-memory/qkx-ionsec`, the ranges merged into 2 MiB blocks, no-map (`Fdt.java`:
    the same bytes as `fdtput` makes); the handoff's manifest is written (`LaunchManifest.java`: the same text as
    `check_apk.py` writes for this APK, plus the user's files as a second file when they go along); the user's files
    are packed (`UserFiles.java`).
 5. **`launch.sh jump`**: the checks again; the loader's parameters from `assets/oqvr/boot/loader-params.txt`
-   (refused if they set the file paths, the handoff, a test or dry-run mode, or lack `execute=1`); the three app-made
-   files checked against the plan's sha256 and staged; the manifest must name this APK's size and sha256; the
-   initramfs = the APK's + the settings slot, of exactly that length; the user's files, if any, staged as
-   `/data/local/tmp/qkx-user.cpio` (at most 64 MiB; the manifest must name them with their size and sha256; an
-   inode below 2^29); the staged kernel and modules checked once more (the loader against the map); the loader's
-   self-check once more with the jump's whole line (fail: stop);
-   `sync`; the display off (the VR power manager's automation off, the sleep key; stop if it does not sleep); the
-   previous retained log cleared (`qkx_marker.ko clear=1`); then `insmod quest_kexec.ko` with the files, the
-   parameters and the handoff's (`handoff=1 apk_package= apk= apk_ino= apk_size= apk_manifest=`, and with the
-   user's files `extra=/data/local/tmp/qkx-user.cpio extra_ino= extra_size=`). When the jump
-   happens, nothing returns. When the loader returns, nothing was launched: the script removes the staged files,
-   drops the wake lock, wakes the display and turns Wi-Fi back on.
+   (refused if they set the file paths, the handoff, a test or dry-run mode, or lack `execute=1` exactly once; a name
+   is compared with `-` read as `_`, as the kernel does, and a bare name counts); the three app-made files copied
+   into the staging directory and checked there against the plan's length and sha256 (a link in the work directory
+   is refused); the manifest must name this APK's size and sha256, and its `user_bundle` (an app launch) this
+   `user.gz`; the initramfs = the APK's + the settings slot, of exactly that length; the user's files, if any (at
+   most 64 MiB; the manifest must name them with their size and sha256; an inode below 2^29); the staged kernel and
+   modules checked once more (the loader and marker against the map); the loader's inputs moved, one rename each, to
+   their names under `/data/local/tmp` and checked there (a regular file, root's, 0600, the sha256; a directory
+   planted there is a stop, a link is replaced, never followed); the loader's self-check once more with the jump's
+   whole line (fail: stop); `sync`; the display off (the VR power manager's automation off, the sleep key; stop if it
+   does not sleep); the previous retained log cleared (`qkx_marker.ko clear=1`); the inputs under `/data/local/tmp`
+   checked once more (and the user's files' inode); then `insmod ./qkx.ko` (the chosen loader, its sha256 checked
+   right before) with the files, the parameters and the handoff's (`handoff=1 apk_package= apk= apk_ino= apk_size=
+   apk_manifest=`, and with the user's files `extra=/data/local/tmp/qkx-user.cpio extra_ino= extra_size=`). When the
+   jump happens, nothing returns. When the loader returns, nothing was launched: the script removes the staged files,
+   drops the wake lock, turns the VR power manager's automation back on, wakes the display and turns Wi-Fi back on.
 
-A stop after `prepare` has changed something undoes what it can (the staged files, the wake lock, Wi-Fi); services
-stopped for the launch stay stopped until Android restarts. What is written: the loader's input files directly under
-`/data/local/tmp` (the only place the loader reads them from; removed after the launch or the return), Android's
-Wi-Fi setting, and runtime state that a restart of Android resets. Never a partition, `/system`, `/vendor`,
-`/persist` or Magisk's files.
+A stop after `prepare` has changed something undoes what it can (the staged files, the wake lock, the automation,
+Wi-Fi); services stopped for the launch stay stopped until Android restarts. A `prepare` or `jump` that ends without
+its END line (su refused or killed part-way) makes the app run `launch.sh cleanup` at once. What is written: root's
+staging directory `/data/local/tmp/qkx-stage` (0700; every module is loaded from there by a relative name) and the
+loader's input files directly under `/data/local/tmp` (the only place the loader reads them from, by name; removed
+after the launch or the return), Android's Wi-Fi setting, and runtime state that a restart of Android resets. Never a
+partition, `/system`, `/vendor`, `/persist` or Magisk's files.
+
+`/data/local/tmp` belongs to Android's shell user (`adb shell`), which can rename or replace any name in it. Root's
+staging directory keeps everything but the loader's five input names out of its reach; for those, what stays is the
+moment between the last check and the loader opening them. The user's files are also bound by their inode
+(`extra_ino`), the APK by its own; the kernel, initramfs, device tree and manifest only by that last check (the loader
+takes no other path).
 
 ## After the return
 
 When Android starts after a launch (the app's `BootReceiver`; or when the app next opens, if that option is off or
 root was not granted at boot), once per launch:
 
-1. `launch.sh cleanup [wifi-on]`: the staged files in `/data/local/tmp` removed, the wake lock dropped, Android Wi-Fi
-   turned back on if the launch turned it off (and the option is on).
+1. `launch.sh cleanup [wifi-on]`: the staged files and the staging directory in `/data/local/tmp` removed (among
+   them `qkx-initramfs`, which holds the settings slot), the wake lock dropped, the VR power manager's automation back
+   on, Android Wi-Fi turned back on if the launch turned it off (and the option is on). It ends with RC 1, naming
+   them, while anything stays.
 2. The launch's work files in the app's storage removed: the settings archive (it holds the derived Wi-Fi key, the
    root password's hash and the SSH host key), the device tree and the manifest. The settings themselves stay in
    `files/oqvr-user/` for the next launch.
 3. The report, if that option is on.
 
-The note that a launch was armed is cleared only when step 1 finished, so a refused root grant at boot is retried
-when the app opens.
+The note that a launch was armed is cleared only when step 1 finished with nothing left, so a refused root grant at
+boot, or a file that could not be removed, is retried when the app next opens.
 
 ## The report
 
@@ -188,7 +215,10 @@ result says "no log from the last session (cold reset)": a watchdog reset or the
 Every file is redacted with the same rules as the headset's own `oqvr-report` (MAC and IP addresses except the USB
 link's, SSIDs, `.local` host names, `host=`/`server=` values, PINs; `Redact.java`, tested line for line against
 `oqvr-report --redact`), and the exact strings of the app's own secrets are replaced wherever they appear: the derived
-Wi-Fi key and the network name, the root password's hash, the SSH host key and the public keys. Calibration contents
+Wi-Fi key and the network name (its text, hex in both cases, and the `\xNN`-escaped forms wpa_supplicant and iw print;
+a name of 1 to 3 characters as a whole word only), the root password's hash, the SSH host key, the public keys and
+their fingerprints, and the pairing key. This install's APK path (`/data/app/~~.../`) and the inode numbers the launch
+records (`apk_ino`, `inode`, `ino=`) are hidden too. Calibration contents
 are never read into it. The zip (`oqvr-report-<date>-<time>.zip`, the last five kept) stays in the app's private
 storage until you download or delete it.
 
@@ -257,17 +287,21 @@ one build this was tested on ("tested": Linux booted from it; "verified" would m
 ## The loader map (`loaders.json`, `loaders.txt`)
 
 ```
-{"format": "open-quest-vr-loaders", "version": 1,
- "groups": [{"name": "GROUP", "sha256": "...", "file": "loaders/GROUP.ko"}],
+{"format": "open-quest-vr-loaders", "version": 2,
+ "groups": [{"name": "GROUP", "sha256": "...", "file": "loaders/GROUP.ko",
+             "helpers": {"ion_secmap": {"file": "helpers/GROUP/ion_secmap.ko", "sha256": "..."},
+                         "marker_read": {"file": "helpers/GROUP/marker_read.ko", "sha256": "..."}}}],
  "kernels": [{"release": "4.19.325-cip124-st8-g*", "kernel_version_sha256": "", "group": "GROUP"}]}
 ```
 
-One loader build per Android kernel group (the same source built against each group's kernel tree). `release` is a
-`uname -r` value in which `*` matches any run of characters; `kernel_version_sha256`, if given, must also equal the
-sha256 of `/proc/version`. The root script reads `loaders.txt` (`oqvr-loaders 1`, `group NAME ASSET SHA256`, `kernel
-PATTERN VSHA|- NAME`; checked against `entries.txt`), takes the matching groups in order (at most four) and uses the
-first whose self-check passes. A loader built for another kernel group is refused by the kernel's own symbol-version
-check before it runs; the self-check covers what that check cannot see.
+One loader build per Android kernel group (the same source built against each group's kernel tree), with that
+group's two helper modules. `release` is a `uname -r` value in which `*` matches any run of characters;
+`kernel_version_sha256`, if given, must also equal the sha256 of `/proc/version`. The root script reads `loaders.txt`
+(`oqvr-loaders 2`, `group NAME ASSET SHA256`, `helper NAME ion_secmap|marker_read ASSET SHA256` (both required),
+`kernel PATTERN VSHA|- NAME`; every file checked against `entries.txt`; a map of format 1 is refused), takes the
+matching groups in order (at most four), uses the first whose self-check passes and stages that group's helpers. A
+loader or helper built for another kernel group is refused by the kernel's own symbol-version check before it runs;
+the self-check covers what that check cannot see.
 
 ## The APK's layout
 

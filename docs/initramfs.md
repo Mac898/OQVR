@@ -50,8 +50,11 @@ static ARM64 ELF files and that the result is under 2 MiB.
    its own and carries the user's settings (`/etc/oqvr/user`, which every launch from the launcher app brings) that
    shell is **off by default**: it starts only if `/etc/oqvr/user/usb_shell` (the launcher app's "USB debug shell"
    setting) reads `on`. `off`, any other value or no file: `stage usbshell off ...`, the link and its DHCP stay,
-   nothing listens, and an SSH server alone is the white ready state. A boot without the user's settings (not started
-   by the app) and a host-driven boot: the shell as described.
+   nothing listens, and an SSH server alone is the white ready state. Fail closed: when the userdata handoff's
+   manifest (`/sys/kernel/quest2_handoff/manifest`) names `user_bundle` (an app launch carried the settings) but
+   `/etc/oqvr/user` is missing, or the kernel log says the initramfs did not unpack, there is no shell either
+   (`stage usbshell off the launch's user settings did not arrive ...`). A boot without the user's settings that never
+   expected them (not started by the app) and a host-driven boot: the shell as described.
    The way back to Android, the monitor, the watchdog petting and the logs never depend on it.
 4. Without a UDC after 60 s it plays the LED code ([led-diag-code.md](led-diag-code.md)) and, on a host-driven
    boot, resets through the watchdog. A headset running on its own does not need USB: there it plays the code once,

@@ -3,8 +3,10 @@
 // The userdata handoff's manifest (format qkx-apk-manifest, version 1), made on the headset from the installed APK:
 // its size and sha256, the signer, each assets/qkx/ image and the firmware list (assets/oqvr/firmware.txt, if the
 // build has one) with offset, length and sha256, and the loader's extra file (the user's files) if the launch carries
-// one. The loader copies it verbatim into the handoff's metadata region and oqvr-bringup reads the image, the firmware
-// list and the extra file's sha256 from there. The text is
+// one, and (an app launch) the user's settings: `user_bundle` with the size and sha256 of the slot the initramfs
+// carries them in, so Linux knows to expect them (its USB shell stays off when they are missing). The loader copies it
+// verbatim into the handoff's metadata region and oqvr-bringup reads the image, the firmware list and the extra file's
+// sha256 from there. Without the user's settings the text is
 // laid out exactly as apk/check_apk.py writes it on the build host (json.dump, indent 1), so the two can be compared
 // byte for byte.
 package org.openquestvr.userspace;
@@ -41,15 +43,31 @@ final class LaunchManifest {
         }
     }
 
+    // The user's settings the launch carries in the initramfs's slot (UserBundle): the slot's size and sha256.
+    static final class Settings {
+        final long size;
+        final String sha256;
+
+        Settings(long size, String sha256) {
+            this.size = size;
+            this.sha256 = sha256;
+        }
+    }
+
     static String json(String pkg, long versionCode, String versionName, String signerSha256, long apkSize,
             String apkSha256, List<Entry> payloads) {
         return json(pkg, versionCode, versionName, signerSha256, apkSize, apkSha256, payloads,
                 new java.util.ArrayList<Extra>());
     }
 
-    // An entry under assets/qkx/ is a payload (a root image); any other listed entry (the firmware list) an asset.
     static String json(String pkg, long versionCode, String versionName, String signerSha256, long apkSize,
             String apkSha256, List<Entry> payloads, List<Extra> extras) {
+        return json(pkg, versionCode, versionName, signerSha256, apkSize, apkSha256, payloads, extras, null);
+    }
+
+    // An entry under assets/qkx/ is a payload (a root image); any other listed entry (the firmware list) an asset.
+    static String json(String pkg, long versionCode, String versionName, String signerSha256, long apkSize,
+            String apkSha256, List<Entry> payloads, List<Extra> extras, Settings user) {
         StringBuilder s = new StringBuilder();
         s.append("{\n \"format\": \"qkx-apk-manifest\",\n \"version\": 1,\n");
         s.append(" \"package\": ").append(str(pkg)).append(",\n");
@@ -82,7 +100,12 @@ final class LaunchManifest {
             s.append("   \"sha256\": ").append(str(x.sha256)).append(",\n");
             s.append("   \"entries\": []\n  }");
         }
-        s.append("\n ]\n}\n");
+        s.append("\n ]");
+        if (user != null) {
+            s.append(",\n \"user_bundle\": {\n  \"size\": ").append(user.size).append(",\n  \"sha256\": ")
+                    .append(str(user.sha256)).append("\n }");
+        }
+        s.append("\n}\n");
         return s.toString();
     }
 

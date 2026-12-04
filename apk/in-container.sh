@@ -7,8 +7,9 @@
 #   /in/rootfs.sqfs  optional root image       /in/versions.json  optional versions list (default: the recipe's)
 #   /in/firmware.txt optional list of the firmware files the root image carries (`oqvr-firmware 1`, `fw NAME SHA256`)
 #   /in/boot/        optional boot files for the Launch as loader_map.py staged them (kernel.img, initramfs.img,
-#                    boot.dtb, marker_read.ko, ion_secmap.ko, loader-params.txt, loaders.json, loaders.txt and the
-#                    loader(s): quest_kexec.ko or loaders/<group>.ko); USER_SLOT the user settings' slot in bytes
+#                    boot.dtb, loader-params.txt, loaders.json, loaders.txt and the loader(s) with their helper
+#                    modules: loaders/<group>.ko with helpers/<group>/{ion_secmap,marker_read}.ko, or quest_kexec.ko
+#                    with marker_read.ko and ion_secmap.ko); USER_SLOT the user settings' slot in bytes
 #   /key/keystore.p12 + /key/pass              optional signing key; without it a test key is made once in /out/test-key
 set -eu
 [ -n "${DEBIAN_SNAPSHOT:-}" ] && {

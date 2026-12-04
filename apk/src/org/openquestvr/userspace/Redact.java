@@ -4,8 +4,10 @@
 // line for line, so a report made here and one made on Linux hide the same things: MAC addresses; IPv4 addresses
 // except 0.0.0.0, 127.0.0.1, the USB link 10.42.0.1 / 10.42.0.2 and 255.255.255.x netmasks; IPv6 addresses; SSIDs;
 // `.local` host names; host= / server= / hostname= values; PIN numbers. On top of the patterns, the exact strings of
-// the user's own secrets (the Wi-Fi key and network name, the root password's hash, the SSH host key, the public keys)
-// are replaced wherever they appear, and control characters are dropped. Plain Java: tested on the JDK.
+// the user's own secrets (the Wi-Fi key and network name in its spellings, the root password's hash, the SSH host key,
+// the public keys and their fingerprints, the pairing key) are replaced wherever they appear (one of 1 to 3
+// characters, such as a short network name, only as a whole word), this install's APK path and the inode numbers the
+// launch reports are hidden, and control characters are dropped. Plain Java: tested on the JDK.
 package org.openquestvr.userspace;
 
 import java.util.ArrayList;
@@ -29,13 +31,27 @@ final class Redact {
     private static final Pattern SSID_SQ = Pattern.compile("[Ss][Ss][Ii][Dd] '[^']*'");
     private static final Pattern SSID_REST = Pattern.compile("[Ss][Ss][Ii][Dd](=|: ).*$");
 
-    private final List<String> secrets = new ArrayList<String>();
+    // The per-install APK path (/data/app/~~RANDOM/PACKAGE-RANDOM/...) and the inode numbers the launch reports
+    // (apk_ino, extra_ino, `inode N`, the loader's `ino=N`): app-only rules, after the secrets.
+    private static final Pattern APK_PATH = Pattern.compile("/data/app/~~[^\\s\"']*");
+    private static final Pattern INO = Pattern.compile("\\b(apk_ino|extra_ino|ino|inode)([ =])[0-9]+");
 
-    // secrets: exact strings never to appear (shorter than 4 characters: ignored).
+    private final List<String> secrets = new ArrayList<String>();
+    private final List<Pattern> words = new ArrayList<Pattern>();
+
+    // secrets: exact strings never to appear; one shorter than 4 characters is replaced only as a whole word (not
+    // inside a longer run of letters, digits or `_`).
     Redact(List<String> secrets) {
         for (String s : secrets) {
-            if (s != null && s.length() >= 4 && !this.secrets.contains(s)) {
-                this.secrets.add(s);
+            if (s == null || s.isEmpty()) {
+                continue;
+            }
+            if (s.length() >= 4) {
+                if (!this.secrets.contains(s)) {
+                    this.secrets.add(s);
+                }
+            } else {
+                words.add(Pattern.compile("(?<![A-Za-z0-9_])" + Pattern.quote(s) + "(?![A-Za-z0-9_])"));
             }
         }
         // Longest first, so a secret that contains another is replaced whole.
@@ -70,7 +86,11 @@ final class Redact {
         for (String x : secrets) {
             s = s.replace(x, SECRET);
         }
-        return s;
+        for (Pattern w : words) {
+            s = w.matcher(s).replaceAll(SECRET);
+        }
+        s = APK_PATH.matcher(s).replaceAll("/data/app/<install>");
+        return INO.matcher(s).replaceAll("$1$2<ino>");
     }
 
     static String clean(String s) {
