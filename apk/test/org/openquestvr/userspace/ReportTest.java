@@ -67,7 +67,10 @@ public final class ReportTest {
         o.close();
         byte[] host = SshSettings.newHostKeyFile(new SecureRandom());
         SshSettings.store(d, SshSettings.HOST, host);
+        byte[] wv = WivrnKey.newKeyFile(new SecureRandom());
+        SshSettings.store(d, WivrnKey.FILE, wv);
         List<String> s = Report.secrets(d);
+        expect(s.containsAll(WivrnKey.secrets(wv)) && !WivrnKey.secrets(wv).isEmpty(), "the pairing key is a secret");
         expect(s.contains(psk), "the derived key is a secret");
         expect(s.contains("TestNet Home") && s.contains(WifiCredential.hex("TestNet Home".getBytes(U))),
                 "the network name (text and hex) is a secret");
@@ -75,12 +78,13 @@ public final class ReportTest {
         expect(s.contains(WifiCredential.hex(host)), "the host key file is a secret");
         Redact r = new Redact(s);
         String in = "psk=" + psk + "\njoined TestNet Home\n" + hash + "\nkey " + WifiCredential.hex(host)
-                + "\nseed " + SshSettings.base64(Arrays.copyOfRange(host, host.length - 64, host.length - 32)) + "\n";
+                + "\nseed " + SshSettings.base64(Arrays.copyOfRange(host, host.length - 64, host.length - 32)) + "\n"
+                + new String(wv, U);
         String out = r.text(in);
         for (String x : s) {
             expect(!out.contains(x), "secret replaced: " + x.length() + " chars");
         }
-        expect(out.split("\n").length == 5, "line count kept");
+        expect(out.split("\n").length == 9, "line count kept");
         eq(r.text("a\u0000b\u001bc\td\n"), "abc\td\n", "control characters dropped");
     }
 

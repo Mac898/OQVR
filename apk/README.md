@@ -26,7 +26,9 @@ release that still packages `dx` and the platform jar.
 
 ## What the app does
 
-- **Options** (kept in the app's private storage): start the lobby after Linux boots (**on** by default), turn Android
+- **Options** (kept in the app's private storage): start the lobby after Linux boots (**on** by default), the
+  controllers in the lobby (on: `lobby_controllers` reads `on` and the lobby starts with the Touch controllers, to
+  point at a server, the keyboard and the pairing PIN keypad; off: none), turn Android
   Wi-Fi off before the launch (on), turn it back on after the return if the launch turned it off (on), make a report
   after the return (on), do the clean-up and report when Android starts (on; off: when the app next opens), give Linux
   this headset's own firmware and calibration (on; see "This headset's firmware and calibration for Linux"), and the
@@ -43,6 +45,13 @@ release that still packages `dx` and the platform jar.
   `files/oqvr-user/root_hash`, mode 0600. The launch hands that directory to Linux as `/etc/oqvr/user`, and the
   headset installs the hash as root's entry in its RAM `/etc/shadow`. The plain password is never stored or logged.
   The launch refuses to start without one.
+- **Streaming pairing key.** The WiVRn client on Linux identifies the headset to a PC server by a key pair. The app
+  makes the private key once (`WivrnKey.java`: 56 bytes from `SecureRandom`, an X448 key in PKCS#8 PEM, the form the
+  client writes itself), keeps it in its private `files/oqvr-user/wivrn_key`, mode 0600, and every launch carries it
+  as `/etc/oqvr/user/wivrn_key`; the bring-up places it in RAM where the client reads its key. So pairing is once: run
+  `wivrnctl pair` on the PC and type the PIN it shows on the lobby's keypad; from then on the server knows the
+  headset. **Forget pairing** makes a new key (the PC then asks for a PIN again; `wivrnctl unpair` drops the old
+  one). The key, its public half and any fingerprint of it are never shown or logged, and the report redacts them.
 - **Wi-Fi network for Linux**: a network name and a WPA2 passphrase. The app keeps only the derived key (WPA's
   PBKDF2-HMAC-SHA1 over the network name, as `wpa_passphrase` makes it, checked against IEEE 802.11i's test vectors at
   every build) in a `wpa_supplicant.conf` network block, mode 0600, in `files/oqvr-user/`. Linux deletes its RAM copy
@@ -97,7 +106,8 @@ The app does what needs no root itself and runs the rest through Magisk's `su` a
 (Android's `mksh`), in three calls; every line it prints shows in the status area.
 
 1. **The settings.** `client` (`lobby` or `none`), `optics.json`, `root_hash`, `wpa_supplicant.conf`,
-   `authorized_keys`, `host_ed25519`, `ssh_from` and `usb_shell` (`on` or `off`) from
+   `authorized_keys`, `host_ed25519`, `ssh_from`, `usb_shell` (`on` or `off`), `wivrn_key` and `lobby_controllers`
+   (`on` or `off`) from
    `files/oqvr-user/` go into a small cpio archive (newc, gzip; `/etc/oqvr/user` 0700, each file 0600, owner root),
    padded with zeros to the slot. The kernel unpacks it after the initramfs, so the files exist only in Linux's RAM.
    The app also writes the plan (where each boot file sits in the installed APK) and `reserved.txt`, the fixed

@@ -227,6 +227,53 @@ public final class LaunchPartsTest {
         expect((Integer) m.get("etc/oqvr/user/host_ed25519")[0] == 0100600, "host key mode");
     }
 
+    // The streaming client's pairing key: X448 against RFC 7748 section 6.2, the PEM file's exact form, the parser's
+    // refusals, the redaction list, and the key in the settings archive (0600).
+    private static void wivrnKey(File tmp) throws Exception {
+        String alicePriv = "9a8f4925d1519f5775cf46b04b5800d4ee9ee8bae8bc5565d498c28dd9c9baf574a9419744897391006382a6f127"
+                + "ab1d9ac2d8c0a598726b";
+        String alicePub = "9b08f7cc31b7e3e67d22d5aea121074a273bd2b83de09c63faa73d2c22c5d9bbc836647241d953d40c5b12da8812"
+                + "0d53177f80e532c41fa0";
+        expect(hex(WivrnKey.x448(unhex(alicePriv), WivrnKey.BASE)).equals(alicePub), "x448 RFC 7748 6.2 public key");
+        byte[] f = WivrnKey.keyFile(unhex(alicePriv));
+        String pem = new String(f, A);
+        String[] l = pem.split("\n");
+        expect(l.length == 4 && l[0].equals("-----BEGIN PRIVATE KEY-----") && l[1].length() == 64 && l[2].length() == 32
+                && l[3].equals("-----END PRIVATE KEY-----") && pem.endsWith("\n") && f.length <= WivrnKey.BYTES,
+                "pairing key PEM form " + f.length);
+        expect(hex(SshSettings.base64Decode(l[1] + l[2])).equals("3046020100300506032b656f043a0438" + alicePriv),
+                "pairing key PKCS#8 bytes");
+        expect(hex(WivrnKey.privateKey(f)).equals(alicePriv), "pairing key parsed back");
+        expect(WivrnKey.privateKey(pem.substring(0, pem.length() - 1).getBytes(A)) != null, "no final new line: ok");
+        expect(WivrnKey.privateKey(pem.replace("PRIVATE KEY", "RSA PRIVATE KEY").getBytes(A)) == null, "RSA refused");
+        expect(WivrnKey.privateKey(pem.replace("\n-----END", "\nAAAA\n-----END").getBytes(A)) == null, "extra refused");
+        expect(WivrnKey.privateKey((pem + "x\n").getBytes(A)) == null, "trailing text refused");
+        expect(WivrnKey.privateKey(new byte[0]) == null && WivrnKey.privateKey(null) == null, "empty refused");
+        byte[] n1 = WivrnKey.newKeyFile(new java.security.SecureRandom()),
+                n2 = WivrnKey.newKeyFile(new java.security.SecureRandom());
+        expect(WivrnKey.privateKey(n1) != null && !Arrays.equals(n1, n2), "new pairing keys parse and differ");
+        java.util.List<String> s = WivrnKey.secrets(f);
+        String pubPem = WivrnKey.publicPem(unhex(alicePriv));
+        String[] pl = pubPem.split("\n");
+        expect(s.contains(l[1] + l[2]) && s.contains(l[1]) && s.contains(l[2]) && s.contains(alicePriv)
+                && s.contains(alicePub) && s.contains(pl[1]) && s.contains(pl[2]) && s.contains(pl[1] + pl[2]),
+                "pairing key secrets: private and public encodings");
+        expect(WivrnKey.secrets("junk".getBytes(A)).isEmpty(), "no secrets from a non-key");
+        File d = new File(tmp, "wvkey");
+        SshSettings.store(d, WivrnKey.FILE, f);
+        byte[] slot = UserBundle.build(d, 32768);
+        GZIPInputStream z = new GZIPInputStream(new ByteArrayInputStream(slot));
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = z.read(buf)) > 0) {
+            o.write(buf, 0, n);
+        }
+        Map<String, Object[]> m = readCpio(o.toByteArray());
+        expect(m.containsKey("etc/oqvr/user/wivrn_key") && (Integer) m.get("etc/oqvr/user/wivrn_key")[0] == 0100600
+                && Arrays.equals((byte[]) m.get("etc/oqvr/user/wivrn_key")[1], f), "pairing key in the archive, 0600");
+    }
+
     private static void write(File f, String s) throws IOException {
         FileOutputStream o = new FileOutputStream(f);
         o.write(s.getBytes(A));
@@ -433,6 +480,7 @@ public final class LaunchPartsTest {
         manifestExtra();
         userFiles(tmp);
         wifiSaved();
+        wivrnKey(tmp);
         if (failures > 0) {
             System.out.println("LaunchPartsTest: " + failures + " failure(s)");
             System.exit(1);

@@ -83,6 +83,7 @@ software is provided under GPL-2.0 with no warranty.
   device.
 - **SSH over Wi-Fi is root.** `userspace/ssh` runs a key-only dropbear on `wlan0` behind an ingress filter. The
   filter admits new SSH connections from the headset's own Wi-Fi subnet and from any extra private subnets you
-  list, and drops everything else, including the telnet port. Without the filter loaded the interface is open.
+  list, plus multicast DNS answers from the same addresses to the mDNS group (server discovery), and drops
+  everything else, including the telnet port. Without the filter loaded the interface is open.
 - **Host-tool filters are not a sandbox.** The deny-list in `tools/dev` and the applets omitted from the
   initramfs catch slips; they cannot see through `eval` or assembled command names.

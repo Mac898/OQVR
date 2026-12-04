@@ -60,6 +60,7 @@ public class MainActivity extends Activity {
     static final String OPT_REPORT = AfterReturn.OPT_REPORT;
     static final String OPT_USB_SHELL = "usb_debug_shell";
     static final String OPT_FILES = "carry_firmware_calibration";
+    static final String OPT_LOBBY_CTRL = "lobby_controllers";
 
     private TextView status;
     private ScrollView statusScroll;
@@ -99,6 +100,8 @@ public class MainActivity extends Activity {
         root.addView(sub);
 
         root.addView(option(prefs, OPT_LOBBY, "Start the lobby after Linux boots", true));
+        root.addView(option(prefs, OPT_LOBBY_CTRL,
+                "Controllers in the lobby (point at a PC server, the keyboard and the pairing PIN; off: none)", true));
         root.addView(option(prefs, OPT_WIFI_OFF, "Turn Android Wi-Fi off before the launch", true));
         root.addView(option(prefs, AfterReturn.OPT_WIFI_RESTORE,
                 "Turn Android Wi-Fi back on after the return (if the launch turned it off)", true));
@@ -252,6 +255,26 @@ public class MainActivity extends Activity {
         fromRow.addView(fromSave);
         root.addView(fromRow);
 
+        TextView wvTitle = new TextView(this);
+        wvTitle.setText("Streaming from a PC (WiVRn)");
+        wvTitle.setPadding(0, dp(12), 0, 0);
+        root.addView(wvTitle);
+        TextView wvHelp = new TextView(this);
+        wvHelp.setText("The lobby lists the WiVRn servers on your network. Pair once: run `wivrnctl pair` on the PC and "
+                + "type the PIN it shows on the lobby's keypad. The headset keeps the same pairing key on every launch, "
+                + "so the PC knows it from then on. Forget pairing makes a new key: every PC asks for a PIN again.");
+        wvHelp.setTextSize(12);
+        root.addView(wvHelp);
+        Button wvForget = new Button(this);
+        wvForget.setText("Forget pairing");
+        wvForget.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                forgetPairing();
+            }
+        });
+        root.addView(wvForget);
+
         LinearLayout buttons = new LinearLayout(this);
         buttons.setOrientation(LinearLayout.HORIZONTAL);
         buttons.setPadding(0, dp(12), 0, dp(12));
@@ -360,6 +383,8 @@ public class MainActivity extends Activity {
         say("Wi-Fi for Linux: " + (WifiCredential.isSet(userDir()) ? "saved" : "none"));
         say("optics: " + (new File(userDir(), "optics.json").isFile() ? "your file" : "the image's default"));
         saySsh();
+        say("streaming pairing key: " + (pairingKeySet() ? "kept (a PC you paired knows this headset)"
+                : "none yet (made at the first launch)"));
         if (getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(Launcher.PREF_PENDING, false)) {
             say("a launch was armed before: its clean-up and report run now");
             background(new Runnable() {
@@ -424,11 +449,12 @@ public class MainActivity extends Activity {
         final boolean wifiOff = prefs.getBoolean(OPT_WIFI_OFF, true);
         final boolean usbShell = prefs.getBoolean(OPT_USB_SHELL, false);
         final boolean files = prefs.getBoolean(OPT_FILES, true);
+        final boolean lobbyCtrl = prefs.getBoolean(OPT_LOBBY_CTRL, true);
         launchButton.setEnabled(false);
         background(new Runnable() {
             @Override
             public void run() {
-                launcher().launch(userDir(), lobby, wifiOff, usbShell, files);
+                launcher().launch(userDir(), lobby, wifiOff, usbShell, files, lobbyCtrl);
                 ui.post(new Runnable() {
                     @Override
                     public void run() {
@@ -669,6 +695,20 @@ public class MainActivity extends Activity {
         }
         String from = oneLine(readSmall(new File(userDir(), SshSettings.FROM)));
         say("SSH sources: the headset's own subnet" + (from.isEmpty() ? " only" : ", " + from));
+    }
+
+    private boolean pairingKeySet() {
+        return WivrnKey.privateKey(Report.bytes(new File(userDir(), WivrnKey.FILE), WivrnKey.BYTES)) != null;
+    }
+
+    // A new pairing key in place of the old one (never shown or logged): every PC server pairs this headset anew.
+    private void forgetPairing() {
+        try {
+            SshSettings.store(userDir(), WivrnKey.FILE, WivrnKey.newKeyFile(new SecureRandom()));
+            say("streaming pairing key: new; pair again with a PIN (on the PC, `wivrnctl unpair` drops the old one)");
+        } catch (IOException e) {
+            say("streaming pairing key: not changed (" + e.getMessage() + ")");
+        }
     }
 
     private void saveFrom(String text) {

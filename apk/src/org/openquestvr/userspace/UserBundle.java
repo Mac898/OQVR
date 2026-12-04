@@ -3,7 +3,8 @@
 // The user's settings for Linux, carried in RAM: a small cpio archive (newc, gzip'd) that the launch appends to the
 // APK's initramfs. The kernel unpacks it after the main archive, so the files land in /etc/oqvr/user of the RAM root,
 // where oqvr-bringup reads them (client, optics.json, root_hash, wpa_supplicant.conf, and the SSH settings of
-// SshSettings: authorized_keys, host_ed25519, ssh_from; and usb_shell, the USB debug shell switch the init reads).
+// SshSettings: authorized_keys, host_ed25519, ssh_from; usb_shell, the USB debug shell switch the init reads;
+// wivrn_key, the streaming client's pairing key of WivrnKey; lobby_controllers, on|off for the lobby's controllers).
 // It is padded with zeros to a fixed slot (the kernel skips zero padding between archives), so the initramfs always
 // has the length the APK's device tree names and nothing in the device tree changes per user.
 //
@@ -23,8 +24,9 @@ final class UserBundle {
     static final String DIR = "etc/oqvr/user";
     // The files oqvr-bringup reads, in archive order, with their size limits.
     static final String[] NAMES = {"client", "optics.json", "root_hash", "wpa_supplicant.conf",
-        SshSettings.KEYS, SshSettings.HOST, SshSettings.FROM, "usb_shell"};
-    static final int[] LIMITS = {64, 65536, 256, 4096, SshSettings.KEYS_BYTES, 4096, SshSettings.FROM_BYTES, 16};
+        SshSettings.KEYS, SshSettings.HOST, SshSettings.FROM, "usb_shell", "wivrn_key", "lobby_controllers"};
+    static final int[] LIMITS = {64, 65536, 256, 4096, SshSettings.KEYS_BYTES, 4096, SshSettings.FROM_BYTES, 16, 1024,
+        16};
     static final int S_IFDIR = 0040000, S_IFREG = 0100000;
 
     private UserBundle() {

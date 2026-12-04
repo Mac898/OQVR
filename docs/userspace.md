@@ -56,7 +56,8 @@ load the GPU; `--write` submits one memory-write packet and checks the result. N
 ## SSH over Wi-Fi
 
 A key-only root SSH server (dropbear, ed25519 only, no password login) on `wlan0`, behind an nft ingress filter
-that admits SSH from one subnet and drops everything else, including the telnet port. The bundle holds no keys;
+that admits SSH and multicast DNS answers (server discovery) from one subnet and drops everything else, including
+the telnet port. The bundle holds no keys;
 they are made on the host. The README covers the Wi-Fi firmware (taken from your own headset), the module list
 and order, the credentials file and the bring-up and teardown. The radio is brought up and down by hand over the
 USB link with stage 2 ([rootfs.md](rootfs.md)). The module unload order matters ([hardware/wifi.md](hardware/wifi.md)).

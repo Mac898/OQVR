@@ -164,6 +164,13 @@ retried: its group stops, the groups that need it are skipped, the others go on.
 | net, ssh | in the background: `wpa_supplicant` with the credential from `/etc/oqvr/user`, a DHCP lease (address only: no route, no DNS), then key-only SSH on the wlan0 address (`oqvr-ssh up`), answering the leased subnet plus the user's extra source subnets in `ssh_from` if any (0..4 subnets `A.B.C.D/N`, passed to `oqvr-ssh up` after the gateway; a setting of the wrong shape, or one `oqvr-ssh` refuses, is left out as a whole and the ssh stage's line says why) | none: they wait for the access point as long as it takes |
 | client | in the background beside net, only if `/etc/oqvr/user/client` says `lobby`: the image's lobby program (`opt/oqvr/lobby`, the WiVRn lobby) through `oqvr-client`, once the display, the GPU and the root image are up; it does not wait for the network | none |
 
+Before the groups after `root`, the bring-up also places the streaming client's pairing key: `wivrn_key` from the
+user's settings (an X448 private key in PEM that the launcher app made once) is copied to
+`/tmp/oqvr/wv-cache/config/wivrn/private_key.pem` (RAM, mode 600, directories 700), where the WiVRn client reads its
+key, so a PC server paired once knows the headset on every boot. Any other shape is left out with one kernel log line
+(the client then makes its own key in RAM); the key itself is never logged. The lobby starts with the controllers on
+unless the settings' `lobby_controllers` reads `off`.
+
 Nothing else can stop anything; the UFS check is the only one that returns to Android. Every stage ends in one
 line `stage NAME ok|FAIL|SKIP DETAIL t=<uptime>s` on the console, in the kernel log (so in the pstore console),
 in `/tmp/oqvr/log/stages` and in pmsg; `oqvr-status` shows them, the script's own output is in

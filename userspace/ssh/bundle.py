@@ -57,8 +57,8 @@ def check_host_net(s):
 def render_rules(host_net, recipe=HERE):
     with open(os.path.join(recipe, "wlan0-in.nft.in")) as f:
         text = f.read()
-    if text.count("@HOST_NET@") != 1:
-        raise SystemExit("wlan0-in.nft.in: want exactly one @HOST_NET@")
+    if text.count("@HOST_NET@") != 2:
+        raise SystemExit("wlan0-in.nft.in: want exactly two @HOST_NET@ (SSH, mDNS answers)")
     if check_host_net(host_net) != LEASE:
         return text.replace("@HOST_NET@", check_host_net(host_net))
     head = "\ntable inet oqvr_wlan {\n"

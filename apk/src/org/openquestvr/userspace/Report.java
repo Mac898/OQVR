@@ -129,14 +129,16 @@ final class Report {
                 + "app-status: the app's status lines (the launch's own lines included); launch-state: what the last\n"
                 + "launch recorded; versions: the Android version check; collect: the firmware and calibration scan.\n\n"
                 + "Redacted in every file: MAC and IP addresses, SSIDs, host names, PINs, and the app's own secrets\n"
-                + "(the Wi-Fi key and network name, the root password's hash, the SSH keys). Calibration contents are\n"
-                + "never read into it. The redaction works on patterns: look through it before you send it.\n"
+                + "(the Wi-Fi key and network name, the root password's hash, the SSH keys, the pairing key).\n"
+                + "Calibration contents are never read into it. The redaction works on patterns: look through it\n"
+                + "before you send it.\n"
                 + "Nothing was uploaded: the app has no network access.\n";
     }
 
     // The exact strings of the user's settings that must never appear in a report: the derived Wi-Fi key and the
     // network name (hex and text), the root password's hash, the SSH host key (its file as hex, its seed as hex and
-    // base64) and the public keys' base64 (not secret, but not needed in a report either).
+    // base64), the public keys' base64 (not secret, but not needed in a report either) and the WiVRn pairing key's
+    // encodings with its public key's (WivrnKey.secrets).
     static List<String> secrets(File userDir) {
         List<String> s = new ArrayList<String>();
         String conf = small(new File(userDir, WifiCredential.FILE));
@@ -175,6 +177,7 @@ final class Report {
             s.add(SshSettings.base64(seed));
             s.add(SshSettings.base64(host));
         }
+        s.addAll(WivrnKey.secrets(bytes(new File(userDir, WivrnKey.FILE), WivrnKey.BYTES)));
         for (String l : small(new File(userDir, SshSettings.KEYS)).split("\n")) {
             for (String w : l.trim().split(" +")) {
                 if (w.startsWith("AAAA") && w.length() > 20) {
