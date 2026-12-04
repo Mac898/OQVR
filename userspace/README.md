@@ -11,6 +11,7 @@ them one at a time then).
 | [slam/](slam/README.md) | The SLAM add-on for 6DoF head tracking: Basalt's VIT library with static OpenCV, and the SLAM-enabled Monado runtime for the Monado bundle |
 | [wivrn/](wivrn/README.md) | The WiVRn streaming client as a native Linux OpenXR app (V4L2 hardware decoding, FFmpeg fallback), bundled with Monado (`patches/`) |
 | [oqvr-cam/](oqvr-cam/README.md) | Capture tool for the four tracking cameras |
+| [oqvr-ctrllink/](oqvr-ctrllink/README.md) | Touch controller link tool: reports, the controllers' calibration read, LED timing |
 | [oqvr-gpu/](oqvr-gpu/README.md) | First-open and command-submission test for the GPU |
 | [ssh/](ssh/README.md) | Key-only SSH over Wi-Fi behind a `wlan0` ingress filter |
 

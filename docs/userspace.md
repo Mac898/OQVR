@@ -13,6 +13,7 @@ bundle ships a `SHA256SUMS`. `userspace/README.md` lists the directories; each h
 | SLAM add-on (`slam/`) | Works: builds Basalt's tracking library and the SLAM-enabled Monado runtime | Monado, the tracking cameras |
 | WiVRn client (`wivrn/`) | Works with limits: the lobby and streaming from a PC at 120 Hz, HEVC | Monado, Turnip, an optics file, the video decoder ([hardware/video-decode.md](hardware/video-decode.md)) |
 | oqvr-cam (`oqvr-cam/`) | Works, with the display up | `/dev/syncboss0`, camss ([hardware/cameras.md](hardware/cameras.md)) |
+| oqvr-ctrllink (`oqvr-ctrllink/`) | Works: controller reports, the calibration read the bring-up's `ctrlcal` stage uses | `/dev/syncboss0`, paired controllers |
 | oqvr-gpu (`oqvr-gpu/`) | Works | the GPU |
 | SSH over Wi-Fi (`ssh/`) | Works | the Wi-Fi modules and firmware ([hardware/wifi.md](hardware/wifi.md)), stage 2 |
 

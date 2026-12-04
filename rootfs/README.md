@@ -30,12 +30,14 @@ The tarball is `.tar.gz` because the target's BusyBox 1.36.1 `tar` has no zstd s
 
 ```
 rootfs/build-image.py --stage2 out/NAME.tar.gz --modules modules.tar.gz \
-    --bundle opt/oqvr=wivrn.tar.xz --bundle opt/oqvr=oqvr-ssh.tar.xz --file opt/oqvr/lobby=LOBBY:0755 --out DIR
+    --bundle opt/oqvr=wivrn.tar.xz --bundle opt/oqvr=oqvr-ssh.tar.xz --file opt/oqvr/lobby=LOBBY:0755 \
+    --file opt/oqvr/bin/oqvr-ctrllink=CTRLLINK:0755 --out DIR
 ```
 
 The read-only root the headset mounts at `/stage2` when it comes up without a host: the stage-2 rootfs as built above,
-the kernel's module tree at `/lib/modules/<release>`, the client bundles under `/opt/oqvr` and the lobby program
-`/opt/oqvr/lobby`, in one squashfs (gzip: the headset kernel has the zlib decompressor only; 128 KiB blocks, no xattrs,
+the kernel's module tree at `/lib/modules/<release>`, the client bundles under `/opt/oqvr`, the lobby program
+`/opt/oqvr/lobby` and the tools the bring-up runs from it (such as `/opt/oqvr/bin/oqvr-ctrllink`,
+[../userspace/oqvr-ctrllink](../userspace/oqvr-ctrllink/README.md)), in one squashfs (gzip: the headset kernel has the zlib decompressor only; 128 KiB blocks, no xattrs,
 every time fixed, so the same inputs and squashfs-tools give the same bytes). It goes into the app as
 `assets/qkx/rootfs.sqfs` ([apk/](../apk/README.md)).
 
