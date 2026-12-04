@@ -1,10 +1,11 @@
 # tools/
 
 Host-side tools for working with a Quest 2 that runs the mainline initramfs
-([initramfs/](../initramfs/README.md)). Everything here is Python 3 standard library only; nothing needs
-the headset except `dev` (and only for the commands that talk to it). GPL-2.0-only.
+([initramfs/](../initramfs/README.md)). Everything here is Python 3 standard library only (except `latency/`);
+nothing needs the headset except `dev` (and only for the commands that talk to it). GPL-2.0-only.
 
-Requirements: Python 3.9+; `dtc` for `dtb_delta.py`.
+Requirements: Python 3.9+; `dtc` for `dtb_delta.py`; numpy (and Pillow for MJPEG cameras) and podman for
+`latency/`.
 
 ## dev: headset command-line client
 
@@ -103,3 +104,4 @@ by the file. Example: `/sys/module/msm/parameters/oqvr_* -?[0-9]{1,9}|[YN]`.
 | `led_code.py` | reference encoder/decoder for the front-LED diagnostic code the init blinks when USB does not come up (`encode`, `collect`, `decode`, `video`, `worst`) |
 | `dtb_delta.py` | `dtc`-normalised diff of two DTBs; flags regulator, clock, IOMMU, storage, MCU, reserved-memory, secure, power, watchdog and similar changes |
 | `kconfig_delta.py` | diff of two kernel `.config` files; flags storage, secure, reset/panic, kexec/modules, IOMMU, display/GPU and similar symbols |
+| `latency/` | stream latency through the lens: a camera at the lens reads a frame-counter strip that `oqvr-xrtest --timecode` draws on the PC, against the frame's submit time; compares two headset clients of the same WiVRn server ([latency/README.md](latency/README.md)) |

@@ -336,7 +336,11 @@ key: uninstall a test build before installing a release.
 either lies inside a git work tree or inside the output directory, is readable or writable by group or others, or
 sits under a `test-key` path; it looks only at paths and modes, never at the key. `RELEASE_SIGNER` is the release
 certificate's sha256 (as `keytool -list -v` prints it; colons allowed); the build fails and deletes the APK when the
-signer differs. `BUILD-INFO.txt` then says `signing key: release`. Making the key is up to its owner, e.g.
-`keytool -genkeypair -keystore release.p12 -storetype PKCS12 -alias release -keyalg EC -keysize 256 -sigalg
-SHA256withECDSA -validity 10000` in a directory outside every repository, with a backup kept elsewhere: an app
-signed with a lost key can never be updated, only uninstalled and installed anew.
+signer differs. `BUILD-INFO.txt` then says `signing key: release`.
+
+`release-key-new.sh [DIR]` makes such a key once (`keytool` and `openssl` needed): an RSA 4096 PKCS#12 keystore
+`oqvr-release.p12`, its random password `oqvr-release.pass` (both mode 600) and the certificate's sha256 in
+`signer.sha256`, in DIR (default `~/oqvr-release-key`). It refuses a DIR inside a git work tree or one that already
+holds a key, and prints only the sha256. Then build with `KEYSTORE=DIR/oqvr-release.p12 KS_PASS=DIR/oqvr-release.pass
+RELEASE_SIGNER=$(cat DIR/signer.sha256)`. Keep an offline backup of both files: an app signed with a lost key can
+never be updated, only uninstalled and installed anew.

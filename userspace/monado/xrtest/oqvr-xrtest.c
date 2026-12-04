@@ -26,6 +26,17 @@
  *                               eye's lower by half of it each, -1.5..+1.5. The submitted views stay the runtime's,
  *                               so the compositor shows exactly the shifted picture.
  *   --align and --depth also draw the seconds left.
+ *   oqvr-xrtest --timecode FILE ...  a latency timecode on top of the scene, for a camera at the lens
+ *                               (tools/latency): a strip of cells on the optical axis of both eyes
+ *                               (oqvr_timecode.h) showing the Gray code of a counter that advances once per
+ *                               submitted frame; one line per submitted frame in FILE: frame, code, locate, the
+ *                               CLOCK_MONOTONIC ns when xrWaitFrame returned and when xrEndFrame returned,
+ *                               predictedDisplayTime (as CLOCK_MONOTONIC ns when the runtime has
+ *                               XR_KHR_convert_timespec_time). --timecode-locate S (default 3): for the first S s
+ *                               from the first drawn frame every cell is white and the eyes are otherwise black,
+ *                               so the reader can find the strip. OQVR_XRTEST_TC_SCALE (0.2..1),
+ *                               OQVR_XRTEST_TC_UP_DEG and OQVR_XRTEST_TC_RIGHT_DEG (-20..20) shrink and move the
+ *                               strip for a camera that cannot sit at the eye point.
  *   oqvr-xrtest --version
  *
  * Environment: OQVR_XRTEST_RUNTIME (the runtime library, default <exe>/../lib/libopenxr_monado.so),
@@ -55,15 +66,17 @@
 #include <vulkan/vulkan.h>
 
 #define XR_USE_GRAPHICS_API_VULKAN
+#define XR_USE_TIMESPEC
 #define XR_NO_PROTOTYPES
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 #include <openxr/openxr_loader_negotiation.h>
 
 #include "shaders_xr.h"
+#include "oqvr_timecode.h"
 
 #define Q2XR_NAME "oqvr-xrtest"
-#define Q2XR_VERSION "5"
+#define Q2XR_VERSION "6"
 
 #define SECONDS_DEFAULT 30
 #define SECONDS_MIN 5
@@ -227,6 +240,14 @@ static double now_s(void)
 	return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+static int64_t now_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
 /* ---- state ------------------------------------------------------------------------------------ */
 
 struct vkfn {
@@ -268,6 +289,7 @@ struct vkfn {
 	PFN_vkCmdSetScissor CmdSetScissor;
 	PFN_vkCmdPushConstants CmdPushConstants;
 	PFN_vkCmdDraw CmdDraw;
+	PFN_vkCmdClearAttachments CmdClearAttachments;
 	PFN_vkCreateQueryPool CreateQueryPool;
 	PFN_vkDestroyQueryPool DestroyQueryPool;
 	PFN_vkCmdResetQueryPool CmdResetQueryPool;
@@ -324,6 +346,13 @@ struct app {
 	uint64_t ts_mask;
 	double gpu_ms_sum, gpu_ms_max, sec_gpu_ms_sum, sec_gpu_ms_max;
 	uint64_t gpu_n, sec_gpu_n;
+	/* --timecode: the strip on top of the scene and one line per submitted frame in tc_f; the locate phase
+	 * (every cell white, the eyes black) for tc_locate_s from the first drawn frame */
+	FILE *tc_f;
+	double tc_locate_s, tc_t0;
+	int tc_have_t0, tc_locate_now;
+	uint32_t tc_frame;
+	PFN_xrConvertTimeToTimespecTimeKHR tc_conv;
 };
 
 #define XRFN(a, name) PFN_##name name = NULL; xr_get(a, #name, (PFN_xrVoidFunction *)&name)
@@ -437,6 +466,7 @@ static int load_vk_device(struct app *a)
 	VKD(DestroyShaderModule); VKD(CreatePipelineLayout); VKD(DestroyPipelineLayout);
 	VKD(CreateGraphicsPipelines); VKD(DestroyPipeline); VKD(CmdBeginRenderPass); VKD(CmdEndRenderPass);
 	VKD(CmdBindPipeline); VKD(CmdSetViewport); VKD(CmdSetScissor); VKD(CmdPushConstants); VKD(CmdDraw);
+	VKD(CmdClearAttachments);
 	VKD(CreateQueryPool); VKD(DestroyQueryPool); VKD(CmdResetQueryPool); VKD(CmdWriteTimestamp);
 	VKD(GetQueryPoolResults);
 	return a->vk.CmdDraw && a->vk.QueueSubmit && a->vk.CreateGraphicsPipelines ? 0 : -1;
@@ -446,7 +476,7 @@ static int load_vk_device(struct app *a)
 
 static int create_instance(struct app *a)
 {
-	const char *exts[] = { XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME };
+	const char *exts[2] = { XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME };
 	XrInstanceCreateInfo ci = { .type = XR_TYPE_INSTANCE_CREATE_INFO };
 	XrInstanceProperties ip = { .type = XR_TYPE_INSTANCE_PROPERTIES };
 	XrSystemGetInfo sgi = { .type = XR_TYPE_SYSTEM_GET_INFO, .formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY };
@@ -460,12 +490,36 @@ static int create_instance(struct app *a)
 	ci.enabledExtensionCount = 1;
 	ci.enabledExtensionNames = exts;
 
+	/* --timecode: predictedDisplayTime as CLOCK_MONOTONIC in the frame log, when the runtime can convert it */
+	int timespec_ext = 0;
+	PFN_xrEnumerateInstanceExtensionProperties xrEnumerateInstanceExtensionProperties = NULL;
+	if (a->tc_f && a->gipa(XR_NULL_HANDLE, "xrEnumerateInstanceExtensionProperties",
+			       (PFN_xrVoidFunction *)&xrEnumerateInstanceExtensionProperties) == XR_SUCCESS &&
+	    xrEnumerateInstanceExtensionProperties) {
+		XrExtensionProperties props[128];
+		uint32_t cnt = 0;
+
+		for (int i = 0; i < 128; i++)
+			props[i] = (XrExtensionProperties){ .type = XR_TYPE_EXTENSION_PROPERTIES };
+		if (xrEnumerateInstanceExtensionProperties(NULL, 128, &cnt, props) == XR_SUCCESS)
+			for (uint32_t i = 0; i < cnt && i < 128; i++)
+				if (!strcmp(props[i].extensionName, XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME))
+					timespec_ext = 1;
+	}
+	if (timespec_ext)
+		exts[ci.enabledExtensionCount++] = XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME;
+
 	PFN_xrCreateInstance xrCreateInstance = NULL;
 	if (a->gipa(XR_NULL_HANDLE, "xrCreateInstance", (PFN_xrVoidFunction *)&xrCreateInstance) != XR_SUCCESS)
 		return EXIT_REFUSED;
 	r = xrCreateInstance(&ci, &a->inst);
 	if (r != XR_SUCCESS)
 		return xr_fail("xrCreateInstance", r) == EXIT_RUN ? EXIT_REFUSED : EXIT_REFUSED;
+	if (timespec_ext)
+		xr_get(a, "xrConvertTimeToTimespecTimeKHR", (PFN_xrVoidFunction *)&a->tc_conv);
+	if (a->tc_f)
+		SAY("timecode: pdt column is %s\n", a->tc_conv ? "CLOCK_MONOTONIC ns (XR_KHR_convert_timespec_time)" :
+		    "the runtime's XrTime (no XR_KHR_convert_timespec_time)");
 
 	XRFN(a, xrGetInstanceProperties);
 	XRFN(a, xrGetSystem);
@@ -887,6 +941,52 @@ static void depth_view(const struct app *a, int e, const XrView views[2], double
 	out->pose.orientation = quat_mul(quat_mul(views[e].pose.orientation, qy), qx);
 }
 
+/* --timecode: the strip as cleared rectangles inside the render pass (no pipeline change); in the locate phase
+ * the whole eye black first. The frame counter advances once per submitted frame. */
+static void timecode_draw(struct app *a, struct view *v, const XrView *xv)
+{
+	struct q2tc_rect r[TC_RECTS_MAX];
+	VkClearAttachment ca[2] = {
+		{ .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0, .clearValue.color.float32 = { 0, 0, 0, 1 } },
+		{ .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0, .clearValue.color.float32 = { 1, 1, 1, 1 } },
+	};
+	/* OQVR_XRTEST_TC_SCALE (0.2..1, default 1) shrinks the strip about the optical axis; OQVR_XRTEST_TC_UP_DEG and
+	 * OQVR_XRTEST_TC_RIGHT_DEG (-20..20, default 0) move it up and right, for a camera that cannot sit at the eye
+	 * point and sees only part of the field. The strip's proportions stay, so the reader needs none of the
+	 * values. */
+	const char *es = getenv("OQVR_XRTEST_TC_SCALE"), *eu = getenv("OQVR_XRTEST_TC_UP_DEG");
+	const char *er = getenv("OQVR_XRTEST_TC_RIGHT_DEG");
+	float k = es ? strtof(es, NULL) : 1.0f, up = eu ? strtof(eu, NULL) : 0.0f;
+	float right = er ? strtof(er, NULL) : 0.0f, dx, dy;
+	int n;
+
+	if (!a->vk.CmdClearAttachments)
+		return;
+	if (a->tc_locate_now) {
+		VkClearRect all = { .rect = { { 0, 0 }, { v->w, v->h } }, .baseArrayLayer = 0, .layerCount = 1 };
+
+		a->vk.CmdClearAttachments(v->cmd, 1, &ca[0], 1, &all);
+	}
+	if (!(k >= 0.2f && k <= 1.0f))
+		k = 1.0f;
+	if (!(up >= -20.0f && up <= 20.0f))
+		up = 0.0f;
+	if (!(right >= -20.0f && right <= 20.0f))
+		right = 0.0f;
+	dy = tanf(up * 3.14159265f / 180.0f);
+	dx = tanf(right * 3.14159265f / 180.0f);
+	n = q2tc_rects(v->w, v->h, (tanf(xv->fov.angleLeft) - dx) / k, (tanf(xv->fov.angleRight) - dx) / k,
+		       (tanf(xv->fov.angleUp) - dy) / k, (tanf(xv->fov.angleDown) - dy) / k, a->tc_frame,
+		       a->tc_locate_now, r);
+	for (int i = 0; i < n; i++) {
+		VkClearRect cr = {
+			.rect = { { r[i].x, r[i].y }, { r[i].w, r[i].h } }, .baseArrayLayer = 0, .layerCount = 1,
+		};
+
+		a->vk.CmdClearAttachments(v->cmd, 1, &ca[r[i].white ? 1 : 0], 1, &cr);
+	}
+}
+
 static int render_view(struct app *a, int e, const XrView *xv, double t)
 {
 	/* Records and submits; finish_view waits for it and releases the image. */
@@ -968,6 +1068,8 @@ static int render_view(struct app *a, int e, const XrView *xv, double t)
 	a->vk.CmdSetScissor(v->cmd, 0, 1, &sc);
 	a->vk.CmdPushConstants(v->cmd, a->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
 	a->vk.CmdDraw(v->cmd, 3, 1, 0, 0);
+	if (a->tc_f)
+		timecode_draw(a, v, xv);
 	a->vk.CmdEndRenderPass(v->cmd);
 	if (a->qpool)
 		a->vk.CmdWriteTimestamp(v->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, a->qpool, (uint32_t)e * 2 + 1);
@@ -1050,6 +1152,7 @@ static int frame(struct app *a, double t)
 	r = xrWaitFrame(a->sess, &fwi, &fs);
 	if (r != XR_SUCCESS)
 		return xr_fail("xrWaitFrame", r);
+	int64_t t_wait_ns = now_ns();
 	r = xrBeginFrame(a->sess, &fbi);
 	if (r != XR_SUCCESS && r != XR_FRAME_DISCARDED)
 		return xr_fail("xrBeginFrame", r);
@@ -1122,6 +1225,15 @@ static int frame(struct app *a, double t)
 			for (int e = 0; e < 2; e++)
 				depth_view(a, e, views, v, &drawn[e]);
 		}
+		if (a->tc_f) {
+			double tn = now_s();
+
+			if (!a->tc_have_t0) {
+				a->tc_t0 = tn;
+				a->tc_have_t0 = 1;
+			}
+			a->tc_locate_now = tn - a->tc_t0 < a->tc_locate_s;
+		}
 		for (int e = 0; e < 2; e++) {
 			rc = render_view(a, e, &drawn[e], t);
 			if (rc)
@@ -1151,6 +1263,18 @@ static int frame(struct app *a, double t)
 	r = xrEndFrame(a->sess, &fei);
 	if (r != XR_SUCCESS)
 		return xr_fail("xrEndFrame", r);
+	if (a->tc_f && drew) {
+		int64_t pdt = fs.predictedDisplayTime;
+		struct timespec pts;
+
+		if (a->tc_conv && a->tc_conv(a->inst, fs.predictedDisplayTime, &pts) == XR_SUCCESS)
+			pdt = (int64_t)pts.tv_sec * 1000000000 + pts.tv_nsec;
+		fprintf(a->tc_f, "%u,%u,%d,%lld,%lld,%lld\n", a->tc_frame, q2tc_gray(a->tc_frame), a->tc_locate_now,
+			(long long)t_wait_ns, (long long)now_ns(), (long long)pdt);
+		a->tc_frame++;
+		if (!(a->tc_frame % 120))
+			fflush(a->tc_f);
+	}
 	a->frames++;
 	a->rendered += drew;
 	return 0;
@@ -1349,7 +1473,8 @@ static void teardown(struct app *a)
 
 static void usage(void)
 {
-	fprintf(stderr, "usage: %s [--align | --depth ipd|dx|dy|dv] [--seconds 0|%d..%d] | --info | --version\n",
+	fprintf(stderr, "usage: %s [--align | --depth ipd|dx|dy|dv] [--timecode FILE [--timecode-locate S]] "
+		"[--seconds 0|%d..%d] | --info | --version\n",
 		Q2XR_NAME, SECONDS_MIN, SECONDS_MAX);
 }
 
@@ -1357,7 +1482,8 @@ int main(int argc, char **argv)
 {
 	struct app a;
 	int seconds = SECONDS_DEFAULT, info = 0, align = 0, depth = -1, pinned = 0, rc;
-	double pin = 0;
+	double pin = 0, tc_locate = 3.0;
+	const char *tc_path = NULL;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	for (int i = 1; i < argc; i++) {
@@ -1387,6 +1513,16 @@ int main(int argc, char **argv)
 				return EXIT_USAGE;
 			}
 			pinned = 1;
+		} else if (!strcmp(argv[i], "--timecode") && i + 1 < argc) {
+			tc_path = argv[++i];
+		} else if (!strcmp(argv[i], "--timecode-locate") && i + 1 < argc) {
+			char *end = NULL;
+			tc_locate = strtod(argv[++i], &end);
+			if (!end || *end || !(tc_locate >= 0 && tc_locate <= SECONDS_MAX)) {
+				usage();
+				printf("exit: 1 (usage)\n");
+				return EXIT_USAGE;
+			}
 		} else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) {
 			char *end = NULL;
 			long v = strtol(argv[++i], &end, 10);
@@ -1422,6 +1558,21 @@ int main(int argc, char **argv)
 	a.seconds = seconds;
 	a.depth_pinned = pinned;
 	a.depth_pin = pin;
+	a.tc_locate_s = tc_locate;
+	if (tc_path && !info) {
+		a.tc_f = fopen(tc_path, "w");
+		if (!a.tc_f) {
+			printf("oqvr-xrtest: timecode: cannot write %s: %s\n", tc_path, strerror(errno));
+			printf("exit: 1 (usage)\n");
+			return EXIT_USAGE;
+		}
+		fprintf(a.tc_f, "# oqvr-xrtest timecode 1 bits=%d slots=%d slot_tan=%.4f fill=%.2f half_h_tan=%.4f locate_s=%.3f\n"
+			"frame,code,locate,t_wait_ns,t_end_ns,pdt\n", TC_BITS, TC_SLOTS, (double)TC_SLOT_TAN,
+			(double)TC_FILL, (double)TC_HALF_H_TAN, tc_locate);
+		printf("oqvr-xrtest: timecode: strip of %d bits on the optical axis of both eyes, locate phase %.1f s, "
+		       "frame log %s (frame,code,locate,t_wait_ns,t_end_ns,pdt; CLOCK_MONOTONIC ns, pdt = "
+		       "predictedDisplayTime)\n", TC_BITS, tc_locate, tc_path);
+	}
 	if (depth >= 0 && !info) {
 		const struct sweep *w = &SWEEPS[depth];
 		int n = sweep_up(w);
@@ -1443,6 +1594,8 @@ int main(int argc, char **argv)
 	if (!rc && g_stop_sig)
 		rc = EXIT_SIGNAL;
 	teardown(&a);
+	if (a.tc_f)
+		fclose(a.tc_f);
 	alarm(0);
 	printf("exit: %d (%s)\n", rc, exit_name(rc));
 	fflush(stdout);

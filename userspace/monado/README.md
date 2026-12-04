@@ -95,7 +95,8 @@ lens-centre crosses and, per eye, an up arrow and the eye's letter (L red, R gre
 cross 2 m ahead: a wrong eye, rotation or mirror shows as a wrong letter, a sideways or down arrow or a mirrored
 letter, and the two crosses fuse only if both eyes' images converge at 2 m. `depth KIND SECONDS` draws a depth
 test scene while one parameter (`ipd`, `dx`, `dy` or `dv`; see the top of `xrtest/oqvr-xrtest.c`) steps through its
-range.
+range. `oqvr-xrtest --timecode FILE` draws a frame-counter strip for a camera at the lens and logs each submitted
+frame; [tools/latency](../../tools/latency/README.md) builds it for the PC and reads the strip back.
 
 The target takes the panel's plane over from the console and gives it back when the process ends. There is no
 time limit: a SIGTERM, SIGINT or SIGHUP ends a run cleanly (oqvr-xrtest ends its session, the target gives the
