@@ -6,11 +6,12 @@ is based on. [safety.md](safety.md) lists the risky areas of the hardware.
 
 | Page | What it covers |
 |---|---|
+| [release-notes-beta0.5.md](release-notes-beta0.5.md) | What the first beta contains, how to install it, known limits |
 | [safety.md](safety.md) | Risky areas: storage, MCU and radio firmware, charger and gauge, regulators and panel power, secure memory, Wi-Fi power, the root shells |
-| [booting.md](booting.md) | Booting with quest-kexec (inputs, what the kernel expects of the loader), the apps SMMU inherit mode, the USB Ethernet link and telnet shell, the monitor, returning to Android |
+| [booting.md](booting.md) | Booting with quest-kexec (inputs, what the kernel expects of the loader), the apps SMMU inherit mode, the USB Ethernet link and its optional telnet shell, the monitor, returning to Android |
 | [initramfs.md](initramfs.md) | The initramfs: contents, what the init does, the dead-man, the monitor and its rules, logs, the client supervisor, state files, log lines |
 | [rootfs.md](rootfs.md) | The stage-2 Alpine rootfs: contents, how it is entered on the headset |
-| [userspace.md](userspace.md) | Turnip, Monado, the camera and GPU tools, SSH over Wi-Fi |
+| [userspace.md](userspace.md) | Turnip, Monado, the SLAM add-on, WiVRn, the camera and GPU tools, SSH over Wi-Fi |
 | [led-diag-code.md](led-diag-code.md) | The front LED stages and the init's blink code for boots with no USB device controller (decoder: `tools/led_code.py`) |
 | [hardware/](hardware/README.md) | Hardware reference, one page per topic |
 
@@ -38,7 +39,7 @@ Hardware pages:
 
 The mainline 6.18 kernel boots on the headset through quest-kexec. Working:
 
-- A USB Ethernet link with a BusyBox shell
+- A USB Ethernet link with an optional BusyBox shell
 - All 8 CPU cores, cpufreq with thermal zones, the fan
 - A read-only battery gauge, and charging at a capped current
 - The syncboss IMU stream (about 987 Hz), the proximity sensor and the controller link
@@ -48,6 +49,9 @@ The mainline 6.18 kernel boots on the headset through quest-kexec. Working:
 - Wi-Fi
 - The four tracking cameras
 - Read-only UFS with the userdata handoff
+- OpenXR with 6DoF head tracking, streaming from a PC with WiVRn, the controllers (LED position tracking experimental)
+- The power key's soft sleep
+- The Android app that launches Linux
 - Linux-to-Linux kexec and a RAM-preserving return to Android
 
 Bluetooth is not enabled.

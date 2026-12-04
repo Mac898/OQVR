@@ -9,8 +9,9 @@ bundle ships a `SHA256SUMS`. `userspace/README.md` lists the directories; each h
 | Program | State | Needs |
 |---|---|---|
 | Turnip (`turnip/`) | Works | GPU firmware in the initramfs ([hardware/gpu.md](hardware/gpu.md)) |
-| Monado (`monado/`) | Works with limits: 3DoF, its own client and the WiVRn lobby | Turnip, `msm.separate_gpu_kms=1`, an optics file |
-| WiVRn client (`wivrn/`) | Works with limits: the lobby at 120 Hz | Monado, Turnip, an optics file, the video decoder ([hardware/video-decode.md](hardware/video-decode.md)) |
+| Monado (`monado/`) | Works with limits: its own client and the WiVRn lobby, 6DoF head tracking with the SLAM add-on | Turnip, `msm.separate_gpu_kms=1`, an optics file |
+| SLAM add-on (`slam/`) | Works: builds Basalt's tracking library and the SLAM-enabled Monado runtime | Monado, the tracking cameras |
+| WiVRn client (`wivrn/`) | Works with limits: the lobby and streaming from a PC at 120 Hz, HEVC | Monado, Turnip, an optics file, the video decoder ([hardware/video-decode.md](hardware/video-decode.md)) |
 | oqvr-cam (`oqvr-cam/`) | Works, with the display up | `/dev/syncboss0`, camss ([hardware/cameras.md](hardware/cameras.md)) |
 | oqvr-gpu (`oqvr-gpu/`) | Works | the GPU |
 | SSH over Wi-Fi (`ssh/`) | Works | the Wi-Fi modules and firmware ([hardware/wifi.md](hardware/wifi.md)), stage 2 |
@@ -34,11 +35,20 @@ The driver does not start without an optics file. `make_optics.py` writes it on 
 read from the headset and never written back. The file is your unit's calibration. The inputs and their formats
 are in `userspace/monado/README.md`.
 
+## SLAM add-on
+
+6DoF head tracking. `userspace/slam/` builds [Basalt](https://gitlab.freedesktop.org/mateosss/basalt)'s
+visual-inertial odometry as a library that Monado's SLAM tracker loads at run time, and the SLAM-enabled build of
+the Monado runtime it pairs with. The quest2 driver feeds it two tracking cameras and the IMU. The recipe builds
+from public sources and gives the release's add-on: the library differs only in its build-id and a build-host
+string.
+
 ## WiVRn
 
 The WiVRn streaming client as a native Linux OpenXR application: one process that loads the OpenXR loader, which
 loads Monado's in-process runtime. Video is decoded by the SM8250 video core through V4L2, or by FFmpeg on the
-CPU. The lobby runs on the panel at 120 Hz. The series on upstream WiVRn and the run options are in
+CPU. The lobby runs on the panel at 120 Hz and finds the PC over mDNS. It offers HEVC by default; `h264` is an
+opt-out. The headset keeps one key, so a PC pairs with it once ([release notes](release-notes-beta0.5.md#pairing)). The series on upstream WiVRn and the run options are in
 `userspace/wivrn/README.md`.
 
 ## oqvr-cam
@@ -61,4 +71,4 @@ the telnet port. The bundle holds no keys;
 they are made on the host. The README covers the Wi-Fi firmware (taken from your own headset), the module list
 and order, the credentials file and the bring-up and teardown. The radio is brought up and down by hand over the
 USB link with stage 2 ([rootfs.md](rootfs.md)). The module unload order matters ([hardware/wifi.md](hardware/wifi.md)).
-The front LED turns white when telnet and the SSH server both run.
+The front LED turns white when the SSH server runs (and telnet, if the USB shell is on).

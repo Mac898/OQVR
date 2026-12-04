@@ -11,7 +11,7 @@ and run from a RAM-only root filesystem. Nothing is written to the headset's sto
 | Part | State |
 |---|---|
 | CPUs, cpufreq, thermal zones, fan | Works |
-| USB gadget Ethernet with a root shell | Works |
+| USB gadget Ethernet; root shell on it (off by default, an app option) | Works |
 | Display (bonded DSI, 120 Hz, framebuffer console) | Works |
 | GPU (Adreno 650, Turnip) | Works |
 | Wi-Fi (QCA6390), key-only SSH | Works |
@@ -20,13 +20,20 @@ and run from a RAM-only root filesystem. Nothing is written to the headset's sto
 | IPD slider | Works |
 | Power and volume keys | Works |
 | Audio: speaker, microphones, headphones | Works |
-| Video decode | Works with limits: HEVC; H.264 output differs from the reference at 120 fps |
+| Video decode | Works with limits: HEVC is clean at 120 fps; H.264 shows picture artefacts |
 | Battery gauge | Works, read-only |
 | Charging | Works with limits: capped at 0.5 A, keepalive only |
 | Internal storage (UFS) | Read-only |
-| OpenXR (Monado, 3DoF) | Works with limits: its own client and the WiVRn lobby, at 120 Hz |
+| OpenXR (Monado) | Works with limits: 6DoF head tracking (tracking cameras and IMU; the add-on builds from [userspace/slam](userspace/slam/README.md)), recentre, floor height, boundary; its own client and the WiVRn lobby at 120 Hz. A client that needs more than about 3 ms of GPU time per frame makes the compositor miss frames |
+| Streaming from a PC (WiVRn, HEVC hardware decode, 120 fps) | Works with limits: IPv4 only; heat limits long sessions with head tracking on |
+| Controllers: buttons, sticks, triggers, orientation | Works: in a worn session about 425,000 reports per controller, none bad; grip and trigger used in an app |
+| Controllers: 6DoF position from their LEDs | Experimental (in the lobby the app starts: in progress): tracked in 71 to 78 % of queries while in view, pose latency about 16 ms on average; weak with a controller close to the headset |
+| Controllers: haptics | Not enabled by default (kernel switch `quest2_syncboss.oqvr_ctrl_haptics`) |
+| Soft sleep on the power key | Works |
+| Android app that launches Linux (adb install, root through Magisk) | Works with limits: developer use, see the [release notes](docs/release-notes-beta0.5.md) |
 | Linux-to-Linux kexec, warm return to Android | Works |
 | Bluetooth | Not enabled |
+| IPv6 | Not enabled |
 
 The per-part detail is in [kernel/README.md](kernel/README.md#hardware-support) and the
 [hardware reference](docs/hardware/README.md).
@@ -38,15 +45,22 @@ The per-part detail is in [kernel/README.md](kernel/README.md#hardware-support) 
 | [kernel/](kernel/README.md) | Patch series against Linux v6.18.55 (device tree, drivers, config fragments), debug patches, `build.sh`, the release's module list |
 | [initramfs/](initramfs/README.md) | Rootless (podman) build of the initramfs the kernel boots into |
 | [rootfs/](rootfs/README.md) | Rootless (podman) build of the optional stage-2 Alpine rootfs, and the root image the app carries |
-| [apk/](apk/README.md) | The Android app (skeleton: options, status, version check, root through Magisk) and its container build |
-| [userspace/](userspace/README.md) | Turnip, Monado with its Quest 2 patches, camera and GPU test tools, SSH over Wi-Fi |
+| [apk/](apk/README.md) | The Android app (options, launch through Magisk root, status, version check, reports) and its container build |
+| [userspace/](userspace/README.md) | Turnip, Monado with its Quest 2 patches, the SLAM add-on, camera and GPU test tools, SSH over Wi-Fi |
 | [tools/](tools/README.md) | Host tools: `dev` (headset shell client with a command denylist), USB file server, LED-code decoder, syncboss IMU capture, DTB/config diff tools |
 | [host/](host/host-setup.sh) | One-time host setup (qemu binfmt, podman, optional NFS share) |
 | [docs/](docs/README.md) | Safety, booting, initramfs, rootfs, userspace, LED code, hardware reference |
 
 ## Getting started
 
-1. Read [docs/safety.md](docs/safety.md): some mistakes on this hardware can't be undone.
+### Use the beta (APK)
+
+Release notes, install, recovery and known limits: [docs/release-notes-beta0.5.md](docs/release-notes-beta0.5.md).
+Read [docs/safety.md](docs/safety.md) first: some mistakes on this hardware can't be undone.
+
+### Build from source
+
+1. Read [docs/safety.md](docs/safety.md).
 2. Build the kernel: [kernel/README.md](kernel/README.md).
 3. Build the initramfs: [initramfs/README.md](initramfs/README.md).
 4. Boot it with quest-kexec: [docs/booting.md](docs/booting.md).

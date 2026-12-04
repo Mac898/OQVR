@@ -77,7 +77,8 @@ software is provided under GPL-2.0 with no warranty.
   and PMIC reboot-reason writes can land the device in fastboot or EDL. The kernel's SCM driver skips its
   download-mode write and the warm-reset driver sets no reboot reason ([booting.md](booting.md)). `reboot`,
   `poweroff` and sysrq-`b` also do not return to Android on this platform; the warm-reset driver does.
-- **The telnet shell is unauthenticated root.** The initramfs serves a root shell at `10.42.0.2:23` with no
+- **The telnet shell is unauthenticated root.** On a launch from the Android app it is off unless the app's "USB
+  debug shell on Linux" option is on. When on, the initramfs serves a root shell at `10.42.0.2:23` with no
   password and no encryption, bound to the USB link address only (`telnetd -b 10.42.0.2:23`), so a Wi-Fi
   interface brought up later does not expose it. Anyone who can reach the USB link has full control of the
   device.

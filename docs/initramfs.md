@@ -62,8 +62,9 @@ static ARM64 ELF files and that the result is under 2 MiB.
 6. In the autonomous mode, once the USB shell is up and if the archive carries a plan, starts `oqvr-bringup auto`
    in the background (below). It never waits for it.
 
-The telnet and SSH servers are not tied to each other. The init starts only telnetd; `userspace/ssh` starts the
-SSH server later ([userspace.md](userspace.md)). The front LED turns white when both are running.
+The telnet and SSH servers are not tied to each other. The init starts only telnetd (unless the USB shell is off);
+`userspace/ssh` starts the SSH server later ([userspace.md](userspace.md)). The front LED turns white when the SSH
+server runs and telnetd too, if the shell is on.
 
 The script refuses to run as anything but PID 1 or as an ordinary process under a test root that holds a marker
 file, so its reset logic, timers and LED code can be exercised on a host without a device.

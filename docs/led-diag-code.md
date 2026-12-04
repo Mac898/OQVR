@@ -16,11 +16,11 @@ names are also logged to the kernel log.
 | red solid | init running, waiting for a USB device controller (UDC) |
 | green solid | gadget bound to a UDC, waiting for the host to configure it |
 | green heartbeat | host configured the gadget: telnet is ready |
-| white solid | telnetd and an SSH server (dropbear or sshd) both run: ready, with or without the cable |
+| white solid | an SSH server (dropbear or sshd) runs, and telnetd too unless the USB shell is off: ready, with or without the cable |
 | red fast blink (100/100 ms) | a reset is armed; the watchdog bites about 30 s later |
 | red slow blink (1 s) | a reset is wanted but there is no watchdog device: long-press power |
 
-White is red, green and blue solid. The init looks for the two servers itself, so white ends when either stops,
+White is red, green and blue solid. The init looks for the servers itself, so white ends when one stops,
 however it was stopped. A reset stage wins over white, and white over the stages beneath it. Apart from the
 blink code, the init touches the blue LED only for white: it records blue's trigger first and puts it back when
 another stage replaces white.

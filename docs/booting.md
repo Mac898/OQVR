@@ -67,16 +67,16 @@ host dead-man (below).
 - The headset is `10.42.0.2`; the host side is `10.42.0.1` (the headset runs a DHCP server with a single
   lease).
 - The shell is **telnet**: `telnet 10.42.0.2 23` gives a **root shell with no password and no
-  authentication**. It listens on the USB link address only. Anyone who can reach that link can run any command
+  authentication**. A launch from the Android app starts it only if the app's "USB debug shell on Linux" option is
+  on; other boots always start it. It listens on the USB link address only. Anyone who can reach that link can run any command
   as root, so the interface is not meant to be bridged or routed to a network. See [safety.md](safety.md).
 - A healthy boot logs `oqvr-init:` lines: `reached`, `bound <udc>`, `ready: telnet 10.42.0.2`
   ([initramfs.md](initramfs.md) lists them). The front LED shows the stage: red while the init waits for a UDC,
-  green once the gadget is bound, a green heartbeat once the host configured it, and **white** once telnetd and
-  an SSH server both run ([led-diag-code.md](led-diag-code.md)); with the power-key sleep's LED switch on, a slow
+  green once the gadget is bound, a green heartbeat once the host configured it, and **white** once an SSH server runs (and telnetd, if the shell is on) ([led-diag-code.md](led-diag-code.md)); with the power-key sleep's LED switch on, a slow
   blue blink while asleep ([initramfs.md](initramfs.md)).
 - **No USB host.** The kernel has no UDC after 60 s: the init plays a blink code and resets the device. A UDC
   that no host ever configures is logged after 120 s and the init keeps running; the headset can be reached
-  over Wi-Fi and SSH ([userspace.md](userspace.md)), and a host plugged in later still gets the telnet shell.
+  over Wi-Fi and SSH ([userspace.md](userspace.md)), and a host plugged in later still gets the telnet shell if it is on.
 - **Dead-man timer.** Off unless the command line has `oqvr_boot_deadman=SECONDS` (clamped to 120-3600). When it is
   set, the init resets the headset through the hardware watchdog that many seconds after the last heartbeat from
   the host, or after boot if none ever arrives. `tools/dev heartbeat` writes the target's uptime to
