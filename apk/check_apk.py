@@ -12,9 +12,10 @@ Checks (exit 1 on the first failure):
   - each --expect NAME=FILE: the entry exists, is stored and has FILE's sha256
   - an APK signing block sits right before the central directory
   - assets/oqvr/bin/{launch,after,collect,userfiles,wifinets}.sh are stored; with boot files, assets/oqvr/boot/ holds
-    exactly the boot files and entries.txt, all stored, and entries.txt names every boot file, the scripts, each
-    assets/qkx/ image and the firmware list (if any) with its true length and sha256; loader-params.txt is one line
-    with execute=1
+    exactly the boot files, the loader map (loaders.json, loaders.txt), the loaders it names and entries.txt, all
+    stored, and entries.txt names every boot file, the scripts, each assets/qkx/ image and the firmware list (if any)
+    with its true length and sha256; loader-params.txt is one line with execute=1; loaders.txt and loaders.json name
+    the same loaders and kernels, and each loader's sha256 is the map's
 Writes entries.json (every entry: name, method, offset, length, sha256) and the handoff manifest (format
 qkx-apk-manifest version 1: the APK's size and sha256, the signer, each assets/qkx/ image (role payload) and the
 firmware list assets/oqvr/firmware.txt (role asset) with offset, length and sha256), the form the headset's userdata
@@ -70,8 +71,31 @@ def eocd(f, size):
 
 SCRIPTS = ("launch.sh", "after.sh", "collect.sh", "userfiles.sh", "wifinets.sh")
 FW_LIST = "assets/oqvr/firmware.txt"
-BOOT_FILES = ("kernel.img", "initramfs.img", "boot.dtb", "quest_kexec.ko", "marker_read.ko", "ion_secmap.ko",
-              "loader-params.txt")
+BOOT_FILES = ("kernel.img", "initramfs.img", "boot.dtb", "marker_read.ko", "ion_secmap.ko", "loader-params.txt",
+              "loaders.json", "loaders.txt")
+
+
+def check_loader_map(z, by_name):
+    """loaders.txt (the root script's map) = loaders.json; every loader it names is in the APK with that sha256.
+    Returns the loaders' asset names."""
+    try:
+        m = json.loads(z.read("assets/oqvr/boot/loaders.json"))
+        lines = z.read("assets/oqvr/boot/loaders.txt").decode("ascii").splitlines()
+    except (KeyError, ValueError, UnicodeDecodeError):
+        fail("the loader map is missing or unreadable")
+    if not lines or lines[0] != "oqvr-loaders 1":
+        fail("loaders.txt: bad first line")
+    want = ["group %s oqvr/boot/%s %s" % (g["name"], g["file"], g["sha256"]) for g in m.get("groups", [])] + \
+        ["kernel %s %s %s" % (k["release"], k["kernel_version_sha256"] or "-", k["group"]) for k in m.get("kernels", [])]
+    if lines[1:] != want:
+        fail("loaders.txt differs from loaders.json")
+    assets = set()
+    for g in m["groups"]:
+        n = "assets/oqvr/boot/" + g["file"]
+        if n not in by_name or by_name[n]["sha256"] != g["sha256"]:
+            fail(f"loader {g['name']}: {n} missing or not the map's sha256")
+        assets.add(n)
+    return assets
 
 
 def check_launch_assets(z, by_name):
@@ -106,15 +130,16 @@ def check_launch_assets(z, by_name):
             if len(w) != 4 or w[1] in listed:
                 fail(f"entries.txt: bad line {l!r}")
             listed[w[1]] = (int(w[2]), w[3])
+    loaders = check_loader_map(z, by_name)
     want = {"assets/oqvr/boot/" + f for f in BOOT_FILES} | {"assets/oqvr/bin/" + s for s in SCRIPTS} | \
-        {n for n in by_name if n.startswith("assets/qkx/") or n == FW_LIST}
+        {n for n in by_name if n.startswith("assets/qkx/") or n == FW_LIST} | loaders
     if {"assets/" + n for n in listed} != want:
         fail(f"entries.txt lists {sorted(listed)}, the APK has {sorted(want)}")
     for n, (length, sha) in listed.items():
         r = by_name["assets/" + n]
         if r["method"] != "stored" or r["length"] != length or r["sha256"] != sha:
             fail(f"entries.txt: {n} differs from the APK's entry")
-    if set(boot) != {"assets/oqvr/boot/" + f for f in BOOT_FILES} | {"assets/oqvr/boot/entries.txt"}:
+    if set(boot) != {"assets/oqvr/boot/" + f for f in BOOT_FILES} | {"assets/oqvr/boot/entries.txt"} | loaders:
         fail(f"unexpected boot files {sorted(boot)}")
     params = z.read("assets/oqvr/boot/loader-params.txt").decode("ascii")
     if len(params.splitlines()) != 1 or "execute=1" not in params.split():

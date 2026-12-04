@@ -4,9 +4,10 @@
 // Magisk's su in four steps:
 //   1. the user's settings packed for Linux (UserBundle) and the plan written: where the boot files sit in the
 //      installed APK (their lengths and sha256 are in the APK's own assets/oqvr/boot/entries.txt);
-//   2. `launch.sh check`: root, Android's state, the battery, the loader's memory window, the installed APK;
-//   3. `launch.sh prepare`: the same checks, Android Wi-Fi off, the quiesce, the boot files copied out of the APK,
-//      the secure ION ranges; then here the APK's device tree with those ranges reserved (Fdt) and the userdata
+//   2. `launch.sh check`: root, Android's state, the battery, the loader's memory window, the installed APK, the
+//      loader map (a kexec loader for this kernel);
+//   3. `launch.sh prepare`: the same checks, the loader's self-check, Android Wi-Fi off, the quiesce, the boot
+//      files copied out of the APK, the secure ION ranges; then here the APK's device tree with those ranges reserved (Fdt) and the userdata
 //      handoff's manifest (LaunchManifest);
 //   4. `launch.sh jump`: those files staged and checked, the display off, the loader. When the jump happens the
 //      process never returns; when it returns, nothing was launched and the script has undone what it could.
@@ -31,6 +32,8 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -42,8 +45,26 @@ final class Launcher {
     }
 
     static final String ENTRIES = "oqvr/boot/entries.txt";
-    static final String[] BOOT = {"oqvr/boot/kernel.img", "oqvr/boot/initramfs.img", "oqvr/boot/quest_kexec.ko",
-        "oqvr/boot/marker_read.ko", "oqvr/boot/ion_secmap.ko", "oqvr/boot/loader-params.txt"};
+    static final String[] BOOT = {"oqvr/boot/kernel.img", "oqvr/boot/initramfs.img", "oqvr/boot/marker_read.ko",
+        "oqvr/boot/ion_secmap.ko", "oqvr/boot/loader-params.txt", "oqvr/boot/loaders.txt"};
+    // The loader map for the app's own version check (the root script reads loaders.txt, the same map in lines).
+    static final String LOADER_MAP = "oqvr/boot/loaders.json";
+
+    // The boot files the plan names: the fixed ones, then every kexec loader the APK carries (one per Android kernel
+    // group under oqvr/boot/loaders/, or the single oqvr/boot/quest_kexec.ko). The root script picks one by the
+    // kernel's release and its self-check.
+    static List<String> bootAssets(Entries ent) {
+        List<String> l = new ArrayList<String>(Arrays.asList(BOOT));
+        List<String> loaders = new ArrayList<String>();
+        for (String a : ent.len.keySet()) {
+            if (a.equals("oqvr/boot/quest_kexec.ko") || (a.startsWith("oqvr/boot/loaders/") && a.endsWith(".ko"))) {
+                loaders.add(a);
+            }
+        }
+        Collections.sort(loaders);
+        l.addAll(loaders);
+        return l;
+    }
     static final String DTB = "oqvr/boot/boot.dtb";
     static final String INITRAMFS = "oqvr/boot/initramfs.img";
     static final String PREF_PENDING = "launch_pending";
@@ -135,7 +156,7 @@ final class Launcher {
             plan.append("apk ").append(ctx.getApplicationInfo().sourceDir).append('\n');
             long[] eo = offset(ENTRIES, -1);
             plan.append("entries ").append(eo[0]).append(' ').append(eo[1]).append('\n');
-            for (String a : BOOT) {
+            for (String a : bootAssets(ent)) {
                 long[] len = ent.len.get(a);
                 if (len == null) {
                     throw new IOException(a + " is not in entries.txt");
@@ -343,7 +364,12 @@ final class Launcher {
     private int su(File script, String args) throws IOException, InterruptedException {
         ProcessBuilder pb = new ProcessBuilder("su", "-c", "sh " + script.getAbsolutePath() + " " + args);
         pb.redirectErrorStream(true);
-        Process p = pb.start();
+        Process p;
+        try {
+            p = pb.start();
+        } catch (IOException e) {
+            throw new IOException("no su on this headset: root through Magisk is required to launch");
+        }
         p.getOutputStream().close();
         BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), "UTF-8"));
         int end = -1;
@@ -371,6 +397,10 @@ final class Launcher {
             }
         }
         int rc = p.waitFor();
+        if (end < 0) {
+            out.say("STOP root: su refused or failed (exit " + rc + "): root through Magisk is required to launch; "
+                    + "allow this app in Magisk and try again");
+        }
         return end >= 0 ? end : (rc == 0 ? 1 : rc);
     }
 

@@ -6,8 +6,9 @@
 #   /recipe  this directory (read only)       /out  the output directory
 #   /in/rootfs.sqfs  optional root image       /in/versions.json  optional versions list (default: the recipe's)
 #   /in/firmware.txt optional list of the firmware files the root image carries (`oqvr-firmware 1`, `fw NAME SHA256`)
-#   /in/boot/        optional boot files (kernel.img, initramfs.img, boot.dtb, quest_kexec.ko, marker_read.ko,
-#                    ion_secmap.ko, loader-params.txt) for the Launch; USER_SLOT the user settings' slot in bytes
+#   /in/boot/        optional boot files for the Launch as loader_map.py staged them (kernel.img, initramfs.img,
+#                    boot.dtb, marker_read.ko, ion_secmap.ko, loader-params.txt, loaders.json, loaders.txt and the
+#                    loader(s): quest_kexec.ko or loaders/<group>.ko); USER_SLOT the user settings' slot in bytes
 #   /key/keystore.p12 + /key/pass              optional signing key; without it a test key is made once in /out/test-key
 set -eu
 [ -n "${DEBIAN_SNAPSHOT:-}" ] && {
@@ -61,10 +62,9 @@ if [ -f /in/rootfs.sqfs ]; then
 	mkdir -p "$W/assets/qkx"
 	cp /in/rootfs.sqfs "$W/assets/qkx/rootfs.sqfs"
 fi
-BOOT_FILES="kernel.img initramfs.img boot.dtb quest_kexec.ko marker_read.ko ion_secmap.ko loader-params.txt"
 if [ -d /in/boot ]; then
 	mkdir -p "$W/assets/oqvr/boot"
-	for f in $BOOT_FILES; do cp "/in/boot/$f" "$W/assets/oqvr/boot/$f"; done
+	cp -R /in/boot/. "$W/assets/oqvr/boot/"
 	{
 		echo "oqvr-boot-entries 1"
 		echo "user_slot ${USER_SLOT:-32768}"

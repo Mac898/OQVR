@@ -9,9 +9,12 @@ RELEASE=1 KEYSTORE=~/keys/release.p12 KS_PASS=~/keys/pass RELEASE_SIGNER=<cert s
 apk/install.sh out/open-quest-vr.apk           # adb install, then check that the installed file is this one
 ```
 
-`BOOT` is a directory with `kernel.img` (the Linux Image), `initramfs.img`, `boot.dtb`, the kexec loader's three
-modules for the headset's Android kernel (`quest_kexec.ko`, `marker_read.ko`, `ion_secmap.ko`) and `loader-params.txt`
-(one line, the loader's parameters). The device tree must already carry the userdata handoff's two reservations and a
+`BOOT` is a directory with `kernel.img` (the Linux Image), `initramfs.img`, `boot.dtb`, `marker_read.ko`,
+`ion_secmap.ko`, `loader-params.txt` (one line, the loader's parameters) and the kexec loader: several builds, one per
+Android kernel group, as `loaders.json` plus `loaders/<group>.ko`, or a single `quest_kexec.ko` (its map is made from
+`LOADER_KERNELS` or from the versions list's rows with `"loader": "default"`). `loader_map.py` checks every loader
+against the map's sha256 and stages them with `loaders.txt`, the same map in lines for the root script (see "The
+loader map"). The device tree must already carry the userdata handoff's two reservations and a
 `/chosen` initrd range of the initramfs's length plus `USER_SLOT` bytes (default 32768): the launch appends the user's
 settings in that slot.
 
@@ -74,11 +77,13 @@ release that still packages `dx` and the platform jar.
   with the launch device tree's and warn (never stop) when this Android reserves memory Linux would use as RAM: a sign
   that the Android build differs from the tested one.
 - **Live status**: one line per check, with the time.
-- **Android version check**: the build fingerprint, the kernel release (`uname -r`) and the sha256 of `/proc/version`
-  against `assets/oqvr/versions.json`, the list of pre-approved versions. A version that is not on the list gets this
-  warning and is never blocked: "Untested Android version: this version is not on the pre-approved list. The kexec
-  loader has not been checked against this Android kernel, so a launch may fail at the jump (the headset then
-  restarts into Android). You can still launch."
+- **Quest OS version check**: the build fingerprint, the incremental, the kernel release (`uname -r`) and the
+  sha256 of `/proc/version` against `assets/oqvr/versions.json`: "tested" (the development headset's build),
+  "unverified" (a known Android 14 release, named by the first 7 digits of its incremental: a loader may work, the
+  launch's self-check decides; never blocked), "unsupported" (releases whose kernel the loader cannot work with), or
+  "not supported yet: report it on Discord" for a build the list does not know. A second line says which of the APK's
+  loaders are for this kernel (`assets/oqvr/boot/loaders.json`), or that none is and the launch will stop. Root is not
+  judged from the version: the su check says whether root through Magisk is there.
 - **Root through Magisk**: the "Ask Magisk for root" button runs `su -c id`; Magisk shows its own grant prompt the
   first time. The app never installs or changes Magisk and never touches the boot image: getting Magisk onto the
   headset is up to the headset's owner.
@@ -102,13 +107,18 @@ The app does what needs no root itself and runs the rest through Magisk's `su` a
    than the app's own, an inode of 2^29 or more). Warns on: the file-encryption keyring property unlike the tested
    build; the two devices the loader bypasses missing; a fixed reserved-memory region of the running Android that
    the launch device tree's reserved memory does not cover (read from `/sys/firmware/devicetree/base/reserved-memory`;
-   the regions are named). Reports the APK's size, inode and sha256.
+   the regions are named). Reports the APK's size, inode and sha256. Stops when no loader in the APK is for this
+   kernel (`uname -r` against the loader map): "this Quest OS build is not supported yet: report it".
    Then, with the firmware option on, `userfiles.sh copy` (see "This headset's firmware and calibration for Linux").
-3. **`launch.sh prepare`**: the checks again; Android Wi-Fi off (if the option is on; up to 10 s, else a warning);
+3. **`launch.sh prepare`**: the checks again; the loader's self-check: each loader the map gives for this kernel,
+   in order, copied out of the APK, checked against the map's sha256 and loaded with the jump's parameters plus
+   `selfcheck_only=1` (it checks the parameters and this kernel and returns an error with nothing opened, staged or
+   changed; a loader without that parameter is never loaded); the first that passes becomes the launch's loader, none
+   is a stop before anything changes; Android Wi-Fi off (if the option is on; up to 10 s, else a warning);
    the display power domain on (the wake key once if it is off; stop if it stays off); the syncboss link idle
    (interrupts 615 and 617 still over a second, else stop); `stop vendor.catty-1-0` with nothing holding ttyHS14
    (else stop); `stop trackingservice` and `stop cameraserver` (a warning if they do not stop); the `qkx` wake lock;
-   the kernel, initramfs and three modules copied out of the installed APK at their offsets into `/data/local/tmp`
+   the kernel, initramfs and two modules copied out of the installed APK at their offsets into `/data/local/tmp`
    (root, 0600) and each checked against `assets/oqvr/boot/entries.txt`; `ion_secmap.ko` loaded once for the secure
    ION ranges (none: stop).
 4. **In the app**: the APK's `boot.dtb` (checked against `entries.txt`, with the handoff's reservations and the
@@ -121,7 +131,8 @@ The app does what needs no root itself and runs the rest through Magisk's `su` a
    files checked against the plan's sha256 and staged; the manifest must name this APK's size and sha256; the
    initramfs = the APK's + the settings slot, of exactly that length; the user's files, if any, staged as
    `/data/local/tmp/qkx-user.cpio` (at most 64 MiB; the manifest must name them with their size and sha256; an
-   inode below 2^29); the staged kernel and modules checked once more;
+   inode below 2^29); the staged kernel and modules checked once more (the loader against the map); the loader's
+   self-check once more with the jump's whole line (fail: stop);
    `sync`; the display off (the VR power manager's automation off, the sleep key; stop if it does not sleep); the
    previous retained log cleared (`qkx_marker.ko clear=1`); then `insmod quest_kexec.ko` with the files, the
    parameters and the handoff's (`handoff=1 apk_package= apk= apk_ino= apk_size= apk_manifest=`, and with the
@@ -216,17 +227,36 @@ the file's, the versionCode equals the build's (from `handoff-manifest.json` bes
 incremental. An APK signed with another key cannot replace the installed one: `--replace` uninstalls it first, which
 deletes the app's settings.
 
-## The pre-approved versions list (`versions.json`)
+## The versions list (`versions.json`)
 
 ```
-{"format": "open-quest-vr-versions", "version": 1, "untested_warning": "...",
- "approved": [{"fingerprint": "...", "kernel_release": "...", "kernel_version_sha256": "...",
-               "loader": "<directory under assets/oqvr/loader>", "status": "verified|tested", "notes": "..."}]}
+{"format": "open-quest-vr-versions", "version": 2,
+ "untested_warning": "...", "unverified_warning": "...", "unsupported_warning": "...",
+ "approved": [{"name": "...", "fingerprint": "...", "kernel_release": "...", "kernel_version_sha256": "...",
+               "loader": "...", "status": "verified|tested", "notes": "..."}],
+ "releases": [{"name": "v2.4", "incremental_prefix": "5217528", "status": "unverified"},
+              {"name": "...", "incremental_min": "...", "incremental_max": "...", "status": "unsupported"}]}
 ```
 
-A headset matches a row by its kernel (`kernel_release`, and `kernel_version_sha256` when the row gives one) or by
-its fingerprint. The list here holds the one build this was tested on ("tested": Linux booted from it; "verified"
-would mean the release checklist ran on it); `VERSIONS=file` builds with another one.
+A headset matches an approved row by its kernel (`kernel_release`, and `kernel_version_sha256` when the row gives
+one) or by its fingerprint; otherwise a release by the first 7 digits of its incremental. The list here holds the
+one build this was tested on ("tested": Linux booted from it; "verified" would mean the release checklist ran on it);
+`VERSIONS=file` builds with another one. The list is for the user only: it never picks the loader or blocks a launch.
+
+## The loader map (`loaders.json`, `loaders.txt`)
+
+```
+{"format": "open-quest-vr-loaders", "version": 1,
+ "groups": [{"name": "GROUP", "sha256": "...", "file": "loaders/GROUP.ko"}],
+ "kernels": [{"release": "4.19.325-cip124-st8-g*", "kernel_version_sha256": "", "group": "GROUP"}]}
+```
+
+One loader build per Android kernel group (the same source built against each group's kernel tree). `release` is a
+`uname -r` value in which `*` matches any run of characters; `kernel_version_sha256`, if given, must also equal the
+sha256 of `/proc/version`. The root script reads `loaders.txt` (`oqvr-loaders 1`, `group NAME ASSET SHA256`, `kernel
+PATTERN VSHA|- NAME`; checked against `entries.txt`), takes the matching groups in order (at most four) and uses the
+first whose self-check passes. A loader built for another kernel group is refused by the kernel's own symbol-version
+check before it runs; the self-check covers what that check cannot see.
 
 ## The APK's layout
 
@@ -236,8 +266,9 @@ would mean the release checklist ran on it); `VERSIONS=file` builds with another
   them from the installed APK at their offsets). No zip64 (the APK stays below 4 GiB). `aapt` unpacks `.gz` assets,
   so the initramfs is carried as `initramfs.img`.
 - `assets/oqvr/boot/entries.txt` (with boot files): `oqvr-boot-entries 1`, `user_slot N`, then `file ASSET LENGTH
-  SHA256` for every boot file, the five root scripts (`launch.sh`, `after.sh`, `collect.sh`, `userfiles.sh`,
-  `wifinets.sh`), the firmware list (if the build has one) and the root image.
+  SHA256` for every boot file (the loaders and the loader map included), the five root scripts (`launch.sh`,
+  `after.sh`, `collect.sh`, `userfiles.sh`, `wifinets.sh`), the firmware list (if the build has one) and the root
+  image.
   The app checks each script against it before it runs one.
 - Signed with APK Signature Scheme v2 only (no v1, no v3), checked with `apksigner verify`.
 - `check_apk.py` then re-reads every entry from the file's raw bytes at its offset and compares the sha256 with the

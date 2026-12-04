@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # launch.sh: the root half of the app's Launch. The app (MainActivity, Launcher) runs it through Magisk's su:
 #
-#   su -c "sh <files>/bin/launch.sh check   <work>"    read-only checks; changes nothing
-#   su -c "sh <files>/bin/launch.sh prepare <work>"    the checks again, Android Wi-Fi off, the quiesce, the boot files
-#                                                      copied out of the installed APK, the secure ION ranges
-#   su -c "sh <files>/bin/launch.sh jump    <work>"    the app-made files staged, the display off, the loader
+#   su -c "sh <files>/bin/launch.sh check   <work>"    read-only checks (and the loader map); changes nothing
+#   su -c "sh <files>/bin/launch.sh prepare <work>"    the checks again, the loader's self-check, Android Wi-Fi off,
+#                                                      the quiesce, the boot files copied out of the installed APK,
+#                                                      the secure ION ranges
+#   su -c "sh <files>/bin/launch.sh jump    <work>"    the app-made files staged, the loader's self-check once more,
+#                                                      the display off, the loader
 #   su -c "sh <files>/bin/launch.sh cleanup [wifi-on]"  the staged files removed, the wake lock dropped, Android Wi-Fi
 #                                                      turned back on if asked (after a launch that did not happen,
 #                                                      and after the return to Android)
@@ -13,7 +15,8 @@
 # <work> is the app's own directory for one launch. The app writes <work>/plan:
 #   apk PATH                  the installed base.apk the app runs from (must equal `pm path`)
 #   entries OFF LEN           assets/oqvr/boot/entries.txt in that APK (the boot files' lengths and sha256)
-#   file ASSET OFF            each boot file's offset in the APK (its length and sha256 come from entries.txt)
+#   file ASSET OFF            each boot file's offset in the APK (its length and sha256 come from entries.txt),
+#                             including the loader map oqvr/boot/loaders.txt and every loader it names
 #   wifi_off 1|0              turn Android Wi-Fi off before the launch (the app's option)
 # and, before `jump`, the files it made from them: boot.dtb (the APK's DTB with the secure ranges reserved),
 # user.gz (the user's settings, a gzip'd cpio padded to the slot entries.txt names), manifest.json (the
@@ -32,6 +35,12 @@
 # a partition, /system, /vendor, /persist or Magisk's files. The Wi-Fi credential and the password hash in user.gz
 # are never printed.
 #
+# The loader: the APK carries one kexec loader build per Android kernel group and a map (oqvr/boot/loaders.txt) from
+# `uname -r` patterns (and optionally the sha256 of /proc/version) to them. The script takes the map's matching
+# loaders in order and runs each in its self-check mode (selfcheck_only=1: the loader checks its parameters and this
+# kernel, then returns an error with nothing opened, staged or changed; it never stays loaded); the first that
+# passes is the one used. No matching loader, or none that passes, is a stop before anything changes.
+#
 # Android's shell is mksh: its arithmetic is 32-bit, so every address and large number is compared in awk.
 # Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) every device path is under it.
 umask 077
@@ -45,6 +54,9 @@ DTB_MAX=2093056              # the loader's DTB limit with the handoff: 2 MiB - 
 MANIFEST_MAX=65536
 EXTRA_MAX=67108864           # the loader's limit for its extra file (the user's files)
 RM=/sys/firmware/devicetree/base/reserved-memory
+LOADER_MAP=oqvr/boot/loaders.txt
+MAX_CANDIDATES=4             # the most loaders tried on one kernel
+UNSUPPORTED="this Quest OS build is not supported yet: report it (on Discord, with the app's report) so a loader can be added"
 
 R=
 if [ -n "${OQVR_TEST_ROOT:-}" ]; then
@@ -60,6 +72,7 @@ CHANGED=
 WIFI_WAS_ON=0
 nogo() {
 	say stop "$1" "$2"
+	rm -f "$TT/qkx-probe.ko" "$TT/qkx-probe.ko.tmp"
 	if [ -n "$CHANGED" ]; then
 		undo
 		say info undo "staged files removed, wake lock dropped; services stopped for the launch (tracking, cameras) stay stopped until Android restarts"
@@ -107,6 +120,128 @@ copy_entry() {
 	apk_range "$off" "$len" > "$TT/$dest.tmp" || nogo copy "$asset: read failed"
 	[ "$(sha_of "$TT/$dest.tmp")" = "$sha" ] || { rm -f "$TT/$dest.tmp"; nogo copy "$asset: sha256 differs from entries.txt"; }
 	mv "$TT/$dest.tmp" "$TT/$dest" || nogo copy "$asset: mv failed"
+}
+
+# --- the loader map and the loader's self-check ----------------------------------------------------------------
+# The map out of the APK, checked against entries.txt, then the loaders for this kernel: LOADERS becomes
+# `GROUP ASSET SHA256 ...` in the map's order (at most MAX_CANDIDATES), each checked against entries.txt too.
+select_loader() {
+	off=$(awk -v a="$LOADER_MAP" '$1 == "file" && $2 == a { print $3; exit }' "$WORK/plan")
+	set -- $(entry "$LOADER_MAP")
+	len=${1:-} sha=${2:-}
+	[ -n "$len" ] && [ -n "$sha" ] || nogo loader "no loader map in entries.txt: this APK cannot launch"
+	case $off in '' | *[!0-9]*) nogo loader "no loader map in the plan" ;; esac
+	[ "$(apk_range "$off" "$len" | sha256sum | { read -r s _; echo "$s"; })" = "$sha" ] ||
+		nogo loader "the loader map differs from entries.txt"
+	LMAP=$(apk_range "$off" "$len")
+	REL=$(uname -r)
+	PVSHA=$(sha_of "$R/proc/version")
+	LOADERS=$(echo "$LMAP" | awk -v rel="$REL" -v pv="${PVSHA:-none}" -v max="$MAX_CANDIDATES" '
+	function hex64(s) { return length(s) == 64 && s !~ /[^0-9a-f]/ }
+	function g2re(p,   i, c, r) { r = "^"
+		for (i = 1; i <= length(p); i++) { c = substr(p, i, 1); r = r (c == "*" ? ".*" : (c == "." || c == "+") ? "[" c "]" : c) }
+		return r "$" }
+	NR == 1 { if ($0 != "oqvr-loaders 1") bad = "first line"; next }
+	$1 == "group" && NF == 4 && $2 ~ /^[A-Za-z0-9_.-]+$/ && !($2 in asset) && hex64($4) &&
+		($3 == "oqvr/boot/quest_kexec.ko" || $3 ~ /^oqvr\/boot\/loaders\/[A-Za-z0-9_.-]+\.ko$/) { asset[$2] = $3; gsha[$2] = $4; next }
+	$1 == "kernel" && NF == 4 && $2 ~ /^[A-Za-z0-9._+*-]+$/ && ($3 == "-" || hex64($3)) { nk++; kp[nk] = $2; kv[nk] = $3; kg[nk] = $4; next }
+	{ if (bad == "") bad = "line " NR }
+	END { if (bad != "") { print "BAD", bad; exit }
+		out = "OK"; n = 0
+		for (i = 1; i <= nk; i++) {
+			if (!(kg[i] in asset)) { print "BAD", "kernel row " i " names no group"; exit }
+			if (rel !~ g2re(kp[i]) || (kv[i] != "-" && kv[i] != pv) || (kg[i] in used) || n >= max) continue
+			used[kg[i]] = 1; n++; out = out " " kg[i] " " asset[kg[i]] " " gsha[kg[i]] }
+		print out }')
+	set -- $LOADERS
+	[ "${1:-}" = OK ] || nogo loader "the loader map is malformed (${2:-?} ${3:-} ${4:-} ${5:-})"
+	shift
+	fact kernel_version_sha256 "${PVSHA:--}"
+	[ $# -gt 0 ] || nogo loader "no loader in this app is for kernel $REL: $UNSUPPORTED. Nothing was changed"
+	LOADERS="$*"
+	groups=
+	while [ $# -ge 3 ]; do
+		ent=$(entry "$2")
+		[ "${ent#* }" = "$3" ] || nogo loader "loader $1: its sha256 in entries.txt is not the map's"
+		awk -v a="$2" '$1 == "file" && $2 == a { f = 1 } END { exit !f }' "$WORK/plan" ||
+			nogo loader "loader $1: no offset in the plan"
+		groups="$groups $1"
+		shift 3
+	done
+	fact loader_candidates "${groups# }"
+	say ok loader "kernel $REL: loader${groups}"
+}
+
+# The loader at $1 in its self-check mode, with the jump's own parameters (and any more given after $1). Passes when
+# the insmod fails (the module never stays), the loader logged exactly one new "selfcheck returned" line and it says
+# 0. A kernel that refuses the module (another kernel group's symbol versions) logs no such line: a fail.
+selfcheck() {
+	ko=$1
+	shift
+	SC_WHY=
+	# The parameter must be the loader's own: the kernel ignores an unknown parameter, and the full line would then
+	# run the loader for real.
+	tr '\0' '\n' < "$ko" 2>/dev/null | grep -q '^parmtype=selfcheck_only:bool$' ||
+		{ SC_WHY="the loader has no self-check mode"; return 1; }
+	[ -e "$R/sys/module/quest_kexec" ] && { SC_WHY="a loader is already loaded"; return 1; }
+	before=$(dmesg 2>/dev/null | grep -c 'quest_kexec: selfcheck returned ')
+	# runs: the loader in its self-check mode; it returns an error with nothing opened, staged or changed
+	insmod "$ko" image=$T/qkx-Image initrd=$T/qkx-initramfs dtb=$T/qkx-boot.dtb $PARAMS handoff=1 \
+		apk_package=$PKG apk="$APK" apk_ino="$INO" apk_size="$SIZE" apk_manifest=$T/qkx-manifest.json "$@" \
+		selfcheck_only=1 > /dev/null 2>&1
+	rc=$?
+	if [ -e "$R/sys/module/quest_kexec" ]; then
+		rmmod quest_kexec > /dev/null 2>&1
+		SC_WHY="the loader stayed loaded"
+		return 1
+	fi
+	lines=$(dmesg 2>/dev/null | grep 'quest_kexec: selfcheck')
+	after=$(echo "$lines" | grep -c 'quest_kexec: selfcheck returned ')
+	verdict=$(echo "$lines" | grep 'quest_kexec: selfcheck: release ' | tail -n 1 | sed 's/^.*quest_kexec: selfcheck: //')
+	last=$(echo "$lines" | grep 'quest_kexec: selfcheck returned ' | tail -n 1 | sed 's/^.*quest_kexec: selfcheck returned //')
+	if [ "$rc" = 0 ]; then
+		SC_WHY="insmod succeeded"
+	elif [ "$after" != $((before + 1)) ]; then
+		SC_WHY="the kernel refused this loader (insmod rc $rc): it is built for another kernel"
+	elif [ "$last" != 0 ]; then
+		SC_WHY="the loader refused this kernel (self-check $last${verdict:+; $verdict})"
+	else
+		fact selfcheck "${verdict:-passed}"
+		return 0
+	fi
+	return 1
+}
+
+# prepare: the map's loaders for this kernel, each copied out of the APK and self-checked; the first that passes
+# becomes qkx.ko. Nothing else has changed yet; a stop removes the copy.
+probe_loaders() {
+	set -- $LOADERS
+	while [ $# -ge 3 ]; do
+		copy_entry "$2" qkx-probe.ko
+		[ "$(sha_of "$TT/qkx-probe.ko")" = "$3" ] || nogo loader "loader $1: sha256 differs from the map"
+		if selfcheck "$TT/qkx-probe.ko"; then
+			mv "$TT/qkx-probe.ko" "$TT/qkx.ko" || nogo loader "mv failed"
+			fact loader "$1 $3"
+			say ok selfcheck "loader $1 passed its self-check on kernel $REL"
+			return 0
+		fi
+		fact selfcheck_failed "$1: $SC_WHY"
+		say info selfcheck "loader $1: $SC_WHY"
+		rm -f "$TT/qkx-probe.ko"
+		shift 3
+	done
+	nogo selfcheck "no loader in this app passed its self-check on kernel $REL: $UNSUPPORTED. Nothing was changed"
+}
+
+# jump: the staged qkx.ko must be one of the map's loaders for this kernel.
+staged_loader() {
+	s=$(sha_of "$TT/qkx.ko")
+	set -- $LOADERS
+	while [ $# -ge 3 ]; do
+		[ "$s" = "$3" ] && { LOADER_SHA=$3; LOADER_GROUP=$1; return 0; }
+		shift 3
+	done
+	nogo stage "qkx.ko is not a loader for kernel $REL: run prepare again"
 }
 
 # --- checks -----------------------------------------------------------------------------------------------------
@@ -360,7 +495,7 @@ display_off() {
 	return 1
 }
 
-STAGED="qkx-Image qkx-initramfs qkx-initramfs.base qkx-boot.dtb qkx-manifest.json qkx.ko qkx_marker.ko ion_secmap.ko qkx-params.tmp qkx-user.tmp qkx-user.cpio"
+STAGED="qkx-Image qkx-initramfs qkx-initramfs.base qkx-boot.dtb qkx-manifest.json qkx.ko qkx-probe.ko qkx_marker.ko ion_secmap.ko qkx-params.tmp qkx-user.tmp qkx-user.cpio"
 undo() {
 	# writes: drops the qkx wake lock; removes the staged files
 	echo qkx > "$R/sys/power/wake_unlock" 2>/dev/null
@@ -377,6 +512,7 @@ v_check() {
 	read_plan
 	checks
 	read_entries
+	select_loader
 	check_resmem
 	say ok check "ready to launch"
 }
@@ -385,13 +521,15 @@ v_prepare() {
 	read_plan
 	checks
 	read_entries
+	select_loader
 	check_resmem
+	loader_params
+	probe_loaders
 	wifi_off
 	quiesce
 	CHANGED=1
 	copy_entry oqvr/boot/kernel.img qkx-Image
 	copy_entry oqvr/boot/initramfs.img qkx-initramfs.base
-	copy_entry oqvr/boot/quest_kexec.ko qkx.ko
 	copy_entry oqvr/boot/marker_read.ko qkx_marker.ko
 	copy_entry oqvr/boot/ion_secmap.ko ion_secmap.ko
 	say ok copy "boot files copied out of the APK and checked"
@@ -419,7 +557,7 @@ loader_params() {
 		case $w in
 		execute=1) have_exec=1 ;;
 		image=* | initrd=* | dtb=* | handoff=* | apk=* | apk_*=* | extra=* | extra_*=* | key_selftest=* | \
-		raw_read_ok=* | test_* | \
+		raw_read_ok=* | test_* | selfcheck_only=* | \
 		preflight_only=* | warm_reset_test=* | watchdog_control=* | post_shutdown_probe=* | bypass_resolve_only=*)
 			nogo params "loader-params.txt sets $w" ;;
 		esac
@@ -433,9 +571,11 @@ v_jump() {
 	WIFI_WAS_ON=$(plan_get wifi_was_on)
 	checks
 	read_entries
+	select_loader
 	for f in qkx-Image qkx-initramfs.base qkx.ko qkx_marker.ko; do
 		[ -f "$TT/$f" ] || nogo stage "$f missing: run prepare first"
 	done
+	staged_loader
 	loader_params
 	stage_made boot.dtb qkx-boot.dtb
 	stage_made manifest.json qkx-manifest.json
@@ -475,12 +615,16 @@ v_jump() {
 		say info files "no user's files: Linux uses what its image carries"
 	fi
 	# The loader and the APK's files once more, right before the load.
-	for a in kernel.img:qkx-Image quest_kexec.ko:qkx.ko marker_read.ko:qkx_marker.ko; do
+	for a in kernel.img:qkx-Image marker_read.ko:qkx_marker.ko; do
 		set -- $(entry "oqvr/boot/${a%%:*}")
 		[ "$(sha_of "$TT/${a#*:}")" = "${2:-x}" ] || nogo stage "${a#*:} changed since prepare"
 	done
+	[ "$(sha_of "$TT/qkx.ko")" = "$LOADER_SHA" ] || nogo stage "qkx.ko changed since prepare"
 	sync
 	say ok stage "loader inputs staged and checked"
+	# The loader's self-check once more, with the jump's whole line, right before the display goes off.
+	selfcheck "$TT/qkx.ko" $EXTRA || nogo selfcheck "loader $LOADER_GROUP: $SC_WHY: $UNSUPPORTED. Nothing was launched"
+	say ok selfcheck "loader $LOADER_GROUP passed its self-check with the jump's parameters"
 	fact reset_reason "$(dmesg 2>/dev/null | grep -iE 'Power-off reason' | tail -n 1 | sed 's/^\[[^]]*\] *//')"
 
 	say info jump "the display goes dark now; to return to Android later, hold the power key 3-6 s"

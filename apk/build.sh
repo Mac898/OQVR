@@ -16,8 +16,11 @@
 #              signed with it must be uninstalled before one signed with another key can be installed)
 #   BOOT       a directory with the Launch's boot files: kernel.img (the Linux Image), initramfs.img, boot.dtb
 #              (with the handoff's reservations and /chosen's initrd range sized for the initramfs plus USER_SLOT),
-#              quest_kexec.ko, marker_read.ko, ion_secmap.ko (the kexec loader's modules for this Android kernel) and
-#              loader-params.txt (one line: the loader's parameters). Without it the app cannot launch
+#              marker_read.ko, ion_secmap.ko, loader-params.txt (one line: the loader's parameters) and the kexec
+#              loader: either several, as loaders.json plus loaders/<group>.ko (one build per Android kernel group;
+#              the map picks by `uname -r`), or one, as quest_kexec.ko (its map is made from LOADER_KERNELS or the
+#              versions list's rows with loader "default"). See loader_map.py. Without it the app cannot launch
+#   LOADER_KERNELS  with one loader: the `uname -r` patterns it is for (PATTERN[=PROC_VERSION_SHA256], spaces between)
 #   USER_SLOT  bytes kept after the initramfs for the user's settings (default 32768)
 #   RELEASE=1  a release: KEYSTORE and KS_PASS are required, must lie outside any git work tree and outside OUT, must
 #              not be readable by group or others, and RELEASE_SIGNER (the release certificate's sha256, as
@@ -42,11 +45,13 @@ fi
 rm -f "$OUT/open-quest-vr.apk" "$OUT/open-quest-vr.apk.sha256" "$OUT/entries.json" "$OUT/handoff-manifest.json"
 
 set --
+STAGE=$OUT/boot-staged
+rm -rf "$STAGE"
 if [ -n "${BOOT:-}" ]; then
-	for f in kernel.img initramfs.img boot.dtb quest_kexec.ko marker_read.ko ion_secmap.ko loader-params.txt; do
-		[ -f "$BOOT/$f" ] || { echo "build.sh: BOOT lacks $f"; exit 1; }
-	done
-	set -- "$@" -v "$(cd "$BOOT" && pwd)":/in/boot:ro
+	# The boot files and the loader map, checked and staged (every loader against the map's sha256).
+	python3 -I "$HERE/loader_map.py" "$BOOT" "$STAGE" --versions "${VERSIONS:-$HERE/versions.json}" \
+		${LOADER_KERNELS:+--kernels "$LOADER_KERNELS"}
+	set -- "$@" -v "$STAGE":/in/boot:ro
 fi
 if [ -n "${ROOTFS:-}" ]; then
 	[ -f "$ROOTFS" ] || { echo "build.sh: no root image at $ROOTFS"; exit 1; }
@@ -76,8 +81,8 @@ if [ "$KEYKIND" = release ]; then
 fi
 set --
 if [ -n "${BOOT:-}" ]; then
-	for f in kernel.img initramfs.img boot.dtb quest_kexec.ko marker_read.ko ion_secmap.ko loader-params.txt; do
-		set -- "$@" --expect "assets/oqvr/boot/$f=$BOOT/$f"
+	for f in $(cd "$STAGE" && find . -type f | sed 's|^\./||' | LC_ALL=C sort); do
+		set -- "$@" --expect "assets/oqvr/boot/$f=$STAGE/$f"
 	done
 fi
 python3 -I "$HERE/check_apk.py" "$OUT/open-quest-vr.apk" --package org.openquestvr.userspace \

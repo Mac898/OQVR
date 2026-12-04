@@ -227,10 +227,17 @@ final class AfterReturn {
         } catch (IOException e) {
             json = "";
         }
-        return "fingerprint " + Build.FINGERPRINT + "\nkernel " + kernel + "\nproc_version_sha256 "
-                + (proc.isEmpty() ? "-" : Launcher.sha256(proc.getBytes())) + "\n"
-                + Versions.check(json, Build.FINGERPRINT, kernel, proc.isEmpty() ? "" : Launcher.sha256(proc.getBytes()))
-                + "\n";
+        String map = "";
+        try {
+            map = new String(Root.read(ctx.getAssets().open(Launcher.LOADER_MAP), 1 << 20), "UTF-8");
+        } catch (IOException e) {
+            map = "";
+        }
+        String psha = proc.isEmpty() ? "" : Launcher.sha256(proc.getBytes());
+        return "fingerprint " + Build.FINGERPRINT + "\nincremental " + Build.VERSION.INCREMENTAL + "\nkernel " + kernel
+                + "\nproc_version_sha256 " + (proc.isEmpty() ? "-" : psha) + "\n"
+                + Versions.check(json, Build.FINGERPRINT, Build.VERSION.INCREMENTAL, kernel, psha) + "\n"
+                + Versions.loader(map, kernel, psha) + "\n";
     }
 
     private static String app(Context ctx, Launcher l) {

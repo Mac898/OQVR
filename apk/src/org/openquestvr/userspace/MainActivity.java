@@ -836,8 +836,8 @@ public class MainActivity extends Activity {
         }
     }
 
-    // The Android version against the pre-approved list (assets/oqvr/versions.json). Never blocks: an unlisted
-    // version gets the warning text from the list itself.
+    // The Quest OS build against the APK's lists (Versions): tested, unverified or not supported yet, and whether the
+    // APK carries a loader for this kernel. Never blocks: the launch's own checks and the loader's self-check decide.
     private void checkHeadset() {
         String kernel = System.getProperty("os.version", "");
         String procVersion = null;
@@ -856,7 +856,14 @@ public class MainActivity extends Activity {
         } catch (IOException e) {
             json = "";
         }
-        say(Versions.check(json, Build.FINGERPRINT, kernel, procSha));
+        say(Versions.check(json, Build.FINGERPRINT, Build.VERSION.INCREMENTAL, kernel, procSha));
+        String map;
+        try {
+            map = readAll(getAssets().open(Launcher.LOADER_MAP));
+        } catch (IOException e) {
+            map = "";
+        }
+        say(Versions.loader(map, kernel, procSha));
         try {
             AssetFileDescriptor fd = getAssets().openFd("qkx/rootfs.sqfs");
             say("release image: " + fd.getLength() + " bytes in this APK");
@@ -892,11 +899,12 @@ public class MainActivity extends Activity {
                     if (rc == 0 && out.startsWith("uid=0")) {
                         result = "root: granted (" + out.split(" ")[0] + ")";
                     } else {
-                        result = "root: refused or failed (su exit " + rc + "); allow this app in Magisk and try again";
+                        result = "root: refused or failed (su exit " + rc + "): root through Magisk is required to launch; "
+                                + "allow this app in Magisk and try again";
                     }
                 } catch (IOException e) {
-                    result = "root: no su on this headset. Root through Magisk is needed; setting up Magisk is up to "
-                            + "you (this app never installs Magisk or changes the boot image)";
+                    result = "root: no su on this headset: root through Magisk is required to launch. Setting up Magisk "
+                            + "is up to you (this app never installs Magisk or changes the boot image)";
                 } catch (InterruptedException e) {
                     result = "root: interrupted";
                 }
