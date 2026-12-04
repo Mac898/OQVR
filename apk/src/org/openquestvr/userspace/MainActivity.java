@@ -110,7 +110,7 @@ public class MainActivity extends Activity {
                 "Give Linux this headset's own firmware and calibration (copied from Android at each launch; only "
                         + "files matching the build's list are used)", true));
         root.addView(option(prefs, OPT_USB_SHELL,
-                "USB debug shell on Linux (a root shell over the USB cable's network; off: none)", true));
+                "USB debug shell on Linux (a root shell over the USB cable's network; off: none)", false));
 
         TextView pwTitle = new TextView(this);
         pwTitle.setText("Root password for Linux (SSH and the USB console, user root)");
@@ -422,7 +422,7 @@ public class MainActivity extends Activity {
         final SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         final boolean lobby = prefs.getBoolean(OPT_LOBBY, true);
         final boolean wifiOff = prefs.getBoolean(OPT_WIFI_OFF, true);
-        final boolean usbShell = prefs.getBoolean(OPT_USB_SHELL, true);
+        final boolean usbShell = prefs.getBoolean(OPT_USB_SHELL, false);
         final boolean files = prefs.getBoolean(OPT_FILES, true);
         launchButton.setEnabled(false);
         background(new Runnable() {

@@ -47,9 +47,11 @@
 #     the read-only root image, Wi-Fi and SSH (oqvr-bringup's header has the stages and their checks);
 #   - the USB shell is open unless oqvr_boot_console= is on the command line: then it asks for root's password (the
 #     image's root is locked; oqvr-bringup installs the hash the user set);
-#   - the user's USB shell switch: /etc/oqvr/user/usb_shell reading `off` (the launcher app's setting) means no telnet
-#     shell on the USB link on a boot that runs on its own (the gadget and its address stay, nothing listens); any
-#     other value or no file: the shell as above. A host-driven boot always has it. The way back to Android (the power
+#   - the user's USB shell switch, off by default: on a boot that runs on its own and carries the user's settings
+#     (/etc/oqvr/user, which every launch from the launcher app brings) the telnet shell on the USB link starts only
+#     if /etc/oqvr/user/usb_shell reads `on` (the app's setting); `off`, any other value or no file: no shell (the
+#     gadget and its address stay, nothing listens). A boot without the user's settings (not started by the app) and
+#     a host-driven boot always have the shell as above. The way back to Android (the power
 #     key, the return request, the monitor, the watchdog) and the logs (pstore) never depend on it;
 #   - the power key's soft sleep (oqvr-sleepkey: oqvr-sleepd and its hook oqvr-sleep, in this archive): started by the
 #     init only when the headset runs on its own and the command line has oqvr_sleep_mode= with `on` (off by default;
@@ -2056,12 +2058,13 @@ echo $! > "$R/tmp/monitor.pid"
 if [ -n "$dm_set" ]; then MODE=host; else MODE=autonomous; fi
 echo "$MODE" > "$R/tmp/oqvr/boot-mode"
 stage init ok "mode=$MODE release=$(uname -r)"
-# The user's USB shell switch (autonomous boots only; the settings arrive with the initramfs, in /etc/oqvr/user).
+# The user's USB shell switch, off by default (autonomous boots that carry the user's settings only; they arrive
+# with the initramfs, in /etc/oqvr/user): the shell only if usb_shell reads `on`.
 USB_SHELL=on
-if [ "$MODE" = autonomous ]; then
+if [ "$MODE" = autonomous ] && [ -d "$R/etc/oqvr/user" ]; then
 	us=
 	read -r us 2>/dev/null < "$R/etc/oqvr/user/usb_shell"
-	[ "$us" = off ] && USB_SHELL=off
+	[ "$us" = on ] || USB_SHELL=off
 fi
 
 g=$R/config/usb_gadget/qkx

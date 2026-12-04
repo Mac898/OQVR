@@ -30,9 +30,10 @@ release that still packages `dx` and the platform jar.
   Wi-Fi off before the launch (on), turn it back on after the return if the launch turned it off (on), make a report
   after the return (on), do the clean-up and report when Android starts (on; off: when the app next opens), give Linux
   this headset's own firmware and calibration (on; see "This headset's firmware and calibration for Linux"), and the
-  **USB debug shell on Linux** (on: the developer default; Linux's root telnet shell on the USB cable's network link,
-  as before; off: `usb_shell` reads `off` in the settings and Linux starts no shell on that link. The way back to
-  Android, the power key, the device monitor and the logs never depend on it).
+  **USB debug shell on Linux** (**off** by default: `usb_shell` reads `off` in the settings and Linux starts no shell
+  on the USB cable's network link; on: Linux's root telnet shell on that link, for development. Linux starts the shell
+  on an app launch only when the setting reads `on`. The way back to Android, the power key, the device monitor and
+  the logs never depend on it).
 - **Root password for Linux.** The root images have root locked, so Linux takes the password set here: the SSH
   server and the USB console (with `oqvr_boot_console=login` on the command line) accept it for `root`. An empty field
   makes 12 random digits (`SecureRandom`), shown once in a dialog with a Copy button that screenshots and casting do

@@ -46,10 +46,12 @@ static ARM64 ELF files and that the result is under 2 MiB.
    logs and way back to Android.
 3. Creates the USB ECM gadget through configfs (`1d6b:0105`, fixed MAC addresses) and waits up to 60 s for a
    UDC. Then it brings up `usb0` at `10.42.0.2`, runs a DHCP server (single lease, `10.42.0.1`) and an
-   unauthenticated telnet root shell on port 23, bound to `10.42.0.2` only, never `0.0.0.0`. The user's switch
-   `/etc/oqvr/user/usb_shell` (the launcher app's "USB debug shell" setting) reading `off` means no telnet shell on a
-   boot that runs on its own: `stage usbshell off ...`, the link and its DHCP stay, nothing listens, and an SSH
-   server alone is the white ready state. Any other value, no file, or a host-driven boot: the shell as described.
+   unauthenticated telnet root shell on port 23, bound to `10.42.0.2` only, never `0.0.0.0`. On a boot that runs on
+   its own and carries the user's settings (`/etc/oqvr/user`, which every launch from the launcher app brings) that
+   shell is **off by default**: it starts only if `/etc/oqvr/user/usb_shell` (the launcher app's "USB debug shell"
+   setting) reads `on`. `off`, any other value or no file: `stage usbshell off ...`, the link and its DHCP stay,
+   nothing listens, and an SSH server alone is the white ready state. A boot without the user's settings (not started
+   by the app) and a host-driven boot: the shell as described.
    The way back to Android, the monitor, the watchdog petting and the logs never depend on it.
 4. Without a UDC after 60 s it plays the LED code ([led-diag-code.md](led-diag-code.md)) and, on a host-driven
    boot, resets through the watchdog. A headset running on its own does not need USB: there it plays the code once,
