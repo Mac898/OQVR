@@ -19,9 +19,13 @@ software is provided under GPL-2.0 with no warranty.
   the keys are in RAM. See [hardware/storage.md](hardware/storage.md).
 - **MCU and radio firmware.** The syncboss nRF52832 (IMU, controller radio, camera control) can be erased and
   rewritten over SWD by the downstream driver (a sysfs `update_firmware` write). The display backlight MCU
-  (`oculus,blu`, UART `ttyHS13`) has its own flash driver. The QCA6390's non-volatile memory is written by
-  Bluetooth bring-up through `hci_qca` (rampatch and NVM download over UART). A bad flash can permanently
-  lose the IMU, the cameras, the controllers, the backlight or the radio. The syncboss driver here has no
+  (`oculus,blu`, UART `ttyHS13`) has its own flash driver. A bad flash can permanently lose the IMU, the
+  cameras, the controllers or the backlight. Bluetooth is not enabled in this release. When it is, note that
+  the QCA6390's Bluetooth core boots from ROM: `hci_qca` sends it a RAM patch and a configuration file (named
+  "NVM", but a host file) over the UART at every power-up, and both are lost when `BT_EN` goes low; neither
+  is written to the chip's one-time-programmable memory. The persistent risk is a vendor command that
+  programs that memory: the planned driver sends only the commands bring-up uses and drops every other
+  vendor command. The syncboss driver here has no
   SWD path. It passes userspace only a fixed list of commands and checks every field of each
   ([hardware/syncboss.md](hardware/syncboss.md)). The DT leaves the MCU's log UART transmit pin disabled,
   because the MCU accepts commands on that line. Bluetooth is not built and `BT_EN` stays low.
