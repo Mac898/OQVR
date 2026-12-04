@@ -14,6 +14,8 @@
 #   BUILD_JOBS   parallel jobs (default: nproc)
 #   APT_CACHE    host directory for the downloaded .deb packages, shareable between builds (default: OUT/apt)
 #   DEBIAN_SNAPSHOT  Debian archive time (default: the pinned image's; "live" for the current mirrors)
+#   RUNTIME      directory with a prebuilt libopenxr_monado.so of the same commit and series to bundle instead of
+#                building one: the SLAM-enabled runtime from ../slam (OUT/runtime of ../slam/build.sh)
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 MONADO_COMMIT=36a2284cc7b110bd010b2b7f7dc14b8cc2b6aaf1
@@ -42,6 +44,11 @@ set --
 if [ -n "${APT_CACHE:-}" ]; then
 	mkdir -p "$APT_CACHE"
 	set -- -v "$(cd "$APT_CACHE" && pwd)":/cache/apt -e APT_CACHE=/cache/apt
+fi
+if [ -n "${RUNTIME:-}" ]; then
+	[ -f "$RUNTIME/libopenxr_monado.so" ] && [ -f "$RUNTIME/BUILD-INFO.txt" ] \
+		|| { echo "error: no libopenxr_monado.so and BUILD-INFO.txt in $RUNTIME" >&2; exit 1; }
+	set -- "$@" -v "$(cd "$RUNTIME" && pwd)":/runtime:ro -e RUNTIME=/runtime
 fi
 podman run --rm --pull=missing "$@" -e MONADO_COMMIT="$MONADO_COMMIT" -e IMAGE_REF="$IMAGE" \
 	-e DEBIAN_SNAPSHOT="${DEBIAN_SNAPSHOT:-}" -e BUILD_JOBS="${BUILD_JOBS:-$(nproc)}" \

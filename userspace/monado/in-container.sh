@@ -4,7 +4,8 @@
 # aarch64, the bundle tree and a reproducible tarball.
 # Mounts: /monado (Monado git checkout, read-only), /recipe (this directory, read-only), /turnip (the Turnip
 # bundle, read-only), /dl (the Ceres tarball, read-only), /out (output). Environment: MONADO_COMMIT, IMAGE_REF
-# (recorded only), BUILD_JOBS, DEBIAN_SNAPSHOT.
+# (recorded only), BUILD_JOBS, DEBIAN_SNAPSHOT, RUNTIME (/runtime: a prebuilt runtime, mounted read-only, to bundle
+# instead of building one).
 set -eu
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C TZ=UTC
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-1700000000}
@@ -165,8 +166,12 @@ bundle() {
 	cp $O/oqvr-xrtest $B/bin/oqvr-xrtest
 	$TRIPLE-strip --strip-all $B/bin/oqvr-xrtest
 	cp $R/xrtest/oqvr-xrtest-run $B/bin/oqvr-xrtest-run
-	cp $O/build-aarch64/src/xrt/targets/openxr/libopenxr_monado.so $B/lib/
-	$TRIPLE-strip --strip-unneeded $B/lib/libopenxr_monado.so
+	if [ -n "${RUNTIME:-}" ]; then
+		cp $RUNTIME/libopenxr_monado.so $B/lib/   # stripped by ../slam
+	else
+		cp $O/build-aarch64/src/xrt/targets/openxr/libopenxr_monado.so $B/lib/
+		$TRIPLE-strip --strip-unneeded $B/lib/libopenxr_monado.so
+	fi
 	# glibc, libdrm, zlib and Turnip exactly as in the Turnip bundle.
 	for f in lib/ld-linux-aarch64.so.1 lib/libc.so.6 lib/libm.so.6 lib/libdrm.so.2 lib/libz.so.1 \
 		lib/libvulkan_freedreno.so share/turnip_icd.json; do
@@ -208,6 +213,7 @@ EOF
 		echo "image $IMAGE_REF"
 		echo "debian snapshot $DEBIAN_SNAPSHOT"
 		echo "ceres $CERES_VERSION $CERES_SHA256"
+		[ -z "${RUNTIME:-}" ] || sed -n 's/^XRT_FEATURE_SLAM/runtime from ..\/slam: XRT_FEATURE_SLAM/p' $RUNTIME/BUILD-INFO.txt
 		sed -n 's/^mesa_commit /turnip mesa_commit /p' /turnip/BUILD-INFO.txt
 		echo "packages:"
 		dpkg-query -W -f '  ${Package}:${Architecture} ${Version}\n' gcc-$TRIPLE g++-$TRIPLE libvulkan1:arm64 \
@@ -227,10 +233,24 @@ EOF
 		bundle/$BUNDLE/bin/oqvr-xrtest
 }
 
+# A prebuilt runtime must come from the same Monado commit and series.
+check_runtime() {
+	grep -qx "monado_commit $MONADO_COMMIT" $RUNTIME/BUILD-INFO.txt \
+		|| { echo "error: $RUNTIME is not a build of $MONADO_COMMIT" >&2; exit 1; }
+	sed -n '/^patches:$/,/^[^ ]/s/^  //p' $RUNTIME/BUILD-INFO.txt > $O/runtime-patches.txt
+	(cd $R/patches && cat series | xargs sha256sum) | cmp -s - $O/runtime-patches.txt \
+		|| { echo "error: $RUNTIME was built with another patch series" >&2; exit 1; }
+	echo "runtime: $(sha256sum $RUNTIME/libopenxr_monado.so | cut -d' ' -f1) from $RUNTIME"
+}
+
 packages
 export_monado
 toolchain
-ceres_build
-monado_build
+if [ -n "${RUNTIME:-}" ]; then
+	check_runtime
+else
+	ceres_build
+	monado_build
+fi
 xrtest_build
 bundle

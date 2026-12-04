@@ -26,8 +26,11 @@ sha256) as a static library inside the runtime. Turnip, glibc, libdrm and zlib a
 after a check against its `SHA256SUMS`. Packages come from the same Debian snapshot as Turnip's (`DEBIAN_SNAPSHOT`;
 `live` for the current mirrors). The build is reproducible in the same sense as Turnip's.
 
-The bundle has no SLAM system (Basalt is not built), so `OQVR_SLAM_ENABLE=1` is refused; the cameras still serve the
-controllers' LED tracking.
+This build has no SLAM system, so `OQVR_SLAM_ENABLE=1` is refused; the cameras still serve the controllers' LED
+tracking. For 6DoF head tracking, build [../slam](../slam/README.md) first: it builds Basalt and the SLAM-enabled
+runtime of the same commit and series, and `RUNTIME=userspace/slam/out/runtime userspace/monado/build.sh` bundles
+that runtime instead of building one (after checking its `BUILD-INFO.txt` names this commit and these patches). The
+release image carries that runtime and the oqvr-slam add-on.
 
 Bundle:
 
