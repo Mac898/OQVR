@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mac <xmachd@gmail.com>
 Date: Mon, 30 Nov 2026 12:00:00 +1100
-Subject: [PATCH 56/97] misc: Add Oculus Quest 2 charger status and keepalive
+Subject: [PATCH 56/98] misc: Add Oculus Quest 2 charger status and keepalive
  driver
 
 Under Linux nothing services the PM8150B charger: no charger driver
@@ -22,10 +22,16 @@ sources VBUS.
 
 With the oculus,charging-keepalive property it also keeps charging
 going: the fast-charge current is capped at 0.5 A once, the charger
-watchdog is pet every 30 seconds, and charging is disabled (sticky,
-until reboot) when the battery temperature leaves 10..45 degrees
-Celsius, the battery voltage exceeds the 4.40 V float voltage or the
-battery gauge fails to read. The float voltage, input current limits,
+watchdog is pet every 30 seconds, and charging is disabled when the
+battery temperature leaves 10..52 degrees Celsius, the battery voltage
+exceeds the 4.40 V float voltage or the battery gauge fails to read. A
+voltage or gauge stop lasts until reboot. After a temperature stop
+charging is enabled again once the battery reads 12..50 degrees Celsius
+on two samples in a row (the stock charger's hard-hot stop at 52 degrees
+less its 2 degree soft hysteresis), provided the last watchdog pet
+worked, charging was enabled at probe and the fast-charge cap, float
+voltage and watchdog configuration still read as at probe; otherwise the
+stop becomes sticky. The float voltage, input current limits,
 JEITA thresholds and safety timer keep the values the previous kernel
 left. The keepalive only starts when the float voltage still reads
 4.40 V and the snarl/bark/bite watchdog configuration still reads 0xff,
@@ -37,17 +43,17 @@ Without the property the driver only reads.
 
 Signed-off-by: mac <xmachd@gmail.com>
 ---
- drivers/misc/Kconfig                 |  21 ++
+ drivers/misc/Kconfig                 |  23 +
  drivers/misc/Makefile                |   1 +
- drivers/misc/quest2-charger-status.c | 435 +++++++++++++++++++++++++++
- 3 files changed, 457 insertions(+)
+ drivers/misc/quest2-charger-status.c | 628 +++++++++++++++++++++++++++
+ 3 files changed, 652 insertions(+)
  create mode 100644 drivers/misc/quest2-charger-status.c
 
 diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
-index 1b4bb18d6..5a3c70858 100644
+index 1b4bb18d6..bbadd7c99 100644
 --- a/drivers/misc/Kconfig
 +++ b/drivers/misc/Kconfig
-@@ -682,6 +682,27 @@ config QUEST2_WARM_RESET
+@@ -682,6 +682,29 @@ config QUEST2_WARM_RESET
  	  (quest2_warm_reset.oqvr_boot_stall_secs=N) that dumps state and panics
  	  if init has not started N seconds after boot.
  
@@ -63,10 +69,12 @@ index 1b4bb18d6..5a3c70858 100644
 +
 +	  With the oculus,charging-keepalive device-tree property it also
 +	  feeds the charger watchdog every 30 seconds, caps the fast-charge
-+	  current at 0.5 A, and stops charging (sticky, until reboot) when
-+	  the battery temperature leaves 10..45 degrees Celsius, the battery
-+	  voltage exceeds the 4.40 V float voltage or the battery gauge
-+	  fails to read. It only does this when the previous kernel's float
++	  current at 0.5 A, and stops charging when the battery temperature
++	  leaves 10..52 degrees Celsius, the battery voltage exceeds the
++	  4.40 V float voltage or the battery gauge fails to read. After a
++	  temperature stop charging resumes once the battery is back within
++	  12..50 degrees Celsius for two samples in a row; the other stops
++	  last until reboot. It only does this when the previous kernel's float
 +	  voltage (4.40 V) and watchdog configuration are still in place;
 +	  otherwise it stays a reader.
 +
@@ -86,10 +94,10 @@ index 16cd78910..75c1e0b1d 100644
 +obj-$(CONFIG_QUEST2_CHARGER_STATUS)	+= quest2-charger-status.o
 diff --git a/drivers/misc/quest2-charger-status.c b/drivers/misc/quest2-charger-status.c
 new file mode 100644
-index 000000000..e426d87cd
+index 000000000..0cc60b59d
 --- /dev/null
 +++ b/drivers/misc/quest2-charger-status.c
-@@ -0,0 +1,435 @@
+@@ -0,0 +1,628 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Oculus Quest 2 ("hollywood") PM8150B charger status reader, with an optional
@@ -120,10 +128,21 @@ index 000000000..e426d87cd
 + *       50 mA per step, a tenth of the profile current);
 + *   BARK_BITE_WDOG_PET (0x1643) := 0x01 every 30 s (the same pet the
 + *       charger's own bark interrupt handler does);
-+ *   CHARGING_ENABLE_CMD (0x1042) bit 0 := 0, once, when the software
-+ *       guard trips (battery temperature outside 10..45 degC, battery
-+ *       voltage above 4.40 V, or the battery gauge can't be read).
-+ *       The stop sticks until reboot.
++ *   CHARGING_ENABLE_CMD (0x1042) bit 0 := 0 when the software guard trips
++ *       (battery temperature outside 10..52 degC, battery voltage above
++ *       4.40 V, or the battery gauge can't be read), and bit 0 := 1 to
++ *       resume after a temperature stop (the value the vendor driver
++ *       writes to enable charging).
++ *
++ * A voltage or gauge stop sticks until reboot. A temperature stop pauses
++ * charging: it resumes once the battery reads 12.0..50.0 degC on two samples
++ * in a row (the upper limit is the stock charger's hard-hot stop at 52 degC
++ * less the 2 degC of its soft JEITA hysteresis, the lower one its soft cold
++ * hysteresis point; the gauge reads about 1.5 degC above the pack thermistor
++ * the stock charger uses, which adds margin), the last watchdog
++ * pet worked, charging was enabled at probe, and the fast-charge cap, float
++ * voltage and watchdog config still read as at probe. If any of those reads
++ * differ or fail, or the enable write fails, the stop becomes sticky.
 + *
 + * Nothing else is touched: no float voltage, input current, JEITA or safety
 + * timer setting, no interrupt (the bark stays masked from the previous kernel's
@@ -223,24 +242,49 @@ index 000000000..e426d87cd
 +#define Q2CHG_WD_PET		0x1643	/* bit 0: restart the watchdog */
 +#define Q2CHG_WD_CFG_SNB	0x1653	/* snarl/bark/bite configuration */
 +#define Q2CHG_WD_CFG_ANDROID	0xff	/* bark 128 s, bite 8 s, bite stops charging */
++#define Q2CHG_WD_CFG		0x1651	/* watchdog enable/bite behaviour */
 +#define Q2CHG_PET_INTERVAL	(30 * MSEC_PER_SEC)
 +#define Q2CHG_TEMP_MIN		100	/* 0.1 degC units */
-+#define Q2CHG_TEMP_MAX		450
++#define Q2CHG_TEMP_MAX		520	/* stock JEITA hard hot */
++#define Q2CHG_TEMP_RESUME_MIN	120	/* stock soft JEITA cold hysteresis */
++#define Q2CHG_TEMP_RESUME_MAX	500	/* hard hot less the 2 degC soft hysteresis */
++#define Q2CHG_RESUME_SAMPLES	2	/* consecutive samples in range */
 +#define Q2CHG_VBAT_MAX_UV	4400000
 +#define Q2CHG_BATT_PSY		"bq27z561-0"
 +#define Q2CHG_PET_FAIL_MAX	3
++
++#define Q2CHG_REASON_TEMP	"battery temperature out of range"
++
++enum q2chg_state {
++	Q2CHG_CHARGING,		/* the guard has not tripped, or charging resumed */
++	Q2CHG_PAUSED,		/* temperature stop, may resume */
++	Q2CHG_STOPPED,		/* sticky until reboot */
++};
++
++enum q2chg_action {
++	Q2CHG_KEEP,
++	Q2CHG_STOP_GAUGE,
++	Q2CHG_STOP_VOLTAGE,
++	Q2CHG_PAUSE_TEMP,
++	Q2CHG_RESUME,
++};
 +
 +struct q2chg_keepalive {
 +	struct device *dev;
 +	struct spmi_device *sdev;
 +	struct delayed_work work;
 +	struct power_supply *batt;
-+	bool stopped;
++	enum q2chg_state state;
 +	const char *stop_reason;
++	unsigned int cool_samples;
++	unsigned int temp_stops;
++	unsigned int resumes;
 +	unsigned int pet_fails;
 +	u64 last_pet_ms;
 +	int temp;
 +	int voltage_uv;
++	bool enabled_at_probe;
++	u8 wd_cfg;
 +};
 +
 +static int q2chg_write(struct spmi_device *sdev, u16 addr, u8 val)
@@ -283,35 +327,163 @@ index 000000000..e426d87cd
 +	return 0;
 +}
 +
-+static void q2chg_stop_charging(struct q2chg_keepalive *ka, const char *why)
++/*
++ * The guard's decision for one sample. No bus access and no logging, so the
++ * rules can be checked on their own. A voltage or gauge stop wins over a
++ * temperature stop. While paused, *cool counts the samples in the resume
++ * range in a row; any sample outside it, or a failed last pet, restarts the
++ * count.
++ */
++static enum q2chg_action q2chg_guard(enum q2chg_state state, unsigned int *cool,
++				     bool gauge_ok, int temp, int voltage_uv,
++				     bool pet_ok)
 +{
++	if (state == Q2CHG_STOPPED)
++		return Q2CHG_KEEP;
++	if (!gauge_ok)
++		return Q2CHG_STOP_GAUGE;
++	if (voltage_uv > Q2CHG_VBAT_MAX_UV)
++		return Q2CHG_STOP_VOLTAGE;
++
++	if (state == Q2CHG_CHARGING) {
++		if (temp < Q2CHG_TEMP_MIN || temp > Q2CHG_TEMP_MAX) {
++			*cool = 0;
++			return Q2CHG_PAUSE_TEMP;
++		}
++		return Q2CHG_KEEP;
++	}
++
++	if (temp < Q2CHG_TEMP_RESUME_MIN || temp > Q2CHG_TEMP_RESUME_MAX ||
++	    !pet_ok) {
++		*cool = 0;
++		return Q2CHG_KEEP;
++	}
++	if (++*cool < Q2CHG_RESUME_SAMPLES)
++		return Q2CHG_KEEP;
++	*cool = 0;
++	return Q2CHG_RESUME;
++}
++
++/* A temperature in 0.1 degC units as "-1.5" or "45.3" */
++static const char *q2chg_temp_str(int temp, char *buf, size_t len)
++{
++	snprintf(buf, len, "%s%d.%d", temp < 0 ? "-" : "", abs(temp) / 10,
++		 abs(temp) % 10);
++	return buf;
++}
++
++static void q2chg_stop_charging(struct q2chg_keepalive *ka, const char *why,
++				bool sticky)
++{
++	char t[16];
 +	int ret;
 +
-+	ka->stopped = true;
++	ka->state = sticky ? Q2CHG_STOPPED : Q2CHG_PAUSED;
 +	ka->stop_reason = why;
++	ka->cool_samples = 0;
++	if (!sticky)
++		ka->temp_stops++;
 +	ret = q2chg_masked_write(ka->sdev, Q2CHG_CHG_EN_CMD, BIT(0), 0);
-+	dev_err(ka->dev, "charging stopped: %s (charging-disable write %d)\n",
-+		why, ret);
++	dev_err(ka->dev,
++		"charging stopped: %s at %s degC, %d uV (charging-disable write %d); %s\n",
++		why, q2chg_temp_str(ka->temp, t, sizeof(t)), ka->voltage_uv, ret,
++		sticky ? "until reboot" : "resumes at 12.0..50.0 degC");
 +	/*
-+	 * Keep petting: a fed watchdog can't change state on its own, and the
-+	 * stop sticks until reboot.
++	 * Keep petting: a fed watchdog can't change state on its own.
 +	 */
++}
++
++/* NULL if the charger still reads as the keepalive left it, else why not */
++static const char *q2chg_resume_blocker(struct q2chg_keepalive *ka)
++{
++	u8 fcc, fv, snb, wd;
++	int ret;
++
++	if (!ka->enabled_at_probe)
++		return "charging was disabled at probe";
++
++	ret = q2chg_read(ka->sdev, Q2CHG_FCC_CFG, &fcc);
++	if (!ret)
++		ret = q2chg_read(ka->sdev, Q2CHG_FV_CFG, &fv);
++	if (!ret)
++		ret = q2chg_read(ka->sdev, Q2CHG_WD_CFG_SNB, &snb);
++	if (!ret)
++		ret = q2chg_read(ka->sdev, Q2CHG_WD_CFG, &wd);
++	if (ret) {
++		dev_err(ka->dev, "charger config read before resume: %d\n", ret);
++		return "charger config read failed";
++	}
++
++	if (fcc != Q2CHG_FCC_KEEPALIVE || fv != Q2CHG_FV_ANDROID ||
++	    snb != Q2CHG_WD_CFG_ANDROID || wd != ka->wd_cfg) {
++		dev_err(ka->dev,
++			"charger config changed (fast-charge 0x%02x, float 0x%02x, watchdog 0x%02x/0x%02x, probe 0x%02x)\n",
++			fcc, fv, snb, wd, ka->wd_cfg);
++		return "charger config changed";
++	}
++
++	return NULL;
++}
++
++static void q2chg_resume_charging(struct q2chg_keepalive *ka)
++{
++	const char *blocker;
++	char t[16];
++	int ret;
++
++	blocker = q2chg_resume_blocker(ka);
++	if (blocker) {
++		q2chg_stop_charging(ka, blocker, true);
++		return;
++	}
++
++	ret = q2chg_masked_write(ka->sdev, Q2CHG_CHG_EN_CMD, BIT(0), BIT(0));
++	if (ret) {
++		q2chg_stop_charging(ka, "charging-enable write failed", true);
++		return;
++	}
++
++	ka->state = Q2CHG_CHARGING;
++	ka->stop_reason = NULL;
++	ka->resumes++;
++	dev_info(ka->dev,
++		 "charging resumed: battery temperature back in range at %s degC on %u samples (charging-enable write %d, resume %u)\n",
++		 q2chg_temp_str(ka->temp, t, sizeof(t)), Q2CHG_RESUME_SAMPLES, ret,
++		 ka->resumes);
 +}
 +
 +static void q2chg_work(struct work_struct *work)
 +{
 +	struct q2chg_keepalive *ka =
 +		container_of(work, struct q2chg_keepalive, work.work);
-+	int ret;
++	int temp, voltage_uv, ret;
++	bool gauge_ok;
 +
-+	if (!ka->stopped) {
-+		ret = q2chg_read_batt(ka, &ka->temp, &ka->voltage_uv);
-+		if (ret < 0)
-+			q2chg_stop_charging(ka, "battery gauge read failed");
-+		else if (ka->temp < Q2CHG_TEMP_MIN || ka->temp > Q2CHG_TEMP_MAX)
-+			q2chg_stop_charging(ka, "battery temperature out of range");
-+		else if (ka->voltage_uv > Q2CHG_VBAT_MAX_UV)
-+			q2chg_stop_charging(ka, "battery voltage above the float voltage");
++	/* Read even when stopped, so the status stays current */
++	gauge_ok = !q2chg_read_batt(ka, &temp, &voltage_uv);
++	if (gauge_ok) {
++		ka->temp = temp;
++		ka->voltage_uv = voltage_uv;
++	}
++
++	switch (q2chg_guard(ka->state, &ka->cool_samples, gauge_ok, ka->temp,
++			    ka->voltage_uv,
++			    !ka->pet_fails && ka->last_pet_ms)) {
++	case Q2CHG_STOP_GAUGE:
++		q2chg_stop_charging(ka, "battery gauge read failed", true);
++		break;
++	case Q2CHG_STOP_VOLTAGE:
++		q2chg_stop_charging(ka, "battery voltage above the float voltage",
++				    true);
++		break;
++	case Q2CHG_PAUSE_TEMP:
++		q2chg_stop_charging(ka, Q2CHG_REASON_TEMP, false);
++		break;
++	case Q2CHG_RESUME:
++		q2chg_resume_charging(ka);
++		break;
++	case Q2CHG_KEEP:
++		break;
 +	}
 +
 +	ret = q2chg_write(ka->sdev, Q2CHG_WD_PET, BIT(0));
@@ -356,21 +528,35 @@ index 000000000..e426d87cd
 +static ssize_t charger_keepalive_show(struct device *dev,
 +				      struct device_attribute *attr, char *buf)
 +{
++	static const char * const states[] = {
++		[Q2CHG_CHARGING] = "charging",
++		[Q2CHG_PAUSED] = "paused",
++		[Q2CHG_STOPPED] = "stopped",
++	};
 +	struct q2chg_keepalive *ka = dev_get_drvdata(dev);
 +	u8 state = 0;
 +
 +	if (!ka)
 +		return sysfs_emit(buf, "mode read-only\n");
 +
++	/*
++	 * "state" is the guard's: charging (no stop, or resumed), paused (a
++	 * temperature stop that may resume) or stopped (until reboot).
++	 * "charge_state" is the charger's own (0x1006 bits 2:0).
++	 */
 +	q2chg_read(ka->sdev, 0x1006, &state);
 +	return sysfs_emit(buf,
 +			  "mode keepalive\npetting %s\nstop_reason %s\n"
 +			  "last_pet_ms %llu\npet_fails %u\n"
-+			  "temp_0.1C %d\nvoltage_uV %d\ncharge_state %u\n",
++			  "temp_0.1C %d\nvoltage_uV %d\ncharge_state %u\n"
++			  "state %s\ntemp_stops %u\nresumes %u\n"
++			  "resume_0.1C %d..%d\n",
 +			  ka->pet_fails < Q2CHG_PET_FAIL_MAX ? "yes" : "failing",
-+			  ka->stopped ? ka->stop_reason : "none",
++			  ka->state != Q2CHG_CHARGING ? ka->stop_reason : "none",
 +			  ka->last_pet_ms, ka->pet_fails, ka->temp,
-+			  ka->voltage_uv, state & 0x7);
++			  ka->voltage_uv, state & 0x7, states[ka->state],
++			  ka->temp_stops, ka->resumes, Q2CHG_TEMP_RESUME_MIN,
++			  Q2CHG_TEMP_RESUME_MAX);
 +}
 +static DEVICE_ATTR_ADMIN_RO(charger_keepalive);
 +
@@ -413,7 +599,7 @@ index 000000000..e426d87cd
 +{
 +	struct device *dev = &sdev->dev;
 +	struct q2chg_keepalive *ka;
-+	u8 fv, wd;
++	u8 fv, wd, wd_cfg, en;
 +	int ret;
 +
 +	ret = q2chg_read(sdev, Q2CHG_FV_CFG, &fv);
@@ -423,6 +609,18 @@ index 000000000..e426d87cd
 +	ret = q2chg_read(sdev, Q2CHG_WD_CFG_SNB, &wd);
 +	if (ret)
 +		return dev_err_probe(dev, ret, "watchdog config read\n");
++
++	/*
++	 * Recorded for the resume checks: the watchdog setup and whether
++	 * charging was enabled when the previous kernel handed over.
++	 */
++	ret = q2chg_read(sdev, Q2CHG_WD_CFG, &wd_cfg);
++	if (ret)
++		return dev_err_probe(dev, ret, "watchdog enable config read\n");
++
++	ret = q2chg_read(sdev, Q2CHG_CHG_EN_CMD, &en);
++	if (ret)
++		return dev_err_probe(dev, ret, "charging enable read\n");
 +
 +	if (fv != Q2CHG_FV_ANDROID || wd != Q2CHG_WD_CFG_ANDROID) {
 +		dev_err(dev,
@@ -437,6 +635,9 @@ index 000000000..e426d87cd
 +
 +	ka->dev = dev;
 +	ka->sdev = sdev;
++	ka->state = Q2CHG_CHARGING;
++	ka->wd_cfg = wd_cfg;
++	ka->enabled_at_probe = en & BIT(0);
 +	ka->batt = power_supply_get_by_name(Q2CHG_BATT_PSY);
 +	if (!ka->batt) {
 +		dev_err(dev, "battery gauge %s not found; keepalive off\n",

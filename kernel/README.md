@@ -74,7 +74,7 @@ secure firmware and the remote processors leave behind, and leaves most of that 
 | 53 | dt-bindings: media: i2c: ovti,ov7251: Add ovti,mcu-controlled | Binding for 54. |
 | 54 | media: i2c: ov7251: Support sensors programmed by a companion MCU | No I2C access to the tracking cameras; the MCU programs them. |
 | 55 | clk: qcom: camcc-sm8250: Bring the camera config path up before the first camcc access | camcc probes on a camera subsystem the boot firmware left idle. |
-| 56 | misc: Add Oculus Quest 2 charger status and keepalive driver | Read-only charger status; optional capped-current charging keepalive, waits for the battery gauge. |
+| 56 | misc: Add Oculus Quest 2 charger status and keepalive driver | Read-only charger status; optional capped-current charging keepalive, waits for the battery gauge; stops above 52 C and resumes at 50 C. |
 | 57 | scsi: ufs: core: Add a read-only mode that never writes to the device | `SCSI_UFSHCD_READ_ONLY`. |
 | 58 | dm ioctl: Let built-in code create a device after boot | For 59. |
 | 59 | misc: Add Oculus Quest 2 userdata handoff consumer | Read-only dm devices for files the loader hands over. |
@@ -116,6 +116,7 @@ secure firmware and the remote processors leave behind, and leaves most of that 
 | 95 | arm64: dts: qcom: Add Oculus Quest 2 (hollywood) | The board device tree. |
 | 96 | arm64: configs: Add Oculus Quest 2 config fragments | `quest2.config`, `quest2-iter.config`, `quest2-gpu.config`, `quest2-smmu.config`, `quest2-audio.config`. |
 | 97 | arm64: configs: quest2: Pin the options defconfig sets differently | `defconfig` plus the fragments gives the tested configuration (no TV/SDR/DVB, extra sensors, SAS, dm-mirror/dm-zero; `/proc/scsi` on). |
+| 98 | arm64: configs: quest2: Enable utilization clamping | `CONFIG_UCLAMP_TASK`, so a real-time thread no longer holds its CPU cluster at the top frequency. |
 ## The debug series
 
 | # | Patch | Default |
