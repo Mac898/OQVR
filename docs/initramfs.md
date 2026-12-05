@@ -179,7 +179,12 @@ and, with the controllers, their LED tracker (all four cameras at 60 Hz, the LED
 CPUs 4-6 beside SLAM), when the tcal stage checked a calibration in (its sums still hold), the image has the SLAM
 add-on and `oqvr-cam`, and the cameras group is ok. Otherwise, or when a 6DoF start ends on its own within 60 s, it
 starts in 3DoF as before; the start line says which and why. With 6DoF the lobby also puts the IMU's factory
-rectification beside the optics file for the runtime's 3DoF head path.
+rectification beside the optics file for the runtime's 3DoF head path. Sound, microphone, controller vibration and
+proximity sleep are on by default too: the settings' `audio` (`speaker`, the default, at the speaker's low default
+level; `headphone`; `off`), `mic`, `haptics` (vibration only with the controllers on, and only on a kernel booted with
+the syncboss driver's haptics switch) and `proximity` (each `on` or `off`). With proximity on, the lobby uses
+`prox_cal.txt` from the settings if it is one `HIGH,LOW,CANC` line, else a default calibration it carries (one
+headset's factory values), and the picture goes black while the headset is off the face.
 
 Nothing else can stop anything; the UFS check is the only one that returns to Android. Every stage ends in one
 line `stage NAME ok|FAIL|SKIP DETAIL t=<uptime>s` on the console, in the kernel log (so in the pstore console),

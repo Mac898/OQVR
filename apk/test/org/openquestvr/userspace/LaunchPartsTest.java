@@ -73,6 +73,17 @@ public final class LaunchPartsTest {
         return m;
     }
 
+    private static byte[] gunzip(byte[] gz) throws IOException {
+        GZIPInputStream z = new GZIPInputStream(new ByteArrayInputStream(gz));
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = z.read(buf)) > 0) {
+            o.write(buf, 0, n);
+        }
+        return o.toByteArray();
+    }
+
     private static void bundle(File tmp) throws Exception {
         File d = new File(tmp, "user");
         d.mkdirs();
@@ -99,6 +110,25 @@ public final class LaunchPartsTest {
             tailZero &= slot[i] == 0;
         }
         expect(tailZero, "zero padding");
+        // the sound and sensor switches ride along, each 0600, each at most 16 bytes
+        String[][] sw = {{"audio", "speaker\n"}, {"mic", "on\n"}, {"haptics", "on\n"}, {"proximity", "off\n"}};
+        for (String[] s : sw) {
+            write(new File(d, s[0]), s[1]);
+        }
+        Map<String, Object[]> m2 = readCpio(gunzip(UserBundle.build(d, 32768)));
+        for (String[] s : sw) {
+            Object[] e = m2.get("etc/oqvr/user/" + s[0]);
+            expect(e != null && (Integer) e[0] == 0100600 && new String((byte[]) e[1], A).equals(s[1]),
+                    "switch " + s[0] + " carried");
+        }
+        write(new File(d, "audio"), "speakerspeakerspeaker\n");
+        try {
+            UserBundle.build(d, 32768);
+            expect(false, "an oversized audio switch must be refused");
+        } catch (IOException e) {
+            expect(true, "");
+        }
+        new File(d, "audio").delete();
         write(new File(d, "optics.json"), new String(new char[70000]).replace('\0', 'x'));
         try {
             UserBundle.build(d, 32768);

@@ -40,6 +40,8 @@ import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
@@ -68,6 +70,10 @@ public class MainActivity extends Activity {
     static final String OPT_FILES = "carry_firmware_calibration";
     static final String OPT_LOBBY_CTRL = "lobby_controllers";
     static final String OPT_LOBBY_6DOF = "lobby_6dof";
+    static final String OPT_AUDIO = "audio";
+    static final String OPT_MIC = "mic";
+    static final String OPT_HAPTICS = "haptics";
+    static final String OPT_PROXIMITY = "proximity";
 
     private TextView status;
     private ScrollView statusScroll;
@@ -359,6 +365,12 @@ public class MainActivity extends Activity {
         c.addView(option(prefs, OPT_LOBBY_CTRL, "Controllers in the lobby", true));
         c.addView(option(prefs, OPT_LOBBY_6DOF, "6DoF tracking (needs the firmware and calibration)", true));
 
+        c.addView(heading("Sound and sensors"));
+        c.addView(soundChoice(prefs));
+        c.addView(option(prefs, OPT_MIC, "Microphone", true));
+        c.addView(option(prefs, OPT_HAPTICS, "Controller vibration", true));
+        c.addView(option(prefs, OPT_PROXIMITY, "Proximity sleep (screen off when taken off)", true));
+
         c.addView(heading("Headset"));
         c.addView(option(prefs, OPT_FILES, "Give Linux this headset's firmware and calibration", true));
         c.addView(option(prefs, OPT_USB_SHELL, "USB debug shell (root shell over the cable)", false));
@@ -600,11 +612,16 @@ public class MainActivity extends Activity {
         final boolean files = prefs.getBoolean(OPT_FILES, true);
         final boolean lobbyCtrl = prefs.getBoolean(OPT_LOBBY_CTRL, true);
         final boolean lobby6dof = prefs.getBoolean(OPT_LOBBY_6DOF, true);
+        final String audio = Launcher.audioSetting(prefs.getString(OPT_AUDIO, "speaker"));
+        final boolean mic = prefs.getBoolean(OPT_MIC, true);
+        final boolean haptics = prefs.getBoolean(OPT_HAPTICS, true);
+        final boolean proximity = prefs.getBoolean(OPT_PROXIMITY, true);
         launchButton.setEnabled(false);
         background(new Runnable() {
             @Override
             public void run() {
-                launcher().launch(userDir(), lobby, wifiOff, usbShell, files, lobbyCtrl, lobby6dof);
+                launcher().launch(userDir(), lobby, wifiOff, usbShell, files, lobbyCtrl, lobby6dof, audio, mic,
+                        haptics, proximity);
                 ui.post(new Runnable() {
                     @Override
                     public void run() {
@@ -1010,6 +1027,43 @@ public class MainActivity extends Activity {
 
     private int dp(int v) {
         return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    // The sound on Linux: Speaker (the default), Headphones or Off, kept as audio = speaker|headphone|off.
+    private View soundChoice(final SharedPreferences prefs) {
+        final String[] values = {"speaker", "headphone", "off"};
+        String[] labels = {"Speaker", "Headphones", "Off"};
+        LinearLayout r = row();
+        TextView t = new TextView(this);
+        t.setText("Sound");
+        t.setPadding(0, 0, dp(12), 0);
+        r.addView(t);
+        RadioGroup g = new RadioGroup(this);
+        g.setOrientation(RadioGroup.HORIZONTAL);
+        String cur = Launcher.audioSetting(prefs.getString(OPT_AUDIO, "speaker"));
+        for (int i = 0; i < values.length; i++) {
+            final String v = values[i];
+            RadioButton b = new RadioButton(this);
+            b.setText(labels[i]);
+            b.setId(View.generateViewId());
+            g.addView(b);
+            if (v.equals(cur)) {
+                b.setChecked(true);
+            }
+            b.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+                @Override
+                public void onCheckedChanged(CompoundButton bt, boolean on) {
+                    if (on) {
+                        prefs.edit().putString(OPT_AUDIO, v).apply();
+                        say("option " + OPT_AUDIO + " = " + v);
+                    }
+                }
+            });
+        }
+        r.addView(g);
+        r.setPadding(0, dp(6), 0, dp(6));
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        return r;
     }
 
     private Switch option(final SharedPreferences prefs, final String key, String label, boolean dflt) {

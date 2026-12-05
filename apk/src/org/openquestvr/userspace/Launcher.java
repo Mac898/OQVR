@@ -137,13 +137,21 @@ final class Launcher {
     // The loader's extra file as the handoff names it (the basename of the path launch.sh stages it at).
     static final String EXTRA_NAME = "qkx-user.cpio";
 
+    // The sound setting Linux reads: speaker, headphone or off; anything else is the default, speaker.
+    static String audioSetting(String v) {
+        return "headphone".equals(v) || "off".equals(v) ? v : "speaker";
+    }
+
     // The launch, from a background thread. Returns only when nothing was launched. usbShell: the Linux side's USB
     // debug shell (usb_shell in the settings); carryFiles: this headset's firmware and calibration go to Linux;
     // lobbyControllers: the lobby starts with the controllers (lobby_controllers on|off); lobby6dof: the lobby tracks
-    // in 6DoF when Linux has this headset's checked calibration (lobby_6dof on|off). The streaming client's
+    // in 6DoF when Linux has this headset's checked calibration (lobby_6dof on|off); audio: the sound (speaker,
+    // headphone or off); mic, haptics, proximity: the microphone, the controllers' vibration and the proximity
+    // sensor's sleep (each on|off). The streaming client's
     // pairing key (WivrnKey) is made here once if there is none, so every launch carries the same key.
     void launch(File userDir, boolean lobby, boolean wifiOff, boolean usbShell, boolean carryFiles,
-            boolean lobbyControllers, boolean lobby6dof) {
+            boolean lobbyControllers, boolean lobby6dof, String audio, boolean mic, boolean haptics,
+            boolean proximity) {
         File work = new File(ctx.getFilesDir(), "launch");
         boolean prepared = false;
         try {
@@ -156,6 +164,10 @@ final class Launcher {
             writeSmall(new File(userDir, "usb_shell"), usbShell ? "on\n" : "off\n");
             writeSmall(new File(userDir, "lobby_controllers"), lobbyControllers ? "on\n" : "off\n");
             writeSmall(new File(userDir, "lobby_6dof"), lobby6dof ? "on\n" : "off\n");
+            writeSmall(new File(userDir, "audio"), audioSetting(audio) + "\n");
+            writeSmall(new File(userDir, "mic"), mic ? "on\n" : "off\n");
+            writeSmall(new File(userDir, "haptics"), haptics ? "on\n" : "off\n");
+            writeSmall(new File(userDir, "proximity"), proximity ? "on\n" : "off\n");
             if (WivrnKey.privateKey(Report.bytes(new File(userDir, WivrnKey.FILE), WivrnKey.BYTES)) == null) {
                 SshSettings.store(userDir, WivrnKey.FILE, WivrnKey.newKeyFile(new java.security.SecureRandom()));
                 out.say("launch: made the streaming pairing key (a PC pairs this headset once with a PIN)");
