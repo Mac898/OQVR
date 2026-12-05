@@ -1,0 +1,607 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sun, 6 Dec 2026 01:37:15 +1100
+Subject: [PATCH 21/26] server: Make the headset's speaker the default output
+ while connected
+
+The speaker node wivrn.sink appeared, but applications kept playing on
+the PC's own default output until the user switched it by hand.
+
+default-audio-sink (configuration, default true) sets the session
+manager's configured default output (the "default" metadata's
+default.configured.audio.sink, what wpctl set-default writes) to the
+speaker while the headset is connected, and puts the previous value
+back when the headset disconnects or the session ends, unless the user
+picked another output meanwhile. With nothing configured before, the
+output in use then is put back, so WirePlumber's stack of earlier
+choices is kept. The previous value is also noted in the same metadata
+(wivrn.default.audio.sink.previous), which outlives the server: after a
+kill or a crash WirePlumber falls back to the earlier output while the
+speaker is absent, and the next session puts the noted value back.
+
+The decisions are in default_sink_policy.h, without PipeWire; the
+PipeWire side uses its own connection on the audio loop.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ docs/configuration.md                  |  13 ++
+ server/CMakeLists.txt                  |   2 +-
+ server/audio/audio_pipewire.cpp        |  13 ++
+ server/audio/default_sink_policy.h     | 120 ++++++++++++
+ server/audio/pipewire_default_sink.cpp | 249 +++++++++++++++++++++++++
+ server/audio/pipewire_default_sink.h   |  51 +++++
+ server/driver/configuration.cpp        |   3 +
+ server/driver/configuration.h          |   1 +
+ 8 files changed, 451 insertions(+), 1 deletion(-)
+ create mode 100644 server/audio/default_sink_policy.h
+ create mode 100644 server/audio/pipewire_default_sink.cpp
+ create mode 100644 server/audio/pipewire_default_sink.h
+
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 68cc406c..f6f6c57a 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -126,6 +126,19 @@ application, and its next try starts a new one.
+ If `false`, the session ends once the headset is disconnected and no application is running; the next connection
+ starts a new one.
+ 
++## `default-audio-sink`
++Default value: `true`
++
++Only available with PipeWire audio.
++
++While the headset is connected, make its speaker (`wivrn.sink`) the default output of the session manager
++(WirePlumber's `default.configured.audio.sink`), so that applications play on the headset. The previous default is
++restored when the headset disconnects or the session ends, unless the default was changed meanwhile. If the server is
++killed or crashes, the speaker stays the configured default: WirePlumber 0.5 falls back to the output chosen before it
++while the speaker is absent, and the next session restores the default it noted (in the same metadata) before.
++
++If `false`, the default output is left alone.
++
+ ## `publish-service`
+ Default value: `avahi`
+ 
+diff --git a/server/CMakeLists.txt b/server/CMakeLists.txt
+index dcfc2117..e3076493 100644
+--- a/server/CMakeLists.txt
++++ b/server/CMakeLists.txt
+@@ -216,7 +216,7 @@ if (WIVRN_BUILD_SERVER)
+ 	if(WIVRN_USE_PIPEWIRE)
+ 		target_sources(
+ 			wivrn-server
+-			PRIVATE audio/audio_pipewire.cpp
++			PRIVATE audio/audio_pipewire.cpp audio/pipewire_default_sink.cpp
+ 			)
+ 		target_link_libraries(wivrn-server PRIVATE PkgConfig::libpipewire)
+ 	endif()
+diff --git a/server/audio/audio_pipewire.cpp b/server/audio/audio_pipewire.cpp
+index 48b33b03..21191dcc 100644
+--- a/server/audio/audio_pipewire.cpp
++++ b/server/audio/audio_pipewire.cpp
+@@ -18,7 +18,9 @@
+ 
+ #include "audio_pipewire.h"
+ 
++#include "driver/configuration.h"
+ #include "driver/wivrn_session.h"
++#include "pipewire_default_sink.h"
+ #include "os/os_time.h"
+ #include "util/u_logging.h"
+ #include "utils/ring_buffer.h"
+@@ -132,6 +134,8 @@ struct pipewire_device : public audio_device
+ 	        .state_changed = &pipewire_device::mic_state_changed,
+ 	        .process = &pipewire_device::mic_process,
+ 	};
++	// the speaker as the default output while the headset is connected (default-audio-sink)
++	std::unique_ptr<pipewire_default_sink> default_sink;
+ 	std::jthread thread;
+ 
+ 	static void speaker_process(void * self_v);
+@@ -190,6 +194,8 @@ struct pipewire_device : public audio_device
+ 
+ 	~pipewire_device()
+ 	{
++		if (default_sink and thread.joinable())
++			default_sink->finish();
+ 		stop_sender();
+ 		pw_main_loop_quit(pw_loop.get());
+ 	};
+@@ -288,6 +294,8 @@ struct pipewire_device : public audio_device
+ 				throw std::runtime_error("failed to connect speaker stream");
+ 			U_LOG_I("pipewire speaker stream created (quantum: %u frames, %.2f ms; the graph runs at the power of two at most that)", quantum_size, (quantum_size * 1000.0) / desc.speaker->sample_rate);
+ 			start_sender();
++			if (configuration().default_audio_sink)
++				default_sink = std::make_unique<pipewire_default_sink>(pw_main_loop_get_loop(pw_loop.get()), sink_name);
+ 		}
+ 
+ 		if (info.microphone)
+@@ -368,6 +376,7 @@ struct pipewire_device : public audio_device
+ 			thread = std::jthread(
+ 			        [this](std::stop_token) {
+ 				pw_main_loop_run(pw_loop.get());
++				default_sink.reset();
+ 				speaker.reset();
+ 				microphone.reset();
+ 				; });
+@@ -669,10 +678,14 @@ void pipewire_device::process_mic_data(wivrn::audio_data && sample)
+ 
+ void pipewire_device::pause()
+ {
++	if (default_sink)
++		default_sink->set_wanted(false);
+ }
+ 
+ void pipewire_device::resume()
+ {
++	if (default_sink)
++		default_sink->set_wanted(true);
+ 	session.send_control(to_headset::audio_stream_description{desc});
+ 	session.send_control(to_headset::feature_control{to_headset::feature_control::microphone, mic_state == PW_STREAM_STATE_STREAMING});
+ }
+diff --git a/server/audio/default_sink_policy.h b/server/audio/default_sink_policy.h
+new file mode 100644
+index 00000000..f6c48782
+--- /dev/null
++++ b/server/audio/default_sink_policy.h
+@@ -0,0 +1,120 @@
++/*
++ * WiVRn VR streaming
++ * Copyright (C) 2026  mac
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++// What to write to the session manager's "default" metadata so that a node is the configured default output while
++// the headset is connected, and the previous default comes back after. No PipeWire here: the caller feeds the values
++// it sees and writes the actions.
++//
++// The previous default is also noted in the metadata under note_key, which outlives this process (the metadata
++// belongs to the session manager): a server killed while its node was the default leaves the note, and the next
++// session puts that value back instead of its own node.
++
++#include <optional>
++#include <string>
++#include <vector>
++
++#include <nlohmann/json.hpp>
++
++namespace wivrn
++{
++
++struct default_sink_policy
++{
++	static constexpr const char * configured_key = "default.configured.audio.sink";
++	static constexpr const char * note_key = "wivrn.default.audio.sink.previous";
++	static constexpr const char * effective_key = "default.audio.sink"; // the session manager's pick
++
++	struct action
++	{
++		std::string key;
++		std::optional<std::string> value; // nullopt: remove the key
++		bool operator==(const action &) const = default;
++	};
++
++	std::string node_name;
++	std::optional<std::string> current; // the configured default now (Spa:String:JSON), nullopt when unset
++	std::optional<std::string> noted;   // the note left by a session, nullopt when none
++	std::optional<std::string> effective; // the default output the session manager uses now
++	bool taken = false;                 // the node was made the default and not given back yet
++	std::optional<std::string> previous;
++
++	explicit default_sink_policy(std::string node_name) :
++	        node_name(std::move(node_name)) {}
++
++	static std::optional<std::string> name_of(const std::optional<std::string> & value)
++	{
++		if (not value)
++			return std::nullopt;
++		auto j = nlohmann::json::parse(*value, nullptr, false);
++		if (j.is_discarded() or not j.is_object())
++			return std::nullopt;
++		auto it = j.find("name");
++		if (it == j.end() or not it->is_string())
++			return std::nullopt;
++		return it->get<std::string>();
++	}
++
++	std::string ours() const
++	{
++		return nlohmann::json{{"name", node_name}}.dump();
++	}
++
++	bool is_ours(const std::optional<std::string> & value) const
++	{
++		return name_of(value) == node_name;
++	}
++
++	// the headset connected (true) or went away (false)
++	std::vector<action> want(bool wanted)
++	{
++		std::vector<action> out;
++		if (wanted and not taken)
++		{
++			// already ours: a session that ended without giving it back; its note says what was there
++			previous = is_ours(current) ? noted : current;
++			if (previous and is_ours(previous))
++				previous.reset();
++			// nothing configured: the output in use is put back explicitly. Removing the key would also clear
++			// WirePlumber's stack of earlier choices, which picks the next one when a configured output is absent.
++			if (not previous and effective and not is_ours(effective) and name_of(effective))
++				previous = effective;
++			out.push_back({note_key, previous});
++			out.push_back({configured_key, ours()});
++			noted = previous;
++			current = ours();
++			taken = true;
++		}
++		else if (not wanted and taken)
++		{
++			// changed by the user meanwhile: left as it is
++			if (is_ours(current))
++			{
++				out.push_back({configured_key, previous});
++				current = previous;
++			}
++			out.push_back({note_key, std::nullopt});
++			noted.reset();
++			taken = false;
++		}
++		return out;
++	}
++};
++
++} // namespace wivrn
+diff --git a/server/audio/pipewire_default_sink.cpp b/server/audio/pipewire_default_sink.cpp
+new file mode 100644
+index 00000000..a235d3b6
+--- /dev/null
++++ b/server/audio/pipewire_default_sink.cpp
+@@ -0,0 +1,249 @@
++/*
++ * WiVRn VR streaming
++ * Copyright (C) 2026  mac
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++#include "pipewire_default_sink.h"
++
++#include "default_sink_policy.h"
++#include "util/u_logging.h"
++
++#include <chrono>
++#include <condition_variable>
++#include <cstring>
++#include <mutex>
++
++#include <pipewire/extensions/metadata.h>
++#include <pipewire/pipewire.h>
++
++namespace wivrn
++{
++
++struct pipewire_default_sink::impl
++{
++	pw_loop * loop;
++	default_sink_policy policy;
++	bool wanted = true;
++
++	pw_context * context = nullptr;
++	pw_core * core = nullptr;
++	pw_registry * registry = nullptr;
++	pw_metadata * metadata = nullptr;
++	spa_hook core_listener{};
++	spa_hook registry_listener{};
++	spa_hook metadata_listener{};
++
++	int ready_seq = -1;    // the round trip after which the metadata's properties are known
++	bool bound_seen = false;
++	bool ready = false;
++	int finish_seq = -1;
++
++	std::mutex mutex;
++	std::condition_variable cv;
++	bool finished = false;
++
++	impl(pw_loop * loop, const std::string & node_name) :
++	        loop(loop), policy(node_name) {}
++
++	void apply()
++	{
++		if (not ready or not metadata)
++			return;
++		for (const auto & a: policy.want(wanted))
++		{
++			pw_metadata_set_property(metadata, PW_ID_CORE, a.key.c_str(), a.value ? "Spa:String:JSON" : nullptr, a.value ? a.value->c_str() : nullptr);
++			if (a.key == default_sink_policy::configured_key)
++				U_LOG_I("pipewire: default output %s %s", a.value ? "set to" : "unset", a.value ? a.value->c_str() : "(the session manager picks one)");
++		}
++	}
++
++	static void on_done(void * data, uint32_t id, int seq)
++	{
++		auto self = (impl *)data;
++		if (id != PW_ID_CORE)
++			return;
++		if (seq == self->ready_seq and not self->ready)
++		{
++			if (not self->bound_seen)
++			{
++				// first round trip: the registry is listed; the second one has the metadata's properties
++				self->bound_seen = true;
++				if (not self->metadata)
++				{
++					U_LOG_W("pipewire: no \"default\" metadata (no session manager?): the default output is left alone");
++					return;
++				}
++				self->ready_seq = pw_core_sync(self->core, PW_ID_CORE, 0);
++				return;
++			}
++			self->ready = true;
++			self->apply();
++		}
++		if (seq == self->finish_seq)
++		{
++			std::lock_guard lock(self->mutex);
++			self->finished = true;
++			self->cv.notify_all();
++		}
++	}
++
++	static void on_global(void * data, uint32_t id, uint32_t permissions, const char * type, uint32_t version, const spa_dict * props)
++	{
++		auto self = (impl *)data;
++		if (self->metadata or strcmp(type, PW_TYPE_INTERFACE_Metadata) != 0 or not props)
++			return;
++		const char * name = spa_dict_lookup(props, PW_KEY_METADATA_NAME);
++		if (not name or strcmp(name, "default") != 0)
++			return;
++		self->metadata = (pw_metadata *)pw_registry_bind(self->registry, id, PW_TYPE_INTERFACE_Metadata, PW_VERSION_METADATA, 0);
++		if (not self->metadata)
++			return;
++		pw_metadata_add_listener(self->metadata, &self->metadata_listener, &metadata_events, self);
++		if (self->bound_seen)
++		{
++			// a new session manager's metadata: take the default again once its properties are known
++			self->ready = false;
++			self->ready_seq = pw_core_sync(self->core, PW_ID_CORE, 0);
++		}
++	}
++
++	static void on_global_remove(void * data, uint32_t id)
++	{
++		auto self = (impl *)data;
++		if (self->metadata and pw_proxy_get_bound_id((pw_proxy *)self->metadata) == id)
++		{
++			U_LOG_W("pipewire: the \"default\" metadata went away (session manager restarted?)");
++			spa_hook_remove(&self->metadata_listener);
++			pw_proxy_destroy((pw_proxy *)self->metadata);
++			self->metadata = nullptr;
++			self->ready = false;
++			self->policy.taken = false;
++			self->policy.current.reset();
++			self->policy.noted.reset();
++		}
++	}
++
++	static int on_property(void * data, uint32_t subject, const char * key, const char * type, const char * value)
++	{
++		auto self = (impl *)data;
++		if (subject != PW_ID_CORE)
++			return 0;
++		auto opt = [](const char * v) { return v ? std::optional<std::string>(v) : std::nullopt; };
++		if (not key)
++		{
++			self->policy.current.reset();
++			self->policy.noted.reset();
++			self->policy.effective.reset();
++		}
++		else if (strcmp(key, default_sink_policy::configured_key) == 0)
++			self->policy.current = opt(value);
++		else if (strcmp(key, default_sink_policy::note_key) == 0)
++			self->policy.noted = opt(value);
++		else if (strcmp(key, default_sink_policy::effective_key) == 0)
++			self->policy.effective = opt(value);
++		return 0;
++	}
++
++	static constexpr pw_core_events core_events{
++	        .version = PW_VERSION_CORE_EVENTS,
++	        .done = &impl::on_done,
++	};
++	static constexpr pw_registry_events registry_events{
++	        .version = PW_VERSION_REGISTRY_EVENTS,
++	        .global = &impl::on_global,
++	        .global_remove = &impl::on_global_remove,
++	};
++	static constexpr pw_metadata_events metadata_events{
++	        .version = PW_VERSION_METADATA_EVENTS,
++	        .property = &impl::on_property,
++	};
++
++	static int invoke_wanted(spa_loop *, bool, uint32_t, const void * data, size_t, void * user_data)
++	{
++		auto self = (impl *)user_data;
++		self->wanted = *(const bool *)data;
++		self->apply();
++		return 0;
++	}
++
++	static int invoke_finish(spa_loop *, bool, uint32_t, const void *, size_t, void * user_data)
++	{
++		auto self = (impl *)user_data;
++		self->wanted = false;
++		self->apply();
++		if (self->core)
++			self->finish_seq = pw_core_sync(self->core, PW_ID_CORE, 0);
++		else
++		{
++			std::lock_guard lock(self->mutex);
++			self->finished = true;
++		}
++		return 0;
++	}
++};
++
++pipewire_default_sink::pipewire_default_sink(pw_loop * loop, const std::string & node_name) :
++        p(std::make_unique<impl>(loop, node_name))
++{
++	p->context = pw_context_new(loop, nullptr, 0);
++	if (p->context)
++		p->core = pw_context_connect(p->context, nullptr, 0);
++	if (not p->core)
++	{
++		U_LOG_W("pipewire: cannot connect for the default output: left alone");
++		return;
++	}
++	pw_core_add_listener(p->core, &p->core_listener, &impl::core_events, p.get());
++	p->registry = pw_core_get_registry(p->core, PW_VERSION_REGISTRY, 0);
++	pw_registry_add_listener(p->registry, &p->registry_listener, &impl::registry_events, p.get());
++	p->ready_seq = pw_core_sync(p->core, PW_ID_CORE, 0);
++}
++
++pipewire_default_sink::~pipewire_default_sink()
++{
++	if (p->metadata)
++	{
++		spa_hook_remove(&p->metadata_listener);
++		pw_proxy_destroy((pw_proxy *)p->metadata);
++	}
++	if (p->registry)
++	{
++		spa_hook_remove(&p->registry_listener);
++		pw_proxy_destroy((pw_proxy *)p->registry);
++	}
++	if (p->core)
++	{
++		spa_hook_remove(&p->core_listener);
++		pw_core_disconnect(p->core);
++	}
++	if (p->context)
++		pw_context_destroy(p->context);
++}
++
++void pipewire_default_sink::set_wanted(bool wanted)
++{
++	pw_loop_invoke(p->loop, &impl::invoke_wanted, 0, &wanted, sizeof(wanted), false, p.get());
++}
++
++void pipewire_default_sink::finish()
++{
++	pw_loop_invoke(p->loop, &impl::invoke_finish, 0, nullptr, 0, true, p.get());
++	std::unique_lock lock(p->mutex);
++	if (not p->cv.wait_for(lock, std::chrono::seconds(1), [this] { return p->finished; }))
++		U_LOG_W("pipewire: no answer within 1 s while giving the default output back");
++}
++
++} // namespace wivrn
+diff --git a/server/audio/pipewire_default_sink.h b/server/audio/pipewire_default_sink.h
+new file mode 100644
+index 00000000..adadacc9
+--- /dev/null
++++ b/server/audio/pipewire_default_sink.h
+@@ -0,0 +1,51 @@
++/*
++ * WiVRn VR streaming
++ * Copyright (C) 2026  mac
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <memory>
++#include <string>
++
++struct pw_loop;
++
++namespace wivrn
++{
++
++// Makes a node the session manager's configured default output (the "default" metadata's
++// default.configured.audio.sink, what `wpctl set-default` writes) while wanted, and puts the previous default back
++// when no longer wanted or at finish(). Its own PipeWire connection on the given loop.
++class pipewire_default_sink
++{
++	struct impl;
++	std::unique_ptr<impl> p;
++
++public:
++	// before the loop runs, or in its thread; wanted from the start
++	pipewire_default_sink(pw_loop * loop, const std::string & node_name);
++	// in the loop's thread, or once it stopped
++	~pipewire_default_sink();
++
++	// any thread
++	void set_wanted(bool wanted);
++
++	// any thread but the loop's, while the loop runs: gives the default back and waits (at most 1 s) until
++	// PipeWire has it
++	void finish();
++};
++
++} // namespace wivrn
+diff --git a/server/driver/configuration.cpp b/server/driver/configuration.cpp
+index 774f7b0d..61fb7f89 100644
+--- a/server/driver/configuration.cpp
++++ b/server/driver/configuration.cpp
+@@ -215,6 +215,9 @@ configuration::configuration()
+ 		if (auto it = json.find("keep-session"); it != json.end())
+ 			keep_session = *it;
+ 
++		if (auto it = json.find("default-audio-sink"); it != json.end())
++			default_audio_sink = *it;
++
+ 		if (auto it = json.find("port"); it != json.end())
+ 			port = *it;
+ 
+diff --git a/server/driver/configuration.h b/server/driver/configuration.h
+index 9d60b412..59ebcd19 100644
+--- a/server/driver/configuration.h
++++ b/server/driver/configuration.h
+@@ -62,6 +62,7 @@ struct configuration
+ 	bool hid_forwarding = false;
+ 	bool tcp_only = false;
+ 	bool keep_session = true;       // the session outlives the headset's disconnection with no application running
++	bool default_audio_sink = true; // the headset's speaker is the default output while the headset is connected
+ 	int port = wivrn::default_port;
+ 	std::string hostname = wivrn::hostname();
+ 	service_publication publication = service_publication::avahi;
+-- 
+2.53.0
+

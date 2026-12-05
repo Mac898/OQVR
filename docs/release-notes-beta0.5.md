@@ -105,8 +105,10 @@ The app leaves nothing else. Magisk keeps the grant in its own list; remove it t
 ## On the PC
 
 A WiVRn server built from the commit the client patches apply to, with the series applied. The server patches are
-0012 and 0013; the others change the client only and apply to the same tree
-([userspace/wivrn/README.md](../userspace/wivrn/README.md)). A prebuilt server is not offered yet.
+0012, 0013 and 0020-0023; the others change the client only and apply to the same tree
+([userspace/wivrn/README.md](../userspace/wivrn/README.md)). A prebuilt server is not offered yet. With them the
+server keeps its session while the headset sleeps, makes the headset's speaker the PC's default output while it is
+connected, and plans display times with less wait for a decoder with a long tail.
 
 ```sh
 git clone https://github.com/WiVRn/WiVRn.git

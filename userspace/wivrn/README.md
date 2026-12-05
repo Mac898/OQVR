@@ -29,10 +29,17 @@ message says why; the switches below are environment variables of the client.
 | 0016 | The pairing PIN is not logged. |
 | 0017 | On a runtime with `XR_OQVR_set_floor` (this Monado), a "Set floor" button on the Tracking page: touch the floor with a controller and pull its trigger, and the runtime puts the floor there; the row shows the headset's height above it. |
 | 0018 | The warning about a stream scene still referenced comes only from the exit's wait, not once per frame for a whole session. |
-| 0018 | `OQVR_HAPTIC_MAX` becomes a gain: each amplitude (at most 1) is scaled by it instead of clamped to it, so a lower strength keeps weak and strong vibrations apart. |
+| 0019 | The "Set floor" messages say what happened and how to redo it, not the head's height at the touch (it stays in the log). |
+| 0020 | Server: `keep-session` (configuration, default true) keeps the session while the headset is away (asleep, out of range), with or without applications; the headset reconnects to it. `false` is the earlier behaviour. |
+| 0021 | Server: `default-audio-sink` (configuration, default true) makes the headset's speaker the session manager's default output while the headset is connected and puts the previous output back afterwards, unless the user picked another one meanwhile. |
+| 0022 | Server: `WIVRN_PACER_PERCENTILE` (90..100, default 99; 99.5 before) sets the share of frames the pacer plans to have decoded before their display time; every 10 s the log has the planned lead and its parts. |
+| 0023 | Server: the pacer's percentile counts the frames the headset passed over too, not only the ones it showed. |
+| 0024 | `OQVR_STREAM_IMAGE_SLOTS` (2..8, default 5; 3 before) sets the decoded frames kept per stream, so a frame that waits for its display time is not replaced unseen; the statistics count `unshown_early=`. |
+| 0025 | The per-frame CSV gains the coded size and a keyframe flag. |
+| 0026 | `OQVR_HAPTIC_MAX` becomes a gain: each amplitude (at most 1) is scaled by it instead of clamped to it, so a lower strength keeps weak and strong vibrations apart. |
 
-The server patches (0012, 0013) apply to a WiVRn server built from the same commit; the headset build leaves the
-server out.
+The server patches (0012, 0013, 0020-0023) apply to a WiVRn server built from the same commit; the headset build
+leaves the server out.
 
 ```
 userspace/turnip/build.sh    # first: the Turnip bundle
