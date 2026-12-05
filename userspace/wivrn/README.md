@@ -29,6 +29,7 @@ message says why; the switches below are environment variables of the client.
 | 0016 | The pairing PIN is not logged. |
 | 0017 | On a runtime with `XR_OQVR_set_floor` (this Monado), a "Set floor" button on the Tracking page: touch the floor with a controller and pull its trigger, and the runtime puts the floor there; the row shows the headset's height above it. |
 | 0018 | The warning about a stream scene still referenced comes only from the exit's wait, not once per frame for a whole session. |
+| 0018 | `OQVR_HAPTIC_MAX` becomes a gain: each amplitude (at most 1) is scaled by it instead of clamped to it, so a lower strength keeps weak and strong vibrations apart. |
 
 The server patches (0012, 0013) apply to a WiVRn server built from the same commit; the headset build leaves the
 server out.
@@ -100,7 +101,8 @@ Sound is off unless asked for. `OQVR_AUDIO_OUT=speaker` or `headphone` sets the 
 microphone, which the client opens only while the server uses it.
 
 The streamed application's vibrations reach the controllers only through a runtime that drives their haptics.
-`OQVR_HAPTIC_MAX` and `OQVR_HAPTIC_HANDS` limit them; the client's own hover pulse is off.
+`OQVR_HAPTIC_MAX` (a gain on every amplitude, 0..1) and `OQVR_HAPTIC_HANDS` limit them; the client's own hover
+pulse is off.
 
 Without SECONDS the client runs until it is stopped: SIGTERM, SIGINT or SIGHUP end its session cleanly within 10 s.
 With SECONDS a timer sends that SIGTERM. The display target's watchdog gives the console back and ends the process

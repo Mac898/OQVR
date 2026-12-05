@@ -16,6 +16,11 @@ straight-line fit), guards against a wrong solution taking over the orientation 
 longer run of poses that pass a flip test; a held hand gets the mirror test every 300 ms) and logs each new
 alignment, tilt fix and loss. The series as a whole is the tested runtime; 0017-0024 change nothing with their
 switches unset.
+floor where a controller touches it (`XR_OQVR_set_floor`, used by the WiVRn client's "Set floor"). 0026 keeps every
+haptic pulse an application asks for (held through the spacing between writes, merged by the strongest), writes
+pulses shorter than the shortest one played at less drive, lets the hands take turns and counts requests against
+writes in the exit line; 0027 lets a short pulse or a stop be followed by the next write after 20 ms instead of
+100 ms. The series as a whole is the tested runtime; 0017-0024 change nothing with their switches unset.
 
 ```
 userspace/turnip/build.sh    # first: the Turnip bundle

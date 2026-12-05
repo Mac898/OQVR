@@ -1,0 +1,114 @@
+From d6389e5a093460f866598d0e60980e910532988f Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sun, 6 Dec 2026 00:23:09 +1100
+Subject: [PATCH 27/27] d/quest2: a 20 ms gap after a short haptic pulse or a
+ stop
+
+Every write to a hand waited 100 ms after the one before, so the
+shortest pulse lasted 100 ms and a hand got at most about five
+separate pulses a second.
+
+The controller's register write puts the byte in its haptics thread's
+one-deep mailbox and signals the thread, which takes it when it runs:
+the thread's 100 ms is the longest it sleeps without a signal, not its
+answer time. The sender writes only after the status of the write
+before, which comes back once the relay to the controller is done. So
+after the write of a pulse asked for shorter than 100 ms, or of a 0,
+the hand's next write now waits Q2_HAP_SHORT_GAP_NS = 20 ms (ten of the
+link's 2 ms radio intervals) instead of 100 ms; a short pulse lasts at
+least that long and its drive is scaled against it. Writes after a
+lasting vibration's write keep the 100 ms spacing, and the second 0 of
+every stop still comes 100 ms after the first, so a write the
+controller drops is bounded as before.
+---
+ src/xrt/drivers/quest2/q2_hap.c |  7 +++++--
+ src/xrt/drivers/quest2/q2_hap.h | 24 ++++++++++++++++++------
+ 2 files changed, 23 insertions(+), 8 deletions(-)
+
+diff --git a/src/xrt/drivers/quest2/q2_hap.c b/src/xrt/drivers/quest2/q2_hap.c
+index bdfb1c2a2..2b1307d44 100644
+--- a/src/xrt/drivers/quest2/q2_hap.c
++++ b/src/xrt/drivers/quest2/q2_hap.c
+@@ -22,6 +22,7 @@ q2_hap_init(struct q2_hap_state *h)
+ {
+ 	memset(h, 0, sizeof(*h));
+ 	h->sent = -1;
++	h->gap_ns = Q2_HAP_MIN_GAP_NS;
+ }
+ 
+ static int
+@@ -191,8 +192,8 @@ q2_hap_next(const struct q2_hap_state *h, int64_t now, bool stopping, int64_t *w
+ {
+ 	int64_t w_wake = INT64_MAX;
+ 	int w = next_byte(h, now, stopping, &w_wake);
+-	if (w >= 0 && h->sent >= 0 && now < h->sent_ns + Q2_HAP_MIN_GAP_NS) {
+-		wake_at(wake, h->sent_ns + Q2_HAP_MIN_GAP_NS); // the plan is read again then (a held pulse is kept)
++	if (w >= 0 && h->sent >= 0 && now < h->sent_ns + h->gap_ns) {
++		wake_at(wake, h->sent_ns + h->gap_ns); // the plan is read again then (a held pulse is kept)
+ 		return -1;
+ 	}
+ 	wake_at(wake, w_wake);
+@@ -242,6 +243,8 @@ q2_hap_done(struct q2_hap_state *h, int byte, int64_t status, int64_t now)
+ 				h->zero_ok_ns = now + Q2_HAP_STOP_GAP_NS;
+ 			}
+ 		}
++		// After a short pulse or a 0 the next write may come sooner (q2_hap.h, Q2_HAP_SHORT_GAP_NS).
++		h->gap_ns = (byte == 0 || h->dur_ns < Q2_HAP_MIN_GAP_NS) ? Q2_HAP_SHORT_GAP_NS : Q2_HAP_MIN_GAP_NS;
+ 		h->sent = byte;
+ 		h->sent_ns = now;
+ 		return Q2_HAP_OK;
+diff --git a/src/xrt/drivers/quest2/q2_hap.h b/src/xrt/drivers/quest2/q2_hap.h
+index ccc882edf..a8a817cdd 100644
+--- a/src/xrt/drivers/quest2/q2_hap.h
++++ b/src/xrt/drivers/quest2/q2_hap.h
+@@ -9,8 +9,9 @@
+  * was; its register mailbox is one message deep, so a write may be dropped. Hence:
+  * - a vibration that lasts is written again every Q2_HAP_REFRESH_NS (one lost write still inside the 2 s);
+  * - every stop is two writes of 0, the second at least Q2_HAP_STOP_GAP_NS after the first;
+- * - no two writes to a hand closer than Q2_HAP_MIN_GAP_NS (the controller's one-deep mailbox): the shortest pulse
+- *   lasts that long;
++ * - no two writes to a hand closer than Q2_HAP_MIN_GAP_NS (the controller's one-deep mailbox), except after the
++ *   write of a short pulse or of a 0: then Q2_HAP_SHORT_GAP_NS, so the shortest pulse lasts that long. The second 0
++ *   of a stop still waits Q2_HAP_STOP_GAP_NS;
+  * - no pulse is lost to that gap: a pulse asked for while the gap runs is held and written when it ends, even if
+  *   its own end has passed by then (it is then played for one gap). Pulses held together merge by the strongest
+  *   amplitude and the latest end, not the newest; a stop asked for while a pulse is held ends it after it played.
+@@ -47,13 +48,23 @@ extern "C" {
+ /*!
+  * No write to a hand sooner than this after its last acknowledged write, whatever the byte: the controller wakes at
+  * least every 100 ms and keeps one message per wake, so writes this far apart are not dropped (a stop included) and
+- * the kernel's drive count matches what the motor did. An application's pulse shorter than this lasts this long;
+- * amplitude changes reach a hand at most 10 times a second, and the one command slot stays free for the other
+- * controller commands in between.
++ * the kernel's drive count matches what the motor did. Amplitude changes of a lasting vibration reach a hand at
++ * most 10 times a second, and the one command slot stays free for the other controller commands in between. Short
++ * pulses and the writes after a 0 use Q2_HAP_SHORT_GAP_NS instead.
+  */
+ #define Q2_HAP_MIN_GAP_NS 100000000LL
++/*!
++ * The gap after the write of a pulse asked for shorter than Q2_HAP_MIN_GAP_NS, or of a 0, before the hand's next
++ * write (its stop, or the next pulse). The controller's register write puts the byte in the haptics thread's
++ * one-deep mailbox and signals that thread, which takes it when it runs; its 100 ms is the longest it sleeps
++ * without a signal, not the time it takes to answer one. The sender writes only after the status of the write
++ * before, which comes back after the relay to the controller is done; 20 ms is ten of the link's 2 ms radio
++ * intervals on top. A write the controller still drops this way is bounded as before: the second 0 of every stop
++ * comes Q2_HAP_STOP_GAP_NS after the first, and the controller stops by itself 2 s after its last write.
++ */
++#define Q2_HAP_SHORT_GAP_NS 20000000LL
+ //! The shortest pulse the plan plays: a pulse asked for shorter than this lasts this long, at less drive.
+-#define Q2_HAP_SHORTEST_NS Q2_HAP_MIN_GAP_NS
++#define Q2_HAP_SHORTEST_NS Q2_HAP_SHORT_GAP_NS
+ //! XR_MIN_HAPTIC_DURATION (and any duration <= 0): a pulse this long, at the amplitude asked for.
+ #define Q2_HAP_MIN_DURATION_NS 100000000LL
+ /*!
+@@ -107,6 +118,7 @@ struct q2_hap_state
+ 	bool held;      //!< a pulse asked for and not written yet: it is written whatever its end
+ 	int sent;       //!< the amplitude byte last acknowledged, -1 = nothing yet
+ 	int64_t sent_ns;
++	int64_t gap_ns;      //!< the hand's next write not before sent_ns + this (Q2_HAP_MIN_GAP_NS or _SHORT_GAP_NS)
+ 	int zeros_owed;      //!< writes of 0 still to send for the current stop (0..2)
+ 	int64_t next_ok_ns;  //!< no write before this (a back-off)
+ 	int64_t zero_ok_ns;  //!< the second 0 of a stop not before this
+-- 
+2.53.0
+

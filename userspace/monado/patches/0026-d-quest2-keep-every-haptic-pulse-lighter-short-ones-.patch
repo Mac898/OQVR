@@ -1,0 +1,477 @@
+From 2d72da7dff9c17556d393fd4f17765b74ae0b057 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sun, 6 Dec 2026 00:22:10 +1100
+Subject: [PATCH 26/27] d/quest2: keep every haptic pulse, lighter short ones,
+ fair hands
+
+A pulse asked for while a hand's 100 ms spacing ran was lost when its own
+end passed first, which was the common case for short ticks, and pulses
+inside one gap kept the newest, not the strongest. Every pulse shorter
+than 100 ms was played for 100 ms at its full amplitude, so all short
+events felt the same and stronger than asked for.
+
+Now a pulse asked for during the gap is held and written when the gap
+ends; pulses held together merge by the strongest amplitude and the
+latest end; a stop asked for while a pulse is held ends it after it was
+played. XR_MIN_HAPTIC_DURATION is a 100 ms pulse at the amplitude asked
+for. A pulse shorter than the shortest one played is written at less
+drive: the controller drives 4 % + 46 % x byte / 256 of its PWM period
+above zero, and the byte is chosen so that drive squared times time
+matches the pulse asked for (drive x sqrt(duration / played)), keeping
+at least a quarter of the drive. The two hands take turns when both
+have a write due. The spacing, the stop (two writes of 0), the refresh
+and the register write are unchanged.
+
+The exit line adds each hand's requests, stops, merged, held and
+dropped pulses, and the amplitude and duration classes of the requests
+against the writes.
+---
+ src/xrt/drivers/quest2/q2_controller.c |  59 ++++++++---
+ src/xrt/drivers/quest2/q2_hap.c        | 132 +++++++++++++++++++++++--
+ src/xrt/drivers/quest2/q2_hap.h        |  72 +++++++++++++-
+ 3 files changed, 236 insertions(+), 27 deletions(-)
+
+diff --git a/src/xrt/drivers/quest2/q2_controller.c b/src/xrt/drivers/quest2/q2_controller.c
+index 447e341ca..1cf77a4ce 100644
+--- a/src/xrt/drivers/quest2/q2_controller.c
++++ b/src/xrt/drivers/quest2/q2_controller.c
+@@ -54,8 +54,9 @@
+  * Haptics: each controller has the OpenXR haptic output. With OQVR_CTRL_HAPTICS=1 (default off: nothing is
+  * written) a vibration goes to the controller as its haptic register write (q2_ctrl_haptic: amplitude 0..1 as
+  * 0..255). It is written again every second while it lasts. A stop is two writes of 0, 100 ms apart, when the
+- * duration is over or the application stops it. The shortest pulse is 5 ms, as in Monado's CV1 Touch driver.
+- * One sender thread keeps one write in flight. The plan and the meaning of each status are q2_hap.h's: the
++ * duration is over or the application stops it. No pulse is lost to the spacing between writes: one asked for
++ * meanwhile is held, pulses held together merge by the strongest, and a pulse shorter than the shortest one played
++ * is written weaker. One sender thread keeps one write in flight, the hands taking turns. The plan and the meaning of each status are q2_hap.h's: the
+  * kernel's drive cap drops the request and keeps haptics available, while its switch off or a failed write ends
+  * haptics for the run. With the switch off the output exists and does nothing.
+  *
+@@ -110,8 +111,6 @@ DEBUG_GET_ONCE_OPTION(q2_ctrl_grip, "OQVR_CTRL_GRIP", NULL)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2_ctrl_haptics, "OQVR_CTRL_HAPTICS", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2_ctrl_6dof_tilt_check, "OQVR_CTRL_6DOF_TILT_CHECK", true)
+ 
+-//! The shortest haptic pulse (Monado's CV1 Touch driver uses the same, rift_radio.c).
+-#define HAPTIC_MIN_NS 5000000LL
+ 
+ //! OQVR_CTRL_IMU_DUMP: at most this many rows (both hands; ~120 s at 500 Hz each, ~8 MB)
+ #define IMU_DUMP_MAX_ROWS 120000
+@@ -216,6 +215,7 @@ struct q2_ctrl_sys
+ 	pthread_mutex_t hap_lock;
+ 	pthread_cond_t hap_cond;
+ 	bool hap_said_off, hap_said_cap;
++	int hap_last; //!< the hand written last: the other one goes first when both have a write due
+ 	struct q2_hap_state hap[Q2_CTRL_HANDS]; //!< q2_hap.h, under hap_lock
+ };
+ 
+@@ -770,17 +770,15 @@ hap_thread(void *ptr)
+ 		if (sys->hap_stop && close_by == INT64_MAX) {
+ 			close_by = now + Q2_HAP_CLOSE_NS;
+ 		}
+-		int hand = -1, want = -1;
++		int ws[Q2_CTRL_HANDS];
+ 		int64_t wake = INT64_MAX;
+ 		bool pending = false;
+ 		for (int h = 0; h < Q2_CTRL_HANDS; h++) {
+ 			pending |= q2_hap_pending_stop(&sys->hap[h]);
+-			int w = q2_hap_next(&sys->hap[h], now, stopping, &wake);
+-			if (w >= 0 && hand < 0) {
+-				hand = h;
+-				want = w;
+-			}
++			ws[h] = q2_hap_next(&sys->hap[h], now, stopping, &wake);
+ 		}
++		int hand = q2_hap_pick(ws, Q2_CTRL_HANDS, sys->hap_last); // the hands take turns
++		int want = hand >= 0 ? ws[hand] : -1;
+ 		if (sys->hap_stop && (!pending || now >= close_by)) {
+ 			break; // every stop sent, or the controllers' own 2 s stop has passed
+ 		}
+@@ -809,6 +807,7 @@ hap_thread(void *ptr)
+ 		now = (int64_t)os_monotonic_get_ns();
+ 		struct q2_hap_state *hh = &sys->hap[hand];
+ 		enum q2_hap_outcome o = q2_hap_done(hh, want, st, now);
++		sys->hap_last = hand;
+ 		const char *why = NULL;
+ 		bool say_cap = false;
+ 		switch (o) {
+@@ -882,11 +881,10 @@ q2_controller_set_output(struct xrt_device *xdev, enum xrt_output_name name, con
+ 		return XRT_SUCCESS;
+ 	}
+ 	int64_t now = (int64_t)os_monotonic_get_ns();
+-	// XR_MIN_HAPTIC_DURATION (-1) and anything shorter: the shortest pulse; XR_INFINITE_DURATION: until stopped
+-	int64_t d = value->vibration.duration_ns < HAPTIC_MIN_NS ? HAPTIC_MIN_NS : value->vibration.duration_ns;
+-	int64_t end = d >= INT64_MAX - now ? INT64_MAX : now + d;
++	// XR_MIN_HAPTIC_DURATION (-1, or any duration <= 0): the plan's minimum pulse; XR_INFINITE_DURATION: until
++	// stopped; a short duration is kept, for the pulse's drive (q2_hap.h)
+ 	pthread_mutex_lock(&sys->hap_lock);
+-	q2_hap_request(&sys->hap[c->hand], amp, end, now);
++	q2_hap_request(&sys->hap[c->hand], amp, value->vibration.duration_ns, value->vibration.frequency, now);
+ 	pthread_cond_signal(&sys->hap_cond);
+ 	pthread_mutex_unlock(&sys->hap_lock);
+ 	return XRT_SUCCESS;
+@@ -901,6 +899,35 @@ sys_free(struct q2_ctrl_sys *sys)
+ 	free(sys);
+ }
+ 
++static void
++hap_bins(char *buf, size_t size, const uint64_t *v, int n)
++{
++	size_t at = 0;
++	for (int i = 0; i < n && at < size; i++) {
++		int k = snprintf(buf + at, size - at, "%s%llu", i ? " " : "", (unsigned long long)v[i]);
++		at += k > 0 ? (size_t)k : 0;
++	}
++}
++
++//! A hand's request statistics: what the application asked for against what was written.
++static void
++hap_say_stats(const char *hand, const struct q2_hap_stats *st)
++{
++	char ra[96], wa[96], rd[128], wd[128];
++	hap_bins(ra, sizeof(ra), st->req_amp, Q2_HAP_AMP_BINS);
++	hap_bins(wa, sizeof(wa), st->wr_amp, Q2_HAP_AMP_BINS);
++	hap_bins(rd, sizeof(rd), st->req_dur, Q2_HAP_DUR_BINS);
++	hap_bins(wd, sizeof(wd), st->wr_dur, Q2_HAP_DUR_BINS);
++	SAY("%s: haptic requests %llu (stops %llu, with a frequency %llu, < 100 ms after the last %llu), merged %llu, "
++	    "held %llu, dropped %llu\n",
++	    hand, (unsigned long long)st->requests, (unsigned long long)st->stops, (unsigned long long)st->freq_set,
++	    (unsigned long long)st->close, (unsigned long long)st->merged, (unsigned long long)st->held,
++	    (unsigned long long)st->dropped);
++	SAY("%s: haptic amplitude byte/32 requests [%s] writes [%s]; duration ms <5 <10 <20 <50 <100 <200 <500 <1000 "
++	    "longer min until-stopped requests [%s] writes held [%s]\n",
++	    hand, ra, wa, rd, wd);
++}
++
+ //! Stop and join the sender (the last device's destroy, before the link stops), with its counts in the log.
+ static void
+ hap_close(struct q2_ctrl_sys *sys)
+@@ -912,12 +939,14 @@ hap_close(struct q2_ctrl_sys *sys)
+ 		pthread_mutex_unlock(&sys->hap_lock);
+ 		pthread_join(sys->hap_thread, NULL);
+ 		for (int h = 0; h < Q2_CTRL_HANDS; h++) {
+-			const struct q2_hap_state *hh = &sys->hap[h];
++			struct q2_hap_state *hh = &sys->hap[h];
++			q2_hap_end(hh);
+ 			SAY("%s: haptic writes %llu (non-zero %llu), failed %llu, drive cap %llu, last status %lld, left at "
+ 			    "%d\n",
+ 			    h ? "right" : "left", (unsigned long long)hh->writes, (unsigned long long)hh->nonzero,
+ 			    (unsigned long long)hh->failed, (unsigned long long)hh->capped, (long long)hh->last_status,
+ 			    hh->sent);
++			hap_say_stats(h ? "right" : "left", &hh->st);
+ 		}
+ 		sys->hap_started = false;
+ 	}
+diff --git a/src/xrt/drivers/quest2/q2_hap.c b/src/xrt/drivers/quest2/q2_hap.c
+index 71c6d495d..bdfb1c2a2 100644
+--- a/src/xrt/drivers/quest2/q2_hap.c
++++ b/src/xrt/drivers/quest2/q2_hap.c
+@@ -9,6 +9,7 @@
+ #include "q2_hap.h"
+ 
+ #include <errno.h>
++#include <math.h>
+ #include <stdint.h>
+ #include <string.h>
+ 
+@@ -23,22 +24,125 @@ q2_hap_init(struct q2_hap_state *h)
+ 	h->sent = -1;
+ }
+ 
++static int
++dur_bin(int64_t dur_ns)
++{
++	static const int64_t edge_ms[] = {5, 10, 20, 50, 100, 200, 500, 1000};
++	if (dur_ns <= 0) {
++		return Q2_HAP_DUR_BINS - 2; // the minimum
++	}
++	if (dur_ns == INT64_MAX) {
++		return Q2_HAP_DUR_BINS - 1; // until stopped
++	}
++	for (int i = 0; i < 8; i++) {
++		if (dur_ns < edge_ms[i] * 1000000LL) {
++			return i;
++		}
++	}
++	return 8;
++}
++
++static int
++amp_byte(float amp)
++{
++	float a = amp > 1.0f ? 1.0f : amp;
++	int v = (int)(a * 255.0f + 0.5f);
++	return v < 1 ? 1 : v; // a non-zero request is never sent as "off"
++}
++
++int
++q2_hap_short_byte(int byte, int64_t dur_ns, int64_t played_ns)
++{
++	if (byte <= 0 || dur_ns >= played_ns || played_ns <= 0) {
++		return byte;
++	}
++	float share = dur_ns > 0 ? sqrtf((float)dur_ns / (float)played_ns) : 0.0f;
++	if (share < Q2_HAP_SHORT_MIN_SHARE) {
++		share = Q2_HAP_SHORT_MIN_SHARE;
++	}
++	float drive = (Q2_HAP_DRIVE_FLOOR + Q2_HAP_DRIVE_SPAN * (float)byte / 256.0f) * share;
++	int v = (int)((drive - Q2_HAP_DRIVE_FLOOR) * 256.0f / Q2_HAP_DRIVE_SPAN + 0.5f);
++	return v < 1 ? 1 : v > byte ? byte : v;
++}
++
++//! The byte of the pulse in @p h (amplitude and the duration asked for), off or not.
++static int
++pulse_byte(const struct q2_hap_state *h)
++{
++	return q2_hap_short_byte(amp_byte(h->amp), h->dur_ns, Q2_HAP_SHORTEST_NS);
++}
++
+ void
+-q2_hap_request(struct q2_hap_state *h, float amp, int64_t end_ns, int64_t now)
++q2_hap_request(struct q2_hap_state *h, float amp, int64_t dur_ns, float freq_hz, int64_t now)
+ {
+-	h->amp = amp > 0.0f ? amp : 0.0f; // the frequency is not used: the register takes an amplitude only
+-	h->end_ns = amp > 0.0f ? end_ns : now;
++	struct q2_hap_stats *s = &h->st;
++	if (s->requests + s->stops > 0 && now - s->last_req_ns < Q2_HAP_MIN_GAP_NS) {
++		s->close++;
++	}
++	s->last_req_ns = now;
++	if (!(amp > 0.0f)) {
++		s->stops++;
++		if (h->held) {
++			if (h->end_ns > now) {
++				h->end_ns = now; // the held pulse is still written, then stopped
++			}
++			return;
++		}
++		h->amp = 0.0f;
++		h->end_ns = now;
++		return;
++	}
++	s->requests++;
++	if (freq_hz > 0.0f) {
++		s->freq_set++; // the frequency is not used: the register takes an amplitude only
++	}
++	s->req_dur[dur_bin(dur_ns)]++;
++	s->req_amp[amp_byte(amp) / 32]++;
++	int64_t d = dur_ns <= 0 ? Q2_HAP_MIN_DURATION_NS : dur_ns;
++	int64_t end = d >= INT64_MAX - now ? INT64_MAX : now + d;
++	if (h->held && h->amp > 0.0f) {
++		// Not written yet: merge by the strongest amplitude and the latest end, never lose the stronger pulse.
++		s->merged++;
++		h->amp = amp > h->amp ? amp : h->amp;
++		h->end_ns = end > h->end_ns ? end : h->end_ns;
++		h->dur_ns = d > h->dur_ns ? d : h->dur_ns;
++		return;
++	}
++	h->amp = amp;
++	h->end_ns = end;
++	h->dur_ns = d;
++	// The controller already drives this byte (its last write, not stopped since): the pulse plays from now.
++	h->held = !(h->sent > 0 && pulse_byte(h) == h->sent);
+ }
+ 
+ int
+ q2_hap_want(const struct q2_hap_state *h, int64_t now)
+ {
+-	if (now >= h->end_ns || h->amp <= 0.0f) {
++	if (h->amp <= 0.0f || (!h->held && now >= h->end_ns)) {
+ 		return 0;
+ 	}
+-	float a = h->amp > 1.0f ? 1.0f : h->amp;
+-	int v = (int)(a * 255.0f + 0.5f);
+-	return v < 1 ? 1 : v; // a non-zero request is never sent as "off"
++	return pulse_byte(h);
++}
++
++int
++q2_hap_pick(const int *want, int n, int last)
++{
++	for (int i = 1; i <= n; i++) {
++		int k = ((last < 0 ? n - 1 : last) + i) % n;
++		if (want[k] >= 0) {
++			return k;
++		}
++	}
++	return -1;
++}
++
++void
++q2_hap_end(struct q2_hap_state *h)
++{
++	if (h->held && h->amp > 0.0f) {
++		h->st.dropped++;
++	}
++	h->held = false;
+ }
+ 
+ static void
+@@ -88,7 +192,7 @@ q2_hap_next(const struct q2_hap_state *h, int64_t now, bool stopping, int64_t *w
+ 	int64_t w_wake = INT64_MAX;
+ 	int w = next_byte(h, now, stopping, &w_wake);
+ 	if (w >= 0 && h->sent >= 0 && now < h->sent_ns + Q2_HAP_MIN_GAP_NS) {
+-		wake_at(wake, h->sent_ns + Q2_HAP_MIN_GAP_NS); // the plan is read again then (a newer request wins)
++		wake_at(wake, h->sent_ns + Q2_HAP_MIN_GAP_NS); // the plan is read again then (a held pulse is kept)
+ 		return -1;
+ 	}
+ 	wake_at(wake, w_wake);
+@@ -113,8 +217,19 @@ q2_hap_done(struct q2_hap_state *h, int byte, int64_t status, int64_t now)
+ 	}
+ 	h->writes++;
+ 	if (status == 0) {
++		if (h->sent > 0) {
++			h->st.wr_dur[dur_bin(now - h->sent_ns > 0 ? now - h->sent_ns : 1)]++;
++		}
+ 		if (byte != 0) {
+ 			h->nonzero++;
++			h->st.wr_amp[byte / 32]++;
++			if (h->held && h->amp > 0.0f && byte >= pulse_byte(h)) {
++				// The held pulse is out (a stronger one merged in while this write was on its way stays held).
++				h->held = false;
++				if (now >= h->end_ns) {
++					h->st.held++;
++				}
++			}
+ 			h->zeros_owed = 0; // a new vibration replaces a stop half sent
+ 		} else {
+ 			if (h->sent != 0 && h->zeros_owed == 0) {
+@@ -139,6 +254,7 @@ q2_hap_done(struct q2_hap_state *h, int byte, int64_t status, int64_t now)
+ 	if (status == -EDQUOT || status == -ENOSPC) {
+ 		// The drive cap (or no cap slot for this controller): drop the request, stop twice, stay available.
+ 		h->capped++;
++		q2_hap_end(h);
+ 		h->amp = 0.0f;
+ 		h->end_ns = now;
+ 		h->zeros_owed = 2;
+diff --git a/src/xrt/drivers/quest2/q2_hap.h b/src/xrt/drivers/quest2/q2_hap.h
+index 95922e5e9..ccc882edf 100644
+--- a/src/xrt/drivers/quest2/q2_hap.h
++++ b/src/xrt/drivers/quest2/q2_hap.h
+@@ -10,7 +10,14 @@
+  * - a vibration that lasts is written again every Q2_HAP_REFRESH_NS (one lost write still inside the 2 s);
+  * - every stop is two writes of 0, the second at least Q2_HAP_STOP_GAP_NS after the first;
+  * - no two writes to a hand closer than Q2_HAP_MIN_GAP_NS (the controller's one-deep mailbox): the shortest pulse
+- *   lasts that long and the latest request at the gap's end is the one written;
++ *   lasts that long;
++ * - no pulse is lost to that gap: a pulse asked for while the gap runs is held and written when it ends, even if
++ *   its own end has passed by then (it is then played for one gap). Pulses held together merge by the strongest
++ *   amplitude and the latest end, not the newest; a stop asked for while a pulse is held ends it after it played.
++ *   A request after the held pulse was written replaces it (an application's new amplitude for a running
++ *   vibration);
++ * - a pulse shorter than the shortest one the plan plays (Q2_HAP_SHORTEST_NS) is written weaker, so that its drive
++ *   energy (drive squared times time) matches what was asked for (q2_hap_short_byte);
+  * - the kernel's drive cap refuses a non-zero write with -EDQUOT (-ENOSPC: no slot for another controller): the
+  *   request is dropped, the two 0 are sent (a 0 is never refused), haptics stay available for the next request.
+  *   With -EDQUOT the kernel queued its own 0 with this hand's sequence id: one status with that id is drained before
+@@ -18,7 +25,8 @@
+  * - -EBUSY (the kernel's one command slot) and the MCU's relay queue full are retried shortly; the link not up (or
+  *   the controller's id not known yet) is retried later; -EPERM (the kernel's switch off) ends haptics for the run;
+  *   any other failure too, after one last 0.
+- * The writes themselves are only ever the one register (q2_ctrl_build_haptic).
++ * The writes themselves are only ever the one register (q2_ctrl_build_haptic). Each hand counts what it was asked
++ * for and what it wrote (struct q2_hap_stats) for the exit line.
+  *
+  * @ingroup drv_quest2
+  */
+@@ -44,6 +52,19 @@ extern "C" {
+  * controller commands in between.
+  */
+ #define Q2_HAP_MIN_GAP_NS 100000000LL
++//! The shortest pulse the plan plays: a pulse asked for shorter than this lasts this long, at less drive.
++#define Q2_HAP_SHORTEST_NS Q2_HAP_MIN_GAP_NS
++//! XR_MIN_HAPTIC_DURATION (and any duration <= 0): a pulse this long, at the amplitude asked for.
++#define Q2_HAP_MIN_DURATION_NS 100000000LL
++/*!
++ * The controller's drive for an amplitude byte b (1..255) is a PWM duty of 54 % + 46 % x b / 256 into its LRA
++ * driver, where 50 % is no drive: so the drive above zero is Q2_HAP_DRIVE_FLOOR + Q2_HAP_DRIVE_SPAN x b / 256 (in
++ * percent of the PWM period). A short pulse's byte is chosen on this scale (q2_hap_short_byte).
++ */
++#define Q2_HAP_DRIVE_FLOOR 4.0f
++#define Q2_HAP_DRIVE_SPAN 46.0f
++//! A short pulse keeps at least this share of its drive (so a 1 ms tick is still felt, not rounded to byte 1).
++#define Q2_HAP_SHORT_MIN_SHARE 0.25f
+ //! Retry after -EBUSY (the kernel's command slot busy).
+ #define Q2_HAP_BUSY_NS 5000000LL
+ //! Retry after the MCU's relay queue was full (status -12).
+@@ -56,11 +77,34 @@ extern "C" {
+ //! 2400 ms bounds its reply).
+ #define Q2_HAP_DRAIN_MS 2500
+ 
++//! Duration classes of the statistics: < 5, 10, 20, 50, 100, 200, 500, 1000 ms, longer, minimum, infinite.
++#define Q2_HAP_DUR_BINS 11
++//! Amplitude classes: the byte / 32.
++#define Q2_HAP_AMP_BINS 8
++
++//! What a hand was asked for and what it wrote (for the exit line).
++struct q2_hap_stats
++{
++	uint64_t requests;  //!< non-zero requests
++	uint64_t stops;     //!< requests of 0
++	uint64_t freq_set;  //!< non-zero requests with a frequency (not used: the register takes an amplitude only)
++	uint64_t close;     //!< requests less than Q2_HAP_MIN_GAP_NS after the one before
++	uint64_t merged;    //!< requests merged into a pulse still held
++	uint64_t held;      //!< pulses written after their own end had passed (played for one gap)
++	uint64_t dropped;   //!< pulses never written (drive cap, haptics ended, closed while held)
++	uint64_t req_amp[Q2_HAP_AMP_BINS], wr_amp[Q2_HAP_AMP_BINS];
++	uint64_t req_dur[Q2_HAP_DUR_BINS]; //!< the durations asked for
++	uint64_t wr_dur[Q2_HAP_DUR_BINS];  //!< how long each non-zero write held (until the hand's next write)
++	int64_t last_req_ns;
++};
++
+ //! One hand's haptics.
+ struct q2_hap_state
+ {
+ 	float amp;      //!< what the application asked for (0 = off)
+ 	int64_t end_ns; //!< until when (INT64_MAX: until stopped)
++	int64_t dur_ns; //!< the duration asked for (INT64_MAX: until stopped), for a short pulse's drive
++	bool held;      //!< a pulse asked for and not written yet: it is written whatever its end
+ 	int sent;       //!< the amplitude byte last acknowledged, -1 = nothing yet
+ 	int64_t sent_ns;
+ 	int zeros_owed;      //!< writes of 0 still to send for the current stop (0..2)
+@@ -69,6 +113,7 @@ struct q2_hap_state
+ 	bool drain;          //!< one stale status (the kernel's own stop after -EDQUOT) to drain first
+ 	uint64_t writes, nonzero, failed, capped;
+ 	int64_t last_status;
++	struct q2_hap_stats st;
+ };
+ 
+ //! What a write's status means for the sender.
+@@ -85,14 +130,33 @@ enum q2_hap_outcome
+ void
+ q2_hap_init(struct q2_hap_state *h);
+ 
+-//! A new request (amplitude 0..1, 0 = stop) lasting until @p end_ns.
++/*!
++ * A new request at @p now: amplitude 0..1 (0 = stop), lasting @p dur_ns (<= 0: XR_MIN_HAPTIC_DURATION, a pulse of
++ * Q2_HAP_MIN_DURATION_NS; INT64_MAX: until stopped); @p freq_hz only counted.
++ */
+ void
+-q2_hap_request(struct q2_hap_state *h, float amp, int64_t end_ns, int64_t now);
++q2_hap_request(struct q2_hap_state *h, float amp, int64_t dur_ns, float freq_hz, int64_t now);
+ 
+ //! The amplitude byte the request wants at @p now (0 when over or off; a non-zero request is never 0).
+ int
+ q2_hap_want(const struct q2_hap_state *h, int64_t now);
+ 
++/*!
++ * The byte for a pulse of amplitude byte @p byte asked to last @p dur_ns but played for @p played_ns (longer): its
++ * drive (q2_hap.h's Q2_HAP_DRIVE_*) times sqrt(dur / played), at least Q2_HAP_SHORT_MIN_SHARE of it; never 0,
++ * never above @p byte.
++ */
++int
++q2_hap_short_byte(int byte, int64_t dur_ns, int64_t played_ns);
++
++//! Which hand to serve now: the first that has a byte (@p want[h] >= 0) after @p last, round the @p n hands; -1: none.
++int
++q2_hap_pick(const int *want, int n, int last);
++
++//! Account for a pulse still held when the sender ends (closed, or haptics off): it was never written.
++void
++q2_hap_end(struct q2_hap_state *h);
++
+ /*!
+  * The byte to write now (0..255), or -1 for nothing now; *wake (never later than it was) gets the next time this hand
+  * needs a look. @p stopping: only stops are sent.
+-- 
+2.53.0
+
