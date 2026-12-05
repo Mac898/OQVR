@@ -1,0 +1,1158 @@
+From 2ea3577742bb0c13a7ec1cd65d7e49b8c7ed8c02 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sun, 6 Dec 2026 00:34:08 +1100
+Subject: [PATCH 26/26] d/quest2: follow fast swings, guard large realigns,
+ recheck held hands
+
+The gates, the resume, the relock run and the tracker's prior take the
+accelerometer's prediction while it carries the hand instead of the
+straight-line fit, which lags a 3-4 m/s swing by more than the 10 cm
+gate. A new alignment over 45 deg needs a longer run of solid poses
+(confirmed, mirror test clear, and a new flip test: the pose refitted
+from its 180 deg flips must fit clearly worse), longer still for a
+turn about the vertical; an unchecked tilt fix over 45 deg needs eight
+LED sets. A held hand gets the mirror test every 300 ms and a refuted
+track is dropped. One log line per new alignment, tilt fix and loss;
+the window lines close on time with no tracker pose.
+---
+ src/xrt/drivers/quest2/q2_controller.c  | 120 +++++++++-
+ src/xrt/drivers/quest2/q2_cstl.c        |  41 +++-
+ src/xrt/drivers/quest2/q2_cstl_check.c  | 100 +++++++-
+ src/xrt/drivers/quest2/q2_cstl_check.h  |  30 ++-
+ src/xrt/drivers/quest2/q2_ctrl_fusion.c | 295 +++++++++++++++++++++---
+ src/xrt/drivers/quest2/q2_ctrl_fusion.h |  81 ++++++-
+ 6 files changed, 614 insertions(+), 53 deletions(-)
+
+diff --git a/src/xrt/drivers/quest2/q2_controller.c b/src/xrt/drivers/quest2/q2_controller.c
+index 447e341ca..0e5a9c5dc 100644
+--- a/src/xrt/drivers/quest2/q2_controller.c
++++ b/src/xrt/drivers/quest2/q2_controller.c
+@@ -43,8 +43,12 @@
+  *  - Every turn of the 3DoF orientation at once (that fix, or a still tilt error taken out at once) turns the
+  *    fusion's history with it (q2_ctrl_fusion_rot_jump).
+  * Without optical poses the position is an estimate in front of and below the head, flagged valid but not
+- * tracked. A line per window and hand ("6dof shown") gives what was shown, the losses and regains, the poses'
+- * latency and age, and the accelerometer's figures.
++ * tracked. Two lines per 10 s window and hand ("6dof N s": the poses' outcomes, the 3DoF figures, where the gates'
++ * predictions came from, large realigns, mirror drops; "6dof shown": what was shown, the losses and regains, the
++ * poses' latency and age, the accelerometer's figures) close on a tracker pose or, with none (an idle hand), on a
++ * pose query half a second late. Events get a line each: a new alignment ("new alignment": its angle, the run, held
++ * or not), a tilt fix, and a loss ("lost": elevation, distance, speed, turn rate, the poses' results since the
++ * newest taken one; at most LOSS_LINES_PER_S per second and hand, the rest counted).
+  *
+  * Enabled by OQVR_CTRL_ENABLE=1 (the builder asks q2_controllers_create). OQVR_CTRL_START=gravity|identity (default
+  * gravity; identity: start level and recentre after 1 s whatever the pose).
+@@ -187,8 +191,20 @@ struct q2_controller
+ 	//! The accelerometer filter's counts at the window's start (lock).
+ 	uint64_t win_ip_fixes0, win_ip_resets0, win_ip_older0;
+ 	double win_ip_innov0;
++	//! The event lines (lock): loss lines in the current second and those left out of it.
++	int64_t loss_said_ns;
++	uint32_t loss_said_n, loss_unsaid;
++	//! The fusion's counts at the window's start (lock): gate predictions by source, large realigns, waits, mirror
++	//! drops, capped tilt fixes.
++	uint64_t win_pred_imu0, win_pred_fit0, win_large0, win_large_waits0, win_mirror_drops0, win_tilt_capped0;
+ };
+ 
++//! Loss lines per hand and second at most (the rest counted in the next one).
++#define LOSS_LINES_PER_S 4
++//! A window not closed by a tracker pose is closed by a pose query this long after its start.
++#define WINDOW_NS 10000000000LL
++#define WINDOW_LATE_NS 500000000LL
++
+ struct q2_ctrl_sys
+ {
+ 	struct q2_ctrl link;
+@@ -329,7 +345,7 @@ window_count(struct q2_controller *c, int64_t ts_ns, enum q2_ctrl_fusion_result
+ 		}
+ 		c->win_tilt_max = t > c->win_tilt_max ? t : c->win_tilt_max;
+ 	}
+-	if (ts_ns - c->win_start_ns < 10000000000LL) {
++	if (ts_ns - c->win_start_ns < WINDOW_NS) {
+ 		return false;
+ 	}
+ 	float med = 0.0f;
+@@ -351,7 +367,9 @@ window_count(struct q2_controller *c, int64_t ts_ns, enum q2_ctrl_fusion_result
+ 	         "still: %u samples, tilt error mean %.1f max %.1f deg, gravity correction left %.1f deg (largest %.1f); "
+ 	         "IMU steps over 20 ms %u (largest %.1f ms), fastest turn %.0f deg/s, gyro bias %.2f deg/s; tilt put right at "
+ 	         "once %llu (largest %.0f deg); tilt %s, checked by stillness %llu, by an optical pose %llu, unchecked "
+-	         "after a gap %llu, put right from the optical poses %llu (largest %.0f deg)\n",
++	         "after a gap %llu, put right from the optical poses %llu (largest %.0f deg); gate predictions from the "
++	         "accelerometer %llu, from the fit %llu; large new alignments %llu (runs held to the larger bar %llu); held "
++	         "tracks dropped by the mirror test %llu; tilt fixes over %.0f deg waiting for the longer run %llu\n",
+ 	         c->hand ? "right" : "left", (double)(ts_ns - c->win_start_ns) / 1e9, total, c->win_n[Q2_CTRL_FUSION_TAKEN],
+ 	         c->win_n[Q2_CTRL_FUSION_PENDING], c->win_n[Q2_CTRL_FUSION_DROPPED], c->win_n[Q2_CTRL_FUSION_GRAVITY],
+ 	         med, c->win_tilt_max, c->win_n[Q2_CTRL_FUSION_REFUSED], c->win_n[Q2_CTRL_FUSION_NO_IMU], sn, smean, smax,
+@@ -359,7 +377,19 @@ window_count(struct q2_controller *c, int64_t ts_ns, enum q2_ctrl_fusion_result
+ 	         (unsigned long long)c->orient.tilt_snaps, (double)c->orient.tilt_snap_max_deg,
+ 	         c->orient.tilt_ok ? "checked" : "unchecked", (unsigned long long)c->orient.tilt_ok_still,
+ 	         (unsigned long long)c->orient.tilt_ok_optical, (unsigned long long)c->orient.tilt_lost_gap,
+-	         (unsigned long long)c->orient.tilt_optical_fixes, (double)c->orient.tilt_optical_max_deg);
++	         (unsigned long long)c->orient.tilt_optical_fixes, (double)c->orient.tilt_optical_max_deg,
++	         (unsigned long long)(c->fusion.pred_imu - c->win_pred_imu0),
++	         (unsigned long long)(c->fusion.pred_fit - c->win_pred_fit0),
++	         (unsigned long long)(c->fusion.large_realigns - c->win_large0),
++	         (unsigned long long)(c->fusion.large_waits - c->win_large_waits0),
++	         (unsigned long long)(c->fusion.mirror_drops - c->win_mirror_drops0), (double)Q2_CTRL_FUSION_TILT_CAP_DEG,
++	         (unsigned long long)(c->fusion.tilt_capped - c->win_tilt_capped0));
++	c->win_pred_imu0 = c->fusion.pred_imu;
++	c->win_pred_fit0 = c->fusion.pred_fit;
++	c->win_large0 = c->fusion.large_realigns;
++	c->win_large_waits0 = c->fusion.large_waits;
++	c->win_mirror_drops0 = c->fusion.mirror_drops;
++	c->win_tilt_capped0 = c->fusion.tilt_capped;
+ 	memset(c->win_n, 0, sizeof(c->win_n));
+ 	c->win_tilt_n = 0;
+ 	c->win_tilt_max = 0.0f;
+@@ -444,6 +474,8 @@ cstl_sample(void *user, int hand, const struct q2_cstl_sample *s)
+ 	                                             : Q2_CTRL_FUSION_REJECTED,
+ 	    .ambiguous = (s->reasons & Q2_CSTL_R_AMBIGUOUS) != 0,
+ 	    .weak = s->verdict == Q2_CSTL_SINGLE && s->matched <= 4,
++	    .flip_clear = (s->reasons & Q2_CSTL_R_FLIP_CLEAR) != 0,
++	    .refutes_held = (s->reasons & Q2_CSTL_R_HELD) != 0 && (s->reasons & Q2_CSTL_R_MIRROR) != 0,
+ 	};
+ 	int64_t now = (int64_t)os_monotonic_get_ns();
+ 	os_mutex_lock(&c->lock);
+@@ -467,10 +499,13 @@ cstl_sample(void *user, int hand, const struct q2_cstl_sample *s)
+ 			if (q2_ctrl_orient_take_jump(&c->orient, &jq)) {
+ 				q2_ctrl_fusion_rot_jump(&c->fusion, &jq);
+ 			}
+-			fixed = c->tilt_fix_said < 8;
+-			c->tilt_fix_said += fixed;
++			fixed = true; // every fix is one line
++			c->tilt_fix_said++;
+ 		}
+ 	}
++	// a new alignment: one line (what it turned, from how many poses, held or not, where)
++	struct q2_ctrl_fusion_realign_event rev = c->fusion.realign_ev;
++	c->fusion.realign_ev.due = false;
+ 	const struct q2_ctrl_fusion *f = &c->fusion;
+ 	uint64_t n = f->accepted;
+ 	bool taken = r == Q2_CTRL_FUSION_TAKEN;
+@@ -494,9 +529,17 @@ cstl_sample(void *user, int hand, const struct q2_cstl_sample *s)
+ 	if (fixed) {
+ 		SAY("%s: tilt put right from the optical poses: %.1f deg (confirmed poses of %d LED sets agreed; the "
+ 		    "3DoF tilt was %s)\n",
+-		    hand ? "right" : "left", (double)fix_deg, Q2_CTRL_FUSION_TILT_POSES,
++		    hand ? "right" : "left", (double)fix_deg,
++		    fix_deg > Q2_CTRL_FUSION_TILT_CAP_DEG ? Q2_CTRL_FUSION_TILT_POSES_LARGE : Q2_CTRL_FUSION_TILT_POSES,
+ 		    drift ? "checked but had drifted, no pose held" : "unchecked");
+ 	}
++	if (rev.due) {
++		SAY("%s: new alignment: turned %.0f deg%s%s, %s; run of %u poses over %.0f ms (confirmed %u, solid %u), at "
++		    "%.2f %.2f %.2f\n",
++		    hand ? "right" : "left", (double)rev.angle_deg, rev.large ? " (large)" : "",
++		    rev.yaw_flip ? " (about the vertical: a flip)" : "", rev.held ? "a pose was held" : "no pose held",
++		    rev.poses, (double)rev.span_ms, rev.confirmed, rev.solid, rev.pos.x, rev.pos.y, rev.pos.z);
++	}
+ 	if (say) {
+ 		SAY("%s: optical pose %llu: %u of %u LEDs, %.2f px, camera %d (%d confirming), at %.3f %.3f %.3f; level "
+ 		    "with the IMU within %.1f deg; dropped by the camera checks %llu, not level %llu, off the track %llu, "
+@@ -994,6 +1037,45 @@ count_loss_elevation(struct q2_controller *c, const struct xrt_pose *head)
+ 	c->win_loss_elev[elev < -30.0f ? 0 : elev < 0.0f ? 1 : elev < 30.0f ? 2 : 3]++;
+ }
+ 
++/*!
++ * The fusion's newest loss as one line (c->lock held; false when none is due or the second's lines are used up):
++ * the hand's elevation from the eyes and distance, its speed and turn rate, and why (the poses' results since the
++ * newest taken one).
++ */
++static bool
++loss_event_line(struct q2_controller *c, const struct xrt_pose *head, const struct xrt_vec3 *gyro, char *line, size_t len)
++{
++	struct q2_ctrl_fusion_loss_event *ev = &c->fusion.loss_ev;
++	if (!ev->due) {
++		return false;
++	}
++	ev->due = false;
++	if (ev->ts_ns - c->loss_said_ns >= 1000000000LL) {
++		c->loss_said_ns = ev->ts_ns;
++		c->loss_said_n = 0;
++	}
++	if (c->loss_said_n >= LOSS_LINES_PER_S) {
++		c->loss_unsaid++;
++		return false;
++	}
++	c->loss_said_n++;
++	float dx = ev->pos.x - head->position.x, dy = ev->pos.y - head->position.y, dz = ev->pos.z - head->position.z;
++	float hd = sqrtf(dx * dx + dz * dz);
++	float elev = atan2f(dy, hd) * (180.0f / (float)M_PI), dist = sqrtf(hd * hd + dy * dy);
++	float rate = sqrtf(gyro->x * gyro->x + gyro->y * gyro->y + gyro->z * gyro->z) * (180.0f / (float)M_PI);
++	const uint32_t *n = ev->since;
++	snprintf(line, len,
++	         "%s: lost: elevation %+.0f deg, %.2f m from the eyes, speed %.1f m/s, turn %.0f deg/s; since the newest "
++	         "taken pose: off the track %u, not level %u, refused by the camera checks %u, waiting for a run %u, no "
++	         "IMU near %u%s; loss lines left out before %u\n",
++	         c->hand ? "right" : "left", (double)elev, (double)dist, (double)ev->speed_m_s, (double)rate,
++	         n[Q2_CTRL_FUSION_REFUSED], n[Q2_CTRL_FUSION_GRAVITY], n[Q2_CTRL_FUSION_DROPPED],
++	         n[Q2_CTRL_FUSION_PENDING], n[Q2_CTRL_FUSION_NO_IMU],
++	         ev->mirror_drop ? "; the held track was dropped by the mirror test" : "", c->loss_unsaid);
++	c->loss_unsaid = 0;
++	return true;
++}
++
+ /*!
+  * No positional tracking: a hand's place in front of and below the head, in the head's yaw frame (the palm, so the
+  * grip's origin; the aim follows from it), with the controller's orientation @p o.
+@@ -1056,7 +1138,29 @@ q2_controller_get_tracked_pose(struct xrt_device *xdev,
+ 			count_loss_elevation(c, &head);
+ 		}
+ 	}
++	char loss_line[400], wline[1024], sline[1280];
++	bool say_loss = c->cstl_joined && loss_event_line(c, &head, &gyro, loss_line, sizeof(loss_line));
++	// the window closes on time even with no tracker pose (an idle hand, controllers off), so its lines print
++	bool wsay = false;
++	if (c->cstl_joined) {
++		int64_t mono = (int64_t)os_monotonic_get_ns();
++		if (c->win_start_ns == 0) {
++			c->win_start_ns = mono;
++		} else if (mono - c->win_start_ns >= WINDOW_NS + WINDOW_LATE_NS) {
++			wsay = window_count(c, mono, (enum q2_ctrl_fusion_result)-1, wline, sizeof(wline));
++			if (wsay) {
++				show_line(c, sline, sizeof(sline));
++			}
++		}
++	}
+ 	os_mutex_unlock(&c->lock);
++	if (say_loss) {
++		SAY("%s", loss_line);
++	}
++	if (wsay) {
++		SAY("%s", wline);
++		SAY("%s", sline);
++	}
+ 	if (aligned) {
+ 		o = fused.orientation;
+ 	}
+diff --git a/src/xrt/drivers/quest2/q2_cstl.c b/src/xrt/drivers/quest2/q2_cstl.c
+index 0d7d0d3d5..a2ab9c276 100644
+--- a/src/xrt/drivers/quest2/q2_cstl.c
++++ b/src/xrt/drivers/quest2/q2_cstl.c
+@@ -125,8 +125,13 @@ struct q2_cstl_dev
+ 	bool have_model, have_map;
+ 	struct q2_cstl_check_model model;
+ 	int8_t map[Q2_CSTL_CHECK_MAX_LEDS];
++	//! The newest LED set whose pose of this hand had the mirror test (under cb_lock): a held track gets one every
++	//! HELD_MIRROR_NS even while its poses follow the prediction.
++	int64_t mirror_ns;
+ };
+ 
++#define HELD_MIRROR_NS 300000000LL
++
+ /*!
+  * One LED set on its way to the tracker: each camera's blobs (as the tracker gets them and as the checks read
+  * them) and the blobs a hand's used pose holds. The set goes to the tracker once every camera's blobs are in (or
+@@ -249,6 +254,7 @@ static struct
+ 	pthread_mutex_t hist_lock; //!< hist (taken alone, or after lock; never while holding cb_lock)
+ 	struct q2_cstl_hist hist[HIST_SETS];
+ 	uint64_t confirmed[2], single[2], refuted[2], mirror[2], claimed[2], vetoed[2]; // under cb_lock
++	uint64_t held_mirror[2], held_refuted[2]; //!< held tracks' periodic mirror tests, and those that refuted (cb_lock)
+ 	uint64_t sets_incomplete;                                                        // under hist_lock
+ 
+ 	// the camera lines: per camera over the window; the stages' timing; the joint search in the window
+@@ -543,7 +549,8 @@ seed_hand_on(int h, int64_t ts, const struct xrt_pose *world, const struct cstl_
+ 	    .reproj_px = c->rms_px,
+ 	    .camera = -1,
+ 	    .verdict = confirmed ? Q2_CSTL_CONFIRMED : Q2_CSTL_SINGLE,
+-	    .reasons = Q2_CSTL_R_JOINT | (ambiguous ? Q2_CSTL_R_AMBIGUOUS : 0u),
++	    // two cameras at once seldom allow a flipped solution: as clear as a passed flip test
++	    .reasons = Q2_CSTL_R_JOINT | (ambiguous ? Q2_CSTL_R_AMBIGUOUS : 0u) | (confirmed ? Q2_CSTL_R_FLIP_CLEAR : 0u),
+ 	    .cams_confirmed = (int)c->cams_seen,
+ 	    .cams_refuted = (int)c->cams_refuting,
+ 	    .mirror_ratio = NAN,
+@@ -977,7 +984,7 @@ dev_sample(struct t_constellation_tracker_device *dev, struct t_constellation_tr
+ 	bool have_head = true, have_op = false, have_own = false;
+ 	struct q2_cstl_check_model own_model, other_model;
+ 	int8_t map[Q2_CSTL_CHECK_MAX_LEDS];
+-	bool have_other = false;
++	bool have_other = false, force_mirror = false;
+ 	if (g.head_fn != NULL) {
+ 		have_head = g.head_fn(g.head_user, out.ts_ns, &head);
+ 	}
+@@ -997,6 +1004,8 @@ dev_sample(struct t_constellation_tracker_device *dev, struct t_constellation_tr
+ 			other_model = od->model;
+ 			memcpy(map, d->map, sizeof(map));
+ 		}
++		// a held track: the mirror test anyway once every HELD_MIRROR_NS (a hand swap or a flip that got in)
++		force_mirror = have_own && have_other && out.ts_ns - d->mirror_ns >= HELD_MIRROR_NS;
+ 	}
+ 	int ncams = g.count;
+ 	pthread_mutex_unlock(&g.cb_lock);
+@@ -1028,9 +1037,20 @@ dev_sample(struct t_constellation_tracker_device *dev, struct t_constellation_tr
+ 				bp[c] = &cs->blobs[c];
+ 			}
+ 			struct q2_cstl_evidence *ev = &cs->ev;
+-			q2_cstl_check_pose(&g.check, g.ccams, bp, ncams, out.camera, &head, &own_model,
+-			                   have_other ? &other_model : NULL, have_other ? map : NULL, &s->world_pose,
+-			                   have_own ? &own_prior : NULL, ev);
++			q2_cstl_check_pose_ex(&g.check, g.ccams, bp, ncams, out.camera, &head, &own_model,
++			                      have_other ? &other_model : NULL, have_other ? map : NULL, &s->world_pose,
++			                      have_own ? &own_prior : NULL, force_mirror, ev);
++			if (ev->mirror_tested) {
++				pthread_mutex_lock(&g.cb_lock);
++				if (out.ts_ns > d->mirror_ns) {
++					d->mirror_ns = out.ts_ns;
++				}
++				if (ev->reasons & Q2_CSTL_R_HELD) {
++					g.held_mirror[hand]++;
++					g.held_refuted[hand] += (ev->reasons & Q2_CSTL_R_MIRROR) != 0;
++				}
++				pthread_mutex_unlock(&g.cb_lock);
++			}
+ 			// the other hand: blobs it holds in this set, or that its predicted pose explains
+ 			if (ev->verdict != Q2_CSTL_REJECT && ev->pair_count > 0) {
+ 				uint32_t held = 0, own_n = 0, in_fp = 0;
+@@ -1494,6 +1514,8 @@ q2_cstl_start(struct xrt_frame_context *xfctx,
+ 	memset(g.single, 0, sizeof(g.single));
+ 	memset(g.refuted, 0, sizeof(g.refuted));
+ 	memset(g.mirror, 0, sizeof(g.mirror));
++	memset(g.held_mirror, 0, sizeof(g.held_mirror));
++	memset(g.held_refuted, 0, sizeof(g.held_refuted));
+ 	memset(g.claimed, 0, sizeof(g.claimed));
+ 	memset(g.vetoed, 0, sizeof(g.vetoed));
+ 	memset(g.cw, 0, sizeof(g.cw));
+@@ -1856,10 +1878,11 @@ q2_cstl_take_set(const struct q2_cam_set *set)
+ 		pthread_mutex_lock(&g.cb_lock);
+ 		uint64_t s0 = g.samples[0], s1 = g.samples[1];
+ 		uint64_t few[2] = {g.dropped_few[0], g.dropped_few[1]}, px[2] = {g.dropped_px[0], g.dropped_px[1]};
+-		uint64_t ck[2][6];
++		uint64_t ck[2][8];
+ 		for (int h = 0; h < 2; h++) {
+ 			ck[h][0] = g.confirmed[h], ck[h][1] = g.single[h], ck[h][2] = g.refuted[h];
+ 			ck[h][3] = g.mirror[h], ck[h][4] = g.claimed[h], ck[h][5] = g.vetoed[h];
++			ck[h][6] = g.held_mirror[h], ck[h][7] = g.held_refuted[h];
+ 		}
+ 		pthread_mutex_unlock(&g.cb_lock);
+ 		uint64_t dobs = obs - g.status_obs, dblobs = blobs - g.status_blobs;
+@@ -1870,14 +1893,15 @@ q2_cstl_take_set(const struct q2_cam_set *set)
+ 		         ": under %u LEDs %" PRIu64 "/%" PRIu64 ", over %.1f px %" PRIu64 "/%" PRIu64
+ 		         "); checks since the start L/R: confirmed %" PRIu64 "/%" PRIu64 " single %" PRIu64 "/%" PRIu64
+ 		         " refuted %" PRIu64 "/%" PRIu64 " mirror %" PRIu64 "/%" PRIu64 " claimed %" PRIu64 "/%" PRIu64
+-		         " ruled out by the fusion %" PRIu64 "/%" PRIu64,
++		         " ruled out by the fusion %" PRIu64 "/%" PRIu64 ", held tracks mirror-tested %" PRIu64 "/%" PRIu64
++		         " (refuted %" PRIu64 "/%" PRIu64 ")",
+ 		         (double)(set->ts_ns - g.status_last_ns) / 1e9, g.slots.led_sets - g.status_led_sets,
+ 		         g.slots.parity, dobs, dobs ? (double)dblobs / (double)dobs : 0.0, s0 - g.status_samples[0],
+ 		         s1 - g.status_samples[1], few[0] - g.status_few[0] + px[0] - g.status_px[0],
+ 		         few[1] - g.status_few[1] + px[1] - g.status_px[1], g.min_matched, few[0] - g.status_few[0],
+ 		         few[1] - g.status_few[1], (double)g.max_reproj_px, px[0] - g.status_px[0], px[1] - g.status_px[1],
+ 		         ck[0][0], ck[1][0], ck[0][1], ck[1][1], ck[0][2], ck[1][2], ck[0][3], ck[1][3], ck[0][4], ck[1][4],
+-		         ck[0][5], ck[1][5]);
++		         ck[0][5], ck[1][5], ck[0][6], ck[1][6], ck[0][7], ck[1][7]);
+ 		g.status_last_ns = set->ts_ns;
+ 		g.status_led_sets = g.slots.led_sets;
+ 		g.status_obs = obs;
+@@ -1950,6 +1974,7 @@ q2_cstl_add_controller(
+ 		}
+ 	}
+ 	d->seed_valid = false;
++	d->mirror_ns = 0;
+ 	// the mirror maps both ways once both hands are known (LEDs within 5 mm of the other's mirror image)
+ 	struct q2_cstl_dev *od = &g.devs[!hand];
+ 	uint32_t mapped = 0;
+diff --git a/src/xrt/drivers/quest2/q2_cstl_check.c b/src/xrt/drivers/quest2/q2_cstl_check.c
+index 4cd2c70c1..40bfdffa1 100644
+--- a/src/xrt/drivers/quest2/q2_cstl_check.c
++++ b/src/xrt/drivers/quest2/q2_cstl_check.c
+@@ -685,6 +685,50 @@ rms_dof(double sse, uint32_t n)
+ 	return sqrt(sse / (dof > 1 ? dof : 1));
+ }
+ 
++#define FLIP_STARTS 3
++#define FLIP_SAME_DEG 30.0 //!< a flip's fit that falls back within this of the pose is the pose itself
++
++/*!
++ * Start @p k of the flip test: @p cur turned 180 deg about an axis through its origin (world frame): 0 the world's
++ * up, 1 the line of sight from camera @p c's centre, 2 the level line across it.
++ */
++static void
++flip_start(const struct dpose *head, const struct q2_cstl_check_cam *c, const struct dpose *cur, int k, struct dpose *out)
++{
++	double cc[3], los[3], up[3] = {0, 1, 0}, ax[3];
++	cam_centre_world(head, c, cc);
++	for (int i = 0; i < 3; i++) {
++		los[i] = cur->t[i] - cc[i];
++	}
++	double n = dist3(los, (double[3]){0, 0, 0});
++	for (int i = 0; i < 3; i++) {
++		los[i] = n > 1e-9 ? los[i] / n : (i == 2 ? 1.0 : 0.0);
++	}
++	if (k == 0) {
++		memcpy(ax, up, sizeof(ax));
++	} else if (k == 1) {
++		memcpy(ax, los, sizeof(ax));
++	} else {
++		ax[0] = up[1] * los[2] - up[2] * los[1];
++		ax[1] = up[2] * los[0] - up[0] * los[2];
++		ax[2] = up[0] * los[1] - up[1] * los[0];
++		double m = dist3(ax, (double[3]){0, 0, 0});
++		if (m < 1e-6) {
++			ax[0] = 1, ax[1] = 0, ax[2] = 0; // looking straight up or down: any level line
++		} else {
++			ax[0] /= m, ax[1] /= m, ax[2] /= m;
++		}
++	}
++	double f[9]; // 180 deg about ax: 2 a a^T - I
++	for (int i = 0; i < 3; i++) {
++		for (int j = 0; j < 3; j++) {
++			f[i * 3 + j] = 2 * ax[i] * ax[j] - (i == j);
++		}
++	}
++	*out = *cur;
++	mat_mul(f, cur->r, out->r);
++}
++
+ void
+ q2_cstl_check_pose(const struct q2_cstl_check_params *p,
+                    const struct q2_cstl_check_cam *cams,
+@@ -698,10 +742,29 @@ q2_cstl_check_pose(const struct q2_cstl_check_params *p,
+                    const struct xrt_pose *world_model,
+                    const struct xrt_pose *own_prior,
+                    struct q2_cstl_evidence *out)
++{
++	q2_cstl_check_pose_ex(p, cams, blobs, ncams, cam, head_x, own, other, map, world_model, own_prior, false, out);
++}
++
++void
++q2_cstl_check_pose_ex(const struct q2_cstl_check_params *p,
++                   const struct q2_cstl_check_cam *cams,
++                   const struct q2_cstl_check_blobs *const *blobs,
++                   int ncams,
++                   int cam,
++                   const struct xrt_pose *head_x,
++                   const struct q2_cstl_check_model *own,
++                   const struct q2_cstl_check_model *other,
++                   const int8_t *map,
++                   const struct xrt_pose *world_model,
++                   const struct xrt_pose *own_prior,
++                   bool force_mirror,
++                   struct q2_cstl_evidence *out)
+ {
+ 	memset(out, 0, sizeof(*out));
+ 	out->mirror_rms_px = NAN;
+ 	out->mirror_ratio = NAN;
++	out->flip_ratio = NAN;
+ 	out->world_model = *world_model;
+ 	if (cam < 0 || cam >= ncams || ncams > Q2_CSTL_CHECK_MAX_CAMS) {
+ 		out->verdict = Q2_CSTL_SINGLE;
+@@ -818,7 +881,42 @@ q2_cstl_check_pose(const struct q2_cstl_check_params *p,
+ 		double d[3] = {cur->t[0] - pp.t[0], cur->t[1] - pp.t[1], cur->t[2] - pp.t[2]};
+ 		follows = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) <= 0.05 && pose_diff(cur, &pp, NULL) <= 15.0;
+ 	}
+-	if (other != NULL && !follows) {
++	out->followed = follows;
++	if (follows && force_mirror) {
++		out->reasons |= Q2_CSTL_R_HELD;
++	}
++	if (!follows || force_mirror) {
++		uint32_t mask = 1u << cam;
++		for (int k = 0; k < ncams; k++) {
++			mask |= confirm_cam[k] && out->refined ? 1u << k : 0;
++		}
++		struct dpose cur = out->refined ? joint : own_pose;
++		static __thread struct q2_cstl_check_pair tp[MAXP];
++		uint32_t no = 0;
++		struct dpose op = cur;
++		double osse = icp_fit(p, cams, blobs, ncams, mask, &head, own, &op, tp, &no);
++		// the flip test: this model from the pose's 180 deg flips; a fit that falls back onto the pose is no flip
++		if (no >= 4) {
++			double orr = rms_dof(osse, no), best = INFINITY;
++			for (int k = 0; k < FLIP_STARTS; k++) {
++				struct dpose start;
++				flip_start(&head, &cams[cam], &cur, k, &start);
++				uint32_t nf = 0;
++				double fsse = icp_fit(p, cams, blobs, ncams, mask, &head, own, &start, tp, &nf);
++				if (nf < 4 || pose_diff(&start, &op, NULL) < FLIP_SAME_DEG) {
++					continue;
++				}
++				double ratio = (rms_dof(fsse, nf) + MIRROR_FLOOR_PX) / (orr + MIRROR_FLOOR_PX) * (double)no / (double)nf;
++				best = ratio < best ? ratio : best;
++			}
++			out->flip_ratio = best;
++			if (best >= p->mirror_good) {
++				out->reasons |= Q2_CSTL_R_FLIP_CLEAR;
++			}
++		}
++	}
++	if (other != NULL && (!follows || force_mirror)) {
++		out->mirror_tested = true;
+ 		uint32_t mask = 1u << cam;
+ 		for (int k = 0; k < ncams; k++) {
+ 			mask |= confirm_cam[k] && out->refined ? 1u << k : 0;
+diff --git a/src/xrt/drivers/quest2/q2_cstl_check.h b/src/xrt/drivers/quest2/q2_cstl_check.h
+index e3061bf84..56f41da12 100644
+--- a/src/xrt/drivers/quest2/q2_cstl_check.h
++++ b/src/xrt/drivers/quest2/q2_cstl_check.h
+@@ -19,7 +19,12 @@
+  *    mirror map), each paired with the nearest blobs and refined; the best is compared with this model's own
+  *    fit on the same cameras (RMS per degree of freedom, and how many blobs each explains): the other model
+  *    fitting clearly better means the blobs are the other hand's. Skipped while the pose follows the hand's own
+- *    prediction (within 5 cm and 15 deg): the hand was checked when it locked.
++ *    prediction (within 5 cm and 15 deg): the hand was checked when it locked. The caller can ask for it anyway
++ *    (q2_cstl_check_pose_ex), so a held track that went wrong is caught: q2_cstl.c does every 300 ms per hand;
++ *  - the flip test, with the mirror test: this model refitted from the pose turned 180 deg about the world's up,
++ *    about the line of sight and about the level line across it (the solutions a few LEDs often also allow); the
++ *    pose's own fit must be clearly better than every flip that does not fall back onto the pose. Only marks the
++ *    pose (Q2_CSTL_R_FLIP_CLEAR): a large new alignment needs such poses (q2_ctrl_fusion.h).
+  * Plain C on Monado's math types, no device types, so a host test can drive it.
+  * @ingroup drv_quest2
+  */
+@@ -94,6 +99,9 @@ enum q2_cstl_reason
+ 	Q2_CSTL_R_AMBIGUOUS = 1u << 3, //!< mirror test undecided (not a reject reason on its own)
+ 	Q2_CSTL_R_FEW = 1u << 4,       //!< fewer than 3 LEDs paired in its own camera
+ 	Q2_CSTL_R_JOINT = 1u << 5,     //!< a pose of the joint search over all cameras (q2_cstl.h, seed pose mode)
++	Q2_CSTL_R_FLIP_CLEAR = 1u << 6, //!< the flip test ran and every flip fits clearly worse (a joint pose seen by two
++	                                //!< cameras is marked so by q2_cstl.c)
++	Q2_CSTL_R_HELD = 1u << 7,       //!< the pose follows the hand's own prediction and the mirror test was asked for
+ };
+ 
+ struct q2_cstl_check_pair
+@@ -113,6 +121,9 @@ struct q2_cstl_evidence
+ 	double joint_rms_px;  //!< over all cameras' pairs after the joint refinement (own camera only: = own_rms_px)
+ 	double mirror_rms_px; //!< the other hand's model on the same pairs (NAN: no mirror test)
+ 	double mirror_ratio;  //!< (mirror_rms + 0.2) / (own_rms + 0.2) (NAN: no mirror test)
++	double flip_ratio;    //!< the best flip's ratio, as mirror_ratio (NAN: no flip test; INFINITY: no flip fits)
++	bool followed;        //!< the pose follows the hand's own prediction (the mirror test skipped unless asked for)
++	bool mirror_tested;   //!< the mirror test ran
+ 	bool refined;         //!< world_model was refined over more than one camera
+ 	struct xrt_pose world_model; //!< the pose to use (refined when it was)
+ 	uint32_t pair_count;
+@@ -153,6 +164,23 @@ q2_cstl_check_pose(const struct q2_cstl_check_params *p,
+                    const struct xrt_pose *own_prior,
+                    struct q2_cstl_evidence *out);
+ 
++//! As q2_cstl_check_pose; @p force_mirror: the mirror and flip tests run even when the pose follows @p own_prior
++//! (Q2_CSTL_R_HELD set then).
++void
++q2_cstl_check_pose_ex(const struct q2_cstl_check_params *p,
++                      const struct q2_cstl_check_cam *cams,
++                      const struct q2_cstl_check_blobs *const *blobs,
++                      int ncams,
++                      int cam,
++                      const struct xrt_pose *head,
++                      const struct q2_cstl_check_model *own,
++                      const struct q2_cstl_check_model *other,
++                      const int8_t *map,
++                      const struct xrt_pose *world_model,
++                      const struct xrt_pose *own_prior,
++                      bool force_mirror,
++                      struct q2_cstl_evidence *out);
++
+ /*!
+  * The blobs of camera @p cam that @p model at @p world_model explains (each LED facing the camera paired with the
+  * nearest blob): a bit per blob in @p out (Q2_CSTL_CHECK_MAX_BLOBS bits). Returns the count.
+diff --git a/src/xrt/drivers/quest2/q2_ctrl_fusion.c b/src/xrt/drivers/quest2/q2_ctrl_fusion.c
+index 21ce89a59..6665db587 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl_fusion.c
++++ b/src/xrt/drivers/quest2/q2_ctrl_fusion.c
+@@ -38,6 +38,22 @@
+ #define JUMP_RESTART_DEG 5.0f          //!< a 3DoF turn at once over this restarts the accelerometer filter
+ #define TILT_GAP_NS 250000000LL        //!< the tilt run: sets at most this far apart (a hand not yet held is found
+                                        //!< seldom), positions within gate_m plus RESUME_SPEED_M_S times the gap
++#define TILT_LARGE_SPAN_NS 200000000LL //!< a tilt fix over Q2_CTRL_FUSION_TILT_CAP_DEG: its sets span this
++#define IMU_STALE_NS 30000000LL        //!< the accelerometer carries a time with an IMU sample at most this before it
++#define IMU_OLDER_NS 5000000LL         //!< ... and at most this before its anchor (an older pose: the fit)
++#define RESUME_IMU_SPEED_M_S 0.5f      //!< the resume's widening while the accelerometer carries the track
++#define RUN_SPEED_M_S 2.0f             //!< a run's second pose: within gate_m plus this speed times the gap
++#define RUN_VEL_MIN_DT_NS 20000000LL   //!< a run's own speed from two poses at least this far apart
++#define LARGE_REALIGN_DEG 45.0f        //!< a new alignment this far from the old one is a large one
++#define LARGE_RUN_ALIGN_DEG 6.0f       //!< ... its run's alignments within this of the run's first
++#define LARGE_SPAN_NS 200000000LL      //!< ... spanning this
++#define LARGE_POSES 5                  //!< ... solid poses with no pose held
++#define LARGE_HELD_POSES 6             //!< ... while a pose is held
++#define FLIP_DEG 135.0f                //!< a new alignment turned this far about the vertical: the 180 deg flip
++#define FLIP_AXIS_COS 0.866f           //!< ... its axis within 30 deg of the vertical
++#define FLIP_SPAN_NS 300000000LL
++#define FLIP_POSES 7
++#define FLIP_HELD_POSES 8
+ 
+ void
+ q2_ctrl_fusion_init(struct q2_ctrl_fusion *f, const struct xrt_pose *model_from_grip, int64_t hold_ns)
+@@ -181,6 +197,45 @@ predict(const struct q2_ctrl_fusion *f, int64_t at_ns, struct xrt_vec3 *out)
+ 	predict_from(&f->pos, &f->vel, f->pos_ns, at_ns, out);
+ }
+ 
++/*!
++ * Whether the accelerometer filter carries the hand at @p at_ns: on, anchored, aligned, the anchor at most its aided
++ * time before (and at most IMU_OLDER_NS after) @p at_ns, and an IMU sample at most IMU_STALE_NS before @p at_ns.
++ */
++static bool
++imu_carries(const struct q2_ctrl_fusion *f, int64_t at_ns)
++{
++	const struct q2_imupos *ip = &f->ip;
++	return f->imu_on && ip->valid && f->have_align && at_ns >= ip->t_ns - IMU_OLDER_NS &&
++	       at_ns - ip->t_ns <= ip->aided_ns && q2_imupos_have_imu_after(ip, at_ns - IMU_STALE_NS);
++}
++
++/*!
++ * The position the gates, the resume and the tracker's prior expect at @p at_ns: the accelerometer filter's while it
++ * carries the hand (true returned), else the straight-line fit (bounded: extrapolated at most MAX_EXTRAPOLATE_NS).
++ */
++static bool
++predict_track(const struct q2_ctrl_fusion *f, int64_t at_ns, struct xrt_vec3 *out)
++{
++	if (imu_carries(f, at_ns) && q2_imupos_predict(&f->ip, at_ns, &f->align, out, NULL)) {
++		return true;
++	}
++	predict(f, at_ns, out);
++	return false;
++}
++
++//! As predict_track, counted (the gates' predictions by source).
++static bool
++predict_gate(struct q2_ctrl_fusion *f, int64_t at_ns, struct xrt_vec3 *out)
++{
++	bool imu = predict_track(f, at_ns, out);
++	if (imu) {
++		f->pred_imu++;
++	} else {
++		f->pred_fit++;
++	}
++	return imu;
++}
++
+ static struct xrt_vec3
+ lerp3(const struct xrt_vec3 *a, const struct xrt_vec3 *b, float w)
+ {
+@@ -229,18 +284,56 @@ q2_ctrl_fusion_result_name(enum q2_ctrl_fusion_result r)
+ 
+ // ---- the run of poses that may lock or relock -------------------------------------------------------------------
+ 
++/*!
++ * Whether @p e continues the run after its newest entry: at most RUN_GAP_NS later, within gate_m of where that entry
++ * predicts it (moved as the accelerometer says while it carries both times, else at the run's own speed, else
++ * within gate_m plus RUN_SPEED_M_S times the gap); with an IMU orientation its alignment within run_align_deg of the
++ * run's first (the IMU's turn between them, however fast), without one its grip within gate_deg of the newest's.
++ */
++//! The first entry of the run's window (its newest Q2_CTRL_FUSION_RUN_WINDOW poses).
++static uint32_t
++run_w0(const struct q2_ctrl_fusion *f)
++{
++	return f->run_n > Q2_CTRL_FUSION_RUN_WINDOW ? f->run_n - Q2_CTRL_FUSION_RUN_WINDOW : 0;
++}
++
++static bool
++run_continues(const struct q2_ctrl_fusion *f, const struct q2_ctrl_fusion_run_entry *e, bool have_target)
++{
++	const struct q2_ctrl_fusion_run_entry *last = &f->run[f->run_n - 1];
++	if (e->ts_ns < last->ts_ns || e->ts_ns - last->ts_ns > RUN_GAP_NS) {
++		return false;
++	}
++	float dt = (float)((double)(e->ts_ns - last->ts_ns) / 1e9);
++	struct xrt_vec3 expect = last->grip.position, a, b;
++	float tol = f->gate_m;
++	if (imu_carries(f, last->ts_ns) && imu_carries(f, e->ts_ns) &&
++	    q2_imupos_predict(&f->ip, last->ts_ns, &f->align, &a, NULL) &&
++	    q2_imupos_predict(&f->ip, e->ts_ns, &f->align, &b, NULL)) {
++		expect = (struct xrt_vec3){expect.x + b.x - a.x, expect.y + b.y - a.y, expect.z + b.z - a.z};
++	} else if (f->run_n >= 2 && last->ts_ns - f->run[f->run_n - 2].ts_ns >= RUN_VEL_MIN_DT_NS) {
++		const struct q2_ctrl_fusion_run_entry *prev = &f->run[f->run_n - 2];
++		float k = dt / (float)((double)(last->ts_ns - prev->ts_ns) / 1e9);
++		expect = (struct xrt_vec3){expect.x + (last->grip.position.x - prev->grip.position.x) * k,
++		                           expect.y + (last->grip.position.y - prev->grip.position.y) * k,
++		                           expect.z + (last->grip.position.z - prev->grip.position.z) * k};
++	} else {
++		tol += RUN_SPEED_M_S * dt;
++	}
++	if (dist_m(&e->grip.position, &expect) > tol) {
++		return false;
++	}
++	if (have_target) {
++		return angle_deg(&e->target, &f->run[run_w0(f)].target) <= f->run_align_deg;
++	}
++	return angle_deg(&e->grip.orientation, &last->grip.orientation) <= f->gate_deg;
++}
++
+ static void
+ run_push(struct q2_ctrl_fusion *f, const struct q2_ctrl_fusion_run_entry *e, bool have_target)
+ {
+-	if (f->run_n > 0) {
+-		const struct q2_ctrl_fusion_run_entry *last = &f->run[f->run_n - 1];
+-		bool agree = e->ts_ns >= last->ts_ns && e->ts_ns - last->ts_ns <= RUN_GAP_NS &&
+-		             dist_m(&e->grip.position, &last->grip.position) <= f->gate_m &&
+-		             angle_deg(&e->grip.orientation, &last->grip.orientation) <= f->gate_deg &&
+-		             (!have_target || angle_deg(&e->target, &f->run[0].target) <= f->run_align_deg);
+-		if (!agree) {
+-			f->run_n = 0;
+-		}
++	if (f->run_n > 0 && !run_continues(f, e, have_target)) {
++		f->run_n = 0;
+ 	}
+ 	while (f->run_n > 0 && (f->run_n >= Q2_CTRL_FUSION_RUN_MAX || e->ts_ns - f->run[0].ts_ns > RUN_SPAN_NS)) {
+ 		memmove(&f->run[0], &f->run[1], sizeof(f->run[0]) * (f->run_n - 1));
+@@ -256,40 +349,127 @@ enum run_mode
+ 	RUN_REALIGN, //!< a new alignment
+ };
+ 
++//! Whether @p to is @p from turned by more than FLIP_DEG about an axis within 30 deg of the vertical.
++static bool
++yaw_flip(const struct xrt_quat *from, const struct xrt_quat *to)
++{
++	struct xrt_quat fi, d;
++	math_quat_invert(from, &fi);
++	math_quat_rotate(to, &fi, &d);
++	float s = sqrtf(d.x * d.x + d.y * d.y + d.z * d.z);
++	if (q2_ctrl_fusion_angle_deg(&d) <= FLIP_DEG || s < 1e-6f) {
++		return false;
++	}
++	return fabsf(d.y) / s >= FLIP_AXIS_COS;
++}
++
++/*!
++ * A large new alignment (over LARGE_REALIGN_DEG from the held or known one): the bar. Solid poses only (confirmed,
++ * mirror test not undecided, flip test clear), their alignments within LARGE_RUN_ALIGN_DEG of the run's first,
++ * LARGE_POSES (held: LARGE_HELD_POSES, every pose confirmed) over LARGE_SPAN_NS; a turn about the vertical over
++ * FLIP_DEG FLIP_POSES (FLIP_HELD_POSES) over FLIP_SPAN_NS.
++ */
++static bool
++large_ready(const struct q2_ctrl_fusion *f, bool held)
++{
++	const struct q2_ctrl_fusion_run_entry *last = &f->run[f->run_n - 1];
++	uint32_t nsolid = 0, nconf = 0; // LED sets with a solid pose; confirmed poses
++	int64_t solid_ts = INT64_MIN;
++	for (uint32_t i = 0; i < f->run_n; i++) {
++		if (angle_deg(&f->run[i].target, &f->run[0].target) > LARGE_RUN_ALIGN_DEG) {
++			return false;
++		}
++		if (f->run[i].solid && f->run[i].ts_ns != solid_ts) {
++			nsolid++;
++			solid_ts = f->run[i].ts_ns;
++		}
++		nconf += f->run[i].confirmed;
++	}
++	if (held && nconf != f->run_n) {
++		return false;
++	}
++	int64_t span = last->ts_ns - f->run[0].ts_ns;
++	if (yaw_flip(&f->align, &last->target)) {
++		return nsolid >= (held ? FLIP_HELD_POSES : FLIP_POSES) && span >= FLIP_SPAN_NS;
++	}
++	return nsolid >= (held ? LARGE_HELD_POSES : LARGE_POSES) && span >= LARGE_SPAN_NS;
++}
++
++//! The run would adopt a new alignment that is a large one, and the large bar is not met yet: counted.
++static enum run_mode
++realign_bar(struct q2_ctrl_fusion *f, bool held)
++{
++	const struct q2_ctrl_fusion_run_entry *last = &f->run[f->run_n - 1];
++	if (!f->have_align || angle_deg(&last->target, &f->align) <= LARGE_REALIGN_DEG) {
++		return RUN_REALIGN;
++	}
++	if (large_ready(f, held)) {
++		return RUN_REALIGN;
++	}
++	f->large_waits++;
++	return RUN_NOT_YET;
++}
++
+ static enum run_mode
+-run_ready(const struct q2_ctrl_fusion *f, bool held, bool have_target)
++run_ready(struct q2_ctrl_fusion *f, bool held, bool have_target)
+ {
+ 	if (f->run_n == 0) {
+ 		return RUN_NOT_YET;
+ 	}
+-	uint32_t nconf = 0, nclear = 0;
+-	for (uint32_t i = 0; i < f->run_n; i++) {
++	uint32_t nconf = 0, nclear = 0, w0 = run_w0(f), wn = f->run_n - w0;
++	for (uint32_t i = w0; i < f->run_n; i++) {
+ 		nconf += f->run[i].confirmed;
+ 		nclear += f->run[i].clear;
+ 	}
+ 	const struct q2_ctrl_fusion_run_entry *last = &f->run[f->run_n - 1];
+-	int64_t span = last->ts_ns - f->run[0].ts_ns;
++	int64_t span = last->ts_ns - f->run[w0].ts_ns;
+ 	if (held) {
+-		return nconf >= 4 && nconf == f->run_n && span >= REALIGN_SPAN_NS ? RUN_REALIGN : RUN_NOT_YET;
++		if (nconf >= 4 && nconf == wn && span >= REALIGN_SPAN_NS) {
++			return realign_bar(f, true);
++		}
++		return RUN_NOT_YET;
+ 	}
+ 	if (!have_target) {
+ 		return nconf >= 2 ? RUN_LOCK : RUN_NOT_YET; // position only (no IMU near): two confirmed
+ 	}
+ 	if (!f->have_align) {
+-		bool ok = (nconf >= 1 && f->run_n >= 2 && nclear >= 2) || nclear >= 3;
++		bool ok = (nconf >= 1 && wn >= 2 && nclear >= 2) || nclear >= 3;
+ 		return ok ? RUN_LOCK : RUN_NOT_YET;
+ 	}
+ 	float allow = f->align_gate_deg + DRIFT_DEG_PER_S * (float)((double)(last->ts_ns - f->align_ns) / 1e9);
+ 	allow = allow > DRIFT_CAP_DEG ? DRIFT_CAP_DEG : allow;
+ 	if (angle_deg(&last->target, &f->align) <= allow) {
+-		return f->run_n >= 2 && nclear >= 1 ? RUN_LOCK : RUN_NOT_YET;
++		return wn >= 2 && nclear >= 1 ? RUN_LOCK : RUN_NOT_YET;
+ 	}
+ 	if ((nconf >= 3 && span >= REALIGN_SPAN_NS) || (nclear >= 6 && span >= REALIGN_SINGLE_SPAN_NS)) {
+-		return RUN_REALIGN;
++		return realign_bar(f, false);
+ 	}
+ 	return RUN_NOT_YET;
+ }
+ 
++//! A new alignment is about to be adopted from the run (before take): the event for the caller's log line.
++static void
++realign_event(struct q2_ctrl_fusion *f, const struct xrt_quat *target, bool held)
++{
++	struct q2_ctrl_fusion_realign_event *ev = &f->realign_ev;
++	const struct q2_ctrl_fusion_run_entry *last = &f->run[f->run_n - 1];
++	memset(ev, 0, sizeof(*ev));
++	ev->due = true;
++	ev->ts_ns = last->ts_ns;
++	ev->angle_deg = f->have_align ? angle_deg(target, &f->align) : 0.0f;
++	ev->held = held;
++	ev->large = f->have_align && ev->angle_deg > LARGE_REALIGN_DEG;
++	ev->yaw_flip = f->have_align && yaw_flip(&f->align, target);
++	ev->poses = f->run_n;
++	for (uint32_t i = 0; i < f->run_n; i++) {
++		ev->confirmed += f->run[i].confirmed;
++		ev->solid += f->run[i].solid;
++	}
++	ev->span_ms = (float)((double)(last->ts_ns - f->run[0].ts_ns) / 1e6);
++	ev->pos = last->grip.position;
++	f->large_realigns += ev->large;
++}
++
+ //! The velocity of a straight-line fit to the taken positions of the last VEL_WINDOW_NS (zero with too few).
+ static void
+ track_velocity(struct q2_ctrl_fusion *f)
+@@ -392,12 +572,14 @@ take(struct q2_ctrl_fusion *f, int64_t ts_ns, const struct xrt_pose *grip, const
+      bool restart, bool reset_align)
+ {
+ 	f->accepted++;
++	memset(f->since, 0, sizeof(f->since));
++	f->mirror_dropped = false;
+ 	if (restart) {
+ 		// the held pose (if any) is stale: the track starts again from the run that locked
+ 		f->have_pos = false;
+ 		f->show.have_prev = false;
+ 		f->track_n = 0;
+-		for (uint32_t i = 0; i + 1 < f->run_n && f->track_n < 7; i++) {
++		for (uint32_t i = run_w0(f); i + 1 < f->run_n && f->track_n < 7; i++) {
+ 			f->track[f->track_n].ts_ns = f->run[i].ts_ns;
+ 			f->track[f->track_n++].pos = f->run[i].grip.position;
+ 		}
+@@ -472,10 +654,13 @@ take(struct q2_ctrl_fusion *f, int64_t ts_ns, const struct xrt_pose *grip, const
+  * RESUME_SPEED_M_S x the gap of its position, its alignment within run_align_deg of the first: the strong test) over
+  * REALIGN_SPAN_NS, tilt_fix is the turn of the 3DoF world
+  * about a level axis that takes the up the newest pose implies onto +Y (its alignment then a turn about +Y only).
++ * A fix over Q2_CTRL_FUSION_TILT_CAP_DEG (after an IMU gap the 3DoF tilt can be far off, but so can a consistent
++ * wrong solution) needs Q2_CTRL_FUSION_TILT_POSES_LARGE such sets spanning TILT_LARGE_SPAN_NS, each solid when the
++ * camera checks could tell (the flip test ran).
+  */
+ static void
+ tilt_run_push(struct q2_ctrl_fusion *f, int64_t ts_ns, const struct xrt_vec3 *pos, const struct xrt_quat *target,
+-              bool drift)
++              bool drift, bool solid)
+ {
+ 	if (f->trun_n > 0) {
+ 		uint32_t l = f->trun_n - 1;
+@@ -490,15 +675,18 @@ tilt_run_push(struct q2_ctrl_fusion *f, int64_t ts_ns, const struct xrt_vec3 *po
+ 			f->trun_n = 0;
+ 		}
+ 	}
+-	if (f->trun_n == Q2_CTRL_FUSION_TILT_POSES) {
+-		memmove(&f->trun[0], &f->trun[1], sizeof(f->trun[0]) * (Q2_CTRL_FUSION_TILT_POSES - 1));
++	if (f->trun_n == Q2_CTRL_FUSION_TILT_POSES_LARGE) {
++		memmove(&f->trun[0], &f->trun[1], sizeof(f->trun[0]) * (Q2_CTRL_FUSION_TILT_POSES_LARGE - 1));
+ 		f->trun_n--;
+ 	}
+ 	f->trun[f->trun_n].ts_ns = ts_ns;
+ 	f->trun[f->trun_n].pos = *pos;
+ 	f->trun[f->trun_n].target = *target;
++	f->trun[f->trun_n].solid = solid;
+ 	f->trun_n++;
+-	if (f->trun_n < Q2_CTRL_FUSION_TILT_POSES || ts_ns - f->trun[0].ts_ns < REALIGN_SPAN_NS) {
++	// the fix is judged on the newest Q2_CTRL_FUSION_TILT_POSES sets (all of them for a large one)
++	uint32_t first = f->trun_n > Q2_CTRL_FUSION_TILT_POSES ? f->trun_n - Q2_CTRL_FUSION_TILT_POSES : 0;
++	if (f->trun_n < Q2_CTRL_FUSION_TILT_POSES || ts_ns - f->trun[first].ts_ns < REALIGN_SPAN_NS) {
+ 		return;
+ 	}
+ 	// target = grip x r^-1; with r' = S x r the new target is target x S^-1, level when S^-1 x +Y = target^-1 x +Y
+@@ -508,6 +696,19 @@ tilt_run_push(struct q2_ctrl_fusion *f, int64_t ts_ns, const struct xrt_vec3 *po
+ 	math_quat_rotate_vec3(&ti, &y, &a);
+ 	math_quat_from_vec_a_to_vec_b(&a, &y, &S);
+ 	math_quat_normalize(&S);
++	if (q2_ctrl_fusion_angle_deg(&S) > Q2_CTRL_FUSION_TILT_CAP_DEG) {
++		bool all_solid = true;
++		for (uint32_t i = 0; i < f->trun_n; i++) {
++			all_solid = all_solid && f->trun[i].solid;
++		}
++		if (f->trun_n < Q2_CTRL_FUSION_TILT_POSES_LARGE || ts_ns - f->trun[0].ts_ns < TILT_LARGE_SPAN_NS ||
++		    !all_solid) {
++			if (f->trun_n == Q2_CTRL_FUSION_TILT_POSES) {
++				f->tilt_capped++; // counted once per run that reached the small bar
++			}
++			return;
++		}
++	}
+ 	f->tilt_fix = S;
+ 	f->tilt_fix_due = true;
+ 	f->tilt_fix_drift = drift;
+@@ -540,6 +741,12 @@ q2_ctrl_fusion_rot_jump(struct q2_ctrl_fusion *f, const struct xrt_quat *jump)
+ 	f->rot_jumps++;
+ }
+ 
++static enum q2_ctrl_fusion_result
++optical_judge(struct q2_ctrl_fusion *f,
++              int64_t ts_ns,
++              const struct xrt_pose *world_model,
++              const struct q2_ctrl_fusion_obs *obs);
++
+ enum q2_ctrl_fusion_result
+ q2_ctrl_fusion_optical_ex(struct q2_ctrl_fusion *f,
+                           int64_t ts_ns,
+@@ -560,8 +767,29 @@ q2_ctrl_fusion_optical_at(struct q2_ctrl_fusion *f,
+ 	f->judged_sigma_m = obs->grade == Q2_CTRL_FUSION_CONFIRMED ? IMU_SIGMA_CONFIRMED_M
+ 	                    : obs->weak                          ? IMU_SIGMA_WEAK_M
+ 	                                                         : IMU_SIGMA_SINGLE_M;
++	enum q2_ctrl_fusion_result r = optical_judge(f, ts_ns, world_model, obs);
++	if (r != Q2_CTRL_FUSION_TAKEN && (int)r < (int)(sizeof(f->since) / sizeof(f->since[0]))) {
++		f->since[r]++;
++	}
++	return r;
++}
++
++static enum q2_ctrl_fusion_result
++optical_judge(struct q2_ctrl_fusion *f,
++              int64_t ts_ns,
++              const struct xrt_pose *world_model,
++              const struct q2_ctrl_fusion_obs *obs)
++{
+ 	if (obs->grade == Q2_CTRL_FUSION_REJECTED) {
+ 		f->dropped++;
++		if (obs->refutes_held && q2_ctrl_fusion_holding(f, ts_ns)) {
++			// the held track itself is the other hand's (or a flip): drop it, the hand must lock again
++			f->have_pos = false;
++			f->show.have_prev = false;
++			f->run_n = 0;
++			f->mirror_drops++;
++			f->mirror_dropped = true;
++		}
+ 		return Q2_CTRL_FUSION_DROPPED;
+ 	}
+ 	struct xrt_pose grip;
+@@ -586,7 +814,8 @@ q2_ctrl_fusion_optical_at(struct q2_ctrl_fusion *f,
+ 			bool drift = !f->tilt_unchecked && f->last_tilt_deg <= Q2_CTRL_FUSION_DRIFT_FIX_DEG &&
+ 			             !q2_ctrl_fusion_holding(f, ts_ns);
+ 			if (confirmed && (f->tilt_unchecked || drift)) {
+-				tilt_run_push(f, ts_ns, &grip.position, &target, !f->tilt_unchecked);
++				tilt_run_push(f, ts_ns, &grip.position, &target, !f->tilt_unchecked,
++				              !obs->ambiguous && obs->flip_clear);
+ 			}
+ 			f->gravity++;
+ 			return Q2_CTRL_FUSION_GRAVITY;
+@@ -602,11 +831,12 @@ q2_ctrl_fusion_optical_at(struct q2_ctrl_fusion *f,
+ 	    .target = target,
+ 	    .confirmed = confirmed,
+ 	    .clear = confirmed || (!obs->ambiguous && !obs->weak),
++	    .solid = confirmed && !obs->ambiguous && obs->flip_clear,
+ 	};
+ 	bool held = q2_ctrl_fusion_holding(f, ts_ns);
+ 	if (held) {
+ 		struct xrt_vec3 p;
+-		predict(f, ts_ns, &p);
++		predict_gate(f, ts_ns, &p);
+ 		bool weak = obs->weak && !confirmed;
+ 		bool near = dist_m(&grip.position, &p) <= (weak ? f->weak_gate_m : f->gate_m);
+ 		bool level = !have_r || !f->have_align ||
+@@ -624,6 +854,7 @@ q2_ctrl_fusion_optical_at(struct q2_ctrl_fusion *f,
+ 			if (run_ready(f, true, true) == RUN_REALIGN) {
+ 				f->relocks++;
+ 				f->realigns++;
++				realign_event(f, &target, true);
+ 				take(f, ts_ns, &grip, &target, true, true);
+ 				return Q2_CTRL_FUSION_TAKEN;
+ 			}
+@@ -642,8 +873,8 @@ q2_ctrl_fusion_optical_at(struct q2_ctrl_fusion *f,
+ 	if (have_r && f->have_pos && f->have_align && e.clear && ts_ns > f->pos_ns && ts_ns - f->pos_ns <= RESUME_NS) {
+ 		float gap_s = (float)((double)(ts_ns - f->pos_ns) / 1e9);
+ 		struct xrt_vec3 p;
+-		predict(f, ts_ns, &p);
+-		bool near = dist_m(&grip.position, &p) <= f->gate_m + RESUME_SPEED_M_S * gap_s;
++		bool imu = predict_gate(f, ts_ns, &p);
++		bool near = dist_m(&grip.position, &p) <= f->gate_m + (imu ? RESUME_IMU_SPEED_M_S : RESUME_SPEED_M_S) * gap_s;
+ 		bool same = angle_deg(&target, &f->align) <= f->align_gate_deg + DRIFT_DEG_PER_S * gap_s;
+ 		if (near && same) {
+ 			f->resumes++;
+@@ -661,6 +892,7 @@ q2_ctrl_fusion_optical_at(struct q2_ctrl_fusion *f,
+ 	f->relocks++;
+ 	if (m == RUN_REALIGN) {
+ 		f->realigns++;
++		realign_event(f, &target, false);
+ 	}
+ 	take(f, ts_ns, &grip, have_r ? &target : NULL, true, m == RUN_REALIGN);
+ 	return Q2_CTRL_FUSION_TAKEN;
+@@ -769,6 +1001,15 @@ q2_ctrl_fusion_show(struct q2_ctrl_fusion *f,
+ 			f->show.lost_ns = now_ns;
+ 			f->show.lost_pos = f->show.shown;
+ 			f->show.loss_start = f->show.shown;
++			struct q2_ctrl_fusion_loss_event *ev = &f->loss_ev;
++			ev->due = true;
++			ev->ts_ns = now_ns;
++			ev->pos = f->show.shown;
++			memcpy(ev->since, f->since, sizeof(ev->since));
++			ev->mirror_drop = f->mirror_dropped;
++			struct xrt_vec3 lp, lv;
++			bool have_v = f->imu_on && q2_imupos_predict(&f->ip, at_ns, &f->align, &lp, &lv);
++			ev->speed_m_s = have_v ? m_vec3_len(lv) : m_vec3_len(f->vel);
+ 		}
+ 		int64_t e = f->show.lost_ns != 0 ? now_ns - f->show.lost_ns : INT64_MAX;
+ 		struct xrt_vec3 q;
+@@ -823,7 +1064,7 @@ q2_ctrl_fusion_prior(struct q2_ctrl_fusion *f, int64_t at_ns, struct xrt_pose *o
+ 	} else {
+ 		grip.orientation = f->last_grip;
+ 	}
+-	predict(f, at_ns, &grip.position);
++	predict_track(f, at_ns, &grip.position);
+ 	struct xrt_pose grip_from_model;
+ 	math_pose_invert(&f->model_from_grip, &grip_from_model);
+ 	math_pose_transform(&grip, &grip_from_model, out_world_model);
+diff --git a/src/xrt/drivers/quest2/q2_ctrl_fusion.h b/src/xrt/drivers/quest2/q2_ctrl_fusion.h
+index e57f1b9a2..916facaa9 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl_fusion.h
++++ b/src/xrt/drivers/quest2/q2_ctrl_fusion.h
+@@ -35,18 +35,36 @@
+  *    way the 3DoF orientation's own tilt drift, which the alignment has absorbed, refuses no pose.
+  *  - While a pose is held: within gate_m (0.10 m) of the predicted position and within align_gate_deg (10) of
+  *    the orientation the IMU predicts (alignment x 3DoF orientation). A weak pose (one camera, 4 LEDs) must be
+- *    within weak_gate_m (0.05 m) and weak_align_deg (7).
+- *  - With no pose held: a run of level poses that agree with each other. Each is within the gate of the one
+- *    before and at most 0.1 s after it, and their alignments are within run_align_deg (10) of the run's first.
++ *    within weak_gate_m (0.05 m) and weak_align_deg (7). The predicted position is the accelerometer's (below)
++ *    while it carries the hand: its anchor at most the aided time old and an IMU sample within 30 ms of the pose.
++ *    Otherwise it is the straight-line fit, which lags a fast swing by more than the gate.
++ *  - With no pose held: a run of level poses that agree with each other. Each is at most 0.1 s after the one
++ *    before and within the gate of where that one predicts it: moved as the accelerometer says while it carries,
++ *    else at the run's own speed, else (the run's second pose) within the gate plus 2 m/s times the gap. With an
++ *    IMU orientation their alignments are within run_align_deg (10) of the run's first (which follows the turn,
++ *    however fast); without one each grip orientation is within gate_deg (20) of the one before.
+  *    The first lock needs two poses with one confirmed by a second camera, or three clear single-camera poses
+  *    (mirror test clear, not weak). After a loss, with an alignment known and the run within align_gate_deg plus
+  *    2 deg/s since the last pose of it, two poses do.
+  *  - A short gap, the newest taken pose at most 0.5 s older: one clear pose resumes the old track with no run.
+- *    It must lie within gate_m plus 1 m/s times the gap of the track's prediction, and its alignment must be
+- *    within align_gate_deg plus 2 deg/s of the gap of the held one.
++ *    It must lie within gate_m plus 1 m/s times the gap of the track's prediction (0.5 m/s while the
++ *    accelerometer carries it), and its alignment must be within align_gate_deg plus 2 deg/s of the gap of the
++ *    held one.
+  *  - A new alignment, the run disagreeing with the held or known one. With no pose held: three poses confirmed
+  *    by a second camera spanning at least 90 ms, or six clear single-camera poses spanning 200 ms. While a pose
+  *    is held: four confirmed poses spanning 90 ms, never single-camera ones.
++ *  - A large new alignment, more than 45 deg from the held or known one, is what a consistent wrong solution
++ *    would build (the gravity gate cannot see a turn about the vertical). It needs "solid" poses: confirmed by a
++ *    second camera, the mirror test not undecided, and the flip test clear (q2_cstl_check.h: the pose refitted
++ *    from its 180 deg flips fits clearly worse; a joint pose seen by two cameras counts as clear). With no pose
++ *    held five LED sets with one spanning 200 ms, while held six (every pose of the run confirmed), and all the
++ *    run's alignments within 6 deg of its first (each agreeing with the IMU's turn between them). A new alignment
++ *    turned more than 135 deg about the vertical from the old one (the controller taken for pointing backwards)
++ *    needs seven (held: eight) spanning 300 ms.
++ *  - An unchecked 3DoF tilt put right from the optical poses (below, tilt_fix) by more than 45 deg (after an IMU
++ *    gap or a start while moving) needs eight LED sets of solid poses over 200 ms instead of four.
++ *  - A held track that the camera checks' periodic mirror test refutes (@ref q2_ctrl_fusion_obs::refutes_held)
++ *    is dropped: the hand is lost at once and must lock again.
+  *
+  * With the controller's accelerometer (q2_ctrl_fusion_set_imu, then q2_ctrl_fusion_accel per IMU sample), the
+  * position shown comes from q2_ctrl_imupos.h instead of the straight-line fit:
+@@ -58,7 +76,8 @@
+  *  - After a loss the propagation goes on, so a hand that leaves the cameras moving keeps going and stops instead
+  *    of freezing. After the 1 s, the ease onto the estimate starts from where it stopped.
+  *  - A query with no IMU sample after the newest pose (the stream stopped) shows the straight-line fit.
+- * The gates, the resume, the run, the tracker's prior and the hold always use the straight-line fit.
++ * The gates, the resume, the run and the tracker's prior use the accelerometer's prediction while it carries the
++ * hand (above), else the straight-line fit; the hold uses the time of the newest pose.
+  *
+  * Plain C on Monado's math (m_api) with no device types, so a host test can drive it.
+  * @ingroup drv_quest2
+@@ -91,8 +110,13 @@ struct q2_ctrl_fusion_obs
+ 	enum q2_ctrl_fusion_grade grade;
+ 	bool ambiguous; //!< the mirror test could not tell the hands apart
+ 	bool weak;      //!< one camera and only 4 LEDs: the least constrained solve
++	bool flip_clear;   //!< the flip test ran and the pose's 180 deg flips fit clearly worse (or a joint pose of two cameras)
++	bool refutes_held; //!< a rejected pose on the held track whose periodic mirror test refuted it
+ };
+ 
++//! Tells q2_ctrl_fusion_obs has flip_clear and refutes_held (for callers built against older trees).
++#define Q2_CTRL_FUSION_OBS_FLIP 1
++
+ enum q2_ctrl_fusion_result
+ {
+ 	Q2_CTRL_FUSION_TAKEN = 0,
+@@ -109,9 +133,37 @@ struct q2_ctrl_fusion_run_entry
+ 	struct xrt_pose grip;
+ 	struct xrt_quat target; //!< the alignment it implies
+ 	bool confirmed, clear;
++	bool solid; //!< confirmed, the mirror test not undecided and the flip test clear: may build a large new alignment
++};
++
++//! A new alignment adopted (for the caller's log line; the caller clears @ref due).
++struct q2_ctrl_fusion_realign_event
++{
++	bool due;
++	int64_t ts_ns;
++	float angle_deg;      //!< from the alignment before (0 at a first lock)
++	bool held;            //!< while a pose was held
++	bool large, yaw_flip; //!< over 45 deg; turned over 135 deg about the vertical
++	uint32_t poses, confirmed, solid;
++	float span_ms;
++	struct xrt_vec3 pos; //!< the newest pose's position
++};
++
++//! A loss shown (tracked -> not tracked; the caller clears @ref due): why, and how the hand moved.
++struct q2_ctrl_fusion_loss_event
++{
++	bool due;
++	int64_t ts_ns;          //!< the query's arrival clock
++	struct xrt_vec3 pos;    //!< the last tracked position shown
++	float speed_m_s;        //!< the hand's speed then (the accelerometer's, else the fit's)
++	uint32_t since[6];      //!< results since the newest taken pose, by enum q2_ctrl_fusion_result
++	bool mirror_drop;       //!< the held track was dropped by the periodic mirror test
+ };
+ 
+-#define Q2_CTRL_FUSION_RUN_MAX 8
++//! A run keeps its poses of the last 0.5 s, at most this many; the lock and small-realign bars judge the newest
++//! Q2_CTRL_FUSION_RUN_WINDOW of them, the large-realign bar all of them (by LED set).
++#define Q2_CTRL_FUSION_RUN_MAX 32
++#define Q2_CTRL_FUSION_RUN_WINDOW 8
+ 
+ //! Window statistics of what was shown and of the poses' latency.
+ struct q2_ctrl_fusion_show_stats
+@@ -140,6 +192,10 @@ struct q2_ctrl_fusion_show_stats
+ 
+ //! LED sets with confirmed poses that agree with each other to put an unchecked 3DoF tilt right.
+ #define Q2_CTRL_FUSION_TILT_POSES 4
++//! A fix of the unchecked tilt over this many degrees (an IMU gap) needs Q2_CTRL_FUSION_TILT_POSES_LARGE sets
++//! spanning 200 ms, all of them solid (q2_ctrl_fusion_run_entry::solid).
++#define Q2_CTRL_FUSION_TILT_CAP_DEG 45.0f
++#define Q2_CTRL_FUSION_TILT_POSES_LARGE 8
+ //! A checked 3DoF tilt that has drifted: put right the same way while no pose is held, up to this far off level.
+ #define Q2_CTRL_FUSION_DRIFT_FIX_DEG 30.0f
+ 
+@@ -183,6 +239,14 @@ struct q2_ctrl_fusion
+ 
+ 	uint64_t accepted, refused, unconfirmed, no_imu, dropped, gravity, relocks, realigns;
+ 	uint64_t resumes; //!< tracks resumed by one pose after a short gap
++	//! The gates' predictions: from the accelerometer, from the straight-line fit (it did not carry); large new
++	//! alignments adopted and runs that would have adopted one under the small bar; held tracks dropped by the
++	//! periodic mirror test; tilt fixes over the cap that waited for the larger run.
++	uint64_t pred_imu, pred_fit, large_realigns, large_waits, mirror_drops, tilt_capped;
++	uint32_t since[6]; //!< results since the newest taken pose (the loss event)
++	bool mirror_dropped; //!< the newest loss began with a mirror drop
++	struct q2_ctrl_fusion_realign_event realign_ev;
++	struct q2_ctrl_fusion_loss_event loss_ev;
+ 	double last_tilt_deg; //!< of the newest pose with an IMU orientation (for the log)
+ 
+ 	//! What is shown (q2_ctrl_fusion_show).
+@@ -239,7 +303,8 @@ struct q2_ctrl_fusion
+ 		int64_t ts_ns;
+ 		struct xrt_vec3 pos;
+ 		struct xrt_quat target;
+-	} trun[Q2_CTRL_FUSION_TILT_POSES];
++		bool solid;
++	} trun[Q2_CTRL_FUSION_TILT_POSES_LARGE];
+ 	uint64_t rot_jumps; //!< q2_ctrl_fusion_rot_jump calls
+ };
+ 
+-- 
+2.53.0
+

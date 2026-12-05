@@ -10,8 +10,12 @@ is off unless switched on. `xrtest/` is oqvr-xrtest, a small OpenXR test client 
 driver, the target and what they need in Monado; 0016 adds `doc/quest2-native-linux.md`, which describes the driver,
 the target and the main switches. Patches 0017-0024 add measurement and experiment switches (recordings, trace
 files, pacing and layer path experiments, scanout variants), all off by default. 0025 lets an application set the
-floor where a controller touches it (`XR_OQVR_set_floor`, used by the WiVRn client's "Set floor"). The series as a
-whole is the tested runtime; 0017-0024 change nothing with their switches unset.
+floor where a controller touches it (`XR_OQVR_set_floor`, used by the WiVRn client's "Set floor"). 0026 keeps the
+controllers tracked through fast swings (the gates follow the accelerometer's prediction instead of a lagging
+straight-line fit), guards against a wrong solution taking over the orientation (a large new alignment needs a
+longer run of poses that pass a flip test; a held hand gets the mirror test every 300 ms) and logs each new
+alignment, tilt fix and loss. The series as a whole is the tested runtime; 0017-0024 change nothing with their
+switches unset.
 
 ```
 userspace/turnip/build.sh    # first: the Turnip bundle
