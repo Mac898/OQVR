@@ -534,15 +534,28 @@ wifi_off() {
 	say warn wifi "Android Wi-Fi did not turn off within 10 s"
 }
 
+# The display is awake: its power domain reads enabled, or Android reports itself awake with every screen on (the
+# domain's sysfs state can read disabled while the panel shows a picture).
+display_awake() {
+	[ "$(gdsc)" = enabled ] && return 0
+	dumpsys power 2>/dev/null | grep -q 'mWakefulness=Awake' || return 1
+	d=$(dumpsys display 2>/dev/null | grep -E 'mScreenState=')
+	[ -n "$d" ] && ! echo "$d" | grep -qv 'mScreenState=ON'
+}
+
 quiesce() {
-	if [ "$(gdsc)" != enabled ]; then
+	if ! display_awake; then
 		# writes: the wake key (wakes a sleeping display; does nothing on an awake one)
 		input keyevent 224 > /dev/null 2>&1
 		i=0
-		while [ $i -lt 10 ] && [ "$(gdsc)" != enabled ]; do sleep 1; i=$((i + 1)); done
-		[ "$(gdsc)" = enabled ] || nogo display "the display power domain stays off: press the power button briefly and try again"
+		while [ $i -lt 10 ] && ! display_awake; do sleep 1; i=$((i + 1)); done
+		display_awake || nogo display "the display stays off: put the headset on, or cover its proximity sensor, and try again"
 	fi
-	say ok display "display power domain on"
+	if [ "$(gdsc)" = enabled ]; then
+		say ok display "display power domain on"
+	else
+		say ok display "display awake (Android awake, screen on; power domain reads $(gdsc))"
+	fi
 
 	a=$(qup2_counts)
 	sleep 1
