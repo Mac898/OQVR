@@ -9,8 +9,9 @@ is off unless switched on. `xrtest/` is oqvr-xrtest, a small OpenXR test client 
 `patches/` is the series on upstream Monado `36a2284cc7b110bd010b2b7f7dc14b8cc2b6aaf1`. Patches 0001-0016 are the
 driver, the target and what they need in Monado; 0016 adds `doc/quest2-native-linux.md`, which describes the driver,
 the target and the main switches. Patches 0017-0024 add measurement and experiment switches (recordings, trace
-files, pacing and layer path experiments, scanout variants), all off by default. The series as a whole is the tested
-runtime; without the last eight it builds and behaves the same with those switches unset.
+files, pacing and layer path experiments, scanout variants), all off by default. 0025 lets an application set the
+floor where a controller touches it (`XR_OQVR_set_floor`, used by the WiVRn client's "Set floor"). The series as a
+whole is the tested runtime; 0017-0024 change nothing with their switches unset.
 
 ```
 userspace/turnip/build.sh    # first: the Turnip bundle

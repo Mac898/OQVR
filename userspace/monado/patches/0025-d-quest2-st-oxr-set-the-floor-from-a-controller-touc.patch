@@ -1,0 +1,724 @@
+From 3d1ff99f19e0ac1b9a4e1a8d0cc03b3474ed0a50 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 5 Dec 2026 21:30:05 +1100
+Subject: [PATCH 25/25] d/quest2, st/oxr: set the floor from a controller
+ touching it
+
+The floor (y = 0 of STAGE and LOCAL_FLOOR) was only ever the configured
+eyes' height below the head, taken again at each put-on: wrong for anyone
+whose eyes are not 1.60 m above the floor, seated or standing.
+
+XR_OQVR_set_floor (an unregistered extension, header in
+external/openxr_includes) adds xrSetFloorFromControllerOQVR(session, hand
+path, time, &head height): the application's "Set floor" calls it when
+the user touches the floor with a controller and pulls its trigger. The
+state tracker passes the hand and the moment to the setter a driver
+registered through u_floor.h.
+
+The quest2 driver's setter takes the controller's aim pose at that moment
+(its position must be tracked) and its lowest point from the controller's
+own LED model: the deepest LED along the IMU's up in the model frame,
+plus 5 mm for the ring's cover over the LEDs, so any way of holding the
+ring against the floor gives the floor. q2_hmd_floor_measured moves the
+head's height shift so that point is at y = 0; from then on put-ons keep
+it, the configured height being only the fallback until a measurement.
+It refuses a point that leaves the head less than 0.10 m or more than
+2.50 m above it. q2_hmd_floor_measured takes a measured floor from any
+source, for a floor plane from the tracker later.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ doc/quest2-native-linux.md                    | 11 +++
+ .../openxr/XR_OQVR_set_floor.h                | 42 ++++++++++
+ src/xrt/auxiliary/util/CMakeLists.txt         |  2 +
+ src/xrt/auxiliary/util/u_floor.c              | 65 +++++++++++++++
+ src/xrt/auxiliary/util/u_floor.h              | 57 +++++++++++++
+ src/xrt/drivers/quest2/q2_comfort.c           | 38 ++++++++-
+ src/xrt/drivers/quest2/q2_comfort.h           | 47 +++++++++--
+ src/xrt/drivers/quest2/q2_controller.c        | 83 +++++++++++++++++++
+ src/xrt/drivers/quest2/q2_hmd.c               | 24 ++++++
+ src/xrt/drivers/quest2/q2_interface.h         | 10 +++
+ src/xrt/include/xrt/xrt_openxr_includes.h     |  1 +
+ src/xrt/state_trackers/oxr/CMakeLists.txt     |  1 +
+ .../oxr_extension_support.py                  |  1 +
+ src/xrt/state_trackers/oxr/oxr_api_floor.c    | 69 +++++++++++++++
+ src/xrt/state_trackers/oxr/oxr_api_funcs.h    | 12 +++
+ .../state_trackers/oxr/oxr_api_negotiate.c    |  4 +
+ 16 files changed, 460 insertions(+), 7 deletions(-)
+ create mode 100644 src/external/openxr_includes/openxr/XR_OQVR_set_floor.h
+ create mode 100644 src/xrt/auxiliary/util/u_floor.c
+ create mode 100644 src/xrt/auxiliary/util/u_floor.h
+ create mode 100644 src/xrt/state_trackers/oxr/oxr_api_floor.c
+
+diff --git a/doc/quest2-native-linux.md b/doc/quest2-native-linux.md
+index 3635baaa9..c54b83d1b 100644
+--- a/doc/quest2-native-linux.md
++++ b/doc/quest2-native-linux.md
+@@ -100,3 +100,14 @@ Each file documents its own switches at the top. The main ones:
+ | `OQVR_CTRL_6DOF=1`, ... | the controllers' position from their LEDs in the tracking cameras | `q2_cstl.h` |
+ | `OQVR_STAGE_RECENTRE`, `OQVR_STAGE_FLOOR_HEIGHT_M`, `OQVR_PROX_MODE`, ... | recentre button, floor height, the wearer's presence from the proximity sensor | `q2_comfort.h` |
+ | `OQVR_STAGE_BOUNDARY_M` | a stationary boundary's radius around the STAGE origin (default 0: no bounds) | `comp_compositor.c` |
++
++## Setting the floor
++
++`OQVR_STAGE_FLOOR_HEIGHT_M` (default 1.60 m below the eyes, taken again at each put-on) is only the fallback. An
++application can measure the floor with the `XR_OQVR_set_floor` extension
++(`src/external/openxr_includes/openxr/XR_OQVR_set_floor.h`): the user touches the floor with a controller and pulls
++its trigger, and `xrSetFloorFromControllerOQVR` with the hand's path and the moment of the pull moves y = 0 of
++STAGE and LOCAL_FLOOR to the controller's lowest point (its LED ring's deepest point along the IMU's up, plus 5 mm
++for the ring's cover). The driver needs the head's and that controller's positions tracked at that moment. The
++measured floor holds for the rest of the run; later put-ons keep it. The driver registers the setter through
++`u_floor.h`, and `q2_hmd_floor_measured` takes a measured floor from any source.
+diff --git a/src/external/openxr_includes/openxr/XR_OQVR_set_floor.h b/src/external/openxr_includes/openxr/XR_OQVR_set_floor.h
+new file mode 100644
+index 000000000..6cabce119
+--- /dev/null
++++ b/src/external/openxr_includes/openxr/XR_OQVR_set_floor.h
+@@ -0,0 +1,42 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Preview header for the XR_OQVR_set_floor extension (not registered with Khronos).
++ *
++ * The user touches the floor with a controller and the application calls xrSetFloorFromControllerOQVR with that
++ * controller's top level path (/user/hand/left or /user/hand/right) and the moment of the touch (for example
++ * the lastChangeTime of the trigger pull). The runtime takes the controller's pose at that moment and the
++ * controller's own shape (its lowest point), and moves the floor there: y = 0 of STAGE and LOCAL_FLOOR, with
++ * the usual reference space change events. The new floor holds until the runtime ends.
++ *
++ * Results: XR_SUCCESS (the floor moved; *headHeight is the head's height above it at that moment),
++ * XR_ERROR_PATH_UNSUPPORTED (not a hand), XR_ERROR_FEATURE_UNSUPPORTED (the system cannot move its floor, or
++ * the head's position is not tracked), XR_ERROR_POSE_INVALID (the controller's position is not tracked at that
++ * moment, or the point is too near the head or too far below it to be the floor).
++ *
++ * @ingroup external_openxr
++ */
++#ifndef XR_OQVR_SET_FLOOR_H
++#define XR_OQVR_SET_FLOOR_H 1
++
++#include <openxr/openxr.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define XR_OQVR_set_floor 1
++#define XR_OQVR_set_floor_SPEC_VERSION 1
++#define XR_OQVR_SET_FLOOR_EXTENSION_NAME "XR_OQVR_set_floor"
++
++typedef XrResult(XRAPI_PTR *PFN_xrSetFloorFromControllerOQVR)(XrSession session,
++                                                              XrPath topLevelPath,
++                                                              XrTime time,
++                                                              float *headHeight);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/xrt/auxiliary/util/CMakeLists.txt b/src/xrt/auxiliary/util/CMakeLists.txt
+index 8241cd4d7..eac81c87b 100644
+--- a/src/xrt/auxiliary/util/CMakeLists.txt
++++ b/src/xrt/auxiliary/util/CMakeLists.txt
+@@ -50,6 +50,8 @@ add_library(
+ 	u_file.c
+ 	u_file.cpp
+ 	u_file.h
++	u_floor.c
++	u_floor.h
+ 	u_format.c
+ 	u_format.h
+ 	u_frame.c
+diff --git a/src/xrt/auxiliary/util/u_floor.c b/src/xrt/auxiliary/util/u_floor.c
+new file mode 100644
+index 000000000..55430823f
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_floor.c
+@@ -0,0 +1,65 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Set the floor from a controller touching it: one process-wide setter, registered by a driver.
++ * @ingroup aux_util
++ */
++
++#include "u_floor.h"
++
++#include <pthread.h>
++#include <stddef.h>
++
++static struct
++{
++	pthread_mutex_t lock; //!< held through a call, so unregistering waits for it
++	u_floor_setter_fn fn;
++	void *user;
++} g_floor = {.lock = PTHREAD_MUTEX_INITIALIZER};
++
++void
++u_floor_register(u_floor_setter_fn fn, void *user)
++{
++	pthread_mutex_lock(&g_floor.lock);
++	g_floor.fn = fn;
++	g_floor.user = user;
++	pthread_mutex_unlock(&g_floor.lock);
++}
++
++void
++u_floor_unregister(void *user)
++{
++	pthread_mutex_lock(&g_floor.lock);
++	if (g_floor.user == user) {
++		g_floor.fn = NULL;
++		g_floor.user = NULL;
++	}
++	pthread_mutex_unlock(&g_floor.lock);
++}
++
++enum u_floor_result
++u_floor_set_from_controller(int hand, int64_t at_ns, float *out_head_m)
++{
++	pthread_mutex_lock(&g_floor.lock);
++	enum u_floor_result r = U_FLOOR_NO_SETTER;
++	if (g_floor.fn != NULL) {
++		r = g_floor.fn(g_floor.user, hand, at_ns, out_head_m);
++	}
++	pthread_mutex_unlock(&g_floor.lock);
++	return r;
++}
++
++const char *
++u_floor_result_str(enum u_floor_result r)
++{
++	switch (r) {
++	case U_FLOOR_SET: return "set";
++	case U_FLOOR_NO_SETTER: return "no setter";
++	case U_FLOOR_NO_HEAD_POSITION: return "head position not tracked";
++	case U_FLOOR_NO_CONTROLLER: return "no controller";
++	case U_FLOOR_NOT_TRACKED: return "controller position not tracked";
++	case U_FLOOR_IMPLAUSIBLE: return "implausible height";
++	default: return "unknown";
++	}
++}
+diff --git a/src/xrt/auxiliary/util/u_floor.h b/src/xrt/auxiliary/util/u_floor.h
+new file mode 100644
+index 000000000..e4b88fad1
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_floor.h
+@@ -0,0 +1,57 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Set the floor from a controller touching it: one process-wide setter, registered by a driver.
++ *
++ * A driver that can measure where its controllers are against its own floor registers a setter here; the
++ * OpenXR state tracker calls it for XR_OQVR_set_floor. The setter takes the controller's pose at the given
++ * time, works out where the controller's lowest point is (its own shape) and moves the floor (y = 0 of STAGE
++ * and LOCAL_FLOOR) there. Calls are serialised; unregistering waits for a call in progress.
++ *
++ * @ingroup aux_util
++ */
++
++#pragma once
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum u_floor_result
++{
++	U_FLOOR_SET = 0,          //!< the floor was moved
++	U_FLOOR_NO_SETTER,        //!< no driver registered a setter
++	U_FLOOR_NO_HEAD_POSITION, //!< the head's position is not tracked, so there is no floor to move
++	U_FLOOR_NO_CONTROLLER,    //!< no controller in that hand
++	U_FLOOR_NOT_TRACKED,      //!< the controller's position is not tracked at that time
++	U_FLOOR_IMPLAUSIBLE,      //!< the point is too near the head or too far below it to be the floor
++};
++
++/*!
++ * The setter: @p hand 0 left, 1 right; @p at_ns the moment (CLOCK_MONOTONIC). On U_FLOOR_SET, @p out_head_m is
++ * the head's height above the new floor at that moment.
++ */
++typedef enum u_floor_result (*u_floor_setter_fn)(void *user, int hand, int64_t at_ns, float *out_head_m);
++
++//! Register the setter (replaces any earlier one).
++void
++u_floor_register(u_floor_setter_fn fn, void *user);
++
++//! Remove the setter if @p user registered it; waits for a call in progress.
++void
++u_floor_unregister(void *user);
++
++//! Call the registered setter; U_FLOOR_NO_SETTER without one.
++enum u_floor_result
++u_floor_set_from_controller(int hand, int64_t at_ns, float *out_head_m);
++
++//! A short name for @p r, for logs.
++const char *
++u_floor_result_str(enum u_floor_result r);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/drivers/quest2/q2_comfort.c b/src/xrt/drivers/quest2/q2_comfort.c
+index fe96b41c3..dcc0d54ac 100644
+--- a/src/xrt/drivers/quest2/q2_comfort.c
++++ b/src/xrt/drivers/quest2/q2_comfort.c
+@@ -105,7 +105,7 @@ q2_floor_anchor_update(struct q2_floor_anchor *a,
+                        bool *out_set)
+ {
+ 	*out_set = false;
+-	if (a->wear && ons != a->ons) {
++	if (a->wear && ons != a->ons && !a->measured) {
+ 		a->armed = true; // put on again: the next tracked pose is at the configured height
+ 	}
+ 	a->ons = ons;
+@@ -118,6 +118,42 @@ q2_floor_anchor_update(struct q2_floor_anchor *a,
+ 	return a->shift;
+ }
+ 
++float
++q2_floor_anchor_measure(struct q2_floor_anchor *a, float floor_y)
++{
++	if (!isfinite(floor_y)) {
++		return a->shift;
++	}
++	a->shift -= floor_y;
++	a->armed = false;
++	a->measured = true;
++	a->measures++;
++	return a->shift;
++}
++
++float
++q2_floor_contact_depth(const float (*pts)[3], uint32_t n, const float up[3], float shell)
++{
++	float len = sqrtf(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]);
++	if (n == 0 || !isfinite(len) || fabsf(len - 1.0f) > 0.01f || !isfinite(shell)) {
++		return NAN;
++	}
++	float depth = 0.0f;
++	for (uint32_t i = 0; i < n; i++) {
++		float d = -(pts[i][0] * up[0] + pts[i][1] * up[1] + pts[i][2] * up[2]);
++		if (d > depth) {
++			depth = d;
++		}
++	}
++	return depth + shell;
++}
++
++bool
++q2_floor_measured_plausible(float head_m)
++{
++	return isfinite(head_m) && head_m >= Q2_FLOOR_MEASURED_HEAD_MIN_M && head_m <= Q2_FLOOR_MEASURED_HEAD_MAX_M;
++}
++
+ bool
+ q2_int_parse(const char *s, long lo, long hi, long dflt, long *out)
+ {
+diff --git a/src/xrt/drivers/quest2/q2_comfort.h b/src/xrt/drivers/quest2/q2_comfort.h
+index 686fca35c..21bf321d2 100644
+--- a/src/xrt/drivers/quest2/q2_comfort.h
++++ b/src/xrt/drivers/quest2/q2_comfort.h
+@@ -17,6 +17,8 @@
+  *                                headset on (the proximity sensor's absent -> present, and the first tracked pose),
+  *                                so a start on a table or the start's drift does not move the floor; start = the
+  *                                head's start position only (as before)
++ *   Both are the fallback until the floor is measured: a controller touching it (XR_OQVR_set_floor, the
++ *   application's "Set floor") puts the floor there for the rest of the run, and later put-ons keep it.
+  *   OQVR_PROX_MODE=on|off               the proximity consumer (default off in the driver; the run script turns it on):
+  *                                off the face = the session is not visible, the panel shows black
+  *   OQVR_PROX_CAL_FILE=path        the unit's proximity calibration, one HIGH,LOW,CANC line (required for on)
+@@ -40,6 +42,14 @@ extern "C" {
+ #define Q2_FLOOR_HEIGHT_MIN_M 0.80f
+ #define Q2_FLOOR_HEIGHT_MAX_M 2.20f
+ 
++//! A measured floor is refused when the head is less than this above it at the moment (the controller was not on
++//! the floor but near the head) ...
++#define Q2_FLOOR_MEASURED_HEAD_MIN_M 0.10f
++//! ... or more than this (a tall standing wearer's eyes are below 2.1 m; the margin covers tracking noise).
++#define Q2_FLOOR_MEASURED_HEAD_MAX_M 2.50f
++//! The controller's shell beyond its LED centres: the ring's cover over the LEDs (inferred, a few mm).
++#define Q2_FLOOR_SHELL_M 0.005f
++
+ enum q2_recentre_mode
+ {
+ 	Q2_RECENTRE_SYSTEM = 0, //!< the right controller's Meta (system) button
+@@ -81,15 +91,18 @@ q2_floor_at_parse(const char *s, bool *out_wear);
+  * Where the floor is, for a tracked head position: the head height is set to the configured height at the first
+  * tracked pose and again at the first tracked pose (while present) after each time the wearer put the headset on
+  * (the presence's absent -> present count went up), with wear; with start never (the shift stays 0: the head's
+- * start position is at the configured height). Between those, the height follows the tracker.
++ * start position is at the configured height). Between those, the height follows the tracker. Once the floor is
++ * measured (q2_floor_anchor_measure) the shift stays as measured: put-ons no longer move it.
+  */
+ struct q2_floor_anchor
+ {
+-	bool wear;        //!< OQVR_STAGE_FLOOR_AT=wear
+-	bool armed;       //!< the next tracked pose while present sets the shift
+-	uint64_t ons;     //!< the presence's put-on count at the last update
+-	float shift;      //!< m added to the head height the tracker gives
+-	uint32_t anchors; //!< times the height was set
++	bool wear;         //!< OQVR_STAGE_FLOOR_AT=wear
++	bool armed;        //!< the next tracked pose while present sets the shift
++	bool measured;     //!< the floor was measured (q2_floor_anchor_measure): put-ons no longer set the height
++	uint64_t ons;      //!< the presence's put-on count at the last update
++	float shift;       //!< m added to the head height the tracker gives
++	uint32_t anchors;  //!< times the height was set
++	uint32_t measures; //!< times the floor was measured
+ };
+ 
+ void
+@@ -109,6 +122,28 @@ q2_floor_anchor_update(struct q2_floor_anchor *a,
+                        float height_m,
+                        bool *out_set);
+ 
++/*!
++ * The floor was measured at @p floor_y (m, the height in the frame the shifted head heights are in, so with the
++ * current shift in it): the shift moves that point to y = 0, and from now on put-ons keep it (the configured
++ * height is only the fallback until a measurement). Any source: a controller touching the floor, later the floor
++ * plane from the tracker's landmarks. Returns the new shift; a non-finite @p floor_y changes nothing.
++ */
++float
++q2_floor_anchor_measure(struct q2_floor_anchor *a, float floor_y);
++
++/*!
++ * How far a rigid body's lowest point is below its origin, for the body's points @p pts (@p n of them, m, body
++ * frame) and the world's up @p up in the body frame (unit length): the largest depth -dot(p, up) of the points,
++ * at least 0, plus @p shell (what the body's surface adds beyond the points). NAN if there are no points or @p up
++ * is not a unit vector.
++ */
++float
++q2_floor_contact_depth(const float (*pts)[3], uint32_t n, const float up[3], float shell);
++
++/*! Whether @p head_m (the head's height above a measured floor) is plausible (Q2_FLOOR_MEASURED_HEAD_*). */
++bool
++q2_floor_measured_plausible(float head_m);
++
+ /*! Parse an integer in [@p lo, @p hi]; NULL = @p dflt. False if malformed or out of range. */
+ bool
+ q2_int_parse(const char *s, long lo, long hi, long dflt, long *out);
+diff --git a/src/xrt/drivers/quest2/q2_controller.c b/src/xrt/drivers/quest2/q2_controller.c
+index 3b393ef0d..447e341ca 100644
+--- a/src/xrt/drivers/quest2/q2_controller.c
++++ b/src/xrt/drivers/quest2/q2_controller.c
+@@ -82,6 +82,7 @@
+ #include "os/os_time.h"
+ #include "util/u_debug.h"
+ #include "util/u_device.h"
++#include "util/u_floor.h"
+ #include "util/u_misc.h"
+ 
+ #include <errno.h>
+@@ -1091,6 +1092,86 @@ q2_controller_get_tracked_pose(struct xrt_device *xdev,
+ 	return XRT_SUCCESS;
+ }
+ 
++/*!
++ * The floor setter (u_floor.h, registered while the controllers exist): the controller in @p hand touches the floor
++ * at @p at_ns. Its lowest point is found from its own LED model: the LEDs sit on the ring, so the deepest LED along
++ * the world's up (the IMU's up in the model frame, which needs no yaw) plus the ring's cover is where the ring
++ * meets the floor, however the controller is held. The aim pose's origin is the LED model's origin.
++ */
++static enum u_floor_result
++ctrl_floor(void *user, int hand, int64_t at_ns, float *out_head_m)
++{
++	struct q2_ctrl_sys *sys = user;
++	if (hand < 0 || hand >= Q2_CTRL_HANDS) {
++		return U_FLOOR_NO_CONTROLLER;
++	}
++	// The moment of the touch if it is recent (the trigger pull's time), else now.
++	int64_t now_ns = (int64_t)os_monotonic_get_ns();
++	if (at_ns < now_ns - 200 * 1000000LL || at_ns > now_ns + 100 * 1000000LL) {
++		at_ns = now_ns;
++	}
++
++	os_mutex_lock(&sys->lock); // the devices cannot go away meanwhile
++	struct q2_controller *c = sys->dev[hand];
++	struct xrt_device *head = sys->head;
++	if (c == NULL) {
++		os_mutex_unlock(&sys->lock);
++		return U_FLOOR_NO_CONTROLLER;
++	}
++	struct xrt_space_relation hrel = XRT_SPACE_RELATION_ZERO;
++	if (head == NULL || xrt_device_get_tracked_pose(head, XRT_INPUT_GENERIC_HEAD_POSE, at_ns, &hrel) != XRT_SUCCESS ||
++	    (hrel.relation_flags & XRT_SPACE_RELATION_POSITION_TRACKED_BIT) == 0) {
++		os_mutex_unlock(&sys->lock);
++		return U_FLOOR_NO_HEAD_POSITION;
++	}
++	struct xrt_space_relation arel = XRT_SPACE_RELATION_ZERO;
++	if (q2_controller_get_tracked_pose(&c->base, XRT_INPUT_TOUCH_AIM_POSE, at_ns, &arel) != XRT_SUCCESS ||
++	    (arel.relation_flags & XRT_SPACE_RELATION_POSITION_TRACKED_BIT) == 0) {
++		os_mutex_unlock(&sys->lock);
++		SAY("floor: %s controller's position not tracked at the touch: floor not set\n", hand ? "right" : "left");
++		return U_FLOOR_NOT_TRACKED;
++	}
++	struct xrt_vec3 up = {0.0f, 0.0f, 0.0f};
++	os_mutex_lock(&c->lock);
++	bool have_up = q2_ctrl_fusion_up_in_model(&c->fusion, at_ns, &up) ||
++	               q2_ctrl_fusion_up_in_model(&c->fusion, now_ns, &up);
++	os_mutex_unlock(&c->lock);
++	os_mutex_unlock(&sys->lock);
++
++	static struct q2_ctrl_cal cal; // large; calls are serialised by u_floor
++	float depth = NAN;
++	if (have_up && q2_ctrl_model_get(hand, &cal) && cal.led_count > 0) {
++		float pts[Q2_CTRL_CAL_MAX_LEDS][3];
++		uint32_t n = cal.led_count < Q2_CTRL_CAL_MAX_LEDS ? cal.led_count : Q2_CTRL_CAL_MAX_LEDS;
++		for (uint32_t i = 0; i < n; i++) {
++			pts[i][0] = cal.led[i].pos[0], pts[i][1] = cal.led[i].pos[1], pts[i][2] = cal.led[i].pos[2];
++		}
++		const float u[3] = {up.x, up.y, up.z};
++		depth = q2_floor_contact_depth((const float(*)[3])pts, n, u, Q2_FLOOR_SHELL_M);
++	}
++	if (!isfinite(depth)) {
++		SAY("floor: %s controller: no LED model or no up direction at the touch: floor not set\n",
++		    hand ? "right" : "left");
++		return U_FLOOR_NOT_TRACKED;
++	}
++	float floor_y = arel.pose.position.y - depth;
++	float head_m = hrel.pose.position.y - floor_y;
++	if (!q2_floor_measured_plausible(head_m)) {
++		SAY("floor: %s controller: the head would be %.2f m above that point (%.2f..%.2f): floor not set\n",
++		    hand ? "right" : "left", (double)head_m, (double)Q2_FLOOR_MEASURED_HEAD_MIN_M,
++		    (double)Q2_FLOOR_MEASURED_HEAD_MAX_M);
++		return U_FLOOR_IMPLAUSIBLE;
++	}
++	char why[96];
++	snprintf(why, sizeof(why), "the %s controller touching it, its lowest point %.0f mm below the aim origin",
++	         hand ? "right" : "left", (double)depth * 1000.0);
++	if (!q2_hmd_floor_measured(head, floor_y, why)) {
++		return U_FLOOR_NO_HEAD_POSITION;
++	}
++	*out_head_m = head_m;
++	return U_FLOOR_SET;
++}
++
+ static void
+ q2_controller_destroy(struct xrt_device *xdev)
+ {
+@@ -1111,6 +1192,7 @@ q2_controller_destroy(struct xrt_device *xdev)
+ 			pthread_join(sys->led_thread, NULL); // the one-shot sender ends within its reply timeouts
+ 		}
+ #endif
++		u_floor_unregister(sys);  // waits for a floor call in progress (it takes sys->lock, not held here)
+ 		hap_close(sys);           // a pulse still on gets its 0 while the link runs
+ 		q2_ctrl_stop(&sys->link); // beacon stop, reader joined, devices closed
+ 		if (sys->imu_dump != NULL) {
+@@ -1314,6 +1396,7 @@ q2_controllers_create(struct xrt_device *head, struct xrt_device **out_left, str
+ 	                                         "off"};
+ 	SAY("recentre: %s held %lld ms recentres LOCAL, LOCAL_FLOOR and STAGE (OQVR_STAGE_RECENTRE)\n",
+ 	    mode_names[sys->recentre], (long long)hold_ms);
++	u_floor_register(ctrl_floor, sys);
+ 	*out_left = out[0];
+ 	*out_right = out[1];
+ 	return 0;
+diff --git a/src/xrt/drivers/quest2/q2_hmd.c b/src/xrt/drivers/quest2/q2_hmd.c
+index 51b5449ab..44a88a8d4 100644
+--- a/src/xrt/drivers/quest2/q2_hmd.c
++++ b/src/xrt/drivers/quest2/q2_hmd.c
+@@ -516,6 +516,30 @@ log_ipd_reading(const char *when)
+ 	}
+ }
+ 
++static void
++q2_hmd_destroy(struct xrt_device *xdev);
++
++bool
++q2_hmd_floor_measured(struct xrt_device *head, float floor_y, const char *why)
++{
++	if (head == NULL || head->destroy != q2_hmd_destroy) {
++		return false;
++	}
++	struct q2_hmd *h = q2_hmd(head);
++	if (h->tracker == NULL || !isfinite(floor_y)) {
++		return false; // no tracked position: the head stays at the configured height, there is no floor to move
++	}
++	os_mutex_lock(&h->lock);
++	float before = h->floor.shift;
++	float now = q2_floor_anchor_measure(&h->floor, floor_y);
++	uint32_t n = h->floor.measures;
++	os_mutex_unlock(&h->lock);
++	SAY("floor: measured %u (%s): the measured floor %.3f m %s the old one, heights moved %+.3f m; put-ons keep "
++	    "it from now on\n",
++	    n, why, (double)fabsf(floor_y), floor_y < 0.0f ? "below" : "above", (double)(now - before));
++	return true;
++}
++
+ static void
+ q2_hmd_destroy(struct xrt_device *xdev)
+ {
+diff --git a/src/xrt/drivers/quest2/q2_interface.h b/src/xrt/drivers/quest2/q2_interface.h
+index 42f87d8c5..fbc9c949f 100644
+--- a/src/xrt/drivers/quest2/q2_interface.h
++++ b/src/xrt/drivers/quest2/q2_interface.h
+@@ -58,6 +58,16 @@ q2_controllers_create(struct xrt_device *head, struct xrt_device **out_left, str
+ bool
+ q2_floor_height_get(float *out_m);
+ 
++/*!
++ * The floor was measured at @p floor_y (m, in the head's tracking frame: the height of the floor point there,
++ * so the head's own height above it is the head's y minus @p floor_y): move the floor (y = 0 of STAGE and
++ * LOCAL_FLOOR) there for the rest of the run; later put-ons keep it (q2_floor_anchor_measure). @p why goes into
++ * the log line. False if @p head is not this driver's HMD or its position is not tracked (no floor to move).
++ * The entry for any floor measurement: a controller touching the floor now, the tracker's floor plane later.
++ */
++bool
++q2_hmd_floor_measured(struct xrt_device *head, float floor_y, const char *why);
++
+ /*!
+  * Give the driver the system's space overseer (q2_space.c), for the recentre gesture. Call
+  * q2_space_detach before the overseer is destroyed.
+diff --git a/src/xrt/include/xrt/xrt_openxr_includes.h b/src/xrt/include/xrt/xrt_openxr_includes.h
+index a1b73d018..14d1e346f 100644
+--- a/src/xrt/include/xrt/xrt_openxr_includes.h
++++ b/src/xrt/include/xrt/xrt_openxr_includes.h
+@@ -76,3 +76,4 @@ typedef __eglMustCastToProperFunctionPointerType (*PFNEGLGETPROCADDRESSPROC)(con
+ #include "openxr/XR_MNDX_flipvr.h"
+ #include "openxr/XR_MND_query_egl_device.h"
+ #include "openxr/XR_MND_contactglove2_interaction.h"
++#include "openxr/XR_OQVR_set_floor.h"
+diff --git a/src/xrt/state_trackers/oxr/CMakeLists.txt b/src/xrt/state_trackers/oxr/CMakeLists.txt
+index 63c9aa556..e5b65a670 100644
+--- a/src/xrt/state_trackers/oxr/CMakeLists.txt
++++ b/src/xrt/state_trackers/oxr/CMakeLists.txt
+@@ -74,6 +74,7 @@ add_library(
+ 	path/oxr_path_store.h
+ 	path/oxr_path_wrappers.h
+ 	oxr_api_funcs.h
++	oxr_api_floor.c
+ 	oxr_api_instance.c
+ 	oxr_api_negotiate.c
+ 	oxr_api_session.c
+diff --git a/src/xrt/state_trackers/oxr/extension_support/oxr_extension_support.py b/src/xrt/state_trackers/oxr/extension_support/oxr_extension_support.py
+index a774af4df..4c83edefc 100644
+--- a/src/xrt/state_trackers/oxr/extension_support/oxr_extension_support.py
++++ b/src/xrt/state_trackers/oxr/extension_support/oxr_extension_support.py
+@@ -132,6 +132,7 @@ EXTENSIONS = (
+     ['XR_MNDX_psvr2_interaction', 'XRT_FEATURE_OPENXR_INTERACTION_MNDX'],
+     ['XR_MNDX_system_buttons', 'XRT_FEATURE_OPENXR_INTERACTION_MNDX'],
+     ['XR_MNDX_xdev_space', 'XRT_FEATURE_OPENXR_XDEV_SPACE'],
++    ['XR_OQVR_set_floor'],
+ )
+ 
+ INVOCATION_PREFIX = 'OXR_EXTENSION_SUPPORT'
+diff --git a/src/xrt/state_trackers/oxr/oxr_api_floor.c b/src/xrt/state_trackers/oxr/oxr_api_floor.c
+new file mode 100644
+index 000000000..4910a53eb
+--- /dev/null
++++ b/src/xrt/state_trackers/oxr/oxr_api_floor.c
+@@ -0,0 +1,69 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  XR_OQVR_set_floor: move the floor to where a controller touches it (u_floor.h, XR_OQVR_set_floor.h).
++ * @ingroup oxr_api
++ */
++
++#include "xrt/xrt_compiler.h"
++
++#include "util/u_floor.h"
++#include "util/u_time.h"
++#include "util/u_trace_marker.h"
++
++#include "oxr_objects.h"
++#include "oxr_logger.h"
++
++#include "oxr_api_funcs.h"
++#include "oxr_api_verify.h"
++
++#include "actions/oxr_subaction.h"
++
++#include <inttypes.h>
++
++
++#ifdef OXR_HAVE_OQVR_set_floor
++
++XRAPI_ATTR XrResult XRAPI_CALL
++oxr_xrSetFloorFromControllerOQVR(XrSession session, XrPath topLevelPath, XrTime time, float *headHeight)
++{
++	OXR_TRACE_MARKER();
++
++	struct oxr_session *sess = NULL;
++	struct oxr_logger log;
++	OXR_VERIFY_SESSION_AND_INIT_LOG(&log, session, sess, "xrSetFloorFromControllerOQVR");
++	OXR_VERIFY_SESSION_NOT_LOST(&log, sess);
++	OXR_VERIFY_ARG_NOT_NULL(&log, headHeight);
++
++	struct oxr_instance *inst = sess->sys->inst;
++	struct oxr_subaction_paths paths = {0};
++	if (!oxr_classify_subaction_path(&inst->path_cache, topLevelPath, &paths) || paths.left == paths.right) {
++		return oxr_error(&log, XR_ERROR_PATH_UNSUPPORTED, "(topLevelPath) not /user/hand/left or /user/hand/right");
++	}
++	if (time <= 0) {
++		return oxr_error(&log, XR_ERROR_TIME_INVALID, "(time == %" PRIi64 ") is not a valid time", time);
++	}
++
++	int hand = paths.right ? 1 : 0;
++	int64_t at_ns = time_state_ts_to_monotonic_ns(inst->timekeeping, time);
++	float head_m = 0.0f;
++	enum u_floor_result r = u_floor_set_from_controller(hand, at_ns, &head_m);
++	switch (r) {
++	case U_FLOOR_SET:
++		*headHeight = head_m;
++		oxr_log(&log, "Floor set from the %s controller: the head %.2f m above it", hand ? "right" : "left",
++		        (double)head_m);
++		return oxr_session_success_result(sess);
++	case U_FLOOR_NO_SETTER:
++	case U_FLOOR_NO_HEAD_POSITION:
++		oxr_warn(&log, "Floor not set: %s", u_floor_result_str(r));
++		return XR_ERROR_FEATURE_UNSUPPORTED;
++	default:
++		oxr_warn(&log, "Floor not set from the %s controller: %s", hand ? "right" : "left",
++		         u_floor_result_str(r));
++		return XR_ERROR_POSE_INVALID;
++	}
++}
++
++#endif // OXR_HAVE_OQVR_set_floor
+diff --git a/src/xrt/state_trackers/oxr/oxr_api_funcs.h b/src/xrt/state_trackers/oxr/oxr_api_funcs.h
+index 1a8fbd4e2..434374f8a 100644
+--- a/src/xrt/state_trackers/oxr/oxr_api_funcs.h
++++ b/src/xrt/state_trackers/oxr/oxr_api_funcs.h
+@@ -715,6 +715,18 @@ XRAPI_ATTR XrResult XRAPI_CALL
+ oxr_xrCreateXDevSpaceMNDX(XrSession session, const XrCreateXDevSpaceInfoMNDX *createInfo, XrSpace *space);
+ #endif
+ 
++/*
++ *
++ * oxr_api_floor.c
++ *
++ */
++
++#ifdef OXR_HAVE_OQVR_set_floor
++//! OpenXR API function xrSetFloorFromControllerOQVR (XR_OQVR_set_floor.h)
++XRAPI_ATTR XrResult XRAPI_CALL
++oxr_xrSetFloorFromControllerOQVR(XrSession session, XrPath topLevelPath, XrTime time, float *headHeight);
++#endif
++
+ /*
+  *
+  * oxr_api_body_tracking.c
+diff --git a/src/xrt/state_trackers/oxr/oxr_api_negotiate.c b/src/xrt/state_trackers/oxr/oxr_api_negotiate.c
+index e45506bd8..870cb78be 100644
+--- a/src/xrt/state_trackers/oxr/oxr_api_negotiate.c
++++ b/src/xrt/state_trackers/oxr/oxr_api_negotiate.c
+@@ -426,6 +426,10 @@ handle_non_null(struct oxr_instance *inst, struct oxr_logger *log, const char *n
+ 	ENTRY_IF_EXT(xrCreateXDevSpaceMNDX, MNDX_xdev_space);
+ #endif // OXR_HAVE_MNDX_xdev_space
+ 
++#ifdef OXR_HAVE_OQVR_set_floor
++	ENTRY_IF_EXT(xrSetFloorFromControllerOQVR, OQVR_set_floor);
++#endif
++
+ #ifdef OXR_HAVE_META_body_tracking_calibration
+ 	ENTRY_IF_EXT(xrResetBodyTrackingCalibrationMETA, META_body_tracking_calibration);
+ 	ENTRY_IF_EXT(xrSuggestBodyTrackingCalibrationOverrideMETA, META_body_tracking_calibration);
+-- 
+2.53.0
+

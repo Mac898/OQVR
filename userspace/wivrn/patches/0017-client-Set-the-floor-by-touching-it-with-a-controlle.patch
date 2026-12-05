@@ -1,0 +1,306 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 5 Dec 2026 21:31:40 +1100
+Subject: [PATCH 17/17] client: Set the floor by touching it with a controller
+
+On a runtime with XR_OQVR_set_floor (the Monado-based runtime of the
+Quest 2 running Linux), the Tracking page gets a Floor row with a "Set
+floor" button. It asks the user to touch the floor with a controller and
+pull its trigger, waits for the button's own click to be released, and
+on the next pull of either trigger passes that hand and the moment of
+the pull to xrSetFloorFromControllerOQVR. The runtime moves STAGE's and
+LOCAL_FLOOR's y = 0 to the controller's lowest point; the row then shows
+"Floor set: N cm below the headset" or why it was not set.
+---
+ client/application.cpp               |  3 ++
+ client/scenes/gui_settings.cpp       | 12 +++++
+ client/scenes/gui_settings.h         |  6 +++
+ client/scenes/lobby.cpp              | 69 ++++++++++++++++++++++++++++
+ client/scenes/lobby.h                | 17 +++++++
+ client/scenes/lobby_gui_settings.cpp | 14 +++++-
+ client/xr/oqvr_set_floor.h           | 36 +++++++++++++++
+ 7 files changed, 156 insertions(+), 1 deletion(-)
+ create mode 100644 client/xr/oqvr_set_floor.h
+
+diff --git a/client/application.cpp b/client/application.cpp
+index c58806a1..5f53238f 100644
+--- a/client/application.cpp
++++ b/client/application.cpp
+@@ -35,6 +35,7 @@
+ #include "xr/check.h"
+ #include "xr/htc_exts.h"
+ #include "xr/htc_face_tracker.h"
++#include "xr/oqvr_set_floor.h"
+ #include "xr/to_string.h"
+ #include <algorithm>
+ #include <boost/locale.hpp>
+@@ -1414,6 +1415,8 @@ void application::initialize()
+ 	        XR_META_LOCAL_DIMMING_EXTENSION_NAME,
+ 	        XR_META_BOUNDARY_VISIBILITY_EXTENSION_NAME,
+ 	        XR_META_VULKAN_SWAPCHAIN_CREATE_INFO_EXTENSION_NAME,
++
++	        XR_OQVR_SET_FLOOR_EXTENSION_NAME,
+ 	};
+ 
+ 	for (const auto & i: interaction_profiles)
+diff --git a/client/scenes/gui_settings.cpp b/client/scenes/gui_settings.cpp
+index c0c8f443..5f4fcd10 100644
+--- a/client/scenes/gui_settings.cpp
++++ b/client/scenes/gui_settings.cpp
+@@ -720,6 +720,18 @@ bool settings_tracking(const settings_context & ctx)
+ 		});
+ 	}
+ 
++	if (ctx.set_floor and ctx.floor_waiting and ctx.floor_status)
++	{
++		posture_items.push_back({
++		        .id = "##set_floor",
++		        .label = _C("setting name", "Floor"),
++		        .description = ctx.floor_status(),
++		        .ui = ui_kind::button,
++		        .button_label = ctx.floor_waiting() ? _C("button label to stop waiting for the floor", "Cancel") : _C("button label", "Set floor"),
++		        .on_click = ctx.set_floor,
++		});
++	}
++
+ 	ui::page_header(_cS("page header title", "Tracking"), _cS("page header subtitle", "Body and input tracking sent to the PC."));
+ 	render_settings(ctx, "##tracking", list);
+ 	render_settings(ctx, "##posture", posture_items);
+diff --git a/client/scenes/gui_settings.h b/client/scenes/gui_settings.h
+index 24b2404a..6b03beed 100644
+--- a/client/scenes/gui_settings.h
++++ b/client/scenes/gui_settings.h
+@@ -21,6 +21,7 @@
+ 
+ #include <functional>
+ #include <optional>
++#include <string>
+ 
+ class configuration;
+ class imgui_context;
+@@ -54,6 +55,11 @@ struct settings_context
+ 	std::function<void()> on_streaming_changed;          // refresh rate / spacewarp / bitrate
+ 	std::function<void()> enter_foveation_adjust;        // thumbstick foveation sub-mode
+ 	std::function<void()> on_foveation_override_changed; // foveation override toggled
++
++	// lobby hooks, empty in-stream and when the runtime cannot set its floor (XR_OQVR_set_floor)
++	std::function<void()> set_floor;           // start or cancel waiting for a controller on the floor
++	std::function<bool()> floor_waiting;       // waiting for the trigger pull
++	std::function<std::string()> floor_status; // the instruction while waiting, else the last result
+ };
+ 
+ void settings_video(const settings_context &);
+diff --git a/client/scenes/lobby.cpp b/client/scenes/lobby.cpp
+index eca0d45e..d128ac83 100644
+--- a/client/scenes/lobby.cpp
++++ b/client/scenes/lobby.cpp
+@@ -39,7 +39,9 @@
+ #include "wivrn_sockets.h"
+ #include "xr/passthrough.h"
+ #include "xr/space.h"
++#include "xr/to_string.h"
+ 
++#include <algorithm>
+ #include <chrono>
+ #include <filesystem>
+ #include <fstream>
+@@ -508,6 +510,62 @@ std::optional<glm::vec3> scenes::lobby::check_recenter_gesture(
+ 	return std::nullopt;
+ }
+ 
++void scenes::lobby::floor_button()
++{
++	if (floor_state != floor_capture::idle)
++	{
++		floor_state = floor_capture::idle;
++		return;
++	}
++	floor_message.clear();
++	floor_state = floor_capture::wait_release; // the trigger that clicked the button is still down
++}
++
++void scenes::lobby::check_floor_action()
++{
++	if (floor_state == floor_capture::idle or not xrSetFloorFromControllerOQVR)
++		return;
++
++	// pulled above 0.8, released below 0.3
++	std::optional<std::pair<XrTime, float>> trigger[2];
++	for (int hand = 0; hand < 2; hand++)
++		trigger[hand] = application::read_action_float(floor_trigger[hand]);
++
++	if (floor_state == floor_capture::wait_release)
++	{
++		if (std::ranges::all_of(trigger, [](auto & t) { return not t or t->second < 0.3f; }))
++			floor_state = floor_capture::wait_pull;
++		return;
++	}
++
++	for (int hand = 0; hand < 2; hand++)
++	{
++		if (not trigger[hand] or trigger[hand]->second < 0.8f)
++			continue;
++
++		floor_state = floor_capture::idle;
++		float head_height = 0;
++		XrResult r = xrSetFloorFromControllerOQVR(session, floor_hand[hand], trigger[hand]->first, &head_height);
++		switch (r)
++		{
++			case XR_SUCCESS:
++				floor_message = fmt::format(_F("Floor set: {} cm below the headset"), int(std::lround(head_height * 100)));
++				break;
++			case XR_ERROR_POSE_INVALID:
++				floor_message = _("Floor not set: the controller was not tracked on the floor. Try again.");
++				break;
++			case XR_ERROR_FEATURE_UNSUPPORTED:
++				floor_message = _("Floor not set: the headset's position is not tracked.");
++				break;
++			default:
++				floor_message = fmt::format(_F("Floor not set: {}"), xr::to_string(r));
++				break;
++		}
++		spdlog::info("Set floor from the {} controller: {}{}", hand ? "right" : "left", xr::to_string(r), r == XR_SUCCESS ? fmt::format(", the head {:.2f} m above it", head_height) : std::string{});
++		return;
++	}
++}
++
+ std::optional<glm::vec3> scenes::lobby::check_recenter_action(XrTime predicted_display_time, glm::vec3 head_position)
+ {
+ 	xr::spaces controller;
+@@ -1063,6 +1121,8 @@ void scenes::lobby::render(const XrFrameState & frame_state)
+ 	}
+ #endif
+ 
++	check_floor_action();
++
+ 	std::vector<std::pair<int, XrCompositionLayerQuad>> imgui_layers = draw_gui(frame_state.predictedDisplayTime);
+ 
+ #if WIVRN_CLIENT_DEBUG_MENU
+@@ -1272,6 +1332,15 @@ void scenes::lobby::on_focused()
+ 	recenter_left_action = get_action("recenter_left").first;
+ 	recenter_right_action = get_action("recenter_right").first;
+ 
++	if (instance.has_extension(XR_OQVR_SET_FLOOR_EXTENSION_NAME))
++	{
++		xrSetFloorFromControllerOQVR = instance.get_proc<PFN_xrSetFloorFromControllerOQVR>("xrSetFloorFromControllerOQVR");
++		floor_trigger[0] = get_action("left_trigger").first;
++		floor_trigger[1] = get_action("right_trigger").first;
++		floor_hand[0] = instance.string_to_path("/user/hand/left");
++		floor_hand[1] = instance.string_to_path("/user/hand/right");
++	}
++
+ 	if (system.hand_tracking_supported())
+ 	{
+ 		left_hand = session.create_hand_tracker(XR_HAND_LEFT_EXT);
+diff --git a/client/scenes/lobby.h b/client/scenes/lobby.h
+index 270e9d68..bae28c87 100644
+--- a/client/scenes/lobby.h
++++ b/client/scenes/lobby.h
+@@ -30,6 +30,7 @@
+ #include "wivrn_config.h"
+ #include "wivrn_discover.h"
+ #include "xr/face_tracker.h"
++#include "xr/oqvr_set_floor.h"
+ #include <vulkan/vulkan_raii.hpp>
+ #include <openxr/openxr.h>
+ 
+@@ -131,6 +132,22 @@ class lobby : public scene_impl<lobby>
+ 	XrAction recenter_left_action = XR_NULL_HANDLE;
+ 	XrAction recenter_right_action = XR_NULL_HANDLE;
+ 
++	// Set floor (XR_OQVR_set_floor): after the button, wait for both triggers to be released (the button's own
++	// click), then for a pull on either; that controller touches the floor and the runtime moves its floor there.
++	PFN_xrSetFloorFromControllerOQVR xrSetFloorFromControllerOQVR = nullptr;
++	enum class floor_capture
++	{
++		idle,
++		wait_release,
++		wait_pull,
++	};
++	floor_capture floor_state = floor_capture::idle;
++	std::string floor_message;
++	XrAction floor_trigger[2]{XR_NULL_HANDLE, XR_NULL_HANDLE};
++	XrPath floor_hand[2]{XR_NULL_PATH, XR_NULL_PATH};
++	void floor_button();
++	void check_floor_action();
++
+ 	// Which controller is used for recentering, position of the pointed point in the GUI, in GUI axes, and distance between the controller and the pointed point during recentering
+ 	std::optional<std::tuple<xr::spaces, glm::vec3, float>> recentering_context;
+ 	bool recenter_gui = true;
+diff --git a/client/scenes/lobby_gui_settings.cpp b/client/scenes/lobby_gui_settings.cpp
+index 6ca2583c..ed9fca92 100644
+--- a/client/scenes/lobby_gui_settings.cpp
++++ b/client/scenes/lobby_gui_settings.cpp
+@@ -23,6 +23,7 @@
+ 
+ #include "application.h"
+ #include "gui_settings.h"
++#include "utils/i18n.h"
+ 
+ namespace
+ {
+@@ -68,7 +69,18 @@ void scenes::lobby::gui_devices()
+ 
+ void scenes::lobby::gui_tracking()
+ {
+-	wivrn::gui::settings_tracking(lobby_settings_context(instance, session, system, *imgui_ctx, server_hid_forwarding));
++	auto ctx = lobby_settings_context(instance, session, system, *imgui_ctx, server_hid_forwarding);
++	if (xrSetFloorFromControllerOQVR)
++	{
++		ctx.set_floor = [this] { floor_button(); };
++		ctx.floor_waiting = [this] { return floor_state != floor_capture::idle; };
++		ctx.floor_status = [this] {
++			if (floor_state != floor_capture::idle)
++				return _("Touch the floor with a controller and pull its trigger");
++			return floor_message.empty() ? _("Touch the floor with a controller to put the floor where it really is.") : floor_message;
++		};
++	}
++	wivrn::gui::settings_tracking(ctx);
+ }
+ 
+ void scenes::lobby::gui_system()
+diff --git a/client/xr/oqvr_set_floor.h b/client/xr/oqvr_set_floor.h
+new file mode 100644
+index 00000000..3461d7f9
+--- /dev/null
++++ b/client/xr/oqvr_set_floor.h
+@@ -0,0 +1,36 @@
++/*
++ * WiVRn VR streaming
++ * Copyright (C) 2026  mac
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++// XR_OQVR_set_floor, an unregistered extension of the Monado-based runtime of the Quest 2 running Linux: the
++// runtime moves its floor (y = 0 of STAGE and LOCAL_FLOOR) to a controller touching it. The application passes
++// the hand's top level path and the moment of the touch; the runtime takes that controller's pose then and its
++// own shape (its lowest point). XR_SUCCESS: *headHeight is the head's height above the new floor at that moment.
++// XR_ERROR_POSE_INVALID: the controller's position was not tracked, or the point was not plausibly the floor.
++// XR_ERROR_FEATURE_UNSUPPORTED: the runtime cannot move its floor now (no tracked head position).
++
++#include <openxr/openxr.h>
++
++#ifndef XR_OQVR_set_floor
++#define XR_OQVR_set_floor 1
++#define XR_OQVR_set_floor_SPEC_VERSION 1
++#define XR_OQVR_SET_FLOOR_EXTENSION_NAME "XR_OQVR_set_floor"
++
++typedef XrResult(XRAPI_PTR * PFN_xrSetFloorFromControllerOQVR)(XrSession session, XrPath topLevelPath, XrTime time, float * headHeight);
++#endif
+-- 
+2.53.0
+

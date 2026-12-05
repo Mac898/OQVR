@@ -26,6 +26,8 @@ message says why; the switches below are environment variables of the client.
 | 0013 | Server: the PipeWire speaker sends from its own thread instead of PipeWire's real-time thread, asks a 256-frame latency (`OQVR_AUDIO_PW_QUANTUM`) and is not suspended while idle. |
 | 0014 | Measurement aids, not needed to play: `OQVR_AUDIO_TONE=<Hz>` (a test sine instead of the stream), `OQVR_AUDIO_CHECK=<Hz>` (counts discontinuities in a sine from the server), a log line per gap in the stream. |
 | 0015 | The stream scene is freed on the thread that made it: a decoder or network thread that holds its last reference at the end (as on SIGTERM) no longer aborts the client, and the stream ends before the OpenXR session. |
+| 0016 | The pairing PIN is not logged. |
+| 0017 | On a runtime with `XR_OQVR_set_floor` (this Monado), a "Set floor" button on the Tracking page: touch the floor with a controller and pull its trigger, and the runtime puts the floor there; the row shows the headset's height above it. |
 
 The server patches (0012, 0013) apply to a WiVRn server built from the same commit; the headset build leaves the
 server out.
