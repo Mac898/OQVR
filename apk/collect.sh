@@ -27,14 +27,15 @@ H=qcom/sm8250/oculus/hollywood
 Q=ath11k/QCA6390/hw2.0
 
 # The firmware, per Android build: NAME (its path under the image's firmware directory) and where Android keeps it,
-# first match wins.
+# first match wins. The board file: the modem image's bdwlan.elf first (the one the kernel's Wi-Fi was tested with);
+# Android's /vendor/etc/wifi copy can differ from it on the same build.
 FIRMWARE="
 qcom/a650_sqe.fw $V/a650_sqe.fw
 qcom/a650_gmu.bin $V/a650_gmu.bin
 $H/a650_zap.mbn $V/a650_zap.elf
 $Q/amss.bin $M/qca6390/amss20.bin
 $Q/m3.bin $M/qca6390/m3.bin
-$Q/board.bin /vendor/etc/wifi/bdwlan.elf $M/qca6390/bdwlan.elf
+$Q/board.bin $M/qca6390/bdwlan.elf /vendor/etc/wifi/bdwlan.elf
 $H/CM710X.bin $V/CM710X.bin
 $H/venus.mdt $M/venus.mdt
 $H/adsp.mdt $M/adsp.mdt
