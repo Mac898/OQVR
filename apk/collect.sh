@@ -58,6 +58,9 @@ $P/calibration/audio/mic
 $P/IPD_MIN
 $P/IPD_MID
 $P/IPD_MAX
+$P/IPD_MIN_ADC
+$P/IPD_MID_ADC
+$P/IPD_MAX_ADC
 "
 
 [ "$(id -u 2>/dev/null)" = 0 ] || { echo "OQVR_COLLECT_END 1"; exit 1; }

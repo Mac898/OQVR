@@ -62,6 +62,9 @@ BINARIES = ("oqvr-sleepd",)   # static programs from --sleepd (bin/<name>)
 KLOG_PATTERNS = HERE / "klog-patterns"   # /etc/klog-patterns: one set for the init and the host tools
 # The bring-up's boot set: the plan groups whose modules come from the initramfs (the rest from the root image).
 BOOT_GROUPS = ("display", "ufs")
+# The bring-up's optics stage: the optics file maker and the lens profile, from userspace/monado.
+OPTICS_DIR = HERE.parent / "userspace" / "monado"
+OPTICS_FILES = ("make_optics.py", "lens-profile.json")
 # Applets with no link in the initramfs: power state (PMIC PS_HOLD / shutdown), raw block and
 # flash writers, /dev/mem, the userspace watchdog daemon (it would keep pinging and defeat the
 # init's reset paths), RTC writers and suspend, I2C writers, and modprobe: with it gone, the
@@ -174,7 +177,10 @@ def bringup_entries(plan_path, boot_dir):
         files.append((f"lib/oqvr-boot/{path}", stat.S_IFREG | 0o644, data, 0, 0))
     if not files:
         raise SystemExit(f"{plan_path}: no {'/'.join(BOOT_GROUPS)} module lines for --boot-modules")
-    return out + [(d, stat.S_IFDIR | 0o755, b"", 0, 0) for d in dirs if d != "lib"] + files
+    # The optics stage's tool: make_optics.py and its lens profile (lib/oqvr-optics), run in the image's chroot.
+    optics = [("lib/oqvr-optics", stat.S_IFDIR | 0o755, b"", 0, 0)] + [
+        (f"lib/oqvr-optics/{n}", stat.S_IFREG | 0o644, (OPTICS_DIR / n).read_bytes(), 0, 0) for n in OPTICS_FILES]
+    return out + [(d, stat.S_IFDIR | 0o755, b"", 0, 0) for d in dirs if d != "lib"] + files + optics
 
 
 def applet_links():
