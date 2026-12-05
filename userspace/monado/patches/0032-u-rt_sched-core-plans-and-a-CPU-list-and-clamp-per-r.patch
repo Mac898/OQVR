@@ -1,0 +1,693 @@
+From 3c477271b6c9bea38a6693db97213929cff5419f Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sun, 6 Dec 2026 01:24:24 +1100
+Subject: [PATCH 32/34] u/rt_sched: core plans and a CPU list and clamp per
+ role
+
+OQVR_CORE_PLAN=spread|prime|legacy picks the layout: spread is the
+default (the compositor on CPU 6, CPU 7 left free), prime puts the
+compositor and the render thread on CPU 7, legacy is the earlier layout
+(compositor on 7, watchdog and "all CPUs" 0-7, no clamps).
+
+Each role takes its own CPU list within 0-7 (OQVR_COMP_CPUS,
+OQVR_IMU_CPUS, OQVR_WDOG_CPUS, OQVR_RENDER_CPUS) and each real-time
+role its own clamp MIN-MAX within 0-1024 (OQVR_COMP_UCLAMP,
+OQVR_IMU_UCLAMP, OQVR_WDOG_UCLAMP); a role's switch wins over the plan,
+OQVR_SCHED_UCLAMP=0 wins over all clamps. The parsers are strict: a
+malformed value keeps the plan's value and the role's message names it.
+The priorities stay fixed. OQVR_COMP_CPU is replaced by OQVR_COMP_CPUS.
+
+The render thread role only sets CPUs, and only when a list or the plan
+names them; its policy is never touched.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ doc/quest2-native-linux.md          |   6 +-
+ src/xrt/auxiliary/util/u_rt_sched.c | 338 +++++++++++++++++++++++-----
+ src/xrt/auxiliary/util/u_rt_sched.h | 125 ++++++----
+ src/xrt/drivers/quest2/q2_hmd.c     |   2 +-
+ src/xrt/drivers/quest2/q2_tracker.h |   3 +-
+ 5 files changed, 364 insertions(+), 110 deletions(-)
+
+diff --git a/doc/quest2-native-linux.md b/doc/quest2-native-linux.md
+index f2cec1c3..43263d9a 100644
+--- a/doc/quest2-native-linux.md
++++ b/doc/quest2-native-linux.md
+@@ -89,8 +89,10 @@ Each file documents its own switches at the top. The main ones:
+ | `OQVR_KMS_STALL_MS`, `OQVR_KMS_MAX_SECONDS` | the watchdog's liveness rule and an optional time limit | `comp_window_q2kms.c` |
+ | `OQVR_KMS_FAKE=1`, `OQVR_KMS_FAKE_DUMP=path` | run without a card (memfd buffers, emulated vblank) and write the last frame as PPM | `comp_window_q2kms.c` |
+ | `OQVR_SCHED_RT=1\|0` | real-time priority and CPU placement of the compositor, watchdog and IMU threads (default 1); CPU 7 is left free | `u_rt_sched.h` |
+-| `OQVR_SCHED_UCLAMP=1\|0` | the utilisation clamps of those threads (default 1; needs CONFIG_UCLAMP_TASK) | `u_rt_sched.h` |
+-| `OQVR_COMP_CPU=0..7` | the compositor thread's CPU (default 6) | `u_rt_sched.h` |
++| `OQVR_SCHED_UCLAMP=1\|0` | the utilisation clamps of those threads (default 1, 0 in the legacy plan; needs CONFIG_UCLAMP_TASK) | `u_rt_sched.h` |
++| `OQVR_CORE_PLAN=spread\|prime\|legacy` | the core plan: spread (default; CPU 7 free), prime (compositor and render thread on CPU 7), legacy (the earlier layout) | `u_rt_sched.h` |
++| `OQVR_COMP_CPUS`, `OQVR_IMU_CPUS`, `OQVR_WDOG_CPUS`, `OQVR_RENDER_CPUS` | a CPU list within 0-7 per role (defaults 6, 3, 0-6, inherited) | `u_rt_sched.h` |
++| `OQVR_COMP_UCLAMP`, `OQVR_IMU_UCLAMP`, `OQVR_WDOG_UCLAMP` | MIN-MAX utilisation clamp per real-time role, 0..1024 (defaults 640-1024, 0-1024, 0-1024) | `u_rt_sched.h` |
+ | `OQVR_COMP_QUEUE_PRIO=high\|medium` | the compositor queue's global priority (default high) | `comp_vulkan.c` |
+ | `OQVR_OPTICS_FILE=path` | the optics file (required) | `q2_hmd.c` |
+ | `OQVR_HMD_IMU=1` | head orientation from the syncboss IMU (default: a fixed pose) | `q2_hmd.c` |
+diff --git a/src/xrt/auxiliary/util/u_rt_sched.c b/src/xrt/auxiliary/util/u_rt_sched.c
+index b7c3ba4a..2e43cf87 100644
+--- a/src/xrt/auxiliary/util/u_rt_sched.c
++++ b/src/xrt/auxiliary/util/u_rt_sched.c
+@@ -25,59 +25,208 @@
+ static const struct
+ {
+ 	const char *name;
+-	int prio;
+-	int cpu; //!< -1 = every CPU but the reserved one
++	int prio; //!< 0 = not a real-time role (its policy is left as it is)
++	const char *cpus_env;
++	const char *uclamp_env;
++	unsigned cpus[3]; //!< per core plan (spread, prime, legacy); 0 = leave the thread's CPUs
+ 	int uclamp_min;
+ 	int uclamp_max;
+ } g_layout[U_RT_ROLE_COUNT] = {
+-    [U_RT_COMPOSITOR] = {"compositor", 41, U_RT_COMPOSITOR_CPU, 640, 1024},
+-    [U_RT_IMU] = {"imu reader", 42, 3, 0, 1024},
+-    [U_RT_WATCHDOG] = {"watchdog", 43, -1, 0, 1024},
++    [U_RT_COMPOSITOR] = {"compositor", 41, "OQVR_COMP_CPUS", "OQVR_COMP_UCLAMP", {1u << 6, 1u << 7, 1u << 7}, 640, 1024},
++    [U_RT_IMU] = {"imu reader", 42, "OQVR_IMU_CPUS", "OQVR_IMU_UCLAMP", {1u << 3, 1u << 3, 1u << 3}, 0, 1024},
++    [U_RT_WATCHDOG] = {"watchdog", 43, "OQVR_WDOG_CPUS", "OQVR_WDOG_UCLAMP", {0x7fu, 0x7fu, 0xffu}, 0, 1024},
++    [U_RT_RENDER] = {"render thread", 0, "OQVR_RENDER_CPUS", NULL, {0, 1u << 7, 0}, -1, -1},
+ };
+ 
+-static bool
+-env_off(const char *name)
++static const char *const g_plan_names[] = {"spread", "prime", "legacy"};
++
++//! "All CPUs" of a plan: spread and prime leave the prime core out.
++static unsigned
++plan_all(enum u_rt_core_plan plan)
+ {
+-	const char *s = getenv(name);
+-	if (s == NULL || s[0] == '\0') {
+-		return false;
++	return plan == U_RT_PLAN_LEGACY ? U_RT_CPUS_ALL : U_RT_CPUS_ALL & ~(1u << U_RT_PRIME_CPU);
++}
++
++static void
++note_add(char *note, size_t len, const char *fmt, const char *name, const char *value)
++{
++	size_t n = strlen(note);
++	if (n + 1 < len) {
++		snprintf(note + n, len - n, fmt, name, value);
+ 	}
+-	return strcmp(s, "0") == 0 || strcmp(s, "off") == 0 || strcmp(s, "false") == 0;
+ }
+ 
+ bool
+-u_rt_sched_enabled(void)
++u_rt_sched_parse_cpus(const char *s, unsigned *mask)
+ {
+-	return !env_off("OQVR_SCHED_RT");
++	if (s == NULL || *s == '\0') {
++		return false;
++	}
++	unsigned m = 0;
++	for (;;) {
++		if (*s < '0' || *s > '7') {
++			return false;
++		}
++		int a = *s++ - '0';
++		int b = a;
++		if (*s == '-') {
++			s++;
++			if (*s < '0' || *s > '7') {
++				return false;
++			}
++			b = *s++ - '0';
++			if (b < a) {
++				return false;
++			}
++		}
++		for (int c = a; c <= b; c++) {
++			m |= 1u << c;
++		}
++		if (*s == '\0') {
++			break;
++		}
++		if (*s++ != ',') {
++			return false;
++		}
++	}
++	*mask = m;
++	return true;
++}
++
++void
++u_rt_sched_format_cpus(unsigned mask, char *buf, size_t len)
++{
++	if (len == 0) {
++		return;
++	}
++	buf[0] = '\0';
++	if ((mask & U_RT_CPUS_ALL) == 0) {
++		snprintf(buf, len, "none");
++		return;
++	}
++	size_t n = 0;
++	for (int c = 0; c < 8;) {
++		if (!(mask & (1u << c))) {
++			c++;
++			continue;
++		}
++		int e = c;
++		while (e + 1 < 8 && (mask & (1u << (e + 1)))) {
++			e++;
++		}
++		int w = e == c ? snprintf(buf + n, len - n, "%s%d", n ? "," : "", c)
++		               : snprintf(buf + n, len - n, "%s%d-%d", n ? "," : "", c, e);
++		if (w < 0 || (size_t)w >= len - n) {
++			return;
++		}
++		n += (size_t)w;
++		c = e + 1;
++	}
++}
++
++//! One decimal number 0..1024 without sign or leading zeros, from @p s to @p end; -1 if not.
++static int
++parse_clamp_number(const char *s, const char *end)
++{
++	size_t n = (size_t)(end - s);
++	if (n == 0 || n > 4 || (n > 1 && s[0] == '0')) {
++		return -1;
++	}
++	int v = 0;
++	for (; s < end; s++) {
++		if (*s < '0' || *s > '9') {
++			return -1;
++		}
++		v = v * 10 + (*s - '0');
++	}
++	return v <= 1024 ? v : -1;
+ }
+ 
+ bool
+-u_rt_sched_uclamp_enabled(void)
++u_rt_sched_parse_uclamp(const char *s, int *min, int *max)
++{
++	if (s == NULL) {
++		return false;
++	}
++	const char *dash = strchr(s, '-');
++	if (dash == NULL) {
++		return false;
++	}
++	int a = parse_clamp_number(s, dash);
++	int b = parse_clamp_number(dash + 1, dash + 1 + strlen(dash + 1));
++	if (a < 0 || b < 0 || a > b) {
++		return false;
++	}
++	*min = a;
++	*max = b;
++	return true;
++}
++
++const char *
++u_rt_sched_core_plan_name(enum u_rt_core_plan plan)
+ {
+-	return !env_off("OQVR_SCHED_UCLAMP");
++	return plan >= U_RT_PLAN_SPREAD && plan <= U_RT_PLAN_LEGACY ? g_plan_names[plan] : "?";
+ }
+ 
+-int
+-u_rt_sched_compositor_cpu(void)
++enum u_rt_core_plan
++u_rt_sched_core_plan(char *note, size_t len)
+ {
+-	const char *s = getenv("OQVR_COMP_CPU");
+-	if (s != NULL && s[0] >= '0' && s[0] <= '9' && s[1] == '\0') {
+-		return s[0] - '0';
++	const char *s = getenv("OQVR_CORE_PLAN");
++	if (s == NULL || s[0] == '\0') {
++		return U_RT_PLAN_SPREAD;
+ 	}
+-	return U_RT_COMPOSITOR_CPU;
++	for (int i = 0; i < 3; i++) {
++		if (strcmp(s, g_plan_names[i]) == 0) {
++			return (enum u_rt_core_plan)i;
++		}
++	}
++	if (note != NULL) {
++		note_add(note, len, " [%s='%.24s' is not spread, prime or legacy: spread]", "OQVR_CORE_PLAN", s);
++	}
++	return U_RT_PLAN_SPREAD;
++}
++
++static bool
++word_off(const char *s)
++{
++	return strcmp(s, "0") == 0 || strcmp(s, "off") == 0 || strcmp(s, "false") == 0;
++}
++
++static bool
++word_on(const char *s)
++{
++	return strcmp(s, "1") == 0 || strcmp(s, "on") == 0 || strcmp(s, "true") == 0;
+ }
+ 
+ bool
+-u_rt_sched_cpu_reserved(int cpu, int ncpus)
++u_rt_sched_enabled(void)
++{
++	const char *s = getenv("OQVR_SCHED_RT");
++	return s == NULL || s[0] == '\0' || !word_off(s);
++}
++
++//! OQVR_SCHED_UCLAMP: 1 on, 0 off, -1 unset (the plan decides); a malformed value counts as unset, with a note.
++static int
++uclamp_switch(char *note, size_t len)
+ {
+-	return cpu == U_RT_RESERVED_CPU && ncpus > U_RT_RESERVED_CPU;
++	const char *s = getenv("OQVR_SCHED_UCLAMP");
++	if (s == NULL || s[0] == '\0') {
++		return -1;
++	}
++	if (word_off(s)) {
++		return 0;
++	}
++	if (word_on(s)) {
++		return 1;
++	}
++	note_add(note, len, " [%s='%.24s' is not 1 or 0: the plan's]", "OQVR_SCHED_UCLAMP", s);
++	return -1;
+ }
+ 
+ void
+ u_rt_sched_plan(enum u_rt_role role, bool on, int ncpus, struct u_rt_plan *out)
+ {
+ 	memset(out, 0, sizeof(*out));
+-	out->cpu = -1;
+ 	out->uclamp_min = -1;
+ 	out->uclamp_max = -1;
+ 	if (role < 0 || role >= U_RT_ROLE_COUNT) {
+@@ -85,24 +234,70 @@ u_rt_sched_plan(enum u_rt_role role, bool on, int ncpus, struct u_rt_plan *out)
+ 		return;
+ 	}
+ 	out->name = g_layout[role].name;
+-	if (!on) {
++	enum u_rt_core_plan plan = u_rt_sched_core_plan(out->note, sizeof(out->note));
++	unsigned have = ncpus >= 8 ? U_RT_CPUS_ALL : ncpus > 0 ? (1u << ncpus) - 1 : 1u;
++	unsigned all = plan_all(plan) & have;
++	bool rt = g_layout[role].prio > 0;
++	out->policy = rt;
++
++	if (rt && !on) {
++		// Normal scheduling on the plan's "all CPUs"; the roles' own switches are not used.
++		out->cpus = all;
++		return;
++	}
++
++	unsigned cpus = g_layout[role].cpus[plan];
++	const char *s = getenv(g_layout[role].cpus_env);
++	if (s != NULL && s[0] != '\0') {
++		unsigned m = 0;
++		if (u_rt_sched_parse_cpus(s, &m)) {
++			cpus = m;
++		} else {
++			note_add(out->note, sizeof(out->note), " [%s='%.24s' is not a CPU list within 0-7: the plan's]",
++			         g_layout[role].cpus_env, s);
++		}
++	}
++	if (cpus != 0) {
++		// CPUs the system lacks are dropped; nothing left = the plan's "all CPUs".
++		cpus &= have;
++		out->cpus = cpus != 0 ? cpus : all;
++	}
++	if (!rt) {
+ 		return;
+ 	}
+ 	out->fifo = true;
+ 	out->prio = g_layout[role].prio;
+-	int cpu = role == U_RT_COMPOSITOR ? u_rt_sched_compositor_cpu() : g_layout[role].cpu;
+-	if (cpu >= 0 && cpu < ncpus) {
+-		out->cpu = cpu;
++
++	int sw = uclamp_switch(out->note, sizeof(out->note));
++	int mn = g_layout[role].uclamp_min;
++	int mx = g_layout[role].uclamp_max;
++	bool own = false;
++	s = getenv(g_layout[role].uclamp_env);
++	if (s != NULL && s[0] != '\0') {
++		int a = 0, b = 0;
++		if (u_rt_sched_parse_uclamp(s, &a, &b)) {
++			mn = a;
++			mx = b;
++			own = true;
++		} else {
++			note_add(out->note, sizeof(out->note), " [%s='%.24s' is not MIN-MAX within 0-1024: the plan's]",
++			         g_layout[role].uclamp_env, s);
++		}
++	}
++	// OQVR_SCHED_UCLAMP=0 wins; then the role's own clamp; then OQVR_SCHED_UCLAMP=1; then the plan.
++	bool clamp = sw == 0 ? false : own ? true : sw == 1 ? true : plan != U_RT_PLAN_LEGACY;
++	if (clamp) {
++		out->uclamp_min = mn;
++		out->uclamp_max = mx;
++	} else {
++		out->uclamp_off = true;
+ 	}
+-	out->uclamp_min = g_layout[role].uclamp_min;
+-	out->uclamp_max = g_layout[role].uclamp_max;
+ }
+ 
+ const char *
+ u_rt_sched_slam_cpus(bool on)
+ {
+-	(void)on;
+-	return "4-6";
++	return !on && u_rt_sched_core_plan(NULL, 0) == U_RT_PLAN_LEGACY ? "4-7" : "4-6";
+ }
+ 
+ /*
+@@ -148,6 +343,12 @@ set_uclamp(int min, int max)
+ #endif
+ }
+ 
++static const char *
++policy_name(int pol)
++{
++	return pol == SCHED_FIFO ? "fifo" : pol == SCHED_RR ? "rr" : "other";
++}
++
+ bool
+ u_rt_sched_apply(enum u_rt_role role, char *msg, size_t len)
+ {
+@@ -156,36 +357,42 @@ u_rt_sched_apply(enum u_rt_role role, char *msg, size_t len)
+ 	int ncpus = n > 0 && n <= CPU_SETSIZE ? (int)n : 1;
+ 	struct u_rt_plan p;
+ 	u_rt_sched_plan(role, on, ncpus, &p);
++	enum u_rt_core_plan plan = u_rt_sched_core_plan(NULL, 0);
+ 
+ 	pthread_t self = pthread_self();
+ 	int old_policy = 0;
+ 	struct sched_param old = {0};
+ 	pthread_getschedparam(self, &old_policy, &old);
++	cpu_set_t was;
++	CPU_ZERO(&was);
++	pthread_getaffinity_np(self, sizeof(was), &was);
+ 
+-	struct sched_param sp = {.sched_priority = p.fifo ? p.prio : 0};
+-	int rc_pol = pthread_setschedparam(self, p.fifo ? SCHED_FIFO : SCHED_OTHER, &sp);
++	int rc_pol = 0;
++	if (p.policy) {
++		struct sched_param sp = {.sched_priority = p.fifo ? p.prio : 0};
++		rc_pol = pthread_setschedparam(self, p.fifo ? SCHED_FIFO : SCHED_OTHER, &sp);
++	}
+ 
+-	cpu_set_t set;
+-	CPU_ZERO(&set);
+-	if (p.cpu >= 0) {
+-		CPU_SET(p.cpu, &set);
+-	} else {
+-		for (int i = 0; i < ncpus; i++) {
+-			if (!u_rt_sched_cpu_reserved(i, ncpus)) {
++	int rc_cpu = 0;
++	if (p.cpus != 0) {
++		cpu_set_t set;
++		CPU_ZERO(&set);
++		for (int i = 0; i < 8 && i < ncpus; i++) {
++			if (p.cpus & (1u << i)) {
+ 				CPU_SET(i, &set);
+ 			}
+ 		}
++		rc_cpu = pthread_setaffinity_np(self, sizeof(set), &set);
+ 	}
+-	int rc_cpu = pthread_setaffinity_np(self, sizeof(set), &set);
+ 
+-	// The clamps: with the policy applied and OQVR_SCHED_UCLAMP on. A kernel without utilisation clamping refuses
+-	// them (EOPNOTSUPP); the thread then runs as before, and the message says so.
++	// The clamps: with SCHED_FIFO applied and the clamps on. A kernel without utilisation clamping refuses them
++	// (EOPNOTSUPP); the thread then runs as before, and the message says so.
+ 	char clamp[64] = "";
+ 	bool clamp_ok = true;
+-	if (p.uclamp_min >= 0 && rc_pol == 0) {
+-		if (!u_rt_sched_uclamp_enabled()) {
++	if (p.fifo && rc_pol == 0) {
++		if (p.uclamp_off) {
+ 			snprintf(clamp, sizeof(clamp), ", uclamp off");
+-		} else {
++		} else if (p.uclamp_min >= 0) {
+ 			int rc = set_uclamp(p.uclamp_min, p.uclamp_max);
+ 			if (rc == 0) {
+ 				snprintf(clamp, sizeof(clamp), ", uclamp %d-%d", p.uclamp_min, p.uclamp_max);
+@@ -198,21 +405,34 @@ u_rt_sched_apply(enum u_rt_role role, char *msg, size_t len)
+ 		}
+ 	}
+ 
++	char list[24];
++	char where[48];
++	if (p.cpus == 0) {
++		unsigned m = 0;
++		for (int i = 0; i < 8; i++) {
++			if (CPU_ISSET(i, &was)) {
++				m |= 1u << i;
++			}
++		}
++		u_rt_sched_format_cpus(m, list, sizeof(list));
++		snprintf(where, sizeof(where), "cpus %s (inherited)", list);
++	} else {
++		u_rt_sched_format_cpus(p.cpus, list, sizeof(list));
++		snprintf(where, sizeof(where), "%s %s", (p.cpus & (p.cpus - 1)) == 0 ? "cpu" : "cpus", list);
++	}
++
++	if (!p.policy) {
++		snprintf(msg, len, "sched: %s (plan %s): %s%s%s", p.name, u_rt_sched_core_plan_name(plan), where,
++		         rc_cpu == 0 ? "" : " [placement refused]", p.note);
++		return rc_cpu == 0;
++	}
+ 	int pol = 0;
+ 	struct sched_param now = {0};
+ 	pthread_getschedparam(self, &pol, &now);
+-	char where[24];
+-	if (p.cpu >= 0) {
+-		snprintf(where, sizeof(where), "cpu %d", p.cpu);
+-	} else if (ncpus > U_RT_RESERVED_CPU) {
+-		snprintf(where, sizeof(where), "all cpus but %d", U_RT_RESERVED_CPU);
+-	} else {
+-		snprintf(where, sizeof(where), "all cpus");
+-	}
+-	snprintf(msg, len, "sched: %s %s: %s %d (was %s %d)%s, %s%s%s", p.name, on ? "on" : "off",
+-	         pol == SCHED_FIFO ? "fifo" : pol == SCHED_RR ? "rr" : "other", now.sched_priority,
+-	         old_policy == SCHED_FIFO ? "fifo" : old_policy == SCHED_RR ? "rr" : "other", old.sched_priority,
++	snprintf(msg, len, "sched: %s %s (plan %s): %s %d (was %s %d)%s, %s%s%s%s", p.name, on ? "on" : "off",
++	         u_rt_sched_core_plan_name(plan), policy_name(pol), now.sched_priority, policy_name(old_policy),
++	         old.sched_priority,
+ 	         rc_pol == 0 ? "" : rc_pol == EPERM ? " [policy not permitted, kept]" : " [policy refused]", where,
+-	         rc_cpu == 0 ? "" : " [placement refused]", clamp);
++	         rc_cpu == 0 ? "" : " [placement refused]", clamp, p.note);
+ 	return rc_pol == 0 && rc_cpu == 0 && clamp_ok;
+ }
+diff --git a/src/xrt/auxiliary/util/u_rt_sched.h b/src/xrt/auxiliary/util/u_rt_sched.h
+index 881baddb..a3cee6fe 100644
+--- a/src/xrt/auxiliary/util/u_rt_sched.h
++++ b/src/xrt/auxiliary/util/u_rt_sched.h
+@@ -5,39 +5,50 @@
+  * @brief  Real-time scheduling, utilisation clamps and CPU placement of the latency-critical threads (Quest 2
+  *         layout).
+  *
+- * One switch, OQVR_SCHED_RT=1|0 (default 1). On, each role gets a fixed SCHED_FIFO priority, a utilisation clamp
+- * and, where the CPU exists, one CPU of its own:
++ * OQVR_SCHED_RT=1|0 (default 1). On, each real-time role gets a fixed SCHED_FIFO priority, a utilisation clamp and
++ * its CPUs; the render thread (the application's frame loop) only gets its CPUs, and only when a list is given:
+  *
+- *   role        policy / priority   CPU      uclamp min-max   why
+- *   watchdog    SCHED_FIFO 43       0-6      0-1024           sleeps in 50 ms ticks; must run even if a thread
+- *                                                             below it spins
+- *   IMU reader  SCHED_FIFO 42       3        0-1024           short bursts at about 1 kHz; a late read is a stale
+- *                                                             head pose
+- *   compositor  SCHED_FIFO 41       6        640-1024         the frame loop: sleeps until its wake-up, waits on
+- *                                                             fences and flips
+- *   SLAM        normal              4-6      default          Basalt's worker threads (OQVR_SLAM_CPUS overrides)
+- *   the rest    normal              any      default          client, cameras, controllers, the system
++ *   role           policy / priority   CPUs (spread)   uclamp min-max   switches
++ *   watchdog       SCHED_FIFO 43       0-6             0-1024           OQVR_WDOG_CPUS  OQVR_WDOG_UCLAMP
++ *   IMU reader     SCHED_FIFO 42       3               0-1024           OQVR_IMU_CPUS   OQVR_IMU_UCLAMP
++ *   compositor     SCHED_FIFO 41       6               640-1024         OQVR_COMP_CPUS  OQVR_COMP_UCLAMP
++ *   render thread  unchanged           inherited       none             OQVR_RENDER_CPUS
++ *   SLAM           normal              4-6             default          OQVR_SLAM_CPUS (the driver's)
+  *
+- * CPU 7, the prime core, is left to other programs: no role is placed there, and "all CPUs" means 0-6. CPUs 0-3
+- * are the little cores, 4-6 the gold ones. The compositor shares gold CPU 6 with SLAM and preempts it; its own
+- * work per frame is short, so SLAM loses little. OQVR_COMP_CPU=0..7 moves it (for comparisons; 7 = the prime core
+- * as before).
++ * The watchdog sleeps in 50 ms ticks and must run even if a thread below it spins; the IMU reader wakes at about
++ * 1 kHz for short bursts (a late read is a stale head pose); the compositor's frame loop sleeps until its wake-up,
++ * waits on fences and flips. The priorities are fixed: no switch changes them.
+  *
+- * Utilisation clamps (OQVR_SCHED_UCLAMP=1|0, default 1; needs a kernel with CONFIG_UCLAMP_TASK). Without them
+- * schedutil runs a CPU's whole frequency domain at its maximum while any real-time thread is runnable there. With
+- * them a thread's minimum clamp is the floor of its domain's frequency while it is runnable, in capacity units of
+- * the fastest CPU at its top frequency (1024): the compositor's 640 is about 1.8 GHz on a gold core (capacity
+- * about 872 at 2.42 GHz), so a frame's CPU work stays short; the IMU reader and the watchdog get 0 and let the
+- * frequency follow the load. The maximum clamps are not used (1024). A kernel without utilisation clamping refuses
+- * the clamps; the thread then runs as before and the message says so.
++ * Core plans, OQVR_CORE_PLAN=spread|prime|legacy (default spread); a role's own switch wins over the plan:
++ *   spread   the table above: CPU 7, the prime core, is left to other programs (no role there, and "all CPUs"
++ *            means 0-6). CPUs 0-3 are the little cores, 4-6 the gold ones; the compositor shares gold CPU 6 with
++ *            SLAM and preempts it, and its work per frame is short.
++ *   prime    as spread, with the compositor and the render thread on CPU 7.
++ *   legacy   the earlier layout: the compositor on CPU 7, the watchdog and "all CPUs" = 0-7, SLAM 4-7 with
++ *            scheduling off, no utilisation clamps.
++ *
++ * A CPU list is one or more items N or N-M (N <= M) separated by commas, each CPU 0..7, nothing else (no spaces).
++ * A utilisation clamp is MIN-MAX, two decimal numbers 0..1024 with MIN <= MAX. CPUs the system lacks are dropped
++ * from a list; a list left empty is the plan's "all CPUs". A malformed value is ignored: the role keeps the plan's
++ * value and the role's message says so.
++ *
++ * Utilisation clamps (OQVR_SCHED_UCLAMP=1|0; unset: on, off in the legacy plan; 0 also wins over the roles'
++ * own clamp switches; needs a kernel with CONFIG_UCLAMP_TASK). Without them schedutil runs a CPU's whole frequency
++ * domain at its maximum while any real-time thread is runnable there. With them a thread's minimum clamp is the
++ * floor of its domain's frequency while it is runnable, in capacity units of the fastest CPU at its top frequency
++ * (1024): the compositor's 640 is about 1.8 GHz on a gold core (capacity about 872 at 2.42 GHz), so a frame's CPU
++ * work stays short; the IMU reader and the watchdog get 0 and let the frequency follow the load. A role's own
++ * clamp switch turns its clamp on also in the legacy plan. A kernel without utilisation clamping refuses the
++ * clamps; the thread then runs as before and the message says so.
+  *
+  * All priorities are below the kernel's threaded interrupt handlers (SCHED_FIFO 50), so the display, GPU, SPI
+  * and syncboss interrupt threads still preempt them. None of these threads busy-waits: each blocks in poll(),
+  * a fence wait, a flip-event read or a sleep. The system-wide real-time limits (sched_rt_runtime_us, the
+  * throttling that leaves 5 % of every second to normal threads) are never touched.
+  *
+- * Off, every role is set to SCHED_OTHER on all CPUs but 7 (this undoes Monado's own SCHED_FIFO 99 request for its
+- * compositor thread and anything a thread inherited), with no clamps of its own.
++ * Off, every real-time role is set to SCHED_OTHER on the plan's "all CPUs" (this undoes Monado's own SCHED_FIFO 99
++ * request for its compositor thread and anything a thread inherited), with no clamps of its own; the roles' CPU and
++ * clamp switches are not used. The render thread's list applies either way.
+  *
+  * Fails soft: without permission for SCHED_FIFO (not root, no CAP_SYS_NICE) the thread keeps its policy, the
+  * CPU placement is still applied, no clamp is set, and the message says so.
+@@ -56,58 +67,78 @@
+ extern "C" {
+ #endif
+ 
+-//! The CPU no role is placed on, when the system has it (the Quest 2's prime core).
+-#define U_RT_RESERVED_CPU 7
++//! The prime core, left to other programs in the spread plan.
++#define U_RT_PRIME_CPU 7
+ 
+-//! The compositor's CPU without OQVR_COMP_CPU (a gold core).
+-#define U_RT_COMPOSITOR_CPU 6
++//! The CPUs a list may name: 0..7, one bit each.
++#define U_RT_CPUS_ALL 0xffu
+ 
+ enum u_rt_role
+ {
+ 	U_RT_COMPOSITOR = 0,
+ 	U_RT_IMU = 1,
+ 	U_RT_WATCHDOG = 2,
++	U_RT_RENDER = 3,
+ 	U_RT_ROLE_COUNT,
+ };
+ 
++enum u_rt_core_plan
++{
++	U_RT_PLAN_SPREAD = 0,
++	U_RT_PLAN_PRIME = 1,
++	U_RT_PLAN_LEGACY = 2,
++};
++
+ struct u_rt_plan
+ {
+-	bool fifo;      //!< SCHED_FIFO at @ref prio, else SCHED_OTHER
+-	int prio;       //!< SCHED_FIFO priority (0 for SCHED_OTHER)
+-	int cpu;        //!< the one CPU to run on, or -1 for all but @ref U_RT_RESERVED_CPU
+-	int uclamp_min; //!< utilisation clamp minimum (0..1024), -1 = none set
+-	int uclamp_max; //!< utilisation clamp maximum (0..1024), -1 = none set
++	bool fifo;       //!< SCHED_FIFO at @ref prio, else SCHED_OTHER (real-time roles only)
++	bool policy;     //!< false: the thread's policy is left as it is (the render thread)
++	int prio;        //!< SCHED_FIFO priority (0 for SCHED_OTHER)
++	unsigned cpus;   //!< CPU mask (bit n = CPU n) to place the thread on; 0 = leave its CPUs as they are
++	int uclamp_min;  //!< utilisation clamp minimum (0..1024), -1 = none set
++	int uclamp_max;  //!< utilisation clamp maximum (0..1024), -1 = none set
++	bool uclamp_off; //!< clamps switched off (OQVR_SCHED_UCLAMP=0 or the legacy plan), said in the message
+ 	const char *name;
++	char note[192]; //!< malformed switches ignored, "" when none
+ };
+ 
+-//! OQVR_SCHED_RT: true unless it is "0" or "off" (read every call; the callers read it once per thread).
++//! Strict CPU list ("6", "0-3", "0-2,5,7"; CPUs 0..7 only) into @p mask. False, @p mask untouched, otherwise.
+ bool
+-u_rt_sched_enabled(void);
++u_rt_sched_parse_cpus(const char *s, unsigned *mask);
+ 
+-//! OQVR_SCHED_UCLAMP: true unless it is "0" or "off".
++//! The CPU list of @p mask in the shortest N-M form ("0-6", "3,7"); "none" for 0.
++void
++u_rt_sched_format_cpus(unsigned mask, char *buf, size_t len);
++
++//! Strict utilisation clamp "MIN-MAX" (decimal 0..1024 without sign or leading zeros, MIN <= MAX).
+ bool
+-u_rt_sched_uclamp_enabled(void);
++u_rt_sched_parse_uclamp(const char *s, int *min, int *max);
+ 
+-//! OQVR_COMP_CPU (one digit), else @ref U_RT_COMPOSITOR_CPU.
+-int
+-u_rt_sched_compositor_cpu(void);
++//! OQVR_CORE_PLAN (spread when unset); a malformed value is spread, with a note in @p note (may be NULL).
++enum u_rt_core_plan
++u_rt_sched_core_plan(char *note, size_t len);
+ 
+-//! True for the CPU left to other programs, on a system of @p ncpus CPUs that has it.
++//! The plan's name: "spread", "prime" or "legacy".
++const char *
++u_rt_sched_core_plan_name(enum u_rt_core_plan plan);
++
++//! OQVR_SCHED_RT: true unless it is "0", "off" or "false" (read every call; the callers read it once per thread).
+ bool
+-u_rt_sched_cpu_reserved(int cpu, int ncpus);
++u_rt_sched_enabled(void);
+ 
+-//! The plan for @p role with scheduling @p on, on a system with @p ncpus CPUs (a missing CPU = no pinning).
++//! The plan for @p role with scheduling @p on, on a system with @p ncpus CPUs (read from the environment).
+ void
+ u_rt_sched_plan(enum u_rt_role role, bool on, int ncpus, struct u_rt_plan *out);
+ 
+-//! The default SLAM CPU list ("4-6", the gold cores, with scheduling @p on or off).
++//! The default SLAM CPU list of the core plan with scheduling @p on or off ("4-6"; "4-7" off in legacy).
+ const char *
+ u_rt_sched_slam_cpus(bool on);
+ 
+ /*!
+- * Apply the plan for @p role (with OQVR_SCHED_RT and OQVR_SCHED_UCLAMP) to the calling thread. Writes one line (no
+- * newline) describing what was applied or refused into @p msg. Returns true when the policy and the placement were
+- * applied and the clamps were applied, switched off or not supported by the kernel.
++ * Apply the plan for @p role (with OQVR_SCHED_RT, OQVR_SCHED_UCLAMP, OQVR_CORE_PLAN and the role's switches) to the
++ * calling thread. Writes one line (no newline) describing what was applied or refused into @p msg. Returns true
++ * when the policy and the placement were applied (or left as the plan says) and the clamps were applied, switched
++ * off or not supported by the kernel.
+  */
+ bool
+ u_rt_sched_apply(enum u_rt_role role, char *msg, size_t len);
+diff --git a/src/xrt/drivers/quest2/q2_hmd.c b/src/xrt/drivers/quest2/q2_hmd.c
+index 603e507d..fa3ceb1e 100644
+--- a/src/xrt/drivers/quest2/q2_hmd.c
++++ b/src/xrt/drivers/quest2/q2_hmd.c
+@@ -236,7 +236,7 @@ static void
+ imu_thread_init(void *user)
+ {
+ 	(void)user;
+-	char msg[200];
++	char msg[400];
+ 	u_rt_sched_apply(U_RT_IMU, msg, sizeof(msg));
+ 	SAY("imu: %s\n", msg);
+ }
+diff --git a/src/xrt/drivers/quest2/q2_tracker.h b/src/xrt/drivers/quest2/q2_tracker.h
+index 0ffffadb..2b732e63 100644
+--- a/src/xrt/drivers/quest2/q2_tracker.h
++++ b/src/xrt/drivers/quest2/q2_tracker.h
+@@ -29,7 +29,8 @@
+  *   OQVR_SLAM_DIR=/tmp/oqvr/slam-run  where the driver writes Basalt's files (calib.json from OQVR_HMD_CALIB_DIR, vio.json, basalt.toml);
+  *                          SLAM_CONFIG, when set, is used instead
+  *   OQVR_SLAM_THREADS=2      Basalt's thread limit (0 = all CPUs)
+- *   OQVR_SLAM_CPUS=list      CPUs for the SLAM threads (default 4-6; "all" = not pinned)
++ *   OQVR_SLAM_CPUS=list      CPUs for the SLAM threads (default 4-6; 4-7 with OQVR_SCHED_RT=0 in the legacy core plan;
++ *                          "all" = not pinned)
+  *
+  * @ingroup drv_quest2
+  */
+-- 
+2.53.0
+

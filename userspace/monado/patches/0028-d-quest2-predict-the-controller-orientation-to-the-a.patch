@@ -1,0 +1,232 @@
+From a907098917a907396161d315a02e85b1a342c35b Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sun, 6 Dec 2026 02:02:01 +1100
+Subject: [PATCH 28/34] d/quest2: predict the controller orientation to the
+ asked time
+
+The pose query moved the position on to the asked time (the
+accelerometer filter, else the fit) but drew the newest IMU sample's
+orientation whatever time was asked: in a streamed game, asking 60-70
+ms ahead, a fast swing's orientation lagged by tens of degrees. Turn
+the 3DoF orientation on by the newest bias-free gyro reading from the
+newest IMU sample to the asked time, at most OQVR_CTRL_ORIENT_PREDICT_MS
+(default 80, 0..150) past it, before the alignment, the drawn
+orientation and the grip offset, so aim, grip and position agree. A
+query at or before the newest sample is unchanged.
+OQVR_CTRL_ORIENT_PREDICT=0 turns it off.
+---
+ src/xrt/drivers/quest2/q2_controller.c  | 35 +++++++++++++++++++--
+ src/xrt/drivers/quest2/q2_ctrl_orient.c | 41 +++++++++++++++++++++++++
+ src/xrt/drivers/quest2/q2_ctrl_orient.h | 36 ++++++++++++++++++++++
+ 3 files changed, 110 insertions(+), 2 deletions(-)
+
+diff --git a/src/xrt/drivers/quest2/q2_controller.c b/src/xrt/drivers/quest2/q2_controller.c
+index 0e5a9c5d..e9dacc92 100644
+--- a/src/xrt/drivers/quest2/q2_controller.c
++++ b/src/xrt/drivers/quest2/q2_controller.c
+@@ -14,6 +14,10 @@
+  * OQVR_STAGE_RECENTRE names (default the right controller's system = Meta button) recentres the reference spaces as well
+  * (q2_space.c: Monado's recenter_local_spaces, STAGE following). The hold is checked on every report and every
+  * IMU sample, so it fires even when the controller sends the buttons only on a change.
++ * A pose asked for a time past the newest IMU sample gets the orientation turned on by the newest gyro reading
++ * (bias removed) to that time, as the position is carried on, at most OQVR_CTRL_ORIENT_PREDICT_MS (default 80,
++ * 0..150) past the sample; a query further ahead gets that limit's turn. OQVR_CTRL_ORIENT_PREDICT=0: the newest
++ * sample's orientation whatever the time asked.
+  *
+  * The IMU-to-pose rotation maps the controller IMU frame to the frame the hand holds as "pointing level, straight
+  * ahead" (X right, Y up, -Z forward). It comes from gravity readings in that pose and with the arm pointing up,
+@@ -113,6 +117,8 @@ DEBUG_GET_ONCE_OPTION(q2_ctrl_imu_dump, "OQVR_CTRL_IMU_DUMP", NULL)
+ DEBUG_GET_ONCE_OPTION(q2_ctrl_grip, "OQVR_CTRL_GRIP", NULL)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2_ctrl_haptics, "OQVR_CTRL_HAPTICS", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2_ctrl_6dof_tilt_check, "OQVR_CTRL_6DOF_TILT_CHECK", true)
++DEBUG_GET_ONCE_BOOL_OPTION(q2_ctrl_orient_predict, "OQVR_CTRL_ORIENT_PREDICT", true)
++DEBUG_GET_ONCE_OPTION(q2_ctrl_orient_predict_ms, "OQVR_CTRL_ORIENT_PREDICT_MS", NULL)
+ 
+ //! The shortest haptic pulse (Monado's CV1 Touch driver uses the same, rift_radio.c).
+ #define HAPTIC_MIN_NS 5000000LL
+@@ -226,6 +232,10 @@ struct q2_ctrl_sys
+ 
+ 	enum q2_ctrl_grip_mode grip_mode;
+ 
++	//! OQVR_CTRL_ORIENT_PREDICT(_MS): the orientation turned on by the gyro to the asked time, at most this far
++	//! past the newest IMU sample (ns; 0: not predicted). Set before the devices exist.
++	int64_t orient_predict_ns;
++
+ 	//! OQVR_CTRL_HAPTICS: the one sender thread (hap_lock, hap_cond: a new request or stop).
+ 	bool hap_on, hap_started, hap_stop, hap_failed;
+ 	pthread_t hap_thread;
+@@ -1116,6 +1126,13 @@ q2_controller_get_tracked_pose(struct xrt_device *xdev,
+ 	struct xrt_vec3 gyro;
+ 	bool have_imu;
+ 	bool recentred = q2_ctrl_orient_get(&c->orient, &head.orientation, &o, &gyro, &have_imu);
++	// the orientation at the asked time: turned on by the newest gyro reading past the newest IMU sample (bounded),
++	// the same for the drawn orientation, the fusion's alignment and the grip offset
++	struct xrt_quat rot = c->orient.fusion.rot;
++	if (c->sys->orient_predict_ns > 0 && q2_ctrl_orient_predict(&c->orient, at_timestamp_ns,
++	                                                            c->sys->orient_predict_ns, &rot) > 0) {
++		q2_ctrl_orient_to_space(&c->orient, &rot, &o);
++	}
+ 	uint64_t n = c->orient.recentres;
+ 	bool rc_auto = c->orient.last_auto;
+ 	float rc_turn = c->orient.last_turn_deg, rc_head = c->orient.last_head_yaw_deg;
+@@ -1126,13 +1143,13 @@ q2_controller_get_tracked_pose(struct xrt_device *xdev,
+ 	bool aligned = false, pos_tracked = false, pos_shown = false;
+ 	struct xrt_pose aim_from_grip = c->aim_from_grip;
+ 	if (c->cstl_joined && have_imu) {
+-		q2_ctrl_fusion_get(&c->fusion, at_timestamp_ns, &c->orient.fusion.rot, &fused, &aligned);
++		q2_ctrl_fusion_get(&c->fusion, at_timestamp_ns, &rot, &fused, &aligned);
+ 		struct xrt_quat oe = aligned ? fused.orientation : o;
+ 		struct xrt_pose est_grip, est_aim;
+ 		estimate_grip_aim(c->hand, &head, &oe, &aim_from_grip, &est_grip, &est_aim);
+ 		uint32_t losses0 = c->fusion.st.losses;
+ 		pos_tracked = q2_ctrl_fusion_show(&c->fusion, at_timestamp_ns, (int64_t)os_monotonic_get_ns(),
+-		                                  &c->orient.fusion.rot, &est_aim.position, &fused, &aligned);
++		                                  &rot, &est_aim.position, &fused, &aligned);
+ 		pos_shown = true;
+ 		if (c->fusion.st.losses != losses0) {
+ 			count_loss_elevation(c, &head);
+@@ -1422,6 +1439,13 @@ q2_controllers_create(struct xrt_device *head, struct xrt_device **out_left, str
+ 	if (strcmp(clk, "host") == 0) {
+ 		q2_ctrl_set_mcu_map(NULL, NULL); // the read-time estimate only
+ 	}
++	long pred_ms = Q2_CTRL_PREDICT_MAX_NS_DEFAULT / 1000000LL;
++	if (!q2_int_parse(debug_get_option_q2_ctrl_orient_predict_ms(), 0, Q2_CTRL_PREDICT_MAX_NS_LIMIT / 1000000LL,
++	                  pred_ms, &pred_ms)) {
++		SAY("OQVR_CTRL_ORIENT_PREDICT_MS=%s is not 0..%lld: %ld used\n", debug_get_option_q2_ctrl_orient_predict_ms(),
++		    (long long)(Q2_CTRL_PREDICT_MAX_NS_LIMIT / 1000000LL), pred_ms);
++	}
++	sys->orient_predict_ns = debug_get_bool_option_q2_ctrl_orient_predict() ? (int64_t)pred_ms * 1000000LL : 0;
+ 	sys->hap_on = debug_get_bool_option_q2_ctrl_haptics();
+ 	pthread_mutex_init(&sys->hap_lock, NULL);
+ 	pthread_condattr_t ca;
+@@ -1471,6 +1495,13 @@ q2_controllers_create(struct xrt_device *head, struct xrt_device **out_left, str
+ 	    : sys->hap_started ? "on: the controllers' haptic register 0x97"
+ 	                       : "on, but the sender did not start: off",
+ 	    sys->grip_mode == Q2_CTRL_GRIP_SAME ? "same as aim" : "fitted offset from the aim");
++	if (sys->orient_predict_ns > 0) {
++		SAY("orientation: predicted with the gyro to the asked time, at most %lld ms past the newest IMU sample "
++		    "(OQVR_CTRL_ORIENT_PREDICT, OQVR_CTRL_ORIENT_PREDICT_MS)\n",
++		    (long long)(sys->orient_predict_ns / 1000000LL));
++	} else {
++		SAY("orientation: the newest IMU sample's, not predicted (OQVR_CTRL_ORIENT_PREDICT)\n");
++	}
+ 	SAY("controllers: beacon mode on; 3DoF orientation, position estimated from the head; IMU-to-pose L %s, "
+ 	    "R %s; start %s\n",
+ 	    debug_get_option_q2_ctrl_imu_l() ? debug_get_option_q2_ctrl_imu_l() : "measured default",
+diff --git a/src/xrt/drivers/quest2/q2_ctrl_orient.c b/src/xrt/drivers/quest2/q2_ctrl_orient.c
+index b144fe9f..1170f22d 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl_orient.c
++++ b/src/xrt/drivers/quest2/q2_ctrl_orient.c
+@@ -47,6 +47,45 @@ q2_ctrl_start_name(enum q2_ctrl_start start)
+ 	return start == Q2_CTRL_START_IDENTITY ? "identity" : "gravity";
+ }
+ 
++int64_t
++q2_ctrl_rot_predict(const struct xrt_quat *rot,
++                    const struct xrt_vec3 *gyro,
++                    int64_t from_ns,
++                    int64_t at_ns,
++                    int64_t max_ns,
++                    struct xrt_quat *out)
++{
++	int64_t dt = at_ns - from_ns;
++	if (dt <= 0 || max_ns <= 0) {
++		*out = *rot;
++		return 0;
++	}
++	dt = dt > max_ns ? max_ns : dt;
++	// in the orientation's own frame, as m_imu_3dof integrates the gyro (rot * exp(w dt))
++	math_quat_integrate_velocity(rot, gyro, (float)((double)dt * 1e-9), out);
++	math_quat_normalize(out);
++	return dt;
++}
++
++int64_t
++q2_ctrl_orient_predict(const struct q2_ctrl_orient *o, int64_t at_ns, int64_t max_ns, struct xrt_quat *out_rot)
++{
++	const struct m_imu_3dof *f = &o->fusion;
++	if (!o->started || !o->have_rate) {
++		*out_rot = f->rot;
++		return 0;
++	}
++	// the rate m_imu_3dof turned the newest sample by: the bias-free reading less its own bias (0 unless fired)
++	struct xrt_vec3 w = m_vec3_sub(f->last.gyro, f->gyro_bias.value);
++	return q2_ctrl_rot_predict(&f->rot, &w, (int64_t)f->last.timestamp_ns, at_ns, max_ns, out_rot);
++}
++
++void
++q2_ctrl_orient_to_space(const struct q2_ctrl_orient *o, const struct xrt_quat *rot, struct xrt_quat *out)
++{
++	math_quat_rotate(&o->yaw_fix, rot, out);
++}
++
+ float
+ q2_ctrl_yaw_of(const struct xrt_quat *q)
+ {
+@@ -243,7 +282,9 @@ q2_ctrl_orient_imu(struct q2_ctrl_orient *o, int64_t ts_ns, const float accel[3]
+ 	}
+ 	o->diag_rate_max_dps = dn * 57.29578f > o->diag_rate_max_dps ? dn * 57.29578f : o->diag_rate_max_dps;
+ 	if (o->started) {
++		bool running = o->fusion.state == M_IMU_3DOF_STATE_RUNNING;
+ 		m_imu_3dof_update(&o->fusion, (uint64_t)ts_ns, &ag, &gg);
++		o->have_rate = o->have_rate || running;
+ 		snap_tilt(o, ts_ns);
+ 		float ge = o->fusion.grav.error_angle * 57.29578f;
+ 		o->diag_grav_max_deg = ge > o->diag_grav_max_deg ? ge : o->diag_grav_max_deg;
+diff --git a/src/xrt/drivers/quest2/q2_ctrl_orient.h b/src/xrt/drivers/quest2/q2_ctrl_orient.h
+index abcbec08..32fc2290 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl_orient.h
++++ b/src/xrt/drivers/quest2/q2_ctrl_orient.h
+@@ -122,6 +122,9 @@ struct q2_ctrl_orient
+ 	//! (q2_ctrl_orient_take_jump): a tilt taken out at once or put right from the optical poses.
+ 	bool jump_pending;
+ 	struct xrt_quat jump_q;
++
++	//! The 3DoF filter has turned by a gyro reading (its first sample after the start only sets its clock).
++	bool have_rate;
+ };
+ 
+ /*!
+@@ -203,6 +206,39 @@ q2_ctrl_orient_get(struct q2_ctrl_orient *o,
+                    struct xrt_vec3 *out_gyro,
+                    bool *out_valid);
+ 
++//! Default and largest look-ahead of q2_ctrl_orient_predict (ns): the default is the streaming client's own
++//! extrapolation limit.
++#define Q2_CTRL_PREDICT_MAX_NS_DEFAULT 80000000LL
++#define Q2_CTRL_PREDICT_MAX_NS_LIMIT 150000000LL
++
++/*!
++ * @p rot (the 3DoF orientation at @p from_ns) turned on by the angular velocity @p gyro (rad/s, in its own frame,
++ * as m_imu_3dof turns it) to @p at_ns, at most @p max_ns ahead (a query further ahead gets the @p max_ns turn).
++ * A query at or before @p from_ns, or @p max_ns <= 0, returns @p rot unchanged. Returns the look-ahead used (ns).
++ */
++int64_t
++q2_ctrl_rot_predict(const struct xrt_quat *rot,
++                    const struct xrt_vec3 *gyro,
++                    int64_t from_ns,
++                    int64_t at_ns,
++                    int64_t max_ns,
++                    struct xrt_quat *out);
++
++/*!
++ * The 3DoF orientation (the fusion's own, before the yaw recentre) predicted to @p at_ns from the newest IMU sample
++ * with the newest bias-free gyro reading (q2_ctrl_rot_predict, at most @p max_ns ahead). Before the start or the
++ * second IMU sample: the orientation as it is. Returns the look-ahead used (ns).
++ */
++int64_t
++q2_ctrl_orient_predict(const struct q2_ctrl_orient *o, int64_t at_ns, int64_t max_ns, struct xrt_quat *out_rot);
++
++/*!
++ * The orientation in the head's tracking space for a fusion orientation @p rot (q2_ctrl_orient_get's @p out for
++ * a predicted @p rot): the yaw recentre applied.
++ */
++void
++q2_ctrl_orient_to_space(const struct q2_ctrl_orient *o, const struct xrt_quat *rot, struct xrt_quat *out);
++
+ //! The yaw (rotation about +Y) of the forward (-Z) axis of @p q, radians.
+ float
+ q2_ctrl_yaw_of(const struct xrt_quat *q);
+-- 
+2.53.0
+

@@ -10,17 +10,25 @@ is off unless switched on. `xrtest/` is oqvr-xrtest, a small OpenXR test client 
 driver, the target and what they need in Monado; 0016 adds `doc/quest2-native-linux.md`, which describes the driver,
 the target and the main switches. Patches 0017-0024 add measurement and experiment switches (recordings, trace
 files, pacing and layer path experiments, scanout variants), all off by default. 0025 lets an application set the
-floor where a controller touches it (`XR_OQVR_set_floor`, used by the WiVRn client's "Set floor"). 0026 keeps the
-controllers tracked through fast swings (the gates follow the accelerometer's prediction instead of a lagging
-straight-line fit), guards against a wrong solution taking over the orientation (a large new alignment needs a
-longer run of poses that pass a flip test; a held hand gets the mirror test every 300 ms) and logs each new
-alignment, tilt fix and loss. The series as a whole is the tested runtime; 0017-0024 change nothing with their
+floor where a controller touches it (`XR_OQVR_set_floor`, used by the WiVRn client's "Set floor").
+
+Patches 0026-0028 are the controllers' tracking: 0026 keeps them tracked through fast swings (the gates follow the
+accelerometer's prediction instead of a lagging straight-line fit), guards against a wrong solution taking over the
+orientation (a large new alignment needs a longer run of poses that pass a flip test; a held hand gets the mirror
+test every 300 ms) and logs each new alignment, tilt fix and loss; 0027 keeps a regained hand on its moving track and
+fades out only the step from where it was last shown, over 150 ms; 0028 predicts the orientation from the gyro to
+the time the application asks for (at most `OQVR_CTRL_ORIENT_PREDICT_MS`, default 80; `OQVR_CTRL_ORIENT_PREDICT=0`
+turns it off). 0029 keeps every haptic pulse an application asks for (held through the spacing between
+writes, merged by the strongest), writes pulses shorter than the shortest one played at less drive, lets the hands
+take turns and counts requests against writes in the exit line; 0030 lets a short pulse or a stop be followed by
+the next write after 20 ms instead of 100 ms. 0031 and 0032 place the threads: the compositor leaves the prime core
+(CPU 7 stays free for other programs), each real-time role gets a utilisation clamp on a kernel with
+`CONFIG_UCLAMP_TASK`, and `OQVR_CORE_PLAN=spread|prime|legacy` with per-role CPU lists and clamps
+(`OQVR_COMP_CPUS`, `OQVR_COMP_UCLAMP` and so on) changes the layout. 0033 gives a stalled compositor its own exit
+status (71 after a presented frame, 72 before any) and catches a stall before the first frame; 0034 marks the
+first presented frame in a file (`OQVR_KMS_FIRST_FRAME_FILE`), so a supervisor can tell a client that showed a
+frame from one that did not. The series as a whole is the tested runtime; 0017-0024 change nothing with their
 switches unset.
-floor where a controller touches it (`XR_OQVR_set_floor`, used by the WiVRn client's "Set floor"). 0026 keeps every
-haptic pulse an application asks for (held through the spacing between writes, merged by the strongest), writes
-pulses shorter than the shortest one played at less drive, lets the hands take turns and counts requests against
-writes in the exit line; 0027 lets a short pulse or a stop be followed by the next write after 20 ms instead of
-100 ms. The series as a whole is the tested runtime; 0017-0024 change nothing with their switches unset.
 
 ```
 userspace/turnip/build.sh    # first: the Turnip bundle

@@ -1,0 +1,462 @@
+From e578b333b8863c9e1a2384756f3e249c11fc1616 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sun, 6 Dec 2026 00:23:31 +1100
+Subject: [PATCH 31/34] u/rt_sched: leave the prime core free; utilisation
+ clamps per role
+
+The compositor moves from the prime core (CPU 7) to gold CPU 6, beside
+SLAM, and no role or "all CPUs" set includes CPU 7 any more, which stays
+free for other programs. SLAM keeps 4-6 with scheduling on or off.
+
+Each real-time role also gets a utilisation clamp through sched_setattr()
+(OQVR_SCHED_UCLAMP=1|0, default 1): the compositor a minimum of 640, about
+1.8 GHz on a gold core while it is runnable; the IMU reader and the
+watchdog 0, so their frequency domain follows the load instead of going to
+its maximum whenever they are runnable. A kernel without
+CONFIG_UCLAMP_TASK refuses the clamps (EOPNOTSUPP): the thread runs as
+before and the message says so. OQVR_COMP_CPU=0..7 moves the compositor
+for comparisons.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ doc/quest2-native-linux.md                  |   4 +-
+ src/xrt/auxiliary/util/u_rt_sched.c         | 139 +++++++++++++++++---
+ src/xrt/auxiliary/util/u_rt_sched.h         |  77 +++++++----
+ src/xrt/compositor/main/comp_window_q2kms.c |   6 +-
+ src/xrt/drivers/quest2/q2_cstl.h            |   2 +-
+ src/xrt/drivers/quest2/q2_hmd.c             |   3 +-
+ src/xrt/drivers/quest2/q2_tracker.c         |   4 +-
+ src/xrt/drivers/quest2/q2_tracker.h         |   2 +-
+ 8 files changed, 190 insertions(+), 47 deletions(-)
+
+diff --git a/doc/quest2-native-linux.md b/doc/quest2-native-linux.md
+index c54b83d1..f2cec1c3 100644
+--- a/doc/quest2-native-linux.md
++++ b/doc/quest2-native-linux.md
+@@ -88,7 +88,9 @@ Each file documents its own switches at the top. The main ones:
+ | `OQVR_KMS_DIVISOR=1..4` | compositor frame = this many 120 Hz periods (default 1) | `q2_hmd.c` |
+ | `OQVR_KMS_STALL_MS`, `OQVR_KMS_MAX_SECONDS` | the watchdog's liveness rule and an optional time limit | `comp_window_q2kms.c` |
+ | `OQVR_KMS_FAKE=1`, `OQVR_KMS_FAKE_DUMP=path` | run without a card (memfd buffers, emulated vblank) and write the last frame as PPM | `comp_window_q2kms.c` |
+-| `OQVR_SCHED_RT=1\|0` | real-time priority and CPU placement of the compositor, watchdog and IMU threads (default 1) | `u_rt_sched.h` |
++| `OQVR_SCHED_RT=1\|0` | real-time priority and CPU placement of the compositor, watchdog and IMU threads (default 1); CPU 7 is left free | `u_rt_sched.h` |
++| `OQVR_SCHED_UCLAMP=1\|0` | the utilisation clamps of those threads (default 1; needs CONFIG_UCLAMP_TASK) | `u_rt_sched.h` |
++| `OQVR_COMP_CPU=0..7` | the compositor thread's CPU (default 6) | `u_rt_sched.h` |
+ | `OQVR_COMP_QUEUE_PRIO=high\|medium` | the compositor queue's global priority (default high) | `comp_vulkan.c` |
+ | `OQVR_OPTICS_FILE=path` | the optics file (required) | `q2_hmd.c` |
+ | `OQVR_HMD_IMU=1` | head orientation from the syncboss IMU (default: a fixed pose) | `q2_hmd.c` |
+diff --git a/src/xrt/auxiliary/util/u_rt_sched.c b/src/xrt/auxiliary/util/u_rt_sched.c
+index 8fe3305c..b7c3ba4a 100644
+--- a/src/xrt/auxiliary/util/u_rt_sched.c
++++ b/src/xrt/auxiliary/util/u_rt_sched.c
+@@ -2,7 +2,7 @@
+ // SPDX-License-Identifier: BSL-1.0
+ /*!
+  * @file
+- * @brief  Real-time scheduling and CPU placement, see u_rt_sched.h.
++ * @brief  Real-time scheduling, utilisation clamps and CPU placement, see u_rt_sched.h.
+  * @ingroup aux_util
+  */
+ 
+@@ -15,30 +15,62 @@
+ #include <errno.h>
+ #include <pthread.h>
+ #include <sched.h>
++#include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/syscall.h>
+ #include <unistd.h>
+ 
+ static const struct
+ {
+ 	const char *name;
+ 	int prio;
+-	int cpu;
++	int cpu; //!< -1 = every CPU but the reserved one
++	int uclamp_min;
++	int uclamp_max;
+ } g_layout[U_RT_ROLE_COUNT] = {
+-    [U_RT_COMPOSITOR] = {"compositor", 41, 7},
+-    [U_RT_IMU] = {"imu reader", 42, 3},
+-    [U_RT_WATCHDOG] = {"watchdog", 43, -1},
++    [U_RT_COMPOSITOR] = {"compositor", 41, U_RT_COMPOSITOR_CPU, 640, 1024},
++    [U_RT_IMU] = {"imu reader", 42, 3, 0, 1024},
++    [U_RT_WATCHDOG] = {"watchdog", 43, -1, 0, 1024},
+ };
+ 
++static bool
++env_off(const char *name)
++{
++	const char *s = getenv(name);
++	if (s == NULL || s[0] == '\0') {
++		return false;
++	}
++	return strcmp(s, "0") == 0 || strcmp(s, "off") == 0 || strcmp(s, "false") == 0;
++}
++
+ bool
+ u_rt_sched_enabled(void)
+ {
+-	const char *s = getenv("OQVR_SCHED_RT");
+-	if (s == NULL || s[0] == '\0') {
+-		return true;
++	return !env_off("OQVR_SCHED_RT");
++}
++
++bool
++u_rt_sched_uclamp_enabled(void)
++{
++	return !env_off("OQVR_SCHED_UCLAMP");
++}
++
++int
++u_rt_sched_compositor_cpu(void)
++{
++	const char *s = getenv("OQVR_COMP_CPU");
++	if (s != NULL && s[0] >= '0' && s[0] <= '9' && s[1] == '\0') {
++		return s[0] - '0';
+ 	}
+-	return !(strcmp(s, "0") == 0 || strcmp(s, "off") == 0 || strcmp(s, "false") == 0);
++	return U_RT_COMPOSITOR_CPU;
++}
++
++bool
++u_rt_sched_cpu_reserved(int cpu, int ncpus)
++{
++	return cpu == U_RT_RESERVED_CPU && ncpus > U_RT_RESERVED_CPU;
+ }
+ 
+ void
+@@ -46,6 +78,8 @@ u_rt_sched_plan(enum u_rt_role role, bool on, int ncpus, struct u_rt_plan *out)
+ {
+ 	memset(out, 0, sizeof(*out));
+ 	out->cpu = -1;
++	out->uclamp_min = -1;
++	out->uclamp_max = -1;
+ 	if (role < 0 || role >= U_RT_ROLE_COUNT) {
+ 		out->name = "?";
+ 		return;
+@@ -56,15 +90,62 @@ u_rt_sched_plan(enum u_rt_role role, bool on, int ncpus, struct u_rt_plan *out)
+ 	}
+ 	out->fifo = true;
+ 	out->prio = g_layout[role].prio;
+-	if (g_layout[role].cpu >= 0 && g_layout[role].cpu < ncpus) {
+-		out->cpu = g_layout[role].cpu;
++	int cpu = role == U_RT_COMPOSITOR ? u_rt_sched_compositor_cpu() : g_layout[role].cpu;
++	if (cpu >= 0 && cpu < ncpus) {
++		out->cpu = cpu;
+ 	}
++	out->uclamp_min = g_layout[role].uclamp_min;
++	out->uclamp_max = g_layout[role].uclamp_max;
+ }
+ 
+ const char *
+ u_rt_sched_slam_cpus(bool on)
+ {
+-	return on ? "4-6" : "4-7";
++	(void)on;
++	return "4-6";
++}
++
++/*
++ * struct sched_attr of the sched_setattr(2) system call, version 1 (56 bytes, with the clamps). Our own name: newer C
++ * libraries declare struct sched_attr themselves, older ones do not.
++ */
++struct u_rt_sched_attr
++{
++	uint32_t size;
++	uint32_t sched_policy;
++	uint64_t sched_flags;
++	int32_t sched_nice;
++	uint32_t sched_priority;
++	uint64_t sched_runtime;
++	uint64_t sched_deadline;
++	uint64_t sched_period;
++	uint32_t sched_util_min;
++	uint32_t sched_util_max;
++};
++
++#define U_RT_SCHED_FLAG_KEEP_POLICY 0x08
++#define U_RT_SCHED_FLAG_KEEP_PARAMS 0x10
++#define U_RT_SCHED_FLAG_UTIL_CLAMP_MIN 0x20
++#define U_RT_SCHED_FLAG_UTIL_CLAMP_MAX 0x40
++
++//! Set the calling thread's clamps, keeping its policy and priority. 0 or an errno value.
++static int
++set_uclamp(int min, int max)
++{
++#ifdef SYS_sched_setattr
++	struct u_rt_sched_attr a;
++	memset(&a, 0, sizeof(a));
++	a.size = sizeof(a);
++	a.sched_flags = U_RT_SCHED_FLAG_KEEP_POLICY | U_RT_SCHED_FLAG_KEEP_PARAMS | U_RT_SCHED_FLAG_UTIL_CLAMP_MIN |
++	                U_RT_SCHED_FLAG_UTIL_CLAMP_MAX;
++	a.sched_util_min = (uint32_t)min;
++	a.sched_util_max = (uint32_t)max;
++	return syscall(SYS_sched_setattr, 0, &a, 0) == 0 ? 0 : errno;
++#else
++	(void)min;
++	(void)max;
++	return ENOSYS;
++#endif
+ }
+ 
+ bool
+@@ -90,24 +171,48 @@ u_rt_sched_apply(enum u_rt_role role, char *msg, size_t len)
+ 		CPU_SET(p.cpu, &set);
+ 	} else {
+ 		for (int i = 0; i < ncpus; i++) {
+-			CPU_SET(i, &set);
++			if (!u_rt_sched_cpu_reserved(i, ncpus)) {
++				CPU_SET(i, &set);
++			}
+ 		}
+ 	}
+ 	int rc_cpu = pthread_setaffinity_np(self, sizeof(set), &set);
+ 
++	// The clamps: with the policy applied and OQVR_SCHED_UCLAMP on. A kernel without utilisation clamping refuses
++	// them (EOPNOTSUPP); the thread then runs as before, and the message says so.
++	char clamp[64] = "";
++	bool clamp_ok = true;
++	if (p.uclamp_min >= 0 && rc_pol == 0) {
++		if (!u_rt_sched_uclamp_enabled()) {
++			snprintf(clamp, sizeof(clamp), ", uclamp off");
++		} else {
++			int rc = set_uclamp(p.uclamp_min, p.uclamp_max);
++			if (rc == 0) {
++				snprintf(clamp, sizeof(clamp), ", uclamp %d-%d", p.uclamp_min, p.uclamp_max);
++			} else if (rc == EOPNOTSUPP || rc == ENOSYS) {
++				snprintf(clamp, sizeof(clamp), ", uclamp [not in this kernel]");
++			} else {
++				snprintf(clamp, sizeof(clamp), ", uclamp [refused: %s]", strerror(rc));
++				clamp_ok = false;
++			}
++		}
++	}
++
+ 	int pol = 0;
+ 	struct sched_param now = {0};
+ 	pthread_getschedparam(self, &pol, &now);
+-	char where[16];
++	char where[24];
+ 	if (p.cpu >= 0) {
+ 		snprintf(where, sizeof(where), "cpu %d", p.cpu);
++	} else if (ncpus > U_RT_RESERVED_CPU) {
++		snprintf(where, sizeof(where), "all cpus but %d", U_RT_RESERVED_CPU);
+ 	} else {
+ 		snprintf(where, sizeof(where), "all cpus");
+ 	}
+-	snprintf(msg, len, "sched: %s %s: %s %d (was %s %d)%s, %s%s", p.name, on ? "on" : "off",
++	snprintf(msg, len, "sched: %s %s: %s %d (was %s %d)%s, %s%s%s", p.name, on ? "on" : "off",
+ 	         pol == SCHED_FIFO ? "fifo" : pol == SCHED_RR ? "rr" : "other", now.sched_priority,
+ 	         old_policy == SCHED_FIFO ? "fifo" : old_policy == SCHED_RR ? "rr" : "other", old.sched_priority,
+ 	         rc_pol == 0 ? "" : rc_pol == EPERM ? " [policy not permitted, kept]" : " [policy refused]", where,
+-	         rc_cpu == 0 ? "" : " [placement refused]");
+-	return rc_pol == 0 && rc_cpu == 0;
++	         rc_cpu == 0 ? "" : " [placement refused]", clamp);
++	return rc_pol == 0 && rc_cpu == 0 && clamp_ok;
+ }
+diff --git a/src/xrt/auxiliary/util/u_rt_sched.h b/src/xrt/auxiliary/util/u_rt_sched.h
+index ddf7bfa2..881baddb 100644
+--- a/src/xrt/auxiliary/util/u_rt_sched.h
++++ b/src/xrt/auxiliary/util/u_rt_sched.h
+@@ -2,33 +2,45 @@
+ // SPDX-License-Identifier: BSL-1.0
+ /*!
+  * @file
+- * @brief  Real-time scheduling and CPU placement of the latency-critical threads (Quest 2 layout).
++ * @brief  Real-time scheduling, utilisation clamps and CPU placement of the latency-critical threads (Quest 2
++ *         layout).
+  *
+- * One switch, OQVR_SCHED_RT=1|0 (default 1). On, each role gets a fixed SCHED_FIFO priority and, where the CPU exists,
+- * one CPU of its own:
++ * One switch, OQVR_SCHED_RT=1|0 (default 1). On, each role gets a fixed SCHED_FIFO priority, a utilisation clamp
++ * and, where the CPU exists, one CPU of its own:
+  *
+- *   role        policy / priority   CPU      why
+- *   watchdog    SCHED_FIFO 43       any      sleeps in 50 ms ticks; must run even if a thread below it spins
+- *   IMU reader  SCHED_FIFO 42       3        short bursts at about 1 kHz; a late read is a stale head pose
+- *   compositor  SCHED_FIFO 41       7        the frame loop: sleeps until its wake-up, waits on fences and flips
+- *   SLAM        normal              4-6      Basalt's worker threads (OQVR_SLAM_CPUS overrides)
+- *   the rest    normal              any      client, cameras, controllers, the system
++ *   role        policy / priority   CPU      uclamp min-max   why
++ *   watchdog    SCHED_FIFO 43       0-6      0-1024           sleeps in 50 ms ticks; must run even if a thread
++ *                                                             below it spins
++ *   IMU reader  SCHED_FIFO 42       3        0-1024           short bursts at about 1 kHz; a late read is a stale
++ *                                                             head pose
++ *   compositor  SCHED_FIFO 41       6        640-1024         the frame loop: sleeps until its wake-up, waits on
++ *                                                             fences and flips
++ *   SLAM        normal              4-6      default          Basalt's worker threads (OQVR_SLAM_CPUS overrides)
++ *   the rest    normal              any      default          client, cameras, controllers, the system
+  *
+- * CPU 7 is the prime core and CPU 3 a little one: with schedutil and no utilisation clamping, a runnable
+- * real-time thread takes its CPU's frequency domain to the maximum, so the 1 kHz reader sits on a little core
+- * (the little cluster's maximum costs least) and the compositor alone in the prime core's own domain, while
+- * SLAM keeps the three gold cores 4-6 to itself.
++ * CPU 7, the prime core, is left to other programs: no role is placed there, and "all CPUs" means 0-6. CPUs 0-3
++ * are the little cores, 4-6 the gold ones. The compositor shares gold CPU 6 with SLAM and preempts it; its own
++ * work per frame is short, so SLAM loses little. OQVR_COMP_CPU=0..7 moves it (for comparisons; 7 = the prime core
++ * as before).
++ *
++ * Utilisation clamps (OQVR_SCHED_UCLAMP=1|0, default 1; needs a kernel with CONFIG_UCLAMP_TASK). Without them
++ * schedutil runs a CPU's whole frequency domain at its maximum while any real-time thread is runnable there. With
++ * them a thread's minimum clamp is the floor of its domain's frequency while it is runnable, in capacity units of
++ * the fastest CPU at its top frequency (1024): the compositor's 640 is about 1.8 GHz on a gold core (capacity
++ * about 872 at 2.42 GHz), so a frame's CPU work stays short; the IMU reader and the watchdog get 0 and let the
++ * frequency follow the load. The maximum clamps are not used (1024). A kernel without utilisation clamping refuses
++ * the clamps; the thread then runs as before and the message says so.
+  *
+  * All priorities are below the kernel's threaded interrupt handlers (SCHED_FIFO 50), so the display, GPU, SPI
+  * and syncboss interrupt threads still preempt them. None of these threads busy-waits: each blocks in poll(),
+  * a fence wait, a flip-event read or a sleep. The system-wide real-time limits (sched_rt_runtime_us, the
+  * throttling that leaves 5 % of every second to normal threads) are never touched.
+  *
+- * Off, every role is set to SCHED_OTHER on all CPUs (this undoes Monado's own SCHED_FIFO 99 request for its
+- * compositor thread and anything a thread inherited), and SLAM goes back to CPUs 4-7.
++ * Off, every role is set to SCHED_OTHER on all CPUs but 7 (this undoes Monado's own SCHED_FIFO 99 request for its
++ * compositor thread and anything a thread inherited), with no clamps of its own.
+  *
+  * Fails soft: without permission for SCHED_FIFO (not root, no CAP_SYS_NICE) the thread keeps its policy, the
+- * CPU placement is still applied, and the message says so.
++ * CPU placement is still applied, no clamp is set, and the message says so.
+  *
+  * Plain C, no Monado types, so host tests can link it.
+  *
+@@ -44,6 +56,12 @@
+ extern "C" {
+ #endif
+ 
++//! The CPU no role is placed on, when the system has it (the Quest 2's prime core).
++#define U_RT_RESERVED_CPU 7
++
++//! The compositor's CPU without OQVR_COMP_CPU (a gold core).
++#define U_RT_COMPOSITOR_CPU 6
++
+ enum u_rt_role
+ {
+ 	U_RT_COMPOSITOR = 0,
+@@ -54,9 +72,11 @@ enum u_rt_role
+ 
+ struct u_rt_plan
+ {
+-	bool fifo;    //!< SCHED_FIFO at @ref prio, else SCHED_OTHER
+-	int prio;     //!< SCHED_FIFO priority (0 for SCHED_OTHER)
+-	int cpu;      //!< the one CPU to run on, or -1 for all
++	bool fifo;      //!< SCHED_FIFO at @ref prio, else SCHED_OTHER
++	int prio;       //!< SCHED_FIFO priority (0 for SCHED_OTHER)
++	int cpu;        //!< the one CPU to run on, or -1 for all but @ref U_RT_RESERVED_CPU
++	int uclamp_min; //!< utilisation clamp minimum (0..1024), -1 = none set
++	int uclamp_max; //!< utilisation clamp maximum (0..1024), -1 = none set
+ 	const char *name;
+ };
+ 
+@@ -64,17 +84,30 @@ struct u_rt_plan
+ bool
+ u_rt_sched_enabled(void);
+ 
++//! OQVR_SCHED_UCLAMP: true unless it is "0" or "off".
++bool
++u_rt_sched_uclamp_enabled(void);
++
++//! OQVR_COMP_CPU (one digit), else @ref U_RT_COMPOSITOR_CPU.
++int
++u_rt_sched_compositor_cpu(void);
++
++//! True for the CPU left to other programs, on a system of @p ncpus CPUs that has it.
++bool
++u_rt_sched_cpu_reserved(int cpu, int ncpus);
++
+ //! The plan for @p role with scheduling @p on, on a system with @p ncpus CPUs (a missing CPU = no pinning).
+ void
+ u_rt_sched_plan(enum u_rt_role role, bool on, int ncpus, struct u_rt_plan *out);
+ 
+-//! The default SLAM CPU list for scheduling @p on ("4-6" on, "4-7" off).
++//! The default SLAM CPU list ("4-6", the gold cores, with scheduling @p on or off).
+ const char *
+ u_rt_sched_slam_cpus(bool on);
+ 
+ /*!
+- * Apply the plan for @p role (with OQVR_SCHED_RT) to the calling thread. Writes one line (no newline) describing
+- * what was applied or refused into @p msg. Returns true when both the policy and the placement were applied.
++ * Apply the plan for @p role (with OQVR_SCHED_RT and OQVR_SCHED_UCLAMP) to the calling thread. Writes one line (no
++ * newline) describing what was applied or refused into @p msg. Returns true when the policy and the placement were
++ * applied and the clamps were applied, switched off or not supported by the kernel.
+  */
+ bool
+ u_rt_sched_apply(enum u_rt_role role, char *msg, size_t len);
+diff --git a/src/xrt/compositor/main/comp_window_q2kms.c b/src/xrt/compositor/main/comp_window_q2kms.c
+index 2daa0803..f377a83e 100644
+--- a/src/xrt/compositor/main/comp_window_q2kms.c
++++ b/src/xrt/compositor/main/comp_window_q2kms.c
+@@ -43,8 +43,10 @@
+  *   OQVR_KMS_DISPLAY_OFFSET_MS  vblank to "seen" (default: 3/4 of the mode's active scan, the midpoint between
+  *                            the two halves' backlight flashes)
+  *   OQVR_KMS_ALIGN=1               draw the driver's alignment marks (util/u_panel_marks.h) into every frame
+- *   OQVR_SCHED_RT=1|0             real-time priority and CPU of the compositor thread and the watchdog
+- *                            (util/u_rt_sched.h; default 1); 0 = normal scheduling on all CPUs
++ *   OQVR_SCHED_RT=1|0             real-time priority, CPU and utilisation clamp of the compositor thread and the
++ *                            watchdog (util/u_rt_sched.h; default 1); 0 = normal scheduling on all CPUs but 7
++ *   OQVR_SCHED_UCLAMP=1|0         the utilisation clamps of those threads (default 1; util/u_rt_sched.h)
++ *   OQVR_COMP_CPU=0..7            the compositor thread's CPU (default 6, a gold core; util/u_rt_sched.h)
+  *   OQVR_KMS_TRACE_DUMP=path    also write the per-frame timeline as CSV at the end (comp_q2kms_trace.h)
+  *   OQVR_KMS_UBWC=1             render straight into UBWC-compressed display buffers (no copy; see above); not with
+  *                            OQVR_KMS_ALIGN or OQVR_KMS_PANEL_MARKS, which draw into the buffers with the CPU (default 0)
+diff --git a/src/xrt/drivers/quest2/q2_cstl.h b/src/xrt/drivers/quest2/q2_cstl.h
+index 6049492e..22215dd5 100644
+--- a/src/xrt/drivers/quest2/q2_cstl.h
++++ b/src/xrt/drivers/quest2/q2_cstl.h
+@@ -33,7 +33,7 @@
+  * controller and one queue thread per camera, all at normal priority. Each of them works on the newest sample it
+  * has: one still waiting when a newer one comes is dropped, never queued. With the joint search (seed) its full
+  * search has a thread of its own, the same way. They start with the CPU set
+- * OQVR_CTRL_6DOF_CPUS. The default 0-6 is the little cores and the three big ones, off the compositor's, so the
++ * OQVR_CTRL_6DOF_CPUS. The default 0-6 is the little cores and the three big ones, never the prime core 7, so the
+  * scheduler may move a full search that keeps a little core busy onto a big core, several times faster per
+  * thread. 0-3 keeps them on the little cores.
+  *
+diff --git a/src/xrt/drivers/quest2/q2_hmd.c b/src/xrt/drivers/quest2/q2_hmd.c
+index 44a88a8d..603e507d 100644
+--- a/src/xrt/drivers/quest2/q2_hmd.c
++++ b/src/xrt/drivers/quest2/q2_hmd.c
+@@ -36,7 +36,8 @@
+  *   OQVR_HMD_IMU_OFFSET=none|file  also subtract the file's sensor offsets (default none; shared with the tracker)
+  *   OQVR_HMD_START=gravity|identity  where the head fusion starts (q2_head_start.h; default gravity: pitch and
+  *                         roll from the first sample's gravity, one settle step in the first 5 s)
+- *   OQVR_SCHED_RT=1|0          real-time priority and CPU placement of the IMU reader (util/u_rt_sched.h; default 1)
++ *   OQVR_SCHED_RT=1|0          real-time priority, CPU placement and utilisation clamp of the IMU reader
++ *                         (util/u_rt_sched.h; default 1; OQVR_SCHED_UCLAMP=0 leaves the clamp out)
+  *   OQVR_HMD_PRED=full|cap|half|off   how far the newest IMU sample is extrapolated to the asked-for time (default
+  *                         full: the whole horizon up to 100 ms; cap: at most 30 ms; half: half of it, at most
+  *                         30 ms; off: not at all, the newest sample as it is)
+diff --git a/src/xrt/drivers/quest2/q2_tracker.c b/src/xrt/drivers/quest2/q2_tracker.c
+index 22743f40..cb4fa694 100644
+--- a/src/xrt/drivers/quest2/q2_tracker.c
++++ b/src/xrt/drivers/quest2/q2_tracker.c
+@@ -923,8 +923,8 @@ slam_create(struct q2_tracker *t, struct xrt_frame_context *xfctx, char *err, si
+ 	}
+ 
+ 	// The SLAM threads inherit the CPU set of the thread that creates and starts the tracker: pin them there
+-	// (OQVR_SLAM_CPUS; default the gold cores 4-6 next to the real-time layout of util/u_rt_sched.h, or 4-7 with
+-	// OQVR_SCHED_RT=0), then restore this thread's own set.
++	// (OQVR_SLAM_CPUS; default the gold cores 4-6 of the layout in util/u_rt_sched.h, which leaves CPU 7 alone),
++	// then restore this thread's own set.
+ 	const char *slam_cpus = debug_get_option_q2_slam_cpus();
+ 	if (slam_cpus == NULL) {
+ 		slam_cpus = u_rt_sched_slam_cpus(u_rt_sched_enabled());
+diff --git a/src/xrt/drivers/quest2/q2_tracker.h b/src/xrt/drivers/quest2/q2_tracker.h
+index 6c3bda14..0ffffadb 100644
+--- a/src/xrt/drivers/quest2/q2_tracker.h
++++ b/src/xrt/drivers/quest2/q2_tracker.h
+@@ -29,7 +29,7 @@
+  *   OQVR_SLAM_DIR=/tmp/oqvr/slam-run  where the driver writes Basalt's files (calib.json from OQVR_HMD_CALIB_DIR, vio.json, basalt.toml);
+  *                          SLAM_CONFIG, when set, is used instead
+  *   OQVR_SLAM_THREADS=2      Basalt's thread limit (0 = all CPUs)
+- *   OQVR_SLAM_CPUS=list      CPUs for the SLAM threads (default 4-6, or 4-7 with OQVR_SCHED_RT=0; "all" = not pinned)
++ *   OQVR_SLAM_CPUS=list      CPUs for the SLAM threads (default 4-6; "all" = not pinned)
+  *
+  * @ingroup drv_quest2
+  */
+-- 
+2.53.0
+

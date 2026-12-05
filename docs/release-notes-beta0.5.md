@@ -34,7 +34,11 @@ server. Read [safety.md](safety.md) first.
   boundary, at 120 Hz.
 - Streaming from a PC with WiVRn: HEVC decoded in hardware at 120 fps, audio and microphone.
 - Controllers: orientation and inputs, also in the lobby (to point at a server and type the PIN). 6DoF position from
-  their LEDs is experimental; in the lobby it is in progress.
+  their LEDs is experimental; in the lobby it is in progress. The orientation is predicted to the time the
+  application asks for, tracking holds through fast swings, and vibration keeps every pulse an application asks
+  for.
+- The compositor runs off the prime core (CPU 7 stays free for applications), with utilisation clamps per
+  real-time thread ([userspace/monado/README.md](../userspace/monado/README.md)).
 - The hardware in the [support table](../README.md#status).
 
 ## Install
