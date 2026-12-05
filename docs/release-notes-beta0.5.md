@@ -166,7 +166,7 @@ lobby lists it. After pairing, the server's log shows the connection and `wivrnc
 | Held too long | The key held alone resets the headset at about 12 s: a cold reset. RAM is lost, Android starts as after a power cycle, and the app's report says "no log from the last session (cold reset)". | Hold for 3 to 6 s next time. |
 | No answer, red blinking | Red fast blink: a reset is armed and happens within about 30 s. Red slow blink: a reset is wanted but there is no watchdog; a repeating pattern of white and coloured flashes is the USB diagnostic code. | Wait for the reset, or hold the power key for the long reset. |
 | Android does not come back | The display stays dark after a return or reset | Hold the power key for about 12 s to reset, then start it normally. Charge the battery if it was low. The storage was never written by Linux. |
-| Heat | At 48 C battery temperature the stream or lobby stops. If a zone stays hot, or the battery passes 50 C, the headset restarts into Android on its own. | Let it cool. The retained log in the report names the reason. |
+| Heat | At 58 C battery temperature the stream or lobby stops. If a zone stays hot, or the battery passes 59 C, the headset restarts into Android on its own. | Let it cool. The retained log in the report names the reason. |
 | Low battery | Below 25 % on three reads in a row the headset restarts into Android. | Charge in Android; Linux charges at 0.5 A at most. |
 | After the return | Android is back | The app cleans up and, with the option on, writes a report. "Download report" copies the newest one to `/sdcard/Android/data/org.openquestvr.userspace/files/` for `adb pull` or a file manager ([apk/README.md](../apk/README.md#the-report)). Reports have addresses, network names and secrets removed. |
 
@@ -186,7 +186,7 @@ lobby lists it. After pairing, the server's log shows the connection and `wivrnc
 - The GPU has no preemption beyond level 0. A client that needs more than about 3 ms of GPU time per frame makes the
   compositor miss refreshes.
 - H.264 decode shows picture artefacts.
-- Heat limits long streaming sessions, most with head tracking on. The monitor stops the client at 48 C battery
+- Heat limits long streaming sessions, most with head tracking on. The monitor stops the client at 58 C battery
   temperature and returns to Android on sustained heat ([booting.md](booting.md)).
 - Controller position tracking is experimental and is weak when a controller is close to the headset. Orientation
   does not depend on it.

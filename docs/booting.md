@@ -82,9 +82,9 @@ host dead-man (below).
   the host, or after boot if none ever arrives. `tools/dev heartbeat` writes the target's uptime to
   `/tmp/oqvr/boot-heartbeat`.
 - **The monitor.** The init reads the battery, the thermal zones, the fan, the charger status and the kernel-log
-  fault counters every 10 s. It stops the streaming client at 48 C battery, and returns the headset to Android
+  fault counters every 10 s. It stops the streaming client at 58 C battery (a warning at 53 C), and returns the headset to Android
   through the warm reset described below (where it can charge and cool) after three reads in a row below 25 % or
-  above 50 C, on heat that stays without the client, on blind sensors, on charging outside the driver's guard, on a
+  above 59 C, on heat that stays without the client, on blind sensors, on charging outside the driver's guard, on a
   gauge write attempt, a panel supply fault or a kernel Oops ([initramfs.md](initramfs.md)). This is what ends a
   session on an untethered headset, with no host and no dead-man.
 

@@ -37,16 +37,16 @@ software is provided under GPL-2.0 with no warranty.
   cell can damage the battery.
 - **Charging while Linux runs.** With the cable in, Linux charges the battery at up to 0.5 A. The shipped DTS
   sets `oculus,charging-keepalive`: the kernel pets the charger watchdog Android armed every 30 s and caps the
-  fast-charge current. It stops charging until the next boot if the battery leaves 10..45 C, exceeds 4.40 V or
+  fast-charge current. It stops charging until the next boot if the battery leaves 10..52 C, exceeds 4.40 V or
   the gauge cannot be read. Nothing else in the charging path is touched. The float voltage, input limits and
   JEITA settings stay as Android left them. Without the property, or if those settings are not as expected,
   the watchdog bites, charging stops and the battery only discharges until the headset is back in Android.
 - **Battery drain.** 0.5 A is less than the headset draws under load, so the battery can drain with the cable
   in. With no cable it only discharges.
 - **Untethered running.** The init's monitor runs on the headset, needs no host and only reads. It stops the
-  client when the battery reaches 48 C. It returns the headset to Android through the warm reset on any of
+  client when the battery reaches 58 C (it logs a warning at 53 C). It returns the headset to Android through the warm reset on any of
   these (the full table, with the reason for each rule, is in [initramfs.md](initramfs.md)):
-  - the battery below 25 % or above 50 C on three reads in a row
+  - the battery below 25 % or above 59 C on three reads in a row
   - a thermal zone that stays at its hard level after the client has stopped
   - no battery or temperature reading
   - charging outside the driver's guard

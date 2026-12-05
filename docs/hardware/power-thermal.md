@@ -164,7 +164,7 @@ slave 2 directly. It reads 34 status and configuration registers of the charger 
 attribute, root only), requests no interrupt and has no child device. With the DT property
 `oculus,charging-keepalive` it also keeps charging going, writing three volatile registers: the fast-charge
 current to 0.5 A once, the watchdog pet every 30 s, and the charging-enable bit off, until reboot, when the
-battery temperature leaves 10..45 C, the battery voltage exceeds 4.40 V or the gauge cannot be read. It starts
+battery temperature leaves 10..52 C, the battery voltage exceeds 4.40 V or the gauge cannot be read. It starts
 only if the float voltage still reads 4.40 V and the watchdog configuration still reads as Android left it
 (bark 128 s, bite 8 s later, the bite disables charging), so the hardware bite remains the backstop. Without the
 property it only reads. Float voltage, input current limits, JEITA thresholds, the safety timer and every

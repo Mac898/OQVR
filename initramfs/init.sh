@@ -89,10 +89,13 @@ DEADMAN_DEFAULT=600
 DEADMAN_MIN=120
 DEADMAN_MAX=3600
 # The monitor (the rules and the reason for each: the monitor block below). Battery temperatures in 0.1 C
-# (power_supply units), zone temperatures in milli-C (thermal units).
+# (power_supply units), zone temperatures in milli-C (thermal units). The battery levels are stock Quest OS's own
+# (its thermal service's light/severe/shutdown levels for the battery) applied to the pack's fuel gauge, which
+# reads about 1.5 C above the pack thermistor stock uses: about 1.5 C of extra margin.
 MON_PERIOD=10
-BAT_STOP_TEMP=480
-BAT_RET_TEMP=500
+BAT_WARN_TEMP=530
+BAT_STOP_TEMP=580
+BAT_RET_TEMP=590
 BAT_WARN_CAP=30
 BAT_RET_CAP=25
 BAT_READS=3
@@ -107,8 +110,9 @@ ZONE_SETTLE=30
 ZONE_RISE=1000
 ZONE_BLIND=60
 GAUGE_BLIND=300
+# The charger driver's own guard: charging only at 10.0-52.0 C (stock's charger stops above its hard-hot 52 C).
 CHG_TEMP_MIN=100
-CHG_TEMP_MAX=450
+CHG_TEMP_MAX=520
 CHG_VMAX=4400000
 CHG_READS=2
 FAN_READS=2
@@ -1741,10 +1745,11 @@ mon_eval() {
 	MON_RET=
 	MON_STOP=
 	MON_HELD=
+	MON_WARN=
 	# Battery. Nothing charges the battery under Linux apart from the capped keepalive, and lithium-ion cells
 	# must not run hot or flat: Android can charge and cool it.
 	if [ -n "$MB_PS" ]; then
-		[ "$MS_BAT" = "$MB_PS" ] || log "monitor: battery ${MB_PS##*/}: stop the client at $BAT_STOP_TEMP, return after $BAT_READS reads above $BAT_RET_TEMP (0.1 C) or below $BAT_RET_CAP %"
+		[ "$MS_BAT" = "$MB_PS" ] || log "monitor: battery ${MB_PS##*/}: warn at $BAT_WARN_TEMP, stop the client at $BAT_STOP_TEMP, return after $BAT_READS reads above $BAT_RET_TEMP (0.1 C) or below $BAT_RET_CAP %"
 		MS_BAT=$MB_PS
 	fi
 	if [ -n "$MB_CAP$MB_TEMP" ]; then
@@ -1752,8 +1757,8 @@ mon_eval() {
 		mon_clear gauge "battery readable again"
 	fi
 	if [ -n "$MB_TEMP" ] && [ "$MB_TEMP" -gt "$BAT_RET_TEMP" ]; then
-		# Above 50.0 C, on BAT_READS reads in a row (one odd gauge sample does not end a session): the cell is
-		# past its limit with the client already stopped at 48 C.
+		# Above 59.0 C, on BAT_READS reads in a row (one odd gauge sample does not end a session): the cell is
+		# past its limit with the client already stopped at 58 C.
 		MS_BHOT=$((MS_BHOT + 1))
 		log "monitor: battery temp $MB_TEMP > $BAT_RET_TEMP (0.1 C) (read $MS_BHOT of $BAT_READS)"
 		[ "$MS_BHOT" -ge "$BAT_READS" ] && MON_RET="battery temp $MB_TEMP > $BAT_RET_TEMP (0.1 C) on $BAT_READS reads in a row"
@@ -1762,11 +1767,24 @@ mon_eval() {
 		MS_BHOT=0
 	fi
 	if [ -n "$MB_TEMP" ] && [ "$MB_TEMP" -ge "$BAT_STOP_TEMP" ]; then
-		# At 48.0 C stop the client: the load is what heats the battery; shedding it comes before the return.
-		mon_note bat48 "battery temp $MB_TEMP >= $BAT_STOP_TEMP (0.1 C): the client stops and is not restarted by itself"
+		# At 58.0 C stop the client: the load is what heats the battery; shedding it comes before the return.
+		mon_note batstop "battery temp $MB_TEMP >= $BAT_STOP_TEMP (0.1 C): the client stops and is not restarted by itself"
 		[ "$MCL" = running ] && MON_STOP="battery temp $MB_TEMP >= $BAT_STOP_TEMP (0.1 C)"
 	elif [ -n "$MB_TEMP" ] && [ "$MB_TEMP" -lt $((BAT_STOP_TEMP - 20)) ]; then
-		mon_clear bat48 "battery temp $MB_TEMP back under $BAT_STOP_TEMP (0.1 C)"
+		mon_clear batstop "battery temp $MB_TEMP back under $BAT_STOP_TEMP (0.1 C)"
+	fi
+	if [ -n "$MB_TEMP" ] && [ "$MB_TEMP" -ge "$BAT_WARN_TEMP" ]; then
+		# At 53.0 C a warning only, once while it holds (MON_WARN: the monitor writes it to the kernel log at
+		# the error level, so it reaches the console); nothing stops.
+		case " $MS_NOTE " in
+		*" batwarn "*) ;;
+		*)
+			MS_NOTE="$MS_NOTE batwarn"
+			MON_WARN="battery temp $MB_TEMP >= $BAT_WARN_TEMP (0.1 C): a warning only; the client stops at $BAT_STOP_TEMP, the return follows above $BAT_RET_TEMP"
+			;;
+		esac
+	elif [ -n "$MB_TEMP" ] && [ "$MB_TEMP" -lt $((BAT_WARN_TEMP - 10)) ]; then
+		mon_clear batwarn "battery temp $MB_TEMP back under $BAT_WARN_TEMP (0.1 C)"
 	fi
 	if [ -n "$MB_CAP" ] && [ "$MB_CAP" -lt "$BAT_RET_CAP" ]; then
 		# Below 25 % on BAT_READS reads in a row: the session floor; the cell charges in Android only.
@@ -1857,7 +1875,7 @@ mon_eval() {
 		fi
 		;;
 	esac
-	# Charging outside the charger driver's own guard (10.0-45.0 C, <= 4.40 V), on CHG_READS reads while the
+	# Charging outside the charger driver's own guard (10.0-52.0 C, <= 4.40 V), on CHG_READS reads while the
 	# gauge reports Charging: the driver's guard has failed; lithium-ion cells must not charge outside it.
 	if [ "$MC_MODE" = keepalive ] && [ -n "$MC_STATE" ] && [ "$MC_STATE" -le 4 ] && [ "$MB_ST" = Charging ]; then
 		mct=${MC_T:-$MB_TEMP}
@@ -1866,7 +1884,7 @@ mon_eval() {
 			MS_CHG=$((MS_CHG + 1))
 			log "monitor: charging outside the guard (state $MC_STATE, temp ${mct:-?} (0.1 C), ${MC_V:-?} uV) (read $MS_CHG of $CHG_READS)"
 			[ "$MS_CHG" -ge "$CHG_READS" ] && [ -z "$MON_RET" ] &&
-				MON_RET="charging outside 10.0-45.0 C / 4.40 V (temp ${mct:-?} (0.1 C), ${MC_V:-?} uV)"
+				MON_RET="charging outside 10.0-52.0 C / 4.40 V (temp ${mct:-?} (0.1 C), ${MC_V:-?} uV)"
 		else
 			MS_CHG=0
 		fi
@@ -1989,6 +2007,7 @@ monitor() {
 			pmsg_put "monitor hold: $MON_HELD"
 		fi
 		mon_held=$MON_HELD
+		[ -n "$MON_WARN" ] && logk "monitor: WARNING: $MON_WARN"
 		if [ -n "$MON_STOP" ]; then
 			log "monitor: client stop: $MON_STOP"
 			mon_act_stop "$MON_STOP"

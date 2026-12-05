@@ -110,15 +110,16 @@ charging and blind rules and the watchdog act the same in both modes. Each rule 
 
 | Rule | Action (on its own) | Host mode (`oqvr_boot_deadman=` set) | Why |
 |---|---|---|---|
-| battery at or above 48.0 C | stop the client | the same | the load heats the battery; shedding it comes before the return |
-| battery above 50.0 C on 3 reads 10 s apart | return | the same | the lithium-ion limit; one odd gauge sample does not end a session |
+| battery at or above 53.0 C | log, once, at the kernel's error level | the same | a warning for the user (stock Quest OS's first battery level, on the fuel gauge, which reads about 1.5 C above the thermistor stock uses) |
+| battery at or above 58.0 C | stop the client | the same | the load heats the battery; shedding it comes before the return (stock's severe level) |
+| battery above 59.0 C on 3 reads 10 s apart | return | the same | the lithium-ion limit (stock's shutdown level); one odd gauge sample does not end a session |
 | battery under 25 % on 3 reads | return | the same | nothing but the capped keepalive charges under Linux; Android can |
 | battery under 30 % | log | the same | a warning for the user |
 | no battery reading for 300 s | return | the same | the battery rules are blind |
 | a zone at its hard level (CPU, GPU and the other on-die sensors 90 C, a board sensor 75 C) on 2 reads | stop the client; return if, once the client is gone or 30 s have passed, a zone is still there, or later back there on 2 reads or 1.0 C above the reference taken then | stop the client and log; **no return** while the host's heartbeat is at most 180 s old: the host keeps reading and returns; with an older heartbeat or none: return, as on its own | the kernel's own trips throttle at 85/90 C; past them, heat that stays without our load is not ours to remove |
 | a zone at its stop level (CPU, GPU, on-die 85 C, board 70 C) | log | the same | the kernel throttles; nothing to add (stock throttles the on-die sensors from 95-100 C) |
 | no thermal zone readable for 60 s | return | the same | the heat rules are blind |
-| charging (driver state 0-4 and the gauge says `Charging`) outside 10.0-45.0 C or above 4.40 V on 2 reads | return | the same | the charger driver's own guard has failed |
+| charging (driver state 0-4 and the gauge says `Charging`) outside 10.0-52.0 C or above 4.40 V on 2 reads | return | the same | the charger driver's own guard has failed |
 | a fuel-gauge write tripwire line in the kernel log | return | the same | the gauge must never be reconfigured |
 | a panel bias supply fault line (short circuit, failed switch-off or pull-down, regulator failure) | return | the same | the kernel may no longer be in control of the panel's supplies |
 | an Oops, BUG, panic or unhandled-fault line | stop the client, return | stop the client and log; **no return** while the host's heartbeat is at most 180 s old: the host keeps reading and returns; with an older heartbeat or none: return, as on its own | the kernel kept running but may no longer be in control |
