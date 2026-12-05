@@ -28,6 +28,7 @@ message says why; the switches below are environment variables of the client.
 | 0015 | The stream scene is freed on the thread that made it: a decoder or network thread that holds its last reference at the end (as on SIGTERM) no longer aborts the client, and the stream ends before the OpenXR session. |
 | 0016 | The pairing PIN is not logged. |
 | 0017 | On a runtime with `XR_OQVR_set_floor` (this Monado), a "Set floor" button on the Tracking page: touch the floor with a controller and pull its trigger, and the runtime puts the floor there; the row shows the headset's height above it. |
+| 0018 | The warning about a stream scene still referenced comes only from the exit's wait, not once per frame for a whole session. |
 
 The server patches (0012, 0013) apply to a WiVRn server built from the same commit; the headset build leaves the
 server out.
