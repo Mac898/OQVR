@@ -59,7 +59,8 @@ release that still packages `dx` and the platform jar.
   one). The key, its public half and any fingerprint of it are never shown or logged, and the report redacts them.
 - **Wi-Fi network for Linux**: a network name and a WPA2 passphrase. The app keeps only the derived key (WPA's
   PBKDF2-HMAC-SHA1 over the network name, as `wpa_passphrase` makes it, checked against IEEE 802.11i's test vectors at
-  every build) in a `wpa_supplicant.conf` network block, mode 0600, in `files/oqvr-user/`. Linux deletes its RAM copy
+  every build) in a `wpa_supplicant.conf` network block (PMF used when the network offers it, so networks that require
+  it join too), mode 0600, in `files/oqvr-user/`. Linux deletes its RAM copy
   once `wpa_supplicant` has read it. Without one, Linux starts without Wi-Fi (no radio is powered).
   **Use one of Android's saved networks**: `wifinets.sh list` (root, through `su`) reads Android's own Wi-Fi store
   (`/data/misc/apexdata/com.android.wifi/WifiConfigStore.xml`, or `/data/misc/wifi/` on older builds) and prints the

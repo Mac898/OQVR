@@ -88,7 +88,7 @@ final class WifiCredential {
 
     static String conf(byte[] ssid, String passphrase) throws GeneralSecurityException {
         return "network={\n\tssid=" + hex(ssid) + "\n\tscan_ssid=1\n"
-                + "\tkey_mgmt=WPA-PSK\n\tpsk=" + hex(psk(ssid, passphrase)) + "\n}\n";
+                + "\tkey_mgmt=WPA-PSK\n\tieee80211w=1\n\tpsk=" + hex(psk(ssid, passphrase)) + "\n}\n";
     }
 
     // Written to a temp file (0600) and renamed over the old one.

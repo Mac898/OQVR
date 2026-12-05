@@ -42,6 +42,7 @@ public final class LaunchPartsTest {
                 "0dc0d6eb90555ed6419756b9a15ec3e3209b63df707dd508d14581f8982721af"), "psk vector 2");
         String conf = WifiCredential.conf("IEEE", "password");
         expect(conf.contains("\tssid=49454545\n") && conf.contains("\tkey_mgmt=WPA-PSK\n")
+                && conf.contains("\tieee80211w=1\n")
                 && !conf.contains("password"), "conf text");
         expect(WifiCredential.check("", "password") != null, "empty name refused");
         expect(WifiCredential.check("net", "short") != null, "short passphrase refused");
