@@ -29,6 +29,14 @@ release that still packages `dx` and the platform jar.
 
 ## What the app does
 
+The screen has five tabs over a shared live status: **Launch** (Launch, "Ask Magisk for root", "Remove staged
+files", Android Wi-Fi off before the launch and back on after the return), **Linux** (the lobby options, the firmware
+and calibration option, the USB debug shell, the root password, the optics file), **Network** (Wi-Fi and SSH for
+Linux), **Streaming** (the pairing key) and **Reports** (the reports, their two options, the firmware and calibration
+scan). Without root, a "Root needed" panel with a large "Ask Magisk for root" button stands in front of every tab
+but Reports; it goes once Magisk grants root, or for this start with "Not now". A grant from an earlier start is
+checked again at once (`su -c id`; Magisk asks again only if it no longer has the grant).
+
 - **Options** (kept in the app's private storage): start the lobby after Linux boots (**on** by default), the
   controllers in the lobby (on: `lobby_controllers` reads `on` and the lobby starts with the Touch controllers, to
   point at a server, the keyboard and the pairing PIN keypad; off: none), 6DoF tracking in the lobby (**on**:
@@ -69,7 +77,8 @@ release that still packages `dx` and the platform jar.
   in a report. WPA2 personal networks only (WPA3/SAE, open and enterprise networks are listed but cannot be picked;
   a passphrase Android keeps encrypted cannot be read: type it). The script only reads.
 - **Optics file**: "Load optics file" takes a calibration file (schema `oqvr-optics-1`) through Android's document
-  picker; "Use the image's optics" drops it, and the image's default applies.
+  picker; "Use the headset's own" drops it. Without one, Linux makes the optics file at each launch from this
+  headset's own display calibration and IPD sensor readings (the bring-up's optics stage).
 - **SSH for Linux**: "Load public key" takes an OpenSSH public key file (`ssh-ed25519` lines only, the one key type
   the headset's dropbear accepts; options in the file are refused) through the document picker and keeps it as
   `authorized_keys` with `no-port-forwarding,no-agent-forwarding,no-X11-forwarding` in front of each key. With the
@@ -103,8 +112,9 @@ release that still packages `dx` and the platform jar.
   "not supported yet: report it on Discord" for a build the list does not know. A second line says which of the APK's
   loaders are for this kernel (`assets/oqvr/boot/loaders.json`), or that none is and the launch will stop. Root is not
   judged from the version: the su check says whether root through Magisk is there.
-- **Root through Magisk**: the "Ask Magisk for root" button runs `su -c id`; Magisk shows its own grant prompt the
-  first time. The app never installs or changes Magisk and never touches the boot image: getting Magisk onto the
+- **Root through Magisk**: the "Ask Magisk for root" button (on the root panel and the Launch tab) runs `su -c id`;
+  Magisk shows its own grant prompt the first time. The app keeps only whether the last check passed, to check again
+  at the next start. The app never installs or changes Magisk and never touches the boot image: getting Magisk onto the
   headset is up to the headset's owner.
 - **One permission**: `RECEIVE_BOOT_COMPLETED`, for the clean-up and report after the return. No network permission:
   the app cannot use the network. Reports are downloaded by you and sent by you; nothing is uploaded.

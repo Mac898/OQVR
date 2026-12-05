@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The open-quest-vr panel: options (among them the USB debug shell on Linux and carrying this headset's firmware and
-// calibration to Linux), the root password, the Wi-Fi network (typed, or one of Android's saved networks: WifiSaved),
-// the optics file and SSH (the user's public key, the headset's host key, extra source subnets) for Linux, a live status
-// area (also kept in the app's log for the report), the Android version check against the pre-approved list shipped
-// in the APK, the root request through Magisk's su, the Launch (Launcher, with the root script
-// assets/oqvr/bin/launch.sh), the clean-up and report after the return (AfterReturn, BootReceiver), the firmware and
-// calibration scan (Collect) and the report's download.
+// The open-quest-vr panel, in tabs (Launch, Linux, Network, Streaming, Reports) over a shared live status: options
+// (among them the USB debug shell on Linux and carrying this headset's firmware and calibration to Linux), the root
+// password, the Wi-Fi network (typed, or one of Android's saved networks: WifiSaved), the optics file and SSH (the
+// user's public key, the headset's host key, extra source subnets) for Linux, a live status area (also kept in the
+// app's log for the report), the Android version check against the pre-approved list shipped in the APK, the root
+// request through Magisk's su, the Launch (Launcher, with the root script assets/oqvr/bin/launch.sh), the clean-up and
+// report after the return (AfterReturn, BootReceiver), the firmware and calibration scan (Collect) and the report's
+// download.
 //
-// Root: the app only asks Magisk's su for a grant (Magisk shows its own prompt). It never installs or changes Magisk
+// Root: without a grant, a prompt panel stands in front of every tab but Reports until root is granted or put off.
+// The app only asks Magisk's su for a grant (Magisk shows its own prompt). It never installs or changes Magisk
 // and never touches the boot image; how Magisk got onto the headset is the owner's business.
 // The only permission is RECEIVE_BOOT_COMPLETED: the app cannot use the network, so nothing is ever uploaded.
 package org.openquestvr.userspace;
@@ -30,11 +32,13 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PersistableBundle;
 import android.text.InputType;
+import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.CompoundButton;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Switch;
@@ -79,224 +83,241 @@ public class MainActivity extends Activity {
     private static final int PICK_KEY = 2;
     private static final int OPTICS_MAX = 65536;
 
+    static final String PREF_ROOT_OK = "root_granted";
+    static final String[] TABS = {"Launch", "Linux", "Network", "Streaming", "Reports"};
+    static final int TAB_REPORTS = 4;
+
+    private final Button[] tabButtons = new Button[TABS.length];
+    private final View[] tabPages = new View[TABS.length];
+    private View rootPanel;
+    private Button rootBig;
+    private int tab;
+    private boolean rooted;
+    private boolean rootLater;
+
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         ui = new Handler(Looper.getMainLooper());
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-
         int pad = dp(16);
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(pad, pad, pad, pad);
 
-        TextView title = new TextView(this);
-        title.setText("open-quest-vr");
-        title.setTextSize(24);
-        root.addView(title);
+        // The tabs on top, the selected tab's page (or the root prompt) in the middle, the live status below.
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
 
-        TextView sub = new TextView(this);
-        sub.setText("Developer build, experimental. Starts Linux on this headset from Android, with root from "
-                + "Magisk. Linux runs from RAM; hold the power key 3-6 s to return to Android. The launch stages its "
-                + "files in Android's /data/local/tmp and removes them after the return; no partition is written.");
-        sub.setPadding(0, dp(4), 0, dp(12));
-        root.addView(sub);
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setBaselineAligned(false);
+        bar.setPadding(pad, dp(8), pad, 0);
+        for (int i = 0; i < TABS.length; i++) {
+            final int which = i;
+            Button b = new Button(this);
+            b.setText(TABS[i]);
+            styled(b);
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    showTab(which);
+                }
+            });
+            tabButtons[i] = b;
+            bar.addView(b, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        page.addView(bar);
 
-        root.addView(option(prefs, OPT_LOBBY, "Start the lobby after Linux boots", true));
-        root.addView(option(prefs, OPT_LOBBY_CTRL,
-                "Controllers in the lobby (point at a PC server, the keyboard and the pairing PIN; off: none)", true));
-        root.addView(option(prefs, OPT_LOBBY_6DOF,
-                "6DoF tracking in the lobby (head and controllers, from this headset's own calibration: needs the "
-                        + "firmware and calibration option below; off, or no calibration: 3DoF)", true));
-        root.addView(option(prefs, OPT_WIFI_OFF, "Turn Android Wi-Fi off before the launch", true));
-        root.addView(option(prefs, AfterReturn.OPT_WIFI_RESTORE,
-                "Turn Android Wi-Fi back on after the return (if the launch turned it off)", true));
-        root.addView(option(prefs, OPT_REPORT,
-                "Make a report after the return (kept in the app; you download it; nothing is uploaded)", true));
-        root.addView(option(prefs, AfterReturn.OPT_AT_BOOT,
-                "Do the clean-up and report when Android starts (off: when this app opens)", true));
-        root.addView(option(prefs, OPT_FILES,
-                "Give Linux this headset's own firmware and calibration (copied from Android at each launch; only "
-                        + "files matching the build's list are used)", true));
-        root.addView(option(prefs, OPT_USB_SHELL,
-                "USB debug shell on Linux (a root shell over the USB cable's network; off: none)", false));
+        FrameLayout content = new FrameLayout(this);
+        tabPages[0] = scroll(launchTab(prefs));
+        tabPages[1] = scroll(linuxTab(prefs));
+        tabPages[2] = scroll(networkTab());
+        tabPages[3] = scroll(streamingTab());
+        tabPages[TAB_REPORTS] = scroll(reportsTab(prefs));
+        for (View v : tabPages) {
+            content.addView(v);
+        }
+        rootPanel = scroll(rootPrompt());
+        content.addView(rootPanel);
+        page.addView(content, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        TextView pwTitle = new TextView(this);
-        pwTitle.setText("Root password for Linux (SSH and the USB console, user root)");
-        pwTitle.setPadding(0, dp(12), 0, 0);
-        root.addView(pwTitle);
-        LinearLayout pwRow = new LinearLayout(this);
-        pwRow.setOrientation(LinearLayout.HORIZONTAL);
-        pwField = new EditText(this);
-        pwField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        pwField.setHint("empty: a random 12-digit one");
-        pwRow.addView(pwField, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        pwButton = new Button(this);
-        pwButton.setText("Set root password");
-        pwButton.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                setPassword(pwField.getText().toString());
-            }
-        });
-        pwRow.addView(pwButton);
-        root.addView(pwRow);
+        TextView statusTitle = new TextView(this);
+        statusTitle.setText("Status");
+        statusTitle.setTextSize(16);
+        statusTitle.setPadding(pad, dp(4), pad, 0);
+        page.addView(statusTitle);
+        status = new TextView(this);
+        status.setTypeface(Typeface.MONOSPACE);
+        status.setTextIsSelectable(true);
+        status.setPadding(pad, 0, pad, pad);
+        statusScroll = new ScrollView(this);
+        statusScroll.addView(status);
+        page.addView(statusScroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.7f));
 
-        TextView wifiTitle = new TextView(this);
-        wifiTitle.setText("Wi-Fi network for Linux (WPA2 personal; only the derived key is kept)");
-        wifiTitle.setPadding(0, dp(12), 0, 0);
-        root.addView(wifiTitle);
-        LinearLayout wifiRow = new LinearLayout(this);
-        wifiRow.setOrientation(LinearLayout.HORIZONTAL);
-        ssidField = new EditText(this);
-        ssidField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        ssidField.setHint("network name");
-        wifiRow.addView(ssidField, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        wpaField = new EditText(this);
-        wpaField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        wpaField.setHint("passphrase");
-        wifiRow.addView(wpaField, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        Button wifiSave = new Button(this);
-        wifiSave.setText("Save");
-        wifiSave.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                saveWifi();
-            }
-        });
-        wifiRow.addView(wifiSave);
-        Button wifiForget = new Button(this);
-        wifiForget.setText("Forget");
-        wifiForget.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                WifiCredential.forget(userDir());
-                say("Wi-Fi for Linux: none (Linux starts without Wi-Fi)");
-            }
-        });
-        wifiRow.addView(wifiForget);
-        root.addView(wifiRow);
-        Button wifiPick = new Button(this);
-        wifiPick.setText("Use one of Android's saved networks");
-        wifiPick.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                pickSavedWifi();
-            }
-        });
-        root.addView(wifiPick);
+        setContentView(page);
+        showTab(0);
+        checkHeadset();
+        // Root first: a grant remembered from before is checked again at once (Magisk asks only if it forgot it);
+        // otherwise the prompt panel stands in front of every tab but Reports until root is granted.
+        if (prefs.getBoolean(PREF_ROOT_OK, false)) {
+            askRoot();
+        } else {
+            say("root: not asked yet (press \"Ask Magisk for root\")");
+        }
+        if (RootPassword.isSet(userDir())) {
+            say("root password: set (only its hash is stored)");
+        } else {
+            say("root password: none yet, generating one");
+            setPassword("");
+        }
+        say("Wi-Fi for Linux: " + (WifiCredential.isSet(userDir()) ? "saved" : "none"));
+        say("optics: " + (new File(userDir(), "optics.json").isFile() ? "your file" : "made at launch from this headset's calibration"));
+        saySsh();
+        say("streaming pairing key: " + (pairingKeySet() ? "kept (a PC you paired knows this headset)"
+                : "none yet (made at the first launch)"));
+        if (prefs.getBoolean(Launcher.PREF_PENDING, false)) {
+            say("a launch was armed before: its clean-up and report run now");
+            background(new Runnable() {
+                @Override
+                public void run() {
+                    AfterReturn.ifPending(MainActivity.this, sayer());
+                }
+            });
+        }
+        File last = AfterReturn.latest(this);
+        say("last report: " + (last == null ? "none" : last.getName() + " (\"Download report\" saves a copy)"));
+    }
 
-        LinearLayout opticsRow = new LinearLayout(this);
-        opticsRow.setOrientation(LinearLayout.HORIZONTAL);
-        Button opticsLoad = new Button(this);
-        opticsLoad.setText("Load optics file");
-        opticsLoad.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                pickOptics();
-            }
-        });
-        opticsRow.addView(opticsLoad);
-        Button opticsClear = new Button(this);
-        opticsClear.setText("Use the image's optics");
-        opticsClear.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                new File(userDir(), "optics.json").delete();
-                say("optics: the image's default");
-            }
-        });
-        opticsRow.addView(opticsClear);
-        root.addView(opticsRow);
+    // The selected tab's page, or the root prompt while root is missing (never in front of Reports).
+    private void showTab(int which) {
+        tab = which;
+        boolean prompt = !rooted && !rootLater && which != TAB_REPORTS;
+        for (int i = 0; i < TABS.length; i++) {
+            tabPages[i].setVisibility(i == which && !prompt ? View.VISIBLE : View.GONE);
+            tabButtons[i].setAlpha(i == which ? 1f : 0.55f);
+            tabButtons[i].setTypeface(null, i == which ? Typeface.BOLD : Typeface.NORMAL);
+        }
+        rootPanel.setVisibility(prompt ? View.VISIBLE : View.GONE);
+    }
 
-        TextView sshTitle = new TextView(this);
-        sshTitle.setText("SSH for Linux (root over Wi-Fi)");
-        sshTitle.setPadding(0, dp(12), 0, 0);
-        root.addView(sshTitle);
-        TextView sshHelp = new TextView(this);
-        sshHelp.setText("Load your public key (an ssh-ed25519 .pub file); the app then makes the headset's host key "
-                + "once and shows it here to pin on your PC. Extra subnets: up to 4 private subnets (A.B.C.D/N) that "
-                + "may also connect, besides the one the headset joins; empty: that one only. They only widen who may "
-                + "connect: a login still needs your key or the root password.");
-        sshHelp.setTextSize(12);
-        root.addView(sshHelp);
-        LinearLayout keyRow = new LinearLayout(this);
-        keyRow.setOrientation(LinearLayout.HORIZONTAL);
-        Button keyLoad = new Button(this);
-        keyLoad.setText("Load public key");
-        keyLoad.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                pick(PICK_KEY, "SSH key");
-            }
-        });
-        keyRow.addView(keyLoad);
-        Button keyForget = new Button(this);
-        keyForget.setText("Remove SSH keys");
-        keyForget.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                new File(userDir(), SshSettings.KEYS).delete();
-                new File(userDir(), SshSettings.HOST).delete();
-                say("SSH for Linux: no keys (Linux starts no SSH server); the next key gets a new host key");
-            }
-        });
-        keyRow.addView(keyForget);
-        root.addView(keyRow);
-        LinearLayout fromRow = new LinearLayout(this);
-        fromRow.setOrientation(LinearLayout.HORIZONTAL);
-        fromField = new EditText(this);
-        fromField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        fromField.setHint("extra subnets, e.g. 192.168.2.0/24");
-        fromField.setText(oneLine(readSmall(new File(userDir(), SshSettings.FROM))));
-        fromRow.addView(fromField, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        Button fromSave = new Button(this);
-        fromSave.setText("Save");
-        fromSave.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                saveFrom(fromField.getText().toString());
-            }
-        });
-        fromRow.addView(fromSave);
-        root.addView(fromRow);
+    private ScrollView scroll(View v) {
+        ScrollView s = new ScrollView(this);
+        s.addView(v);
+        return s;
+    }
 
-        TextView wvTitle = new TextView(this);
-        wvTitle.setText("Streaming from a PC (WiVRn)");
-        wvTitle.setPadding(0, dp(12), 0, 0);
-        root.addView(wvTitle);
-        TextView wvHelp = new TextView(this);
-        wvHelp.setText("The lobby lists the WiVRn servers on your network. Pair once: run `wivrnctl pair` on the PC and "
-                + "type the PIN it shows on the lobby's keypad. The headset keeps the same pairing key on every launch, "
-                + "so the PC knows it from then on. Forget pairing makes a new key: every PC asks for a PIN again.");
-        wvHelp.setTextSize(12);
-        root.addView(wvHelp);
-        Button wvForget = new Button(this);
-        wvForget.setText("Forget pairing");
-        wvForget.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                forgetPairing();
-            }
-        });
-        root.addView(wvForget);
+    private LinearLayout column() {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(16);
+        c.setPadding(pad, dp(8), pad, pad);
+        return c;
+    }
 
-        LinearLayout buttons = new LinearLayout(this);
-        buttons.setOrientation(LinearLayout.HORIZONTAL);
-        buttons.setPadding(0, dp(12), 0, dp(12));
-        rootButton = new Button(this);
-        rootButton.setText("Ask Magisk for root");
-        rootButton.setOnClickListener(new View.OnClickListener() {
+    private LinearLayout row() {
+        LinearLayout r = new LinearLayout(this);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        r.setBaselineAligned(false);
+        return r;
+    }
+
+    private TextView heading(String text) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextSize(18);
+        t.setPadding(0, dp(12), 0, dp(2));
+        return t;
+    }
+
+    private TextView note(String text) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextSize(13);
+        t.setAlpha(0.75f);
+        return t;
+    }
+
+    private Button plain(String label, View.OnClickListener l) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setOnClickListener(l);
+        return styled(b);
+    }
+
+    // Normal case (the default all-caps nearly doubles a label's width on the headset's narrow panel), one line,
+    // less side padding.
+    private Button styled(Button b) {
+        b.setAllCaps(false);
+        b.setSingleLine(true);
+        b.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        b.setPadding(dp(8), b.getPaddingTop(), dp(8), b.getPaddingBottom());
+        return b;
+    }
+
+    // Equal widths for the buttons of one row.
+    private static LinearLayout.LayoutParams share() {
+        return new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+    }
+
+    private static LinearLayout shared(LinearLayout r) {
+        for (int i = 0; i < r.getChildCount(); i++) {
+            r.getChildAt(i).setLayoutParams(share());
+        }
+        return r;
+    }
+
+    private View rootPrompt() {
+        LinearLayout c = column();
+        c.setGravity(Gravity.CENTER_HORIZONTAL);
+        c.setPadding(dp(32), dp(32), dp(32), dp(32));
+        TextView t = new TextView(this);
+        t.setText("Root needed");
+        t.setTextSize(30);
+        t.setGravity(Gravity.CENTER);
+        c.addView(t);
+        TextView m = new TextView(this);
+        m.setText("Most of this app needs root from Magisk. Press the button, then allow this app in Magisk's prompt.");
+        m.setTextSize(18);
+        m.setGravity(Gravity.CENTER);
+        m.setPadding(0, dp(12), 0, dp(24));
+        c.addView(m);
+        rootBig = plain("Ask Magisk for root", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 askRoot();
             }
         });
-        buttons.addView(rootButton);
-        launchButton = new Button(this);
+        rootBig.setTextSize(24);
+        rootBig.setMinHeight(dp(96));
+        c.addView(rootBig, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        TextView n = note("No Magisk? Setting it up is up to you; this app never installs it.");
+        n.setGravity(Gravity.CENTER);
+        n.setPadding(0, dp(16), 0, dp(8));
+        c.addView(n);
+        c.addView(plain("Not now", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                rootLater = true;
+                showTab(tab);
+            }
+        }));
+        return c;
+    }
+
+    private View launchTab(SharedPreferences prefs) {
+        LinearLayout c = column();
+        TextView title = new TextView(this);
+        title.setText("open-quest-vr");
+        title.setTextSize(24);
+        c.addView(title);
+        c.addView(note("Experimental developer build. Linux runs from RAM; hold the power key 3-6 s to return."));
+
+        LinearLayout buttons = row();
+        buttons.setPadding(0, dp(12), 0, dp(12));
+        launchButton = styled(new Button(this));
         final boolean canLaunch = Launcher.available(this);
         launchButton.setText(canLaunch ? "Launch" : "Launch (no boot files in this build)");
         launchButton.setEnabled(canLaunch);
+        launchButton.setTextSize(20);
         // A touch through an overlay drawn over the app (another app's window) never launches.
         launchButton.setFilterTouchesWhenObscured(true);
         launchButton.setOnClickListener(new View.OnClickListener() {
@@ -305,7 +326,15 @@ public class MainActivity extends Activity {
                 confirmLaunch();
             }
         });
-        buttons.addView(launchButton);
+        c.addView(launchButton, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        rootButton = plain("Ask Magisk for root", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                askRoot();
+            }
+        });
+        buttons.addView(rootButton, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         buttons.addView(button("Remove staged files", new Runnable() {
             @Override
             public void run() {
@@ -315,11 +344,147 @@ public class MainActivity extends Activity {
                 }
             }
         }));
-        root.addView(buttons);
+        c.addView(shared(buttons));
 
-        LinearLayout reports = new LinearLayout(this);
-        reports.setOrientation(LinearLayout.HORIZONTAL);
-        reports.setPadding(0, 0, 0, dp(12));
+        c.addView(heading("Android Wi-Fi"));
+        c.addView(option(prefs, OPT_WIFI_OFF, "Off before the launch", true));
+        c.addView(option(prefs, AfterReturn.OPT_WIFI_RESTORE, "Back on after the return", true));
+        return c;
+    }
+
+    private View linuxTab(SharedPreferences prefs) {
+        LinearLayout c = column();
+        c.addView(heading("Lobby"));
+        c.addView(option(prefs, OPT_LOBBY, "Start the lobby after boot", true));
+        c.addView(option(prefs, OPT_LOBBY_CTRL, "Controllers in the lobby", true));
+        c.addView(option(prefs, OPT_LOBBY_6DOF, "6DoF tracking (needs the firmware and calibration)", true));
+
+        c.addView(heading("Headset"));
+        c.addView(option(prefs, OPT_FILES, "Give Linux this headset's firmware and calibration", true));
+        c.addView(option(prefs, OPT_USB_SHELL, "USB debug shell (root shell over the cable)", false));
+
+        c.addView(heading("Root password (user root)"));
+        LinearLayout pwRow = row();
+        pwField = new EditText(this);
+        pwField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        pwField.setHint("empty: a random 12-digit one");
+        pwRow.addView(pwField, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        pwButton = plain("Set root password", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                setPassword(pwField.getText().toString());
+            }
+        });
+        pwRow.addView(pwButton);
+        c.addView(pwRow);
+
+        c.addView(heading("Optics"));
+        LinearLayout opticsRow = row();
+        opticsRow.addView(plain("Load optics file", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                pickOptics();
+            }
+        }));
+        opticsRow.addView(plain("Use the headset's own", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                new File(userDir(), "optics.json").delete();
+                say("optics: made at launch from this headset's calibration");
+            }
+        }));
+        c.addView(shared(opticsRow));
+        return c;
+    }
+
+    private View networkTab() {
+        LinearLayout c = column();
+        c.addView(heading("Wi-Fi for Linux (WPA2 personal)"));
+        LinearLayout wifiRow = row();
+        ssidField = new EditText(this);
+        ssidField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        ssidField.setHint("network name");
+        wifiRow.addView(ssidField, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        wpaField = new EditText(this);
+        wpaField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        wpaField.setHint("passphrase");
+        wifiRow.addView(wpaField, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout wifiButtons = row();
+        wifiButtons.addView(plain("Save", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                saveWifi();
+            }
+        }));
+        wifiButtons.addView(plain("Forget", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                WifiCredential.forget(userDir());
+                say("Wi-Fi for Linux: none (Linux starts without Wi-Fi)");
+            }
+        }));
+        c.addView(wifiRow);
+        c.addView(shared(wifiButtons));
+        c.addView(plain("Use one of Android's saved networks", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                pickSavedWifi();
+            }
+        }));
+
+        c.addView(heading("SSH for Linux (root over Wi-Fi)"));
+        c.addView(note("Your ssh-ed25519 .pub key; the host key to pin shows in the status."));
+        LinearLayout keyRow = row();
+        keyRow.addView(plain("Load public key", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                pick(PICK_KEY, "SSH key");
+            }
+        }));
+        keyRow.addView(plain("Remove SSH keys", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                new File(userDir(), SshSettings.KEYS).delete();
+                new File(userDir(), SshSettings.HOST).delete();
+                say("SSH for Linux: no keys (Linux starts no SSH server); the next key gets a new host key");
+            }
+        }));
+        c.addView(shared(keyRow));
+        c.addView(note("Extra subnets allowed to connect (up to 4; empty: the headset's own only)."));
+        LinearLayout fromRow = row();
+        fromField = new EditText(this);
+        fromField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        fromField.setHint("e.g. 192.168.2.0/24");
+        fromField.setText(oneLine(readSmall(new File(userDir(), SshSettings.FROM))));
+        fromRow.addView(fromField, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        fromRow.addView(plain("Save", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                saveFrom(fromField.getText().toString());
+            }
+        }));
+        c.addView(fromRow);
+        return c;
+    }
+
+    private View streamingTab() {
+        LinearLayout c = column();
+        c.addView(heading("Streaming from a PC (WiVRn)"));
+        c.addView(note("Pair once: run `wivrnctl pair` on the PC and type its PIN in the lobby."));
+        c.addView(plain("Forget pairing", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                forgetPairing();
+            }
+        }));
+        return c;
+    }
+
+    // Never behind the root prompt: downloading and deleting reports need no root.
+    private View reportsTab(SharedPreferences prefs) {
+        LinearLayout c = column();
+        c.addView(heading("Reports (kept in the app; nothing is uploaded)"));
+        LinearLayout reports = row();
         reports.addView(button("Make a report", new Runnable() {
             @Override
             public void run() {
@@ -343,13 +508,18 @@ public class MainActivity extends Activity {
                 say("reports: " + AfterReturn.deleteAll(MainActivity.this) + " deleted");
             }
         }));
-        reports.addView(button("Check firmware and calibration", new Runnable() {
+        c.addView(shared(reports));
+        c.addView(option(prefs, OPT_REPORT, "Make a report after the return", true));
+        c.addView(option(prefs, AfterReturn.OPT_AT_BOOT, "Clean up and report when Android starts", true));
+
+        c.addView(heading("Firmware and calibration"));
+        c.addView(button("Check firmware and calibration", new Runnable() {
             @Override
             public void run() {
                 try {
-                    Collect c = AfterReturn.scan(MainActivity.this, launcher());
-                    say(c.lines.get(0));
-                    for (String w : c.warnings) {
+                    Collect found = AfterReturn.scan(MainActivity.this, launcher());
+                    say(found.lines.get(0));
+                    for (String w : found.warnings) {
                         say("WARNING " + w);
                     }
                 } catch (Exception e) {
@@ -357,53 +527,7 @@ public class MainActivity extends Activity {
                 }
             }
         }));
-        root.addView(reports);
-
-        // The settings scroll in the upper half, the status in the lower half.
-        LinearLayout page = new LinearLayout(this);
-        page.setOrientation(LinearLayout.VERTICAL);
-        ScrollView controls = new ScrollView(this);
-        controls.addView(root);
-        page.addView(controls, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        TextView statusTitle = new TextView(this);
-        statusTitle.setText("Status");
-        statusTitle.setTextSize(18);
-        statusTitle.setPadding(pad, dp(4), pad, 0);
-        page.addView(statusTitle);
-
-        status = new TextView(this);
-        status.setTypeface(Typeface.MONOSPACE);
-        status.setTextIsSelectable(true);
-        status.setPadding(pad, 0, pad, pad);
-        statusScroll = new ScrollView(this);
-        statusScroll.addView(status);
-        page.addView(statusScroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        setContentView(page);
-        checkHeadset();
-        if (RootPassword.isSet(userDir())) {
-            say("root password: set (only its hash is stored)");
-        } else {
-            say("root password: none yet, generating one");
-            setPassword("");
-        }
-        say("Wi-Fi for Linux: " + (WifiCredential.isSet(userDir()) ? "saved" : "none"));
-        say("optics: " + (new File(userDir(), "optics.json").isFile() ? "your file" : "the image's default"));
-        saySsh();
-        say("streaming pairing key: " + (pairingKeySet() ? "kept (a PC you paired knows this headset)"
-                : "none yet (made at the first launch)"));
-        if (getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(Launcher.PREF_PENDING, false)) {
-            say("a launch was armed before: its clean-up and report run now");
-            background(new Runnable() {
-                @Override
-                public void run() {
-                    AfterReturn.ifPending(MainActivity.this, sayer());
-                }
-            });
-        }
-        File last = AfterReturn.latest(this);
-        say("last report: " + (last == null ? "none" : last.getName() + " (\"Download report\" saves a copy)"));
+        return c;
     }
 
     private Launcher.Say sayer() {
@@ -421,7 +545,7 @@ public class MainActivity extends Activity {
 
     // A button that runs its job off the UI thread, one run at a time.
     private Button button(String label, final Runnable job) {
-        final Button b = new Button(this);
+        final Button b = styled(new Button(this));
         b.setText(label);
         b.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -455,8 +579,7 @@ public class MainActivity extends Activity {
     private void confirmLaunch() {
         AlertDialog d = new AlertDialog.Builder(this)
                 .setTitle("Launch Linux now?")
-                .setMessage("Android stops its tracking and cameras, the display goes dark and Linux starts from RAM. "
-                        + "To return to Android, hold the power key 3-6 s.")
+                .setMessage("The display goes dark and Linux starts from RAM. Hold the power key 3-6 s to return.")
                 .setPositiveButton("Launch", new android.content.DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(android.content.DialogInterface dialog, int which) {
@@ -825,8 +948,7 @@ public class MainActivity extends Activity {
     private void showOnce(final String pw) {
         final AlertDialog d = new AlertDialog.Builder(this)
                 .setTitle("Root password for Linux")
-                .setMessage(pw + "\n\nLog in as root with it over SSH or at the USB console. It is shown only now: "
-                        + "write it down or copy it. You can set another one at any time.")
+                .setMessage(pw + "\n\nShown only now: write it down or copy it.")
                 .setPositiveButton("Done", null)
                 .setNeutralButton("Copy", null)
                 .setCancelable(false)
@@ -990,7 +1112,6 @@ public class MainActivity extends Activity {
         } catch (IOException e) {
             say("release image: not in this APK");
         }
-        say("root: not asked yet (press \"Ask Magisk for root\")");
     }
 
     private String versionName() {
@@ -1004,11 +1125,13 @@ public class MainActivity extends Activity {
     // Root through Magisk: run `su -c id`; Magisk shows its grant prompt the first time and remembers the answer.
     private void askRoot() {
         rootButton.setEnabled(false);
+        rootBig.setEnabled(false);
         say("root: asking su (Magisk shows its prompt the first time)");
         new Thread(new Runnable() {
             @Override
             public void run() {
                 String result;
+                boolean ok = false;
                 try {
                     Process p = Runtime.getRuntime().exec(new String[] {"su", "-c", "id"});
                     p.getOutputStream().close();
@@ -1017,6 +1140,7 @@ public class MainActivity extends Activity {
                     int rc = p.waitFor();
                     if (rc == 0 && out.startsWith("uid=0")) {
                         result = "root: granted (" + out.split(" ")[0] + ")";
+                        ok = true;
                     } else {
                         result = "root: refused or failed (su exit " + rc + "): root through Magisk is required to launch; "
                                 + "allow this app in Magisk and try again";
@@ -1028,10 +1152,15 @@ public class MainActivity extends Activity {
                     result = "root: interrupted";
                 }
                 say(result);
+                final boolean granted = ok;
                 ui.post(new Runnable() {
                     @Override
                     public void run() {
                         rootButton.setEnabled(true);
+                        rootBig.setEnabled(true);
+                        rooted = granted;
+                        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(PREF_ROOT_OK, granted).apply();
+                        showTab(tab);
                     }
                 });
             }
