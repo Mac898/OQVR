@@ -8,9 +8,10 @@
 #              BUILD-INFO.txt, signer-cert.sha256; test-key/ when no KEYSTORE is given
 #   ROOTFS     the release root image (rootfs/build-image.py) to carry as assets/qkx/rootfs.sqfs, stored, 4 KiB aligned
 #   VERSIONS   the pre-approved Android versions list (default: apk/versions.json)
-#   FIRMWARE   the firmware files ROOTFS carries, for the app's scan of the headset's own (`oqvr-firmware 1`, then
-#              `fw NAME SHA256` lines, NAME relative to the image's firmware directory); without it the scan only
-#              lists what it finds
+#   FIRMWARE   the firmware files Linux loads, for the app's scan and copy of the headset's own (`oqvr-firmware 1`,
+#              then `fw NAME SHA256` lines, NAME relative to the firmware directory; firmware_list.py makes one).
+#              Default apk/firmware.txt, the list for the kernel the release ships; FIRMWARE= (empty) builds without
+#              one, and the scan then only lists what it finds
 #   KEYSTORE   a PKCS#12 signing key and KS_PASS a file holding its password. The release key is its owner's and
 #              never enters a repository. Without one, a test key is made once in OUT/test-key and reused (an APK
 #              signed with it must be uninstalled before one signed with another key can be installed)
@@ -40,6 +41,7 @@ OUT=${OUT:-$HERE/out}
 IMAGE=${IMAGE:-docker.io/library/debian@sha256:c0a2ad73611131275b0e9a2e7544cfe3725f4268d4085d8c6f61fdd55aef7917}
 DEBIAN_SNAPSHOT=${DEBIAN_SNAPSHOT-20260824T000000Z}
 USER_SLOT=${USER_SLOT:-32768}
+FIRMWARE=${FIRMWARE-$HERE/firmware.txt}
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 KEYKIND=given
@@ -99,5 +101,6 @@ python3 -I "$HERE/check_apk.py" "$OUT/open-quest-vr.apk" --package org.openquest
 	--expect assets/oqvr/bin/wifinets.sh="$HERE/wifinets.sh" \
 	${FIRMWARE:+--expect assets/oqvr/firmware.txt="$FIRMWARE"} "$@" \
 	--entries "$OUT/entries.json" --manifest "$OUT/handoff-manifest.json"
+python3 -I "$HERE/handoff_fit.py" "$OUT/handoff-manifest.json"
 (cd "$OUT" && sha256sum open-quest-vr.apk > open-quest-vr.apk.sha256 && cat open-quest-vr.apk.sha256)
 ls -l "$OUT/open-quest-vr.apk" | awk '{print "build.sh: " $5 " bytes"}'

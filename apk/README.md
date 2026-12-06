@@ -255,8 +255,9 @@ audio DSP and codec), where Android keeps it (`/vendor/firmware/`, `/vendor/etc/
 the modem partition as Android mounts it), its size and sha256; for each per-unit calibration file under `/persist/`
 (Wi-Fi MAC, cameras, IMU, magnetometer, display, microphone, IPD), whether it is there and its size, never its
 contents. Never read: `/persist/secnvm/`, `/persist/certificates/`, any block device. The app compares the firmware
-with the list of files the APK's image carries (`assets/oqvr/firmware.txt`, made at build time from the image;
-`FIRMWARE=` in `build.sh`) and warns, naming what is affected, when a file differs or is missing; it never stops a
+with the list the APK carries (`assets/oqvr/firmware.txt`: `apk/firmware.txt` by default, the files the release's
+kernel loads; `FIRMWARE=` in `build.sh`, made by `firmware_list.py` from a modules tarball, an image or a directory)
+and warns, naming what is affected, when a file differs or is missing; it never stops a
 launch. The scan runs on the button and in every report.
 
 ## This headset's firmware and calibration for Linux
@@ -348,6 +349,8 @@ the self-check covers what that check cannot see.
   entry with its offset, length, sha256) and `handoff-manifest.json`: the APK's size and sha256, the signer, and the
   root image's and the firmware list's offset, length and sha256, the form the headset's userdata handoff and
   `oqvr-bringup` read.
+- `handoff_fit.py` last checks that the APK's block map fits the loader's 1 MiB handoff metadata region even at one
+  extent per 4 KiB block, with room for the user's files; the build fails when it may not.
 
 ## Signing keys
 
