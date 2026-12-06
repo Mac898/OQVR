@@ -1,10 +1,11 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Runs inside the pinned x86_64 Debian container started by build.sh: the WiVRn client cross-built for aarch64
-# (V4L2 decoder for venus/iris, FFmpeg software fallback), the bundle tree and a reproducible tarball.
+# (V4L2 decoder for venus/iris, FFmpeg software fallback), the wv bundle tree and a reproducible tarball.
 # Mounts: /wivrn (WiVRn git checkout, read-only), /recipe (this directory, read-only), /monado (the Monado bundle,
 # read-only), /dl (the FFmpeg and KTX-Software tarballs, read-only), /out (output).
-# Environment: WIVRN_COMMIT, WIVRN_DESC, IMAGE_REF (recorded only), BUILD_JOBS, DEBIAN_SNAPSHOT.
+# Environment: WIVRN_COMMIT, WIVRN_DESC, WIVRN_PATCHED (1: WIVRN_COMMIT already has the series), IMAGE_REF (recorded
+# only), BUILD_JOBS, DEBIAN_SNAPSHOT.
 set -eu
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C TZ=UTC
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-1700000000}
@@ -12,7 +13,7 @@ export PYTHONHASHSEED=0
 JOBS=${BUILD_JOBS:-$(nproc)}
 R=/recipe
 O=/out
-BUNDLE=wivrn
+BUNDLE=wv
 TRIPLE=aarch64-linux-gnu
 FFMPEG_VER=7.1.2
 FFMPEG_SHA256=089bc60fb59d6aecc5d994ff530fd0dcb3ee39aa55867849a2bbc4e555f9c304
@@ -68,17 +69,27 @@ packages() {
 export_wivrn() {
 	git config --global --add safe.directory /wivrn
 	git -C /wivrn cat-file -e "$WIVRN_COMMIT^{commit}" || { echo "error: $WIVRN_COMMIT not in /wivrn" >&2; exit 1; }
-	stamp="$WIVRN_COMMIT $(cd $R/patches && cat series | xargs cat | sha256sum | cut -d' ' -f1)"
+	if [ "${WIVRN_PATCHED:-0}" = 1 ]; then
+		stamp="$WIVRN_COMMIT patched"
+	else
+		stamp="$WIVRN_COMMIT $(cd $R/patches && cat series | xargs cat | sha256sum | cut -d' ' -f1)"
+	fi
 	if [ ! -f $O/wivrn-src/.stamp ] || [ "$(cat $O/wivrn-src/.stamp)" != "$stamp" ]; then
 		rm -rf $O/wivrn-src $O/build-aarch64
 		mkdir -p $O/wivrn-src
 		git -C /wivrn archive --format=tar "$WIVRN_COMMIT" | tar -x -C $O/wivrn-src
-		for p in $(cat $R/patches/series); do
-			(cd $O/wivrn-src && git apply $R/patches/$p) || { echo "error: $p does not apply" >&2; exit 1; }
-		done
+		if [ "${WIVRN_PATCHED:-0}" != 1 ]; then
+			for p in $(cat $R/patches/series); do
+				(cd $O/wivrn-src && git apply $R/patches/$p) || { echo "error: $p does not apply" >&2; exit 1; }
+			done
+		fi
 		echo "$stamp" > $O/wivrn-src/.stamp
 	fi
-	echo "wivrn: $WIVRN_COMMIT ($WIVRN_DESC) + $(wc -l < $R/patches/series) patches"
+	if [ "${WIVRN_PATCHED:-0}" = 1 ]; then
+		echo "wivrn: $WIVRN_COMMIT ($WIVRN_DESC), the series already applied"
+	else
+		echo "wivrn: $WIVRN_COMMIT ($WIVRN_DESC) + $(wc -l < $R/patches/series) patches"
+	fi
 }
 
 toolchain() {
@@ -158,15 +169,21 @@ wivrn_build() {
 	ls -l $bdir/bin/wivrn
 }
 
+# The decoder benchmark: $1 compiler, $2 FFmpeg prefix, $3 output.
+decbench() {
+	$1 -std=gnu11 -O2 -Wall -Wextra -Werror -ffile-prefix-map=$R=wivrn -I$2/include -o $3 $R/oqvr-wv-decbench.c \
+		-L$2/lib -lavcodec -lswscale -lavutil -lpthread
+}
+
 needed() {
 	$TRIPLE-readelf -d "$1" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'
 }
 
 # Files the bundle takes from the Monado bundle, byte for byte (glibc, libdrm, zlib, Turnip, the Vulkan loader,
-# libstdc++, libgcc_s, Monado, and the two manifests, whose library paths are relative to share/).
+# libstdc++, libgcc_s, Monado, and the driver's camera control program).
 MONADO_FILES="lib/ld-linux-aarch64.so.1 lib/libc.so.6 lib/libm.so.6 lib/libdrm.so.2 lib/libz.so.1
 lib/libvulkan_freedreno.so lib/libvulkan.so.1 lib/libstdc++.so.6 lib/libgcc_s.so.1 lib/libopenxr_monado.so
-share/turnip_icd.json share/openxr_monado.json"
+bin/oqvr-cam-ctl"
 
 bundle() {
 	B=$O/bundle/$BUNDLE
@@ -174,6 +191,8 @@ bundle() {
 	mkdir -p $B/bin $B/lib $B/share/fonts $B/share/wivrn
 	cp $O/build-aarch64/bin/wivrn $B/bin/wivrn-client
 	$TRIPLE-strip --strip-all $B/bin/wivrn-client
+	decbench $TRIPLE-gcc $O/ffmpeg-aarch64 $B/bin/oqvr-wv-decbench
+	$TRIPLE-strip --strip-all $B/bin/oqvr-wv-decbench
 	cp -rL $O/build-aarch64/client/share/wivrn/assets $B/share/wivrn/assets
 	cp -rL $O/build-aarch64/client/share/locale $B/share/locale
 	cp "$(readlink -f $O/fetch/build-aarch64/openxr_loader-build/src/loader/libopenxr_loader.so.1)" \
@@ -184,22 +203,22 @@ bundle() {
 		$TRIPLE-strip --strip-unneeded $B/lib/$f
 	done
 
-	# amixer (alsa-utils) for wivrn-run's mixer setup, and alsa-lib's configuration: the headset's root filesystem has
-	# neither. wivrn-run points ALSA_CONFIG_DIR at share/alsa.
+	# amixer (alsa-utils, as Debian ships it) for oqvr-wv-run's and oqvr-vol's mixer setup, and alsa-lib's
+	# configuration: the headset's root filesystem has neither. oqvr-wv-run points ALSA_CONFIG_DIR at share/alsa.
 	rm -rf $O/debs && mkdir -p $O/debs
 	(cd $O/debs && apt-get -qq -o APT::Sandbox::User=root download alsa-utils:arm64)
 	deb=$(ls $O/debs/alsa-utils_*_arm64.deb)
 	dpkg-deb -x $deb $O/debs/x
 	cp $O/debs/x/usr/bin/amixer $B/bin/amixer
-	$TRIPLE-strip --strip-all $B/bin/amixer
 	cp -r /usr/share/alsa $B/share/alsa
 	rm -rf $B/share/alsa/ucm2 $B/share/alsa/topology $B/share/alsa/init
 
-	# The Monado bundle's files, each checked against its SHA256SUMS.
+	# The Monado bundle's files, each checked against its SHA256SUMS (whose paths start with the bundle's name).
+	mb=$(sed -n '1s|^[0-9a-f]*  \([^/]*\)/.*|\1|p' /monado/SHA256SUMS)
 	for f in $MONADO_FILES; do
-		want=$(grep " monado/$f\$" /monado/SHA256SUMS | cut -d' ' -f1)
+		want=$(grep " $mb/$f\$" /monado/SHA256SUMS | cut -d' ' -f1)
 		got=$(sha256sum /monado/$f | cut -d' ' -f1)
-		[ -n "$want" ] && [ "$want" = "$got" ] || { echo "error: monado/$f does not match its SHA256SUMS" >&2; exit 1; }
+		[ -n "$want" ] && [ "$want" = "$got" ] || { echo "error: $mb/$f does not match its SHA256SUMS" >&2; exit 1; }
 		cp /monado/$f $B/$f
 	done
 
@@ -228,8 +247,29 @@ bundle() {
 	# Fonts: the client asks fontconfig for "Noto Sans"; DejaVu Sans is what it gets (any font serves).
 	cp /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf $B/share/fonts/
 	cp $R/fonts.conf $B/share/fonts.conf
-	cp $R/wivrn-run $B/bin/wivrn-run
-	chmod 755 $B/bin/wivrn-run
+	# The bundle runs from /tmp/oqvr/wv (the lobby links it there), so its manifests name absolute paths.
+	cat > $B/share/turnip_icd.json <<'EOF'
+{
+    "file_format_version": "1.0.1",
+    "ICD": {
+        "library_path": "/tmp/oqvr/wv/lib/libvulkan_freedreno.so",
+        "api_version": "1.4.363"
+    }
+}
+EOF
+	cat > $B/share/openxr_monado.json <<'EOF'
+{
+    "file_format_version": "1.0.0",
+    "runtime": {
+        "name": "Monado (in-process)",
+        "library_path": "/tmp/oqvr/wv/lib/libopenxr_monado.so"
+    }
+}
+EOF
+	for f in oqvr-wv-run oqvr-vol; do
+		cp $R/$f $B/bin/$f
+		chmod 755 $B/bin/$f
+	done
 	find $B/share -type f -exec chmod 644 {} +
 	find $B/share -type d -exec chmod 755 {} +
 
@@ -239,11 +279,15 @@ bundle() {
 	echo "libraries: $(ls $B/lib | wc -l)"
 
 	{
-		echo "wivrn bundle: the WiVRn client (native Linux OpenXR app; V4L2 venus/iris decoder, FFmpeg software"
+		echo "wv bundle: the WiVRn client (native Linux OpenXR app; V4L2 venus/iris decoder, FFmpeg software"
 		echo "fallback) with Monado (in-process runtime) through the Khronos OpenXR loader; aarch64 glibc"
 		echo "wivrn_commit $WIVRN_COMMIT ($WIVRN_DESC)"
-		echo "patches:"
-		(cd $R/patches && cat series | xargs sha256sum | sed 's/^/  /')
+		if [ "${WIVRN_PATCHED:-0}" = 1 ]; then
+			echo "patches: in the commit"
+		else
+			echo "patches:"
+			(cd $R/patches && cat series | xargs sha256sum | sed 's/^/  /')
+		fi
 		echo "image $IMAGE_REF"
 		echo "monado bundle SHA256SUMS $(sha256sum /monado/SHA256SUMS | cut -d' ' -f1)"
 		sed -n 's/^monado_commit /monado_commit /p; s/^turnip mesa_commit /turnip mesa_commit /p' /monado/BUILD-INFO.txt
@@ -255,16 +299,17 @@ bundle() {
 			spirv-tools $(libs :arm64) libasound2t64:arm64 libasound2-data fonts-dejavu-core 2>/dev/null | sort
 		echo "files:"
 		(cd $B && find bin lib share -type f -print0 | sort -z | xargs -0 sha256sum | sed 's/^/  /')
+		echo "run: see bin/oqvr-wv-run (from /tmp)"
 	} > $B/BUILD-INFO.txt
-	# Checked from the bundle's parent directory before use: sha256sum -c wivrn/SHA256SUMS.
+	# Checked from the bundle's parent directory before use: sha256sum -c wv/SHA256SUMS.
 	(cd $O/bundle && find $BUNDLE -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum) > $O/SHA256SUMS.tmp
 	mv $O/SHA256SUMS.tmp $B/SHA256SUMS
 	# Sorted names, fixed mtime and owner; xz with CRC32, which BusyBox unxz reads.
 	find $O/bundle -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 	tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
-		-C $O/bundle -cf - $BUNDLE | xz -6 --check=crc32 -T1 > $O/$BUNDLE.tar.xz
+		-C $O/bundle -cf - $BUNDLE | xz -6 --check=crc32 -T1 > $O/oqvr-$BUNDLE.tar.xz
 	cd $O
-	sha256sum $BUNDLE.tar.xz bundle/$BUNDLE/SHA256SUMS bundle/$BUNDLE/bin/wivrn-client
+	sha256sum oqvr-$BUNDLE.tar.xz bundle/$BUNDLE/SHA256SUMS bundle/$BUNDLE/bin/wivrn-client
 }
 
 packages

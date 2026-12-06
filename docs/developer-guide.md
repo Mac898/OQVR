@@ -90,7 +90,7 @@ utilisation clamp (the compositor's is 0-1024, no frequency floor). `OQVR_CORE_P
 6DoF on, the client's workers run on CPUs 4-5 beside SLAM, leaving CPU 6 to the compositor ([initramfs.md](initramfs.md)). The kernel needs
 `CONFIG_UCLAMP_TASK`, which the series enables. The power key's sleep lets CPUs 0-6 idle deeply, never CPU 7.
 
-The WiVRn client's switches are listed in [userspace/wivrn/README.md](../userspace/wivrn/README.md) and `wivrn-run`.
+The WiVRn client's switches are listed in [userspace/wivrn/README.md](../userspace/wivrn/README.md) and `oqvr-wv-run`.
 
 ## Contributing
 

@@ -1,0 +1,1277 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# oqvr-wv-run: start the WiVRn client with the oqvr-wv bundle in /tmp/oqvr/wv and the optics file /tmp/oqvr/cal/optics.json.
+#
+#   oqvr-wv-run lobby [SECONDS]          the client's lobby on the panel (server discovery over mDNS)
+#   oqvr-wv-run connect HOST [SECONDS]   connect to the WiVRn server at HOST (IPv4 address, port 9757) and stream
+#                                     SECONDS 5..86400: the run ends after that long; without it, the run goes on until
+#                                     a SIGTERM, SIGINT or SIGHUP to this script (or to the client) ends it
+#   oqvr-wv-run decoders                 list the V4L2 video nodes (sysfs names); no OpenXR, no display
+#
+# From the caller's environment (optional; each checked against its allowed values):
+#   OQVR_WV_DECODER=auto|v4l2|ffmpeg   auto (default): V4L2 (venus/iris) where it decodes the codec, else software
+#   OQVR_STREAM_FFMPEG_THREADS=1..8               software decoder slice threads per stream (default 4)
+#   OQVR_WV_TCP=0|1                    1: TCP only (wivrn+tcp://), default 0: TCP control + UDP video
+#   OQVR_WV_PIN=NNNNNN                 connect: the pairing PIN the server shows (without a shell: the lobby's keypad, with
+#                                   the controllers on). The headset key is wv-cache/config/wivrn/private_key.pem: the
+#                                   app's pairing key when the bring-up placed it (a server paired once knows it on
+#                                   every boot), else one the client makes in RAM (each boot pairs anew); or start the
+#                                   server with --no-encrypt on a trusted network
+# Stream settings, written to the client's client.json at each start (the client sends them to the server):
+#   OQVR_WV_CODEC=h265|h264            the only codec offered (default h265 in every mode: venus decodes HEVC cleanly at
+#                                   120 fps, while its H.264 shows picture artefacts at the stream's settings; h264 is
+#                                   the opt-out); a server with no codec of its own encodes the offered one when its
+#                                   encoder can, its config's codec wins
+#   OQVR_WV_MBPS=10..800               total video bitrate in Mbit/s; the server splits it over the two eye streams and a
+#                                   5 %-weighted alpha stream (default h265: 130 = about 64 per eye, inside what two
+#                                   venus HEVC sessions decode at 120 fps; h264: 304 = about 150 per eye)
+#   OQVR_WV_BITS=8|10                  bit depth (default 8; the server's "bit-depth" wins)
+#   OQVR_WV_STREAM_SCALE=50..100       stream size in % of the render size per eye (default 100: full resolution)
+#   OQVR_WV_RENDER_SCALE=100..150      server render size in % of the recommended eye size (default 100)
+#   OQVR_WV_HZ=panel|auto|60|72|90|120 the refresh rate written as preferred_refresh_rate (default panel: 120 Hz /
+#                                   OQVR_KMS_DIVISOR, as before; auto: 0 = the server picks the highest offered rate the
+#                                   game reaches; 60/72/90 need the app rates, so they turn OQVR_WV_APP_RATES on)
+# The server list in client.json is kept across starts within a boot (the entries the client itself saved: a server
+# added by hand in the lobby, an auto-connect choice); a missing or unreadable file, or entries not in the client's own
+# form, give an empty list (never a refusal). Beside it:
+#   OQVR_WV_SERVER=HOST[:PORT]         a server the lobby lists as one added by hand (the user's PC address setting),
+#                                   added at each start unless the list already has an entry for HOST: HOST an IPv4
+#                                   address (first octet 1..223, not 127) or a DNS host name (labels of letters, digits
+#                                   and inner hyphens, at most 253 characters, not all digits), PORT 1..65535 (default
+#                                   9757); anything else is refused (exit 1). Unset or empty: nothing added
+#   OQVR_WV_SERVER_AUTOCONNECT=0|1     1: that entry is added with "autoconnect" true (the lobby connects to it by
+#                                   itself; default 0: false). An entry already in the list is left as it is
+# App rates below the panel rate (Monado's app pacer; the panel stays at 120 Hz and re-projects every refresh):
+#   OQVR_WV_APP_RATES=0|1                1: Monado offers 60, 72 and 90 next to 120 (XR_FB_display_refresh_rate) and paces
+#                                   the client at the rate it asks for (default 0: only 120, as before)
+#   OQVR_WV_APP_HZ=off|60|72|90          the rate the client runs at until it asks for one, e.g. the lobby (implies
+#                                   OQVR_WV_APP_RATES=1; default off)
+#   OQVR_WV_APP_PHASE=0|1                1: the client's GPU work is submitted right after the compositor's (default 0)
+#   OQVR_WV_APP_SCALE=50..100            the client's recommended eye size in % (OXR_VIEWPORT_SCALE_PERCENTAGE, steps of 10,
+#                                   default 100): the lobby, the stream's swapchains and the server's render size
+#                                   follow it; the compositor's own images stay full size (unlike OQVR_MO_SCALE)
+# Audio (ALSA in the client, no sound server). Off unless the run line asks; nothing is set or opened when off:
+#   OQVR_WV_AUDIO=off|speaker|headphone  server audio out: off (default); speaker or headphone: the card's mixer is set to
+#                                   that path (speaker: the DAC at OQVR_WV_VOLUME, never above -4 dB: louder
+#                                   distorts the small speaker;
+#                                   headphone: the DAC at OQVR_WV_VOLUME, AK4331 digital 0 dB,
+#                                   HP amp -6 dB as Android sets it with headphones in), then the client offers
+#                                   OQVR_WV_SPK_DEV to the server. bin/oqvr-vol changes the level while it runs.
+#   OQVR_WV_VOLUME=default|-60..0      the cm710x DAC level in dB, a multiple of 3 (default: headphone -12, speaker -30;
+#                                   the speaker refuses anything above its -4 dB ceiling: -6 is its top 3 dB step)
+#   OQVR_WV_MIC=off|on                 the headset microphone (default off: a privacy matter, only the user turns it on):
+#                                   on = the capture route and mic switch are set and the microphone is offered to the
+#                                   server; the client opens it only while the server's microphone source is in use
+#   OQVR_WV_MIC_GAIN=0|6|12|18|24|30   digital microphone gain in dB ('Mic Capture Volume' 47 = 0 dB, 0.375 dB a
+#                                   step: 47 + gain * 8 / 3; 30 = 127, the control's top): default 18 (control 95:
+#                                   speech at -22 to -34 dBFS RMS; at the control's 68, +7.9 dB, it came at -42 to
+#                                   -60 dBFS)
+#   OQVR_WV_SPK_DEV=hw:Quest2,0  OQVR_WV_MIC_DEV=hw:Quest2,1   ALSA devices (hw:CARD,N or plughw:CARD,N)
+#   OQVR_WV_AUDIO_MIXER=1|0            0: leave the mixer as it is (default 1: the settings above, card Quest2 only)
+#   OQVR_AUDIO_PERIOD_MS=5|10|20    ALSA period (default 10 ms; 4 periods per buffer)
+#   OQVR_AUDIO_QUEUE_MS=20|30|50|100  speaker: stream audio queued beyond this is dropped back to 3/5 of it (default 50,
+#                                   upstream's; lower = less latency, more gaps on a jittery link)
+#   The rate is the card's 48 kHz, S16_LE: the server converts its audio to what the client offers.
+# Measurement:
+#   OQVR_WV_VFPS=auto|0|30|60|72|90|120  frame rate told to the V4L2 decoder (auto: the stream's; 0: not set, the
+#                                   driver assumes 30 fps)
+#   OQVR_WV_STATS=0|1|2|5|10|30|60     frame timing report period in seconds (default 10, 0 = off): a window line per
+#                                   period; the full report since the stream start is rewritten to
+#                                   /tmp/oqvr/wv-cache/stats.txt every period and printed at the end
+#   OQVR_WV_CSV=0|1                    1: per eye frame timings to /tmp/oqvr/wv-cache/frames.csv (about 100 bytes a frame)
+# Lobby render cost (each 'default' = upstream WiVRn's lobby; env OQVR_LOBBY_* of the client):
+#   OQVR_LOBBY_ENV=1|0              0: no environment model (the ground plane), only the sky colour
+#   OQVR_LOBBY_LAYERS=2|1           1: rays and controllers in the environment's projection layer (one full-size
+#                                   projection layer instead of two)
+#   OQVR_LOBBY_SCALE=50..100        lobby projection size in % of the recommended eye size (default 100)
+#   OQVR_LOBBY_GUI_SCALE=50..100    GUI swapchain size in % of 3000x1500 (default 100); same layout, lower density
+#   OQVR_LOBBY_GUI_CACHE=0|1        1: the GUI is drawn only when it changed
+#   OQVR_LOBBY_STATS=0|1|2|5|10     period of the client's "lobby-stats:" line in seconds (default 0 = off): frames,
+#                                   the lobby's own GPU times (scene, GUI), layers per frame, swapchain sizes
+#   OQVR_OPTICS_IPD, OQVR_KMS_DIVISOR, OQVR_PANEL_ROT, OQVR_PANEL_MIRROR, OQVR_PANEL_EYE_SWAP, OQVR_PANEL_Y, OQVR_OPTICS_DECENTER, OQVR_OPTICS_LENS, OQVR_OPTICS_LENS_DX_MM,
+#   OQVR_HMD_EYE_DT_MS, OQVR_MO_SCALE, OQVR_HMD_PRED   Monado's quest2 driver and q2kms target (the driver's defaults;
+#                                   OQVR_OPTICS_LENS_DX_MM -2)
+#   OQVR_MO_CONSOLE=quiet|keep           kernel messages on the console during the run (default quiet:
+#                                   console level 4 for the run, the level before put back at exit)
+#   OQVR_CTRL_GRIP=fit|same           the controllers' grip pose (default fit)
+#   OQVR_CTRL_HAPTICS=0|1             with OQVR_CTRL_ENABLE=1: the streamed app's vibrations (server -> client -> the runtime's
+#                                   haptic output) reach the controllers (default 0: nothing is
+#                                   written to the controllers; 1 is a device write). Amplitude and duration as the
+#                                   app asks, at least 100 ms between writes to a hand, within the kernel's drive
+#                                   cap; what the stream left on stops when the stream ends and when the client exits.
+#                                   The client's own hover pulse in its menus is always off here.
+#   OQVR_HAPTIC_MAX=0.25|0.5|1      the highest amplitude passed on from the streamed app (default 1: as it asks)
+#   OQVR_HAPTIC_HANDS=left|right|both  the hands that get the streamed app's vibrations (default both)
+# Head tracking:
+#   OQVR_WV_SLAM=0|1                   1: head pose 6DoF from SLAM (default 0: 3DoF from the IMU, as
+#                                   before): the oqvr-slam add-on in /tmp/oqvr/slam (Basalt; its libraries first; the
+#                                   runtime is this bundle's own SLAM-enabled build),
+#                                   the cameras set up by /tmp/oqvr/oqvr-cam (--setup-only; oqvr-cam 8 or later) and started and
+#                                   stopped by the driver through bin/oqvr-cam-ctl (oqvr-cam --mcu: init, the SET_DATA 0xa3
+#                                   frame rate 33333 us, start; stop at the end), the driver's exposure (SET_DATA 0xa1
+#                                   frame configs, exposure 38..12000 us and gain 16..248 only), the tracking
+#                                   calibration in /tmp/oqvr/tcal; 3DoF until SLAM has a pose. Basalt's per-pose CSV
+#                                   files (trajectory, timing, feature counts) go to /tmp/oqvr/slam-run/csv. Refused
+#                                   (exit 2, nothing started) when the add-on, oqvr-cam or the calibration is missing.
+#   OQVR_MO_CAMS=lower|all  OQVR_SLAM_THREADS=1|2|3|4  OQVR_CAM_SOF=auto|off  OQVR_MO_CAM_RATE_AT=init|start  OQVR_CAM_AE=auto|fixed|off
+#   OQVR_CAM_AE_EXP_MAX_US=4000|8000|12000  OQVR_CAM_AE_TARGET=48|64|80   with OQVR_WV_SLAM=1 (defaults:
+#                                   2 SLAM threads on the big cores (the core plan: 4-5)). OQVR_MO_CAMS says what streams: lower
+#                                   (default) = only SLAM's cameras below, all = all four (the controllers' LED tracker needs them)
+#   OQVR_SLAM_SET=lower|left|all       with OQVR_WV_SLAM=1: the cameras head SLAM uses (MCU camera ids; calibration ids in
+#                                   brackets; Basalt matches from slot 0 into the others, so the best-overlapping pair
+#                                   comes first). lower (default): MCU 1,0 [1,2], the lower left and lower right cameras,
+#                                   axes about 20 degrees apart, mask 0x3; left: MCU 1,2 [1,0], the lower left and upper
+#                                   left cameras, about 83 degrees apart, mask 0x6 (the earlier default); all: SLAM on all
+#                                   four, MCU 1,0,2,3 [1,2,0,3], the lower pair first (all four stream, whatever
+#                                   OQVR_MO_CAMS says). With OQVR_MO_CAMS=all and lower or left, SLAM's pair takes slots 0,1
+#                                   and the other two follow for the LED tracker (OQVR_SLAM_SLOTS=2)
+#   With OQVR_WV_SLAM=1 the run prints a CPU line every 10 s (read only, /proc/PID/task/*: the client's CPU time per
+#                                   set of allowed CPUs), at most 720 lines
+# Controllers (OQVR_CTRL_ENABLE=0|1, the Touch controllers with a 3DoF pose: the driver's default 0, as before; with
+# them on and calibration blobs in /tmp/oqvr/ctrlcal, OQVR_CTRL_CAL_DIR names that directory, in 3DoF too):
+#   OQVR_CTRL_6DOF=0|1                1: the controllers' LED constellation tracker (default 0):
+#                                   the LED-exposure camera sets go to it, the others to SLAM and the exposure loop, and
+#                                   a controller reports a tracked position while the tracker holds a pose (else 3DoF).
+#                                   Needs OQVR_WV_SLAM=1 and OQVR_CTRL_ENABLE=1 (the cameras run only with SLAM; refused otherwise,
+#                                   exit 1) and the controllers' calibration blobs in /tmp/oqvr/ctrlcal. None there: the
+#                                   initramfs's `oqvr-ctrlcal read` reads them first (oqvr-ctrllink's read-only
+#                                   calibration read, at most 30 s, at most once per boot unless no controller was
+#                                   awake; MCU commands); still none: the run goes on with OQVR_CTRL_6DOF=0 and
+#                                   OQVR_MO_CTRL_6DOF_LED=0 (the controllers 3DoF, no LED schedule) and says so. The
+#                                   tracker's threads run on CPUs 0-3 at normal priority (the driver's own placement);
+#                                   no device write of its own
+#   OQVR_MO_CTRL_6DOF_LED=0|1            1: the LED schedule from the driver (default 0; needs
+#                                   OQVR_CTRL_6DOF=1, refused otherwise): the cameras at 60 Hz (oqvr-cam's 0xa3 16666 us),
+#                                   the exposure loop's 0xa1 on the tracking slots only (tags 1 and 3, OQVR_CAM_AE_SLOTS=slam)
+#                                   and, once both controllers report and the cameras have run a second, the LED
+#                                   schedule sent once (SET_DATA 0xef, 0x64 and each controller's register 0x28;
+#                                   OQVR_CTRL_LED_SCHEDULE=1). Device writes. Without it the caller's own
+#                                   OQVR_CTRL_LED_SCHEDULE and OQVR_CAM_AE_SLOTS never reach the runtime
+#   OQVR_CTRL_6DOF_GRIP=cal|flip  OQVR_CTRL_6DOF_CHECK=1|0  OQVR_CTRL_6DOF_FUSION=1|0  OQVR_CTRL_6DOF_GRAVITY=0|1
+#   OQVR_CTRL_6DOF_GRAVITY_TOL=10|15|20|25|30  OQVR_CTRL_6DOF_SEED=off|prior|pose  OQVR_CTRL_6DOF_SEED_MS=33|66|100|200
+#   OQVR_CTRL_6DOF_SEED_GRAVITY_TOL=0|10|15|20|30|45  OQVR_CTRL_6DOF_VIS_DEG=80|85|90  OQVR_CTRL_IMU_CLOCK=mcu|host
+#                                   with OQVR_CTRL_6DOF=1: the tracker's options (the driver's values and
+#                                   defaults); no device write
+# CPU placement (the core plan; every CPU list: items N or N-M with N <= M, CPUs 0..7, separated by commas, nothing
+# else; any list is allowed, cpu7 included; a malformed one is refused, exit 1, nothing started):
+#   OQVR_CORE_PLAN=spread|prime|legacy  spread (default): compositor cpu 6, IMU reader cpu 3, watchdog 0-6, render
+#                                   thread and the rest of the client 0-6, SLAM 4-5, LED tracker 0-6, workers 0-3 (4-5 with
+#                                   OQVR_CTRL_6DOF=1), the compositor's clamp 0-1024: cpu7, the prime core, left free
+#                                   for other programs. prime: as spread with the compositor and the render thread on
+#                                   cpu7. legacy: the earlier layout (compositor cpu7, watchdog 0-7, the client not
+#                                   restricted, no utilisation clamps, SLAM and the 6DoF workers 4-6).
+#                                   Each switch below wins over the plan.
+#   OQVR_COMP_CPUS  OQVR_IMU_CPUS  OQVR_WDOG_CPUS   the runtime's real-time roles' CPUs (util/u_rt_sched.h): the
+#                                   compositor (SCHED_FIFO 41), the IMU reader (42), the display watchdog (43); the
+#                                   priorities are fixed
+#   OQVR_RENDER_CPUS                   the render thread's CPUs (the client's thread that begins the session and runs
+#                                   the frame loop; placed at the session's begin; threads it starts later inherit them
+#                                   unless they place themselves). Unset: inherited from the client (OQVR_WV_PROC_CPUS)
+#   OQVR_COMP_UCLAMP  OQVR_IMU_UCLAMP  OQVR_WDOG_UCLAMP   MIN-MAX utilisation clamp per real-time role (0..1024,
+#                                   MIN <= MAX; defaults 0-1024 (640-1024 in legacy), 0-1024, 0-1024; a kernel without
+#                                   CONFIG_UCLAMP_TASK
+#                                   refuses them softly)
+#   OQVR_SCHED_RT=1|0  OQVR_SCHED_UCLAMP=1|0   the real-time roles on (default) or normal scheduling on the plan's
+#                                   "all CPUs" (their CPU and clamp switches then unused); the clamps on or off
+#                                   (unset: the plan's, off in legacy; 0 wins over the roles' own clamps)
+#   OQVR_SLAM_CPUS=LIST|all            SLAM's threads (the driver's; default 4-5, 4-6 in legacy)
+#   OQVR_CTRL_6DOF_CPUS=LIST           the controllers' LED tracker's threads (the driver's; default 0-6)
+#   OQVR_WV_CPUS=LIST|off              the CPUs the client's worker threads may use (OQVR_STREAM_WORKER_CPUS): network
+#                                   receive, head tracking, the V4L2 decoder workers, audio, discovery, and threads
+#                                   they start. Default 0-3 (the little cores; the receive thread needs about a tenth
+#                                   of one), 4-5 with OQVR_CTRL_6DOF=1 (4-6 in legacy; beside SLAM; the LED tracker
+#                                   keeps the others).
+#                                   off: no restriction of their own
+#   OQVR_WV_PROC_CPUS=LIST|off         the CPUs of every thread of the client (taskset at the start; threads inherit it):
+#                                   default 0-6 (off in legacy), so nothing of the client that does not place itself
+#                                   runs on cpu7. The roles above place themselves either way.
+# The start prints the effective plan per role on one "core plan" line.
+# Supervision (the lobby's crash rule; each a path under /tmp/oqvr/ without "..", else refused):
+#   OQVR_WV_STARTED_FILE=path          created just before the client starts (a refusal above never creates it)
+#   OQVR_KMS_FIRST_FRAME_FILE=path     passed on: the runtime creates it at the end of its first presented frame
+# CPU idle while awake (OQVR_IDLE_AWAKE=1|0, default 1; OQVR_IDLE_SHALLOW_CPUS=LIST):
+#                                   for the run, CPUs 0-6 may use their deep idle state (state1, per-CPU power
+#                                   collapse; it starts disabled at boot), except the "keep shallow" CPUs, which stay
+#                                   at WFI: by default the IMU reader's and the compositor's CPUs of the plan above (all
+#                                   of them with OQVR_SCHED_RT=0), so a 1 kHz read or a vblank wake-up never waits for a
+#                                   power-collapse exit. Writes 0 or 1 to cpu0..6's cpuidle/state1/disable, only where
+#                                   state1 is a cpu-sleep state, each read back; cpu7 is never written (it is kept
+#                                   it out of low-power modes). A write that does not read back puts every CPU back to
+#                                   the boot setting (state1 off) and the run goes on. At the end of the run the boot
+#                                   setting is put back on cpu0..6 (read back), unless the power key's sleep has taken
+#                                   over (its mark /tmp/oqvr/sleep/asleep: the sleep sets its own and its wake the boot
+#                                   setting). 0: nothing written
+# Compositor (the runtime inside the client):
+#   OQVR_WV_HUB=fast|plain             fast (lobby's default): the defaults of OQVR_MO_LAYER_PATH=mesh OQVR_MO_NO_CLEAR=1
+#                                   OQVR_COMP_QUAD_MIPS=1 OQVR_COMP_LAYER_MASK=1 OQVR_LOBBY_GUI_CACHE=1 OQVR_MO_PACE_FIT=1 OQVR_MO_PASS_PER_VIEW=1
+#                                   OQVR_MO_FENCE_IDLE=1 (the set that ran the lobby at 120 presents/s on the table; a
+#                                   value given for one of them wins); plain (connect's default): the defaults below
+#   OQVR_MO_LAYER_PATH=squash|mesh       more than one layer (the lobby: 2 or 3): squash (default) = Monado's layer squasher
+#                                   (every layer into a scratch image per eye, then distortion); mesh = one distortion
+#                                   mesh draw per layer straight into the target, blended (OQVR_COMP_LAYER_MESH=1);
+#                                   one layer (the stream) takes the fast path either way
+#   OQVR_MO_NO_CLEAR=0|1                 1: the compositor's render pass does not clear the target first (OQVR_KMS_NO_CLEAR=1;
+#                                   the distortion mesh writes every pixel anyway; default 0)
+#   OQVR_COMP_QUAD_MIPS=0|1                1: on the mesh path a quad is sampled from a mip-mapped copy made once per release of
+#                                   its image (OQVR_COMP_QUAD_MIPS=1; default 0); goes with OQVR_LOBBY_GUI_CACHE=1,
+#                                   or the lobby's GUI is released, and copied, every frame
+#   OQVR_COMP_LAYER_MASK=0|1               1: on the mesh path projection layers above the first are drawn only near their
+#                                   non-empty 32x32 tiles (OQVR_COMP_LAYER_MASK=1; same picture; default 0)
+#   OQVR_COMP_LAYER_SKIP=0|1               1: layers hidden under a later opaque projection layer, or with a zero colour scale
+#                                   and bias, are dropped before a path is chosen (OQVR_COMP_LAYER_SKIP=1; default 0)
+#   OQVR_MO_PACE_FIT=0|1                 1: each compositor frame aims at the first vblank its measured time can make and
+#                                   wakes up that time plus a margin before it (OQVR_KMS_PACE_FIT=1); 0 (default): the plan
+#                                   is at most one refresh long, so a slower frame is planned late
+#   OQVR_COMP_LAYER_TIMES=0|1              1: a GPU timestamp after each layer on the mesh path; a "oqvr-kms: layers:" line a second
+#                                   with each layer's time (OQVR_COMP_LAYER_TIMES=1; adds a little time; default 0)
+#   OQVR_MO_PASS_PER_VIEW=0|1            1: the mesh path draws each eye in its own render pass, so three layers stay out of
+#                                   tiled rendering and the per-layer times are real (OQVR_COMP_PASS_PER_VIEW=1;
+#                                   the same pixels; default 0)
+#   OQVR_MO_FENCE_IDLE=0|1               1: after the flip the renderer trusts the present's fence instead of waiting for an
+#                                   idle queue, which runs after the client's GPU job in flight (OQVR_KMS_FENCE_IDLE=1;
+#                                   default 0)
+#   OQVR_MO_PANEL_MARKS=0|1|2            1: dashed lines where the display stream is split (panel columns 480 yellow, 960
+#                                   magenta, 1440 cyan: horizontal lines in the view) drawn into every frame
+#                                   (OQVR_KMS_PANEL_MARKS=1; default 0); 2: as 1 plus white 1-px lines written straight
+#                                   into the panel without the distortion or the colour correction
+#   OQVR_MO_UBWC=0|1                     1 (default): the compositor renders straight into UBWC-compressed display buffers the
+#                                   display scans out (OQVR_KMS_UBWC=1): no GPU copy into a linear
+#                                   buffer; whatever does not fit falls back to the linear buffers and the copy (one
+#                                   "oqvr-kms: ubwc: not taken: ..." line). 0: the linear buffers and the copy. Default 0
+#                                   with OQVR_MO_PANEL_MARKS (drawn by the CPU)
+#   OQVR_PROX_MODE=off|on                  the proximity consumer (default off: the driver's default; a
+#                                   worn step says on: off the face the session is hidden and the panel black;
+#                                   needs /tmp/oqvr/cal/prox_cal.txt, else it stays off: start line prox=on(no-calibration))
+#   OQVR_OPTICS_CHROMA=inverse|file|off|split  the sense of the lens model's per-channel magnification
+#                                   (default inverse; file: the factors as written, the old default; split: the
+#                                   left eye file, the right eye inverse)
+#   OQVR_MO_DISPLAY_OFFSET_MS=off|4|6|8|10|12  from the flip's vblank to the backlight flash the head pose is predicted
+#                                   for (default off: 3/4 of the active scan, 6.2 ms)
+#   OQVR_STREAM_KEYFRAME_REQUEST=1|0           1 (default): the V4L2 decoder asks the server for a keyframe when a frame does not
+#                                   reach it or fails to decode (the server sends none by itself, so the damage would
+#                                   stay until the next one); at most one open request until a keyframe arrives or
+#                                   500 ms pass; counted as lost= and kf_req= in the stats lines. 0: never ask
+#                                   (OQVR_STREAM_KEYFRAME_REQUEST=0, the behaviour before).
+#   OQVR_STREAM_REORDER_MS=0|20|40|60|80|100|150  how long the client waits for the late shards of a frame once shards of a
+#                                   later frame arrive, before it gives the frame up (default 80; the 200/300 Mbit/s
+#                                   streams had shards up to about 56 ms late, none lost). 0: upstream's rule (give up
+#                                   once the next frame is complete). Counted as late= in the stats lines.
+#   OQVR_STREAM_HOLD_MS=0|250|500|750      after a lost frame or a decode error, keep the last good picture until a keyframe,
+#                                   for at most this long (default 500); 0: show what the decoder returns (damaged
+#                                   pictures until the keyframe, the behaviour before). Counted as held=.
+#   OQVR_STREAM_DECODE_BOUND_MS=0|50|100|150|200  the longest a frame waits in the client for room in a decoder that is slower
+#                                   than the stream; past it the waiting frames are skipped to the newest keyframe
+#                                   among them, or given up with a keyframe request (the last good picture stays
+#                                   meanwhile). Default 0: off (frames wait; the delay grows while the decoder is
+#                                   too slow). Counted as skipped= in the stats lines.
+#   OQVR_STREAM_DECODE_DEPTH=8|4|3|2          frames that may be inside the V4L2 decoder at once per eye (default 8 = all its
+#                                   input buffers); fewer bound the time a frame queues in a decoder that is too slow
+#   OQVR_STREAM_DECODE_CEILING=0|1            1: when the decoder is overloaded (decode median over two frame periods, or frames
+#                                   skipped), ask the server for 85 % of the coded rate it managed; 10 % more after
+#                                   20 s without overload, up to OQVR_WV_MBPS. Each change costs a keyframe. Shown as
+#                                   ceiling_mbps= (0: none). Default 0: off
+#   OQVR_STREAM_IMAGE_SLOTS=5|2|3|4|6|7|8   decoded frames kept per eye until their display time (default 5: frames
+#                                   may wait up to 5 frame periods for it; 3 = the behaviour before). A frame that
+#                                   waits longer is replaced unseen: counted as unshown_early= in the stats lines.
+#                                   Each slot holds one of the decoder's output pictures (no extra memory)
+#   OQVR_WV_AUDIO_TONE=off|440|1000    audio test: the client plays a sine of this frequency on every channel instead of
+#                                   the stream's sound (network and server out of the path); default off
+#   OQVR_WV_AUDIO_CHECK=off|440|1000   audio check: the PC plays a sine of this frequency; every period written to the
+#                                   card is checked for discontinuities per channel (chk_left, chk_right, chk_client in
+#                                   the audio stats, a log line with the time of each); no sound is kept; default off
+#   OQVR_WV_AUDIO_JIT=0|1              1: the speaker period is made only when the card has room, the client waits for
+#                                   stream data while the card still holds more than 5 ms instead of padding with
+#                                   silence, unavoidable gaps and drops are faded over 1 ms, playback starts after 30 ms
+#                                   queued (OQVR_AUDIO_JIT=1, OQVR_AUDIO_PREFILL_MS=30); default 0. With 1 the card
+#                                   is kept at least OQVR_WV_AUDIO_FLOOR_MS full (estimated between the DMA's period
+#                                   steps) before silence pads a period; after an underrun the floor rises a period
+#                                   (to 30 ms), playback restarts once the floor and a period are queued, and the
+#                                   floor comes back down after a minute without one
+#   OQVR_WV_AUDIO_FLOOR_MS=10|15|20|25|30  that floor (OQVR_AUDIO_FLOOR_MS; default 15; only with OQVR_WV_AUDIO_JIT=1)
+#   OQVR_WV_AUDIO_EDGE_MS=0|5|10|20|40  with OQVR_WV_AUDIO_JIT=1: a restart after a pause starts at the live edge: the card
+#                                   is started on silence, the stream waits until the card moves and this long after
+#                                   the first packet, the oldest queued sound is dropped so that card and queue hold the
+#                                   edge level, and it fades in over 5 ms; the card runs on silence through gaps shorter
+#                                   than OQVR_WV_AUDIO_IDLE_MS; a latency held more than a period above the edge level for
+#                                   1 s is cut back; drops while playing crossfade over 5 ms (OQVR_AUDIO_EDGE_MS;
+#                                   default 10 with OQVR_WV_AUDIO_JIT=1, 0 = off)
+#   OQVR_WV_AUDIO_EDGE_KEEP_MS=0|30|35|40|45|50  the edge level: what card and queue hold at the live-edge restart
+#                                   (OQVR_AUDIO_EDGE_KEEP_MS; default 0 = the start level and a period: 40 ms with the
+#                                   30 ms prefill at floor 15 or 20; never below the start level); only with the edge on
+#   OQVR_WV_AUDIO_IDLE_MS=0|200|1000|5000|10000|30000  with the edge on: the card is stopped after this long without
+#                                   stream data (OQVR_AUDIO_IDLE_MS; default 0 = the client's: 5000 with the edge)
+#   OQVR_STREAM_REPEAT=submit|render|discard  a frame with no new stream picture: submit the last stream layer again
+#                                   (default), render it again, or discard the frame (upstream's way; Monado then
+#                                   drops what it shows: a black frame) (OQVR_STREAM_REPEAT)
+#
+# Ending a run: the client never ends a session by itself. A SIGTERM, SIGINT or SIGHUP to this script goes on to the
+# client as SIGTERM; the client ends its session (the runtime puts the console back, stops the cameras, releases
+# the IMU and closes audio) and exits 0, with at most 10 s for that clean end (then it exits at once: this script exits
+# 3, never 124). With SECONDS
+# this script sends that SIGTERM itself after SECONDS. Without SECONDS there is no time limit. In every case the display target's liveness watchdog puts the console back and ends the process
+# when the compositor stalls (a present over 3 s, or none for 5 s while a session runs, 15 s before the first frame):
+# exit 71 when the session had presented a frame, 72 when it stalled before its first frame (the lobby starts a new
+# session after either; a restarted one that stalls before its first frame is a fault).
+# Head orientation from the IMU (3DoF; 6DoF with OQVR_WV_SLAM=1). Writes only under
+# /tmp/oqvr/wv-cache (RAM), the CPUs' idle setting (OQVR_IDLE_AWAKE, above), the sound card's mixer controls when
+# OQVR_WV_AUDIO or OQVR_WV_MIC asks for it, with
+# OQVR_WV_SLAM=1 the camera setup (oqvr-cam) and Basalt's files in /tmp/oqvr/slam-run (RAM), and with OQVR_MO_CTRL_6DOF_LED=1 the
+# driver's LED schedule (above).
+B=/tmp/oqvr/wv
+C=/tmp/oqvr/wv-cache
+CAL=/tmp/oqvr/cal/optics.json
+S=/tmp/oqvr/slam
+TCAL=/tmp/oqvr/tcal
+CCAL=/tmp/oqvr/ctrlcal
+Q2CAM=/tmp/oqvr/oqvr-cam
+mode=${1:-}
+
+fail() { echo "oqvr-wv-run: $2"; echo "exit: $1 ($3)"; exit "$1"; }
+allow() { # name value words...
+	n=$1; v=$2; shift 2
+	for w in "$@"; do [ "$v" = "$w" ] && return 0; done
+	fail 1 "$n must be one of: $*" usage
+}
+# cpulist NAME VALUE [WORD...]: VALUE is a CPU list within 0-7 (items N or N-M with N <= M, separated by commas,
+# nothing else) or one of the WORDs; anything else is refused (exit 1).
+cpulist() {
+	cn=$1 cv=$2
+	shift 2
+	for w in "$@"; do [ "$cv" = "$w" ] && return 0; done
+	cw="a CPU list within 0-7 (items N or N-M with N <= M, separated by commas, no spaces)${1:+ or one of: $*}"
+	case $cv in '' | *[!0-7,-]* | ,* | *, | *,,*) fail 1 "$cn must be $cw" usage ;; esac
+	co=$IFS
+	IFS=,
+	set -- $cv
+	IFS=$co
+	for ci in "$@"; do
+		case $ci in
+		[0-7]) ;;
+		[0-7]-[0-7]) [ "${ci%-*}" -le "${ci#*-}" ] || fail 1 "$cn must be $cw ('$ci' runs backwards)" usage ;;
+		*) fail 1 "$cn must be $cw" usage ;;
+		esac
+	done
+}
+# cpus_of LIST: the CPUs of a checked list, one per line.
+cpus_of() {
+	co=$IFS
+	IFS=,
+	set -- $1
+	IFS=$co
+	for ci in "$@"; do
+		case $ci in
+		*-*) c=${ci%-*}; while [ "$c" -le "${ci#*-}" ]; do echo "$c"; c=$((c + 1)); done ;;
+		*) echo "$ci" ;;
+		esac
+	done
+}
+# uclamp NAME VALUE: MIN-MAX, two decimal numbers 0..1024 (no sign, no leading zeros) with MIN <= MAX.
+uclamp() {
+	uw="$1 must be MIN-MAX, two numbers 0..1024 with MIN <= MAX (e.g. 640-1024)"
+	case $2 in *-*) ;; *) fail 1 "$uw" usage ;; esac
+	ua=${2%%-*} ub=${2#*-}
+	for u in "$ua" "$ub"; do
+		case $u in 0 | [1-9] | [1-9][0-9] | [1-9][0-9][0-9] | [1-9][0-9][0-9][0-9]) ;; *) fail 1 "$uw" usage ;; esac
+	done
+	[ "$ua" -le 1024 ] && [ "$ub" -le 1024 ] && [ "$ua" -le "$ub" ] || fail 1 "$uw" usage
+}
+seconds() { # empty = no limit (0)
+	case "$1" in '') return 0 ;; *[!0-9]*) fail 1 "SECONDS must be a number" usage ;; esac
+	[ "$1" -ge 5 ] && [ "$1" -le 86400 ] || fail 1 "SECONDS must be 5..86400" usage
+}
+
+uri=
+case "$mode" in
+decoders) secs=0 ;;
+lobby) secs=${2:-}; seconds "$secs"; secs=${secs:-0} ;;
+connect)
+	host=${2:-}; secs=${3:-}
+	echo "$host" | grep -qE '^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$' || fail 1 "HOST must be an IPv4 address" usage
+	seconds "$secs"
+	secs=${secs:-0}
+	scheme=wivrn
+	allow OQVR_WV_TCP "${OQVR_WV_TCP:-0}" 0 1
+	[ "${OQVR_WV_TCP:-0}" = 1 ] && scheme=wivrn+tcp
+	pin=
+	if [ -n "${OQVR_WV_PIN:-}" ]; then
+		echo "$OQVR_WV_PIN" | grep -qE '^[0-9]{6}$' || fail 1 "OQVR_WV_PIN must be 6 digits" usage
+		pin=":$OQVR_WV_PIN@"
+	fi
+	uri="$scheme://$pin$host:9757"
+	;;
+*) fail 1 "usage: oqvr-wv-run lobby [SECONDS] | connect HOST [SECONDS] | decoders" usage ;;
+esac
+# The compositor set (OQVR_WV_HUB): fast (the default in every mode) = the mesh layer path, no clear, quad mips, layer
+# masks, the GUI cache, the fit pacer, the per-view pass and fence idle; each a default only, a value the caller gives
+# wins. plain = every one off, as before (the lobby at about 45 presents/s, every one late); the opt-out.
+hub=${OQVR_WV_HUB:-fast}
+allow OQVR_WV_HUB "$hub" fast plain
+if [ "$hub" = fast ]; then
+	OQVR_MO_LAYER_PATH=${OQVR_MO_LAYER_PATH:-mesh} OQVR_MO_NO_CLEAR=${OQVR_MO_NO_CLEAR:-1} OQVR_COMP_QUAD_MIPS=${OQVR_COMP_QUAD_MIPS:-1}
+	OQVR_COMP_LAYER_MASK=${OQVR_COMP_LAYER_MASK:-1} OQVR_LOBBY_GUI_CACHE=${OQVR_LOBBY_GUI_CACHE:-1} OQVR_MO_PACE_FIT=${OQVR_MO_PACE_FIT:-1}
+	OQVR_MO_PASS_PER_VIEW=${OQVR_MO_PASS_PER_VIEW:-1} OQVR_MO_FENCE_IDLE=${OQVR_MO_FENCE_IDLE:-1}
+fi
+allow OQVR_WV_DECODER "${OQVR_WV_DECODER:-auto}" auto v4l2 ffmpeg
+allow OQVR_STREAM_FFMPEG_THREADS "${OQVR_STREAM_FFMPEG_THREADS:-4}" 1 2 3 4 5 6 7 8
+allow OQVR_OPTICS_IPD "${OQVR_OPTICS_IPD:-auto}" auto min mid max
+allow OQVR_KMS_DIVISOR "${OQVR_KMS_DIVISOR:-1}" 1 2 3 4
+allow OQVR_PANEL_ROT "${OQVR_PANEL_ROT:-left}" left right
+allow OQVR_PANEL_MIRROR "${OQVR_PANEL_MIRROR:-none}" none v u uv
+allow OQVR_PANEL_EYE_SWAP "${OQVR_PANEL_EYE_SWAP:-0}" 0 1
+allow OQVR_PANEL_Y "${OQVR_PANEL_Y:-file}" file down up
+allow OQVR_OPTICS_DECENTER "${OQVR_OPTICS_DECENTER:-1}" 1 0
+allow OQVR_OPTICS_LENS "${OQVR_OPTICS_LENS:-nominal}" nominal ipd offset
+allow OQVR_HMD_EYE_DT_MS "${OQVR_HMD_EYE_DT_MS:-4}" 0 1 2 3 4 5 6 7 8
+allow OQVR_MO_SCALE "${OQVR_MO_SCALE:-100}" 50 60 70 80 90 100
+allow OQVR_OPTICS_LENS_DX_MM "${OQVR_OPTICS_LENS_DX_MM:--2}" -4 -3 -2 -1 0 1 2 3 4
+allow OQVR_MO_CONSOLE "${OQVR_MO_CONSOLE:-quiet}" quiet keep
+allow OQVR_HMD_PRED "${OQVR_HMD_PRED:-full}" full cap half off
+allow OQVR_WV_CODEC "${OQVR_WV_CODEC:-h265}" h265 h264
+if [ -z "${OQVR_WV_MBPS:-}" ]; then
+	if [ "${OQVR_WV_CODEC:-h265}" = h265 ]; then OQVR_WV_MBPS=130; else OQVR_WV_MBPS=304; fi
+fi
+allow OQVR_WV_BITS "${OQVR_WV_BITS:-8}" 8 10
+allow OQVR_WV_VFPS "${OQVR_WV_VFPS:-auto}" auto 0 30 60 72 90 120
+allow OQVR_WV_STATS "${OQVR_WV_STATS:-10}" 0 1 2 5 10 30 60
+allow OQVR_WV_CSV "${OQVR_WV_CSV:-0}" 0 1
+allow OQVR_LOBBY_ENV "${OQVR_LOBBY_ENV:-1}" 0 1
+allow OQVR_LOBBY_LAYERS "${OQVR_LOBBY_LAYERS:-2}" 1 2
+allow OQVR_LOBBY_GUI_CACHE "${OQVR_LOBBY_GUI_CACHE:-0}" 0 1
+allow OQVR_LOBBY_STATS "${OQVR_LOBBY_STATS:-0}" 0 1 2 5 10
+allow OQVR_WV_HZ "${OQVR_WV_HZ:-panel}" panel auto 60 72 90 120
+allow OQVR_WV_APP_RATES "${OQVR_WV_APP_RATES:-0}" 0 1
+allow OQVR_WV_APP_HZ "${OQVR_WV_APP_HZ:-off}" off 60 72 90
+allow OQVR_WV_APP_PHASE "${OQVR_WV_APP_PHASE:-0}" 0 1
+allow OQVR_CTRL_GRIP "${OQVR_CTRL_GRIP:-fit}" fit same
+allow OQVR_CTRL_HAPTICS "${OQVR_CTRL_HAPTICS:-0}" 0 1
+allow OQVR_HAPTIC_MAX "${OQVR_HAPTIC_MAX:-1}" 0.25 0.5 1
+allow OQVR_HAPTIC_HANDS "${OQVR_HAPTIC_HANDS:-both}" left right both
+allow OQVR_WV_APP_SCALE "${OQVR_WV_APP_SCALE:-100}" 50 60 70 80 90 100
+allow OQVR_WV_AUDIO "${OQVR_WV_AUDIO:-off}" off speaker headphone
+allow OQVR_WV_MIC "${OQVR_WV_MIC:-off}" off on
+allow OQVR_WV_AUDIO_MIXER "${OQVR_WV_AUDIO_MIXER:-1}" 1 0
+allow OQVR_AUDIO_PERIOD_MS "${OQVR_AUDIO_PERIOD_MS:-10}" 5 10 20
+allow OQVR_AUDIO_QUEUE_MS "${OQVR_AUDIO_QUEUE_MS:-50}" 20 30 50 100
+allow OQVR_WV_MIC_GAIN "${OQVR_WV_MIC_GAIN:-18}" 0 6 12 18 24 30
+vol=${OQVR_WV_VOLUME:-default}
+if [ "$vol" = default ]; then
+	if [ "${OQVR_WV_AUDIO:-off}" = speaker ]; then vol=-30; else vol=-12; fi
+fi
+case "$vol" in -[0-9]|-[0-9][0-9]|0) ;; *) fail 1 "OQVR_WV_VOLUME must be default or -60..0 (dB, a multiple of 3)" usage ;; esac
+[ "$vol" -ge -60 ] && [ $((vol % 3)) -eq 0 ] || fail 1 "OQVR_WV_VOLUME must be default or -60..0 (dB, a multiple of 3)" usage
+[ "${OQVR_WV_AUDIO:-off}" = speaker ] && [ "$vol" -gt -6 ] && fail 1 "OQVR_WV_VOLUME: the speaker's ceiling is -4 dB (-6 on the 3 dB grid)" usage
+vol_ctl=$((87 + vol * 4 / 3))
+# The speaker DAC never above control 81 (-4.5 dB, the last 0.75 dB step under the -4 dB ceiling).
+[ "${OQVR_WV_AUDIO:-off}" = speaker ] && [ "$vol_ctl" -gt 81 ] && fail 1 "OQVR_WV_VOLUME: the speaker's ceiling is -4 dB" usage
+mic_ctl=$((47 + ${OQVR_WV_MIC_GAIN:-18} * 8 / 3))
+spk_dev=${OQVR_WV_SPK_DEV:-hw:Quest2,0}
+mic_dev=${OQVR_WV_MIC_DEV:-hw:Quest2,1}
+for d in "$spk_dev" "$mic_dev"; do
+	echo "$d" | grep -qE '^(plug)?hw:[A-Za-z0-9_]{1,31},[0-9]{1,2}$' || fail 1 "OQVR_WV_SPK_DEV/OQVR_WV_MIC_DEV must be hw:CARD,N or plughw:CARD,N" usage
+done
+range() { # name value min max
+	case "$2" in ''|*[!0-9]*) fail 1 "$1 must be a number $3..$4" usage ;; esac
+	[ "$2" -ge "$3" ] && [ "$2" -le "$4" ] || fail 1 "$1 must be $3..$4" usage
+}
+range OQVR_WV_MBPS "$OQVR_WV_MBPS" 10 800
+range OQVR_WV_STREAM_SCALE "${OQVR_WV_STREAM_SCALE:-100}" 50 100
+range OQVR_WV_RENDER_SCALE "${OQVR_WV_RENDER_SCALE:-100}" 100 150
+range OQVR_LOBBY_SCALE "${OQVR_LOBBY_SCALE:-100}" 50 100
+range OQVR_LOBBY_GUI_SCALE "${OQVR_LOBBY_GUI_SCALE:-100}" 50 100
+# server_addr VALUE: HOST[:PORT] as OQVR_WV_SERVER takes it (above) -> srv_host, srv_port; 1 if it is not one.
+server_addr() {
+	sa=$1 srv_host= srv_port=9757
+	[ "${#sa}" -le 259 ] || return 1
+	case $sa in *:*) srv_port=${sa##*:} sa=${sa%:*} ;; esac
+	case $srv_port in [1-9] | [1-9][0-9] | [1-9][0-9][0-9] | [1-9][0-9][0-9][0-9] | [1-9][0-9][0-9][0-9][0-9]) ;; *) return 1 ;; esac
+	[ "$srv_port" -le 65535 ] || return 1
+	[ -n "$sa" ] && [ "${#sa}" -le 253 ] || return 1
+	case $sa in *[!A-Za-z0-9.-]*) return 1 ;; esac
+	if printf '%s\n' "$sa" | grep -qxE '[0-9.]+'; then
+		printf '%s\n' "$sa" | grep -qxE '(22[0-3]|2[01][0-9]|1[0-9][0-9]|[1-9][0-9]?)(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}' || return 1
+		case $sa in 127.*) return 1 ;; esac
+	else
+		printf '%s\n' "$sa" | grep -qxE '[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*' || return 1
+	fi
+	srv_host=$sa
+}
+srv_host= srv_port=
+allow OQVR_WV_SERVER_AUTOCONNECT "${OQVR_WV_SERVER_AUTOCONNECT:-0}" 0 1
+srv_auto=false
+[ "${OQVR_WV_SERVER_AUTOCONNECT:-0}" = 1 ] && srv_auto=true
+if [ -n "${OQVR_WV_SERVER:-}" ]; then
+	server_addr "$OQVR_WV_SERVER" || fail 1 "OQVR_WV_SERVER must be HOST or HOST:PORT (HOST an IPv4 address or a host name, PORT 1..65535)" usage
+fi
+allow OQVR_STREAM_KEYFRAME_REQUEST "${OQVR_STREAM_KEYFRAME_REQUEST:-1}" 1 0
+allow OQVR_STREAM_REORDER_MS "${OQVR_STREAM_REORDER_MS:-80}" 0 20 40 60 80 100 150
+allow OQVR_STREAM_HOLD_MS "${OQVR_STREAM_HOLD_MS:-500}" 0 250 500 750
+allow OQVR_STREAM_DECODE_BOUND_MS "${OQVR_STREAM_DECODE_BOUND_MS:-0}" 0 50 100 150 200
+allow OQVR_STREAM_DECODE_DEPTH "${OQVR_STREAM_DECODE_DEPTH:-8}" 8 4 3 2
+allow OQVR_STREAM_DECODE_CEILING "${OQVR_STREAM_DECODE_CEILING:-0}" 0 1
+allow OQVR_STREAM_IMAGE_SLOTS "${OQVR_STREAM_IMAGE_SLOTS:-5}" 5 2 3 4 6 7 8
+allow OQVR_WV_AUDIO_TONE "${OQVR_WV_AUDIO_TONE:-off}" off 440 1000
+allow OQVR_WV_AUDIO_CHECK "${OQVR_WV_AUDIO_CHECK:-off}" off 440 1000
+allow OQVR_MO_LAYER_PATH "${OQVR_MO_LAYER_PATH:-squash}" squash mesh
+allow OQVR_MO_NO_CLEAR "${OQVR_MO_NO_CLEAR:-0}" 0 1
+allow OQVR_COMP_QUAD_MIPS "${OQVR_COMP_QUAD_MIPS:-0}" 0 1
+allow OQVR_COMP_LAYER_MASK "${OQVR_COMP_LAYER_MASK:-0}" 0 1
+allow OQVR_COMP_LAYER_SKIP "${OQVR_COMP_LAYER_SKIP:-0}" 0 1
+allow OQVR_MO_PACE_FIT "${OQVR_MO_PACE_FIT:-0}" 0 1
+allow OQVR_COMP_LAYER_TIMES "${OQVR_COMP_LAYER_TIMES:-0}" 0 1
+allow OQVR_MO_PASS_PER_VIEW "${OQVR_MO_PASS_PER_VIEW:-0}" 0 1
+allow OQVR_MO_FENCE_IDLE "${OQVR_MO_FENCE_IDLE:-0}" 0 1
+allow OQVR_MO_PANEL_MARKS "${OQVR_MO_PANEL_MARKS:-0}" 0 1 2
+allow OQVR_MO_UBWC "${OQVR_MO_UBWC:-1}" 0 1
+allow OQVR_OPTICS_CHROMA "${OQVR_OPTICS_CHROMA:-inverse}" file inverse off split
+allow OQVR_PROX_MODE "${OQVR_PROX_MODE:-off}" off on
+allow OQVR_MO_DISPLAY_OFFSET_MS "${OQVR_MO_DISPLAY_OFFSET_MS:-off}" off 4 6 8 10 12
+allow OQVR_WV_AUDIO_JIT "${OQVR_WV_AUDIO_JIT:-0}" 0 1
+allow OQVR_WV_AUDIO_FLOOR_MS "${OQVR_WV_AUDIO_FLOOR_MS:-15}" 10 15 20 25 30
+allow OQVR_WV_AUDIO_EDGE_MS "${OQVR_WV_AUDIO_EDGE_MS:-0}" 0 5 10 20 40
+allow OQVR_WV_AUDIO_EDGE_KEEP_MS "${OQVR_WV_AUDIO_EDGE_KEEP_MS:-0}" 0 30 35 40 45 50
+allow OQVR_WV_AUDIO_IDLE_MS "${OQVR_WV_AUDIO_IDLE_MS:-0}" 0 200 1000 5000 10000 30000
+allow OQVR_STREAM_REPEAT "${OQVR_STREAM_REPEAT:-submit}" submit render discard
+allow OQVR_WV_SLAM "${OQVR_WV_SLAM:-0}" 0 1
+slam=${OQVR_WV_SLAM:-0}
+[ "$mode" = decoders ] && slam=0
+if [ $slam = 1 ]; then
+	allow OQVR_MO_CAMS "${OQVR_MO_CAMS:-lower}" lower all
+	allow OQVR_SLAM_SET "${OQVR_SLAM_SET:-lower}" lower left all
+	allow OQVR_SLAM_THREADS "${OQVR_SLAM_THREADS:-2}" 1 2 3 4
+	allow OQVR_CAM_SOF "${OQVR_CAM_SOF:-auto}" auto off
+	allow OQVR_MO_CAM_RATE_AT "${OQVR_MO_CAM_RATE_AT:-init}" init start
+	allow OQVR_CAM_AE "${OQVR_CAM_AE:-auto}" auto fixed off
+	allow OQVR_CAM_AE_EXP_MAX_US "${OQVR_CAM_AE_EXP_MAX_US:-8000}" 4000 8000 12000
+	allow OQVR_CAM_AE_TARGET "${OQVR_CAM_AE_TARGET:-48}" 48 64 80
+fi
+# The controllers' 6DoF: the tracker needs the cameras (SLAM) and the controllers; the LED
+# schedule needs the tracker.
+allow OQVR_CTRL_ENABLE "${OQVR_CTRL_ENABLE:-0}" 0 1
+allow OQVR_CTRL_6DOF "${OQVR_CTRL_6DOF:-0}" 0 1
+allow OQVR_MO_CTRL_6DOF_LED "${OQVR_MO_CTRL_6DOF_LED:-0}" 0 1
+ctrl6=${OQVR_CTRL_6DOF:-0}
+led=${OQVR_MO_CTRL_6DOF_LED:-0}
+[ "$mode" = decoders ] && ctrl6=0 led=0
+if [ $ctrl6 = 1 ]; then
+	[ $slam = 1 ] && [ "${OQVR_CTRL_ENABLE:-0}" = 1 ] || fail 1 "OQVR_CTRL_6DOF=1 needs OQVR_WV_SLAM=1 and OQVR_CTRL_ENABLE=1" usage
+	allow OQVR_CTRL_6DOF_GRIP "${OQVR_CTRL_6DOF_GRIP:-cal}" cal flip
+	allow OQVR_CTRL_6DOF_CHECK "${OQVR_CTRL_6DOF_CHECK:-1}" 0 1
+	allow OQVR_CTRL_6DOF_FUSION "${OQVR_CTRL_6DOF_FUSION:-1}" 0 1
+	allow OQVR_CTRL_6DOF_GRAVITY "${OQVR_CTRL_6DOF_GRAVITY:-0}" 0 1
+	allow OQVR_CTRL_6DOF_GRAVITY_TOL "${OQVR_CTRL_6DOF_GRAVITY_TOL:-20}" 10 15 20 25 30
+	allow OQVR_CTRL_6DOF_SEED "${OQVR_CTRL_6DOF_SEED:-off}" off prior pose
+	allow OQVR_CTRL_6DOF_SEED_MS "${OQVR_CTRL_6DOF_SEED_MS:-66}" 33 66 100 200
+	allow OQVR_CTRL_6DOF_SEED_GRAVITY_TOL "${OQVR_CTRL_6DOF_SEED_GRAVITY_TOL:-15}" 0 10 15 20 30 45
+	allow OQVR_CTRL_6DOF_VIS_DEG "${OQVR_CTRL_6DOF_VIS_DEG:-80}" 80 85 90
+	allow OQVR_CTRL_IMU_CLOCK "${OQVR_CTRL_IMU_CLOCK:-mcu}" mcu host
+fi
+if [ $led = 1 ]; then
+	[ $ctrl6 = 1 ] || fail 1 "OQVR_MO_CTRL_6DOF_LED=1 needs OQVR_WV_SLAM=1 OQVR_CTRL_ENABLE=1 OQVR_CTRL_6DOF=1" usage
+fi
+
+# The core plan (header "CPU placement"): every switch checked here; the runtime reads the same switches itself
+# (util/u_rt_sched.h), this script computes the same effective plan for its start line and the idle setting.
+[ -n "${OQVR_COMP_CPU:-}" ] && fail 1 "OQVR_COMP_CPU is replaced by OQVR_COMP_CPUS (a CPU list) or OQVR_CORE_PLAN" usage
+allow OQVR_CORE_PLAN "${OQVR_CORE_PLAN:-spread}" spread prime legacy
+allow OQVR_SCHED_RT "${OQVR_SCHED_RT:-1}" 1 0
+[ -n "${OQVR_SCHED_UCLAMP:-}" ] && allow OQVR_SCHED_UCLAMP "$OQVR_SCHED_UCLAMP" 1 0
+for v in OQVR_COMP_CPUS OQVR_IMU_CPUS OQVR_WDOG_CPUS OQVR_RENDER_CPUS OQVR_CTRL_6DOF_CPUS OQVR_IDLE_SHALLOW_CPUS; do
+	eval "x=\${$v:-}"
+	[ -n "$x" ] && cpulist "$v" "$x"
+done
+[ -n "${OQVR_SLAM_CPUS:-}" ] && cpulist OQVR_SLAM_CPUS "$OQVR_SLAM_CPUS" all
+[ -n "${OQVR_WV_CPUS:-}" ] && cpulist OQVR_WV_CPUS "$OQVR_WV_CPUS" off
+[ -n "${OQVR_WV_PROC_CPUS:-}" ] && cpulist OQVR_WV_PROC_CPUS "$OQVR_WV_PROC_CPUS" off
+for v in OQVR_COMP_UCLAMP OQVR_IMU_UCLAMP OQVR_WDOG_UCLAMP; do
+	eval "x=\${$v:-}"
+	[ -n "$x" ] && uclamp "$v" "$x"
+done
+allow OQVR_IDLE_AWAKE "${OQVR_IDLE_AWAKE:-1}" 1 0
+for v in OQVR_WV_STARTED_FILE OQVR_KMS_FIRST_FRAME_FILE; do
+	eval "x=\${$v:-}"
+	case $x in
+	'') ;;
+	*..*) fail 1 "$v must be a path under /tmp/oqvr/ (no ..)" usage ;;
+	/tmp/oqvr/?*) ;;
+	*) fail 1 "$v must be a path under /tmp/oqvr/ (no ..)" usage ;;
+	esac
+done
+plan=${OQVR_CORE_PLAN:-spread}
+rt=${OQVR_SCHED_RT:-1}
+case $plan in
+spread) d_comp=6 d_render= d_wdog=0-6 d_all=0-6 d_proc=0-6 ;;
+prime) d_comp=7 d_render=7 d_wdog=0-6 d_all=0-6 d_proc=0-6 ;;
+legacy) d_comp=7 d_render= d_wdog=0-7 d_all=0-7 d_proc=off ;;
+esac
+comp_c=${OQVR_COMP_CPUS:-$d_comp} imu_c=${OQVR_IMU_CPUS:-3} wdog_c=${OQVR_WDOG_CPUS:-$d_wdog}
+[ "$rt" = 0 ] && comp_c=$d_all imu_c=$d_all wdog_c=$d_all
+proc_c=${OQVR_WV_PROC_CPUS:-$d_proc}
+render_c=${OQVR_RENDER_CPUS:-$d_render}
+render_p=$render_c
+[ -z "$render_c" ] && render_p="inherited ($( [ "$proc_c" = off ] && echo any || echo "$proc_c"))"
+# spread and prime: SLAM and, with the controllers' 6DoF, the workers on 4-5 (cpu6 left to the compositor), the
+# compositor unclamped from below (0-1024); legacy as before (4-6, 4-7 for SLAM with OQVR_SCHED_RT=0; 640-1024).
+# These are passed to the runtime as the switches below when the caller gave none (the driver's own defaults are
+# legacy's).
+if [ "$plan" = legacy ]; then
+	d_slam=4-6 d_wv6=4-6 d_cuc=640-1024
+	[ "$rt" = 0 ] && d_slam=4-7
+else
+	d_slam=4-5 d_wv6=4-5 d_cuc=0-1024
+fi
+slam_c=${OQVR_SLAM_CPUS:-$d_slam}
+led_c=${OQVR_CTRL_6DOF_CPUS:-0-6}
+wv_cpus=${OQVR_WV_CPUS:-0-3}
+[ -z "${OQVR_WV_CPUS:-}" ] && [ "$ctrl6" = 1 ] && wv_cpus=$d_wv6
+if [ "$plan" != legacy ]; then
+	[ -z "${OQVR_COMP_UCLAMP:-}" ] && export OQVR_COMP_UCLAMP=$d_cuc
+	[ -z "${OQVR_SLAM_CPUS:-}" ] && [ "$slam" = 1 ] && export OQVR_SLAM_CPUS=$slam_c
+fi
+# uc OWN DEFAULT: a role's clamp (OQVR_SCHED_UCLAMP=0 wins, then the role's own, then OQVR_SCHED_UCLAMP=1, then the plan)
+uc() {
+	if [ "$rt" = 0 ]; then echo none
+	elif [ "${OQVR_SCHED_UCLAMP:-}" = 0 ]; then echo off
+	elif [ -n "$1" ]; then echo "$1"
+	elif [ "${OQVR_SCHED_UCLAMP:-}" = 1 ] || [ "$plan" != legacy ]; then echo "$2"
+	else echo off
+	fi
+}
+pol() { [ "$rt" = 1 ] && echo "fifo $1" || echo normal; }
+core_line="core plan $plan: compositor $comp_c $(pol 41) uclamp $(uc "${OQVR_COMP_UCLAMP:-}" $d_cuc);\
+ render thread $render_p; imu reader $imu_c $(pol 42) uclamp $(uc "${OQVR_IMU_UCLAMP:-}" 0-1024);\
+ watchdog $wdog_c $(pol 43) uclamp $(uc "${OQVR_WDOG_UCLAMP:-}" 0-1024);\
+ slam $([ "$slam" = 1 ] && echo "$slam_c" || echo off); led tracker $([ "$ctrl6" = 1 ] && echo "$led_c" || echo off);\
+ client $proc_c; workers $wv_cpus"
+# The CPUs kept shallow while awake: the given list, else the IMU reader's and the compositor's (cpu7 never written).
+shallow_c=${OQVR_IDLE_SHALLOW_CPUS:-}
+if [ -z "$shallow_c" ]; then
+	shallow_c=$( (cpus_of "$imu_c"; cpus_of "$comp_c") | sort -u | tr '\n' ',')
+	shallow_c=${shallow_c%,}
+fi
+shallow=" $(cpus_of "$shallow_c" | tr '\n' ' ')"
+
+if [ "$mode" = decoders ]; then
+	# Read-only: the video nodes' names from sysfs. (At a session start the client itself opens each /dev/video*,
+	# asks VIDIOC_QUERYCAP and VIDIOC_ENUM_FMT, and uses a "qcom-venus" or "iris_driver" decoder node.)
+	for n in /sys/class/video4linux/video*; do
+		[ -e "$n/name" ] && echo "$(basename $n): $(cat $n/name)"
+	done
+	echo "exit: 0 (decoders)"
+	exit 0
+fi
+[ -f "$CAL" ] || fail 2 "refused: no $CAL" refused
+
+# OQVR_WV_SLAM=1: the checks, camera setup and environment of the SLAM path, before anything
+# else is written or started. lp/rt = the client's library path and the OpenXR runtime.
+lp=$B/lib
+rt=$B/share/openxr_monado.json
+slamline=
+if [ $slam = 1 ]; then
+	[ -x $Q2CAM ] || fail 2 "refused: no $Q2CAM" refused
+	$Q2CAM --help 2>/dev/null | grep -q -- '--a3 before' || fail 2 "refused: $Q2CAM has no 0xa3 frame rate (oqvr-cam 8 or later)" refused
+	for f in camera_calibration.json imu_calibration.json; do
+		[ -f $TCAL/$f ] || fail 2 "refused: no $TCAL/$f" refused
+	done
+	[ -f $S/lib/libbasalt.so ] || fail 2 "refused: no oqvr-slam add-on in $S" refused
+	[ -x $B/bin/oqvr-cam-ctl ] || fail 2 "refused: no $B/bin/oqvr-cam-ctl" refused
+	if [ $ctrl6 = 1 ]; then
+		calok=0
+		for f in $CCAL/*.bin; do [ -f "$f" ] && calok=1; done
+		# None yet: the initramfs's oqvr-ctrlcal reads it now (oqvr-ctrllink's read-only calibration read, bounded, at
+		# most once per boot unless no controller was awake). Still none: the run goes on without controller 6DoF.
+		if [ $calok = 0 ] && command -v oqvr-ctrlcal > /dev/null 2>&1; then
+			oqvr-ctrlcal read < /dev/null 2>&1 | sed 's/^/oqvr-wv-run: /'
+			for f in $CCAL/*.bin; do [ -f "$f" ] && calok=1; done
+		fi
+		if [ $calok = 0 ]; then
+			echo "oqvr-wv-run: controller 6DoF refused: no controller calibration in $CCAL (oqvr-ctrlcal read, or oqvr-ctrllink --cal-read --cal-out $CCAL); the controllers stay 3DoF"
+			ctrl6=0 led=0
+			export OQVR_CTRL_6DOF=0
+		fi
+	fi
+	# One runtime: this bundle's (the SLAM-enabled build); the add-on brings Basalt and its libraries.
+	lp=$S/lib:$B/lib
+	export VIT_SYSTEM_LIBRARY_PATH=$S/lib/libbasalt.so OQVR_SLAM_ENABLE=1 OQVR_SLAM_THREADS=${OQVR_SLAM_THREADS:-2}
+	# Basalt's per-pose files (trajectory, timing, feature counts): /tmp/oqvr/slam-run/csv, read after the run
+	rm -rf /tmp/oqvr/slam-run/csv
+	export SLAM_WRITE_CSVS=true SLAM_CSV_PATH=/tmp/oqvr/slam-run/csv
+	# Links and formats by oqvr-cam (Y10, as its captures); the nodes come back in camera-id order.
+	# ids = MCU camera ids per slot (the driver makes the mask of them and maps them to calibration ids), SLAM's
+	# cameras first; qc = the same ids in ascending order for oqvr-cam; slots = OQVR_SLAM_SLOTS (0: SLAM on every slot).
+	# OQVR_SLAM_SET picks SLAM's cameras (the header), OQVR_MO_CAMS=all adds the other two after them for the LED tracker.
+	set_=${OQVR_SLAM_SET:-lower}
+	case $set_.${OQVR_MO_CAMS:-lower} in
+	lower.lower) ids=1,0 qc=0,1 slots=0 ;;
+	left.lower) ids=1,2 qc=1,2 slots=0 ;;
+	lower.all) ids=1,0,2,3 qc=0,1,2,3 slots=2 ;;
+	left.all) ids=1,2,0,3 qc=0,1,2,3 slots=2 ;;
+	*) ids=1,0,2,3 qc=0,1,2,3 slots=0 ;;
+	esac
+	out=$(timeout 30 $Q2CAM --setup-only --cams $qc --fmt Y10 2>&1)
+	rc=$?
+	echo "$out"
+	nodes=$(echo "$out" | sed -n 's/^oqvr-cam nodes=//p')
+	[ $rc = 0 ] && [ -n "$nodes" ] || fail 2 "refused: camera setup failed (oqvr-cam exit $rc)" refused
+	# The nodes come back in camera-id order (qc's): slot i gets the node of camera ids[i].
+	set -- $(echo "$nodes" | tr , ' ')
+	nq=0
+	for c in $(echo "$qc" | tr , ' '); do nq=$((nq + 1)); done
+	[ $# = $nq ] || fail 2 "refused: oqvr-cam gave $# nodes for cameras $qc" refused
+	v=
+	for id in $(echo "$ids" | tr , ' '); do
+		k=1
+		for c in $(echo "$qc" | tr , ' '); do
+			[ "$c" = "$id" ] && break
+			k=$((k + 1))
+		done
+		eval "n=\${$k}"
+		v=$v${v:+,}$n
+	done
+	# The driver streams the nodes in slot order (OQVR_SLAM_CAMS) and runs oqvr-cam-ctl for the MCU's start and stop.
+	export OQVR_SLAM_SLOTS=$slots
+	# OQVR_MO_CTRL_6DOF_LED=1: the cameras at 60 Hz and the exposure loop on the tracking slots.
+	camhz=30 aeslots=all
+	[ $led = 1 ] && camhz=60 aeslots=slam
+	export OQVR_CAM_SOURCE=v4l2:$v OQVR_SLAM_CAMS=$ids OQVR_CAM_HZ=$camhz OQVR_CAM_CTL=$B/bin/oqvr-cam-ctl OQVR_CAM_EMBEDDED=first
+	export OQVR_HMD_CALIB_DIR=$TCAL OQVR_CAM_SOF=${OQVR_CAM_SOF:-auto} OQVR_MO_CAM_RATE_AT=${OQVR_MO_CAM_RATE_AT:-init}
+	# Exposure: the driver's frame configs (fixed start values; the auto loop's range within the kernel's bounds).
+	export OQVR_CAM_AE=${OQVR_CAM_AE:-auto} OQVR_CAM_AE_EXP_US=8000 OQVR_CAM_AE_GAIN=64 OQVR_CAM_AE_EXP_MAX_US=${OQVR_CAM_AE_EXP_MAX_US:-8000} OQVR_CAM_AE_GAIN_MAX=248
+	export OQVR_CAM_AE_TARGET=${OQVR_CAM_AE_TARGET:-48}
+	slamline=" cams=${OQVR_MO_CAMS:-lower} slam_set=$set_ cam=$OQVR_CAM_SOURCE sof=$OQVR_CAM_SOF rate_at=$OQVR_MO_CAM_RATE_AT slam_threads=$OQVR_SLAM_THREADS slam_slots=$OQVR_SLAM_SLOTS ae=$OQVR_CAM_AE ae_exp_max_us=$OQVR_CAM_AE_EXP_MAX_US ae_target=$OQVR_CAM_AE_TARGET ae_slots=$aeslots cam_hz=$camhz ctrl=${OQVR_CTRL_ENABLE:-0} ctrl_6dof=$ctrl6 ctrl_6dof_led=$led"
+	if [ $ctrl6 = 1 ]; then
+		# The tracker and its options with the driver's defaults (the caller's values checked above).
+		export OQVR_CTRL_ENABLE=1 OQVR_CTRL_6DOF=1 OQVR_CTRL_CAL_DIR=$CCAL
+		export OQVR_CTRL_6DOF_GRIP=${OQVR_CTRL_6DOF_GRIP:-cal} OQVR_CTRL_6DOF_CHECK=${OQVR_CTRL_6DOF_CHECK:-1}
+		export OQVR_CTRL_6DOF_FUSION=${OQVR_CTRL_6DOF_FUSION:-1}
+		export OQVR_CTRL_6DOF_GRAVITY=${OQVR_CTRL_6DOF_GRAVITY:-0} OQVR_CTRL_6DOF_GRAVITY_TOL=${OQVR_CTRL_6DOF_GRAVITY_TOL:-20}
+		export OQVR_CTRL_6DOF_SEED=${OQVR_CTRL_6DOF_SEED:-off} OQVR_CTRL_6DOF_SEED_MS=${OQVR_CTRL_6DOF_SEED_MS:-66}
+		export OQVR_CTRL_6DOF_SEED_GRAVITY_TOL=${OQVR_CTRL_6DOF_SEED_GRAVITY_TOL:-15} OQVR_CTRL_6DOF_VIS_DEG=${OQVR_CTRL_6DOF_VIS_DEG:-80}
+		export OQVR_CTRL_IMU_CLOCK=${OQVR_CTRL_IMU_CLOCK:-mcu}
+		slamline="$slamline ctrl_6dof_grip=$OQVR_CTRL_6DOF_GRIP ctrl_6dof_check=$OQVR_CTRL_6DOF_CHECK ctrl_6dof_fusion=$OQVR_CTRL_6DOF_FUSION ctrl_6dof_gravity=$OQVR_CTRL_6DOF_GRAVITY/$OQVR_CTRL_6DOF_GRAVITY_TOL ctrl_6dof_seed=$OQVR_CTRL_6DOF_SEED/$OQVR_CTRL_6DOF_SEED_MS/$OQVR_CTRL_6DOF_SEED_GRAVITY_TOL ctrl_6dof_vis_deg=$OQVR_CTRL_6DOF_VIS_DEG ctrl_imu_clock=$OQVR_CTRL_IMU_CLOCK"
+	fi
+fi
+
+# The controllers' factory calibration for the driver in 3DoF too (their IMU calibration for the orientation), when
+# the controllers are on and the directory has blobs (none: left unset, as before; the 6DoF branch above sets it).
+if [ "${OQVR_CTRL_ENABLE:-0}" = 1 ] && [ -z "${OQVR_CTRL_CAL_DIR:-}" ]; then
+	for f in $CCAL/*.bin; do [ -f "$f" ] && export OQVR_CTRL_CAL_DIR=$CCAL && break; done
+fi
+mkdir -p $C/config/wivrn $C/cache $C/fontconfig
+# client.json: the stream settings above, written anew at each start (the config lives in RAM; the pairing key
+# private_key.pem beside it is left as it is), with the server list of the file the last start left, as the client
+# saved it (a server added by hand in the lobby, its auto-connect choice), and OQVR_WV_SERVER's entry if the list has
+# none for that host. The client writes the list itself, one object per server with these members:
+#   {"autoconnect":B,"manual":B,"pretty_name":S,"hostname":S,"port":N,"tcp_only":B,"cookie":S}
+# servers_json FILE HOST PORT AUTO: line 1 = what was kept, line 2 = the list's members (JSON objects, comma-separated, one
+# line). A list is kept only when it parses as JSON: each object flat (string, true/false/null or number members),
+# with the members the client needs of the types it reads (autoconnect, manual: true/false; pretty_name, hostname,
+# cookie: strings; port: an integer 1..65535; tcp_only, if there: true/false); an object without them is dropped (the
+# client would otherwise refuse the whole file, the stream settings with it). A file that does not parse up to the
+# list's end: no entry kept. Never fails: a missing awk or a broken file gives an empty list.
+servers_json() {
+	awk -v host="$2" -v port="$3" -v auto="$4" '
+	function ws() { while (p <= n && index(" \t\r\n", substr(s, p, 1))) p++ }
+	# a JSON string at p: T = its text with the quotes, V = without them (escapes as written); 0 if not one
+	function str(   c, e, st) {
+		if (substr(s, p, 1) != "\"") return 0
+		st = p
+		p++
+		while (p <= n) {
+			c = substr(s, p, 1)
+			if (c == "\"") { p++; T = substr(s, st, p - st); V = substr(T, 2, length(T) - 2); return 1 }
+			if (c == "\\") {
+				e = substr(s, p + 1, 1)
+				if (e != "" && index("\"\\/bfnrt", e)) { p += 2; continue }
+				if (e == "u" && substr(s, p + 2, 4) ~ /^[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]$/) { p += 6; continue }
+				return 0
+			}
+			if (index(CTL, c)) return 0
+			p++
+		}
+		return 0
+	}
+	# true, false, null or a number at p: T = its text, K = b (true/false), z (null), i (integer), f (other number)
+	function scalar(   w) {
+		w = substr(s, p, 64)
+		if (!match(w, /^(true|false|null|-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][-+]?[0-9]+)?)/)) return 0
+		T = substr(w, 1, RLENGTH)
+		p += RLENGTH
+		if (T == "true" || T == "false") K = "b"
+		else if (T == "null") K = "z"
+		else if (T ~ /^-?[0-9]+$/) K = "i"
+		else K = "f"
+		return 1
+	}
+	# any JSON value at p, skipped (the members other than the list); 0 if it does not end
+	function skip(   c, d) {
+		if (str() || scalar()) return 1
+		c = substr(s, p, 1)
+		if (c != "{" && c != "[") return 0
+		d = 0
+		while (p <= n) {
+			c = substr(s, p, 1)
+			if (c == "\"") { if (!str()) return 0; continue }
+			if (c == "{" || c == "[") d++
+			else if (c == "}" || c == "]") { d--; if (d == 0) { p++; return 1 } }
+			p++
+		}
+		return 0
+	}
+	# one server object at p: O = it, compact; OK = 1 if it has the members the client reads, of their types;
+	# H = its hostname; 0 if it does not parse
+	function obj(   c, k, kt, kind, out, ok, seen) {
+		if (substr(s, p, 1) != "{") return 0
+		p++
+		ws()
+		out = ""
+		ok = 1
+		seen = " "
+		H = ""
+		if (substr(s, p, 1) == "}") { p++; O = "{}"; OK = 0; return 1 }
+		while (1) {
+			if (!str()) return 0
+			k = V
+			kt = T
+			ws()
+			if (substr(s, p, 1) != ":") return 0
+			p++
+			ws()
+			if (str()) kind = "s"
+			else if (scalar()) kind = K
+			else return 0
+			if (k == "autoconnect" || k == "manual" || k == "tcp_only") { if (kind != "b") ok = 0 }
+			else if (k == "pretty_name" || k == "hostname" || k == "cookie") { if (kind != "s") ok = 0 }
+			else if (k == "port") { if (kind != "i" || T + 0 < 1 || T + 0 > 65535) ok = 0 }
+			if (k == "hostname" && kind == "s") H = V
+			seen = seen k " "
+			out = out (out == "" ? "" : ",") kt ":" T
+			ws()
+			c = substr(s, p, 1)
+			p++
+			if (c == "}") break
+			if (c != ",") return 0
+			ws()
+		}
+		if (seen !~ / autoconnect / || seen !~ / manual / || seen !~ / pretty_name / || seen !~ / hostname / ||
+		    seen !~ / port / || seen !~ / cookie /) ok = 0
+		O = "{" out "}"
+		OK = ok
+		return 1
+	}
+	# the list at p: R = the kept objects, NK of them, ND dropped; 0 if it does not parse
+	function arr(   c) {
+		if (substr(s, p, 1) != "[") return 0
+		p++
+		ws()
+		if (substr(s, p, 1) == "]") { p++; return 1 }
+		while (1) {
+			if (!obj()) return 0
+			if (OK) { R = R (R == "" ? "" : ",") O; NK++; HS[tolower(H)] = 1 } else ND++
+			ws()
+			c = substr(s, p, 1)
+			p++
+			if (c == "]") return 1
+			if (c != ",") return 0
+			ws()
+		}
+	}
+	BEGIN { for (i = 1; i < 32; i++) CTL = CTL sprintf("%c", i) }
+	{ s = s $0 "\n" }
+	END {
+		n = length(s)
+		p = 1
+		got = 0
+		R = ""
+		NK = ND = 0
+		ws()
+		if (substr(s, p, 1) == "{") {
+			p++
+			ws()
+			while (p <= n) {
+				if (!str()) break
+				k = V
+				ws()
+				if (substr(s, p, 1) != ":") break
+				p++
+				ws()
+				if (k == "servers") { got = arr(); break }
+				if (!skip()) break
+				ws()
+				if (substr(s, p, 1) != ",") break
+				p++
+				ws()
+			}
+		}
+		if (!got) { R = ""; NK = ND = 0; split("", HS) }
+		if (n == 0) what = "no client.json yet: no server kept"
+		else if (!got) what = "client.json has no readable server list: no server kept"
+		else what = NK " kept from client.json" (ND ? ", " ND " dropped (not in the form the client reads)" : "")
+		if (host != "" && !(tolower(host) in HS)) {
+			R = R (R == "" ? "" : ",") "{\"autoconnect\":" auto ",\"manual\":true,\"pretty_name\":\"" host "\",\"hostname\":\"" \
+			    host "\",\"port\":" port ",\"tcp_only\":false,\"cookie\":\"manual-" host "\"}"
+			what = what "; " host ":" port " added (OQVR_WV_SERVER, autoconnect " auto ")"
+		} else if (host != "") what = what "; " host " already listed (OQVR_WV_SERVER)"
+		print what
+		print R
+	}' "$1" 2>/dev/null
+}
+cjf=/dev/null
+[ -f $C/config/wivrn/client.json ] && [ -r $C/config/wivrn/client.json ] && cjf=$C/config/wivrn/client.json
+srv_out=$(servers_json "$cjf" "$srv_host" "$srv_port" "$srv_auto")
+srv_what=$(printf '%s\n' "$srv_out" | sed -n 1p)
+srv_list=$(printf '%s\n' "$srv_out" | sed -n 2p)
+if [ -z "$srv_what" ]; then
+	# no awk, or it failed: no server kept; OQVR_WV_SERVER's entry still (its host and port were checked above)
+	srv_what="client.json not read: no server kept" srv_list=
+	if [ -n "$srv_host" ]; then
+		srv_list="{\"autoconnect\":$srv_auto,\"manual\":true,\"pretty_name\":\"$srv_host\",\"hostname\":\"$srv_host\",\"port\":$srv_port,\"tcp_only\":false,\"cookie\":\"manual-$srv_host\"}"
+		srv_what="$srv_what; $srv_host:$srv_port added (OQVR_WV_SERVER, autoconnect $srv_auto)"
+	fi
+fi
+echo "oqvr-wv-run: servers: $srv_what"
+pct() { echo "$(($1 / 100)).$(printf %02d $(($1 % 100)))"; }
+hz=$((120 / ${OQVR_KMS_DIVISOR:-1}))
+case "${OQVR_WV_HZ:-panel}" in
+panel) ;;
+auto) hz=0 ;;
+120) hz=120 ;;
+*) hz=$OQVR_WV_HZ; OQVR_WV_APP_RATES=1 ;;
+esac
+[ "${OQVR_WV_APP_HZ:-off}" != off ] && OQVR_WV_APP_RATES=1
+mic_feature=false; [ "${OQVR_WV_MIC:-off}" = on ] && mic_feature=true
+printf '{"servers":[%s],"first_run":false,"extended_config":true,"codec":"%s","bit_depth":%s,"bitrate_bps":%s,"resolution_scale":%s,"stream_scale":%s,"preferred_refresh_rate":%s,"microphone":%s}\n' \
+	"$srv_list" "${OQVR_WV_CODEC:-h265}" "${OQVR_WV_BITS:-8}" "$(($OQVR_WV_MBPS * 1000000))" "$(pct ${OQVR_WV_RENDER_SCALE:-100})" \
+	"$(pct ${OQVR_WV_STREAM_SCALE:-100})" "$hz" "$mic_feature" > $C/config/wivrn/client.json
+rm -f $C/stats.txt $C/stats.txt.tmp $C/frames.csv
+export VK_DRIVER_FILES=$B/share/turnip_icd.json
+export VK_ICD_FILENAMES=$B/share/turnip_icd.json
+export VK_LOADER_LAYERS_DISABLE='~all~'
+export XR_RUNTIME_JSON=$rt
+export XDG_CONFIG_HOME=$C/config XDG_CACHE_HOME=$C/cache XDG_RUNTIME_DIR=$C HOME=$C
+export FONTCONFIG_FILE=$B/share/fonts.conf
+export WIVRN_ASSET_ROOT=$B/share/wivrn/assets WIVRN_LOCALE_ROOT=$B/share/locale
+export WIVRN_LOGLEVEL=info
+export OQVR_STREAM_FFMPEG_THREADS=${OQVR_STREAM_FFMPEG_THREADS:-4}
+[ "${OQVR_WV_DECODER:-auto}" != auto ] && export OQVR_STREAM_DECODER=$OQVR_WV_DECODER
+[ "${OQVR_WV_VFPS:-auto}" != auto ] && export OQVR_STREAM_V4L2_FPS=$OQVR_WV_VFPS
+unset OQVR_STREAM_WORKER_CPUS
+[ "$wv_cpus" != off ] && export OQVR_STREAM_WORKER_CPUS=$wv_cpus
+export OQVR_STREAM_KEYFRAME_REQUEST=${OQVR_STREAM_KEYFRAME_REQUEST:-1}
+export OQVR_STREAM_REORDER_MS=${OQVR_STREAM_REORDER_MS:-80} OQVR_STREAM_HOLD_MS=${OQVR_STREAM_HOLD_MS:-500}
+export OQVR_STREAM_DECODE_BOUND_MS=${OQVR_STREAM_DECODE_BOUND_MS:-0} OQVR_STREAM_DECODE_DEPTH=${OQVR_STREAM_DECODE_DEPTH:-8} OQVR_STREAM_DECODE_CEILING=${OQVR_STREAM_DECODE_CEILING:-0}
+export OQVR_STREAM_IMAGE_SLOTS=${OQVR_STREAM_IMAGE_SLOTS:-5}
+if [ "${OQVR_WV_STATS:-10}" != 0 ]; then
+	export OQVR_STREAM_FRAME_STATS=${OQVR_WV_STATS:-10} OQVR_STREAM_FRAME_STATS_FILE=$C/stats.txt
+	[ "${OQVR_WV_CSV:-0}" = 1 ] && export OQVR_STREAM_FRAME_CSV=$C/frames.csv
+fi
+export OQVR_LOBBY_ENV=${OQVR_LOBBY_ENV:-1} OQVR_LOBBY_LAYERS=${OQVR_LOBBY_LAYERS:-2}
+export OQVR_LOBBY_SCALE=${OQVR_LOBBY_SCALE:-100} OQVR_LOBBY_GUI_SCALE=${OQVR_LOBBY_GUI_SCALE:-100}
+export OQVR_LOBBY_GUI_CACHE=${OQVR_LOBBY_GUI_CACHE:-0} OQVR_LOBBY_STATS=${OQVR_LOBBY_STATS:-0}
+# Haptics: only the streamed app's vibrations, within these limits; the driver writes them only with OQVR_CTRL_HAPTICS=1
+# (passed on as given; unset: the driver's default, off).
+export OQVR_HAPTIC_HOVER=0 OQVR_HAPTIC_MAX=${OQVR_HAPTIC_MAX:-1} OQVR_HAPTIC_HANDS=${OQVR_HAPTIC_HANDS:-both}
+echo "oqvr-wv-run: haptics=${OQVR_CTRL_HAPTICS:-0} haptic_max=$OQVR_HAPTIC_MAX haptic_hands=$OQVR_HAPTIC_HANDS hover=0"
+export OQVR_HMD_ENABLE=1
+export OQVR_KMS_ENABLE=1
+export XRT_COMPOSITOR_COMPUTE=0
+export XRT_COMPOSITOR_SCALE_PERCENTAGE=${OQVR_MO_SCALE:-100}
+export XRT_LOG=info
+export OQVR_OPTICS_FILE=$CAL
+export OQVR_OPTICS_IPD=${OQVR_OPTICS_IPD:-auto}
+export OQVR_HMD_IMU=1
+export OQVR_KMS_ALIGN=0
+export OQVR_KMS_DIVISOR=${OQVR_KMS_DIVISOR:-1}
+export OQVR_PANEL_ROT=${OQVR_PANEL_ROT:-left} OQVR_PANEL_MIRROR=${OQVR_PANEL_MIRROR:-none} OQVR_PANEL_EYE_SWAP=${OQVR_PANEL_EYE_SWAP:-0}
+export OQVR_PANEL_Y=${OQVR_PANEL_Y:-file} OQVR_OPTICS_DECENTER=${OQVR_OPTICS_DECENTER:-1} OQVR_OPTICS_LENS=${OQVR_OPTICS_LENS:-nominal} OQVR_HMD_EYE_DT_MS=${OQVR_HMD_EYE_DT_MS:-4}
+export OQVR_OPTICS_LENS_DX_MM=${OQVR_OPTICS_LENS_DX_MM:--2}
+export OQVR_HMD_PRED=${OQVR_HMD_PRED:-full}
+# No time limit on the display (the liveness watchdog stays); the compositor's layer path, clear and reduction switches.
+unset OQVR_KMS_MAX_SECONDS OQVR_KMS_STALL_MS OQVR_KMS_FAKE_STALL_S OQVR_KMS_NO_CLEAR OQVR_KMS_PACE_FIT OQVR_KMS_PANEL_MARKS \
+	OQVR_KMS_DISPLAY_OFFSET_MS OQVR_KMS_UBWC OQVR_KMS_FENCE_IDLE OQVR_COMP_PASS_PER_VIEW
+# UBWC scanout by default (the picture right, the copy 1.6 -> 0 ms); linear with the panel marks.
+if [ -z "${OQVR_MO_UBWC:-}" ]; then
+	OQVR_MO_UBWC=1
+	[ "${OQVR_MO_PANEL_MARKS:-0}" != 0 ] && OQVR_MO_UBWC=0
+fi
+[ "$OQVR_MO_UBWC" = 1 ] && export OQVR_KMS_UBWC=1
+# The controllers' LED schedule and the tracking-slot exposure come only from OQVR_MO_CTRL_6DOF_LED=1 (checked above:
+# with SLAM, the controllers and their tracker), never from the caller's own values of the driver's variables.
+unset OQVR_CTRL_LED_SCHEDULE OQVR_MO_CTRL_6DOF_LED OQVR_CAM_AE_SLOTS
+[ $led = 1 ] && export OQVR_CTRL_LED_SCHEDULE=1 OQVR_CAM_AE_SLOTS=slam
+[ "${OQVR_MO_PACE_FIT:-0}" = 1 ] && export OQVR_KMS_PACE_FIT=1
+[ "${OQVR_MO_PASS_PER_VIEW:-0}" = 1 ] && export OQVR_COMP_PASS_PER_VIEW=1
+[ "${OQVR_MO_FENCE_IDLE:-0}" = 1 ] && export OQVR_KMS_FENCE_IDLE=1
+[ "${OQVR_MO_PANEL_MARKS:-0}" != 0 ] && export OQVR_KMS_PANEL_MARKS=$OQVR_MO_PANEL_MARKS
+[ "${OQVR_MO_DISPLAY_OFFSET_MS:-off}" != off ] && export OQVR_KMS_DISPLAY_OFFSET_MS=$OQVR_MO_DISPLAY_OFFSET_MS
+export OQVR_OPTICS_CHROMA=${OQVR_OPTICS_CHROMA:-inverse}
+# The proximity consumer only when a worn step asks for it (desk and automated runs keep the driver's default off).
+prox=off
+unset OQVR_PROX_CAL_FILE
+if [ "${OQVR_PROX_MODE:-off}" = on ]; then
+	if [ -f /tmp/oqvr/cal/prox_cal.txt ]; then
+		export OQVR_PROX_MODE=on OQVR_PROX_CAL_FILE=/tmp/oqvr/cal/prox_cal.txt
+		prox=on
+	else
+		unset OQVR_PROX_MODE
+		prox="on(no-calibration)"
+	fi
+else
+	unset OQVR_PROX_MODE
+fi
+export OQVR_COMP_LAYER_TIMES=${OQVR_COMP_LAYER_TIMES:-0}
+export OQVR_COMP_DIRECT_LAYERS=0 OQVR_COMP_LAYER_MESH=0
+[ "${OQVR_MO_LAYER_PATH:-squash}" = mesh ] && export OQVR_COMP_LAYER_MESH=1
+[ "${OQVR_MO_NO_CLEAR:-0}" = 1 ] && export OQVR_KMS_NO_CLEAR=1
+export OQVR_COMP_QUAD_MIPS=${OQVR_COMP_QUAD_MIPS:-0} OQVR_COMP_LAYER_MASK=${OQVR_COMP_LAYER_MASK:-0} \
+	OQVR_COMP_LAYER_SKIP=${OQVR_COMP_LAYER_SKIP:-0}
+unset OQVR_PACE_APP_RATES OQVR_PACE_APP_RATE OQVR_PACE_APP_PHASE OXR_VIEWPORT_SCALE_PERCENTAGE
+[ "${OQVR_WV_APP_RATES:-0}" = 1 ] && export OQVR_PACE_APP_RATES=60,72,90
+[ "${OQVR_WV_APP_HZ:-off}" != off ] && export OQVR_PACE_APP_RATE=$OQVR_WV_APP_HZ
+[ "${OQVR_WV_APP_PHASE:-0}" = 1 ] && export OQVR_PACE_APP_PHASE=1
+[ "${OQVR_WV_APP_SCALE:-100}" != 100 ] && export OXR_VIEWPORT_SCALE_PERCENTAGE=$OQVR_WV_APP_SCALE
+
+# Audio: the card's mixer (only the controls and values the audio bring-up validated on this card), then the devices
+# for the client. A missing card turns audio off for the run (the stream still starts).
+audio=${OQVR_WV_AUDIO:-off}; mic=${OQVR_WV_MIC:-off}
+amixer_q2() { # control value
+	ALSA_CONFIG_DIR=$B/share/alsa $B/lib/ld-linux-aarch64.so.1 --library-path $B/lib $B/bin/amixer -q -c Quest2 cset name="$1" "$2"
+}
+mixer_play() {
+	amixer_q2 'PRI_MI2S_RX Audio Mixer MultiMedia1' 1 && amixer_q2 'Playback From Mux' AIF1 || return 1
+	if [ "$audio" = speaker ]; then
+		amixer_q2 'Headphone Out Switch' off && amixer_q2 'Headphone Playback Switch' off,off &&
+			amixer_q2 'Speaker Playback Volume' $vol_ctl,$vol_ctl && amixer_q2 'Speaker Playback Switch' on,on &&
+			amixer_q2 'Speaker Out Switch' on
+	else
+		amixer_q2 'Speaker Out Switch' off && amixer_q2 'Speaker Playback Switch' off,off &&
+			amixer_q2 'Headphone Playback Volume' $vol_ctl,$vol_ctl && amixer_q2 'Headphone Playback Switch' on,on &&
+			amixer_q2 'Headphone Out Switch' on && amixer_q2 'AK4331 HPL Mixer LDACL Switch' on &&
+			amixer_q2 'AK4331 HPR Mixer RDACR Switch' on && amixer_q2 'AK4331 Digital Output Volume' 25,25 &&
+			amixer_q2 'AK4331 HP-Amp Analog Volume' 3
+	fi
+}
+# The control values in use, read back from the card after the set (a read; "?" if it does not answer).
+amixer_get() { # control
+	v=$(ALSA_CONFIG_DIR=$B/share/alsa $B/lib/ld-linux-aarch64.so.1 --library-path $B/lib $B/bin/amixer -c Quest2 cget name="$1" 2>/dev/null |
+		sed -n 's/^ *: values=//p' | head -n 1)
+	echo "${v:-?}"
+}
+mixer_mic() {
+	amixer_q2 'MultiMedia2 Mixer PRI_MI2S_TX' 1 && amixer_q2 'Mic Capture Switch' on,on &&
+		amixer_q2 'Mic Capture Volume' $mic_ctl,$mic_ctl
+}
+if [ "$audio" != off ] || [ "$mic" = on ]; then
+	if [ "${OQVR_WV_AUDIO_MIXER:-1}" = 1 ]; then
+		for d in "$spk_dev" "$mic_dev"; do
+			case "$d" in *hw:Quest2,*) ;; *) fail 1 "OQVR_WV_AUDIO_MIXER=1 sets card Quest2 only; use OQVR_WV_AUDIO_MIXER=0 for $d" usage ;; esac
+		done
+		if ! grep -q '\[Quest2 *\]' /proc/asound/cards 2>/dev/null; then
+			echo "oqvr-wv-run: audio: no card Quest2 (boot with the audio bring-up): audio and microphone off for this run"
+			audio=off; mic=off
+		fi
+		if [ "$audio" != off ]; then
+			if mixer_play; then echo "oqvr-wv-run: audio: mixer set for the $audio at $vol dB (bin/oqvr-vol changes it)"
+				if [ "$audio" = speaker ]; then
+					echo "oqvr-wv-run: audio: in use: Speaker Playback Volume=$(amixer_get 'Speaker Playback Volume') (set $vol_ctl,$vol_ctl = $vol dB)"
+				else
+					echo "oqvr-wv-run: audio: in use: Headphone Playback Volume=$(amixer_get 'Headphone Playback Volume') (set $vol_ctl,$vol_ctl = $vol dB)"
+				fi
+			else echo "oqvr-wv-run: audio: mixer setup for the $audio failed: audio off"; audio=off; fi
+		fi
+		if [ "$mic" = on ]; then
+			if mixer_mic; then echo "oqvr-wv-run: audio: microphone route and switch on, gain +${OQVR_WV_MIC_GAIN:-18} dB (capture only while the server uses it)"
+				echo "oqvr-wv-run: audio: in use: Mic Capture Volume=$(amixer_get 'Mic Capture Volume') (set $mic_ctl,$mic_ctl = +${OQVR_WV_MIC_GAIN:-18} dB)"
+			else echo "oqvr-wv-run: audio: microphone setup failed: microphone off"; mic=off; fi
+		fi
+	else
+		echo "oqvr-wv-run: audio: mixer left as it is (OQVR_WV_AUDIO_MIXER=0)"
+	fi
+fi
+export ALSA_CONFIG_DIR=$B/share/alsa
+export OQVR_AUDIO_PERIOD_MS=${OQVR_AUDIO_PERIOD_MS:-10} OQVR_AUDIO_PERIODS=4 OQVR_AUDIO_QUEUE_MS=${OQVR_AUDIO_QUEUE_MS:-50}
+[ "$audio" != off ] && export OQVR_AUDIO_SPEAKER_DEV=$spk_dev
+unset OQVR_AUDIO_TONE OQVR_AUDIO_CHECK OQVR_AUDIO_JIT OQVR_AUDIO_GUARD_MS OQVR_AUDIO_PREFILL_MS OQVR_AUDIO_FLOOR_MS
+unset OQVR_AUDIO_EDGE_MS OQVR_AUDIO_EDGE_KEEP_MS OQVR_AUDIO_IDLE_MS
+[ "${OQVR_WV_AUDIO_JIT:-0}" = 1 ] && export OQVR_AUDIO_JIT=1 OQVR_AUDIO_PREFILL_MS=30 OQVR_AUDIO_FLOOR_MS=${OQVR_WV_AUDIO_FLOOR_MS:-15}
+if [ "${OQVR_WV_AUDIO_JIT:-0}" = 1 ] && [ "${OQVR_WV_AUDIO_EDGE_MS:-10}" != 0 ]; then
+	export OQVR_AUDIO_EDGE_MS=${OQVR_WV_AUDIO_EDGE_MS:-10}
+	[ "${OQVR_WV_AUDIO_EDGE_KEEP_MS:-0}" != 0 ] && export OQVR_AUDIO_EDGE_KEEP_MS=$OQVR_WV_AUDIO_EDGE_KEEP_MS
+	[ "${OQVR_WV_AUDIO_IDLE_MS:-0}" != 0 ] && export OQVR_AUDIO_IDLE_MS=$OQVR_WV_AUDIO_IDLE_MS
+fi
+export OQVR_STREAM_REPEAT=${OQVR_STREAM_REPEAT:-submit}
+case "${OQVR_WV_AUDIO_TONE:-off}" in off) ;; *) export OQVR_AUDIO_TONE=$OQVR_WV_AUDIO_TONE ;; esac
+case "${OQVR_WV_AUDIO_CHECK:-off}" in off) ;; *) export OQVR_AUDIO_CHECK=$OQVR_WV_AUDIO_CHECK ;; esac
+[ "$mic" = on ] && export OQVR_AUDIO_MIC_DEV=$mic_dev
+
+sl=$secs
+[ "$secs" = 0 ] && sl=none
+echo "oqvr-wv-run: mode=$mode seconds=$sl host=${host:-none} pin=${OQVR_WV_PIN:+given} tcp=${OQVR_WV_TCP:-0} decoder=${OQVR_WV_DECODER:-auto} threads=$OQVR_STREAM_FFMPEG_THREADS codec=${OQVR_WV_CODEC:-h265} mbps=$OQVR_WV_MBPS bits=${OQVR_WV_BITS:-8} stream_scale=${OQVR_WV_STREAM_SCALE:-100} render_scale=${OQVR_WV_RENDER_SCALE:-100} hz=$hz vfps=${OQVR_WV_VFPS:-auto} stats=${OQVR_WV_STATS:-10} csv=${OQVR_WV_CSV:-0} lobby=env${OQVR_LOBBY_ENV:-1},layers${OQVR_LOBBY_LAYERS:-2},scale${OQVR_LOBBY_SCALE:-100},gui${OQVR_LOBBY_GUI_SCALE:-100},cache${OQVR_LOBBY_GUI_CACHE:-0},stats${OQVR_LOBBY_STATS:-0} ipd=$OQVR_OPTICS_IPD divisor=$OQVR_KMS_DIVISOR rot=$OQVR_PANEL_ROT mirror=$OQVR_PANEL_MIRROR eye_swap=$OQVR_PANEL_EYE_SWAP y=$OQVR_PANEL_Y decenter=$OQVR_OPTICS_DECENTER lens=$OQVR_OPTICS_LENS lens_dx_mm=$OQVR_OPTICS_LENS_DX_MM eye_dt_ms=$OQVR_HMD_EYE_DT_MS scale=$XRT_COMPOSITOR_SCALE_PERCENTAGE pred=$OQVR_HMD_PRED app_rates=${OQVR_WV_APP_RATES:-0} app_hz=${OQVR_WV_APP_HZ:-off} app_phase=${OQVR_WV_APP_PHASE:-0} app_scale=${OQVR_WV_APP_SCALE:-100} console=${OQVR_MO_CONSOLE:-quiet} audio=$audio${OQVR_AUDIO_SPEAKER_DEV:+:$spk_dev} mic=$mic${OQVR_AUDIO_MIC_DEV:+:$mic_dev} audio_period_ms=$OQVR_AUDIO_PERIOD_MS audio_queue_ms=$OQVR_AUDIO_QUEUE_MS slam=$slam$slamline cpus=$wv_cpus kf_req=${OQVR_STREAM_KEYFRAME_REQUEST:-1} layer_path=${OQVR_MO_LAYER_PATH:-squash} no_clear=${OQVR_MO_NO_CLEAR:-0} quad_mips=${OQVR_COMP_QUAD_MIPS:-0} layer_mask=${OQVR_COMP_LAYER_MASK:-0} layer_skip=${OQVR_COMP_LAYER_SKIP:-0} reorder_ms=${OQVR_STREAM_REORDER_MS:-80} hold_ms=${OQVR_STREAM_HOLD_MS:-500} volume=$vol mic_gain=${OQVR_WV_MIC_GAIN:-18} dec_bound_ms=${OQVR_STREAM_DECODE_BOUND_MS:-0} dec_depth=${OQVR_STREAM_DECODE_DEPTH:-8} dec_ceiling=${OQVR_STREAM_DECODE_CEILING:-0} slots=$OQVR_STREAM_IMAGE_SLOTS audio_tone=${OQVR_WV_AUDIO_TONE:-off} audio_check=${OQVR_WV_AUDIO_CHECK:-off} audio_jit=${OQVR_WV_AUDIO_JIT:-0} audio_floor_ms=${OQVR_AUDIO_FLOOR_MS:-off} audio_edge_ms=${OQVR_AUDIO_EDGE_MS:-off} audio_edge_keep_ms=${OQVR_AUDIO_EDGE_KEEP_MS:-off} audio_idle_ms=${OQVR_AUDIO_IDLE_MS:-off} repeat=$OQVR_STREAM_REPEAT pace_fit=${OQVR_MO_PACE_FIT:-0} layer_times=${OQVR_COMP_LAYER_TIMES:-0} pass_per_view=${OQVR_MO_PASS_PER_VIEW:-0} fence_idle=${OQVR_MO_FENCE_IDLE:-0} panel_marks=${OQVR_MO_PANEL_MARKS:-0} ubwc=${OQVR_MO_UBWC:-0} chroma=$OQVR_OPTICS_CHROMA prox=$prox display_offset_ms=${OQVR_MO_DISPLAY_OFFSET_MS:-off} vol_ctl=$vol_ctl mic_ctl=$mic_ctl hub=$hub"
+# Console level for the run (OQVR_MO_CONSOLE): the first field of /proc/sys/kernel/printk, put back at exit.
+cl_old=
+if [ "${OQVR_MO_CONSOLE:-quiet}" = quiet ]; then
+	cl_now=
+	read -r cl_now _ 2>/dev/null < /proc/sys/kernel/printk
+	case "$cl_now" in
+	[5-8])
+		if dmesg -n 4 2>/dev/null; then
+			cl_old=$cl_now
+			echo "oqvr-wv-run: console: level $cl_now -> 4 for the run (errors and worse only), put back at exit"
+		else
+			echo "oqvr-wv-run: console: level $cl_now kept [not permitted]"
+		fi
+		;;
+	[1-4]) echo "oqvr-wv-run: console: level $cl_now kept (already 4 or lower)" ;;
+	*) echo "oqvr-wv-run: console: level unknown ('$cl_now'), kept" ;;
+	esac
+else
+	echo "oqvr-wv-run: console: level kept (OQVR_MO_CONSOLE=keep)"
+fi
+[ -n "$cl_old" ] && trap 'dmesg -n "$cl_old" 2>/dev/null && echo "oqvr-wv-run: console: level $cl_old again"' EXIT
+# The client in the background, so that a signal to this script reaches it: a shell runs a trap only between
+# foreground commands, but at once in `wait`. No BusyBox timeout around it (the pinned BusyBox runs the program as
+# its child: a signal to the pid known here would end timeout, not the client). The timer: SECONDS, then one SIGTERM
+# to the client (the normal end of a run with a length).
+# OQVR_WV_SLAM=1: the client's CPU use every 10 s by allowed-CPU set (read only: /proc/PID/task/*/stat and status).
+# The driver pins the controller tracker's threads to CPUs 0-6, SLAM's to 4-6 and the compositor to 6,
+# the client's workers follow OQVR_WV_CPUS. At most 720 lines (two hours); cores = CPU time / wall time (USER_HZ 100).
+cpu_snap() { # pid: "tid allowed-cpus ticks" per thread
+	for d in /proc/$1/task/[0-9]*; do
+		c=$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' $d/status 2>/dev/null)
+		s=$(cat $d/stat 2>/dev/null) || continue
+		s=${s##*) }
+		set -- $s
+		[ $# -ge 13 ] && echo "${d##*/} ${c:-?} $((${12} + ${13}))"
+	done
+}
+cpu_watch() { # the client's pid
+	cpu_snap "$1" > $C/cpu.0
+	u0=$(cut -d' ' -f1 /proc/uptime)
+	t=0
+	while [ $t -lt 7200 ]; do
+		# ten 1-s sleeps: the watcher ends within a second of the client (no sleep left holding the output)
+		i=0
+		while [ $i -lt 10 ] && kill -0 "$1" 2>/dev/null; do sleep 1; i=$((i + 1)); done
+		kill -0 "$1" 2>/dev/null || break
+		t=$((t + 10))
+		cpu_snap "$1" > $C/cpu.1
+		u1=$(cut -d' ' -f1 /proc/uptime)
+		awk -v t=$t -v u0="$u0" -v u1="$u1" 'NR == FNR { a[$1] = $3; next }
+			{ d = $3 - (($1 in a) ? a[$1] : 0); if (d < 0) d = 0; s[$2] += d; n[$2]++; all += d }
+			END { w = (u1 - u0) * 100; if (w <= 0) exit; o = "";
+				for (k in s) o = o sprintf(" %s %.2f (%d)", k, s[k] / w, n[k]);
+				printf "oqvr-wv-run: cpu: t=%d s cores busy over %.1f s by allowed CPUs (threads):%s; all %.2f\n",
+					t, u1 - u0, o, all / w }' $C/cpu.0 $C/cpu.1
+		mv $C/cpu.1 $C/cpu.0
+		u0=$u1
+	done
+	rm -f $C/cpu.0 $C/cpu.1
+}
+# The client's CPUs (OQVR_WV_PROC_CPUS): taskset execs the loader in its own process, so $! is still the client's pid.
+echo "oqvr-wv-run: $core_line"
+ts=
+if [ "$proc_c" != off ]; then
+	if command -v taskset > /dev/null 2>&1; then
+		ts="taskset -c $proc_c"
+		echo "oqvr-wv-run: cpus: the client on CPUs $proc_c (the real-time roles and a listed render thread place themselves)"
+	else
+		echo "oqvr-wv-run: cpus: no taskset: the client is not restricted"
+	fi
+fi
+# --- The CPU idle writes (OQVR_IDLE_AWAKE): these two lines are all this script writes to the CPUs' idle setting ---
+# The deep idle state (state1, per-CPU power collapse) of one CPU, 0 to 6 only: 0 = allowed, 1 = off (the boot
+# setting). CPU 7 is never touched.
+CPUSYS=/sys/devices/system/cpu
+idle_allow() { case $1 in [0-6]) echo 0 > "$CPUSYS/cpu$1/cpuidle/state1/disable" ;; *) return 1 ;; esac; }
+idle_off() { case $1 in [0-6]) echo 1 > "$CPUSYS/cpu$1/cpuidle/state1/disable" ;; *) return 1 ;; esac; }
+ASLEEP=/tmp/oqvr/sleep/asleep
+# idle_set awake|boot: awake = state1 allowed on cpu0..6 but the shallow ones (off there), boot = off on all; only
+# where state1 is a cpu-sleep state; a write only when the value differs; each read back. 0 = all read back.
+idle_set() {
+	ib= ion= ioff=
+	for c in 0 1 2 3 4 5 6; do
+		d=$CPUSYS/cpu$c/cpuidle/state1
+		[ -e "$d/disable" ] || continue
+		n=
+		read -r n 2>/dev/null < "$d/name"
+		case $n in cpu-sleep-*) ;; *) continue ;; esac
+		want=1
+		if [ "$1" = awake ]; then
+			case "$shallow " in *" $c "*) ;; *) want=0 ;; esac
+		fi
+		v=
+		read -r v 2>/dev/null < "$d/disable"
+		if [ "$v" != "$want" ]; then
+			if [ "$want" = 0 ]; then idle_allow "$c"; else idle_off "$c"; fi
+			v=
+			read -r v 2>/dev/null < "$d/disable"
+		fi
+		if [ "$v" != "$want" ]; then ib="$ib cpu$c='$v'"
+		elif [ "$want" = 0 ]; then ion="$ion $c"
+		else ioff="$ioff $c"
+		fi
+	done
+	if [ -n "$ib" ]; then
+		echo "oqvr-wv-run: idle: $1: not read back on:$ib"
+		return 1
+	fi
+	echo "oqvr-wv-run: idle: $1: state1 allowed on cpu${ion:- none}, off (WFI) on cpu${ioff:- none}; cpu7 never written"
+	return 0
+}
+idle_on=
+if [ "${OQVR_IDLE_AWAKE:-1}" = 1 ]; then
+	if [ -e "$ASLEEP" ]; then
+		echo "oqvr-wv-run: idle: the headset is marked asleep ($ASLEEP): the idle setting left to the sleep"
+	elif idle_set awake; then
+		idle_on=1
+	else
+		idle_set boot || true
+		echo "oqvr-wv-run: idle: the boot setting put back; the run goes on"
+	fi
+else
+	echo "oqvr-wv-run: idle: left as it is (OQVR_IDLE_AWAKE=0)"
+fi
+cpid=
+trap '[ -n "$cpid" ] && kill -TERM "$cpid" 2>/dev/null' TERM INT HUP
+[ -n "${OQVR_WV_STARTED_FILE:-}" ] && : > "$OQVR_WV_STARTED_FILE"
+$ts $B/lib/ld-linux-aarch64.so.1 --library-path $lp $B/bin/wivrn-client $uri &
+cpid=$!
+wpid=
+if [ $slam = 1 ]; then
+	cpu_watch "$cpid" </dev/null &
+	wpid=$!
+fi
+tpid=
+if [ "$secs" != 0 ]; then
+	(sleep "$secs"; kill -0 "$cpid" 2>/dev/null && echo "oqvr-wv-run: $secs s: stopping the client (SIGTERM)" &&
+		kill -TERM "$cpid" 2>/dev/null) </dev/null &
+	tpid=$!
+fi
+while :; do
+	wait "$cpid"; rc=$?
+	kill -0 "$cpid" 2>/dev/null || break
+done
+# The idle setting back to the boot one, unless the power key's sleep has taken over meanwhile.
+if [ -n "$idle_on" ]; then
+	if [ -e "$ASLEEP" ]; then
+		echo "oqvr-wv-run: idle: the headset is marked asleep: the idle setting left to the sleep (its wake puts the boot setting back)"
+	else
+		idle_set boot || true
+	fi
+fi
+[ -n "$tpid" ] && kill "$tpid" 2>/dev/null
+[ -n "$wpid" ] && kill "$wpid" 2>/dev/null && rm -f $C/cpu.0 $C/cpu.1
+# The client's end-of-stream report: show the last full report it wrote (at most one period old), also when it
+# did not end cleanly.
+if [ -f $C/stats.txt ]; then
+	echo "oqvr-wv-run: last frame stats report ($C/stats.txt):"
+	cat $C/stats.txt
+fi
+[ -f $C/frames.csv ] && echo "oqvr-wv-run: per-frame csv $C/frames.csv ($(wc -l < $C/frames.csv) lines)"
+# 124 is the client's own "the clean end took longer than the stop timeout" (its SIGALRM): a stopped client, reported
+# as exit 3, so that this script never exits 124 (a caller's timeout code).
+if [ "$rc" = 124 ]; then
+	echo "oqvr-wv-run: the client's clean end ran past its 10 s stop timeout (client exit 124): exit 3"
+	rc=3
+fi
+echo "oqvr-wv-run: client exit $rc"
+exit $rc

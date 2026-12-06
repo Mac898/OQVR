@@ -3,7 +3,7 @@
 """build-image.py: the release root image (rootfs.sqfs) from the stage-2 rootfs, the module tree and the bundles.
 
     rootfs/build-image.py --stage2 stage2.tar.gz --modules modules.tar.gz \
-        --bundle opt/oqvr=wivrn.tar.xz --bundle opt/oqvr=oqvr-ssh.tar.xz \
+        --bundle opt/oqvr=oqvr-wv.tar.xz --bundle opt/oqvr=oqvr-ssh.tar.xz \
         --file opt/oqvr/lobby=PATH:0755 --file opt/oqvr/bin/oqvr-ctrllink=PATH:0755 --out DIR
 
 Writes DIR/rootfs.sqfs (squashfs, gzip: the headset kernel has the zlib decompressor only), DIR/rootfs.sqfs.sha256,

@@ -30,8 +30,10 @@ The tarball is `.tar.gz` because the target's BusyBox 1.36.1 `tar` has no zstd s
 
 ```
 rootfs/build-image.py --stage2 out/NAME.tar.gz --modules modules.tar.gz \
-    --bundle opt/oqvr=wivrn.tar.xz --bundle opt/oqvr=oqvr-ssh.tar.xz --file opt/oqvr/lobby=LOBBY:0755 \
-    --file opt/oqvr/bin/oqvr-ctrllink=CTRLLINK:0755 --out DIR
+    --bundle opt/oqvr=oqvr-wv.tar.xz --bundle opt/oqvr=oqvr-ssh.tar.xz --bundle opt/oqvr=oqvr-slam.tar.xz \
+    --file opt/oqvr/bin/oqvr-cam=OQVR_CAM:0755 --file opt/oqvr/bin/oqvr-ctrllink=CTRLLINK:0755 \
+    --file opt/oqvr/lobby=../userspace/wivrn/lobby:0755 --file opt/oqvr/bin/oqvr-tcal=../userspace/slam/oqvr-tcal:0755 \
+    --out DIR
 ```
 
 The read-only root the headset mounts at `/stage2` when it comes up without a host: the stage-2 rootfs as built above,

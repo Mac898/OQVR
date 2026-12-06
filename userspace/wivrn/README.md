@@ -12,7 +12,7 @@ fallback, by FFmpeg's software decoders on the CPU. Sound plays through ALSA.
 ```
 userspace/turnip/build.sh    # first: the Turnip bundle
 userspace/monado/build.sh    # then: the Monado bundle
-userspace/wivrn/build.sh     # -> userspace/wivrn/out/wivrn.tar.xz, out/bundle/wivrn/
+userspace/wivrn/build.sh     # -> userspace/wivrn/out/oqvr-wv.tar.xz, out/bundle/wv/
 ```
 
 Needs `podman`, `git` and `curl`, and network access to snapshot.debian.org, ffmpeg.org, github.com (KTX-Software, and
@@ -29,56 +29,69 @@ bundle's.
   sources; OpenSSL, fontconfig, freetype, harfbuzz, curl and alsa-lib from Debian.
 - FFmpeg 7.1.2: libavcodec with the H.264 and HEVC decoders and parsers only, libavutil, libswscale; no external
   libraries. The tarball's sha256 is checked in `in-container.sh`.
-- `amixer` from Debian's alsa-utils and alsa-lib's configuration files, for `wivrn-run`'s mixer setup.
+- `amixer` from Debian's alsa-utils and alsa-lib's configuration files, for the mixer setup of `oqvr-wv-run` and
+  `oqvr-vol`.
+- `oqvr-wv-decbench`, a software decode benchmark built against the same FFmpeg.
 - The `ktx` tool that encodes the client's textures at build time, built for the host from KTX-Software 4.4.2 (the
   release WiVRn pins for libktx).
 
-Glibc, libdrm, zlib, Turnip, the Vulkan loader, libstdc++, libgcc_s, Monado and the two manifests are copied from the
-Monado bundle after a check against its `SHA256SUMS`; the rest of the library closure comes from Debian arm64, which
+Glibc, libdrm, zlib, Turnip, the Vulkan loader, libstdc++, libgcc_s, Monado and `oqvr-cam-ctl` are copied from the
+Monado bundle after a check against its `SHA256SUMS` (the release uses the SLAM-enabled runtime: see
+[slam](../slam/README.md)); the rest of the library closure comes from Debian arm64, which
 must have the same glibc build. The build is reproducible in the same sense as Turnip's.
 
-Bundle:
+Bundle (the root image carries it at `/opt/oqvr/wv`; it runs from `/tmp/oqvr/wv`, a link the lobby makes):
 
 ```
-wivrn/bin/wivrn-client              the client
-wivrn/bin/wivrn-run                 starts it with the bundle's runtime, Vulkan loader and Turnip
-wivrn/bin/amixer                    sets the sound card's mixer
-wivrn/lib/libopenxr_loader.so.1     the Khronos OpenXR loader (WiVRn's pinned FetchContent)
-wivrn/lib/libavcodec.so.61 libavutil.so.59 libswscale.so.8   FFmpeg
-wivrn/lib/libopenxr_monado.so libvulkan.so.1 libvulkan_freedreno.so ld-linux-aarch64.so.1 libc.so.6 libm.so.6
-          libdrm.so.2 libz.so.1 libstdc++.so.6 libgcc_s.so.1   from monado/
-wivrn/lib/...                       the rest of the closure (fontconfig, freetype, harfbuzz, curl, OpenSSL ...)
-wivrn/share/openxr_monado.json turnip_icd.json   from monado/ (library paths relative to share/)
-wivrn/share/fonts.conf fonts/       fontconfig with DejaVu Sans only (the client asks for "Noto Sans"; any font serves)
-wivrn/share/wivrn/assets share/locale   the client's textures, models and translations
-wivrn/share/alsa/                   alsa-lib's configuration
-wivrn/BUILD-INFO.txt SHA256SUMS
+wv/bin/wivrn-client              the client
+wv/bin/oqvr-wv-run               starts it with the bundle's runtime, Vulkan loader and Turnip
+wv/bin/oqvr-vol                  the playback volume while the client runs, in 3 dB steps
+wv/bin/oqvr-cam-ctl              the driver's camera start and stop, from monado/
+wv/bin/oqvr-wv-decbench          software decode benchmark
+wv/bin/amixer                    sets the sound card's mixer
+wv/lib/libopenxr_loader.so.1     the Khronos OpenXR loader (WiVRn's pinned FetchContent)
+wv/lib/libavcodec.so.61 libavutil.so.59 libswscale.so.8   FFmpeg
+wv/lib/libopenxr_monado.so libvulkan.so.1 libvulkan_freedreno.so ld-linux-aarch64.so.1 libc.so.6 libm.so.6
+       libdrm.so.2 libz.so.1 libstdc++.so.6 libgcc_s.so.1   from monado/
+wv/lib/...                       the rest of the closure (fontconfig, freetype, harfbuzz, curl, OpenSSL ...)
+wv/share/openxr_monado.json turnip_icd.json   manifests with absolute paths under /tmp/oqvr/wv
+wv/share/fonts.conf fonts/       fontconfig with DejaVu Sans only (the client asks for "Noto Sans"; any font serves)
+wv/share/wivrn/assets share/locale   the client's textures, models and translations
+wv/share/alsa/                   alsa-lib's configuration
+wv/BUILD-INFO.txt SHA256SUMS
 ```
+
+`lobby` is the root image's `/opt/oqvr/lobby`, which the bring-up starts. It links `/tmp/oqvr/wv` to the image's
+bundle, copies the user's optics and proximity calibration into `/tmp/oqvr/cal`, reads the user's settings (sound,
+microphone, vibration, proximity, PC address, controllers, 6DoF) and runs `oqvr-wv-run lobby`, restarting a session
+that crashed. Its header lists every setting.
 
 ## Running it
 
-The client needs the same optics file as the Monado bundle (see its README). With the bundle unpacked anywhere
-(it writes nothing into it):
+The client needs the optics file at `/tmp/oqvr/cal/optics.json` (see the Monado README) and the bundle at
+`/tmp/oqvr/wv` (unpacked there, or linked as the lobby does; it writes nothing into it):
 
 ```
-wivrn/bin/wivrn-run OPTICS lobby [SECONDS]          # the lobby on the panel; servers are discovered over mDNS
-wivrn/bin/wivrn-run OPTICS connect HOST [SECONDS]   # stream from the WiVRn server at HOST (IPv4, port 9757)
-wivrn/bin/wivrn-run decoders                        # the V4L2 video nodes the client can use
+/tmp/oqvr/wv/bin/oqvr-wv-run lobby [SECONDS]          # the lobby on the panel; servers are discovered over mDNS
+/tmp/oqvr/wv/bin/oqvr-wv-run connect HOST [SECONDS]   # stream from the WiVRn server at HOST (port 9757)
+/tmp/oqvr/wv/bin/oqvr-wv-run decoders                 # the V4L2 video nodes the client can use
 ```
 
-Pass the pairing PIN as `OQVR_STREAM_PIN=NNNNNN` (the server shows it), or start the server with `--no-encrypt` on a
-trusted network. Config, keys and cache go to `OQVR_STREAM_CACHE_DIR` (default `/tmp/oqvr/stream-cache`, RAM, so each
-boot pairs anew). The stream settings (`OQVR_STREAM_CODEC`, `OQVR_STREAM_MBPS`, the refresh rate from
-`OQVR_KMS_DIVISOR`) are written to the client's config at each start.
+Pass the pairing PIN as `OQVR_WV_PIN=NNNNNN` (the server shows it), or start the server with `--no-encrypt` on a
+trusted network. Config, keys and cache go to `/tmp/oqvr/wv-cache` (RAM). The stream settings (`OQVR_WV_CODEC`,
+default h265; `OQVR_WV_MBPS`; `OQVR_WV_HZ`) are written to the client's config at each start.
 
-Sound is off unless asked for. `OQVR_AUDIO_OUT=speaker` or `headphone` sets the card's mixer for that output at
-`OQVR_AUDIO_VOLUME` dB (the speaker at most -6) and offers it to the server; `OQVR_AUDIO_MIC=on` offers the
-microphone, which the client opens only while the server uses it.
+Sound is off unless asked for. `OQVR_WV_AUDIO=speaker` or `headphone` sets the card's mixer for that output at
+`OQVR_WV_VOLUME` dB (the speaker at most -4) and offers it to the server; `OQVR_WV_MIC=on` offers the microphone,
+which the client opens only while the server uses it. `oqvr-vol up|down|set DB` changes the level while it runs.
 
-The streamed application's vibrations reach the controllers only through a runtime that drives their haptics.
-`OQVR_HAPTIC_MAX` (a gain on every amplitude, 0..1) and `OQVR_HAPTIC_HANDS` limit them; the client's own hover
-pulse is off.
+Tracking is 3DoF from the IMU unless `OQVR_WV_SLAM=1`: head SLAM from the oqvr-slam add-on in `/tmp/oqvr/slam`, the
+cameras through `/tmp/oqvr/oqvr-cam` and `oqvr-cam-ctl`, and the headset's tracking calibration in `/tmp/oqvr/tcal`.
+`OQVR_CTRL_ENABLE=1` adds the controllers, and `OQVR_CTRL_6DOF=1` their LED tracker.
+
+The streamed application's vibrations reach the controllers with `OQVR_CTRL_HAPTICS=1`. `OQVR_HAPTIC_MAX` and
+`OQVR_HAPTIC_HANDS` limit them; the client's own hover pulse is off.
 
 Without SECONDS the client runs until it is stopped: SIGTERM, SIGINT or SIGHUP end its session cleanly within 10 s.
 With SECONDS a timer sends that SIGTERM. The display target's watchdog gives the console back and ends the process
-when the compositor stalls. `wivrn-run` lists every switch it takes.
+when the compositor stalls. `oqvr-wv-run`'s header lists every switch it takes.

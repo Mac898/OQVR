@@ -166,6 +166,8 @@ bundle() {
 	cp $O/oqvr-xrtest $B/bin/oqvr-xrtest
 	$TRIPLE-strip --strip-all $B/bin/oqvr-xrtest
 	cp $R/xrtest/oqvr-xrtest-run $B/bin/oqvr-xrtest-run
+	# The quest2 driver's camera start and stop (OQVR_CAM_CTL), over oqvr-cam.
+	cp $R/oqvr-cam-ctl $B/bin/oqvr-cam-ctl
 	if [ -n "${RUNTIME:-}" ]; then
 		cp $RUNTIME/libopenxr_monado.so $B/lib/   # stripped by ../slam
 	else

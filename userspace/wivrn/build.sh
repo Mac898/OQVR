@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Build the WiVRn streaming client for the headset: upstream WIVRN_COMMIT with patches/series applied, built as a
 # native Linux OpenXR application (V4L2 hardware decoder, FFmpeg software fallback) and cross-compiled for aarch64
-# in a pinned Debian container (rootless podman), bundled with the Monado runtime, Vulkan loader, Turnip and glibc
-# of the ../monado bundle.
-#   userspace/wivrn/build.sh     -> OUT/wivrn.tar.xz and OUT/bundle/wivrn/
+# in a pinned Debian container (rootless podman), bundled with the Monado runtime, Vulkan loader, Turnip, glibc and
+# camera control program of the ../monado bundle, the run script oqvr-wv-run, oqvr-vol and the decoder benchmark.
+#   userspace/wivrn/build.sh     -> OUT/oqvr-wv.tar.xz and OUT/bundle/wv/ (the root image's /opt/oqvr/wv)
 # Environment:
 #   OQVR_BUILD_WIVRN_SRC  WiVRn git checkout that has WIVRN_COMMIT (default: OUT/wivrn, fetched shallow when
 #                missing)
+#   WIVRN_PATCHED  a commit of OQVR_BUILD_WIVRN_SRC that already has the series (a development branch): built as it
+#                is instead of WIVRN_COMMIT plus patches/; WIVRN_PATCHED_DESC is its version string
 #   MONADO       Monado bundle directory (default: userspace/monado/out/bundle/monado, from ../monado/build.sh)
 #   OUT          output directory (default: userspace/wivrn/out)
 #   DL           download directory for the FFmpeg and KTX-Software tarballs (default: OUT/dl)
@@ -19,6 +21,12 @@ set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 WIVRN_COMMIT=ea57db02f4ad5cfcd7d05d5e6d29fdd17faacdfe
 WIVRN_DESC=v26.9-124-gea57db02
+PATCHED=0
+if [ -n "${WIVRN_PATCHED:-}" ]; then
+	WIVRN_COMMIT=$WIVRN_PATCHED
+	WIVRN_DESC=${WIVRN_PATCHED_DESC:-$WIVRN_PATCHED}
+	PATCHED=1
+fi
 WIVRN_URL=https://github.com/WiVRn/WiVRn.git
 OUT=${OUT:-$HERE/out}
 OQVR_BUILD_WIVRN_SRC=${OQVR_BUILD_WIVRN_SRC:-$OUT/wivrn}
@@ -47,7 +55,7 @@ if [ -n "${APT_CACHE:-}" ]; then
 	mkdir -p "$APT_CACHE"
 	set -- -v "$(cd "$APT_CACHE" && pwd)":/cache/apt -e APT_CACHE=/cache/apt
 fi
-podman run --rm --pull=missing "$@" -e WIVRN_COMMIT="$WIVRN_COMMIT" -e WIVRN_DESC="$WIVRN_DESC" \
+podman run --rm --pull=missing "$@" -e WIVRN_COMMIT="$WIVRN_COMMIT" -e WIVRN_DESC="$WIVRN_DESC" -e WIVRN_PATCHED=$PATCHED \
 	-e IMAGE_REF="$IMAGE" -e DEBIAN_SNAPSHOT="${DEBIAN_SNAPSHOT:-}" -e BUILD_JOBS="${BUILD_JOBS:-$(nproc)}" \
 	-v "$OQVR_BUILD_WIVRN_SRC":/wivrn:ro -v "$HERE":/recipe:ro -v "$MONADO":/monado:ro -v "$DL":/dl:ro -v "$OUT":/out \
 	"$IMAGE" sh /recipe/in-container.sh

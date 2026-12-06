@@ -123,7 +123,7 @@ key; `wivrnctl unpair` drops the old entry. The key is never shown or logged, an
 network you trust, `wivrn-server --no-encrypt` needs no PIN.
 
 **PC and headset on different subnets.** mDNS discovery works on one subnet only. Enter the PC in the app's PC address
-setting, add it in the lobby by its IPv4 address (port 9757), or connect from a shell on the headset with `wivrn/bin/wivrn-run OPTICS connect HOST`
+setting, add it in the lobby by its IPv4 address (port 9757), or connect from a shell on the headset with `/tmp/oqvr/wv/bin/oqvr-wv-run connect HOST`
 ([userspace/wivrn/README.md](../userspace/wivrn/README.md)), and allow the headset's subnet in the PC's firewall.
 
 ## Streaming
@@ -135,8 +135,8 @@ Open these on the PC's firewall:
 
 The headset has IPv4 only. HEVC is the default and decodes cleanly; H.264 shows picture artefacts. A server without a
 codec in its `config.json` takes HEVC on hardware that encodes it; a config that sets `h264`, or an encoder without
-HEVC (such as `x264`), gives H.264. `OQVR_STREAM_CODEC=h264` in
-[userspace/wivrn/wivrn-run](../userspace/wivrn/wivrn-run) is the opt-out for a shell-started client.
+HEVC (such as `x264`), gives H.264. `OQVR_WV_CODEC=h264` for
+[userspace/wivrn/oqvr-wv-run](../userspace/wivrn/oqvr-wv-run) is the opt-out for a shell-started client.
 
 **Steam and BSManager games.** A game finds the WiVRn server through the OpenXR runtime file. Set the game's launch
 option to `XR_RUNTIME_JSON=/path/to/openxr_wivrn.json %command%`, where the path is the `openxr_wivrn.json` of your

@@ -35,6 +35,7 @@ Bundle:
 ```
 monado/bin/oqvr-xrtest                the test client
 monado/bin/oqvr-xrtest-run            starts it with the bundle's runtime, Vulkan loader and Turnip
+monado/bin/oqvr-cam-ctl               the driver's camera start and stop (OQVR_CAM_CTL) through oqvr-cam's MCU mode
 monado/lib/libopenxr_monado.so      the runtime
 monado/lib/libvulkan.so.1           the Khronos Vulkan loader (Debian arm64)
 monado/lib/libstdc++.so.6 libgcc_s.so.1

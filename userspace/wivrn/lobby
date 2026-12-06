@@ -1,0 +1,334 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# lobby: the WiVRn client's lobby on the panel, for a headset that brought itself up (oqvr-bringup's client stage
+# starts it through oqvr-client when the user's configuration asks for it; the power key's wake starts it again).
+#
+# Kept with the oqvr-wv bundle (it knows the bundle's paths); the release image carries it at /opt/oqvr/lobby, next to the
+# client bundle /opt/oqvr/wv, the SLAM add-on /opt/oqvr/slam and oqvr-cam /opt/oqvr/bin/oqvr-cam (the image's builder
+# puts them there). Runs from the init's root (the image is mounted read-only at /stage2). It only puts things where
+# the bundle's start script looks for them, all in RAM, then hands over to it:
+#   /tmp/oqvr/wv                a link to the image's bundle (the bundle itself stays read-only)
+#   /tmp/oqvr/cal/optics.json   the user's lens and display calibration, copied from /etc/oqvr/user/optics.json
+#   /tmp/oqvr/cal/prox_cal.txt  the proximity sensor's calibration (one HIGH,LOW,CANC line): the user's own from
+#                               /etc/oqvr/user/prox_cal.txt if it has that shape, else PROX_DEFAULT below; only with
+#                               the proximity setting on
+#   /tmp/oqvr/cal/imu_calibration.json  the IMU's factory rectification for the 3DoF head path, copied from
+#                               /tmp/oqvr/tcal when the bring-up checked one in (the runtime applies it only within its
+#                               own limits)
+#   /tmp/oqvr/slam, /tmp/oqvr/oqvr-cam  links to the image's SLAM add-on and oqvr-cam, for 6DoF only
+# then `oqvr-wv-run lobby`: no time limit; the client ends on oqvr-client's SIGTERM (a sleep, the monitor) and is only
+# started again by the next start. Nothing is written outside /tmp, and nothing is changed if any of it is missing.
+#
+# The controllers are on (OQVR_CTRL_ENABLE=1: pointing at the server list, the keyboard and the pairing PIN keypad)
+# unless /etc/oqvr/user/lobby_controllers says `off`; a caller's own OQVR_CTRL_ENABLE=0|1 wins over both.
+#
+# The user's settings for sound, microphone, vibration and proximity (each file's first word; a missing file or any
+# other value: the default), passed to oqvr-wv-run; a caller's own value of each switch wins:
+#   audio      speaker (default) | headphone | off   -> OQVR_WV_AUDIO (oqvr-wv-run's levels: speaker -30 dB,
+#                                                       never above its -4 dB ceiling; headphone -12 dB)
+#   mic        on (default) | off                    -> OQVR_WV_MIC (oqvr-wv-run's default gain)
+#   haptics    on (default) | off                    -> OQVR_CTRL_HAPTICS=1 with the controllers on, else 0 (the
+#                                                       streamed app's vibrations; the kernel's syncboss driver passes
+#                                                       them on only with its haptics switch on the command line)
+#   proximity  on (default) | off                    -> OQVR_PROX_MODE=on|off (off the face: the session hidden, the
+#                                                       panel black), with the calibration above
+#   pc_address HOST | HOST:PORT (no default)         -> OQVR_WV_SERVER: the lobby lists the user's PC as a server added
+#                                                       by hand from its first start on (the PC on another subnet, where
+#                                                       its mDNS announcement does not reach the headset); HOST an IPv4
+#                                                       address or a host name, PORT 9757 unless given. A value
+#                                                       oqvr-wv-run would refuse is left out (the start line says so)
+#   pc_autoconnect on (default) | off               -> OQVR_WV_SERVER_AUTOCONNECT=1|0 with a PC address: the lobby
+#                                                       connects to that PC by itself (the entry's autoconnect)
+#
+# The server list the client saved in its client.json (a server added by hand in the lobby) stays across the starts
+# within a boot: oqvr-wv-run keeps it (the power key's wake no longer forgets it).
+#
+# Tracking is 6DoF unless /etc/oqvr/user/lobby_6dof says `off`: head SLAM (OQVR_WV_SLAM=1) and, with the controllers
+# on, the controllers' LED tracker with its tested set (all four cameras at 60 Hz, the LED schedule, the
+# client's workers beside SLAM by oqvr-wv-run's core plan; oqvr-wv-run's OQVR_CTRL_6DOF and OQVR_MO_CTRL_6DOF_LED). It needs this
+# headset's own tracking calibration, which the bring-up's tcal stage checked into /tmp/oqvr/tcal (its SHA256SUMS
+# must hold), the image's SLAM add-on and oqvr-cam, and the bring-up's cameras group ok. Any of those missing: 3DoF
+# as before, the reason on the start line. A 6DoF start that ends on its own within FALLBACK_SECS (oqvr-wv-run
+# refused, e.g. the camera setup, or the runtime refused the calibration) is started once more in 3DoF; a stop
+# request (SIGTERM/SIGINT/SIGHUP, passed on to oqvr-wv-run) never is. A caller's own OQVR_WV_SLAM=0|1 wins over the
+# setting (1 still needs what oqvr-wv-run needs).
+#
+# Restarts and the fault rule. Each start gets two markers in /tmp/oqvr/lobby, removed before it: `started`
+# (oqvr-wv-run creates it just before the client, OQVR_WV_STARTED_FILE; a refusal never does) and `first-frame` (the
+# runtime's display target creates it at the end of its first presented frame, OQVR_KMS_FIRST_FRAME_FILE). A run
+# that was started and ended without a stop request, whatever the way (a non-zero exit, a signal: SIGSEGV, SIGABRT,
+# SIGKILL incl. the OOM killer; exit 0; the compositor watchdog's 71/72), is a crash and gets a new session at once,
+# in the same tracking mode, as often as it happens: a run that showed a frame proves the failure was passing.
+# Exceptions: the first 6DoF start that ends within FALLBACK_SECS before its first frame falls back to 3DoF (above);
+# a run that was refused before the client started (no `started`) is never started again. A restarted session that
+# ends before its first frame (a crash, the watchdog's 72, or a refusal) is a fault: no more starts, the reason on the
+# output and in the kernel log (FAULT_WHY), then the init's warm return to Android (the request file
+# /tmp/oqvr/boot-return, as the power key's 3-6 s hold makes it), only under the mainline init (/tmp/oqvr/boot-deadman)
+# and when no return is requested yet. The exit 71 counts as a shown frame and 72 as none even without the marker.
+# Exit: whatever the client exits with; 2 = refused before the client started (the reason on the output).
+# Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) every path is under it.
+set -u
+FALLBACK_SECS=60
+STALLED=71
+STALLED_FIRST=72
+# The proximity calibration used when the user's settings carry none: one headset's factory values (HIGH,LOW,CANC;
+# three numbers, nothing that identifies a unit), for wear detection on a headset whose own values were not given.
+PROX_DEFAULT=48,33,14
+R=
+if [ -n "${OQVR_TEST_ROOT:-}" ]; then
+	case $OQVR_TEST_ROOT in /?*) ;; *) echo "lobby: bad OQVR_TEST_ROOT" >&2; exit 2 ;; esac
+	[ -f "$OQVR_TEST_ROOT/OQVR_TEST_ROOT" ] || { echo "lobby: OQVR_TEST_ROOT has no marker file" >&2; exit 2; }
+	R=$OQVR_TEST_ROOT
+fi
+HERE=$(cd "$(dirname "$0")" && pwd)
+BUNDLE=$HERE/wv
+USER_CFG=$R/etc/oqvr/user
+O=$R/tmp/oqvr
+B=$O/wv
+CAL=$O/cal
+
+refuse() { echo "lobby: refused: $*"; exit 2; }
+# link NAME TARGET: 0 if NAME is (or now is) a link to TARGET, 1 if something else is there
+link() {
+	if [ -L "$1" ]; then
+		[ "$(readlink "$1")" = "$2" ]
+	elif [ -e "$1" ]; then
+		return 1
+	else
+		ln -s "$2" "$1"
+	fi
+}
+first() { w=; read -r w _ 2>/dev/null < "$1"; echo "$w"; }
+# setting NAME DEFAULT VALUE...: the first word of the user's file NAME if it is one of the VALUEs, else DEFAULT
+setting() {
+	sn=$1 sd=$2
+	shift 2
+	sv=
+	[ -f "$USER_CFG/$sn" ] && sv=$(first "$USER_CFG/$sn")
+	for a in "$@"; do [ "$sv" = "$a" ] && { echo "$sv"; return; }; done
+	echo "$sd"
+}
+# prox_ok FILE: one HIGH,LOW,CANC line of decimal numbers (the runtime checks the values themselves)
+prox_ok() {
+	[ "$(wc -c < "$1")" -le 40 ] && [ "$(wc -l < "$1")" -le 1 ] && grep -qxE '[0-9]{1,5},[0-9]{1,5},[0-9]{1,5}' "$1"
+}
+# server_addr VALUE: HOST[:PORT] as oqvr-wv-run's OQVR_WV_SERVER takes it -> srv_host, srv_port; 1 if it is not one
+# (the same function as oqvr-wv-run's, byte for byte)
+server_addr() {
+	sa=$1 srv_host= srv_port=9757
+	[ "${#sa}" -le 259 ] || return 1
+	case $sa in *:*) srv_port=${sa##*:} sa=${sa%:*} ;; esac
+	case $srv_port in [1-9] | [1-9][0-9] | [1-9][0-9][0-9] | [1-9][0-9][0-9][0-9] | [1-9][0-9][0-9][0-9][0-9]) ;; *) return 1 ;; esac
+	[ "$srv_port" -le 65535 ] || return 1
+	[ -n "$sa" ] && [ "${#sa}" -le 253 ] || return 1
+	case $sa in *[!A-Za-z0-9.-]*) return 1 ;; esac
+	if printf '%s\n' "$sa" | grep -qxE '[0-9.]+'; then
+		printf '%s\n' "$sa" | grep -qxE '(22[0-3]|2[01][0-9]|1[0-9][0-9]|[1-9][0-9]?)(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}' || return 1
+		case $sa in 127.*) return 1 ;; esac
+	else
+		printf '%s\n' "$sa" | grep -qxE '[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*' || return 1
+	fi
+	srv_host=$sa
+}
+now() { n=; read -r n _ 2>/dev/null < "$R/proc/uptime"; n=${n%%.*}; echo "${n:-0}"; }
+# klog TEXT: one line in the kernel log too (it reaches pstore), best effort.
+klog() { [ -w "$R/dev/kmsg" ] && echo "lobby: $*" >> "$R/dev/kmsg" 2>/dev/null; return 0; }
+stop=
+FAULT_WHY=
+wp=
+trap 'stop=1; [ -n "$wp" ] && kill -TERM "$wp" 2>/dev/null' TERM INT HUP
+LOB=$O/lobby
+STARTED=$LOB/started
+FRAME=$LOB/first-frame
+FALLBACK=
+# fault WHY: no more starts; the reason on the output and in the kernel log, then the init's warm return request.
+fault() {
+	FAULT_WHY=$1
+	echo "lobby: FAULT: $FAULT_WHY"
+	klog "FAULT: $FAULT_WHY"
+	if [ -e "$R/tmp/oqvr/boot-deadman" ] && [ ! -e "$R/tmp/oqvr/boot-return" ]; then
+		echo "lobby: FAULT: requesting the warm return to Android"
+		klog "FAULT: requesting the warm return to Android (/tmp/oqvr/boot-return)"
+		# writes: the init's return request (a /tmp file; the init then does its warm return to Android)
+		: > "$R/tmp/oqvr/boot-return"
+	else
+		echo "lobby: FAULT: no return requested (no mainline init, or a return is already requested)"
+	fi
+}
+# session [6dof]: `oqvr-wv-run lobby` until a run ends that is not started again (header); rc = its exit, el = the
+# seconds of the last run. A stop request (SIGTERM/SIGINT/SIGHUP, passed on) ends it without a new start. With
+# 6dof, FALLBACK=1 when the first run ended early before its first frame (the caller starts 3DoF).
+session() {
+	restarted= rc=0 el=0
+	mkdir -p "$LOB" 2>/dev/null
+	export OQVR_WV_STARTED_FILE=$STARTED OQVR_KMS_FIRST_FRAME_FILE=$FRAME
+	while :; do
+		[ -n "$stop" ] && return 0
+		rm -f "$STARTED" "$FRAME"
+		t0=$(now)
+		"$B/bin/oqvr-wv-run" lobby &
+		wp=$!
+		# a stop request that came between the check above and the start
+		[ -n "$stop" ] && kill -TERM "$wp" 2>/dev/null
+		while :; do
+			wait "$wp"; rc=$?
+			kill -0 "$wp" 2>/dev/null || break
+		done
+		wp=
+		el=$(($(now) - t0))
+		[ -n "$stop" ] && return 0
+		frame=
+		[ -e "$FRAME" ] && frame=1
+		[ "$rc" = "$STALLED" ] && frame=1
+		[ "$rc" = "$STALLED_FIRST" ] && frame=
+		if [ ! -e "$STARTED" ]; then
+			[ -n "$restarted" ] && fault "the restarted session was refused before the client started (exit $rc)"
+			[ -z "$restarted" ] && [ "${1:-}" = 6dof ] && [ "$rc" != 0 ] && [ "$el" -lt "$FALLBACK_SECS" ] && FALLBACK=1
+			return 0
+		fi
+		case $rc in
+		0) why="the client ended without a stop request (exit 0)" ;;
+		"$STALLED") why="the compositor stalled (exit $rc)" ;;
+		"$STALLED_FIRST") why="the compositor stalled before its first frame (exit $rc)" ;;
+		129 | 13[0-9] | 1[4-9][0-9] | 2[0-5][0-9]) why="the client died of signal $((rc - 128)) (exit $rc)" ;;
+		*) why="the client exited $rc" ;;
+		esac
+		if [ -z "$frame" ]; then
+			if [ -n "$restarted" ]; then
+				fault "the restarted session ended before its first frame: $why after ${el}s; not started again"
+				return 0
+			fi
+			if [ "${1:-}" = 6dof ] && [ "$el" -lt "$FALLBACK_SECS" ]; then
+				FALLBACK=1
+				return 0
+			fi
+		fi
+		why="$why after ${el}s, $([ -n "$frame" ] && echo "after its first frame" || echo "before its first frame")"
+		echo "lobby: $why: starting a new session"
+		klog "$why: starting a new session"
+		restarted=1
+	done
+}
+
+[ -x "$BUNDLE/bin/oqvr-wv-run" ] || refuse "no client bundle at $BUNDLE"
+if [ -L "$B" ]; then
+	[ "$(readlink "$B")" = "$BUNDLE" ] || refuse "$B links elsewhere ($(readlink "$B"))"
+elif [ -e "$B" ]; then
+	refuse "$B exists and is not the image's bundle (a bundle fetched by hand: start that one by hand)"
+else
+	ln -s "$BUNDLE" "$B" || refuse "cannot link $B"
+fi
+[ -f "$USER_CFG/optics.json" ] || [ -f "$CAL/optics.json" ] || refuse "no optics file (/etc/oqvr/user/optics.json)"
+mkdir -p "$CAL" || refuse "cannot make $CAL"
+[ -f "$USER_CFG/optics.json" ] && [ ! -f "$CAL/optics.json" ] &&
+	{ cp "$USER_CFG/optics.json" "$CAL/optics.json" || refuse "cannot copy optics.json"; }
+if [ -z "${OQVR_CTRL_ENABLE:-}" ]; then
+	OQVR_CTRL_ENABLE=1
+	c=
+	[ -f "$USER_CFG/lobby_controllers" ] && read -r c < "$USER_CFG/lobby_controllers"
+	[ "$c" = off ] && OQVR_CTRL_ENABLE=0
+fi
+export OQVR_CTRL_ENABLE
+
+# Sound, microphone, vibration, proximity (the settings above; a caller's own switch wins).
+OQVR_WV_AUDIO=${OQVR_WV_AUDIO:-$(setting audio speaker speaker headphone off)}
+OQVR_WV_MIC=${OQVR_WV_MIC:-$(setting mic on on off)}
+if [ -z "${OQVR_CTRL_HAPTICS:-}" ]; then
+	OQVR_CTRL_HAPTICS=0
+	[ "$OQVR_CTRL_ENABLE" = 1 ] && [ "$(setting haptics on on off)" = on ] && OQVR_CTRL_HAPTICS=1
+fi
+OQVR_PROX_MODE=${OQVR_PROX_MODE:-$(setting proximity on on off)}
+export OQVR_WV_AUDIO OQVR_WV_MIC OQVR_CTRL_HAPTICS OQVR_PROX_MODE
+pcal=
+if [ "$OQVR_PROX_MODE" = on ]; then
+	if [ -f "$CAL/prox_cal.txt" ]; then
+		pcal=" (calibration in place)"
+	elif [ -f "$USER_CFG/prox_cal.txt" ] && prox_ok "$USER_CFG/prox_cal.txt"; then
+		cp "$USER_CFG/prox_cal.txt" "$CAL/prox_cal.txt" || refuse "cannot copy prox_cal.txt"
+		pcal=" (the user's calibration)"
+	else
+		echo "$PROX_DEFAULT" > "$CAL/prox_cal.txt" || refuse "cannot write prox_cal.txt"
+		pcal=" (the default calibration)"
+	fi
+fi
+vib=off
+[ "$OQVR_CTRL_HAPTICS" = 1 ] && vib=on
+feat="sound $OQVR_WV_AUDIO, microphone $OQVR_WV_MIC, vibration $vib, proximity $OQVR_PROX_MODE$pcal"
+
+# The PC address (above): oqvr-wv-run's rule, so a value it would refuse is left out here and never stops the lobby.
+if [ -n "${OQVR_WV_SERVER+x}" ]; then
+	export OQVR_WV_SERVER
+	feat="$feat, PC address ${OQVR_WV_SERVER:-none} (from the caller)"
+elif [ -f "$USER_CFG/pc_address" ]; then
+	pa=$(first "$USER_CFG/pc_address")
+	if [ -z "$pa" ]; then
+		feat="$feat, PC address none"
+	elif server_addr "$pa"; then
+		export OQVR_WV_SERVER="$srv_host:$srv_port"
+		if [ -z "${OQVR_WV_SERVER_AUTOCONNECT:-}" ]; then
+			OQVR_WV_SERVER_AUTOCONNECT=1
+			[ "$(setting pc_autoconnect on on off)" = off ] && OQVR_WV_SERVER_AUTOCONNECT=0
+		fi
+		export OQVR_WV_SERVER_AUTOCONNECT
+		feat="$feat, PC address $OQVR_WV_SERVER (connect automatically $([ "$OQVR_WV_SERVER_AUTOCONNECT" = 1 ] && echo on || echo off))"
+	else
+		feat="$feat, PC address ignored (not HOST or HOST:PORT)"
+	fi
+fi
+
+# The tracking calibration the bring-up checked (its sums hold), or nothing.
+tcal=0
+(cd "$O" 2>/dev/null && [ -f tcal/SHA256SUMS ] && [ -f tcal/camera_calibration.json ] &&
+	[ -f tcal/imu_calibration.json ] && sha256sum -c -s tcal/SHA256SUMS) && tcal=1
+[ $tcal = 1 ] && [ ! -f "$CAL/imu_calibration.json" ] && cp "$O/tcal/imu_calibration.json" "$CAL/imu_calibration.json"
+
+ctrl=$([ "$OQVR_CTRL_ENABLE" = 1 ] && echo on || echo off)
+if [ -n "${OQVR_WV_SLAM:-}" ]; then
+	export OQVR_WV_SLAM
+	echo "lobby: starting $B/bin/oqvr-wv-run lobby (controllers $ctrl, $feat, OQVR_WV_SLAM=$OQVR_WV_SLAM from the caller)"
+	session
+	exit "$rc"
+fi
+t=
+[ -f "$USER_CFG/lobby_6dof" ] && read -r t < "$USER_CFG/lobby_6dof"
+cams=ok
+[ -f "$O/boot-bringup/cameras.status" ] && cams=$(first "$O/boot-bringup/cameras.status")
+why=
+if [ "$t" = off ]; then
+	why="lobby_6dof off"
+elif [ $tcal = 0 ]; then
+	why="no checked tracking calibration in /tmp/oqvr/tcal"
+elif [ ! -f "$HERE/slam/lib/libbasalt.so" ] || [ ! -x "$HERE/bin/oqvr-cam" ]; then
+	why="the image has no SLAM add-on or oqvr-cam"
+elif [ "$cams" != ok ]; then
+	why="the cameras group is not ok ($cams)"
+elif ! link "$O/slam" "$HERE/slam"; then
+	why="/tmp/oqvr/slam is not the image's add-on"
+elif ! link "$O/oqvr-cam" "$HERE/bin/oqvr-cam"; then
+	why="/tmp/oqvr/oqvr-cam is not the image's"
+fi
+
+run3dof() {
+	unset OQVR_CTRL_6DOF OQVR_MO_CTRL_6DOF_LED OQVR_MO_CAMS OQVR_CTRL_6DOF_SEED OQVR_CTRL_6DOF_VIS_DEG OQVR_WV_CPUS
+	export OQVR_WV_SLAM=0
+	echo "lobby: starting $B/bin/oqvr-wv-run lobby (controllers $ctrl, $feat, tracking 3DoF: $1)"
+	session
+	exit "$rc"
+}
+[ -z "$why" ] || run3dof "$why"
+
+export OQVR_WV_SLAM=1
+what="head SLAM"
+if [ "$OQVR_CTRL_ENABLE" = 1 ]; then
+	# The controllers' LED tracker: its tested switch set; a caller's own value of each wins.
+	export OQVR_CTRL_6DOF=${OQVR_CTRL_6DOF:-1} OQVR_MO_CTRL_6DOF_LED=${OQVR_MO_CTRL_6DOF_LED:-1}
+	export OQVR_MO_CAMS=${OQVR_MO_CAMS:-all} OQVR_CTRL_6DOF_SEED=${OQVR_CTRL_6DOF_SEED:-pose}
+	export OQVR_CTRL_6DOF_VIS_DEG=${OQVR_CTRL_6DOF_VIS_DEG:-85}
+	what="head SLAM, the controllers' LED tracker"
+fi
+echo "lobby: starting $B/bin/oqvr-wv-run lobby (controllers $ctrl, $feat, tracking 6DoF: $what)"
+session 6dof
+# The first 6DoF run ended early before its first frame (a refusal, the runtime refusing the calibration, a crash):
+# once more in 3DoF.
+[ -n "$FALLBACK" ] && run3dof "the 6DoF start ended after ${el}s (exit $rc)"
+exit "$rc"
