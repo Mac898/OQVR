@@ -24,14 +24,10 @@ yourself; read it first ([host/host-setup.sh](../host/host-setup.sh)). The `--nf
 `kernel/build.sh` applies the series to Linux v6.18.55 and builds `Image`, the device tree blob and the modules. The
 tested kernel is the one built with `--debug`. Details: [kernel/README.md](../kernel/README.md#building).
 
-The release kernel was built with these values, which a byte-identical rebuild of the same tree needs:
+For a reproducible build, set fixed `KBUILD_BUILD_TIMESTAMP`, `KBUILD_BUILD_VERSION`, `KBUILD_BUILD_USER` and
+`KBUILD_BUILD_HOST` values of your own (see [kernel/README.md](../kernel/README.md#building)).
 
-```sh
-KBUILD_BUILD_TIMESTAMP='Thu Jan  1 00:00:00 UTC 2026' KBUILD_BUILD_VERSION=1 \
-KBUILD_BUILD_USER=mac KBUILD_BUILD_HOST=mac-desktop
-```
-
-Its release string is `6.18.55-00109-g48c4cdec5347`. The suffix is the git hash of the applied series, so a tree made
+The release kernel's release string is `6.18.55-00109-g48c4cdec5347`. The suffix is the git hash of the applied series, so a tree made
 with `git am` gets its own release string, and its modules differ from the release's in their version magic.
 
 The modules end up in `out/modules/lib/modules/<release>`. The root image and the initramfs take them as a tarball

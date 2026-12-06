@@ -39,8 +39,8 @@ read loop that debug patch 03 runs on a workqueue at the first frame.
 `patches-debug/` and adds `quest2-diag.config`; `--out DIR`; `--obj DIR` (the build tree, default `OUT/build`);
 `--config FILE` (start from a complete `.config` with `olddefconfig` instead of the fragments, to rebuild a kernel
 whose `.config` was kept); `--jobs N`; `--branch NAME`; `--no-apply`. The cross compiler defaults to
-`aarch64-linux-gnu-`. For a byte-identical rebuild also set the `KBUILD_BUILD_TIMESTAMP`, `KBUILD_BUILD_VERSION`,
-`KBUILD_BUILD_USER` and `KBUILD_BUILD_HOST` of the original build; give the timestamp in a form `date -d` parses
+`aarch64-linux-gnu-`. For a reproducible build also set fixed `KBUILD_BUILD_TIMESTAMP`, `KBUILD_BUILD_VERSION`,
+`KBUILD_BUILD_USER` and `KBUILD_BUILD_HOST` values of your own; give the timestamp in a form `date -d` parses
 (for example with a numeric zone, `+1100`), or the built-in initramfs gets the wall-clock time.
 
 `--debug` builds the tested kernel, the one in the beta images: its `.config` is the tested configuration. Without
