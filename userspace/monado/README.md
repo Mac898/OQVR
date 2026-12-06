@@ -27,8 +27,12 @@ the next write after 20 ms instead of 100 ms. 0031 and 0032 place the threads: t
 (`OQVR_COMP_CPUS`, `OQVR_COMP_UCLAMP` and so on) changes the layout. 0033 gives a stalled compositor its own exit
 status (71 after a presented frame, 72 before any) and catches a stall before the first frame; 0034 marks the
 first presented frame in a file (`OQVR_KMS_FIRST_FRAME_FILE`), so a supervisor can tell a client that showed a
-frame from one that did not. The series as a whole is the tested runtime; 0017-0024 change nothing with their
-switches unset.
+frame from one that did not. 0035 ends a haptic pulse merged up to the byte already driven at its own end, so a
+burst of hits no longer holds the motor at full strength. 0036-0038 keep the controllers' tilt right in fast play:
+the gyro bias is learnt only at rest, not from a slow turn; poses taken on a held track level the orientation
+(`OQVR_CTRL_6DOF_TILT_CHECK=0` turns this off with the tilt check) and an optical tilt fix may correct up to 90 degrees
+from a longer run; the orientation uses the controller's factory IMU calibration once it is loaded. The series as
+a whole is the tested runtime; 0017-0024 change nothing with their switches unset.
 
 ```
 userspace/turnip/build.sh    # first: the Turnip bundle

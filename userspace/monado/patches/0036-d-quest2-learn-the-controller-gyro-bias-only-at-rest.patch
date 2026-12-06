@@ -1,0 +1,125 @@
+From aa9798765fb2686db3ecc35e536d0b2965cf8860 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 7 Dec 2026 00:01:54 +1100
+Subject: [PATCH 36/38] d/quest2: learn the controller gyro bias only at rest,
+ not from a slow turn
+
+---
+ src/xrt/drivers/quest2/q2_ctrl_orient.c | 53 ++++++++++++++++++++++++-
+ src/xrt/drivers/quest2/q2_ctrl_orient.h | 10 ++++-
+ 2 files changed, 60 insertions(+), 3 deletions(-)
+
+diff --git a/src/xrt/drivers/quest2/q2_ctrl_orient.c b/src/xrt/drivers/quest2/q2_ctrl_orient.c
+index 1170f22d..dba8e53e 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl_orient.c
++++ b/src/xrt/drivers/quest2/q2_ctrl_orient.c
+@@ -16,6 +16,11 @@
+ 
+ #define SETTLE_SAMPLES 500       //!< 1 s at 500 Hz before the first automatic recentre
+ #define BIAS_RATE 0.002f         //!< about a 1 s time constant at 500 Hz
++#define BIAS_FIRST_UPDATES 500   //!< the first still samples learn the bias within STILL_GYRO_RADS at once ...
++#define BIAS_NEAR_RADS 0.0262f   //!< ... later ones only within ~1.5 deg/s of the estimate ...
++#define BIAS_NEAR_NS 300000000LL //!< ... held for 0.3 s
++#define BIAS_WIDE_NS 2000000000LL //!< or within STILL_GYRO_RADS for 2 s ...
++#define BIAS_WIDE_COS 0.99985f   //!< ... with gravity's direction in the IMU frame within 1 deg of its first
+ #define STILL_GYRO_RADS 0.08f    //!< ~4.6 deg/s from the bias estimate
+ #define STILL_ACCEL_MS2 0.6f     //!< |a| within this of g
+ #define START_ACCEL_MS2 2.0f     //!< gravity start: |a| within this of g (a hand moving gently still qualifies) ...
+@@ -236,20 +241,64 @@ snap_tilt(struct q2_ctrl_orient *o, int64_t ts_ns)
+ 	}
+ }
+ 
++/*!
++ * Whether this sample (accelerometer @p a, its length @p an, the gyro less the bias estimate @p dn) teaches the bias.
++ * Still means |a| within STILL_ACCEL_MS2 of g and the reading within STILL_GYRO_RADS of the estimate. The first
++ * BIAS_FIRST_UPDATES still samples count at once (the estimate starts at 0). After that a hand turning slowly, held
++ * or drifting between moves, reads like a bias: learnt, it would turn the orientation at that rate through all the
++ * play that follows (no still sample to unlearn it). So a sample counts only once the reading has stayed within
++ * BIAS_NEAR_RADS of the estimate for BIAS_NEAR_NS, or within STILL_GYRO_RADS for BIAS_WIDE_NS with the reading
++ * within BIAS_NEAR_RADS of the stretch's first and gravity's direction in the IMU frame within 1 deg of where it was
++ * (a controller at rest whose bias moved, not one turning slowly about a level axis; a steady turn about the
++ * vertical alone cannot be told from a bias by the IMU).
++ */
++static bool
++bias_learn(struct q2_ctrl_orient *o, int64_t ts_ns, const struct xrt_vec3 *a, const struct xrt_vec3 *g, float an, float dn)
++{
++	bool still = fabsf(an - G_MS2) < STILL_ACCEL_MS2 && dn < STILL_GYRO_RADS;
++	if (!still) {
++		o->bias_near_from_ns = 0;
++		o->bias_wide_from_ns = 0;
++		return false;
++	}
++	if (o->bias_updates < BIAS_FIRST_UPDATES) {
++		return true;
++	}
++	struct xrt_vec3 u = {a->x / an, a->y / an, a->z / an};
++	struct xrt_vec3 dw = {g->x - o->bias_wide_w0.x, g->y - o->bias_wide_w0.y, g->z - o->bias_wide_w0.z};
++	if (o->bias_wide_from_ns == 0 ||
++	    u.x * o->bias_wide_a0.x + u.y * o->bias_wide_a0.y + u.z * o->bias_wide_a0.z < BIAS_WIDE_COS ||
++	    dw.x * dw.x + dw.y * dw.y + dw.z * dw.z >= BIAS_NEAR_RADS * BIAS_NEAR_RADS) {
++		// a new stretch, or gravity moved in the IMU frame, or the reading changed: start again from here
++		o->bias_wide_from_ns = ts_ns;
++		o->bias_wide_a0 = u;
++		o->bias_wide_w0 = *g;
++	}
++	if (dn >= BIAS_NEAR_RADS) {
++		o->bias_near_from_ns = 0;
++	} else if (o->bias_near_from_ns == 0) {
++		o->bias_near_from_ns = ts_ns;
++	}
++	bool near = o->bias_near_from_ns != 0 && ts_ns - o->bias_near_from_ns >= BIAS_NEAR_NS;
++	bool wide = ts_ns - o->bias_wide_from_ns >= BIAS_WIDE_NS;
++	return near || wide;
++}
++
+ void
+ q2_ctrl_orient_imu(struct q2_ctrl_orient *o, int64_t ts_ns, const float accel[3], const float gyro[3])
+ {
+ 	struct xrt_vec3 a = {accel[0], accel[1], accel[2]};
+ 	struct xrt_vec3 g = {gyro[0], gyro[1], gyro[2]};
+ 
+-	// Gyro bias: follow the reading slowly while the controller is still.
++	// Gyro bias: follow the reading slowly while the controller is still (bias_learn).
+ 	struct xrt_vec3 d = {g.x - o->gyro_bias.x, g.y - o->gyro_bias.y, g.z - o->gyro_bias.z};
+ 	float an = sqrtf(a.x * a.x + a.y * a.y + a.z * a.z);
+ 	float dn = sqrtf(d.x * d.x + d.y * d.y + d.z * d.z);
+-	if (fabsf(an - G_MS2) < STILL_ACCEL_MS2 && dn < STILL_GYRO_RADS) {
++	if (bias_learn(o, ts_ns, &a, &g, an, dn)) {
+ 		o->gyro_bias.x += d.x * BIAS_RATE;
+ 		o->gyro_bias.y += d.y * BIAS_RATE;
+ 		o->gyro_bias.z += d.z * BIAS_RATE;
++		o->bias_updates++;
+ 	}
+ 	struct xrt_vec3 ag, gg;
+ 	math_quat_rotate_vec3(&o->imu_to_grip, &a, &ag);
+diff --git a/src/xrt/drivers/quest2/q2_ctrl_orient.h b/src/xrt/drivers/quest2/q2_ctrl_orient.h
+index 32fc2290..137331e3 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl_orient.h
++++ b/src/xrt/drivers/quest2/q2_ctrl_orient.h
+@@ -6,7 +6,10 @@
+  *
+  * The controller IMU goes through the IMU-to-pose rotation into the frame the hand holds as "pointing level,
+  * straight ahead" (X right, Y up, -Z forward) and from there through m_imu_3dof with a slow gyro bias estimate
+- * while the controller is still. Yaw is not observable from the IMU: the controller's forward is turned, about +Y
++ * while the controller is still. The first second of still samples learns the bias within ~4.6 deg/s; after that a
++ * sample counts only once the reading has stayed within 1.5 deg/s of the estimate for 0.3 s (or within 4.6 deg/s
++ * for 2 s with gravity's direction in the IMU frame steady to 1 deg: a bias that moved), so a hand turning slowly
++ * is not learnt as bias (it would then turn the orientation at that rate through all the play that follows). Yaw is not observable from the IMU: the controller's forward is turned, about +Y
+  * only, onto the head's forward ("recentre").
+  *
+  * Start (OQVR_CTRL_START):
+@@ -62,6 +65,11 @@ struct q2_ctrl_orient
+ 	struct m_imu_3dof fusion;
+ 	struct xrt_quat imu_to_grip;
+ 	struct xrt_vec3 gyro_bias;
++	//! Bias samples learnt; the start of the current still stretch within the narrow and within the wide gate
++	//! (0: none), and gravity's direction in the IMU frame and the reading at the wide stretch's start.
++	uint32_t bias_updates;
++	int64_t bias_near_from_ns, bias_wide_from_ns;
++	struct xrt_vec3 bias_wide_a0, bias_wide_w0;
+ 	uint64_t imu_samples;
+ 	int64_t last_imu_ns;
+ 
+-- 
+2.53.0
+

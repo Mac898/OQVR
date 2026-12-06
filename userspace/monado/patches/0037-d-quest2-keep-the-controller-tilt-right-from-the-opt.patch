@@ -1,0 +1,315 @@
+From 17dc45e46d50127f0bb0fc048e57fef10a421eea Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 7 Dec 2026 00:01:54 +1100
+Subject: [PATCH 37/38] d/quest2: keep the controller tilt right from the
+ optical poses in fast play
+
+---
+ src/xrt/drivers/quest2/q2_controller.c  | 26 +++++++-
+ src/xrt/drivers/quest2/q2_ctrl_fusion.c | 85 ++++++++++++++++++++++---
+ src/xrt/drivers/quest2/q2_ctrl_fusion.h | 39 +++++++++++-
+ src/xrt/drivers/quest2/q2_ctrl_orient.c |  8 +++
+ src/xrt/drivers/quest2/q2_ctrl_orient.h |  7 ++
+ 5 files changed, 153 insertions(+), 12 deletions(-)
+
+diff --git a/src/xrt/drivers/quest2/q2_controller.c b/src/xrt/drivers/quest2/q2_controller.c
+index 44699e0c..63d8883c 100644
+--- a/src/xrt/drivers/quest2/q2_controller.c
++++ b/src/xrt/drivers/quest2/q2_controller.c
+@@ -43,7 +43,11 @@
+  *    gets no up from an unchecked tilt, so its searches and the joint search's tie-break run without one.
+  *    Poses confirmed by a second camera that agree with each other but are refused as not level then put the
+  *    tilt right (q2_ctrl_fusion's tilt_fix); so do they, while no pose is held, for a checked tilt that drifted by
+- *    up to 30 deg (else the hand stays lost until it is held still). 0 always gives the up and makes no optical fix.
++ *    up to 30 deg, and up to 90 deg with the larger run of solid poses (else the hand stays lost until it is held
++ *    still). The fix also makes the alignment level. While a track is held, the tilt the alignment absorbs (the
++ *    3DoF tilt drifting in fast play) is moved into the 3DoF orientation, at most 0.5 deg per taken pose
++ *    (q2_ctrl_fusion's level_turn): the poses keep the 3DoF tilt right, which the still gravity readings cannot
++ *    do in play. 0 always gives the up and makes no optical fix or levelling.
+  *  - Every turn of the 3DoF orientation at once (that fix, or a still tilt error taken out at once) turns the
+  *    fusion's history with it (q2_ctrl_fusion_rot_jump).
+  * Without optical poses the position is an estimate in front of and below the head, flagged valid but not
+@@ -202,6 +206,8 @@ struct q2_controller
+ 	//! The fusion's counts at the window's start (lock): gate predictions by source, large realigns, waits, mirror
+ 	//! drops, capped tilt fixes.
+ 	uint64_t win_pred_imu0, win_pred_fit0, win_large0, win_large_waits0, win_mirror_drops0, win_tilt_capped0;
++	uint64_t win_level_steps0;
++	double win_level_deg0;
+ };
+ 
+ //! Loss lines per hand and second at most (the rest counted in the next one).
+@@ -379,7 +385,8 @@ window_count(struct q2_controller *c, int64_t ts_ns, enum q2_ctrl_fusion_result
+ 	         "once %llu (largest %.0f deg); tilt %s, checked by stillness %llu, by an optical pose %llu, unchecked "
+ 	         "after a gap %llu, put right from the optical poses %llu (largest %.0f deg); gate predictions from the "
+ 	         "accelerometer %llu, from the fit %llu; large new alignments %llu (runs held to the larger bar %llu); held "
+-	         "tracks dropped by the mirror test %llu; tilt fixes over %.0f deg waiting for the longer run %llu\n",
++	         "tracks dropped by the mirror test %llu; tilt fixes over %.0f deg waiting for the longer run %llu; tilt "
++	         "levelled from the alignment while tracked %llu times (%.1f deg)\n",
+ 	         c->hand ? "right" : "left", (double)(ts_ns - c->win_start_ns) / 1e9, total, c->win_n[Q2_CTRL_FUSION_TAKEN],
+ 	         c->win_n[Q2_CTRL_FUSION_PENDING], c->win_n[Q2_CTRL_FUSION_DROPPED], c->win_n[Q2_CTRL_FUSION_GRAVITY],
+ 	         med, c->win_tilt_max, c->win_n[Q2_CTRL_FUSION_REFUSED], c->win_n[Q2_CTRL_FUSION_NO_IMU], sn, smean, smax,
+@@ -393,7 +400,11 @@ window_count(struct q2_controller *c, int64_t ts_ns, enum q2_ctrl_fusion_result
+ 	         (unsigned long long)(c->fusion.large_realigns - c->win_large0),
+ 	         (unsigned long long)(c->fusion.large_waits - c->win_large_waits0),
+ 	         (unsigned long long)(c->fusion.mirror_drops - c->win_mirror_drops0), (double)Q2_CTRL_FUSION_TILT_CAP_DEG,
+-	         (unsigned long long)(c->fusion.tilt_capped - c->win_tilt_capped0));
++	         (unsigned long long)(c->fusion.tilt_capped - c->win_tilt_capped0),
++	         (unsigned long long)(c->fusion.level_steps - c->win_level_steps0),
++	         c->fusion.level_deg - c->win_level_deg0);
++	c->win_level_steps0 = c->fusion.level_steps;
++	c->win_level_deg0 = c->fusion.level_deg;
+ 	c->win_pred_imu0 = c->fusion.pred_imu;
+ 	c->win_pred_fit0 = c->fusion.pred_fit;
+ 	c->win_large0 = c->fusion.large_realigns;
+@@ -509,10 +520,19 @@ cstl_sample(void *user, int hand, const struct q2_cstl_sample *s)
+ 			if (q2_ctrl_orient_take_jump(&c->orient, &jq)) {
+ 				q2_ctrl_fusion_rot_jump(&c->fusion, &jq);
+ 			}
++			q2_ctrl_fusion_tilt_fix_applied(&c->fusion);
+ 			fixed = true; // every fix is one line
+ 			c->tilt_fix_said++;
+ 		}
+ 	}
++	// optical gravity while tracked: a step of the tilt the alignment absorbed into the 3DoF orientation
++	if (c->fusion.level_due) {
++		c->fusion.level_due = false;
++		if (c->tilt_check) {
++			q2_ctrl_orient_level(&c->orient, &c->fusion.level_turn);
++			q2_ctrl_fusion_level_turn(&c->fusion, &c->fusion.level_turn);
++		}
++	}
+ 	// a new alignment: one line (what it turned, from how many poses, held or not, where)
+ 	struct q2_ctrl_fusion_realign_event rev = c->fusion.realign_ev;
+ 	c->fusion.realign_ev.due = false;
+diff --git a/src/xrt/drivers/quest2/q2_ctrl_fusion.c b/src/xrt/drivers/quest2/q2_ctrl_fusion.c
+index 645b28c2..c78fb814 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl_fusion.c
++++ b/src/xrt/drivers/quest2/q2_ctrl_fusion.c
+@@ -566,6 +566,39 @@ imu_fix(struct q2_ctrl_fusion *f, int64_t ts_ns, const struct xrt_pose *grip, bo
+ 	}
+ }
+ 
++//! The turn S of the 3DoF world about a level axis that makes the alignment @p a level (a x S^-1 a turn about +Y).
++static struct xrt_quat
++level_of(const struct xrt_quat *a)
++{
++	// with r' = S x r the alignment becomes a x S^-1, level when S^-1 x +Y = a^-1 x +Y
++	struct xrt_quat ai, S;
++	struct xrt_vec3 y = {0.0f, 1.0f, 0.0f}, v;
++	math_quat_invert(a, &ai);
++	math_quat_rotate_vec3(&ai, &y, &v);
++	math_quat_from_vec_a_to_vec_b(&v, &y, &S);
++	math_quat_normalize(&S);
++	return S;
++}
++
++//! A pose was taken on the held track: the tilt the alignment absorbed, a step of it into the 3DoF (level_due).
++static void
++level_step(struct q2_ctrl_fusion *f)
++{
++	float deg = tilt_deg(&f->align);
++	if (deg <= Q2_CTRL_FUSION_LEVEL_MIN_DEG) {
++		return;
++	}
++	struct xrt_quat S = level_of(&f->align), id = XRT_QUAT_IDENTITY;
++	if (deg > Q2_CTRL_FUSION_LEVEL_STEP_DEG) {
++		struct xrt_quat part;
++		math_quat_slerp(&id, &S, Q2_CTRL_FUSION_LEVEL_STEP_DEG / deg, &part);
++		math_quat_normalize(&part);
++		S = part;
++	}
++	f->level_turn = S;
++	f->level_due = true;
++}
++
+ //! Take @p grip at @p ts_ns: position, velocity, alignment.
+ static void
+ take(struct q2_ctrl_fusion *f, int64_t ts_ns, const struct xrt_pose *grip, const struct xrt_quat *target,
+@@ -644,6 +677,9 @@ take(struct q2_ctrl_fusion *f, int64_t ts_ns, const struct xrt_pose *grip, const
+ 		f->align = n;
+ 	}
+ 	f->align_ns = ts_ns;
++	if (!restart) {
++		level_step(f);
++	}
+ }
+ 
+ /*!
+@@ -690,13 +726,10 @@ tilt_run_push(struct q2_ctrl_fusion *f, int64_t ts_ns, const struct xrt_vec3 *po
+ 		return;
+ 	}
+ 	// target = grip x r^-1; with r' = S x r the new target is target x S^-1, level when S^-1 x +Y = target^-1 x +Y
+-	struct xrt_quat ti, S;
+-	struct xrt_vec3 y = {0.0f, 1.0f, 0.0f}, a;
+-	math_quat_invert(target, &ti);
+-	math_quat_rotate_vec3(&ti, &y, &a);
+-	math_quat_from_vec_a_to_vec_b(&a, &y, &S);
+-	math_quat_normalize(&S);
+-	if (q2_ctrl_fusion_angle_deg(&S) > Q2_CTRL_FUSION_TILT_CAP_DEG) {
++	struct xrt_quat S = level_of(target);
++	// a drift over Q2_CTRL_FUSION_DRIFT_FIX_DEG (a tilt that ran away in long fast play) needs the larger run too
++	float cap = drift ? Q2_CTRL_FUSION_DRIFT_FIX_DEG : Q2_CTRL_FUSION_TILT_CAP_DEG;
++	if (q2_ctrl_fusion_angle_deg(&S) > cap) {
+ 		bool all_solid = true;
+ 		for (uint32_t i = 0; i < f->trun_n; i++) {
+ 			all_solid = all_solid && f->trun[i].solid;
+@@ -712,9 +745,45 @@ tilt_run_push(struct q2_ctrl_fusion *f, int64_t ts_ns, const struct xrt_vec3 *po
+ 	f->tilt_fix = S;
+ 	f->tilt_fix_due = true;
+ 	f->tilt_fix_drift = drift;
++	struct xrt_quat Si;
++	math_quat_invert(&S, &Si);
++	math_quat_rotate(target, &Si, &f->tilt_fix_align);
++	math_quat_normalize(&f->tilt_fix_align);
++	f->tilt_fix_align_ns = ts_ns;
+ 	f->trun_n = 0;
+ }
+ 
++void
++q2_ctrl_fusion_tilt_fix_applied(struct q2_ctrl_fusion *f)
++{
++	if (f->have_align && angle_deg(&f->tilt_fix_align, &f->align) > LARGE_REALIGN_DEG) {
++		return; // a new heading as well: that is the realign bar's to judge
++	}
++	f->align = f->tilt_fix_align;
++	f->have_align = true;
++	f->align_ns = f->tilt_fix_align_ns;
++}
++
++void
++q2_ctrl_fusion_level_turn(struct q2_ctrl_fusion *f, const struct xrt_quat *turn)
++{
++	for (uint32_t i = 0; i < f->ring_count; i++) {
++		struct xrt_quat r = f->ring[i].rot;
++		math_quat_rotate(turn, &r, &f->ring[i].rot);
++		math_quat_normalize(&f->ring[i].rot);
++	}
++	q2_imupos_turn_world(&f->ip, turn);
++	if (f->have_align) {
++		struct xrt_quat ti, a;
++		math_quat_invert(turn, &ti);
++		math_quat_rotate(&f->align, &ti, &a);
++		math_quat_normalize(&a);
++		f->align = a;
++	}
++	f->level_steps++;
++	f->level_deg += q2_ctrl_fusion_angle_deg(turn);
++}
++
+ void
+ q2_ctrl_fusion_rot_jump(struct q2_ctrl_fusion *f, const struct xrt_quat *jump)
+ {
+@@ -811,7 +880,7 @@ optical_judge(struct q2_ctrl_fusion *f,
+ 		}
+ 		if (f->last_tilt_deg > f->tilt_max_deg) {
+ 			// a checked tilt that drifted while no pose is held: the same run, only for a drift's size
+-			bool drift = !f->tilt_unchecked && f->last_tilt_deg <= Q2_CTRL_FUSION_DRIFT_FIX_DEG &&
++			bool drift = !f->tilt_unchecked && f->last_tilt_deg <= Q2_CTRL_FUSION_DRIFT_FIX_MAX_DEG &&
+ 			             !q2_ctrl_fusion_holding(f, ts_ns);
+ 			if (confirmed && (f->tilt_unchecked || drift)) {
+ 				tilt_run_push(f, ts_ns, &grip.position, &target, !f->tilt_unchecked,
+diff --git a/src/xrt/drivers/quest2/q2_ctrl_fusion.h b/src/xrt/drivers/quest2/q2_ctrl_fusion.h
+index 42d05cc4..b4409fb2 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl_fusion.h
++++ b/src/xrt/drivers/quest2/q2_ctrl_fusion.h
+@@ -196,8 +196,14 @@ struct q2_ctrl_fusion_show_stats
+ //! spanning 200 ms, all of them solid (q2_ctrl_fusion_run_entry::solid).
+ #define Q2_CTRL_FUSION_TILT_CAP_DEG 45.0f
+ #define Q2_CTRL_FUSION_TILT_POSES_LARGE 8
+-//! A checked 3DoF tilt that has drifted: put right the same way while no pose is held, up to this far off level.
++//! A checked 3DoF tilt that has drifted: put right the same way while no pose is held, up to this far off level
++//! with Q2_CTRL_FUSION_TILT_POSES sets; up to Q2_CTRL_FUSION_DRIFT_FIX_MAX_DEG with the larger run of solid sets.
+ #define Q2_CTRL_FUSION_DRIFT_FIX_DEG 30.0f
++#define Q2_CTRL_FUSION_DRIFT_FIX_MAX_DEG 90.0f
++//! While a track is held, the tilt the alignment has absorbed is moved into the 3DoF orientation (level_turn) once
++//! over this many degrees, at most Q2_CTRL_FUSION_LEVEL_STEP_DEG per taken pose.
++#define Q2_CTRL_FUSION_LEVEL_MIN_DEG 1.0f
++#define Q2_CTRL_FUSION_LEVEL_STEP_DEG 0.5f
+ 
+ struct q2_ctrl_fusion
+ {
+@@ -297,6 +303,25 @@ struct q2_ctrl_fusion
+ 	bool tilt_unchecked;
+ 	bool tilt_fix_due, tilt_seen, tilt_fix_drift;
+ 	struct xrt_quat tilt_fix;
++	/*!
++	 * With @ref tilt_fix: the run's newest alignment made level by it, and its time. After applying the fix the
++	 * caller calls q2_ctrl_fusion_tilt_fix_applied, which takes it as the alignment (when it is within 45 deg of
++	 * the held one, or there is none): the level the gravity gate measures against is then the one the fix made.
++	 */
++	struct xrt_quat tilt_fix_align;
++	int64_t tilt_fix_align_ns;
++	/*!
++	 * Optical gravity while tracked: the 3DoF tilt drifts in play (gyro bias, fast turns) and the alignment absorbs
++	 * it, pose by pose. Once that tilt is over Q2_CTRL_FUSION_LEVEL_MIN_DEG, a pose taken on the held track (not a
++	 * new lock) sets @ref level_due with @ref level_turn: a turn of the 3DoF world about a level axis of at most
++	 * Q2_CTRL_FUSION_LEVEL_STEP_DEG towards the alignment's level. The caller turns the 3DoF orientation by it
++	 * (q2_ctrl_orient_level) and calls q2_ctrl_fusion_level_turn; the shown orientation does not move. Counted in
++	 * @ref level_steps and @ref level_deg (degrees turned).
++	 */
++	bool level_due;
++	struct xrt_quat level_turn;
++	uint64_t level_steps;
++	double level_deg;
+ 	uint32_t trun_n;
+ 	struct
+ 	{
+@@ -402,6 +427,18 @@ q2_ctrl_fusion_up_in_model(const struct q2_ctrl_fusion *f, int64_t at_ns, struct
+ void
+ q2_ctrl_fusion_rot_jump(struct q2_ctrl_fusion *f, const struct xrt_quat *jump);
+ 
++//! After a tilt fix was applied (q2_ctrl_fusion_rot_jump with tilt_fix): take tilt_fix_align as the alignment.
++void
++q2_ctrl_fusion_tilt_fix_applied(struct q2_ctrl_fusion *f);
++
++/*!
++ * The 3DoF orientation was turned by @p turn (level_turn, small): the history turns with it and the alignment by
++ * the inverse, so the shown orientation stays. Unlike q2_ctrl_fusion_rot_jump the runs and the accelerometer
++ * filter go on.
++ */
++void
++q2_ctrl_fusion_level_turn(struct q2_ctrl_fusion *f, const struct xrt_quat *turn);
++
+ //! Whether a position is held at @p at_ns.
+ bool
+ q2_ctrl_fusion_holding(const struct q2_ctrl_fusion *f, int64_t at_ns);
+diff --git a/src/xrt/drivers/quest2/q2_ctrl_orient.c b/src/xrt/drivers/quest2/q2_ctrl_orient.c
+index dba8e53e..9bf57e75 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl_orient.c
++++ b/src/xrt/drivers/quest2/q2_ctrl_orient.c
+@@ -143,6 +143,14 @@ q2_ctrl_orient_take_jump(struct q2_ctrl_orient *o, struct xrt_quat *out)
+ 	return true;
+ }
+ 
++void
++q2_ctrl_orient_level(struct q2_ctrl_orient *o, const struct xrt_quat *turn)
++{
++	struct xrt_quat old = o->fusion.rot;
++	math_quat_rotate(turn, &old, &o->fusion.rot);
++	math_quat_normalize(&o->fusion.rot);
++}
++
+ void
+ q2_ctrl_orient_correct_tilt(struct q2_ctrl_orient *o, const struct xrt_quat *fix)
+ {
+diff --git a/src/xrt/drivers/quest2/q2_ctrl_orient.h b/src/xrt/drivers/quest2/q2_ctrl_orient.h
+index 137331e3..ea264d43 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl_orient.h
++++ b/src/xrt/drivers/quest2/q2_ctrl_orient.h
+@@ -167,6 +167,13 @@ q2_ctrl_orient_close(struct q2_ctrl_orient *o);
+ void
+ q2_ctrl_orient_imu(struct q2_ctrl_orient *o, int64_t ts_ns, const float accel[3], const float gyro[3]);
+ 
++/*!
++ * Turn the 3DoF orientation by @p turn in its world, on the left (a small step towards the optical level while
++ * tracked; the caller turns the fusion's history itself). No jump is kept for the caller and nothing is counted.
++ */
++void
++q2_ctrl_orient_level(struct q2_ctrl_orient *o, const struct xrt_quat *turn);
++
+ /*!
+  * Put the tilt right from the optical poses: turn the orientation by @p fix in its own world (on the left; a turn
+  * about a level axis from q2_ctrl_fusion's tilt_fix). The tilt then counts as checked; the turn is kept for
+-- 
+2.53.0
+

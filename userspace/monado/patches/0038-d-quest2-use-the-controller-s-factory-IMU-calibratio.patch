@@ -1,0 +1,258 @@
+From aba810f8bf6c1f5c6b540ad8904f39e345671951 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 7 Dec 2026 00:16:44 +1100
+Subject: [PATCH 38/38] d/quest2: use the controller's factory IMU calibration
+ in the 3DoF orientation
+
+---
+ src/xrt/drivers/quest2/q2_controller.c  | 44 ++++++++++++-
+ src/xrt/drivers/quest2/q2_ctrl_orient.c | 85 +++++++++++++++++++++++++
+ src/xrt/drivers/quest2/q2_ctrl_orient.h | 28 ++++++++
+ 3 files changed, 156 insertions(+), 1 deletion(-)
+
+diff --git a/src/xrt/drivers/quest2/q2_controller.c b/src/xrt/drivers/quest2/q2_controller.c
+index 63d8883c..11783d89 100644
+--- a/src/xrt/drivers/quest2/q2_controller.c
++++ b/src/xrt/drivers/quest2/q2_controller.c
+@@ -14,6 +14,9 @@
+  * OQVR_STAGE_RECENTRE names (default the right controller's system = Meta button) recentres the reference spaces as well
+  * (q2_space.c: Monado's recenter_local_spaces, STAGE following). The hold is checked on every report and every
+  * IMU sample, so it fires even when the controller sends the buttons only on a change.
++ * Once the controller's calibration blob is loaded (OQVR_CTRL_CAL_DIR) the 3DoF path uses its factory gyro and
++ * accelerometer matrices and biases (in the IMU's axes: the scale and non-orthogonality), else the nominal scale; a
++ * line per hand says which (and the start line names the scale in use then).
+  * A pose asked for a time past the newest IMU sample gets the orientation turned on by the newest gyro reading
+  * (bias removed) to that time, as the position is carried on, at most OQVR_CTRL_ORIENT_PREDICT_MS (default 80,
+  * 0..150) past the sample; a query further ahead gets that limit's turn. OQVR_CTRL_ORIENT_PREDICT=0: the newest
+@@ -166,6 +169,8 @@ struct q2_controller
+ 	struct os_mutex lock;
+ 	struct q2_ctrl_orient orient;
+ 	bool said_start;
++	//! The factory IMU calibration for the 3DoF path: 0 not loaded (nominal scale), 1 in use, 2 refused.
++	int orient_cal;
+ 	struct q2_hold menu_hold;
+ 
+ 	struct q2_ctrl_input in;
+@@ -758,6 +763,7 @@ imu_cb(void *user, int hand, int64_t ts_ns, const float accel[3], const float gy
+ 	bool say = !was_started && c->orient.started && !c->said_start;
+ 	c->said_start |= say;
+ 	float tilt = c->orient.start_tilt_deg;
++	bool cal_used = c->orient.have_cal;
+ 	bool fired;
+ 	bool spaces = check_hold_locked(c, ts_ns, &fired);
+ 	bool joined = c->cstl_joined;
+@@ -774,13 +780,48 @@ imu_cb(void *user, int hand, int64_t ts_ns, const float accel[3], const float gy
+ #endif
+ 	os_mutex_unlock(&sys->lock);
+ 	if (say) {
+-		SAY("%s: started from gravity, %.0f deg from the pointing-level pose\n", hand ? "right" : "left", tilt);
++		SAY("%s: started from gravity, %.0f deg from the pointing-level pose; IMU scale %s\n", hand ? "right" : "left",
++		    tilt, cal_used ? "factory calibration" : "nominal (no calibration loaded yet)");
+ 	}
+ 	if (spaces) {
+ 		q2_space_recentre(hand ? "right system button held" : "left menu button held");
+ 	}
+ }
+ 
++/*!
++ * The controller's factory IMU calibration into the 3DoF path once its blob is loaded (OQVR_CTRL_CAL_DIR,
++ * q2_ctrl_model): one line per hand when it is taken or refused (the nominal scale then stays).
++ */
++static void
++orient_cal_maybe(struct q2_ctrl_sys *sys, int hand)
++{
++	static struct q2_ctrl_cal cal[2]; // the link's reader thread only
++	os_mutex_lock(&sys->lock);
++	struct q2_controller *c = sys->dev[hand];
++	if (c == NULL || c->orient_cal != 0 || !q2_ctrl_model_get(hand, &cal[hand])) {
++		os_mutex_unlock(&sys->lock);
++		return;
++	}
++	float mi[4];
++	char why[160] = "";
++	q2_ctrl_cal_model_from_imu(&cal[hand], mi);
++	os_mutex_lock(&c->lock);
++	bool ok = q2_ctrl_orient_set_cal(&c->orient, cal[hand].gyro.m, cal[hand].gyro.b, cal[hand].acc.m,
++	                                 cal[hand].acc.b, mi, why, sizeof(why));
++	c->orient_cal = ok ? 1 : 2;
++	float goff = c->orient.cal_g_off, aoff = c->orient.cal_a_off;
++	os_mutex_unlock(&c->lock);
++	os_mutex_unlock(&sys->lock);
++	if (ok) {
++		SAY("%s: 3DoF orientation: factory IMU calibration from now on (gyro matrix within %.2f %%, accelerometer "
++		    "within %.2f %% of the IMU's axes)\n",
++		    hand ? "right" : "left", (double)goff * 100.0, (double)aoff * 100.0);
++	} else {
++		SAY("%s: 3DoF orientation: factory IMU calibration refused (%s): nominal scale kept\n",
++		    hand ? "right" : "left", why);
++	}
++}
++
+ static void
+ input_cb(void *user, int hand, int64_t ts_ns, const struct q2_ctrl_input *in)
+ {
+@@ -807,6 +848,7 @@ input_cb(void *user, int hand, int64_t ts_ns, const struct q2_ctrl_input *in)
+ 		q2_space_recentre(hand ? "right system button held" : "left menu button held");
+ 	}
+ 	q2_ctrl_model_note(hand, in->id); // OQVR_CTRL_CAL_DIR: load the LED model once per controller
++	orient_cal_maybe(sys, hand);
+ #ifdef XRT_MODULE_CONSTELLATION_TRACKING
+ 	cstl_join(sys, hand);
+ 	led_schedule_maybe(sys);
+diff --git a/src/xrt/drivers/quest2/q2_ctrl_orient.c b/src/xrt/drivers/quest2/q2_ctrl_orient.c
+index 9bf57e75..58a7ccd9 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl_orient.c
++++ b/src/xrt/drivers/quest2/q2_ctrl_orient.c
+@@ -12,6 +12,7 @@
+ #include "math/m_mathinclude.h"
+ #include "math/m_vec3.h"
+ 
++#include <stdio.h>
+ #include <string.h>
+ 
+ #define SETTLE_SAMPLES 500       //!< 1 s at 500 Hz before the first automatic recentre
+@@ -292,11 +293,95 @@ bias_learn(struct q2_ctrl_orient *o, int64_t ts_ns, const struct xrt_vec3 *a, co
+ 	return near || wide;
+ }
+ 
++//! out = m * (in - b), m row-major.
++static struct xrt_vec3
++cal_apply(const float m[9], const float b[3], const float in[3])
++{
++	float v[3] = {in[0] - b[0], in[1] - b[1], in[2] - b[2]};
++	return (struct xrt_vec3){m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
++	                         m[6] * v[0] + m[7] * v[1] + m[8] * v[2]};
++}
++
++//! out = R^-1 x m (row-major), R from @p q; the largest element of the result less the identity's, or NAN.
++static float
++turn_back(const float m[9], const float q[4], float out[9])
++{
++	struct xrt_quat r = {q[0], q[1], q[2], q[3]}, ri;
++	math_quat_normalize(&r);
++	math_quat_invert(&r, &ri);
++	float off = 0.0f;
++	for (int c = 0; c < 3; c++) {
++		struct xrt_vec3 col = {m[c], m[3 + c], m[6 + c]}, t;
++		math_quat_rotate_vec3(&ri, &col, &t);
++		out[c] = t.x;
++		out[3 + c] = t.y;
++		out[6 + c] = t.z;
++	}
++	for (int i = 0; i < 9; i++) {
++		if (!isfinite(out[i])) {
++			return NAN;
++		}
++		float e = fabsf(out[i] - (i % 4 == 0 ? 1.0f : 0.0f));
++		off = e > off ? e : off;
++	}
++	return off;
++}
++
++bool
++q2_ctrl_orient_set_cal(struct q2_ctrl_orient *o,
++                       const float gm[9],
++                       const float gb[3],
++                       const float am[9],
++                       const float ab[3],
++                       const float model_from_imu[4],
++                       char *why,
++                       size_t why_len)
++{
++	float g2[9], a2[9];
++	float qn = sqrtf(model_from_imu[0] * model_from_imu[0] + model_from_imu[1] * model_from_imu[1] +
++	                 model_from_imu[2] * model_from_imu[2] + model_from_imu[3] * model_from_imu[3]);
++	if (!isfinite(qn) || fabsf(qn - 1.0f) > 0.01f) {
++		snprintf(why, why_len, "the model-from-IMU rotation is not a rotation");
++		return false;
++	}
++	float goff = turn_back(gm, model_from_imu, g2), aoff = turn_back(am, model_from_imu, a2);
++	if (!isfinite(goff) || !isfinite(aoff) || goff > 0.05f || aoff > 0.05f) {
++		snprintf(why, why_len, "a matrix is off the IMU's axes (gyro %.3f, accelerometer %.3f)", (double)goff,
++		         (double)aoff);
++		return false;
++	}
++	float gbn = sqrtf(gb[0] * gb[0] + gb[1] * gb[1] + gb[2] * gb[2]);
++	float abn = sqrtf(ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2]);
++	if (!isfinite(gbn) || !isfinite(abn) || gbn > 10.0f * PI_F / 180.0f || abn > 2.0f) {
++		snprintf(why, why_len, "a bias is too large (gyro %.2f deg/s, accelerometer %.2f m/s^2)",
++		         (double)(gbn * 180.0f / PI_F), (double)abn);
++		return false;
++	}
++	// the bias learnt on the raw rates, as a bias of the calibrated ones (none learnt yet: none)
++	if (o->bias_updates > 0) {
++		float raw[3] = {o->gyro_bias.x, o->gyro_bias.y, o->gyro_bias.z};
++		o->gyro_bias = cal_apply(g2, gb, raw);
++	}
++	memcpy(o->cal_gm, g2, sizeof(g2));
++	memcpy(o->cal_am, a2, sizeof(a2));
++	memcpy(o->cal_gb, gb, sizeof(o->cal_gb));
++	memcpy(o->cal_ab, ab, sizeof(o->cal_ab));
++	o->cal_g_off = goff;
++	o->cal_a_off = aoff;
++	o->have_cal = true;
++	return true;
++}
++
+ void
+ q2_ctrl_orient_imu(struct q2_ctrl_orient *o, int64_t ts_ns, const float accel[3], const float gyro[3])
+ {
+ 	struct xrt_vec3 a = {accel[0], accel[1], accel[2]};
+ 	struct xrt_vec3 g = {gyro[0], gyro[1], gyro[2]};
++	if (o->have_cal) {
++		// the factory scale and axes (the factory bias first, the learnt one on what is left)
++		a = cal_apply(o->cal_am, o->cal_ab, accel);
++		g = cal_apply(o->cal_gm, o->cal_gb, gyro);
++	}
+ 
+ 	// Gyro bias: follow the reading slowly while the controller is still (bias_learn).
+ 	struct xrt_vec3 d = {g.x - o->gyro_bias.x, g.y - o->gyro_bias.y, g.z - o->gyro_bias.z};
+diff --git a/src/xrt/drivers/quest2/q2_ctrl_orient.h b/src/xrt/drivers/quest2/q2_ctrl_orient.h
+index ea264d43..75648f95 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl_orient.h
++++ b/src/xrt/drivers/quest2/q2_ctrl_orient.h
+@@ -70,6 +70,15 @@ struct q2_ctrl_orient
+ 	uint32_t bias_updates;
+ 	int64_t bias_near_from_ns, bias_wide_from_ns;
+ 	struct xrt_vec3 bias_wide_a0, bias_wide_w0;
++	/*!
++	 * The controller's factory IMU calibration (q2_ctrl_orient_set_cal), kept in the IMU's own axes: a sample is
++	 * used as m * (raw - b), m = the calibration matrix turned back from the LED model frame (what is left is the
++	 * scale and the axes' non-orthogonality). Without it the nominal scale (1024 LSB/g, 8.192 LSB/(deg/s)).
++	 */
++	bool have_cal;
++	float cal_gm[9], cal_gb[3], cal_am[9], cal_ab[3];
++	//! The largest element of each matrix less the identity (for the log).
++	float cal_g_off, cal_a_off;
+ 	uint64_t imu_samples;
+ 	int64_t last_imu_ns;
+ 
+@@ -163,6 +172,25 @@ q2_ctrl_orient_init(struct q2_ctrl_orient *o, enum q2_ctrl_start start, const st
+ void
+ q2_ctrl_orient_close(struct q2_ctrl_orient *o);
+ 
++/*!
++ * Use the controller's factory IMU calibration from now on: @p gm / @p gb and @p am / @p ab are the blob's gyro and
++ * accelerometer sets (calibrated = m * (raw - b), raw in SI units in the IMU's axes, the result in the LED model
++ * frame, m row-major), @p model_from_imu (x y z w) the rotation part of the accelerometer matrix. Both matrices are
++ * turned back into the IMU's axes (model_from_imu^-1 x m), so the IMU-to-pose rotation and everything downstream
++ * stay as they are; the gyro bias learnt so far is carried into the calibrated rates. Refused (false, the reason in
++ * @p why, the nominal path kept) when a value is not finite, an element of a turned matrix is more than 5 % from
++ * the identity's, the gyro bias is over 10 deg/s or the accelerometer's over 2 m/s^2.
++ */
++bool
++q2_ctrl_orient_set_cal(struct q2_ctrl_orient *o,
++                       const float gm[9],
++                       const float gb[3],
++                       const float am[9],
++                       const float ab[3],
++                       const float model_from_imu[4],
++                       char *why,
++                       size_t why_len);
++
+ //! One controller IMU sample: time (ns, increasing), accel (m/s^2), gyro (rad/s) in the IMU's own axes.
+ void
+ q2_ctrl_orient_imu(struct q2_ctrl_orient *o, int64_t ts_ns, const float accel[3], const float gyro[3]);
+-- 
+2.53.0
+
