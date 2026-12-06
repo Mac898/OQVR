@@ -49,7 +49,7 @@ string.
 The WiVRn streaming client as a native Linux OpenXR application: one process that loads the OpenXR loader, which
 loads Monado's in-process runtime. Video is decoded by the SM8250 video core through V4L2, or by FFmpeg on the
 CPU. The lobby runs on the panel at 120 Hz and finds the PC over mDNS. It offers HEVC by default; `h264` is an
-opt-out. The headset keeps one key, so a PC pairs with it once ([release notes](release-notes-beta0.5.md#pairing)). The series on upstream WiVRn and the run options are in
+opt-out. The headset keeps one key, so a PC pairs with it once ([user guide](user-guide.md#the-lobby-and-pairing)). The series on upstream WiVRn and the run options are in
 `userspace/wivrn/README.md`.
 
 ## oqvr-cam

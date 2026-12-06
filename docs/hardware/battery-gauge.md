@@ -61,6 +61,7 @@ rootfs and the initramfs leave the I2C tools out.
   error.
 - **`charge_now` can fail with `EINVAL`** (the downstream kernel showed the same on this gauge). `charge_full`
   and `cycle_count` read normally.
-- While USB powers the headset, true battery drain is masked. A real system-power figure
-  needs a host-side USB power meter. The downstream kernel showed about -157 mA at idle on the PMIC gauge,
+- While USB powers the headset, true battery drain is masked. On battery, the gauge's current gives the system
+  draw: about 1.75 A (7.3 W) rendering at 120 Hz, about 1.0 A (4.4 W) with the panel black, about 0.32 A (1.35 W)
+  in soft sleep (observed). The downstream kernel showed about -157 mA at idle on the PMIC gauge,
   although its status said "Charging" (an observed mismatch; the downstream status string is misleading).

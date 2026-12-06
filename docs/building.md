@@ -60,9 +60,26 @@ read-only squashfs the app carries. Without `--dev` it holds no firmware and not
 
 ## 6. The PC server
 
-The WiVRn server is built on the PC from upstream WiVRn at the commit the client patches apply to, with the server
-patches applied. The steps are in the release notes ([On the PC](release-notes-beta0.5.md#on-the-pc)) and
-[userspace/wivrn/README.md](../userspace/wivrn/README.md).
+The WiVRn server is built on the PC from upstream WiVRn at the commit the client patches apply to
+(`ea57db02f4ad5cfcd7d05d5e6d29fdd17faacdfe`, v26.9-124), with the series applied. The server patches are 0012, 0013 and
+0020-0023; the others change the client only and apply to the same tree
+([userspace/wivrn/README.md](../userspace/wivrn/README.md)). No prebuilt server is offered. With them the
+server keeps its session while the headset sleeps, makes the headset's speaker the PC's default output while it is
+connected, and plans display times with less wait for a decoder with a long tail.
+
+```sh
+git clone https://github.com/WiVRn/WiVRn.git
+cd WiVRn
+git checkout ea57db02f4ad5cfcd7d05d5e6d29fdd17faacdfe
+while read p; do git apply /path/to/open-quest-vr/userspace/wivrn/patches/$p; done \
+    < /path/to/open-quest-vr/userspace/wivrn/patches/series
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DWIVRN_BUILD_CLIENT=OFF -DWIVRN_BUILD_SERVER=ON \
+    -DWIVRN_BUILD_DASHBOARD=OFF -DWIVRN_BUILD_WIVRNCTL=ON
+cmake --build build
+```
+
+The build dependencies (encoders, PipeWire, Avahi, Vulkan and so on) are those listed in WiVRn's own documentation
+for this commit.
 
 ## 7. The APK
 
