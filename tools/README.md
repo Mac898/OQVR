@@ -2,7 +2,7 @@
 
 Host-side tools for working with a Quest 2 that runs the mainline initramfs
 ([initramfs/](../initramfs/README.md)). Everything here is Python 3 standard library only (except `latency/`);
-nothing needs the headset except `dev` (and only for the commands that talk to it). GPL-2.0-only.
+nothing needs the headset except `dev` (and only for the commands that talk to it). GPL-3.0-or-later.
 
 Requirements: Python 3.9+; `dtc` for `dtb_delta.py`; numpy (and Pillow for MJPEG cameras) and podman for
 `latency/`.

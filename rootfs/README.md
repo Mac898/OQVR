@@ -2,7 +2,7 @@
 
 The stage-2 rootfs: an Alpine (stable, pinned branch) aarch64 userland (Python, strace, tcpdump,
 Mesa Turnip, Vulkan tools, ...) that `tools/dev s2-up` unpacks into a tmpfs and chroots into. Built
-rootlessly (podman with an emulated arm64 container via qemu binfmt); GPL-2.0-only. The initramfs
+rootlessly (podman with an emulated arm64 container via qemu binfmt); GPL-3.0-or-later. The initramfs
 it runs on top of is in [initramfs/](../initramfs/README.md).
 
 Requirements: `podman`, `qemu-user-static`/`qemu-user-binfmt` with an aarch64 binfmt handler,

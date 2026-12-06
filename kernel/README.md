@@ -221,6 +221,7 @@ is not needed.
 
 ## Licence
 
-The patches are licensed under GPL-2.0, like the Linux kernel. New files carry their own SPDX identifiers:
-the device tree is BSD-3-Clause and the bindings are `GPL-2.0-only OR BSD-2-Clause`, as is usual upstream.
-`build.sh` is GPL-2.0.
+The patches are licensed under GPL-2.0, like the Linux kernel ([LICENSE](LICENSE)). New files carry their
+own SPDX identifiers; the device tree and bindings use the usual upstream ones (`BSD-3-Clause`,
+`GPL-2.0-only OR BSD-2-Clause`). The rest of the repository is GPL-3.0-or-later, see the
+[top-level README](../README.md#licence).

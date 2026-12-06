@@ -16,7 +16,7 @@ Shell programs beside it:
   controller was awake), for the controllers' 6DoF tracker; run by `oqvr-bringup` and by a client start that asks for
   controller 6DoF.
 
-Built rootlessly (podman with an emulated arm64 container via qemu binfmt); GPL-2.0-only.
+Built rootlessly (podman with an emulated arm64 container via qemu binfmt); GPL-3.0-or-later; `init.sh` keeps the licence of the loader script it derives from.
 
 Requirements: `podman`, `qemu-user-static`/`qemu-user-binfmt` with an aarch64 binfmt handler,
 Python 3, network access to the Alpine mirror, kernel.org and busybox.net. `host/host-setup.sh`

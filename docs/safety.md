@@ -3,7 +3,7 @@
 This project runs experimental kernels on a consumer headset with a lithium-ion battery, firmware that cannot
 be restored from here, and no serial console. Most failures end in a reset. The areas below can do lasting
 damage or are otherwise worth knowing about. How you use the project and your device is up to you; the
-software is provided under GPL-2.0 with no warranty.
+software is provided under its open-source licences ([README](../README.md#licence)) with no warranty.
 
 - **Device storage (UFS, SD).** The UFS controller is enabled, read-only: the host driver
   (`SCSI_UFSHCD_READ_ONLY`, `kernel/patches/0056-*`) sends the device only reading commands, refuses every

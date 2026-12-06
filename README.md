@@ -6,6 +6,15 @@ A Linux 6.18 kernel with a Quest 2 device tree and a patch series for the driver
 from the running Android system by the [quest-kexec](https://github.com/Mac898/quest-kexec) loader
 and run from a RAM-only root filesystem. Nothing is written to the headset's storage.
 
+## Hardware
+
+| Device | Support |
+|---|---|
+| Meta Quest 2 | Supported and tested |
+| Meta Quest Pro | Same SoC family as the Quest 2, so it should be an easy port; contributions welcome |
+| Meta Quest 1 | No support planned |
+| Meta Quest 3 / 3S | No kexec loader is available for their Android kernels; contributions welcome |
+
 ## Getting started
 
 Read [docs/safety.md](docs/safety.md) first: some mistakes on this hardware can't be undone.
@@ -66,7 +75,16 @@ The per-part detail is in [kernel/README.md](kernel/README.md#hardware-support) 
 
 ## Licence
 
-GPL-2.0 ([LICENSE](LICENSE)). The kernel patches follow the kernel's licensing; new device tree
-and binding files carry their usual upstream dual-licence SPDX identifiers.
+The project's own components are GPL-3.0-or-later ([LICENSE](LICENSE)). Other parts carry other
+licences; see the SPDX header of each file and the `LICENSE` file of any folder that differs:
+
+| Part | Licence |
+|---|---|
+| [kernel/](kernel/LICENSE) | GPL-2.0, the kernel's licence. Device tree and binding files carry their upstream-style identifiers (`GPL-2.0-only OR BSD-2-Clause` or `BSD-3-Clause`) |
+| [userspace/monado/](userspace/monado/LICENSE) patches | BSL-1.0, Monado's licence |
+| [userspace/wivrn/](userspace/wivrn/README.md) patches | GPL-3.0-or-later |
+| Third-party files | Their own licence, stated in the file's SPDX header |
+
+The binaries the app carries (kernel, BusyBox, Alpine packages) keep their own licences.
 
 This project is not affiliated with or endorsed by Meta.
