@@ -8,6 +8,8 @@ with the options. The outputs go to each directory's `out/`.
 - `podman` (rootless), and `qemu-user-static` or `qemu-user-binfmt` with an aarch64 binfmt handler, for the arm64
   containers.
 - Python 3, `git`, `curl`, and an `aarch64-linux-gnu-` cross compiler for the kernel.
+- For the kexec loader: `clang`, `ld.lld` and `llvm-nm`, `flex`, `bison`, `bc` and `modinfo` (kmod), plus the
+  `aarch64-linux-gnu-` binutils.
 - `squashfs-tools` 4.6 or later (`sqfstar`) for the root image.
 - Network access to the Alpine and Debian package mirrors and snapshots, kernel.org, busybox.net, ffmpeg.org, GitHub
   and GitLab. Each README lists its sources.
@@ -90,24 +92,42 @@ The GPU firmware needs nothing more: the app copies the headset's own Adreno 650
 development without the app; such an initramfs is not redistributable. Details:
 [initramfs/README.md](../initramfs/README.md).
 
-## 6. Boot directory
-
-`apk/boot.py` makes the Launch's boot directory from `Image`, the initramfs, the device tree blob and a quest-kexec
-checkout: the kernel placed by quest-kexec's `tools/prepare.py`, the userspace handoff's reservations, the initrd range
-sized for the initramfs plus the 32 KiB settings slot, the release's command line (`apk/cmdline.txt`) and the
-loader's parameters (`apk/loader-params.txt`). It needs `/proc/iomem` from Android on your headset. Details:
-[apk/README.md](../apk/README.md). A kernel with another release string needs `firmware_class.path` in
-`cmdline.txt` changed to match.
-
-Loader: see [loader/README.md](../loader/README.md).
-
-## 7. The APK
+## 6. Kexec loader
 
 ```sh
-ROOTFS=rootfs.sqfs BOOT=boot LOADER_BUILD_MAP=<loader map> VERSION_NAME=0.5.0 VERSION_CODE=16 apk/build.sh
+loader/build.sh --out loader/out
 ```
 
-`apk/build.sh` takes the root image, the boot directory and the loader map, and writes `apk/out/open-quest-vr.apk`.
+`loader/build.sh` builds the kexec loader (`quest_kexec.ko`) and its two helper modules once for each Quest 2 Android
+kernel group in [loader/groups.json](../loader/groups.json), against Meta's published kernel source
+([oculus-linux-kernel](https://github.com/facebookincubator/oculus-linux-kernel), downloaded on the first run;
+`--reference DIR` borrows the objects of a clone you already have, `--kernel-git DIR` keeps the cache elsewhere). It
+writes the loader map the APK takes: `loader/out/loaders.json` and `loader/out/<group>/*.ko`. It stops if a group's
+CRCs or release string differ from `groups.json`. This step is independent of steps 2 to 5. Details, and how a group
+is added: [loader/README.md](../loader/README.md).
+
+## 7. Boot directory
+
+```sh
+apk/boot.py --out boot --kernel Image --initramfs initramfs.cpio.gz --dtb sm8250-oculus-hollywood.dtb --iomem iomem.txt
+```
+
+`apk/boot.py` makes the Launch's boot directory from `Image`, the initramfs and the device tree blob: the kernel placed
+by the loader's `tools/prepare.py` (in [loader/](../loader/README.md)), the userspace handoff's reservations
+(`loader/tools/handoff-dtb.sh`), the initrd range sized for the initramfs plus the 32 KiB settings slot, the release's
+command line (`apk/cmdline.txt`) and the loader's parameters (`apk/loader-params.txt`). It needs `/proc/iomem` from
+Android on your headset (`adb shell su -c 'cat /proc/iomem' > iomem.txt`). Details: [apk/README.md](../apk/README.md).
+A kernel with another release string needs `firmware_class.path` in `cmdline.txt` changed to match.
+
+## 8. The APK
+
+```sh
+ROOTFS=rootfs.sqfs BOOT=boot LOADER_BUILD_MAP=loader/out VERSION_NAME=0.5.0 VERSION_CODE=16 apk/build.sh
+```
+
+`apk/build.sh` takes the root image, the boot directory and the loader map (step 6), and writes
+`apk/out/open-quest-vr.apk`. A map whose loaders are not listed in `loader/reviewed.sha256` needs `ALLOW_UNREVIEWED=1`
+(a development build: your own toolchain gives other sha256s than the project's reviewed builds).
 `FIRMWARE` defaults to [apk/firmware.txt](../apk/firmware.txt), the firmware files the release kernel loads; the app
 copies only headset files that match it. `apk/firmware_list.py` makes such a list from a modules tarball that holds
 firmware. `USER_SLOT` (default 32768) must equal the slot `boot.py` sized the initrd range for. The build ends with
@@ -121,7 +141,7 @@ firmware. `USER_SLOT` (default 32768) must equal the slot `boot.py` sized the in
 Android refuses to update an app signed with another key, so a test build is uninstalled before a release goes on.
 The options, the boot directory's layout and the installer are in [apk/README.md](../apk/README.md).
 
-## 8. The PC server
+## 9. The PC server
 
 The WiVRn server is built on the PC from upstream WiVRn at the commit the client patches apply to
 (`ea57db02f4ad5cfcd7d05d5e6d29fdd17faacdfe`, v26.9-124), with the series applied. The server patches are 0012, 0013 and

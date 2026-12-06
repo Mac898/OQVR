@@ -52,5 +52,5 @@ the [top-level README](../README.md#status).
 - Downstream references of the form `oculus-linux-kernel: <path>` point into the public downstream kernel,
   <https://github.com/facebookincubator/oculus-linux-kernel>. The project's own device tree is
   `arch/arm64/boot/dts/qcom/sm8250-oculus-hollywood.dts`, shipped as a kernel patch.
-- The boot vehicle is published separately (GPL-2.0): <https://github.com/Mac898/quest-kexec> (fork of
-  <https://github.com/YusufOzmen01/quest-kexec>).
+- The boot vehicle is in [loader/](../loader/README.md) (GPL-2.0), from <https://github.com/Mac898/quest-kexec> (fork
+  of <https://github.com/YusufOzmen01/quest-kexec>).

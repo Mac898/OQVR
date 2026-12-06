@@ -16,7 +16,7 @@ Read [safety.md](safety.md) first.
   [release notes](release/beta0.5.md#supported-quest-os-and-requirements).
 - A WPA2-personal Wi-Fi network. WPA3, open and enterprise networks do not work.
 - Controllers paired in Android beforehand. Linux has no Bluetooth.
-- A PC with a WiVRn server built with this project's patches ([building.md](building.md#6-the-pc-server)).
+- A PC with a WiVRn server built with this project's patches ([building.md](building.md#9-the-pc-server)).
 - Battery at least 40 % and at most 42 C: the launch refuses otherwise.
 - `adb` on the PC; to check the APK's signer, also `apksigner` (the Debian and Ubuntu package of that name).
 

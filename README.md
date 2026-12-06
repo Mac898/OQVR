@@ -3,7 +3,8 @@
 Mainline Linux on the Meta Quest 2 (Snapdragon XR2 / SM8250, board "hollywood").
 
 A Linux 6.18 kernel with a Quest 2 device tree and a patch series for the drivers it needs, started
-from the running Android system by the [quest-kexec](https://github.com/Mac898/quest-kexec) loader
+from the running Android system by the kexec loader ([loader/](loader/README.md), from
+[quest-kexec](https://github.com/Mac898/quest-kexec))
 and run from a RAM-only root filesystem. Nothing is written to the headset's storage.
 
 ## Hardware
@@ -23,7 +24,7 @@ Read [docs/safety.md](docs/safety.md) first: some mistakes on this hardware can'
 |---|---|
 | [User guide](docs/user-guide.md) | Using the beta: requirements, the app's settings, the lobby, streaming from a PC, recovery |
 | [Developer guide](docs/developer-guide.md) | How the system fits together, the tools, logs, the core plan, contributing |
-| [Building](docs/building.md) | Building everything in order: kernel, initramfs, userspace, root image, PC server, APK |
+| [Building](docs/building.md) | Building everything in order: kernel, userspace, root image, initramfs, loader, APK, PC server |
 
 Release notes: [docs/release/beta0.5.md](docs/release/beta0.5.md). Using it: [docs/user-guide.md](docs/user-guide.md).
 To boot a kernel you built: [docs/booting.md](docs/booting.md).
@@ -65,6 +66,7 @@ This is the one support table; the per-part detail is in the [hardware reference
 | Directory | Contents |
 |---|---|
 | [kernel/](kernel/README.md) | Patch series against Linux v6.18.55 (device tree, drivers, config fragments), debug patches, `build.sh`, the release's module list |
+| [loader/](loader/README.md) | The kexec loader the app boots Linux with (from quest-kexec), one build per Android kernel group |
 | [initramfs/](initramfs/README.md) | Rootless (podman) build of the initramfs the kernel boots into |
 | [rootfs/](rootfs/README.md) | Rootless (podman) build of the optional stage-2 Alpine rootfs, and the root image the app carries |
 | [apk/](apk/README.md) | The Android app (options, launch through Magisk root, status, version check, reports) and its container build |
@@ -81,6 +83,7 @@ licences; see the SPDX header of each file and the `LICENSE` file of any folder 
 | Part | Licence |
 |---|---|
 | [kernel/](kernel/LICENSE) | GPL-2.0, the kernel's licence. Device tree and binding files carry their upstream-style identifiers (`GPL-2.0-only OR BSD-2-Clause` or `BSD-3-Clause`) |
+| [loader/](loader/LICENSE) | GPL-2.0, from [quest-kexec](https://github.com/YusufOzmen01/quest-kexec) through the fork [Mac898/quest-kexec](https://github.com/Mac898/quest-kexec) |
 | [userspace/monado/patches/](userspace/monado/patches/LICENSE) | BSL-1.0, Monado's licence |
 | [userspace/wivrn/](userspace/wivrn/README.md) patches | GPL-3.0-or-later |
 | Third-party files | Their own licence, stated in the file's SPDX header |

@@ -2,9 +2,9 @@
 
 The Quest 2's bootloader is not unlocked. This project boots mainline Linux from a running, rooted Android
 system with **quest-kexec**, a kernel module that loads a new kernel and jumps into it without a reboot. The
-loader is published separately (GPL-2.0): upstream <https://github.com/YusufOzmen01/quest-kexec>, and the
-fork used here <https://github.com/Mac898/quest-kexec>. How the loader works and how the headset is rooted
-are covered there and are out of scope for this repository.
+loader the app uses is in [loader/](../loader/README.md) (GPL-2.0), from upstream
+<https://github.com/YusufOzmen01/quest-kexec> through the fork <https://github.com/Mac898/quest-kexec>. How the
+headset is rooted is out of scope for this repository.
 
 This page describes what you give the loader, what the kernel expects from it, what you get after the jump,
 and how the kernel side returns to Android.

@@ -32,7 +32,7 @@ and day-to-day use.
    ([userspace/monado/README.md](../../userspace/monado/README.md)).
 - The WiVRn server patches: the server keeps its session while the headset sleeps, makes the headset's speaker the
   PC's default output while it is connected, and plans display times with less wait for a decoder with a long tail
-  ([building.md](../building.md#6-the-pc-server)).
+  ([building.md](../building.md#9-the-pc-server)).
 - Reports blank IPv6 addresses as well as IPv4 ones (all but the USB link's).
 - The hardware in the [support table](../../README.md#status).
 
@@ -52,8 +52,8 @@ and day-to-day use.
 
 `apk/install.sh open-quest-vr.apk` installs the app; running it again over an install signed with the same key
 upgrades it, and `--replace` first uninstalls an app signed with another key. The full steps, the first launch and
-uninstalling are in the [user guide](../user-guide.md). The loader is
-[quest-kexec](https://github.com/Mac898/quest-kexec).
+uninstalling are in the [user guide](../user-guide.md). The loader is in
+[loader/](../../loader/README.md), from [quest-kexec](https://github.com/Mac898/quest-kexec).
 
 The release APK is shared on the FreeXR Discord to start with. Its signing certificate's sha256 is
 `84ec458169aadca424399243358f8142628ee662db3f658fd580acf1a727b7a4` (`apksigner verify --print-certs <apk>`);

@@ -8,8 +8,8 @@ the hardware: some mistakes on this headset cannot be undone, and there is no se
 
 1. **The Android app** ([apk/](../apk/README.md)) checks the headset, collects the user's settings and starts the
    loader as root.
-2. **The loader**, [quest-kexec](https://github.com/Mac898/quest-kexec), loads the kernel, device tree and initramfs
-   and jumps into them. What it expects is in [booting.md](booting.md).
+2. **The loader** ([loader/](../loader/README.md), from [quest-kexec](https://github.com/Mac898/quest-kexec)) loads
+   the kernel, device tree and initramfs and jumps into them; one build per Android kernel group, `loader/build.sh`. What it expects is in [booting.md](booting.md).
 3. **The kernel** ([kernel/](../kernel/README.md)) is Linux 6.18 with the Quest 2 device tree and the patch series. It
    keeps the state Android left behind.
 4. **The initramfs** ([initramfs.md](initramfs.md)) is PID 1: watchdog, monitor, LEDs, the power key, the optional USB

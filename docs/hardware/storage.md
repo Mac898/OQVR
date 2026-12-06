@@ -44,8 +44,8 @@ The UFS host modules (`ufshcd-core`, `ufshcd-pltfrm`, `ufs-qcom`, `phy-qcom-qmp-
 The loader can leave two reserved RAM regions for the kernel: a 4 KiB key page and a 1 MiB metadata region (a
 manifest and, for up to four files, the inode number, size and the partition block map). Both carry a shared
 random nonce and a CRC-32C. The reserved-memory nodes are in the DTS (`qkx,key-handoff`, `qkx,handoff-meta`).
-What the loader does to fill them is described in its repository
-(<https://github.com/Mac898/quest-kexec>).
+What the loader does to fill them is in [loader/](../../loader/README.md) (`module/handoff.c`,
+`module/qkx_handoff.h`).
 
 The built-in consumer (`kernel/patches/0057-*`, `0058-*`, `CONFIG_QUEST2_HANDOFF`):
 
