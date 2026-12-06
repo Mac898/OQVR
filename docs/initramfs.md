@@ -185,7 +185,12 @@ proximity sleep are on by default too: the settings' `audio` (`speaker`, the def
 level; `headphone`; `off`), `mic`, `haptics` (vibration only with the controllers on, and only on a kernel booted with
 the syncboss driver's haptics switch) and `proximity` (each `on` or `off`). With proximity on, the lobby uses
 `prox_cal.txt` from the settings if it is one `HIGH,LOW,CANC` line, else a default calibration it carries (one
-headset's factory values), and the picture goes black while the headset is off the face.
+headset's factory values), and the picture goes black while the headset is off the face. The settings' `pc_address`
+(`HOST` or `HOST:PORT`, an IPv4 address or a host name, port 9757 unless given) makes the lobby list that PC as a
+server added by hand from its first start on, for a PC on another subnet than the headset's Wi-Fi; a value of any
+other shape is left out and the start line says so; it connects to that PC by itself unless `pc_autoconnect` reads
+`off`. The servers the lobby itself saved (one added by hand, an
+auto-connect choice) stay across the lobby's starts within a boot, so a wake from sleep keeps them.
 
 Nothing else can stop anything; the UFS check is the only one that returns to Android. Every stage ends in one
 line `stage NAME ok|FAIL|SKIP DETAIL t=<uptime>s` on the console, in the kernel log (so in the pstore console),

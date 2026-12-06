@@ -37,6 +37,7 @@ P=/recipe/src/org/openquestvr/userspace
 javac -nowarn -encoding UTF-8 -d "$W/test" "$P/Sha512Crypt.java" "$P/RootPassword.java" "$P/Fdt.java" \
 	"$P/UserBundle.java" "$P/SshSettings.java" "$P/WifiCredential.java" "$P/LaunchManifest.java" \
 	"$P/Redact.java" "$P/Report.java" "$P/Collect.java" "$P/UserFiles.java" "$P/WifiSaved.java" "$P/WivrnKey.java" \
+	"$P/PcAddress.java" \
 	$(find /recipe/test -name '*.java' | sort)
 java -Djava.io.tmpdir="$W" -cp "$W/test" org.openquestvr.userspace.Sha512CryptTest
 java -Djava.io.tmpdir="$W" -cp "$W/test" org.openquestvr.userspace.LaunchPartsTest

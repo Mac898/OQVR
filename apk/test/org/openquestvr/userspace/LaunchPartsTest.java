@@ -4,7 +4,7 @@
 // settings (ed25519 against RFC 8032's vectors, ssh_from, authorized_keys), the user settings archive read back by a
 // small cpio reader, the device tree read and written back unchanged and with the
 // secure-range node added, the range merge, the reserved-memory list, the manifest text (also with the firmware list
-// and the loader's extra file), the user's files archive and the parsing of Android's saved Wi-Fi networks. Run by in-container.sh before the APK is built;
+// and the loader's extra file), the user's files archive, the PC address setting and the parsing of Android's saved Wi-Fi networks. Run by in-container.sh before the APK is built;
 // any failure fails the build.
 package org.openquestvr.userspace;
 
@@ -501,8 +501,76 @@ public final class LaunchPartsTest {
         expect(WifiSaved.ssid("&quot;&quot;") == null && WifiSaved.ssid("xyz") == null, "wifi saved: bad names");
     }
 
+    private static String pcText(String typed) {
+        try {
+            return PcAddress.text(typed);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    // The PC address: the accepted forms and the file text, the refusals (the headset's rule), the archive entry.
+    private static void pcAddress(File tmp) throws Exception {
+        String[][] good = {{"10.0.1.10", "10.0.1.10:9757\n"}, {" 192.168.1.5:9000 \n", "192.168.1.5:9000\n"},
+            {"desk-pc.local", "desk-pc.local:9757\n"}, {"PC1:65535", "PC1:65535\n"}, {"1.0.0.0:1", "1.0.0.0:1\n"},
+            {"223.255.255.254", "223.255.255.254:9757\n"}, {"", ""}, {"  ", ""}};
+        for (String[] g : good) {
+            expect(g[1].equals(pcText(g[0])), "pc_address accepted: '" + g[0] + "' -> " + pcText(g[0]));
+        }
+        StringBuilder longLabel = new StringBuilder();
+        for (int i = 0; i < 64; i++) {
+            longLabel.append('a');
+        }
+        StringBuilder longName = new StringBuilder();
+        for (int i = 0; i < 5; i++) {
+            longName.append(longLabel.substring(0, 50)).append('.');
+        }
+        longName.append("xyz");
+        String[] bad = {"1.2.3.256", "0.1.2.3", "127.0.0.1", "224.0.0.1", "255.255.255.255", "01.2.3.4", "1.2.3",
+            "1.2.3.4.5", "123", "a;reboot", "$(reboot)", "`id`", "a b", "a\"b", "a\\b", "-host", "host-", "a..b", ".a",
+            "a.", "a_b", "1.2.3.4:0", "1.2.3.4:65536", "1.2.3.4:", "1.2.3.4:080", "h:1:2", ":9757", "h\nx", "h/x",
+            "h%s", "[::1]", "fe80::1", longLabel + ".b", longName.toString()};
+        for (String b : bad) {
+            expect(pcText(b) == null, "pc_address refused: '" + b + "'");
+        }
+        expect(pcText(longLabel.substring(1) + ".b") != null, "pc_address: a 63-character label accepted");
+        boolean listed = false;
+        for (int i = 0; i < UserBundle.NAMES.length; i++) {
+            listed |= UserBundle.NAMES[i].equals(PcAddress.FILE) && UserBundle.LIMITS[i] == PcAddress.BYTES;
+        }
+        expect(listed, "pc_address in the settings archive's names with its limit");
+        boolean autoListed = false;
+        for (int i = 0; i < UserBundle.NAMES.length; i++) {
+            autoListed |= UserBundle.NAMES[i].equals(PcAddress.AUTO_FILE) && UserBundle.LIMITS[i] == PcAddress.AUTO_BYTES;
+        }
+        expect(autoListed, "pc_autoconnect in the settings archive's names with its limit");
+        expect(PcAddress.autoText(true).equals("on\n") && PcAddress.autoText(false).equals("off\n"), "pc_autoconnect text");
+        expect(PcAddress.autoOn(null) && PcAddress.autoOn("") && PcAddress.autoOn("on\n") && PcAddress.autoOn("maybe")
+                && !PcAddress.autoOn("off\n") && !PcAddress.autoOn(" off extra") && !PcAddress.autoOn("off\tx")
+                && PcAddress.autoOn("offline"), "pc_autoconnect read with the headset's rule (default on)");
+        File d = new File(tmp, "pc-user");
+        d.mkdirs();
+        SshSettings.store(d, PcAddress.FILE, PcAddress.text("10.0.1.10").getBytes(A));
+        SshSettings.store(d, PcAddress.AUTO_FILE, PcAddress.autoText(false).getBytes(A));
+        GZIPInputStream z = new GZIPInputStream(new ByteArrayInputStream(UserBundle.build(d, 32768)));
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = z.read(buf)) > 0) {
+            o.write(buf, 0, n);
+        }
+        Map<String, Object[]> m = readCpio(o.toByteArray());
+        Object[] e = m.get("etc/oqvr/user/pc_address");
+        expect(e != null && (Integer) e[0] == 0100600 && new String((byte[]) e[1], A).equals("10.0.1.10:9757\n"),
+                "pc_address in the archive, 0600, as stored");
+        Object[] ea = m.get("etc/oqvr/user/pc_autoconnect");
+        expect(ea != null && (Integer) ea[0] == 0100600 && new String((byte[]) ea[1], A).equals("off\n"),
+                "pc_autoconnect in the archive, 0600, as stored");
+    }
+
     public static void main(String[] args) throws Exception {
         File tmp = Files.createTempDirectory("launchparts").toFile();
+        pcAddress(tmp);
         wpa();
         bundle(tmp);
         ssh(tmp);

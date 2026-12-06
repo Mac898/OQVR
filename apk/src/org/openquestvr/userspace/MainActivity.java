@@ -36,6 +36,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -85,6 +86,7 @@ public class MainActivity extends Activity {
     private EditText ssidField;
     private EditText wpaField;
     private EditText fromField;
+    private EditText pcField;
     private static final int PICK_OPTICS = 1;
     private static final int PICK_KEY = 2;
     private static final int OPTICS_MAX = 65536;
@@ -179,6 +181,7 @@ public class MainActivity extends Activity {
         saySsh();
         say("streaming pairing key: " + (pairingKeySet() ? "kept (a PC you paired knows this headset)"
                 : "none yet (made at the first launch)"));
+        sayPc(oneLine(readSmall(new File(userDir(), PcAddress.FILE))));
         if (prefs.getBoolean(Launcher.PREF_PENDING, false)) {
             say("a launch was armed before: its clean-up and report run now");
             background(new Runnable() {
@@ -489,6 +492,31 @@ public class MainActivity extends Activity {
                 forgetPairing();
             }
         }));
+        c.addView(note("PC address: the lobby lists this PC from the start (needed when the PC is on another subnet; "
+                + "empty: none)."));
+        LinearLayout pcRow = row();
+        pcField = new EditText(this);
+        pcField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        pcField.setHint("e.g. 192.168.1.20 or 192.168.1.20:9757");
+        pcField.setText(oneLine(readSmall(new File(userDir(), PcAddress.FILE))));
+        pcRow.addView(pcField, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        pcRow.addView(plain("Save", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                savePc(pcField.getText().toString());
+            }
+        }));
+        c.addView(pcRow);
+        CheckBox pcAuto = new CheckBox(this);
+        pcAuto.setText("Connect automatically");
+        pcAuto.setChecked(PcAddress.autoOn(readSmall(new File(userDir(), PcAddress.AUTO_FILE))));
+        pcAuto.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton b, boolean on) {
+                savePcAuto(on);
+            }
+        });
+        c.addView(pcAuto);
         return c;
     }
 
@@ -895,6 +923,43 @@ public class MainActivity extends Activity {
             say("SSH sources: not saved: " + e.getMessage());
         } catch (IOException e) {
             say("SSH sources: not saved (" + e.getMessage() + ")");
+        }
+    }
+
+    private void savePc(String text) {
+        try {
+            String f = PcAddress.text(text);
+            if (f.isEmpty()) {
+                new File(userDir(), PcAddress.FILE).delete();
+            } else {
+                SshSettings.store(userDir(), PcAddress.FILE, f.getBytes("US-ASCII"));
+            }
+            pcField.setText(oneLine(f));
+            sayPc(oneLine(f));
+        } catch (IllegalArgumentException e) {
+            say("PC address: not saved (not HOST or HOST:PORT)");
+            show("  " + e.getMessage());
+        } catch (IOException e) {
+            say("PC address: not saved (" + e.getMessage() + ")");
+        }
+    }
+
+    private void savePcAuto(boolean on) {
+        try {
+            SshSettings.store(userDir(), PcAddress.AUTO_FILE, PcAddress.autoText(on).getBytes("US-ASCII"));
+            say("PC address: connect automatically " + (on ? "on" : "off"));
+        } catch (IOException e) {
+            say("PC address: connect automatically not saved (" + e.getMessage() + ")");
+        }
+    }
+
+    // The address itself on the screen only (a host name could name the user; the app's log goes into reports).
+    private void sayPc(String pc) {
+        say("PC address: " + (pc.isEmpty() ? "none (the lobby finds a PC on its own subnet)"
+                : "set (listed in the lobby from the start; connect automatically "
+                + (PcAddress.autoOn(readSmall(new File(userDir(), PcAddress.AUTO_FILE))) ? "on" : "off") + ")"));
+        if (!pc.isEmpty()) {
+            show("  PC address " + pc);
         }
     }
 

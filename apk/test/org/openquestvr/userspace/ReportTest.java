@@ -47,6 +47,17 @@ public final class ReportTest {
         eq(Redact.line("version 6.18.55.1 and 1.2.3.4.5"), "version <ipv4> and 1.2.3.4.5", "a five-part number kept");
         eq(Redact.line("addr fe80::1234:5678:9abc:def0 scope link"), "addr <ipv6> scope link", "ipv6");
         eq(Redact.line("t=12:34:56 ok"), "t=12:34:56 ok", "a time is not ipv6");
+        // public addresses in every position: after a word and a colon, after dots, before letters, with a port
+        eq(Redact.line("connect 8.8.8.8:9757 to...203.0.113.7 x=1.1.1.1."), "connect <ipv4>:9757 to...<ipv4> x=<ipv4>.",
+                "public ipv4 anywhere");
+        eq(Redact.line("inet6:2001:db8::1 addr:2606:4700:4700::1111 ipv6:fe80::1"),
+                "inet6:<ipv6> addr:<ipv6> ipv6:<ipv6>", "ipv6 after a word and a colon");
+        eq(Redact.line("[2001:db8::1]:9757 2001:db8::1x fe80::1%wlan0 v6=2a00:1450:4001:82a::200e,"),
+                "[<ipv6>]:9757 <ipv6>x <ipv6>%wlan0 v6=<ipv6>,", "ipv6 with brackets, letters, zone, comma");
+        eq(Redact.line("full 2001:0db8:0000:0000:0000:ff00:0042:8329 mapped ::ffff:8.8.8.8"),
+                "full <ipv6> mapped <ipv6><ipv4>", "ipv6 full and v4-mapped");
+        eq(Redact.line("Foo::Bar xrt::auxiliary std::string ::1 19:00:07 v1.2.3.4.5.6"),
+                "Foo::Bar xrt::auxiliary std::string ::1 19:00:07 v1.2.3.4.5.6", "C++ names, ::1, times, versions kept");
         eq(Redact.line("ssid=\"HomeNet\" freq=2412"), "ssid=<ssid>", "ssid quoted");
         eq(Redact.line("Trying to associate with SSID 'HomeNet'"), "Trying to associate with SSID '<ssid>'",
                 "ssid single quotes");

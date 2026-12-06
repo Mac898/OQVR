@@ -23,7 +23,8 @@ final class Redact {
             + "([:-][0-9A-Fa-f][0-9A-Fa-f])([:-][0-9A-Fa-f][0-9A-Fa-f])([:-][0-9A-Fa-f][0-9A-Fa-f])");
     private static final Pattern V4 = Pattern.compile("[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+");
     private static final Pattern V6 = Pattern.compile("[0-9A-Fa-f]*:[0-9A-Fa-f:]*");
-    private static final Pattern LOCAL = Pattern.compile("[A-Za-z0-9][A-Za-z0-9-]*\\.local");
+    private static final Pattern HEX2 = Pattern.compile("[0-9A-Fa-f][0-9A-Fa-f]");
+    private static final Pattern LOCAL =Pattern.compile("[A-Za-z0-9][A-Za-z0-9-]*\\.local");
     private static final Pattern HOST = Pattern.compile(
             "([Hh][Oo][Ss][Tt]|[Ss][Ee][Rr][Vv][Ee][Rr]|[Hh][Oo][Ss][Tt][Nn][Aa][Mm][Ee])[=:] ?[^ ,;\"']+");
     private static final Pattern PIN = Pattern.compile("[Pp][Ii][Nn]([=:] ?| )[0-9][0-9][0-9][0-9]+");
@@ -134,7 +135,10 @@ final class Redact {
             boolean ok = false;
             if (kind.equals("v4")) {
                 String post2 = e + 1 < s.length() ? s.substring(e + 1, e + 2) : "";
-                if (pre.matches("[0-9.]") || post.matches("[0-9]") || (post.equals(".") && post2.matches("[0-9]"))) {
+                String pre2 = a > 1 ? s.substring(a - 2, a - 1) : "";
+                // kept inside a longer dotted number (a version 1.2.3.4.5), not after other dots (to...8.8.8.8)
+                if (pre.matches("[0-9]") || (pre.equals(".") && pre2.matches("[0-9]")) || post.matches("[0-9]")
+                        || (post.equals(".") && post2.matches("[0-9]"))) {
                     ok = true;
                 } else if (hit.equals("0.0.0.0") || hit.equals("127.0.0.1") || hit.equals("10.42.0.1")
                         || hit.equals("10.42.0.2") || hit.matches("255\\.255\\.255\\.[0-9]+")) {
@@ -142,20 +146,22 @@ final class Redact {
                 }
                 out.append(s, 0, a).append(ok ? hit : "<ipv4>");
             } else if (kind.equals("v6")) {
+                // a match that began inside a word (inet6:2001:db8::1, addr:fe80::1, Foo::Bar): what follows its
+                // first colon is judged; an address has "::" or five colons or more, and two hex digits in a row
+                String head = "";
+                if (pre.matches("[0-9A-Za-z_]")) {
+                    int c = hit.indexOf(':');
+                    head = hit.substring(0, c + 1);
+                    hit = hit.substring(c + 1);
+                }
                 int colons = 0;
                 for (int i = 0; i < hit.length(); i++) {
                     if (hit.charAt(i) == ':') {
                         colons++;
                     }
                 }
-                if (pre.matches("[0-9A-Za-z_]") || post.matches("[G-Zg-z_]")) {
-                    ok = true;
-                } else if (!hit.contains("::") && colons < 5) {
-                    ok = true;
-                } else if (!Pattern.compile("[0-9A-Fa-f][0-9A-Fa-f]").matcher(hit).find()) {
-                    ok = true;
-                }
-                out.append(s, 0, a).append(ok ? hit : "<ipv6>");
+                ok = !((hit.contains("::") || colons >= 5) && HEX2.matcher(hit).find());
+                out.append(s, 0, a).append(head).append(ok ? hit : "<ipv6>");
             } else {
                 out.append(s, 0, a).append(kind);
             }

@@ -70,6 +70,13 @@ checked again at once (`su -c id`; Magisk asks again only if it no longer has th
   `wivrnctl pair` on the PC and type the PIN it shows on the lobby's keypad; from then on the server knows the
   headset. **Forget pairing** makes a new key (the PC then asks for a PIN again; `wivrnctl unpair` drops the old
   one). The key, its public half and any fingerprint of it are never shown or logged, and the report redacts them.
+- **PC address** (Streaming tab): `HOST` or `HOST:PORT` of the PC that runs the WiVRn server, an IPv4 address or a
+  host name (`PcAddress.java` checks it; the port is 9757 unless given). The launch carries it as
+  `/etc/oqvr/user/pc_address`, and the lobby lists that PC as a server added by hand from its first start on: needed
+  when the PC is on another subnet than the headset's Wi-Fi, where the server's mDNS announcement does not reach the
+  headset. Empty: none (the lobby finds servers on its own subnet). The address shows on the screen only, not in the
+  app's log. **Connect automatically** (on unless unticked; `pc_autoconnect`, `on` or `off`): the lobby connects to
+  that PC by itself each time it gains focus.
 - **Wi-Fi network for Linux**: a network name and a WPA2 passphrase. The app keeps only the derived key (WPA's
   PBKDF2-HMAC-SHA1 over the network name, as `wpa_passphrase` makes it, checked against IEEE 802.11i's test vectors at
   every build) in a `wpa_supplicant.conf` network block (PMF used when the network offers it, so networks that require
@@ -133,7 +140,8 @@ The app does what needs no root itself and runs the rest through Magisk's `su` a
    hide it, and clears it after 60 s unless something else was copied since.) `client` (`lobby` or `none`),
    `optics.json`, `root_hash`, `wpa_supplicant.conf`,
    `authorized_keys`, `host_ed25519`, `ssh_from`, `usb_shell` (`on` or `off`), `wivrn_key`, `lobby_controllers`,
-   `lobby_6dof`, `mic`, `haptics`, `proximity` (each `on` or `off`) and `audio` (`speaker`, `headphone` or `off`) from
+   `lobby_6dof`, `mic`, `haptics`, `proximity` (each `on` or `off`), `audio` (`speaker`, `headphone` or `off`) and
+   `pc_address` and `pc_autoconnect` (if set) from
    `files/oqvr-user/` go into a small cpio archive (newc, gzip; `/etc/oqvr/user` 0700, each file 0600, owner root),
    padded with zeros to the slot. The kernel unpacks it after the initramfs, so the files exist only in Linux's RAM.
    The app also writes the plan (where each boot file sits in the installed APK) and `reserved.txt`, the fixed
