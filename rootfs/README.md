@@ -23,6 +23,9 @@ lavapipe self-test under qemu). The container script:
   the container);
 - writes a manifest with the package versions.
 
+`apk` installs the mirror's current packages, so two builds differ. `stage2-manifest.txt` is the manifest of the
+stage-2 tarball the release image was built from: the Alpine release and every package with its version.
+
 The tarball is `.tar.gz` because the target's BusyBox 1.36.1 `tar` has no zstd support. Serve it with
 `tools/serve-usb.py` and fetch it with `tools/dev s2-up`.
 
