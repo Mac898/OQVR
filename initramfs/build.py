@@ -29,16 +29,20 @@ render-node open after the GPU modules load. Without --firmware-dir no firmware 
 firmware ever is. An archive built with firmware must not be redistributed.
 
 With --bringup-plan PLAN the archive carries the bring-up's plan as /etc/oqvr/bringup.plan (the init then runs
-oqvr-bringup when no host drives the boot), and with --boot-modules DIR the .ko files the plan's display and
-ufs groups load first, as /lib/oqvr-boot/<path> (DIR/<path> for each such `mod` line; each file's sha256 must
-equal its pin in the plan). Without them the archive has no plan and the init never starts the bring-up.
+oqvr-bringup when no host drives the boot), and with --boot-modules the .ko files the plan's display and ufs
+groups load first, as /lib/oqvr-boot/<path>: from a directory (DIR/<path> for each such `mod` line) or from the
+modules tarball (lib/modules/<release>/<path>); each file's sha256 must equal its pin in the plan. bringup.plan in
+this directory is the release's plan. --root-sha HEX adds `pin root HEX` after the plan's other pins: the bring-up
+then mounts only the root image with that sha256. Without a plan the init never starts the bring-up.
 """
 import argparse
 import gzip
 import hashlib
+import re
 import stat
 import struct
 import sys
+import tarfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -151,13 +155,49 @@ def firmware_entries(fwdir, pins=None):
     return [(d, stat.S_IFDIR | 0o755, b"", 0, 0) for d in dirs] + files
 
 
-def bringup_entries(plan_path, boot_dir):
-    """The plan as etc/oqvr/bringup.plan and, with boot_dir, the boot set's .ko files as lib/oqvr-boot/<path>, each
+def plan_with_root(plan, root_sha):
+    """The plan with `pin root ROOT_SHA` after its last pin line."""
+    if not re.fullmatch(r"[0-9a-f]{64}", root_sha):
+        raise SystemExit("--root-sha: 64 lowercase hex digits")
+    lines = plan.decode().splitlines(keepends=True)
+    if any(l.startswith("pin root ") for l in lines):
+        raise SystemExit("--root-sha: the plan already pins a root image")
+    at = max((i for i, l in enumerate(lines) if l.startswith(("pin ", "release "))), default=None)
+    if at is None:
+        raise SystemExit("--root-sha: the plan has no release line")
+    lines.insert(at + 1, f"pin root {root_sha}\n")
+    return "".join(lines).encode()
+
+
+def boot_module_reader(src, plan):
+    """A function path -> bytes for the boot set: from a directory or from a modules tarball."""
+    if src.is_dir():
+        return lambda path: read_input(src / path, None, f"boot module {path}")
+    rel = next((l.split()[1] for l in plan.decode().splitlines() if l.startswith("release ")), None)
+    if rel is None:
+        raise SystemExit("the plan has no release line")
+    members = {}
+    with tarfile.open(src, "r:*") as t:
+        for m in t:
+            name = m.name[2:] if m.name.startswith("./") else m.name
+            pre = f"lib/modules/{rel}/"
+            if m.isreg() and name.startswith(pre) and name.endswith(".ko"):
+                members[name[len(pre):]] = t.extractfile(m).read()
+
+    def read(path):
+        if path not in members:
+            raise SystemExit(f"{src}: no lib/modules/{rel}/{path}")
+        return members[path]
+    return read
+
+
+def bringup_entries(plan, plan_path, boot_src):
+    """The plan as etc/oqvr/bringup.plan and, with boot_src, the boot set's .ko files as lib/oqvr-boot/<path>, each
     checked against its plan pin."""
-    plan = plan_path.read_bytes()
     out = [("etc/oqvr", stat.S_IFDIR | 0o755, b"", 0, 0), ("etc/oqvr/bringup.plan", stat.S_IFREG | 0o644, plan, 0, 0)]
-    if boot_dir is None:
+    if boot_src is None:
         return out
+    read = boot_module_reader(boot_src, plan)
     dirs, files = [], []
     for line in plan.decode().splitlines():
         w = line.split()
@@ -168,7 +208,10 @@ def bringup_entries(plan_path, boot_dir):
             raise SystemExit(f"{plan_path}: bad module line {line[:80]!r}")
         if any(f[0] == f"lib/oqvr-boot/{path}" for f in files):
             continue
-        data = read_input(boot_dir / path, pin, f"boot module {path}")
+        data = read(path)
+        got = hashlib.sha256(data).hexdigest()
+        if got != pin:
+            raise SystemExit(f"boot module {path}: sha256 {got} is not its plan pin {pin}")
         parts = f"lib/oqvr-boot/{path}".split("/")
         for i in range(1, len(parts)):
             d = "/".join(parts[:i])
@@ -208,9 +251,11 @@ def main():
     ap.add_argument("--firmware-sha256", action="append", metavar="FILE=HEX",
                     help="refuse unless firmware FILE (a source name in --firmware-dir) has this sha256; repeatable")
     ap.add_argument("--bringup-plan", type=Path, default=None,
-                    help="the bring-up plan (tools: gen_plan) as /etc/oqvr/bringup.plan (default: none, no bring-up)")
+                    help="the bring-up plan (the release's: bringup.plan here) as /etc/oqvr/bringup.plan "
+                         "(default: none, no bring-up)")
+    ap.add_argument("--root-sha", help="with --bringup-plan: add `pin root HEX`, the root image's sha256")
     ap.add_argument("--boot-modules", type=Path, default=None,
-                    help="directory holding the plan's display and ufs .ko files at their kernel/... paths")
+                    help="the plan's display and ufs .ko files: a directory (kernel/... paths) or the modules tarball")
     ap.add_argument("--sleepd", type=Path, default=None,
                     help="static aarch64 oqvr-sleepd (build-oqvr-sleepd.sh) as /bin/oqvr-sleepd (default: none)")
     ap.add_argument("--sleepd-sha256", help="refuse unless the oqvr-sleepd has this sha256")
@@ -248,9 +293,12 @@ def main():
     if a.bringup_plan is not None:
         if a.boot_modules is not None and a.firmware_dir is None:
             entries += [("lib", stat.S_IFDIR | 0o755, b"", 0, 0)]
-        entries += bringup_entries(a.bringup_plan, a.boot_modules)
-    elif a.boot_modules is not None:
-        raise SystemExit("--boot-modules needs --bringup-plan")
+        plan = a.bringup_plan.read_bytes()
+        if a.root_sha:
+            plan = plan_with_root(plan, a.root_sha)
+        entries += bringup_entries(plan, a.bringup_plan, a.boot_modules)
+    elif a.boot_modules is not None or a.root_sha:
+        raise SystemExit("--boot-modules and --root-sha need --bringup-plan")
     entries += [
         ("init", stat.S_IFREG | 0o755, init, 0, 0),
         ("dev/console", stat.S_IFCHR | 0o600, b"", 5, 1),

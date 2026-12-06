@@ -151,9 +151,9 @@ stages, the last sample, the client and the sleep state.
 ### The bring-up without a host
 
 `oqvr-bringup` brings the peripherals up from a plan, a list of modules in load order with each file's sha256,
-its parameters and its preconditions. The plan is generated from the same module set, parameters and order
-the host tools use when they bring the headset up step by step, so both load the same files with the same
-parameters in the same order. For each module it does what the host's module-load command does: the file's
+its parameters and its preconditions. The release's plan is `initramfs/bringup.plan`. It is generated from the
+same module set, parameters and order the host tools use when they bring the headset up step by step, so both load
+the same files with the same parameters in the same order. For each module it does what the host's module-load command does: the file's
 sha256 against the plan, the preconditions (a module loaded, a device bound; a device is waited for up to 10 s),
 nothing if the module is already there, then one `insmod` with the plan's parameters. A load that fails is never
 retried: its group stops, the groups that need it are skipped, the others go on.
