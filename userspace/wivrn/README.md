@@ -37,6 +37,7 @@ message says why; the switches below are environment variables of the client.
 | 0024 | `OQVR_STREAM_IMAGE_SLOTS` (2..8, default 5; 3 before) sets the decoded frames kept per stream, so a frame that waits for its display time is not replaced unseen; the statistics count `unshown_early=`. |
 | 0025 | The per-frame CSV gains the coded size and a keyframe flag. |
 | 0026 | `OQVR_HAPTIC_MAX` becomes a gain: each amplitude (at most 1) is scaled by it instead of clamped to it, so a lower strength keeps weak and strong vibrations apart. |
+| 0027 | A server added by hand with autoconnect is connected to by itself (once each time the lobby gains focus), as an announced one is: a hand-added server is never announced, so its autoconnect did nothing. |
 
 The server patches (0012, 0013, 0020-0023) apply to a WiVRn server built from the same commit; the headset build
 leaves the server out.
