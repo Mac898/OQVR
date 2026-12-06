@@ -27,22 +27,6 @@ or *inferred*.
 | [imu-axes.md](imu-axes.md) | IMU axis frame, conversion to OpenXR, timestamp and gyro scale |
 | [wifi.md](wifi.md) | QCA6390 Wi-Fi/Bluetooth: hardware, firmware, power cycling, current status |
 
-## What works on mainline today
+## What works
 
-- USB Ethernet gadget and telnet shell
-- All 8 CPU cores, cpufreq, CPU thermal zones, CPU idle on cores 0 to 6
-- The fan
-- The read-only battery gauge, and charging at a capped current
-- The syncboss IMU stream (about 987 Hz), tracking-camera commands, the proximity sensor and the controller link
-- The power and volume keys
-- The display (bonded DSI, 120 Hz) with the framebuffer console
-- The GPU, with optional preemption
-- Hardware video decode
-- Audio: speaker, headphones, microphones
-- Wi-Fi
-- The four tracking cameras (with the display up)
-- The IPD slider
-- Read-only UFS with the userdata handoff
-- A return to Android
-
-Bluetooth is not enabled.
+See the support table in the [top-level README](../../README.md#status).

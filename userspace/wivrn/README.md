@@ -6,41 +6,8 @@ in-process runtime from the [monado](../monado/README.md) bundle (quest2 driver,
 Video is decoded by the SM8250 video core through V4L2 (venus or iris, zero-copy DMA-buf into Vulkan) or, as a
 fallback, by FFmpeg's software decoders on the CPU. Sound plays through ALSA.
 
-`patches/` is the series on upstream WiVRn `ea57db02f4ad5cfcd7d05d5e6d29fdd17faacdfe` (v26.9-124). Each patch's
-message says why; the switches below are environment variables of the client.
-
-| Patch | What it does |
-|---|---|
-| 0001 | V4L2 decoding on venus (the CAPTURE queue is set up after the first source change). `WIVRN_FFMPEG_FALLBACK` builds the FFmpeg decoder too and uses it for codecs no V4L2 decoder handles; `OQVR_STREAM_DECODER=v4l2\|ffmpeg` forces one; `OQVR_STREAM_FFMPEG_THREADS` (default 4). FFmpeg output goes through swscale's NEON converters. |
-| 0002 | Runs on a minimal Linux system: only the locale facets the client uses, a clean exit on SIGTERM and SIGHUP (10 s at most), `OQVR_STREAM_WORKER_CPUS` for the worker threads, one spare timestamp query for lavapipe. |
-| 0003 | The stream's frame rate given to the V4L2 decoder (`OQVR_STREAM_V4L2_FPS` overrides); frame timing statistics (`OQVR_STREAM_FRAME_STATS=<seconds>`, `OQVR_STREAM_FRAME_STATS_FILE`, `OQVR_STREAM_FRAME_CSV`). |
-| 0004 | V4L2: a start the driver refuses for load is retried up to five times; no busy loop on `EPOLLERR`. |
-| 0005 | IPv4 sockets when the kernel has no IPv6. |
-| 0006 | Late and lost frames: a reorder window for late shards (`OQVR_STREAM_REORDER_MS`, default 80), a keyframe request after a loss (`OQVR_STREAM_KEYFRAME_REQUEST=0` turns it off), the last good picture held until the keyframe (`OQVR_STREAM_HOLD_MS`, default 500), a larger socket receive buffer. |
-| 0007 | A decoder slower than the stream: `OQVR_STREAM_DECODE_BOUND_MS` skips a backlog to its newest keyframe, `OQVR_STREAM_DECODE_DEPTH` (default 8) limits the frames in the decoder, `OQVR_STREAM_DECODE_CEILING=1` lowers the bitrate to what the decoder manages. All off by default. |
-| 0008 | Lobby render cost switches (`OQVR_LOBBY_ENV`, `_LAYERS`, `_SCALE`, `_GUI_SCALE`, `_GUI_CACHE`, `_STATS`); defaults are upstream's. |
-| 0009 | ALSA audio backend (`WIVRN_USE_ALSA`, on in this build): `OQVR_AUDIO_SPEAKER_DEV`, `OQVR_AUDIO_MIC_DEV`, `OQVR_AUDIO_RATE`, `OQVR_AUDIO_PERIOD_MS`, `OQVR_AUDIO_PERIODS`, `OQVR_AUDIO_QUEUE_MS`; `OQVR_AUDIO_JIT=1` with `OQVR_AUDIO_FLOOR_MS`, `OQVR_AUDIO_GUARD_MS`, `OQVR_AUDIO_PREFILL_MS`, `OQVR_AUDIO_EDGE_MS`, `OQVR_AUDIO_EDGE_KEEP_MS`, `OQVR_AUDIO_IDLE_MS` (client/audio/alsa/audio.h documents each). |
-| 0010 | A frame without a new picture submits the last stream layer again instead of going black (`OQVR_STREAM_REPEAT=submit\|render\|discard`, default submit off Android). |
-| 0011 | Vibration limits: `OQVR_HAPTIC_MAX` (0..1), `OQVR_HAPTIC_HANDS` (left, right, both); vibrations stop when the stream loses focus or ends; `OQVR_HAPTIC_HOVER=0` turns off the GUI's hover pulse. |
-| 0012 | Server: the head pose reports not-tracked when the headset does. |
-| 0013 | Server: the PipeWire speaker sends from its own thread instead of PipeWire's real-time thread, asks a 256-frame latency (`OQVR_AUDIO_PW_QUANTUM`) and is not suspended while idle. |
-| 0014 | Measurement aids, not needed to play: `OQVR_AUDIO_TONE=<Hz>` (a test sine instead of the stream), `OQVR_AUDIO_CHECK=<Hz>` (counts discontinuities in a sine from the server), a log line per gap in the stream. |
-| 0015 | The stream scene is freed on the thread that made it: a decoder or network thread that holds its last reference at the end (as on SIGTERM) no longer aborts the client, and the stream ends before the OpenXR session. |
-| 0016 | The pairing PIN is not logged. |
-| 0017 | On a runtime with `XR_OQVR_set_floor` (this Monado), a "Set floor" button on the Tracking page: touch the floor with a controller and pull its trigger, and the runtime puts the floor there; the row shows the headset's height above it. |
-| 0018 | The warning about a stream scene still referenced comes only from the exit's wait, not once per frame for a whole session. |
-| 0019 | The "Set floor" messages say what happened and how to redo it, not the head's height at the touch (it stays in the log). |
-| 0020 | Server: `keep-session` (configuration, default true) keeps the session while the headset is away (asleep, out of range), with or without applications; the headset reconnects to it. `false` is the earlier behaviour. |
-| 0021 | Server: `default-audio-sink` (configuration, default true) makes the headset's speaker the session manager's default output while the headset is connected and puts the previous output back afterwards, unless the user picked another one meanwhile. |
-| 0022 | Server: `WIVRN_PACER_PERCENTILE` (90..100, default 99; 99.5 before) sets the share of frames the pacer plans to have decoded before their display time; every 10 s the log has the planned lead and its parts. |
-| 0023 | Server: the pacer's percentile counts the frames the headset passed over too, not only the ones it showed. |
-| 0024 | `OQVR_STREAM_IMAGE_SLOTS` (2..8, default 5; 3 before) sets the decoded frames kept per stream, so a frame that waits for its display time is not replaced unseen; the statistics count `unshown_early=`. |
-| 0025 | The per-frame CSV gains the coded size and a keyframe flag. |
-| 0026 | `OQVR_HAPTIC_MAX` becomes a gain: each amplitude (at most 1) is scaled by it instead of clamped to it, so a lower strength keeps weak and strong vibrations apart. |
-| 0027 | A server added by hand with autoconnect is connected to by itself (once each time the lobby gains focus), as an announced one is: a hand-added server is never announced, so its autoconnect did nothing. |
-
-The server patches (0012, 0013, 0020-0023) apply to a WiVRn server built from the same commit; the headset build
-leaves the server out.
+`patches/` holds 27 patches on upstream WiVRn `ea57db02f4ad5cfcd7d05d5e6d29fdd17faacdfe` (v26.9-124); see
+[PATCHES.md](PATCHES.md), which also lists the client's environment switches each patch adds.
 
 ```
 userspace/turnip/build.sh    # first: the Turnip bundle

@@ -57,7 +57,9 @@ Applets that could write hardware state (`reboot`, `dd`, `devmem`, `watchdog`, `
 mkfs/fdisk, ...) get no symlink; `insmod`/`rmmod` stay for `tools/dev mod-load`. This is a speed bump,
 `tools/dev`'s denylist is the real guard.
 
-**Adreno firmware is optional and never part of this repository.** With `--firmware-dir DIR` the
+**Adreno firmware is optional and never part of this repository.** The app copies the headset's own files from
+Android at each launch (the `files` stage), so a release initramfs holds none. For development without the app,
+with `--firmware-dir DIR` the
 archive also carries `a650_sqe.fw` and `a650_gmu.bin` (from your own device, or from the
 linux-firmware package) under `/lib/firmware/qcom/`, and `a650_zap.elf` as
 `/lib/firmware/qcom/sm8250/oculus/hollywood/a650_zap.mbn`. The zap shader is signed for the device

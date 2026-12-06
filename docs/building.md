@@ -11,8 +11,6 @@ with the options. The outputs go to each directory's `out/`.
 - `squashfs-tools` 4.6 or later (`sqfstar`) for the root image.
 - Network access to the Alpine and Debian package mirrors and snapshots, kernel.org, busybox.net, ffmpeg.org, GitHub
   and GitLab. Each README lists its sources.
-- Your own headset's Adreno 650 firmware for the initramfs, if you want the GPU. It is never part of this repository
-  ([initramfs/README.md](../initramfs/README.md)).
 
 ## 1. Host setup
 
@@ -32,7 +30,9 @@ release's module list for `tools/dev` is [kernel/modules-allow.txt](../kernel/mo
 `initramfs/build-static-tools.sh` builds BusyBox and kexec, `initramfs/build-oqvr-sleepd.sh` builds the power key's
 daemon, and `initramfs/build.py` packs them with `init.sh` and the shell programs into a gzip cpio of at most 2 MiB.
 For an initramfs that starts Linux without a PC attached it also takes `--bringup-plan` and `--boot-modules`; for the
-GPU, `--firmware-dir`. An initramfs built with firmware is not redistributable. Details:
+GPU firmware nothing more is needed: the app copies the headset's own Adreno 650 files from Android at each launch
+(the `files` stage, [docs/initramfs.md](initramfs.md)). `--firmware-dir` bakes them into the initramfs instead, for
+development without the app; such an initramfs is not redistributable. Details:
 [initramfs/README.md](../initramfs/README.md).
 
 ## 4. Userspace bundles

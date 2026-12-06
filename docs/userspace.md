@@ -8,7 +8,7 @@ bundle ships a `SHA256SUMS`. `userspace/README.md` lists the directories; each h
 
 | Program | State | Needs |
 |---|---|---|
-| Turnip (`turnip/`) | Works | GPU firmware in the initramfs ([hardware/gpu.md](hardware/gpu.md)) |
+| Turnip (`turnip/`) | Works | the headset's own GPU firmware, which the app copies from Android at each launch ([hardware/gpu.md](hardware/gpu.md)) |
 | Monado (`monado/`) | Works with limits: its own client and the WiVRn lobby, 6DoF head tracking with the SLAM add-on | Turnip, `msm.separate_gpu_kms=1`, an optics file |
 | SLAM add-on (`slam/`) | Works: builds Basalt's tracking library and the SLAM-enabled Monado runtime | Monado, the tracking cameras |
 | WiVRn client (`wivrn/`) | Works with limits: the lobby and streaming from a PC at 120 Hz, HEVC | Monado, Turnip, an optics file, the video decoder ([hardware/video-decode.md](hardware/video-decode.md)) |

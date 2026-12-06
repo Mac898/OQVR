@@ -33,19 +33,20 @@ To boot a kernel you built: [docs/booting.md](docs/booting.md).
 | Part | State |
 |---|---|
 | CPUs, cpufreq, thermal zones, fan | Works |
+| CPU idle (per-CPU states) | Works: registered disabled, user space enables them on CPUs 0-6 |
 | USB gadget Ethernet; root shell on it (off by default, an app option) | Works |
 | Display (bonded DSI, 120 Hz, framebuffer console) | Works |
 | GPU (Adreno 650, Turnip) | Works |
 | Wi-Fi (QCA6390), key-only SSH | Works |
 | syncboss sensor hub: IMU stream, proximity sensor, controller link (no pairing) | Works |
-| Tracking cameras (4x OV7251) | Works, with the display up |
-| IPD slider | Works |
+| Tracking cameras (4x OV7251) | Works, with the display up (the MCU triggers them on the display's TE) |
+| IPD slider (AS5510) | Works |
 | Power and volume keys | Works |
-| Audio: speaker, microphones, headphones | Works |
-| Video decode | Works with limits: HEVC is clean at 120 fps; H.264 shows picture artefacts |
+| Audio: speaker, microphones, headphones (ADSP, CM7104, AK4331) | Works |
+| Video decode (Venus) | Works with limits: HEVC is clean at 120 fps; H.264 shows picture artefacts |
 | Battery gauge | Works, read-only |
 | Charging | Works with limits: capped at 0.5 A, keepalive only |
-| Internal storage (UFS) | Read-only |
+| Internal storage (UFS) | Read-only, with the userdata handoff |
 | OpenXR (Monado) | Works with limits: 6DoF head tracking (tracking cameras and IMU; the add-on builds from [userspace/slam](userspace/slam/README.md)), recentre, floor height, boundary; its own client and the WiVRn lobby at 120 Hz. A client that needs more than about 3 ms of GPU time per frame makes the compositor miss frames |
 | Streaming from a PC (WiVRn, HEVC hardware decode, 120 fps) | Works with limits: IPv4 only; a 25-minute worn session with head tracking peaked at 73.6 C |
 | Controllers: buttons, sticks, triggers, orientation | Works: in a worn session about 425,000 reports per controller, none bad; grip and trigger used in an app |
@@ -57,8 +58,7 @@ To boot a kernel you built: [docs/booting.md](docs/booting.md).
 | Bluetooth | Not enabled |
 | IPv6 | Not enabled |
 
-The per-part detail is in [kernel/README.md](kernel/README.md#hardware-support) and the
-[hardware reference](docs/hardware/README.md).
+This is the one support table; the per-part detail is in the [hardware reference](docs/hardware/README.md).
 
 ## Layout
 
@@ -81,7 +81,7 @@ licences; see the SPDX header of each file and the `LICENSE` file of any folder 
 | Part | Licence |
 |---|---|
 | [kernel/](kernel/LICENSE) | GPL-2.0, the kernel's licence. Device tree and binding files carry their upstream-style identifiers (`GPL-2.0-only OR BSD-2-Clause` or `BSD-3-Clause`) |
-| [userspace/monado/](userspace/monado/LICENSE) patches | BSL-1.0, Monado's licence |
+| [userspace/monado/patches/](userspace/monado/patches/LICENSE) | BSL-1.0, Monado's licence |
 | [userspace/wivrn/](userspace/wivrn/README.md) patches | GPL-3.0-or-later |
 | Third-party files | Their own licence, stated in the file's SPDX header |
 

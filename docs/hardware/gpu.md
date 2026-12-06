@@ -33,9 +33,10 @@ Freedreno/Turnip.
 
 - The GMU firmware on the device is identical to `linux-firmware`'s (version 2.1.8). (observed) This repository
   does not contain any firmware.
-- The firmware loader runs in the kernel's init namespace, so the files must be present in the initramfs
-  `/lib/firmware` or in the path set with `firmware_class.path`. See [../initramfs.md](../initramfs.md) for how the
-  initramfs builder takes optional firmware inputs.
+- The firmware loader runs in the kernel's init namespace, so the files must be in `/lib/firmware` of the RAM root
+  or in the path set with `firmware_class.path`. The app copies the headset's own files there from Android at each
+  launch (the `files` stage in [../initramfs.md](../initramfs.md)); for development without the app the initramfs
+  builder can carry them instead (`--firmware-dir`).
 
 ### Zap shader
 

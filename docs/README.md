@@ -39,26 +39,10 @@ Hardware pages:
 | [hardware/imu-axes.md](hardware/imu-axes.md) | IMU axis frame |
 | [hardware/wifi.md](hardware/wifi.md) | QCA6390 Wi-Fi/Bluetooth |
 
-## Status in one paragraph
+## Status
 
-The mainline 6.18 kernel boots on the headset through quest-kexec. Working:
-
-- A USB Ethernet link with an optional BusyBox shell
-- All 8 CPU cores, cpufreq with thermal zones, the fan
-- A read-only battery gauge, and charging at a capped current
-- The syncboss IMU stream (about 987 Hz), the proximity sensor and the controller link
-- The power and volume keys
-- The display (bonded DSI, 120 Hz) and the GPU
-- Hardware video decode and audio
-- Wi-Fi
-- The four tracking cameras
-- Read-only UFS with the userdata handoff
-- OpenXR with 6DoF head tracking, streaming from a PC with WiVRn, the controllers (LED position tracking experimental)
-- The power key's soft sleep
-- The Android app that launches Linux
-- Linux-to-Linux kexec and a RAM-preserving return to Android
-
-Bluetooth is not enabled.
+The mainline 6.18 kernel boots on the headset through quest-kexec. What works, part by part: the support table in
+the [top-level README](../README.md#status).
 
 ## Conventions
 

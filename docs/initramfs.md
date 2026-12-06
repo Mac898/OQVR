@@ -177,7 +177,7 @@ key, so a PC server paired once knows the headset on every boot. Any other shape
 (the client then makes its own key in RAM); the key itself is never logged. The lobby starts with the controllers on
 unless the settings' `lobby_controllers` reads `off`, and tracks in 6DoF unless `lobby_6dof` reads `off`: head SLAM
 and, with the controllers, their LED tracker (all four cameras at 60 Hz, the LED schedule, the client's workers on
-CPUs 4-6 beside SLAM), when the tcal stage checked a calibration in (its sums still hold), the image has the SLAM
+CPUs 4-5 beside SLAM, CPU 6 left to the compositor), when the tcal stage checked a calibration in (its sums still hold), the image has the SLAM
 add-on and `oqvr-cam`, and the cameras group is ok. Otherwise, or when a 6DoF start ends on its own within 60 s, it
 starts in 3DoF as before; the start line says which and why. With 6DoF the lobby also puts the IMU's factory
 rectification beside the optics file for the runtime's 3DoF head path. Sound, microphone, controller vibration and
