@@ -9,8 +9,7 @@ What ships in each release is in its own notes in this folder ([beta0.5](beta0.5
   app carries); there is no flashable image.
 - More ways to stream: ALVR and Steam Link beside WiVRn.
 - Floor height found automatically (beta0.5 sets it by touching the floor with a controller).
-- The PC added once in the app and remembered across launches, with an option to connect to it automatically.
-- Controller tracking that holds through very fast play.
+- Further work on controller tracking in very fast play.
 
 ## beta0.7: Bluetooth and menus in the headset
 

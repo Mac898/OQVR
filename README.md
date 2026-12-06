@@ -49,7 +49,7 @@ To boot a kernel you built: [docs/booting.md](docs/booting.md).
 | OpenXR (Monado) | Works with limits: 6DoF head tracking (tracking cameras and IMU; the add-on builds from [userspace/slam](userspace/slam/README.md)), recentre, floor height, boundary; its own client and the WiVRn lobby at 120 Hz. A client that needs more than about 3 ms of GPU time per frame makes the compositor miss frames |
 | Streaming from a PC (WiVRn, HEVC hardware decode, 120 fps) | Works with limits: IPv4 only; a 25-minute worn session with head tracking peaked at 73.6 C |
 | Controllers: buttons, sticks, triggers, orientation | Works: in a worn session about 425,000 reports per controller, none bad; grip and trigger used in an app |
-| Controllers: 6DoF position from their LEDs | Experimental: can lose tracking in very fast play; weak with a controller close to the headset |
+| Controllers: 6DoF position from their LEDs | Experimental: improved, can still lose tracking in very fast play; weak with a controller close to the headset |
 | Controllers: haptics | Works: the app's vibration option is on by default (the kernel switch `quest2_syncboss.oqvr_ctrl_haptics`) |
 | Soft sleep on the power key | Works |
 | Android app that launches Linux (adb install, root through Magisk) | Works with limits: developer use, see the [release notes](docs/release/beta0.5.md) |

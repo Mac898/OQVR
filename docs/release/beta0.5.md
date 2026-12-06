@@ -13,20 +13,27 @@ and day-to-day use.
 - The Android app that launches Linux ([apk/](../../apk/README.md)): options, the Wi-Fi network and root password for
   Linux, an optional SSH key, the version check, the launch, and a report after the return.
 - Start-up without a PC: Linux joins the Wi-Fi network, starts SSH if a key was given and starts the WiVRn lobby,
-  which finds the PC over mDNS.
+  which finds the PC over mDNS. A "PC address" setting (IPv4 address or host name, optional port, default 9757) adds
+  the PC to the lobby's list from its first start, and "Connect automatically" (on by default) connects to it by
+  itself, also after a wake from sleep or when a stream ends. The lobby keeps its server list when the client
+  restarts.
 - The power key puts the headset to sleep and wakes it. A hold of 3 to 6 s returns to Android, and never longer
   ([initramfs.md](../initramfs.md)).
 - OpenXR through Monado: 6DoF head tracking from the tracking cameras and the IMU, recentre, floor height and a
   boundary, at 120 Hz.
 - Streaming from a PC with WiVRn: HEVC decoded in hardware at 120 fps, audio and microphone.
 - Controllers: orientation and inputs, also in the lobby. 6DoF position from their LEDs is experimental. The
-  orientation is predicted to the time the application asks for, tracking holds through fast swings, and vibration
-  (on by default) keeps every pulse an application asks for.
-- The compositor runs off the prime core (CPU 7 stays free for applications), with utilisation clamps per
-  real-time thread ([userspace/monado/README.md](../../userspace/monado/README.md)).
+  orientation is predicted to the time the application asks for and uses the controllers' factory IMU calibration, with
+  the gyro bias learnt only at rest and the tilt re-levelled from the optical poses while tracked; tracking in fast
+  play is improved and still experimental. Vibration (on by default) keeps bursts of hits as separate pulses and
+  never runs past what the application asked for.
+- The compositor runs off the prime core without a fixed frequency floor (utilisation clamp 0-1024); head tracking's
+  threads share CPUs 4-5, leaving CPU 6 to the compositor, and CPU 7 stays free for applications
+   ([userspace/monado/README.md](../../userspace/monado/README.md)).
 - The WiVRn server patches: the server keeps its session while the headset sleeps, makes the headset's speaker the
   PC's default output while it is connected, and plans display times with less wait for a decoder with a long tail
   ([building.md](../building.md#6-the-pc-server)).
+- Reports blank IPv6 addresses as well as IPv4 ones (all but the USB link's).
 - The hardware in the [support table](../../README.md#status).
 
 ## Supported Quest OS and requirements
@@ -80,11 +87,10 @@ it is a root shell with no password on the USB cable's network link. Heat or a l
 - The GPU has no preemption beyond level 0. A client that needs more than about 3 ms of GPU time per frame makes the
   compositor miss refreshes.
 - H.264 decode shows picture artefacts.
-- Controller position tracking is experimental: it can lose tracking in very fast play and is weak when a controller
+- Controller position tracking is experimental: it can still lose tracking in very fast play and is weak when a controller
   is close to the headset. Orientation does not depend on it.
-- Full-strength vibration can stay on for about a second during fast bursts.
-- The lobby forgets a PC added by hand when the headset wakes from sleep; add it again.
-- The lobby finds a PC over mDNS only on the same subnet; otherwise add it by address.
+- The lobby finds a PC over mDNS only on the same subnet; the "PC address" setting covers
+  that case.
 - Bluetooth is not enabled, so there is no controller pairing and no Bluetooth audio.
 - There is no IPv6; streaming uses IPv4.
 - Charging with Linux running is capped at 0.5 A and can be less than the load, so the battery can still drain.

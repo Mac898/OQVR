@@ -76,6 +76,11 @@ The status area also shows the Quest OS version check: tested, unverified, unsup
 
 ### Streaming
 
+- **PC address**: the PC's IPv4 address or host name, with an optional port (default 9757). The lobby lists this PC
+  from its first start, also when the PC is on another subnet.
+- **Connect automatically**: on by default. The lobby connects to the PC address by itself at its start, after a wake
+  from sleep and when a stream ends.
+
 The pairing key. The app makes it once and gives it to Linux at every launch, so a PC that paired once knows the
 headset afterwards. **Forget pairing** makes a new key; the PC asks for a PIN again.
 
@@ -83,7 +88,7 @@ headset afterwards. **Forget pairing** makes a new key; the PC asks for a PIN ag
 
 "Make a report", "Download report" (copies the newest to `/sdcard/Android/data/org.openquestvr.userspace/files/`),
 "Delete reports", and the firmware and calibration scan. Two options: make a report after the return (on) and do the
-clean-up and report when Android starts (on). Reports have addresses, network names and secrets removed
+clean-up and report when Android starts (on). Reports have IP addresses (IPv4 and IPv6, except the USB link's), network names and secrets removed
 ([apk/README.md](../apk/README.md#the-report)).
 
 ## Launching
@@ -105,7 +110,9 @@ shows the headset.
 
 ## The lobby and pairing
 
-The lobby lists WiVRn servers it finds over mDNS. Point at one with a controller.
+The lobby lists WiVRn servers it finds over mDNS, and the PC given in the app's PC address setting. With
+"Connect automatically" on, it connects to that PC by itself. Otherwise point at a server with a controller. The
+lobby keeps its list across client restarts.
 
 1. On the PC, run `wivrnctl pair`. It prints a six-digit PIN and opens pairing for 2 minutes.
 2. In the lobby, pick the server and type the PIN on the keypad.
@@ -115,8 +122,8 @@ keeps pairing open longer. `wivrnctl list-paired` lists the paired headsets. "Fo
 key; `wivrnctl unpair` drops the old entry. The key is never shown or logged, and the app's report redacts it. On a
 network you trust, `wivrn-server --no-encrypt` needs no PIN.
 
-**PC and headset on different subnets.** mDNS discovery works on one subnet only. Add the PC in the lobby by its IPv4
-address (port 9757), or connect from a shell on the headset with `wivrn/bin/wivrn-run OPTICS connect HOST`
+**PC and headset on different subnets.** mDNS discovery works on one subnet only. Enter the PC in the app's PC address
+setting, add it in the lobby by its IPv4 address (port 9757), or connect from a shell on the headset with `wivrn/bin/wivrn-run OPTICS connect HOST`
 ([userspace/wivrn/README.md](../userspace/wivrn/README.md)), and allow the headset's subnet in the PC's firewall.
 
 ## Streaming
@@ -139,7 +146,7 @@ server build: `<install prefix>/share/openxr/1/openxr_wivrn.json`.
 
 A short press of the power key puts the headset to sleep: the client stops and the display goes dark. A second short
 press wakes it. The server keeps its session through the
-sleep and the headset rejoins it.
+sleep and the headset rejoins it; with "Connect automatically" on, the lobby connects to the PC again by itself.
 
 ## Return to Android
 
@@ -176,7 +183,7 @@ Other cases:
 
 - The LED stays green: no SSH key was loaded. The lobby does not need it.
 - The lobby does not list the server: the firewall ports above are closed, or PC and headset are on different subnets.
-  Add the server by address.
+  Enter the PC in the PC address setting, or add it in the lobby by address.
 - A launch that refuses names its reason in the status area: battery, temperature, Android still starting, no root,
   no root password.
 - "Download report" copies the newest report for a problem report. Give the Quest OS build string with it.
