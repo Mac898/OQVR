@@ -40,7 +40,7 @@ app and probed with the self-check, never silently accepted.
 ## Building
 
 ```sh
-loader/build.sh --out out/loader [--kernel-git cache/oculus-linux-kernel.git] [--reference ~/oculus-linux-kernel]
+loader/build.sh --out loader/out [--kernel-git DIR] [--reference ~/oculus-linux-kernel]
 ```
 
 Needs git, make, clang and ld.lld, llvm-nm, an `aarch64-linux-gnu-` binutils, flex, bison, bc, python3 and modinfo
@@ -51,14 +51,14 @@ The build stops if a group's CRC set, `module_layout` CRC or vermagic differs fr
 imports a symbol with no CRC. Output:
 
 ```
-out/loader/loaders.json                        the map: per group release prefix, uname regex, sha256s, review state
-out/loader/<group>/quest_kexec.ko              the loader
-out/loader/<group>/{ion_secmap,marker_read}.ko the helpers
-out/loader/<group>/{crcs.txt,config,build.log}
-out/loader/SHA256SUMS, BUILD-INFO.txt          sha256s; source revision, kernel commits, toolchain
+loader/out/loaders.json                        the map: per group release prefix, uname regex, sha256s, review state
+loader/out/<group>/quest_kexec.ko              the loader
+loader/out/<group>/{ion_secmap,marker_read}.ko the helpers
+loader/out/<group>/{crcs.txt,config,build.log}
+loader/out/SHA256SUMS, BUILD-INFO.txt          sha256s; source revision, kernel commits, toolchain
 ```
 
-The app build takes it as `LOADER_BUILD_MAP=out/loader` (see [docs/building.md](../docs/building.md)). A group is
+The app build takes it as `LOADER_BUILD_MAP=loader/out` (see [docs/building.md](../docs/building.md)). A group is
 "reviewed" in the map only when its binaries' sha256s are in `reviewed.sha256`; otherwise the app build needs
 `ALLOW_UNREVIEWED=1` (development builds). Debug paths are mapped to `/loader-build`, so the same toolchain gives the
 same files wherever it runs.

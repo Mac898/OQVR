@@ -21,18 +21,20 @@ stages them with `loaders.txt`, the same map in lines for the root script (see "
 `/chosen` initrd range of the initramfs's length plus `USER_SLOT` bytes (default 32768): the launch appends the user's
 settings in that slot.
 
-`boot.py` makes that directory from a kernel build, the bring-up initramfs and a quest-kexec checkout:
+`boot.py` makes that directory from a kernel build and the bring-up initramfs:
 
 ```
-apk/boot.py --out boot --quest-kexec ../quest-kexec --kernel Image --initramfs initramfs.cpio.gz \
+apk/boot.py --out boot --kernel Image --initramfs initramfs.cpio.gz \
     --dtb sm8250-oculus-hollywood.dtb --iomem iomem.txt
 ```
 
-It runs quest-kexec's `tools/prepare.py` (with `--keep-watchdog`) and `tools/handoff-dtb.sh`, then sizes the initrd
+It runs the loader's `tools/prepare.py` (with `--keep-watchdog`) and `tools/handoff-dtb.sh` from
+[loader/](../loader/README.md) (`--quest-kexec DIR` takes them from another checkout), then sizes the initrd
 range for `--slot` (default 32768, the same as `USER_SLOT`). `iomem.txt` is `/proc/iomem` as Android shows it on the
 headset (`adb shell su -c 'cat /proc/iomem'`). The kernel command line is `cmdline.txt` and the loader's parameters
 are `loader-params.txt`, both the release's; `--cmdline` and `--loader-params` take others. The loaders come from
-`LOADER_BUILD_MAP`, or `--loader quest_kexec.ko --helpers DIR` puts a single one in the directory.
+`LOADER_BUILD_MAP` (`loader/build.sh`'s output), or `--loader quest_kexec.ko --helpers DIR` puts a single one in the
+directory.
 
 Requirements: `podman` (rootless), Python 3, network access to the Debian package snapshot. The build runs in
 Debian 11 pinned by digest (`IMAGE`), with packages from a fixed snapshot (`DEBIAN_SNAPSHOT`): OpenJDK 11, `dx`

@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""boot.py: the Launch's boot directory (apk/build.sh BOOT=) from a kernel build, an initramfs and quest-kexec.
+"""boot.py: the Launch's boot directory (apk/build.sh BOOT=) from a kernel build, an initramfs and the loader tools.
 
-    apk/boot.py --out DIR --quest-kexec QK --kernel Image --initramfs initramfs.cpio.gz --dtb kernel.dtb
+    apk/boot.py --out DIR [--quest-kexec QK] --kernel Image --initramfs initramfs.cpio.gz --dtb kernel.dtb
                 --iomem iomem.txt [--cmdline-file apk/cmdline.txt | --cmdline TEXT]
                 [--loader-params apk/loader-params.txt] [--slot 32768] [--console-login]
                 [--loader quest_kexec.ko --helpers DIR]
 
-QK is a quest-kexec checkout (https://github.com/Mac898/quest-kexec) with tools/prepare.py and
-tools/handoff-dtb.sh. --dtb is the kernel build's sm8250-oculus-hollywood.dtb; --iomem is /proc/iomem as Android
+QK holds tools/prepare.py and tools/handoff-dtb.sh: by default this repository's loader/ (from quest-kexec,
+https://github.com/Mac898/quest-kexec). --dtb is the kernel build's sm8250-oculus-hollywood.dtb; --iomem is /proc/iomem as Android
 shows it on the headset (`adb shell su -c 'cat /proc/iomem' > iomem.txt`), which prepare.py places the kernel by.
 
 Writes into DIR (replaced if it exists):
@@ -67,7 +67,7 @@ def one_line(path):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out", required=True)
-    ap.add_argument("--quest-kexec", required=True)
+    ap.add_argument("--quest-kexec", default=os.path.join(HERE, "..", "loader"))
     ap.add_argument("--kernel", required=True)
     ap.add_argument("--initramfs", required=True)
     ap.add_argument("--dtb", required=True)
