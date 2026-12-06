@@ -6,6 +6,9 @@ is based on. [safety.md](safety.md) lists the risky areas of the hardware.
 
 | Page | What it covers |
 |---|---|
+| [user-guide.md](user-guide.md) | Using the beta: requirements, the app's settings, the lobby, streaming from a PC, sleep, return to Android, recovery |
+| [developer-guide.md](developer-guide.md) | How the system fits together, repository layout, tools, logs, the core plan, contributing |
+| [building.md](building.md) | Building everything in order: kernel, initramfs, userspace bundles, root image, PC server, APK |
 | [release-notes-beta0.5.md](release-notes-beta0.5.md) | What the first beta contains, how to install it, known limits |
 | [safety.md](safety.md) | Risky areas: storage, MCU and radio firmware, charger and gauge, regulators and panel power, secure memory, Wi-Fi power, the root shells |
 | [booting.md](booting.md) | Booting with quest-kexec (inputs, what the kernel expects of the loader), the apps SMMU inherit mode, the USB Ethernet link and its optional telnet shell, the monitor, returning to Android |

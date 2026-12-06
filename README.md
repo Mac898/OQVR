@@ -6,6 +6,19 @@ A Linux 6.18 kernel with a Quest 2 device tree and a patch series for the driver
 from the running Android system by the [quest-kexec](https://github.com/Mac898/quest-kexec) loader
 and run from a RAM-only root filesystem. Nothing is written to the headset's storage.
 
+## Getting started
+
+Read [docs/safety.md](docs/safety.md) first: some mistakes on this hardware can't be undone.
+
+| Guide | For |
+|---|---|
+| [User guide](docs/user-guide.md) | Using the beta: requirements, the app's settings, the lobby, streaming from a PC, recovery |
+| [Developer guide](docs/developer-guide.md) | How the system fits together, the tools, logs, the core plan, contributing |
+| [Building](docs/building.md) | Building everything in order: kernel, initramfs, userspace, root image, PC server, APK |
+
+Release notes, install, recovery and known limits: [docs/release-notes-beta0.5.md](docs/release-notes-beta0.5.md).
+To boot a kernel you built: [docs/booting.md](docs/booting.md).
+
 ## Status
 
 | Part | State |
@@ -27,8 +40,8 @@ and run from a RAM-only root filesystem. Nothing is written to the headset's sto
 | OpenXR (Monado) | Works with limits: 6DoF head tracking (tracking cameras and IMU; the add-on builds from [userspace/slam](userspace/slam/README.md)), recentre, floor height, boundary; its own client and the WiVRn lobby at 120 Hz. A client that needs more than about 3 ms of GPU time per frame makes the compositor miss frames |
 | Streaming from a PC (WiVRn, HEVC hardware decode, 120 fps) | Works with limits: IPv4 only; heat limits long sessions with head tracking on |
 | Controllers: buttons, sticks, triggers, orientation | Works: in a worn session about 425,000 reports per controller, none bad; grip and trigger used in an app |
-| Controllers: 6DoF position from their LEDs | Experimental (in the lobby the app starts: in progress): tracked in 71 to 78 % of queries while in view, pose latency about 16 ms on average; weak with a controller close to the headset |
-| Controllers: haptics | Not enabled by default (kernel switch `quest2_syncboss.oqvr_ctrl_haptics`) |
+| Controllers: 6DoF position from their LEDs | Experimental: can lose tracking in very fast play; weak with a controller close to the headset |
+| Controllers: haptics | Works: the app's vibration option is on by default (the kernel switch `quest2_syncboss.oqvr_ctrl_haptics`) |
 | Soft sleep on the power key | Works |
 | Android app that launches Linux (adb install, root through Magisk) | Works with limits: developer use, see the [release notes](docs/release-notes-beta0.5.md) |
 | Linux-to-Linux kexec, warm return to Android | Works |
@@ -50,20 +63,6 @@ The per-part detail is in [kernel/README.md](kernel/README.md#hardware-support) 
 | [tools/](tools/README.md) | Host tools: `dev` (headset shell client with a command denylist), USB file server, LED-code decoder, syncboss IMU capture, DTB/config diff tools |
 | [host/](host/host-setup.sh) | One-time host setup (qemu binfmt, podman, optional NFS share) |
 | [docs/](docs/README.md) | Safety, booting, initramfs, rootfs, userspace, LED code, hardware reference |
-
-## Getting started
-
-### Use the beta (APK)
-
-Release notes, install, recovery and known limits: [docs/release-notes-beta0.5.md](docs/release-notes-beta0.5.md).
-Read [docs/safety.md](docs/safety.md) first: some mistakes on this hardware can't be undone.
-
-### Build from source
-
-1. Read [docs/safety.md](docs/safety.md).
-2. Build the kernel: [kernel/README.md](kernel/README.md).
-3. Build the initramfs: [initramfs/README.md](initramfs/README.md).
-4. Boot it with quest-kexec: [docs/booting.md](docs/booting.md).
 
 ## Licence
 
