@@ -9,8 +9,9 @@ This folder comes from **quest-kexec** ([YusufOzmen01/quest-kexec](https://githu
 itself based on [kexec-at-home](https://github.com/provide-salad/kexec-at-home)), through the Quest 2 fork
 [Mac898/quest-kexec](https://github.com/Mac898/quest-kexec) (branch `mainline-support`), which adds the Quest 2
 board, the userspace-from-APK handoff, the kernel compatibility self-check and the two helper modules. Only what this
-project builds or runs is here; the fork keeps the rest (its own APK, initramfs, boards, ROM tools). Licence:
-GPL-2.0 ([LICENSE](LICENSE)), as upstream.
+project builds or runs is here. The fork keeps the rest (its own APK, initramfs, boards, ROM tools). Licence:
+GPL-2.0 ([LICENSE](LICENSE)), as upstream. How the loader stages and enters the kernel, and what the kernel expects,
+is in [docs/booting.md](../docs/booting.md).
 
 | Path | What |
 |---|---|
@@ -40,34 +41,45 @@ app and probed with the self-check, never silently accepted.
 ## Building
 
 ```sh
-loader/build.sh --out loader/out [--kernel-git DIR] [--reference ~/oculus-linux-kernel]
+loader/build.sh --out DIR [--work DIR] [--kernel-git DIR] [--reference DIR] [--reviewed FILE] [--jobs N] [GROUP ...]
 ```
 
-Needs git, make, clang and ld.lld, llvm-nm, an `aarch64-linux-gnu-` binutils, flex, bison, bc, python3 and modinfo
-(kmod). The first run downloads the kernel source (`--reference` borrows objects from a clone you already have).
-Each group is prepared one at a time (config from Meta's `oculus_kona_defconfig` + `oculus_hollywood_defconfig`,
-`make prepare`, the exporting objects, `modules_prepare`) and the three modules are built against exactly those CRCs.
-The build stops if a group's CRC set, `module_layout` CRC or vermagic differs from `groups.json`, or if a module
-imports a symbol with no CRC. Output:
+| Option | Default |
+|---|---|
+| `--out DIR` | required; refused if it exists |
+| `--work DIR` | `DIR.work` beside `--out`: the kernel worktree and one build tree per group, about 2 GB, reused |
+| `--kernel-git DIR` | `WORK/kernel.git`: a bare repository used as the kernel source cache, made if missing |
+| `--reference DIR` | none; an existing clone of the kernel source to borrow objects from, which saves the download |
+| `--reviewed FILE` | `loader/reviewed.sha256` |
+| `--jobs N` | 6 |
+| `GROUP ...` | every group, in `groups.json` order |
+
+Needs git, make, clang, ld.lld, llvm-nm, an `aarch64-linux-gnu-` binutils, flex, bison, bc, python3 and modinfo
+(kmod), and network access to the kernel source unless the cache already holds every `build_commit`. No root.
+
+Each group is built one at a time: Meta's config (`oculus_kona_defconfig` merged with `oculus_hollywood_defconfig`),
+`make prepare`, the objects in `kernel-exports.txt` and `modules_prepare`, then the three modules against exactly
+those CRCs. The build stops if a group's CRC set, `module_layout` CRC or vermagic differs from `groups.json`, if a
+module imports a symbol with no CRC, or on a build warning. Output:
 
 ```
-loader/out/loaders.json                        the map: per group release prefix, uname regex, sha256s, review state
-loader/out/<group>/quest_kexec.ko              the loader
-loader/out/<group>/{ion_secmap,marker_read}.ko the helpers
-loader/out/<group>/{crcs.txt,config,build.log}
-loader/out/SHA256SUMS, BUILD-INFO.txt          sha256s; source revision, kernel commits, toolchain
+DIR/loaders.json                        the map: per group release prefix, uname regex, sha256s, review state
+DIR/<group>/quest_kexec.ko              the loader
+DIR/<group>/{ion_secmap,marker_read}.ko the helpers
+DIR/<group>/{crcs.txt,config,build.log}
+DIR/SHA256SUMS, BUILD-INFO.txt          sha256s; source revision, kernel commits, toolchain
 ```
 
-The app build takes it as `LOADER_BUILD_MAP=loader/out` (see [docs/building.md](../docs/building.md)). A group is
-"reviewed" in the map only when its binaries' sha256s are in `reviewed.sha256`; otherwise the app build needs
-`ALLOW_UNREVIEWED=1` (development builds). Debug paths are mapped to `/loader-build`, so the same toolchain gives the
-same files wherever it runs.
+The app build takes the directory as `LOADER_BUILD_MAP` (see [docs/building.md](../docs/building.md)). A group is
+"reviewed" in the map only when its binaries' sha256s are in `reviewed.sha256`, otherwise "pending", and the app
+build then needs `ALLOW_UNREVIEWED=1` (development builds). Debug paths are mapped to `/loader-build`, so the same
+toolchain gives the same files wherever it runs.
 
 Tests: `make -C loader/module/tests/btf` (needs `/sys/kernel/btf/vmlinux` and bpftool on the host).
 
 ## Adding a kernel group
 
-When Meta publishes a new build: add it to the `published_builds` of its group if its CRCs match (build it and
-compare `crcs.txt`), or add a new group with its `build_commit`, `crcset`, `module_layout_crc` and
-`known_releases`. A new group's loader is a new device-bound binary: compare its code with an existing group's
-before it reaches a headset.
+When Meta publishes a new build, build it and compare its `crcs.txt`. If its CRCs match a group, add it to that
+group's `published_builds`. Otherwise add a new group with its `build_commit`, `crcset`, `module_layout_crc` and
+`known_releases`. A new group's loader is a new binary that runs on the headset: compare its code with an existing
+group's before it reaches one.
