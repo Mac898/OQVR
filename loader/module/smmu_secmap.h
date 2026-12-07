@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Read-only snapshot of stock master-side secure SMMU table pages.
- * Layout copied from the matching stock arm-smmu.c; public VMID/TTBR attrs
- * corroborate it before traversal. HLOS has RW but not EXEC on these pages. */
+/* Read-only snapshot of the master-side secure SMMU page-table pages. The
+ * struct layout follows the downstream kernel's drivers/iommu/arm-smmu.c; the
+ * domain's VMID and TTBR attributes are checked against it before any walk. */
 #include <linux/iommu.h>
 #include <linux/io-pgtable.h>
 #include <linux/platform_device.h>
