@@ -25,8 +25,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.StringReader;
 import java.text.SimpleDateFormat;
-import java.util.Arrays;
-import java.util.Comparator;
 import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.Locale;
@@ -38,6 +36,7 @@ final class AfterReturn {
     static final String OPT_AT_BOOT = "after_return_at_boot";
     static final String REPORTS = "reports";
     static final int KEEP = 5;
+    static final String PREF_SEQ = "report_seq";
     private static final Object LOCK = new Object();
 
     private AfterReturn() {
@@ -98,14 +97,20 @@ final class AfterReturn {
             e.put("collect", c.text());
             e.put("app", app(ctx, l));
 
-            String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
-            String name = "oqvr-report-" + stamp;
-            byte[] zip = Report.zip(name, e, new Redact(Report.secrets(userDir)), System.currentTimeMillis());
             File dir = new File(AppLog.dir(files), REPORTS);
             if (!dir.isDirectory() && !dir.mkdirs()) {
                 throw new IOException("cannot make the reports directory");
             }
-            File f = new File(dir, name + ".zip");
+            // The counter orders the reports (the clock does not: it starts again at every boot); saved before the
+            // file is written, so a number is never used twice.
+            SharedPreferences prefs = ctx.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE);
+            long seq = Report.next(dir.list(), prefs.getLong(PREF_SEQ, 0));
+            prefs.edit().putLong(PREF_SEQ, seq).commit();
+            String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
+            String fileName = Report.fileName(seq, stamp);
+            String name = fileName.substring(0, fileName.length() - 4);
+            byte[] zip = Report.zip(name, e, new Redact(Report.secrets(userDir)), System.currentTimeMillis());
+            File f = new File(dir, fileName);
             FileOutputStream o = new FileOutputStream(f);
             try {
                 o.write(zip);
@@ -137,13 +142,11 @@ final class AfterReturn {
         return Collect.of(Root.capture(l.script("collect.sh"), "scan", 1 << 20), Collect.known(known));
     }
 
+    // The report made last (by the counter in its name, never by its time: Report.seq).
     static File latest(Context ctx) {
-        File[] fs = new File(AppLog.dir(ctx.getFilesDir()), REPORTS).listFiles();
-        if (fs == null || fs.length == 0) {
-            return null;
-        }
-        Arrays.sort(fs, BY_NAME);
-        return fs[fs.length - 1];
+        File dir = new File(AppLog.dir(ctx.getFilesDir()), REPORTS);
+        java.util.List<String> l = Report.oldestFirst(dir.list());
+        return l.isEmpty() ? null : new File(dir, l.get(l.size() - 1));
     }
 
     // A copy of the newest report in the app's folder on the shared storage (Android/data/<package>/files/), where
@@ -190,21 +193,11 @@ final class AfterReturn {
         return n;
     }
 
-    private static final Comparator<File> BY_NAME = new Comparator<File>() {
-        @Override
-        public int compare(File a, File b) {
-            return a.getName().compareTo(b.getName());
-        }
-    };
-
+    // The newest KEEP reports stay (by the counter, as latest).
     private static void prune(File dir) {
-        File[] fs = dir.listFiles();
-        if (fs == null || fs.length <= KEEP) {
-            return;
-        }
-        Arrays.sort(fs, BY_NAME);
-        for (int i = 0; i < fs.length - KEEP; i++) {
-            fs[i].delete();
+        java.util.List<String> l = Report.oldestFirst(dir.list());
+        for (int i = 0; i < l.size() - KEEP; i++) {
+            new File(dir, l.get(i)).delete();
         }
     }
 

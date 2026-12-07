@@ -205,7 +205,30 @@ public final class ReportTest {
         expect(Collect.of(out, none).warnings.size() == 2, "empty list: no differs warning");
     }
 
+    // Report files are ordered by the app's counter, never by the time in the name: the headset's clock starts again
+    // at every boot (a report from an earlier boot can carry a later time).
+    private static void order() {
+        eq(Report.fileName(7, "20260126-150241"), "oqvr-report-000007-20260126-150241.zip", "file name");
+        expect(Report.seq("oqvr-report-000007-20260126-150241.zip") == 7, "seq numbered");
+        expect(Report.seq("oqvr-report-20260126-164309.zip") == -1, "seq before the counter");
+        expect(Report.seq("notes.txt") == -2, "seq other file");
+        expect(Report.seq("oqvr-report-000007-20260126-150241.zip.tmp") == -2, "seq other suffix");
+        String[] names = {"oqvr-report-20260126-164309.zip", "oqvr-report-000002-20260126-150241.zip",
+            "oqvr-report-20260126-150753.zip", "oqvr-report-000001-20260126-164309.zip", "x.txt",
+            "oqvr-report-000010-20260126-150001.zip"};
+        List<String> o = Report.oldestFirst(names);
+        eq(String.valueOf(o), "[oqvr-report-20260126-150753.zip, oqvr-report-20260126-164309.zip, "
+                + "oqvr-report-000001-20260126-164309.zip, oqvr-report-000002-20260126-150241.zip, "
+                + "oqvr-report-000010-20260126-150001.zip]", "oldest first");
+        expect(Report.next(names, 0) == 11, "next above the files");
+        expect(Report.next(names, 40) == 41, "next above the saved counter");
+        expect(Report.next(new String[] {"oqvr-report-20260126-164309.zip"}, 0) == 1, "next after old files only");
+        expect(Report.next(null, 0) == 1, "next with no directory");
+        expect(Report.oldestFirst(null).isEmpty(), "no directory");
+    }
+
     public static void main(String[] a) throws Exception {
+        order();
         patterns();
         secrets();
         more();

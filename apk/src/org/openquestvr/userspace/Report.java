@@ -56,6 +56,53 @@ final class Report {
         return out;
     }
 
+    // Report files: oqvr-report-SEQ-YYYYMMDD-HHMMSS.zip. The headset's clock starts again from the same time at every
+    // boot, so neither the time in the name nor the file's mtime orders reports; SEQ, a counter the app keeps, does.
+    // Files from before the counter (oqvr-report-YYYYMMDD-HHMMSS.zip) count as older than every numbered one.
+    static final String PREFIX = "oqvr-report-";
+    private static final java.util.regex.Pattern NUMBERED =
+            java.util.regex.Pattern.compile("oqvr-report-([0-9]{1,18})-[0-9]{8}-[0-9]{6}\\.zip");
+
+    // A report file's counter, -1 for a file from before the counter, -2 for anything else.
+    static long seq(String name) {
+        java.util.regex.Matcher m = NUMBERED.matcher(name);
+        if (m.matches()) {
+            return Long.parseLong(m.group(1));
+        }
+        return name.startsWith(PREFIX) && name.endsWith(".zip") ? -1 : -2;
+    }
+
+    static String fileName(long seq, String stamp) {
+        return PREFIX + String.format(java.util.Locale.ROOT, "%06d", seq) + "-" + stamp + ".zip";
+    }
+
+    // The next counter: above the one saved and above every report file still there.
+    static long next(String[] names, long saved) {
+        long m = Math.max(saved, 0);
+        for (int i = 0; names != null && i < names.length; i++) {
+            m = Math.max(m, seq(names[i]));
+        }
+        return m + 1;
+    }
+
+    // The report files among names, oldest first (by counter; files from before the counter first, by name).
+    static List<String> oldestFirst(String[] names) {
+        List<String> l = new ArrayList<String>();
+        for (int i = 0; names != null && i < names.length; i++) {
+            if (seq(names[i]) >= -1) {
+                l.add(names[i]);
+            }
+        }
+        java.util.Collections.sort(l, new java.util.Comparator<String>() {
+            @Override
+            public int compare(String a, String b) {
+                int c = Long.compare(seq(a), seq(b));
+                return c != 0 ? c : a.compareTo(b);
+            }
+        });
+        return l;
+    }
+
     // Section and entry names: letters, digits, '-', '.', '_' only.
     static String safeName(String n) {
         String s = n.replaceAll("[^A-Za-z0-9._-]", "_");
