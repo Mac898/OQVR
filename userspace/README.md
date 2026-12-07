@@ -12,7 +12,7 @@ Programs and build recipes for the headset. How they run together on the headset
 | [oqvr-cam/](oqvr-cam/README.md) | Capture tool for the four tracking cameras |
 | [oqvr-ctrllink/](oqvr-ctrllink/README.md) | Touch controller tool: reports, the controllers' calibration read, LED timing |
 | [oqvr-gpu/](oqvr-gpu/README.md) | First-open and command-submission test for the GPU |
-| [oqvr-vdec/](oqvr-vdec/oqvr-vdec.c) | V4L2 decoder test for the video core, and a bundle of test streams (usage at the top of `build.sh` and `oqvr-vdec.c`) |
+| [oqvr-vdec/](oqvr-vdec/README.md) | V4L2 decoder test for the video core, and a bundle of test streams |
 | [ssh/](ssh/README.md) | Root SSH over Wi-Fi behind a `wlan0` ingress filter |
 
 ## Building
