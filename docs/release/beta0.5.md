@@ -1,6 +1,6 @@
 # OQVR Beta v0.5
 
-Released 5 December 2026.
+Released 7 December 2026.
 
 The first public beta. It is for developers: it needs a rooted Android on the headset and a PC that runs a WiVRn
 server. Read [safety.md](../safety.md) first. The [user guide](../user-guide.md) covers installing, the app's settings
@@ -88,9 +88,10 @@ it is a root shell with no password on the USB cable's network link. Heat or a l
   compositor miss refreshes.
 - H.264 decode shows picture artefacts.
 - Controller position tracking is experimental: it can still lose tracking in very fast play and is weak when a controller
-  is close to the headset. Orientation does not depend on it.
+  is close to the headset or held low (most losses happen more than about 30 degrees below eye level). Orientation does
+  not depend on it.
 - The lobby finds a PC over mDNS only on the same subnet; the "PC address" setting covers
-  that case.
+  that case. With "Connect automatically" on, the lobby tries that address every 5 s until the PC answers.
 - Bluetooth is not enabled, so there is no controller pairing and no Bluetooth audio.
 - There is no IPv6; streaming uses IPv4.
 - Charging with Linux running is capped at 0.5 A and can be less than the load, so the battery can still drain.
