@@ -1,14 +1,12 @@
 # Documentation
 
-Documentation for mainline Linux on the Meta Quest 2 (SM8250, board "hollywood"). It describes what exists
-today: how to boot the kernel, what runs on the headset after it boots, and the hardware facts the device tree
-is based on. [safety.md](safety.md) lists the risky areas of the hardware.
+Read [safety.md](safety.md) first. What works is in the support table of the [top-level README](../README.md#status).
 
 | Page | What it covers |
 |---|---|
 | [user-guide.md](user-guide.md) | Using the beta: requirements, the app's settings, the lobby, streaming from a PC, sleep, return to Android, recovery |
-| [developer-guide.md](developer-guide.md) | How the system fits together, repository layout, tools, logs, the core plan, contributing |
-| [building.md](building.md) | Building everything in order: kernel, initramfs, userspace bundles, root image, PC server, APK |
+| [developer-guide.md](developer-guide.md) | How the system fits together, working on the hardware, SSH, logs, the core plan, contributing, testing |
+| [building.md](building.md) | Building everything in order: kernel, userspace bundles, root image, initramfs, loader, APK, PC server |
 | [release/beta0.5.md](release/beta0.5.md) | Release notes of beta v0.5: what it contains, supported Quest OS, install, known limits |
 | [release/roadmap.md](release/roadmap.md) | The plan for beta0.6 to beta1.0 |
 | [safety.md](safety.md) | Risky areas: storage, MCU and radio firmware, charger and gauge, regulators and panel power, secure memory, Wi-Fi power, the root shells |
@@ -23,7 +21,7 @@ Hardware pages:
 
 | Page | Topic |
 |---|---|
-| [hardware/power-thermal.md](hardware/power-thermal.md) | PMICs, regulators, thermal, fan, charger, CPU clusters, reset |
+| [hardware/power-thermal.md](hardware/power-thermal.md) | PMICs, regulators, thermal sensors, the charger reader, CPU clusters, watchdog, reset |
 | [hardware/fan.md](hardware/fan.md) | The four fan levels and the temperature they follow |
 | [hardware/cpufreq-thermal.md](hardware/cpufreq-thermal.md) | CPU frequency control, throttling and idle in the project kernel |
 | [hardware/battery-gauge.md](hardware/battery-gauge.md) | Read-only TI bq27z561 gauge |
@@ -39,11 +37,6 @@ Hardware pages:
 | [hardware/imu-axes.md](hardware/imu-axes.md) | IMU axis frame |
 | [hardware/wifi.md](hardware/wifi.md) | QCA6390 Wi-Fi/Bluetooth |
 
-## Status
-
-The mainline 6.18 kernel boots on the headset through quest-kexec. What works, part by part: the support table in
-the [top-level README](../README.md#status).
-
 ## Conventions
 
 - Hardware facts are labelled *confirmed* (seen on the device or in the device tree it booted with), *observed*
@@ -52,5 +45,5 @@ the [top-level README](../README.md#status).
 - Downstream references of the form `oculus-linux-kernel: <path>` point into the public downstream kernel,
   <https://github.com/facebookincubator/oculus-linux-kernel>. The project's own device tree is
   `arch/arm64/boot/dts/qcom/sm8250-oculus-hollywood.dts`, shipped as a kernel patch.
-- The boot vehicle is in [loader/](../loader/README.md) (GPL-2.0), from <https://github.com/Mac898/quest-kexec> (fork
-  of <https://github.com/YusufOzmen01/quest-kexec>).
+- The kexec loader is in [loader/](../loader/README.md) (GPL-2.0), from <https://github.com/Mac898/quest-kexec>, a
+  fork of <https://github.com/YusufOzmen01/quest-kexec>.

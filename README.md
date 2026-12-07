@@ -2,23 +2,22 @@
 
 Mainline Linux on the Meta Quest 2 (Snapdragon XR2 / SM8250, board "hollywood").
 
-A Linux 6.18 kernel with a Quest 2 device tree and a patch series for the drivers it needs, started
-from the running Android system by the kexec loader ([loader/](loader/README.md), from
-[quest-kexec](https://github.com/Mac898/quest-kexec))
-and run from a RAM-only root filesystem. Nothing is written to the headset's storage.
+A Linux 6.18 kernel with a Quest 2 device tree and a patch series for the drivers it needs. The kexec loader
+([loader/](loader/README.md), from [quest-kexec](https://github.com/Mac898/quest-kexec)) starts it from the running
+Android system, and it runs from a root filesystem in RAM. Nothing is written to the headset's storage.
 
 ## Hardware
 
 | Device | Support |
 |---|---|
 | Meta Quest 2 | Supported and tested |
-| Meta Quest Pro | Same SoC family as the Quest 2, so it should be an easy port; contributions welcome |
+| Meta Quest Pro | Same SoC family as the Quest 2, so it should be an easy port. Contributions welcome |
 | Meta Quest 1 | No support planned |
-| Meta Quest 3 / 3S | No kexec loader is available for their Android kernels; contributions welcome |
+| Meta Quest 3 / 3S | No kexec loader exists for their Android kernels. Contributions welcome |
 
 ## Getting started
 
-Read [docs/safety.md](docs/safety.md) first: some mistakes on this hardware can't be undone.
+Read [docs/safety.md](docs/safety.md) first. Some mistakes on this hardware can't be undone.
 
 | Guide | For |
 |---|---|
@@ -26,21 +25,21 @@ Read [docs/safety.md](docs/safety.md) first: some mistakes on this hardware can'
 | [Developer guide](docs/developer-guide.md) | How the system fits together, the tools, logs, the core plan, contributing |
 | [Building](docs/building.md) | Building everything in order: kernel, userspace, root image, initramfs, loader, APK, PC server |
 
-Release notes: [docs/release/beta0.5.md](docs/release/beta0.5.md). Using it: [docs/user-guide.md](docs/user-guide.md).
-To boot a kernel you built: [docs/booting.md](docs/booting.md).
+Release notes: [docs/release/beta0.5.md](docs/release/beta0.5.md). To boot a kernel you built:
+[docs/booting.md](docs/booting.md).
 
 ## Status
 
 | Part | State |
 |---|---|
 | CPUs, cpufreq, thermal zones, fan | Works |
-| CPU idle (per-CPU states) | Works: registered disabled, user space enables them on CPUs 0-6 |
-| USB gadget Ethernet; root shell on it (off by default, an app option) | Works |
+| CPU idle (per-CPU states) | Works: registered disabled; user space enables them on CPUs 0-6 |
+| USB gadget Ethernet, with an optional root shell (an app option, off by default) | Works |
 | Display (bonded DSI, 120 Hz, framebuffer console) | Works |
 | GPU (Adreno 650, Turnip) | Works |
-| Wi-Fi (QCA6390), key-only SSH | Works |
+| Wi-Fi (QCA6390), SSH | Works |
 | syncboss sensor hub: IMU stream, proximity sensor, controller link (no pairing) | Works |
-| Tracking cameras (4x OV7251) | Works, with the display up (the MCU triggers them on the display's TE) |
+| Tracking cameras (4x OV7251) | Works with the display up: the MCU triggers them on the display's TE |
 | IPD slider (AS5510) | Works |
 | Power and volume keys | Works |
 | Audio: speaker, microphones, headphones (ADSP, CM7104, AK4331) | Works |
@@ -48,23 +47,23 @@ To boot a kernel you built: [docs/booting.md](docs/booting.md).
 | Battery gauge | Works, read-only |
 | Charging | Works with limits: capped at 0.5 A, keepalive only |
 | Internal storage (UFS) | Read-only, with the userdata handoff |
-| OpenXR (Monado) | Works with limits: 6DoF head tracking (tracking cameras and IMU; the add-on builds from [userspace/slam](userspace/slam/README.md)), recentre, floor height, boundary; its own client and the WiVRn lobby at 120 Hz. A client that needs more than about 3 ms of GPU time per frame makes the compositor miss frames |
-| Streaming from a PC (WiVRn, HEVC hardware decode, 120 fps) | Works with limits: IPv4 only; a 25-minute worn session with head tracking peaked at 73.6 C |
-| Controllers: buttons, sticks, triggers, orientation | Works: in a worn session about 425,000 reports per controller, none bad; grip and trigger used in an app |
-| Controllers: 6DoF position from their LEDs | Experimental: improved, can still lose tracking in very fast play; weak with a controller close to the headset |
-| Controllers: haptics | Works: the app's vibration option is on by default (the kernel switch `quest2_syncboss.oqvr_ctrl_haptics`) |
+| OpenXR (Monado) | Works with limits: 6DoF head tracking from the tracking cameras and IMU (add-on: [userspace/slam](userspace/slam/README.md)), recentre, floor height, boundary. Its own client and the WiVRn lobby run at 120 Hz. A client that needs more than about 3 ms of GPU time per frame makes the compositor miss frames |
+| Streaming from a PC (WiVRn, HEVC hardware decode, 120 fps) | Works with limits: IPv4 only. A 25-minute worn session with head tracking peaked at 73.6 C |
+| Controllers: buttons, sticks, triggers, orientation | Works: about 425,000 reports per controller in a worn session, none bad. Grip and trigger used in an app |
+| Controllers: 6DoF position from their LEDs | Experimental: can still lose tracking in very fast play, and is weak with a controller close to the headset |
+| Controllers: haptics | Works: the app's vibration option is on by default (kernel switch `quest2_syncboss.oqvr_ctrl_haptics`) |
 | Soft sleep on the power key | Works |
-| Android app that launches Linux (adb install, root through Magisk) | Works with limits: developer use, see the [release notes](docs/release/beta0.5.md) |
+| Android app that launches Linux (adb install, root through Magisk) | Works with limits: for developers ([release notes](docs/release/beta0.5.md)) |
 | Linux-to-Linux kexec, warm return to Android | Works |
 | Bluetooth | Not enabled |
 | IPv6 | Not enabled |
 
-This is the one support table; the per-part detail is in the [hardware reference](docs/hardware/README.md).
+Per-part detail is in the [hardware reference](docs/hardware/README.md).
 
 ## Plans
 
-A plan, not a promise: each release stays a developer beta until 1.0, and the order changes as work lands. The
-detail is in the [roadmap](docs/release/roadmap.md).
+A plan, not a promise. Each release is a developer beta until 1.0, and the order changes as work lands. Detail:
+[roadmap](docs/release/roadmap.md).
 
 | Release | Focus |
 |---|---|
@@ -85,15 +84,15 @@ Help is welcome, in particular ports to other headsets (see [Hardware](#hardware
 | [initramfs/](initramfs/README.md) | Rootless (podman) build of the initramfs the kernel boots into |
 | [rootfs/](rootfs/README.md) | Rootless (podman) build of the optional stage-2 Alpine rootfs, and the root image the app carries |
 | [apk/](apk/README.md) | The Android app (options, launch through Magisk root, status, version check, reports) and its container build |
-| [userspace/](userspace/README.md) | Turnip, Monado with its Quest 2 patches, the SLAM add-on, camera and GPU test tools, SSH over Wi-Fi |
-| [tools/](tools/README.md) | Host tools: `dev` (headset shell client with a command denylist), USB file server, LED-code decoder, syncboss IMU capture, DTB/config diff tools |
+| [userspace/](userspace/README.md) | Turnip, Monado with its Quest 2 patches, the SLAM add-on, the WiVRn client, camera, controller link and GPU tools, SSH over Wi-Fi |
+| [tools/](tools/README.md) | Host tools: `dev` (headset shell client with a command denylist), USB file server, LED-code decoder, syncboss IMU capture, DTB and config diff tools, stream latency measurement |
 | [host/](host/host-setup.sh) | One-time host setup (qemu binfmt, podman, optional NFS share) |
-| [docs/](docs/README.md) | Safety, booting, initramfs, rootfs, userspace, LED code, hardware reference |
+| [docs/](docs/README.md) | Safety, the user, developer and build guides, release notes, booting, initramfs, rootfs, userspace, LED code, hardware reference |
 
 ## Licence
 
-The project's own components are GPL-3.0-or-later ([LICENSE](LICENSE)). Other parts carry other
-licences; see the SPDX header of each file and the `LICENSE` file of any folder that differs:
+The project's own components are GPL-3.0-or-later ([LICENSE](LICENSE)). Other parts carry other licences, given
+in each file's SPDX header and in the `LICENSE` file of any folder that differs:
 
 | Part | Licence |
 |---|---|

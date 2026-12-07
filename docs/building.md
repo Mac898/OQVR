@@ -1,7 +1,7 @@
 # Building
 
-Everything in this repository builds rootless on an x86-64 Linux host, in this order. Each step links to the README
-with the options. The outputs go to each directory's `out/`.
+Everything builds rootless on an x86-64 Linux host, in this order. Each step links to the README with the options.
+Outputs go to each directory's `out/`.
 
 ## Requirements
 
@@ -16,22 +16,22 @@ with the options. The outputs go to each directory's `out/`.
 
 ## 1. Host setup
 
-`host/host-setup.sh` installs podman, qemu binfmt and lz4 and sets up rootless podman. It needs root, so you run it
-yourself; read it first ([host/host-setup.sh](../host/host-setup.sh)). The `--nfs` option is not needed to build.
+[host/host-setup.sh](../host/host-setup.sh) installs podman, qemu binfmt and lz4 and sets up rootless podman. It
+needs root, so read it and run it yourself. Building does not need its `--nfs` option.
 
 ## 2. Kernel and modules
 
 `kernel/build.sh` applies the series to Linux v6.18.55 and builds `Image`, the device tree blob and the modules. The
-tested kernel is the one built with `--debug`. Details: [kernel/README.md](../kernel/README.md#building).
+tested kernel is the one built with `--debug`. For a reproducible build, set fixed `KBUILD_BUILD_TIMESTAMP`,
+`KBUILD_BUILD_VERSION`, `KBUILD_BUILD_USER` and `KBUILD_BUILD_HOST` values of your own. Details:
+[kernel/README.md](../kernel/README.md#building).
 
-For a reproducible build, set fixed `KBUILD_BUILD_TIMESTAMP`, `KBUILD_BUILD_VERSION`, `KBUILD_BUILD_USER` and
-`KBUILD_BUILD_HOST` values of your own (see [kernel/README.md](../kernel/README.md#building)).
-
-The release kernel's release string is `6.18.55-00109-g48c4cdec5347`. The suffix is the git hash of the applied series, so a tree made
-with `git am` gets its own release string, and its modules differ from the release's in their version magic.
+The release kernel's release string is `6.18.55-00109-g48c4cdec5347`. The suffix is the git hash of the applied
+series, so a tree made with `git am` gets its own release string. Its modules then differ from the release's in their
+version magic.
 
 The modules end up in `out/modules/lib/modules/<release>`. The root image and the initramfs take them as a tarball
-with an empty `firmware/` directory, the mount point for the headset's own firmware:
+with an empty `firmware/` directory, where the headset's own firmware is mounted:
 
 ```sh
 rel=$(ls out/modules/lib/modules)
@@ -48,13 +48,13 @@ The release's module list for `tools/dev` is [kernel/modules-allow.txt](../kerne
 Each builds in a container and writes a bundle with a `SHA256SUMS`. Build them in this order, one at a time.
 
 1. Turnip: [userspace/turnip/](../userspace/turnip/README.md).
-2. The SLAM add-on, for 6DoF head tracking: [userspace/slam/](../userspace/slam/README.md). It builds Basalt and a
+2. The SLAM add-on for 6DoF head tracking: [userspace/slam/](../userspace/slam/README.md). It builds Basalt and a
    SLAM-enabled Monado runtime.
-3. Monado: [userspace/monado/](../userspace/monado/README.md), with `RUNTIME=` pointing at the add-on's runtime. The
-   release uses that runtime.
+3. Monado: [userspace/monado/](../userspace/monado/README.md), with `RUNTIME=` pointing at the add-on's runtime, as
+   the release does.
 4. The WiVRn client: [userspace/wivrn/](../userspace/wivrn/README.md). It writes `oqvr-wv.tar.xz`, the bundle the
    lobby runs, with the run script, the volume tool and the Monado bundle's runtime.
-5. The camera tool: [userspace/oqvr-cam/](../userspace/oqvr-cam/README.md). 6DoF tracking drives the cameras with it.
+5. The camera tool, which 6DoF tracking drives the cameras with: [userspace/oqvr-cam/](../userspace/oqvr-cam/README.md).
 6. The controller link tool: [userspace/oqvr-ctrllink/](../userspace/oqvr-ctrllink/README.md).
 7. SSH over Wi-Fi: [userspace/ssh/](../userspace/ssh/README.md). The bundle holds no keys.
 
@@ -63,12 +63,14 @@ The GPU test tool ([oqvr-gpu](../userspace/oqvr-gpu/README.md)) is not part of t
 ## 4. Root filesystem and root image
 
 `rootfs/build.sh` builds the stage-2 Alpine tarball ([rootfs/README.md](../rootfs/README.md)). Alpine's mirror moves,
-so the packages can differ from the release's; [rootfs/stage2-manifest.txt](../rootfs/stage2-manifest.txt) lists the
-versions it shipped. `rootfs/build-image.py` then packs the tarball with the modules tarball, the bundles from step 3,
-the lobby `userspace/wivrn/lobby`, `oqvr-cam`, `oqvr-ctrllink` and the tracking calibration's checker
-`userspace/slam/oqvr-tcal` into the read-only squashfs the app carries (the command is in
-[rootfs/README.md](../rootfs/README.md#the-release-root-image-build-imagepy)). Without `--dev` it holds no firmware and
-nothing per unit. Keep its sha256: the initramfs pins it.
+so the packages can differ from the release's. [rootfs/stage2-manifest.txt](../rootfs/stage2-manifest.txt) lists the
+versions the release shipped.
+
+`rootfs/build-image.py` then packs the read-only squashfs the app carries
+([command](../rootfs/README.md#the-release-root-image-build-imagepy)). It takes the stage-2 tarball, the modules
+tarball, the bundles from step 3, the lobby `userspace/wivrn/lobby`, `oqvr-cam`, `oqvr-ctrllink` and the tracking
+calibration checker `userspace/slam/oqvr-tcal`. Without `--dev` the image holds no firmware and nothing per unit. Keep
+its sha256: the initramfs pins it.
 
 ## 5. Initramfs
 
@@ -83,10 +85,9 @@ initramfs/build.py --sleepd oqvr-sleepd --bringup-plan initramfs/bringup.plan \
 
 `bringup.plan` lists the release kernel's modules with their sha256. For a kernel of your own,
 `initramfs/plan_repin.py bringup.plan modules.tar.gz my.plan` takes the new hashes and release from your tarball.
-The GPU firmware needs nothing more: the app copies the headset's own Adreno 650 files from Android at each launch
-(the `files` stage, [docs/initramfs.md](initramfs.md)). `--firmware-dir` bakes them into the initramfs instead, for
-development without the app; such an initramfs is not redistributable. Details:
-[initramfs/README.md](../initramfs/README.md).
+The app copies the headset's own Adreno 650 firmware from Android at each launch (the `files` stage,
+[initramfs.md](initramfs.md)). For development without the app, `--firmware-dir` bakes it into the initramfs instead.
+Such an initramfs is not redistributable. Details: [initramfs/README.md](../initramfs/README.md).
 
 ## 6. Kexec loader
 
@@ -95,12 +96,11 @@ loader/build.sh --out loader/out
 ```
 
 `loader/build.sh` builds the kexec loader (`quest_kexec.ko`) and its two helper modules once for each Quest 2 Android
-kernel group in [loader/groups.json](../loader/groups.json), against Meta's published kernel source
-([oculus-linux-kernel](https://github.com/facebookincubator/oculus-linux-kernel), downloaded on the first run;
-`--reference DIR` borrows the objects of a clone you already have, `--kernel-git DIR` keeps the cache elsewhere). It
+kernel group in [loader/groups.json](../loader/groups.json). It builds against Meta's published kernel source
+([oculus-linux-kernel](https://github.com/facebookincubator/oculus-linux-kernel)), downloaded on the first run. It
 writes the loader map the APK takes: `loader/out/loaders.json` and `loader/out/<group>/*.ko`. It stops if a group's
-CRCs or release string differ from `groups.json`. This step is independent of steps 2 to 5. Details, and how a group
-is added: [loader/README.md](../loader/README.md).
+CRCs or release string differ from `groups.json`. This step does not depend on steps 2 to 5. Options, and how to add a
+group: [loader/README.md](../loader/README.md).
 
 ## 7. Boot directory
 
@@ -108,12 +108,10 @@ is added: [loader/README.md](../loader/README.md).
 apk/boot.py --out boot --kernel Image --initramfs initramfs.cpio.gz --dtb sm8250-oculus-hollywood.dtb --iomem iomem.txt
 ```
 
-`apk/boot.py` makes the Launch's boot directory from `Image`, the initramfs and the device tree blob: the kernel placed
-by the loader's `tools/prepare.py` (in [loader/](../loader/README.md)), the userspace handoff's reservations
-(`loader/tools/handoff-dtb.sh`), the initrd range sized for the initramfs plus the 32 KiB settings slot, the release's
-command line (`apk/cmdline.txt`) and the loader's parameters (`apk/loader-params.txt`). It needs `/proc/iomem` from
-Android on your headset (`adb shell su -c 'cat /proc/iomem' > iomem.txt`). Details: [apk/README.md](../apk/README.md).
-A kernel with another release string needs `firmware_class.path` in `cmdline.txt` changed to match.
+`apk/boot.py` makes the launch's boot directory from `Image`, the initramfs and the device tree blob. It needs
+`/proc/iomem` from Android on your headset (`adb shell su -c 'cat /proc/iomem' > iomem.txt`). A kernel with another
+release string needs `firmware_class.path` in `apk/cmdline.txt` changed to match. What the directory holds:
+[apk/README.md](../apk/README.md).
 
 ## 8. The APK
 
@@ -122,29 +120,22 @@ ROOTFS=rootfs.sqfs BOOT=boot LOADER_BUILD_MAP=loader/out VERSION_NAME=0.5.0 VERS
 ```
 
 `apk/build.sh` takes the root image, the boot directory and the loader map (step 6), and writes
-`apk/out/open-quest-vr.apk`. A map whose loaders are not listed in `loader/reviewed.sha256` needs `ALLOW_UNREVIEWED=1`
-(a development build: your own toolchain gives other sha256s than the project's reviewed builds).
-`FIRMWARE` defaults to [apk/firmware.txt](../apk/firmware.txt), the firmware files the release kernel loads; the app
-copies only headset files that match it. `apk/firmware_list.py` makes such a list from a modules tarball that holds
-firmware. `USER_SLOT` (default 32768) must equal the slot `boot.py` sized the initrd range for. The build ends with
-`handoff_fit.py`, which checks that the APK's block map fits the loader's handoff region.
+`apk/out/open-quest-vr.apk`. A map whose loaders are not listed in `loader/reviewed.sha256` needs `ALLOW_UNREVIEWED=1`.
+That is a development build: your own toolchain gives other sha256s than the project's reviewed builds.
 
-- **Test key.** Without a keystore the first build makes a throwaway EC key in `apk/out/test-key` and reuses it. Never
-  sign a release with it.
-- **Release key.** `RELEASE=1` takes your own keystore, its password file and the expected certificate hash;
-  `apk/release-key-new.sh` makes such a key. The key never goes in a repository.
-
-Android refuses to update an app signed with another key, so a test build is uninstalled before a release goes on.
-The options, the boot directory's layout and the installer are in [apk/README.md](../apk/README.md).
+Without a keystore the first build makes a throwaway test key in `apk/out/test-key` and reuses it. Never sign a
+release with it. `RELEASE=1` takes your own keystore, made once with `apk/release-key-new.sh`. The key never goes in a
+repository. Android refuses to update an app signed with another key, so uninstall a test build before installing a
+release. The other options (firmware list, settings slot) and the installer are in [apk/README.md](../apk/README.md).
 
 ## 9. The PC server
 
-The WiVRn server is built on the PC from upstream WiVRn at the commit the client patches apply to
-(`ea57db02f4ad5cfcd7d05d5e6d29fdd17faacdfe`, v26.9-124), with the series applied. The server patches are 0012, 0013 and
-0020-0023; the others change the client only and apply to the same tree
-([userspace/wivrn/README.md](../userspace/wivrn/README.md)). No prebuilt server is offered. With them the
-server keeps its session while the headset sleeps, makes the headset's speaker the PC's default output while it is
-connected, and plans display times with less wait for a decoder with a long tail.
+Build the WiVRn server on the PC from upstream WiVRn at the commit the client patches apply to
+(`ea57db02f4ad5cfcd7d05d5e6d29fdd17faacdfe`, v26.9-124), with the series applied. No prebuilt server is offered. The
+server patches are 0012, 0013 and 0020-0023. The others change only the client and apply to the same tree
+([userspace/wivrn/README.md](../userspace/wivrn/README.md)). With them the server keeps its session while the headset
+sleeps, makes the headset's speaker the PC's default output while it is connected, and plans display times with less
+wait for a decoder with a long tail.
 
 ```sh
 git clone https://github.com/WiVRn/WiVRn.git
@@ -157,5 +148,5 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DWIVRN_BUILD_CLIENT=O
 cmake --build build
 ```
 
-The build dependencies (encoders, PipeWire, Avahi, Vulkan and so on) are those listed in WiVRn's own documentation
-for this commit.
+The build dependencies (encoders, PipeWire, Avahi, Vulkan and so on) are in WiVRn's own documentation for this
+commit.
