@@ -1,20 +1,23 @@
 # Hardware reference
 
-Facts about the Meta Quest 2 ("Hollywood", Snapdragon XR2 / SM8250, 6 GiB) as they matter for running
-mainline Linux on it. Sources are the public downstream kernel
-(<https://github.com/facebookincubator/oculus-linux-kernel>, cited as `oculus-linux-kernel: <path>`), this
-project's own device tree (`arch/arm64/boot/dts/qcom/sm8250-oculus-hollywood.dts`, shipped as a kernel
-patch), and simple observation of the device.
+Facts about the Meta Quest 2 ("Hollywood", Snapdragon XR2 / SM8250, 6 GiB) that matter for running mainline
+Linux on it, and what the project kernel does with them. Sources:
 
-Each page says what is *confirmed*, *observed* (measured with this project's stack), *strong* (read from source)
-or *inferred*.
+- the public downstream kernel (<https://github.com/facebookincubator/oculus-linux-kernel>), cited as
+  `oculus-linux-kernel: <path>`;
+- the project device tree, `arch/arm64/boot/dts/qcom/sm8250-oculus-hollywood.dts`, shipped as a kernel patch;
+- measurements on the device with this project's stack.
+
+Facts are labelled *confirmed* (seen on the device or in the device tree it booted with), *observed* (measured
+with this project's stack), *strong* (read from source) or *inferred* (reasoning), as in
+[../README.md](../README.md#conventions).
 
 | Page | Contents |
 |---|---|
-| [power-thermal.md](power-thermal.md) | PMICs, regulators, thermal sensors and downstream trips, fan hardware, charger and battery hardware, CPU clusters, watchdog and reset |
-| [fan.md](fan.md) | The four fan levels, the 5 s mean they follow, the measured duty-to-speed curve |
-| [cpufreq-thermal.md](cpufreq-thermal.md) | How the project kernel drives CPU frequency, CPU thermal throttling and CPU idle |
-| [battery-gauge.md](battery-gauge.md) | The read-only TI bq27z561 fuel gauge |
+| [power-thermal.md](power-thermal.md) | PMICs, regulators, thermal sensors and downstream trips, the charger and its keepalive, CPU clusters, watchdog, reset and power key |
+| [fan.md](fan.md) | Fan hardware, the four fan levels, the 5 s mean they follow, the measured duty-to-speed curve |
+| [cpufreq-thermal.md](cpufreq-thermal.md) | CPU frequency control, CPU thermal throttling and CPU idle |
+| [battery-gauge.md](battery-gauge.md) | The read-only TI bq27z561 fuel gauge and the PMIC gauge |
 | [smmu.md](smmu.md) | The apps SMMU inherit mode and the streams the kernel takes over |
 | [storage.md](storage.md) | Read-only UFS, what the host driver refuses, the userdata handoff |
 | [display.md](display.md) | Panel, DSI, display controller, the mainline display stack, screen off |
@@ -27,6 +30,4 @@ or *inferred*.
 | [imu-axes.md](imu-axes.md) | IMU axis frame, conversion to OpenXR, timestamp and gyro scale |
 | [wifi.md](wifi.md) | QCA6390 Wi-Fi/Bluetooth: hardware, firmware, power cycling, current status |
 
-## What works
-
-See the support table in the [top-level README](../../README.md#status).
+What works: the support table in the [top-level README](../../README.md#status).

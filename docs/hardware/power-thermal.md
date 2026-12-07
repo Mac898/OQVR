@@ -1,48 +1,44 @@
-# Power, thermal, fan, charger, CPU clusters
+# Power and thermal
 
-Board "Hollywood" (Quest 2), SoC `qcom,kona` = Snapdragon XR2 / SM8250. This page records the hardware
-facts the mainline device tree is built on.
+The project DTS describes the PMICs, regulators and thermal sensors below. The charger runs on the configuration
+Android left, with a keepalive driver. Fan: [fan.md](fan.md). Battery gauge: [battery-gauge.md](battery-gauge.md).
+CPU frequency, throttling and idle: [cpufreq-thermal.md](cpufreq-thermal.md).
 
-Sources and confidence:
+Board "Hollywood" (Quest 2), SoC `qcom,kona` = Snapdragon XR2 / SM8250.
 
-- **downstream DT** means the device tree of the stock downstream 4.19 kernel, as observed on the device
-  after it booted (and in the public source: `oculus-linux-kernel: arch/arm64/boot/dts/oculus/hollywood/`
-  and `arch/arm64/boot/dts/vendor/qcom/`). Public source repository:
-  <https://github.com/facebookincubator/oculus-linux-kernel>.
-- **project DTS** means `arch/arm64/boot/dts/qcom/sm8250-oculus-hollywood.dts`, shipped as a kernel patch
-  in this repository.
-- *confirmed* = seen on the device or in the DT it booted with. *strong* = directly implied by that.
-  *inferred* = reasoning, flagged as such.
-- Regulator "state" (on/off) was read from a downstream kernel that was started by kexec from Android. It
-  reflects only that kernel's own votes, so a regulator shown as off is not proof it is physically off.
-  Voltages and ranges are reliable; states are not.
+Sources:
+
+- downstream DT: `oculus-linux-kernel: arch/arm64/boot/dts/oculus/hollywood/` and
+  `arch/arm64/boot/dts/vendor/qcom/`, and the same tree as booted on the device.
+- project DTS: `arch/arm64/boot/dts/qcom/sm8250-oculus-hollywood.dts`, shipped as a kernel patch.
+
+Confidence labels follow [../README.md](../README.md#conventions).
 
 ## Headline facts
 
-- **No secondary charger.** `smb1355` and `smb1390` are not present on this board: no DT node, no driver
-  in the downstream config, and the SMB5 charger has `qcom,sec-charger-config = <0>`. (confirmed)
-- **PM8009 is absent.** The downstream DT has blocks for it, but the kernel logs "could not find RPMh
-  address" for every resource, so the project DTS does not describe it. (confirmed)
-- **Downstream `pm8150a_*` regulators are the mainline `pm8150l` regulators** (RPMh resources `*c*`:
-  ldoc1-11, smpc7/8, bobc1). Downstream `pm8150_*` are mainline `pm8150` (`*a*`). The arc "level"
-  regulators (`cx/mx/mmcx/gfx/lcx/lmx/ebi.lvl`) are `rpmhpd` power domains in mainline.
-- **The fan is a closed-loop RPM controller** in the downstream kernel (custom driver, `cooling-levels`
-  are target RPM 0..7000, not PWM duty). Details below.
-- **CPU numbering is a DT-order artefact.** In the downstream kernel logical CPU1 was MPIDR 0x700
-  (prime), CPU2 0x400 (gold). Match cores by MPIDR, not by number.
-- 44 of 110 downstream thermal zones use the `user_space` governor with 105-125 C trips for the stock
-  userspace daemon; they are not needed to run Linux.
+- No secondary charger. `smb1355` and `smb1390` are not on this board: no DT node, no driver in the downstream
+  config, and the SMB5 charger has `qcom,sec-charger-config = <0>`
+  (`oculus-linux-kernel: arch/arm64/boot/dts/oculus/hollywood/hollywood.dtsi:94`). (confirmed)
+- PM8009 is absent. The downstream DT has blocks for it, but the kernel logs "could not find RPMh address" for
+  every resource, so the project DTS does not describe it. (confirmed)
+- Downstream `pm8150a_*` regulators are the mainline `pm8150l` regulators (RPMh resources `*c*`: ldoc1-11,
+  smpc7/8, bobc1). Downstream `pm8150_*` are mainline `pm8150` (`*a*`). The arc "level" regulators
+  (`cx/mx/mmcx/gfx/lcx/lmx/ebi.lvl`) are `rpmhpd` power domains in mainline.
+- CPU numbering is a DT-order artefact. In the downstream kernel logical CPU1 was MPIDR 0x700 (prime) and CPU2
+  0x400 (gold). Match cores by MPIDR, not by number.
+- 44 of 110 downstream thermal zones use the `user_space` governor with 105-125 C trips. Linux does not need
+  them.
 
 ## 1. PMICs and buses
 
-SPMI arbiter `qcom,spmi-pmic-arb` at 0xc440000 (standard mainline `spmi_bus` node). (confirmed)
+SPMI arbiter `qcom,spmi-pmic-arb` at 0xc440000 (the standard mainline `spmi_bus` node). (confirmed)
 
 | PMIC | SPMI IDs | Role on this board |
 |---|---|---|
 | pm8150 | 0, 1 | Primary PMIC: RTC, PON (power key, resin, system reset), temp-alarm, VADC, ADC_TM thermistors (xo, imu, rf-pa), GPIOs. The project DTS enables ID 0 only as the register map of the warm-reset node |
-| pm8150b | 2, 3 | Charger/fuel-gauge PMIC: SMB5 charger, Type-C and PD PHY, FG-GEN4 gauge, BCL, VADC/ADC_TM (battery and three PCB thermistors), LPG and `hr_led`. ID 2 is bound by the charger status reader (section 5); nothing else on it is enabled |
-| pm8150l | 4, 5 | ID 4: BCL, VADC/ADC_TM (four camera thermistors), GPIOs. ID 5: **fan** (LPG PWM and tach supply), **LCDB** (display bias), RGB status LED (LPG channels 0-2), WLED/AMOLED blocks (unused). The project DTS uses only the GPIOs, the LPG and LCDB |
-| pmxprairie | 8, 9 | Modem PMIC; only a PON node, no regulators used |
+| pm8150b | 2, 3 | Charger and gauge PMIC: SMB5 charger, Type-C and PD PHY, FG-GEN4 gauge, BCL, VADC/ADC_TM (battery and three PCB thermistors), LPG and `hr_led`. ID 2 is bound by the charger status reader (section 4); nothing else on it is enabled |
+| pm8150l | 4, 5 | ID 4: BCL, VADC/ADC_TM (four camera thermistors), GPIOs. ID 5: fan (LPG PWM and tach supply), LCDB (display bias), RGB status LED (LPG channels 0-2), WLED/AMOLED blocks (unused). The project DTS uses only the GPIOs, the LPG and LCDB |
+| pmxprairie | 8, 9 | Modem PMIC. Only a PON node, no regulators used |
 | pm8009 | 10, 11 | Not present (see above) |
 
 RPMh: `rsc@18200000` (`qcom,rpmh-rsc`, label `apps_rsc`, DRV 2), the same as the mainline sm8250 node.
@@ -50,8 +46,8 @@ PMIC temp-alarm trips: pm8150 95 C, pm8150l 115 C, pm8150b 145 C.
 
 ## 2. Regulators (RPMh)
 
-Voltage ranges from the downstream DT. Names on the left are the downstream names; the mainline names are
-`vreg_*` in the project DTS. Only the rails relevant to bringing up the board are listed.
+Voltage ranges are from the downstream DT. Names on the left are the downstream names. The mainline names are
+`vreg_*` in the project DTS. Only the rails that matter for bring-up are listed.
 
 | Downstream name | RPMh | Range / boot value | Consumers that matter |
 |---|---|---|---|
@@ -76,133 +72,109 @@ Voltage ranges from the downstream DT. Names on the left are the downstream name
 Non-RPMh supplies:
 
 - `display_panel_avdd`: fixed 5.5 V regulator on TLMM gpio61 (active high, 233 us ramp). Nothing in the
-  downstream display driver requests it; it was left on by the bootloader.
-- LCDB (pm8150l, 0xec00): LDO 5.7-5.8 V (110 mA limit), NCP 5.7-5.8 V (260 mA), boost 4.8-6.3 V (600 mA);
-  these are the panel's `lab`/`ibb` supplies. Mainline has no driver for the Qualcomm LCDB block; the series
-  adds one that only switches the block on and off and reads the voltages back
-  (`kernel/patches/0021-*`). The 5.7 V rails keep the values the boot firmware programmed.
+  downstream display driver requests it. The bootloader leaves it on.
+- LCDB (pm8150l, 0xec00): LDO 5.7-5.8 V (110 mA limit), NCP 5.7-5.8 V (260 mA), boost 4.8-6.3 V (600 mA).
+  These are the panel's `lab` and `ibb` supplies. Mainline has no driver for the Qualcomm LCDB block. The series
+  adds one that only switches the block on and off and reads the voltages back (`kernel/patches/0021-*`,
+  `0022-*`). The 5.7 V rails keep the values the boot firmware programmed.
 - Arc levels (RPMh corner numbers: 16 retention, 64 min-svs, 128 low-svs, 256 svs, 384 nom, 416 turbo) become
-  `rpmhpd` in mainline. Android's votes on CX, MX, EBI, GFX, LCX and LMX stay: at `sync_state` `rpmhpd` would
+  `rpmhpd` in mainline. Android's votes on CX, MX, EBI, GFX, LCX and LMX stay. At `sync_state`, `rpmhpd` would
   lower every domain nobody voted for to its lowest corner, which the remote processors and DDR cannot take.
-  `oculus,keep-unvoted-domains` (`kernel/patches/0018-*`, `0019-*`) makes it skip domains this kernel never
-  voted for. Domains it did vote, such as MMCX for the display clock controller, are synced as before.
+  `oculus,keep-unvoted-domains` (`kernel/patches/0019-*`, `0020-*`) makes it skip domains this kernel never
+  voted for. Domains it did vote, such as MMCX for the display clock controller, are synced as usual.
 
 ## 3. Thermal
 
 ### Sensors
 
-- Two TSENS blocks (`tsens@c222000`, `tsens@c223000`, `qcom,tsens24xx`), matching mainline `tsens0/tsens1`.
-  tsens0: aoss0, cpu-0-0..3 (silver), cpuss-0/1, cpu-1-0..7 (gold and prime), gpuss-0. tsens1: aoss-1, cwlan,
-  video, ddr, q6-hvx, camera, cmpss, npu, gpuss-1. Prime-core zones use cooling device `cpu@700`, gold
-  zones `cpu@400`. (confirmed from the zone properties; physical identity inferred from zone names)
+- Two TSENS blocks (`tsens@c222000`, `tsens@c223000`, `qcom,tsens24xx`), matching mainline `tsens0` and
+  `tsens1`. tsens0: aoss0, cpu-0-0..3 (silver), cpuss-0/1, cpu-1-0..7 (gold and prime), gpuss-0. tsens1:
+  aoss-1, cwlan, video, ddr, q6-hvx, camera, cmpss, npu, gpuss-1. Prime-core zones use cooling device
+  `cpu@700`, gold zones `cpu@400`. (confirmed from the zone properties; physical identity inferred from the
+  zone names)
 - ADC_TM5 thermistors on pm8150 (xo, imu, rf-pa), pm8150b (battery, pcb1-3) and pm8150l (four camera
   thermistors), all ratiometric with 200 us settling.
-- BCL (battery current limit) on pm8150b and pm8150l, consumed by the stock userspace; no mainline driver
-  is used here.
-- **Skin temperature** in the stock system is a virtual sensor (`oculus,virtual-sensor`) combining
-  thermistors with a linear model; it was disabled on the captured boot and is not implemented here.
+- BCL (battery current limit) on pm8150b and pm8150l. No mainline driver is used for it here.
+- The downstream DT has a skin-temperature virtual sensor (`oculus,virtual-sensor`) that combines thermistors
+  with a linear model. It is not implemented here.
 
-### Downstream trips that matter
+### Downstream trips
 
 | Zone class | Trips | Cooling |
 |---|---|---|
 | CPU, CPU subsystem and GPU "fan" zones (18) | 70 C (hyst 10), 80 C (7), 90 C (7) | fan states 4..5 / 4..6 / 4..7 |
-| `batt-fan` | 45 / 50 / 55 C | fan; looks broken downstream (reports tenths of a degree against millidegree trips, so it cannot trip) |
+| `batt-fan` | 45 / 50 / 55 C | fan. It cannot trip: the sensor reports tenths of a degree against millidegree trips |
 | `fp-fan` (skin virtual sensor) | 40 / 44 / 50 C | fan |
 | gold and prime CPU `-limit` zones | passive 90 C (hyst 5) | cpufreq clamp (gold state 0..10, prime 0..17) |
 | all CPU `-step` zones | 75 C notify, 110 C core isolate | cpu-isolate (core hot-unplug) |
 | video/camera/cwlan/ddr/... `-step` zones | passive 100 C | GPU, CDSP and NPU limits |
 
-Downstream governors `single_step` and `low_limits_cap` are Qualcomm-only and do not exist in mainline. The
-project DTS uses `step_wise` with the same CPU trip temperatures; see [cpufreq-thermal.md](cpufreq-thermal.md).
-The project DTS runs the fan from one derived zone, the highest 5 s mean over all 25 tsens zones, which
-includes the Wi-Fi, video, camera, memory, DSP, NPU and always-on sensors that stand in for the downstream
-skin and battery estimates ([fan.md](fan.md)).
+The downstream governors `single_step` and `low_limits_cap` are Qualcomm-only and do not exist in mainline.
+The project DTS uses `step_wise` with the same CPU trip temperatures ([cpufreq-thermal.md](cpufreq-thermal.md)).
+It runs the fan from one derived zone, the highest 5 s mean over 25 tsens zones ([fan.md](fan.md)).
 
-## 4. Fan
-
-| Item | Fact |
-|---|---|
-| PWM | pm8150l LPG block at 0xbc00, channel index 1, period 40000 ns (25 kHz). pm8150l gpio10, function 1 |
-| Tach | TLMM gpio64, input with pull-up, rising-edge interrupt. Two pulses per revolution (strong, derived from the driver) |
-| Supply | pm8150l BOB (3.312 V). The downstream driver enables the supply and waits 100 ms before driving PWM |
-| Speed model | downstream `max-rpm` 7000; `cooling-levels` {0..7000 in steps of 1000} are target RPM |
-| Control | downstream driver is closed-loop on the tach (`oculus-linux-kernel: drivers/staging/oculus/pwm-tach-fan.c`); cold-start PWM 84/255, clamps 15..255 |
-| Display gating | downstream the fan is held at 0 RPM whenever the panel is off (`oculus,silent-rpm` is absent from the DT) |
-| Thermal binding | Downstream the fan never goes below state 4 (4000 RPM) once any zone is registered; trips above |
-
-Project DTS (`pwm-fan`): the fan is open loop with four duty values, 84 (the downstream cold-start value),
-138, 175 and full speed 255 (`cooling-levels = <84 138 175 255>`), so it never stops. PWM is LPG channel 5 of
-pm8150l (`pwms = <&pm8150l_lpg 4 40000>`, gpio10), the tach is gpio64 (rising edge, two pulses per
-revolution) and the supply is the pm8150l BOB rail. The levels, their trips and the measured duty-to-speed
-curve are in [fan.md](fan.md). `fan-shutdown-percent = <100>` leaves the fan at full speed across a shutdown
-or kexec.
-
-Observed on the device: the stock fan runs at about 4000 RPM at idle with the display on. On mainline the
-fan is driven from the LPG PWM with tach readback and a thermal binding; duty 84 reads about 4200 to 4600 RPM
-and duty 255 about 8.7 krpm. (observed)
-
-## 5. Charger, gauge and battery
+## 4. Charger
 
 | Device | Facts |
 |---|---|
-| SMB5 charger (pm8150b) | Downstream driver `qcom,qpnp-smb5`. Fast-charge current max 2.0 A, USB input 3.0 A, termination -180 mA, step charging and JEITA on, auto-recharge at 98 %, thermal mitigation steps 3.0 / 1.5 / 1.0 / 0.5 A. No secondary charger |
-| FG-GEN4 (pm8150b) | Downstream battery gauge, five-pin battery, cutoff 3.4 V, empty 2.9 V, five battery-ID profiles (15 / 25 / 50 / 100 / 124 kohm, 3636-3710 mAh nominal, 4.4 V max). Observed: 100 % at 4.32 V, full-charge capacity 3732 mAh, design 3743 mAh |
+| SMB5 charger (pm8150b) | Downstream driver `qcom,qpnp-smb5`. Fast-charge current max 2.0 A, USB input 3.0 A, termination -180 mA, step charging and JEITA on, auto-recharge at 98 %, thermal mitigation steps 3.0 / 1.5 / 1.0 / 0.5 A (`oculus-linux-kernel: arch/arm64/boot/dts/oculus/hollywood/hollywood.dtsi:94-102`). No secondary charger |
 | Qnovo5 | Pulse-charging block in pm8150b |
-| USB PD PHY (pm8150b) | `qpnp-pdphy`; default sink capabilities 5 V 3 A and 9 V 3 A (order unverified) |
-| TI bq27z561 | I2C `i2c@990000`, address 0x55. See [battery-gauge.md](battery-gauge.md) |
-| Dock / external battery | Vendor DT nodes `oculus,charging_dock` and `oculus,external_battery`; purpose inferred (strap or dock accessories) |
+| USB PD PHY (pm8150b) | `qpnp-pdphy`. Default sink capabilities 5 V 3 A and 9 V 3 A (order unverified) |
+| Dock / external battery | Vendor DT nodes `oculus,charging_dock` and `oculus,external_battery`. Purpose inferred (dock or strap accessories) |
 
-Mainline has no driver for the SMB5 charger or the FG-GEN4 gauge, and its SMB2 charger driver uses different
-register encodings (`qcom_smbx` would program a float voltage near 4.8 V instead of 4.40 V on this PMIC), so it
-is not bound. The charger keeps running on the configuration Android left, with its own state machine and
-hardware limits, but Android armed the charger watchdog and nothing services it under Linux: when it bites,
-charging stops.
+The FG-GEN4 PMIC gauge and the bq27z561 gauge: [battery-gauge.md](battery-gauge.md).
 
-`drivers/misc/quest2-charger-status.c` (`kernel/patches/0055-*`, module `quest2-charger-status`) binds SPMI
-slave 2 directly. It reads 34 status and configuration registers of the charger peripherals (the `charger_regs`
-attribute, root only), requests no interrupt and has no child device. With the DT property
-`oculus,charging-keepalive` it also keeps charging going, writing three volatile registers: the fast-charge
-current to 0.5 A once, the watchdog pet every 30 s, and the charging-enable bit off, until reboot, when the
-battery temperature leaves 10..52 C, the battery voltage exceeds 4.40 V or the gauge cannot be read. It starts
-only if the float voltage still reads 4.40 V and the watchdog configuration still reads as Android left it
-(bark 128 s, bite 8 s later, the bite disables charging), so the hardware bite remains the backstop. Without the
-property it only reads. Float voltage, input current limits, JEITA thresholds, the safety timer and every
-non-volatile register (gauge SRAM, SDAM, ship mode) are untouched.
+Mainline has no driver for the SMB5 charger. Its SMB2 charger driver uses different register encodings
+(`qcom_smbx` would program a float voltage near 4.8 V instead of 4.40 V on this PMIC), so it is not bound. The
+charger keeps running on the configuration Android left, with its own state machine and hardware limits.
+Android armed the charger watchdog. If nothing services it, the watchdog bites and charging stops.
+
+`drivers/misc/quest2-charger-status.c` (`kernel/patches/0056-*`, module `quest2-charger-status`) binds SPMI
+slave 2 directly. It reads 35 status and configuration registers of the charger peripherals (the root-only
+`charger_regs` attribute). It requests no interrupt and creates no child device. Without the DT property
+`oculus,charging-keepalive` it only reads.
+
+With the property it writes three volatile registers:
+
+- the fast-charge current, set to 0.5 A once at probe;
+- the watchdog pet, every 30 s;
+- the charging-enable bit, cleared when the battery temperature leaves 10..52 C, the battery voltage exceeds
+  4.40 V or the gauge cannot be read.
+
+A voltage or gauge stop lasts until reboot. A temperature stop resumes once the battery reads 12..50 C on two
+samples in a row and the charger registers still read as the driver left them. The keepalive starts only if the
+float voltage still reads 4.40 V and the watchdog configuration still reads as Android left it (bark 128 s,
+bite 8 s later, the bite disables charging), so the hardware bite stays the backstop. Float voltage, input
+current limits, JEITA thresholds, the safety timer and every non-volatile register (gauge SRAM, SDAM, ship
+mode) are untouched.
 
 Observed: with the keepalive the headset charges on USB at about 0.3-0.55 A in the fast-charge state, the
 watchdog does not bite, and the battery temperature stays flat over several minutes. See
 [../safety.md](../safety.md).
 
-## 6. CPU clusters
+## 5. CPU clusters
 
-| Cluster | MPIDR | Core | Max kHz | Steps | capacity-dmips-mhz |
-|---|---|---|---|---|---|
-| silver | 0x000-0x300 | Kryo 4xx silver (A55-derived) | 1,804,800 | 17 (300000 ... 1804800) | 1024 |
-| gold | 0x400-0x600 | Cortex-A77 class (r1p0) | 2,419,200 | 18 (710400 ... 2419200) | 1894 |
-| prime | 0x700 | Cortex-A77 class | 2,841,600 | 20 (844800 ... 2841600) | 1894 |
+| Cluster | MPIDR | Core | capacity-dmips-mhz |
+|---|---|---|---|
+| silver | 0x000-0x300 | Kryo 4xx silver (A55-derived) | 1024 |
+| gold | 0x400-0x600 | Cortex-A77 class (r1p0) | 1894 |
+| prime | 0x700 | Cortex-A77 class | 1894 |
 
-All use PSCI (`arm,psci-1.0`, method `smc`). Frequency is controlled by the hardware cpufreq block
-(`qcom,cpufreq-hw-epss` at 0x18591000/0x18592000/0x18593000, dcvsh interrupts SPI 30/31/19). Per-step
-voltages are in the hardware lookup table, not in the DT. Idle states downstream (`qcom,lpm-levels`):
-cluster `l3-wfi` and `llcc-off` (PSCI 0xc24), CPU `wfi` and `rail-pc` (PSCI 0x4). The downstream capture used
-`lpm_levels.sleep_disabled=1`. The project kernel's use of the CPU states is in
-[cpufreq-thermal.md](cpufreq-thermal.md).
+All use PSCI (`arm,psci-1.0`, method `smc`). Frequency tables, the cpufreq hardware block and the idle states
+are in [cpufreq-thermal.md](cpufreq-thermal.md).
 
-## 7. Watchdog, reset and power key
+## 6. Watchdog, reset and power key
 
 - SoC watchdog `qcom,wdt@17c10000` (bark SPI 0, bite SPI 1; downstream bark 12 s, pet 9.36 s). The kexec
-  loader leaves it in a state the kernel can adopt; see [../booting.md](../booting.md).
+  loader leaves it in a state the kernel can adopt ([../booting.md](../booting.md)).
 - Power key: PON on pm8150 (`kpdpwr` = KEY_POWER, `resin` = KEY_VOLUMEDOWN), plus a `volume_up` GPIO key.
-- SoC reset reason can be read from the PMIC PON registers (reported after a return to Android; see
-  [../booting.md](../booting.md)).
-- `PS_HOLD` is at 0xc264000. The mainline return-to-Android driver uses it; see
-  [../booting.md](../booting.md).
+- The SoC reset reason can be read from the PMIC PON registers. It is reported after a return to Android
+  ([../booting.md](../booting.md)).
+- `PS_HOLD` is at 0xc264000. The mainline return-to-Android driver uses it ([../booting.md](../booting.md)).
 
-## 8. What is not known
+## 7. What is not known
 
 - What the charger does after a watchdog bite and a later pet, and its input current limit after the handoff.
 - The skin-temperature model coefficients.
-- Whether bq27z561 is the primary gauge or only the external-battery gauge (the downstream `battery`
-  supply is the PMIC gauge).
-- Which regulators Android leaves on before the jump (state caveat above).
+- Which regulators Android leaves on before the jump. A downstream kernel started by kexec shows only its own
+  votes, so a regulator it reports off may still be on.

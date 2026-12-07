@@ -1,17 +1,29 @@
 # Fan and thermal levels
 
-**Works.** The fan runs open loop at one of four PWM duties. The duty follows the highest 5 s mean over the 25
-on-die temperature sensors. The kernel never stops the fan. The CPU, GPU and other on-die zones keep their
-own trips on raw readings.
-
-Pins, supply and the downstream driver: [power-thermal.md](power-thermal.md) section 4. CPU throttling:
-[cpufreq-thermal.md](cpufreq-thermal.md).
+Works. The fan runs open loop at one of four PWM duties. The duty follows the highest 5 s mean over 25 on-die
+temperature sensors. The kernel never stops the fan. The CPU, GPU and other on-die zones keep their own trips on
+raw readings. CPU throttling: [cpufreq-thermal.md](cpufreq-thermal.md).
 
 Sources:
+
 - Project DTS: `fan`, `fan_temp`, `fan-thermal`.
 - Project kernel: `drivers/thermal/quest2-fan-temp.c`, mainline `drivers/hwmon/pwm-fan.c`.
 - Downstream (`oculus-linux-kernel`): `arch/arm64/boot/dts/oculus/hollywood/hollywood-fan.dtsi`,
-  `hollywood-thermal.dtsi`, `drivers/thermal/of-thermal.c`, `drivers/thermal/single_step.c`.
+  `hollywood-thermal.dtsi`, `drivers/staging/oculus/pwm-tach-fan.c`, `drivers/thermal/of-thermal.c`,
+  `drivers/thermal/single_step.c`.
+
+## Hardware
+
+| Item | Project DTS (`pwm-fan`) | Downstream |
+|---|---|---|
+| PWM | `pwms = <&pm8150l_lpg 4 40000>` (25 kHz), pin pm8150l gpio10 | pm8150l LPG at 0xbc00, `pwms = <&pm8150l_pwm 1 40000>` (`hollywood-fan.dtsi:44`) |
+| Tach | TLMM gpio64, rising edge, `pulses-per-revolution = <2>` | gpio64, input with pull-up (`hollywood-fan.dtsi:1-12`), interrupt type 1, rising edge (`:41`) |
+| Supply | `fan-supply = <&vreg_bob>`, the pm8150l BOB rail (3.312 V) | `vdd-supply = <&BOB>`, 100 ms before the PWM starts (`oculus,vdd-to-pwm-delay-ms`, `hollywood-fan.dtsi:45-50`) |
+| Control | open loop, `cooling-levels = <84 138 175 255>` | closed loop on the tach. `cooling-levels` are target speeds 0..7000 rpm in steps of 1000, `max-rpm = <7000>` (`hollywood-fan.dtsi:49-52`). Cold-start duty 84 of 255, duty clamped to 15..255 (`pwm-tach-fan.c:49-55`) |
+| Panel off | no effect | speed limited to `silent_rpm`, default 0, while the display is off (`pwm-tach-fan.c:52`, `:576-581`) |
+| Shutdown | `fan-shutdown-percent = <100>`: full speed across a shutdown or kexec | |
+
+(confirmed, DTS and downstream source)
 
 ## Levels
 
@@ -60,7 +72,7 @@ at its highest level (`pwm-fan.c`).
 
 - A raw sensor can read up to 10 C above the mean. The median gap is under 1 C.
 - Full speed draws about 0.4 to 0.6 W more than duty 84.
-- Limit: with the mean near 60 C the fan alternates between duty 84 and 138.
+- With the mean near 60 C the fan alternates between duty 84 and 138.
 
 ## Other trips
 
@@ -69,11 +81,10 @@ at its highest level (`pwm-fan.c`).
 - GPU zones: passive 85 C, hot 90 C, critical 110 C. Downstream throttles the GPU from 95 C.
 - Other on-die zones (always-on, Wi-Fi, video, memory, DSP, camera, compute, NPU): hot 90 C. Downstream
   throttles them from 100 C (95 C for the package memory).
-- The downstream fan also follows a skin virtual sensor and the battery thermistor. Neither exists here.
 
 ## Downstream, for comparison
 
-The downstream fan is closed loop on the tach (`pwm-tach-fan`). Its `cooling-levels` are target speeds from 0
-to 7000 rpm in steps of 1000 (`hollywood-fan.dtsi`). Every fan zone has trips at 70, 80 and 90 C that select
-5000, 6000 and 7000 rpm. Below them the fan runs at 4000 rpm while the panel is on. The project's top level,
-8700 to 8900 rpm, is faster than any speed the downstream driver commands.
+Every downstream fan zone has trips at 70, 80 and 90 C that select 5000, 6000 and 7000 rpm
+([power-thermal.md](power-thermal.md) section 3). While the panel is on, the fan never goes below 4000 rpm once a
+zone is registered. The downstream fan also follows a skin virtual sensor and the battery thermistor. Neither
+exists here. The project's top level, 8700 to 8900 rpm, is faster than any speed the downstream driver commands.
