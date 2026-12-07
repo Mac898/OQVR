@@ -9,15 +9,14 @@ userspace/turnip/build.sh    # -> userspace/turnip/out/turnip.tar.xz, out/bundle
 ```
 
 Needs `podman` and `git`, and network access to snapshot.debian.org and, unless `MESA_SRC` names a checkout that has
-the commit, to gitlab.freedesktop.org. The build runs in `debian:trixie` pinned by digest, as an x86_64 cross build.
-Packages come from the Debian archive as it stood when the image was made (`DEBIAN_SNAPSHOT`; `live` for the
-current mirrors).
+the commit, to gitlab.freedesktop.org. The build runs in `debian:trixie` pinned by digest, as an x86_64 cross build
+([shared switches](../README.md#building)).
 
 - Mesa `bffd91947efc1932da99aca69fc540d6d4201b0c` (26.3.0-devel), unpatched, exported with `git archive`.
 - Turnip only: `-Dvulkan-drivers=freedreno -Dfreedreno-kmds=msm`, no Gallium, GL, LLVM, WSI platforms or on-disk
   shader cache. libstdc++ and libgcc are linked in statically.
-- Reproducible: fixed `SOURCE_DATE_EPOCH` and `PYTHONHASHSEED`, source paths mapped, a sorted tarball with fixed
-  owner and mtime. `BUILD-INFO.txt` records the snapshot and the package versions used.
+- Reproducible, with a fixed `PYTHONHASHSEED` on top of the shared settings: Mesa's Python generators iterate sets
+  and dicts.
 
 Bundle:
 

@@ -1,6 +1,6 @@
 # oqvr-gpu
 
-A bounded first-open test for the Adreno 650, static aarch64, no Mesa.
+A bounded first-open and command-submission test for the Adreno 650. Static aarch64, no Mesa.
 
     oqvr-gpu [--write] [--timeout SECONDS]    (1-10 s, default 2)
     oqvr-gpu --version

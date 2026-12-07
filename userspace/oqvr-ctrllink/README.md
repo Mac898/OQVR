@@ -1,24 +1,24 @@
 # oqvr-ctrllink
 
-A small, statically linked aarch64 tool for the Quest 2 Touch controllers on the mainline syncboss driver
-([../../kernel](../../kernel/README.md), the syncboss SPI link patch). It wakes the controllers that are paired with
-the headset, decodes their reports, reads each controller's calibration, and can program the controllers' LED
-timing. The bring-up's `ctrlcal` stage ([../../docs/initramfs.md](../../docs/initramfs.md), `initramfs/oqvr-ctrlcal`)
-runs its calibration read once per boot so the lobby's controllers can be tracked in 6DoF; the root image carries it
-at `/opt/oqvr/bin/oqvr-ctrllink`. All of it is in `oqvr-ctrllink.c`; packet building and the report decoder are pure
+A static aarch64 tool for the Quest 2 Touch controllers on the mainline syncboss driver
+([../../kernel](../../kernel/README.md), the syncboss SPI link patch). It wakes the controllers paired with the
+headset, decodes their reports, reads each controller's calibration, and can program the controllers' LED timing.
+The bring-up's `ctrlcal` stage ([../../docs/initramfs.md](../../docs/initramfs.md), `initramfs/oqvr-ctrlcal`) runs its
+calibration read once per boot so the lobby's controllers can be tracked in 6DoF. The root image carries it at
+`/opt/oqvr/bin/oqvr-ctrllink`. The tool is `oqvr-ctrllink.c`. Packet building and the report decoder are pure
 functions in `ctrllink_proto.h`, covered by `--selftest`.
 
 ```
 oqvr-ctrllink [--seconds 1..120] [--quiet] [--raw] [--no-enum]
-              [--cal-read [--cal-out DIR]] [--led-schedule [--led-ontime 1..35] [--led-delay-adj US]]
+              [--cal-read [--cal-out DIR]] [--led-schedule [--led-ontime 1..35] [--led-delay-adj -20000..20000]]
 oqvr-ctrllink --prox-cal HIGH,LOW,CANC [--seconds 1..120]
 oqvr-ctrllink --selftest
 ```
 
 ## What it sends
 
-Only packets the kernel driver's allowlist accepts (`sb_cmd_check()` in the syncboss patch); the builders in
-`ctrllink_proto.h` refuse anything outside the same limits, and a packet the kernel still refuses (`EPERM`) ends that
+Only packets the kernel driver's allowlist accepts (`sb_cmd_check()` in the syncboss patch). The builders in
+`ctrllink_proto.h` refuse anything outside the same limits. A packet the kernel still refuses (`EPERM`) ends that
 feature with `refused by the kernel: no allowlist entry`. Every packet carries a sequence number 1..253.
 
 | Packet | Bytes | Kernel kind |
@@ -65,13 +65,13 @@ userspace/oqvr-ctrllink/build.sh          # -> out/oqvr-ctrllink, out/SHA256SUMS
 userspace/oqvr-ctrllink/build.sh test     # host self-test under ASan/UBSan (host gcc)
 ```
 
-The build runs in an x86_64 Ubuntu 26.04 container pinned by digest (rootless podman) with the aarch64 cross
+The build runs in an x86_64 Ubuntu 26.04 container pinned by digest (rootless podman), with the aarch64 cross
 compiler and glibc from the Ubuntu archive snapshot `UBUNTU_SNAPSHOT` (snapshot.ubuntu.com), so a rebuild gets the
-same toolchain. The binary is static, stripped, without a build id and with source paths mapped, so it depends only
-on the sources and that toolchain; `TOOLCHAIN.txt` lists the package versions. The self-test runs under
-`qemu-aarch64` when the host has it. `OUT`, `IMAGE`, `UBUNTU_SNAPSHOT` and `APT_CACHE` (a shared `.deb` cache)
-override the defaults. The CA certificates the container needs to reach the snapshot service come from the live
-archive; they do not go into the binary.
+same toolchain. The binary is static, stripped, without a build id and with source paths mapped. It depends only on
+the sources and that toolchain, whose package versions `TOOLCHAIN.txt` lists. The self-test runs under
+`qemu-aarch64` when the host has it. `OUT`, `IMAGE`, `UBUNTU_SNAPSHOT` and `APT_CACHE` override the defaults. The CA
+certificates the container needs to reach the snapshot service come from the live archive and do not go into the
+binary.
 
 The root image builder takes the binary as a file:
 `rootfs/build-image.py ... --file opt/oqvr/bin/oqvr-ctrllink=out/oqvr-ctrllink:0755`.

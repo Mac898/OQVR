@@ -1,75 +1,59 @@
 # Userspace
 
-The programs that run on the headset on top of the kernel, and the recipes that build them (`userspace/`). Each
-directory builds into its own `out/` without root. The bundles carry their own glibc and the small tools are
-static, so all of it runs from `/tmp` on the BusyBox initramfs ([initramfs.md](initramfs.md)) with no root
-filesystem. `tools/serve-usb.py` serves a bundle over the USB link and the headset fetches it with `wget`; each
-bundle ships a `SHA256SUMS`. `userspace/README.md` lists the directories; each has a README with the details.
+The programs that run on the headset on top of the kernel. All of them run from RAM on the BusyBox initramfs
+([initramfs.md](initramfs.md)) with no root filesystem: the bundles carry their own glibc and the small tools are
+static. The release root image carries them under `/opt/oqvr` ([rootfs.md](rootfs.md)). Building them is in
+[userspace/README.md](../userspace/README.md), and each program's own options are in its README.
 
 | Program | State | Needs |
 |---|---|---|
-| Turnip (`turnip/`) | Works | the headset's own GPU firmware, which the app copies from Android at each launch ([hardware/gpu.md](hardware/gpu.md)) |
-| Monado (`monado/`) | Works with limits: its own client and the WiVRn lobby, 6DoF head tracking with the SLAM add-on | Turnip, `msm.separate_gpu_kms=1`, an optics file |
-| SLAM add-on (`slam/`) | Works: builds Basalt's tracking library and the SLAM-enabled Monado runtime | Monado, the tracking cameras |
-| WiVRn client (`wivrn/`) | Works with limits: the lobby and streaming from a PC at 120 Hz, HEVC | Monado, Turnip, an optics file, the video decoder ([hardware/video-decode.md](hardware/video-decode.md)) |
-| oqvr-cam (`oqvr-cam/`) | Works, with the display up | `/dev/syncboss0`, camss ([hardware/cameras.md](hardware/cameras.md)) |
-| oqvr-ctrllink (`oqvr-ctrllink/`) | Works: controller reports, the calibration read the bring-up's `ctrlcal` stage uses | `/dev/syncboss0`, paired controllers |
-| oqvr-gpu (`oqvr-gpu/`) | Works | the GPU |
-| SSH over Wi-Fi (`ssh/`) | Works | the Wi-Fi modules and firmware ([hardware/wifi.md](hardware/wifi.md)), stage 2 |
+| [Turnip](../userspace/turnip/README.md) | Works | the headset's own GPU firmware, which the app copies from Android at each launch ([hardware/gpu.md](hardware/gpu.md)) |
+| [Monado](../userspace/monado/README.md) | Works with limits: its own test client and the WiVRn client; other OpenXR applications are untested | Turnip, `msm.separate_gpu_kms=1`, an optics file |
+| [SLAM add-on](../userspace/slam/README.md) | Works: 6DoF head tracking | Monado, the tracking cameras, the headset's tracking calibration |
+| [WiVRn client](../userspace/wivrn/README.md) | Works with limits: the lobby and streaming from a PC at 120 Hz, HEVC | Monado, Turnip, an optics file, the video decoder ([hardware/video-decode.md](hardware/video-decode.md)) |
+| [oqvr-cam](../userspace/oqvr-cam/README.md) | Works, with the display up | `/dev/syncboss0`, camss ([hardware/cameras.md](hardware/cameras.md)) |
+| [oqvr-ctrllink](../userspace/oqvr-ctrllink/README.md) | Works: controller reports, the calibration read | `/dev/syncboss0`, paired controllers |
+| [oqvr-gpu](../userspace/oqvr-gpu/README.md) | Works | the GPU |
+| [SSH over Wi-Fi](../userspace/ssh/README.md) | Works | the Wi-Fi modules and firmware ([hardware/wifi.md](hardware/wifi.md)), stage 2 |
 
-## Turnip
+## The client stack
 
-Mesa's Vulkan driver for the Adreno 650, built unpatched from a pinned Mesa commit. The bundle holds the driver,
-its Vulkan ICD manifest and the glibc it needs; the application brings the Vulkan loader. Monado takes its Turnip
-from this bundle.
+One process holds the whole VR stack. The bring-up's `client` stage starts `/opt/oqvr/lobby` through `oqvr-client`.
+The lobby links the WiVRn bundle to `/tmp/oqvr/wv`, copies the user's optics file and proximity calibration into
+`/tmp/oqvr/cal`, and runs `oqvr-wv-run lobby`. From there:
 
-## Monado
+```
+wivrn-client                      the WiVRn client (video: V4L2 on the video core, or FFmpeg on the CPU; sound: ALSA)
+  -> libopenxr_loader.so.1        the Khronos OpenXR loader
+    -> libopenxr_monado.so        Monado, in-process: the quest2 driver and the q2kms panel target
+      -> libvulkan.so.1           the Khronos Vulkan loader
+        -> libvulkan_freedreno.so Turnip, on the GPU's render node
+```
 
-An in-process OpenXR runtime: the `quest2` driver (head orientation from the syncboss IMU, IPD detent from the
-AS5510, optionally the tracking cameras) and a compositor target that shows the output on the panel at 120 Hz
-through msm-kms. The Quest 2 changes to upstream Monado are the series in `userspace/monado/patches/`; the
-last patch adds the documentation of the driver and its environment switches. `oqvr-xrtest`, in `xrtest/`, is the
-small OpenXR test client; other OpenXR applications are untested.
+The q2kms target shows the compositor's output on the panel at 120 Hz through the separate msm-kms card. It takes the
+panel's plane from the console and gives it back when the process ends or the compositor stalls.
 
-The driver does not start without an optics file. `make_optics.py` writes it on the host from `lens-profile.json`
-(a lens model with default values) and your own headset's display calibration and IPD detent readings, which are
-read from the headset and never written back. The file is your unit's calibration. The inputs and their formats
-are in `userspace/monado/README.md`.
+The quest2 driver reads its devices through the mainline drivers:
 
-## SLAM add-on
+- the head's orientation from the syncboss IMU, and the IPD detent from the AS5510 (IIO);
+- the Touch controllers (inputs, orientation, haptics) and the proximity sensor, through syncboss;
+- the tracking cameras through V4L2. `oqvr-cam --setup-only` sets up the camss links first. The driver then streams
+  the video nodes and runs `oqvr-cam-ctl`, which has `oqvr-cam --mcu start|stop` send the MCU's camera commands.
 
-6DoF head tracking. `userspace/slam/` builds [Basalt](https://gitlab.freedesktop.org/mateosss/basalt)'s
-visual-inertial odometry as a library that Monado's SLAM tracker loads at run time, and the SLAM-enabled build of
-the Monado runtime it pairs with. The quest2 driver feeds it two tracking cameras and the IMU. The recipe builds
-from public sources and gives the release's add-on: the library differs only in its build-id and a build-host
-string.
+With 6DoF on, Monado loads the SLAM add-on's `libbasalt.so` through VIT and feeds it two tracking cameras and the IMU.
+The controllers' position comes from their LEDs, seen by the same cameras.
 
-## WiVRn
+Two bring-up stages prepare the per-unit data the client reads, both in RAM:
 
-The WiVRn streaming client as a native Linux OpenXR application: one process that loads the OpenXR loader, which
-loads Monado's in-process runtime. Video is decoded by the SM8250 video core through V4L2, or by FFmpeg on the
-CPU. The lobby runs on the panel at 120 Hz and finds the PC over mDNS. It offers HEVC by default; `h264` is an
-opt-out. The headset keeps one key, so a PC pairs with it once ([user guide](user-guide.md#the-lobby-and-pairing)). The series on upstream WiVRn and the run options are in
-`userspace/wivrn/README.md`.
+- `tcal`: `oqvr-tcal` checks the headset's tracking calibration and places it in `/tmp/oqvr/tcal` for SLAM.
+- `ctrlcal`: `oqvr-ctrllink --cal-read` reads each controller's calibration into `/tmp/oqvr/ctrlcal` for the LED
+  tracker.
 
-## oqvr-cam
+Without them the client runs in 3DoF. The stages are in [initramfs.md](initramfs.md).
 
-A static capture tool for the four tracking cameras. It routes each sensor through camss, powers them by
-streaming, and sends the syncboss MCU the camera commands the capture needs, so the MCU triggers the sensors. It
-can send one exposure and gain setting, inside the limits the MCU accepts: outside them the MCU firmware may
-assert and reset. Frames are written as PGM files with one statistics line per frame. The MCU commands are in [hardware/syncboss.md](hardware/syncboss.md).
+## SSH
 
-## oqvr-gpu
-
-A bounded first-open and command-submission test for the Adreno 650: opening the render node makes the kernel
-load the GPU; `--write` submits one memory-write packet and checks the result. No shader and no display.
-
-## SSH over Wi-Fi
-
-A key-only root SSH server (dropbear, ed25519 only, no password login) on `wlan0`, behind an nft ingress filter
-that admits SSH and multicast DNS answers (server discovery) from one subnet and drops everything else, including
-the telnet port. The bundle holds no keys;
-they are made on the host. The README covers the Wi-Fi firmware (taken from your own headset), the module list
-and order, the credentials file and the bring-up and teardown. The radio is brought up and down by hand over the
-USB link with stage 2 ([rootfs.md](rootfs.md)). The module unload order matters ([hardware/wifi.md](hardware/wifi.md)).
-The front LED turns white when the SSH server runs (and telnet, if the USB shell is on).
+The bring-up's `net` and `ssh` stages run when `/etc/oqvr/user` holds a Wi-Fi credential. `oqvr-ssh filter` loads the
+`wlan0` ingress filter before any Wi-Fi module loads. Then `wpa_supplicant` associates, DHCP sets the address, and
+`oqvr-ssh up` starts dropbear on the `wlan0` address. The front LED turns white when the SSH server runs (and telnet,
+if the USB shell is on). The manual steps over the USB link are in the [ssh README](../userspace/ssh/README.md).

@@ -1,7 +1,8 @@
 # ssh
 
-Root SSH to the headset over Wi-Fi, with a key or the password the user set, behind an ingress filter on `wlan0`. The bundle (`oqvr-ssh.tar.xz`) holds a
-static dropbear, a static nft, the `oqvr-ssh` script and the rule set. It holds no keys.
+Root SSH to the headset over Wi-Fi, with a key or the password the user set, behind an ingress filter on `wlan0`.
+The bundle (`oqvr-ssh.tar.xz`) holds a static dropbear, a static nft, the `oqvr-ssh` script and the rule set. It holds
+no keys. The bring-up's `net` and `ssh` stages run these steps at boot ([docs/initramfs.md](../../docs/initramfs.md)).
 
 ```
 userspace/ssh/build.sh bin                            # sources (sha256-checked), static aarch64 + x86_64 binaries
@@ -13,16 +14,15 @@ Alpine mirror. `SOURCES` pins the dropbear, libmnl, libnftnl and nftables tarbal
 `alpine:3.24` pinned by digest.
 
 - dropbear (`localoptions.h`): ed25519 keys only. Password logins are built in, but `oqvr-ssh up` passes `-s` (keys
-  only) unless root's shadow entry holds a SHA-512 crypt hash, which the headset's bring-up installs from the hash
-  the user set. Root is locked otherwise, and blank passwords (`-B`) are never allowed. PAM, TCP/stream/agent/X11
-  forwarding, SFTP and on-device host-key creation are compiled out, so no command-line flag can turn them back on.
+  only) unless root's shadow entry holds a SHA-512 crypt hash. The bring-up installs that hash from the one the user
+  set. Root is locked otherwise, and blank passwords (`-B`) are never allowed. PAM, TCP/stream/agent/X11 forwarding,
+  SFTP and on-device host-key creation are compiled out, so no command-line flag can turn them back on.
 - `wlan0-in.nft.in` with `HOST_NET` filled in: on `wlan0`, replies to connections the headset opened, new SSH from
   `HOST_NET`, multicast DNS answers from `HOST_NET` to the mDNS group (UDP 5353 to 224.0.0.251:5353, for the
-  streaming client's server discovery) and DHCP replies get in; everything else is dropped, including the telnet
-  shell's port and ICMP echo.
-  Nothing is forwarded to or from `wlan0`; `usb0` and `lo` are not touched. `share/wlan0-in.list` is the table as
-  nft lists it after loading (listed by the x86_64 nft in a rootless container's own network namespace), which
-  `oqvr-ssh filter` compares against the live table.
+  streaming client's server discovery) and DHCP replies get in. Everything else is dropped, including the telnet
+  shell's port and ICMP echo. Nothing is forwarded to or from `wlan0`. `usb0` and `lo` are not touched.
+  `share/wlan0-in.list` is the table as nft lists it after loading (listed by the x86_64 nft in a rootless
+  container's own network namespace). `oqvr-ssh filter` compares the live table against it.
 - `HOST_NET` is the subnet allowed to connect; `oqvr-ssh up` routes it via the Wi-Fi gateway unless it is on the
   `wlan0` subnet. It must not overlap the USB link (10.42.0.0/24).
 - `HOST_NET=lease` builds no subnet in: the rule accepts new SSH from the addresses in a set `lan`, empty when loaded.
@@ -30,12 +30,12 @@ Alpine mirror. `SOURCES` pins the dropbear, libmnl, libnftnl and nftables tarbal
   another routed subnet of the same network), and routes each source that is off the `wlan0` subnet via `GW`.
   A source must be a subnet (no host bits), prefix 8..32, inside 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16, and
   clear of the USB link; one bad source refuses the whole `up` before anything changes.
-  What a source can and cannot do: it only adds addresses that may open new TCP connections to port 22 (dropbear,
-  bound to the `wlan0` address) and send multicast DNS answers to the mDNS group (the group is link-local, so only
-  hosts on the `wlan0` link reach it). It cannot open any other port (no rule accepts port 23 or anything else
-  from any address), cannot admit a public address, cannot touch `usb0` or forwarding, and cannot change a rule:
-  `oqvr-ssh up` and `oqvr-ssh status` check that the live table, with the set's elements taken out, equals the built
-  listing, and that the set holds exactly what `up` put there. `oqvr-ssh down` empties the set and removes the routes.
+  A source only adds addresses that may open new TCP connections to port 22 (dropbear, bound to the `wlan0`
+  address) and send multicast DNS answers to the mDNS group. The group is link-local, so only hosts on the `wlan0`
+  link reach it. A source cannot open any other port: no rule accepts port 23 or anything else from any address. It
+  cannot admit a public address, touch `usb0` or forwarding, or change a rule. `oqvr-ssh up` and `oqvr-ssh status`
+  check that the live table, with the set's elements taken out, equals the built listing, and that the set holds
+  exactly what `up` put there. `oqvr-ssh down` empties the set and removes the routes.
 
 ## Keys
 
@@ -88,7 +88,7 @@ sha256sum rootfs/out/modules-$REL.tar.gz       # the --sha for mod-fetch
 
 ## Network credentials
 
-A plain `wpa_supplicant.conf` with one network block. WPA2-PSK with CCMP, on 2.4 and 5 GHz, is what has been used.
+A plain `wpa_supplicant.conf` with one network block. WPA2-PSK with CCMP, on 2.4 and 5 GHz, has been tested.
 Make it on the host and delete the `#psk="..."` comment line `wpa_passphrase` writes, so the file holds the derived
 key and not the passphrase:
 

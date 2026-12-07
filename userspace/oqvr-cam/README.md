@@ -1,17 +1,19 @@
 # oqvr-cam
 
-A small, statically linked aarch64 capture tool for the four Quest 2 tracking cameras (OV7251, external trigger by
-the syncboss MCU) on the mainline kernel with qcom camss. It uses the media controller, V4L2 subdev and V4L2 ioctls
-directly (no media-ctl, v4l2-ctl or libv4l), and writes camera commands to `/dev/syncboss0`. All of it is in
-`oqvr-cam.c`; packet encoding and reply parsing are in `oqvr_cam_proto.h`.
+A static aarch64 capture tool for the four Quest 2 tracking cameras (OV7251, triggered by the syncboss MCU) on the
+mainline kernel with qcom camss. It uses the media controller, V4L2 subdev and V4L2 ioctls directly (no media-ctl,
+v4l2-ctl or libv4l) and writes camera commands to `/dev/syncboss0`. The tool is `oqvr-cam.c`. Packet encoding and
+reply parsing are in `oqvr_cam_proto.h`. The MCU commands are described in
+[hardware/syncboss.md](../../docs/hardware/syncboss.md).
 
 ## What it does, in order
 
 1. `/dev/media0`: `MEDIA_IOC_G_TOPOLOGY`. For each selected camera N it resolves
    `ov7251 -> msm_csiphyP -> msm_csidP -> msm_vfeP_rdi0 -> msm_vfeP_video0`, with P from the camera -> CSIPHY map
    (default cam0..3 -> 0,1,2,3: MCU mask bit N streams on CSIPHY N, observed with all four cameras streaming one at a
-   time and together; the DT sensor nodes keep the Android csiphy cells, which are not what oqvr-cam maps by). The sensor
-   must be the source of the enabled link into csiphyP pad 0 and named `ov7251*`. Device nodes come from the interface links and `/sys/dev/char/M:m/uevent`.
+   time and together). The DT sensor nodes keep the downstream csiphy cells, which oqvr-cam does not map by. The
+   sensor must be the source of the enabled link into csiphyP pad 0 and named `ov7251*`. Device nodes come from the
+   interface links and `/sys/dev/char/M:m/uevent`.
 2. Links: clears any other enabled link into csidP pad 0 / rdi0 pad 0, enables csiphyP:1 -> csidP:0 and
    csidP:1 -> rdi0:0.
 3. Formats: asks the sensor for Y8 640x481 (`--fmt`, `--size`), then sets what the sensor reports on csiphy,
@@ -53,13 +55,15 @@ items, never packet types; the selftest checks all 256 types and all 256 items).
 ## Usage
 
 ```
-oqvr-cam [--cams 0,1,2,3|all] [--frames N] [--timeout S] [--fps HZ] [--no-a2] [--a3 before|after] [--sof N] [--a4 MODE] [--exposure US --gain G] [--out DIR]
-      [--size WxH] [--fmt Y8|Y10] [--map P0,P1,P2,P3] [--buffers N] [--media DEV] [--sb DEV] [--sbctl DEV]
-      [--dry-run] [--selftest]
+oqvr-cam [--cams 0,1,2,3|all] [--frames N] [--timeout S] [--fps HZ] [--no-a2] [--a3 before|after] [--sof N]
+         [--a4 MODE] [--exposure US --gain G] [--out DIR] [--size WxH] [--fmt Y8|Y10] [--map P0,P1,P2,P3]
+         [--buffers N] [--settle-ms MS] [--media DEV] [--sb DEV] [--sbctl DEV] [--sbstream DEV] [--dry-run]
+oqvr-cam --selftest
+oqvr-cam --help
 ```
 
-`--dry-run` resolves and prints the routes and changes nothing (no link, no syncboss). `--selftest` checks the
-encoder against fixed byte strings and exits.
+`--help` prints each option's range and default. `--dry-run` resolves and prints the routes and changes nothing (no
+link, no syncboss). `--selftest` checks the encoder against fixed byte strings and exits.
 
 ### Split modes (another program streams the cameras)
 
@@ -82,7 +86,7 @@ the two modes with each other.
 ## Output
 
 ```
-oqvr-cam 6 cams=0xf frames=30 timeout=10 fps=30 a2=1 a4=off fmt=Y10 640x481 out=/tmp/oqvr/cam dry-run=0 settle-ms=20 fc=8000us/64
+oqvr-cam 8 cams=0xf frames=30 timeout=10 fps=30 a2=1 a4=off fmt=Y10 640x481 out=/tmp/oqvr/cam dry-run=0 settle-ms=20 fc=8000us/64
 oqvr-cam route cam=0 sensor='ov7251 20-0070' /dev/v4l-subdev27 phy=2 ... video=/dev/video6
 oqvr-cam cam=0 setup fmt=Y8 640x481 pixfmt=GREY bpl=640 size=307840 bufs=4
 oqvr-cam sb open ok

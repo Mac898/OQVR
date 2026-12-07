@@ -6,8 +6,8 @@ in-process runtime from the [monado](../monado/README.md) bundle (quest2 driver,
 Video is decoded by the SM8250 video core through V4L2 (venus or iris, zero-copy DMA-buf into Vulkan) or, as a
 fallback, by FFmpeg's software decoders on the CPU. Sound plays through ALSA.
 
-`patches/` holds 28 patches on upstream WiVRn `ea57db02f4ad5cfcd7d05d5e6d29fdd17faacdfe` (v26.9-124); see
-[PATCHES.md](PATCHES.md), which also lists the client's environment switches each patch adds.
+`patches/` holds 28 patches on upstream WiVRn `ea57db02f4ad5cfcd7d05d5e6d29fdd17faacdfe` (v26.9-124)
+([PATCHES.md](PATCHES.md), with the client switches each patch adds).
 
 ```
 userspace/turnip/build.sh    # first: the Turnip bundle
@@ -15,13 +15,12 @@ userspace/monado/build.sh    # then: the Monado bundle
 userspace/wivrn/build.sh     # -> userspace/wivrn/out/oqvr-wv.tar.xz, out/bundle/wv/
 ```
 
-Needs `podman`, `git` and `curl`, and network access to snapshot.debian.org, ffmpeg.org, github.com (KTX-Software, and
-WiVRn's own FetchContent sources: the OpenXR loader, libktx, Boost, all pinned by WiVRn with SHA256) and, unless
-`OQVR_BUILD_WIVRN_SRC` names a checkout that has the commit, to WiVRn's repository. The build exports the upstream
-commit with `git archive`, applies `patches/series` with `git apply`, and cross-builds for aarch64 in the same pinned
-`debian:trixie` image as Turnip and Monado. Packages come from the Debian archive as it stood when the image was made
-(`DEBIAN_SNAPSHOT`; `live` for the current mirrors). The build stops if Debian's arm64 glibc is not the Monado
-bundle's.
+Needs `podman`, `git` and `curl`, and network access to snapshot.debian.org, ffmpeg.org and github.com: KTX-Software,
+and WiVRn's own FetchContent sources (the OpenXR loader, libktx, Boost), which WiVRn pins by SHA256. Unless
+`OQVR_BUILD_WIVRN_SRC` names a checkout that has the commit, it also fetches WiVRn's repository. The build exports
+the upstream commit with `git archive`, applies `patches/series` with `git apply`, and cross-builds in the image and
+Debian snapshot Turnip and Monado use ([shared switches](../README.md#building)). It stops if Debian's arm64 glibc
+is not the Monado bundle's. `WIVRN_PATCHED` builds a commit that already has the series instead (see `build.sh`).
 
 - WiVRn: `WIVRN_BUILD_CLIENT=ON`, server, dashboard and wivrnctl off, `WIVRN_USE_V4L2=ON`, `WIVRN_FFMPEG_FALLBACK=ON`,
   `WIVRN_USE_PIPEWIRE=OFF`, `WIVRN_USE_ALSA=ON` (no sound server on the headset); the OpenXR loader (1.1.59 or
@@ -36,9 +35,8 @@ bundle's.
   release WiVRn pins for libktx).
 
 Glibc, libdrm, zlib, Turnip, the Vulkan loader, libstdc++, libgcc_s, Monado and `oqvr-cam-ctl` are copied from the
-Monado bundle after a check against its `SHA256SUMS` (the release uses the SLAM-enabled runtime: see
-[slam](../slam/README.md)); the rest of the library closure comes from Debian arm64, which
-must have the same glibc build. The build is reproducible in the same sense as Turnip's.
+Monado bundle (`MONADO`, default `userspace/monado/out/bundle/monado`). The release uses the SLAM-enabled runtime
+([slam](../slam/README.md)). The rest of the library closure comes from Debian arm64.
 
 Bundle (the root image carries it at `/opt/oqvr/wv`; it runs from `/tmp/oqvr/wv`, a link the lobby makes):
 
@@ -63,8 +61,8 @@ wv/BUILD-INFO.txt SHA256SUMS
 
 `lobby` is the root image's `/opt/oqvr/lobby`, which the bring-up starts. It links `/tmp/oqvr/wv` to the image's
 bundle, copies the user's optics and proximity calibration into `/tmp/oqvr/cal`, reads the user's settings (sound,
-microphone, vibration, proximity, PC address, controllers, 6DoF) and runs `oqvr-wv-run lobby`, restarting a session
-that crashed. Its header lists every setting.
+microphone, vibration, proximity, PC address, controllers, 6DoF) and runs `oqvr-wv-run lobby`. It starts a new session after a crash. Its
+header lists every setting.
 
 ## Running it
 
@@ -78,8 +76,9 @@ The client needs the optics file at `/tmp/oqvr/cal/optics.json` (see the Monado 
 ```
 
 Pass the pairing PIN as `OQVR_WV_PIN=NNNNNN` (the server shows it), or start the server with `--no-encrypt` on a
-trusted network. Config, keys and cache go to `/tmp/oqvr/wv-cache` (RAM). The stream settings (`OQVR_WV_CODEC`,
-default h265; `OQVR_WV_MBPS`; `OQVR_WV_HZ`) are written to the client's config at each start.
+trusted network. With the bring-up's pairing key in place a PC pairs once ([user guide](../../docs/user-guide.md#the-lobby-and-pairing)).
+Config, keys and cache go to `/tmp/oqvr/wv-cache` (RAM). The stream settings are written to the client's config at
+each start: `OQVR_WV_CODEC` (h265 by default, `h264` is the opt-out), `OQVR_WV_MBPS` and `OQVR_WV_HZ`.
 
 Sound is off unless asked for. `OQVR_WV_AUDIO=speaker` or `headphone` sets the card's mixer for that output at
 `OQVR_WV_VOLUME` dB (the speaker at most -4) and offers it to the server; `OQVR_WV_MIC=on` offers the microphone,
