@@ -1,4 +1,4 @@
-# open-quest-vr
+# OQVR
 
 Mainline Linux on the Meta Quest 2 (Snapdragon XR2 / SM8250, board "hollywood").
 
