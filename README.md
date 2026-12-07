@@ -61,6 +61,21 @@ To boot a kernel you built: [docs/booting.md](docs/booting.md).
 
 This is the one support table; the per-part detail is in the [hardware reference](docs/hardware/README.md).
 
+## Plans
+
+A plan, not a promise: each release stays a developer beta until 1.0, and the order changes as work lands. The
+detail is in the [roadmap](docs/release/roadmap.md).
+
+| Release | Focus |
+|---|---|
+| beta0.6 | Yocto as the build system; ALVR and Steam Link beside WiVRn; floor height found automatically; controller tracking in fast play and with a controller held low |
+| beta0.7 | Bluetooth; menus and warnings inside the headset (Wi-Fi, volume, pairing, battery, heat) |
+| beta0.8 | Hardware offloads (display planes, DSPs); deeper sleep and lower power; charging above the 0.5 A keepalive; pairing new controllers |
+| beta0.9 | Hand tracking; a boundary kept by the headset; passthrough from the tracking cameras |
+| beta1.0 | An install and update path for people who are not developers; polish |
+
+Help is welcome, in particular ports to other headsets (see [Hardware](#hardware)).
+
 ## Layout
 
 | Directory | Contents |
