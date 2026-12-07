@@ -1,0 +1,216 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 7 Dec 2026 00:00:00 +1100
+Subject: [PATCH 28/28] client: Retry a server added by hand until it answers
+
+A server added by hand with autoconnect was tried once each time the lobby gained focus. With the server not yet up at the headset's start, the lobby then waited for the next focus change (the user putting the headset on). After an automatic try such a server refused, it is now tried again every 5 s while nothing is connected. The first failure is logged as before; then one line per change (another error, the answer, the retries stopping), the tries themselves at debug level. A retry opens no window unless the server asks for the PIN; closing the connection window or cancelling the PIN stops the retries.
+---
+ client/scenes/lobby.cpp     | 75 ++++++++++++++++++++++++++++++++-----
+ client/scenes/lobby.h       | 17 ++++++++-
+ client/scenes/lobby_gui.cpp |  5 ++-
+ 3 files changed, 85 insertions(+), 12 deletions(-)
+
+diff --git a/client/scenes/lobby.cpp b/client/scenes/lobby.cpp
+index fd252480..c474b229 100644
+--- a/client/scenes/lobby.cpp
++++ b/client/scenes/lobby.cpp
+@@ -231,8 +231,11 @@ static std::string ip_address_to_string(const sockaddr_in6 & addr)
+ 	return ip_address_to_string(addr.sin6_addr);
+ }
+ 
+-std::unique_ptr<wivrn_session> scenes::lobby::connect_to_session(wivrn_discover::service service, bool manual_connection)
++std::unique_ptr<wivrn_session> scenes::lobby::connect_to_session(wivrn_discover::service service, bool manual_connection, bool quiet)
+ {
++	// A retry logs its tries at debug level only (see retry_period)
++	const auto level = quiet ? spdlog::level::debug : spdlog::level::info;
++	const auto warn_level = quiet ? spdlog::level::debug : spdlog::level::warn;
+ 	if (!manual_connection)
+ 	{
+ 		char protocol_string[17];
+@@ -303,7 +306,7 @@ std::unique_ptr<wivrn_session> scenes::lobby::connect_to_session(wivrn_discover:
+ 
+ 		try
+ 		{
+-			spdlog::info("Connection to {}", address_string);
++			spdlog::log(level, "Connection to {}", address_string);
+ 
+ 			return std::visit([this, &service](auto & address) {
+ 				return std::make_unique<wivrn_session>(address, service.tcp_only, keypair, [&](int fd) {
+@@ -363,7 +366,7 @@ std::unique_ptr<wivrn_session> scenes::lobby::connect_to_session(wivrn_discover:
+ 		}
+ 		catch (std::exception & e)
+ 		{
+-			spdlog::warn("Cannot connect to {} ({}): {}", service.hostname, address_string, e.what());
++			spdlog::log(warn_level, "Cannot connect to {} ({}): {}", service.hostname, address_string, e.what());
+ 			std::string txt = fmt::format(_F("Cannot connect to {} ({}): {}"), service.hostname, address_string, e.what());
+ 			if (not error.empty())
+ 				error += "\n";
+@@ -440,15 +443,17 @@ void scenes::lobby::update_server_list()
+ 	}
+ }
+ 
+-void scenes::lobby::connect(const configuration::server_data & data)
++void scenes::lobby::connect(const configuration::server_data & data, bool automatic, bool quiet)
+ {
+ 	server_name = data.service.name;
+ 	async_error.reset();
++	attempt_automatic = automatic;
++	attempt_quiet = quiet;
+ 
+ 	async_session = utils::async<std::unique_ptr<wivrn_session>, std::string>(
+-	        [this](auto token, wivrn_discover::service service, bool manual) {
++	        [this, quiet](auto token, wivrn_discover::service service, bool manual) {
+ 		        token.set_progress(_("Waiting for connection"));
+-		        return connect_to_session(service, manual);
++		        return connect_to_session(service, manual, quiet);
+ 	        },
+ 	        data.service,
+ 	        data.manual);
+@@ -950,13 +955,44 @@ void scenes::lobby::render(const XrFrameState & frame_state)
+ 				next_scene = stream::create(std::move(session), 1'000'000'000.f / frame_state.predictedDisplayPeriod, server_name, *this);
+ 
+ 			async_session.reset();
++			if (not session and attempt_automatic and not retry_cookie.empty())
++			{
++				// the user cancelled the PIN entry of an automatic try
++				spdlog::info("Automatic connection: cancelled, retries stopped");
++				retry_cookie.clear();
++			}
++			if (session and not retry_cookie.empty())
++			{
++				if (retry_count > 0)
++					spdlog::info("Automatic connection: {} answered after {} retries", server_name, retry_count);
++				retry_cookie.clear();
++			}
+ 		}
+ 		catch (std::exception & e)
+ 		{
+-			spdlog::error("Error connecting to server: {}", e.what());
+ 			async_session.cancel();
+-			async_error = e.what();
++			if (attempt_automatic and not retry_cookie.empty())
++			{
++				// Not an error window: nobody may be there to close it, and it would hold the next try
++				if (not attempt_quiet)
++					spdlog::error("Error connecting to server: {}", e.what());
++				if (retry_count == 0)
++					spdlog::info("Automatic connection: {} does not answer; trying again every {} s while nothing is connected",
++					             server_name,
++					             retry_period.count());
++				else if (retry_error != e.what())
++					spdlog::info("Automatic connection: {} now: {}", server_name, e.what());
++				retry_error = e.what();
++				retry_at = std::chrono::steady_clock::now() + retry_period;
++			}
++			else
++			{
++				spdlog::error("Error connecting to server: {}", e.what());
++				async_error = e.what();
++			}
+ 		}
++		attempt_automatic = false;
++		attempt_quiet = false;
+ 	}
+ 
+ 	if (next_scene)
+@@ -1002,10 +1038,31 @@ void scenes::lobby::render(const XrFrameState & frame_state)
+ 				if (reachable && (data.autoconnect || force_autoconnect) && data.compatible && autoconnect_enabled)
+ 				{
+ 					autoconnect_enabled = false;
+-					connect(data);
++					if (not data.visible)
++					{
++						// a server added by hand: retried until it answers (retry_period)
++						retry_cookie = cookie;
++						retry_error.clear();
++						retry_count = 0;
++					}
++					connect(data, not data.visible);
+ 					break;
+ 				}
+ 			}
++			if (not async_session.valid() and not retry_cookie.empty() and std::chrono::steady_clock::now() >= retry_at)
++			{
++				auto it = servers.find(retry_cookie);
++				if (it != servers.end() and it->second.manual and it->second.autoconnect and it->second.compatible)
++				{
++					retry_count++;
++					connect(it->second, true, true);
++				}
++				else
++				{
++					spdlog::info("Automatic connection: retries stopped (the server was removed or its autoconnect turned off)");
++					retry_cookie.clear();
++				}
++			}
+ 		}
+ 	}
+ 
+diff --git a/client/scenes/lobby.h b/client/scenes/lobby.h
+index bae28c87..a8a8b51a 100644
+--- a/client/scenes/lobby.h
++++ b/client/scenes/lobby.h
+@@ -34,6 +34,7 @@
+ #include <vulkan/vulkan_raii.hpp>
+ #include <openxr/openxr.h>
+ 
++#include <chrono>
+ #include <compare>
+ #include <optional>
+ #include <uni_algo/case.h>
+@@ -65,6 +66,18 @@ class lobby : public scene_impl<lobby>
+ 	std::string server_name;
+ 	bool autoconnect_enabled = true;
+ 
++	// A server added by hand with autoconnect is never announced, so nothing tells the lobby when it comes up: after
++	// an automatic try it refused, it is tried again every retry_period while nothing is connected. Its first
++	// failure is logged as usual, then one line per change (another error, an answer, the retries stopping); a retry
++	// opens no window unless the server asks for the PIN.
++	static constexpr std::chrono::seconds retry_period{5};
++	bool attempt_automatic = false; // the running try was started by the lobby itself
++	bool attempt_quiet = false;     // ... and is a retry
++	std::string retry_cookie;       // the server being retried; empty: none
++	std::string retry_error;        // its last error, logged once
++	int retry_count = 0;
++	std::chrono::steady_clock::time_point retry_at;
++
+ 	// Last known uinput forwarding state of the connected server, kept after disconnection so the
+ 	// settings can warn that forwarded keyboard and mouse will not reach the server.
+ 	std::optional<bool> server_hid_forwarding;
+@@ -287,8 +300,8 @@ class lobby : public scene_impl<lobby>
+ 
+ 	void setup_passthrough();
+ 
+-	void connect(const configuration::server_data & data);
+-	std::unique_ptr<wivrn_session> connect_to_session(wivrn_discover::service service, bool manual_connection);
++	void connect(const configuration::server_data & data, bool automatic = false, bool quiet = false);
++	std::unique_ptr<wivrn_session> connect_to_session(wivrn_discover::service service, bool manual_connection, bool quiet = false);
+ 
+ 	std::optional<glm::vec3> check_recenter_gesture(xr::spaces space, const xr::hand_tracker::joint_array & joints, const std::pair<glm::vec3, glm::quat> & head_pose);
+ 	std::optional<glm::vec3> check_recenter_action(XrTime predicted_display_time, glm::vec3 head_position);
+diff --git a/client/scenes/lobby_gui.cpp b/client/scenes/lobby_gui.cpp
+index 785b0105..116b3607 100644
+--- a/client/scenes/lobby_gui.cpp
++++ b/client/scenes/lobby_gui.cpp
+@@ -140,6 +140,7 @@ void scenes::lobby::gui_connecting(locked_notifiable<pin_request_data> & pin_req
+ 	{
+ 		async_session.cancel();
+ 		next_scene.reset();
++		retry_cookie.clear(); // closed by the user: no automatic retry either
+ 
+ 		pin_request->pin_cancelled = true;
+ 
+@@ -521,7 +522,9 @@ void scenes::lobby::gui_server_list()
+ 		ImGui::OpenPopup("disconnected");
+ 
+ 	// Check if an automatic connection has started
+-	if ((async_session.valid() || next_scene) and not ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup))
++	// (an automatic retry of a server added by hand opens it only if the server asks for the PIN)
++	if (((async_session.valid() and (not attempt_quiet or this->pin_request.lock()->pin_requested)) || next_scene) and
++	    not ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup))
+ 		ImGui::OpenPopup("connecting");
+ 
+ 	if (wivrn::ui::begin_modal("connecting", ""))
+-- 
+2.53.0
+

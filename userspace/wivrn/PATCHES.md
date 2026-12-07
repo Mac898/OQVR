@@ -89,3 +89,7 @@ leaves the server out.
 - **0027** [0027-client-Connect-by-itself-to-a-server-added-by-hand.patch](patches/0027-client-Connect-by-itself-to-a-server-added-by-hand.patch):
   A server added by hand with autoconnect is connected to by itself (once each time the lobby gains focus), as an
   announced one is: a hand-added server is never announced, so its autoconnect did nothing.
+- **0028** [0028-client-Retry-a-server-added-by-hand-until-it-answers.patch](patches/0028-client-Retry-a-server-added-by-hand-until-it-answers.patch):
+  After an automatic try that such a server refused, it is tried again every 5 s while nothing is connected (no
+  window unless it asks for the PIN; one log line per change, the tries at debug level). Closing the connection
+  window or cancelling the PIN stops the retries.
