@@ -55,7 +55,7 @@ upgrades it, and `--replace` first uninstalls an app signed with another key. Th
 uninstalling are in the [user guide](../user-guide.md). The loader is in
 [loader/](../../loader/README.md), from [quest-kexec](https://github.com/Mac898/quest-kexec).
 
-The release APK is on the [GitHub release](https://github.com/Mac898/open-quest-vr/releases/tag/v0.5.0) page. Its signing certificate's sha256 is
+The release APK is on the [GitHub release](https://github.com/Mac898/OQVR/releases/tag/v0.5.0) page. Its signing certificate's sha256 is
 `84ec458169aadca424399243358f8142628ee662db3f658fd580acf1a727b7a4` (`apksigner verify --print-certs <apk>`);
 `apk/install.sh` then checks that the headset installed exactly that file.
 
