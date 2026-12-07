@@ -16,7 +16,7 @@ reply parsing are in `oqvr_cam_proto.h`. The MCU commands are described in
    interface links and `/sys/dev/char/M:m/uevent`.
 2. Links: clears any other enabled link into csidP pad 0 / rdi0 pad 0, enables csiphyP:1 -> csidP:0 and
    csidP:1 -> rdi0:0.
-3. Formats: asks the sensor for Y8 640x481 (`--fmt`, `--size`), then sets what the sensor reports on csiphy,
+3. Formats: asks the sensor for Y10 640x481 (`--fmt`, `--size`; the MCU sends RAW10, and a Y8 path gets no frames), then sets what the sensor reports on csiphy,
    csid (sink and source) and rdi0, and checks each source pad. The camss link validation needs the whole chain to
    match the sensor. The video node gets GREY (Y8) or Y10P (Y10), 1 plane; 4 MMAP buffers are queued.
 4. Opens `/dev/syncboss_control0` (replies), then `/dev/syncboss0` (the MCU comes out of reset).
@@ -88,7 +88,7 @@ the two modes with each other.
 ```
 oqvr-cam 8 cams=0xf frames=30 timeout=10 fps=30 a2=1 a4=off fmt=Y10 640x481 out=/tmp/oqvr/cam dry-run=0 settle-ms=20 fc=8000us/64
 oqvr-cam route cam=0 sensor='ov7251 20-0070' /dev/v4l-subdev27 phy=2 ... video=/dev/video6
-oqvr-cam cam=0 setup fmt=Y8 640x481 pixfmt=GREY bpl=640 size=307840 bufs=4
+oqvr-cam cam=0 setup fmt=Y10 640x481 pixfmt=Y10P bpl=800 size=384800 bufs=4
 oqvr-cam sb open ok
 oqvr-cam streamon ok cams=0xf
 oqvr-cam sb op=0x2e name=init mask=0xf seq=0x10 len=7 write=ok reply=0x0 ms=..

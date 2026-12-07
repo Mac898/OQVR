@@ -1253,7 +1253,7 @@ static void usage(FILE *f)
 "  --gain G         with --exposure: sensor gain %d..%d\n"
 "  --out DIR        write camN-first.pgm and camN-last.pgm into DIR\n"
 "  --size WxH       requested sensor size (default 640x481)\n"
-"  --fmt Y8|Y10     requested sensor bus format (default Y8)\n"
+"  --fmt Y8|Y10     requested sensor bus format (default Y10; Y8 gets no frames)\n"
 "  --map P0,P1,P2,P3  CSIPHY of cam0..cam3 (default 0,1,2,3)\n"
 "  --buffers N      V4L2 buffers per camera, 2..%d (default %d)\n"
 "  --settle-ms MS   wait after STREAMON before 0x2e, %d..%d (default %d)\n"
@@ -1300,7 +1300,7 @@ static int parse_opts(int argc, char **argv, struct opts *o, int *selftest)
 	o->a2 = 1;
 	o->width = 640;
 	o->height = 481;
-	o->code = MEDIA_BUS_FMT_Y8_1X8;
+	o->code = MEDIA_BUS_FMT_Y10_1X10;
 	o->phy_of_cam[0] = 0;
 	o->phy_of_cam[1] = 1;
 	o->phy_of_cam[2] = 2;

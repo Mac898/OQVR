@@ -33,8 +33,8 @@ time and together)
 - Clock: 19.2 MHz from XO on each MCLK. The CCI source clock runs at 37.5 MHz and the buses at 400 kHz, the
   downstream values. The host sends no CCI traffic to these sensors.
 - Stream: one CSI-2 lane, 640x481 (480 active lines plus one embedded line), RAW10 (`Y10_1X10`, `Y10P` in V4L2),
-  link frequency 319.2 MHz in the DTS. The MCU sends RAW10. A capture path set up as Y8 received no frames.
-  (observed)
+  link frequency 319.2 MHz in the DTS. The MCU sends RAW10. A capture path set up as Y8 receives no frames,
+  so `oqvr-cam` defaults to Y10. (observed)
 - The downstream tree disables the whole ISP (`cam_icp`, `cam_bps`, `cam_ipe`, `cam_jpeg`) and keeps only the raw
   path: sensor, CSIPHY, CSID, VFE, DMA. Mainline CAMSS (`csid-gen2`, `vfe-480`, `csiphy`) implements that path.
   (confirmed)
