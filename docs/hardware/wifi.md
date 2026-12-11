@@ -2,8 +2,9 @@
 
 **Wi-Fi works.** `ath11k_pci` brings the chip up on PCIe0. It associates with a WPA2-PSK access point on 5 GHz,
 takes a DHCP lease and carries IP traffic. It can be powered down and up again. The modules are loaded after the
-kernel has started, so nothing probes during kernel start. **Bluetooth is not enabled.** The kernel has no
-Bluetooth stack and `BT_EN` stays low.
+kernel has started, so nothing probes during kernel start. **Bluetooth is not enabled.** The default kernel has
+no Bluetooth stack and `BT_EN` stays low. The device tree describes the Bluetooth core, and
+`kernel/patches/0100-*` to `0102-*` hold the rest, below.
 
 Key-only SSH over this link and its firewall are in `userspace/ssh/README.md`.
 
@@ -35,7 +36,9 @@ Key-only SSH over this link and its firewall are in `userspace/ssh/README.md`.
   new context banks ([smmu.md](smmu.md)).
 - Thermal: the chip has its own tsens zone (`wlan`), which counts towards the fan's temperature
   ([fan.md](fan.md)). `ath11k` reports the chip's own temperature (39 C once associated). (observed)
-- The Bluetooth HCI transport is probably the 4-wire GENI UART on gpio16-19 (inferred from downstream pin names).
+- The Bluetooth HCI transport is probably the 4-wire GENI UART on gpio16-19 (inferred from downstream pin names). The
+  DTS describes the core there as a `qcom,qca6390-bt` child of `uart6`, fed from the power sequencer's LDO outputs, so
+  `BT_EN` rises after the shared rails (`kernel/patches/0099-*`). No new regulator, voltage or clock.
   The Bluetooth audio path goes through SLIMbus. The UART on gpio14/15 belongs to the display backlight MCU, not to
   Bluetooth.
 
@@ -67,8 +70,22 @@ read it from.
 - The `linux-firmware` copies of `amss.bin` and `m3.bin` are untested.
 
 The host-side `ath11k` path only loads RAM images (MHI/BHI download, QMI messages). The driver has no write path
-to the chip's non-volatile memory. (strong) What `hci_qca` would send for Bluetooth is in
-[../safety.md](../safety.md).
+to the chip's non-volatile memory. (strong) What `hci_qca` sends for Bluetooth is in
+[Bluetooth driver state](#bluetooth-driver-state).
+
+## Bluetooth driver state
+
+Not probed on the headset yet. The pieces in the series:
+
+- `quest2-bt.config` (`kernel/patches/0100-*`): Bluetooth as modules, the serdev HCI UART with the Qualcomm protocol
+  only. It is not part of the default build.
+- `hci_qca` passes only the vendor commands it sends itself: EDL version request and SoC reset, the EDL patch and NVM
+  download while setup runs, the baud rate change, disable logging, set BD address and pre-shutdown. Every other
+  vendor command, from a raw or user HCI socket too, is dropped with a rate-limited warning
+  (`kernel/patches/0101-*`).
+- `query_only=1` (off by default): setup powers the SoC through its sequencer, reads the SoC version at the initial
+  speed, logs it, powers the SoC down and fails setup. Nothing is downloaded, and the version request is the only
+  HCI command passed (`kernel/patches/0102-*`).
 
 ## Known limit
 
@@ -77,5 +94,5 @@ then failed with `-22` and no `wlan0` appeared. The next boot of the same kernel
 
 ## Not known
 
-- Which UART carries Bluetooth HCI.
+- Whether the Bluetooth core answers on that UART.
 - What the antenna-switch line does.

@@ -60,12 +60,16 @@ setserial microcom ldattach slattach
 watchdog wdctl
 fbset fbsplash vkcube vkcubepp
 rtcwake hwclock chmem ctrlaltdel switch_root pivot_root
+btattach hciattach bluemoon hex2hcd bccmd
 '
 # Rationale per line: block devices / flash; I2C (PMIC, charger, fuel gauge)
 # and PCI config writes; serial line tools (the display BLU MCU is ttyHS13);
 # opening /dev/watchdog can arm a hardware watchdog; framebuffer modesets
 # (display/SMMU hazard; vkcube/vkcubepp from vulkan-tools can drive a display through
-# VK_KHR_display); RTC/suspend/memory-offline/reset/root switching.
+# VK_KHR_display); RTC/suspend/memory-offline/reset/root switching; Bluetooth tools
+# that attach an HCI driver to any serial port (btattach, hciattach: the BLU MCU's
+# UART too) or send other vendors' firmware and configuration commands (bluemoon,
+# hex2hcd, bccmd). The kernel's driver sets the Bluetooth controller up itself.
 removed=
 for d in bin sbin usr/bin usr/sbin; do
 	for pat in $STRIP; do
@@ -76,6 +80,19 @@ for d in bin sbin usr/bin usr/sbin; do
 		done
 	done
 done
+
+# Bluetooth (rootfs/bt). PipeWire handles Bluetooth audio only: no plugin that opens the sound card (ALSA: the
+# client's), the cameras (V4L2, libcamera) or another device. bluetoothd keeps its pairings in RAM (the image is
+# read-only; /var/lib/bluetooth points into the tmpfs /run).
+for d in alsa v4l2 libcamera; do
+	[ -d "$ROOT/usr/lib/spa-0.2/$d" ] || { echo "pipewire: no spa-0.2/$d to remove (package layout changed?)"; exit 1; }
+	rm -rf "$ROOT/usr/lib/spa-0.2/$d"
+	removed="$removed /usr/lib/spa-0.2/$d"
+done
+install -D -m 0644 /recipe/bt/50-oqvr-bluetooth.conf "$ROOT/etc/wireplumber/wireplumber.conf.d/50-oqvr-bluetooth.conf"
+install -D -m 0755 /recipe/bt/oqvr-bt "$ROOT/usr/local/sbin/oqvr-bt"
+rm -rf "$ROOT/var/lib/bluetooth"
+ln -s /run/bluetooth "$ROOT/var/lib/bluetooth"
 
 # Headless Vulkan compute smoke test (rootfs/vkcompute). Built in this build container (its
 # compilers and the lavapipe used by --test are installed here, never into $ROOT); --test runs it
@@ -109,6 +126,7 @@ rm -rf "$ROOT/var/cache/apk"/* "$ROOT/tmp"/* 2>/dev/null || true
 	for t in mke2fs e2fsck; do
 		echo "# /usr/libexec/oqvr-rwvol/$t sha256 $(sha256sum "$ROOT/usr/libexec/oqvr-rwvol/$t" | cut -d' ' -f1)"
 	done
+	echo "# /usr/local/sbin/oqvr-bt sha256 $(sha256sum "$ROOT/usr/local/sbin/oqvr-bt" | cut -d' ' -f1)"
 	echo "# /usr/local/share/udhcpc/wlan-lease.script sha256 $(sha256sum "$ROOT/usr/local/share/udhcpc/wlan-lease.script" | cut -d' ' -f1)"
 	apk --root "$ROOT" info -v 2>/dev/null | sort
 } > "$OUT/$NAME.manifest.txt"

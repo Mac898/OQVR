@@ -6,9 +6,9 @@
 #
 #   su -c "sh <files>/bin/userfiles.sh copy <files>/collect UID"
 #
-# What it reads: the firmware and calibration files of collect.sh's fixed lists (it runs `collect.sh scan` beside it
-# and takes the paths that scan printed, only under /vendor and /persist) and at most ONLINE_MAX files of
-# /persist/calibration/online. Never /persist/secnvm, /persist/certificates or a block device.
+# What it reads: the firmware and calibration files of collect.sh's fixed lists and the Bluetooth firmware it found
+# (it runs `collect.sh scan` beside it and takes the paths that scan printed, only under /vendor and /persist) and at
+# most ONLINE_MAX files of /persist/calibration/online. Never /persist/secnvm, /persist/certificates or a block device.
 # What it writes: only <files>/collect of this app (DEST must be the app's own files directory's collect/; built as
 # collect.new, then renamed), owned by the app's uid (UID, which must own the files directory), 0700/0600, labelled as
 # the files directory. Never a partition, /vendor, /persist, /system or Magisk's files.
@@ -75,7 +75,7 @@ copy_one() {
 while read -r tag kind name size sha path; do
 	[ "$tag" = OQVR_COLLECT ] || continue
 	case $kind in
-	fw)
+	fw | bt)
 		case $path in /vendor/*) ;; *) echo "OQVR_USERFILES skip firmware/$name path"; continue ;; esac
 		copy_one "$path" "firmware/$name" "$sha" && nfw=$((nfw + 1))
 		;;

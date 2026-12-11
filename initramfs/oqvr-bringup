@@ -40,10 +40,13 @@
 #            persist/PATH, regular files and directories only), unpacked into RAM. Each firmware file is used only if
 #            the APK's list of the firmware the image was tested with (FW_LIST, its sha256 from the manifest) has
 #            NAME with that sha256: it goes to /lib/firmware/NAME in the RAM root, where the kernel's firmware search
-#            looks after firmware_class.path (the image's own copy, if it has one, comes first). Anything else is
-#            left out and named. The per-unit calibration goes to /tmp/oqvr/persist (RAM; the stage-2 programs see
-#            it through the /tmp bind). No extra file: SKIP. Nothing is written to storage; a failure here stops
-#            nothing else (a group whose firmware is missing fails on its own).
+#            looks after firmware_class.path (the image's own copy, if it has one, comes first). A Bluetooth patch or
+#            NVM file (qca/htbtfw<rom>.tlv, qca/htnv<rom>.bin) is used if the list has its sha256 on a `bt` line, the
+#            digests the plan gives btqca (which downloads only those); one kernel log line per such file names its
+#            sha256 and whether it is known. Anything else is left out and named. The per-unit calibration goes to
+#            /tmp/oqvr/persist (RAM; the stage-2 programs see it through the /tmp bind). No extra file: SKIP.
+#            Nothing is written to storage; a failure here stops nothing else (a group whose firmware is missing
+#            fails on its own).
 #   rootpw   (auto) the root password: /etc/oqvr/user/root_hash, a SHA-512 crypt hash the user's app made, becomes
 #            root's entry in this RAM root's /etc/shadow, which the SSH server and the USB console's login read.
 #            No file: SKIP; anything but such a hash: FAIL. Either way root stays locked (the archive's `*`).
@@ -95,6 +98,24 @@
 #            are up and the ctrlcal stage has ended (at most CTRLCAL_WAIT s: the two never share the MCU device) and
 #            the tcal stage has ended (at most TCAL_WAIT s: the lobby picks 6DoF or 3DoF from its result); it does
 #            not wait for the network (the lobby runs without one). Nothing else starts by itself.
+#   bluetooth, bt   (auto, in the background after the gpu group) only if the plan has a bluetooth group and
+#            /etc/oqvr/user/bluetooth says `on`; else SKIP (no radio powered for nothing). A plan whose hci_uart line
+#            carries query_only (the host's version query) is never loaded here. Before any load (reads only): the
+#            plan's btqca line has exactly one parameter, fw_sha256=, a list of sha256 digests (the reviewed
+#            firmware); the UART rate the plan names (`pin bt-speed`) is the device tree's (`max-speed` of the
+#            Bluetooth node; none: the driver's 3000000); the firmware search path (as for the GPU) holds a patch
+#            qca/htbtfw*.tlv and a configuration qca/htnv*.bin whose sha256 are in that list (the line names every
+#            unknown file with its digest; none known: SKIP, nothing loaded); no hci device exists yet. Then the
+#            group, in plan order; the last module, hci_uart, powers the Bluetooth core up, and its driver downloads
+#            the patch and configuration into the core's RAM (only a listed digest is sent: the kernel checks it
+#            again). Check (bt): within BT_WAIT s the kernel logs the setup as completed, with no line of a refused
+#            or unlisted file, a failed download, a dropped (filtered) HCI command, a power-on retry, a command
+#            timeout or the UART's wrong-firmware line. Then the image's oqvr-bt up: the unit address from
+#            /etc/oqvr/user/bt_addr if there is one (btmgmt public-addr, volatile), the system D-Bus, bluetoothd,
+#            PipeWire and WirePlumber (Bluetooth audio only), and the kernel log checked again. Any failure turns
+#            Bluetooth off (oqvr-bt down, then the profile modules, hci_uart, btqca and bluetooth unloaded: the core
+#            powered down) with
+#            a FAIL line; nothing else stops.
 # Only the two checks marked above can stop anything beyond their own group, and the UFS one is the return to
 # Android. Nothing here holds the init: the shell on USB, the monitor, the watchdog petter and the way back to
 # Android (the return request, the power key's long press) run on their own whatever stage this is in.
@@ -142,6 +163,16 @@ OPTICS_BYTES=65536
 SSH_FROM_MAX=4
 SSH_FROM_BYTES=256
 S2_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Bluetooth: the setup's time limit after the HCI UART driver loads, the device tree node whose max-speed sets the
+# UART rate (none: the driver's default for this chip), the modules unloaded to power the core down (in this order;
+# the libraries stay), and the kernel's lines: setup done, a file sent, and everything that turns Bluetooth off.
+BT_WAIT=20
+BT_DT=sys/bus/platform/devices/998000.serial/of_node/bluetooth
+BT_DEFAULT_SPEED=3000000
+BT_UNLOAD="rfcomm hidp hci_uart btqca bluetooth"
+BT_DONE='QCA setup on UART is completed'
+BT_DL='QCA Downloading '
+BT_BAD='is not listed, not downloaded|QCA Failed to (download|request file)|dropped HCI command|Retry BT power ON|hci0: command 0x[0-9a-f]+ tx timeout|998000\.serial: Invalid FW loaded'
 
 R=
 if [ -n "${OQVR_TEST_ROOT:-}" ]; then
@@ -151,6 +182,7 @@ if [ -n "${OQVR_TEST_ROOT:-}" ]; then
 	UFS_WAIT=${OQVR_TEST_UFS_WAIT:-$UFS_WAIT}
 	WLAN_WAIT=${OQVR_TEST_WLAN_WAIT:-$WLAN_WAIT}
 	MENUD_WAIT=${OQVR_TEST_MENUD_WAIT:-$MENUD_WAIT}
+	BT_WAIT=${OQVR_TEST_BT_WAIT:-$BT_WAIT}
 fi
 PLAN=$R/etc/oqvr/bringup.plan
 BOOT=$R/lib/oqvr-boot
@@ -343,13 +375,18 @@ check_gpu_bound() {
 # /lib/firmware), else the group fails naming the missing files (reads only).
 GPU_FW="qcom/a650_sqe.fw qcom/a650_gmu.bin qcom/sm8250/oculus/hollywood/a650_zap.mbn"
 DECODER_FW="qcom/sm8250/oculus/hollywood/venus.mdt"
-check_firmware() {
+# The kernel's firmware search directories, in its order (FW_DIRS, without $R).
+fw_dirs() {
 	fwp=
 	read -r fwp 2>/dev/null < "$R/sys/module/firmware_class/parameters/path"
+	FW_DIRS="${fwp:+$fwp }/lib/firmware/updates/$REL /lib/firmware/updates /lib/firmware/$REL /lib/firmware"
+}
+check_firmware() {
+	fw_dirs
 	miss=
 	for f in $1; do
 		found=
-		for d in ${fwp:+"$fwp"} "/lib/firmware/updates/$REL" /lib/firmware/updates "/lib/firmware/$REL" /lib/firmware; do
+		for d in $FW_DIRS; do
 			[ -f "$R$d/$f" ] && { found=1; break; }
 		done
 		[ -n "$found" ] || miss="$miss $f"
@@ -559,6 +596,13 @@ user_files_in() {
 			[ -n "$fwl" ] && want=$(awk -v n="$f" '$1 == "fw" && $2 == n { print $3; exit }' "$fwl")
 			got=$(sha256sum "$UF/in/firmware/$f")
 			got=${got%% *}
+			case $f in qca/htbtfw[0-9a-f][0-9a-f].tlv | qca/htnv[0-9a-f][0-9a-f].bin)
+				# the Bluetooth patch and NVM: by digest only (the name carries the chip's ROM version)
+				want=
+				[ -n "$fwl" ] && want=$(awk -v d="$got" '$1 == "bt" && $2 == d { print $2; exit }' "$fwl")
+				kmsg "bluetooth firmware $f sha256 $got: ${want:+known}${want:-unknown, not used}"
+				;;
+			esac
 			if [ -z "$want" ] || [ "$got" != "$want" ]; then
 				left="$left ${f##*/}"
 				continue
@@ -871,6 +915,138 @@ client() {
 	stage client ok "$(oqvr-client status 2>/dev/null)"
 }
 
+# --- Bluetooth (the stages `bluetooth` and `bt` in the header) -------------------------------------------------------
+# The plan's mod line for module LABEL in the bluetooth group (its words after the path), or nothing.
+bt_line() { awk -v l="$1" '$1 == "mod" && $2 == "bluetooth" && $3 == l { $1 = $2 = $3 = $4 = ""; print; exit }' "$PLAN"; }
+
+# The kernel log's count of lines matching $1 (extended regex).
+bt_count() { dmesg 2>/dev/null | grep -cE "$1"; }
+
+# The UART rate the device tree sets: max-speed of the Bluetooth node (a big-endian u32), else the driver's default.
+bt_dt_speed() {
+	f=$R/$BT_DT/max-speed
+	if [ -f "$f" ]; then
+		od -An -tu1 -N4 "$f" 2>/dev/null | awk 'NF == 4 { print (($1 * 256 + $2) * 256 + $3) * 256 + $4 }'
+	else
+		echo "$BT_DEFAULT_SPEED"
+	fi
+}
+
+# Everything before the first load (reads only). BT_DIGESTS: the plan's list; BT_FW: the files found. 0 = go; else
+# BT_STATUS (SKIP or FAIL) and GATE_WHY.
+bt_pre() {
+	BT_STATUS=FAIL
+	hu=$(bt_line hci_uart)
+	bq=$(bt_line btqca)
+	[ -n "$hu" ] && [ -n "$bq" ] || { GATE_WHY="the plan's bluetooth group has no btqca or hci_uart line"; return 1; }
+	case " $hu " in *" query_only="*)
+		BT_STATUS=SKIP GATE_WHY="query-only plan (the host's version query; no setup here)"; return 1 ;;
+	esac
+	case " $hu " in *=*) GATE_WHY="the plan's hci_uart line has a parameter"; return 1 ;; esac
+	set -- $bq
+	p=
+	for w in "$@"; do
+		case $w in sha256:*|loaded:*|bound:*) ;; *) p="$p $w" ;; esac
+	done
+	BT_DIGESTS=${p# fw_sha256=}
+	[ "$p" != "$BT_DIGESTS" ] && echo "$BT_DIGESTS" | grep -Eqx '[0-9a-f]{64}(,[0-9a-f]{64})*' ||
+		{ GATE_WHY="the plan's btqca line is not exactly one fw_sha256= digest list"; return 1; }
+	want=$(pin bt-speed)
+	got=$(bt_dt_speed)
+	[ -n "$want" ] && [ "$want" = "$got" ] ||
+		{ GATE_WHY="UART rate: the plan says ${want:-nothing}, the device tree ${got:-unreadable}"; return 1; }
+	[ -z "$(ls "$R/sys/class/bluetooth" 2>/dev/null)" ] || { GATE_WHY="an hci device exists before the load"; return 1; }
+	fw_dirs
+	seen= known= unknown= np=0 nn=0
+	for d in $FW_DIRS; do
+		for f in "$R$d"/qca/htbtfw*.tlv "$R$d"/qca/htnv*.bin; do
+			[ -f "$f" ] || continue
+			n=${f##*/}
+			case " $seen " in *" $n "*) continue ;; esac   # the kernel takes the first one it finds
+			seen="$seen $n"
+			s=$(sha256sum "$f")
+			s=${s%% *}
+			case ",$BT_DIGESTS," in
+			*",$s,"*)
+				known="$known $n"
+				case $n in htbtfw*) np=$((np + 1)) ;; *) nn=$((nn + 1)) ;; esac ;;
+			*) unknown="$unknown $n (${s%"${s#????????????}"})" ;;
+			esac
+		done
+	done
+	BT_FW="known:${known:- none}${unknown:+; unknown:$unknown}"
+	if [ "$np" = 0 ] || [ "$nn" = 0 ]; then
+		BT_STATUS=SKIP GATE_WHY="Bluetooth firmware: no known patch and configuration ($BT_FW)"
+		return 1
+	fi
+}
+
+# Bluetooth off: the image's daemons stopped, then the driver modules unloaded (hci_uart powers the core down).
+bt_off() {
+	[ "$(status_of root)" = ok ] && s2 'oqvr-bt down' > /dev/null 2>&1
+	for m in $BT_UNLOAD; do
+		# writes: one module unload (hci_uart: the Bluetooth core powered down, BT_EN low)
+		is_loaded "$m" && rmmod "$m" 2>> "$ST/insmod.err"
+	done
+}
+
+# The new kernel-log lines since BT_BASE: BT_NEW_DONE, BT_NEW_DL, BT_NEW_BAD.
+bt_klog() {
+	BT_NEW_DONE=$(($(bt_count "$BT_DONE") - BT_BASE_DONE))
+	BT_NEW_DL=$(($(bt_count "$BT_DL") - BT_BASE_DL))
+	BT_NEW_BAD=$(($(bt_count "$BT_BAD") - BT_BASE_BAD))
+}
+
+bt() {
+	grep -q '^mod bluetooth ' "$PLAN" || { stage bluetooth SKIP "not in the plan"; return 0; }
+	v=
+	read -r v 2>/dev/null < "$USERCFG/bluetooth"
+	[ "$v" = on ] || { stage bluetooth SKIP "off (/etc/oqvr/user/bluetooth)"; return 0; }
+	needs bluetooth root || return 1
+	bt_pre || { stage bluetooth "$BT_STATUS" "$GATE_WHY"; return 1; }
+	addr=
+	if [ -f "$USERCFG/bt_addr" ]; then
+		read -r addr < "$USERCFG/bt_addr"
+		echo "$addr" | grep -Eqx '([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}' ||
+			{ stage bluetooth FAIL "bt_addr is not one address XX:XX:XX:XX:XX:XX"; return 1; }
+	fi
+	BT_BASE_DONE=$(bt_count "$BT_DONE")
+	BT_BASE_DL=$(bt_count "$BT_DL")
+	BT_BASE_BAD=$(bt_count "$BT_BAD")
+	group bluetooth || { bt_off; return 1; }
+	i=0
+	while :; do
+		bt_klog
+		[ "$BT_NEW_BAD" -gt 0 ] || [ "$BT_NEW_DONE" -gt 0 ] || [ "$i" -ge "$BT_WAIT" ] && break
+		sleep 1
+		i=$((i + 1))
+	done
+	why=
+	if [ "$BT_NEW_BAD" -gt 0 ]; then
+		why="$BT_NEW_BAD refused, failed or dropped line(s) in the kernel log"
+	elif [ "$BT_NEW_DONE" = 0 ]; then
+		why="no completed setup within ${BT_WAIT}s"
+	elif [ ! -e "$R/sys/class/bluetooth/hci0" ]; then
+		why="no hci0 after the setup"
+	else
+		# writes: the image's Bluetooth daemons; the unit address (volatile) if one is given
+		o=$(s2 "oqvr-bt up $addr" 2>&1 | grep '^OQVR_BT_' | tail -n 1)
+		bt_klog
+		case $o in
+		"OQVR_BT_UP "*) [ "$BT_NEW_BAD" = 0 ] || why="$BT_NEW_BAD refused, failed or dropped line(s) after oqvr-bt up" ;;
+		"") why="no result from oqvr-bt" ;;
+		*) why=${o#OQVR_BT_FAIL } ;;
+		esac
+	fi
+	if [ -n "$why" ]; then
+		bt_off
+		stage bt FAIL "$(printf '%s' "$why" | cut -c 1-120); Bluetooth off"
+		return 1
+	fi
+	a=${o#*addr=}
+	stage bt ok "hci0 ${a%% *}, $BT_NEW_DL file(s) downloaded ($BT_FW), bluetoothd and PipeWire up"
+}
+
 # --- main -------------------------------------------------------------------------------------------------------
 case ${1:-} in
 auto|modules) MODE=$1 ;;
@@ -921,6 +1097,9 @@ fi
 needs decoder "$tree" && group decoder
 needs audio "$tree" && group audio
 needs gpu "$tree" display && group gpu
+if [ "$MODE" = auto ]; then
+	bt > /dev/null &
+fi
 bad=0
 for x in display ufs root cameras wifi decoder audio gpu; do
 	[ "$MODE" = modules ] && { [ "$x" = root ] || [ "$x" = wifi ]; } && continue

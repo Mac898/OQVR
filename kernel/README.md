@@ -46,6 +46,8 @@ Exactly one source is needed: `--src DIR` (a clean checkout with the tag), `--fe
 | `--branch NAME` | Branch to create in the source tree (default `quest2-6.18.55`, or `quest2-6.18.55-debug`). |
 | `--no-apply` | Build the tree as checked out. It must already carry the series. |
 
+Bluetooth is not in the default build. `quest2-bt.config` (patch 100) adds it on top of the other fragments.
+
 Without `--debug` the `.config` differs from the tested one only in the options of `quest2-diag.config` and those
 that follow from them.
 
@@ -94,6 +96,7 @@ the initramfs location and its own reservations.
 | `quest2_syncboss.oqvr_hmd_identity_dma` | `1` | syncboss0 refuses to open if frames would use SE DMA and this is not set. |
 | `quest2_syncboss.oqvr_ctrl_haptics` | `1` | Allows the controller haptic write, under a drive time cap per controller. Off by default. |
 | `quest2_warm_reset.oqvr_boot_on_panic`, `oqvr_boot_stall_secs` | `1`, `60` | Warm reset back to Android on panic. Panic if boot stalls. |
+| `hci_qca query_only` | unset | `1` makes the QCA6390 setup read the SoC version and power it down again, with no download. Needs `quest2-bt.config`. |
 
 The GPU uses the `oculus,zap-preloaded` device tree property. The older `oqvr_gpu_zap_preloaded` parameter of
 patch 10 is not needed.

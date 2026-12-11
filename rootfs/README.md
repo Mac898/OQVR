@@ -21,12 +21,16 @@ mirror. The image is 3.23 because 3.24's Mesa fails the lavapipe self-test under
 
 - Installs `packages.txt` into a clean root with `apk --root`: the base system, Python 3, `strace`, `evtest`,
   `i2c-tools`, `usbutils`, `pciutils`, `iproute2`, `tcpdump`, `dtc`, `dropbear`, `wpa_supplicant`, selected
-  `util-linux` sub-packages and the GPU set (`mesa-vulkan-freedreno`, `vulkan-loader`, `vulkan-tools`, `drm_info`).
-  `util-linux` is installed per sub-package because the meta-package pulls in the partition tools.
+  `util-linux` sub-packages, the GPU set (`mesa-vulkan-freedreno`, `vulkan-loader`, `vulkan-tools`, `drm_info`) and
+  the Bluetooth set (`dbus`, `bluez`, `bluez-btmgmt`, `pipewire`, `wireplumber`, `pipewire-spa-bluez`,
+  `pipewire-tools`). `util-linux` is installed per sub-package because the meta-package pulls in the partition tools.
 - Deletes every tool that can write hardware or storage (`STRIP` in `build-in-container.sh`): the mkfs, partition,
   fsck and loop tools, flash tools, `hdparm`, `i2cset`/`i2ctransfer`, `setpci`, serial tools (the display backlight
   MCU is on a UART), `watchdog`/`wdctl`, `fbset`, `vkcube` (it can modeset through `VK_KHR_display`),
-  `hwclock`/`rtcwake` and `switch_root`/`pivot_root`.
+  `hwclock`/`rtcwake`, `switch_root`/`pivot_root`, and the Bluetooth tools that attach an HCI driver to any serial
+  port (`btattach`, `hciattach`) or send other vendors' firmware commands (`bluemoon`, `hex2hcd`, `bccmd`).
+- Removes PipeWire's ALSA, V4L2 and libcamera plugins and installs the Bluetooth start-up from `bt/` (see "Bluetooth"
+  below).
 - Keeps two programs of `e2fsprogs`, `mke2fs` and `e2fsck`, in `/usr/libexec/oqvr-rwvol/` (root only, not on
   `PATH`) and deletes the package's other programs. Only `oqvr-rwvol` runs them.
 - Builds `/usr/local/sbin/oqvr-rwvol` (`rwvol/oqvr-rwvol.c`, static, root only) and runs its self-test. See "The
@@ -63,6 +67,29 @@ oqvr-vol`. Mount options: `noatime,nodev,nosuid,nodiscard,barrier=1,data=ordered
 discards. `open`, `repair` and `format` run in the image's root (they need `/usr/libexec/oqvr-rwvol`), for example
 `chroot /stage2 /usr/local/sbin/oqvr-rwvol open /mnt`. `close` is static, so the init runs it from outside the image
 on every warm return to Android ([initramfs/](../initramfs/README.md)).
+
+## Bluetooth (`oqvr-bt`)
+
+The kernel's HCI UART driver sets the QCA6390's Bluetooth core up when the bring-up loads it in full mode: it powers
+the core, downloads the reviewed patch and configuration files into the core's RAM and brings `hci0` up
+([docs/initramfs.md](../docs/initramfs.md), stages `bluetooth` and `bt`). `/usr/local/sbin/oqvr-bt` (`bt/oqvr-bt`)
+then starts the userspace on that controller; nothing else starts it:
+
+```
+oqvr-bt up [ADDR]    the unit address (btmgmt public-addr, only if given), the system D-Bus, bluetoothd,
+                     PipeWire and WirePlumber
+oqvr-bt down         stops them and powers the controller off
+oqvr-bt status       one line: the controller, its address, which daemons run
+```
+
+It loads no module, names no firmware file and sends no vendor command: the address goes through the kernel's
+management interface, whose driver sends the one address command the HCI filter passes, and it is volatile (the core
+forgets it at every power-down). Without an address, a controller whose configuration file holds none stays
+unconfigured and `up` fails. PipeWire handles Bluetooth audio only (A2DP to headphones and speakers): the image has no
+ALSA, V4L2 or libcamera plugin for it, and `bt/50-oqvr-bluetooth.conf` turns WirePlumber's audio and video monitors
+off, so the headset's sound card stays the streaming client's and the cameras are never opened. Pairings live in
+`/run/bluetooth` (`/var/lib/bluetooth` points there) and PipeWire's state in `/run/oqvr-pw`: both are RAM, gone at the
+next boot. `pw-play` plays a test sound to the paired device (with `XDG_RUNTIME_DIR=/run/oqvr-pw`).
 
 ## The release root image (`build-image.py`)
 

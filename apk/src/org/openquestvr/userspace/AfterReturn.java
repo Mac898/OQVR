@@ -161,7 +161,7 @@ final class AfterReturn {
         }
     }
 
-    // The firmware and calibration scan (collect.sh through su) against this build's known list.
+    // The firmware and calibration scan (collect.sh through su) against this build's known list and Bluetooth digests.
     static Collect scan(Context ctx, Launcher l) throws IOException, InterruptedException {
         String known = null;
         try {
@@ -169,7 +169,8 @@ final class AfterReturn {
         } catch (IOException e) {
             known = null;
         }
-        return Collect.of(Root.capture(l.script("collect.sh"), "scan", 1 << 20), Collect.known(known));
+        return Collect.of(Root.capture(l.script("collect.sh"), "scan", 1 << 20), Collect.known(known),
+                Collect.btKnown(known));
     }
 
     // The report made last (by the counter in its name, never by its time: Report.seq).

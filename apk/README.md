@@ -27,7 +27,7 @@ platform jar.
 | `LOADER_KERNELS` | With a single loader: the `uname -r` patterns it is for (`PATTERN[=PROC_VERSION_SHA256]`, space-separated). |
 | `USER_SLOT` | Bytes kept after the initramfs for the user's settings (default 32768). |
 | `VERSIONS` | The Quest OS versions list (default `apk/versions.json`). |
-| `FIRMWARE` | The firmware list (default `apk/firmware.txt`, the files the release's kernel loads). `firmware_list.py` makes one from a modules tarball, an image or a directory. Empty builds without one. |
+| `FIRMWARE` | The firmware list (default `apk/firmware.txt`, the files the release's kernel loads). `firmware_list.py` makes one from a modules tarball, an image or a directory, plus the Bluetooth digests of a bring-up plan with `--plan`. Empty builds without one. |
 | `KEYSTORE`, `KS_PASS` | A PKCS#12 signing key and a file holding its password. See [Signing keys](#signing-keys). |
 | `RELEASE=1`, `RELEASE_SIGNER` | A release build. See [Signing keys](#signing-keys). |
 | `VERSION_CODE`, `VERSION_NAME` | The app's version (default 1, `0.0.0-dev`). |
@@ -363,17 +363,24 @@ calibration file under `/persist/` (Wi-Fi MAC, cameras, IMU, magnetometer, displ
 it is there and its size, never its contents. It never reads `/persist/secnvm/`, `/persist/certificates/` or any block
 device.
 
+Bluetooth has no fixed list: its patch and NVM files are named after the chip's ROM version (`htbtfw<rom>.tlv`,
+`htnv<rom>.bin`) and change with the Android build. The scan lists every such file in `/vendor/bt_firmware/image/`,
+`/vendor/firmware_mnt/image/` and `/vendor/firmware/` (the first directory with a name wins) as `qca/NAME`, with its
+size and sha256.
+
 The app compares the firmware with the list the APK carries (`assets/oqvr/firmware.txt`, from `FIRMWARE`) and warns,
 naming what is affected, when a file differs or is missing. It never stops a launch. The scan runs on the button and
-in every report.
+in every report. For Bluetooth it compares digests only, with the list's `bt` lines (the digests the kernel may
+download, `firmware_list.py --plan`), and says `Bluetooth firmware: known` or `unknown (NAME sha256 ...)`. An unknown
+file is not used by Linux, and Bluetooth stays off there until that digest is added to the kernel's list.
 
 ## This headset's firmware and calibration for Linux
 
 With the option on (the default), each launch runs `assets/oqvr/bin/userfiles.sh copy` through `su`. It runs
 `collect.sh scan` and copies into the app's own `files/collect/`:
 
-- the firmware files the scan found, only from under `/vendor`, each checked against the scan's sha256 after the
-  copy;
+- the firmware files the scan found, the Bluetooth files among them, only from under `/vendor`, each checked against
+  the scan's sha256 after the copy;
 - the per-unit calibration files, at most 1 MiB each, plus at most 32 files of `/persist/calibration/online/`.
 
 The copy is built as `collect.new` and then renamed, given to the app's uid (0700/0600) and labelled like the app's
@@ -387,8 +394,11 @@ file-encryption key, f2fs, not inline, its inode and size.
 
 Linux's bring-up (stage `files`, see [docs/initramfs.md](../docs/initramfs.md)) checks the archive's sha256 against the
 handoff manifest and every member's name and type before it unpacks it into RAM. It uses a firmware file only if the
-APK's `assets/oqvr/firmware.txt` lists that file with that sha256. Such a file goes to `/lib/firmware` in Linux's RAM
-root, where the image's own copy, if it has one, is found first. The calibration goes to `/tmp/oqvr/persist`. Anything
+APK's `assets/oqvr/firmware.txt` lists that file with that sha256, or, for a Bluetooth file, lists its sha256 on a `bt`
+line (the kernel log names each Bluetooth file's sha256 and whether it is known). Such a file goes to `/lib/firmware`
+in Linux's RAM root, where the image's own copy, if it has one, is found first. The kernel's Bluetooth driver then
+checks the patch and NVM once more against its own list (btqca's `fw_sha256` parameter, from the bring-up plan) before
+it sends a byte to the chip. The calibration goes to `/tmp/oqvr/persist`. Anything
 else is left out and named in the stage line. Nothing on Linux writes storage.
 
 The copies stay in the app's storage, refreshed at each launch, until the app is uninstalled. With the option off

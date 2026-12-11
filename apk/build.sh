@@ -10,7 +10,8 @@
 #   ROOTFS     the release root image (rootfs/build-image.py) to carry as assets/qkx/rootfs.sqfs, stored, 4 KiB aligned
 #   VERSIONS   the pre-approved Android versions list (default: apk/versions.json)
 #   FIRMWARE   the firmware files Linux loads, for the app's scan and copy of the headset's own (`oqvr-firmware 1`,
-#              then `fw NAME SHA256` lines, NAME relative to the firmware directory; firmware_list.py makes one).
+#              then `fw NAME SHA256` lines, NAME relative to the firmware directory, and `bt SHA256` lines, the
+#              Bluetooth patch and NVM digests the kernel's plan allows; firmware_list.py makes one).
 #              Default apk/firmware.txt, the list for the kernel the release ships; FIRMWARE= (empty) builds without
 #              one, and the scan then only lists what it finds
 #   KEYSTORE   a PKCS#12 signing key and KS_PASS a file holding its password. The release key is its owner's and
@@ -72,7 +73,7 @@ if [ -n "${VERSIONS:-}" ]; then
 	set -- "$@" -v "$(cd "$(dirname "$VERSIONS")" && pwd)/$(basename "$VERSIONS")":/in/versions.json:ro -e VERSIONS_IN=/in/versions.json
 fi
 if [ -n "${FIRMWARE:-}" ]; then
-	python3 -I -c 'import re,sys; t=open(sys.argv[1]).read().splitlines(); assert t[0]=="oqvr-firmware 1" and all(re.fullmatch(r"fw [A-Za-z0-9_./-]+ [0-9a-f]{64}", l) for l in t[1:])' "$FIRMWARE"
+	python3 -I -c 'import re,sys; t=open(sys.argv[1]).read().splitlines(); assert t[0]=="oqvr-firmware 1" and all(re.fullmatch(r"fw [A-Za-z0-9_./-]+ [0-9a-f]{64}|bt [0-9a-f]{64}", l) for l in t[1:])' "$FIRMWARE"
 	set -- "$@" -v "$(cd "$(dirname "$FIRMWARE")" && pwd)/$(basename "$FIRMWARE")":/in/firmware.txt:ro
 fi
 if [ -n "${KEYSTORE:-}" ]; then

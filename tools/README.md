@@ -97,7 +97,8 @@ LABEL kernel/<dir>/<name>.ko sha256:<64 hex> [param=value ...] [loaded:MODULE ..
   same `.ko` with different parameters.
 - `sha256:` is required. The headset checks it again right before the insmod.
 - `param=value`: module parameters, passed on the insmod line. Loadable modules don't see kernel command-line
-  parameters.
+  parameters. A value is at most 64 characters of `[A-Za-z0-9_.,:+-]`, except btqca's `fw_sha256`: 1 to 15
+  comma-separated sha256 digests, the Bluetooth patch and configuration files the driver may download.
 - `loaded:MODULE`: MODULE must be in `/proc/modules`. `bound:DEVICE`: `/sys/bus/platform/devices/DEVICE/driver` must
   exist. Dependencies are their own labels, loaded in order.
 

@@ -205,6 +205,39 @@ public final class ReportTest {
         expect(Collect.of(out, none).warnings.size() == 2, "empty list: no differs warning");
     }
 
+    // The Bluetooth files by digest only (the name carries the chip's ROM version): known when one file of each kind is
+    // on the list's `bt` lines, otherwise unknown naming each unlisted or missing file of the kinds not covered.
+    private static void bluetooth() {
+        String patch = repeat("c", 64);
+        String nvm = repeat("d", 64);
+        String other = repeat("e", 64);
+        String scan = "OQVR_COLLECT bt qca/htbtfw20.tlv 100 " + patch + " /vendor/bt_firmware/image/htbtfw20.tlv\n"
+                + "OQVR_COLLECT bt qca/htnv20.bin 50 " + nvm + " /vendor/bt_firmware/image/htnv20.bin\n"
+                + "OQVR_COLLECT_END 0\n";
+        String list = "oqvr-firmware 1\nfw qcom/a650_sqe.fw " + repeat("a", 64) + "\nbt " + patch + "\nbt " + nvm
+                + "\n";
+        Collect c = Collect.of(scan, Collect.known(list), Collect.btKnown(list));
+        eq(c.lines.get(1), "Bluetooth firmware: known", "both listed");
+        expect(c.warnings.isEmpty(), "known: no warning " + c.warnings);
+        expect(!Collect.known(list).containsKey(patch), "bt lines are not file names");
+        String half = "oqvr-firmware 1\nbt " + patch + "\nbt " + other + "\n";
+        c = Collect.of(scan, Collect.known(half), Collect.btKnown(half));
+        eq(c.lines.get(1), "Bluetooth firmware: unknown (qca/htnv20.bin sha256 " + nvm + ")", "NVM not listed");
+        expect(c.warnings.size() == 1 && c.warnings.get(0).contains("Bluetooth stays off"), "unknown warns");
+        c = Collect.of(scan.replace("htbtfw20", "htbtfw21") + "OQVR_COLLECT bt qca/htbtfw20.tlv 1 " + other + " /x\n",
+                Collect.known(list), Collect.btKnown(list));
+        eq(c.lines.get(1), "Bluetooth firmware: known", "an extra unlisted patch beside a listed one");
+        String miss = "OQVR_COLLECT bt-missing qca/htbtfw??.tlv\nOQVR_COLLECT bt qca/htnv20.bin 50 " + nvm + " /v\n"
+                + "OQVR_COLLECT_END 0\n";
+        c = Collect.of(miss, Collect.known(list), Collect.btKnown(list));
+        eq(c.lines.get(1), "Bluetooth firmware: unknown (qca/htbtfw??.tlv not found)", "patch missing");
+        c = Collect.of(scan, null, null);
+        expect(c.lines.get(1).startsWith("Bluetooth firmware: unknown (qca/htbtfw20.tlv sha256 " + patch), "no list");
+        c = Collect.of("OQVR_COLLECT fw qcom/a650_sqe.fw 1 " + patch + " /v\nOQVR_COLLECT_END 0\n", Collect.known(list),
+                Collect.btKnown(list));
+        expect(c.lines.size() == 2 && !c.lines.get(0).startsWith("Bluetooth"), "no Bluetooth lines: no summary");
+    }
+
     // Report files are ordered by the app's counter, never by the time in the name: the headset's clock starts again
     // at every boot (a report from an earlier boot can carry a later time).
     private static void order() {
@@ -331,6 +364,7 @@ public final class ReportTest {
         more();
         sections();
         collect();
+        bluetooth();
         System.out.println(failures == 0 ? "ReportTest: PASS" : "ReportTest: " + failures + " FAILED");
         System.exit(failures == 0 ? 0 : 1);
     }

@@ -1,0 +1,118 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# oqvr-bt: the Bluetooth userspace of the root image, on a controller the kernel has already set up.
+#
+#   oqvr-bt up [ADDR]   the unit address (if given), then the system D-Bus, bluetoothd, PipeWire and WirePlumber
+#   oqvr-bt down        stops them and powers the controller off (the HCI driver stays loaded)
+#   oqvr-bt status      one line: the controller, its address, which daemons run
+#
+# The kernel's HCI UART driver powers the Bluetooth core up and downloads its RAM patch and configuration when it
+# loads; this program only runs once hci0 exists and its setup has finished. It never loads a module, never names a
+# firmware file and never sends a vendor command itself: the unit address goes through the kernel's management
+# interface (btmgmt public-addr), whose driver sends the one address command the HCI filter passes.
+#
+# ADDR is the headset's own public address (XX:XX:XX:XX:XX:XX). It is set only while the controller is powered off,
+# and it is volatile: the controller forgets it at every power-down. Without ADDR, a controller that reports the
+# public address as a missing option (its configuration file holds no address) stays unconfigured: up fails.
+#
+# PipeWire here handles Bluetooth audio only: the image has no ALSA, V4L2 or libcamera plugin for it, and
+# WirePlumber's audio and video monitors are off (/etc/wireplumber/wireplumber.conf.d/50-oqvr-bluetooth.conf), so
+# the headset's sound card stays the client's and the cameras are never opened. Its sockets and state are in RAM
+# (/run/oqvr-pw); bluetoothd's pairings are in /run/bluetooth (/var/lib/bluetooth points there): both are gone at the
+# next boot.
+#
+# Output: OQVR_BT_UP addr=ADDR powered=yes pipewire=PID | OQVR_BT_FAIL WHY | OQVR_BT_DOWN | OQVR_BT_STATUS ...
+set -u
+HCI=hci0
+POWER_WAIT=10
+PW_RUN=/run/oqvr-pw
+LOG=/tmp/oqvr/log
+BTD=/usr/lib/bluetooth/bluetoothd
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+fail() { echo "OQVR_BT_FAIL $*"; exit 1; }
+
+addr_ok() {
+	echo "$1" | grep -Eqx '([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}' || return 1
+	case $1 in 00:00:00:00:00:00|[Ff][Ff]:[Ff][Ff]:[Ff][Ff]:[Ff][Ff]:[Ff][Ff]:[Ff][Ff]) return 1 ;; esac
+}
+
+# The controller's address and power state from bluetoothd (empty without it): CTL_ADDR, CTL_POWERED.
+ctl_show() {
+	o=$(timeout 5 bluetoothctl show 2>/dev/null)
+	CTL_ADDR=$(echo "$o" | sed -n 's/^Controller \([0-9A-F:]\{17\}\).*/\1/p' | head -n 1)
+	CTL_POWERED=$(echo "$o" | sed -n 's/^[[:space:]]*Powered: //p' | head -n 1)
+}
+
+running() { pidof "$1" > /dev/null 2>&1; }
+
+up() {
+	addr=${1:-}
+	[ -z "$addr" ] || addr_ok "$addr" || fail "not a unit address: $(printf '%s' "$addr" | cut -c 1-20)"
+	[ -e "/sys/class/bluetooth/$HCI" ] || fail "no $HCI"
+	running bluetoothd && fail "bluetoothd already runs"
+	mkdir -p "$LOG"
+	if [ -n "$addr" ]; then
+		# writes: the controller's public address (volatile; btmgmt -> the driver's one address command)
+		timeout 10 btmgmt -i "$HCI" power off > /dev/null 2>&1
+		o=$(timeout 10 btmgmt -i "$HCI" public-addr "$addr" 2>&1) ||
+			fail "public-addr: $(echo "$o" | tail -n 1 | cut -c 1-80)"
+	elif timeout 10 btmgmt -i "$HCI" config 2>/dev/null | grep -qi 'missing options:.*public-address'; then
+		fail "the controller has no address and none was given"
+	fi
+	# bluetoothd keeps its pairings in /var/lib/bluetooth, a link to this RAM directory
+	mkdir -p -m 0700 /run/bluetooth /run/dbus
+	if ! running dbus-daemon; then
+		dbus-daemon --system --fork > /dev/null 2>&1 || fail "the system D-Bus did not start"
+	fi
+	# writes: bluetoothd powers the controller on (AutoEnable) and drives it through the management interface
+	setsid "$BTD" -n > "$LOG/bluetoothd.log" 2>&1 < /dev/null &
+	i=0
+	CTL_POWERED=
+	while [ $i -lt $POWER_WAIT ]; do
+		sleep 1
+		i=$((i + 1))
+		running bluetoothd || fail "bluetoothd ended: $(tail -n 1 "$LOG/bluetoothd.log" | cut -c 1-80)"
+		ctl_show
+		[ "$CTL_POWERED" = yes ] && break
+	done
+	[ "$CTL_POWERED" = yes ] || fail "the controller is not powered after ${POWER_WAIT}s"
+	[ -z "$addr" ] || [ "$(echo "$addr" | tr a-f A-F)" = "$CTL_ADDR" ] || fail "the controller reports $CTL_ADDR, not $addr"
+	mkdir -p -m 0700 "$PW_RUN"
+	export XDG_RUNTIME_DIR=$PW_RUN XDG_STATE_HOME=$PW_RUN/state DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
+	setsid pipewire > "$LOG/pipewire.log" 2>&1 < /dev/null &
+	setsid wireplumber > "$LOG/wireplumber.log" 2>&1 < /dev/null &
+	sleep 1
+	running pipewire || fail "pipewire ended: $(tail -n 1 "$LOG/pipewire.log" | cut -c 1-80)"
+	running wireplumber || fail "wireplumber ended: $(tail -n 1 "$LOG/wireplumber.log" | cut -c 1-80)"
+	echo "OQVR_BT_UP addr=$CTL_ADDR powered=yes pipewire=$(pidof pipewire)"
+}
+
+down() {
+	for p in wireplumber pipewire; do
+		killall "$p" > /dev/null 2>&1
+	done
+	if running bluetoothd; then
+		# writes: the controller powered off before bluetoothd ends
+		timeout 5 bluetoothctl power off > /dev/null 2>&1
+		killall bluetoothd > /dev/null 2>&1
+	fi
+	[ -e "/sys/class/bluetooth/$HCI" ] && timeout 10 btmgmt -i "$HCI" power off > /dev/null 2>&1
+	killall dbus-daemon > /dev/null 2>&1
+	echo OQVR_BT_DOWN
+}
+
+status() {
+	ctl_show
+	d=
+	for p in dbus-daemon bluetoothd pipewire wireplumber; do running "$p" && d="$d,$p"; done
+	echo "OQVR_BT_STATUS hci=$([ -e "/sys/class/bluetooth/$HCI" ] && echo $HCI || echo none) addr=${CTL_ADDR:-?}" \
+		"powered=${CTL_POWERED:-?} running=${d#,}"
+}
+
+case ${1:-} in
+up) up "${2:-}" ;;
+down) down ;;
+status) status ;;
+*) echo "usage: oqvr-bt up [ADDR] | down | status" >&2; exit 2 ;;
+esac

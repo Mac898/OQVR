@@ -9,8 +9,12 @@
 # (the app compares them with the files the APK's image was built with and warns on a difference or a missing file;
 # never a stop). For each per-unit calibration file: present or missing and its size only (never its contents or a
 # hash of them). Never read: /persist/secnvm/, /persist/certificates/, any block device.
+# The Bluetooth patch and NVM files (BT_FILES in BT_DIRS) have no fixed list: their names carry the chip's ROM
+# version and their contents follow the Android build, so every such file is listed with its size and sha256 (the
+# kernel downloads one only if its sha256 is on the kernel's own reviewed list).
 #
-# Output: `OQVR_COLLECT fw NAME SIZE SHA256 PATH`, `OQVR_COLLECT fw-missing NAME`, `OQVR_COLLECT unit NAME SIZE`,
+# Output: `OQVR_COLLECT fw NAME SIZE SHA256 PATH`, `OQVR_COLLECT fw-missing NAME`, `OQVR_COLLECT bt NAME SIZE SHA256
+# PATH`, `OQVR_COLLECT bt-missing PATTERN` (no file of that kind, e.g. qca/htnv??.bin), `OQVR_COLLECT unit NAME SIZE`,
 # `OQVR_COLLECT unit-missing NAME`, `OQVR_COLLECT online COUNT`; last `OQVR_COLLECT_END RC`.
 #
 # Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) every device path is under it.
@@ -45,6 +49,11 @@ $H/venus.b$i $M/venus.b$i"; done
 for i in 00 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18; do FIRMWARE="$FIRMWARE
 $H/adsp.b$i $M/adsp.b$i"; done
 
+# The Bluetooth firmware: where Android keeps it (first directory with a name wins) and the names the kernel asks for
+# (qca/htbtfw<rom>.tlv, qca/htnv<rom>.bin, <rom> two lower-case hex digits read from the chip).
+BT_DIRS="/vendor/bt_firmware/image /vendor/firmware_mnt/image /vendor/firmware"
+BT_FILES="htbtfw.tlv htnv.bin"
+
 # The per-unit calibration (presence and size only).
 P=/persist
 UNIT="
@@ -78,6 +87,22 @@ echo "$FIRMWARE" | while read -r name paths; do
 		fi
 	done
 	[ -n "$hit" ] || echo "OQVR_COLLECT fw-missing $name"
+done
+for kind in $BT_FILES; do
+	pat=${kind%.*}[0-9a-f][0-9a-f].${kind#*.}
+	seen=
+	for d in $BT_DIRS; do
+		for p in "$R$d"/*; do
+			[ -f "$p" ] || continue
+			n=$(echo "${p##*/}" | tr A-Z a-z)
+			case $n in $pat) ;; *) continue ;; esac
+			case " $seen " in *" $n "*) continue ;; esac
+			seen="$seen $n"
+			set -- $(stat -c %s "$p" 2>/dev/null) $(sha256sum "$p" 2>/dev/null)
+			echo "OQVR_COLLECT bt qca/$n ${1:-?} ${2:-?} ${p#$R}"
+		done
+	done
+	[ -n "$seen" ] || echo "OQVR_COLLECT bt-missing qca/${kind%.*}??.${kind#*.}"
 done
 echo "$UNIT" | while read -r p; do
 	[ -n "$p" ] || continue
