@@ -1959,6 +1959,57 @@ mon_eval() {
 mon_sample() {
 	MON_SAMPLE="mon t=$UP bat=${MB_CAP:-?}% T=${MB_TEMP:-?} I=${MB_CUR:-?} st=${MB_ST:-?} zmax=${MZ_HOT:-?}:${MZ_HOTV:-?} fan=${MF_RPM:-?}/${MF_PWM:-?}${MZ_FAN:+ fanz=$MZ_FAN} chg=${MC_STATE:-?} client=$MCL k=$MK_OOPS/$MK_TRIP/$MK_LCDBF/$MK_GENI/$MK_LCDBR z=$MS_ZSTATE${MON_HELD:+ held=1}"
 }
+
+# MON_STATE = one line for the in-headset menus (MON_STATE_FILE): what the rules decided this pass, for the user to
+# see. It is an output only: it decides nothing and changes no rule. The words:
+#   level=none|warn|stop|held|return t=UPTIME bat=CAPACITY T=BATTERY_0.1C zmax=ZONE:MILLI_C why=KEY reason=TEXT
+# return  the return to Android follows now (MON_RET)
+# held    host mode: a return held, the host returns (MON_HELD)
+# stop    the client is stopped (or being stopped) by a rule: the battery at its stop level, or a zone at its
+#         hard level until the zones are back under their stop levels
+# warn    a level that only warns or counts towards a stop or return: the battery at its warn level or above its
+#         return level for fewer reads than needed, the capacity under its warn or return level, the gauge or every
+#         zone unreadable, a zone at its stop level or a first read at its hard level, the fan stopped at full pwm
+# none    nothing of the above
+# why: return, held, batstop, zone, battemp, batlow, cap, gauge, zones, zhard, zstop, fan, none (the first that
+# holds, in that order); reason: the rule's text (may contain blanks; always last).
+mon_state() {
+	ms_l=none
+	ms_w=none
+	ms_r=
+	if [ -n "$MON_RET" ]; then
+		ms_l=return ms_w=return ms_r=$MON_RET
+	elif [ -n "$MON_HELD" ]; then
+		ms_l=held ms_w=held ms_r=$MON_HELD
+	elif [ -n "$MB_TEMP" ] && [ "$MB_TEMP" -ge "$BAT_STOP_TEMP" ]; then
+		ms_l=stop ms_w=batstop ms_r="battery temp $MB_TEMP >= $BAT_STOP_TEMP (0.1 C)"
+	elif [ "$MS_ZSTATE" != idle ]; then
+		ms_l=stop ms_w=zone ms_r="zone at its hard level (${MZ_HARD:-under it now; hottest ${MZ_HOT:-?}:${MZ_HOTV:-?}}): the client stays stopped"
+	elif [ "$MS_BHOT" -gt 0 ]; then
+		ms_l=warn ms_w=battemp ms_r="battery temp $MB_TEMP > $BAT_RET_TEMP (0.1 C) (read $MS_BHOT of $BAT_READS)"
+	elif [ "$MS_BLOW" -gt 0 ]; then
+		ms_l=warn ms_w=batlow ms_r="battery capacity $MB_CAP % < $BAT_RET_CAP % (read $MS_BLOW of $BAT_READS)"
+	else
+		case " $MS_NOTE " in
+		*" batwarn "*) ms_l=warn ms_w=battemp ms_r="battery temp ${MB_TEMP:-?} >= $BAT_WARN_TEMP (0.1 C)" ;;
+		*" cap30 "*) ms_l=warn ms_w=cap ms_r="battery capacity ${MB_CAP:-?} % < $BAT_WARN_CAP %" ;;
+		*" gauge "*) ms_l=warn ms_w=gauge ms_r="battery unreadable for $((UP - MB_LAST))s (return at ${GAUGE_BLIND}s)" ;;
+		*" zones "*) ms_l=warn ms_w=zones ms_r="no thermal zone readable for $((UP - MZ_LAST))s (return at ${ZONE_BLIND}s)" ;;
+		*)
+			if [ -n "$MZ_HARD" ]; then
+				ms_l=warn ms_w=zhard ms_r="zone at its hard level (read $MS_ZHARD of $ZONE_READS): $MZ_HARD"
+			elif [ -n "$MZ_STOP" ]; then
+				ms_l=warn ms_w=zstop ms_r="zone at its stop level: $MZ_STOP"
+			else
+				case " $MS_NOTE " in
+				*" fan "*) ms_l=warn ms_w=fan ms_r="the fan reads 0 rpm at full pwm" ;;
+				esac
+			fi
+			;;
+		esac
+	fi
+	MON_STATE="level=$ms_l t=$UP bat=${MB_CAP:-?} T=${MB_TEMP:-?} zmax=${MZ_HOT:-?}:${MZ_HOTV:-?} why=$ms_w reason=${ms_r:-none}"
+}
 # END monitor
 
 # The monitor's actions (outside the tested block).
@@ -1998,7 +2049,9 @@ monitor() {
 	mon_n=0
 	mon_bytes=0
 	mon_held=
-	log "monitor: every ${MON_PERIOD}s; samples in $LOGDIR/monitor, every ${MON_PMSG_EVERY}th to pmsg"
+	MON_STATE_FILE=$R/tmp/oqvr/monitor/state
+	mkdir -p "$R/tmp/oqvr/monitor" 2>/dev/null
+	log "monitor: every ${MON_PERIOD}s; samples in $LOGDIR/monitor, every ${MON_PMSG_EVERY}th to pmsg; the menus' state line in $MON_STATE_FILE"
 	[ "$MON_HOLD" = 1 ] && log "monitor: host mode: the Oops and hard-zone rules stop the client and hold (the host returns) while its heartbeat is at most ${MON_HB_FRESH}s old; every other rule as on its own"
 	echo "$UP" 2>/dev/null > "$R/tmp/oqvr/boot-mon-alive"
 	while :; do
@@ -2007,6 +2060,9 @@ monitor() {
 		mon_eval
 		mon_sample
 		echo "$MON_SAMPLE" 2>/dev/null >> "$LOGDIR/monitor"
+		# The menus' state line: written whole, then renamed, so a reader never sees half a line.
+		mon_state
+		echo "$MON_STATE" 2>/dev/null > "$MON_STATE_FILE.new" && mv -f "$MON_STATE_FILE.new" "$MON_STATE_FILE" 2>/dev/null
 		mon_bytes=$((mon_bytes + ${#MON_SAMPLE} + 1))
 		if [ "$mon_bytes" -gt "$MONLOG_MAX" ]; then
 			mv -f "$LOGDIR/monitor" "$LOGDIR/monitor.1" 2>/dev/null

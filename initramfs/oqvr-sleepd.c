@@ -18,6 +18,8 @@
  *   any other press length                         -> logged, nothing done: a long press belongs to the
  *                                                     PMIC's own reset, never to this program
  *   volume keys, key repeat                        -> logged or ignored, nothing done
+ *   the file --state-dir/request holding "sleep"  -> as a short press while awake (the menus' Sleep, written by
+ *                                                     oqvr-menud); ignored otherwise; the file is removed either way
  *
  * The daemon itself never writes to a device: it opens the input device read-only, writes only its own
  * state file under --state-dir, the cue file and (if enabled) the return request file, and runs the hook. Everything
@@ -361,6 +363,54 @@ static void cue_tick(struct daemon *d)
 	}
 }
 
+static void do_sleep(struct daemon *d)
+{
+	if (d->c.observe) {
+		start_hook(d, "sleep");
+		set_state(d, ST_ASLEEP, "observe sleep");
+	} else if (start_hook(d, "sleep") == 0) {
+		set_state(d, ST_SLEEPING, "sleep started");
+	} else {
+		set_state(d, ST_AWAKE, "sleep hook did not start");
+	}
+}
+
+/* The sleep request of the menus (state_dir/request holding "sleep"): taken as a short press while awake, never a
+ * wake (the menus are not shown while asleep). The file is removed whatever it held. */
+static void check_request(struct daemon *d)
+{
+	char p[512], w[16] = "";
+	FILE *f;
+
+	snprintf(p, sizeof(p), "%s/request", d->c.state_dir);
+	f = fopen(p, "re");
+	if (!f)
+		return;
+	if (!fgets(w, sizeof(w), f))
+		w[0] = 0;
+	fclose(f);
+	unlink(p);
+	w[strcspn(w, "\n")] = 0;
+	if (strcmp(w, "sleep")) {
+		say("request '%.15s': not a request this daemon takes; removed", w);
+		return;
+	}
+	if (d->hook_pid || d->pending_restore || d->pending_resume) {
+		say("sleep request: a hook is running (%s): ignored", d->hook_arg ? d->hook_arg : "wake");
+		return;
+	}
+	if (d->st == ST_ASLEEP && d->marked && !marked_asleep(d)) {
+		say("the hook's mark is gone (resumed by its guard): awake");
+		set_state(d, ST_AWAKE, "resumed by the guard");
+	}
+	if (d->st != ST_AWAKE || d->wake_failed) {
+		say("sleep request: not awake (%s): ignored", state_name[d->st]);
+		return;
+	}
+	say("sleep request (menu): sleep");
+	do_sleep(d);
+}
+
 static void on_release(struct daemon *d, int64_t t_us)
 {
 	long dur_ms;
@@ -408,14 +458,7 @@ static void on_release(struct daemon *d, int64_t t_us)
 	}
 	if (d->st == ST_AWAKE && !d->wake_failed) {
 		say("press %ld ms: short press: sleep", dur_ms);
-		if (d->c.observe) {
-			start_hook(d, "sleep");
-			set_state(d, ST_ASLEEP, "observe sleep");
-		} else if (start_hook(d, "sleep") == 0) {
-			set_state(d, ST_SLEEPING, "sleep started");
-		} else {
-			set_state(d, ST_AWAKE, "sleep hook did not start");
-		}
+		do_sleep(d);
 	} else {
 		say("press %ld ms: short press: wake", dur_ms);
 		if (d->c.observe) {
@@ -707,6 +750,7 @@ int main(int argc, char **argv)
 		}
 		reap(&d);
 		cue_tick(&d);
+		check_request(&d);
 		if (fd < 0) {
 			if (mono_s() >= next_open) {
 				fd = open_dev(&d);

@@ -18,11 +18,13 @@ init of quest-kexec (<https://github.com/Mac898/quest-kexec>, GPL-2.0, a fork of
 | `bringup.plan` | the release's bring-up plan: modules in load order with sha256 pins, parameters and preconditions. Generated; do not edit |
 | `plan_repin.py` | rewrites `bringup.plan` for your own kernel build: same modules, order and checks, new release and sha256s |
 | `oqvr-sleep`, `oqvr-sleepkey`, `oqvr-sleepd.c` | the power key's soft sleep: hook, supervisor, daemon |
+| `oqvr-menud.c` | the in-headset menus' backend: a root daemon on a Unix socket with a fixed verb list (its header) |
 | `oqvr-ctrlcal` | reads the Touch controllers' calibration into RAM for their 6DoF tracker |
 | `klog-patterns` | the kernel-log line classes the init counts and the host tools judge by |
 | `busybox-applets.txt`, `busybox.config.fragment` | the expected applet list (401 applets); the BusyBox config on top of `defconfig` |
 | `build-static-tools.sh`, `build-static-tools-in-container.sh` | static BusyBox and kexec |
 | `build-oqvr-sleepd.sh` | static `oqvr-sleepd` |
+| `build-oqvr-menud.sh` | static `oqvr-menud` |
 | `build.py` | packs the archive |
 
 ## Requirements
@@ -36,6 +38,7 @@ rootless in an emulated arm64 container.
 ```
 initramfs/build-static-tools.sh     # static BusyBox + kexec -> initramfs/out/static/
 initramfs/build-oqvr-sleepd.sh      # static oqvr-sleepd    -> initramfs/out/static/
+initramfs/build-oqvr-menud.sh       # static oqvr-menud     -> initramfs/out/static/
 python3 -I initramfs/build.py       # -> initramfs/out/initramfs.cpio.gz (+ .sha256)
 ```
 
@@ -58,7 +61,7 @@ those packages, which would change the output.
 ### `build.py`
 
 Packs the archive as a gzip newc cpio. Same inputs give the same bytes (fixed inode numbers, uid/gid 0, mtime 0). It
-checks that BusyBox, kexec and `oqvr-sleepd` are static ARM64 ELF files and refuses an archive over 2 MiB, the loader's
+checks that BusyBox, kexec, `oqvr-sleepd` and `oqvr-menud` are static ARM64 ELF files and refuses an archive over 2 MiB, the loader's
 staging limit. The sha256 of every input is printed.
 
 | Option | Default |
@@ -66,8 +69,9 @@ staging limit. The sha256 of every input is printed.
 | `--busybox PATH` | `initramfs/out/static/busybox` |
 | `--kexec PATH` | `initramfs/out/static/kexec` |
 | `--sleepd PATH` | none: no `/bin/oqvr-sleepd`, and `oqvr-sleepkey` says so |
+| `--menud PATH` | none: no `/bin/oqvr-menud`, and the bring-up's `menud` stage is skipped |
 | `--firmware-dir DIR` | none: no firmware |
-| `--busybox-sha256 HEX`, `--kexec-sha256 HEX`, `--sleepd-sha256 HEX` | no pin |
+| `--busybox-sha256 HEX`, `--kexec-sha256 HEX`, `--sleepd-sha256 HEX`, `--menud-sha256 HEX` | no pin |
 | `--firmware-sha256 FILE=HEX` (repeatable; FILE is `a650_sqe.fw`, `a650_gmu.bin` or `a650_zap.elf`) | no pin; a pinned file must exist |
 | `--bringup-plan PLAN` | none: no plan, so the init never starts the bring-up |
 | `--boot-modules DIR\|TARBALL` | with a plan: the `.ko` files of its `display` and `ufs` groups, from a directory or the modules tarball; each must match its pin |
@@ -79,6 +83,11 @@ The release initramfs is built with `--bringup-plan bringup.plan --boot-modules 
 your own kernel, `plan_repin.py bringup.plan modules.tar.gz OUT [--pin NAME=VALUE ...]` writes a plan with your
 release string and module sha256s ([docs/building.md](../docs/building.md)).
 
+The menus' backend is off by default. To run it, build with `--menud PATH` and give the plan the line `start menud`
+(`plan_repin.py ... --start menud`): the bring-up then starts `oqvr-menud` in the background, always without
+`--wifi` and `--bt`, and restarts it when it ends. Its socket is `/tmp/oqvr/menu/sock` (root only); programs in the root image
+see the same path, since the image's `/tmp` is the initramfs's `/tmp`.
+
 ## What the archive holds
 
 - `/init`, and `/bin/busybox` with one symlink per applet in `busybox-applets.txt`, except the applets that could
@@ -87,7 +96,8 @@ release string and module sha256s ([docs/building.md](../docs/building.md)).
   `rtcwake`, `i2cset`, `i2ctransfer` and `modprobe` (`STRIPPED` in `build.py`). Without `modprobe` no module loads
   by itself. `insmod` and `rmmod` stay for `tools/dev mod-load`. The omission is a speed bump: `/bin/busybox
   <applet>` still works, so the denylist in `tools/dev` is the real guard.
-- `/bin/oqvr-*`: the shell programs above and, with `--sleepd`, `/bin/oqvr-sleepd`.
+- `/bin/oqvr-*`: the shell programs above and, with `--sleepd` and `--menud`, `/bin/oqvr-sleepd` and
+  `/bin/oqvr-menud`.
 - `/sbin/kexec`, for Linux-to-Linux reloads ([docs/booting.md](../docs/booting.md)).
 - `/etc/klog-patterns`.
 - With a plan: `/etc/oqvr/bringup.plan`, the display and UFS modules it loads first in `/lib/oqvr-boot/`, and the

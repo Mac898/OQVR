@@ -20,7 +20,9 @@ The init never runs reboot: the return to Android goes through /proc/oqvr_boot_w
 
 Also in the archive: /bin/oqvr-client, /bin/oqvr-report, /bin/oqvr-status, /bin/oqvr-bringup, /bin/oqvr-sleep,
 /bin/oqvr-sleepkey and /bin/oqvr-ctrlcal (SCRIPTS: shell programs from this directory), with --sleepd PATH the power key's sleep daemon
-/bin/oqvr-sleepd (static ARM64, from build-oqvr-sleepd.sh; without it the archive has no daemon and oqvr-sleepkey says so), /etc/klog-patterns (the kernel-log line classes the init counts and the host tools
+/bin/oqvr-sleepd (static ARM64, from build-oqvr-sleepd.sh; without it the archive has no daemon and oqvr-sleepkey says so), with
+--menud PATH the in-headset menus' backend /bin/oqvr-menud (static ARM64, from build-oqvr-menud.sh; oqvr-bringup starts
+it only when the plan has `start menud`), /etc/klog-patterns (the kernel-log line classes the init counts and the host tools
 judge by: klog-patterns in this directory), /sbin/kexec (run only by `tools/dev kexec-self`), insmod/rmmod links (modprobe stays
 stripped, so nothing autoloads), and, with --firmware-dir, Adreno 650 firmware at the /lib/firmware paths
 the kernel requests: a650_sqe.fw and a650_gmu.bin (linux-firmware or your own device) and a650_zap.elf
@@ -62,7 +64,7 @@ APPLETS = HERE / "busybox-applets.txt"
 # Shell programs next to init.sh, installed as /bin/<name> (0755): the client supervisor, the status and the
 # report for a shell (docs/initramfs.md).
 SCRIPTS = ("oqvr-client", "oqvr-report", "oqvr-status", "oqvr-bringup", "oqvr-sleep", "oqvr-sleepkey", "oqvr-ctrlcal")
-BINARIES = ("oqvr-sleepd",)   # static programs from --sleepd (bin/<name>)
+BINARIES = ("oqvr-sleepd", "oqvr-menud")   # static programs from --sleepd and --menud (bin/<name>)
 KLOG_PATTERNS = HERE / "klog-patterns"   # /etc/klog-patterns: one set for the init and the host tools
 # The bring-up's boot set: the plan groups whose modules come from the initramfs (the rest from the root image).
 BOOT_GROUPS = ("display", "ufs")
@@ -259,6 +261,9 @@ def main():
     ap.add_argument("--sleepd", type=Path, default=None,
                     help="static aarch64 oqvr-sleepd (build-oqvr-sleepd.sh) as /bin/oqvr-sleepd (default: none)")
     ap.add_argument("--sleepd-sha256", help="refuse unless the oqvr-sleepd has this sha256")
+    ap.add_argument("--menud", type=Path, default=None,
+                    help="static aarch64 oqvr-menud (build-oqvr-menud.sh) as /bin/oqvr-menud (default: none)")
+    ap.add_argument("--menud-sha256", help="refuse unless the oqvr-menud has this sha256")
     ap.add_argument("--init", type=Path, default=HERE / "init.sh")
     ap.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     a = ap.parse_args()
@@ -286,6 +291,11 @@ def main():
         entries += [("bin/oqvr-sleepd", stat.S_IFREG | 0o755, sleepd, 0, 0)]
     elif a.sleepd_sha256:
         raise SystemExit("--sleepd-sha256 needs --sleepd")
+    if a.menud is not None:
+        menud = check_static_arm64(a.menud, read_input(a.menud, a.menud_sha256, "oqvr-menud"))
+        entries += [("bin/oqvr-menud", stat.S_IFREG | 0o755, menud, 0, 0)]
+    elif a.menud_sha256:
+        raise SystemExit("--menud-sha256 needs --menud")
     if a.firmware_dir is not None:
         entries += firmware_entries(a.firmware_dir, firmware_pins(a.firmware_sha256))
     elif a.firmware_sha256:

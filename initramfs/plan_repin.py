@@ -2,13 +2,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """plan_repin.py: the bring-up plan for your own kernel build: same modules, order, parameters and checks, new pins.
 
-    initramfs/plan_repin.py bringup.plan modules.tar.gz OUT [--pin NAME=VALUE ...]
+    initramfs/plan_repin.py bringup.plan modules.tar.gz OUT [--pin NAME=VALUE ...] [--start menud]
 
 A kernel built from the series gets its own release string (the git hash of the applied series), so its modules
 differ from the release's by their vermagic, and so does every sha256 in bringup.plan. This writes the plan with the
 `release` line and each `mod` line's `sha256:` taken from the modules tarball (kernel/build.sh's tree packed as
 `lib/modules/<release>/...`). Nothing else changes; a module the plan names but the tarball lacks is an error.
 --pin replaces a `pin NAME` line's value (for example oqvr-ssh-sums or oqvr-ctrllink, when your bundles differ).
+--start menud adds the line `start menud` after the pins (once): oqvr-bringup then starts the menus' backend
+(an initramfs built with build.py --menud).
 The kernel command line names the release too (apk/cmdline.txt, firmware_class.path): change it to match.
 """
 import argparse
@@ -24,6 +26,7 @@ def main():
     ap.add_argument("modules")
     ap.add_argument("out")
     ap.add_argument("--pin", action="append", default=[], metavar="NAME=VALUE")
+    ap.add_argument("--start", action="append", default=[], choices=["menud"])
     a = ap.parse_args()
     pins = dict(p.split("=", 1) for p in a.pin)
 
@@ -50,7 +53,12 @@ def main():
             if w[3] not in kos:
                 sys.exit(f"plan_repin: {a.modules} has no {w[3]}")
             line = " ".join(f"sha256:{kos[w[3]]}" if x.startswith("sha256:") else x for x in w)
+        if w[:2] == ["start", "menud"] and "menud" in a.start:
+            continue                                # added once below
         out.append(line)
+    if "menud" in a.start:
+        last_pin = max((i for i, l in enumerate(out) if l.startswith(("release ", "pin "))), default=len(out) - 1)
+        out.insert(last_pin + 1, "start menud")
     missing = sorted(set(pins) - seen)
     if missing:
         sys.exit(f"plan_repin: the plan has no pin {missing}")
