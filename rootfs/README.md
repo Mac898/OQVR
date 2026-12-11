@@ -66,7 +66,21 @@ mount of a boot always follows a fresh `mke2fs` or a passing `e2fsck`. mkfs: `mk
 oqvr-vol`. Mount options: `noatime,nodev,nosuid,nodiscard,barrier=1,data=ordered,errors=remount-ro`. Nothing ever
 discards. `open`, `repair` and `format` run in the image's root (they need `/usr/libexec/oqvr-rwvol`), for example
 `chroot /stage2 /usr/local/sbin/oqvr-rwvol open /mnt`. `close` is static, so the init runs it from outside the image
-on every warm return to Android ([initramfs/](../initramfs/README.md)).
+before every return to Android, for at most 10 s ([initramfs/](../initramfs/README.md)).
+
+The e2fsprogs commands it runs, always with `/dev/mapper/qkx-vol` as the device and nothing else:
+
+```
+open, all-zero volume:     /usr/libexec/oqvr-rwvol/mke2fs -q -t ext4 -E nodiscard -L oqvr-vol /dev/mapper/qkx-vol
+open, ext2/3/4 volume:     /usr/libexec/oqvr-rwvol/e2fsck -p /dev/mapper/qkx-vol      (exit 0-3 passes)
+repair:                    /usr/libexec/oqvr-rwvol/e2fsck -f -y /dev/mapper/qkx-vol   (exit 0-3 passes)
+format erase:              /usr/libexec/oqvr-rwvol/mke2fs -q -F -t ext4 -E nodiscard -L oqvr-vol /dev/mapper/qkx-vol
+```
+
+`rwvol/test.sh [WORKDIR]` tests the order of operations and every refusal on the host, without root or a block
+device: `test-fake.c` (LD_PRELOAD) stands in for sysfs, the handoff's status, the mount table, the mapper nodes and
+the device-mapper control, and the volume is a 64 MiB loop file that the host's `mke2fs` and `e2fsck` really format,
+check and repair.
 
 ## Bluetooth (`oqvr-bt`)
 

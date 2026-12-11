@@ -439,7 +439,8 @@ public class MainActivity extends Activity {
     }
 
     // The read-write volume: one fixed-size file in Android's storage that Linux uses as its writable disk (create
-    // with a size, check, delete), its last result, the battery level and whether the launch gives it to Linux.
+    // with a size, check, delete; Check without a volume probes its place), its last result, the battery level and
+    // whether the launch gives it to Linux.
     private View volumeSection(SharedPreferences prefs) {
         LinearLayout c = column();
         c.addView(heading("Read-write volume"));
@@ -469,7 +470,10 @@ public class MainActivity extends Activity {
         r2.addView(button("Check", new Runnable() {
             @Override
             public void run() {
-                volumeJob("check");
+                // Without a volume: whether its place would take one (read only)
+                if ("no volume".equals(volumeJob("check").stop)) {
+                    volumeJob("probe");
+                }
             }
         }));
         r2.addView(plain("Delete", new View.OnClickListener() {
@@ -566,7 +570,7 @@ public class MainActivity extends Activity {
     }
 
     // One volume tool run (off the UI thread); its summary becomes the screen's volume line.
-    private void volumeJob(String args) {
+    private Volume.Result volumeJob(String args) {
         final String verb = args.split(" ")[0];
         Volume.Result r = launcher().volume(args);
         final String state = verb + ": " + r.summary();
@@ -578,6 +582,7 @@ public class MainActivity extends Activity {
                 volumeState.setText("Volume: " + state);
             }
         });
+        return r;
     }
 
     private View networkTab() {

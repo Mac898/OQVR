@@ -149,6 +149,7 @@ final class Report {
         String record;        // the log line it comes from, or null
         String firstFail;     // the first "stage NAME FAIL ..." line, or null
         String lastStage;     // the last stage line, or null
+        String volume;        // the read-write volume's close at the return (the last "volume: " record), or null
     }
 
     static final String RETURN_REQUESTED = "return-android requested";
@@ -199,6 +200,8 @@ final class Report {
                 reset = reset == null ? t : reset;
             } else if (t.startsWith("watchdog: ")) {
                 wdt = wdt == null ? t : wdt;
+            } else if (t.startsWith("volume: ")) {
+                w.volume = t.substring(8);
             }
         }
         java.util.regex.Matcher stall = STALL.matcher(w.console);
@@ -227,6 +230,22 @@ final class Report {
             w.text = "no reason recorded (the log has no return, reset or panic line)";
         }
         return w;
+    }
+
+    // The init's record of the read-write volume's close (the text after "volume: ") in words.
+    static String volumeWords(String v) {
+        if (v.equals("closed")) {
+            return "Linux closed it cleanly";
+        }
+        if (v.startsWith("not closed within ")) {
+            return "Linux had not finished closing it when it returned (" + v.substring(18) + "); the filesystem's "
+                    + "journal repairs it when Linux next opens it";
+        }
+        if (v.startsWith("close failed: ")) {
+            return "Linux could not close it (" + v.substring(14) + "); the filesystem is checked when Linux next "
+                    + "opens it";
+        }
+        return v;
     }
 
     // A return or reset reason (the text after "return: " or "reset: ") in words.

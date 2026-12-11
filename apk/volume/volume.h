@@ -106,6 +106,40 @@ static inline int vol_canary_ok(const uint8_t *blk, uint32_t which, uint64_t gro
 		vol_get32(blk + VOL_CRC_OFF) == vol_canary_crc(blk);
 }
 
+/*
+ * An fscrypt v1 policy as FS_IOC_GET_ENCRYPTION_POLICY returns it. The loader
+ * takes the volume only with the policy of /data/app, whose key it hands to
+ * Linux: v1, inline-crypto contents (mode 127), AES-256-CTS names, no flag
+ * but padding, and /data/app's key descriptor.
+ */
+struct vol_policy {
+	uint8_t version, contents, filenames, flags;
+	uint8_t key[8];
+};
+
+#define VOL_POLICY_V1		0
+#define VOL_MODE_PRIVATE	127
+#define VOL_MODE_AES_256_CTS	4
+#define VOL_POLICY_PAD_MASK	0x03
+
+static inline int vol_policy_modes_ok(const struct vol_policy *p)
+{
+	return p->version == VOL_POLICY_V1 && p->contents == VOL_MODE_PRIVATE &&
+		p->filenames == VOL_MODE_AES_256_CTS && !(p->flags & ~VOL_POLICY_PAD_MASK);
+}
+
+/* NULL if @p (the volume's directory or file) is what the loader takes, given @app (/data/app's), else why not */
+static inline const char *vol_policy_check(const struct vol_policy *p, const struct vol_policy *app)
+{
+	if (!vol_policy_modes_ok(app))
+		return "/data/app's policy is not the one the loader knows";
+	if (!vol_policy_modes_ok(p))
+		return "its encryption modes are not /data/app's";
+	if (memcmp(p->key, app->key, sizeof(p->key)))
+		return "it is encrypted with another key than /data/app's";
+	return NULL;
+}
+
 /* One FIEMAP extent as the check needs it (bytes) */
 struct vol_extent {
 	uint64_t logical, physical, length;

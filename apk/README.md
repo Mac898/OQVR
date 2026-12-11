@@ -285,14 +285,20 @@ build container) and runs as root through su. The Linux tab's "Read-write volume
 
 - **Create** with a size in whole GiB (1 to 32, default 12): `oqvr-volume.bin create MIB`. It refuses unless
   Android's storage keeps the larger of 4 GiB and a tenth of its size free afterwards. The app shows the battery level
-  and refuses a create below 25 %, and starts one only after a confirmation. The tool pins the file before it
-  allocates it, writes every block (a canary in the first and last 4 KiB of every 2 MiB), syncs and checks it.
-- **Check**: the pin again (a GC-failure count above zero is reset), the extents and every canary.
+  and refuses a create below 25 %, and starts one only after a confirmation. Before it writes anything the tool reads
+  the encryption policy of `/data/misc/oqvr` and stops unless it is `/data/app`'s (the key the loader hands to Linux;
+  the loader would leave a volume with any other policy out). It pins the file before it allocates it, writes every
+  block (a canary in the first and last 4 KiB of every 2 MiB), syncs and checks it.
+- **Check**: the file's encryption policy, the pin again (a GC-failure count above zero is reset), the extents and
+  every canary. Without a volume it runs `oqvr-volume.bin probe` instead, which writes nothing: whether the place
+  would take a volume (the encryption policy of `/data/misc` and of `/data/misc/oqvr` if it is there), the free space
+  and any unfinished create. Create, check and probe also log the SELinux labels of what they read.
 - **Delete**, after a confirmation: only a file that starts with the volume's canary.
 - "Give Linux the read-write volume": the launch's plan says `volume 1`. At the jump, `launch.sh` copies the tool
   into root's staging directory, checks it against `entries.txt`, runs its check and gives the loader the volume's
   inode, size and nonce. Any failure leaves only the volume out of the jump. After the return the app checks the
-  volume again.
+  volume again and adds how Linux left it, from the init's pmsg record: closed cleanly, not closed within the return's
+  10 s bound (the journal repairs it at the next open), or a close that failed and why.
 
 The tool's lines (`OQVR_VOLUME info|ok|stop TEXT`, `OQVR_VOLUME_FACT KEY VALUE`, `OQVR_VOLUME_END RC`) go to the
 status area, and the last result stays on the screen. On Linux, the image's `oqvr-rwvol` makes ext4 on the volume or

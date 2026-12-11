@@ -6,7 +6,7 @@
 //   2. the launch's work files in the app's storage removed (the settings archive with the Wi-Fi key, the password
 //      hash and the SSH host key; the device tree; the manifest);
 //   3. with "Give Linux the read-write volume" on: the volume checked again (oqvr-volume.bin check: pin, extents,
-//      every canary), its result kept for the screen;
+//      every canary), its result kept for the screen with how Linux left it (the init's `volume: ` pmsg record);
 //   4. why the session ended (Report.why: the return's reason the init and its programs left in pstore, or the
 //      kernel's panic or stall line), always: on the status area and kept for the Launch tab (PREF_LAST_RETURN);
 //   5. if "Collect a report after the return" is on: the report (Report), kept in the app's private storage until the
@@ -60,18 +60,27 @@ final class AfterReturn {
             Launcher l = new Launcher(ctx, prefs, out);
             boolean clean = l.cleanup(wifi);
             // The volume went to Linux: its pin, extents and every canary read again through Android's filesystem.
+            String volume = null;
             if (prefs.getBoolean(Volume.OPT_FOR_LINUX, false)) {
                 out.say("after the launch: checking the read-write volume");
-                Volume.Result v = l.volume("check");
-                prefs.edit().putString(Volume.PREF_STATE, "after the return: " + v.summary()).commit();
+                volume = "after the return: " + l.volume("check").summary();
+                prefs.edit().putString(Volume.PREF_STATE, volume).commit();
             }
             // after.sh once: its sections give the reason now and the report below.
             String after = null;
             try {
                 after = Root.capture(l.script("after.sh"), "report", 8 << 20);
-                String why = Report.screen(Report.parse(new StringReader(after)));
+                LinkedHashMap<String, String> sec = Report.parse(new StringReader(after));
+                String why = Report.screen(sec);
                 prefs.edit().putString(PREF_LAST_RETURN, why).commit();
                 out.say("last session ended: " + why);
+                // How Linux left the volume (the init's close record), next to the check's result.
+                String closed = Report.why(sec).volume;
+                if (volume != null && closed != null) {
+                    String words = Report.volumeWords(closed);
+                    prefs.edit().putString(Volume.PREF_STATE, volume + "; " + words).commit();
+                    out.say("read-write volume: " + words);
+                }
             } catch (Exception x) {
                 out.say("last session ended: not read (" + x.getMessage() + ")");
             }

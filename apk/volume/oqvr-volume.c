@@ -6,6 +6,9 @@
  *   oqvr-volume check        pin it again, check its extents and every canary (also after a return)
  *   oqvr-volume delete       remove the volume (only a file that carries its first canary) and any
  *                            unfinished create
+ *   oqvr-volume probe        read only: whether the volume's place takes a volume (the encryption policy and
+ *                            SELinux label of VOL_PARENT and of VOL_DIR if it is there, the free space, whether a
+ *                            volume or an unfinished create is there); writes nothing
  *
  * The volume is one file at VOL_PATH, in a directory of its own under a persistent Android directory that carries
  * the system device-encrypted policy (the key the loader hands to Linux). create makes that directory (0700) and the
@@ -15,6 +18,10 @@
  * it, renames it to VOL_PATH (never over an existing volume), then runs check. A failed create removes the file.
  * Before any of that it refuses unless userdata keeps the larger of 4 GiB and a tenth of its size free afterwards
  * (stop line `not enough free space: ...`).
+ *
+ * create (before it writes anything: VOL_PARENT, whose policy a new directory inherits, then VOL_DIR), check (the
+ * file) and probe read the encryption policy and stop unless it is /data/app's (volume.h, vol_policy_check): the
+ * loader leaves a volume with another policy out. They also log the SELinux labels of what they read.
  *
  * check: F2FS_IOC_SET_PIN_FILE(1) again (it returns the pin's GC-failure count). Pinning again keeps that count,
  * and the loader leaves a volume out once it reaches an eighth of f2fs's threshold, so a count above zero is reset
@@ -28,8 +35,8 @@
  * What it writes: only VOL_DIR and the file in it. Never a block device, a partition or any other path.
  *
  * Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) the volume lives under it, root is
- * not needed and the f2fs pin ioctl is skipped (a host test runs on any filesystem); FIEMAP rules are reported as
- * info there, since only f2fs allocates pinned segments.
+ * not needed, the encryption policy is not read and the f2fs pin ioctl is skipped (a host test runs on any
+ * filesystem); FIEMAP rules are reported as info there, since only f2fs allocates pinned segments.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -43,11 +50,13 @@
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include "volume.h"
 
-#define VOL_DIR		"/data/misc/oqvr"
+#define VOL_PARENT	"/data/misc"
+#define VOL_DIR		VOL_PARENT "/oqvr"
 #define VOL_PATH	VOL_DIR "/rw-volume.img"
 #define VOL_TMP		VOL_DIR "/rw-volume.new"
 #ifndef F2FS_IOC_SET_PIN_FILE
@@ -55,7 +64,7 @@
 #endif
 #define MAX_EXTENTS	16384u
 
-static char dir[512], path[512], tmp[512];
+static char parent[512], dir[512], path[512], tmp[512];
 static int test_mode;
 
 static void say(const char *kind, const char *fmt, ...)
@@ -106,10 +115,70 @@ static int setup_paths(void)
 		if (geteuid() != 0)
 			return stop("not root");
 	}
+	snprintf(parent, sizeof(parent), "%s%s", root, VOL_PARENT);
 	snprintf(dir, sizeof(dir), "%s%s", root, VOL_DIR);
 	snprintf(path, sizeof(path), "%s%s", root, VOL_PATH);
 	snprintf(tmp, sizeof(tmp), "%s%s", root, VOL_TMP);
 	return 0;
+}
+
+_Static_assert(sizeof(struct vol_policy) == 12, "struct vol_policy is the kernel's fscrypt v1 policy");
+
+/* @fd's (the volume's directory or file, named @what) encryption policy against /data/app's. Read only. */
+static int policy(int fd, const char *what)
+{
+	struct vol_policy p, app;
+	const char *why;
+	int afd, e;
+
+	if (test_mode) {
+		say("info", "encryption policy of %s not read (test mode)", what);
+		return 0;
+	}
+	afd = open("/data/app", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (afd < 0)
+		return stop("open /data/app: %s", strerror(errno));
+	e = ioctl(afd, FS_IOC_GET_ENCRYPTION_POLICY, &app) ? errno : 0;
+	close(afd);
+	if (e)
+		return stop("encryption policy of /data/app: %s", strerror(e));
+	if (ioctl(fd, FS_IOC_GET_ENCRYPTION_POLICY, &p))
+		return stop("encryption policy of %s: %s", what,
+			    errno == ENODATA ? "none (no per-file encryption)" : strerror(errno));
+	why = vol_policy_check(&p, &app);
+	if (why)
+		return stop("%s: %s; the loader would leave the volume out", what, why);
+	say("info", "%s has /data/app's encryption policy", what);
+	return 0;
+}
+
+/* The SELinux label of @p (shown as @what), for the log */
+static void label(const char *p, const char *what)
+{
+	char l[256];
+	ssize_t n = lgetxattr(p, "security.selinux", l, sizeof(l) - 1);
+
+	if (n <= 0) {
+		say("info", "SELinux label of %s: none (%s)", what, n < 0 ? strerror(errno) : "empty");
+		return;
+	}
+	l[n] = 0;
+	say("info", "SELinux label of %s: %s", what, l);
+}
+
+/* The directory @p (shown as @what): its policy against /data/app's, then its label */
+static int dir_policy(const char *p, const char *what)
+{
+	int fd = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	int r;
+
+	if (fd < 0)
+		return stop("open %s: %s", what, strerror(errno));
+	r = policy(fd, what);
+	close(fd);
+	if (!r)
+		label(p, what);
+	return r;
 }
 
 static int set_pin(int fd, uint32_t on, uint32_t *failures)
@@ -260,6 +329,12 @@ static int check(void)
 		close(fd);
 		return stop("not a regular file");
 	}
+	r = policy(fd, VOL_PATH);
+	if (r) {
+		close(fd);
+		return r;
+	}
+	label(path, VOL_PATH);
 	size = st.st_size;
 	if (size < VOL_MIN_BYTES || size > VOL_MAX_BYTES || size % VOL_GROUP_BYTES) {
 		close(fd);
@@ -352,10 +427,18 @@ static int create(const char *mib_s)
 	if (size < VOL_MIN_BYTES || size > VOL_MAX_BYTES)
 		return stop("size must be 64 MiB to 32 GiB");
 	n_groups = size / VOL_GROUP_BYTES;
+	/* Before anything is written: the parent's policy is the one a new directory inherits */
+	if (dir_policy(parent, VOL_PARENT))
+		return 1;
 	if (mkdir(dir, 0700) && errno != EEXIST)
 		return stop("mkdir: %s", strerror(errno));
 	if (lstat(dir, &st) || !S_ISDIR(st.st_mode))
 		return stop("%s is not a directory", VOL_DIR);
+	/* A directory that was there with another policy: removed again if it is empty */
+	if (dir_policy(dir, VOL_DIR)) {
+		rmdir(dir);
+		return 1;
+	}
 	if (!lstat(path, &st))
 		return stop("a volume exists already");
 	if (errno != ENOENT)
@@ -451,6 +534,35 @@ static int delete(void)
 	return 0;
 }
 
+/* Read only: whether the volume's place takes a volume. Writes nothing. */
+static int probe(void)
+{
+	struct statvfs v;
+	struct stat st;
+
+	if (dir_policy(parent, VOL_PARENT))
+		return 1;
+	if (!lstat(dir, &st)) {
+		if (!S_ISDIR(st.st_mode))
+			return stop("%s is not a directory", VOL_DIR);
+		if (dir_policy(dir, VOL_DIR))
+			return 1;
+	} else if (errno == ENOENT) {
+		say("info", "%s is not there yet (create makes it)", VOL_DIR);
+	} else {
+		return stop("stat %s: %s", VOL_DIR, strerror(errno));
+	}
+	say("info", "volume: %s", lstat(path, &st) ? "none" : "there (check reads it)");
+	if (!lstat(tmp, &st))
+		say("info", "an unfinished create is there (create or delete removes it)");
+	if (!statvfs(parent, &v))
+		say("info", "free space: %llu MiB of %llu MiB",
+		    (unsigned long long)((uint64_t)v.f_bavail * v.f_frsize >> 20),
+		    (unsigned long long)((uint64_t)v.f_blocks * v.f_frsize >> 20));
+	say("ok", "%s takes a volume", VOL_DIR);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	int r;
@@ -465,6 +577,8 @@ int main(int argc, char **argv)
 		return end(check());
 	if (argc == 2 && !strcmp(argv[1], "delete"))
 		return end(delete());
-	fprintf(stderr, "usage: oqvr-volume create MIB | check | delete\n");
+	if (argc == 2 && !strcmp(argv[1], "probe"))
+		return end(probe());
+	fprintf(stderr, "usage: oqvr-volume create MIB | check | delete | probe\n");
 	return 2;
 }

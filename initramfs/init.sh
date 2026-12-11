@@ -76,10 +76,11 @@
 #     return hold, the menu, the bring-up's storage check, the lobby's fault rule, `oqvr-ssh
 #     return` or `tools/dev return-android`; its first line, if any, says who asked and why
 #     and goes into the return's reason) and, if present, calls
-#     warm_return: a OQVR-BOOT-WARM-MARKER line, sync, and if /proc/oqvr_boot_warm_reset reads `armed`
+#     warm_return: a OQVR-BOOT-WARM-MARKER line, sync, the read-write volume's close (at most
+#     VOL_WAIT s, only on a boot that has it), and if /proc/oqvr_boot_warm_reset reads `armed`
 #     a write of `r` there (kernel: PON WARM + PS_HOLD drop, WDT bite backstop); missing or
-#     anything else: straight to force_reset. If the device is still up WARM_WAIT s later,
-#     the same force_reset (watchdog bite). At most one pass (5 s sleep + pass time) after
+#     anything else: straight to force_reset. If the device is still up WARM_WAIT s later
+#     (plus VOL_WAIT with the volume), the same force_reset (watchdog bite). At most one pass (5 s sleep + pass time) after
 #     the request.
 #
 # Test mode: a test harness may run this script as an ordinary process with every path under OQVR_TEST_ROOT.
@@ -140,6 +141,8 @@ LEDCODE_STUCK_GAP=20
 LC_RD_WAIT=5
 # Seconds the warm-reset trigger gets before the watchdog fallback.
 WARM_WAIT=10
+# Seconds a return waits for the read-write volume's close (only on a boot that has the volume read-write).
+VOL_WAIT=10
 
 R=
 LOG_OUT=/dev/kmsg
@@ -363,6 +366,11 @@ force_reset() {
 	logk "RESET: $1"
 	pmsg_put "reset: $1"
 	bootdone r
+	# The read-write volume's close, in the background: the reset below does not wait for it (the bite comes ~30 s
+	# after the last pet, time the close mostly gets); a no-op without the volume or once a return started it.
+	if volume_rw; then
+		volume_close < /dev/null &
+	fi
 	dev=$(find_wdt)
 	if [ -z "$dev" ]; then
 		echo stuck 2>/dev/null > "$R/tmp/oqvr/boot-reset/led"
@@ -417,21 +425,62 @@ sleep_wake() {
 	return 0
 }
 
-# The app's read-write volume, before a return: only when the handoff made it read-write this boot. The image's
-# oqvr-rwvol (static) unmounts it wherever it is mounted, flushes the device's cache (SYNCHRONIZE CACHE) and removes
-# the handoff's volume devices; its lines go to the log. Without the image nothing of ours mounted it: a plain
-# unmount of whatever is mounted from the volume's device, by its mount point from /proc/mounts. Runs in warm_return's
-# background child, after a first sync, so the WARM_WAIT fallback bounds it too.
-volume_close() {
-	grep -q '^volume read-write ' "$R/sys/kernel/quest2_handoff/status" 2>/dev/null || return 0
+# The app's read-write volume, before a return: only when the handoff made it read-write this boot.
+volume_rw() { grep -q '^volume read-write ' "$R/sys/kernel/quest2_handoff/status" 2>/dev/null; }
+
+# One close of the volume: its lines to the log, its result as one pmsg record for the app (`volume: closed` or
+# `volume: close failed: WHY`). The image's oqvr-rwvol (static) unmounts it wherever it is mounted (a mount it cannot
+# unmount is remounted read-only, which writes the journal back and marks the filesystem clean), flushes the device's
+# cache (SYNCHRONIZE CACHE) and removes the handoff's volume devices, users first: qkx-vol (linear), qkx-volc
+# (crypt), qkx-volt (linear over the partition). Without the image nothing of ours mounted it: a plain unmount of
+# whatever is mounted from the volume's device, by its mount point from /proc/mounts.
+volume_close_run() {
 	if [ -x "$R/stage2/usr/local/sbin/oqvr-rwvol" ]; then
-		"$R/stage2/usr/local/sbin/oqvr-rwvol" close 2>&1 | while read -r vl; do log "volume: $vl"; done
+		"$R/stage2/usr/local/sbin/oqvr-rwvol" close 2>&1 | {
+			vs=
+			while read -r vl; do
+				log "volume: $vl"
+				case $vl in
+				"OQVR_RWVOL stop "*) vs=${vl#OQVR_RWVOL stop } ;;
+				"OQVR_RWVOL_END 0") pmsg_put "volume: closed" ;;
+				OQVR_RWVOL_END*) pmsg_put "volume: close failed: ${vs:-exit ${vl#OQVR_RWVOL_END }}" ;;
+				esac
+			done
+		}
 		return 0
 	fi
 	log "volume: no oqvr-rwvol in the image; unmounting its mounts only"
+	vf=
 	for vm in $(awk '$1 == "/dev/mapper/qkx-vol" { print $2 }' "$R/proc/mounts" 2>/dev/null | sed '1!G;h;$!d'); do
-		umount "$vm" 2>/dev/null || log "volume: umount $vm failed"
+		umount "$vm" 2>/dev/null || { log "volume: umount $vm failed"; vf="$vf $vm"; }
 	done
+	if [ -n "$vf" ]; then
+		pmsg_put "volume: close failed: still mounted on$vf"
+	else
+		pmsg_put "volume: closed"
+	fi
+}
+
+# Close the volume before a return: once per boot (the first caller; a later one returns at once), and for at most
+# VOL_WAIT s. Past that the return goes on and says so in the log and pmsg (`volume: not closed within N s`). That is
+# safe: the close keeps running until the reset, ext4's journal (ordered data, barriers) replays at the next open as
+# after a power loss, and every write still lands only in the volume's own blocks (the storage driver's allowlist);
+# what is lost is data not yet written back. Count-based 1 s steps: the one child that can cut a step short (SIGCHLD)
+# is the close itself, and then its mark is there.
+volume_close() {
+	volume_rw || return 0
+	mkdir -p "$R/tmp/oqvr" 2>/dev/null
+	mkdir "$R/tmp/oqvr/volume-close" 2>/dev/null || return 0
+	(volume_close_run; : > "$R/tmp/oqvr/volume-close/done") < /dev/null &
+	vc=0
+	while [ "$vc" -lt "$VOL_WAIT" ] && [ ! -e "$R/tmp/oqvr/volume-close/done" ]; do
+		sleep 1
+		vc=$((vc + 1))
+	done
+	[ -e "$R/tmp/oqvr/volume-close/done" ] && return 0
+	uptime_s
+	log "volume: not closed within ${VOL_WAIT}s; returning without it (ext4's journal replays at the next open)"
+	pmsg_put "volume: not closed within ${VOL_WAIT} s"
 }
 
 # Return to Android. Does not return. Callers: the dead-man loop (for /tmp/oqvr/boot-return) and the
@@ -440,12 +489,13 @@ volume_close() {
 # WARM_WAIT fallback to force_reset still covers the reset. The kernel trigger /proc/oqvr_boot_warm_reset
 # (quest2-warm-reset driver) reads `armed` or `refused`; missing, unreadable or not `armed`: log why and
 # force_reset at once. Armed: one OQVR-BOOT-WARM-MARKER <boot_id> <uptime> line to /dev/kmsg at the error level (logk,
-# so it lands in console-ramoops whatever console level a client set), then a background child syncs, closes the read-write volume (volume_close) and writes `r` to the trigger: PON warm reset + PS_HOLD
+# so it lands in console-ramoops whatever console level a client set), then a background child syncs, closes the
+# read-write volume (volume_close, at most VOL_WAIT s) and writes `r` to the trigger: PON warm reset + PS_HOLD
 # drop, with the driver's short APSS WDT bite as backstop. No reboot(2) and no device_shutdown, so the
 # fan keeps its duty until the reset. The child keeps a hung sync from holding this shell; if the write
-# fails or returns, the device is still up WARM_WAIT s later and force_reset runs (once the kernel has
-# stopped the other CPUs only the driver's backstop is left). /tmp/oqvr/boot-warm (reason and uptime) is for
-# tools/dev's poll and never read here.
+# fails or returns, the device is still up WARM_WAIT s later (WARM_WAIT + VOL_WAIT on a boot with the volume
+# read-write) and force_reset runs (once the kernel has stopped the other CPUs only the driver's backstop is left).
+# /tmp/oqvr/boot-warm (reason and uptime) is for tools/dev's poll and never read here.
 warm_return() {
 	uptime_s
 	if [ -e "$R/tmp/oqvr/boot-reset" ]; then
@@ -476,20 +526,22 @@ warm_return() {
 	led_stage reset
 	pmsg_put "return: $1"
 	logk "OQVR-BOOT-WARM-MARKER ${bid:-no-boot-id} ${upf:-no-uptime}"
-	logk "warm reset: sync, then r to /proc/oqvr_boot_warm_reset (PON WARM + PS_HOLD); watchdog fallback in ${WARM_WAIT}s"
+	ww=$WARM_WAIT
+	volume_rw && ww=$((WARM_WAIT + VOL_WAIT))
+	logk "warm reset: sync, then r to /proc/oqvr_boot_warm_reset (PON WARM + PS_HOLD); watchdog fallback in ${ww}s"
 	(sync; volume_close; printf r > "$R/proc/oqvr_boot_warm_reset") < /dev/null &
-	# Wait WARM_WAIT s of uptime in 1 s steps: a single `sleep 10` returns early when the
-	# child exits (SIGCHLD interrupts BusyBox's in-shell sleep). At most 2 x WARM_WAIT
+	# Wait ww s of uptime in 1 s steps: a single `sleep 10` returns early when the
+	# child exits (SIGCHLD interrupts BusyBox's in-shell sleep). At most 2 x ww
 	# steps, so a stuck uptime cannot stretch it; an unreadable one ends it at once.
 	w0=$UP
 	n=0
-	while [ "$n" -lt $((2 * WARM_WAIT)) ]; do
+	while [ "$n" -lt $((2 * ww)) ]; do
 		sleep 1
 		n=$((n + 1))
 		uptime_s
-		[ "$UP" -ge $((w0 + WARM_WAIT)) ] && break
+		[ "$UP" -ge $((w0 + ww)) ] && break
 	done
-	log "warm reset did not happen within ${WARM_WAIT}s; falling back to the watchdog"
+	log "warm reset did not happen within ${ww}s; falling back to the watchdog"
 	force_reset "$1"
 }
 

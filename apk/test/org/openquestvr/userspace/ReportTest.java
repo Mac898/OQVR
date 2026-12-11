@@ -356,9 +356,28 @@ public final class ReportTest {
                 && sum.contains("[return: return-android requested: menu]"), "summary record: " + sum);
     }
 
+    // The init's records of the read-write volume's close (init.sh volume_close) -> the words after the volume check.
+    private static void volumeClose() {
+        String rq = "oqvr 215 return: return-android requested: menu";
+        LinkedHashMap<String, String> sec = session(WARM, rq, "oqvr 216 volume: closed");
+        eq(Report.why(sec).volume, "closed", "volume closed: record");
+        eq(Report.volumeWords(Report.why(sec).volume), "Linux closed it cleanly", "volume closed: words");
+        eq(Report.screen(sec), "Return to Android was chosen in the headset's menu", "volume record keeps the reason");
+        sec = session(WARM, rq, "oqvr 226 volume: not closed within 10 s");
+        eq(Report.volumeWords(Report.why(sec).volume), "Linux had not finished closing it when it returned (10 s); "
+                + "the filesystem's journal repairs it when Linux next opens it", "volume not closed in time");
+        sec = session(WARM, rq, "oqvr 226 volume: not closed within 10 s", "oqvr 229 volume: closed");
+        eq(Report.why(sec).volume, "closed", "volume: the last record wins (a close that ended after the bound)");
+        sec = session(WARM, rq, "oqvr 216 volume: close failed: 1 mount(s) of the volume still there; its devices stay");
+        eq(Report.volumeWords(Report.why(sec).volume), "Linux could not close it (1 mount(s) of the volume still "
+                + "there; its devices stay); the filesystem is checked when Linux next opens it", "volume close failed");
+        expect(Report.why(session(WARM, rq)).volume == null, "no volume record: null");
+    }
+
     public static void main(String[] a) throws Exception {
         order();
         reasons();
+        volumeClose();
         patterns();
         secrets();
         more();

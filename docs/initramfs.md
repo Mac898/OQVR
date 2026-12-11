@@ -38,7 +38,10 @@ image or the stage-2 rootfs ([rootfs.md](rootfs.md)). The archive's files, the b
 6. Handles return-to-Android requests by writing to `/proc/oqvr_boot_warm_reset` ([booting.md](booting.md)). Before
    that write, if the userdata handoff made the app's read-write volume this boot, it syncs and runs the image's
    `oqvr-rwvol close`: the volume unmounted, the device's cache flushed and its mapper devices removed
-   ([rootfs](../rootfs/README.md)).
+   ([rootfs](../rootfs/README.md)). The close gets at most 10 s (`VOL_WAIT`); past that the return goes on and the
+   filesystem's journal replays at the next open, as after a power loss. A watchdog reset starts the same close in
+   the background. The result goes to pmsg (`volume: closed`, `volume: close failed: ...`, `volume: not closed
+   within 10 s`), and the app shows it next to its volume check after the return.
 7. In autonomous mode, if the archive carries a plan, starts `oqvr-bringup auto` in the background once the USB shell
    is up (or without it, when there is no UDC). It never waits for it.
 8. Starts the power key's soft sleep when the mode is autonomous and the command line has `oqvr_sleep_mode=on`.

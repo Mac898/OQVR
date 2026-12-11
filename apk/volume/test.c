@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-/* Host test of volume.h: canaries and the extent rules. Build: cc -O2 -Wall -o test test.c */
+/*
+ * Host test of volume.h: canaries, the extent rules and the encryption policy rule.
+ * Build: cc -O2 -Wall -o test test.c
+ */
 #include <stdio.h>
 
 #include "volume.h"
@@ -80,10 +83,33 @@ static void extents(void)
 	expect("extents: device offset not block aligned", vol_extents_check(e, 2, 5 * G) == NULL, 0);
 }
 
+static void policies(void)
+{
+	const struct vol_policy app = { 0, 127, 4, 0x02, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+	struct vol_policy p = app;
+
+	expect("policy: /data/app's passes", vol_policy_check(&p, &app) == NULL, 1);
+	p.key[7] ^= 1;
+	expect("policy: another key refused", vol_policy_check(&p, &app) == NULL, 0);
+	p = app;
+	p.version = 2;
+	expect("policy: v2 refused", vol_policy_check(&p, &app) == NULL, 0);
+	p = app;
+	p.contents = 1;
+	expect("policy: software AES-256-XTS contents refused", vol_policy_check(&p, &app) == NULL, 0);
+	p = app;
+	p.flags = 0x04;
+	expect("policy: a flag beyond padding refused", vol_policy_check(&p, &app) == NULL, 0);
+	p = app;
+	expect("policy: refused when /data/app's own is unknown",
+	       vol_policy_check(&p, &(struct vol_policy){ 0, 1, 4, 0, { 0 } }) == NULL, 0);
+}
+
 int main(void)
 {
 	canaries();
 	extents();
+	policies();
 	printf("%s (%d failed)\n", fails ? "FAIL" : "PASS", fails);
 	return !!fails;
 }

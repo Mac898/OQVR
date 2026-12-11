@@ -31,6 +31,9 @@ want() {	# want RC WHAT CMD...: run CMD, expect OQVR_VOLUME_END RC
 V=$W/oqvr-volume
 IMG=$R/data/misc/oqvr/rw-volume.img
 want 1 "check without a volume stops" "$V" check
+want 0 "probe before any create" "$V" probe
+[ ! -e "$R/data/misc/oqvr" ] && printf '%-64s ok\n' "probe makes nothing" ||
+	{ printf '%-64s FAIL\n' "probe makes nothing"; fails=$((fails + 1)); }
 want 1 "create refuses an odd size" "$V" create 65
 want 1 "create refuses less than 64 MiB" "$V" create 62
 # Free space: the larger of 4 GiB and a tenth of userdata must stay free after the volume
@@ -49,6 +52,10 @@ want 0 "delete" "$V" delete
 want 0 "create 64 MiB" "$V" create 64
 want 1 "create refuses a second volume" "$V" create 64
 want 0 "check passes" "$V" check
+out=$(OQVR_TEST_ROOT=$R "$V" probe 2>&1 || true)
+echo "$out" | grep -qx 'OQVR_VOLUME info volume: there (check reads it)' && echo "$out" | grep -qx 'OQVR_VOLUME_END 0' &&
+	printf '%-64s ok\n' "probe sees the volume" ||
+	{ printf '%-64s FAIL\n' "probe sees the volume"; echo "$out"; fails=$((fails + 1)); }
 [ "$(stat -c %s "$IMG")" = 67108864 ] && printf '%-64s ok\n' "size is 64 MiB" ||
 	{ printf '%-64s FAIL\n' "size is 64 MiB"; fails=$((fails + 1)); }
 # One byte of group 17's last canary changed (python, in place, on the test file only)
