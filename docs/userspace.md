@@ -8,7 +8,8 @@ static. The release root image carries them under `/opt/oqvr` ([rootfs.md](rootf
 | Program | State | Needs |
 |---|---|---|
 | [Turnip](../userspace/turnip/README.md) | Works | the headset's own GPU firmware, which the app copies from Android at each launch ([hardware/gpu.md](hardware/gpu.md)) |
-| [Monado](../userspace/monado/README.md) | Works with limits: its own test client and the WiVRn client; other OpenXR applications are untested | Turnip, `msm.separate_gpu_kms=1`, an optics file |
+| [Monado](../userspace/monado/README.md) | Works with limits: its own test client and the WiVRn client; other OpenXR applications are untested. Service mode and the system menu state: experimental | Turnip, `msm.separate_gpu_kms=1`, an optics file |
+| SteamVR driver (`driver_monado_ipc`, in the Monado patches) | Not working yet: being tested on a PC, not run on the headset | a `monado-service` build |
 | [SLAM add-on](../userspace/slam/README.md) | Works: 6DoF head tracking | Monado, the tracking cameras, the headset's tracking calibration |
 | [WiVRn client](../userspace/wivrn/README.md) | Works with limits: the lobby and streaming from a PC at 120 Hz, HEVC | Monado, Turnip, an optics file, the video decoder ([hardware/video-decode.md](hardware/video-decode.md)) |
 | [oqvr-cam](../userspace/oqvr-cam/README.md) | Works, with the display up | `/dev/syncboss0`, camss ([hardware/cameras.md](hardware/cameras.md)) |
@@ -50,6 +51,32 @@ Two bring-up stages prepare the per-unit data the client reads, both in RAM:
   tracker.
 
 Without them the client runs in 3DoF. The stages are in [initramfs.md](initramfs.md).
+
+## Service mode
+
+The client stack above runs Monado inside the application. A second Monado build (`XRT_FEATURE_SERVICE=ON`,
+`XRT_MODULE_IPC=ON`) gives `monado-service`, which holds the driver and the panel target, and a runtime that is its IPC
+client, so more than one OpenXR application can run (an overlay beside a game, or an OpenVR driver handing its frames
+to Monado). The two builds are installed side by side. The applications need `XR_RUNTIME_JSON` and a shared
+`XDG_RUNTIME_DIR`, where the service's socket is. `XR_OQVR_set_floor` reaches the service, and the render thread is
+placed from each application's process, so the core plan applies. The steps are in `doc/quest2-native-linux.md`,
+which patch 0046 extends ([patches](../userspace/monado/PATCHES.md)). Untested on the headset.
+
+`driver_monado_ipc` (patch 0047) is a SteamVR driver that is an IPC client of the service: SteamVR renders into
+swapchains the service allocates, and each present becomes one Monado frame. It has been run on a PC only, and does not
+yet load in SteamVR's container: the container does not see the service's socket.
+
+## The Meta button and the system menu
+
+The runtime owns the right controller's Meta button (`OQVR_SYSTEM_BUTTON=runtime`, the default; `app` gives the click
+to the application). The application never sees `/input/system/click`. A press released within 500 ms opens or closes
+the system menu, and the hold recentres. While the menu is open every application session that is not an overlay goes
+from focused to visible, so it pauses, and back to focused when the menu closes.
+
+The menu's state is shared with `oqvr-menud`, the in-headset menus' backend ([initramfs.md](initramfs.md)): Monado
+sends the state over the socket `OQVR_MENU_SOCK` (default `/tmp/oqvr/menu/sock`; `off` for none) and takes the
+daemon's `menu open` and `menu closed` lines. Without the daemon the state still works. The daemon is off in the
+release plan, and no menu is drawn yet. Untested on the headset.
 
 ## SSH
 

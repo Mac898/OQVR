@@ -1,0 +1,1346 @@
+From caae89a54d9bbc1baed35ec96513e348d0e6d185 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 9 Dec 2026 17:20:56 +1100
+Subject: [PATCH 47/47] st/steamvr_drv: add an IPC client driver with driver
+ direct mode
+
+Add driver_monado_ipc, a SteamVR driver that connects to monado-service as
+an IPC client instead of creating its own instance in vrserver, so devices
+are not opened twice. Its HMD implements IVRDriverDirectModeComponent:
+SteamVR's compositor renders into swapchains allocated by the service,
+each Present becomes one Monado frame with a projection layer per
+SubmitLayer, and PostPresent paces SteamVR with wait_frame. Display
+metadata comes from the system compositor because the IPC client device
+has no screen data; distortion is left to Monado.
+
+The Linux meaning of SharedTextureHandle_t and of the sync texture is not
+documented; the handles are the service's image fds, switchable with
+OVRD_DIRECT_HANDLE, and OVRD_DIRECT_TRACE logs every call.
+---
+ .../state_trackers/steamvr_drv/CMakeLists.txt |   4 +-
+ .../steamvr_drv/ovrd_direct_mode.cpp          | 608 ++++++++++++++++++
+ .../steamvr_drv/ovrd_direct_mode.hpp          | 133 ++++
+ .../steamvr_drv/ovrd_driver.cpp               | 168 ++++-
+ .../steamvr_drv/ovrd_interface.h              |  10 +
+ src/xrt/targets/steamvr_drv/CMakeLists.txt    |  50 ++
+ .../steamvr_drv/driver_ipc.vrdrivermanifest   |  11 +
+ .../driver_ipc.vrdrivermanifest.license       |   2 +
+ src/xrt/targets/steamvr_drv/main_ipc.c        |  56 ++
+ .../steamvr_drv/steamvr_ipc.vrsettings        |  23 +
+ .../steamvr_ipc.vrsettings.license            |   2 +
+ 11 files changed, 1042 insertions(+), 25 deletions(-)
+ create mode 100644 src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.cpp
+ create mode 100644 src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.hpp
+ create mode 100644 src/xrt/targets/steamvr_drv/driver_ipc.vrdrivermanifest
+ create mode 100644 src/xrt/targets/steamvr_drv/driver_ipc.vrdrivermanifest.license
+ create mode 100644 src/xrt/targets/steamvr_drv/main_ipc.c
+ create mode 100644 src/xrt/targets/steamvr_drv/steamvr_ipc.vrsettings
+ create mode 100644 src/xrt/targets/steamvr_drv/steamvr_ipc.vrsettings.license
+
+diff --git a/src/xrt/state_trackers/steamvr_drv/CMakeLists.txt b/src/xrt/state_trackers/steamvr_drv/CMakeLists.txt
+index 1a30e0f8a..e7684e647 100644
+--- a/src/xrt/state_trackers/steamvr_drv/CMakeLists.txt
++++ b/src/xrt/state_trackers/steamvr_drv/CMakeLists.txt
+@@ -4,7 +4,9 @@
+ 
+ add_subdirectory(steamvr_bindings)
+ 
+-add_library(st_ovrd STATIC ovrd_driver.cpp ovrd_interface.h)
++add_library(
++	st_ovrd STATIC ovrd_direct_mode.cpp ovrd_direct_mode.hpp ovrd_driver.cpp ovrd_interface.h
++	)
+ 
+ target_include_directories(st_ovrd INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+ target_link_libraries(
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.cpp b/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.cpp
+new file mode 100644
+index 000000000..2a6b7cd01
+--- /dev/null
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.cpp
+@@ -0,0 +1,608 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  OpenVR driver direct mode component that forwards SteamVR's
++ *         compositor output to a Monado system compositor.
++ *
++ * Contract as implemented (the OpenVR header documents the Windows side only):
++ *
++ * - CreateSwapTextureSet: one Monado swapchain per set, allocated by the
++ *   system compositor (monado-service). The three SharedTextureHandle_t values
++ *   are the swapchain's image handles; on Linux these are file descriptors
++ *   valid in this (vrserver) process. How SteamVR's compositor imports them
++ *   is not documented; see OVRD_DIRECT_HANDLE below.
++ * - GetNextSwapTextureSetIndex: returns the image currently acquired for
++ *   rendering; one image per set is kept acquired (and waited) at all times.
++ * - SubmitLayer: one projection layer per call, eye poses = HMD pose times the
++ *   eye-to-head transform, FOV from the submitted projection matrix.
++ * - Present: releases the submitted images, commits the frame, acquires the
++ *   next images.
++ * - PostPresent: waits for Monado's next frame (wait_frame + begin_frame), so
++ *   SteamVR's compositor is paced by Monado.
++ *
++ * @ingroup st_ovrd
++ */
++
++#include "ovrd_direct_mode.hpp"
++#include "ovrd_log.hpp"
++
++#include <cinttypes>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++
++#include <unistd.h>
++
++extern "C" {
++#include "math/m_api.h"
++#include "util/u_debug.h"
++}
++
++/*!
++ * How the image handles are returned to SteamVR:
++ *   0 (default) the file descriptor number as is,
++ *   1 a dup() of it owned by SteamVR.
++ * Kept switchable until the Linux contract is known.
++ */
++DEBUG_GET_ONCE_NUM_OPTION(ovrd_direct_handle, "OVRD_DIRECT_HANDLE", 0)
++
++//! Log every direct mode call (verbose, for bring-up).
++DEBUG_GET_ONCE_BOOL_OPTION(ovrd_direct_trace, "OVRD_DIRECT_TRACE", false)
++
++#define TRACE(...)                                                                                                     \
++	do {                                                                                                           \
++		if (debug_get_bool_option_ovrd_direct_trace()) {                                                       \
++			ovrd_log(__VA_ARGS__);                                                                         \
++		}                                                                                                      \
++	} while (false)
++
++// VkFormat values used when SteamVR passes a format Monado does not list.
++#define OVRD_VK_FORMAT_R8G8B8A8_SRGB 43
++
++
++/*
++ *
++ * Helpers.
++ *
++ */
++
++static void
++pose_from_hmd_matrix(const vr::HmdMatrix34_t &m, struct xrt_pose *out_pose)
++{
++	struct xrt_matrix_3x3 rot = {{
++	    m.m[0][0], m.m[0][1], m.m[0][2], //
++	    m.m[1][0], m.m[1][1], m.m[1][2], //
++	    m.m[2][0], m.m[2][1], m.m[2][2], //
++	}};
++	math_quat_from_matrix_3x3(&rot, &out_pose->orientation);
++	math_quat_normalize(&out_pose->orientation);
++	out_pose->position.x = m.m[0][3];
++	out_pose->position.y = m.m[1][3];
++	out_pose->position.z = m.m[2][3];
++}
++
++/*!
++ * Recover the tangent FOV from an OpenVR projection matrix
++ * (IVRSystem::GetProjectionMatrix layout, built from GetProjectionRaw:
++ * m00 = 2 / (r - l), m02 = (r + l) / (r - l), m11 = 2 / (b - t),
++ * m12 = (b + t) / (b - t), where t/b follow OpenVR's y-down raw tangents).
++ */
++static bool
++fov_from_projection(const vr::HmdMatrix44_t &p, struct xrt_fov *out_fov)
++{
++	float m00 = p.m[0][0];
++	float m02 = p.m[0][2];
++	float m11 = p.m[1][1];
++	float m12 = p.m[1][2];
++
++	if (!(fabsf(m00) > 1e-6f) || !(fabsf(m11) > 1e-6f) || !std::isfinite(m00) || !std::isfinite(m11)) {
++		return false;
++	}
++
++	float l = (m02 - 1.f) / m00;
++	float r = (m02 + 1.f) / m00;
++	float t = (m12 - 1.f) / m11;
++	float b = (m12 + 1.f) / m11;
++
++	out_fov->angle_left = atanf(l);
++	out_fov->angle_right = atanf(r);
++	out_fov->angle_up = atanf(-t);
++	out_fov->angle_down = atanf(-b);
++
++	return out_fov->angle_left < out_fov->angle_right && out_fov->angle_down < out_fov->angle_up;
++}
++
++
++/*
++ *
++ * Member functions.
++ *
++ */
++
++OvrdDirectMode::OvrdDirectMode(struct xrt_system *xsys,
++                               struct xrt_system_compositor *xsysc,
++                               struct xrt_device *xhmd)
++    : m_xsys(xsys), m_xsysc(xsysc), m_xhmd(xhmd)
++{
++	// The log context is shared, the per-file pointer is not.
++	ovrd_log_init(vr::VRDriverLog());
++}
++
++OvrdDirectMode::~OvrdDirectMode()
++{
++	std::lock_guard<std::mutex> lock(m_mutex);
++
++	for (TextureSet *set : m_sets) {
++		destroy_set(set);
++	}
++	m_sets.clear();
++
++	if (m_xcn != nullptr && m_session_running) {
++		xrt_comp_end_session(&m_xcn->base);
++	}
++	xrt_comp_native_destroy(&m_xcn);
++	xrt_session_destroy(&m_xs);
++}
++
++bool
++OvrdDirectMode::init(const struct xrt_pose eye_to_head[2], const struct xrt_fov fovs[2])
++{
++	m_eye_to_head[0] = eye_to_head[0];
++	m_eye_to_head[1] = eye_to_head[1];
++	m_fovs[0] = fovs[0];
++	m_fovs[1] = fovs[1];
++
++	struct xrt_session_info xsi = {};
++	xsi.is_overlay = false;
++
++	xrt_result_t xret = xrt_system_create_session(m_xsys, &xsi, &m_xs, &m_xcn);
++	if (xret != XRT_SUCCESS || m_xcn == nullptr) {
++		ovrd_log("direct mode: failed to create Monado session (%d)\n", xret);
++		return false;
++	}
++
++	struct xrt_begin_session_info bsi = {};
++	bsi.view_type = XRT_VIEW_TYPE_STEREO;
++	xret = xrt_comp_begin_session(&m_xcn->base, &bsi);
++	if (xret != XRT_SUCCESS) {
++		ovrd_log("direct mode: failed to begin Monado session (%d)\n", xret);
++		return false;
++	}
++	m_session_running = true;
++
++	ovrd_log("direct mode: Monado session running, %u swapchain formats\n", m_xcn->base.info.format_count);
++	for (uint32_t i = 0; i < m_xcn->base.info.format_count; i++) {
++		TRACE("direct mode: format[%u] = %" PRId64 "\n", i, m_xcn->base.info.formats[i]);
++	}
++
++	return true;
++}
++
++void
++OvrdDirectMode::poll_events()
++{
++	if (m_xs == nullptr) {
++		return;
++	}
++
++	union xrt_session_event xse;
++	while (true) {
++		xse = {};
++		if (xrt_session_poll_events(m_xs, &xse) != XRT_SUCCESS || xse.type == XRT_SESSION_EVENT_NONE) {
++			break;
++		}
++		switch (xse.type) {
++		case XRT_SESSION_EVENT_STATE_CHANGE:
++			ovrd_log("direct mode: session visible %d focused %d\n", xse.state.visible, xse.state.focused);
++			break;
++		case XRT_SESSION_EVENT_LOSS_PENDING:
++		case XRT_SESSION_EVENT_LOST: ovrd_log("direct mode: Monado session lost (%d)\n", xse.type); break;
++		default: TRACE("direct mode: session event %d\n", xse.type); break;
++		}
++	}
++}
++
++OvrdDirectMode::TextureSet *
++OvrdDirectMode::find_set(vr::SharedTextureHandle_t handle, uint32_t *out_index)
++{
++	for (TextureSet *set : m_sets) {
++		for (uint32_t i = 0; i < kSetImages; i++) {
++			if (set->handles[i] == handle) {
++				if (out_index != nullptr) {
++					*out_index = i;
++				}
++				return set;
++			}
++		}
++	}
++	return nullptr;
++}
++
++void
++OvrdDirectMode::acquire_next(TextureSet *set)
++{
++	uint32_t index = 0;
++	xrt_result_t xret = xrt_swapchain_acquire_image(set->xsc, &index);
++	if (xret != XRT_SUCCESS || index >= kSetImages) {
++		ovrd_log("direct mode: acquire failed (%d, index %u)\n", xret, index);
++		set->acquired = -1;
++		return;
++	}
++
++	// Wait until Monado no longer reads the image before SteamVR renders to it.
++	xret = xrt_swapchain_wait_image(set->xsc, INT64_MAX, index);
++	if (xret != XRT_SUCCESS) {
++		ovrd_log("direct mode: wait_image failed (%d)\n", xret);
++	}
++
++	set->acquired = (int32_t)index;
++	set->submitted = false;
++}
++
++void
++OvrdDirectMode::destroy_set(TextureSet *set)
++{
++	if (set->acquired >= 0) {
++		xrt_swapchain_release_image(set->xsc, (uint32_t)set->acquired);
++	}
++	if (debug_get_num_option_ovrd_direct_handle() == 1) {
++		for (uint32_t i = 0; i < kSetImages; i++) {
++			close((int)set->handles[i]);
++		}
++	}
++	xrt_swapchain_reference(&set->xsc, nullptr);
++	delete set;
++}
++
++void
++OvrdDirectMode::CreateSwapTextureSet(uint32_t unPid,
++                                     const SwapTextureSetDesc_t *pSwapTextureSetDesc,
++                                     SwapTextureSet_t *pOutSwapTextureSet)
++{
++	std::lock_guard<std::mutex> lock(m_mutex);
++
++	*pOutSwapTextureSet = {};
++
++	if (m_xcn == nullptr) {
++		ovrd_log("direct mode: CreateSwapTextureSet without a Monado session\n");
++		return;
++	}
++
++	const SwapTextureSetDesc_t *d = pSwapTextureSetDesc;
++	ovrd_log("direct mode: CreateSwapTextureSet pid %u %ux%u format %u samples %u\n", unPid, d->nWidth,
++	         d->nHeight, d->nFormat, d->nSampleCount);
++
++	// Assumption: on Linux nFormat is a VkFormat (DXGI_FORMAT on Windows).
++	uint32_t format = d->nFormat;
++	bool listed = false;
++	for (uint32_t i = 0; i < m_xcn->base.info.format_count; i++) {
++		if (m_xcn->base.info.formats[i] == (int64_t)format) {
++			listed = true;
++		}
++	}
++	if (!listed) {
++		ovrd_log("direct mode: format %u not offered by Monado, using R8G8B8A8_SRGB\n", format);
++		format = OVRD_VK_FORMAT_R8G8B8A8_SRGB;
++	}
++
++	struct xrt_swapchain_create_info info = {};
++	info.bits = (enum xrt_swapchain_usage_bits)(XRT_SWAPCHAIN_USAGE_COLOR | XRT_SWAPCHAIN_USAGE_SAMPLED |
++	                                            XRT_SWAPCHAIN_USAGE_TRANSFER_DST);
++	info.format = format;
++	info.sample_count = d->nSampleCount > 0 ? d->nSampleCount : 1;
++	info.width = d->nWidth;
++	info.height = d->nHeight;
++	info.face_count = 1;
++	info.array_size = 1;
++	info.mip_count = 1;
++
++	struct xrt_swapchain *xsc = nullptr;
++	xrt_result_t xret = xrt_comp_create_swapchain(&m_xcn->base, &info, &xsc);
++	if (xret != XRT_SUCCESS || xsc == nullptr) {
++		ovrd_log("direct mode: create_swapchain failed (%d)\n", xret);
++		return;
++	}
++	if (xsc->image_count < kSetImages) {
++		ovrd_log("direct mode: swapchain has %u images, need %u\n", xsc->image_count, kSetImages);
++		xrt_swapchain_reference(&xsc, nullptr);
++		return;
++	}
++	if (xsc->image_count > kSetImages) {
++		// Acquire order is round robin, so more images would hand out indices SteamVR cannot name.
++		ovrd_log("direct mode: swapchain has %u images, only %u usable\n", xsc->image_count, kSetImages);
++		xrt_swapchain_reference(&xsc, nullptr);
++		return;
++	}
++
++	struct xrt_swapchain_native *xscn = (struct xrt_swapchain_native *)xsc;
++
++	TextureSet *set = new TextureSet{};
++	set->pid = unPid;
++	set->xsc = xsc;
++	set->width = d->nWidth;
++	set->height = d->nHeight;
++	set->acquired = -1;
++
++	for (uint32_t i = 0; i < kSetImages; i++) {
++		int fd = (int)xscn->images[i].handle;
++		if (debug_get_num_option_ovrd_direct_handle() == 1) {
++			fd = dup(fd);
++		}
++		set->handles[i] = (vr::SharedTextureHandle_t)fd;
++		pOutSwapTextureSet->rSharedTextureHandles[i] = set->handles[i];
++		ovrd_log("direct mode:   image %u handle %d size %" PRIu64 " dedicated %d\n", i, fd,
++		         xscn->images[i].size, xscn->images[i].use_dedicated_allocation);
++	}
++	pOutSwapTextureSet->unTextureFlags = 0;
++
++	acquire_next(set);
++	m_sets.push_back(set);
++}
++
++void
++OvrdDirectMode::DestroySwapTextureSet(vr::SharedTextureHandle_t sharedTextureHandle)
++{
++	std::lock_guard<std::mutex> lock(m_mutex);
++
++	TextureSet *set = find_set(sharedTextureHandle, nullptr);
++	if (set == nullptr) {
++		ovrd_log("direct mode: DestroySwapTextureSet unknown handle %" PRIu64 "\n", sharedTextureHandle);
++		return;
++	}
++
++	for (auto it = m_sets.begin(); it != m_sets.end(); ++it) {
++		if (*it == set) {
++			m_sets.erase(it);
++			break;
++		}
++	}
++	destroy_set(set);
++}
++
++void
++OvrdDirectMode::DestroyAllSwapTextureSets(uint32_t unPid)
++{
++	std::lock_guard<std::mutex> lock(m_mutex);
++
++	for (auto it = m_sets.begin(); it != m_sets.end();) {
++		if ((*it)->pid == unPid) {
++			destroy_set(*it);
++			it = m_sets.erase(it);
++		} else {
++			++it;
++		}
++	}
++}
++
++void
++OvrdDirectMode::GetNextSwapTextureSetIndex(vr::SharedTextureHandle_t sharedTextureHandles[2], uint32_t (*pIndices)[2])
++{
++	std::lock_guard<std::mutex> lock(m_mutex);
++
++	for (uint32_t eye = 0; eye < 2; eye++) {
++		TextureSet *set = find_set(sharedTextureHandles[eye], nullptr);
++		if (set == nullptr) {
++			(*pIndices)[eye] = 0;
++			continue;
++		}
++		if (set->acquired < 0) {
++			acquire_next(set);
++		}
++		(*pIndices)[eye] = set->acquired >= 0 ? (uint32_t)set->acquired : 0;
++	}
++	TRACE("direct mode: next index %u %u\n", (*pIndices)[0], (*pIndices)[1]);
++}
++
++void
++OvrdDirectMode::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2])
++{
++	std::lock_guard<std::mutex> lock(m_mutex);
++
++	if (m_layer_count >= kMaxLayers) {
++		ovrd_log("direct mode: too many layers, dropping one\n");
++		return;
++	}
++
++	Layer &layer = m_layers[m_layer_count];
++	for (uint32_t eye = 0; eye < 2; eye++) {
++		uint32_t index = 0;
++		TextureSet *set = find_set(perEye[eye].hTexture, &index);
++		if (set == nullptr) {
++			ovrd_log("direct mode: SubmitLayer unknown handle %" PRIu64 "\n", perEye[eye].hTexture);
++			return;
++		}
++		if (set->acquired != (int32_t)index) {
++			// SteamVR rendered into an image we did not hand out; show what we hold.
++			TRACE("direct mode: submitted index %u, acquired %d\n", index, set->acquired);
++			if (set->acquired < 0) {
++				return;
++			}
++			index = (uint32_t)set->acquired;
++		}
++
++		struct xrt_pose hmd_pose;
++		pose_from_hmd_matrix(perEye[eye].mHmdPose, &hmd_pose);
++
++		layer.set[eye] = set;
++		layer.index[eye] = index;
++		layer.bounds[eye] = perEye[eye].bounds;
++		math_pose_transform(&hmd_pose, &m_eye_to_head[eye], &layer.pose[eye]);
++		if (!fov_from_projection(perEye[eye].mProjection, &layer.fov[eye])) {
++			layer.fov[eye] = m_fovs[eye];
++		}
++		set->submitted = true;
++	}
++
++	if (!m_logged_first_submit) {
++		m_logged_first_submit = true;
++		const struct xrt_fov &f = layer.fov[0];
++		ovrd_log("direct mode: first layer, left fov l%f r%f u%f d%f, prediction %fs\n", f.angle_left,
++		         f.angle_right, f.angle_up, f.angle_down, perEye[0].flHmdPosePredictionTimeInSecondsFromNow);
++	}
++
++	m_layer_count++;
++}
++
++bool
++OvrdDirectMode::ensure_frame_begun()
++{
++	if (m_frame_begun) {
++		return true;
++	}
++
++	xrt_result_t xret =
++	    xrt_comp_wait_frame(&m_xcn->base, &m_frame_id, &m_display_time_ns, &m_display_period_ns);
++	if (xret != XRT_SUCCESS) {
++		ovrd_log("direct mode: wait_frame failed (%d)\n", xret);
++		return false;
++	}
++	xret = xrt_comp_begin_frame(&m_xcn->base, m_frame_id);
++	if (xret != XRT_SUCCESS) {
++		ovrd_log("direct mode: begin_frame failed (%d)\n", xret);
++		return false;
++	}
++
++	m_frame_begun = true;
++	return true;
++}
++
++void
++OvrdDirectMode::fill_view(const TextureSet *set,
++                          uint32_t index,
++                          const vr::VRTextureBounds_t &bounds,
++                          const struct xrt_pose &pose,
++                          const struct xrt_fov &fov,
++                          struct xrt_layer_projection_view_data *out_view,
++                          bool *out_flip_y)
++{
++	float u0 = bounds.uMin, u1 = bounds.uMax;
++	float v0 = bounds.vMin, v1 = bounds.vMax;
++
++	// OpenVR flips an image by swapping vMin and vMax.
++	if (v0 > v1) {
++		float tmp = v0;
++		v0 = v1;
++		v1 = tmp;
++		*out_flip_y = true;
++	}
++
++	out_view->sub.image_index = index;
++	out_view->sub.array_index = 0;
++	out_view->sub.rect.offset.w = (int32_t)(u0 * set->width);
++	out_view->sub.rect.offset.h = (int32_t)(v0 * set->height);
++	out_view->sub.rect.extent.w = (int32_t)((u1 - u0) * set->width);
++	out_view->sub.rect.extent.h = (int32_t)((v1 - v0) * set->height);
++	out_view->sub.norm_rect.x = u0;
++	out_view->sub.norm_rect.y = v0;
++	out_view->sub.norm_rect.w = u1 - u0;
++	out_view->sub.norm_rect.h = v1 - v0;
++	out_view->fov = fov;
++	out_view->pose = pose;
++}
++
++void
++OvrdDirectMode::Present(vr::SharedTextureHandle_t syncTexture)
++{
++	std::lock_guard<std::mutex> lock(m_mutex);
++
++	if (m_xcn == nullptr) {
++		return;
++	}
++
++	// Release first: Monado reads only released images.
++	for (TextureSet *set : m_sets) {
++		if (set->submitted && set->acquired >= 0) {
++			xrt_swapchain_release_image(set->xsc, (uint32_t)set->acquired);
++		}
++	}
++
++	if (!ensure_frame_begun()) {
++		m_dropped++;
++		m_layer_count = 0;
++		return;
++	}
++
++	struct xrt_layer_frame_data frame_data = {};
++	frame_data.frame_id = m_frame_id;
++	frame_data.display_time_ns = m_display_time_ns;
++	frame_data.env_blend_mode = XRT_BLEND_MODE_OPAQUE;
++	xrt_comp_layer_begin(&m_xcn->base, &frame_data);
++
++	for (uint32_t i = 0; i < m_layer_count; i++) {
++		const Layer &l = m_layers[i];
++
++		struct xrt_layer_data data = {};
++		data.type = XRT_LAYER_PROJECTION;
++		data.name = XRT_INPUT_GENERIC_HEAD_POSE;
++		data.timestamp = m_display_time_ns;
++		data.flags = i == 0 ? (enum xrt_layer_composition_flags)0
++		                    : XRT_LAYER_COMPOSITION_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
++		data.color_scale = {1.f, 1.f, 1.f, 1.f};
++		data.color_bias = {0.f, 0.f, 0.f, 0.f};
++		data.view_count = 2;
++
++		bool flip_y = false;
++		struct xrt_swapchain *xscs[XRT_MAX_VIEWS] = {};
++		for (uint32_t eye = 0; eye < 2; eye++) {
++			fill_view(l.set[eye], l.index[eye], l.bounds[eye], l.pose[eye], l.fov[eye], &data.proj.v[eye],
++			          &flip_y);
++			xscs[eye] = l.set[eye]->xsc;
++		}
++		data.flip_y = flip_y;
++
++		xrt_comp_layer_projection(&m_xcn->base, m_xhmd, xscs, &data);
++	}
++
++	/*
++	 * No sync handle: SteamVR's Linux contract for syncTexture is not
++	 * documented. Rendering is assumed complete when Present is called.
++	 */
++	(void)syncTexture;
++	xrt_result_t xret = xrt_comp_layer_commit(&m_xcn->base, XRT_GRAPHICS_SYNC_HANDLE_INVALID);
++	if (xret != XRT_SUCCESS) {
++		ovrd_log("direct mode: layer_commit failed (%d)\n", xret);
++	}
++
++	m_frame_begun = false;
++	m_layer_count = 0;
++	m_presents++;
++
++	// Hand out the next images.
++	for (TextureSet *set : m_sets) {
++		if (set->submitted) {
++			acquire_next(set);
++		}
++	}
++
++	TRACE("direct mode: present frame %" PRId64 "\n", m_frame_id);
++}
++
++void
++OvrdDirectMode::PostPresent(const Throttling_t *pThrottling)
++{
++	std::lock_guard<std::mutex> lock(m_mutex);
++
++	if (m_xcn == nullptr) {
++		return;
++	}
++
++	// Block until Monado wants the next frame: this paces SteamVR's compositor.
++	ensure_frame_begun();
++}
++
++void
++OvrdDirectMode::GetFrameTiming(vr::DriverDirectMode_FrameTiming *pFrameTiming)
++{
++	std::lock_guard<std::mutex> lock(m_mutex);
++
++	if (pFrameTiming->m_nSize < sizeof(vr::DriverDirectMode_FrameTiming)) {
++		return;
++	}
++
++	pFrameTiming->m_nNumFramePresents = 1;
++	pFrameTiming->m_nNumMisPresented = 0;
++	pFrameTiming->m_nNumDroppedFrames = m_dropped;
++	pFrameTiming->m_nReprojectionFlags = 0;
++	m_dropped = 0;
++}
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.hpp b/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.hpp
+new file mode 100644
+index 000000000..5964ae127
+--- /dev/null
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.hpp
+@@ -0,0 +1,133 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  OpenVR driver direct mode component that forwards SteamVR's
++ *         compositor output to a Monado system compositor.
++ * @ingroup st_ovrd
++ */
++
++#pragma once
++
++#include "openvr_driver.h"
++
++#include <mutex>
++#include <vector>
++
++extern "C" {
++#include "xrt/xrt_compositor.h"
++#include "xrt/xrt_device.h"
++#include "xrt/xrt_session.h"
++#include "xrt/xrt_system.h"
++}
++
++/*!
++ * Implements IVRDriverDirectModeComponent on top of an xrt_system and its
++ * system compositor, normally the IPC client of monado-service.
++ *
++ * SteamVR's compositor renders into swapchains that the Monado service
++ * allocates; each Present becomes one Monado frame with one projection layer
++ * per SubmitLayer call. Monado does distortion, pacing and scanout.
++ *
++ * @ingroup st_ovrd
++ */
++class OvrdDirectMode : public vr::IVRDriverDirectModeComponent
++{
++public:
++	OvrdDirectMode(struct xrt_system *xsys, struct xrt_system_compositor *xsysc, struct xrt_device *xhmd);
++	virtual ~OvrdDirectMode();
++
++	//! Creates the session and begins it, false on failure.
++	bool
++	init(const struct xrt_pose eye_to_head[2], const struct xrt_fov fovs[2]);
++
++	//! Drain session events, called from the server driver's RunFrame.
++	void
++	poll_events();
++
++	// IVRDriverDirectModeComponent
++	void
++	CreateSwapTextureSet(uint32_t unPid,
++	                     const SwapTextureSetDesc_t *pSwapTextureSetDesc,
++	                     SwapTextureSet_t *pOutSwapTextureSet) override;
++	void
++	DestroySwapTextureSet(vr::SharedTextureHandle_t sharedTextureHandle) override;
++	void
++	DestroyAllSwapTextureSets(uint32_t unPid) override;
++	void
++	GetNextSwapTextureSetIndex(vr::SharedTextureHandle_t sharedTextureHandles[2], uint32_t (*pIndices)[2]) override;
++	void
++	SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2]) override;
++	void
++	Present(vr::SharedTextureHandle_t syncTexture) override;
++	void
++	PostPresent(const Throttling_t *pThrottling) override;
++	void
++	GetFrameTiming(vr::DriverDirectMode_FrameTiming *pFrameTiming) override;
++
++private:
++	static constexpr uint32_t kSetImages = 3;
++	static constexpr uint32_t kMaxLayers = 16;
++
++	struct TextureSet
++	{
++		uint32_t pid;
++		struct xrt_swapchain *xsc;
++		uint32_t width, height;
++		vr::SharedTextureHandle_t handles[kSetImages];
++		//! Image index currently handed to SteamVR for rendering, -1 if none.
++		int32_t acquired;
++		//! Set when the acquired image was submitted in the current frame.
++		bool submitted;
++	};
++
++	struct Layer
++	{
++		TextureSet *set[2];
++		uint32_t index[2];
++		vr::VRTextureBounds_t bounds[2];
++		struct xrt_pose pose[2];
++		struct xrt_fov fov[2];
++	};
++
++	TextureSet *
++	find_set(vr::SharedTextureHandle_t handle, uint32_t *out_index);
++	void
++	acquire_next(TextureSet *set);
++	void
++	destroy_set(TextureSet *set);
++	bool
++	ensure_frame_begun();
++	void
++	fill_view(const TextureSet *set,
++	          uint32_t index,
++	          const vr::VRTextureBounds_t &bounds,
++	          const struct xrt_pose &pose,
++	          const struct xrt_fov &fov,
++	          struct xrt_layer_projection_view_data *out_view,
++	          bool *out_flip_y);
++
++	struct xrt_system *m_xsys = nullptr;
++	struct xrt_system_compositor *m_xsysc = nullptr;
++	struct xrt_device *m_xhmd = nullptr;
++	struct xrt_session *m_xs = nullptr;
++	struct xrt_compositor_native *m_xcn = nullptr;
++
++	struct xrt_pose m_eye_to_head[2] = {};
++	struct xrt_fov m_fovs[2] = {};
++
++	std::mutex m_mutex;
++	std::vector<TextureSet *> m_sets;
++	Layer m_layers[kMaxLayers] = {};
++	uint32_t m_layer_count = 0;
++
++	bool m_session_running = false;
++	bool m_frame_begun = false;
++	int64_t m_frame_id = -1;
++	int64_t m_display_time_ns = 0;
++	int64_t m_display_period_ns = 0;
++
++	uint32_t m_presents = 0;
++	uint32_t m_dropped = 0;
++	bool m_logged_first_submit = false;
++};
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp b/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
+index 45bd020b0..9f99c39bb 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
+@@ -19,6 +19,7 @@
+ 
+ #include "math/m_api.h"
+ #include "ovrd_log.hpp"
++#include "ovrd_direct_mode.hpp"
+ #include "openvr_driver.h"
+ 
+ extern "C" {
+@@ -38,6 +39,7 @@ extern "C" {
+ #include "xrt/xrt_defines.h"
+ #include "xrt/xrt_device.h"
+ #include "xrt/xrt_instance.h"
++#include "xrt/xrt_compositor.h"
+ 
+ #include "b_ovrd_generated_bindings.h"
+ }
+@@ -59,6 +61,13 @@ DEBUG_GET_ONCE_NUM_OPTION(scale_percentage, "XRT_COMPOSITOR_SCALE_PERCENTAGE", 1
+ 
+ #define OPENVR_BONE_COUNT 31
+ 
++/*!
++ * Set by the target before SteamVR initialises the driver: present through a
++ * Monado system compositor (driver direct mode) instead of letting SteamVR's
++ * compositor drive the display.
++ */
++static bool g_direct_mode = false;
++
+ // Debug define(s), always off.
+ #undef DUMP_POSE
+ #undef DUMP_POSE_CONTROLLERS
+@@ -831,7 +840,8 @@ public:
+ 				return vr::VRInitError_Unknown;
+ 			}
+ 
+-			m_input_profile = std::string("{monado}/input/") + std::string(p->steamvr_input_profile_path);
++			const char *res = g_direct_mode ? "{monado_ipc}/input/" : "{monado}/input/";
++			m_input_profile = std::string(res) + std::string(p->steamvr_input_profile_path);
+ 			m_controller_type = p->steamvr_controller_type;
+ 		}
+ 
+@@ -1134,14 +1144,31 @@ private:
+ class CDeviceDriver_Monado : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponent
+ {
+ public:
+-	CDeviceDriver_Monado(struct xrt_instance *xinst, struct xrt_device *xdev) : m_xdev(xdev)
++	CDeviceDriver_Monado(struct xrt_instance *xinst,
++	                     struct xrt_device *xdev,
++	                     struct xrt_system_compositor *xsysc = NULL)
++	    : m_xdev(xdev), m_xsysc(xsysc)
+ 	{
+ 		//! @todo latency
+ 		m_flSecondsFromVsyncToPhotons = 0.011f;
+ 
+-		float ns = (float)m_xdev->hmd->screens->nominal_frame_interval_ns;
+-		m_flDisplayFrequency = 1.f / ns * 1000.f * 1000.f * 1000.f;
+-		ovrd_log("display frequency from device: %f\n", m_flDisplayFrequency);
++		if (m_xsysc != NULL) {
++			// The IPC client device carries no screen data, the system compositor does.
++			m_flDisplayFrequency = 0.f;
++			if (m_xsysc->info.refresh_rate_count > 0) {
++				m_flDisplayFrequency = m_xsysc->info.refresh_rates_hz[0];
++			}
++			struct xrt_view_config vc = {};
++			if (xrt_syscomp_get_view_config(m_xsysc, XRT_VIEW_TYPE_STEREO, &vc) == XRT_SUCCESS) {
++				m_recommended_w = vc.views[0].recommended.width_pixels;
++				m_recommended_h = vc.views[0].recommended.height_pixels;
++			}
++			ovrd_log("display frequency from system compositor: %f\n", m_flDisplayFrequency);
++		} else {
++			float ns = (float)m_xdev->hmd->screens->nominal_frame_interval_ns;
++			m_flDisplayFrequency = 1.f / ns * 1000.f * 1000.f * 1000.f;
++			ovrd_log("display frequency from device: %f\n", m_flDisplayFrequency);
++		}
+ 
+ 		// steamvr can really misbehave when freq is inf or so
+ 		if (m_flDisplayFrequency < 0 || m_flDisplayFrequency > 1000) {
+@@ -1180,6 +1207,11 @@ public:
+ 	virtual void DebugRequest(const char *pchRequest, char *pchResponseBuffer, uint32_t unResponseBufferSize);
+ 	virtual vr::DriverPose_t GetPose();
+ 
++	//! Driver direct mode: SteamVR hands its frames to this component.
++	void SetDirectMode(OvrdDirectMode *direct) { m_direct = direct; }
++	const struct xrt_pose *GetEyeToHead() const { return m_view_pose; }
++	const struct xrt_fov *GetFovs() const { return m_fovs; }
++
+ 	// IVRDisplayComponent
+ 	virtual void GetWindowBounds(int32_t *pnX, int32_t *pnY, uint32_t *pnWidth, uint32_t *pnHeight);
+ 	virtual bool IsDisplayOnDesktop();
+@@ -1194,6 +1226,10 @@ public:
+ 
+ private:
+ 	struct xrt_device *m_xdev = NULL;
++	struct xrt_system_compositor *m_xsysc = NULL;
++	OvrdDirectMode *m_direct = NULL;
++	uint32_t m_recommended_w = 0;
++	uint32_t m_recommended_h = 0;
+ 
+ 	// clang-format off
+ 
+@@ -1274,6 +1310,12 @@ CDeviceDriver_Monado::Activate(vr::TrackedDeviceIndex_t unObjectId)
+ 	// avoid "not fullscreen" warnings from vrmonitor
+ 	//vr::VRProperties()->SetBoolProperty(m_ulPropertyContainer, vr::Prop_IsOnDesktop_Bool, false);
+ 
++	if (m_direct != NULL) {
++		// Monado owns the display: no EDID match, no vsync events from us.
++		vr::VRProperties()->SetBoolProperty(m_ulPropertyContainer, vr::Prop_IsOnDesktop_Bool, false);
++		vr::VRProperties()->SetBoolProperty(m_ulPropertyContainer, vr::Prop_DriverDirectModeSendsVsyncEvents_Bool, false);
++	}
++
+ 	// clang-format on
+ 
+ 
+@@ -1316,6 +1358,9 @@ CDeviceDriver_Monado::GetComponent(const char *pchComponentNameAndVersion)
+ 	if (strcmp(pchComponentNameAndVersion, vr::IVRDisplayComponent_Version) == 0) {
+ 		return (vr::IVRDisplayComponent *)this;
+ 	}
++	if (m_direct != NULL && strcmp(pchComponentNameAndVersion, vr::IVRDriverDirectModeComponent_Version) == 0) {
++		return (vr::IVRDriverDirectModeComponent *)m_direct;
++	}
+ 	// clang-format on
+ 
+ 	return NULL;
+@@ -1404,9 +1449,14 @@ CDeviceDriver_Monado::GetWindowBounds(int32_t *pnX, int32_t *pnY, uint32_t *pnWi
+ 	*pnX = 1920;
+ 	*pnY = 0;
+ 
+-	*pnWidth = m_xdev->hmd->screens[0].w_pixels;
+-	*pnHeight = m_xdev->hmd->screens[0].h_pixels;
+-	;
++	if (m_direct != NULL) {
++		*pnX = 0;
++		*pnWidth = m_xdev->hmd->views[0].display.w_pixels + m_xdev->hmd->views[1].display.w_pixels;
++		*pnHeight = m_xdev->hmd->views[0].display.h_pixels;
++	} else {
++		*pnWidth = m_xdev->hmd->screens[0].w_pixels;
++		*pnHeight = m_xdev->hmd->screens[0].h_pixels;
++	}
+ 
+ 	ovrd_log("Window Bounds: %dx%d\n", *pnWidth, *pnHeight);
+ }
+@@ -1426,6 +1476,14 @@ CDeviceDriver_Monado::IsDisplayRealDisplay()
+ void
+ CDeviceDriver_Monado::GetRecommendedRenderTargetSize(uint32_t *pnWidth, uint32_t *pnHeight)
+ {
++	if (m_direct != NULL && m_recommended_w > 0 && m_recommended_h > 0) {
++		// Per eye, already scaled by the Monado service.
++		*pnWidth = m_recommended_w;
++		*pnHeight = m_recommended_h;
++		ovrd_log("Render Target Size: %dx%d (system compositor)\n", *pnWidth, *pnHeight);
++		return;
++	}
++
+ 	int scale = debug_get_num_option_scale_percentage();
+ 	float fscale = (float)scale / 100.f;
+ 
+@@ -1441,11 +1499,19 @@ void
+ CDeviceDriver_Monado::GetEyeOutputViewport(
+     vr::EVREye eEye, uint32_t *pnX, uint32_t *pnY, uint32_t *pnWidth, uint32_t *pnHeight)
+ {
+-	*pnWidth = m_xdev->hmd->views[eEye].viewport.w_pixels;
+-	*pnHeight = m_xdev->hmd->views[eEye].viewport.h_pixels;
++	if (m_direct != NULL) {
++		// Side by side; only informative in direct mode.
++		*pnWidth = m_xdev->hmd->views[eEye].display.w_pixels;
++		*pnHeight = m_xdev->hmd->views[eEye].display.h_pixels;
++		*pnX = eEye == vr::Eye_Left ? 0 : m_xdev->hmd->views[0].display.w_pixels;
++		*pnY = 0;
++	} else {
++		*pnWidth = m_xdev->hmd->views[eEye].viewport.w_pixels;
++		*pnHeight = m_xdev->hmd->views[eEye].viewport.h_pixels;
+ 
+-	*pnX = m_xdev->hmd->views[eEye].viewport.x_pixels;
+-	*pnY = m_xdev->hmd->views[eEye].viewport.y_pixels;
++		*pnX = m_xdev->hmd->views[eEye].viewport.x_pixels;
++		*pnY = m_xdev->hmd->views[eEye].viewport.y_pixels;
++	}
+ 
+ 	ovrd_log("Output Viewport for eye %d: %dx%d offset %dx%d\n", eEye, *pnWidth, *pnHeight, *pnX, *pnY);
+ }
+@@ -1453,10 +1519,12 @@ CDeviceDriver_Monado::GetEyeOutputViewport(
+ void
+ CDeviceDriver_Monado::GetProjectionRaw(vr::EVREye eEye, float *pfLeft, float *pfRight, float *pfTop, float *pfBottom)
+ {
+-	*pfLeft = tanf(m_xdev->hmd->distortion.fov[eEye].angle_left);
+-	*pfRight = tanf(m_xdev->hmd->distortion.fov[eEye].angle_right);
+-	*pfTop = tanf(-m_xdev->hmd->distortion.fov[eEye].angle_up);
+-	*pfBottom = tanf(-m_xdev->hmd->distortion.fov[eEye].angle_down);
++	// The IPC client device has no distortion FOV; use the view FOV from the service.
++	const struct xrt_fov *fov = m_direct != NULL ? &m_fovs[eEye] : &m_xdev->hmd->distortion.fov[eEye];
++	*pfLeft = tanf(fov->angle_left);
++	*pfRight = tanf(fov->angle_right);
++	*pfTop = tanf(-fov->angle_up);
++	*pfBottom = tanf(-fov->angle_down);
+ 	ovrd_log("Projection Raw: L%f R%f T%f B%f\n", *pfLeft, *pfRight, *pfTop, *pfBottom);
+ }
+ 
+@@ -1467,6 +1535,14 @@ CDeviceDriver_Monado::ComputeDistortion(vr::EVREye eEye, float fU, float fV)
+ 	 * UVs range from 0 to 1 with 0,0 in the upper left corner of the
+ 	 * source render target. The 0,0 to 1,1 range covers a single eye. */
+ 
++	if (m_direct != NULL) {
++		// Monado distorts; SteamVR must hand over undistorted views.
++		vr::DistortionCoordinates_t identity;
++		identity.rfRed[0] = identity.rfGreen[0] = identity.rfBlue[0] = fU;
++		identity.rfRed[1] = identity.rfGreen[1] = identity.rfBlue[1] = fV;
++		return identity;
++	}
++
+ 	struct xrt_vec2 *rot = m_xdev->hmd->views[eEye].rot.vecs;
+ 
+ 	// multiply 2x2 rotation matrix with fU, fV scaled to [-1, 1]
+@@ -1544,8 +1620,10 @@ private:
+ 	struct xrt_system *m_xsys = NULL;
+ 	struct xrt_system_devices *m_xsysd = NULL;
+ 	struct xrt_space_overseer *m_xso = NULL;
++	struct xrt_system_compositor *m_xsysc = NULL;
+ 	struct xrt_device *m_xhmd = NULL;
+ 
++	OvrdDirectMode *m_direct = NULL;
+ 	CDeviceDriver_Monado *m_MonadoDeviceDriver = NULL;
+ 	CDeviceDriver_Monado_Controller *m_left = NULL;
+ 	CDeviceDriver_Monado_Controller *m_right = NULL;
+@@ -1573,14 +1651,15 @@ CServerDriver_Monado::Init(vr::IVRDriverContext *pDriverContext)
+ 		return vr::VRInitError_Init_HmdNotFound;
+ 	}
+ 
+-	xret = xrt_instance_create_system(m_xinst, &m_xsys, &m_xsysd, &m_xso, NULL);
++	xret = xrt_instance_create_system(m_xinst, &m_xsys, &m_xsysd, &m_xso, g_direct_mode ? &m_xsysc : NULL);
+ 	if (xret < 0) {
+ 		ovrd_log("Failed to create system devices\n");
+ 		xrt_instance_destroy(&m_xinst);
+ 		return vr::VRInitError_Init_HmdNotFound;
+ 	}
+-	if (m_xsysd->static_roles.head == NULL) {
++	if (m_xsysd->static_roles.head == NULL || (g_direct_mode && m_xsysc == NULL)) {
+ 		ovrd_log("Didn't get a HMD device!\n");
++		xrt_syscomp_destroy(&m_xsysc);
+ 		xrt_space_overseer_destroy(&m_xso);
+ 		xrt_system_devices_destroy(&m_xsysd);
+ 		xrt_system_destroy(&m_xsys);
+@@ -1591,7 +1670,26 @@ CServerDriver_Monado::Init(vr::IVRDriverContext *pDriverContext)
+ 	m_xhmd = m_xsysd->static_roles.head;
+ 
+ 	ovrd_log("Selected HMD %s\n", m_xhmd->str);
+-	m_MonadoDeviceDriver = new CDeviceDriver_Monado(m_xinst, m_xhmd);
++	m_MonadoDeviceDriver = new CDeviceDriver_Monado(m_xinst, m_xhmd, m_xsysc);
++
++	if (g_direct_mode) {
++		m_direct = new OvrdDirectMode(m_xsys, m_xsysc, m_xhmd);
++		if (!m_direct->init(m_MonadoDeviceDriver->GetEyeToHead(), m_MonadoDeviceDriver->GetFovs())) {
++			ovrd_log("Failed to start driver direct mode\n");
++			delete m_direct;
++			m_direct = NULL;
++			delete m_MonadoDeviceDriver;
++			m_MonadoDeviceDriver = NULL;
++			xrt_syscomp_destroy(&m_xsysc);
++			xrt_space_overseer_destroy(&m_xso);
++			xrt_system_devices_destroy(&m_xsysd);
++			xrt_system_destroy(&m_xsys);
++			xrt_instance_destroy(&m_xinst);
++			return vr::VRInitError_Init_HmdNotFound;
++		}
++		m_MonadoDeviceDriver->SetDirectMode(m_direct);
++	}
++
+ 	//! @todo provide a serial number
+ 	vr::VRServerDriverHost()->TrackedDeviceAdded(m_xhmd->str, vr::TrackedDeviceClass_HMD, m_MonadoDeviceDriver);
+ 
+@@ -1607,9 +1705,11 @@ CServerDriver_Monado::Init(vr::IVRDriverContext *pDriverContext)
+ 		right_xdev = m_xsysd->static_xdevs[system_roles.right];
+ 	}
+ 
+-	// use steamvr room setup instead
+-	struct xrt_vec3 offset = {0, 0, 0};
+-	u_builder_setup_tracking_origins(m_xhmd, nullptr, left_xdev, right_xdev, nullptr, &offset);
++	// use steamvr room setup instead; with a service, the service owns the origins
++	if (!g_direct_mode) {
++		struct xrt_vec3 offset = {0, 0, 0};
++		u_builder_setup_tracking_origins(m_xhmd, nullptr, left_xdev, right_xdev, nullptr, &offset);
++	}
+ 
+ 	if (left_xdev) {
+ 		m_left = new CDeviceDriver_Monado_Controller(m_xinst, left_xdev, XRT_HAND_LEFT);
+@@ -1631,12 +1731,23 @@ CServerDriver_Monado::Cleanup()
+ 		m_MonadoDeviceDriver = NULL;
+ 	}
+ 
++	// The session and its swapchains go before the system compositor.
++	if (m_direct != NULL) {
++		delete m_direct;
++		m_direct = NULL;
++	}
++	xrt_syscomp_destroy(&m_xsysc);
++
+ 	xrt_space_overseer_destroy(&m_xso);
+ 	xrt_system_devices_destroy(&m_xsysd);
+ 	xrt_system_destroy(&m_xsys);
+ 	m_xhmd = NULL;
+-	m_left->m_xdev = NULL;
+-	m_right->m_xdev = NULL;
++	if (m_left) {
++		m_left->m_xdev = NULL;
++	}
++	if (m_right) {
++		m_right->m_xdev = NULL;
++	}
+ 
+ 	if (m_xinst) {
+ 		xrt_instance_destroy(&m_xinst);
+@@ -1696,6 +1807,9 @@ CServerDriver_Monado::RunFrame()
+ 	if (m_right) {
+ 		m_right->RunFrame();
+ 	}
++	if (m_direct) {
++		m_direct->poll_events();
++	}
+ 
+ 	// https://github.com/ValveSoftware/openvr/issues/719#issuecomment-358038640
+ 	struct vr::VREvent_t event;
+@@ -1828,6 +1942,12 @@ CWatchdogDriver_Monado::Cleanup()
+  *
+  */
+ 
++void
++ovrd_set_direct_mode(bool direct_mode)
++{
++	g_direct_mode = direct_mode;
++}
++
+ void *
+ ovrd_hmd_driver_impl(const char *pInterfaceName, int *pReturnCode)
+ {
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_interface.h b/src/xrt/state_trackers/steamvr_drv/ovrd_interface.h
+index 67e33dcad..8d4bb193c 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_interface.h
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_interface.h
+@@ -27,3 +27,13 @@
+  */
+ void *
+ ovrd_hmd_driver_impl(const char *pInterfaceName, int *pReturnCode);
++
++/*!
++ * Select driver direct mode: frames from SteamVR's compositor go to the
++ * system compositor of the Monado instance (normally monado-service over IPC).
++ * Call before SteamVR initialises the driver.
++ *
++ * @ingroup st_ovrd
++ */
++void
++ovrd_set_direct_mode(bool direct_mode);
+diff --git a/src/xrt/targets/steamvr_drv/CMakeLists.txt b/src/xrt/targets/steamvr_drv/CMakeLists.txt
+index 89fc24d11..b910e7a34 100644
+--- a/src/xrt/targets/steamvr_drv/CMakeLists.txt
++++ b/src/xrt/targets/steamvr_drv/CMakeLists.txt
+@@ -76,3 +76,53 @@ install(
+ 	DIRECTORY "${PROJECT_BINARY_DIR}/steamvr-monado"
+ 	DESTINATION "${CMAKE_INSTALL_PREFIX}/share"
+ 	)
++
++# Variant that is an IPC client of monado-service and presents through it with
++# driver direct mode. Own driver directory, driver name "monado_ipc".
++if(XRT_FEATURE_IPC_CLIENT AND LINUX)
++	set(IPC_DRIVER_DIR "${PROJECT_BINARY_DIR}/steamvr-monado-ipc")
++
++	add_library(driver_monado_ipc MODULE main_ipc.c)
++	add_dependencies(driver_monado_ipc steamvr_generated_input_profiles)
++	target_link_libraries(
++		driver_monado_ipc PRIVATE xrt-external-openvr aux_util st_ovrd ipc_client
++					  target_ipc_defaults
++		)
++
++	configure_file(
++		driver_ipc.vrdrivermanifest "${IPC_DRIVER_DIR}/driver.vrdrivermanifest" COPYONLY
++		)
++	file(COPY resources DESTINATION ${IPC_DRIVER_DIR})
++	# Resource paths and the settings section carry the driver name.
++	foreach(_res driver.vrresources settings/default.vrsettings)
++		file(READ "${IPC_DRIVER_DIR}/resources/${_res}" _content)
++		string(REPLACE "{monado}" "{monado_ipc}" _content "${_content}")
++		string(REPLACE "\"driver_monado\"" "\"driver_monado_ipc\"" _content "${_content}")
++		file(WRITE "${IPC_DRIVER_DIR}/resources/${_res}" "${_content}")
++	endforeach()
++	add_custom_command(
++		TARGET driver_monado_ipc
++		POST_BUILD
++		COMMAND ${CMAKE_COMMAND} -E copy_directory "${INPUT_PROFILES_OUTPUT_DIR}"
++			"${IPC_DRIVER_DIR}/resources/input/"
++		COMMENT "Copying SteamVR input profiles for the IPC driver"
++		)
++
++	if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
++		set(IPC_PLUGINDIR "${IPC_DRIVER_DIR}/bin/linuxarm64")
++	elseif("${CMAKE_SIZEOF_VOID_P}" EQUAL "8")
++		set(IPC_PLUGINDIR "${IPC_DRIVER_DIR}/bin/linux64")
++	else()
++		set(IPC_PLUGINDIR "${IPC_DRIVER_DIR}/bin/linux32")
++	endif()
++
++	set_target_properties(
++		driver_monado_ipc
++		PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${IPC_PLUGINDIR}"
++			   PREFIX ""
++			   BUILD_RPATH "$ORIGIN"
++			   INSTALL_RPATH "$ORIGIN"
++		)
++
++	install(DIRECTORY "${IPC_DRIVER_DIR}" DESTINATION "${CMAKE_INSTALL_PREFIX}/share")
++endif()
+diff --git a/src/xrt/targets/steamvr_drv/driver_ipc.vrdrivermanifest b/src/xrt/targets/steamvr_drv/driver_ipc.vrdrivermanifest
+new file mode 100644
+index 000000000..9eee59628
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/driver_ipc.vrdrivermanifest
+@@ -0,0 +1,11 @@
++{
++	"alwaysActivate": false,
++	"name" : "monado_ipc",
++	"directory" : "",
++	"resourceOnly" : false,
++
++	"hmd_presence" :
++	[
++		"*.*"
++	]
++}
+diff --git a/src/xrt/targets/steamvr_drv/driver_ipc.vrdrivermanifest.license b/src/xrt/targets/steamvr_drv/driver_ipc.vrdrivermanifest.license
+new file mode 100644
+index 000000000..28c2c40cf
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/driver_ipc.vrdrivermanifest.license
+@@ -0,0 +1,2 @@
++Copyright 2026, mac.
++SPDX-License-Identifier: BSL-1.0
+diff --git a/src/xrt/targets/steamvr_drv/main_ipc.c b/src/xrt/targets/steamvr_drv/main_ipc.c
+new file mode 100644
+index 000000000..0f1c477dc
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/main_ipc.c
+@@ -0,0 +1,56 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  SteamVR driver target that talks to monado-service over IPC and
++ *         presents through it with driver direct mode.
++ * @ingroup st_ovrd
++ */
++
++#include "ovrd_interface.h"
++#include "xrt/xrt_config_os.h"
++#include "xrt/xrt_instance.h"
++
++#include "client/ipc_client_interface.h"
++#include "target_ipc_defaults.h"
++
++#include <stdio.h>
++#include <string.h>
++
++#if defined(__GNUC__)
++#define HMD_DLL_EXPORT __attribute__((visibility("default")))
++#else
++#error "Unsupported Platform."
++#endif
++
++
++/*!
++ * The instance used by the driver: an IPC client of monado-service, so the
++ * devices and the compositor stay in the service and are not opened twice.
++ */
++xrt_result_t
++xrt_instance_create(struct xrt_instance_info *ii, struct xrt_instance **out_xinst)
++{
++	struct xrt_instance_info info = {0};
++	if (ii != NULL) {
++		info = *ii;
++	}
++	if (info.app_info.application_name[0] == '\0') {
++		snprintf(info.app_info.application_name, sizeof(info.app_info.application_name), "%s",
++		         "SteamVR driver");
++	}
++
++	struct ipc_client_connection_info icci = {
++	    .socket_filename = XRT_IPC_MSG_SOCK_FILENAME,
++	};
++
++	return ipc_instance_create(&icci, &info, out_xinst);
++}
++
++HMD_DLL_EXPORT void *
++HmdDriverFactory(const char *pInterfaceName, int *pReturnCode)
++{
++	ovrd_set_direct_mode(true);
++
++	return ovrd_hmd_driver_impl(pInterfaceName, pReturnCode);
++}
+diff --git a/src/xrt/targets/steamvr_drv/steamvr_ipc.vrsettings b/src/xrt/targets/steamvr_drv/steamvr_ipc.vrsettings
+new file mode 100644
+index 000000000..8b60b62b2
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/steamvr_ipc.vrsettings
+@@ -0,0 +1,23 @@
++{
++   "jsonid" : "vrsettings",
++   "steamvr" : {
++		"forcedDriver" : "monado_ipc",
++		"activateMultipleDrivers" : false
++   },
++   "driver_lighthouse": {
++		"enable": false
++	},
++   "driver_oculus": {
++		"enable": false
++	},
++   "driver_oculus_legacy": {
++		"enable": false
++	},
++   "driver_monado" : {
++		 "enable": false
++   },
++   "driver_monado_ipc" : {
++		 "enable": true
++   },
++   "version" : "1"
++}
+diff --git a/src/xrt/targets/steamvr_drv/steamvr_ipc.vrsettings.license b/src/xrt/targets/steamvr_drv/steamvr_ipc.vrsettings.license
+new file mode 100644
+index 000000000..28c2c40cf
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/steamvr_ipc.vrsettings.license
+@@ -0,0 +1,2 @@
++Copyright 2026, mac.
++SPDX-License-Identifier: BSL-1.0
+-- 
+2.53.0
+

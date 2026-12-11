@@ -42,3 +42,14 @@ with `git apply` by `build.sh`. The patches are under BSL-1.0, Monado's licence 
 - [0036](patches/0036-d-quest2-learn-the-controller-gyro-bias-only-at-rest.patch): the controller gyro bias is learnt only at rest, not from a slow turn.
 - [0037](patches/0037-d-quest2-keep-the-controller-tilt-right-from-the-opt.patch): poses on a held track level the controller's orientation (`OQVR_CTRL_6DOF_TILT_CHECK=0` turns this off). An optical tilt fix may correct up to 90 degrees.
 - [0038](patches/0038-d-quest2-use-the-controller-s-factory-IMU-calibratio.patch): the controller orientation uses the controller's factory IMU calibration once it is loaded.
+- [0039](patches/0039-t-constellation-depth-scaled-pairing-gate-in-the-joi.patch): the joint search can scale its pairing gate with depth, and blobwatch can split a saturated blob; both are off by default.
+- [0040](patches/0040-d-quest2-near-field-lines-by-distance-losses-by-dist.patch): near-field line counts and losses are logged by distance; `OQVR_CTRL_6DOF_DEPTH_GATE` and `OQVR_CTRL_6DOF_SAT_SPLIT` turn on 0039's two changes.
+- [0041](patches/0041-t-constellation-seed-the-wide-gates-only-bring-the-p.patch): the seed's wide gates only bring a pose in; the refined pose pairs at the fixed gate.
+- [0042](patches/0042-d-quest2-OQVR_HMD_VIEW_IPD_MM-sets-the-views-eye-sep.patch): `OQVR_HMD_VIEW_IPD_MM` sets the views' eye separation apart from the lens model.
+- [0043](patches/0043-a-render-OQVR_COMP_FAST_AA-takes-2x2-taps-where-the-.patch): `OQVR_COMP_FAST_AA` takes 2x2 taps where the distortion minifies a projection layer.
+- [0044](patches/0044-ipc-pass-XR_OQVR_set_floor-to-the-service.patch): `XR_OQVR_set_floor` reaches the service when the runtime is an IPC client.
+- [0045](patches/0045-st-oxr-c-main-place-the-render-thread-from-the-appli.patch): the render thread is placed from the application's process, so `OQVR_RENDER_CPUS` and the core plan apply in the service too.
+- [0046](patches/0046-doc-running-the-quest2-driver-in-monado-service.patch): documents running the quest2 driver in `monado-service`.
+- [0047](patches/0047-st-steamvr_drv-add-an-IPC-client-driver-with-driver-.patch): `driver_monado_ipc`: a SteamVR driver that is an IPC client of `monado-service`, with driver direct mode (SteamVR renders into the service's swapchains). Not yet run against SteamVR.
+- [0048](patches/0048-u-system_menu-c-multi-a-system-menu-that-takes-the-f.patch): a system menu state: while it is open, every application session that is not an overlay goes from focused to visible, so the application pauses. A link to the menu daemon's socket (`OQVR_MENU_SOCK`) carries the state both ways.
+- [0049](patches/0049-d-quest2-the-right-Meta-button-belongs-to-the-runtim.patch): the right Meta button belongs to the runtime (`OQVR_SYSTEM_BUTTON=runtime`, the default): a short press opens or closes the system menu and the hold recentres; `app` gives the click to the application as before.

@@ -33,3 +33,4 @@ same commit; the headset build leaves the server out.
 - [0026](patches/0026-client-Make-the-vibration-strength-a-gain-not-a-cap.patch): `OQVR_HAPTIC_MAX` scales each amplitude instead of clamping it, so a lower strength keeps weak and strong vibrations apart.
 - [0027](patches/0027-client-Connect-by-itself-to-a-server-added-by-hand.patch): a server added by hand with autoconnect is connected to by itself, as an announced one is.
 - [0028](patches/0028-client-Retry-a-server-added-by-hand-until-it-answers.patch): a hand-added server that refused an automatic try is tried again every 5 s while nothing is connected. Closing the connection window or cancelling the PIN stops the retries.
+- [0029](patches/0029-client-OQVR_STREAM_DECODE_FILTER-linear-filters-the-.patch): `OQVR_STREAM_DECODE_FILTER=linear` filters the decoded picture and reconstructs its chroma linearly (default: nearest, as before).

@@ -6,7 +6,7 @@ in-process runtime from the [monado](../monado/README.md) bundle (quest2 driver,
 Video is decoded by the SM8250 video core through V4L2 (venus or iris, zero-copy DMA-buf into Vulkan) or, as a
 fallback, by FFmpeg's software decoders on the CPU. Sound plays through ALSA.
 
-`patches/` holds 28 patches on upstream WiVRn `ea57db02f4ad5cfcd7d05d5e6d29fdd17faacdfe` (v26.9-124)
+`patches/` holds 29 patches on upstream WiVRn `ea57db02f4ad5cfcd7d05d5e6d29fdd17faacdfe` (v26.9-124)
 ([PATCHES.md](PATCHES.md), with the client switches each patch adds).
 
 ```

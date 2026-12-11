@@ -1,0 +1,150 @@
+From 84363d11855d14e82a7d93fc44926c70da478408 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 9 Dec 2026 17:16:24 +1100
+Subject: [PATCH 44/47] ipc: pass XR_OQVR_set_floor to the service
+
+The floor setter (util/u_floor.h) is registered by the driver that owns
+the controllers, which runs in the service when the runtime is an IPC
+client; the client's state tracker had no setter and every call came
+back as unsupported. The client instance now registers a setter that
+makes a new system_set_floor_from_controller call, and the service
+calls its own setter. A service without the call answers as no setter.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ src/xrt/ipc/client/ipc_client_instance.c | 30 ++++++++++++++++++++++++
+ src/xrt/ipc/server/ipc_server_handler.c  | 27 +++++++++++++++++++++
+ src/xrt/ipc/shared/proto/50-system.json  | 11 +++++++++
+ 3 files changed, 68 insertions(+)
+
+diff --git a/src/xrt/ipc/client/ipc_client_instance.c b/src/xrt/ipc/client/ipc_client_instance.c
+index ffd3520c0..e43e8de02 100644
+--- a/src/xrt/ipc/client/ipc_client_instance.c
++++ b/src/xrt/ipc/client/ipc_client_instance.c
+@@ -23,6 +23,7 @@
+ #include "util/u_misc.h"
+ #include "util/u_file.h"
+ #include "util/u_debug.h"
++#include "util/u_floor.h"
+ #include "util/u_git_tag.h"
+ 
+ #include "shared/ipc_protocol.h"
+@@ -91,6 +92,30 @@ ipc_client_instance(struct xrt_instance *xinst)
+ 	return (struct ipc_client_instance *)xinst;
+ }
+ 
++/*!
++ * The floor setter of this process (util/u_floor.h): the driver that can set the floor runs in the service, so the
++ * state tracker's call is passed there. A service without the call, or one that fails it, is "no setter".
++ */
++static enum u_floor_result
++ipc_client_floor_setter(void *user, int hand, int64_t at_ns, float *out_head_m)
++{
++	struct ipc_client_instance *ii = (struct ipc_client_instance *)user;
++	uint32_t result = U_FLOOR_NO_SETTER;
++	float head_m = 0.0f;
++
++	if (hand < 0 || hand > 1) {
++		return U_FLOOR_NO_CONTROLLER;
++	}
++
++	xrt_result_t xret = ipc_call_system_set_floor_from_controller(&ii->ipc_c, (uint32_t)hand, at_ns, &result, &head_m);
++	if (xret != XRT_SUCCESS || result > U_FLOOR_IMPLAUSIBLE) {
++		return U_FLOOR_NO_SETTER;
++	}
++
++	*out_head_m = head_m;
++	return (enum u_floor_result)result;
++}
++
+ static xrt_result_t
+ create_system_compositor(struct ipc_client_instance *ii,
+                          struct xrt_device *xdev,
+@@ -270,6 +295,9 @@ ipc_client_instance_destroy(struct xrt_instance *xinst)
+ {
+ 	struct ipc_client_instance *ii = ipc_client_instance(xinst);
+ 
++	// Waits for a floor call in progress, which uses the connection.
++	u_floor_unregister(ii);
++
+ 	// service considers us to be connected until fd is closed
+ 	ipc_client_connection_fini(&ii->ipc_c);
+ 
+@@ -335,6 +363,8 @@ ipc_instance_create(const struct ipc_client_connection_info *icci,
+ 
+ 	ii->base.startup_timestamp = ii->ipc_c.ism->startup_timestamp;
+ 
++	u_floor_register(ipc_client_floor_setter, ii);
++
+ 	*out_xinst = &ii->base;
+ 
+ 	return XRT_SUCCESS;
+diff --git a/src/xrt/ipc/server/ipc_server_handler.c b/src/xrt/ipc/server/ipc_server_handler.c
+index ba1d7798b..043f4b907 100644
+--- a/src/xrt/ipc/server/ipc_server_handler.c
++++ b/src/xrt/ipc/server/ipc_server_handler.c
+@@ -15,6 +15,7 @@
+ #include "util/u_pretty_print.h"
+ #include "util/u_visibility_mask.h"
+ #include "util/u_trace_marker.h"
++#include "util/u_floor.h"
+ 
+ #include "server/ipc_server.h"
+ #include "server/ipc_server_handle_helpers.h"
+@@ -1614,6 +1615,32 @@ ipc_handle_system_set_client_recommended_view_config(volatile struct ipc_client_
+ 	return ipc_server_set_client_recommended_view_config(s, client_id, view_type, recommended_view_config);
+ }
+ 
++xrt_result_t
++ipc_handle_system_set_floor_from_controller(volatile struct ipc_client_state *ics,
++                                            uint32_t hand,
++                                            int64_t at_ns,
++                                            uint32_t *out_floor_result,
++                                            float *out_head_m)
++{
++	IPC_TRACE_MARKER();
++
++	/*
++	 * The setter is registered in this process by the driver that owns the controllers (util/u_floor.h); the
++	 * client's state tracker has none of its own and asks here.
++	 */
++	float head_m = 0.0f;
++	enum u_floor_result r = hand <= 1 ? u_floor_set_from_controller((int)hand, at_ns, &head_m)
++	                                  : U_FLOOR_NO_CONTROLLER;
++
++	IPC_INFO(ics->server, "Client %u: floor from the %s controller: %s.", ics->client_state.id,
++	         hand == 0 ? "left" : hand == 1 ? "right" : "unknown", u_floor_result_str(r));
++
++	*out_floor_result = (uint32_t)r;
++	*out_head_m = head_m;
++
++	return XRT_SUCCESS;
++}
++
+ 
+ /*
+  *
+diff --git a/src/xrt/ipc/shared/proto/50-system.json b/src/xrt/ipc/shared/proto/50-system.json
+index ed0ce0256..0f209f2df 100644
+--- a/src/xrt/ipc/shared/proto/50-system.json
++++ b/src/xrt/ipc/shared/proto/50-system.json
+@@ -112,5 +112,16 @@
+ 		"out": [
+ 			{"name": "view_config", "type": "struct xrt_view_config"}
+ 		]
++	},
++
++	"system_set_floor_from_controller": {
++		"in": [
++			{"name": "hand", "type": "uint32_t"},
++			{"name": "at_ns", "type": "int64_t"}
++		],
++		"out": [
++			{"name": "floor_result", "type": "uint32_t"},
++			{"name": "head_m", "type": "float"}
++		]
+ 	}
+ }
+-- 
+2.53.0
+

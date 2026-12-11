@@ -1,0 +1,493 @@
+From e61bc8d1279da48eb1dfa5628178483a8cccb787 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 9 Dec 2026 16:59:59 +1100
+Subject: [PATCH 39/47] t/constellation: depth-scaled pairing gate in the joint
+ search, saturated-blob split in blobwatch (both off by default)
+
+---
+ .../constellation/t_constellation_seed.c      | 101 +++++++-
+ .../constellation/t_constellation_seed.h      |  17 +-
+ .../tracking/constellation/t_rift_blobwatch.c | 217 ++++++++++++++++++
+ .../tracking/constellation/t_rift_blobwatch.h |   6 +
+ 4 files changed, 326 insertions(+), 15 deletions(-)
+
+diff --git a/src/xrt/tracking/constellation/t_constellation_seed.c b/src/xrt/tracking/constellation/t_constellation_seed.c
+index fa7b48f4e..7c85b0f62 100644
+--- a/src/xrt/tracking/constellation/t_constellation_seed.c
++++ b/src/xrt/tracking/constellation/t_constellation_seed.c
+@@ -45,6 +45,8 @@ cstl_seed_params_default(struct cstl_seed_params *p)
+ 	p->hinge = true;
+ 	p->merge_px = 3.0;
+ 	p->hinge_max_points = 4;
++	p->depth_gate_radii = 0.0;
++	p->led_radius_m = 0.0025;
+ }
+ 
+ /*
+@@ -1372,18 +1374,38 @@ cmp_cand_pair(const void *a, const void *b)
+ 	return da < db ? -1 : (da > db ? 1 : 0);
+ }
+ 
+-//! Pair each LED facing a camera and in its image with the nearest free blob within @p gate.
++static int
++cmp_double(const void *a, const void *b)
++{
++	double da = *(const double *)a, db = *(const double *)b;
++	return da < db ? -1 : (da > db ? 1 : 0);
++}
++
++//! The median of @p n values (sorts them).
++static double
++median(double *v, int n)
++{
++	qsort(v, (size_t)n, sizeof(v[0]), cmp_double);
++	return n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
++}
++
++/*!
++ * Pair each LED facing a camera and in its image with the nearest free blob within @p gate (with depth_gate_radii:
++ * at least that many of the LED's radii at its depth, scaled as @p gate is from gate_px).
++ */
+ static void
+ pair_leds(const struct ctx *x, const struct cstl_seed_model *m, const double R[9], const double t[3], double gate,
+           struct pairing *pr)
+ {
++	const bool scaled = x->p->depth_gate_radii > 0 && x->p->led_radius_m > 0;
++	const double gscale = x->p->gate_px > 0 ? gate / x->p->gate_px : 1.0;
+ 	pr->n = 0;
+ 	pr->expected = 0;
+ 	for (int c = 0; c < x->ncams; c++) {
+ 		const struct cstl_seed_camera *cam = &x->cams[c];
+ 		struct cand_pair cp[CSTL_SEED_MAX_LEDS * 8];
+ 		int ncp = 0;
+-		double luv[CSTL_SEED_MAX_LEDS][2];
++		double luv[CSTL_SEED_MAX_LEDS][2], lgate[CSTL_SEED_MAX_LEDS];
+ 		uint32_t facing = 0;
+ 		pr->exp_cam[c] = 0;
+ 		pr->got_cam[c] = 0;
+@@ -1403,10 +1425,55 @@ pair_leds(const struct ctx *x, const struct cstl_seed_model *m, const double R[9
+ 			facing |= 1u << l;
+ 			luv[l][0] = u;
+ 			luv[l][1] = v;
++			double lg = gate;
++			if (scaled) {
++				double rpx = x->p->led_radius_m * cam->fx / norm3(to);
++				lg = fmax(gate, gscale * x->p->depth_gate_radii * rpx);
++			}
++			lgate[l] = lg;
++		}
++		if (scaled) {
++			/*
++			 * close in a pose error shifts the LEDs of one camera mostly together, by more than their spacing:
++			 * pair around the median shift of each LED's nearest blob (with three or more LEDs near a blob)
++			 */
++			double sdx[CSTL_SEED_MAX_LEDS], sdy[CSTL_SEED_MAX_LEDS];
++			int ns = 0;
++			for (uint32_t l = 0; l < m->count; l++) {
++				if (!((facing >> l) & 1)) {
++					continue;
++				}
++				double best = lgate[l], bx = 0, by = 0;
++				for (uint32_t b = 0; b < x->nb[c]; b++) {
++					double dx = x->views[c].blobs[b].x - luv[l][0], dy = x->views[c].blobs[b].y - luv[l][1];
++					double d = hypot(dx, dy);
++					if (d < best) {
++						best = d;
++						bx = dx;
++						by = dy;
++					}
++				}
++				if (best < lgate[l]) {
++					sdx[ns] = bx;
++					sdy[ns++] = by;
++				}
++			}
++			if (ns >= 3) {
++				double mx = median(sdx, ns), my = median(sdy, ns);
++				for (uint32_t l = 0; l < m->count; l++) {
++					luv[l][0] += mx;
++					luv[l][1] += my;
++				}
++			}
++		}
++		for (uint32_t l = 0; l < m->count; l++) {
++			if (!((facing >> l) & 1)) {
++				continue;
++			}
+ 			int added = 0;
+ 			for (uint32_t b = 0; b < x->nb[c] && added < 8; b++) {
+-				double d = hypot(x->views[c].blobs[b].x - u, x->views[c].blobs[b].y - v);
+-				if (d < gate && ncp < (int)(sizeof(cp) / sizeof(cp[0]))) {
++				double d = hypot(x->views[c].blobs[b].x - luv[l][0], x->views[c].blobs[b].y - luv[l][1]);
++				if (d < lgate[l] && ncp < (int)(sizeof(cp) / sizeof(cp[0]))) {
+ 					cp[ncp++] = (struct cand_pair){d, (uint8_t)l, (uint16_t)b};
+ 					added++;
+ 				}
+@@ -1431,9 +1498,12 @@ pair_leds(const struct ctx *x, const struct cstl_seed_model *m, const double R[9
+ 			pr->n++;
+ 			pr->got_cam[c]++;
+ 		}
+-		// two LEDs that land closer than merge_px make one blob: the second shares the first one's blob
++		/*
++		 * two LEDs that land closer than merge_px make one blob: the second shares the first one's blob; with
++		 * depth_gate_radii also two LEDs that both project inside one blob's size (close in, bloomed LEDs merge)
++		 */
+ 		uint32_t paired = led_used;
+-		for (uint32_t l = 0; l < m->count && x->p->merge_px > 0; l++) {
++		for (uint32_t l = 0; l < m->count && (x->p->merge_px > 0 || scaled); l++) {
+ 			if (!((facing >> l) & 1) || ((paired >> l) & 1)) {
+ 				continue;
+ 			}
+@@ -1442,8 +1512,12 @@ pair_leds(const struct ctx *x, const struct cstl_seed_model *m, const double R[9
+ 					continue;
+ 				}
+ 				const struct cstl_seed_blob *bb = &x->views[c].blobs[led_blob[l2]];
+-				if (hypot(luv[l][0] - luv[l2][0], luv[l][1] - luv[l2][1]) < x->p->merge_px &&
+-				    hypot(luv[l][0] - bb->x, luv[l][1] - bb->y) < gate) {
++				double d_lb = hypot(luv[l][0] - bb->x, luv[l][1] - bb->y);
++				bool near_led = hypot(luv[l][0] - luv[l2][0], luv[l][1] - luv[l2][1]) < x->p->merge_px &&
++				                d_lb < (scaled ? lgate[l] : gate);
++				bool inside = scaled && bb->size > 0 && d_lb <= bb->size &&
++				              hypot(luv[l2][0] - bb->x, luv[l2][1] - bb->y) <= bb->size;
++				if (near_led || inside) {
+ 					paired |= 1u << l;
+ 					pr->cam[pr->n] = (uint8_t)c;
+ 					pr->led[pr->n] = (uint8_t)l;
+@@ -1671,6 +1745,13 @@ verify_pose(const struct ctx *x, const struct cstl_seed_model *m, int mi, const
+ 	cd->leds_expected = pr.expected;
+ 	cd->leds_matched = (uint32_t)pr.n;
+ 	cd->rms_px = rms;
++	memset(cd->led_of_blob, -1, sizeof(cd->led_of_blob));
++	double size_sum = 0;
++	for (int k = 0; k < pr.n; k++) {
++		cd->led_of_blob[pr.cam[k]][pr.blob[k]] = (int8_t)pr.led[k];
++		size_sum += x->views[pr.cam[k]].blobs[pr.blob[k]].size;
++	}
++	cd->blob_size_mean = pr.n ? size_sum / pr.n : 0.0;
+ 	if (pr.n < (int)p->min_leds || !(rms <= p->max_rms_px)) {
+ 		cd->fail = pr.n < (int)p->min_leds ? CSTL_SEED_FAIL_FEW : CSTL_SEED_FAIL_RMS;
+ 		return false;
+@@ -1696,10 +1777,6 @@ verify_pose(const struct ctx *x, const struct cstl_seed_model *m, int mi, const
+ 	cd->gravity_err_deg = gerr;
+ 	cd->score = (double)pr.n - 0.5 * (double)(pr.expected - (uint32_t)pr.n) - 2.0 * rms - 2.0 * cd->cams_refuting;
+ 	cd->rival_score = -INFINITY;
+-	memset(cd->led_of_blob, -1, sizeof(cd->led_of_blob));
+-	for (int k = 0; k < pr.n; k++) {
+-		cd->led_of_blob[pr.cam[k]][pr.blob[k]] = (int8_t)pr.led[k];
+-	}
+ 	return true;
+ }
+ 
+diff --git a/src/xrt/tracking/constellation/t_constellation_seed.h b/src/xrt/tracking/constellation/t_constellation_seed.h
+index 373b09684..8170521fa 100644
+--- a/src/xrt/tracking/constellation/t_constellation_seed.h
++++ b/src/xrt/tracking/constellation/t_constellation_seed.h
+@@ -118,6 +118,15 @@ struct cstl_seed_params
+ 	bool hinge;            //!< also try two points and a sweep of the turn about their line, scored in 2-D (true)
+ 	double merge_px;       //!< two LEDs projected closer than this may share one blob (3.0; 0 = never)
+ 	uint32_t hinge_max_points; //!< ... only in point clusters of at most this many points (4)
++	/*!
++	 * Pairing gates that grow as the device comes close (0 = off, the default): an LED's gate is at least this many
++	 * times its expected radius in pixels at its depth (led_radius_m * focal length / depth), the first round
++	 * twice that; and two LEDs may share one blob when both project inside it (within the blob's size, or this
++	 * gate) instead of only within merge_px of each other. Close in the pixel size of a metric error (the prior,
++	 * the LED model, a bloomed blob's centroid bias) grows as 1/depth while gate_px stays fixed.
++	 */
++	double depth_gate_radii;
++	double led_radius_m; //!< the LEDs' radius for depth_gate_radii (0.0025)
+ };
+ 
+ void
+@@ -139,9 +148,11 @@ struct cstl_seed_candidate
+ 	uint32_t cams_refuting;  //!< cameras expecting 3 or more LEDs with a third or fewer on blobs
+ 	double gravity_err_deg;  //!< angle to the gravity reference (NAN without one)
+ 	double score;            //!< higher is better (matched - 0.5 missing - 2 rms_px - 2 refuting)
++	double blob_size_mean;   //!< the mean size of the blobs paired with an LED (cstl_seed_blob.size; 0 = none)
+ 	double rival_score;      //!< best score of another model's candidate sharing half its blobs (-INFINITY: none)
+ 	bool assigned;           //!< chosen by the joint assignment: one per model, not on each other's blobs
+-	//! cstl_seed_verify: why it failed (CSTL_SEED_FAIL_*; 0 = it passed); the counts and rms_px are filled either way
++	//! cstl_seed_verify: why it failed (CSTL_SEED_FAIL_*; 0 = it passed); the counts, rms_px, blob_size_mean and
++	//! led_of_blob are filled either way
+ 	uint32_t fail;
+ 	int8_t led_of_blob[CSTL_SEED_MAX_CAMS][CSTL_SEED_MAX_BLOBS]; //!< the LED each blob is paired with, or -1
+ };
+@@ -183,8 +194,8 @@ cstl_seed_poses(const struct cstl_seed_params *p,
+ /*!
+  * The reprojection test of one given pose (device_from_model @p R, @p t) of @p model: pair its LEDs with the
+  * blobs of every camera, refine, pair again; fills @p out (model index 0, points 0) as for a candidate. False
+- * when it fails min_leds, max_rms_px or the gravity tolerance: then only out->fail, the LED counts and rms_px
+- * are set. For a tracker's own pose or a predicted one.
++ * when it fails min_leds, max_rms_px or the gravity tolerance: then only out->fail, the LED counts, rms_px,
++ * blob_size_mean and led_of_blob are set. For a tracker's own pose or a predicted one.
+  */
+ bool
+ cstl_seed_verify(const struct cstl_seed_params *p,
+diff --git a/src/xrt/tracking/constellation/t_rift_blobwatch.c b/src/xrt/tracking/constellation/t_rift_blobwatch.c
+index ee277042e..503199050 100644
+--- a/src/xrt/tracking/constellation/t_rift_blobwatch.c
++++ b/src/xrt/tracking/constellation/t_rift_blobwatch.c
+@@ -30,6 +30,7 @@
+ 
+ #include "t_rift_blobwatch.h"
+ 
++#include <math.h>
+ #include <string.h>
+ 
+ 
+@@ -112,6 +113,14 @@ struct blobservation
+ #define BLOB_SPLIT_SADDLE_RATIO 0.75f
+ // Blobs with more peaks than this, such as large noisy areas, are not split.
+ #define MAX_PEAKS_PER_BLOB 32
++/*
++ * Saturated blobs (saturated_split): a plateau needs this many saturated pixels to be split at all, a core this
++ * depth (pixels from the plateau's edge) to be an LED of its own, and the neck to a deeper core this fraction of
++ * its depth or less.
++ */
++#define SAT_SPLIT_MIN_PIXELS 12
++#define SAT_SPLIT_MIN_DEPTH 2
++#define SAT_SPLIT_NECK_RATIO 0.6f
+ #define PEAK_NONE ((uint8_t)0xFF)
+ 
+ struct extent
+@@ -505,6 +514,212 @@ split_blob_peaks(struct t_rift_blobwatch *bw, uint32_t count, const struct blob_
+ 	return kept_count;
+ }
+ 
++/*
++ * Splits a blob at the cores of its saturated plateau (saturated_split): the saturated pixels' city-block distance
++ * to the plateau's edge has a maximum in each round core; visiting them deepest first, a core is kept as its own LED
++ * when its neck to a deeper core is at most SAT_SPLIT_NECK_RATIO of its depth. Saturated pixels go to the core they
++ * flow to, the others to the nearest kept core's centre. Returns the number of cores, the pixels' peak indices
++ * set to that range (1: not split, all on peak 0).
++ */
++static uint32_t
++split_saturated_cores(struct t_rift_blobwatch *bw, uint32_t count, const struct blob_bounds *bounds)
++{
++	struct blob_pixel *pixels = bw->scratch.pixels;
++	uint32_t *pixel_index = bw->scratch.pixel_index;
++	uint32_t *order = bw->scratch.order;
++	// grid sized (the stack holds at least the largest allowed blob's bounds), free after the flood fill
++	uint32_t *depth = bw->scratch.stack;
++	const uint32_t gw = bounds->right - bounds->left + 1;
++	const uint32_t gh = bounds->bottom - bounds->top + 1;
++	const uint8_t level = bw->params.saturated_split;
++
++	for (uint32_t i = 0; i < gw * gh; i++) {
++		pixel_index[i] = UINT32_MAX;
++		depth[i] = 0;
++	}
++	uint32_t sat_count = 0;
++	for (uint32_t i = 0; i < count; i++) {
++		const uint32_t g = (pixels[i].y - bounds->top) * gw + (pixels[i].x - bounds->left);
++		pixel_index[g] = i;
++		pixels[i].peak = 0;
++		if (pixels[i].value >= level) {
++			depth[g] = UINT16_MAX;
++			sat_count++;
++		}
++	}
++	if (sat_count < SAT_SPLIT_MIN_PIXELS) {
++		return 1;
++	}
++
++	// city-block distance to the nearest unsaturated cell (outside the bounds counts as unsaturated), two passes
++	for (uint32_t y = 0; y < gh; y++) {
++		for (uint32_t x = 0; x < gw; x++) {
++			uint32_t *d = &depth[y * gw + x];
++			if (*d == 0) {
++				continue;
++			}
++			const uint32_t up = y > 0 ? d[-(int32_t)gw] : 0;
++			const uint32_t left = x > 0 ? d[-1] : 0;
++			*d = MIN(*d, MIN(up, left) + 1);
++		}
++	}
++	uint32_t max_depth = 0;
++	for (uint32_t y = gh; y-- > 0;) {
++		for (uint32_t x = gw; x-- > 0;) {
++			uint32_t *d = &depth[y * gw + x];
++			if (*d == 0) {
++				continue;
++			}
++			const uint32_t down = y + 1 < gh ? d[gw] : 0;
++			const uint32_t right = x + 1 < gw ? d[1] : 0;
++			*d = MIN(*d, MIN(down, right) + 1);
++			max_depth = MAX(max_depth, *d);
++		}
++	}
++	if (max_depth < SAT_SPLIT_MIN_DEPTH || max_depth > 255) {
++		return 1;
++	}
++
++	// the saturated pixels deepest first (counting sort), equal depths in flood order
++	uint32_t histogram[256] = {0};
++	uint32_t n_sat = 0;
++	for (uint32_t i = 0; i < count; i++) {
++		const uint32_t d = depth[(pixels[i].y - bounds->top) * gw + (pixels[i].x - bounds->left)];
++		if (d > 0) {
++			histogram[d]++;
++		}
++		pixels[i].peak = PEAK_NONE;
++	}
++	uint32_t start = 0;
++	for (int d = 255; d >= 1; d--) {
++		const uint32_t n = histogram[d];
++		histogram[d] = start;
++		start += n;
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		const uint32_t d = depth[(pixels[i].y - bounds->top) * gw + (pixels[i].x - bounds->left)];
++		if (d > 0) {
++			order[histogram[d]++] = i;
++			n_sat++;
++		}
++	}
++
++	uint8_t parent[MAX_PEAKS_PER_BLOB];
++	uint8_t core_depth[MAX_PEAKS_PER_BLOB];
++	bool kept[MAX_PEAKS_PER_BLOB] = {0};
++	uint32_t core_count = 0;
++	for (uint32_t n = 0; n < n_sat; n++) {
++		struct blob_pixel *p = &pixels[order[n]];
++		const uint32_t pd = depth[(p->y - bounds->top) * gw + (p->x - bounds->left)];
++		uint32_t neighbours[4];
++		uint32_t neighbour_count = 0;
++		const int32_t neighbour_x[4] = {p->x - 1, p->x + 1, p->x, p->x};
++		const int32_t neighbour_y[4] = {p->y, p->y, p->y - 1, p->y + 1};
++		for (int i = 0; i < 4; i++) {
++			const int32_t bx = neighbour_x[i] - bounds->left;
++			const int32_t by = neighbour_y[i] - bounds->top;
++			if (bx < 0 || by < 0 || bx >= (int32_t)gw || by >= (int32_t)gh) {
++				continue;
++			}
++			const uint32_t index = pixel_index[by * gw + bx];
++			if (index == UINT32_MAX || pixels[index].peak == PEAK_NONE) {
++				continue;
++			}
++			neighbours[neighbour_count++] = index;
++		}
++		if (neighbour_count == 0) {
++			if (core_count == MAX_PEAKS_PER_BLOB) {
++				for (uint32_t i = 0; i < count; i++) {
++					pixels[i].peak = 0;
++				}
++				return 1;
++			}
++			parent[core_count] = core_count;
++			core_depth[core_count] = (uint8_t)pd;
++			p->peak = core_count++;
++			continue;
++		}
++		uint32_t deepest = neighbours[0];
++		uint32_t deepest_d = 0;
++		for (uint32_t i = 0; i < neighbour_count; i++) {
++			const struct blob_pixel *q = &pixels[neighbours[i]];
++			const uint32_t qd = depth[(q->y - bounds->top) * gw + (q->x - bounds->left)];
++			if (qd > deepest_d) {
++				deepest_d = qd;
++				deepest = neighbours[i];
++			}
++		}
++		p->peak = pixels[deepest].peak;
++		uint8_t root = find_peak_root(parent, p->peak);
++		for (uint32_t i = 0; i < neighbour_count; i++) {
++			uint8_t other = find_peak_root(parent, pixels[neighbours[i]].peak);
++			if (other == root) {
++				continue;
++			}
++			if (core_depth[other] > core_depth[root]) {
++				const uint8_t tmp = root;
++				root = other;
++				other = tmp;
++			}
++			if (core_depth[other] >= SAT_SPLIT_MIN_DEPTH && (float)pd <= SAT_SPLIT_NECK_RATIO * core_depth[other]) {
++				kept[other] = true;
++			}
++			parent[other] = root;
++		}
++	}
++	kept[find_peak_root(parent, 0)] = true;
++
++	uint8_t kept_index[MAX_PEAKS_PER_BLOB];
++	uint32_t kept_count = 0;
++	for (uint32_t i = 0; i < core_count; i++) {
++		if (kept[i]) {
++			kept_index[i] = (uint8_t)kept_count++;
++		}
++	}
++	if (kept_count < 2) {
++		for (uint32_t i = 0; i < count; i++) {
++			pixels[i].peak = 0;
++		}
++		return 1;
++	}
++
++	// saturated pixels: the kept core they flow to; their centres for the rest
++	float cx[MAX_PEAKS_PER_BLOB] = {0}, cy[MAX_PEAKS_PER_BLOB] = {0};
++	uint32_t cn[MAX_PEAKS_PER_BLOB] = {0};
++	for (uint32_t n = 0; n < n_sat; n++) {
++		struct blob_pixel *p = &pixels[order[n]];
++		uint8_t c = p->peak;
++		while (!kept[c]) {
++			c = parent[c];
++		}
++		p->peak = kept_index[c];
++		cx[p->peak] += p->x;
++		cy[p->peak] += p->y;
++		cn[p->peak]++;
++	}
++	for (uint32_t k = 0; k < kept_count; k++) {
++		cx[k] /= (float)cn[k];
++		cy[k] /= (float)cn[k];
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		struct blob_pixel *p = &pixels[i];
++		if (p->peak != PEAK_NONE) {
++			continue;
++		}
++		uint8_t best = 0;
++		float best_d = INFINITY;
++		for (uint32_t k = 0; k < kept_count; k++) {
++			const float dx = p->x - cx[k], dy = p->y - cy[k];
++			if (dx * dx + dy * dy < best_d) {
++				best_d = dx * dx + dy * dy;
++				best = (uint8_t)k;
++			}
++		}
++		p->peak = best;
++	}
++	return kept_count;
++}
++
+ /*
+  * Stores the scratch pixels of the given peak as a blob, at the weighted greysum centre of the pixels.
+  */
+@@ -618,6 +833,8 @@ extent_to_blobs(
+ 	// Touching LEDs threshold into one blob, split it at each clear peak, the pixels all start on the first peak
+ 	if (peak_count > 1) {
+ 		peak_count = split_blob_peaks(bw, count, &bounds);
++	} else if (peak_count == 1 && bw->params.saturated_split > 0) {
++		peak_count = split_saturated_cores(bw, count, &bounds);
+ 	}
+ 	for (uint32_t peak = 0; peak < peak_count && ob->num_blobs < max_blobs; peak++) {
+ 		store_blob(bw, ob, count, peak);
+diff --git a/src/xrt/tracking/constellation/t_rift_blobwatch.h b/src/xrt/tracking/constellation/t_rift_blobwatch.h
+index 21686f85d..f4aff8377 100644
+--- a/src/xrt/tracking/constellation/t_rift_blobwatch.h
++++ b/src/xrt/tracking/constellation/t_rift_blobwatch.h
+@@ -49,6 +49,12 @@ struct t_rift_blobwatch_params
+ 	 * large areas of brightness, such as the sun or a window, from being considered as a single large blob.
+ 	 */
+ 	uint16_t max_blob_width;
++	/*!
++	 * Split saturated blobs (0 = off, the default): pixels at this value or brighter count as saturated, and a blob
++	 * that did not split at its peaks is split at the round cores of its saturated plateau, one blob per core. Close
++	 * LEDs saturate into plateaus that have a single peak however many LEDs bled into them.
++	 */
++	uint8_t saturated_split;
+ 	/*!
+ 	 * The camera calibration of the camera this refers to.
+ 	 */
+-- 
+2.53.0
+

@@ -1,0 +1,544 @@
+From 7ba14a499f332238c076c616033fcb65a093cc2e Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 9 Dec 2026 20:20:23 +1100
+Subject: [PATCH 48/49] u/system_menu, c/multi: a system menu that takes the
+ focus from applications
+
+A process-wide open/closed state for the runtime's system menu. The multi
+system compositor follows it once per frame: while the menu is open every
+session that is not an overlay is shown as visible but not focused, so the
+application sees FOCUSED -> VISIBLE (and pauses, its actions inactive) and
+FOCUSED again when the menu closes. Overlay sessions keep their focus.
+
+A link thread, started with the system compositor, keeps one connection to
+the menu daemon's socket (OQVR_MENU_SOCK, default /tmp/oqvr/menu/sock, off =
+none): it sends the state on each change and on connect, and takes the
+daemon's 'menu open' / 'menu closed' lines (the menu closing itself). Without
+a daemon the state still works; the link retries every 2 s.
+---
+ src/xrt/auxiliary/util/CMakeLists.txt         |   2 +
+ src/xrt/auxiliary/util/u_system_menu.c        | 330 ++++++++++++++++++
+ src/xrt/auxiliary/util/u_system_menu.h        |  63 ++++
+ src/xrt/compositor/multi/comp_multi_private.h |   6 +
+ src/xrt/compositor/multi/comp_multi_system.c  |  33 +-
+ 5 files changed, 433 insertions(+), 1 deletion(-)
+ create mode 100644 src/xrt/auxiliary/util/u_system_menu.c
+ create mode 100644 src/xrt/auxiliary/util/u_system_menu.h
+
+diff --git a/src/xrt/auxiliary/util/CMakeLists.txt b/src/xrt/auxiliary/util/CMakeLists.txt
+index eac81c87b..06f32a663 100644
+--- a/src/xrt/auxiliary/util/CMakeLists.txt
++++ b/src/xrt/auxiliary/util/CMakeLists.txt
+@@ -120,6 +120,8 @@ add_library(
+ 	u_system_devices_ni.h
+ 	u_system_helpers.c
+ 	u_system_helpers.h
++	u_system_menu.c
++	u_system_menu.h
+ 	u_template_historybuf.hpp
+ 	u_thread_priority.c
+ 	u_thread_priority.h
+diff --git a/src/xrt/auxiliary/util/u_system_menu.c b/src/xrt/auxiliary/util/u_system_menu.c
+new file mode 100644
+index 000000000..5124fbee8
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_system_menu.c
+@@ -0,0 +1,330 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  The runtime's system menu state and its link to the menu daemon. See u_system_menu.h.
++ * @ingroup aux_util
++ */
++
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++#include "u_system_menu.h"
++#include "u_logging.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <time.h>
++#include <unistd.h>
++
++#define MENU_SOCK_DEFAULT "/tmp/oqvr/menu/sock"
++#define RETRY_NS 2000000000LL
++#define LINE_MAX_B 1024
++
++static struct
++{
++	pthread_mutex_t lock;
++	bool open;
++
++	//! The link (under lock): users, the thread, its wake-up pipe (write end used under lock).
++	int link_refs;
++	bool link_running;
++	bool link_stop;
++	pthread_t thread;
++	int wake[2];
++	char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
++} g_menu = {.lock = PTHREAD_MUTEX_INITIALIZER, .wake = {-1, -1}};
++
++static void
++wake_locked(void)
++{
++	if (g_menu.wake[1] >= 0) {
++		char b = 1;
++		if (write(g_menu.wake[1], &b, 1) < 0) {
++			// full: the thread is woken already
++		}
++	}
++}
++
++bool
++u_system_menu_is_open(void)
++{
++	pthread_mutex_lock(&g_menu.lock);
++	bool open = g_menu.open;
++	pthread_mutex_unlock(&g_menu.lock);
++	return open;
++}
++
++bool
++u_system_menu_set(bool open, const char *why)
++{
++	pthread_mutex_lock(&g_menu.lock);
++	bool changed = g_menu.open != open;
++	g_menu.open = open;
++	if (changed) {
++		wake_locked();
++	}
++	pthread_mutex_unlock(&g_menu.lock);
++	if (changed) {
++		U_LOG_I("System menu %s (%s): application sessions %s.", open ? "open" : "closed", why,
++		        open ? "visible, not focused" : "focused again");
++	}
++	return changed;
++}
++
++bool
++u_system_menu_toggle(const char *why)
++{
++	pthread_mutex_lock(&g_menu.lock);
++	bool open = !g_menu.open;
++	g_menu.open = open;
++	wake_locked();
++	pthread_mutex_unlock(&g_menu.lock);
++	U_LOG_I("System menu %s (%s): application sessions %s.", open ? "open" : "closed", why,
++	        open ? "visible, not focused" : "focused again");
++	return open;
++}
++
++bool
++u_system_menu_apply_line(const char *line)
++{
++	if (strcmp(line, "menu open") == 0) {
++		u_system_menu_set(true, "menu daemon");
++		return true;
++	}
++	if (strcmp(line, "menu closed") == 0) {
++		u_system_menu_set(false, "menu daemon");
++		return true;
++	}
++	return false;
++}
++
++
++/*
++ *
++ * The link thread.
++ *
++ */
++
++static int64_t
++mono_ns(void)
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
++}
++
++static int
++link_connect(const char *path)
++{
++	struct sockaddr_un a = {.sun_family = AF_UNIX};
++	snprintf(a.sun_path, sizeof(a.sun_path), "%s", path);
++	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++	if (fd < 0) {
++		return -errno;
++	}
++	if (connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
++		int e = errno;
++		close(fd);
++		return -e;
++	}
++	return fd;
++}
++
++//! Send all of @p s (short lines; a full socket buffer counts as a lost daemon).
++static bool
++link_send(int fd, const char *s)
++{
++	size_t n = strlen(s);
++	ssize_t w = send(fd, s, n, MSG_NOSIGNAL | MSG_DONTWAIT);
++	return w == (ssize_t)n;
++}
++
++static void *
++link_thread(void *ptr)
++{
++	(void)ptr;
++	int fd = -1;
++	int64_t next_try = 0;
++	int last_err = 0;
++	bool sent_open = false;
++	char buf[LINE_MAX_B];
++	size_t len = 0;
++	bool skipping = false; // inside a line longer than the buffer
++
++	for (;;) {
++		pthread_mutex_lock(&g_menu.lock);
++		bool stop = g_menu.link_stop;
++		bool open = g_menu.open;
++		pthread_mutex_unlock(&g_menu.lock);
++		if (stop) {
++			break;
++		}
++
++		int64_t now = mono_ns();
++		if (fd < 0 && now >= next_try) {
++			fd = link_connect(g_menu.path);
++			if (fd < 0) {
++				if (-fd != last_err) {
++					U_LOG_I("System menu: no menu daemon at %s (%s); retrying every 2 s.", g_menu.path,
++					        strerror(-fd));
++					last_err = -fd;
++				}
++				fd = -1;
++				next_try = now + RETRY_NS;
++			} else {
++				// The runtime's state first, then the watch (its first lines echo that state).
++				if (!link_send(fd, open ? "menu open\n" : "menu close\n") || !link_send(fd, "watch\n")) {
++					close(fd);
++					fd = -1;
++					next_try = now + RETRY_NS;
++				} else {
++					sent_open = open;
++					last_err = 0;
++					len = 0;
++					skipping = false;
++					U_LOG_I("System menu: linked to the menu daemon at %s.", g_menu.path);
++				}
++			}
++		}
++		if (fd >= 0 && open != sent_open) {
++			if (link_send(fd, open ? "menu open\n" : "menu close\n")) {
++				sent_open = open;
++			} else {
++				U_LOG_W("System menu: lost the menu daemon (send).");
++				close(fd);
++				fd = -1;
++				next_try = now + RETRY_NS;
++			}
++		}
++
++		struct pollfd pf[2] = {{.fd = g_menu.wake[0], .events = POLLIN}, {.fd = fd, .events = POLLIN}};
++		int timeout_ms = 1000;
++		if (fd < 0) {
++			int64_t left = next_try - mono_ns();
++			timeout_ms = left <= 0 ? 0 : (int)(left / 1000000LL) + 1;
++		}
++		int n = poll(pf, fd >= 0 ? 2 : 1, timeout_ms);
++		if (n < 0 && errno != EINTR) {
++			U_LOG_E("System menu: poll: %s; link ended.", strerror(errno));
++			break;
++		}
++		if (n <= 0) {
++			continue;
++		}
++		if (pf[0].revents & POLLIN) {
++			char d[64];
++			while (read(g_menu.wake[0], d, sizeof(d)) > 0) {
++			}
++		}
++		if (fd >= 0 && (pf[1].revents & (POLLIN | POLLHUP | POLLERR))) {
++			ssize_t r = recv(fd, buf + len, sizeof(buf) - len, MSG_DONTWAIT);
++			if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) {
++				U_LOG_W("System menu: the menu daemon closed the link.");
++				close(fd);
++				fd = -1;
++				next_try = mono_ns() + RETRY_NS;
++				continue;
++			}
++			if (r < 0) {
++				continue;
++			}
++			len += (size_t)r;
++			size_t start = 0;
++			for (size_t i = 0; i < len; i++) {
++				if (buf[i] != '\n') {
++					continue;
++				}
++				buf[i] = '\0';
++				if (!skipping) {
++					// The answer to our own request already matches; the daemon's pushes may change it.
++					u_system_menu_apply_line(buf + start);
++				}
++				skipping = false;
++				start = i + 1;
++			}
++			memmove(buf, buf + start, len - start);
++			len -= start;
++			if (len == sizeof(buf)) {
++				len = 0;
++				skipping = true;
++			}
++		}
++	}
++	if (fd >= 0) {
++		close(fd);
++	}
++	return NULL;
++}
++
++void
++u_system_menu_link_start(void)
++{
++	pthread_mutex_lock(&g_menu.lock);
++	if (g_menu.link_refs++ > 0) {
++		pthread_mutex_unlock(&g_menu.lock);
++		return;
++	}
++	const char *p = getenv("OQVR_MENU_SOCK");
++	if (p == NULL || p[0] == '\0') {
++		p = MENU_SOCK_DEFAULT;
++	}
++	if (strcmp(p, "off") == 0) {
++		pthread_mutex_unlock(&g_menu.lock);
++		U_LOG_I("System menu: no link to a menu daemon (OQVR_MENU_SOCK=off).");
++		return;
++	}
++	if (strlen(p) >= sizeof(g_menu.path)) {
++		pthread_mutex_unlock(&g_menu.lock);
++		U_LOG_W("System menu: OQVR_MENU_SOCK is too long for a socket path; no link.");
++		return;
++	}
++	snprintf(g_menu.path, sizeof(g_menu.path), "%s", p);
++	if (pipe2(g_menu.wake, O_CLOEXEC | O_NONBLOCK) < 0) {
++		g_menu.wake[0] = g_menu.wake[1] = -1;
++		pthread_mutex_unlock(&g_menu.lock);
++		U_LOG_W("System menu: pipe: %s; no link.", strerror(errno));
++		return;
++	}
++	g_menu.link_stop = false;
++	if (pthread_create(&g_menu.thread, NULL, link_thread, NULL) != 0) {
++		close(g_menu.wake[0]);
++		close(g_menu.wake[1]);
++		g_menu.wake[0] = g_menu.wake[1] = -1;
++		pthread_mutex_unlock(&g_menu.lock);
++		U_LOG_W("System menu: no link thread.");
++		return;
++	}
++	g_menu.link_running = true;
++	pthread_mutex_unlock(&g_menu.lock);
++}
++
++void
++u_system_menu_link_stop(void)
++{
++	pthread_mutex_lock(&g_menu.lock);
++	if (g_menu.link_refs == 0 || --g_menu.link_refs > 0 || !g_menu.link_running) {
++		pthread_mutex_unlock(&g_menu.lock);
++		return;
++	}
++	g_menu.link_stop = true;
++	wake_locked();
++	pthread_t t = g_menu.thread;
++	pthread_mutex_unlock(&g_menu.lock);
++
++	pthread_join(t, NULL);
++
++	pthread_mutex_lock(&g_menu.lock);
++	close(g_menu.wake[0]);
++	close(g_menu.wake[1]);
++	g_menu.wake[0] = g_menu.wake[1] = -1;
++	g_menu.link_running = false;
++	pthread_mutex_unlock(&g_menu.lock);
++}
+diff --git a/src/xrt/auxiliary/util/u_system_menu.h b/src/xrt/auxiliary/util/u_system_menu.h
+new file mode 100644
+index 000000000..663563a52
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_system_menu.h
+@@ -0,0 +1,63 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  The runtime's system menu: one process-wide open/closed state, and its link to the menu daemon.
++ *
++ * A driver that owns a system button opens and closes the menu here (u_system_menu_toggle); the system
++ * compositor follows the state once per frame: while the menu is open every application session that is not an
++ * overlay is shown as visible but not focused (XR_SESSION_STATE_VISIBLE, so applications pause and their actions
++ * go inactive, as on focus loss), overlay sessions (the menu itself) keep their focus.
++ *
++ * The link (u_system_menu_link_start): a thread keeps one connection to the menu daemon's Unix socket
++ * (OQVR_MENU_SOCK, default /tmp/oqvr/menu/sock; "off" = no link). It sends "menu open" or "menu close" whenever
++ * the state changes here (and the current state on each connect), and watches the daemon ("watch"): a
++ * "menu open" or "menu closed" line from it (the menu's own close, or another client) sets the state here. With
++ * no daemon the state still works (the button pauses and resumes the application); the thread tries to connect
++ * again every 2 s and says so once.
++ *
++ * @ingroup aux_util
++ */
++
++#pragma once
++
++#include <stdbool.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++//! Whether the system menu is open.
++bool
++u_system_menu_is_open(void);
++
++/*!
++ * Open or close the system menu; @p why names the cause in the log line. Returns true if the state changed.
++ */
++bool
++u_system_menu_set(bool open, const char *why);
++
++//! Open the menu if closed, else close it. Returns the new state.
++bool
++u_system_menu_toggle(const char *why);
++
++/*!
++ * Start the link to the menu daemon (once per process; later calls only count). Reads OQVR_MENU_SOCK.
++ */
++void
++u_system_menu_link_start(void);
++
++//! Undo one u_system_menu_link_start; the last one stops the thread and closes the connection.
++void
++u_system_menu_link_stop(void);
++
++/*!
++ * The menu daemon's line @p line (no newline) applied to the state: "menu open" opens, "menu closed" closes,
++ * anything else is ignored. Returns true if it was a menu line. Used by the link; exposed for tests.
++ */
++bool
++u_system_menu_apply_line(const char *line);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/compositor/multi/comp_multi_private.h b/src/xrt/compositor/multi/comp_multi_private.h
+index 429b3228f..f1e38e669 100644
+--- a/src/xrt/compositor/multi/comp_multi_private.h
++++ b/src/xrt/compositor/multi/comp_multi_private.h
+@@ -390,6 +390,12 @@ struct multi_system_compositor
+ 	//! The wearer is absent (main loop thread writes, under list_and_timing_lock).
+ 	bool user_absent;
+ 
++	/*!
++	 * The runtime's system menu is open (u_system_menu.h; main loop thread writes, under list_and_timing_lock).
++	 * While open no client that is not an overlay is focused.
++	 */
++	bool system_menu_open;
++
+ 	//! Chroma key parameters in HSV space
+ 	struct xrt_layer_chroma_key_data chroma_key;
+ };
+diff --git a/src/xrt/compositor/multi/comp_multi_system.c b/src/xrt/compositor/multi/comp_multi_system.c
+index cc80ca150..59b7fea10 100644
+--- a/src/xrt/compositor/multi/comp_multi_system.c
++++ b/src/xrt/compositor/multi/comp_multi_system.c
+@@ -27,6 +27,7 @@
+ #include "util/u_trace_marker.h"
+ #include "util/u_distortion_mesh.h"
+ #include "util/u_thread_priority.h"
++#include "util/u_system_menu.h"
+ 
+ #include "multi/comp_multi_private.h"
+ #include "multi/comp_multi_interface.h"
+@@ -532,7 +533,8 @@ static xrt_result_t
+ apply_state_locked(struct multi_system_compositor *msc, struct multi_compositor *mc, int64_t timestamp_ns)
+ {
+ 	bool visible = mc->state.want_visible && !msc->user_absent;
+-	bool focused = mc->state.want_focused && !msc->user_absent;
++	// The system menu takes the focus from the applications (they pause), not from the overlays (the menu).
++	bool focused = mc->state.want_focused && !msc->user_absent && !(msc->system_menu_open && !mc->xsi.is_overlay);
+ 
+ 	if (mc->state.visible == visible && mc->state.focused == focused) {
+ 		return XRT_SUCCESS;
+@@ -592,6 +594,27 @@ update_presence(struct multi_system_compositor *msc)
+ 	        absent ? "not visible, no client layers composited" : "shown as asked again");
+ }
+ 
++//! Once per frame on the main loop thread: follow the runtime's system menu (u_system_menu.h).
++static void
++update_system_menu(struct multi_system_compositor *msc)
++{
++	bool open = u_system_menu_is_open();
++	if (open == msc->system_menu_open) {
++		return;
++	}
++
++	int64_t now_ns = os_monotonic_get_ns();
++	os_mutex_lock(&msc->list_and_timing_lock);
++	msc->system_menu_open = open;
++	for (size_t k = 0; k < ARRAY_SIZE(msc->clients); k++) {
++		struct multi_compositor *mc = msc->clients[k];
++		if (mc != NULL) {
++			apply_state_locked(msc, mc, now_ns);
++		}
++	}
++	os_mutex_unlock(&msc->list_and_timing_lock);
++}
++
+ static int
+ multi_main_loop(struct multi_system_compositor *msc)
+ {
+@@ -656,6 +679,9 @@ multi_main_loop(struct multi_system_compositor *msc)
+ 		// Off the face: no client is visible (before the layers are taken).
+ 		update_presence(msc);
+ 
++		// The system menu open: no application is focused.
++		update_system_menu(msc);
++
+ 		xrt_comp_begin_frame(xc, frame_id);
+ 
+ 		// Make sure that the clients doesn't go away while we transfer layers.
+@@ -873,6 +899,8 @@ system_compositor_destroy(struct xrt_system_compositor *xsc)
+ 	// Destroy the render thread first, destroy also stops the thread.
+ 	os_thread_helper_destroy(&msc->oth);
+ 
++	u_system_menu_link_stop();
++
+ 	u_paf_destroy(&msc->upaf);
+ 
+ 	xrt_comp_native_destroy(&msc->xcn);
+@@ -951,6 +979,9 @@ comp_multi_create_system_compositor(struct xrt_compositor_native *xcn,
+ 
+ 	os_thread_helper_start(&msc->oth, thread_func, msc);
+ 
++	// The system menu's link to the menu daemon (u_system_menu.h), for as long as this compositor lives.
++	u_system_menu_link_start();
++
+ 	*out_xsysc = &msc->base;
+ 
+ 	return XRT_SUCCESS;
+-- 
+2.53.0
+

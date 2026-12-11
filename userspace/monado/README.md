@@ -6,7 +6,7 @@ the syncboss IMU and the IPD detent from the AS5510. It can also run the trackin
 (inputs, orientation, haptics, and their position from their LEDs) and the wearer's presence from the proximity
 sensor. Each of these is off unless switched on. `xrtest/` is oqvr-xrtest, a small OpenXR test client for the panel.
 
-`patches/` holds 38 patches on upstream Monado `36a2284cc7b110bd010b2b7f7dc14b8cc2b6aaf1` ([PATCHES.md](PATCHES.md)).
+`patches/` holds 49 patches on upstream Monado `36a2284cc7b110bd010b2b7f7dc14b8cc2b6aaf1` ([PATCHES.md](PATCHES.md)).
 0016 adds `doc/quest2-native-linux.md`, which describes the driver, the target and the main switches.
 
 ```
