@@ -9,7 +9,8 @@
  *                                                  -> HOOK wake    (when asleep)
  *   press released between --return-min-ms and --return-max-ms (default 3 to 6 s; no window may reach past
  *   6 s; --no-return turns it off)
- *                                                  -> creates --return-file (the init's return request)
+ *                                                  -> creates --return-file (the init's return request; its one line
+ *                                                     "power key held N ms (the return hold)" is the reason)
  *   while the key is held inside that window       -> --cue-file holds "return" (the init's LED worker blinks
  *                                                     the status LED green fast): the sign that releasing now
  *                                                     returns; removed at the window's end and on release;
@@ -300,9 +301,11 @@ static int marked_asleep(const struct daemon *d)
 	return access(path, F_OK) == 0;
 }
 
-static void request_return(struct daemon *d)
+/* The request file's one line: who asked and why, which the init puts into the return's reason (pmsg), for the app. */
+static void request_return(struct daemon *d, long dur_ms)
 {
-	int fd;
+	char why[96];
+	int fd, n;
 
 	if (d->c.observe) {
 		say("observe: would request the return to Android (%s)", d->c.return_file);
@@ -313,8 +316,13 @@ static void request_return(struct daemon *d)
 		say("return request %s: %s", d->c.return_file, strerror(errno));
 		return;
 	}
-	if (fd >= 0)
+	if (fd >= 0) {
+		n = snprintf(why, sizeof(why), "power key held %ld ms (the return hold)\n", dur_ms);
+		if (n > 0 && n < (int)sizeof(why) && write(fd, why, n) != n) {
+			/* the file's existence is the request */
+		}
 		close(fd);
+	}
 	say("return to Android requested (%s); the init takes it from here", d->c.return_file);
 	snprintf(d->last, sizeof(d->last), "return requested");
 	write_state(d);
@@ -444,7 +452,7 @@ static void on_release(struct daemon *d, int64_t t_us)
 	}
 	if (p == PRESS_RETURN) {
 		d->last_action_us = t_us;
-		request_return(d);
+		request_return(d, dur_ms);
 		return;
 	}
 	if (d->hook_pid || d->pending_restore) {

@@ -220,7 +220,7 @@ press of the power key through the sleep switch, or a shell).
 | `oqvr/boot-heartbeat` | written by the host tool: uptime in seconds |
 | `oqvr/boot-deadman` | `timeout=N pid=P`; `timeout=0` means off. `tools/dev` and `oqvr-ssh` read it to recognise this init |
 | `oqvr/boot-deadline` | `deadline_uptime=N` or `off`, and the last heartbeat accepted |
-| `oqvr/boot-return` | its existence requests a warm return to Android (created by `tools/dev return-android` and `oqvr-ssh return`) |
+| `oqvr/boot-return` | its existence requests a warm return to Android; its first line (at most 160 printable bytes) is the reason, kept in pmsg for the app (the power key, the menu, the storage check, the lobby; empty from `tools/dev return-android` and `oqvr-ssh return`) |
 | `oqvr/boot-warm`, `oqvr/boot-warm.lock/` | the reason of the warm return in progress; the first caller takes the lock, a second one waits |
 | `oqvr/boot-reset/` | created by the first path that arms a watchdog reset; `reason`, `led`, `device` inside |
 | `oqvr/boot-mode` | `host` or `autonomous` |

@@ -270,7 +270,9 @@ or root was not granted at boot, it happens when the app next opens.
    root password's hash and the SSH host key), the device tree and the manifest. The settings themselves stay in
    `files/oqvr-user/` for the next launch.
 3. With "Give Linux the read-write volume" on, the app checks the volume again (`oqvr-volume.bin check`, below).
-4. The app makes the report, if that option is on.
+4. The app reads why the last Linux session ended (below), shows it on the status area and keeps it on the Launch
+   tab as "Last Linux session: ended: ...". This step runs whether or not the report option is on.
+5. The app makes the report, if that option is on. Its summary carries the same reason.
 
 The note that a launch was armed is cleared only when step 1 finished with nothing left. A refused root grant at
 boot, or a file that could not be removed, is retried when the app next opens.
@@ -295,6 +297,30 @@ build container) and runs as root through su. The Linux tab's "Read-write volume
 The tool's lines (`OQVR_VOLUME info|ok|stop TEXT`, `OQVR_VOLUME_FACT KEY VALUE`, `OQVR_VOLUME_END RC`) go to the
 status area, and the last result stays on the screen. On Linux, the image's `oqvr-rwvol` makes ext4 on the volume or
 checks it, mounts it, and closes it before the return ([rootfs/](../rootfs/README.md)).
+
+## Why the session ended
+
+Every way back to Android leaves a record that survives the warm return in the pstore pmsg zone, and the app reads it
+with `after.sh report`. The first one that applies is shown, in this order:
+
+| Record (pmsg, or the kernel console) | Shown as |
+|---|---|
+| `return: return-android requested: power key held N ms (the return hold)` | the power key was held for the return |
+| `return: return-android requested: menu` | Return to Android was chosen in the headset's menu |
+| `return: return-android requested: storage check: WHY` | the storage check found writable storage, so Linux returned at once |
+| `return: return-android requested: lobby fault: WHY` | the streaming client failed again after a restart, so the lobby returned |
+| `return: return-android requested` | a return request without a reason (`tools/dev return-android`, `oqvr-ssh return`) |
+| `return: monitor: RULE` | the safety monitor returned the headset: RULE (battery, heat, kernel-log rules) |
+| `reset: dead-man: ...` | the PC's heartbeat stopped; the hardware watchdog reset the headset |
+| `reset: no UDC after 60s` | the USB controller did not come up (a PC-driven boot) |
+| `watchdog: monitor silent ...` | the init's monitor stopped answering, so the hardware watchdog took the headset back |
+| `watchdog: ... could not be opened ...` | nobody could pet the hardware watchdog, so it took the headset back |
+| `QUEST2-BOOT-STALL: init not started N s` (console) | the kernel did not start its init within N s |
+| `Kernel panic - not syncing: ...` (console) | the kernel crashed, or the init ended |
+
+The first failed bring-up stage (`stage NAME FAIL ...`, such as `stage root FAIL handoff: refused: ...`) is added as
+"first failed step". With no retained log at all, the reason is a cold reset: a watchdog bite or the long power-key
+hold, which clears the log.
 
 ## The report
 

@@ -109,27 +109,15 @@ final class Report {
         return s.isEmpty() ? "unnamed" : s.length() > 64 ? s.substring(0, 64) : s;
     }
 
-    // The one-line result for the status area and summary.txt.
+    // The one-line result for the status area and summary.txt: how the session ended, why (Why), the first failed
+    // step and the last stage line.
     static String summary(Map<String, String> sec) {
-        int files = 0;
-        StringBuilder console = new StringBuilder();
-        String pmsg = "";
-        for (Map.Entry<String, String> e : sec.entrySet()) {
-            if (e.getKey().startsWith("pstore-") && !e.getKey().equals("pstore-ls")
-                    && !e.getKey().equals("pstore-count")) {
-                files++;
-                if (e.getKey().startsWith("pstore-console") || e.getKey().startsWith("pstore-dmesg")) {
-                    console.append(e.getValue());
-                } else if (e.getKey().startsWith("pstore-pmsg")) {
-                    pmsg += e.getValue();
-                }
-            }
-        }
-        if (files == 0) {
+        Why w = why(sec);
+        if (w.files == 0) {
             return "no log from the last session (cold reset: a watchdog reset or the long power-key hold, or no "
                     + "launch since Android started)";
         }
-        String c = console.toString();
+        String c = w.console;
         String how;
         if (c.contains("Kernel panic")) {
             how = "the last session ended in a kernel panic";
@@ -138,16 +126,148 @@ final class Report {
         } else {
             how = "a log from the last session, without the return marker";
         }
-        String last = null;
-        String ret = null;
-        for (String l : pmsg.split("\n")) {
-            if (l.matches("oqvr [0-9]+ stage .*")) {
-                last = l.replaceFirst("^oqvr [0-9]+ ", "");
-            } else if (l.matches("oqvr [0-9]+ return: .*")) {
-                ret = l.replaceFirst("^oqvr [0-9]+ ", "");
+        return how + "; reason: " + w.text + (w.record != null ? " [" + w.record + "]" : "")
+                + (w.firstFail != null ? "; first failed step: " + w.firstFail : "")
+                + (w.lastStage != null ? "; last stage line: " + w.lastStage : "");
+    }
+
+    // Why the last session ended, read from after.sh's sections: the pmsg records the init and its programs leave
+    // (the return's reason, a watchdog reset's reason, the petter's stop, the stage lines) and the kernel console (the
+    // boot-stall detector, a panic). The first that applies, in this order:
+    //   "return: WHY"     the init's warm return; WHY names who asked (the power key, the menu, the storage check,
+    //                     the lobby, a PC tool) or the safety monitor's rule
+    //   "reset: WHY"      a reset through the hardware watchdog (the dead-man, no USB controller in a PC-driven boot,
+    //                     a return whose warm reset could not be made)
+    //   "watchdog: ..."   the init's watchdog petter stopped (the init's monitor went silent, or the device could
+    //                     not be opened): the hardware watchdog took the headset back
+    //   QUEST2-BOOT-STALL the kernel did not start the init in time (its stall detector panics and returns)
+    //   Kernel panic      the kernel crashed (or the init itself ended)
+    static final class Why {
+        int files;
+        String console = "";
+        String text;          // for the user's screen
+        String record;        // the log line it comes from, or null
+        String firstFail;     // the first "stage NAME FAIL ..." line, or null
+        String lastStage;     // the last stage line, or null
+    }
+
+    static final String RETURN_REQUESTED = "return-android requested";
+    private static final java.util.regex.Pattern PMSG = java.util.regex.Pattern.compile("oqvr \\S+ (.*)");
+    private static final java.util.regex.Pattern STALL =
+            java.util.regex.Pattern.compile("QUEST2-BOOT-STALL: init not started ([0-9]+) s");
+    private static final java.util.regex.Pattern PANIC =
+            java.util.regex.Pattern.compile("Kernel panic - not syncing: ?(.*)");
+
+    static Why why(Map<String, String> sec) {
+        Why w = new Why();
+        StringBuilder console = new StringBuilder();
+        StringBuilder pmsg = new StringBuilder();
+        for (Map.Entry<String, String> e : sec.entrySet()) {
+            if (e.getKey().startsWith("pstore-") && !e.getKey().equals("pstore-ls")
+                    && !e.getKey().equals("pstore-count")) {
+                w.files++;
+                if (e.getKey().startsWith("pstore-console") || e.getKey().startsWith("pstore-dmesg")) {
+                    console.append(e.getValue());
+                } else if (e.getKey().startsWith("pstore-pmsg")) {
+                    pmsg.append(e.getValue());
+                }
             }
         }
-        return how + (ret != null ? "; " + ret : "") + (last != null ? "; last stage line: " + last : "");
+        w.console = console.toString();
+        if (w.files == 0) {
+            w.text = "no log from the last session: a cold reset (the hardware watchdog's bite or the long power-key "
+                    + "hold) or no launch since Android started";
+            return w;
+        }
+        String ret = null;
+        String reset = null;
+        String wdt = null;
+        for (String l : pmsg.toString().split("\n")) {
+            java.util.regex.Matcher m = PMSG.matcher(l.trim());
+            if (!m.matches()) {
+                continue;
+            }
+            String t = m.group(1);
+            if (t.startsWith("stage ")) {
+                w.lastStage = t;
+                if (w.firstFail == null && t.matches("stage \\S+ FAIL.*")) {
+                    w.firstFail = t;
+                }
+            } else if (t.startsWith("return: ")) {
+                ret = ret == null ? t : ret;
+            } else if (t.startsWith("reset: ")) {
+                reset = reset == null ? t : reset;
+            } else if (t.startsWith("watchdog: ")) {
+                wdt = wdt == null ? t : wdt;
+            }
+        }
+        java.util.regex.Matcher stall = STALL.matcher(w.console);
+        java.util.regex.Matcher panic = PANIC.matcher(w.console);
+        if (ret != null) {
+            w.record = ret;
+            w.text = explain(ret.substring(8));
+        } else if (reset != null) {
+            w.record = reset;
+            w.text = explain(reset.substring(7)) + "; the hardware watchdog reset the headset";
+        } else if (wdt != null) {
+            w.record = wdt;
+            w.text = wdt.contains("could not be opened")
+                    ? "nobody could pet the hardware watchdog, so it took the headset back"
+                    : "the init's monitor stopped answering, so the hardware watchdog took the headset back";
+        } else if (stall.find()) {
+            w.record = stall.group(0);
+            w.text = "the kernel did not start its init within " + stall.group(1) + " s (a boot stall); its stall "
+                    + "detector returned the headset";
+        } else if (panic.find()) {
+            String p = panic.group(1).trim();
+            w.record = panic.group(0).trim();
+            w.text = p.startsWith("Attempted to kill init") ? "the init ended unexpectedly (a kernel panic)"
+                    : "the kernel crashed (a kernel panic: " + p + ")";
+        } else {
+            w.text = "no reason recorded (the log has no return, reset or panic line)";
+        }
+        return w;
+    }
+
+    // A return or reset reason (the text after "return: " or "reset: ") in words.
+    static String explain(String r) {
+        if (r.equals(RETURN_REQUESTED)) {
+            return "a return request without a reason (a PC tool: tools/dev return-android, or oqvr-ssh return)";
+        }
+        if (r.startsWith(RETURN_REQUESTED + ": ")) {
+            String w = r.substring(RETURN_REQUESTED.length() + 2);
+            if (w.startsWith("power key")) {
+                return "the power key was held for the return (" + w + ")";
+            }
+            if (w.equals("menu") || w.startsWith("menu:")) {
+                return "Return to Android was chosen in the headset's menu";
+            }
+            if (w.startsWith("storage check: ")) {
+                return "the storage check found writable storage, so Linux returned at once ("
+                        + w.substring(15) + ")";
+            }
+            if (w.startsWith("lobby fault: ")) {
+                return "the streaming client failed again after a restart, so the lobby returned ("
+                        + w.substring(13) + ")";
+            }
+            return "a return request: " + w;
+        }
+        if (r.startsWith("monitor: ")) {
+            return "the safety monitor returned the headset: " + r.substring(9);
+        }
+        if (r.startsWith("dead-man: ")) {
+            return "the PC's heartbeat stopped (" + r.substring(10) + ")";
+        }
+        if (r.startsWith("no UDC")) {
+            return "the USB controller did not come up (" + r + ")";
+        }
+        return r;
+    }
+
+    // The line for the app's screen after a return: the reason, and the first failed step if there was one.
+    static String screen(Map<String, String> sec) {
+        Why w = why(sec);
+        return w.text + (w.firstFail != null ? "; first failed step: " + w.firstFail : "");
     }
 
     // The zip: README.txt and summary.txt first, then every entry redacted, in the given order.
@@ -170,7 +290,9 @@ final class Report {
 
     static String readme(String summary) {
         return "open-quest-vr report, made by the app on the headset after the return to Android.\n"
-                + "Result: " + summary + "\n\n"
+                + "Result: " + summary + "\n"
+                + "(reason: why the session ended, from the return's record the headset left in pstore or the\n"
+                + "kernel's panic or stall line; first failed step: the first bring-up stage that failed.)\n\n"
                 + "pstore-*: the last Linux session's retained log (kernel console, the init's lines, a panic's dump);\n"
                 + "power-reasons-*: why the headset came back; android, kernel, battery: the state now;\n"
                 + "app-status: the app's status lines (the launch's own lines included); launch-state: what the last\n"

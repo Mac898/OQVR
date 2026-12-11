@@ -103,8 +103,10 @@ The driver reads the PMIC power-on registers through a minimal path that does no
 writes only volatile PMIC control registers, never non-volatile memory, charger or gauge registers. It sets no
 reboot-mode reason (bootloader, EDL, recovery) and makes no secure-monitor download-mode or debug-image call.
 
-**How the init uses it.** A return is requested by the file `/tmp/oqvr/boot-return` (made by
-`tools/dev return-android` or `oqvr-ssh return`), by a hold of the power key in its return window, or by the monitor.
+**How the init uses it.** A return is requested by the file `/tmp/oqvr/boot-return` (made by a hold of the power key
+in its return window, the menu, the bring-up's storage check, the lobby's fault rule, `tools/dev return-android` or
+`oqvr-ssh return`; its first line says who asked and why), or by the monitor. The reason goes to the pstore pmsg zone
+as `return: ...`, where the app reads it after the return.
 The init writes a marker line to the kernel log, syncs and writes `r` to the proc file. Only the first request goes
 on; a second one waits. If the headset is still up 10 s later, the init falls back to the plain watchdog reset, a
 cold reset about 30 s later that loses RAM.

@@ -149,8 +149,8 @@ public final class ReportTest {
         eq(sec.get("after-sh-result"), "after.sh 0\n", "done line");
         String sum = Report.summary(sec);
         expect(sum.startsWith("a log from the last session, without the return marker"), "no marker: " + sum);
-        expect(sum.contains("return: return-android requested") && sum.contains("last stage line: stage init ok"),
-                "summary lines: " + sum);
+        expect(sum.contains("return: return-android requested") && sum.contains("last stage line: stage init ok")
+                && sum.contains("reason: a return request without a reason"), "summary lines: " + sum);
         sec.put("pstore-console-ramoops-0", "x OQVR-BOOT-WARM-MARKER 1234 5.0\n");
         expect(Report.summary(sec).startsWith("the last session returned to Android (warm reset)"), "warm");
         sec.put("pstore-console-ramoops-0", "Kernel panic - not syncing: test\n");
@@ -227,8 +227,105 @@ public final class ReportTest {
         expect(Report.oldestFirst(null).isEmpty(), "no directory");
     }
 
+    // One session's sections: a console text and pmsg records (each "oqvr N TEXT").
+    private static LinkedHashMap<String, String> session(String console, String... pmsg) {
+        LinkedHashMap<String, String> sec = new LinkedHashMap<String, String>();
+        sec.put("pstore-console-ramoops-0", console);
+        StringBuilder b = new StringBuilder("oqvr 0 stage init ok mode=autonomous t=0.19s\n");
+        for (String p : pmsg) {
+            b.append(p).append('\n');
+        }
+        sec.put("pstore-pmsg-ramoops-0", b.toString());
+        return sec;
+    }
+
+    private static final String WARM = "x OQVR-BOOT-WARM-MARKER 1234 5.0\n";
+
+    // Every early-return path's record -> the reason on the screen (Report.screen) and in the summary.
+    private static void reasons() throws Exception {
+        String rq = "oqvr 215 return: return-android requested";
+        String[][] cases = {
+            // the power key's return hold (oqvr-sleepd's request line)
+            {WARM, rq + ": power key held 4000 ms (the return hold)",
+             "the power key was held for the return (power key held 4000 ms (the return hold))"},
+            // the menu (oqvr-menud's request line)
+            {WARM, rq + ": menu", "Return to Android was chosen in the headset's menu"},
+            // the bring-up's storage check
+            {WARM, rq + ": storage check: sda5 reads ro=0 (the storage must never be writable)",
+             "the storage check found writable storage, so Linux returned at once (sda5 reads ro=0 (the storage "
+             + "must never be writable))"},
+            // the lobby's fault rule
+            {WARM, rq + ": lobby fault: the restarted session ended before its first frame: exit 1 after 3s",
+             "the streaming client failed again after a restart, so the lobby returned (the restarted session "
+             + "ended before its first frame: exit 1 after 3s)"},
+            // a PC tool's plain request (tools/dev return-android, oqvr-ssh return)
+            {WARM, rq, "a return request without a reason (a PC tool: tools/dev return-android, or oqvr-ssh return)"},
+            // a requester this app does not know: its words as they are
+            {WARM, rq + ": something new", "a return request: something new"},
+            // the safety monitor (battery, heat, kernel log rules)
+            {WARM, "oqvr 300 monitor return: battery capacity 20 % < 25 % on 3 reads in a row\n"
+                   + "oqvr 300 return: monitor: battery capacity 20 % < 25 % on 3 reads in a row",
+             "the safety monitor returned the headset: battery capacity 20 % < 25 % on 3 reads in a row"},
+            // a warm return that fell back to the watchdog: the return's reason, not the fallback's
+            {"", rq + ": menu\noqvr 226 reset: return-android requested: menu", "Return to Android was chosen in "
+             + "the headset's menu"},
+            // the dead-man (a PC-driven boot whose PC went away)
+            {"", "oqvr 700 reset: dead-man: no heartbeat for 600s (last 90, oqvr_boot_deadman=600)",
+             "the PC's heartbeat stopped (no heartbeat for 600s (last 90, oqvr_boot_deadman=600)); the hardware "
+             + "watchdog reset the headset"},
+            // no USB controller in a PC-driven boot (after the LED code)
+            {"", "oqvr 65 stage usb FAIL no UDC after 60s\noqvr 160 reset: no UDC after 60s",
+             "the USB controller did not come up (no UDC after 60s); the hardware watchdog reset the headset; "
+             + "first failed step: stage usb FAIL no UDC after 60s"},
+            // the init's monitor went silent: the petter stops, the watchdog takes the headset back
+            {"", "oqvr 400 watchdog: monitor silent 61s; petting stopped",
+             "the init's monitor stopped answering, so the hardware watchdog took the headset back"},
+            // the petter could not open the watchdog
+            {"", "oqvr 1 watchdog: /dev/watchdog0 could not be opened; nobody pets it after watchdog.open_timeout",
+             "nobody could pet the hardware watchdog, so it took the headset back"},
+            // the kernel's boot-stall detector (no init started)
+            {"[ 60.0] QUEST2-BOOT-STALL: init not started 60 s after boot (system_state 1, PID 1 exec no)\n"
+             + "[ 60.1] Kernel panic - not syncing: QUEST2-BOOT-STALL: init not started after 60 s\n", null,
+             "the kernel did not start its init within 60 s (a boot stall); its stall detector returned the "
+             + "headset"},
+            // a kernel panic
+            {"[ 12.0] Kernel panic - not syncing: Asynchronous SError Interrupt\n", null,
+             "the kernel crashed (a kernel panic: Asynchronous SError Interrupt)"},
+            // the init itself ended
+            {"[ 3.0] Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000100\n", null,
+             "the init ended unexpectedly (a kernel panic)"},
+            // a watchdog reset's bark panic after the reset's record: the record is the reason
+            {"[ 90.0] Kernel panic - not syncing: watchdog pretimeout event\n",
+             "oqvr 60 reset: dead-man: no heartbeat for 120s (last none, oqvr_boot_deadman=120)",
+             "the PC's heartbeat stopped (no heartbeat for 120s (last none, oqvr_boot_deadman=120)); the hardware "
+             + "watchdog reset the headset"},
+            // the handoff refused (no root image): the first failed step, then the user's own return
+            {WARM, "oqvr 40 stage root FAIL handoff: refused: userdata partition is writable; keys wiped t=40.1s\n"
+                   + "oqvr 41 stage client SKIP needs root (FAIL) t=41.0s\n"
+                   + rq + ": power key held 3500 ms (the return hold)",
+             "the power key was held for the return (power key held 3500 ms (the return hold)); first failed "
+             + "step: stage root FAIL handoff: refused: userdata partition is writable; keys wiped t=40.1s"},
+            // nothing recorded
+            {"[ 1.0] hello\n", null, "no reason recorded (the log has no return, reset or panic line)"},
+        };
+        for (String[] c : cases) {
+            LinkedHashMap<String, String> sec = c[1] == null ? session(c[0]) : session(c[0], c[1]);
+            eq(Report.screen(sec), c[2], "screen reason");
+            String sum = Report.summary(sec);
+            expect(sum.contains("; reason: " + Report.why(sec).text), "summary carries the reason: " + sum);
+        }
+        LinkedHashMap<String, String> cold = Report.parse(new StringReader(
+                "OQVR_REPORT_BEGIN pstore-count\n|files 0\nOQVR_REPORT_END pstore-count\nOQVR_REPORT_DONE 0\n"));
+        expect(Report.screen(cold).startsWith("no log from the last session: a cold reset"), "cold: " + Report.screen(cold));
+        // The record the reason came from is in the summary too.
+        String sum = Report.summary(session(WARM, rq + ": menu"));
+        expect(sum.startsWith("the last session returned to Android (warm reset); reason: Return to Android was chosen")
+                && sum.contains("[return: return-android requested: menu]"), "summary record: " + sum);
+    }
+
     public static void main(String[] a) throws Exception {
         order();
+        reasons();
         patterns();
         secrets();
         more();

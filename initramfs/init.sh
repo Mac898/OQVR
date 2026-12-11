@@ -72,8 +72,10 @@
 #     dwc3 debugfs file read) is read at most once per boot, by the player only, with a
 #     LC_RD_WAIT s limit;
 #   - return-to-Android request: each dead-man pass (the loop runs whether or not the
-#     dead-man is on) first checks for /tmp/oqvr/boot-return (created only by `tools/dev
-#     return-android`'s fixed command or `oqvr-ssh return`) and, if present, calls
+#     dead-man is on) first checks for /tmp/oqvr/boot-return (created by the power key's
+#     return hold, the menu, the bring-up's storage check, the lobby's fault rule, `oqvr-ssh
+#     return` or `tools/dev return-android`; its first line, if any, says who asked and why
+#     and goes into the return's reason) and, if present, calls
 #     warm_return: a OQVR-BOOT-WARM-MARKER line, sync, and if /proc/oqvr_boot_warm_reset reads `armed`
 #     a write of `r` there (kernel: PON WARM + PS_HOLD drop, WDT bite backstop); missing or
 #     anything else: straight to force_reset. If the device is still up WARM_WAIT s later,
@@ -287,6 +289,7 @@ wdt_petter() {
 	trap '' HUP INT TERM
 	if ! command exec 3>"$1"; then
 		log "watchdog: $1 could not be opened; nobody pets it (if it runs, the kernel pets it until watchdog.open_timeout, then it bites)"
+		pmsg_put "watchdog: $1 could not be opened; nobody pets it after watchdog.open_timeout"
 		echo "state=open-failed dev=$1" 2>/dev/null > "$R/tmp/oqvr/boot-wdt"
 		exit 1
 	fi
@@ -1431,6 +1434,15 @@ klog() {
 		}'
 }
 
+# The return request's reason, in RET_WHY: the first line of /tmp/oqvr/boot-return (who asked and why, written by the
+# requester: the power key, the menu, the storage check, the lobby), at most RET_WHY_MAX bytes, printable ASCII only.
+# An empty file (a PC tool's plain request) gives an empty RET_WHY. It ends up in the return's pmsg record, which the
+# app reads after the return and shows.
+RET_WHY_MAX=160
+return_why() {
+	RET_WHY=$(head -c "$RET_WHY_MAX" "$R/tmp/oqvr/boot-return" 2>/dev/null | head -n 1 | tr -d '\r\n' | tr -c ' -~' '?')
+}
+
 # Heartbeat dead-man (DEADMAN > 0): reset DEADMAN s after the last heartbeat; before the first one,
 # DEADMAN s after boot. `tools/dev heartbeat` writes the target's uptime (seconds, from /proc/uptime)
 # into /tmp/oqvr/boot-heartbeat. New content counts only if it is a plain number of seconds, not ahead of the
@@ -1453,8 +1465,9 @@ deadman() {
 	while :; do
 		uptime_s
 		if [ -e "$R/tmp/oqvr/boot-return" ]; then
-			logk "return-android: request /tmp/oqvr/boot-return seen"
-			warm_return "return-android requested"
+			return_why
+			logk "return-android: request /tmp/oqvr/boot-return seen${RET_WHY:+ ($RET_WHY)}"
+			warm_return "return-android requested${RET_WHY:+: $RET_WHY}"
 		fi
 		raw=
 		read -r raw _ 2>/dev/null < "$R/tmp/oqvr/boot-heartbeat"

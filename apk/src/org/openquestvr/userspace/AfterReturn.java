@@ -7,8 +7,10 @@
 //      hash and the SSH host key; the device tree; the manifest);
 //   3. with "Give Linux the read-write volume" on: the volume checked again (oqvr-volume.bin check: pin, extents,
 //      every canary), its result kept for the screen;
-//   4. if "Collect a report after the return" is on: the report (Report), kept in the app's private storage until the
-//      user downloads or deletes it. Nothing is ever sent anywhere.
+//   4. why the session ended (Report.why: the return's reason the init and its programs left in pstore, or the
+//      kernel's panic or stall line), always: on the status area and kept for the Launch tab (PREF_LAST_RETURN);
+//   5. if "Collect a report after the return" is on: the report (Report), kept in the app's private storage until the
+//      user downloads or deletes it; its summary carries the same reason. Nothing is ever sent anywhere.
 // The note that a launch was armed is cleared only when the clean-up succeeded, so a refused root grant at boot is
 // retried when the app next opens.
 package org.openquestvr.userspace;
@@ -39,6 +41,8 @@ final class AfterReturn {
     static final String REPORTS = "reports";
     static final int KEEP = 5;
     static final String PREF_SEQ = "report_seq";
+    // The last session's end, in words, for the Launch tab.
+    static final String PREF_LAST_RETURN = "last_return";
     private static final Object LOCK = new Object();
 
     private AfterReturn() {
@@ -61,8 +65,18 @@ final class AfterReturn {
                 Volume.Result v = l.volume("check");
                 prefs.edit().putString(Volume.PREF_STATE, "after the return: " + v.summary()).commit();
             }
+            // after.sh once: its sections give the reason now and the report below.
+            String after = null;
+            try {
+                after = Root.capture(l.script("after.sh"), "report", 8 << 20);
+                String why = Report.screen(Report.parse(new StringReader(after)));
+                prefs.edit().putString(PREF_LAST_RETURN, why).commit();
+                out.say("last session ended: " + why);
+            } catch (Exception x) {
+                out.say("last session ended: not read (" + x.getMessage() + ")");
+            }
             if (prefs.getBoolean(OPT_REPORT, true)) {
-                make(ctx, out);
+                make(ctx, out, after);
             }
             if (!clean) {
                 out.say("after the launch: clean-up not finished; it runs again when the app opens");
@@ -85,9 +99,16 @@ final class AfterReturn {
 
     // One report now (also from the "Make a report" button). Returns the file, or null.
     static File make(Context ctx, Launcher.Say out) {
+        return make(ctx, out, null);
+    }
+
+    // after: after.sh's output already read for this report, or null to run it now.
+    static File make(Context ctx, Launcher.Say out, String after) {
         try {
             Launcher l = new Launcher(ctx, ctx.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE), out);
-            String after = Root.capture(l.script("after.sh"), "report", 8 << 20);
+            if (after == null) {
+                after = Root.capture(l.script("after.sh"), "report", 8 << 20);
+            }
             LinkedHashMap<String, String> sec = Report.parse(new StringReader(after));
             String summary = Report.summary(sec);
             Collect c = scan(ctx, l);

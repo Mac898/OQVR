@@ -43,7 +43,7 @@ recipe that uses stage 2 is in [userspace/ssh/README.md](../userspace/ssh/README
   and GPIO debugfs files on this SoC can reset the device, and so can walking `/sys` recursively into such files.
   `s2-up` refuses if debugfs is mounted. The init mounts it, read-only, only on its no-UDC path.
 - `/tmp` is shared with the init and its state files. A chroot program that creates `/tmp/oqvr/boot-return` returns
-  the headset to Android. One that creates `/tmp/oqvr/boot-reset` or `/tmp/oqvr/boot-warm.lock` makes the init treat a
+  the headset to Android; a first line in it ("NAME: why") becomes the reason the app shows after the return. One that creates `/tmp/oqvr/boot-reset` or `/tmp/oqvr/boot-warm.lock` makes the init treat a
   reset as already armed.
 - `host/host-setup.sh --nfs` can export an optional NFS work share to the USB link (off by default). The kernel has an
   NFS client, but BusyBox has no NFS mount helper and the share is untested from the headset. Files move over HTTP.

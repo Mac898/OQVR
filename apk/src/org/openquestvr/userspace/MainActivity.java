@@ -89,6 +89,7 @@ public class MainActivity extends Activity {
     private EditText pcField;
     private EditText volumeSize;
     private TextView volumeState;
+    private TextView lastReturn;
     private TextView volumeBattery;
     private static final int PICK_OPTICS = 1;
     private static final int PICK_KEY = 2;
@@ -191,11 +192,24 @@ public class MainActivity extends Activity {
                 @Override
                 public void run() {
                     AfterReturn.ifPending(MainActivity.this, sayer());
+                    final SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            showLastReturn(p);
+                        }
+                    });
                 }
             });
         }
         File last = AfterReturn.latest(this);
         say("last report: " + (last == null ? "none" : last.getName() + " (\"Download report\" saves a copy)"));
+    }
+
+    // The last session's end on the Launch tab (UI thread).
+    private void showLastReturn(SharedPreferences prefs) {
+        String why = prefs.getString(AfterReturn.PREF_LAST_RETURN, null);
+        lastReturn.setText("Last Linux session: " + (why == null ? "none read yet" : "ended: " + why));
     }
 
     // The selected tab's page, or the root prompt while root is missing (never in front of Reports).
@@ -322,6 +336,13 @@ public class MainActivity extends Activity {
         title.setTextSize(24);
         c.addView(title);
         c.addView(note("Experimental developer build. Linux runs from RAM; hold the power key 3-6 s to return."));
+        // Why the last Linux session ended (AfterReturn, after each return).
+        lastReturn = new TextView(this);
+        lastReturn.setTextSize(16);
+        lastReturn.setPadding(0, dp(8), 0, 0);
+        lastReturn.setTextIsSelectable(true);
+        showLastReturn(prefs);
+        c.addView(lastReturn);
 
         LinearLayout buttons = row();
         buttons.setPadding(0, dp(12), 0, dp(12));
