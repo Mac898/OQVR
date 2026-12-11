@@ -1,0 +1,470 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/*
+ * oqvr-volume: the app's read-write volume for Linux, run as root through su.
+ *
+ *   oqvr-volume create MIB   make the volume: MIB (a multiple of 2, 64 to 32768) MiB
+ *   oqvr-volume check        pin it again, check its extents and every canary (also after a return)
+ *   oqvr-volume delete       remove the volume (only a file that carries its first canary) and any
+ *                            unfinished create
+ *
+ * The volume is one file at VOL_PATH, in a directory of its own under a persistent Android directory that carries
+ * the system device-encrypted policy (the key the loader hands to Linux). create makes that directory (0700) and the
+ * file under a temporary name (0600, O_EXCL; a leftover of an interrupted create is removed first), pins it with
+ * F2FS_IOC_SET_PIN_FILE before fallocate (so f2fs gives it whole segments and never moves them), allocates it,
+ * writes every block (a canary in the first and last block of each 2 MiB group, zeros elsewhere; volume.h), fsyncs
+ * it, renames it to VOL_PATH (never over an existing volume), then runs check. A failed create removes the file.
+ * Before any of that it refuses unless userdata keeps the larger of 4 GiB and a tenth of its size free afterwards
+ * (stop line `not enough free space: ...`).
+ *
+ * check: F2FS_IOC_SET_PIN_FILE(1) again (it returns the pin's GC-failure count). Pinning again keeps that count,
+ * and the loader leaves a volume out once it reaches an eighth of f2fs's threshold, so a count above zero is reset
+ * by unpinning and pinning again (f2fs may move blocks in between; the checks below run after). Then FS_IOC_FIEMAP
+ * (synced) for the extent rules of vol_extents_check, the file's cached pages dropped, and every canary read back
+ * through the filesystem with one nonce.
+ *
+ * Output, for the app: `OQVR_VOLUME info|ok|stop TEXT`, `OQVR_VOLUME_FACT KEY VALUE` and last `OQVR_VOLUME_END RC`.
+ * The facts after a passing check are what the launch gives the loader: ino, size, nonce, pin_failures, extents.
+ *
+ * What it writes: only VOL_DIR and the file in it. Never a block device, a partition or any other path.
+ *
+ * Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) the volume lives under it, root is
+ * not needed and the f2fs pin ioctl is skipped (a host test runs on any filesystem); FIEMAP rules are reported as
+ * info there, since only f2fs allocates pinned segments.
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/fiemap.h>
+#include <linux/fs.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/ioctl.h>
+#include <sys/random.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+
+#include "volume.h"
+
+#define VOL_DIR		"/data/misc/oqvr"
+#define VOL_PATH	VOL_DIR "/rw-volume.img"
+#define VOL_TMP		VOL_DIR "/rw-volume.new"
+#ifndef F2FS_IOC_SET_PIN_FILE
+#define F2FS_IOC_SET_PIN_FILE	_IOW(0xf5, 13, uint32_t)
+#endif
+#define MAX_EXTENTS	16384u
+
+static char dir[512], path[512], tmp[512];
+static int test_mode;
+
+static void say(const char *kind, const char *fmt, ...)
+{
+	va_list ap;
+
+	printf("OQVR_VOLUME %s ", kind);
+	va_start(ap, fmt);
+	vprintf(fmt, ap);
+	va_end(ap);
+	putchar('\n');
+	fflush(stdout);
+}
+
+static int end(int rc)
+{
+	printf("OQVR_VOLUME_END %d\n", rc);
+	return rc;
+}
+
+static int stop(const char *fmt, ...)
+{
+	va_list ap;
+
+	printf("OQVR_VOLUME stop ");
+	va_start(ap, fmt);
+	vprintf(fmt, ap);
+	va_end(ap);
+	putchar('\n');
+	return 1;
+}
+
+static int setup_paths(void)
+{
+	const char *root = getenv("OQVR_TEST_ROOT");
+	char marker[600];
+	struct stat st;
+
+	if (root && *root) {
+		if (root[0] != '/' || strlen(root) > 400)
+			return stop("bad OQVR_TEST_ROOT");
+		snprintf(marker, sizeof(marker), "%s/OQVR_TEST_ROOT", root);
+		if (stat(marker, &st) || !S_ISREG(st.st_mode))
+			return stop("OQVR_TEST_ROOT has no marker file");
+		test_mode = 1;
+	} else {
+		root = "";
+		if (geteuid() != 0)
+			return stop("not root");
+	}
+	snprintf(dir, sizeof(dir), "%s%s", root, VOL_DIR);
+	snprintf(path, sizeof(path), "%s%s", root, VOL_PATH);
+	snprintf(tmp, sizeof(tmp), "%s%s", root, VOL_TMP);
+	return 0;
+}
+
+static int set_pin(int fd, uint32_t on, uint32_t *failures)
+{
+	int r;
+
+	if (test_mode) {
+		*failures = 0;
+		return 0;
+	}
+	r = ioctl(fd, F2FS_IOC_SET_PIN_FILE, &on);
+	if (r < 0)
+		return -errno;
+	*failures = r;
+	return 0;
+}
+
+static int pin(int fd, uint32_t *failures)
+{
+	return set_pin(fd, 1, failures);
+}
+
+/* Pin; a GC-failure count above zero is reset by unpinning and pinning again */
+static int pin_reset(int fd, uint32_t *failures)
+{
+	uint32_t was, ignored;
+	int r;
+
+	r = pin(fd, &was);
+	if (r || !was) {
+		*failures = was;
+		return r;
+	}
+	r = set_pin(fd, 0, &ignored);
+	if (!r)
+		r = pin(fd, failures);
+	if (!r)
+		say("info", "pin GC-failure count %u reset to %u", was, *failures);
+	return r;
+}
+
+static int read_full(int fd, uint8_t *buf, size_t n, off_t off)
+{
+	while (n) {
+		ssize_t r = pread(fd, buf, n, off);
+
+		if (r <= 0)
+			return r < 0 ? -errno : -EIO;
+		buf += r;
+		n -= r;
+		off += r;
+	}
+	return 0;
+}
+
+static int write_full(int fd, const uint8_t *buf, size_t n, off_t off)
+{
+	while (n) {
+		ssize_t r = pwrite(fd, buf, n, off);
+
+		if (r <= 0)
+			return r < 0 ? -errno : -EIO;
+		buf += r;
+		n -= r;
+		off += r;
+	}
+	return 0;
+}
+
+/* FIEMAP of the whole file (synced) into e[], at most MAX_EXTENTS */
+static int fiemap(int fd, uint64_t size, struct vol_extent *e, unsigned int *n)
+{
+	size_t sz = sizeof(struct fiemap) + MAX_EXTENTS * sizeof(struct fiemap_extent);
+	struct fiemap *fm = calloc(1, sz);
+
+	if (!fm)
+		return -ENOMEM;
+	fm->fm_start = 0;
+	fm->fm_length = size;
+	fm->fm_flags = FIEMAP_FLAG_SYNC;
+	fm->fm_extent_count = MAX_EXTENTS;
+	if (ioctl(fd, FS_IOC_FIEMAP, fm) < 0) {
+		int err = -errno;
+
+		free(fm);
+		return err;
+	}
+	*n = fm->fm_mapped_extents;
+	for (unsigned int i = 0; i < *n; i++) {
+		e[i].logical = fm->fm_extents[i].fe_logical;
+		e[i].physical = fm->fm_extents[i].fe_physical;
+		e[i].length = fm->fm_extents[i].fe_length;
+		/* f2fs marks every extent of an encrypted file; that is expected */
+		e[i].flags = fm->fm_extents[i].fe_flags & ~FIEMAP_EXTENT_DATA_ENCRYPTED;
+	}
+	free(fm);
+	return 0;
+}
+
+static void hex(char *out, const uint8_t *in, size_t n)
+{
+	for (size_t i = 0; i < n; i++)
+		sprintf(out + 2 * i, "%02x", in[i]);
+}
+
+/* Every canary through the filesystem; the nonce is taken from group 0's first */
+static int canaries(int fd, uint64_t n_groups, uint8_t *nonce, uint64_t *bad)
+{
+	uint8_t blk[VOL_BLOCK];
+	int r;
+
+	r = read_full(fd, blk, VOL_BLOCK, 0);
+	if (r)
+		return r;
+	memcpy(nonce, blk + 32, 16);
+	for (uint64_t g = 0; g < n_groups; g++) {
+		for (uint32_t which = 0; which < 2; which++) {
+			off_t off = g * VOL_GROUP_BYTES + (which ? VOL_GROUP_BYTES - VOL_BLOCK : 0);
+
+			r = read_full(fd, blk, VOL_BLOCK, off);
+			if (r)
+				return r;
+			if (!vol_canary_ok(blk, which, g, n_groups, nonce)) {
+				*bad = g;
+				return -EBADMSG;
+			}
+		}
+	}
+	return 0;
+}
+
+static int check(void)
+{
+	static struct vol_extent ext[MAX_EXTENTS];
+	char nonce_hex[33];
+	uint8_t nonce[16];
+	uint32_t failures;
+	uint64_t bad = 0, size, n_groups;
+	unsigned int n_ext = 0;
+	const char *why;
+	struct stat st;
+	int fd, r;
+
+	fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0)
+		return errno == ENOENT ? stop("no volume") : stop("open: %s", strerror(errno));
+	if (fstat(fd, &st) || !S_ISREG(st.st_mode)) {
+		close(fd);
+		return stop("not a regular file");
+	}
+	size = st.st_size;
+	if (size < VOL_MIN_BYTES || size > VOL_MAX_BYTES || size % VOL_GROUP_BYTES) {
+		close(fd);
+		return stop("size %llu is not a volume's", (unsigned long long)size);
+	}
+	n_groups = size / VOL_GROUP_BYTES;
+	r = pin_reset(fd, &failures);
+	if (r) {
+		close(fd);
+		return stop("pin: %s", strerror(-r));
+	}
+	r = fiemap(fd, size, ext, &n_ext);
+	if (r) {
+		close(fd);
+		return stop("FIEMAP: %s", strerror(-r));
+	}
+	why = vol_extents_check(ext, n_ext, size);
+	if (why && !test_mode) {
+		close(fd);
+		return stop("extents: %s", why);
+	}
+	if (why)
+		say("info", "extents (test mode, not f2fs): %s", why);
+	/* Read the canaries from the storage, not from cached pages */
+	posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+	r = canaries(fd, n_groups, nonce, &bad);
+	close(fd);
+	if (r == -EBADMSG)
+		return stop("canary of group %llu does not match", (unsigned long long)bad);
+	if (r)
+		return stop("read: %s", strerror(-r));
+	hex(nonce_hex, nonce, 16);
+	printf("OQVR_VOLUME_FACT ino %llu\n", (unsigned long long)st.st_ino);
+	printf("OQVR_VOLUME_FACT size %llu\n", (unsigned long long)size);
+	printf("OQVR_VOLUME_FACT nonce %s\n", nonce_hex);
+	printf("OQVR_VOLUME_FACT pin_failures %u\n", failures);
+	printf("OQVR_VOLUME_FACT extents %u\n", n_ext);
+	say("ok", "volume of %llu MiB: pinned, %u extents, %llu groups with every canary",
+	    (unsigned long long)(size >> 20), n_ext, (unsigned long long)n_groups);
+	return 0;
+}
+
+/*
+ * Room for the volume: userdata must keep at least MARGIN free after it, the larger of FREE_MIN and a tenth of the
+ * filesystem. Test mode may set OQVR_TEST_FREE_BYTES and OQVR_TEST_TOTAL_BYTES in place of statvfs.
+ */
+#define FREE_MIN	(4ull << 30)
+
+static int room_for(uint64_t size)
+{
+	const char *tf = test_mode ? getenv("OQVR_TEST_FREE_BYTES") : NULL;
+	const char *tt = test_mode ? getenv("OQVR_TEST_TOTAL_BYTES") : NULL;
+	uint64_t avail, total, margin;
+	struct statvfs v;
+
+	if (tf && tt) {
+		avail = strtoull(tf, NULL, 10);
+		total = strtoull(tt, NULL, 10);
+	} else {
+		if (statvfs(dir, &v))
+			return stop("statvfs %s: %s", VOL_DIR, strerror(errno));
+		avail = (uint64_t)v.f_bavail * v.f_frsize;
+		total = (uint64_t)v.f_blocks * v.f_frsize;
+	}
+	margin = total / 10 > FREE_MIN ? total / 10 : FREE_MIN;
+	if (avail < size || avail - size < margin)
+		return stop("not enough free space: %llu MiB free, the volume needs %llu MiB and %llu MiB must stay free",
+			    (unsigned long long)(avail >> 20), (unsigned long long)(size >> 20),
+			    (unsigned long long)(margin >> 20));
+	say("info", "free space: %llu MiB, %llu MiB left after the volume", (unsigned long long)(avail >> 20),
+	    (unsigned long long)((avail - size) >> 20));
+	return 0;
+}
+
+static int create(const char *mib_s)
+{
+	uint8_t nonce[16], *group;
+	uint64_t size, n_groups;
+	uint32_t failures;
+	struct stat st;
+	char *endp;
+	unsigned long mib;
+	int fd, r;
+
+	errno = 0;
+	mib = strtoul(mib_s, &endp, 10);
+	if (errno || *endp || !mib || mib % 2)
+		return stop("size must be a whole even number of MiB");
+	size = (uint64_t)mib << 20;
+	if (size < VOL_MIN_BYTES || size > VOL_MAX_BYTES)
+		return stop("size must be 64 MiB to 32 GiB");
+	n_groups = size / VOL_GROUP_BYTES;
+	if (mkdir(dir, 0700) && errno != EEXIST)
+		return stop("mkdir: %s", strerror(errno));
+	if (lstat(dir, &st) || !S_ISDIR(st.st_mode))
+		return stop("%s is not a directory", VOL_DIR);
+	if (!lstat(path, &st))
+		return stop("a volume exists already");
+	if (errno != ENOENT)
+		return stop("stat: %s", strerror(errno));
+	if (getrandom(nonce, sizeof(nonce), 0) != sizeof(nonce))
+		return stop("no random nonce");
+	/* A leftover of an interrupted create is never a volume */
+	if (unlink(tmp) && errno != ENOENT)
+		return stop("unlink %s: %s", VOL_TMP, strerror(errno));
+	if (room_for(size))
+		return 1;
+	group = calloc(1, VOL_GROUP_BYTES);
+	if (!group)
+		return stop("out of memory");
+	fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (fd < 0) {
+		free(group);
+		return stop("create: %s", strerror(errno));
+	}
+	/* Pinned before it has any block, so fallocate takes whole segments */
+	r = pin(fd, &failures);
+	if (r) {
+		r = stop("pin: %s", strerror(-r));
+		goto fail;
+	}
+	if (fallocate(fd, 0, 0, size)) {
+		r = stop("fallocate %llu MiB: %s", (unsigned long long)mib, strerror(errno));
+		goto fail;
+	}
+	say("info", "allocated %lu MiB, writing %llu groups", mib, (unsigned long long)n_groups);
+	for (uint64_t g = 0; g < n_groups; g++) {
+		vol_canary_make(group, 0, g, n_groups, nonce);
+		vol_canary_make(group + VOL_GROUP_BYTES - VOL_BLOCK, 1, g, n_groups, nonce);
+		r = write_full(fd, group, VOL_GROUP_BYTES, g * VOL_GROUP_BYTES);
+		if (r) {
+			r = stop("write: %s", strerror(-r));
+			goto fail;
+		}
+		if (g && !(g % 1024))
+			say("info", "written %llu of %llu groups", (unsigned long long)g,
+			    (unsigned long long)n_groups);
+	}
+	if (fsync(fd)) {
+		r = stop("fsync: %s", strerror(errno));
+		goto fail;
+	}
+	if (renameat2(AT_FDCWD, tmp, AT_FDCWD, path, RENAME_NOREPLACE)) {
+		r = errno == EEXIST ? stop("a volume exists already") :
+				      stop("rename: %s", strerror(errno));
+		goto fail;
+	}
+	close(fd);
+	free(group);
+	fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd >= 0) {
+		fsync(fd);
+		close(fd);
+	}
+	r = check();
+	if (r)
+		unlink(path);
+	return r;
+fail:
+	close(fd);
+	free(group);
+	unlink(tmp);
+	return r;
+}
+
+static int delete(void)
+{
+	uint8_t blk[VOL_BLOCK];
+	struct stat st;
+	int fd, r;
+
+	if (!unlink(tmp))
+		say("info", "removed an unfinished create");
+	else if (errno != ENOENT)
+		return stop("unlink %s: %s", VOL_TMP, strerror(errno));
+	fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0)
+		return errno == ENOENT ? (rmdir(dir), say("ok", "no volume"), 0) :
+					 stop("open: %s", strerror(errno));
+	r = fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < (off_t)VOL_GROUP_BYTES ||
+		read_full(fd, blk, VOL_BLOCK, 0);
+	close(fd);
+	if (r || !vol_canary_ok(blk, 0, 0, st.st_size / VOL_GROUP_BYTES, blk + 32))
+		return stop("the file does not start with a volume canary; not removed");
+	if (unlink(path))
+		return stop("unlink: %s", strerror(errno));
+	rmdir(dir);
+	say("ok", "volume removed");
+	return 0;
+}
+
+int main(int argc, char **argv)
+{
+	int r;
+
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	r = setup_paths();
+	if (r)
+		return end(r);
+	if (argc == 3 && !strcmp(argv[1], "create"))
+		return end(create(argv[2]));
+	if (argc == 2 && !strcmp(argv[1], "check"))
+		return end(check());
+	if (argc == 2 && !strcmp(argv[1], "delete"))
+		return end(delete());
+	fprintf(stderr, "usage: oqvr-volume create MIB | check | delete\n");
+	return 2;
+}

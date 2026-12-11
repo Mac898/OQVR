@@ -14,11 +14,18 @@ its open-source licences ([README](../README.md#licence)) with no warranty.
   - exposes logical unit 0 and the device well-known unit only.
 
   Logical unit 0 is write protected for the disk driver. The SD controller (`sdhc_2`) is disabled. A kernel built
-  without that option has none of these limits. The initramfs and stage-2 rootfs leave out the common tools that
+  without that option has none of these limits.
+
+  One exception exists, off unless the app's "Give Linux the read-write volume" option is on. The app owns one
+  pinned file in Android's storage. The kernel checks a canary in every 2 MiB group of it through the decrypting
+  devices, and only if all match gives the driver a once-per-boot list of the file's blocks. WRITE and SYNCHRONIZE
+  CACHE inside those blocks then pass. Every other write stays refused. Nothing discards, and a failed check leaves
+  the volume unused ([hardware/storage.md](hardware/storage.md#the-read-write-volume)). A crash or power loss while
+  Linux writes can cost the volume's contents, nothing else. This path is untested on a headset. The initramfs and stage-2 rootfs leave out the common tools that
   would write storage ([initramfs.md](initramfs.md), [rootfs.md](rootfs.md)).
 - **Userdata keys.** The loader can leave file-encryption keys in a reserved RAM page. The kernel's handoff consumer
   (`kernel/patches/0058-*`, `0059-*`) copies them and zeroes the page at boot. It refuses unless the userdata
-  partition is read-only, and wipes every copy once the read-only dm-crypt devices are set up. Until then the keys
+  partition is read-only, and wipes every copy once the dm-crypt devices are set up. Until then the keys
   are in RAM ([hardware/storage.md](hardware/storage.md)).
 - **MCU firmware.** A bad flash can permanently lose the IMU, the cameras, the controllers or the backlight.
   - The syncboss nRF52832 (IMU, controller radio, camera control) can be erased and rewritten over SWD by the
@@ -27,11 +34,14 @@ its open-source licences ([README](../README.md#licence)) with no warranty.
     ([hardware/syncboss.md](hardware/syncboss.md)). The DT leaves the MCU's log UART transmit pin disabled, because
     the MCU accepts commands on that line.
   - The display backlight MCU (`oculus,blu`, UART `ttyHS13`) has its own flash driver downstream.
-- **Radio firmware.** Bluetooth is not built, and `BT_EN` stays low. The QCA6390's Bluetooth core boots from ROM.
+- **Radio firmware.** Bluetooth is not in the default build, and `BT_EN` stays low. The kernel has the pieces for a
+  later build: the device tree node, a config fragment and a driver that drops every vendor command it does not send
+  itself, and has a query-only mode that reads the SoC version and powers it down, with no download
+  ([hardware/wifi.md](hardware/wifi.md)). The QCA6390's Bluetooth core boots from ROM.
   `hci_qca` sends it a RAM patch and a configuration file over the UART at every power-up. The configuration file is
   named "NVM" but is a host file. Both are lost when `BT_EN` goes low, and neither is written to the chip's
-  one-time-programmable memory. The lasting risk is a vendor command that programs that memory, so a Bluetooth
-  driver for this headset must send only the commands bring-up uses and drop every other vendor command.
+  one-time-programmable memory. The lasting risk is a vendor command that programs that memory, which is why
+  the driver passes only the commands bring-up uses (`kernel/patches/0101-*`).
 - **Charger and fuel gauge.** Wrong charger or gauge settings on a lithium-ion cell can damage the battery. The
   charger PMIC (PM8150B) has no mainline driver. The charger reader (`kernel/patches/0056-*`) writes three volatile
   charger registers at most ([hardware/power-thermal.md](hardware/power-thermal.md)). The only other battery access

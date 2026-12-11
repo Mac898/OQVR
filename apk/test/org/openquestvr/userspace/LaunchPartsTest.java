@@ -4,7 +4,8 @@
 // settings (ed25519 against RFC 8032's vectors, ssh_from, authorized_keys), the user settings archive read back by a
 // small cpio reader, the device tree read and written back unchanged and with the
 // secure-range node added, the range merge, the reserved-memory list, the manifest text (also with the firmware list
-// and the loader's extra file), the user's files archive, the PC address setting and the parsing of Android's saved Wi-Fi networks. Run by in-container.sh before the APK is built;
+// and the loader's extra file), the user's files archive, the PC address setting, the parsing of Android's saved Wi-Fi
+// networks and the read-write volume screen's parts. Run by in-container.sh before the APK is built;
 // any failure fails the build.
 package org.openquestvr.userspace;
 
@@ -568,6 +569,31 @@ public final class LaunchPartsTest {
                 "pc_autoconnect in the archive, 0600, as stored");
     }
 
+    // The read-write volume screen's parts: the size, the battery rule, the tool's lines.
+    private static void volume() {
+        expect("12288".equals(Volume.sizeMib(" 12 ")), "volume: 12 GiB = 12288 MiB");
+        expect("1024".equals(Volume.sizeMib("1")) && "32768".equals(Volume.sizeMib("32")), "volume: 1 and 32 GiB");
+        expect(Volume.sizeMib("0") == null && Volume.sizeMib("33") == null && Volume.sizeMib("1.5") == null
+                && Volume.sizeMib("") == null && Volume.sizeMib("-4") == null && Volume.sizeMib(null) == null,
+                "volume: other sizes refused");
+        expect(Volume.batteryRefusal(25) == null && Volume.batteryRefusal(100) == null, "volume: 25 % may create");
+        expect(Volume.batteryRefusal(24) != null && Volume.batteryRefusal(-1) != null,
+                "volume: below 25 % or unknown refused");
+        Volume.Result ok = Volume.parse("OQVR_VOLUME info free space: 50000 MiB, 37712 MiB left after the volume\n"
+                + "OQVR_VOLUME_FACT ino 1234\nOQVR_VOLUME_FACT nonce 00112233445566778899aabbccddeeff\n"
+                + "OQVR_VOLUME ok volume of 12288 MiB: pinned, 3 extents, 6144 groups with every canary\n"
+                + "OQVR_VOLUME_END 0\n");
+        expect(ok.passed() && "1234".equals(ok.facts.get("ino")) && ok.lines.size() == 2
+                && ok.summary().equals("volume of 12288 MiB: pinned, 3 extents, 6144 groups with every canary"),
+                "volume: a passing check");
+        Volume.Result st = Volume.parse("OQVR_VOLUME stop not enough free space: 1024 MiB free, the volume needs "
+                + "12288 MiB and 4096 MiB must stay free\nOQVR_VOLUME_END 1\n");
+        expect(!st.passed() && st.summary().startsWith("stopped: not enough free space: 1024 MiB free")
+                && st.lines.get(0).startsWith("STOP volume: not enough free space"), "volume: the free-space stop");
+        Volume.Result none = Volume.parse("Permission denied\n");
+        expect(!none.passed() && none.summary().startsWith("no result"), "volume: no END line");
+    }
+
     public static void main(String[] args) throws Exception {
         File tmp = Files.createTempDirectory("launchparts").toFile();
         pcAddress(tmp);
@@ -580,6 +606,7 @@ public final class LaunchPartsTest {
         userFiles(tmp);
         wifiSaved();
         wivrnKey(tmp);
+        volume();
         if (failures > 0) {
             System.out.println("LaunchPartsTest: " + failures + " failure(s)");
             System.exit(1);

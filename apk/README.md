@@ -269,10 +269,32 @@ or root was not granted at boot, it happens when the app next opens.
 2. The app removes the launch's work files in its storage: the settings archive (it holds the derived Wi-Fi key, the
    root password's hash and the SSH host key), the device tree and the manifest. The settings themselves stay in
    `files/oqvr-user/` for the next launch.
-3. The app makes the report, if that option is on.
+3. With "Give Linux the read-write volume" on, the app checks the volume again (`oqvr-volume.bin check`, below).
+4. The app makes the report, if that option is on.
 
 The note that a launch was armed is cleared only when step 1 finished with nothing left. A refused root grant at
 boot, or a file that could not be removed, is retried when the app next opens.
+
+## The read-write volume
+
+Linux's writable storage is one fixed-size file in Android's storage, `/data/misc/oqvr/rw-volume.img`, that the app
+makes and owns. The tool is `assets/oqvr/bin/oqvr-volume.bin` (`volume/oqvr-volume.c`, built static for arm64 in the
+build container) and runs as root through su. The Linux tab's "Read-write volume" section has:
+
+- **Create** with a size in whole GiB (1 to 32, default 12): `oqvr-volume.bin create MIB`. It refuses unless
+  Android's storage keeps the larger of 4 GiB and a tenth of its size free afterwards. The app shows the battery level
+  and refuses a create below 25 %, and starts one only after a confirmation. The tool pins the file before it
+  allocates it, writes every block (a canary in the first and last 4 KiB of every 2 MiB), syncs and checks it.
+- **Check**: the pin again (a GC-failure count above zero is reset), the extents and every canary.
+- **Delete**, after a confirmation: only a file that starts with the volume's canary.
+- "Give Linux the read-write volume": the launch's plan says `volume 1`. At the jump, `launch.sh` copies the tool
+  into root's staging directory, checks it against `entries.txt`, runs its check and gives the loader the volume's
+  inode, size and nonce. Any failure leaves only the volume out of the jump. After the return the app checks the
+  volume again.
+
+The tool's lines (`OQVR_VOLUME info|ok|stop TEXT`, `OQVR_VOLUME_FACT KEY VALUE`, `OQVR_VOLUME_END RC`) go to the
+status area, and the last result stays on the screen. On Linux, the image's `oqvr-rwvol` makes ext4 on the volume or
+checks it, mounts it, and closes it before the return ([rootfs/](../rootfs/README.md)).
 
 ## The report
 
@@ -395,17 +417,18 @@ runs. The self-check covers what that check cannot see.
 
 - Package `org.openquestvr.userspace`, minSdk and targetSdk 29, `allowBackup=false`, `extractNativeLibs=false`.
 - Every stored entry starts on a 4096-byte boundary (`zipalign 4096`). `assets/qkx/rootfs.sqfs`, the JSON files,
-  `assets/oqvr/bin/launch.sh` and every file under `assets/oqvr/boot/` are stored, not compressed, because the launch
+  `assets/oqvr/bin/launch.sh`, `assets/oqvr/bin/oqvr-volume.bin` and every file under `assets/oqvr/boot/` are stored, not compressed, because the launch
   reads them from the installed APK at their offsets. No zip64: the APK stays below 4 GiB. `aapt` unpacks `.gz`
   assets, so the initramfs is carried as `initramfs.img`.
 - `assets/oqvr/boot/entries.txt` (with boot files) holds `oqvr-boot-entries 1`, `user_slot N`, then `file ASSET
   LENGTH SHA256` for every boot file (the loaders and the loader map included), the five root scripts (`launch.sh`,
-  `after.sh`, `collect.sh`, `userfiles.sh`, `wifinets.sh`), the firmware list (if the build has one) and the root
+  `after.sh`, `collect.sh`, `userfiles.sh`, `wifinets.sh`), the volume tool `oqvr-volume.bin`, the firmware list (if the build has one) and the root
   image. The app checks each script against it before it runs one.
 - Signed with APK Signature Scheme v2 only (no v1, no v3), checked with `apksigner verify`.
 - `check_apk.py` then re-reads every entry from the file's raw bytes at its offset and compares the sha256 with the
   unzipped entry. It checks the alignment, the signing block, the versions list and `entries.txt` against the real
-  entries, and that `loader-params.txt` is one line with `execute=1`. It writes `entries.json` (every entry with its
+  entries, that `loader-params.txt` is one line with `execute=1`, and that `oqvr-volume.bin` is a static arm64
+  executable and the very file the build container compiled (`OUT/oqvr-volume.bin`). It writes `entries.json` (every entry with its
   offset, length and sha256) and `handoff-manifest.json`: the APK's size and sha256, the signer, and the root image's
   and the firmware list's offset, length and sha256, the form the headset's userdata handoff and `oqvr-bringup` read.
 - `handoff_fit.py` last checks that the APK's block map fits the loader's 1 MiB handoff metadata region even at one

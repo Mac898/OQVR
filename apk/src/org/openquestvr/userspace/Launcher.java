@@ -147,11 +147,12 @@ final class Launcher {
     // lobbyControllers: the lobby starts with the controllers (lobby_controllers on|off); lobby6dof: the lobby tracks
     // in 6DoF when Linux has this headset's checked calibration (lobby_6dof on|off); audio: the sound (speaker,
     // headphone or off); mic, haptics, proximity: the microphone, the controllers' vibration and the proximity
-    // sensor's sleep (each on|off). The streaming client's
+    // sensor's sleep (each on|off); volume: give Linux the read-write volume (`volume 1` in the plan). The streaming
+    // client's
     // pairing key (WivrnKey) is made here once if there is none, so every launch carries the same key.
     void launch(File userDir, boolean lobby, boolean wifiOff, boolean usbShell, boolean carryFiles,
             boolean lobbyControllers, boolean lobby6dof, String audio, boolean mic, boolean haptics,
-            boolean proximity) {
+            boolean proximity, boolean volume) {
         File work = new File(ctx.getFilesDir(), "launch");
         boolean prepared = false;
         try {
@@ -199,6 +200,11 @@ final class Launcher {
                 plan.append("file ").append(a).append(' ').append(offset(a, len[0])[0]).append('\n');
             }
             plan.append("wifi_off ").append(wifiOff ? 1 : 0).append('\n');
+            plan.append("volume ").append(volume ? 1 : 0).append('\n');
+            if (volume) {
+                // launch.sh copies the tool next to it into root's staging directory and checks it there.
+                script(Volume.TOOL);
+            }
             writeSmall(new File(work, "plan"), plan.toString());
 
             out.say("launch: checks (root through Magisk)");
@@ -404,6 +410,38 @@ final class Launcher {
         }
         writeBytes(f, s);
         return f;
+    }
+
+    // The volume tool through su (create MIB, check, delete): every line to the status area as it comes.
+    Volume.Result volume(String args) {
+        Volume.Result r = new Volume.Result();
+        try {
+            File tool = script(Volume.TOOL);
+            if (!tool.setExecutable(true, true)) {
+                throw new IOException("cannot mark the volume tool executable");
+            }
+            ProcessBuilder pb = new ProcessBuilder("su", "-c", tool.getAbsolutePath() + " " + args);
+            pb.redirectErrorStream(true);
+            Process p;
+            try {
+                p = pb.start();
+            } catch (IOException e) {
+                throw new IOException("no su on this headset: root through Magisk is required");
+            }
+            p.getOutputStream().close();
+            BufferedReader in = new BufferedReader(new InputStreamReader(p.getInputStream(), "UTF-8"));
+            String line;
+            while ((line = in.readLine()) != null) {
+                String s = Volume.line(r, line);
+                if (s != null) {
+                    out.say(s);
+                }
+            }
+            p.waitFor();
+        } catch (Exception e) {
+            out.say("STOP volume: " + e.getMessage());
+        }
+        return r;
     }
 
     // One root step: every line goes to the status area (protocol lines in short form). Returns the script's result;

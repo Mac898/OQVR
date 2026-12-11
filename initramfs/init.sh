@@ -414,13 +414,30 @@ sleep_wake() {
 	return 0
 }
 
+# The app's read-write volume, before a return: only when the handoff made it read-write this boot. The image's
+# oqvr-rwvol (static) unmounts it wherever it is mounted, flushes the device's cache (SYNCHRONIZE CACHE) and removes
+# the handoff's volume devices; its lines go to the log. Without the image nothing of ours mounted it: a plain
+# unmount of whatever is mounted from the volume's device, by its mount point from /proc/mounts. Runs in warm_return's
+# background child, after a first sync, so the WARM_WAIT fallback bounds it too.
+volume_close() {
+	grep -q '^volume read-write ' "$R/sys/kernel/quest2_handoff/status" 2>/dev/null || return 0
+	if [ -x "$R/stage2/usr/local/sbin/oqvr-rwvol" ]; then
+		"$R/stage2/usr/local/sbin/oqvr-rwvol" close 2>&1 | while read -r vl; do log "volume: $vl"; done
+		return 0
+	fi
+	log "volume: no oqvr-rwvol in the image; unmounting its mounts only"
+	for vm in $(awk '$1 == "/dev/mapper/qkx-vol" { print $2 }' "$R/proc/mounts" 2>/dev/null | sed '1!G;h;$!d'); do
+		umount "$vm" 2>/dev/null || log "volume: umount $vm failed"
+	done
+}
+
 # Return to Android. Does not return. Callers: the dead-man loop (for /tmp/oqvr/boot-return) and the
 # monitor, each in its own process. If another reset path is already armed: force_reset (it logs and holds).
 # Only the first caller goes on (mkdir lock); a later one logs and holds, since the first one's own
 # WARM_WAIT fallback to force_reset still covers the reset. The kernel trigger /proc/oqvr_boot_warm_reset
 # (quest2-warm-reset driver) reads `armed` or `refused`; missing, unreadable or not `armed`: log why and
 # force_reset at once. Armed: one OQVR-BOOT-WARM-MARKER <boot_id> <uptime> line to /dev/kmsg at the error level (logk,
-# so it lands in console-ramoops whatever console level a client set), then a background child syncs and writes `r` to the trigger: PON warm reset + PS_HOLD
+# so it lands in console-ramoops whatever console level a client set), then a background child syncs, closes the read-write volume (volume_close) and writes `r` to the trigger: PON warm reset + PS_HOLD
 # drop, with the driver's short APSS WDT bite as backstop. No reboot(2) and no device_shutdown, so the
 # fan keeps its duty until the reset. The child keeps a hung sync from holding this shell; if the write
 # fails or returns, the device is still up WARM_WAIT s later and force_reset runs (once the kernel has
@@ -457,7 +474,7 @@ warm_return() {
 	pmsg_put "return: $1"
 	logk "OQVR-BOOT-WARM-MARKER ${bid:-no-boot-id} ${upf:-no-uptime}"
 	logk "warm reset: sync, then r to /proc/oqvr_boot_warm_reset (PON WARM + PS_HOLD); watchdog fallback in ${WARM_WAIT}s"
-	(sync; printf r > "$R/proc/oqvr_boot_warm_reset") < /dev/null &
+	(sync; volume_close; printf r > "$R/proc/oqvr_boot_warm_reset") < /dev/null &
 	# Wait WARM_WAIT s of uptime in 1 s steps: a single `sleep 10` returns early when the
 	# child exits (SIGCHLD interrupts BusyBox's in-shell sleep). At most 2 x WARM_WAIT
 	# steps, so a stuck uptime cannot stretch it; an unreadable one ends it at once.

@@ -11,7 +11,7 @@ Linux on it, and what the project kernel does with them. Sources, citation form 
 | [cpufreq-thermal.md](cpufreq-thermal.md) | CPU frequency control, CPU thermal throttling and CPU idle |
 | [battery-gauge.md](battery-gauge.md) | The read-only TI bq27z561 fuel gauge and the PMIC gauge |
 | [smmu.md](smmu.md) | The apps SMMU inherit mode and the streams the kernel takes over |
-| [storage.md](storage.md) | Read-only UFS, what the host driver refuses, the userdata handoff |
+| [storage.md](storage.md) | Read-only UFS, what the host driver refuses, the write allowlist, the read-write volume, the userdata handoff |
 | [display.md](display.md) | Panel, DSI, display controller, the mainline display stack, screen off |
 | [gpu.md](gpu.md) | Adreno 650 and GMU: hardware, firmware, the zap shader, preemption, status |
 | [video-decode.md](video-decode.md) | The Venus video decoder: firmware, clock scaling, measured decode rates |

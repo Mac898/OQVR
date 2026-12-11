@@ -11,7 +11,8 @@ Checks (exit 1 on the first failure):
   - each entry's bytes read at its offset in the file have the sha256 of the entry as unzipped
   - each --expect NAME=FILE: the entry exists, is stored and has FILE's sha256
   - an APK signing block sits right before the central directory
-  - assets/oqvr/bin/{launch,after,collect,userfiles,wifinets}.sh are stored; with boot files, assets/oqvr/boot/ holds
+  - assets/oqvr/bin/{launch,after,collect,userfiles,wifinets}.sh and oqvr-volume.bin are stored, the last a static
+    arm64 executable; with boot files, assets/oqvr/boot/ holds
     exactly the boot files, the loader map (loaders.json, loaders.txt), the loaders and helper modules it names and
     entries.txt, all stored, and entries.txt names every boot file, the scripts, each assets/qkx/ image and the
     firmware list (if any) with its true length and sha256; loader-params.txt is one line with execute=1; loaders.txt
@@ -70,7 +71,8 @@ def eocd(f, size):
     return n, cd_size, cd_off
 
 
-SCRIPTS = ("launch.sh", "after.sh", "collect.sh", "userfiles.sh", "wifinets.sh")
+SCRIPTS = ("launch.sh", "after.sh", "collect.sh", "userfiles.sh", "wifinets.sh", "oqvr-volume.bin")
+VOLUME_TOOL = "assets/oqvr/bin/oqvr-volume.bin"
 FW_LIST = "assets/oqvr/firmware.txt"
 BOOT_FILES = ("kernel.img", "initramfs.img", "boot.dtb", "loader-params.txt", "loaders.json", "loaders.txt")
 HELPERS = ("ion_secmap", "marker_read")
@@ -114,6 +116,24 @@ def check_loader_map(z, by_name):
             fail(f"{what}: {n} missing or not the map's sha256")
         assets.add(n)
     return assets
+
+
+def check_volume_tool(b):
+    """The volume tool: a static little-endian 64-bit ARM ELF executable (no program interpreter), as the headset's
+    Android runs it through su."""
+    if len(b) < 64 or b[:4] != b"\x7fELF" or b[4] != 2 or b[5] != 1:
+        fail(f"{VOLUME_TOOL}: not a 64-bit little-endian ELF")
+    e_type, e_machine = struct.unpack_from("<HH", b, 16)
+    phoff, = struct.unpack_from("<Q", b, 32)
+    phentsize, phnum = struct.unpack_from("<HH", b, 54)
+    if e_type != 2 or e_machine != 183:
+        fail(f"{VOLUME_TOOL}: not an arm64 executable")
+    for i in range(phnum):
+        o = phoff + i * phentsize
+        if o + 4 > len(b):
+            fail(f"{VOLUME_TOOL}: program headers out of range")
+        if struct.unpack_from("<I", b, o)[0] == 3:
+            fail(f"{VOLUME_TOOL}: dynamically linked (has a program interpreter)")
 
 
 def check_launch_assets(z, by_name):
@@ -229,6 +249,7 @@ def main():
                 or "untested_warning" not in v:
             fail("assets/oqvr/versions.json is not a versions list")
         check_launch_assets(z, {r["name"]: r for r in rows})
+        check_volume_tool(z.read(VOLUME_TOOL))
     apk_sha = sha256_file(a.apk)
     payloads = [{"name": r["name"], "role": "payload" if r["name"].startswith("assets/qkx/") else "asset",
                  "fs_type": "squashfs" if r["name"].endswith(".sqfs") else "raw",

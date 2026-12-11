@@ -5,7 +5,9 @@
 //      Android Wi-Fi turned back on if the launch turned it off (option "Restore Android Wi-Fi after the return");
 //   2. the launch's work files in the app's storage removed (the settings archive with the Wi-Fi key, the password
 //      hash and the SSH host key; the device tree; the manifest);
-//   3. if "Collect a report after the return" is on: the report (Report), kept in the app's private storage until the
+//   3. with "Give Linux the read-write volume" on: the volume checked again (oqvr-volume.bin check: pin, extents,
+//      every canary), its result kept for the screen;
+//   4. if "Collect a report after the return" is on: the report (Report), kept in the app's private storage until the
 //      user downloads or deletes it. Nothing is ever sent anywhere.
 // The note that a launch was armed is cleared only when the clean-up succeeded, so a refused root grant at boot is
 // retried when the app next opens.
@@ -51,7 +53,14 @@ final class AfterReturn {
             }
             boolean wifi = prefs.getBoolean(OPT_WIFI_RESTORE, true);
             out.say("after the launch: removing its files" + (wifi ? ", Android Wi-Fi back on if it was on" : ""));
-            boolean clean = new Launcher(ctx, prefs, out).cleanup(wifi);
+            Launcher l = new Launcher(ctx, prefs, out);
+            boolean clean = l.cleanup(wifi);
+            // The volume went to Linux: its pin, extents and every canary read again through Android's filesystem.
+            if (prefs.getBoolean(Volume.OPT_FOR_LINUX, false)) {
+                out.say("after the launch: checking the read-write volume");
+                Volume.Result v = l.volume("check");
+                prefs.edit().putString(Volume.PREF_STATE, "after the return: " + v.summary()).commit();
+            }
             if (prefs.getBoolean(OPT_REPORT, true)) {
                 make(ctx, out);
             }

@@ -56,6 +56,7 @@ The status area also shows the Quest OS version check: tested, unverified, unsup
 - **Microphone**: on by default. It is offered to the PC while the PC uses a microphone.
 - **Controller vibration**: on by default. The streamed application's vibration reaches the controllers.
 - **Proximity sleep**: on by default. The picture goes black while the headset is off your face.
+- **Give Linux the read-write volume**: off by default. See [The read-write volume](#the-read-write-volume).
 - **Give Linux this headset's own firmware and calibration**: on by default. The app copies them from Android into its
   own storage at each launch. Linux needs them for the GPU, Wi-Fi, video and audio. Nothing is sent anywhere.
 - **USB debug shell on Linux**: off by default. On, it gives a root shell with no password on the USB cable's network
@@ -66,6 +67,8 @@ The status area also shows the Quest OS version check: tested, unverified, unsup
   hash. The launch refuses to start without a password.
 - **Optics file**: by default Linux makes it from this headset's display calibration at each launch. "Load optics
   file" takes your own calibration file instead, and "Use the headset's own" drops it.
+
+The Linux tab also has the read-write volume's own section.
 
 ### Network
 
@@ -94,6 +97,16 @@ The status area also shows the Quest OS version check: tested, unverified, unsup
 "Delete reports", and the firmware and calibration scan. Two options, both on by default: make a report after the
 return, and do the clean-up and report when Android starts. Reports have IP addresses (IPv4 and IPv6, except the USB
 link's), network names and secrets removed ([apk/README.md](../apk/README.md#the-report)).
+
+## The read-write volume
+
+The volume is the one place Linux may write: a file of fixed size in Android's storage that the app makes and owns.
+The Linux tab's "Read-write volume" section creates it (1 to 32 GiB, default 12), checks it and deletes it. A create
+asks for a confirmation, is refused below 25 % battery, and is refused when Android's storage would keep less than the
+larger of 4 GiB and a tenth of its size free. With "Give Linux the read-write volume" on, the launch checks the volume
+and hands it to the kernel, and the app checks it again after the return. A failed check leaves only the volume out of
+the launch. The kernel side is in [hardware/storage.md](hardware/storage.md#the-read-write-volume), the Linux tool
+in [rootfs.md](rootfs.md). This path is untested on a headset.
 
 ## Launching
 
@@ -179,7 +192,7 @@ cold reset, and the report says "no log from the last session (cold reset)".
 | Back to Android | Linux is running | Hold the power key for 3 to 6 s ([Return to Android](#return-to-android)). A short press is the sleep key and wakes it again. |
 | Held too long | The key held alone resets the headset at about 12 s: a cold reset. RAM is lost, Android starts as after a power cycle, and the app's report says "no log from the last session (cold reset)". | Hold for 3 to 6 s next time. |
 | No answer, red blinking | Red fast blink: a reset is armed and happens within about 30 s. Red slow blink: a reset is wanted but there is no watchdog; a repeating pattern of white and coloured flashes is the USB diagnostic code. | Wait for the reset, or hold the power key for the long reset. |
-| Android does not come back | The display stays dark after a return or reset | Hold the power key for about 12 s to reset, then start it normally. Charge the battery if it was low. The storage was never written by Linux. |
+| Android does not come back | The display stays dark after a return or reset | Hold the power key for about 12 s to reset, then start it normally. Charge the battery if it was low. Linux writes no storage but the app's volume file. |
 | Heat | At 58 C battery temperature the stream or lobby stops. If a zone stays hot, or the battery passes 59 C, the headset restarts into Android on its own. | Let it cool. The retained log in the report names the reason. |
 | Low battery | Below 25 % on three reads in a row the headset restarts into Android. | Charge in Android. Linux charges at 0.5 A at most. |
 | After the return | Android is back | The app cleans up and, with the option on, writes a report. "Download report" copies the newest one to `/sdcard/Android/data/org.openquestvr.userspace/files/` for `adb pull` or a file manager. |

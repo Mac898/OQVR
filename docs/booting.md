@@ -79,8 +79,10 @@ The init reads three parameters of its own ([initramfs.md](initramfs.md)):
 
 ## Returning to Android
 
-Everything is in RAM and nothing is written to the headset's storage. A return to Android is a reset, after which the
-headset boots Android again.
+Everything is in RAM and nothing is written to the headset's storage, except into the app's volume file when it is
+in use. A return to Android is a reset, after which the headset boots Android again. When the volume was made
+read-write this boot, the init first unmounts it, flushes the device's cache and removes its mapper devices
+([hardware/storage.md](hardware/storage.md#the-read-write-volume)).
 
 **The warm-reset driver.** `drivers/misc/quest2-warm-reset.c` (`kernel/patches/0015-*`) provides
 `/proc/oqvr_boot_warm_reset`. Reading it gives `armed` (the driver verified its preconditions) or `refused`. Writing

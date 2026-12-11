@@ -2,7 +2,7 @@
 
 An Alpine Linux (aarch64) userland that the initramfs ([initramfs.md](initramfs.md)) is too small to carry: Python,
 debugging tools, Wi-Fi station tools, `dropbear` and, for the GPU, Mesa's Turnip and the Vulkan tools. It lives in
-RAM; nothing is written to device storage. The build, the package list and the tools removed from it are in
+RAM; nothing is written to device storage, apart from the app's volume file ([below](#the-read-write-volume-tool)). The build, the package list and the tools removed from it are in
 [rootfs/README.md](../rootfs/README.md).
 
 It reaches the headset in one of two ways:
@@ -17,6 +17,17 @@ Two programs of our own are in it. `/usr/local/bin/vk-compute-smoke` is a headle
 it refuses any device that is not Qualcomm, so a CPU fallback can never pass as a GPU result.
 `/usr/local/share/udhcpc/wlan-lease.script` sets a leased address on a `wlan*` interface and nothing else: no route
 and no DNS, so `usb0` keeps its routes. It refuses a lease that overlaps `10.42.0.0/24`.
+
+## The read-write volume tool
+
+`/usr/local/sbin/oqvr-rwvol` is the one program that formats, checks, mounts or closes the app's read-write volume
+(`/dev/mapper/qkx-vol`, [hardware/storage.md](hardware/storage.md#the-read-write-volume)). It names no other device.
+`status` reads the handoff's volume line. `open DIR` makes ext4 on an all-zero volume, else runs `e2fsck -p`, and mounts
+it, and refuses a volume that holds neither zeros nor a filesystem or whose check leaves errors. `repair` and
+`format erase` need the volume unmounted. `close` unmounts it everywhere, flushes the device's cache and removes the
+mapper devices; the init runs it before a warm return when the volume was made read-write. The image keeps only `mke2fs` and `e2fsck` of `e2fsprogs`,
+in a directory that only `oqvr-rwvol` uses. Mount options, mkfs flags and the build are in
+[rootfs/README.md](../rootfs/README.md#the-read-write-volume-oqvr-rwvol). Nothing ever discards.
 
 ## The tarball over USB
 

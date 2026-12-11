@@ -27,6 +27,10 @@ mirror. The image is 3.23 because 3.24's Mesa fails the lavapipe self-test under
   fsck and loop tools, flash tools, `hdparm`, `i2cset`/`i2ctransfer`, `setpci`, serial tools (the display backlight
   MCU is on a UART), `watchdog`/`wdctl`, `fbset`, `vkcube` (it can modeset through `VK_KHR_display`),
   `hwclock`/`rtcwake` and `switch_root`/`pivot_root`.
+- Keeps two programs of `e2fsprogs`, `mke2fs` and `e2fsck`, in `/usr/libexec/oqvr-rwvol/` (root only, not on
+  `PATH`) and deletes the package's other programs. Only `oqvr-rwvol` runs them.
+- Builds `/usr/local/sbin/oqvr-rwvol` (`rwvol/oqvr-rwvol.c`, static, root only) and runs its self-test. See "The
+  read-write volume" below.
 - Builds `/usr/local/bin/vk-compute-smoke` from `vkcompute/`, runs it once on lavapipe in the container with
   `--any-device`, and checks that its default mode refuses a CPU device. Lavapipe is never installed in the rootfs.
 - Installs `udhcpc/wlan-lease.script` as `/usr/local/share/udhcpc/wlan-lease.script`.
@@ -37,6 +41,28 @@ The tarball is `.tar.gz` because the initramfs's BusyBox 1.36.1 `tar` has no zst
 
 `apk` installs the mirror's current packages, so two builds differ. `stage2-manifest.txt` is the manifest of the
 stage-2 tarball the release image was built from: the Alpine release and every package with its version.
+
+## The read-write volume (`oqvr-rwvol`)
+
+The app's read-write volume (see [apk/](../apk/README.md)) reaches Linux as one device, `/dev/mapper/qkx-vol`. The
+kernel's userdata handoff makes it only after every canary of the volume matched, and the UFS driver then accepts
+writes to the volume's data blocks only. `oqvr-rwvol` is the one program that formats, checks or mounts it, and it
+names no other device:
+
+```
+oqvr-rwvol status          the handoff's volume line, the device, its mounts, what it holds
+oqvr-rwvol open DIR        new ext4 on an all-zero volume, else e2fsck -p; then mount on DIR
+oqvr-rwvol repair          e2fsck -f -y on the unmounted volume
+oqvr-rwvol format erase    new ext4 over the unmounted volume's contents
+oqvr-rwvol close           unmount it everywhere, flush the device's cache, remove the volume's mapper devices
+```
+
+`open` refuses a volume that holds neither zeros nor a filesystem, and one whose check leaves errors, so the first
+mount of a boot always follows a fresh `mke2fs` or a passing `e2fsck`. mkfs: `mke2fs -q -t ext4 -E nodiscard -L
+oqvr-vol`. Mount options: `noatime,nodev,nosuid,nodiscard,barrier=1,data=ordered,errors=remount-ro`. Nothing ever
+discards. `open`, `repair` and `format` run in the image's root (they need `/usr/libexec/oqvr-rwvol`), for example
+`chroot /stage2 /usr/local/sbin/oqvr-rwvol open /mnt`. `close` is static, so the init runs it from outside the image
+on every warm return to Android ([initramfs/](../initramfs/README.md)).
 
 ## The release root image (`build-image.py`)
 

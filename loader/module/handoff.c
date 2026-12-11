@@ -25,6 +25,18 @@
  * record. Its shape and policy are also checked once at staging time, before
  * anything is frozen, so the common refusal happens at insmod.
  *
+ * Optionally a read-write volume goes last: volume= (exactly QKX_VOLUME_PATH),
+ * a fixed-size file the app created pinned in a system-DE directory and wrote
+ * in full, with a canary in the first and last block of every 2 MiB group
+ * (qkx_handoff.h). It gets every check the extra file gets, plus: f2fs pin
+ * flag set, pin GC-failure count far below f2fs's unpin threshold, no atomic
+ * write and no writer holding it open, checkpointing enabled, its first canary
+ * (read through the VFS) carrying volume_nonce=, a whole number of groups with
+ * every extent boundary on a group boundary, and extents disjoint from every
+ * other mapped file and from each other. Its record carries QKX_FILE_F_RW and
+ * a trailer. Any volume failure only drops the volume: the jump goes on with
+ * the other files, never with a guessed map.
+ *
  * Every self-check reads only non-secret fields before any key byte is
  * touched. Any failure refuses the jump: the key page is wiped, /data is
  * thawed and the caller thaws userspace. Nothing here writes storage except
@@ -48,6 +60,7 @@
 #include <linux/random.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
+#include <linux/sort.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
@@ -73,6 +86,9 @@
 #define QKX_FS_BLOCK 4096
 #define QKX_EXTRA_PATH "/data/local/tmp/qkx-user.cpio"
 #define QKX_EXTRA_MAX (64ULL << 20)	/* <= 16384 blocks: one file's extent limit in the consumer */
+#define QKX_VOLUME_PATH "/data/misc/oqvr/rw-volume.img"
+#define QKX_VOL_GROUP_BYTES ((u64)QKX_VOL_GROUP_BLOCKS * QKX_FS_BLOCK)
+#define QKX_MAX_EXTENTS_ALL (QKX_HANDOFF_META_SIZE / sizeof(struct qkx_meta_extent_v1))
 
 static unsigned int handoff;
 static char *apk[QKX_HANDOFF_MAX_FILES];
@@ -89,7 +105,11 @@ static unsigned int handoff_freeze_timeout_ms = 10000;
 static char *extra;
 static unsigned long long extra_ino;
 static unsigned long long extra_size;
-static unsigned int n_files;		/* n_apk, + 1 with extra= */
+static char *volume;
+static unsigned long long volume_ino;
+static unsigned long long volume_size;
+static char *volume_nonce;
+static unsigned int n_files;		/* n_apk, + 1 with extra= (the volume is not counted) */
 
 module_param(handoff, uint, 0);
 MODULE_PARM_DESC(handoff, "Userspace handoff: 0 off (default), 1 FBE extent route (one key page + extent map for the APK(s) in apk=). 2 (metadata key, path B) is not implemented. Requires execute=1.");
@@ -115,6 +135,14 @@ module_param(extra_ino, ullong, 0);
 MODULE_PARM_DESC(extra_ino, "Inode number of extra=, as stat on the device reports it");
 module_param(extra_size, ullong, 0);
 MODULE_PARM_DESC(extra_size, "Size in bytes of extra=, as stat on the device reports it (at most 64 MiB)");
+module_param(volume, charp, 0);
+MODULE_PARM_DESC(volume, "Optional read-write volume mapped last, handoff=1 only: exactly " QKX_VOLUME_PATH ". Any volume check failing drops only the volume");
+module_param(volume_ino, ullong, 0);
+MODULE_PARM_DESC(volume_ino, "Inode number of volume=, as stat on the device reports it");
+module_param(volume_size, ullong, 0);
+MODULE_PARM_DESC(volume_size, "Size in bytes of volume=: a multiple of 2 MiB, 64 MiB to 32 GiB");
+module_param(volume_nonce, charp, 0);
+MODULE_PARM_DESC(volume_nonce, "The volume's nonce, 32 hex digits, as the app wrote it into every canary");
 
 /* dm-default-key private target state (drivers/md/dm-default-key.c), read for
  * its non-secret geometry fields only. Mirrored up to sector_size. */
@@ -139,6 +167,13 @@ const struct qkx_layout qkx_handoff_layout[] = {
 	QKX_FIELD(QKX_G_HANDOFF, "f2fs_sb_info", struct f2fs_sb_info, s_flag),
 	QKX_FIELD(QKX_G_HANDOFF, "f2fs_sb_info", struct f2fs_sb_info, s_ndevs),
 	QKX_ENUM(QKX_G_HANDOFF, SBI_CP_DISABLED),
+	QKX_FIELD(QKX_G_HANDOFF, "f2fs_sb_info", struct f2fs_sb_info, gc_pin_file_threshold),
+	QKX_FIELD(QKX_G_HANDOFF, "f2fs_inode_info", struct f2fs_inode_info, vfs_inode),
+	QKX_FIELD(QKX_G_HANDOFF, "f2fs_inode_info", struct f2fs_inode_info, i_gc_failures),
+	QKX_FIELD(QKX_G_HANDOFF, "f2fs_inode_info", struct f2fs_inode_info, flags),
+	QKX_ENUM(QKX_G_HANDOFF, FI_PIN_FILE),
+	QKX_ENUM(QKX_G_HANDOFF, FI_ATOMIC_FILE),
+	QKX_ENUM(QKX_G_HANDOFF, GC_FAILURE_PIN),
 	QKX_FIELD(QKX_G_HANDOFF, "fscrypt_info", struct fscrypt_info, ci_key),
 	QKX_FIELD(QKX_G_HANDOFF, "fscrypt_info", struct fscrypt_info, ci_inlinecrypt),
 	QKX_FIELD(QKX_G_HANDOFF, "fscrypt_info", struct fscrypt_info, ci_inode),
@@ -206,6 +241,12 @@ static void *meta_pages[QKX_META_PAGES];	/* staged at QKX_HANDOFF_META_PA */
 static u8 *meta_buf;
 static char *manifest_buf;
 static size_t manifest_len;
+/* The volume: files[n_files] while vol_on. Buffers are allocated at staging. */
+static bool vol_on;
+static u8 vol_nonce[16];
+static u32 vol_pin_failures, vol_pin_threshold;
+static u8 *vol_block;			/* one 4 KiB block, the first canary */
+static u64 *ext_sort;			/* QKX_MAX_EXTENTS_ALL entries: pblk << 32 | index */
 
 bool qkx_handoff_enabled(void)
 {
@@ -254,20 +295,27 @@ static bool qkx_apk_path_ok(const char *p)
 		!strcmp(name + nlen - 4, ".apk");
 }
 
-/* File i of the handoff: the APKs first, then extra= (if given) as file n_apk. */
+/* File i of the handoff: the APKs first, then extra= (if given) as file n_apk,
+ * then volume= (if given) as file n_files. */
 static const char *qkx_file_path(unsigned int i)
 {
-	return i < n_apk ? apk[i] : extra;
+	if (i < n_apk)
+		return apk[i];
+	return extra && i == n_apk ? extra : volume;
 }
 
 static unsigned long long qkx_file_ino(unsigned int i)
 {
-	return i < n_apk ? apk_ino[i] : extra_ino;
+	if (i < n_apk)
+		return apk_ino[i];
+	return extra && i == n_apk ? extra_ino : volume_ino;
 }
 
 static unsigned long long qkx_file_size(unsigned int i)
 {
-	return i < n_apk ? apk_size[i] : extra_size;
+	if (i < n_apk)
+		return apk_size[i];
+	return extra && i == n_apk ? extra_size : volume_size;
 }
 
 int qkx_handoff_check_params(bool execute)
@@ -275,12 +323,16 @@ int qkx_handoff_check_params(bool execute)
 	unsigned int i;
 	bool any = n_apk || n_apk_ino || n_apk_size || apk_package || apk_manifest;
 	bool any_extra = extra || extra_ino || extra_size;
+	bool any_vol = volume || volume_ino || volume_size || volume_nonce;
 
 	BUILD_BUG_ON(sizeof(struct qkx_key_entry_v1) != 88);
 	BUILD_BUG_ON(sizeof(struct qkx_key_page_v1) != 216);
 	BUILD_BUG_ON(sizeof(struct qkx_meta_v1) != 104);
 	BUILD_BUG_ON(sizeof(struct qkx_meta_file_v1) != 88);
 	BUILD_BUG_ON(sizeof(struct qkx_meta_extent_v1) != 12);
+	BUILD_BUG_ON(sizeof(struct qkx_meta_volume_v1) != 32);
+	BUILD_BUG_ON(sizeof(struct qkx_vol_canary_v1) != 52);
+	BUILD_BUG_ON(QKX_VOL_MAX_BYTES / QKX_VOL_GROUP_BYTES > 16384);
 	BUILD_BUG_ON(QKX_HANDOFF_KEYS_SIZE != PAGE_SIZE);
 
 	if (handoff > 1) {
@@ -290,7 +342,7 @@ int qkx_handoff_check_params(bool execute)
 	}
 	n_files = 0;
 	if (!handoff && !key_selftest)
-		return (any || any_extra || raw_read_ok) ? -EINVAL : 0;
+		return (any || any_extra || any_vol || raw_read_ok) ? -EINVAL : 0;
 	if (handoff && key_selftest)
 		return -EINVAL;
 	if (handoff && !execute)
@@ -317,7 +369,32 @@ int qkx_handoff_check_params(bool execute)
 			  n_apk >= QKX_HANDOFF_MAX_FILES))
 		return -EINVAL;
 	n_files = n_apk + (extra ? 1 : 0);
+	vol_on = false;
+	if (any_vol) {
+		if (!handoff || !volume || strcmp(volume, QKX_VOLUME_PATH) ||
+		    !volume_ino || volume_ino >= (1ULL << 29) ||
+		    volume_size < QKX_VOL_MIN_BYTES || volume_size > QKX_VOL_MAX_BYTES ||
+		    volume_size % QKX_VOL_GROUP_BYTES || n_files >= QKX_HANDOFF_MAX_FILES ||
+		    !volume_nonce || strlen(volume_nonce) != 32 ||
+		    hex2bin(vol_nonce, volume_nonce, sizeof(vol_nonce)))
+			return -EINVAL;
+		vol_on = true;
+	}
 	return 0;
+}
+
+/* Drop the volume (any volume check failed): the jump goes on without it. */
+static void qkx_vol_drop(const char *why, int err)
+{
+	struct qkx_hfile *h = &files[n_files];
+
+	pr_emerg("quest_kexec: handoff: volume dropped: %s (%d); the jump goes on without it\n",
+		 why, err);
+	vol_on = false;
+	if (h->f)
+		filp_close(h->f, NULL);
+	h->f = NULL;
+	h->inode = NULL;
 }
 
 /* Staging time (normal process context, before any freeze): allocate and
@@ -358,6 +435,12 @@ int qkx_handoff_stage(void)
 	meta_buf = vzalloc(QKX_HANDOFF_META_SIZE);
 	if (!meta_buf)
 		goto out;
+	if (vol_on) {
+		vol_block = kzalloc(QKX_FS_BLOCK, GFP_KERNEL);
+		ext_sort = vmalloc(array_size(QKX_MAX_EXTENTS_ALL, sizeof(*ext_sort)));
+		if (!vol_block || !ext_sort)
+			goto out;
+	}
 	key_src = qkx_page();
 	if (!key_src)
 		goto out;
@@ -836,6 +919,198 @@ static u32 qkx_crc32c(const void *p, size_t len)
 	return ~__crc32c_le(~0U, p, len);
 }
 
+/* The volume's shape and f2fs state, non-secret fields only. Called before the
+ * freeze and again after it. */
+static int qkx_vol_inode_check(struct inode *inode)
+{
+	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
+	u64 thr = sbi->gc_pin_file_threshold;
+	u32 fails = F2FS_I(inode)->i_gc_failures[GC_FAILURE_PIN];
+
+	if (inode->i_sb != data_sb || i_size_read(inode) != volume_size)
+		return -EINVAL;
+	if (!is_inode_flag_set(inode, FI_PIN_FILE)) {
+		pr_emerg("quest_kexec: handoff: volume is not pinned\n");
+		return -EINVAL;
+	}
+	if (is_inode_flag_set(inode, FI_ATOMIC_FILE))
+		return -EINVAL;
+	/* f2fs clears the pin silently once the count passes the threshold;
+	 * stay below an eighth of it. Pinning again keeps the count: the
+	 * app's check unpins and pins again to reset it. */
+	if (!thr || thr > U32_MAX || (u64)fails * 8 >= thr) {
+		pr_emerg("quest_kexec: handoff: volume pin GC failures %u of threshold %llu\n",
+			 fails, thr);
+		return -EBUSY;
+	}
+	if (is_sbi_flag_set(sbi, SBI_CP_DISABLED))
+		return -EBUSY;
+	if (atomic_read(&inode->i_writecount) > 0) {
+		pr_emerg("quest_kexec: handoff: volume is open for writing\n");
+		return -ETXTBSY;
+	}
+	vol_pin_failures = fails;
+	vol_pin_threshold = thr;
+	return 0;
+}
+
+/* A canary block as the app wrote it (plaintext): qkx_handoff.h. */
+static bool qkx_vol_canary_ok(u8 *blk, u32 which, u64 group, u64 n_groups)
+{
+	struct qkx_vol_canary_v1 *c = (void *)blk;
+	u32 crc = le32_to_cpu(c->crc32c);
+	bool ok;
+
+	c->crc32c = 0;
+	ok = crc == qkx_crc32c(blk, QKX_FS_BLOCK);
+	c->crc32c = cpu_to_le32(crc);
+	return ok && !memcmp(c->magic, QKX_VOL_CANARY_MAGIC, sizeof(c->magic)) &&
+		le32_to_cpu(c->version) == QKX_VOL_CANARY_VERSION &&
+		le32_to_cpu(c->which) == which && le64_to_cpu(c->group) == group &&
+		le64_to_cpu(c->n_groups) == n_groups &&
+		!memcmp(c->nonce, vol_nonce, sizeof(vol_nonce)) &&
+		!memchr_inv(blk + sizeof(*c), 0, QKX_FS_BLOCK - sizeof(*c));
+}
+
+/* Before the freeze: open and check the volume as file n_files (L2, L3, the
+ * same descriptor as /data/app, the blk-crypto cross-check), its f2fs state,
+ * and its first canary read through the VFS. Failure drops the volume. */
+static void qkx_vol_open(void)
+{
+	struct fscrypt_context_v1 dir_ctx;
+	struct qkx_hfile *h = &files[n_files];
+	struct file *dir;
+	loff_t pos = 0;
+	int ret;
+
+	if (!vol_on)
+		return;
+	dir = filp_open("/data/app", O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0);
+	if (IS_ERR(dir))
+		return qkx_vol_drop("/data/app", PTR_ERR(dir));
+	ret = qkx_get_v1_context(file_inode(dir), &dir_ctx);
+	filp_close(dir, NULL);
+	if (ret)
+		return qkx_vol_drop("/data/app policy", ret);
+	ret = qkx_open_check(n_files, h, &dir_ctx);
+	if (ret)
+		return qkx_vol_drop("file or policy check", ret);
+	if (memcmp(h->desc, files[0].desc, sizeof(h->desc)))
+		return qkx_vol_drop("key descriptor differs", -EINVAL);
+	ret = qkx_vol_inode_check(h->inode);
+	if (ret)
+		return qkx_vol_drop("f2fs state", ret);
+	ret = qkx_get_key(h, NULL, NULL);
+	if (ret)
+		return qkx_vol_drop("blk-crypto cross-check", ret);
+	ret = qkx_read(h->f, vol_block, QKX_FS_BLOCK, &pos);
+	if (ret)
+		return qkx_vol_drop("first canary read", ret);
+	if (!qkx_vol_canary_ok(vol_block, 0, 0, volume_size / QKX_VOL_GROUP_BYTES))
+		ret = -EBADMSG;
+	memset(vol_block, 0, QKX_FS_BLOCK);
+	if (ret)
+		return qkx_vol_drop("first canary", ret);
+	pr_emerg("quest_kexec: handoff: volume ino=%lu size=%llu pinned (gc failures %u/%u), first canary ok\n",
+		 h->inode->i_ino, volume_size, vol_pin_failures, vol_pin_threshold);
+}
+
+static int qkx_u64_cmp(const void *a, const void *b)
+{
+	u64 x = *(const u64 *)a, y = *(const u64 *)b;
+
+	return x < y ? -1 : x > y;
+}
+
+/* Every extent of every record in meta_buf (from hdr to end) is disjoint
+ * from every other: sort (pblk << 32 | len) and compare neighbours. */
+static int qkx_extents_disjoint(size_t end)
+{
+	size_t pos = sizeof(struct qkx_meta_v1), n = 0, i;
+	unsigned int f;
+
+	for (f = 0; f < n_files + (vol_on ? 1 : 0); f++) {
+		const struct qkx_meta_file_v1 *fr = (void *)(meta_buf + pos);
+		const struct qkx_meta_extent_v1 *e = (void *)(fr + 1);
+		u32 j, n_ext = le32_to_cpu(fr->n_ext);
+
+		for (j = 0; j < n_ext; j++) {
+			if (n == QKX_MAX_EXTENTS_ALL)
+				return -E2BIG;
+			ext_sort[n++] = (u64)le32_to_cpu(e[j].pblk) << 32 | le32_to_cpu(e[j].len);
+		}
+		pos += sizeof(*fr) + (size_t)n_ext * sizeof(*e);
+		if (le16_to_cpu(fr->flags) & QKX_FILE_F_RW)
+			pos += sizeof(struct qkx_meta_volume_v1);
+		if (pos > end)
+			return -EINVAL;
+	}
+	sort(ext_sort, n, sizeof(*ext_sort), qkx_u64_cmp, NULL);
+	for (i = 1; i < n; i++)
+		if ((ext_sort[i - 1] >> 32) + (u32)ext_sort[i - 1] > (ext_sort[i] >> 32))
+			return -EEXIST;
+	return 0;
+}
+
+/* After the freeze: map the volume as the last record at meta_buf + pos and
+ * check it. Returns the new end, or pos unchanged (and the volume dropped). */
+static size_t qkx_vol_map(size_t pos)
+{
+	struct qkx_hfile *h = &files[n_files];
+	struct qkx_meta_file_v1 *fr = (void *)(meta_buf + pos);
+	struct qkx_meta_extent_v1 *ext = (void *)(fr + 1);
+	struct qkx_meta_volume_v1 *vt;
+	u32 n_ext, j, n_groups = volume_size / QKX_VOL_GROUP_BYTES;
+	size_t max_ext, end;
+	int ret;
+
+	if (!vol_on)
+		return pos;
+	ret = qkx_vol_inode_check(h->inode);	/* again, now frozen */
+	if (ret)
+		goto drop;
+	/* Room for the record, the trailer and the manifest after the caller
+	 * aligns it to 8 bytes */
+	ret = -E2BIG;
+	if (pos + sizeof(*fr) + sizeof(*vt) + 7 + manifest_len >= QKX_HANDOFF_META_SIZE)
+		goto drop;
+	max_ext = (QKX_HANDOFF_META_SIZE - manifest_len - 7 - pos - sizeof(*fr) - sizeof(*vt)) /
+		sizeof(*ext);
+	ret = qkx_map_file(h, ext, min_t(size_t, max_ext, n_groups), &n_ext);
+	if (ret)
+		goto drop;
+	/* Every physical run is whole groups: each one starts and ends with a
+	 * canary the consumer checks. */
+	ret = -EINVAL;
+	for (j = 0; j < n_ext; j++)
+		if (le32_to_cpu(ext[j].lblk) % QKX_VOL_GROUP_BLOCKS ||
+		    le32_to_cpu(ext[j].len) % QKX_VOL_GROUP_BLOCKS)
+			goto drop;
+	fr->ino = cpu_to_le64(h->inode->i_ino);
+	fr->i_size = cpu_to_le64(volume_size);
+	fr->key_index = cpu_to_le16(0);
+	fr->flags = cpu_to_le16(QKX_FILE_F_RW);
+	fr->n_ext = cpu_to_le32(n_ext);
+	strscpy(fr->name, h->name, sizeof(fr->name));
+	vt = (void *)(ext + n_ext);
+	memcpy(vt->nonce, vol_nonce, sizeof(vt->nonce));
+	vt->group_blocks = cpu_to_le32(QKX_VOL_GROUP_BLOCKS);
+	vt->n_groups = cpu_to_le32(n_groups);
+	vt->pin_failures = cpu_to_le32(vol_pin_failures);
+	vt->pin_threshold = cpu_to_le32(vol_pin_threshold);
+	end = (u8 *)(vt + 1) - meta_buf;
+	ret = qkx_extents_disjoint(end);
+	if (ret)
+		goto drop;
+	pr_emerg("quest_kexec: handoff: volume ino=%lu groups=%u extents=%u, disjoint, read-write record\n",
+		 h->inode->i_ino, n_groups, n_ext);
+	return end;
+drop:
+	memset(meta_buf + pos, 0, QKX_HANDOFF_META_SIZE - pos);
+	qkx_vol_drop("extent map", ret);
+	return pos;
+}
+
 /* L6 + L7: build the metadata region into meta_buf. */
 static int qkx_build_meta(const u8 *nonce)
 {
@@ -870,13 +1145,14 @@ static int qkx_build_meta(const u8 *nonce)
 			 files[i].inode->i_ino,
 			 DIV_ROUND_UP_ULL(i_size_read(files[i].inode), QKX_FS_BLOCK), n_ext);
 	}
+	pos = qkx_vol_map(pos);
 	pos = ALIGN(pos, 8);
 	if (pos + manifest_len > QKX_HANDOFF_META_SIZE)
 		return -E2BIG;
 	memcpy(meta_buf + pos, manifest_buf, manifest_len);
 	m->magic = cpu_to_le32(QKX_META_MAGIC);
 	m->version = cpu_to_le16(QKX_HANDOFF_VERSION);
-	m->n_files = cpu_to_le16(n_files);
+	m->n_files = cpu_to_le16(n_files + (vol_on ? 1 : 0));
 	memcpy(m->jump_nonce, nonce, 16);
 	m->hdr_size = cpu_to_le32(sizeof(*m));
 	m->manifest_off = cpu_to_le32(pos);
@@ -904,6 +1180,7 @@ void qkx_handoff_abort(void)
 		pr_emerg("quest_kexec: handoff: thaw_super(/data) returned %d\n", r);
 		data_frozen = false;
 	}
+	vol_on = false;		/* once unwound, never again with a volume */
 	for (i = 0; i < ARRAY_SIZE(files); i++) {
 		if (files[i].f)
 			filp_close(files[i].f, NULL);
@@ -926,6 +1203,10 @@ void qkx_handoff_release(void)
 	kfree(manifest_buf);
 	manifest_buf = NULL;
 	manifest_len = 0;
+	kfree(vol_block);
+	vol_block = NULL;
+	vfree(ext_sort);
+	ext_sort = NULL;
 }
 
 /* Execute path, after freeze_processes(). 0 = handoff staged, ready to jump.
@@ -960,6 +1241,7 @@ int qkx_handoff_prepare(void)
 		if (ret)
 			goto fail;
 	}
+	qkx_vol_open();		/* failure drops only the volume */
 	ret = qkx_freeze_data();
 	if (ret)
 		goto fail;

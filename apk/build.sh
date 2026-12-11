@@ -5,7 +5,8 @@
 #   [OUT=dir] [ROOTFS=rootfs.sqfs] [VERSIONS=versions.json] [KEYSTORE=keystore.p12 KS_PASS=passfile] apk/build.sh
 #
 #   OUT        output directory (default apk/out): open-quest-vr.apk, .sha256, entries.json, handoff-manifest.json,
-#              BUILD-INFO.txt, signer-cert.sha256; test-key/ when no KEYSTORE is given
+#              BUILD-INFO.txt, signer-cert.sha256, oqvr-volume.bin (the volume tool as built in the container, which
+#              the APK must carry byte for byte); test-key/ when no KEYSTORE is given
 #   ROOTFS     the release root image (rootfs/build-image.py) to carry as assets/qkx/rootfs.sqfs, stored, 4 KiB aligned
 #   VERSIONS   the pre-approved Android versions list (default: apk/versions.json)
 #   FIRMWARE   the firmware files Linux loads, for the app's scan and copy of the headset's own (`oqvr-firmware 1`,
@@ -49,7 +50,8 @@ if [ "${RELEASE:-}" = 1 ]; then
 	"$HERE/release-key-check.sh" "${KEYSTORE:-}" "${KS_PASS:-}" "$OUT" "${RELEASE_SIGNER:-}"
 	KEYKIND=release
 fi
-rm -f "$OUT/open-quest-vr.apk" "$OUT/open-quest-vr.apk.sha256" "$OUT/entries.json" "$OUT/handoff-manifest.json"
+rm -f "$OUT/open-quest-vr.apk" "$OUT/open-quest-vr.apk.sha256" "$OUT/entries.json" "$OUT/handoff-manifest.json" \
+	"$OUT/oqvr-volume.bin"
 
 set --
 STAGE=$OUT/boot-staged
@@ -98,7 +100,7 @@ python3 -I "$HERE/check_apk.py" "$OUT/open-quest-vr.apk" --package org.openquest
 	--version-name "${VERSION_NAME:-0.0.0-dev}" ${ROOTFS:+--expect assets/qkx/rootfs.sqfs="$ROOTFS"} \
 	--expect assets/oqvr/bin/launch.sh="$HERE/launch.sh" --expect assets/oqvr/bin/after.sh="$HERE/after.sh" \
 	--expect assets/oqvr/bin/collect.sh="$HERE/collect.sh" --expect assets/oqvr/bin/userfiles.sh="$HERE/userfiles.sh" \
-	--expect assets/oqvr/bin/wifinets.sh="$HERE/wifinets.sh" \
+	--expect assets/oqvr/bin/wifinets.sh="$HERE/wifinets.sh" --expect assets/oqvr/bin/oqvr-volume.bin="$OUT/oqvr-volume.bin" \
 	${FIRMWARE:+--expect assets/oqvr/firmware.txt="$FIRMWARE"} "$@" \
 	--entries "$OUT/entries.json" --manifest "$OUT/handoff-manifest.json"
 python3 -I "$HERE/handoff_fit.py" "$OUT/handoff-manifest.json"

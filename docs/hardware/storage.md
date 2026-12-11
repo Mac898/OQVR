@@ -1,8 +1,10 @@
 # Internal storage (UFS)
 
-Read-only. The UFS controller and its PHY are enabled and the disk appears, but the host driver never sends a
-write to the device. The SD controller (`sdhc_2`) is disabled. The kernel has no ext4 or f2fs driver. The one
-consumer of the disk is the userdata handoff below.
+Read-only, with one exception. The UFS controller and its PHY are enabled and the disk appears, but the host driver
+sends no write to the device, except to the blocks of one volume file that the app owns
+([below](#the-read-write-volume)). Without that volume the driver sends none at all. The SD controller (`sdhc_2`) is
+disabled. The kernel has no ext4 or f2fs driver. The consumers of the disk are the userdata handoff and the volume.
+The volume is untested on a headset.
 
 ## Hardware
 
@@ -36,8 +38,24 @@ Every refusal logs one rate-limited `read-only: refused ...` line. A write open 
 With the shipped stack the disk and all nine partitions are read-only, the write-protect state is set, no
 command is refused and no error handler runs. (observed)
 
-The UFS host drivers (`ufshcd-core`, `ufshcd-pltfrm`, `ufs-qcom`, `phy-qcom-qmp-ufs`) are modules, listed in
-`kernel/modules-allow.txt`. The read-only option is built into `ufshcd-core`.
+`ufshcd-core`, with the read-only mode, is built in (`kernel/patches/0105-*`), so the mode is in force from the first
+command. `ufshcd-pltfrm`, `ufs-qcom` and `phy-qcom-qmp-ufs` are modules, listed in `kernel/modules-allow.txt`.
+
+### The write allowlist
+
+`kernel/patches/0103-*` adds one exception to the table above, once per boot and with no sysfs, ioctl or module
+parameter to reach it. A kernel user gives the driver one partition of unit 0 and a list of its block ranges. The
+ranges must be non-empty, aligned to the logical block size, inside the partition and without overlap. The first call
+seals the list for the boot, whatever its outcome. From then on:
+
+- WRITE(10) and WRITE(16) that lie wholly inside one range, and SYNCHRONIZE CACHE(10/16), reach unit 0;
+- everything else stays refused: the other write commands, a write that leaves a range or spans two, writes to any
+  other unit, query writes, raw UPIU and RPMB requests;
+- the partitions and the whole-disk node of unit 0 stay read-only for the disk driver, except the partition holding
+  the ranges, which reads writable. The unit's write-protect state is read again so that cache flushes work.
+
+The decision logic has KUnit tests (`kernel/patches/0104-*`). The handoff consumer is the only caller, and with no
+volume it seals an empty list.
 
 ## Userdata handoff
 
@@ -64,3 +82,33 @@ The built-in consumer (`kernel/patches/0058-*`, `0059-*`, `CONFIG_QUEST2_HANDOFF
 `dm_early_create()` is made callable after boot for this (`kernel/patches/0058-*`). The result is a block
 device with the file's plaintext, which can be read in place. Its checksum can be compared with the manifest's.
 (observed: the device's checksum matched the manifest's)
+
+## The read-write volume
+
+The only storage Linux writes is one file in Android's data partition, made and pinned by the app
+(`/data/misc/oqvr/rw-volume.img`, [apk/](../../apk/README.md#the-read-write-volume)). It is made of 2 MiB groups.
+The first and last 4 KiB block of each group hold a canary: magic, version, group number, the group count, a nonce
+and a CRC-32C. The loader passes the file as a last, read-write record of the handoff
+([loader/](../../loader/README.md)), after which the consumer (`kernel/patches/0106-*`):
+
+- checks that every extent is whole groups and that no block belongs to another mapped file or to itself;
+- builds the usual read-only linear and crypt devices (`qkx-volt-ro`, `qkx-volc-ro`) and reads every canary through
+  them. A wrong key, IV or extent decrypts a canary to random bytes, so one mismatch leaves the volume unused and
+  read-only;
+- only if all canaries match, gives the volume's data blocks, without the canary blocks, to the write allowlist, and
+  builds `qkx-volt`, `qkx-volc` and `qkx-vol` read-write, each only if its table text equals the checked read-only
+  one. `qkx-vol` joins the groups without their canary blocks, so a filesystem on it cannot overwrite one;
+- passes no discard down;
+- on every other path seals the allowlist empty.
+
+The status file's `volume` line gives the outcome, and says so when a failure came after the allowlist took effect.
+
+The device `/dev/mapper/qkx-vol` is formatted, checked and mounted only by `oqvr-rwvol`
+([rootfs/](../../rootfs/README.md#the-read-write-volume-oqvr-rwvol)), which also closes it before a return to
+Android: unmounted, the device's cache flushed, the mapper devices removed. Nothing mounts it by itself, and the
+shipped kernel configuration has no ext4 driver, so `oqvr-rwvol open` has nothing to mount it with until the kernel
+has one.
+
+The init's storage check ([initramfs.md](../initramfs.md)) accepts one writable partition, the one under
+`qkx-volt`, and only while the consumer reports the volume live. The whole disk and every other partition must read
+read-only.

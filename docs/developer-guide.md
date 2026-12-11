@@ -23,11 +23,11 @@ beta: [user guide](user-guide.md).
    and the stream.
 
 The return to Android is a warm reset that keeps RAM ([booting.md](booting.md#returning-to-android)). Nothing is
-written to the headset's storage.
+written to the headset's storage, except into the app's optional volume file ([storage](hardware/storage.md#the-read-write-volume)).
 
 ## Working on the hardware
 
-[safety.md](safety.md) is the hazard list. In short: storage stays read-only, MCU and radio firmware are never
+[safety.md](safety.md) is the hazard list. In short: storage stays read-only (but for the app's volume file), MCU and radio firmware are never
 programmed, charger and gauge settings are not touched, and secure memory is never read.
 
 `tools/dev` is the client for the headset's shell ([tools/README.md](../tools/README.md)). `tools/dev sh` runs a

@@ -18,6 +18,8 @@
 #   file ASSET OFF            each boot file's offset in the APK (its length and sha256 come from entries.txt),
 #                             including the loader map oqvr/boot/loaders.txt and every loader it names
 #   wifi_off 1|0              turn Android Wi-Fi off before the launch (the app's option)
+#   volume 1|0                give Linux the app's read-write volume (oqvr-volume.bin) if there is one; the loader maps
+#                             it last and checks it again, and a failing volume check only leaves it out of the jump
 # and, before `jump`, the files it made from them: boot.dtb (the APK's DTB with the secure ranges reserved),
 # user.gz (the user's settings, a gzip'd cpio padded to the slot entries.txt names), manifest.json (the
 # userdata handoff's manifest) and, if the user's firmware and calibration go along, user-files.cpio (the loader's
@@ -69,7 +71,7 @@ SD_NAME=qkx-stage            # root's staging directory under /data/local/tmp
 # The loader's inputs under /data/local/tmp (published from the staging directory), the files only ever kept in the
 # staging directory, and the names earlier versions of this script staged directly under /data/local/tmp.
 PUBLISHED="qkx-Image qkx-initramfs qkx-boot.dtb qkx-manifest.json qkx-user.cpio"
-STAGE_FILES="$PUBLISHED qkx.ko qkx-probe.ko qkx_marker.ko ion_secmap.ko qkx-params.txt qkx-initramfs.base qkx-user.gz"
+STAGE_FILES="$PUBLISHED qkx.ko qkx-probe.ko qkx_marker.ko ion_secmap.ko qkx-params.txt qkx-initramfs.base qkx-user.gz qkx-volume-tool"
 LEGACY="qkx.ko qkx-probe.ko qkx_marker.ko ion_secmap.ko qkx-initramfs.base qkx-params.tmp qkx-user.tmp"
 UNSUPPORTED="this Quest OS build is not supported yet: report it (on Discord, with the app's report) so a loader can be added"
 
@@ -112,6 +114,7 @@ read_plan() {
 	ENT_OFF=${1:-} ENT_LEN=${2:-}
 	case $ENT_OFF$ENT_LEN in '' | *[!0-9]*) nogo plan "no entries line" ;; esac
 	WIFI_OFF=$(plan_get wifi_off)
+	VOLUME=$(plan_get volume)
 }
 
 # The bytes of LEN at OFF of the installed APK (offsets stay below 2 GiB: the APK is below 4 GiB and the boot files
@@ -129,6 +132,15 @@ entry() { echo "$ENTRIES" | awk -v a="$1" '$1 == "file" && $2 == a { print $3, $
 
 sha_of() { sha256sum "$1" 2>/dev/null | { read -r s _; echo "$s"; }; }
 size_of() { stat -c %s "$1" 2>/dev/null; }
+# The volume facts the loader accepts: inode 1 to 2^29-1, size a multiple of 2 MiB from 64 MiB to 32 GiB (awk: the
+# shell's arithmetic may be 32-bit), nonce 32 lowercase hex digits
+volume_facts_ok() {
+	case "$1" in '' | *[!0-9]*) return 1 ;; esac
+	case "$2" in '' | *[!0-9]*) return 1 ;; esac
+	case "$3" in *[!0-9a-f]*) return 1 ;; esac
+	[ ${#3} -eq 32 ] || return 1
+	awk -v i="$1" -v s="$2" 'BEGIN { exit !(i > 0 && i < 536870912 && s >= 67108864 && s <= 34359738368 && s % 2097152 == 0) }'
+}
 
 # --- root's staging directory ----------------------------------------------------------------------------------
 # /data/local/tmp/qkx-stage, root's alone (0700): made if missing (refused if it is a link or not root's 0700
@@ -813,6 +825,35 @@ v_jump() {
 	else
 		rm -f "${TT:?}/qkx-user.cpio"
 		say info files "no user's files: Linux uses what its image carries"
+	fi
+	# The read-write volume, if the app asks for it: oqvr-volume checks it (pin, extents, every canary) and gives
+	# its inode, size and nonce, which bind the loader to this file. Only a loader that knows the volume gets it.
+	if [ "${VOLUME:-0}" = 1 ]; then
+		if ! tr '\0' '\n' < ./qkx.ko 2>/dev/null | grep -q '^parmtype=volume:charp$'; then
+			say warn volume "this loader cannot map the volume: Linux starts without it"
+		else
+			# writes: the APK's volume tool copied into root's staging directory, checked against entries.txt, run
+			# once and removed (the app's copy is never run as root)
+			set -- $(entry oqvr/bin/oqvr-volume.bin)
+			vout="OQVR_VOLUME stop this APK has no volume tool"
+			if [ -n "${2:-}" ] && cp "${0%/*}/oqvr-volume.bin" ./qkx-volume-tool 2>/dev/null &&
+				chmod 700 ./qkx-volume-tool && sha_is ./qkx-volume-tool "$2"; then
+				vout=$(./qkx-volume-tool check 2>/dev/null)
+			elif [ -n "${2:-}" ]; then
+				vout="OQVR_VOLUME stop the volume tool differs from entries.txt"
+			fi
+			rm -f ./qkx-volume-tool
+			vfact() { echo "$vout" | sed -n "s/^OQVR_VOLUME_FACT $1 \([0-9a-f]*\)$/\1/p" | head -n 1; }
+			VINO=$(vfact ino) VSIZE=$(vfact size) VNONCE=$(vfact nonce)
+			if ! echo "$vout" | grep -qx 'OQVR_VOLUME_END 0'; then
+				say warn volume "the volume check did not pass ($(echo "$vout" | sed -n 's/^OQVR_VOLUME stop //p' | head -n 1)): Linux starts without it"
+			elif ! volume_facts_ok "$VINO" "$VSIZE" "$VNONCE"; then
+				say warn volume "the volume check gave values the loader would refuse: Linux starts without it"
+			else
+				EXTRA="$EXTRA volume=/data/misc/oqvr/rw-volume.img volume_ino=$VINO volume_size=$VSIZE volume_nonce=$VNONCE"
+				say ok volume "the volume ($(awk -v s="$VSIZE" 'BEGIN { printf "%d", s / 1048576 }') MiB) goes along"
+			fi
+		fi
 	fi
 	sync
 	say ok stage "loader inputs staged and checked"

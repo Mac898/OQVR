@@ -20,7 +20,7 @@ set -eu
 export DEBIAN_FRONTEND=noninteractive
 apt-get -o Acquire::Check-Valid-Until=false -qq update > /dev/null
 apt-get -qq install --no-install-recommends openjdk-11-jdk-headless android-sdk-platform-23 dalvik-exchange aapt \
-	zipalign apksigner > /dev/null
+	zipalign apksigner gcc-aarch64-linux-gnu libc6-dev-arm64-cross > /dev/null
 JAR=/usr/lib/android-sdk/platforms/android-23/android.jar
 DX=$(command -v dalvik-exchange || command -v dx)
 [ -f "$JAR" ] && [ -n "$DX" ] || { echo "in-container: android.jar or dx missing"; exit 1; }
@@ -37,7 +37,7 @@ P=/recipe/src/org/openquestvr/userspace
 javac -nowarn -encoding UTF-8 -d "$W/test" "$P/Sha512Crypt.java" "$P/RootPassword.java" "$P/Fdt.java" \
 	"$P/UserBundle.java" "$P/SshSettings.java" "$P/WifiCredential.java" "$P/LaunchManifest.java" \
 	"$P/Redact.java" "$P/Report.java" "$P/Collect.java" "$P/UserFiles.java" "$P/WifiSaved.java" "$P/WivrnKey.java" \
-	"$P/PcAddress.java" \
+	"$P/PcAddress.java" "$P/Volume.java" \
 	$(find /recipe/test -name '*.java' | sort)
 java -Djava.io.tmpdir="$W" -cp "$W/test" org.openquestvr.userspace.Sha512CryptTest
 java -Djava.io.tmpdir="$W" -cp "$W/test" org.openquestvr.userspace.LaunchPartsTest
@@ -59,6 +59,11 @@ find "$W/classes" -exec touch -h -d @0 {} +
 cp "${VERSIONS_IN:-/recipe/versions.json}" "$W/assets/oqvr/versions.json"
 mkdir -p "$W/assets/oqvr/bin"
 for s in launch.sh after.sh collect.sh userfiles.sh wifinets.sh; do cp "/recipe/$s" "$W/assets/oqvr/bin/$s"; done
+# The read-write volume's tool (volume/oqvr-volume.c), static for the headset's arm64 Android; launch.sh and the app
+# run it through su. Also left in /out, so build.sh checks that the APK carries exactly this file.
+aarch64-linux-gnu-gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static -s -Wl,--build-id=none \
+	-o "$W/assets/oqvr/bin/oqvr-volume.bin" /recipe/volume/oqvr-volume.c
+cp "$W/assets/oqvr/bin/oqvr-volume.bin" /out/oqvr-volume.bin
 [ -f /in/firmware.txt ] && cp /in/firmware.txt "$W/assets/oqvr/firmware.txt"
 if [ -f /in/rootfs.sqfs ]; then
 	mkdir -p "$W/assets/qkx"
@@ -81,7 +86,7 @@ find "$W/assets" -exec touch -h -d @0 {} +
 
 aapt package -f -M /recipe/AndroidManifest.xml -I "$JAR" -A "$W/assets" -F "$W/unsigned.apk" \
 	--version-code "$VERSION_CODE" --version-name "$VERSION_NAME" -0 sqfs -0 json -0 sh -0 img -0 dtb -0 ko \
-	-0 txt
+	-0 txt -0 bin
 (cd "$W/dex" && aapt add "$W/unsigned.apk" classes.dex > /dev/null)
 # Every stored entry starts on a 4 KiB boundary (the userdata handoff maps the image's blocks in place).
 zipalign -f 4096 "$W/unsigned.apk" "$W/aligned.apk"
@@ -115,7 +120,9 @@ grep -i 'certificate SHA-256 digest' "$W/verify.txt" | head -1 | sed 's/.*: //' 
 	echo "image: ${IMAGE_REF:-unknown}; snapshot: ${DEBIAN_SNAPSHOT:-none}"
 	echo "signing key: $KEYKIND; signer certificate sha256: $(cat /out/signer-cert.sha256)"
 	echo "tools:"
-	dpkg-query -W openjdk-11-jdk-headless android-sdk-platform-23 dalvik-exchange aapt zipalign apksigner | sed 's/^/  /'
+	dpkg-query -W openjdk-11-jdk-headless android-sdk-platform-23 dalvik-exchange aapt zipalign apksigner \
+		gcc-aarch64-linux-gnu libc6-dev-arm64-cross | sed 's/^/  /'
+	echo "oqvr-volume.bin sha256: $(sha256sum /out/oqvr-volume.bin | cut -d' ' -f1)"
 	echo "apksigner verify:"
 	sed 's/^/  /' "$W/verify.txt"
 } > /out/BUILD-INFO.txt

@@ -119,7 +119,7 @@ exactly as over telnet: an interactive `/bin/sh` on a pty in `/`, the same wrapp
 and the same marker parsing, so a command that works on one link works the same on the other. A failed
 host-key check, authentication or connection is an OSError; nothing falls back to the other link.
 Storage and MCU interfaces on the headset can be damaged by a stray write, so
-every command passes a DENYLIST first (DENY, RISKY and the rule helpers below): anything that could
+every command passes a DENYLIST first (DENY, RISKY, the storage rules and the rule helpers below): anything that could
 write persistent storage, program an MCU, read secure memory or reboot the device is refused, and so
 are writes into /sys, /proc and configfs and any write naming /sys/power. `tools/dev check 'CMD'` runs
 the same test offline. Rebooting only happens through `return-android`. The only write exceptions are
@@ -678,6 +678,275 @@ def _tty_refusal(cmd):
     return None
 
 
+# Storage write paths. Device storage stays read-only: no read-write mount or remount of /data, a userdata/UFS
+# block device (sd*, dm-*, mapper, by-name, LABEL=/UUID= sources) or any disk filesystem; no blockdev other than
+# --get*/--report (never --setrw); no loop attach without -r; no dmsetup table change; no cryptsetup, hdparm,
+# sg_*/nvme passthrough or e2fsprogs `debugfs -w`; no dd of= and none of the mkfs/partition/discard/fsck tools (also
+# in DENY; judged here per token too); no `oqvr-rwvol format|repair` (they rewrite the read-write volume's
+# filesystem) and no program under /usr/libexec/oqvr-rwvol (the e2fsprogs only oqvr-rwvol runs, on the volume's own
+# device). The command is tokenised as a shell would (quotes and backslashes removed: `mo''unt` is mount) and split
+# into simple commands at ; & | ( ) and backticks; a token that holds a command of its own (`sh -c '...'`,
+# `eval "..."`, a quoted $(...)) is judged too. A program is found by basename at any position of a simple command
+# (busybox/toybox/xargs/chroot/nice prefixes included); tokens under /sys or /proc are files, not programs. A mount
+# passes only as:
+#   * no arguments (lists the mounts);
+#   * a pseudo filesystem (-t one of STORAGE_PSEUDO_FS) from a plain word source onto an absolute target;
+#   * bind/rbind/move from an absolute path, or a --make-* propagation change of one absolute path;
+#   * read-only from an absolute source: at least one of -r/--ro/--read-only/-o ro and none of -w/--rw/--read-write/
+#     -o rw/-o defaults, in any order (a loop device such as a squashfs image, or a RAM file);
+# and a remount only in that read-only form. In every case: each argument literal (no $, backtick, glob, brace or ~),
+# each operand absolute, each option known, at most two operands, never -a/--all, no loop/offset option, and no operand
+# or option naming /data, a storage device (sd*, dm-*, mapper, disk, by-name/by-*, mmcblk, ufs, nvme, mtd, bsg, sg,
+# nbd, md, vd*, /dev/root, userdata, persist) or a LABEL=/UUID=/PARTLABEL=/PARTUUID=/ID= lookup, read-only or not (a
+# read-only f2fs or ext4 mount can still replay a journal or roll forward). On the command line itself (not inside a
+# quoted string) a command word built from an expansion ($X, "$d") is refused: the program would be hidden from these
+# rules. Over-refusal is the safe direction. Nothing here enables a read-write block device.
+STORAGE_WHY = "device storage write path (read-write mount/remount, storage tool, rw loop or dm table)"
+STORAGE_PSEUDO_FS = {"tmpfs", "ramfs", "proc", "sysfs", "devtmpfs", "devpts", "debugfs", "tracefs", "configfs",
+                     "cgroup", "cgroup2", "securityfs", "pstore", "bpf", "mqueue", "hugetlbfs", "fusectl",
+                     "binfmt_misc", "efivarfs"}
+STORAGE_PATH = re.compile(r"^/+data(?:/|$)|^/+dev/+(?:block|sd[a-z]|dm-|mapper|disk|mmcblk|ufs|nvme|mtd|bsg|sg\d|"
+                          r"nbd|md\d|vd[a-z]|by-|root$)|(?:^|/)by-(?:name|partlabel|partuuid|uuid|label|id|path)"
+                          r"(?:/|$)|userdata|(?:^|/)persist(?:/|$)")
+STORAGE_LOOKUP = re.compile(r"^(?:LABEL|UUID|PARTLABEL|PARTUUID|ID)=", re.I)
+STORAGE_EXPAND = re.compile(r"[$`*?\[\]{}~]")
+STORAGE_SEP = re.compile(r"^[;&|()]+$")
+STORAGE_REDIR = re.compile(r"^(?:[<>]|>>|>&|<&|&>|&>>|>\||<>)$")
+STORAGE_PROPAGATION = re.compile(r"r?(?:shared|slave|private|unbindable)")
+STORAGE_TOOL = re.compile(r"^(?:mkfs(?:\.\w+)?|mke2fs|mkswap|mkdosfs|mkntfs|mkexfatfs|fdisk|sfdisk|gdisk|cgdisk|sgdisk|"
+                          r"parted|partprobe|partx|blkdiscard|wipefs|tune2fs|resize2fs|e2fsck|fsck(?:\.\w+)?|"
+                          r"resize\.f2fs|defrag\.f2fs|sload\.f2fs|e2label|fatlabel|hdparm|cryptsetup|sg_\w+|nvme|"
+                          r"ufs-utils|flash_erase|flashcp|nandwrite)$")
+
+
+def _storage_segments(cmd, depth=0):
+    """Simple commands of cmd as (token list, depth) (shell quoting removed), with every token that holds a command
+    of its own (whitespace or a separator in it) split too, at depth + 1. Redirections and their targets are dropped
+    (the redirect rules judge those). None = cmd does not tokenise (unbalanced quotes)."""
+    lex = shlex.shlex(LINE_CONT.sub("", cmd).replace("`", " ; "), posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    try:
+        toks = list(lex)
+    except ValueError:
+        return None
+    segs, cur, skip = [], [], False
+    for t in toks:
+        if skip:
+            skip = False
+            continue
+        if STORAGE_SEP.match(t):
+            segs.append(cur)
+            cur = []
+        elif STORAGE_REDIR.match(t):
+            if cur and cur[-1].isdigit():
+                cur.pop()
+            skip = True
+        else:
+            cur.append(t)
+    segs.append(cur)
+    out = [(s, depth) for s in segs if s]
+    if depth < 4:
+        for s, _ in list(out):
+            for t in s:
+                if re.search(r"[\s;&|()`]", t):
+                    sub = _storage_segments(t, depth + 1)
+                    if sub is None:
+                        return None
+                    out += sub
+    return out
+
+
+def _mount_refusal(args):
+    """Why the mount argument list args is refused (None = allowed); see the rules above."""
+    if not args:
+        return None
+    ro = rw = bind = propagation = False
+    fstype, operands, vals, opts_done = None, [], [], False
+    expand_why = "mount argument with an expansion, glob or brace (spell it out)"
+    i = 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if STORAGE_EXPAND.search(a):
+            return expand_why
+        if opts_done or not a.startswith("-") or a == "-":
+            operands.append(a)
+            continue
+        if a == "--":
+            opts_done = True
+            continue
+        if a.startswith("--"):
+            name, eq, val = a.partition("=")
+            if name in ("--options", "--types"):
+                if not eq:
+                    if i >= len(args):
+                        return "mount option without a value"
+                    val = args[i]
+                    i += 1
+                if STORAGE_EXPAND.search(val):
+                    return expand_why
+                if name == "--types":
+                    fstype = val
+                else:
+                    vals.append(val)
+            elif eq:
+                return f"unknown mount option {a!r}"
+            elif name in ("--ro", "--read-only"):
+                ro = True
+            elif name in ("--rw", "--read-write"):
+                rw = True
+            elif name in ("--bind", "--rbind", "--move"):
+                bind = True
+            elif name.startswith("--make-") and STORAGE_PROPAGATION.fullmatch(name[7:]):
+                propagation = True
+            elif name == "--all":
+                return "mount -a/--all (fstab)"
+            elif name not in ("--verbose", "--fake", "--no-mtab"):
+                return f"unknown mount option {a!r}"
+            continue
+        j = 1
+        while j < len(a):
+            c = a[j]
+            j += 1
+            if c in "ot":
+                val = a[j:]
+                if not val:
+                    if i >= len(args):
+                        return "mount option without a value"
+                    val = args[i]
+                    i += 1
+                if STORAGE_EXPAND.search(val):
+                    return expand_why
+                if c == "t":
+                    fstype = val
+                else:
+                    vals.append(val)
+                break
+            if c == "r":
+                ro = True
+            elif c == "w":
+                rw = True
+            elif c == "a":
+                return "mount -a/--all (fstab)"
+            elif c in "BRM":
+                bind = True
+            elif c not in "nfvis":
+                return f"unknown mount option -{c}"
+    remount, other = False, []
+    for v in vals:
+        for o in v.split(","):
+            o = o.strip().lower()
+            if o == "ro":
+                ro = True
+            elif o in ("rw", "defaults", "read-write"):
+                rw = True
+            elif o == "remount":
+                remount = True
+            elif o in ("bind", "rbind", "move"):
+                bind = True
+            elif STORAGE_PROPAGATION.fullmatch(o):
+                propagation = True
+            else:
+                other.append(o)
+                if re.match(r"(?:loop|offset|sizelimit)(?:=|$)", o):
+                    return "mount option setting up a loop device"
+    if len(operands) > 2:
+        return "mount with more than two operands"
+    for o in operands + vals:
+        if STORAGE_LOOKUP.match(o):
+            return "mount by LABEL=/UUID= lookup"
+        if STORAGE_PATH.search(o):
+            return "mount naming /data or a storage device"
+    if operands and not operands[-1].startswith("/"):
+        return "mount without an absolute target (fstab lookup or relative path)"
+    readonly = ro and not rw
+    if remount:
+        return None if readonly else "remount without the read-only form (-o remount,ro; no rw, defaults or -w)"
+    if propagation and len(operands) == 1 and not (other or rw or ro or bind or fstype):
+        return None
+    if len(operands) != 2:
+        return "mount with a single operand (fstab lookup)"
+    src = operands[0]
+    if bind:
+        return None if src.startswith("/") else "bind mount from a relative path"
+    if fstype in STORAGE_PSEUDO_FS and not src.startswith("/"):
+        return None
+    if readonly and src.startswith("/"):
+        return None
+    return "read-write mount of a disk filesystem (only pseudo filesystems, binds or read-only mounts)"
+
+
+def _losetup_refusal(args):
+    """A loop attach (any operand that is not a detach) needs -r/--read-only; detach and listing pass. Option values
+    (-o OFFSET) count as operands: over-inclusive, the safe direction."""
+    flags = "".join(a[1:] for a in args if a.startswith("-") and not a.startswith("--"))
+    longs = [a.partition("=")[0] for a in args if a.startswith("--")]
+    if "d" in flags or "D" in flags or "--detach" in longs or "--detach-all" in longs:
+        return None
+    if not [a for a in args if not a.startswith("-")]:
+        return None
+    if "r" in flags or "--read-only" in longs:
+        return None
+    return "losetup attach without -r (a read-write loop device)"
+
+
+def _storage_segment_refusal(seg, depth):
+    """The refusal detail for one simple command (token list; depth 0 = the command line itself), or None."""
+    k = 0
+    while k < len(seg) and re.match(r"^[A-Za-z_]\w*=", seg[k]):
+        k += 1
+    if depth == 0 and k < len(seg) and "$" in seg[k][:-1 if seg[k].endswith("$") else None]:   # `x$(` splits as `x$`
+        return "command word from an expansion (the program is hidden from the denylist)"
+    for n, t in enumerate(seg):
+        if re.match(r"/+(?:sys|proc)(?:/|$)", t):
+            continue                                    # a sysfs/procfs file named like a tool (sg_tablesize)
+        base = t.rstrip("/").rsplit("/", 1)[-1]
+        args = seg[n + 1:]
+        if base == "mount" or base.startswith("mount."):
+            why = _mount_refusal(args)
+            if why:
+                return why
+        elif base == "blockdev":
+            opts = [a for a in args if a.startswith("-")]
+            if not any(a.startswith("--get") or a == "--report" for a in opts) or \
+                    any(not re.fullmatch(r"--get\w*|--report|-[qv]", a) for a in opts):
+                return "blockdev other than --get*/--report (never --setrw)"
+        elif base == "losetup":
+            why = _losetup_refusal(args)
+            if why:
+                return why
+        elif base == "dmsetup":
+            verbs = [a for a in args if not a.startswith("-")]
+            if not verbs or verbs[0] not in ("ls", "info", "table", "status", "deps", "version", "targets"):
+                return "dmsetup other than ls/info/table/status/deps/version/targets"
+        elif base == "debugfs" and n == k and any(a.startswith("-") and not a.startswith("--") and "w" in a
+                                                  for a in args):
+            return "debugfs -w (e2fsprogs write mode)"
+        elif base == "dd" and any(a.startswith("of=") for a in args):
+            return "dd with of= (write)"
+        elif base == "oqvr-rwvol" and any(a in ("format", "repair") for a in args):
+            return "oqvr-rwvol format/repair (rewrites the read-write volume)"
+        elif "/libexec/oqvr-rwvol/" in t:
+            return "a program from /usr/libexec/oqvr-rwvol (only oqvr-rwvol itself runs them)"
+        elif STORAGE_TOOL.match(base):
+            return f"storage tool {base}"
+    return None
+
+
+def storage_refusals(cmd):
+    """[STORAGE_WHY: detail] if cmd has a device storage write path (the rules above), else []."""
+    segs = _storage_segments(cmd)
+    if segs is None:
+        if re.search(r"mount|blockdev|losetup|dmsetup|\bdd\b|mkfs|cryptsetup|parted|disk", cmd):
+            return [f"{STORAGE_WHY}: unbalanced quotes in a command naming a storage tool"]
+        return []
+    for s, depth in segs:
+        why = _storage_segment_refusal(s, depth)
+        if why:
+            return [f"{STORAGE_WHY}: {why}"]
+    return []
+
+
 def refusals(cmd, allow_modules=False, _top=True):
     """Every reason CMD is refused (empty list = allowed). Pure; no device access.
     An exact s2_wrap(inner) is judged by its inner command (the wrapper is fixed text).
@@ -719,6 +988,7 @@ def _refusals(cmd, allow_modules=False):
             out.append(S2_DEBUGFS_WHY)
         return out
     out = [why for pat, why in DENY if re.search(pat, cmd)]
+    out += [w for w in storage_refusals(cmd) if w not in out]
     if BLOCKDEV.search(cmd) and not PLAIN_LS.fullmatch(cmd):
         out.append("block-device path outside a plain `ls`")
     if SB_ATTR_WRITE.search(cmd):

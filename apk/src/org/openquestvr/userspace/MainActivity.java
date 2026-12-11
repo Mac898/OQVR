@@ -6,8 +6,8 @@
 // user's public key, the headset's host key, extra source subnets) for Linux, a live status area (also kept in the
 // app's log for the report), the Android version check against the pre-approved list shipped in the APK, the root
 // request through Magisk's su, the Launch (Launcher, with the root script assets/oqvr/bin/launch.sh), the clean-up and
-// report after the return (AfterReturn, BootReceiver), the firmware and calibration scan (Collect) and the report's
-// download.
+// report after the return (AfterReturn, BootReceiver), the firmware and calibration scan (Collect), the report's
+// download and the read-write volume for Linux (Volume: create with a size at 25 % battery or more, check, delete).
 //
 // Root: without a grant, a prompt panel stands in front of every tab but Reports until root is granted or put off.
 // The app only asks Magisk's su for a grant (Magisk shows its own prompt). It never installs or changes Magisk
@@ -87,6 +87,9 @@ public class MainActivity extends Activity {
     private EditText wpaField;
     private EditText fromField;
     private EditText pcField;
+    private EditText volumeSize;
+    private TextView volumeState;
+    private TextView volumeBattery;
     private static final int PICK_OPTICS = 1;
     private static final int PICK_KEY = 2;
     private static final int OPTICS_MAX = 65536;
@@ -378,6 +381,8 @@ public class MainActivity extends Activity {
         c.addView(option(prefs, OPT_FILES, "Give Linux this headset's firmware and calibration", true));
         c.addView(option(prefs, OPT_USB_SHELL, "USB debug shell (root shell over the cable)", false));
 
+        c.addView(volumeSection(prefs));
+
         c.addView(heading("Root password (user root)"));
         LinearLayout pwRow = row();
         pwField = new EditText(this);
@@ -410,6 +415,148 @@ public class MainActivity extends Activity {
         }));
         c.addView(shared(opticsRow));
         return c;
+    }
+
+    // The read-write volume: one fixed-size file in Android's storage that Linux uses as its writable disk (create
+    // with a size, check, delete), its last result, the battery level and whether the launch gives it to Linux.
+    private View volumeSection(SharedPreferences prefs) {
+        LinearLayout c = column();
+        c.addView(heading("Read-write volume"));
+        c.addView(note("Linux's writable storage: one file in Android's storage, made once with the size below. "
+                + "Creating it writes the whole size to the headset's storage (battery " + Volume.MIN_BATTERY
+                + " % or more). Deleting it removes everything Linux kept there."));
+        volumeState = new TextView(this);
+        volumeState.setText("Volume: " + prefs.getString(Volume.PREF_STATE, "not checked yet"));
+        c.addView(volumeState);
+        volumeBattery = new TextView(this);
+        c.addView(volumeBattery);
+        showBattery();
+        LinearLayout r1 = row();
+        volumeSize = new EditText(this);
+        volumeSize.setInputType(InputType.TYPE_CLASS_NUMBER);
+        volumeSize.setText(Integer.toString(Volume.DEFAULT_GIB));
+        volumeSize.setHint("GiB, " + Volume.MIN_GIB + " to " + Volume.MAX_GIB);
+        r1.addView(volumeSize, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        r1.addView(plain("Create (GiB)", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                confirmVolumeCreate();
+            }
+        }));
+        c.addView(r1);
+        LinearLayout r2 = row();
+        r2.addView(button("Check", new Runnable() {
+            @Override
+            public void run() {
+                volumeJob("check");
+            }
+        }));
+        r2.addView(plain("Delete", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                confirmVolumeDelete();
+            }
+        }));
+        c.addView(shared(r2));
+        c.addView(option(prefs, Volume.OPT_FOR_LINUX, "Give Linux the read-write volume", false));
+        return c;
+    }
+
+    // The battery level in percent from the system's sticky battery broadcast (no permission), -1 if unknown.
+    private int batteryPercent() {
+        Intent b = registerReceiver(null, new android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (b == null) {
+            return -1;
+        }
+        int level = b.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1);
+        int scale = b.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1);
+        return level < 0 || scale <= 0 ? -1 : level * 100 / scale;
+    }
+
+    private void showBattery() {
+        final int pct = batteryPercent();
+        ui.post(new Runnable() {
+            @Override
+            public void run() {
+                volumeBattery.setText("Battery: " + (pct < 0 ? "unknown" : pct + " %")
+                        + (Volume.batteryRefusal(pct) == null ? "" : " (too low to create a volume)"));
+            }
+        });
+    }
+
+    private void confirmVolumeCreate() {
+        final String mib = Volume.sizeMib(volumeSize.getText().toString());
+        if (mib == null) {
+            say("volume: the size must be a whole number of GiB, " + Volume.MIN_GIB + " to " + Volume.MAX_GIB);
+            return;
+        }
+        String refused = Volume.batteryRefusal(batteryPercent());
+        showBattery();
+        if (refused != null) {
+            say("STOP volume: " + refused);
+            return;
+        }
+        AlertDialog d = new AlertDialog.Builder(this)
+                .setTitle("Create a " + (Integer.parseInt(mib) / 1024) + " GiB volume?")
+                .setMessage("This writes " + (Integer.parseInt(mib) / 1024) + " GiB to the headset's storage and takes "
+                        + "several minutes. Keep the headset on and charged; the app stays open until it is done.")
+                .setPositiveButton("Create", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface dialog, int which) {
+                        background(new Runnable() {
+                            @Override
+                            public void run() {
+                                // Checked again right before the write starts.
+                                String why = Volume.batteryRefusal(batteryPercent());
+                                if (why != null) {
+                                    say("STOP volume: " + why);
+                                    return;
+                                }
+                                volumeJob("create " + mib);
+                            }
+                        });
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .create();
+        d.show();
+        d.getButton(AlertDialog.BUTTON_POSITIVE).setFilterTouchesWhenObscured(true);
+    }
+
+    private void confirmVolumeDelete() {
+        AlertDialog d = new AlertDialog.Builder(this)
+                .setTitle("Delete the read-write volume?")
+                .setMessage("Everything Linux kept on it is lost.")
+                .setPositiveButton("Delete", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface dialog, int which) {
+                        background(new Runnable() {
+                            @Override
+                            public void run() {
+                                volumeJob("delete");
+                            }
+                        });
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .create();
+        d.show();
+        d.getButton(AlertDialog.BUTTON_POSITIVE).setFilterTouchesWhenObscured(true);
+    }
+
+    // One volume tool run (off the UI thread); its summary becomes the screen's volume line.
+    private void volumeJob(String args) {
+        final String verb = args.split(" ")[0];
+        Volume.Result r = launcher().volume(args);
+        final String state = verb + ": " + r.summary();
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(Volume.PREF_STATE, state).apply();
+        showBattery();
+        ui.post(new Runnable() {
+            @Override
+            public void run() {
+                volumeState.setText("Volume: " + state);
+            }
+        });
     }
 
     private View networkTab() {
@@ -644,12 +791,13 @@ public class MainActivity extends Activity {
         final boolean mic = prefs.getBoolean(OPT_MIC, true);
         final boolean haptics = prefs.getBoolean(OPT_HAPTICS, true);
         final boolean proximity = prefs.getBoolean(OPT_PROXIMITY, true);
+        final boolean volume = prefs.getBoolean(Volume.OPT_FOR_LINUX, false);
         launchButton.setEnabled(false);
         background(new Runnable() {
             @Override
             public void run() {
                 launcher().launch(userDir(), lobby, wifiOff, usbShell, files, lobbyCtrl, lobby6dof, audio, mic,
-                        haptics, proximity);
+                        haptics, proximity, volume);
                 ui.post(new Runnable() {
                     @Override
                     public void run() {

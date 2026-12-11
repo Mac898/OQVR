@@ -26,6 +26,25 @@ cp /etc/apk/repositories "$ROOT/etc/apk/"
 PKGS=$(grep -v '^#' /recipe/packages.txt | tr '\n' ' ')
 apk --root "$ROOT" --initdb --no-cache --arch aarch64 add $PKGS
 
+# The read-write volume's ext4 (rwvol/oqvr-rwvol.c): e2fsprogs' mke2fs and e2fsck are copied to
+# /usr/libexec/oqvr-rwvol (root only, not on PATH), where only oqvr-rwvol runs them, always on the volume's own
+# device. Every program the package installed is then deleted (STRIP below also catches the mkfs.* and fsck.* links).
+LX=$ROOT/usr/libexec/oqvr-rwvol
+mkdir -p "$LX"
+chmod 0700 "$LX"
+E2=$(apk --root "$ROOT" info -qL e2fsprogs)
+for t in mke2fs e2fsck; do
+	src=$(echo "$E2" | grep -E "^(usr/)?s?bin/$t\$" | head -n 1)
+	[ -n "$src" ] || { echo "e2fsprogs has no $t"; exit 1; }
+	cp "$ROOT/$src" "$LX/$t"
+	chmod 0700 "$LX/$t"
+done
+for f in $(echo "$E2" | grep -E '^(usr/)?s?bin/'); do
+	rm -f "$ROOT/$f"
+done
+chroot "$ROOT" /usr/libexec/oqvr-rwvol/mke2fs -V 2>&1 | head -n 1
+chroot "$ROOT" /usr/libexec/oqvr-rwvol/e2fsck -V 2>&1 | head -n 1
+
 # Tools that can write hardware state are not shipped at all (busybox applet
 # links included). This keeps the stage-2 rootfs from carrying them; it is not a
 # complete guard on its own: tools/dev's denylist screens every command sent to the
@@ -64,6 +83,14 @@ done
 mkdir -p "$ROOT/usr/local/bin"
 sh /recipe/vkcompute/build.sh /recipe/vkcompute "$ROOT/usr/local/bin/vk-compute-smoke" --test
 
+# oqvr-rwvol (rwvol/): static, so the init can also run it from outside this root on the way back to Android.
+mkdir -p "$ROOT/usr/local/sbin"
+apk add --no-cache build-base linux-headers >/dev/null
+cc -std=gnu11 -Os -Wall -Wextra -Werror -Wno-unused-parameter -static -s -Wl,--build-id=none \
+	-o "$ROOT/usr/local/sbin/oqvr-rwvol" /recipe/rwvol/oqvr-rwvol.c
+chmod 0700 "$ROOT/usr/local/sbin/oqvr-rwvol"
+"$ROOT/usr/local/sbin/oqvr-rwvol" --selftest
+
 # udhcpc script for the Wi-Fi interface: the leased address only, no routes or DNS (rootfs/udhcpc).
 install -D -m 0755 /recipe/udhcpc/wlan-lease.script "$ROOT/usr/local/share/udhcpc/wlan-lease.script"
 
@@ -78,6 +105,10 @@ rm -rf "$ROOT/var/cache/apk"/* "$ROOT/tmp"/* 2>/dev/null || true
 	echo "# $NAME  built $(date -u +%Y-%m-%dT%H:%M:%SZ) from $MIRROR/$BRANCH"
 	echo "# removed (storage-writing tools):$removed"
 	echo "# /usr/local/bin/vk-compute-smoke sha256 $(sha256sum "$ROOT/usr/local/bin/vk-compute-smoke" | cut -d' ' -f1)"
+	echo "# /usr/local/sbin/oqvr-rwvol sha256 $(sha256sum "$ROOT/usr/local/sbin/oqvr-rwvol" | cut -d' ' -f1)"
+	for t in mke2fs e2fsck; do
+		echo "# /usr/libexec/oqvr-rwvol/$t sha256 $(sha256sum "$ROOT/usr/libexec/oqvr-rwvol/$t" | cut -d' ' -f1)"
+	done
 	echo "# /usr/local/share/udhcpc/wlan-lease.script sha256 $(sha256sum "$ROOT/usr/local/share/udhcpc/wlan-lease.script" | cut -d' ' -f1)"
 	apk --root "$ROOT" info -v 2>/dev/null | sort
 } > "$OUT/$NAME.manifest.txt"

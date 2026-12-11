@@ -2,7 +2,8 @@
 
 The kernel boots into a small gzip cpio (at most 2 MiB, the loader's staging limit) whose init brings up the USB link
 and a shell, watches the battery and the heat, keeps logs, brings the peripherals up when no host drives the boot, and
-keeps the headset recoverable. Nothing is written to device storage. Everything larger lives in the read-only root
+keeps the headset recoverable. Nothing is written to device storage, except the app's volume file when the handoff
+made it read-write. Everything larger lives in the read-only root
 image or the stage-2 rootfs ([rootfs.md](rootfs.md)). The archive's files, the build and its options are in
 [initramfs/README.md](../initramfs/README.md).
 
@@ -34,7 +35,10 @@ image or the stage-2 rootfs ([rootfs.md](rootfs.md)). The archive's files, the b
    background, logs `stage usb FAIL ...` and carries on without the USB shell, with the display, the monitor and the
    power key as the way back. A UDC the host never configures within 120 s is logged once and left waiting, with no
    reset and no code, so a headset without a cable stays up and a host plugged in later still gets the shell.
-6. Handles return-to-Android requests by writing to `/proc/oqvr_boot_warm_reset` ([booting.md](booting.md)).
+6. Handles return-to-Android requests by writing to `/proc/oqvr_boot_warm_reset` ([booting.md](booting.md)). Before
+   that write, if the userdata handoff made the app's read-write volume this boot, it syncs and runs the image's
+   `oqvr-rwvol close`: the volume unmounted, the device's cache flushed and its mapper devices removed
+   ([rootfs](../rootfs/README.md)).
 7. In autonomous mode, if the archive carries a plan, starts `oqvr-bringup auto` in the background once the USB shell
    is up (or without it, when there is no UDC). It never waits for it.
 8. Starts the power key's soft sleep when the mode is autonomous and the command line has `oqvr_sleep_mode=on`.
@@ -146,7 +150,7 @@ The stages, in order:
 | Stage | What | Its only check, and why |
 |---|---|---|
 | display | the display modules from `/lib/oqvr-boot` | after the LCDB regulator loads, its probe snapshot (every kernel log line naming the LCDB device since boot, not a window of the newest lines) must show the module off and ready, with no refusal, supply fault or probe failure line, else the panel is not loaded: the panel's supplies are only switched from a known state |
-| ufs | the UFS host modules from `/lib/oqvr-boot` | every disk and partition reads `ro=1`, else the headset returns to Android: the storage must never be writable |
+| ufs | the UFS host modules from `/lib/oqvr-boot` | every disk and partition reads `ro=1`, else the headset returns to Android: the storage must never be writable. The one exception is the partition under the read-write volume's `qkx-volt` device, and only while the handoff consumer reports the volume live; the whole disk and every other partition must still read `ro=1`. A handoff that is still waiting is given the wait first |
 | root | the release image from the userdata handoff ([hardware/storage.md](hardware/storage.md)): the image entry the handoff manifest names, in the read-only `qkx-apk0` device, attached read-only at its offset and mounted read-only at `/stage2`. Then the user's defaults: `client` and `optics.json`, if missing from `/etc/oqvr/user`, are copied there from the image's `opt/oqvr/user-default/` (a Wi-Fi credential or an SSH key never has a default) | its sha256 equals the manifest's (and the plan's `pin root`, if any): the modules and firmware the kernel reads from the image are exactly the release's |
 | files | the headset's own firmware and calibration that the launcher app collected on Android, carried as the loader's extra file `qkx-user.cpio` (the handoff's `qkx-apk<N>`, read-only). It is copied into RAM once and checked: its sha256 against the handoff manifest, every member's name (`firmware/NAME`, `persist/PATH`, parts of `[A-Za-z0-9._-]`) and type (regular files, directories) before anything is unpacked. A firmware file is used only if the APK's firmware list (`assets/oqvr/firmware.txt`, read from `qkx-apk0` at the manifest's offset, its sha256 checked) lists it with that sha256. It goes to `/lib/firmware/NAME` in the RAM root, which the kernel searches after `firmware_class.path` (the image's own copy, if any, is found first; a file the initramfs already has is kept). The calibration goes to `/tmp/oqvr/persist` (0700). The stage line counts both and names what was left out. No extra file: SKIP | none that can stop anything: a refused archive places nothing; a group whose firmware is missing fails on its own |
 | rootpw | `/etc/oqvr/user/root_hash`, a SHA-512 crypt hash the app made, becomes root's entry in the RAM root's `/etc/shadow`, which the SSH server and the USB console's login read. No file: SKIP; anything but such a hash: FAIL. Either way root stays locked. Then the streaming client's pairing key: `wivrn_key` (an X448 private key in PEM that the app made once) is copied to `/tmp/oqvr/wv-cache/config/wivrn/private_key.pem` (RAM, mode 600, directories 700), where the WiVRn client reads its key, so a PC server paired once knows the headset on every boot. Any other shape is left out with one kernel log line, and the client makes its own key in RAM. The key is never logged | none |
