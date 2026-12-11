@@ -75,11 +75,12 @@ staging limit. The sha256 of every input is printed.
 | `--firmware-sha256 FILE=HEX` (repeatable; FILE is `a650_sqe.fw`, `a650_gmu.bin` or `a650_zap.elf`) | no pin; a pinned file must exist |
 | `--bringup-plan PLAN` | none: no plan, so the init never starts the bring-up |
 | `--boot-modules DIR\|TARBALL` | with a plan: the `.ko` files of its `display` and `ufs` groups, from a directory or the modules tarball; each must match its pin |
-| `--root-sha HEX` | with a plan: adds `pin root HEX`, so the bring-up mounts only the root image with that sha256 |
+| `--root-sha HEX` | with a plan: adds `pin root HEX`, so the bring-up mounts only the root image with that sha256 (optional: the image is always checked against the launching app's manifest) |
 | `--init PATH` | `initramfs/init.sh` |
 | `--output PATH` | `initramfs/out/initramfs.cpio.gz` |
 
-The release initramfs is built with `--bringup-plan bringup.plan --boot-modules modules.tar.gz --root-sha HEX`. For
+The release initramfs is built with `--bringup-plan bringup.plan --boot-modules modules.tar.gz`, without a root pin, so a
+new root image does not need a new initramfs. For
 your own kernel, `plan_repin.py bringup.plan modules.tar.gz OUT [--pin NAME=VALUE ...]` writes a plan with your
 release string and module sha256s ([docs/building.md](../docs/building.md)).
 

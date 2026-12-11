@@ -80,8 +80,11 @@ The release's initramfs starts Linux without a PC attached:
 
 ```sh
 initramfs/build.py --sleepd oqvr-sleepd --bringup-plan initramfs/bringup.plan \
-    --boot-modules modules.tar.gz --root-sha <sha256 of rootfs.sqfs> --output initramfs.cpio.gz
+    --boot-modules modules.tar.gz --output initramfs.cpio.gz
 ```
+
+The init mounts the root image only if it matches the sha256 in the launching app's manifest, so a new root image
+needs no new initramfs. `--root-sha` still binds an initramfs to one image if you want that.
 
 `bringup.plan` lists the release kernel's modules with their sha256. For a kernel of your own,
 `initramfs/plan_repin.py bringup.plan modules.tar.gz my.plan` takes the new hashes and release from your tarball.
