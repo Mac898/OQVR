@@ -4,7 +4,8 @@ Mainline Linux on the Meta Quest 2 (Snapdragon XR2 / SM8250, board "hollywood").
 
 A Linux 6.18 kernel with a Quest 2 device tree and a patch series for the drivers it needs. The kexec loader
 ([loader/](loader/README.md), from [quest-kexec](https://github.com/Mac898/quest-kexec)) starts it from the running
-Android system, and it runs from a root filesystem in RAM. Nothing is written to the headset's storage.
+Android system, and it runs from a root filesystem in RAM. Nothing is written to the headset's storage, except into
+one optional volume file that the app owns ([storage](docs/hardware/storage.md#the-read-write-volume)).
 
 ## Hardware
 
@@ -46,8 +47,11 @@ Release notes: [docs/release/beta0.5.md](docs/release/beta0.5.md). To boot a ker
 | Video decode (Venus) | Works with limits: HEVC is clean at 120 fps; H.264 shows picture artefacts |
 | Battery gauge | Works, read-only |
 | Charging | Works with limits: capped at 0.5 A, keepalive only |
-| Internal storage (UFS) | Read-only, with the userdata handoff |
+| Internal storage (UFS) | Read-only, with the userdata handoff. An optional volume file that the app owns is writable through a block allowlist: untested on a headset |
 | OpenXR (Monado) | Works with limits: 6DoF head tracking from the tracking cameras and IMU (add-on: [userspace/slam](userspace/slam/README.md)), recentre, floor height, boundary. Its own client and the WiVRn lobby run at 120 Hz. A client that needs more than about 3 ms of GPU time per frame makes the compositor miss frames |
+| Monado service mode (several OpenXR applications, overlays) | Experimental: untested on a headset |
+| Meta button and system menu | Experimental: the runtime owns the right Meta button, and a short press pauses the application through a focus change. No menu is drawn yet. Untested on a headset |
+| SteamVR driver (an IPC client of the Monado service) | Not working yet: being tested on a PC |
 | Streaming from a PC (WiVRn, HEVC hardware decode, 120 fps) | Works with limits: IPv4 only. A 25-minute worn session with head tracking peaked at 73.6 C |
 | Controllers: buttons, sticks, triggers, orientation | Works: about 425,000 reports per controller in a worn session, none bad. Grip and trigger used in an app |
 | Controllers: 6DoF position from their LEDs | Experimental: can still lose tracking in very fast play, and is weak with a controller close to the headset |
@@ -55,7 +59,7 @@ Release notes: [docs/release/beta0.5.md](docs/release/beta0.5.md). To boot a ker
 | Soft sleep on the power key | Works |
 | Android app that launches Linux (adb install, root through Magisk) | Works with limits: for developers ([release notes](docs/release/beta0.5.md)) |
 | Linux-to-Linux kexec, warm return to Android | Works |
-| Bluetooth | Not enabled |
+| Bluetooth | Not enabled: the device tree describes the core and the driver has a query-only mode that downloads nothing |
 | IPv6 | Not enabled |
 
 Per-part detail is in the [hardware reference](docs/hardware/README.md).
@@ -82,6 +86,7 @@ Help is welcome, in particular ports to other headsets (see [Hardware](#hardware
 | [kernel/](kernel/README.md) | Patch series against Linux v6.18.55 (device tree, drivers, config fragments), debug patches, `build.sh`, the release's module list |
 | [loader/](loader/README.md) | The kexec loader the app boots Linux with (from quest-kexec), one build per Android kernel group |
 | [initramfs/](initramfs/README.md) | Rootless (podman) build of the initramfs the kernel boots into |
+| [meta-oqvr/](meta-oqvr/README.md) | Yocto layer: the first step builds the toolchain and a minimal root image |
 | [rootfs/](rootfs/README.md) | Rootless (podman) build of the optional stage-2 Alpine rootfs, and the root image the app carries |
 | [apk/](apk/README.md) | The Android app (options, launch through Magisk root, status, version check, reports) and its container build |
 | [userspace/](userspace/README.md) | Turnip, Monado with its Quest 2 patches, the SLAM add-on, the WiVRn client, camera, controller link and GPU tools, SSH over Wi-Fi |

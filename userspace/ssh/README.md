@@ -22,7 +22,9 @@ Alpine mirror. `SOURCES` pins the dropbear, libmnl, libnftnl and nftables tarbal
   streaming client's server discovery) and DHCP replies get in. Everything else is dropped, including the telnet
   shell's port and ICMP echo. Nothing is forwarded to or from `wlan0`. `usb0` and `lo` are not touched.
   `share/wlan0-in.list` is the table as nft lists it after loading (listed by the x86_64 nft in a rootless
-  container's own network namespace). `oqvr-ssh filter` compares the live table against it.
+  container's own network namespace; `bundle.py --nft` runs a build-host nft of the same source in a private user
+  and network namespace instead, as the Yocto recipe `meta-oqvr/recipes-oqvr/oqvr-ssh` does). `oqvr-ssh filter`
+  compares the live table against it.
 - `HOST_NET` is the subnet allowed to connect; `oqvr-ssh up` routes it via the Wi-Fi gateway unless it is on the
   `wlan0` subnet. It must not overlap the USB link (10.42.0.0/24).
 - `HOST_NET=lease` builds no subnet in: the rule accepts new SSH from the addresses in a set `lan`, empty when loaded.

@@ -150,3 +150,9 @@ cmake --build build
 
 The build dependencies (encoders, PipeWire, Avahi, Vulkan and so on) are in WiVRn's own documentation for this
 commit.
+
+## The Yocto layer
+
+[meta-oqvr/](../meta-oqvr/README.md) builds with kas in a pinned container. It builds the cross toolchain and a minimal
+glibc root image (BusyBox base and `oqvr-ctrllink`) and writes a manifest of their sha256. The kernel, initramfs,
+loader and bundles are not in it: they still build with the steps above.

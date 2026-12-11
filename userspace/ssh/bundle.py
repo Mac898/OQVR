@@ -19,7 +19,9 @@ HOST_NET=lease: no subnet is built in; the rule set accepts new SSH from the add
 subnets given into it, so a bundle works on any network. Everything else in the filter is the same, and oqvr-ssh checks
 that the live rules equal the built listing whatever the set holds.
 
-Run by build.sh bundle. Prints the sha256 of the tarball and of SHA256SUMS.
+Run by build.sh bundle. Prints the sha256 of the tarball and of SHA256SUMS. With --nft (a build-host nft of the same
+source, e.g. inside a Yocto task) the listing runs that nft in a private user and network namespace instead of the
+podman container, and --bin may point straight at the aarch64 binaries (BUILD-INFO.txt beside them).
 """
 import argparse
 import hashlib
@@ -67,17 +69,33 @@ def render_rules(host_net, recipe=HERE):
     return text.replace("@HOST_NET@", "@lan").replace(head, head + LEASE_SET)
 
 
-def live_listing(rules, nft_x86, work, image, lease_element=None):
+def _private_netns():
+    """In the child before exec: a new user namespace (this user as root in it) with its own network namespace, so
+    nft can load and list a table without privileges on the host and without touching the host's rules."""
+    uid, gid = os.getuid(), os.getgid()
+    os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNET)
+    for name, text in (("setgroups", "deny"), ("uid_map", f"0 {uid} 1"), ("gid_map", f"0 {gid} 1")):
+        with open(f"/proc/self/{name}", "w") as f:
+            f.write(text)
+
+
+def live_listing(rules, nft_x86, work, image, lease_element=None, local=False):
     """Load the rules twice with the x86 nft in a fresh rootless container (its own netns), list the table stateless;
-    with lease_element, first add it to the set `lan` (oqvr-ssh up's element line)."""
+    with lease_element, first add it to the set `lan` (oqvr-ssh up's element line). local: run nft_x86 directly in a
+    private user and network namespace instead of the container."""
     os.makedirs(work, exist_ok=True)
     with open(os.path.join(work, "wlan0-in.nft"), "w") as f:
         f.write(rules)
-    add = f"/n/nft add element {TABLE} lan '{{ {lease_element} }}'; " if lease_element else ""
-    script = ("set -e; /n/nft -f /w/wlan0-in.nft; /n/nft -f /w/wlan0-in.nft; " + add + "/n/nft -s list table " + TABLE)
-    p = subprocess.run(["podman", "run", "--rm", "--arch", "amd64", "--network", "none", "--cap-add", "NET_ADMIN",
-                        "-v", f"{os.path.dirname(nft_x86)}:/n:ro", "-v", f"{work}:/w:ro", image, "sh", "-c", script],
-                       capture_output=True, text=True, timeout=300)
+    n, w = (nft_x86, work) if local else ("/n/nft", "/w")
+    add = f"{n} add element {TABLE} lan '{{ {lease_element} }}'; " if lease_element else ""
+    script = f"set -e; {n} -f {w}/wlan0-in.nft; {n} -f {w}/wlan0-in.nft; " + add + f"{n} -s list table " + TABLE
+    if local:
+        p = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=300,
+                           preexec_fn=_private_netns)
+    else:
+        p = subprocess.run(["podman", "run", "--rm", "--arch", "amd64", "--network", "none", "--cap-add", "NET_ADMIN",
+                            "-v", f"{os.path.dirname(nft_x86)}:/n:ro", "-v", f"{work}:/w:ro", image, "sh", "-c",
+                            script], capture_output=True, text=True, timeout=300)
     if p.returncode:
         raise SystemExit(f"nft load/list failed (rc {p.returncode}): {p.stderr.strip()[:400]}")
     return p.stdout
@@ -154,21 +172,29 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True, help="the aarch64 binaries (in-container.sh output)")
     ap.add_argument("--host-net", required=True)
-    ap.add_argument("--image", required=True, help="the amd64 image that lists the rules")
+    ap.add_argument("--image", help="the amd64 image that lists the rules (without --nft)")
+    ap.add_argument("--nft", help="a build-host nft of the same source, run in a private namespace (no container)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
+    if not a.nft and not a.image:
+        ap.error("--image or --nft")
     host_net = check_host_net(a.host_net)
     rules = render_rules(host_net)
-    nft_x86 = os.path.join(os.path.dirname(os.path.abspath(a.bin)), "x86_64", "nft")
-    listing = live_listing(rules, nft_x86, os.path.join(a.out, "listing-work"), a.image)
+    local = bool(a.nft)
+    if local:
+        nft_x86 = os.path.abspath(a.nft)
+    else:
+        nft_x86 = os.path.join(os.path.dirname(os.path.abspath(a.bin)), "x86_64", "nft")
+    listing = live_listing(rules, nft_x86, os.path.join(a.out, "listing-work"), a.image, local=local)
     lease_listing = None
     if host_net == LEASE:
         lease_listing = live_listing(rules, nft_x86, os.path.join(a.out, "listing-work-lease"), a.image,
-                                     LEASE_PLACEHOLDER)
+                                     LEASE_PLACEHOLDER, local=local)
         # oqvr-ssh checks the live table as the built listing once the set's elements are taken out: that must hold for
         # one element and for several (nft may wrap a long element list over lines).
         many = ", ".join(f"10.{i}.0.0/16" for i in range(1, 21)) + ", 192.168.7.7"
-        many_listing = live_listing(rules, nft_x86, os.path.join(a.out, "listing-work-many"), a.image, many)
+        many_listing = live_listing(rules, nft_x86, os.path.join(a.out, "listing-work-many"), a.image, many,
+                                    local=local)
         for lst, what in ((lease_listing, "one element"), (many_listing, "21 elements")):
             if strip_elements(lst) != listing:
                 raise SystemExit(f"the listing with {what}, its elements taken out, is not the empty listing")
