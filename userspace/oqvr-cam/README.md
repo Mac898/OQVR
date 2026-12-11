@@ -16,8 +16,8 @@ reply parsing are in `oqvr_cam_proto.h`. The MCU commands are described in
    interface links and `/sys/dev/char/M:m/uevent`.
 2. Links: clears any other enabled link into csidP pad 0 / rdi0 pad 0, enables csiphyP:1 -> csidP:0 and
    csidP:1 -> rdi0:0.
-3. Formats: asks the sensor for Y10 640x481 (`--fmt`, `--size`; the MCU sends RAW10, and a Y8 path gets no frames), then sets what the sensor reports on csiphy,
-   csid (sink and source) and rdi0, and checks each source pad. The camss link validation needs the whole chain to
+3. Formats: asks the sensor for Y10 640x481 (`--fmt`, `--size`; the MCU sends RAW10, and a Y8 path gets no
+   frames), then sets what the sensor reports on csiphy, csid (sink and source) and rdi0, and checks each source pad. The camss link validation needs the whole chain to
    match the sensor. The video node gets GREY (Y8) or Y10P (Y10), 1 plane; 4 MMAP buffers are queued.
 4. Opens `/dev/syncboss_control0` (replies), then `/dev/syncboss0` (the MCU comes out of reset).
 5. `VIDIOC_STREAMON` on every video node (camss powers the sensors).
@@ -75,8 +75,8 @@ the two halves separately; neither captures or writes files:
   links left enabled. No syncboss, no STREAMON.
 - `oqvr-cam --mcu start --cams LIST [--fps HZ] [--no-a2] [--a3 before|after] [--a4 MODE] [--settle-ms MS]`, run after
   that program's STREAMON: the settle wait, then `0x2e` init -> (`0xa3` rate) -> `0xa2` trigger -> (`0xa4`) -> `0x2c`
-  start (-> `0xa3` with `after`), the same packets as a capture. Exit 0 when `0x2e` and `0x2c` answer status 0; on a failure after a command reached the driver it sends
-  `0x2d`. The cameras stay started after a successful start (the other program keeps `/dev/syncboss0` open; the
+  start (-> `0xa3` with `after`), the same packets as a capture. Exit 0 when `0x2e` and `0x2c` answer status 0.
+  On a failure after a command reached the driver it sends `0x2d`. The cameras stay started after a successful start (the other program keeps `/dev/syncboss0` open; the
   driver stops them at its last close anyway).
 - `oqvr-cam --mcu stop --cams LIST`, run before that program's STREAMOFF: `0x2d` stop only.
 
@@ -87,7 +87,7 @@ the two modes with each other.
 
 ```
 oqvr-cam 8 cams=0xf frames=30 timeout=10 fps=30 a2=1 a4=off fmt=Y10 640x481 out=/tmp/oqvr/cam dry-run=0 settle-ms=20 fc=8000us/64
-oqvr-cam route cam=0 sensor='ov7251 20-0070' /dev/v4l-subdev27 phy=2 ... video=/dev/video6
+oqvr-cam route cam=0 sensor='ov7251 ..-0078' /dev/v4l-subdev.. phy=0 ... video=/dev/video6
 oqvr-cam cam=0 setup fmt=Y10 640x481 pixfmt=Y10P bpl=800 size=384800 bufs=4
 oqvr-cam sb open ok
 oqvr-cam streamon ok cams=0xf

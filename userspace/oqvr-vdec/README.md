@@ -11,7 +11,7 @@ and, with `--md5`, an MD5 of the visible NV12 output.
 | Option | Effect |
 |---|---|
 | `-d DEV` | Decoder node. Default: the first M2M decoder that takes the codec |
-| `-c h264\|hevc` | Codec. Default: from the file name (`.265` or `.hevc` is HEVC, anything else H.264) |
+| `-c h264\|hevc` | Codec. Default: from the file name (`.265`, `.h265` or `.hevc` is HEVC, anything else H.264) |
 | `-W W -H H` | Coded size hint for the OUTPUT format (default 1920x1080) |
 | `--fps F` | Feed F access units per second, and report the latency from each unit's due time. Default: as fast as the decoder takes them |
 | `--rate R` | Tell the decoder the stream's frame rate (`VIDIOC_S_PARM`, 1..240). Default: not set |

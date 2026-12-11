@@ -17,26 +17,6 @@ Read [safety.md](safety.md) first. What works is in the support table of the [to
 | [led-diag-code.md](led-diag-code.md) | The front LED stages and the init's blink code for boots with no USB device controller (decoder: `tools/led_code.py`) |
 | [hardware/](hardware/README.md) | Hardware reference, one page per topic |
 
-Hardware pages:
-
-| Page | Topic |
-|---|---|
-| [hardware/power-thermal.md](hardware/power-thermal.md) | PMICs, regulators, thermal sensors, the charger reader, CPU clusters, watchdog, reset |
-| [hardware/fan.md](hardware/fan.md) | The four fan levels and the temperature they follow |
-| [hardware/cpufreq-thermal.md](hardware/cpufreq-thermal.md) | CPU frequency control, throttling and idle in the project kernel |
-| [hardware/battery-gauge.md](hardware/battery-gauge.md) | Read-only TI bq27z561 gauge |
-| [hardware/smmu.md](hardware/smmu.md) | The apps SMMU inherit mode and the streams the kernel takes over |
-| [hardware/storage.md](hardware/storage.md) | Read-only UFS and the userdata handoff |
-| [hardware/display.md](hardware/display.md) | Panel, DSI, display controller, screen off |
-| [hardware/gpu.md](hardware/gpu.md) | Adreno 650: hardware, firmware, zap shader, preemption |
-| [hardware/video-decode.md](hardware/video-decode.md) | Venus video decoder |
-| [hardware/audio.md](hardware/audio.md) | Speaker, headphones, microphones |
-| [hardware/sensors-connectivity.md](hardware/sensors-connectivity.md) | USB, I2C, input |
-| [hardware/syncboss.md](hardware/syncboss.md) | Sensor-hub MCU: link, framing, commands |
-| [hardware/cameras.md](hardware/cameras.md) | The four tracking cameras |
-| [hardware/imu-axes.md](hardware/imu-axes.md) | IMU axis frame |
-| [hardware/wifi.md](hardware/wifi.md) | QCA6390 Wi-Fi/Bluetooth |
-
 ## Conventions
 
 - Hardware facts are labelled *confirmed* (seen on the device or in the device tree it booted with), *observed*

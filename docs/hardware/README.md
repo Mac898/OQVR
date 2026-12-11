@@ -1,16 +1,8 @@
 # Hardware reference
 
 Facts about the Meta Quest 2 ("Hollywood", Snapdragon XR2 / SM8250, 6 GiB) that matter for running mainline
-Linux on it, and what the project kernel does with them. Sources:
-
-- the public downstream kernel (<https://github.com/facebookincubator/oculus-linux-kernel>), cited as
-  `oculus-linux-kernel: <path>`;
-- the project device tree, `arch/arm64/boot/dts/qcom/sm8250-oculus-hollywood.dts`, shipped as a kernel patch;
-- measurements on the device with this project's stack.
-
-Facts are labelled *confirmed* (seen on the device or in the device tree it booted with), *observed* (measured
-with this project's stack), *strong* (read from source) or *inferred* (reasoning), as in
-[../README.md](../README.md#conventions).
+Linux on it, and what the project kernel does with them. Sources, citation form and confidence labels: the
+[documentation conventions](../README.md#conventions).
 
 | Page | Contents |
 |---|---|
