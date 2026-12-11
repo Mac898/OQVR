@@ -1,0 +1,859 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 9 Dec 2026 17:25:29 +1100
+Subject: [PATCH 106/106] misc: quest2-handoff: Map the app's read-write volume
+ after a canary check
+
+The previous kernel's loader may now pass one more file, marked
+read-write: a fixed-size file the app created pinned (f2fs never moves
+its blocks), made of 2 MiB groups whose first and last 4 KiB block each
+hold a canary (magic, version, first/last, group, group count, the
+volume's nonce, CRC-32C). Its record is the last one and is followed by
+a 32-byte trailer with the nonce and the group count; a consumer that
+does not know the flag sees an ordinary read-only file.
+
+For that file the consumer checks that every extent is whole groups and
+that its blocks overlap no other mapped file nor themselves. It then
+creates the usual linear and crypt devices read-only (qkx-volt-ro,
+qkx-volc-ro) and reads every canary through them. A wrong key, IV or
+extent decrypts a canary to random bytes, so any mismatch leaves the
+volume read-only and unused. Only when all match does it build the
+read-write linear table text and compare it with the checked one, pass
+the volume's data blocks (without the canary blocks) to the UFS host
+driver's write allowlist, and create qkx-volt, qkx-volc and qkx-vol
+read-write, each table only if its text (the crypt table's with the
+underlying device masked) equals the checked read-only one; qkx-vol joins the
+groups without their canary blocks, so a filesystem on it can never
+overwrite one. No discard is passed down. Every other path seals the
+allowlist empty for the boot.
+
+The volume's state is a new "volume" line in the status file; a failure
+after the allowlist took effect says so. When the key region is not
+reserved the allowlist is sealed empty as well.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/quest2-handoff-dm.h  |  57 ++++-
+ drivers/misc/quest2-handoff-vol.h | 148 ++++++++++++
+ drivers/misc/quest2-handoff.c     | 390 ++++++++++++++++++++++++++++--
+ 3 files changed, 565 insertions(+), 30 deletions(-)
+ create mode 100644 drivers/misc/quest2-handoff-vol.h
+
+diff --git a/drivers/misc/quest2-handoff-dm.h b/drivers/misc/quest2-handoff-dm.h
+index 550549705..05362d986 100644
+--- a/drivers/misc/quest2-handoff-dm.h
++++ b/drivers/misc/quest2-handoff-dm.h
+@@ -57,9 +57,9 @@ static dev_t qh_find_dm(const char *name, bool *ro)
+ 	return devt;
+ }
+ 
+-/* Create read-only dm device @name with @n targets of @type */
++/* Create dm device @name with @n targets of @type, read-only if @ro */
+ static int qh_dm_create(const char *name, const char *type, u32 n,
+-			u64 *start, u64 *len, char **params)
++			u64 *start, u64 *len, char **params, bool ro)
+ {
+ 	struct dm_target_spec **specs;
+ 	struct dm_ioctl *dmi;
+@@ -79,7 +79,7 @@ static int qh_dm_create(const char *name, const char *type, u32 n,
+ 		strscpy(specs[i]->target_type, type, sizeof(specs[i]->target_type));
+ 	}
+ 	strscpy(dmi->name, name, sizeof(dmi->name));
+-	dmi->flags = DM_READONLY_FLAG;
++	dmi->flags = ro ? DM_READONLY_FLAG : 0;
+ 	dmi->target_count = n;
+ 	ret = dm_early_create(dmi, specs, params);
+ out:
+@@ -115,16 +115,43 @@ static char *qh_crypt_params(u32 key_index, u64 ino, dev_t ct)
+ }
+ 
+ /*
+- * Create read-only crypt device @name of @nsect sectors over @ct with the
+- * QH_KEY_LEN-byte @key. The key is a logon key in a private keyring
++ * The table text "0 @nsect crypt @params" with the device field of @params
++ * (the fourth) replaced by "-": the same for a read-only and a read-write
++ * crypt table over different linear devices. NULL if out of memory.
++ */
++static char *qh_crypt_text(u64 nsect, const char *params)
++{
++	const char *p = params, *dev, *end;
++	int i;
++
++	for (i = 0; i < 3 && p; i++) {
++		p = strchr(p, ' ');
++		if (p)
++			p++;
++	}
++	if (!p)
++		return NULL;
++	dev = p;
++	end = strchrnul(dev, ' ');
++	return kasprintf(GFP_KERNEL, "0 %llu crypt %.*s-%s", nsect,
++			 (int)(dev - params), params, end);
++}
++
++/*
++ * Create crypt device @name (read-only if @ro) of @nsect sectors over @ct with
++ * the QH_KEY_LEN-byte @key. The key is a logon key in a private keyring
+  * installed as the thread keyring of temporary kernel credentials, so
+  * dm-crypt's request_key() finds it and nothing else can; key and keyring
+  * are revoked before returning. On failure *@step names the failing step.
++ * If @text, the table text (qh_crypt_text()) is returned there (caller
++ * kfree). If @expect, the table is created only if its text equals @expect.
+  */
+ static int qh_make_crypt_dev(const char *name, const u8 *key, u32 key_index,
+-			     u64 ino, dev_t ct, u64 nsect, const char **step)
++			     u64 ino, dev_t ct, u64 nsect, bool ro,
++			     const char **step, char **text,
++			     const char *expect)
+ {
+-	char desc[16], *params;
++	char desc[16], *params, *t = NULL;
+ 	struct key *keyring, *k;
+ 	const struct cred *old;
+ 	struct cred *cred;
+@@ -163,15 +190,29 @@ static int qh_make_crypt_dev(const char *name, const u8 *key, u32 key_index,
+ 	/* dm splits and overwrites the parameters: log them before */
+ 	pr_info("quest2-handoff: %s table: 0 %llu crypt %s\n", name, nsect,
+ 		params);
++	if (text || expect) {
++		*step = "table text";
++		t = qh_crypt_text(nsect, params);
++		if (!t)
++			goto out_cred;
++		*step = "table compare";
++		ret = -EINVAL;
++		if (expect && strcmp(t, expect))
++			goto out_cred;
++	}
+ 	*step = "crypt table";
+ 	old = override_creds(cred);
+-	ret = qh_dm_create(name, "crypt", 1, &start, &nsect, &params);
++	ret = qh_dm_create(name, "crypt", 1, &start, &nsect, &params, ro);
+ 	revert_creds(old);
+ 
+ out_cred:
+ 	if (cred)
+ 		put_cred(cred);
+ 	kfree(params);
++	if (!ret && text)
++		*text = t;
++	else
++		kfree(t);
+ 	key_revoke(k);
+ 	key_put(k);
+ out_keyring:
+diff --git a/drivers/misc/quest2-handoff-vol.h b/drivers/misc/quest2-handoff-vol.h
+new file mode 100644
+index 000000000..5bf9e6f3a
+--- /dev/null
++++ b/drivers/misc/quest2-handoff-vol.h
+@@ -0,0 +1,148 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Read-write volume checks of the Oculus Quest 2 userdata file handoff
++ * consumer: pure functions over the handoff metadata and canary blocks, with
++ * no device access, so that a host test can compile them unchanged.
++ *
++ * The volume is a file the previous kernel's loader marked read-write. It is
++ * a whole number of 2 MiB groups (512 blocks of 4 KiB); every extent starts
++ * and ends on a group boundary, so every physical run of the file begins and
++ * ends with a canary block. The first and last block of every group hold a
++ * canary (plaintext once decrypted):
++ *
++ *   0  magic "OQVRVOL1"     8  le32 version (1)   12 le32 which (0 first, 1 last)
++ *   16 le64 group           24 le64 n_groups      32 nonce[16]
++ *   48 le32 CRC-32C over the whole 4096-byte block with this field zero
++ *   52..4095 zero
++ */
++#ifndef QUEST2_HANDOFF_VOL_H
++#define QUEST2_HANDOFF_VOL_H
++
++#define QH_VOL_GROUP_BLOCKS	512U
++#define QH_VOL_DATA_BLOCKS	(QH_VOL_GROUP_BLOCKS - 2)
++#define QH_VOL_MAGIC		"OQVRVOL1"
++#define QH_VOL_VERSION		1
++#define QH_VOL_CANARY_LEN	52
++#define QH_VOL_CRC_OFF		48
++#define QH_VOL_BLOCK		4096U
++#define QH_VOL_TRAILER_SIZE	32
++
++/* The volume trailer after the volume's extents. */
++struct qh_vol_trailer {
++	u8 nonce[16];
++	u32 group_blocks;
++	u32 n_groups;
++	u32 pin_failures;
++	u32 pin_threshold;
++};
++
++static inline void qh_vol_trailer_parse(const u8 *p, struct qh_vol_trailer *t)
++{
++	memcpy(t->nonce, p, 16);
++	t->group_blocks = get_unaligned_le32(p + 16);
++	t->n_groups = get_unaligned_le32(p + 20);
++	t->pin_failures = get_unaligned_le32(p + 24);
++	t->pin_threshold = get_unaligned_le32(p + 28);
++}
++
++static inline u32 qh_vol_crc(const u8 *blk)
++{
++	static const u8 zero[4];
++	u32 crc = ~0U;
++
++	crc = crc32c(crc, blk, QH_VOL_CRC_OFF);
++	crc = crc32c(crc, zero, 4);
++	crc = crc32c(crc, blk + QH_VOL_CRC_OFF + 4,
++		     QH_VOL_BLOCK - QH_VOL_CRC_OFF - 4);
++	return ~crc;
++}
++
++/* True if @blk is canary @which (0 first, 1 last) of group @group. */
++static inline bool qh_vol_canary_ok(const u8 *blk, u32 which, u64 group,
++				    u64 n_groups, const u8 *nonce)
++{
++	return !memcmp(blk, QH_VOL_MAGIC, 8) &&
++		get_unaligned_le32(blk + 8) == QH_VOL_VERSION &&
++		get_unaligned_le32(blk + 12) == which &&
++		get_unaligned_le64(blk + 16) == group &&
++		get_unaligned_le64(blk + 24) == n_groups &&
++		!memcmp(blk + 32, nonce, 16) &&
++		!memchr_inv(blk + QH_VOL_CANARY_LEN, 0,
++			    QH_VOL_BLOCK - QH_VOL_CANARY_LEN) &&
++		get_unaligned_le32(blk + QH_VOL_CRC_OFF) == qh_vol_crc(blk);
++}
++
++/*
++ * The volume record's geometry: @nblocks file blocks in @n_ext extents
++ * (12-byte lblk, pblk, len records, already checked to cover the file from
++ * block 0 without holes) and trailer @t. Every extent must be whole groups.
++ */
++static inline bool qh_vol_layout_ok(const u8 *ext, u32 n_ext, u32 nblocks,
++				    const struct qh_vol_trailer *t)
++{
++	u32 j;
++
++	if (t->group_blocks != QH_VOL_GROUP_BLOCKS || !t->n_groups ||
++	    (u64)t->n_groups * QH_VOL_GROUP_BLOCKS != nblocks ||
++	    n_ext > t->n_groups)
++		return false;
++	for (j = 0; j < n_ext; j++) {
++		const u8 *e = ext + j * 12;
++
++		if (get_unaligned_le32(e) % QH_VOL_GROUP_BLOCKS ||
++		    get_unaligned_le32(e + 8) % QH_VOL_GROUP_BLOCKS)
++			return false;
++	}
++	return true;
++}
++
++static inline int qh_u64_cmp(const void *a, const void *b)
++{
++	u64 x = *(const u64 *)a, y = *(const u64 *)b;
++
++	return x < y ? -1 : x > y;
++}
++
++/*
++ * True if no two of the @n ranges in @r overlap. Each entry is
++ * (pblk << 32 | len) in partition blocks; @r is sorted in place.
++ */
++static inline bool qh_ranges_disjoint(u64 *r, u32 n)
++{
++	u32 i;
++
++	sort(r, n, sizeof(*r), qh_u64_cmp, NULL);
++	for (i = 1; i < n; i++)
++		if ((r[i - 1] >> 32) + (u32)r[i - 1] > (r[i] >> 32))
++			return false;
++	return true;
++}
++
++/*
++ * The partition blocks the volume may write: for each group of each extent,
++ * its blocks without the first and last (the canaries). Fills @start/@len
++ * (partition blocks) and returns the count, one per group, or 0 if more than
++ * @max would be needed.
++ */
++static inline u32 qh_vol_write_ranges(const u8 *ext, u32 n_ext, u64 *start,
++				      u64 *len, u32 max)
++{
++	u32 j, g, n = 0;
++
++	for (j = 0; j < n_ext; j++) {
++		const u8 *e = ext + j * 12;
++		u32 pblk = get_unaligned_le32(e + 4);
++		u32 groups = get_unaligned_le32(e + 8) / QH_VOL_GROUP_BLOCKS;
++
++		for (g = 0; g < groups; g++) {
++			if (n == max)
++				return 0;
++			start[n] = (u64)pblk + (u64)g * QH_VOL_GROUP_BLOCKS + 1;
++			len[n] = QH_VOL_DATA_BLOCKS;
++			n++;
++		}
++	}
++	return n;
++}
++
++#endif /* QUEST2_HANDOFF_VOL_H */
+diff --git a/drivers/misc/quest2-handoff.c b/drivers/misc/quest2-handoff.c
+index 2c750e672..d5d89e2dc 100644
+--- a/drivers/misc/quest2-handoff.c
++++ b/drivers/misc/quest2-handoff.c
+@@ -29,8 +29,19 @@
+  * this driver's own credentials can search; the key is revoked right after
+  * the table is loaded, and every copy of it is zeroed whether the devices
+  * are created or not (including after a timeout). dm-crypt's table shows
+- * only the key description. Nothing here writes to any block device: both
+- * devices are created read-only and the partition must already be read-only.
++ * only the key description. The read-only files' devices are created
++ * read-only and the partition must already be read-only.
++ *
++ * The last file may be marked read-write: the app's volume, a pinned file
++ * made of 2 MiB groups whose first and last blocks hold canaries
++ * (quest2-handoff-vol.h). For it this driver creates qkx-volt-ro and
++ * qkx-volc-ro (read-only, as above) and reads every canary through them; any
++ * mismatch leaves the volume read-only and unused. Only when all match does
++ * it rebuild the same tables (compared as strings), hand the volume's data
++ * blocks to the UFS host driver's write allowlist, and create the read-write
++ * qkx-volt and qkx-volc, then qkx-vol: a linear device over qkx-volc that
++ * leaves every canary block out, for a filesystem (mounted without discard).
++ * Nothing else is ever opened for writing, and no discard is passed down.
+  *
+  * Root-readable sysfs: /sys/kernel/quest2_handoff/status and manifest.
+  */
+@@ -47,8 +58,13 @@
+ #include <linux/unaligned.h>
+ #include <linux/workqueue.h>
+ #include <asm/cacheflush.h>
++#include <ufs/ufshcd-write-allowlist.h>
++
++#include <linux/bio.h>
++#include <linux/sort.h>
+ 
+ #include "quest2-handoff-dm.h"
++#include "quest2-handoff-vol.h"
+ 
+ #define QH_KEYS_PA		0x933ff000ULL
+ #define QH_KEYS_SIZE		0x1000U
+@@ -76,6 +92,8 @@
+ #define QH_MH_NONCE		8
+ #define QH_MH_CRC		24
+ #define QH_MF_SIZE		88
++#define QH_MF_FLAGS		18
++#define QH_MF_F_RW		BIT(0)	/* the read-write volume, always last */
+ #define QH_EXT_SIZE		12
+ 
+ #define QH_POLL_MS		1000
+@@ -90,6 +108,9 @@ struct qh_file {
+ 	u32 nblocks;
+ 	char name[64];
+ 	bool ready;
++	bool rw;			/* the volume record */
++	bool vol_ok;			/* its geometry passed */
++	struct qh_vol_trailer vt;
+ };
+ 
+ static struct {
+@@ -107,11 +128,14 @@ static struct {
+ 	struct delayed_work work;
+ 	unsigned int polls;
+ 	struct kobject *kobj;
++	char vol_state[96];
+ } qh = {
+ 	.lock = __MUTEX_INITIALIZER(qh.lock),
+ 	.state = "no handoff",
++	.vol_state = "none",
+ };
+ 
++
+ static u32 qh_crc32c(const u8 *buf, size_t len, size_t crc_off)
+ {
+ 	static const u8 zero[4];
+@@ -213,8 +237,9 @@ static int qh_parse_keys(const u8 *kp, const u8 *nonce)
+ /* Check the metadata copy; fills qh.files etc. */
+ static int qh_parse_meta(const u8 *m, u32 size)
+ {
+-	u64 part_blocks;
+-	u32 off, i, j;
++	u64 part_blocks, *ranges;
++	u32 off, i, j, n_all = 0;
++	u16 flags;
+ 
+ 	qh.n_files = get_unaligned_le16(m + 6);
+ 	memcpy(qh.part_uuid, m + 40, sizeof(qh.part_uuid));
+@@ -240,6 +265,12 @@ static int qh_parse_meta(const u8 *m, u32 size)
+ 		f->i_size = get_unaligned_le64(m + off + 8);
+ 		f->key_index = get_unaligned_le16(m + off + 16);
+ 		f->n_ext = get_unaligned_le32(m + off + 20);
++		flags = get_unaligned_le16(m + off + QH_MF_FLAGS);
++		if (flags & ~QH_MF_F_RW)
++			return -EINVAL;
++		f->rw = flags & QH_MF_F_RW;
++		if (f->rw && i != qh.n_files - 1)
++			return -EINVAL;
+ 		memcpy(f->name, m + off + 24, sizeof(f->name));
+ 		f->name[sizeof(f->name) - 1] = 0;
+ 		off += QH_MF_SIZE;
+@@ -270,10 +301,36 @@ static int qh_parse_meta(const u8 *m, u32 size)
+ 		if (next != f->nblocks)
+ 			return -EINVAL;
+ 		off += f->n_ext * QH_EXT_SIZE;
++		n_all += f->n_ext;
++		if (f->rw) {
++			if (off + QH_VOL_TRAILER_SIZE > size)
++				return -EINVAL;
++			qh_vol_trailer_parse(m + off, &f->vt);
++			off += QH_VOL_TRAILER_SIZE;
++			f->vol_ok = qh_vol_layout_ok(f->ext, f->n_ext,
++						     f->nblocks, &f->vt);
++		}
+ 	}
+ 	if (qh.manifest_off < off || qh.manifest_off > size ||
+ 	    qh.manifest_len > size - qh.manifest_off)
+ 		return -EINVAL;
++
++	/* The volume's blocks must be no other file's, nor its own twice */
++	if (qh.files[qh.n_files - 1].vol_ok) {
++		ranges = kvmalloc_array(n_all, sizeof(*ranges), GFP_KERNEL);
++		if (!ranges)
++			return -ENOMEM;
++		for (n_all = 0, i = 0; i < qh.n_files; i++)
++			for (j = 0; j < qh.files[i].n_ext; j++) {
++				const u8 *e = qh.files[i].ext + j * QH_EXT_SIZE;
++
++				ranges[n_all++] = (u64)get_unaligned_le32(e + 4) << 32 |
++						  get_unaligned_le32(e + 8);
++			}
++		if (!qh_ranges_disjoint(ranges, n_all))
++			qh.files[qh.n_files - 1].vol_ok = false;
++		kvfree(ranges);
++	}
+ 	return 0;
+ }
+ 
+@@ -339,16 +396,45 @@ static dev_t qh_find_partition(bool *ro)
+ 	return devt;
+ }
+ 
+-static int qh_make_linear(struct qh_file *f, unsigned int idx, dev_t part,
+-			  dev_t *ct)
++/*
++ * The table text "start len type params\n"... of @n targets, for comparing a
++ * read-only table with the read-write one built later.
++ */
++static char *qh_table_text(u32 n, const u64 *start, const u64 *len,
++			   const char *type, char **params)
+ {
+-	char name[16], **params;
++	size_t sz = 1, pos = 0;
++	char *t;
++	u32 j;
++
++	for (j = 0; j < n; j++)
++		sz += 2 * 21 + strlen(type) + strlen(params[j]) + 4;
++	t = kvmalloc(sz, GFP_KERNEL);
++	if (!t)
++		return NULL;
++	t[0] = 0;
++	for (j = 0; j < n; j++)
++		pos += scnprintf(t + pos, sz - pos, "%llu %llu %s %s\n",
++				 start[j], len[j], type, params[j]);
++	return t;
++}
++
++/*
++ * dm-linear device @name (read-only if @ro) joining @f's blocks on @part. If
++ * @text, the table text is returned there (caller kvfree), taken before dm
++ * parses the parameters. If @expect, the device is created only if that
++ * text equals @expect. With @name NULL only the text is made.
++ */
++static int qh_make_linear_dev(struct qh_file *f, const char *name, dev_t part,
++			      bool ro, dev_t *ct, char **text,
++			      const char *expect)
++{
++	char **params, *t = NULL;
+ 	u64 *start, *len;
+-	bool ro;
++	bool is_ro;
+ 	u32 j;
+ 	int ret = -ENOMEM;
+ 
+-	snprintf(name, sizeof(name), "qkx-ct%u", idx);
+ 	start = kvcalloc(f->n_ext, sizeof(*start), GFP_KERNEL);
+ 	len = kvcalloc(f->n_ext, sizeof(*len), GFP_KERNEL);
+ 	params = kvcalloc(f->n_ext, sizeof(*params), GFP_KERNEL);
+@@ -364,23 +450,34 @@ static int qh_make_linear(struct qh_file *f, unsigned int idx, dev_t part,
+ 			goto out;
+ 	}
+ 	/* dm splits and overwrites the parameters: log them before */
++	if (text || expect || !name) {
++		t = qh_table_text(f->n_ext, start, len, "linear", params);
++		if (!t)
++			goto out;
++		ret = -EINVAL;
++		if (expect && strcmp(t, expect))
++			goto out;
++		ret = 0;
++		if (!name)
++			goto out;
++	}
+ 	pr_info("quest2-handoff: %s table: %u targets, first %llu %llu linear %s\n",
+ 		name, f->n_ext, start[0], len[0], params[0]);
+-	ret = qh_dm_create(name, "linear", f->n_ext, start, len, params);
++	ret = qh_dm_create(name, "linear", f->n_ext, start, len, params, ro);
+ 	if (ret) {
+-		pr_err("quest2-handoff: file %u: %s: linear table failed (%d)\n",
+-		       idx, name, ret);
++		pr_err("quest2-handoff: %s: linear table failed (%d)\n", name,
++		       ret);
+ 		goto out;
+ 	}
+-	*ct = qh_find_dm(name, &ro);
+-	if (!*ct || !ro) {
+-		pr_err("quest2-handoff: file %u: %s: created but %s\n", idx,
+-		       name, *ct ? "not read-only" : "not found");
++	*ct = qh_find_dm(name, &is_ro);
++	if (!*ct || is_ro != ro) {
++		pr_err("quest2-handoff: %s: created but %s\n", name,
++		       *ct ? "with the wrong mode" : "not found");
+ 		ret = -ENODEV;
+ 		goto out;
+ 	}
+-	pr_info("quest2-handoff: file %u: %s is %u:%u (read-only)\n", idx,
+-		name, MAJOR(*ct), MINOR(*ct));
++	pr_info("quest2-handoff: %s is %u:%u (%s)\n", name, MAJOR(*ct),
++		MINOR(*ct), ro ? "read-only" : "read-write");
+ out:
+ 	if (params)
+ 		for (j = 0; j < f->n_ext; j++)
+@@ -388,9 +485,22 @@ static int qh_make_linear(struct qh_file *f, unsigned int idx, dev_t part,
+ 	kvfree(params);
+ 	kvfree(len);
+ 	kvfree(start);
++	if (!ret && text)
++		*text = t;
++	else
++		kvfree(t);
+ 	return ret;
+ }
+ 
++static int qh_make_linear(struct qh_file *f, unsigned int idx, dev_t part,
++			  dev_t *ct)
++{
++	char name[16];
++
++	snprintf(name, sizeof(name), "qkx-ct%u", idx);
++	return qh_make_linear_dev(f, name, part, true, ct, NULL, NULL);
++}
++
+ /* The crypt device qkx-apk<idx> over qkx-ct<idx> (@ct) */
+ static int qh_make_crypt(struct qh_file *f, unsigned int idx, dev_t ct)
+ {
+@@ -403,7 +513,7 @@ static int qh_make_crypt(struct qh_file *f, unsigned int idx, dev_t ct)
+ 	snprintf(name, sizeof(name), "qkx-apk%u", idx);
+ 	ret = qh_make_crypt_dev(name, qh.keys[f->key_index], f->key_index,
+ 				f->ino, ct, (u64)f->nblocks * QH_SECT_PER_BLOCK,
+-				&step);
++				true, &step, NULL, NULL);
+ 	if (ret) {
+ 		pr_err("quest2-handoff: file %u: %s: %s failed (%d)\n", idx,
+ 		       name, step, ret);
+@@ -420,6 +530,230 @@ static int qh_make_crypt(struct qh_file *f, unsigned int idx, dev_t ct)
+ 	return 0;
+ }
+ 
++/* Read 4 KiB block @blk of @bdev into @page */
++static int qh_read_block(struct block_device *bdev, u64 blk, struct page *page)
++{
++	struct bio *bio;
++	int ret;
++
++	bio = bio_alloc(bdev, 1, REQ_OP_READ, GFP_KERNEL);
++	bio->bi_iter.bi_sector = blk * QH_SECT_PER_BLOCK;
++	__bio_add_page(bio, page, QH_VOL_BLOCK, 0);
++	ret = submit_bio_wait(bio);
++	bio_put(bio);
++	return ret;
++}
++
++/*
++ * Every canary of the volume @f, read through the read-only crypt device
++ * @dev. 0, or an error with *@bad the group that failed.
++ */
++static int qh_vol_check_canaries(struct qh_file *f, dev_t dev, u32 *bad)
++{
++	struct file *bf;
++	struct page *page;
++	u32 g, which;
++	int ret = 0;
++
++	bf = bdev_file_open_by_dev(dev, BLK_OPEN_READ, NULL, NULL);
++	if (IS_ERR(bf))
++		return PTR_ERR(bf);
++	page = alloc_page(GFP_KERNEL);
++	if (!page) {
++		fput(bf);
++		return -ENOMEM;
++	}
++	for (g = 0; g < f->vt.n_groups && !ret; g++) {
++		for (which = 0; which < 2 && !ret; which++) {
++			u64 blk = (u64)g * QH_VOL_GROUP_BLOCKS +
++				  (which ? QH_VOL_GROUP_BLOCKS - 1 : 0);
++
++			ret = qh_read_block(file_bdev(bf), blk, page);
++			if (!ret && !qh_vol_canary_ok(page_address(page), which,
++						      g, f->vt.n_groups,
++						      f->vt.nonce))
++				ret = -EBADMSG;
++			if (ret)
++				*bad = g;
++		}
++		cond_resched();
++	}
++	__free_page(page);
++	fput(bf);
++	return ret;
++}
++
++/*
++ * qkx-vol over the read-write crypt device @c: the groups joined without
++ * their first and last block.
++ */
++static int qh_vol_make_data(struct qh_file *f, dev_t c)
++{
++	u32 n = f->vt.n_groups, g;
++	char **params;
++	u64 *start, *len;
++	dev_t vol;
++	bool ro;
++	int ret = -ENOMEM;
++
++	start = kvcalloc(n, sizeof(*start), GFP_KERNEL);
++	len = kvcalloc(n, sizeof(*len), GFP_KERNEL);
++	params = kvcalloc(n, sizeof(*params), GFP_KERNEL);
++	if (!start || !len || !params)
++		goto out;
++	for (g = 0; g < n; g++) {
++		start[g] = (u64)g * QH_VOL_DATA_BLOCKS * QH_SECT_PER_BLOCK;
++		len[g] = (u64)QH_VOL_DATA_BLOCKS * QH_SECT_PER_BLOCK;
++		params[g] = qh_linear_params(c, g * QH_VOL_GROUP_BLOCKS + 1);
++		if (!params[g])
++			goto out;
++	}
++	ret = qh_dm_create("qkx-vol", "linear", n, start, len, params, false);
++	if (ret)
++		goto out;
++	vol = qh_find_dm("qkx-vol", &ro);
++	ret = vol && !ro ? 0 : -ENODEV;
++out:
++	if (params)
++		for (g = 0; g < n; g++)
++			kfree(params[g]);
++	kvfree(params);
++	kvfree(len);
++	kvfree(start);
++	return ret;
++}
++
++/*
++ * Hand the volume's data blocks (canaries left out) to the UFS host driver's
++ * write allowlist for @part. Its first call seals the list for the boot.
++ * *@published says whether the list took effect (also on a rescan error).
++ */
++static int qh_vol_allow(struct qh_file *f, dev_t part, bool *published)
++{
++	struct ufs_write_range *r = NULL;
++	u64 *start, *len;
++	struct file *pf;
++	u32 n, i;
++	int ret = -ENOMEM;
++
++	*published = false;
++	start = kvcalloc(f->vt.n_groups, sizeof(*start), GFP_KERNEL);
++	len = kvcalloc(f->vt.n_groups, sizeof(*len), GFP_KERNEL);
++	r = kvcalloc(f->vt.n_groups, sizeof(*r), GFP_KERNEL);
++	if (!start || !len || !r)
++		goto out;
++	ret = -EINVAL;
++	n = qh_vol_write_ranges(f->ext, f->n_ext, start, len, f->vt.n_groups);
++	if (n != f->vt.n_groups)
++		goto out;
++	for (i = 0; i < n; i++) {
++		r[i].start = start[i] * QH_SECT_PER_BLOCK;
++		r[i].nr_sects = len[i] * QH_SECT_PER_BLOCK;
++	}
++	pf = bdev_file_open_by_dev(part, BLK_OPEN_READ, NULL, NULL);
++	if (IS_ERR(pf)) {
++		ret = PTR_ERR(pf);
++		goto out;
++	}
++	ret = ufshcd_write_allowlist_set(file_bdev(pf), r, n, published);
++	fput(pf);
++out:
++	kvfree(r);
++	kvfree(len);
++	kvfree(start);
++	return ret;
++}
++
++#define qh_vol_set_state(fmt, ...) \
++	snprintf(qh.vol_state, sizeof(qh.vol_state), fmt, ##__VA_ARGS__)
++
++/*
++ * The volume @f on @part: read-only devices, every canary, the read-write
++ * linear table text compared with the checked one, the allowlist, then the
++ * read-write devices, each created only if its table text equals the checked
++ * read-only one, and qkx-vol. Any failure before the allowlist leaves nothing
++ * writable; after it, the state says the list is set.
++ */
++static void qh_vol_setup(struct qh_file *f, dev_t part)
++{
++	char *lin_ro = NULL, *lin_rw = NULL, *cr_ro = NULL;
++	u64 nsect = (u64)f->nblocks * QH_SECT_PER_BLOCK;
++	const char *step = "linear table";
++	bool ro, published;
++	dev_t ct, c;
++	u32 bad = 0;
++	int ret;
++
++	if (!f->vol_ok) {
++		qh_vol_set_state("refused: volume geometry or overlap");
++		goto out;
++	}
++	ret = qh_make_linear_dev(f, "qkx-volt-ro", part, true, &ct, &lin_ro,
++				 NULL);
++	if (!ret)
++		ret = qh_make_crypt_dev("qkx-volc-ro", qh.keys[f->key_index],
++					f->key_index, f->ino, ct, nsect, true,
++					&step, &cr_ro, NULL);
++	c = ret ? 0 : qh_find_dm("qkx-volc-ro", &ro);
++	if (ret || !c || !ro) {
++		qh_vol_set_state("refused: read-only devices: %s (%d)", step,
++				 ret);
++		goto out;
++	}
++	ret = qh_vol_check_canaries(f, c, &bad);
++	if (ret) {
++		qh_vol_set_state("refused: canary check failed at group %u (%d)",
++				 bad, ret);
++		goto out;
++	}
++	pr_info("quest2-handoff: volume: %u groups, every canary matches\n",
++		f->vt.n_groups);
++
++	/* The read-write linear table must be the checked one */
++	ret = qh_make_linear_dev(f, NULL, part, false, NULL, &lin_rw, lin_ro);
++	if (ret) {
++		qh_vol_set_state("refused: linear table differs (%d)", ret);
++		goto out;
++	}
++	ret = qh_vol_allow(f, part, &published);
++	if (ret && !published) {
++		qh_vol_set_state("read-only: no UFS write allowlist (%d)", ret);
++		goto out;
++	}
++	if (ret) {
++		qh_vol_set_state("refused: allowlist set, rescan failed (%d)",
++				 ret);
++		goto out;
++	}
++	ret = qh_make_linear_dev(f, "qkx-volt", part, false, &ct, NULL,
++				 lin_ro);
++	if (ret) {
++		qh_vol_set_state("refused: allowlist set, read-write linear device (%d)",
++				 ret);
++		goto out;
++	}
++	ret = qh_make_crypt_dev("qkx-volc", qh.keys[f->key_index],
++				f->key_index, f->ino, ct, nsect, false, &step,
++				NULL, cr_ro);
++	c = ret ? 0 : qh_find_dm("qkx-volc", &ro);
++	if (ret || !c || ro) {
++		qh_vol_set_state("refused: allowlist set, read-write crypt device: %s (%d)",
++				 step, ret);
++		goto out;
++	}
++	ret = qh_vol_make_data(f, c);
++	if (ret) {
++		qh_vol_set_state("refused: allowlist set, qkx-vol (%d)", ret);
++		goto out;
++	}
++	qh_vol_set_state("read-write qkx-vol, %u groups", f->vt.n_groups);
++out:
++	pr_info("quest2-handoff: volume: %s\n", qh.vol_state);
++	kfree(cr_ro);
++	kvfree(lin_rw);
++	kvfree(lin_ro);
++}
++
+ static void qh_work(struct work_struct *work)
+ {
+ 	dev_t part, ct;
+@@ -436,12 +770,14 @@ static void qh_work(struct work_struct *work)
+ 			goto out;
+ 		}
+ 		qh_wipe_keys();
++		ufshcd_write_allowlist_seal();
+ 		qh.state = "timeout: userdata partition not found; keys wiped";
+ 		pr_err("quest2-handoff: %s\n", qh.state);
+ 		goto out;
+ 	}
+ 	if (!ro) {
+ 		qh_wipe_keys();
++		ufshcd_write_allowlist_seal();
+ 		qh.state = "refused: userdata partition is writable; keys wiped";
+ 		pr_err("quest2-handoff: %s\n", qh.state);
+ 		goto out;
+@@ -450,6 +786,10 @@ static void qh_work(struct work_struct *work)
+ 	for (i = 0; i < qh.n_files; i++) {
+ 		struct qh_file *f = &qh.files[i];
+ 
++		if (f->rw) {
++			qh_vol_setup(f, part);
++			continue;
++		}
+ 		ret = qh_make_linear(f, i, part, &ct);
+ 		if (!ret)
+ 			ret = qh_make_crypt(f, i, ct);
+@@ -464,6 +804,8 @@ static void qh_work(struct work_struct *work)
+ 	}
+ 	qh_wipe_keys();
+ 	qh.state = "done; keys wiped";
++	/* A volume that was not allowed leaves the list empty for the boot */
++	ufshcd_write_allowlist_seal();
+ out:
+ 	mutex_unlock(&qh.lock);
+ }
+@@ -475,7 +817,7 @@ static ssize_t status_show(struct kobject *kobj, struct kobj_attribute *attr,
+ 	unsigned int i;
+ 
+ 	mutex_lock(&qh.lock);
+-	len = sysfs_emit(buf, "state %s\n", qh.state);
++	len = sysfs_emit(buf, "state %s\nvolume %s\n", qh.state, qh.vol_state);
+ 	if (qh.meta) {
+ 		len += sysfs_emit_at(buf, len, "partuuid %s\n", qh.part_uuid);
+ 		for (i = 0; i < qh.n_files; i++) {
+@@ -512,8 +854,11 @@ static int __init qh_init(void)
+ 	u8 nonce[16], *kp = NULL;
+ 	int ret;
+ 
+-	if (!qh_region_ok("qkx,key-handoff", QH_KEYS_PA, QH_KEYS_SIZE))
+-		return 0;	/* no reservation: nothing to consume */
++	if (!qh_region_ok("qkx,key-handoff", QH_KEYS_PA, QH_KEYS_SIZE)) {
++		/* No reservation: nothing to consume, no allowlist this boot */
++		ufshcd_write_allowlist_seal();
++		return 0;
++	}
+ 
+ 	/* Always clear the key page first, whatever follows */
+ 	kp = qh_take_key_page();
+@@ -557,6 +902,7 @@ static int __init qh_init(void)
+ wipe:
+ 	kfree_sensitive(kp);
+ 	qh_wipe_keys();
++	ufshcd_write_allowlist_seal();
+ sysfs:
+ 	pr_info("quest2-handoff: %s\n", qh.state);
+ 	qh.kobj = kobject_create_and_add("quest2_handoff", kernel_kobj);

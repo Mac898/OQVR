@@ -105,6 +105,14 @@ of it in the order of [patches-debug/series](patches-debug/series). Building: [R
 | 96 | arm64: configs: Add Oculus Quest 2 config fragments | `quest2.config`, `quest2-iter.config`, `quest2-gpu.config`, `quest2-smmu.config`, `quest2-audio.config`. |
 | 97 | arm64: configs: quest2: Pin the options defconfig sets differently | `defconfig` plus the fragments gives the tested configuration (no TV/SDR/DVB, extra sensors, SAS, dm-mirror or dm-zero, and `/proc/scsi` on). |
 | 98 | arm64: configs: quest2: Enable utilization clamping | `CONFIG_UCLAMP_TASK`, so a real-time thread no longer holds its CPU cluster at the top frequency. |
+| 99 | arm64: dts: qcom: sm8250-oculus-hollywood: Describe the QCA6390 Bluetooth core | The Bluetooth core on the SE6 UART, fed from the PMU node's LDO outputs. No new regulator, voltage or clock. |
+| 100 | arm64: configs: Add a Quest 2 Bluetooth config fragment | `quest2-bt.config`: Bluetooth as modules, serdev HCI UART with the Qualcomm protocol only. Not in the default build. |
+| 101 | Bluetooth: hci_qca: Pass only the vendor commands the driver uses | Every other vendor command is refused before it reaches the controller. |
+| 102 | Bluetooth: hci_qca: Add a query-only mode for the QCA6390 | With `query_only=1` (off by default) setup reads the SoC version and powers it down again; nothing is downloaded. |
+| 103 | scsi: ufs: core: Let a sealed allowlist of blocks through the read-only mode | One list of blocks of one partition per boot may be written; every other write stays refused. |
+| 104 | scsi: ufs: core: Add KUnit tests for the read-only mode write allowlist | Command decoding, range checks and the list builder. |
+| 105 | arm64: configs: quest2: Build the UFS core in | The read-only mode and the allowlist are in force from the first command; the Qualcomm glue and PHY stay modules. |
+| 106 | misc: quest2-handoff: Map the app's read-write volume after a canary check | The app's pinned volume file, read-write only after every canary matches, through the allowlist. |
 
 ## The debug series
 

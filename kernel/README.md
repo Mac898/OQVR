@@ -11,7 +11,7 @@ leaves most of that hardware alone.
 
 | Path | Contents |
 |---|---|
-| `patches/` | The main series (98 patches), `git format-patch` output, applied in the order of `patches/series`. |
+| `patches/` | The main series (106 patches), `git format-patch` output, applied in the order of `patches/series`. |
 | `patches-debug/` | Diagnostic series (9 patches) on top of the main one, in the order of `patches-debug/series`. |
 | `build.sh` | Applies the series to v6.18.55, configures and builds `Image`, the DTB and the modules. |
 | `modules-allow.txt` | The release's modules in load order with their sha256, for `tools/dev mod-load`. |

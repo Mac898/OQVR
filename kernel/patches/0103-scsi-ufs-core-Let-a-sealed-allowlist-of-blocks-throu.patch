@@ -1,0 +1,556 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 9 Dec 2026 17:22:16 +1100
+Subject: [PATCH 103/106] scsi: ufs: core: Let a sealed allowlist of blocks
+ through the read-only mode
+
+The read-only mode refuses every write to the UFS device. A kernel user
+that owns a region of one partition, for example a file whose blocks it
+mapped while the operating system owning the storage was frozen, needs to
+write those blocks and nothing else.
+
+Add ufshcd_write_allowlist_set(). Once per boot it takes a partition of
+logical unit 0 and a list of its blocks, and from then on WRITE(10) and
+WRITE(16) commands that lie wholly inside one of those ranges, and
+SYNCHRONIZE CACHE(10/16), reach logical unit 0. Every other command the
+read-only mode refuses stays refused: other write commands (WRITE(6/12),
+WRITE SAME, UNMAP, FORMAT UNIT, START STOP UNIT, WRITE AND VERIFY, ...),
+writes that end outside a range or span two ranges, empty transfers,
+writes to any other logical unit, query writes, raw UPIU and RPMB
+requests. Without a list the behaviour is unchanged.
+
+The ranges must be non-empty, aligned to the logical block size and
+inside the partition, and must not overlap; adjacent ranges are merged.
+The first call of ufshcd_write_allowlist_set() or of the new
+ufshcd_write_allowlist_seal() seals the list for the rest of the boot,
+whatever its outcome; there is no sysfs, ioctl or module parameter
+interface. The list is published once and never freed, so the command
+path reads it without a lock; it is dropped when its logical unit goes
+away.
+
+So that the disk driver lets the writes through at all, a successful call
+marks the whole-disk node and every other partition of the disk
+read-only, clears the logical unit's no_write flag and rescans it, so
+that sd reads the write protect state from the device again and enables
+cache flushes. The call reports through a flag whether the list took
+effect, so a caller can tell a failed rescan from a refused list.
+
+The decision is kept in its own file, free of host state, so that it can
+be tested on its own.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/ufs/core/Kconfig             |   7 ++
+ drivers/ufs/core/Makefile            |   1 +
+ drivers/ufs/core/ufshcd-wlist.c      | 153 +++++++++++++++++++++++++
+ drivers/ufs/core/ufshcd-wlist.h      |  50 ++++++++
+ drivers/ufs/core/ufshcd.c            | 164 ++++++++++++++++++++++++++-
+ include/ufs/ufshcd-write-allowlist.h |  52 +++++++++
+ 6 files changed, 426 insertions(+), 1 deletion(-)
+ create mode 100644 drivers/ufs/core/ufshcd-wlist.c
+ create mode 100644 drivers/ufs/core/ufshcd-wlist.h
+ create mode 100644 include/ufs/ufshcd-write-allowlist.h
+
+diff --git a/drivers/ufs/core/Kconfig b/drivers/ufs/core/Kconfig
+index ad88c81d1..924d69a16 100644
+--- a/drivers/ufs/core/Kconfig
++++ b/drivers/ufs/core/Kconfig
+@@ -28,6 +28,13 @@ config SCSI_UFSHCD_READ_ONLY
+ 	  well-known logical unit are exposed, and logical unit 0 is
+ 	  reported to the SCSI disk driver as write protected.
+ 
++	  A kernel user may, once per boot, allow writes to a list of
++	  blocks of one partition of logical unit 0 (see
++	  include/ufs/ufshcd-write-allowlist.h). WRITE(10) and WRITE(16)
++	  commands wholly inside those blocks, and SYNCHRONIZE CACHE, then
++	  reach the device; every other write stays refused. Without such
++	  a list nothing is written.
++
+ 	  If unsure, say N.
+ 
+ config SCSI_UFS_BSG
+diff --git a/drivers/ufs/core/Makefile b/drivers/ufs/core/Makefile
+index cf820fa09..c28fb8904 100644
+--- a/drivers/ufs/core/Makefile
++++ b/drivers/ufs/core/Makefile
+@@ -7,3 +7,4 @@ ufshcd-core-$(CONFIG_SCSI_UFS_BSG)	+= ufs_bsg.o
+ ufshcd-core-$(CONFIG_SCSI_UFS_CRYPTO)	+= ufshcd-crypto.o
+ ufshcd-core-$(CONFIG_SCSI_UFS_FAULT_INJECTION) += ufs-fault-injection.o
+ ufshcd-core-$(CONFIG_SCSI_UFS_HWMON)	+= ufs-hwmon.o
++ufshcd-core-$(CONFIG_SCSI_UFSHCD_READ_ONLY) += ufshcd-wlist.o
+diff --git a/drivers/ufs/core/ufshcd-wlist.c b/drivers/ufs/core/ufshcd-wlist.c
+new file mode 100644
+index 000000000..76132c441
+--- /dev/null
++++ b/drivers/ufs/core/ufshcd-wlist.c
+@@ -0,0 +1,153 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Read-only mode write allowlist: which SCSI write commands may reach the
++ * device.
++ */
++
++#include <linux/errno.h>
++#include <linux/log2.h>
++#include <linux/overflow.h>
++#include <linux/sort.h>
++#include <linux/unaligned.h>
++#include <scsi/scsi_proto.h>
++
++#include "ufshcd-wlist.h"
++
++static int ufshcd_lba_range_cmp(const void *a, const void *b)
++{
++	const struct ufshcd_lba_range *ra = a, *rb = b;
++
++	if (ra->first < rb->first)
++		return -1;
++	return ra->first > rb->first;
++}
++
++/**
++ * ufshcd_wlist_seal - seal the slot of the allowlist
++ * @slot: the slot
++ *
++ * The caller serialises calls.
++ *
++ * Return: 0 the first time, then -EPERM.
++ */
++int ufshcd_wlist_seal(struct ufshcd_wlist_slot *slot)
++{
++	if (slot->sealed)
++		return -EPERM;
++	slot->sealed = true;
++	return 0;
++}
++
++/**
++ * ufshcd_wlist_build -turn partition ranges into logical block ranges
++ * @out: room for @nr_in ranges
++ * @in: ranges in 512-byte sectors relative to the partition, any order
++ * @nr_in: number of ranges in @in
++ * @part_start: first sector of the partition on the logical unit
++ * @part_nr_sects: size of the partition in sectors
++ * @sects_per_lb: sectors per logical block of the logical unit
++ *
++ * Every range must be non-empty, aligned to logical blocks and inside the
++ * partition, and no two ranges may overlap. The result is sorted, with
++ * adjacent ranges merged.
++ *
++ * Return: the number of ranges in @out, or -EINVAL.
++ */
++int ufshcd_wlist_build(struct ufshcd_lba_range *out,
++		       const struct ufs_write_range *in, unsigned int nr_in,
++		       u64 part_start, u64 part_nr_sects,
++		       unsigned int sects_per_lb)
++{
++	unsigned int i, n;
++	u64 end;
++
++	if (!nr_in || !sects_per_lb || !is_power_of_2(sects_per_lb) ||
++	    part_start % sects_per_lb || part_nr_sects % sects_per_lb ||
++	    check_add_overflow(part_start, part_nr_sects, &end))
++		return -EINVAL;
++
++	for (i = 0; i < nr_in; i++) {
++		u64 start = in[i].start, nr = in[i].nr_sects;
++
++		if (!nr || start % sects_per_lb || nr % sects_per_lb ||
++		    nr > part_nr_sects || start > part_nr_sects - nr)
++			return -EINVAL;
++		out[i].first = (part_start + start) / sects_per_lb;
++		out[i].last = out[i].first + nr / sects_per_lb - 1;
++	}
++
++	sort(out, nr_in, sizeof(*out), ufshcd_lba_range_cmp, NULL);
++
++	for (i = 1, n = 1; i < nr_in; i++) {
++		if (out[i].first <= out[n - 1].last)
++			return -EINVAL;
++		if (out[i].first == out[n - 1].last + 1)
++			out[n - 1].last = out[i].last;
++		else
++			out[n++] = out[i];
++	}
++	return n;
++}
++
++/**
++ * ufshcd_wlist_contains - whether blocks lie wholly inside one range
++ * @wl: the allowlist
++ * @lba: first logical block
++ * @nr: number of logical blocks
++ *
++ * Return: true if @nr is not zero and @lba to @lba + @nr - 1 lie inside a
++ * single range of @wl.
++ */
++bool ufshcd_wlist_contains(const struct ufshcd_wlist *wl, u64 lba, u64 nr)
++{
++	unsigned int lo = 0, hi = wl->nr;
++	u64 last;
++
++	if (!nr || check_add_overflow(lba, nr - 1, &last))
++		return false;
++
++	/* The last range starting at or before @lba */
++	while (hi - lo > 1) {
++		unsigned int mid = lo + (hi - lo) / 2;
++
++		if (wl->r[mid].first <= lba)
++			lo = mid;
++		else
++			hi = mid;
++	}
++	return wl->nr && wl->r[lo].first <= lba && last <= wl->r[lo].last;
++}
++
++/**
++ * ufshcd_wlist_cmd_allowed - whether the allowlist lets a command through
++ * @wl: the allowlist, or NULL if there is none
++ * @dev: the logical unit the command is for
++ * @cdb: the command
++ * @cdb_len: length of @cdb
++ *
++ * Only WRITE(10) and WRITE(16) commands wholly inside @wl, and
++ * SYNCHRONIZE CACHE(10/16), for the logical unit of @wl. Without an
++ * allowlist, nothing.
++ */
++bool ufshcd_wlist_cmd_allowed(const struct ufshcd_wlist *wl, const void *dev,
++			      const u8 *cdb, unsigned int cdb_len)
++{
++	if (!wl || !wl->nr || wl->dev != dev || !cdb_len)
++		return false;
++
++	switch (cdb[0]) {
++	case WRITE_10:
++		return cdb_len >= 10 &&
++		       ufshcd_wlist_contains(wl, get_unaligned_be32(&cdb[2]),
++					     get_unaligned_be16(&cdb[7]));
++	case WRITE_16:
++		return cdb_len >= 16 &&
++		       ufshcd_wlist_contains(wl, get_unaligned_be64(&cdb[2]),
++					     get_unaligned_be32(&cdb[10]));
++	case SYNCHRONIZE_CACHE:
++	case SYNCHRONIZE_CACHE_16:
++		return true;
++	default:
++		return false;
++	}
++}
+diff --git a/drivers/ufs/core/ufshcd-wlist.h b/drivers/ufs/core/ufshcd-wlist.h
+new file mode 100644
+index 000000000..10c3eea78
+--- /dev/null
++++ b/drivers/ufs/core/ufshcd-wlist.h
+@@ -0,0 +1,50 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Read-only mode write allowlist: the decision whether a SCSI write
++ * command may reach the device, kept free of host state so that it can be
++ * tested on its own.
++ */
++#ifndef _UFSHCD_WLIST_H
++#define _UFSHCD_WLIST_H
++
++#include <linux/types.h>
++#include <ufs/ufshcd-write-allowlist.h>
++
++/* Logical blocks @first to @last, both included, of the logical unit */
++struct ufshcd_lba_range {
++	u64 first;
++	u64 last;
++};
++
++/**
++ * struct ufshcd_wlist - the write allowlist
++ * @dev: the logical unit the ranges belong to
++ * @nr: number of ranges, at least one
++ * @r: ranges, sorted, disjoint and not adjacent
++ */
++struct ufshcd_wlist {
++	const void *dev;
++	unsigned int nr;
++	struct ufshcd_lba_range *r;
++};
++
++/**
++ * struct ufshcd_wlist_slot - the allowlist of a boot
++ * @sealed: set once a list was offered or refused; no list is taken after
++ * @wl: the published list, or NULL
++ */
++struct ufshcd_wlist_slot {
++	bool sealed;
++	const struct ufshcd_wlist *wl;
++};
++
++int ufshcd_wlist_seal(struct ufshcd_wlist_slot *slot);
++int ufshcd_wlist_build(struct ufshcd_lba_range *out,
++		       const struct ufs_write_range *in, unsigned int nr_in,
++		       u64 part_start, u64 part_nr_sects,
++		       unsigned int sects_per_lb);
++bool ufshcd_wlist_contains(const struct ufshcd_wlist *wl, u64 lba, u64 nr);
++bool ufshcd_wlist_cmd_allowed(const struct ufshcd_wlist *wl, const void *dev,
++			      const u8 *cdb, unsigned int cdb_len);
++
++#endif /* _UFSHCD_WLIST_H */
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index 3cf645346..b4288d4d5 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -36,6 +36,7 @@
+ #include "ufs-fault-injection.h"
+ #include "ufs_bsg.h"
+ #include "ufshcd-crypto.h"
++#include "ufshcd-wlist.h"
+ #include <linux/unaligned.h>
+ 
+ #define CREATE_TRACE_POINTS
+@@ -2890,6 +2891,18 @@ static bool ufshcd_ro_query_allowed(const struct utp_upiu_query *q)
+ 	}
+ }
+ 
++/*
++ * Read-only mode: the write allowlist of this boot. The list is published
++ * once and never freed, so that the command path reads it without a lock.
++ */
++static struct ufshcd_wlist_slot ufshcd_wlist_slot;
++
++static const struct ufshcd_wlist *ufshcd_wlist_get(void)
++{
++	/* Pairs with the release in ufshcd_write_allowlist_set() */
++	return smp_load_acquire(&ufshcd_wlist_slot.wl);
++}
++
+ static inline void ufshcd_prepare_utp_nop_upiu(struct ufshcd_lrb *lrbp)
+ {
+ 	struct utp_upiu_req *ucd_req_ptr = lrbp->ucd_req_ptr;
+@@ -3060,7 +3073,9 @@ static int ufshcd_queuecommand(struct Scsi_Host *host, struct scsi_cmnd *cmd)
+ 	int err = 0;
+ 	struct ufs_hw_queue *hwq = NULL;
+ 
+-	if (ufshcd_read_only() && !ufshcd_ro_scsi_cmd_allowed(cmd->cmnd)) {
++	if (ufshcd_read_only() && !ufshcd_ro_scsi_cmd_allowed(cmd->cmnd) &&
++	    !ufshcd_wlist_cmd_allowed(ufshcd_wlist_get(), cmd->device,
++				      cmd->cmnd, cmd->cmd_len)) {
+ 		dev_warn_ratelimited(hba->dev,
+ 				     "read-only: refused SCSI command 0x%02x to LUN %llu\n",
+ 				     cmd->cmnd[0], cmd->device->lun);
+@@ -5434,6 +5449,16 @@ static void ufshcd_sdev_destroy(struct scsi_device *sdev)
+ 
+ 	hba = shost_priv(sdev->host);
+ 
++	/* Read-only: the write allowlist never outlives its logical unit */
++	if (ufshcd_read_only()) {
++		const struct ufshcd_wlist *wl = ufshcd_wlist_get();
++
++		if (wl && wl->dev == sdev) {
++			/* Unpublish only: a command may still be reading it */
++			smp_store_release(&ufshcd_wlist_slot.wl, NULL);
++		}
++	}
++
+ 	/* Drop the reference as it won't be needed anymore */
+ 	if (ufshcd_scsi_to_upiu_lun(sdev->lun) == UFS_UPIU_UFS_DEVICE_WLUN) {
+ 		spin_lock_irqsave(hba->host->host_lock, flags);
+@@ -9267,6 +9292,143 @@ static const struct scsi_host_template ufshcd_driver_template = {
+ 	.sdev_groups		= ufshcd_driver_groups,
+ };
+ 
++#if IS_ENABLED(CONFIG_SCSI_UFSHCD_READ_ONLY)
++static DEFINE_MUTEX(ufshcd_wlist_lock);
++
++/* Logical unit 0 of a UFS host in read-only mode holding @part, or NULL */
++static struct scsi_device *ufshcd_wlist_part_sdev(struct block_device *part)
++{
++	struct device *parent;
++	struct scsi_device *sdev;
++
++	if (!bdev_is_partition(part))
++		return NULL;
++	parent = disk_to_dev(part->bd_disk)->parent;
++	if (!parent || !scsi_is_sdev_device(parent))
++		return NULL;
++	sdev = to_scsi_device(parent);
++	if (sdev->host->hostt != &ufshcd_driver_template || sdev->lun != 0 ||
++	    !sdev->no_write)
++		return NULL;
++	return sdev;
++}
++
++/*
++ * Mark the whole disk holding @part and its every partition but @part
++ * read-only. The flag on the whole-disk node does not reach the partitions.
++ */
++static void ufshcd_wlist_protect_other_parts(struct block_device *part)
++{
++	struct gendisk *disk = part->bd_disk;
++	struct block_device *p;
++	unsigned long idx;
++
++	mutex_lock(&disk->open_mutex);
++	xa_for_each(&disk->part_tbl, idx, p)
++		if (p != part)
++			bdev_set_flag(p, BD_READ_ONLY);
++	mutex_unlock(&disk->open_mutex);
++}
++
++/**
++ * ufshcd_write_allowlist_set - let writes to blocks of a partition through
++ * @part: a partition of UFS logical unit 0; the caller holds it
++ * @ranges: blocks of @part the device may write, in any order
++ * @nr_ranges: number of entries in @ranges
++ * @published: set to whether the allowlist took effect
++ *
++ * In read-only mode, let WRITE(10) and WRITE(16) commands wholly inside
++ * @ranges, and SYNCHRONIZE CACHE, reach logical unit 0. Every range must
++ * be non-empty, aligned to the logical block size and inside @part, and no
++ * two may overlap. The whole disk and every other partition are then
++ * marked read-only, and the logical unit, so far reported write protected,
++ * is rescanned so that the disk driver sees it writable.
++ * *@published is true once the allowlist took effect, also when the
++ * rescan then failed.
++ *
++ * The first call of this function or of ufshcd_write_allowlist_seal()
++ * seals the allowlist for the rest of the boot, whatever its outcome.
++ * Process context only.
++ *
++ * Return: 0 on success, -EPERM if the allowlist is sealed, -ENODEV if
++ * @part is not on logical unit 0 of a UFS host in read-only mode, -EINVAL
++ * for invalid ranges, -ENOMEM, or the error of the rescan.
++ */
++int ufshcd_write_allowlist_set(struct block_device *part,
++			       const struct ufs_write_range *ranges,
++			       unsigned int nr_ranges, bool *published)
++{
++	struct ufshcd_lba_range *r = NULL;
++	struct ufshcd_wlist *wl = NULL;
++	struct scsi_device *sdev;
++	unsigned int i, nr;
++	u64 blocks = 0;
++	int ret;
++
++	*published = false;
++	mutex_lock(&ufshcd_wlist_lock);
++	ret = ufshcd_wlist_seal(&ufshcd_wlist_slot);
++	if (ret)
++		goto out;
++
++	ret = -ENODEV;
++	sdev = ufshcd_wlist_part_sdev(part);
++	if (!sdev)
++		goto out;
++
++	ret = -ENOMEM;
++	r = kvmalloc_array(max(nr_ranges, 1U), sizeof(*r), GFP_KERNEL);
++	wl = kzalloc(sizeof(*wl), GFP_KERNEL);
++	if (!r || !wl)
++		goto out;
++
++	ret = ufshcd_wlist_build(r, ranges, nr_ranges, part->bd_start_sect,
++				 bdev_nr_sectors(part),
++				 sdev->sector_size >> SECTOR_SHIFT);
++	if (ret < 0)
++		goto out;
++	wl->dev = sdev;
++	nr = ret;
++	wl->nr = nr;
++	wl->r = r;
++	for (i = 0; i < nr; i++)
++		blocks += r[i].last - r[i].first + 1;
++	/* The list is complete before the command path can see it */
++	smp_store_release(&ufshcd_wlist_slot.wl, wl);
++	*published = true;
++	r = NULL;
++	wl = NULL;
++
++	ufshcd_wlist_protect_other_parts(part);
++	sdev->no_write = 0;
++	ret = scsi_rescan_device(sdev);
++	sdev_printk(KERN_NOTICE, sdev,
++		    "read-only: writes allowed to %llu blocks in %u ranges of %pg%s\n",
++		    blocks, nr, part,
++		    ret ? ", rescan failed" : "");
++out:
++	mutex_unlock(&ufshcd_wlist_lock);
++	kfree(wl);
++	kvfree(r);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(ufshcd_write_allowlist_set);
++
++/**
++ * ufshcd_write_allowlist_seal - refuse any write allowlist for this boot
++ *
++ * Seals the allowlist for the rest of the boot: an empty allowlist stays
++ * empty.
++ */
++void ufshcd_write_allowlist_seal(void)
++{
++	mutex_lock(&ufshcd_wlist_lock);
++	ufshcd_wlist_seal(&ufshcd_wlist_slot);
++	mutex_unlock(&ufshcd_wlist_lock);
++}
++EXPORT_SYMBOL_GPL(ufshcd_write_allowlist_seal);
++#endif
++
+ static int ufshcd_config_vreg_load(struct device *dev, struct ufs_vreg *vreg,
+ 				   int ua)
+ {
+diff --git a/include/ufs/ufshcd-write-allowlist.h b/include/ufs/ufshcd-write-allowlist.h
+new file mode 100644
+index 000000000..7d4de559e
+--- /dev/null
++++ b/include/ufs/ufshcd-write-allowlist.h
+@@ -0,0 +1,52 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Write allowlist of the UFS host controller driver's read-only mode
++ * (SCSI_UFSHCD_READ_ONLY).
++ *
++ * In read-only mode no write reaches the UFS device. A kernel user that
++ * owns a region of one partition may, once per boot, name the blocks of
++ * that partition the device may write. WRITE(10) and WRITE(16) commands
++ * wholly inside those blocks, and SYNCHRONIZE CACHE, then reach the
++ * device; every other write stays refused.
++ */
++#ifndef _UFSHCD_WRITE_ALLOWLIST_H
++#define _UFSHCD_WRITE_ALLOWLIST_H
++
++#include <linux/errno.h>
++#include <linux/types.h>
++
++struct block_device;
++
++/**
++ * struct ufs_write_range - blocks of a partition the device may write
++ * @start: first 512-byte sector, relative to the start of the partition
++ * @nr_sects: number of 512-byte sectors
++ *
++ * Both must be multiples of the logical block size of the logical unit.
++ */
++struct ufs_write_range {
++	sector_t start;
++	sector_t nr_sects;
++};
++
++#if IS_REACHABLE(CONFIG_SCSI_UFSHCD) && IS_ENABLED(CONFIG_SCSI_UFSHCD_READ_ONLY)
++int ufshcd_write_allowlist_set(struct block_device *part,
++			       const struct ufs_write_range *ranges,
++			       unsigned int nr_ranges, bool *published);
++void ufshcd_write_allowlist_seal(void);
++#else
++static inline int
++ufshcd_write_allowlist_set(struct block_device *part,
++			   const struct ufs_write_range *ranges,
++			   unsigned int nr_ranges, bool *published)
++{
++	*published = false;
++	return -EOPNOTSUPP;
++}
++
++static inline void ufshcd_write_allowlist_seal(void)
++{
++}
++#endif
++
++#endif /* _UFSHCD_WRITE_ALLOWLIST_H */

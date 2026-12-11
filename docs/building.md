@@ -26,7 +26,7 @@ tested kernel is the one built with `--debug`. For a reproducible build, set fix
 `KBUILD_BUILD_VERSION`, `KBUILD_BUILD_USER` and `KBUILD_BUILD_HOST` values of your own. Details:
 [kernel/README.md](../kernel/README.md#building).
 
-The release kernel's release string is `6.18.55-00109-g48c4cdec5347`. The suffix is the git hash of the applied
+The release kernel's release string is `6.18.55-00115-g525ff945da97`. The suffix is the git hash of the applied
 series, so a tree made with `git am` gets its own release string. Its modules then differ from the release's in their
 version magic.
 

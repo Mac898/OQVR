@@ -1,0 +1,371 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 9 Dec 2026 17:23:31 +1100
+Subject: [PATCH 104/106] scsi: ufs: core: Add KUnit tests for the read-only
+ mode write allowlist
+
+Test which commands the write allowlist lets through: the first and last
+block of a range, one block outside, writes spanning a range's edge or the
+gap between two ranges, empty transfers, LBA and length overflow, a
+WRITE(16) LBA above 32 bits, every refused write opcode, short commands,
+another logical unit, no allowlist at all, sealing before and after a
+list, and the ranges a caller may and may not pass.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/ufs/core/Kconfig             |  13 ++
+ drivers/ufs/core/Makefile            |   1 +
+ drivers/ufs/core/ufshcd-wlist-test.c | 311 +++++++++++++++++++++++++++
+ 3 files changed, 325 insertions(+)
+ create mode 100644 drivers/ufs/core/ufshcd-wlist-test.c
+
+diff --git a/drivers/ufs/core/Kconfig b/drivers/ufs/core/Kconfig
+index 924d69a16..c91350109 100644
+--- a/drivers/ufs/core/Kconfig
++++ b/drivers/ufs/core/Kconfig
+@@ -37,6 +37,19 @@ config SCSI_UFSHCD_READ_ONLY
+ 
+ 	  If unsure, say N.
+ 
++config SCSI_UFSHCD_WRITE_ALLOWLIST_KUNIT_TEST
++	bool "KUnit tests for the UFS read-only mode write allowlist" if !KUNIT_ALL_TESTS
++	depends on SCSI_UFSHCD_READ_ONLY && KUNIT
++	default KUNIT_ALL_TESTS
++	help
++	  Builds KUnit tests of the write allowlist of the UFS read-only
++	  mode: which write commands it lets through to the device (range
++	  boundaries, overflow, refused opcodes, other logical units, an
++	  empty or sealed list) and which block ranges a caller may give
++	  it. The tests run when the UFS core is loaded.
++
++	  If unsure, say N.
++
+ config SCSI_UFS_BSG
+ 	bool "Universal Flash Storage BSG device node"
+ 	select BLK_DEV_BSGLIB
+diff --git a/drivers/ufs/core/Makefile b/drivers/ufs/core/Makefile
+index c28fb8904..56d897307 100644
+--- a/drivers/ufs/core/Makefile
++++ b/drivers/ufs/core/Makefile
+@@ -8,3 +8,4 @@ ufshcd-core-$(CONFIG_SCSI_UFS_CRYPTO)	+= ufshcd-crypto.o
+ ufshcd-core-$(CONFIG_SCSI_UFS_FAULT_INJECTION) += ufs-fault-injection.o
+ ufshcd-core-$(CONFIG_SCSI_UFS_HWMON)	+= ufs-hwmon.o
+ ufshcd-core-$(CONFIG_SCSI_UFSHCD_READ_ONLY) += ufshcd-wlist.o
++ufshcd-core-$(CONFIG_SCSI_UFSHCD_WRITE_ALLOWLIST_KUNIT_TEST) += ufshcd-wlist-test.o
+diff --git a/drivers/ufs/core/ufshcd-wlist-test.c b/drivers/ufs/core/ufshcd-wlist-test.c
+new file mode 100644
+index 000000000..40b7c54c9
+--- /dev/null
++++ b/drivers/ufs/core/ufshcd-wlist-test.c
+@@ -0,0 +1,311 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for the read-only mode write allowlist.
++ */
++
++#include <kunit/test.h>
++#include <linux/array_size.h>
++#include <linux/unaligned.h>
++#include <scsi/scsi_proto.h>
++
++#include "ufshcd-wlist.h"
++
++/* 4096-byte logical blocks; a partition at block 1000 of 100000 blocks */
++#define SPL		8
++#define PART_START	(1000ULL * SPL)
++#define PART_NR		(100000ULL * SPL)
++
++static const int ufshcd_wlist_test_lun;
++static const int ufshcd_wlist_test_lun2;
++#define LUN		((const void *)&ufshcd_wlist_test_lun)
++#define OTHER_LUN	((const void *)&ufshcd_wlist_test_lun2)
++
++/* Blocks 1100-1199 and 1300-1300 of the logical unit */
++static struct ufshcd_lba_range test_r[2];
++static const struct ufshcd_wlist test_wl = {
++	.dev = LUN, .nr = ARRAY_SIZE(test_r), .r = test_r,
++};
++
++static int ufshcd_wlist_test_init(struct kunit *test)
++{
++	static const struct ufs_write_range in[] = {
++		{ .start = 300 * SPL, .nr_sects = 1 * SPL },
++		{ .start = 100 * SPL, .nr_sects = 100 * SPL },
++	};
++
++	KUNIT_ASSERT_EQ(test, ufshcd_wlist_build(test_r, in, ARRAY_SIZE(in),
++						 PART_START, PART_NR, SPL), 2);
++	return 0;
++}
++
++static void write10(u8 *cdb, u32 lba, u16 nr)
++{
++	memset(cdb, 0, 16);
++	cdb[0] = WRITE_10;
++	put_unaligned_be32(lba, &cdb[2]);
++	put_unaligned_be16(nr, &cdb[7]);
++}
++
++static void write16(u8 *cdb, u64 lba, u32 nr)
++{
++	memset(cdb, 0, 16);
++	cdb[0] = WRITE_16;
++	put_unaligned_be64(lba, &cdb[2]);
++	put_unaligned_be32(nr, &cdb[10]);
++}
++
++static bool allowed10(u32 lba, u16 nr)
++{
++	u8 cdb[16];
++
++	write10(cdb, lba, nr);
++	return ufshcd_wlist_cmd_allowed(&test_wl, LUN, cdb, 10);
++}
++
++static bool allowed16(u64 lba, u32 nr)
++{
++	u8 cdb[16];
++
++	write16(cdb, lba, nr);
++	return ufshcd_wlist_cmd_allowed(&test_wl, LUN, cdb, 16);
++}
++
++static void ufshcd_wlist_test_build(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, test_r[0].first, 1100ULL);
++	KUNIT_EXPECT_EQ(test, test_r[0].last, 1199ULL);
++	KUNIT_EXPECT_EQ(test, test_r[1].first, 1300ULL);
++	KUNIT_EXPECT_EQ(test, test_r[1].last, 1300ULL);
++}
++
++static void ufshcd_wlist_test_boundaries(struct kunit *test)
++{
++	/* first and last block, whole range */
++	KUNIT_EXPECT_TRUE(test, allowed10(1100, 1));
++	KUNIT_EXPECT_TRUE(test, allowed10(1199, 1));
++	KUNIT_EXPECT_TRUE(test, allowed10(1100, 100));
++	KUNIT_EXPECT_TRUE(test, allowed16(1100, 100));
++	KUNIT_EXPECT_TRUE(test, allowed16(1300, 1));
++	/* one block outside */
++	KUNIT_EXPECT_FALSE(test, allowed10(1099, 1));
++	KUNIT_EXPECT_FALSE(test, allowed10(1200, 1));
++	KUNIT_EXPECT_FALSE(test, allowed16(1299, 1));
++	KUNIT_EXPECT_FALSE(test, allowed16(1301, 1));
++	/* spanning an edge */
++	KUNIT_EXPECT_FALSE(test, allowed10(1099, 2));
++	KUNIT_EXPECT_FALSE(test, allowed10(1199, 2));
++	KUNIT_EXPECT_FALSE(test, allowed16(1100, 101));
++	KUNIT_EXPECT_FALSE(test, allowed16(1300, 2));
++	/* spanning the gap between two ranges */
++	KUNIT_EXPECT_FALSE(test, allowed16(1150, 151));
++	/* empty transfer */
++	KUNIT_EXPECT_FALSE(test, allowed10(1100, 0));
++	KUNIT_EXPECT_FALSE(test, allowed16(1100, 0));
++	/* far outside */
++	KUNIT_EXPECT_FALSE(test, allowed10(0, 1));
++	KUNIT_EXPECT_FALSE(test, allowed16(U64_MAX, 1));
++}
++
++static void ufshcd_wlist_test_overflow(struct kunit *test)
++{
++	struct ufshcd_lba_range r = { .first = U64_MAX - 9, .last = U64_MAX };
++	struct ufshcd_wlist wl = { .dev = LUN, .nr = 1, .r = &r };
++	u8 cdb[16];
++
++	/* the end wraps to a block inside the range */
++	write16(cdb, U64_MAX - 5, 0xffffffff);
++	KUNIT_EXPECT_FALSE(test, ufshcd_wlist_cmd_allowed(&wl, LUN, cdb, 16));
++	write16(cdb, U64_MAX, 2);
++	KUNIT_EXPECT_FALSE(test, ufshcd_wlist_cmd_allowed(&wl, LUN, cdb, 16));
++	write16(cdb, U64_MAX, 1);
++	KUNIT_EXPECT_TRUE(test, ufshcd_wlist_cmd_allowed(&wl, LUN, cdb, 16));
++	/* an empty transfer is refused even where any block is allowed */
++	r = (struct ufshcd_lba_range){ .first = 0, .last = U64_MAX };
++	write10(cdb, 0, 0);
++	KUNIT_EXPECT_FALSE(test, ufshcd_wlist_cmd_allowed(&wl, LUN, cdb, 10));
++	write16(cdb, 0, 0);
++	KUNIT_EXPECT_FALSE(test, ufshcd_wlist_cmd_allowed(&wl, LUN, cdb, 16));
++	write16(cdb, 0, 0xffffffff);
++	KUNIT_EXPECT_TRUE(test, ufshcd_wlist_cmd_allowed(&wl, LUN, cdb, 16));
++	/* a WRITE(16) whose LBA a WRITE(10) parser would truncate */
++	write16(cdb, (1ULL << 32) + 1100, 1);
++	KUNIT_EXPECT_FALSE(test, ufshcd_wlist_cmd_allowed(&test_wl, LUN, cdb,
++							  16));
++}
++
++static void ufshcd_wlist_test_refused_opcodes(struct kunit *test)
++{
++	static const u8 refused[] = {
++		WRITE_6, WRITE_12, WRITE_SAME, WRITE_SAME_16, UNMAP,
++		FORMAT_UNIT, START_STOP, WRITE_VERIFY, WRITE_VERIFY_12,
++		WRITE_VERIFY_16, VARIABLE_LENGTH_CMD, WRITE_BUFFER,
++		WRITE_ATOMIC_16, MODE_SELECT, MODE_SELECT_10,
++		SECURITY_PROTOCOL_OUT, SEND_DIAGNOSTIC, WRITE_LONG,
++		WRITE_LONG_2, ZBC_OUT, PERSISTENT_RESERVE_OUT,
++		COMPARE_AND_WRITE, SERVICE_ACTION_OUT_16, ERASE,
++	};
++	unsigned int i;
++	u8 cdb[16];
++
++	for (i = 0; i < ARRAY_SIZE(refused); i++) {
++		/* a range a WRITE(10) or WRITE(16) could write */
++		write16(cdb, 1100, 1);
++		cdb[0] = refused[i];
++		KUNIT_EXPECT_FALSE_MSG(test,
++				       ufshcd_wlist_cmd_allowed(&test_wl, LUN,
++								cdb, 16),
++				       "opcode 0x%02x", refused[i]);
++		write10(cdb, 1100, 1);
++		cdb[0] = refused[i];
++		KUNIT_EXPECT_FALSE_MSG(test,
++				       ufshcd_wlist_cmd_allowed(&test_wl, LUN,
++								cdb, 10),
++				       "opcode 0x%02x", refused[i]);
++	}
++
++	/* short commands */
++	write10(cdb, 1100, 1);
++	KUNIT_EXPECT_FALSE(test, ufshcd_wlist_cmd_allowed(&test_wl, LUN, cdb, 9));
++	write16(cdb, 1100, 1);
++	KUNIT_EXPECT_FALSE(test, ufshcd_wlist_cmd_allowed(&test_wl, LUN, cdb, 15));
++	KUNIT_EXPECT_FALSE(test, ufshcd_wlist_cmd_allowed(&test_wl, LUN, cdb, 0));
++
++	/* SYNCHRONIZE CACHE, for the allowlist's logical unit only */
++	memset(cdb, 0, sizeof(cdb));
++	cdb[0] = SYNCHRONIZE_CACHE;
++	KUNIT_EXPECT_TRUE(test, ufshcd_wlist_cmd_allowed(&test_wl, LUN, cdb, 10));
++	KUNIT_EXPECT_FALSE(test, ufshcd_wlist_cmd_allowed(&test_wl, OTHER_LUN,
++							  cdb, 10));
++	cdb[0] = SYNCHRONIZE_CACHE_16;
++	KUNIT_EXPECT_TRUE(test, ufshcd_wlist_cmd_allowed(&test_wl, LUN, cdb, 16));
++}
++
++static void ufshcd_wlist_test_other_lun(struct kunit *test)
++{
++	u8 cdb[16];
++
++	write10(cdb, 1100, 1);
++	KUNIT_EXPECT_FALSE(test, ufshcd_wlist_cmd_allowed(&test_wl, OTHER_LUN,
++							  cdb, 10));
++}
++
++/* No allowlist: every command the read-only mode refuses stays refused */
++static void ufshcd_wlist_test_empty(struct kunit *test)
++{
++	struct ufshcd_wlist empty = { .dev = LUN, .nr = 0, .r = NULL };
++	unsigned int op;
++	u8 cdb[16];
++
++	for (op = 0; op < 256; op++) {
++		write16(cdb, 1100, 1);
++		cdb[0] = op;
++		KUNIT_EXPECT_FALSE(test, ufshcd_wlist_cmd_allowed(NULL, LUN,
++								  cdb, 16));
++		KUNIT_EXPECT_FALSE(test, ufshcd_wlist_cmd_allowed(&empty, LUN,
++								  cdb, 16));
++	}
++	KUNIT_EXPECT_FALSE(test, ufshcd_wlist_contains(&empty, 1100, 1));
++}
++
++static void ufshcd_wlist_test_build_refused(struct kunit *test)
++{
++	struct ufshcd_lba_range out[3];
++	struct ufs_write_range in[3] = {};
++
++#define BUILD(n) ufshcd_wlist_build(out, in, n, PART_START, PART_NR, SPL)
++	/* no range */
++	KUNIT_EXPECT_EQ(test, BUILD(0), -EINVAL);
++	/* empty range */
++	in[0] = (struct ufs_write_range){ 0, 0 };
++	KUNIT_EXPECT_EQ(test, BUILD(1), -EINVAL);
++	/* not aligned to logical blocks */
++	in[0] = (struct ufs_write_range){ 4, SPL };
++	KUNIT_EXPECT_EQ(test, BUILD(1), -EINVAL);
++	in[0] = (struct ufs_write_range){ 0, SPL + 1 };
++	KUNIT_EXPECT_EQ(test, BUILD(1), -EINVAL);
++	/* the whole partition, its last block, then one block past it */
++	in[0] = (struct ufs_write_range){ 0, PART_NR };
++	KUNIT_EXPECT_EQ(test, BUILD(1), 1);
++	KUNIT_EXPECT_EQ(test, out[0].first, PART_START / SPL);
++	KUNIT_EXPECT_EQ(test, out[0].last, (PART_START + PART_NR) / SPL - 1);
++	in[0] = (struct ufs_write_range){ PART_NR - SPL, SPL };
++	KUNIT_EXPECT_EQ(test, BUILD(1), 1);
++	in[0] = (struct ufs_write_range){ PART_NR, SPL };
++	KUNIT_EXPECT_EQ(test, BUILD(1), -EINVAL);
++	in[0] = (struct ufs_write_range){ PART_NR - SPL, 2 * SPL };
++	KUNIT_EXPECT_EQ(test, BUILD(1), -EINVAL);
++	in[0] = (struct ufs_write_range){ 0, PART_NR + SPL };
++	KUNIT_EXPECT_EQ(test, BUILD(1), -EINVAL);
++	/* start + length wraps */
++	in[0] = (struct ufs_write_range){ (sector_t)-SPL, 2 * SPL };
++	KUNIT_EXPECT_EQ(test, BUILD(1), -EINVAL);
++	/* overlapping ranges, in either order */
++	in[0] = (struct ufs_write_range){ 0, 2 * SPL };
++	in[1] = (struct ufs_write_range){ SPL, 2 * SPL };
++	KUNIT_EXPECT_EQ(test, BUILD(2), -EINVAL);
++	in[0] = (struct ufs_write_range){ SPL, 2 * SPL };
++	in[1] = (struct ufs_write_range){ 0, 2 * SPL };
++	KUNIT_EXPECT_EQ(test, BUILD(2), -EINVAL);
++	/* the same range twice */
++	in[1] = in[0];
++	KUNIT_EXPECT_EQ(test, BUILD(2), -EINVAL);
++	/* adjacent ranges merge */
++	in[0] = (struct ufs_write_range){ 2 * SPL, SPL };
++	in[1] = (struct ufs_write_range){ 0, 2 * SPL };
++	in[2] = (struct ufs_write_range){ 10 * SPL, SPL };
++	KUNIT_EXPECT_EQ(test, BUILD(3), 2);
++	KUNIT_EXPECT_EQ(test, out[0].first, PART_START / SPL);
++	KUNIT_EXPECT_EQ(test, out[0].last, PART_START / SPL + 2);
++	KUNIT_EXPECT_EQ(test, out[1].first, PART_START / SPL + 10);
++	/* bad geometry */
++	in[0] = (struct ufs_write_range){ 0, SPL };
++	KUNIT_EXPECT_EQ(test, ufshcd_wlist_build(out, in, 1, PART_START,
++						 PART_NR, 0), -EINVAL);
++	KUNIT_EXPECT_EQ(test, ufshcd_wlist_build(out, in, 1, PART_START,
++						 PART_NR, 6), -EINVAL);
++	KUNIT_EXPECT_EQ(test, ufshcd_wlist_build(out, in, 1, PART_START + 1,
++						 PART_NR, SPL), -EINVAL);
++	KUNIT_EXPECT_EQ(test, ufshcd_wlist_build(out, in, 1, U64_MAX - SPL + 1,
++						 PART_NR, SPL), -EINVAL);
++#undef BUILD
++}
++
++static void ufshcd_wlist_test_sealed(struct kunit *test)
++{
++	struct ufshcd_wlist_slot slot = {};
++	u8 cdb[16];
++
++	/* sealed without a list: a later list is refused, writes stay refused */
++	KUNIT_EXPECT_EQ(test, ufshcd_wlist_seal(&slot), 0);
++	KUNIT_EXPECT_EQ(test, ufshcd_wlist_seal(&slot), -EPERM);
++	KUNIT_EXPECT_NULL(test, slot.wl);
++	write10(cdb, 1100, 1);
++	KUNIT_EXPECT_FALSE(test, ufshcd_wlist_cmd_allowed(slot.wl, LUN, cdb, 10));
++
++	/* sealed with a list: no second list */
++	slot = (struct ufshcd_wlist_slot){};
++	KUNIT_EXPECT_EQ(test, ufshcd_wlist_seal(&slot), 0);
++	slot.wl = &test_wl;
++	KUNIT_EXPECT_EQ(test, ufshcd_wlist_seal(&slot), -EPERM);
++	KUNIT_EXPECT_PTR_EQ(test, slot.wl, &test_wl);
++}
++
++static struct kunit_case ufshcd_wlist_test_cases[] = {
++	KUNIT_CASE(ufshcd_wlist_test_sealed),
++	KUNIT_CASE(ufshcd_wlist_test_build),
++	KUNIT_CASE(ufshcd_wlist_test_boundaries),
++	KUNIT_CASE(ufshcd_wlist_test_overflow),
++	KUNIT_CASE(ufshcd_wlist_test_refused_opcodes),
++	KUNIT_CASE(ufshcd_wlist_test_other_lun),
++	KUNIT_CASE(ufshcd_wlist_test_empty),
++	KUNIT_CASE(ufshcd_wlist_test_build_refused),
++	{}
++};
++
++static struct kunit_suite ufshcd_wlist_test_suite = {
++	.name = "ufshcd-write-allowlist",
++	.init = ufshcd_wlist_test_init,
++	.test_cases = ufshcd_wlist_test_cases,
++};
++
++kunit_test_suite(ufshcd_wlist_test_suite);

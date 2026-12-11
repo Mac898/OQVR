@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 9 Dec 2026 16:56:53 +1100
+Subject: [PATCH 101/106] Bluetooth: hci_qca: Pass only the vendor commands the
+ driver uses
+
+Root userspace can send any vendor (OGF 0x3f) command through a raw or
+user channel HCI socket, and all of them reach qca_enqueue(). Factory and
+vendor tools use vendor commands this driver never sends, and some of
+them may write persistent state in the controller.
+
+Drop every vendor command except the ones the driver sends itself: EDL
+version request and SoC reset (0xfc00 sub 0x19, 0x05), the EDL TLV
+patch/NVM download (0xfc00 sub 0x1e, only while qca_setup() runs), the
+baud rate change (0xfc48), disable logging (0xfc17 14 00), set BD address
+(0xfc14) and pre-shutdown (0xfc08). The EDL NVM access write (0xfc0b,
+ROME only), the crash dump trigger (0xfc0c) and anything unknown are
+dropped with a rate-limited warning. Standard HCI commands are not
+affected.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/bluetooth/hci_qca.c | 91 ++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 90 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/bluetooth/hci_qca.c b/drivers/bluetooth/hci_qca.c
+index b3b267e77..aa5c7dc15 100644
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -71,6 +71,10 @@
+ #define QCA_CRASHBYTE_PACKET_LEN	1096
+ #define QCA_MEMDUMP_BYTE		0xFB
+ 
++/* Vendor commands not named in btqca.h */
++#define QCA_SET_BAUDRATE_OPCODE		0xFC48
++#define QCA_EDL_RESET_REQ_CMD		0x05
++
+ enum qca_flags {
+ 	QCA_IBS_DISABLED,
+ 	QCA_DROP_VENDOR_EVENT,
+@@ -81,6 +85,7 @@ enum qca_flags {
+ 	QCA_BT_OFF,
+ 	QCA_ROM_FW,
+ 	QCA_DEBUGFS_CREATED,
++	QCA_SETUP_ACTIVE,
+ };
+ 
+ enum qca_capabilities {
+@@ -887,6 +892,68 @@ static void device_woke_up(struct hci_uart *hu)
+ 	hci_uart_tx_wakeup(hu);
+ }
+ 
++/* Vendor (OGF 0x3f) commands that may reach the controller: the ones the
++ * driver itself sends to bring up and shut down the SoC, each a read, a RAM
++ * download or a volatile setting. Anything else, from the kernel or from a
++ * raw or user channel socket, is dropped: vendor commands outside this set
++ * are not reviewed and may program the SoC's persistent memory. The patch
++ * and NVM download (EDL TLV) is accepted only while qca_setup() runs.
++ */
++static bool qca_vendor_cmd_allowed(struct qca_data *qca,
++				   const struct sk_buff *skb, u16 *opcode)
++{
++	const struct hci_command_hdr *hdr;
++	const u8 *param;
++
++	if (skb->len < HCI_COMMAND_HDR_SIZE) {
++		*opcode = 0;
++		return false;
++	}
++
++	hdr = (const struct hci_command_hdr *)skb->data;
++	*opcode = __le16_to_cpu(hdr->opcode);
++
++	if (hci_opcode_ogf(*opcode) != 0x3f)
++		return true;
++
++	if (skb->len < HCI_COMMAND_HDR_SIZE + hdr->plen)
++		return false;
++
++	param = skb->data + HCI_COMMAND_HDR_SIZE;
++
++	switch (*opcode) {
++	case EDL_PATCH_CMD_OPCODE:
++		if (hdr->plen < 1)
++			return false;
++
++		switch (param[0]) {
++		case EDL_PATCH_VER_REQ_CMD:
++		case QCA_EDL_RESET_REQ_CMD:
++			return hdr->plen == 1;
++		case EDL_PATCH_TLV_REQ_CMD:
++			return test_bit(QCA_SETUP_ACTIVE, &qca->flags);
++		default:
++			return false;
++		}
++
++	case QCA_SET_BAUDRATE_OPCODE:
++		return hdr->plen == 1;
++
++	case QCA_DISABLE_LOGGING:
++		return hdr->plen == 2 &&
++		       param[0] == QCA_DISABLE_LOGGING_SUB_OP && param[1] == 0;
++
++	case EDL_WRITE_BD_ADDR_OPCODE:
++		return hdr->plen == 6;
++
++	case QCA_PRE_SHUTDOWN_CMD:
++		return hdr->plen == 0;
++
++	default:
++		return false;
++	}
++}
++
+ /* Enqueue frame for transmission (padding, crc, etc) may be called from
+  * two simultaneous tasklets.
+  */
+@@ -894,10 +961,20 @@ static int qca_enqueue(struct hci_uart *hu, struct sk_buff *skb)
+ {
+ 	unsigned long flags = 0, idle_delay;
+ 	struct qca_data *qca = hu->priv;
++	u16 opcode;
+ 
+ 	BT_DBG("hu %p qca enq skb %p tx_ibs_state %d", hu, skb,
+ 	       qca->tx_ibs_state);
+ 
++	if (hci_skb_pkt_type(skb) == HCI_COMMAND_PKT &&
++	    !qca_vendor_cmd_allowed(qca, skb, &opcode)) {
++		bt_dev_warn_ratelimited(hu->hdev,
++					"dropped HCI command 0x%4.4x len %u",
++					opcode, skb->len);
++		kfree_skb(skb);
++		return 0;
++	}
++
+ 	if (test_bit(QCA_SSR_TRIGGERED, &qca->flags)) {
+ 		/* As SSR is in progress, ignore the packets */
+ 		bt_dev_dbg(hu->hdev, "SSR is in progress");
+@@ -1906,7 +1983,7 @@ static int qca_configure_hfp_offload(struct hci_dev *hdev)
+ 	return 0;
+ }
+ 
+-static int qca_setup(struct hci_uart *hu)
++static int __qca_setup(struct hci_uart *hu)
+ {
+ 	struct hci_dev *hdev = hu->hdev;
+ 	struct qca_data *qca = hu->priv;
+@@ -2087,6 +2164,18 @@ static int qca_setup(struct hci_uart *hu)
+ 	return ret;
+ }
+ 
++static int qca_setup(struct hci_uart *hu)
++{
++	struct qca_data *qca = hu->priv;
++	int ret;
++
++	set_bit(QCA_SETUP_ACTIVE, &qca->flags);
++	ret = __qca_setup(hu);
++	clear_bit(QCA_SETUP_ACTIVE, &qca->flags);
++
++	return ret;
++}
++
+ static const struct hci_uart_proto qca_proto = {
+ 	.id		= HCI_UART_QCA,
+ 	.name		= "QCA",
