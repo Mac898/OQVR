@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """check_apk.py: re-read a built APK entry by entry from its raw bytes and write its entry table.
 
-    check_apk.py APK --package PKG --signer CERT_SHA256 [--expect NAME=FILE ...]
+    check_apk.py APK --package PKG --signer CERT_SHA256 [--label LABEL] [--expect NAME=FILE ...]
                  [--entries entries.json] [--manifest handoff-manifest.json]
+    check_apk.py APK --print-package     the compiled manifest's package name (install.sh)
 
 Checks (exit 1 on the first failure):
   - no zip64; AndroidManifest.xml, classes.dex and assets/oqvr/versions.json present; versions.json well formed
@@ -11,6 +12,8 @@ Checks (exit 1 on the first failure):
   - each entry's bytes read at its offset in the file have the sha256 of the entry as unzipped
   - each --expect NAME=FILE: the entry exists, is stored and has FILE's sha256
   - an APK signing block sits right before the central directory
+  - the compiled manifest's package is PKG (and its application label LABEL, if given), and launch.sh and
+    userfiles.sh each carry exactly one `PKG=` line, naming PKG
   - assets/oqvr/bin/{launch,after,collect,userfiles,wifinets}.sh and oqvr-volume.bin are stored, the last a static
     arm64 executable; with boot files, assets/oqvr/boot/ holds
     exactly the boot files, the loader map (loaders.json, loaders.txt), the loaders and helper modules it names and
@@ -27,6 +30,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import struct
 import sys
 import zipfile
@@ -76,6 +80,83 @@ VOLUME_TOOL = "assets/oqvr/bin/oqvr-volume.bin"
 FW_LIST = "assets/oqvr/firmware.txt"
 BOOT_FILES = ("kernel.img", "initramfs.img", "boot.dtb", "loader-params.txt", "loaders.json", "loaders.txt")
 HELPERS = ("ion_secmap", "marker_read")
+
+# An Android package name as the build, the root scripts and the loader accept it (the loader also caps it at 128).
+PACKAGE_RE = re.compile(r"[a-z][a-z0-9_]*(\.[a-z0-9_]+)+")
+PKG_SCRIPTS = ("launch.sh", "userfiles.sh")     # the root scripts that carry the package (one `PKG=` line each)
+
+
+def axml_strings(b, off):
+    """The string pool chunk at off of a binary XML file: its strings (UTF-8 or UTF-16)."""
+    typ, hsize, size, count, _, flags, start = struct.unpack_from("<HHIIIII", b, off)
+    if typ != 0x0001:
+        fail("AndroidManifest.xml: no string pool")
+    utf8 = bool(flags & 0x100)
+    out = []
+    for i in range(count):
+        o = off + start + struct.unpack_from("<I", b, off + hsize + 4 * i)[0]
+        if utf8:
+            o += 2 if b[o] & 0x80 else 1                # the character count, then the byte count
+            n = b[o]
+            if n & 0x80:
+                n = ((n & 0x7f) << 8) | b[o + 1]
+                o += 1
+            o += 1
+            out.append(b[o:o + n].decode("utf-8"))
+        else:
+            n = struct.unpack_from("<H", b, o)[0]
+            o += 2
+            if n & 0x8000:
+                n = ((n & 0x7fff) << 16) | struct.unpack_from("<H", b, o)[0]
+                o += 2
+            out.append(b[o:o + 2 * n].decode("utf-16-le"))
+    return out
+
+
+def manifest_facts(b):
+    """(package, application label) of a compiled AndroidManifest.xml: the <manifest> element's package attribute
+    and the <application> element's android:label (a plain string), None for a missing one."""
+    if len(b) < 8 or struct.unpack_from("<HH", b, 0) != (0x0003, 8):
+        fail("AndroidManifest.xml: not a binary XML file")
+    strings, off, pkg, label = None, 8, None, None
+    try:
+        while off + 8 <= len(b):
+            typ, hsize, size = struct.unpack_from("<HHI", b, off)
+            if size < 8:
+                break
+            if typ == 0x0001:
+                strings = axml_strings(b, off)
+            elif typ == 0x0102 and strings is not None:
+                name = strings[struct.unpack_from("<I", b, off + 20)[0]]
+                astart, asize, acount = struct.unpack_from("<HHH", b, off + 24)
+                for i in range(acount):
+                    a = off + 16 + astart + i * asize
+                    _, an, raw = struct.unpack_from("<III", b, a)
+                    value = strings[raw] if raw != 0xFFFFFFFF else None
+                    if name == "manifest" and strings[an] == "package":
+                        pkg = value
+                    elif name == "application" and strings[an] == "label":
+                        label = value
+            off += size
+    except (struct.error, IndexError, UnicodeDecodeError):
+        fail("AndroidManifest.xml: unreadable")
+    return pkg, label
+
+
+def check_package(z, package, label):
+    """The package everywhere it is named: the compiled manifest's package (and the application label, if given)
+    and the one `PKG=` line of each root script that checks paths against it."""
+    if not PACKAGE_RE.fullmatch(package) or len(package) > 128:
+        fail(f"package {package!r} is not a package name")
+    pkg, lab = manifest_facts(z.read("AndroidManifest.xml"))
+    if pkg != package:
+        fail(f"AndroidManifest.xml names package {pkg!r}, not {package}")
+    if label is not None and lab != label:
+        fail(f"AndroidManifest.xml's application label is {lab!r}, not {label!r}")
+    for s in PKG_SCRIPTS:
+        lines = [l for l in z.read("assets/oqvr/bin/" + s).decode("utf-8").splitlines() if l.startswith("PKG=")]
+        if lines != ["PKG=" + package]:
+            fail(f"assets/oqvr/bin/{s}: its PKG line is {lines!r}, not PKG={package}")
 
 
 def check_loader_map(z, by_name):
@@ -187,14 +268,25 @@ def check_launch_assets(z, by_name):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("apk")
-    ap.add_argument("--package", required=True)
-    ap.add_argument("--signer", required=True)
+    ap.add_argument("--print-package", action="store_true", help="print the manifest's package and stop")
+    ap.add_argument("--package")
+    ap.add_argument("--label")
+    ap.add_argument("--signer")
     ap.add_argument("--version-code", type=int, default=1)
     ap.add_argument("--version-name", default="")
     ap.add_argument("--expect", action="append", default=[])
     ap.add_argument("--entries")
     ap.add_argument("--manifest")
     a = ap.parse_args()
+    if a.print_package:
+        with zipfile.ZipFile(a.apk) as z:
+            pkg, _ = manifest_facts(z.read("AndroidManifest.xml"))
+        if pkg is None or not PACKAGE_RE.fullmatch(pkg):
+            fail(f"AndroidManifest.xml: package {pkg!r} is not a package name")
+        print(pkg)
+        return
+    if not a.package or not a.signer:
+        ap.error("--package and --signer are required")
 
     size = os.path.getsize(a.apk)
     if size >= 1 << 32:
@@ -249,6 +341,7 @@ def main():
                 or "untested_warning" not in v:
             fail("assets/oqvr/versions.json is not a versions list")
         check_launch_assets(z, {r["name"]: r for r in rows})
+        check_package(z, a.package, a.label)
         check_volume_tool(z.read(VOLUME_TOOL))
     apk_sha = sha256_file(a.apk)
     payloads = [{"name": r["name"], "role": "payload" if r["name"].startswith("assets/qkx/") else "asset",

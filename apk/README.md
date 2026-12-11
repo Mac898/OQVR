@@ -458,6 +458,11 @@ runs. The self-check covers what that check cannot see.
 ## The APK's layout
 
 - Package `org.openquestvr.userspace`, minSdk and targetSdk 29, `allowBackup=false`, `extractNativeLibs=false`.
+  `APK_PACKAGE=` builds another package (the release build takes none): a development build as
+  `org.openquestvr.userspace.dev` (`APK_LABEL="Open Quest VR (dev)"`) installs beside the release. `aapt` renames the
+  manifest's package (the Java package stays) and `build.sh` writes the name into the one `PKG=` line of `launch.sh`
+  and `userfiles.sh`, whose path checks and loader line use it; `check_apk.py` checks the manifest and both lines.
+  `install.sh` takes the package from the APK.
 - Every stored entry starts on a 4096-byte boundary (`zipalign 4096`). `assets/qkx/rootfs.sqfs`, the JSON files,
   `assets/oqvr/bin/launch.sh`, `assets/oqvr/bin/oqvr-volume.bin` and every file under `assets/oqvr/boot/` are stored, not compressed, because the launch
   reads them from the installed APK at their offsets. No zip64: the APK stays below 4 GiB. `aapt` unpacks `.gz`

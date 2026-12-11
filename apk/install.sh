@@ -12,16 +12,21 @@
 # An APK signed with another key (a test build vs a release) cannot replace the installed one: Android refuses the
 # update. --replace then uninstalls the installed app first, which also deletes its data (the root password hash, the
 # Wi-Fi key, the options): set them again in the app afterwards. Without --replace nothing is uninstalled.
-# Needs: adb and one headset connected with USB debugging allowed. Writes nothing on the headset except through
+# The package is the APK's own (its compiled manifest, read by check_apk.py): a development build
+# (org.openquestvr.userspace.dev) installs beside the release, and --replace only ever uninstalls that package.
+# Needs: adb, python3 and one headset connected with USB debugging allowed. Writes nothing on the headset except through
 # Android's package manager.
 set -eu
-PKG=org.openquestvr.userspace
+HERE=$(cd "$(dirname "$0")" && pwd)
 REPLACE=
 [ "${1:-}" = --replace ] && { REPLACE=1; shift; }
 APK=${1:?usage: install.sh [--replace] APK}
 [ -f "$APK" ] || { echo "install.sh: no file $APK"; exit 1; }
 ADB=${ADB:-adb}
 die() { echo "install.sh: $*" >&2; exit 1; }
+PKG=$(python3 -I "$HERE/check_apk.py" "$APK" --print-package) || die "cannot read the APK's package: $PKG"
+case $PKG in *[!a-z0-9_.]*) die "the APK's package is not a package name" ;; esac
+echo "$PKG" | grep -Eqx '[a-z][a-z0-9_]*(\.[a-z0-9_]+)+' || die "the APK's package $PKG is not a package name"
 
 [ "$($ADB get-state 2>/dev/null)" = device ] || die "no headset (adb get-state is not 'device')"
 want=$(sha256sum "$APK" | cut -d' ' -f1)

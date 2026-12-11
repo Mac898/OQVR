@@ -34,6 +34,11 @@
 #              not be readable by group or others, and RELEASE_SIGNER (the release certificate's sha256, as
 #              `keytool -list -v` or `apksigner verify --print-certs` print it) must equal the signer of the result
 #   VERSION_CODE, VERSION_NAME   the app's version (default 1, 0.0.0-dev)
+#   APK_PACKAGE  the app's package name (default org.openquestvr.userspace, the release's; a release build takes no
+#              other). Another name (e.g. org.openquestvr.userspace.dev) installs beside the release: aapt renames
+#              the manifest's package (the Java package stays), and the `PKG=` line of launch.sh and userfiles.sh,
+#              the name their path checks and the loader's apk_package use, is set to it here at build time
+#   APK_LABEL  the app's label for another package (default: the manifest's), letters, digits, spaces and ().-
 #   IMAGE, DEBIAN_SNAPSHOT       the container (Debian 11 by digest) and its package snapshot
 #
 # Debian 11 is the newest Debian that packages dx and the platform android.jar; the snapshot keeps it buildable.
@@ -44,6 +49,18 @@ IMAGE=${IMAGE:-docker.io/library/debian@sha256:c0a2ad73611131275b0e9a2e7544cfe37
 DEBIAN_SNAPSHOT=${DEBIAN_SNAPSHOT-20260824T000000Z}
 USER_SLOT=${USER_SLOT:-32768}
 FIRMWARE=${FIRMWARE-$HERE/firmware.txt}
+RELEASE_PACKAGE=org.openquestvr.userspace
+APK_PACKAGE=${APK_PACKAGE:-$RELEASE_PACKAGE}
+APK_LABEL=${APK_LABEL:-}
+# (the case first: grep -x would accept a value of several lines if one of them matched)
+case $APK_PACKAGE in *[!a-z0-9_.]*) APK_PACKAGE=- ;; esac
+echo "$APK_PACKAGE" | grep -Eqx '[a-z][a-z0-9_]*(\.[a-z0-9_]+)+' && [ ${#APK_PACKAGE} -le 128 ] ||
+	{ echo "build.sh: APK_PACKAGE is not a package name"; exit 1; }
+case $APK_LABEL in *[!A-Za-z0-9\ \(\).-]*) APK_LABEL=-bad ;; esac
+[ -z "$APK_LABEL" ] || echo "$APK_LABEL" | grep -Eqx '[A-Za-z0-9][A-Za-z0-9 ().-]{0,47}' ||
+	{ echo "build.sh: APK_LABEL may hold only letters, digits, spaces and ().- (at most 48)"; exit 1; }
+[ "${RELEASE:-}" != 1 ] || { [ "$APK_PACKAGE" = "$RELEASE_PACKAGE" ] && [ -z "$APK_LABEL" ]; } ||
+	{ echo "build.sh: a release is $RELEASE_PACKAGE with its own label only"; exit 1; }
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 KEYKIND=given
@@ -54,7 +71,24 @@ fi
 rm -f "$OUT/open-quest-vr.apk" "$OUT/open-quest-vr.apk.sha256" "$OUT/entries.json" "$OUT/handoff-manifest.json" \
 	"$OUT/oqvr-volume.bin"
 
-set --
+# The root scripts as the APK carries them: the package substituted into the one `PKG=` line of each script that
+# checks paths against it (the source names the release package), the others as they are.
+BIN=$OUT/bin-staged
+rm -rf "$BIN"
+mkdir -p "$BIN"
+for s in launch.sh after.sh collect.sh userfiles.sh wifinets.sh; do
+	case $s in
+	launch.sh | userfiles.sh)
+		[ "$(grep -c '^PKG=' "$HERE/$s")" = 1 ] && [ "$(grep -cxF "PKG=$RELEASE_PACKAGE" "$HERE/$s")" = 1 ] ||
+			{ echo "build.sh: $s has no single PKG=$RELEASE_PACKAGE line"; exit 1; }
+		sed "s/^PKG=$RELEASE_PACKAGE\$/PKG=$APK_PACKAGE/" "$HERE/$s" > "$BIN/$s"
+		[ "$(grep -c '^PKG=' "$BIN/$s")" = 1 ] && [ "$(grep -cxF "PKG=$APK_PACKAGE" "$BIN/$s")" = 1 ] ||
+			{ echo "build.sh: $s: the package was not substituted"; exit 1; } ;;
+	*) cp "$HERE/$s" "$BIN/$s" ;;
+	esac
+done
+
+set -- -v "$BIN":/in/bin:ro
 STAGE=$OUT/boot-staged
 rm -rf "$STAGE"
 if [ -n "${BOOT:-}" ]; then
@@ -83,7 +117,7 @@ if [ -n "${KEYSTORE:-}" ]; then
 fi
 podman run --rm --pull=missing "$@" -e IMAGE_REF="$IMAGE" -e DEBIAN_SNAPSHOT="$DEBIAN_SNAPSHOT" \
 	-e VERSION_CODE="${VERSION_CODE:-1}" -e VERSION_NAME="${VERSION_NAME:-0.0.0-dev}" -e USER_SLOT="$USER_SLOT" \
-	-e KEYKIND="$KEYKIND" -v "$HERE":/recipe:ro -v "$OUT":/out "$IMAGE" sh /recipe/in-container.sh
+	-e KEYKIND="$KEYKIND" -e APK_PACKAGE="$APK_PACKAGE" -e APK_LABEL="$APK_LABEL" -v "$HERE":/recipe:ro -v "$OUT":/out "$IMAGE" sh /recipe/in-container.sh
 
 if [ "$KEYKIND" = release ]; then
 	got=$(tr 'A-F' 'a-f' < "$OUT/signer-cert.sha256" | tr -d ' :\n')
@@ -96,12 +130,12 @@ if [ -n "${BOOT:-}" ]; then
 		set -- "$@" --expect "assets/oqvr/boot/$f=$STAGE/$f"
 	done
 fi
-python3 -I "$HERE/check_apk.py" "$OUT/open-quest-vr.apk" --package org.openquestvr.userspace \
+python3 -I "$HERE/check_apk.py" "$OUT/open-quest-vr.apk" --package "$APK_PACKAGE" ${APK_LABEL:+--label "$APK_LABEL"} \
 	--signer "$(cat "$OUT/signer-cert.sha256")" --version-code "${VERSION_CODE:-1}" \
 	--version-name "${VERSION_NAME:-0.0.0-dev}" ${ROOTFS:+--expect assets/qkx/rootfs.sqfs="$ROOTFS"} \
-	--expect assets/oqvr/bin/launch.sh="$HERE/launch.sh" --expect assets/oqvr/bin/after.sh="$HERE/after.sh" \
-	--expect assets/oqvr/bin/collect.sh="$HERE/collect.sh" --expect assets/oqvr/bin/userfiles.sh="$HERE/userfiles.sh" \
-	--expect assets/oqvr/bin/wifinets.sh="$HERE/wifinets.sh" --expect assets/oqvr/bin/oqvr-volume.bin="$OUT/oqvr-volume.bin" \
+	--expect assets/oqvr/bin/launch.sh="$BIN/launch.sh" --expect assets/oqvr/bin/after.sh="$BIN/after.sh" \
+	--expect assets/oqvr/bin/collect.sh="$BIN/collect.sh" --expect assets/oqvr/bin/userfiles.sh="$BIN/userfiles.sh" \
+	--expect assets/oqvr/bin/wifinets.sh="$BIN/wifinets.sh" --expect assets/oqvr/bin/oqvr-volume.bin="$OUT/oqvr-volume.bin" \
 	${FIRMWARE:+--expect assets/oqvr/firmware.txt="$FIRMWARE"} "$@" \
 	--entries "$OUT/entries.json" --manifest "$OUT/handoff-manifest.json"
 python3 -I "$HERE/handoff_fit.py" "$OUT/handoff-manifest.json"

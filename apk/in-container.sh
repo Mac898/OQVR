@@ -4,6 +4,8 @@
 # with Debian's own Android tools only: javac (OpenJDK 11), dx (dalvik-exchange), aapt, zipalign, apksigner and the
 # platform android.jar (android-sdk-platform-23). No Google SDK download, no licence to accept.
 #   /recipe  this directory (read only)       /out  the output directory
+#   /in/bin/         the root scripts as build.sh staged them (the package in launch.sh and userfiles.sh)
+#   APK_PACKAGE, APK_LABEL  the package (checked by build.sh; another than the manifest's renames it) and its label
 #   /in/rootfs.sqfs  optional root image       /in/versions.json  optional versions list (default: the recipe's)
 #   /in/firmware.txt optional list of the firmware files the root image carries (`oqvr-firmware 1`, `fw NAME SHA256`)
 #   /in/boot/        optional boot files for the Launch as loader_map.py staged them (kernel.img, initramfs.img,
@@ -58,7 +60,7 @@ find "$W/classes" -exec touch -h -d @0 {} +
 # each script against it before it runs one.
 cp "${VERSIONS_IN:-/recipe/versions.json}" "$W/assets/oqvr/versions.json"
 mkdir -p "$W/assets/oqvr/bin"
-for s in launch.sh after.sh collect.sh userfiles.sh wifinets.sh; do cp "/recipe/$s" "$W/assets/oqvr/bin/$s"; done
+for s in launch.sh after.sh collect.sh userfiles.sh wifinets.sh; do cp "/in/bin/$s" "$W/assets/oqvr/bin/$s"; done
 # The read-write volume's tool (volume/oqvr-volume.c), static for the headset's arm64 Android; launch.sh and the app
 # run it through su. Also left in /out, so build.sh checks that the APK carries exactly this file.
 aarch64-linux-gnu-gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static -s -Wl,--build-id=none \
@@ -84,7 +86,18 @@ if [ -d /in/boot ]; then
 fi
 find "$W/assets" -exec touch -h -d @0 {} +
 
-aapt package -f -M /recipe/AndroidManifest.xml -I "$JAR" -A "$W/assets" -F "$W/unsigned.apk" \
+# Another package than the manifest's (a development build beside the release): aapt renames it in the compiled
+# manifest (relative class names become the Java package's, which stays), and the label is the build's.
+MANIFEST_PKG=$(sed -n 's/^ *package="\([a-z0-9_.]*\)">*$/\1/p' /recipe/AndroidManifest.xml)
+PACKAGE=${APK_PACKAGE:-$MANIFEST_PKG}
+cp /recipe/AndroidManifest.xml "$W/AndroidManifest.xml"
+if [ -n "${APK_LABEL:-}" ]; then
+	[ "$(grep -c 'android:label="open-quest-vr"' "$W/AndroidManifest.xml")" = 2 ] || { echo "in-container: labels?"; exit 1; }
+	sed -i "s/android:label=\"open-quest-vr\"/android:label=\"$APK_LABEL\"/" "$W/AndroidManifest.xml"
+fi
+set --
+[ "$PACKAGE" = "$MANIFEST_PKG" ] || set -- --rename-manifest-package "$PACKAGE"
+aapt package -f -M "$W/AndroidManifest.xml" -I "$JAR" -A "$W/assets" -F "$W/unsigned.apk" "$@" \
 	--version-code "$VERSION_CODE" --version-name "$VERSION_NAME" -0 sqfs -0 json -0 sh -0 img -0 dtb -0 ko \
 	-0 txt -0 bin
 (cd "$W/dex" && aapt add "$W/unsigned.apk" classes.dex > /dev/null)
@@ -116,7 +129,7 @@ zipalign -c 4096 "$W/signed.apk"
 cp "$W/signed.apk" /out/open-quest-vr.apk
 grep -i 'certificate SHA-256 digest' "$W/verify.txt" | head -1 | sed 's/.*: //' > /out/signer-cert.sha256
 {
-	echo "open-quest-vr APK, version $VERSION_NAME ($VERSION_CODE), package org.openquestvr.userspace"
+	echo "open-quest-vr APK, version $VERSION_NAME ($VERSION_CODE), package $PACKAGE${APK_LABEL:+, label $APK_LABEL}"
 	echo "image: ${IMAGE_REF:-unknown}; snapshot: ${DEBIAN_SNAPSHOT:-none}"
 	echo "signing key: $KEYKIND; signer certificate sha256: $(cat /out/signer-cert.sha256)"
 	echo "tools:"
