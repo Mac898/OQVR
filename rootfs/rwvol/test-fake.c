@@ -7,15 +7,31 @@
  *             written under OQVR_FAKE_ROOT; every other path is the host's own (/dev/null, the mount point)
  *   nodes     a block node is a regular file with a NAME.rdev file beside it ("MAJ:MIN"); lstat reports it as a
  *             block device. mknod makes it as a hard link to OQVR_FAKE_ROOT/backing/MAJ_MIN, the volume's loop file
- *   mount     recorded and added to the fake mountinfo (umount2 takes it out; OQVR_FAKE_BUSY=DIR fails it EBUSY)
+ *   mount     recorded and added to the fake mountinfo (umount2 takes it out; OQVR_FAKE_BUSY=DIR fails it EBUSY;
+ *             OQVR_FAKE_RO_BUSY=DIR fails its read-only remount EBUSY)
+ *   bind      an MS_BIND mount recorded (`bind SRC DIR FLAGS`) and added to the fake mountinfo with the device of the
+ *             newest mount whose mount point holds SRC (OQVR_FAKE_BIND_FAIL=DIR fails it EINVAL); the mount itself
+ *             is not made, so the volume's top is the plain mount point directory
+ *   statvfs   the host's, with ST_RDONLY added unless the path is OQVR_FAKE_RW or OQVR_FAKE_RW2 (the image's
+ *             directories are read-only)
+ *   freeze    FIFREEZE recorded with the directory the fd was opened as (OQVR_FAKE_FREEZE_FAIL fails it EOPNOTSUPP,
+ *             OQVR_FAKE_FREEZE_BUSY fails it EBUSY: frozen already)
+ *   syncfs    recorded with the directory the fd was opened as (OQVR_FAKE_SYNCFS_FAIL fails it EIO, as the kernel returns
+ *             a write-out that failed)
  *   dm        DM_DEV_REMOVE removes the fake sysfs entry of that name (OQVR_FAKE_DM_BUSY=NAME fails it EBUSY)
  *   exec      the e2fsprogs in /usr/libexec/oqvr-rwvol run from OQVR_FAKE_E2 (the host's), the volume's node in
- *             their arguments replaced by its loop file
+ *             their arguments replaced by its loop file; OQVR_FAKE_E2FSCK_NOP: e2fsck does nothing and ends with 0,
+ *             OQVR_FAKE_MKFS_FAIL: mke2fs does nothing and ends with 1, OQVR_FAKE_E2_KILL: either kills the program
+ *             that runs it, as a unit's stop does in the middle of it
+ *   rename    the host's; OQVR_FAKE_CUT=NAME: the process ends (as at a power cut) where an entry would get that name;
+ *             OQVR_FAKE_FULL=NAME: ENOSPC there, as on a full volume
  *   geteuid   0, or OQVR_FAKE_UID
  *
  * Every operation that would change the system, and every open of a /dev path, is one line in OQVR_FAKE_LOG, with
  * the paths as the program named them: `open PATH`, `mknod PATH MAJ:MIN`, `unlink PATH`, `exec NAME ARGS...`,
- * `mount SRC DIR TYPE FLAGS DATA`, `remount-ro DIR`, `umount DIR`, `flush PATH`, `dm-remove NAME`.
+ * `mount SRC DIR TYPE FLAGS DATA`, `bind SRC DIR FLAGS`, `remount-ro DIR`, `umount DIR`, `freeze DIR`, `syncfs DIR`,
+ * `flush PATH`,
+ * `dm-remove NAME`.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -23,18 +39,22 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/dm-ioctl.h>
+#include <sys/ioctl.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
 
 #define REAL(name) static __typeof__(name) *real_##name; if (!real_##name) real_##name = dlsym(RTLD_NEXT, #name)
 
-static const char *const prefixes[] = {"/sys", "/proc/self/mountinfo", "/dev/mapper", "/usr/libexec/oqvr-rwvol"};
+static const char *const prefixes[] = {"/sys", "/proc/self/mountinfo", "/dev/mapper", "/usr/libexec/oqvr-rwvol",
+	"/run/oqvr-rwvol-used"};
 static char fd_dev[64][64];	/* the volume node an fd was opened as (any mapper node but control), or "" */
 
 static void op(const char *fmt, ...)
@@ -160,6 +180,19 @@ int lstat(const char *path, struct stat *st)
 	return r;
 }
 
+/* Read-only unless the path is OQVR_FAKE_RW or OQVR_FAKE_RW2 (the image's directories are; the work dir's are not) */
+int statvfs(const char *path, struct statvfs *vs)
+{
+	const char *a = getenv("OQVR_FAKE_RW"), *b = getenv("OQVR_FAKE_RW2");
+	int r;
+
+	REAL(statvfs);
+	r = real_statvfs(path, vs);
+	if (!r && !(a && !strcmp(a, path)) && !(b && !strcmp(b, path)))
+		vs->f_flag |= ST_RDONLY;
+	return r;
+}
+
 int mkdir(const char *path, mode_t mode)
 {
 	char buf[4096];
@@ -198,12 +231,28 @@ int unlink(const char *path)
 	const char *m = map(path, buf, sizeof(buf));
 
 	REAL(unlink);
-	op("unlink %s", path);
+	if (strcmp(path, "/run/oqvr-rwvol-used"))	/* its own note in RAM */
+		op("unlink %s", path);
 	if (m != path) {
 		snprintf(side, sizeof(side), "%s.rdev", m);
 		real_unlink(side);
 	}
 	return real_unlink(m);
+}
+
+int renameat(int ofd, const char *old, int nfd, const char *new)
+{
+	const char *cut = getenv("OQVR_FAKE_CUT");
+	const char *full = getenv("OQVR_FAKE_FULL");
+
+	REAL(renameat);
+	if (cut && !strcmp(cut, new))
+		_exit(9);
+	if (full && !strcmp(full, new)) {
+		errno = ENOSPC;
+		return -1;
+	}
+	return real_renameat(ofd, old, nfd, new);
 }
 
 int fsync(int fd)
@@ -249,7 +298,49 @@ int mount(const char *src, const char *dir, const char *type, unsigned long flag
 
 	REAL(fopen);
 	if (flags & MS_REMOUNT) {
+		const char *rb = getenv("OQVR_FAKE_RO_BUSY");
+
 		op("remount-%s %s", flags & MS_RDONLY ? "ro" : "rw", dir);
+		if (rb && !strcmp(rb, dir)) {
+			errno = EBUSY;
+			return -1;
+		}
+		return 0;
+	}
+	if (flags & MS_BIND) {
+		const char *bf = getenv("OQVR_FAKE_BIND_FAIL");
+		char line[8192], point[4096], dev[64] = "";
+
+		op("bind %s %s %#lx", src, dir, flags);
+		if (bf && !strcmp(bf, dir)) {
+			errno = EINVAL;
+			return -1;
+		}
+		/* The bind's device: that of the newest mount whose mount point holds src */
+		snprintf(p, sizeof(p), "%s/proc/self/mountinfo", getenv("OQVR_FAKE_ROOT"));
+		f = real_fopen(p, "r");
+		if (!f)
+			return -1;
+		while (fgets(line, sizeof(line), f)) {
+			char d[64];
+			size_t n;
+
+			if (sscanf(line, "%*u %*u %63s %*s %4095s", d, point) != 2)
+				continue;
+			n = strlen(point);
+			if (!strncmp(src, point, n) && src[n] == '/')
+				snprintf(dev, sizeof(dev), "%s", d);
+		}
+		fclose(f);
+		if (!dev[0]) {
+			errno = EINVAL;
+			return -1;
+		}
+		f = real_fopen(p, "a");
+		if (!f)
+			return -1;
+		fprintf(f, "91 1 %s %s %s rw,noatime - ext4 /dev/mapper/qkx-vol rw\n", dev, src, dir);
+		fclose(f);
 		return 0;
 	}
 	op("mount %s %s %s %#lx %s", src, dir, type, flags, data ? (const char *)data : "-");
@@ -329,6 +420,28 @@ static int dm_drop(const char *name)
 	return found;
 }
 
+/* One line: @what and the directory @fd was opened as */
+static void op_dir(const char *what, int fd)
+{
+	char l[64], dir[4096];
+	ssize_t n;
+
+	snprintf(l, sizeof(l), "/proc/self/fd/%d", fd);
+	n = readlink(l, dir, sizeof(dir) - 1);
+	dir[n > 0 ? n : 0] = 0;
+	op("%s %s", what, dir);
+}
+
+int syncfs(int fd)
+{
+	op_dir("syncfs", fd);
+	if (getenv("OQVR_FAKE_SYNCFS_FAIL")) {
+		errno = EIO;
+		return -1;
+	}
+	return 0;
+}
+
 int ioctl(int fd, unsigned long req, ...)
 {
 	const char *busy = getenv("OQVR_FAKE_DM_BUSY");
@@ -340,6 +453,18 @@ int ioctl(int fd, unsigned long req, ...)
 	va_start(ap, req);
 	arg = va_arg(ap, void *);
 	va_end(ap);
+	if (req == _IOWR('X', 119, int)) {	/* FIFREEZE */
+		op_dir("freeze", fd);
+		if (getenv("OQVR_FAKE_FREEZE_BUSY")) {
+			errno = EBUSY;
+			return -1;
+		}
+		if (getenv("OQVR_FAKE_FREEZE_FAIL")) {
+			errno = EOPNOTSUPP;
+			return -1;
+		}
+		return 0;
+	}
 	if (req != DM_DEV_REMOVE)
 		return real_ioctl(fd, req, arg);
 	io = arg;
@@ -374,6 +499,14 @@ int execve(const char *path, char *const argv[], char *const envp[])
 	}
 	args[i] = NULL;
 	op("%s", line);
+	if (getenv("OQVR_FAKE_E2_KILL")) {
+		kill(getppid(), SIGKILL);
+		_exit(0);
+	}
+	if (getenv("OQVR_FAKE_E2FSCK_NOP") && strstr(path, "/e2fsck"))
+		_exit(0);
+	if (getenv("OQVR_FAKE_MKFS_FAIL") && strstr(path, "/mke2fs"))
+		_exit(1);
 	snprintf(prog, sizeof(prog), "%s/%s", e2, path + strlen(lx));
 	args[0] = prog;
 	return real_execve(prog, args, envp);
