@@ -1,0 +1,310 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""oqvr-update-check: is a newer release of the project out than the one running? Advice for the system menu only.
+
+    oqvr-update-check [--state FILE] [--version-file FILE] [--url URL --cacert FILE]
+    oqvr-update-check --ended [--state FILE] [--version-file FILE]
+
+One HTTPS GET of the public repository's release feed (FEED_URL: GitHub's Atom feed of the releases, prereleases
+included), nothing else: no redirect is followed, nothing is downloaded or installed, nothing is sent but the
+request itself (a generic user agent, no cookie, no device detail, no version). It is sent only once the clock is
+set: before that every answer about certificates and times would be wrong, so an early check waits for the clock
+(WAIT_S at most) and otherwise says so (why=clock). The result is one line in the state
+file (written as a new file renamed over the old one), which the menu daemon shows:
+
+    checking running=VER since=EPOCH
+    available running=VER latest=TAG checked=EPOCH name=TITLE    a newer release than the one running
+    current running=VER latest=TAG checked=EPOCH name=TITLE      none newer (TAG: the newest release out)
+    latest running=unknown latest=TAG checked=EPOCH name=TITLE   the running version is unknown: no comparison
+    failed running=VER checked=EPOCH why=WORD                    offline, dns, timeout, tls, clock, moved,
+                                                                 rate-limited, http-NNN, too-big, malformed,
+                                                                 no-releases, killed, error
+
+checked=0: the time of the check is not known, as the clock was not set.
+
+--ended is the unit's ExecStopPost: when the check did not end by itself (systemd's SERVICE_RESULT is not success:
+killed, out of time, not started), it writes the failed line the check could not write. It sends nothing.
+
+Versions: a release tag is vMAJOR.MINOR[.PATCH][-preN] or betaMAJOR.MINOR[.PATCH][-preN]; a final release is newer
+than its prereleases, preN orders by N; tags of another shape are ignored. The running version (the version file,
+written when the image is built) has the same shape without the leading v; a bare MAJOR.MINOR (a build that was not
+given its release name) is compared by MAJOR.MINOR only, so only a newer series shows as an update.
+
+The answer is advice: a forged one can at worst show a release that does not exist. The update itself is the user's
+own act (the new app, installed from a PC), and Android only takes an update signed with the app's own key.
+
+--url, --cacert and --return-file are for tests: the URL must name the loopback address (127.0.0.1) over HTTPS.
+Exit status 0 when the state was written (whatever the answer), 2 on bad arguments or an unwritable state.
+"""
+import argparse
+import os
+import re
+import selectors
+import subprocess
+import sys
+import time
+
+FEED_URL = "https://github.com/Mac898/OQVR/releases.atom"
+USER_AGENT = "release-check"
+CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
+CURL = "/usr/bin/curl"
+STATE = "/run/oqvr-update/state"
+VERSION_FILE = "/usr/share/oqvr-update/version"
+RETURN_FILE = "/run/oqvr/boot-return"
+MAX_BYTES = 1 << 20          # the feed holds ten releases with their notes: tens of KiB
+CONNECT_S = 8
+TOTAL_S = 15
+# The unit allows 30 s from its start: the wait for the clock, then the request in what is left until RUN_S, then
+# GRACE_S for a curl that does not keep its own limit.
+WAIT_S = 18
+RUN_S = 25
+GRACE_S = 3
+START = time.monotonic()     # the time of day jumps when the clock is set; this does not
+# The clock is set when both hold. There is no clock chip that keeps the time: a boot starts at the date built into
+# systemd, months in the past, until systemd-timesyncd has an answer from a time server. It makes SYNCED then, but
+# also when the kernel refused the new time, so the clock must be past the day this check was written as well.
+SYNCED = "/run/systemd/timesync/synchronized"
+CLOCK_FLOOR = 1798070400     # 2026-12-24 UTC
+
+TAG_RE = re.compile(r"(?:v|beta)(\d{1,4})\.(\d{1,4})(?:\.(\d{1,4}))?(?:-pre(\d{1,6}))?")
+RUN_RE = re.compile(r"(\d{1,4})\.(\d{1,4})(?:\.(\d{1,4}))?(?:-pre(\d{1,6}))?")
+ENTRY_RE = re.compile(r"<entry\b.*?</entry>", re.S)
+TAG_LINK_RE = re.compile(r"/releases/tag/([^\"'<>?#\s]{1,64})[\"']")
+TITLE_RE = re.compile(r"<title\b[^>]*>(.*?)</title>", re.S)
+ENTITIES = {"&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&apos;": "'", "&amp;": "&"}
+
+# curl's exit codes (curl(1) "EXIT CODES") as the menu's words.
+CURL_WHY = {5: "dns", 6: "dns", 7: "offline", 28: "timeout", 35: "tls", 45: "offline", 51: "tls", 53: "tls",
+            54: "tls", 56: "offline", 58: "tls", 59: "tls", 60: "tls", 63: "too-big", 77: "tls", 83: "tls",
+            90: "tls", 91: "tls"}
+
+
+def tag_key(tag):
+    """(major, minor, patch, pre) for a release tag, pre = a large number for a final release; None if another
+    shape."""
+    m = TAG_RE.fullmatch(tag)
+    if not m:
+        return None
+    return (int(m[1]), int(m[2]), int(m[3] or 0), int(m[4]) if m[4] else 1 << 30)
+
+
+def running_key(ver):
+    """(key, series_only) for the running version, or (None, False) if it has another shape."""
+    m = RUN_RE.fullmatch(ver)
+    if not m:
+        return None, False
+    series = m[3] is None and m[4] is None
+    return (int(m[1]), int(m[2]), int(m[3] or 0), int(m[4]) if m[4] else 1 << 30), series
+
+
+def newer(latest, run, series):
+    return latest[:2] > run[:2] if series else latest > run
+
+
+def unescape(s):
+    return re.sub(r"&(?:lt|gt|quot|#39|apos|amp);", lambda m: ENTITIES[m[0]], s)
+
+
+def clean(s, n):
+    """Printable ASCII, single spaces, at most n characters."""
+    s = "".join(c if " " <= c <= "~" else " " for c in s)
+    return " ".join(s.split())[:n].strip()
+
+
+def releases(body):
+    """[(key, tag, title)] of the feed's entries whose tag has the project's shape; None if it is not a feed."""
+    if "<feed" not in body[:4096]:
+        return None
+    out = []
+    for e in ENTRY_RE.findall(body):
+        m = TAG_LINK_RE.search(e)
+        if not m:
+            continue
+        tag = m[1]
+        k = tag_key(tag)
+        if k is None:
+            continue
+        t = TITLE_RE.search(e)
+        title = clean(unescape(t[1]), 60) if t else ""
+        out.append((k, tag, title or tag))
+    return out
+
+
+def clock_set():
+    return os.path.exists(SYNCED) and time.time() >= CLOCK_FLOOR
+
+
+def stamp():
+    """The time for checked=, 0 while the clock is not set."""
+    return int(time.time()) if clock_set() else 0
+
+
+def has_route():
+    """Is there a default route (a network the clock can be set from)? True if that cannot be told."""
+    try:
+        with open("/proc/self/net/route", encoding="ascii") as f:
+            for w in map(str.split, f):  # interface, destination, gateway, flags (1 up, 0x200 reject), ..., mask
+                if w[1] == w[7] == "00000000" and int(w[3], 16) & 0x201 == 1:
+                    return True
+    except (OSError, ValueError, IndexError):
+        return True
+    try:
+        with open("/proc/self/net/ipv6_route", encoding="ascii") as f:
+            for w in map(str.split, f):  # destination, its prefix length, ..., flags, interface
+                if w[0] == "0" * 32 and w[1] == "00" and int(w[8], 16) & 0x201 == 1:
+                    return True
+    except FileNotFoundError:
+        pass  # no IPv6
+    except (OSError, ValueError, IndexError):
+        return True
+    return False
+
+
+def wait_clock():
+    """None once the clock is set, else why there is no check: offline (no network to set it from), clock."""
+    while not clock_set():
+        if not has_route():
+            return "offline"
+        if time.monotonic() - START >= WAIT_S:
+            return "clock"
+        time.sleep(0.25)
+    return None
+
+
+def fetch(url, cacert):
+    """(http_code, body, why): why is None when a body came back."""
+    total = max(1.0, min(TOTAL_S, RUN_S - (time.monotonic() - START)))
+    argv = [CURL, "-q", "--silent", "--show-error", "--proto", "=https", "--max-redirs", "0",
+            "--connect-timeout", str(CONNECT_S), "--max-time", f"{total:.1f}", "--max-filesize", str(MAX_BYTES),
+            "--cacert", cacert, "--user-agent", USER_AGENT, "--header", "Accept: application/atom+xml",
+            "--output", "-", "--write-out", "\n%{http_code}", url]
+    env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "HOME": "/nonexistent"}
+    try:
+        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             env=env, start_new_session=True)
+    except OSError:
+        return 0, b"", "error"
+    buf, deadline = bytearray(), time.monotonic() + total + GRACE_S
+    sel = selectors.DefaultSelector()
+    sel.register(p.stdout, selectors.EVENT_READ)
+    too_big = False
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        if not sel.select(left):
+            continue
+        d = os.read(p.stdout.fileno(), 65536)
+        if not d:
+            break
+        buf += d
+        if len(buf) > MAX_BYTES + 16:
+            too_big = True
+            break
+    sel.close()
+    if p.poll() is None:
+        p.kill()
+    rc = p.wait()
+    p.stdout.close()
+    if too_big:
+        return 0, b"", "too-big"
+    if time.monotonic() >= deadline:
+        return 0, b"", "timeout"
+    if rc != 0:
+        return 0, b"", CURL_WHY.get(rc, "error")
+    body, _, code = bytes(buf).rpartition(b"\n")
+    try:
+        return int(code), body, None
+    except ValueError:
+        return 0, b"", "error"
+
+
+def check(url, cacert, running):
+    """The state line's words after the first (running=...), and the state word."""
+    now = int(time.time())
+    code, body, why = fetch(url, cacert)
+    if why:
+        return "failed", f"checked={now} why={why}"
+    if 300 <= code < 400:
+        return "failed", f"checked={now} why=moved"
+    if code == 429 or (code == 403 and b"rate limit" in body[:4096].lower()):
+        return "failed", f"checked={now} why=rate-limited"
+    if code != 200:
+        return "failed", f"checked={now} why=http-{code if 100 <= code <= 599 else 0}"
+    rel = releases(body.decode("utf-8", "replace"))
+    if rel is None:
+        return "failed", f"checked={now} why=malformed"
+    if not rel:
+        return "failed", f"checked={now} why=no-releases"
+    key, tag, title = max(rel)
+    run, series = running_key(running)
+    if run is None:
+        state = "latest"  # a running version of no known shape: what is out, without a comparison
+    else:
+        state = "available" if newer(key, run, series) else "current"
+    return state, f"latest={tag} checked={now} name={title}"
+
+
+def write_state(path, line):
+    tmp = path + ".new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    try:
+        os.write(fd, (line + "\n").encode("ascii", "replace"))
+    finally:
+        os.close(fd)
+    os.rename(tmp, path)
+
+
+def ended(path, running):
+    """After the check's process: a failed state line if it did not write its answer (systemd's SERVICE_RESULT)."""
+    result = os.environ.get("SERVICE_RESULT", "")
+    if result == "success":
+        return
+    why = {"timeout": "timeout", "signal": "killed", "core-dump": "killed"}.get(result, "error")
+    write_state(path, f"failed running={running} checked={stamp()} why={why}")
+    print(f"oqvr-update-check: failed why={why}: the check ended with {clean(result, 24) or 'no result'} "
+          f"({clean(os.environ.get('EXIT_CODE', ''), 16)} {clean(os.environ.get('EXIT_STATUS', ''), 16)})")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Is a newer release out? (advice for the system menu)")
+    ap.add_argument("--state", default=STATE)
+    ap.add_argument("--version-file", default=VERSION_FILE)
+    ap.add_argument("--url", default=FEED_URL)
+    ap.add_argument("--cacert", default=CA_BUNDLE)
+    ap.add_argument("--ended", action="store_true", help="the unit's ExecStopPost: record a check that was killed")
+    ap.add_argument("--return-file", default=RETURN_FILE, help=argparse.SUPPRESS)
+    a = ap.parse_args()
+    if a.url != FEED_URL and not re.fullmatch(r"https://127\.0\.0\.1(:\d{1,5})?/[!-~]*", a.url):
+        print("oqvr-update-check: --url must be the loopback address over HTTPS (tests only)", file=sys.stderr)
+        return 2
+    if os.path.exists(a.return_file):
+        return 0  # the return to Android is under way: nothing to show any more
+    try:
+        with open(a.version_file, encoding="ascii", errors="replace") as f:
+            running = f.readline(64).strip()
+    except OSError:
+        running = ""
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,24}", running):
+        running = "unknown"
+    try:
+        if a.ended:
+            ended(a.state, running)
+            return 0
+        write_state(a.state, f"checking running={running} since={int(time.time())}")
+        why = None
+        if not clock_set():
+            why = wait_clock()
+            if why is None:  # the clock has jumped: a start time from before it would read as a check that hangs
+                write_state(a.state, f"checking running={running} since={int(time.time())}")
+        state, rest = ("failed", f"checked=0 why={why}") if why else check(a.url, a.cacert, running)
+        write_state(a.state, f"{state} running={running} {rest}")
+        print(f"oqvr-update-check: {state} running={running} {rest}")
+    except OSError as e:
+        print(f"oqvr-update-check: state {a.state}: {e.strerror}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
