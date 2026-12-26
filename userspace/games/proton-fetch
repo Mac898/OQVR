@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Fetch the GE-Proton release the games image names into the Steam client's compatibilitytools.d on the headset.
+
+    proton-fetch --pin FILE --dest DIR [--url URL]
+
+FILE (the image's proton.pin) holds name=, dir=, url=, size= and sha256= lines: the release, the directory its
+tarball unpacks to, where it is published, and its size and sha256. The tarball is downloaded into DIR (the user's
+Steam client's compatibilitytools.d, on the app's read-write volume), checked against size and sha256 before it is
+opened, every member is checked, and it is unpacked into DIR/.DIR.new, which is then renamed to DIR/<dir>; the
+tarball is removed. DIR/.<dir>.installed records the sha256 of what is there: a release already installed is left
+as it is. The Steam client finds the tool there by itself (its compatibilitytool.vdf); the games launcher runs the
+game with its proton script. Nothing is redistributed: the files come from the release's publisher to the user's
+own headset.
+
+Refuses (exit 2, nothing unpacked) on a pin without those keys, a download whose size or sha256 differs from the
+pin's, a member outside <dir>/, with an absolute path or "..", a link whose target leaves <dir>, a member that is not
+a file, directory or link, or less free space than the download and its unpacked size need. Exit 0 done, 1 failed
+(network, disk), 2 refused, 64 usage. One line per step on stdout.
+"""
+import argparse
+import hashlib
+import os
+import shutil
+import sys
+import tarfile
+import urllib.request
+
+TIMEOUT = 60
+KEYS = ("name", "dir", "url", "size", "sha256")
+
+
+class Refused(Exception):
+    pass
+
+
+def say(msg):
+    print(f"proton-fetch: {msg}", flush=True)
+
+
+def read_pin(path):
+    pin = {}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            k, sep, v = line.strip().partition("=")
+            if sep:
+                pin[k] = v
+    missing = [k for k in KEYS if not pin.get(k)]
+    if missing:
+        raise Refused(f"{path}: no {', '.join(missing)}")
+    d, size, sha = pin["dir"], pin["size"], pin["sha256"].lower()
+    if "/" in d or d.startswith(".") or not size.isdigit() or len(sha) != 64 or \
+            any(c not in "0123456789abcdef" for c in sha):
+        raise Refused(f"{path}: bad dir, size or sha256")
+    pin["size"], pin["sha256"] = int(size), sha
+    return pin
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def fetch(url, dest):
+    tmp = dest + ".part"
+    with urllib.request.urlopen(url, timeout=TIMEOUT) as r, open(tmp, "wb") as f:
+        shutil.copyfileobj(r, f, 1 << 20)
+    os.replace(tmp, dest)
+
+
+def inside(base, path):
+    return os.path.commonpath([base, path]) == base
+
+
+def check_members(path, top):
+    """The tarball's unpacked size; refuses anything that would land outside top/ or is not a file, dir or link."""
+    base = os.path.join("/x", top)
+    total = 0
+    with tarfile.open(path) as t:
+        for m in t:
+            name = m.name.rstrip("/")
+            if name.startswith("/") or ".." in name.split("/"):
+                raise Refused(f"member {m.name!r} has an absolute path or ..")
+            if name != top and not name.startswith(top + "/"):
+                raise Refused(f"member {m.name!r} is outside {top}/")
+            if not (m.isreg() or m.isdir() or m.issym() or m.islnk()):
+                raise Refused(f"member {m.name!r} is not a file, directory or link")
+            if m.issym():
+                dest = os.path.normpath(os.path.join(os.path.dirname(os.path.join("/x", name)), m.linkname))
+                if os.path.isabs(m.linkname) or not inside(base, dest):
+                    raise Refused(f"link {m.name!r} points outside {top}/")
+            if m.islnk():
+                dest = os.path.normpath(os.path.join("/x", m.linkname))
+                if not inside(base, dest):
+                    raise Refused(f"hard link {m.name!r} points outside {top}/")
+            total += m.size
+    return total
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--pin", required=True)
+    ap.add_argument("--dest", required=True)
+    ap.add_argument("--url", help="where to download from instead of the pin's url (the same size and sha256)")
+    a = ap.parse_args(argv)
+    dest = os.path.abspath(a.dest)
+    try:
+        pin = read_pin(a.pin)
+        top, sha, size = pin["dir"], pin["sha256"], pin["size"]
+        final, mark = os.path.join(dest, top), os.path.join(dest, f".{top}.installed")
+        os.makedirs(dest, exist_ok=True)
+        try:
+            with open(mark, encoding="utf-8") as f:
+                have = f.read().strip()
+        except OSError:
+            have = ""
+        if have == sha and os.path.isfile(os.path.join(final, "version")):
+            say(f"{pin['name']}: installed in {final}")
+            return 0
+        tarball = os.path.join(dest, f".{top}.tar.gz")
+        if not (os.path.exists(tarball) and os.path.getsize(tarball) == size and sha256(tarball) == sha):
+            free = shutil.disk_usage(dest).free
+            if size > free:
+                raise Refused(f"the download needs {size} bytes, {free} free in {dest}")
+            say(f"{pin['name']}: downloading {size} bytes")
+            fetch(a.url or pin["url"], tarball)
+            got_size, got_sha = os.path.getsize(tarball), sha256(tarball)
+            if (got_size, got_sha) != (size, sha):
+                os.remove(tarball)
+                raise Refused(f"the download is {got_size} bytes sha256 {got_sha}, the pin says {size} {sha}")
+            say(f"{pin['name']}: {size} bytes, sha256 ok")
+        try:
+            unpacked = check_members(tarball, top)
+        except Refused:
+            os.remove(tarball)
+            raise
+        free = shutil.disk_usage(dest).free
+        if unpacked > free:
+            raise Refused(f"unpacking needs {unpacked} bytes, {free} free in {dest}")
+        new = os.path.join(dest, f".{top}.new")
+        shutil.rmtree(new, ignore_errors=True)
+        os.makedirs(new)
+        with tarfile.open(tarball) as t:
+            t.extractall(new, filter="tar")
+        if os.path.lexists(mark):
+            os.remove(mark)
+        if os.path.lexists(final):
+            shutil.rmtree(final)
+        os.replace(os.path.join(new, top), final)
+        os.rmdir(new)
+        os.remove(tarball)
+        with open(mark, "w", encoding="utf-8") as f:
+            f.write(sha + "\n")
+        say(f"done: {pin['name']} in {final} ({unpacked} bytes)")
+        return 0
+    except Refused as e:
+        say(f"refused: {e}")
+        return 2
+    except (OSError, tarfile.TarError) as e:
+        say(f"failed: {e}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

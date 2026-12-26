@@ -1,0 +1,420 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# oqvr-games: the games image on the headset (root side). The image (games.sqfs, built by meta-oqvr's
+# oqvr-games-image) lives on the app's read-write volume and holds bs-arm64, Xwayland, DepotDownloader and the
+# libraries GE-Proton and Valve's arm64 Steam client link; this program installs it there, mounts it read-only and
+# starts the units that run Xwayland, the Steam client and the game inside it as the user oqvr-game. GE-Proton and the
+# Steam client are fetched into that user's home on the volume (fetch). Windows show in WayVR, the compositor the
+# lobby starts beside Monado's service: Xwayland (rootful, one window: the Steam client) and the game's desktop window
+# (Wine's Wayland driver) are clients of WayVR's Wayland socket.
+#
+#   oqvr-games service             Monado's service with a second socket for the game, and WayVR (run it under
+#                                  oqvr-client: `oqvr-client start oqvr-games service`), at the app rate RATE and view
+#                                  scale SCALE
+#   oqvr-games install-image FILE  copy FILE (a games image with FILE.sha256 next to it, in RAM) onto the volume
+#   oqvr-games fetch               fetch Valve's arm64 Steam client and GE-Proton (the release and sha256 the image
+#                                  names) into the user's home on the volume
+#   oqvr-games login               Xwayland and the Steam client (not silent) in WayVR, for the one-time login (open
+#                                  WayVR in the headset); needs the service
+#   oqvr-games start               the game (with Xwayland and the Steam client -silent), on the running service
+#   oqvr-games start stand-in      a test aid, not a game: oqvr-xrtest for 15 minutes in the game's unit and sandbox
+#                                  (the image and the service must be there; no Steam client, Proton or game)
+#   oqvr-games stop                everything of the games image stops, the image is unmounted
+#   oqvr-games release             as stop, but bounded (SIGKILL, at most RELEASE_WAIT s): the return to Android runs
+#                                  it before it closes the volume
+#   oqvr-games status              the units, the image, the volume, the sockets
+# Internal (the units): mount-image, unmount-image, prepare, watch-downloads.
+#
+# Settings (environment of `service` and `start`, else the defaults below):
+#   OQVR_GAMES_RATE=72|90|120      the game's frame rate (Monado's app pacing; the panel stays at 120 Hz)
+#   OQVR_GAMES_SCALE=75            Monado's recommended view size, percent of the panel's
+#   OQVR_GAMES_MODS=0|1            BSIPA's mod loader (bs-arm64 installed with mods), default off
+#   OQVR_GAMES_INSTANCE=DIR        the game's folder in the user's home (default GAME_DIR)
+#   OQVR_GAMES_WINDOW=wayland|x11  the game's desktop window: Wine's Wayland driver in WayVR (default), or X11 on
+#                                  the units' Xwayland
+#
+# Storage: every write of this program and of the programs in the image goes to the app's read-write volume (the
+# image under /var/lib, the user's home under /home), or to RAM (/run, /tmp). Each verb that writes the volume first
+# checks that the directory is the volume's bind (VOL_DEV, mounted read-write) and refuses otherwise; the units bind
+# only the user's home and RAM paths into the image's root, which is a read-only squashfs. Nothing here formats,
+# checks or closes the volume (oqvr-rwvol does); the return to Android runs `release` and then closes it.
+#
+# fetch, login and start (and each unit by itself) refuse while the network filter does not keep programs off the
+# USB root shell (oqvr-netguard).
+#
+# Exit: 0 done, 1 failed, 2 refused (nothing changed), 64 usage.
+#
+# Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) every path below is under it.
+set -u
+R=
+if [ -n "${OQVR_TEST_ROOT:-}" ]; then
+	case $OQVR_TEST_ROOT in /?*) ;; *) echo "oqvr-games: bad OQVR_TEST_ROOT" >&2; exit 64 ;; esac
+	[ -f "$OQVR_TEST_ROOT/OQVR_TEST_ROOT" ] || { echo "oqvr-games: OQVR_TEST_ROOT has no marker file" >&2; exit 64; }
+	R=$OQVR_TEST_ROOT
+fi
+USER_=oqvr-game
+VOL_DEV=qkx-vol
+IMG_DIR=$R/var/lib/oqvr-games
+IMG=$IMG_DIR/games.sqfs
+IMG_SUM=$IMG_DIR/games.sqfs.sha256
+MNT=$R/opt/oqvr-games
+HOME_DIR=$R/home/oqvr-game
+RUN=$R/run/oqvr-games
+SOCK_DIR=$R/run/oqvr-games-ipc
+SOCK=$SOCK_DIR/monado_comp_ipc
+# WayVR's Wayland socket, which it always gives this name.
+WAYVR_SOCK=$R/run/oqvr-wayvr/wayland-20
+LOBBY=$R/opt/oqvr/lobby
+NETGUARD=$R/usr/bin/oqvr-netguard
+SLEEPKEY=$R/usr/bin/oqvr-sleepkey
+MOUNTS=$R/proc/mounts
+SYSBLK=$R/sys/block
+# What a games image must hold (paths inside it).
+IMG_NEEDS="usr/libexec/oqvr-games/oqvr-games-run usr/share/oqvr-games/proton.pin opt/bs-arm64/VERSION usr/bin/Xwayland"
+# Stop order: the game first, the image last.
+UNITS="oqvr-games-game.service oqvr-games-downloads.service oqvr-games-steam.service oqvr-games-xwayland.service \
+oqvr-games-fetch.service \
+oqvr-games-image.service"
+GAME_DIR="games/Beat Saber"
+RATE=${OQVR_GAMES_RATE:-72}
+SCALE=${OQVR_GAMES_SCALE:-75}
+MODS=${OQVR_GAMES_MODS:-0}
+WINDOW=${OQVR_GAMES_WINDOW:-wayland}
+RELEASE_WAIT=4
+# While it exists, the game's unit runs the stand-in and the Steam client's units are skipped (their conditions).
+STAND_IN=$RUN/stand-in
+
+say() { echo "oqvr-games: $*"; }
+fail() { say "$2"; exit "$1"; }
+need_root() { [ "$(id -u)" = 0 ] || fail 2 "refused: $1 needs root"; }
+# The units' own check (oqvr-games-sandbox.conf), asked before anything starts, for its reason on the terminal.
+need_filter() { why=$("$NETGUARD" 2>&1) || fail 2 "refused: ${why:-no answer from $NETGUARD}"; }
+image_mounted() { grep -q " ${MNT#"$R"} squashfs " "$MOUNTS"; }
+
+# The mount of exactly DIR in /proc/mounts: "SOURCE OPTIONS", last entry wins.
+mount_of() {
+	awk -v d="$1" '$2 == d { s = $1 " " $4 } END { if (s != "") print s }' "$MOUNTS"
+}
+
+# DIR is the read-write volume's bind: mounted from the device-mapper device VOL_DEV (by its mapper name or its
+# dm-N node, whose dm/name is checked), read-write.
+on_volume() {
+	m=$(mount_of "${1#"$R"}")
+	[ -n "$m" ] || { say "${1#"$R"} is not a mount point (the volume is not in use on this boot)"; return 1; }
+	src=${m%% *} opts=${m#* }
+	case $src in
+	/dev/mapper/"$VOL_DEV") ;;
+	/dev/dm-[0-9]*)
+		n=$(cat "$SYSBLK/${src#/dev/}/dm/name" 2>/dev/null)
+		[ "$n" = "$VOL_DEV" ] || { say "${1#"$R"} is on $src (${n:-unnamed}), not the volume $VOL_DEV"; return 1; } ;;
+	*) say "${1#"$R"} is on $src, not the volume $VOL_DEV"; return 1 ;;
+	esac
+	case ,$opts, in *,rw,*) ;; *) say "${1#"$R"} is not mounted read-write ($opts)"; return 1 ;; esac
+	return 0
+}
+
+# WayVR's Wayland socket, empty when WayVR does not run. By its constant name: the directory is the user wayvr's, so
+# nothing there is read or changed as root.
+wayvr_socket() {
+	[ -S "$WAYVR_SOCK" ] && echo "${WAYVR_SOCK#"$R"}"
+	return 0
+}
+
+# ---- the image (root) -----------------------------------------------------------------------------------------------
+install_image() {
+	need_root install-image
+	f=${1:-}
+	[ -n "$f" ] || { echo "usage: oqvr-games install-image FILE" >&2; exit 64; }
+	[ -f "$f" ] && [ ! -L "$f" ] || fail 2 "refused: $f is not a regular file"
+	[ -f "$f.sha256" ] || fail 2 "refused: no $f.sha256 (sha256sum's form)"
+	[ "$(head -c 4 "$f")" = hsqs ] || fail 2 "refused: $f is not a squashfs image"
+	want=$(awk 'NR == 1 { print $1 }' "$f.sha256")
+	case $want in ????????????????????????????????????????????????????????????????) ;;
+	*) fail 2 "refused: $f.sha256 holds no sha256" ;; esac
+	on_volume "$R/var/lib" || fail 2 "refused: the image goes only onto the read-write volume"
+	size=$(wc -c < "$f")
+	have=$(sha256sum "$f" | awk '{ print $1 }')
+	[ "$have" = "$want" ] || fail 2 "refused: $f has sha256 $have, not $want"
+	mkdir -p "$IMG_DIR" 2>/dev/null
+	free=$(df -Pk "$IMG_DIR" | awk 'NR == 2 { print $4 }')
+	old=0
+	[ -f "$IMG" ] && old=$(wc -c < "$IMG")
+	[ $(((size - old) / 1024)) -lt "${free:-0}" ] ||
+		fail 2 "refused: the volume has ${free:-?} KiB free, the image needs $((size / 1024)) KiB (less the old image's $((old / 1024)))"
+	image_mounted && fail 2 "refused: an image is mounted at ${MNT#"$R"} (oqvr-games stop first)"
+	# writes: the image onto the volume under a temporary name, synced, checked, then renamed over the old one. The
+	# syncs name what they are for (BusyBox's smallest sync takes no names and writes out everything).
+	t=$IMG_DIR/.games.sqfs.new
+	cp "$f" "$t" && sync "$t" || { rm -f "$t"; fail 1 "copy onto the volume failed"; }
+	have=$(sha256sum "$t" | awk '{ print $1 }')
+	[ "$have" = "$want" ] || { rm -f "$t"; fail 1 "the copy on the volume has sha256 $have, not $want"; }
+	chmod 0644 "$t"
+	mv -f "$t" "$IMG" && echo "$want  games.sqfs $size" > "$IMG_SUM" && sync "$IMG_SUM" "$IMG_DIR" || fail 1 "rename on the volume failed"
+	say "image: installed $IMG ($size bytes, sha256 ${want%"${want#????????????}"})"
+}
+
+mount_image() {
+	need_root mount-image
+	if image_mounted; then
+		say "image: already mounted at ${MNT#"$R"}"
+		return 0
+	fi
+	[ -f "$IMG" ] || fail 2 "refused: no games image ${IMG#"$R"} (oqvr-games install-image FILE)"
+	read -r _ _ size _ < "$IMG_SUM" 2>/dev/null
+	[ -n "${size:-}" ] && [ "$(wc -c < "$IMG")" = "$size" ] ||
+		fail 2 "refused: ${IMG#"$R"} is not the size ${IMG_SUM#"$R"} recorded at its install"
+	[ -d "$MNT" ] || fail 2 "refused: no mount point ${MNT#"$R"}"
+	# writes: a loop device over the image file, mounted read-only (RAM state only; the volume is only read)
+	mount -t squashfs -o loop,ro,nodev,nosuid "$IMG" "$MNT" || fail 1 "mount of ${IMG#"$R"} failed"
+	for p in $IMG_NEEDS; do
+		[ -e "$MNT/$p" ] && continue
+		umount "$MNT"
+		fail 2 "refused: the image has no /$p"
+	done
+	say "image: ${IMG#"$R"} mounted read-only at ${MNT#"$R"}"
+}
+
+unmount_image() {
+	need_root unmount-image
+	image_mounted || return 0
+	umount "$MNT" || fail 1 "unmount of ${MNT#"$R"} failed (still in use)"
+	say "image: unmounted"
+}
+
+# Before each unit that runs in the image (as its root ExecStartPre): the user's home on the volume, the shared RAM
+# directories, the service's socket and WayVR's handed to the user.
+prepare() {
+	need_root prepare
+	on_volume "$R/home" || fail 2 "refused: the user's home goes only onto the read-write volume"
+	id -u "$USER_" > /dev/null 2>&1 || fail 2 "refused: no user $USER_ in this image"
+	# writes: the user's home on the volume (made once), the RAM directories the units share
+	if [ ! -d "$HOME_DIR" ]; then
+		mkdir -m 0700 "$HOME_DIR" && chown "$USER_:$USER_" "$HOME_DIR" || fail 1 "cannot make ${HOME_DIR#"$R"}"
+	fi
+	# RUN for the user's group only: its tmp is open to all in it, and holds the X display's socket.
+	mkdir -p "$RUN/tmp" "$RUN/run" && chgrp "$USER_" "$RUN" && chmod 0750 "$RUN" && chmod 1777 "$RUN/tmp" && chmod 0700 "$RUN/run" &&
+		chown "$USER_:$USER_" "$RUN/run" || fail 1 "cannot make ${RUN#"$R"}"
+	# The OpenXR client finds the service at XDG_RUNTIME_DIR/monado_comp_ipc.
+	if [ -S "$SOCK" ]; then
+		chown "$USER_" "$SOCK_DIR" "$SOCK" 2>/dev/null
+		ln -sfn "${SOCK#"$R"}" "$RUN/run/monado_comp_ipc"
+	fi
+	# WayVR's socket, for the units (their group wayvr lets them connect).
+	w=$(wayvr_socket)
+	if [ -n "$w" ]; then
+		printf 'WAYLAND_DISPLAY=%s\n' "$w" > "$RUN/wayvr.env"
+	else
+		: > "$RUN/wayvr.env"
+	fi
+	chmod 0644 "$RUN/wayvr.env"
+}
+
+# ---- the verbs (root) -----------------------------------------------------------------------------------------------
+check_settings() {
+	case $RATE in 72 | 90 | 120) ;; *) fail 2 "refused: OQVR_GAMES_RATE=$RATE (72, 90 or 120)" ;; esac
+	case $SCALE in [1-9][0-9] | 1[0-9][0-9]) ;; *) fail 2 "refused: OQVR_GAMES_SCALE=$SCALE (10..199 percent)" ;; esac
+	case $MODS in 0 | 1) ;; *) fail 2 "refused: OQVR_GAMES_MODS=$MODS (0 or 1)" ;; esac
+	case $WINDOW in wayland | x11) ;; *) fail 2 "refused: OQVR_GAMES_WINDOW=$WINDOW (wayland or x11)" ;; esac
+}
+
+service() {
+	need_root service
+	check_settings
+	[ -x "$LOBBY" ] || fail 2 "refused: no $LOBBY"
+	# writes: the second socket's directory (RAM)
+	mkdir -p -m 0700 "$SOCK_DIR" || fail 1 "no $SOCK_DIR"
+	# The panel stays at 120 Hz; the game is paced at RATE (and offered 72 and 90), its views at SCALE percent. The
+	# lobby's service starts WayVR beside it.
+	IPC_EXTRA_SOCKET_DIR=$SOCK_DIR OQVR_PACE_APP_RATE=$RATE OQVR_PACE_APP_RATES=72,90 \
+		XRT_COMPOSITOR_SCALE_PERCENTAGE=$SCALE exec "$LOBBY" service
+}
+
+need_service() {
+	[ -S "$SOCK" ] || fail 2 "refused: no service socket ${SOCK#"$R"} (start it with: oqvr-client start oqvr-games service)"
+}
+
+game_stopped() {
+	! systemctl is-active -q oqvr-games-game.service || fail 2 "refused: $1 runs already (oqvr-games stop first)"
+}
+
+# Back from the stand-in to a real game or the login.
+no_stand_in() {
+	[ -e "$STAND_IN" ] || return 0
+	game_stopped "the stand-in"
+	rm -f "$STAND_IN"
+}
+
+start_units() {
+	for u in "$@"; do
+		systemctl start "$u" || fail 1 "$u failed to start (journalctl -u $u)"
+	done
+}
+
+# The Steam client's arguments for its unit (RAM).
+steam_args() {
+	mkdir -p "$RUN" && printf 'OQVR_GAMES_STEAM_ARGS=%s\n' "$1" > "$RUN/steam.env" && chmod 0644 "$RUN/steam.env" ||
+		fail 1 "cannot write ${RUN#"$R"}/steam.env"
+}
+
+need_wayvr() {
+	[ -n "$(wayvr_socket)" ] ||
+		fail 2 "refused: WayVR does not run (no socket ${WAYVR_SOCK#"$R"}; oqvr-client start oqvr-games service, the setting wayvr on)"
+}
+
+fetch() {
+	need_root fetch
+	need_filter
+	# A headset taken off meanwhile sleeps around it, instead of ending it after 5 minutes. For as long as the start may
+	# take (the unit's TimeoutStartSec); the unit releases it at its end.
+	[ ! -x "$SLEEPKEY" ] || "$SLEEPKEY" hold take games-fetch 3600 "Fetching Steam and Proton"
+	systemctl start oqvr-games-fetch.service
+	rc=$?
+	journalctl -q -o cat -u oqvr-games-fetch.service -n 30 --no-pager 2>/dev/null
+	[ $rc = 0 ] || fail 1 "fetch failed"
+}
+
+login() {
+	need_root login
+	need_filter
+	need_wayvr
+	systemctl is-active -q oqvr-games-steam.service && fail 2 "refused: the Steam client runs already (oqvr-games stop first)"
+	no_stand_in
+	steam_args ""
+	start_units oqvr-games-xwayland.service oqvr-games-steam.service
+	say "login: Steam's window is in WayVR (double press Y on the left controller); then oqvr-games stop"
+}
+
+start() {
+	need_root start
+	check_settings
+	need_filter
+	need_service
+	need_wayvr
+	inst=${OQVR_GAMES_INSTANCE:-${HOME_DIR#"$R"}/$GAME_DIR}
+	case $inst in "${HOME_DIR#"$R"}"/?*) ;; *) fail 2 "refused: OQVR_GAMES_INSTANCE=$inst is not in ${HOME_DIR#"$R"}" ;; esac
+	no_stand_in
+	systemctl is-active -q oqvr-games-steam.service || steam_args "-silent"
+	# writes: the game's settings for its unit (RAM)
+	mkdir -p "$RUN" && printf 'OQVR_GAMES_SCALE=%s\nOQVR_GAMES_MODS=%s\nOQVR_GAMES_INSTANCE=%s\nOQVR_GAMES_WINDOW=%s\n' \
+		"$SCALE" "$MODS" "$inst" "$WINDOW" > "$RUN/game.env" && chmod 0644 "$RUN/game.env" ||
+		fail 1 "cannot write ${RUN#"$R"}/game.env"
+	start_units oqvr-games-game.service
+	say "started: the game on Monado's service (rate $RATE Hz, scale $SCALE %, window $WINDOW); oqvr-games stop to end it"
+}
+
+start_stand_in() {
+	need_root "start stand-in"
+	need_filter
+	need_service
+	game_stopped "a game or the stand-in"
+	# writes: the marker (RAM)
+	mkdir -p "$RUN" && : > "$STAND_IN" || fail 1 "cannot write ${STAND_IN#"$R"}"
+	start_units oqvr-games-game.service
+	say "started: the stand-in (a test program, not a game) on Monado's service; oqvr-games stop to end it"
+}
+
+stop() {
+	need_root stop
+	rc=0
+	# A game the headset's sleep froze can only end thawed
+	g=$R/sys/fs/cgroup/system.slice/oqvr-games-game.service/cgroup.freeze
+	[ ! -e "$g" ] || echo 0 2>/dev/null > "$g"
+	for u in $UNITS; do
+		systemctl stop "$u" || rc=1
+	done
+	rm -f "$STAND_IN"
+	image_mounted && { say "image: still mounted at ${MNT#"$R"}"; rc=1; }
+	[ $rc = 0 ] && say "stopped"
+	return $rc
+}
+
+# While Steam downloads, a hold (oqvr-sleepkey hold) keeps a headset that was taken off from ending it after 5 minutes.
+# Steam has no public way to ask it, so this goes by what a download, an update or a workshop item does: files in
+# steamapps/downloading, temp and workshop change. Each look that finds one changed in the last 2 minutes takes or renews
+# a hold of DL_HOLD s. A paused or queued download, or one stuck without a connection for longer, changes nothing and is not
+# held; after a download the hold lasts up to DL_HOLD s more. Only the library in the user's home is looked at. Runs as
+# long as the Steam client's unit.
+DL_LOOK=30
+DL_HOLD=180
+downloading() {
+	for p in downloading temp workshop/downloads workshop/temp; do
+		p=$HOME_DIR/.local/share/Steam/steamapps/$p
+		[ -d "$p" ] && [ -n "$(find "$p" -type f -mmin -2 -print -quit 2>/dev/null)" ] && return 0
+	done
+	return 1
+}
+watch_downloads() {
+	need_root watch-downloads
+	trap '"$SLEEPKEY" hold release steam-download; exit 0' TERM INT
+	while :; do
+		downloading && "$SLEEPKEY" hold take steam-download "$DL_HOLD" "Steam is downloading"
+		sleep "$DL_LOOK" &
+		wait $!
+	done
+}
+
+# Before the volume closes: every process of the units killed (they write the user's home on the volume and keep the
+# image's loop device busy), then the image unmounted. Bounded: at most RELEASE_WAIT s for the kills.
+release() {
+	need_root release
+	for u in $UNITS; do
+		systemctl kill --signal=SIGKILL "$u" > /dev/null 2>&1
+	done
+	n=0
+	while [ $n -lt $RELEASE_WAIT ]; do
+		busy=
+		for u in $UNITS; do
+			[ "$u" = oqvr-games-image.service ] && continue
+			systemctl is-active -q "$u" && busy="$busy $u"
+		done
+		[ -z "$busy" ] && break
+		sleep 1
+		n=$((n + 1))
+	done
+	for u in $UNITS; do
+		systemctl stop --no-block "$u" > /dev/null 2>&1
+	done
+	if image_mounted; then
+		umount "$MNT" 2> /dev/null || { say "release: the image is still in use${busy:+ (still active:$busy)}"; return 1; }
+	fi
+	say "released${busy:+ (still active after ${RELEASE_WAIT}s:$busy)}"
+	[ -z "$busy" ]
+}
+
+status() {
+	for u in $UNITS; do
+		echo "$u $(systemctl is-active "$u" 2>/dev/null)"
+	done
+	[ ! -e "$STAND_IN" ] || echo "game: the stand-in (a test program, not a game)"
+	if image_mounted; then echo "image mounted ${MNT#"$R"}"; else echo "image not mounted"; fi
+	[ -f "$IMG_SUM" ] && echo "image installed $(cat "$IMG_SUM")" || echo "image not installed"
+	for d in /home /var/lib; do
+		if on_volume "$R$d" > /dev/null; then echo "$d volume"; else echo "$d not the volume"; fi
+	done
+	[ -S "$SOCK" ] && echo "service socket ${SOCK#"$R"}" || echo "service socket none"
+	w=$(wayvr_socket)
+	echo "wayvr socket ${w:-none}"
+	"$NETGUARD" 2>&1
+	return 0
+}
+
+case ${1:-} in
+service) service ;;
+install-image) install_image "${2:-}" ;;
+fetch) fetch ;;
+login) login ;;
+start)
+	case ${2:-} in
+	'') start ;;
+	stand-in) start_stand_in ;;
+	*) echo "usage: oqvr-games start [stand-in]" >&2; exit 64 ;;
+	esac ;;
+stop) stop ;;
+release) release ;;
+status) status ;;
+mount-image) mount_image ;;
+unmount-image) unmount_image ;;
+prepare) prepare ;;
+watch-downloads) watch_downloads ;;
+*) echo "usage: oqvr-games service | install-image FILE | fetch | login | start [stand-in] | stop | release | status" >&2; exit 64 ;;
+esac

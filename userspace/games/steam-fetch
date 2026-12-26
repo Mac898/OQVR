@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Fetch Valve's arm64 Linux Steam client from Valve's public client update server into a Steam root on the headset.
+
+    steam-fetch --root DIR [--base URL] [--manifest NAME]
+
+Reads the client manifest (BASE/NAME, a KeyValues text: one block per package with "file", "size" and "sha2"),
+downloads every package into DIR/package/ (skipping one already there with that size and sha256), checks each
+download's size and sha256 against the manifest before it is used, and unpacks the zip archives into DIR. The
+manifest is kept as DIR/package/NAME.manifest with the version in DIR/package/NAME.installed; the client updates
+itself from then on. Nothing is redistributed: the files come from Valve's server to the user's own headset.
+
+Refuses (exit 2, nothing unpacked) on a manifest without packages, a download whose size or sha256 differs from the
+manifest's, an archive member with an absolute path or "..", or less free space than the downloads and their
+unpacked size need. Exit 0 done, 1 failed (network, disk), 2 refused, 64 usage. One line per step on stdout.
+"""
+import argparse
+import hashlib
+import os
+import shutil
+import sys
+import urllib.request
+import zipfile
+
+BASE = "https://client-update.steamstatic.com"
+MANIFEST = "steam_client_linuxarm64"
+TIMEOUT = 60
+
+
+class Refused(Exception):
+    pass
+
+
+def say(msg):
+    print(f"steam-fetch: {msg}", flush=True)
+
+
+def tokens(text):
+    """The KeyValues text's tokens: quoted strings (with \\" and \\\\ escapes), bare words, { and }."""
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c.isspace():
+            i += 1
+        elif c == "/" and text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+        elif c in "{}":
+            yield c
+            i += 1
+        elif c == '"':
+            out, i = [], i + 1
+            while i < n and text[i] != '"':
+                if text[i] == "\\" and i + 1 < n:
+                    i += 1
+                out.append(text[i])
+                i += 1
+            if i >= n:
+                raise Refused("manifest: unterminated string")
+            yield "".join(out)
+            i += 1
+        else:
+            j = i
+            while j < n and not text[j].isspace() and text[j] not in '{}"':
+                j += 1
+            yield text[i:j]
+            i = j
+
+
+def parse_kv(text):
+    """KeyValues text -> nested dicts (a repeated key keeps its last value)."""
+    stack, cur, key = [], {}, None
+    for t in tokens(text):
+        if t == "{":
+            if key is None:
+                raise Refused("manifest: a block without a key")
+            new = {}
+            cur[key] = new
+            stack.append(cur)
+            cur, key = new, None
+        elif t == "}":
+            if not stack or key is not None:
+                raise Refused("manifest: unbalanced braces")
+            cur = stack.pop()
+        elif key is None:
+            key = t
+        else:
+            cur[key] = t
+            key = None
+    if stack or key is not None:
+        raise Refused("manifest: truncated")
+    return cur
+
+
+def packages(tree):
+    """(name, file, size, sha256) of every block that names a package file, in manifest order."""
+    out = []
+
+    def walk(node):
+        for name, val in node.items():
+            if not isinstance(val, dict):
+                continue
+            if all(isinstance(val.get(k), str) for k in ("file", "size", "sha2")):
+                f, size, sha = val["file"], val["size"], val["sha2"].lower()
+                if "/" in f or f.startswith(".") or not size.isdigit() or len(sha) != 64 or \
+                        any(c not in "0123456789abcdef" for c in sha):
+                    raise Refused(f"manifest: package {name} has a bad file, size or sha2")
+                out.append((name, f, int(size), sha))
+            else:
+                walk(val)
+    walk(tree)
+    return out
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def fetch(url, dest):
+    tmp = dest + ".part"
+    with urllib.request.urlopen(url, timeout=TIMEOUT) as r, open(tmp, "wb") as f:
+        shutil.copyfileobj(r, f, 1 << 20)
+    os.replace(tmp, dest)
+
+
+def link_target(z, m, root):
+    """A symbolic link member's target, refused unless it stays inside the root."""
+    target = z.read(m).decode("utf-8", "replace")
+    out = os.path.join(root, m.filename)
+    dest = os.path.normpath(os.path.join(os.path.dirname(out), target))
+    if os.path.isabs(target) or os.path.commonpath([root, dest]) != root:
+        raise Refused(f"link {m.filename!r} points outside the Steam root")
+    return target
+
+
+def check_members(path, root):
+    """The archive's unpacked size; refuses members (and link targets) that would land outside the root."""
+    total = 0
+    with zipfile.ZipFile(path) as z:
+        for m in z.infolist():
+            name = m.filename
+            if name.startswith("/") or "\\" in name or ".." in name.split("/"):
+                raise Refused(f"{os.path.basename(path)}: member {name!r} leaves the Steam root")
+            if is_link(m):
+                try:
+                    link_target(z, m, root)
+                except Refused as e:
+                    raise Refused(f"{os.path.basename(path)}: {e}")
+            total += m.file_size
+    return total
+
+
+def is_link(m):
+    return (m.external_attr >> 16) & 0o170000 == 0o120000
+
+
+def unpack(path, root):
+    with zipfile.ZipFile(path) as z:
+        for m in z.infolist():
+            if is_link(m):
+                # A symbolic link member: its data is the target (checked again here).
+                target = link_target(z, m, root)
+                out = os.path.join(root, m.filename)
+                os.makedirs(os.path.dirname(out), exist_ok=True)
+                if os.path.lexists(out):
+                    os.remove(out)
+                os.symlink(target, out)
+                continue
+            out = z.extract(m, root)
+            mode = (m.external_attr >> 16) & 0o777
+            if mode and not m.is_dir():
+                os.chmod(out, mode | 0o600)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--root", required=True)
+    ap.add_argument("--base", default=BASE)
+    ap.add_argument("--manifest", default=MANIFEST)
+    a = ap.parse_args(argv)
+    root = os.path.abspath(a.root)
+    pkg = os.path.join(root, "package")
+    try:
+        os.makedirs(pkg, exist_ok=True)
+        mpath = os.path.join(pkg, a.manifest + ".manifest")
+        fetch(f"{a.base}/{a.manifest}", mpath + ".new")
+        with open(mpath + ".new", encoding="utf-8", errors="replace") as f:
+            tree = parse_kv(f.read())
+        top = tree.get(a.manifest.removeprefix("steam_client_"), tree)
+        version = top.get("version", "unknown") if isinstance(top, dict) else "unknown"
+        pk = packages(tree)
+        if not pk:
+            raise Refused("manifest: no packages")
+        need = sum(s for _, f, s, _ in pk if not os.path.exists(os.path.join(pkg, f)))
+        free = shutil.disk_usage(root).free
+        if need > free:
+            raise Refused(f"downloads need {need} bytes, {free} free in {root}")
+        say(f"manifest {a.manifest} version {version}: {len(pk)} packages, {need} bytes to download")
+        for name, f, size, sha in pk:
+            dest = os.path.join(pkg, f)
+            if os.path.exists(dest) and os.path.getsize(dest) == size and sha256(dest) == sha:
+                continue
+            fetch(f"{a.base}/{f}", dest)
+            got_size, got_sha = os.path.getsize(dest), sha256(dest)
+            if (got_size, got_sha) != (size, sha):
+                os.remove(dest)
+                raise Refused(f"{name}: {f} is {got_size} bytes sha256 {got_sha}, the manifest says {size} {sha}")
+            say(f"{name}: {size} bytes, sha256 ok")
+        unpacked = sum(check_members(os.path.join(pkg, f), root) for _, f, _, _ in pk)
+        free = shutil.disk_usage(root).free
+        if unpacked > free:
+            raise Refused(f"unpacking needs {unpacked} bytes, {free} free in {root}")
+        for name, f, _, _ in pk:
+            unpack(os.path.join(pkg, f), root)
+        os.replace(mpath + ".new", mpath)
+        with open(os.path.join(pkg, a.manifest + ".installed"), "w") as out:
+            out.write(f"{version}\n")
+        say(f"done: version {version} in {root}")
+        return 0
+    except Refused as e:
+        say(f"refused: {e}")
+        return 2
+    except (OSError, zipfile.BadZipFile) as e:
+        say(f"failed: {e}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,122 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# oqvr-games-run: what the games units run inside the games image, as the user oqvr-game (installed in the image at
+# /usr/libexec/oqvr-games; the root image's oqvr-games starts the units).
+#
+#   oqvr-games-run xwayland   Xwayland, rootful, as a client of WayVR's compositor: one window in VR holding the
+#                             X display DISPLAY_ (the Steam client's window; the game's with OQVR_GAMES_WINDOW=x11)
+#   oqvr-games-run steam      Valve's arm64 Steam client on that display (silent with `oqvr-games start`)
+#   oqvr-games-run fetch      Valve's arm64 Steam client (steam-fetch) and GE-Proton (proton-fetch) into the home
+#   oqvr-games-run game       the game: its settings, then bs-arm64's own launcher on GE-Proton; or, for
+#                             `oqvr-games start stand-in`, a test program that needs none of these
+#
+# Paths: the user's home (on the app's read-write volume) holds the Steam client (STEAM_ROOT), GE-Proton in the
+# client's compatibilitytools.d (so the client can also run other games on it), bs-arm64's Wine prefix (its default,
+# BSManager's) and the game's folder (OQVR_GAMES_INSTANCE, from the launcher's game.env). Nothing else is writable:
+# the image is a read-only root, /tmp and XDG_RUNTIME_DIR are RAM.
+#
+# The game starts as bs-arm64 starts it (`bs-arm64.sh launch`: Steam's app id and compatibility variables, its Wine
+# builtins on WINEDLLPATH, GE-Proton's `proton run`, Steam's process helper when the client has one), without the
+# foveated rendering layer (SteamOS's, not on this image) and with no SteamVR:
+# OpenXR goes through the system loader to Monado's service (XR_RUNTIME_JSON), and wineopenxr, as GE-Proton builds
+# it, probes that runtime itself when no SteamVR registered one. Its desktop window goes to WayVR through Wine's
+# Wayland driver (PROTON_ENABLE_WAYLAND), or to Xwayland (OQVR_GAMES_WINDOW=x11); DXVK presents it without waiting
+# for the compositor (dxgi.syncInterval 0), so a window WayVR does not draw never holds the game's frames.
+#
+# Exit: 0 done, 1 failed, 2 refused, 64 usage.
+set -u
+HOME=${HOME:?}
+STEAM_ROOT=$HOME/.local/share/Steam
+COMPAT=$HOME/.local/share/BSManager/SharedContent/compatdata
+BS=/opt/bs-arm64
+LIBEXEC=/usr/libexec/oqvr-games
+PIN=/usr/share/oqvr-games/proton.pin
+GAME_ENV=/run/oqvr-games/game.env
+STEAM_ENV=/run/oqvr-games/steam.env
+WAYVR_ENV=/run/oqvr-games/wayvr.env
+STAND_IN=/run/oqvr-games/stand-in
+XR_JSON=/opt/oqvr/monado-svc/share/openxr_monado.json
+DISPLAY_=:1
+SCREEN=1280x800
+
+say() { echo "oqvr-games-run: $*"; }
+fail() { say "$2"; exit "$1"; }
+
+[ "$(id -u)" != 0 ] || fail 2 "refused: runs as the user, not root"
+
+pin() { sed -n "s/^$1=//p" "$PIN"; }
+PROTON_DIR=$(pin dir)
+[ -n "$PROTON_DIR" ] || fail 2 "refused: $PIN names no Proton"
+PROTON=$STEAM_ROOT/compatibilitytools.d/$PROTON_DIR
+
+wayland() {
+	[ -f "$WAYVR_ENV" ] && . "$WAYVR_ENV"
+	[ -n "${WAYLAND_DISPLAY:-}" ] && [ -S "$WAYLAND_DISPLAY" ] ||
+		fail 2 "refused: no WayVR Wayland socket (${WAYLAND_DISPLAY:-none}); the service and WayVR must run"
+	export WAYLAND_DISPLAY
+}
+
+xwayland() {
+	wayland
+	exec Xwayland "$DISPLAY_" -rootful -geometry "$SCREEN" -nolisten tcp -noreset
+}
+
+# Valve's client as its arm64 bootstrap runs it: its own runtime libraries first, ~/.steam/sdkarm64 naming the arm64
+# steamclient.so (which Proton's lsteamclient opens from there).
+steam() {
+	s=$STEAM_ROOT/steamrtarm64/steam
+	[ -x "$s" ] || fail 2 "refused: no Steam client in $STEAM_ROOT (oqvr-games fetch)"
+	OQVR_GAMES_STEAM_ARGS=-silent
+	[ -f "$STEAM_ENV" ] && . "$STEAM_ENV"
+	mkdir -p "$HOME/.steam" || fail 1 "cannot make $HOME/.steam"
+	ln -sfn "$STEAM_ROOT" "$HOME/.steam/steam"
+	ln -sfn "$STEAM_ROOT" "$HOME/.steam/root"
+	ln -sfn "$STEAM_ROOT/linuxarm64" "$HOME/.steam/sdkarm64"
+	cd "$STEAM_ROOT" || fail 1 "cannot enter $STEAM_ROOT"
+	# shellcheck disable=SC2086
+	DISPLAY=$DISPLAY_ LD_LIBRARY_PATH=$STEAM_ROOT/steamrtarm64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} \
+		exec "$s" $OQVR_GAMES_STEAM_ARGS
+}
+
+fetch() {
+	python3 -I "$LIBEXEC/steam-fetch" --root "$STEAM_ROOT" || exit $?
+	exec python3 -I "$LIBEXEC/proton-fetch" --pin "$PIN" --dest "$STEAM_ROOT/compatibilitytools.d"
+}
+
+# The root image's OpenXR test client on the service, with this image's Vulkan loader and driver.
+stand_in() {
+	export OQVR_XRTEST_RUNTIME=/opt/oqvr/monado-svc/lib/libopenxr_monado.so
+	exec /opt/oqvr/wv/bin/oqvr-xrtest --seconds 900
+}
+
+game() {
+	[ ! -e "$STAND_IN" ] || stand_in
+	[ -f "$GAME_ENV" ] || fail 2 "refused: no $GAME_ENV (start the game with oqvr-games start)"
+	. "$GAME_ENV"
+	inst=${OQVR_GAMES_INSTANCE:?}
+	[ -f "$inst/Beat Saber.exe" ] || fail 2 "refused: no game in $inst (Beat Saber.exe)"
+	[ -f "$PROTON/version" ] || fail 2 "refused: no GE-Proton in $PROTON (oqvr-games fetch)"
+	# bs-arm64 refuses a Proton other than the one its DLLs were built for (versions.env) and a prefix set up with
+	# another; it names both.
+	[ -f "$XR_JSON" ] || fail 2 "refused: no OpenXR runtime manifest $XR_JSON"
+	[ -S "$XDG_RUNTIME_DIR/monado_comp_ipc" ] || fail 2 "refused: no service socket in $XDG_RUNTIME_DIR"
+	python3 -I "$LIBEXEC/game-settings" "$COMPAT/pfx" "${OQVR_GAMES_SCALE:-75}" ||
+		say "settings: not changed (the game writes its settings at its first start)"
+	case ${OQVR_GAMES_WINDOW:-wayland} in
+	wayland) wayland; export PROTON_ENABLE_WAYLAND=1 ;;
+	x11) unset WAYLAND_DISPLAY; export PROTON_ENABLE_WAYLAND=0 ;;
+	*) fail 2 "refused: OQVR_GAMES_WINDOW=$OQVR_GAMES_WINDOW" ;;
+	esac
+	if [ "${OQVR_GAMES_MODS:-0}" = 1 ]; then mods=; else mods=--no-mods; fi
+	export DISPLAY=$DISPLAY_ XR_RUNTIME_JSON=$XR_JSON DXVK_CONFIG=${DXVK_CONFIG:-dxgi.syncInterval = 0} \
+		WINEDEBUG=${WINEDEBUG:--all}
+	exec "$BS/bs-arm64.sh" launch "$inst" --proton "$PROTON" --prefix "$COMPAT" --no-foveation $mods
+}
+
+case ${1:-} in
+xwayland) xwayland ;;
+steam) steam ;;
+fetch) fetch ;;
+game) game ;;
+*) echo "usage: oqvr-games-run xwayland | steam | fetch | game" >&2; exit 64 ;;
+esac
