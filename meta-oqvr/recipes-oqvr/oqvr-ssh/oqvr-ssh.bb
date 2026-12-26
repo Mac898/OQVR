@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 SUMMARY = "The headset's SSH bundle (oqvr-ssh.tar.xz): dropbear, nft, the oqvr-ssh script and the wlan0 filter"
 DESCRIPTION = "Assembles oqvr-ssh.tar.xz with userspace/ssh/bundle.py from the static dropbear and nft of \
-oqvr-dropbear and oqvr-nft, and installs the same tree at /opt/oqvr/ssh. The rule set's listing comes from the \
-native nft of the same source, loaded in a private user and network namespace of the build task."
+oqvr-dropbear and oqvr-nft, and installs the same tree at /opt/oqvr/ssh."
 HOMEPAGE = "https://github.com/Mac898/OQVR"
 LICENSE = "GPL-3.0-or-later & MIT & BSD-3-Clause & BSD-2-Clause & WTFPL & Unlicense & GPL-2.0-only & LGPL-2.1-or-later"
 LIC_FILES_CHKSUM = "file://bundle.py;beginline=2;endline=2;md5=eb6d9f9bdbcd341cc34277a457d9862d"
@@ -11,7 +10,7 @@ FILESEXTRAPATHS:prepend := "${OQVR_TOP}/userspace/ssh:"
 SRC_URI = "file://bundle.py file://oqvr-ssh file://wlan0-in.nft.in file://localoptions.h file://SOURCES"
 S = "${UNPACKDIR}"
 B = "${WORKDIR}/build"
-DEPENDS = "oqvr-dropbear oqvr-nft oqvr-nft-native"
+DEPENDS = "oqvr-dropbear oqvr-nft"
 RDEPENDS:${PN} = "${VIRTUAL-RUNTIME_base-utils}"
 
 inherit oqvr-deploy
@@ -23,7 +22,7 @@ OQVR_SSH_HOST_NET ?= "lease"
 do_configure[noexec] = "1"
 
 do_compile() {
-	rm -rf ${B}/bin ${B}/listing-work*
+	rm -rf ${B}/bin
 	install -d ${B}/bin
 	for x in dropbear dropbearkey nft; do
 		install -m 0755 ${STAGING_DATADIR}/oqvr-ssh-bin/$x ${B}/bin/$x
@@ -39,8 +38,7 @@ do_compile() {
 		echo "version nftables $(sed -n 's/.* nftables-\(.*\)\.tar\.xz .*/\1/p' ${S}/SOURCES) (source tarball)"
 		(cd ${B}/bin && sha256sum dropbear dropbearkey nft)
 	} > ${B}/bin/BUILD-INFO.txt
-	python3 -I ${S}/bundle.py --bin ${B}/bin --host-net ${OQVR_SSH_HOST_NET} \
-		--nft ${STAGING_BINDIR_NATIVE}/oqvr-nft --out ${B}
+	python3 -I ${S}/bundle.py --bin ${B}/bin --host-net ${OQVR_SSH_HOST_NET} --out ${B}
 }
 do_compile[vardeps] += "OQVR_SSH_HOST_NET"
 

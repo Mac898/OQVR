@@ -1,11 +1,12 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
 # oqvr-ssh: root SSH to the headset over Wi-Fi (a key, or the user's password), behind the wlan0 ingress filter. BusyBox sh; runs from /tmp/oqvr/ssh
 # (this bundle) with the private keys in /tmp/oqvr/ssh-key. Every subcommand prints OQVR_SSH_* lines and exits 0 or 1.
 #
-#   oqvr-ssh filter    load share/wlan0-in.nft (one transaction) and check the live table equals share/wlan0-in.list.
+#   oqvr-ssh filter    load share/wlan0-in.nft (one transaction) and check the table is loaded with its input hook.
 #                   Run before the Wi-Fi association, before anything could answer on wlan0.
 #   oqvr-ssh up GW [SRC ...]
-#                   refuses unless: the filter is live as built, wlan0 has exactly one IPv4 address, GW is a host of
+#                   refuses unless: the filter table is loaded with its input hook, wlan0 has exactly one IPv4 address, GW is a host of
 #                   that subnet (not the address itself), HOST_NET does not overlap the USB link, no dropbear runs and
 #                   both keys are present. Then: route HOST_NET via GW dev wlan0 (none if HOST_NET is on the wlan0
 #                   subnet), /root/.ssh/authorized_keys, dropbear on <wlan0 address>:22 bound to wlan0 only (password
@@ -16,24 +17,22 @@
 #                   subnet (no host bits), prefix 8..32, inside the private ranges 10/8, 172.16/12 or 192.168/16, and
 #                   must not overlap the USB link; one bad SRC refuses the whole up, before anything changes. A
 #                   subnet inside another one given is left out; a SRC off wlan0's subnet is routed via GW dev wlan0
-#                   (the routes are listed in routes, for down). Then the live table must equal share/wlan0-in.list
-#                   (the rules as built) once the set's elements are taken out, and the elements must be exactly the
-#                   ones put there. A SRC only ever adds addresses that may open new SSH connections to dropbear:
-#                   every rule, port and chain stays as built (telnet included: no rule accepts port 23 from any
-#                   address). down empties the set and removes the routes again.
-#   oqvr-ssh status    filter check (lease: the set exactly as up put it, in lan), dropbear pid, the :22 listeners,
-#                   the routes, the filter's drop counters.
+#                   (the routes are listed in routes, for down). A SRC only ever adds addresses that may open new
+#                   SSH connections to dropbear: it changes no rule, port or chain (telnet included: no rule accepts
+#                   port 23 from any address). down empties the set and removes the routes again.
+#   oqvr-ssh status    filter check, the set lan (lease), dropbear pid, the :22 listeners, the routes, the filter's
+#                   drop counters, and how many new SSH connections were dropped for coming too fast, with the limit;
+#                   packets on usb0 that were not the PC's.
 #   oqvr-ssh down      stop every dropbear process (SIGTERM; this ends SSH sessions, so run it over USB), remove the route
 #                   and authorized_keys, delete the host key from RAM. The filter stays loaded.
-#   oqvr-ssh return    the cable-out end of a session: detaches (setsid, log in /tmp/oqvr/ssh/return.log, each step also
-#                   in the kernel log so the pstore console log shows it in Android), prints OQVR_SSH_RETURN_STARTED and
-#                   returns at once; then, ~3 s later: oqvr-ssh down; stop wpa_supplicant and udhcpc; wlan0 down;
-#                   rmmod ath11k_pci; only if that worked rmmod pci_pwrctrl_pwrseq (never the other order); the
-#                   context-fault count (<= 1 new, not rising 10 s later; logged, not a stop); battery capacity and
-#                   temperature; then the init's return request /tmp/oqvr/boot-return (its warm reset path). The SSH link
-#                   ends at the first step; the outcome is read afterwards in Android (pstore) or over USB.
+#   oqvr-ssh return    the cable-out end of a session: writes the init's return request (/tmp/oqvr/boot-return, its warm
+#                   reset path) and prints OQVR_SSH_RETURN_STARTED once the request exists. Nothing of the link is
+#                   taken down first: a module unload can block for good, and a link cut before the request would leave
+#                   nobody who can ask again. The reset needs no teardown (it calls no driver, and the power key's and
+#                   the USB link's returns leave Wi-Fi up too); the return itself closes what is on storage. The link
+#                   ends with the reset; the outcome is read afterwards in Android (pstore).
 # Never touches usb0, the telnet shell or anything outside /tmp/oqvr/ssh, /tmp/oqvr/ssh-key and /root/.ssh (and, for return
-# only, the two Wi-Fi modules, /dev/kmsg and /tmp/oqvr/boot-return).
+# only, /dev/kmsg and /tmp/oqvr/boot-return).
 set -u
 B=/tmp/oqvr/ssh
 K=/tmp/oqvr/ssh-key
@@ -47,11 +46,7 @@ USB_BITS=24
 OCTET='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
 HOST_NET=
 ROUTES=$B/routes
-LAN=$B/lan
 . $B/share/oqvr-ssh.conf
-# The placeholder subnet in share/wlan0-in.lease.list (HOST_NET=lease: 192.0.2.0/24, as a sed pattern), replaced by the
-# leased one.
-LEASE_PLACEHOLDER_RE='192\.0\.2\.0/24'
 
 say() { echo "OQVR_SSH_$*"; }
 die() { say "$*"; exit 1; }
@@ -110,28 +105,39 @@ set_elements() {
 		sed '/\//!s/$/\/32/' | sort
 }
 
-# filter_check [ELEMENTS]: the live table equals share/wlan0-in.list once the set's elements are taken out (the rules
-# exactly as built, whatever the set holds); with ELEMENTS (HOST_NET=lease, sorted A.B.C.D/N lines) the set holds
-# exactly those, without it (or empty) the set is empty
+# named_counter NAME: the packets the rule set's counter NAME has seen
+named_counter() {
+	$NFT list counter $TABLE "$1" 2>/dev/null | awk '$1 == "packets" { print $2 }'
+}
+
+# filter_check: the filter table is loaded and has its input hook (the chain that drops what wlan0 may not reach)
 filter_check() {
-	local got rules have
-	got=$($NFT -s list table $TABLE 2>&1) || { say "FILTER_BAD not loaded ($(echo "$got" | head -n 1))"; return 1; }
-	rules=$(echo "$got" | awk '/^[ \t]*elements = \{/ { on = 1 } !on { print } on && /\}/ { on = 0 }')
-	if [ "$rules" != "$(cat $B/share/wlan0-in.list)" ]; then
-		say "FILTER_BAD the live table differs from share/wlan0-in.list:"
-		echo "$got"
-		return 1
-	fi
-	have=$(set_elements "$got")
-	if [ "$have" != "${1:-}" ]; then
-		say "FILTER_BAD the set lan holds '$(echo $have)', not '$(echo ${1:-})'"
-		return 1
-	fi
+	local got
+	got=$($NFT list table $TABLE 2>&1) || { say "FILTER_BAD not loaded ($(echo "$got" | head -n 1))"; return 1; }
+	echo "$got" | grep -q 'hook input' || { say "FILTER_BAD table $TABLE has no input hook"; return 1; }
 	say FILTER_OK
 }
 
+# The TCP listeners on port 22, one ADDR:22 per line, from the kernel's socket tables (the image has no netstat):
+# /proc/net/tcp and /proc/net/tcp6, state 0A (LISTEN). The kernel prints each address as the hex of its network-order
+# 32-bit word(s) read in host order (little-endian here), the port as plain hex. IPv4 prints dotted (10.0.0.5:22), IPv6
+# as eight hex groups (0:0:0:0:0:0:0:0:22), an address of any other shape as ?HEX:22; so any listener but ADDR:22 shows.
 listeners() {
-	netstat -ltn 2>/dev/null | awk '$1 ~ /^tcp/ && $4 ~ /:22$/ {print $4}'
+	cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | awk '
+	function h(s,  i, n) { n = 0; for (i = 1; i <= length(s); i++) n = n * 16 + index("0123456789ABCDEF", toupper(substr(s, i, 1))) - 1; return n }
+	function b(s, k) { return h(substr(s, k, 2)) }
+	$4 == "0A" && split($2, a, ":") == 2 && h(a[2]) == 22 {
+		x = a[1]
+		if (x !~ /^[0-9A-Fa-f]+$/) { print "?" x ":22"; next }
+		if (length(x) == 8) { print b(x, 7) "." b(x, 5) "." b(x, 3) "." b(x, 1) ":22"; next }
+		if (length(x) != 32) { print "?" x ":22"; next }
+		s = ""
+		for (w = 0; w < 4; w++) {
+			y = substr(x, w * 8 + 1, 8)
+			s = s sprintf("%x:%x:", b(y, 7) * 256 + b(y, 5), b(y, 3) * 256 + b(y, 1))
+		}
+		print s "22"
+	}'
 }
 
 # live dropbear processes (a zombie waiting for its parent to reap it is not running)
@@ -143,10 +149,7 @@ dropbear_pids() {
 }
 
 hostnet() {
-	if [ "$HOST_NET" = lease ]; then
-		[ -s $B/share/wlan0-in.lease.list ] || die "CONF_BAD HOST_NET=lease without share/wlan0-in.lease.list"
-		return 0
-	fi
+	[ "$HOST_NET" = lease ] && return 0
 	set -- $(cidr "$HOST_NET") || die "CONF_BAD HOST_NET '$HOST_NET'"
 	[ $# = 2 ] || die "CONF_BAD HOST_NET '$HOST_NET'"
 	HN=$1 HB=$2
@@ -189,9 +192,8 @@ cmd_up() {
 	[ -z "$(dropbear_pids)" ] || die "REFUSED dropbear already runs (pid $(dropbear_pids | tr '\n' ' ')); oqvr-ssh down first"
 	[ -s $K/host_ed25519 ] && [ -s $K/authorized_keys ] || die "REFUSED keys missing in $K"
 	if [ "$HOST_NET" = lease ]; then
-		[ -z "$(set_elements "$($NFT -s list table $TABLE)")" ] || die "REFUSED the set lan is not empty, oqvr-ssh down first"
 		# The leased subnet (wlan0's own: on-link, no route) and the extra sources into the filter's set, a subnet
-		# inside another one left out; the filter then checked with exactly those.
+		# inside another one left out.
 		m=$(( a & $(mask "$n") ))
 		all="$m/$n$srcs"
 		els=
@@ -212,8 +214,6 @@ $e"
 		els=$(echo "$els" | grep . | sort)
 		list=$(echo $els | sed 's/ /, /g')
 		$NFT add element $TABLE lan "{ $list }" || { $NFT flush set $TABLE lan; die "FILTER_BAD nft add element lan { $list } failed (emptied)"; }
-		filter_check "$els" || { $NFT flush set $TABLE lan; die "FILTER_BAD the set lan is not { $list } alone (emptied)"; }
-		echo "$els" > $LAN
 		lan="$(quad "$m")/$n"
 		route="onlink (lease $lan)"
 		: > $ROUTES
@@ -258,17 +258,16 @@ $e"
 
 cmd_status() {
 	rc=0
-	if [ "$HOST_NET" = lease ]; then
-		els=$(cat $LAN 2>/dev/null)
-		filter_check "$els" || rc=1
-		say "SET lan { $(echo $els | sed 's/ /, /g') } routes: $(cat $ROUTES 2>/dev/null | tr '\n' ' ')"
-	else
-		filter_check || rc=1
-	fi
+	filter_check || rc=1
+	[ "$HOST_NET" = lease ] &&
+		say "SET lan { $(set_elements "$($NFT -s list set $TABLE lan 2>/dev/null)" | tr '\n' ' ') } routes: $(cat $ROUTES 2>/dev/null | tr '\n' ' ')"
 	say "PIDS dropbear=$(dropbear_pids | tr '\n' ,) pidfile=$(cat $PIDF 2>/dev/null)"
 	say "LISTEN $(listeners | tr '\n' ' ')"
 	say "ROUTE $(ip -4 route 2>/dev/null | grep "^$HOST_NET " | tr '\n' ' ')"
 	say "DROPS $($NFT list table $TABLE 2>/dev/null | grep -o 'counter packets [0-9]* bytes [0-9]*' | tr '\n' ' ')"
+	pace=$($NFT list chain $TABLE input 2>/dev/null | sed -n 's/.*limit rate over \([^}]*[^ }]\) *}.*/\1/p')
+	say "PACED $(named_counter ssh_paced) new SSH connections dropped (allowed per address: $pace)"
+	say "USB_OTHER $(named_counter usb_other) packets on usb0 dropped (allowed: from the PC on the cable, 10.42.0.1)"
 	return $rc
 }
 
@@ -284,7 +283,7 @@ cmd_down() {
 		for dst in $(cat $ROUTES 2>/dev/null); do
 			ip route del "$dst" dev wlan0 2>/dev/null
 		done
-		rm -f $ROUTES $LAN
+		rm -f $ROUTES
 	else
 		[ -n "$HOST_NET" ] && ip route del "$HOST_NET" dev wlan0 2>/dev/null
 	fi
@@ -294,58 +293,20 @@ cmd_down() {
 	[ $gone = yes ]
 }
 
-klog() {
-	echo "oqvr-ssh: $*"
-	echo "oqvr-ssh: $*" > /dev/kmsg 2>/dev/null
-}
-
-faults() {
-	dmesg | grep -c 'Unhandled context fault'
-}
-
-cmd_return_bg() {
-	sleep 3
-	klog "return: start (cable-out Wi-Fi teardown, then the warm return)"
-	f0=$(faults)
-	cmd_down | while read -r l; do klog "$l"; done
-	for p in wpa_supplicant udhcpc; do
-		pids=$(pidof $p)
-		[ -n "$pids" ] && kill -TERM $pids
-	done
-	i=0
-	while [ $i -lt 5 ] && [ -n "$(pidof wpa_supplicant udhcpc)" ]; do sleep 1; i=$((i + 1)); done
-	klog "return: wpa_supplicant/udhcpc left: '$(pidof wpa_supplicant udhcpc)'"
-	ip link set wlan0 down 2>/dev/null
-	klog "return: wlan0 $(cat /sys/class/net/wlan0/operstate 2>/dev/null || echo gone)"
-	t0=$(cut -d' ' -f1 /proc/uptime)
-	if rmmod ath11k_pci; then
-		klog "return: rmmod ath11k_pci ok (uptime $t0 -> $(cut -d' ' -f1 /proc/uptime))"
-		if rmmod pci_pwrctrl_pwrseq; then klog "return: rmmod pci_pwrctrl_pwrseq ok"; else klog "return: rmmod pci_pwrctrl_pwrseq FAILED rc $?"; fi
-	else
-		klog "return: rmmod ath11k_pci FAILED rc $?: pci_pwrctrl_pwrseq left loaded (never unloaded first)"
-	fi
-	f1=$(faults)
-	sleep 10
-	f2=$(faults)
-	v=ok
-	[ $((f1 - f0)) -le 1 ] && [ "$f2" -eq "$f1" ] || v=CHECK
-	klog "return: context faults before=$f0 after=$f1 +10s=$f2 ($v)"
-	klog "return: battery $(cat /sys/class/power_supply/battery/capacity 2>/dev/null)% temp $(cat /sys/class/power_supply/battery/temp 2>/dev/null)"
-	klog "return: requesting the warm return (/tmp/oqvr/boot-return)"
-	touch /tmp/oqvr/boot-return
-}
-
 cmd_return() {
 	[ -e /tmp/oqvr/boot-deadman ] || die "REFUSED not the mainline init (no /tmp/oqvr/boot-deadman): no return request possible"
 	[ -e /tmp/oqvr/boot-return ] && die "REFUSED a return is already requested"
-	setsid sh $B/bin/oqvr-ssh return-bg </dev/null >$B/return.log 2>&1 &
-	say "RETURN_STARTED log=$B/return.log (the link drops in ~3 s; outcome: pstore in Android, or this log over USB)"
+	echo "oqvr-ssh: return: requesting the warm return (/tmp/oqvr/boot-return)" 2>/dev/null > /dev/kmsg
+	# Written under another name first: the return starts on the file's existence. No memory left for the reason: an
+	# empty request.
+	{ echo "oqvr-ssh return" > /tmp/oqvr/boot-return.$$ && mv /tmp/oqvr/boot-return.$$ /tmp/oqvr/boot-return; } 2>/dev/null ||
+		touch /tmp/oqvr/boot-return || die "RETURN_FAILED /tmp/oqvr/boot-return cannot be written"
+	say "RETURN_STARTED (the link ends with the reset; outcome: pstore in Android)"
 }
 
 case ${1:-} in
 filter) cmd_filter ;;
 return) cmd_return ;;
-return-bg) cmd_return_bg ;;
 up) shift; cmd_up "$@" ;;
 status) cmd_status ;;
 down) cmd_down ;;

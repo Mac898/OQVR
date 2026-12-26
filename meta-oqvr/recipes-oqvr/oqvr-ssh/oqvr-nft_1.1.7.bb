@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 SUMMARY = "Static nft for the headset's SSH bundle (wlan0 ingress filter)"
 DESCRIPTION = "nftables with libmnl and libnftnl linked in (mini-gmp, no CLI, no JSON, no xtables), from the release \
-tarballs userspace/ssh/SOURCES pins, as userspace/ssh/in-container.sh builds it. The native build is the nft that \
-lists the rule set at bundle time (oqvr-ssh)."
+tarballs userspace/ssh/SOURCES pins, as userspace/ssh/in-container.sh builds it."
 HOMEPAGE = "https://netfilter.org/projects/nftables/"
 LICENSE = "GPL-2.0-only & LGPL-2.1-or-later"
 LIC_FILES_CHKSUM = " \
@@ -28,10 +27,9 @@ DEPENDS = "bison-native flex-native"
 
 inherit pkgconfig
 
-# The three are configured in order into a private prefix; nft links the two static libraries, and (target only) the
-# C library statically too, so the binary runs on any root.
+# The three are configured in order into a private prefix; nft links the two static libraries and the C library
+# statically too, so the binary runs on any root.
 NFT_STATIC = "-all-static"
-NFT_STATIC:class-native = ""
 
 do_configure[noexec] = "1"
 
@@ -76,14 +74,8 @@ do_install() {
 	chmod 0755 ${D}${datadir}/oqvr-ssh-bin/nft
 }
 
-do_install:class-native() {
-	install -D -m 0755 $(nft_binary) ${D}${bindir}/oqvr-nft
-}
-
 FILES:${PN} = "${datadir}/oqvr-ssh-bin"
 INHIBIT_PACKAGE_STRIP = "1"
 INHIBIT_PACKAGE_DEBUG_SPLIT = "1"
 INHIBIT_SYSROOT_STRIP = "1"
 INSANE_SKIP:${PN} += "already-stripped"
-
-BBCLASSEXTEND = "native"

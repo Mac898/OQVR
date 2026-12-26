@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Runs inside the pinned Alpine container (arm64 under qemu for the headset, amd64 for the host-side dropbearkey
-# and the rule listing). Builds static dropbear + dropbearkey (localoptions.h) and a static nft (libmnl, libnftnl,
-# nftables; mini-gmp, no CLI, no JSON, no xtables) from the pinned source tarballs in /src.
+# Runs inside an Alpine container: the PC's own dropbearkey and nft (amd64) from the same sources and options as the
+# headset's, which meta-oqvr builds. Builds static dropbear + dropbearkey (localoptions.h) and a static nft (libmnl,
+# libnftnl, nftables; mini-gmp, no CLI, no JSON, no xtables) from the pinned source tarballs in /src.
 #   /src     the tarballs of SOURCES (read-only)    /recipe  this directory (read-only)    /out  output
 # Output: /out/<arch>/{dropbear,dropbearkey,nft,BUILD-INFO.txt}
 set -eu

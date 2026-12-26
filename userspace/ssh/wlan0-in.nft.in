@@ -1,29 +1,86 @@
-# wlan0 ingress filter (oqvr-ssh). New SSH connections are accepted from the host subnet only (HOST_NET of the bundle).
-# Loaded with `nft -f` after the six filter modules (nfnetlink, nf_tables, nf_defrag_ipv4, nf_defrag_ipv6,
-# nf_conntrack, nft_ct) and before ath11k loads or wpa_supplicant starts; Wi-Fi is not brought up unless
-# `oqvr-ssh filter` printed OQVR_SSH_FILTER_OK. Never removed while the Linux session runs (oqvr-ssh down leaves it).
+# SPDX-License-Identifier: GPL-3.0-or-later
+# wlan0 ingress filter (oqvr-ssh). New SSH connections are accepted from the host subnet only: the bundle's HOST_NET,
+# or with HOST_NET=lease the set `lan`, which `oqvr-ssh up` fills with wlan0's leased subnet and the extra sources.
+# Loaded with `nft -f` (the kernel has nf_tables and connection tracking built in) on every boot before the USB shell
+# listens, and again before the first Wi-Fi module loads or wpa_supplicant starts; Wi-Fi is not
+# brought up unless `oqvr-ssh filter` printed OQVR_SSH_FILTER_OK. Never removed while the Linux session runs
+# (oqvr-ssh down leaves it).
 # Inbound on wlan0: replies to connections the headset opened, new SSH from the host subnet, multicast DNS answers
 # from the host subnet to the mDNS group (224.0.0.251, UDP 5353 to 5353: the streaming client's server discovery,
 # which asks from port 5353 and so gets its answers on the group, not as a reply the connection tracking knows), DHCP
 # replies to the client port. Everything else arriving on wlan0 is dropped whatever its destination address, including the root
 # telnet shell (bound to the USB address, reachable through wlan0 under the weak host model without this; counted
-# separately) and ICMP echo. usb0 and lo are not touched. Nothing is forwarded to or from wlan0.
+# separately) and ICMP echo. On usb0 only the PC at the other end of the cable gets in.
+# On lo only the SSH server's port is closed. Nothing is forwarded to or from wlan0.
 # The first two lines make the load idempotent (create if missing, delete, define whole); `nft -f` applies the file
 # as one transaction.
 table inet oqvr_wlan
 delete table inet oqvr_wlan
 
 table inet oqvr_wlan {
+	# Who opened SSH connections lately, each address with its own allowance (the pacing rule below). An entry goes two
+	# minutes after its last try, when its allowance would be full again anyway. Should the set ever be full, the rule
+	# no longer matches a new address: it is let through, not locked out.
+	set ssh_new {
+		type ipv4_addr
+		size 65535
+		flags dynamic,timeout
+		timeout 2m
+	}
+
+	# New SSH connections the pacing rule dropped (`oqvr-ssh status` shows it).
+	counter ssh_paced {
+	}
+
+	# Packets on usb0 that did not come from the PC itself (`oqvr-ssh status` shows it).
+	counter usb_other {
+	}
+
+	# Packets of the headset's own programs to its SSH port (`nft list counter inet oqvr_wlan ssh_local` shows it).
+	counter ssh_local {
+	}
+
 	chain input {
 		type filter hook input priority filter; policy accept;
+		# The SSH server gives root, by key or by the user's password, and is for other machines: nothing on the headset
+		# connects to it. A game or another app could try passwords there without the pacing below, which only sees
+		# wlan0: what a local program sends to any of the headset's addresses arrives on lo, and binding the server to
+		# wlan0 does not stop it, because the kernel finds the listener by the device that holds the address.
+		iifname "lo" tcp dport 22 counter name ssh_local drop
+		# The USB link's root shell asks for no password: it is for the PC on the cable, 10.42.0.1. A PC that forwards
+		# packets also passes on what other machines on its networks send to 10.42.0.2; those keep their own address
+		# and are dropped here, as is all else they could reach (server discovery, the DHCP server). 0.0.0.0 is the PC
+		# asking for its address by DHCP. A virtual machine or container whose traffic leaves with the PC's own address
+		# looks like the PC: only a rule on the PC stops that (README.md).
+		iifname "usb0" ip saddr != { 0.0.0.0, 10.42.0.1 } counter name usb_other drop
+		# Everything else that is not Wi-Fi: the PC on the cable, and the rest of what the headset's own programs do over lo.
 		iifname != "wlan0" accept
 		ct state established,related counter accept
 		ct state invalid counter drop
+		# Password guessing over SSH: each address may open 120 connections at once and then one a second (60 a minute).
+		# Tools that open a connection for each command need about 40 a minute; an address that runs out looks like a
+		# headset that has stopped answering. A connection takes 3 passwords, so that is 180 guesses a minute, 259200 a
+		# day, and roughly half of one CPU core for checking them. Unpaced, a guesser is held back only by the CPU time
+		# that a stream needs.
+		# It locks nobody out (but for someone who fakes the user's own address for as long as they fake it): a dropped
+		# try costs no allowance, so the next one is there within a second, and the SSH client asks again by itself after
+		# 1 s and 3 s. Open sessions are not affected (the established rule above).
+		ip saddr @HOST_NET@ tcp dport 22 ct state new update @ssh_new { ip saddr limit rate over 60/minute burst 120 packets } counter name ssh_paced drop
+		# The user's own SSH, from the networks they allowed.
 		ip saddr @HOST_NET@ tcp dport 22 ct state new counter accept
 		ip saddr @HOST_NET@ ip daddr 224.0.0.251 udp sport 5353 udp dport 5353 counter accept
 		udp sport 67 udp dport 68 counter accept
 		tcp dport 23 counter drop
 		counter drop
+	}
+
+	# Local connections to the headset's own USB link address: only root may open them. The root telnet shell listens
+	# on 10.42.0.2 only, but any local process can reach a local address over lo; an unprivileged program that shares
+	# the system's network namespace (SteamVR for Steam Link) must not get a root shell that way. The PC (10.42.0.1)
+	# stays reachable; root's own tools are not affected.
+	chain output {
+		type filter hook output priority filter; policy accept;
+		meta skuid != 0 ip daddr 10.42.0.2 counter drop
 	}
 
 	chain forward {
