@@ -8,7 +8,6 @@
 package org.openquestvr.userspace;
 
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.Charset;
 import java.security.GeneralSecurityException;
@@ -29,7 +28,7 @@ final class WifiCredential {
 
     static String check(byte[] s, String passphrase) {
         if (s.length < 1 || s.length > 32) {
-            return "the network name must be 1 to 32 bytes";
+            return "the network name must be 1 to 32 bytes (it is " + s.length + ")";
         }
         if (passphrase.matches("[0-9a-fA-F]{64}")) {
             return null;
@@ -74,49 +73,21 @@ final class WifiCredential {
         return out;
     }
 
-    static String hex(byte[] b) {
-        StringBuilder s = new StringBuilder();
-        for (byte x : b) {
-            s.append(String.format(java.util.Locale.ROOT, "%02x", x & 0xff));
-        }
-        return s.toString();
-    }
-
     static String conf(String ssid, String passphrase) throws GeneralSecurityException {
         return conf(ssid.getBytes(Charset.forName("UTF-8")), passphrase);
     }
 
     static String conf(byte[] ssid, String passphrase) throws GeneralSecurityException {
-        return "network={\n\tssid=" + hex(ssid) + "\n\tscan_ssid=1\n"
-                + "\tkey_mgmt=WPA-PSK\n\tieee80211w=1\n\tpsk=" + hex(psk(ssid, passphrase)) + "\n}\n";
+        return "network={\n\tssid=" + Bytes.hex(ssid) + "\n\tscan_ssid=1\n"
+                + "\tkey_mgmt=WPA-PSK\n\tieee80211w=1\n\tpsk=" + Bytes.hex(psk(ssid, passphrase)) + "\n}\n";
     }
 
-    // Written to a temp file (0600) and renamed over the old one.
     static void store(File dir, String ssid, String passphrase) throws IOException, GeneralSecurityException {
         store(dir, ssid.getBytes(Charset.forName("UTF-8")), passphrase);
     }
 
     static void store(File dir, byte[] ssid, String passphrase) throws IOException, GeneralSecurityException {
-        String text = conf(ssid, passphrase);
-        if (!dir.isDirectory() && !dir.mkdirs()) {
-            throw new IOException("cannot make " + dir.getName());
-        }
-        File tmp = new File(dir, FILE + ".new");
-        FileOutputStream out = new FileOutputStream(tmp);
-        try {
-            tmp.setReadable(false, false);
-            tmp.setWritable(false, false);
-            tmp.setReadable(true, true);
-            tmp.setWritable(true, true);
-            out.write(text.getBytes(Charset.forName("US-ASCII")));
-            out.getFD().sync();
-        } finally {
-            out.close();
-        }
-        if (!tmp.renameTo(new File(dir, FILE))) {
-            tmp.delete();
-            throw new IOException("cannot store the Wi-Fi credential");
-        }
+        Bytes.store(dir, FILE, conf(ssid, passphrase).getBytes(Charset.forName("US-ASCII")));
     }
 
     static boolean isSet(File dir) {

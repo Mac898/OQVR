@@ -24,7 +24,15 @@
 #define VOL_GROUP_BLOCKS	512u
 #define VOL_GROUP_BYTES		((uint64_t)VOL_BLOCK * VOL_GROUP_BLOCKS)
 #define VOL_MIN_BYTES		(64ull << 20)
-#define VOL_MAX_BYTES		(32ull << 30)
+/*
+ * The largest volume, set by the time Linux takes to check it at boot. Its kernel reads the canaries one at a time, and
+ * a program that asks for the result meanwhile is blocked: after 30 s the kernel takes that for a hang and resets. At
+ * 0.4 ms a read, twice what a 64 MiB volume took, 48 GiB take 20 s. The loader takes up to 90 GiB
+ * (loader/module/qkx_handoff.h), for a kernel that reads them in batches. apk/launch.sh has this number too.
+ */
+#define VOL_MAX_BYTES		(48ull << 30)
+/* The extents one file may have: Linux refuses every file of the launch, its own image too, if one has more */
+#define VOL_MAX_EXTENTS		16384u
 #define VOL_MAGIC		"OQVRVOL1"
 #define VOL_CANARY_LEN		52u
 #define VOL_CRC_OFF		48u
@@ -150,6 +158,7 @@ struct vol_extent {
 #define VOL_FE_UNKNOWN		0x00000002u
 #define VOL_FE_DELALLOC		0x00000004u
 #define VOL_FE_ENCODED		0x00000008u
+#define VOL_FE_DATA_ENCRYPTED	0x00000080u
 #define VOL_FE_NOT_ALIGNED	0x00000100u
 #define VOL_FE_DATA_INLINE	0x00000200u
 #define VOL_FE_DATA_TAIL	0x00000400u
@@ -157,25 +166,78 @@ struct vol_extent {
 #define VOL_FE_SHARED		0x00002000u
 
 /*
+ * NULL if an extent with FIEMAP flags @f is plain written data at a real
+ * location, else why not. The kernel adds UNKNOWN to DELALLOC, NOT_ALIGNED to
+ * DATA_INLINE and DATA_TAIL, and ENCODED to DATA_ENCRYPTED, so the cause is
+ * tested before the flag it implies. ENCODED is fine only with DATA_ENCRYPTED
+ * on the same extent: the file system's encryption of the contents, which
+ * leaves the blocks where they are (every extent of a file under an
+ * encryption policy has both); ENCODED for any other reason is refused.
+ */
+static inline const char *vol_extent_flags_check(uint32_t f)
+{
+	if (f & VOL_FE_DELALLOC)
+		return "an extent is not allocated yet (delayed allocation)";
+	if (f & VOL_FE_UNKNOWN)
+		return "an extent's location is unknown";
+	if (f & VOL_FE_UNWRITTEN)
+		return "an extent is allocated but not written";
+	if (f & VOL_FE_DATA_INLINE)
+		return "an extent's data is inline with metadata";
+	if (f & VOL_FE_DATA_TAIL)
+		return "an extent's data shares a block with other files";
+	if (f & VOL_FE_NOT_ALIGNED)
+		return "an extent is not block aligned in the file system";
+	if (f & VOL_FE_SHARED)
+		return "an extent is shared with another file";
+	if ((f & VOL_FE_ENCODED) && !(f & VOL_FE_DATA_ENCRYPTED))
+		return "an extent is encoded other than by the file's encryption";
+	return NULL;
+}
+
+/*
+ * A file's physical runs, from its extents in order: @e keeps the first @max of them, @n counts them all. FIEMAP may
+ * split one run into several extents; the loader joins them again, so its limit is on the runs.
+ */
+struct vol_runs {
+	struct vol_extent *e, last;
+	unsigned int max, n;
+};
+
+static inline void vol_runs_add(struct vol_runs *r, const struct vol_extent *x)
+{
+	if (r->n && x->logical == r->last.logical + r->last.length && x->physical == r->last.physical + r->last.length &&
+	    !((x->flags ^ r->last.flags) & ~VOL_FE_LAST)) {
+		r->last.length += x->length;
+		r->last.flags |= x->flags;
+	} else {
+		r->last = *x;
+		r->n++;
+	}
+	if (r->n <= r->max)
+		r->e[r->n - 1] = r->last;
+}
+
+/*
  * The file's extents as the loader will need them: they cover [0, size)
  * from 0 without holes or overlaps, are allocated and written (no unknown,
- * delayed, unwritten, inline, tail or shared extent), and every extent starts
+ * delayed, unwritten, inline, tail or shared extent; encoded only by the
+ * file's encryption: vol_extent_flags_check), and every extent starts
  * and ends on a group boundary of the file, so every group is one physical run
  * that starts and ends with a canary. NULL if they pass, else why not.
  */
 static inline const char *vol_extents_check(const struct vol_extent *e, unsigned int n,
 					    uint64_t size)
 {
-	const uint32_t bad = VOL_FE_UNKNOWN | VOL_FE_DELALLOC | VOL_FE_ENCODED |
-		VOL_FE_NOT_ALIGNED | VOL_FE_DATA_INLINE | VOL_FE_DATA_TAIL |
-		VOL_FE_UNWRITTEN | VOL_FE_SHARED;
+	const char *why;
 	uint64_t next = 0;
 
 	if (!n)
 		return "no extents";
 	for (unsigned int i = 0; i < n; i++) {
-		if (e[i].flags & bad)
-			return "an extent is not plain written data";
+		why = vol_extent_flags_check(e[i].flags);
+		if (why)
+			return why;
 		if (e[i].logical != next)
 			return "a hole or overlap in the file";
 		if (!e[i].length || e[i].length % VOL_GROUP_BYTES ||

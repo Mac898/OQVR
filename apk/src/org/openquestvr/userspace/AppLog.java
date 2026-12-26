@@ -41,7 +41,7 @@ final class AppLog {
             File f = new File(dir(filesDir), STATUS);
             try {
                 if (f.length() > MAX) {
-                    byte[] all = Report.bytes(f, 2 * MAX);
+                    byte[] all = Bytes.file(f, 2 * MAX);
                     if (all != null) {
                         int from = all.length / 2;
                         while (from < all.length && all[from - 1] != '\n') {

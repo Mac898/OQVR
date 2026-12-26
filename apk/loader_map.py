@@ -11,7 +11,8 @@ BOOT holds kernel.img, initramfs.img, boot.dtb, loader-params.txt and the loader
     helpers/<group>/ion_secmap.ko, helpers/<group>/marker_read.ko for every group it names;
   - several loaders from a kernel build's map (--build-map DIR): DIR/loaders.json (schema 1: a `groups` list, each
     with `group`, `release_prefix`, `uname_regex`, `loader` and `helpers` with their sha256 and review state) and
-    DIR/<group>/{quest_kexec,ion_secmap,marker_read}.ko. Every group's loader and helpers must be reviewed
+    DIR/<group>/{quest_kexec,ion_secmap,marker_read}.ko, or each file at its `asset` path under DIR (a release
+    directory's loader/<group>/). Every group's loader and helpers must be reviewed
     (`review` "reviewed" or "passed"), unless --allow-unreviewed (a development build; the map then lists them under
     "unreviewed"). Each group gets the kernel row `release_prefix*`, in the map's order. BOOT's own quest_kexec.ko,
     marker_read.ko and ion_secmap.ko, if any, are not used;
@@ -139,6 +140,19 @@ def single_map(boot, versions, kernels):
             "kernels": rows}
 
 
+def map_file(d, group, module, entry):
+    """A build map's module: DIR/<group>/<module>.ko (a kernel build's loader directory), else the entry's asset path
+    under DIR (a release directory: loader/<group>/<module>.ko)."""
+    own = d / group / f"{module}.ko"
+    asset = entry.get("asset")
+    if own.is_file() or not isinstance(asset, str):
+        return own
+    parts = asset.split("/")
+    if parts[-1] != f"{module}.ko" or any(p in ("", ".", "..") for p in parts) or group not in parts[:-1]:
+        die(f"--build-map: group {group}: asset {asset!r} is not a path under the map's directory for its group")
+    return d.joinpath(*parts)
+
+
 def build_map(d, allow_unreviewed):
     """A kernel build's map (schema 1) -> (the normalised map, {staged path: source path}, [unreviewed groups])."""
     try:
@@ -172,11 +186,10 @@ def build_map(d, allow_unreviewed):
                 die(f"--build-map: group {name}: loader review {g.get('review')!r}, helpers review "
                     f"{hs.get('review')!r}: not reviewed (--allow-unreviewed for a development build)")
             unreviewed.append(name)
-        src = d / name
-        sources[f"loaders/{name}.ko"] = src / "quest_kexec.ko"
+        sources[f"loaders/{name}.ko"] = map_file(d, name, "quest_kexec", lo)
         helpers = {}
         for k in HELPERS:
-            sources[f"helpers/{name}/{k}.ko"] = src / f"{k}.ko"
+            sources[f"helpers/{name}/{k}.ko"] = map_file(d, name, k, hs[k])
             helpers[k] = {"file": f"helpers/{name}/{k}.ko", "sha256": hs[k]["sha256"]}
         groups.append({"name": name, "sha256": lo["sha256"], "file": f"loaders/{name}.ko", "helpers": helpers})
         kernels.append({"release": prefix + "*", "kernel_version_sha256": "", "group": name})

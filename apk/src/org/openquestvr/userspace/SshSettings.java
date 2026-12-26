@@ -12,9 +12,6 @@
 // build's tests run it on the JDK.
 package org.openquestvr.userspace;
 
-import java.io.File;
-import java.io.FileOutputStream;
-import java.io.IOException;
 import java.math.BigInteger;
 import java.nio.charset.Charset;
 import java.security.MessageDigest;
@@ -124,7 +121,7 @@ final class SshSettings {
                 throw new IllegalArgumentException("line " + (i + 1) + ": not an ssh-ed25519 public key (the headset "
                         + "takes ed25519 keys only; give the .pub line itself, without options)");
             }
-            byte[] blob = w.length >= 2 ? base64Decode(w[1]) : null;
+            byte[] blob = w.length >= 2 ? Bytes.unbase64(w[1]) : null;
             if (blob == null || pubFromBlob(blob) == null) {
                 throw new IllegalArgumentException("line " + (i + 1) + ": the key is not well formed");
             }
@@ -132,7 +129,7 @@ final class SshSettings {
             if (!comment.matches("[ -~]*")) {
                 throw new IllegalArgumentException("line " + (i + 1) + ": the comment is not printable ASCII");
             }
-            out.append(KEY_OPTIONS).append(' ').append(TYPE).append(' ').append(base64(blob));
+            out.append(KEY_OPTIONS).append(' ').append(TYPE).append(' ').append(Bytes.base64(blob));
             out.append(comment.isEmpty() ? "" : " " + comment).append('\n');
             n++;
         }
@@ -151,7 +148,7 @@ final class SshSettings {
         for (String l : authorizedKeys.split("\n")) {
             String[] w = l.split(" ");
             if (w.length >= 3 && w[1].equals(TYPE)) {
-                byte[] blob = base64Decode(w[2]);
+                byte[] blob = Bytes.unbase64(w[2]);
                 if (blob != null) {
                     f.add(fingerprint(blob));
                 }
@@ -206,12 +203,12 @@ final class SshSettings {
 
     // "ssh-ed25519 AAAA..." for known_hosts.
     static String publicLine(byte[] blob) {
-        return TYPE + " " + base64(blob);
+        return TYPE + " " + Bytes.base64(blob);
     }
 
     // SHA256:... as ssh-keygen -l prints it (unpadded base64 of the blob's sha256).
     static String fingerprint(byte[] blob) {
-        String b = base64(sha(blob, "SHA-256"));
+        String b = Bytes.base64(sha(blob, "SHA-256"));
         while (b.endsWith("=")) {
             b = b.substring(0, b.length() - 1);
         }
@@ -236,33 +233,6 @@ final class SshSettings {
             return null;
         }
         return Arrays.copyOfRange(b, want.length - 32, want.length);
-    }
-
-    // --- storage ----------------------------------------------------------------------------------------------------
-
-    // dir/name, readable by this app only, replaced in one rename.
-    static void store(File dir, String name, byte[] data) throws IOException {
-        if (!dir.isDirectory() && !dir.mkdirs()) {
-            throw new IOException("cannot create " + dir);
-        }
-        File tmp = new File(dir, name + ".tmp");
-        tmp.delete();
-        FileOutputStream out = new FileOutputStream(tmp);
-        try {
-            tmp.setReadable(false, false);
-            tmp.setWritable(false, false);
-            tmp.setExecutable(false, false);
-            tmp.setReadable(true, true);
-            tmp.setWritable(true, true);
-            out.write(data);
-            out.getFD().sync();
-        } finally {
-            out.close();
-        }
-        if (!tmp.renameTo(new File(dir, name))) {
-            tmp.delete();
-            throw new IOException("cannot replace " + name);
-        }
     }
 
     // --- Ed25519 public key from a seed (RFC 8032 5.1.5), on BigInteger: run once per host key, never for signing ---
@@ -336,46 +306,5 @@ final class SshSettings {
 
     private static int getInt(byte[] b, int p) {
         return ((b[p] & 0xff) << 24) | ((b[p + 1] & 0xff) << 16) | ((b[p + 2] & 0xff) << 8) | (b[p + 3] & 0xff);
-    }
-
-    private static final String B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-    // Standard base64 with padding (the platform's java.util.Base64 is newer than the API level this builds against).
-    static String base64(byte[] b) {
-        StringBuilder s = new StringBuilder();
-        for (int i = 0; i < b.length; i += 3) {
-            int n = (b[i] & 0xff) << 16 | (i + 1 < b.length ? (b[i + 1] & 0xff) << 8 : 0)
-                    | (i + 2 < b.length ? b[i + 2] & 0xff : 0);
-            s.append(B64.charAt(n >>> 18 & 63)).append(B64.charAt(n >>> 12 & 63));
-            s.append(i + 1 < b.length ? B64.charAt(n >>> 6 & 63) : '=');
-            s.append(i + 2 < b.length ? B64.charAt(n & 63) : '=');
-        }
-        return s.toString();
-    }
-
-    // Strict decode (length a multiple of 4, padding only at the end, canonical), or null.
-    static byte[] base64Decode(String s) {
-        if (s.isEmpty() || s.length() % 4 != 0) {
-            return null;
-        }
-        int pad = s.endsWith("==") ? 2 : s.endsWith("=") ? 1 : 0;
-        byte[] out = new byte[s.length() / 4 * 3 - pad];
-        int o = 0;
-        for (int i = 0; i < s.length(); i += 4) {
-            int n = 0;
-            for (int j = 0; j < 4; j++) {
-                char c = s.charAt(i + j);
-                int v = B64.indexOf(c);
-                boolean padHere = c == '=' && i + 4 == s.length() && j >= 4 - pad;
-                if (v < 0 && !padHere) {
-                    return null;
-                }
-                n = n << 6 | (v < 0 ? 0 : v);
-            }
-            for (int j = 0; j < 3 && o < out.length; j++) {
-                out[o++] = (byte) (n >>> (16 - 8 * j));
-            }
-        }
-        return base64(out).equals(s) ? out : null;
     }
 }

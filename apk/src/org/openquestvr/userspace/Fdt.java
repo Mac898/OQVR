@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // A flattened device tree (DTB), read and written back: just enough to add the one node the launch needs, the
-// reservation of the secure ION ranges Android holds at this moment (/reserved-memory/qkx-ionsec, no-map). The
-// result is byte for byte what `fdtput -c` and two `fdtput` property writes make of the same input (the node becomes
-// the first child, its properties are no-map then reg, a new property name is appended to the strings block, the
-// blob is written packed), so it can be checked against fdtput on a PC.
+// reservation of the secure ION ranges Android holds at this moment (/reserved-memory/qkx-ionsec, no-map), and one
+// property, the battery pack's age state (setPackAge). The result is byte for byte what `fdtput -c` and `fdtput`
+// property writes make of the same input (the node becomes the first child, its properties are no-map then reg, a new
+// property comes first in its node, its name is appended to the strings block, the blob is written packed), so it can be
+// checked against fdtput on a PC.
 //
-// The ranges arrive as the kernel module prints them (`0x<start>-0x<end>`, end inclusive) and are merged into
+// The ranges arrive as the kernel module prints them (`0x<start>-0x<end>`, end exclusive) and are merged into
 // 2 MiB-aligned blocks, because early memblock cannot grow its region array and every no-map range costs a split;
 // then the closest neighbours are joined until at most MAX_BLOCKS remain (joinBlocks).
 package org.openquestvr.userspace;
@@ -296,8 +297,8 @@ final class Fdt {
 
     private static final Pattern RANGE = Pattern.compile("0x([0-9a-f]{1,16})-0x([0-9a-f]{1,16})");
 
-    // The ranges sorted, each widened to 2 MiB boundaries (the start down, the inclusive end up as the module prints
-    // it), overlapping or touching ones merged: {start, end} pairs, end exclusive.
+    // The ranges sorted, each widened to 2 MiB boundaries (the start down, the exclusive end up),
+    // overlapping or touching ones merged: {start, end} pairs, end exclusive.
     static List<long[]> mergeRanges(List<String> lines) throws IOException {
         List<long[]> in = new ArrayList<long[]>();
         for (String l : lines) {
@@ -373,8 +374,8 @@ final class Fdt {
     }
 
     // The device tree's fixed reserved-memory regions for launch.sh's comparison with the running Android's: a header
-    // line, then `r BASE SIZE NAME` (hex, no prefix) for each /reserved-memory child with a reg, unless its status
-    // says disabled. The cells must be 2 and 2 (as the launch nodes are checked).
+    // line, then `r BASE SIZE NAME` (hex, no prefix), and ` no-map` if Linux never maps it, for each /reserved-memory
+    // child with a reg, unless its status says disabled. The cells must be 2 and 2 (as the launch nodes are checked).
     String reservedList() throws IOException {
         Node rm = node("/reserved-memory");
         if (rm == null) {
@@ -394,7 +395,7 @@ final class Fdt {
             }
             for (long[] r : regPairs(k)) {
                 s.append("r ").append(Long.toHexString(r[0])).append(' ').append(Long.toHexString(r[1] - r[0]))
-                        .append(' ').append(k.name).append('\n');
+                        .append(' ').append(k.name).append(k.prop("no-map") != null ? " no-map\n" : "\n");
             }
         }
         return s.toString();
@@ -546,6 +547,47 @@ final class Fdt {
         n.props.add(new Prop("no-map", new byte[] {0}));
         n.props.add(new Prop("reg", reg.array()));
         rm.kids.add(0, n);
+    }
+
+    static final String CHARGER = "oculus,hollywood-charger-status", PACK_AGE = "oculus,pack-age-state";
+
+    // The battery pack's age state as Android's gauge driver gives it, "0" to "4", as a cell in the charger's node,
+    // where fdtput puts a new property (first). One that is there already goes first, in every case. False, and none
+    // left in the tree, for anything else (null: not known) or without exactly one such node: Linux's charger driver
+    // then takes the pack for the oldest.
+    boolean setPackAge(String state) {
+        dropPackAge(root);
+        if (state == null || !state.matches("[0-4]")) {
+            return false;
+        }
+        List<Node> found = new ArrayList<Node>();
+        compatible(root, CHARGER, found);
+        if (found.size() != 1) {
+            return false;
+        }
+        found.get(0).props.add(0, new Prop(PACK_AGE, new byte[] {0, 0, 0, (byte) (state.charAt(0) - '0')}));
+        return true;
+    }
+
+    private static void dropPackAge(Node n) {
+        for (int i = n.props.size() - 1; i >= 0; i--) {
+            if (n.props.get(i).name.equals(PACK_AGE)) {
+                n.props.remove(i);
+            }
+        }
+        for (Node k : n.kids) {
+            dropPackAge(k);
+        }
+    }
+
+    private static void compatible(Node n, String want, List<Node> out) {
+        Prop c = n.prop("compatible");
+        if (c != null && Arrays.asList(new String(c.value, ASCII).split("\0")).contains(want)) {
+            out.add(n);
+        }
+        for (Node k : n.kids) {
+            compatible(k, want, out);
+        }
     }
 
     // The checks the launch relies on: the handoff's two no-map reservations at their fixed places, and /chosen's

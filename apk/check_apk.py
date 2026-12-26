@@ -14,7 +14,7 @@ Checks (exit 1 on the first failure):
   - an APK signing block sits right before the central directory
   - the compiled manifest's package is PKG (and its application label LABEL, if given), and launch.sh and
     userfiles.sh each carry exactly one `PKG=` line, naming PKG
-  - assets/oqvr/bin/{launch,after,collect,userfiles,wifinets}.sh and oqvr-volume.bin are stored, the last a static
+  - assets/oqvr/bin/{launch,after,collect,userfiles,wifinets,store}.sh and oqvr-volume.bin are stored, the last a static
     arm64 executable; with boot files, assets/oqvr/boot/ holds
     exactly the boot files, the loader map (loaders.json, loaders.txt), the loaders and helper modules it names and
     entries.txt, all stored, and entries.txt names every boot file, the scripts, each assets/qkx/ image and the
@@ -75,7 +75,7 @@ def eocd(f, size):
     return n, cd_size, cd_off
 
 
-SCRIPTS = ("launch.sh", "after.sh", "collect.sh", "userfiles.sh", "wifinets.sh", "oqvr-volume.bin")
+SCRIPTS = ("launch.sh", "after.sh", "collect.sh", "userfiles.sh", "wifinets.sh", "store.sh", "oqvr-volume.bin")
 VOLUME_TOOL = "assets/oqvr/bin/oqvr-volume.bin"
 FW_LIST = "assets/oqvr/firmware.txt"
 BOOT_FILES = ("kernel.img", "initramfs.img", "boot.dtb", "loader-params.txt", "loaders.json", "loaders.txt")

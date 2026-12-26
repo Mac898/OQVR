@@ -31,7 +31,7 @@ final class PcAddress {
             String port = value.substring(colon + 1);
             host = value.substring(0, colon);
             if (!port.matches(PORT_RE) || Integer.parseInt(port) > 65535) {
-                return "the port must be 1..65535";
+                return "the port must be 1..65535 (got '" + (port.length() > 16 ? port.substring(0, 16) + "..." : port) + "')";
             }
         }
         if (host.isEmpty()) {

@@ -62,7 +62,7 @@ final class WivrnKey {
         if (i >= lines.length || !(i == lines.length - 1 || (i == lines.length - 2 && lines[i + 1].isEmpty()))) {
             return null;
         }
-        byte[] der = SshSettings.base64Decode(b.toString());
+        byte[] der = Bytes.unbase64(b.toString());
         if (der == null || der.length != PRIV_PREFIX.length + LEN
                 || !Arrays.equals(Arrays.copyOf(der, PRIV_PREFIX.length), PRIV_PREFIX)) {
             return null;
@@ -86,13 +86,13 @@ final class WivrnKey {
     }
 
     private static void addEncodings(List<String> s, byte[] der, byte[] raw) {
-        String b = SshSettings.base64(der);
+        String b = Bytes.base64(der);
         s.add(b);
         for (int i = 0; i < b.length(); i += 64) {
             s.add(b.substring(i, Math.min(b.length(), i + 64)));
         }
-        s.add(WifiCredential.hex(raw));
-        s.add(SshSettings.base64(raw));
+        s.add(Bytes.hex(raw));
+        s.add(Bytes.base64(raw));
     }
 
     static String publicPem(byte[] priv) {
@@ -100,7 +100,7 @@ final class WivrnKey {
     }
 
     private static String pem(String begin, String end, byte[] der) {
-        String b = SshSettings.base64(der);
+        String b = Bytes.base64(der);
         StringBuilder out = new StringBuilder(begin).append('\n');
         for (int i = 0; i < b.length(); i += 64) {
             out.append(b, i, Math.min(b.length(), i + 64)).append('\n');

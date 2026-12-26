@@ -8,6 +8,7 @@ package org.openquestvr.userspace;
 
 import java.nio.charset.Charset;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 final class WifiSaved {
@@ -55,10 +56,15 @@ final class WifiSaved {
         return done ? nets : new ArrayList<Net>();
     }
 
-    // The passphrase of network index in `wifinets.sh psk N`'s output, or null. A 64-digit hex value (a raw key) is
+    // The passphrase of the network NET, as `list` gave it, in `wifinets.sh psk N`'s output, or null: also when
+    // Android's list has another network in that place by now. A 64-digit hex value (a raw key) is
     // returned as is; a quoted one without its quotes.
-    static String passphrase(String out, int index) {
-        String pre = "OQVR_WIFI_PSK " + index + " ";
+    static String passphrase(String out, Net net) {
+        List<Net> now = list(out);
+        if (now.size() != 1 || now.get(0).index != net.index || !Arrays.equals(now.get(0).ssid, net.ssid)) {
+            return null;
+        }
+        String pre = "OQVR_WIFI_PSK " + net.index + " ";
         String v = null;
         for (String l : out.split("\n")) {
             if (l.startsWith(pre)) {
@@ -125,10 +131,13 @@ final class WifiSaved {
                 o.append('>');
             } else if (ent.equals("apos")) {
                 o.append('\'');
-            } else if (ent.matches("#[0-9]{1,7}")) {
-                o.appendCodePoint(Integer.parseInt(ent.substring(1)));
-            } else if (ent.matches("#x[0-9a-fA-F]{1,6}")) {
-                o.appendCodePoint(Integer.parseInt(ent.substring(2), 16));
+            } else if (ent.matches("#[0-9]{1,7}|#x[0-9a-fA-F]{1,6}")) {
+                int point = ent.charAt(1) == 'x' ? Integer.parseInt(ent.substring(2), 16)
+                        : Integer.parseInt(ent.substring(1));
+                if (!Character.isValidCodePoint(point)) {
+                    return null;
+                }
+                o.appendCodePoint(point);
             } else {
                 return null;
             }
@@ -143,6 +152,6 @@ final class WifiSaved {
         if (java.util.Arrays.equals(s.getBytes(Charset.forName("UTF-8")), ssid) && !s.matches(".*\\p{Cntrl}.*")) {
             return s;
         }
-        return "0x" + WifiCredential.hex(ssid);
+        return "0x" + Bytes.hex(ssid);
     }
 }

@@ -9,11 +9,11 @@ SOURCE is one of:
     file under lib/modules/<release>/firmware/
   - a directory: every regular file under it
 OUT gets `oqvr-firmware 1`, then one `fw NAME SHA256` line per file, sorted by NAME (relative to the firmware
-directory). The app checks the headset's own files against this list and copies only those that match.
+directory). The app and the bring-up compare the headset's own files with this list and name those in
+another version; every file is used in the version the headset has.
 --plan adds one `bt SHA256` line per digest of the plan's `fw_sha256=` parameter of btqca (the Bluetooth patch and NVM
-files the kernel may download; their names carry the chip's ROM version, so the list holds digests only), sorted.
-The plan is the only source of those digests: the bring-up uses a Bluetooth file only if its digest is a `bt` line,
-and the kernel checks it once more against the parameter itself.
+files the kernel was tested with; their names carry the chip's ROM version, so the list holds digests only), sorted.
+The plan is the only source of those digests. They too are only compared.
 apk/firmware.txt is the list for the kernel the release ships.
 """
 import hashlib
@@ -53,7 +53,7 @@ def from_squashfs(path):
 
 
 def bt_digests(plan):
-    """The digests of btqca's fw_sha256= in a bring-up plan, sorted (none if the plan has no such parameter)."""
+    """The digests of btqca's fw_sha256= in a bring-up plan, sorted (none without it)."""
     got = []
     with open(plan) as f:
         for line in f:
@@ -64,7 +64,7 @@ def bt_digests(plan):
                         got += p[len("fw_sha256="):].split(",")
     bad = [d for d in got if not re.fullmatch(r"[0-9a-f]{64}", d)]
     if bad:
-        raise ValueError(f"{plan}: btqca fw_sha256 entries that are not sha256 digests: {bad[:2]}")
+        raise ValueError(f"{plan}: Bluetooth firmware entries that are not sha256 digests: {bad[:2]}")
     return sorted(set(got))
 
 

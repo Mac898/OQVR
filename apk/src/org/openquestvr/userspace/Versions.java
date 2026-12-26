@@ -8,7 +8,8 @@
 //   - assets/oqvr/boot/loaders.json: whether the APK carries a kexec loader for this kernel (by uname -r, as the root
 //     script picks it). The release never chooses the loader: the root script picks by uname -r and the loader's
 //     self-check decides.
-// Root is not judged here: the app's su check says whether root through Magisk is there.
+// Root is not judged here: the app's su check says whether a working su is there.
+// The beacon command form (beacon): which syncboss MCU command form Linux uses, by the rule in versions.json.
 // Uses org.json (Android's; on the JDK the tests give their own).
 package org.openquestvr.userspace;
 
@@ -28,6 +29,14 @@ final class Versions {
 
     // The status line: "version: tested (...)" or "WARNING <the list's text>".
     static String check(String json, String fingerprint, String incremental, String kernel, String procVersionSha) {
+        return classify(json, fingerprint, incremental, kernel, procVersionSha)[1];
+    }
+
+    // {kind, status line}: kind is tested (also a row marked verified), unverified (a listed row or release nobody has
+    // launched from), unsupported (a release whose kernel the loader cannot work with), unknown (not on the list) or
+    // unreadable (the list could not be read).
+    static String[] classify(String json, String fingerprint, String incremental, String kernel,
+            String procVersionSha) {
         try {
             JSONObject v = new JSONObject(json);
             JSONArray rows = v.optJSONArray("approved");
@@ -43,25 +52,62 @@ final class Versions {
                     String st = r.optString("status", "tested");
                     String how = fpMatch ? "build fingerprint" : "kernel";
                     if (st.equals("tested") || st.equals("verified")) {
-                        return "version: " + st + " (" + r.optString("name", "listed build") + "; matched by " + how
-                                + ")";
+                        return new String[] {"tested", "version: " + st + " (" + r.optString("name", "listed build")
+                                + "; matched by " + how + ")"};
                     }
-                    return "WARNING " + r.optString("name", "this build") + ": "
-                            + v.optString("unverified_warning", UNVERIFIED);
+                    return new String[] {"unverified", "WARNING " + r.optString("name", "this build") + ": "
+                            + v.optString("unverified_warning", UNVERIFIED)};
                 }
             }
             JSONObject rel = release(v.optJSONArray("releases"), incremental);
             if (rel != null) {
                 String name = "Quest OS " + rel.optString("name", "?") + " (build " + incremental + ")";
                 if (rel.optString("status", "").equals("unsupported")) {
-                    return "WARNING " + name + ": " + v.optString("unsupported_warning", FALLBACK);
+                    return new String[] {"unsupported", "WARNING " + name + ": "
+                            + v.optString("unsupported_warning", FALLBACK)};
                 }
-                return "WARNING " + name + ": " + v.optString("unverified_warning", UNVERIFIED);
+                return new String[] {"unverified", "WARNING " + name + ": "
+                        + v.optString("unverified_warning", UNVERIFIED)};
             }
-            return "WARNING " + v.optString("untested_warning", FALLBACK);
+            return new String[] {"unknown", "WARNING " + v.optString("untested_warning", FALLBACK)};
         } catch (Exception e) {
-            return "WARNING the versions list could not be read (" + e.getClass().getSimpleName()
-                    + "): treat this build as unverified";
+            return new String[] {"unreadable", "WARNING the versions list could not be read ("
+                    + e.getClass().getSimpleName() + "): treat this build as unverified"};
+        }
+    }
+
+    // The syncboss MCU's beacon command form for this build, {form, why}: `enable` when the first 7 digits of its
+    // incremental are at or above the list's beacon_enable_from (the first release whose MCU firmware takes the newer
+    // form), else `legacy`. The rule decides for every build, listed or not; a listed release only adds whether its
+    // form was confirmed. A build that cannot be placed (no 7-digit incremental, no rule in the list) gets `legacy`:
+    // on newer firmware that form starts no beacon (no controllers, and Linux's report says so), while `enable` would
+    // be a different command to older firmware.
+    static String[] beacon(String json, String incremental) {
+        String p = incremental != null && incremental.length() >= 7 ? incremental.substring(0, 7) : "";
+        try {
+            JSONObject v = new JSONObject(json);
+            String from = v.optString("beacon_enable_from", "");
+            if (!from.matches("[0-9]{7}")) {
+                return new String[] {"legacy", "legacy: the versions list has no beacon rule"};
+            }
+            if (!p.matches("[0-9]{7}")) {
+                return new String[] {"legacy", "legacy: build " + incremental + " has no 7-digit incremental"};
+            }
+            String form = Integer.parseInt(p) >= Integer.parseInt(from) ? "enable" : "legacy";
+            String why = form + ": build " + incremental + (form.equals("enable") ? " is at or after " : " is before ")
+                    + from;
+            JSONObject rel = release(v.optJSONArray("releases"), incremental);
+            if (rel != null) {
+                why += " (Quest OS " + rel.optString("name", "?") + ", "
+                        + (rel.optString("beacon", "").equals(form) && rel.optString("beacon_basis", "")
+                                .equals("confirmed") ? "confirmed" : "not confirmed") + ")";
+            } else {
+                why += " (not a listed release)";
+            }
+            return new String[] {form, why};
+        } catch (Exception e) {
+            return new String[] {"legacy", "legacy: the versions list could not be read (" + e.getClass().getSimpleName()
+                    + ")"};
         }
     }
 
@@ -105,12 +151,12 @@ final class Versions {
                 }
             }
             if (groups.length() == 0) {
-                return "WARNING loader: no loader in this app is for kernel " + kernel + ", so the launch will stop "
-                        + "before it changes anything. " + FALLBACK;
+                return "WARNING loader: kernel " + kernel + " is new to this app: the launch tries every loader and "
+                        + "stops before it changes anything unless one proves that it fits. " + FALLBACK;
             }
             return "loader: " + groups + " for kernel " + kernel + " (the launch runs its self-check first)";
         } catch (Exception e) {
-            return "WARNING loader: the loader map could not be read (" + e.getClass().getSimpleName() + ")";
+            return "FAIL loader: the loader map could not be read (" + e.getClass().getSimpleName() + ")";
         }
     }
 

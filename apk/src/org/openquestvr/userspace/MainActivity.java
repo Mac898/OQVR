@@ -1,215 +1,232 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The open-quest-vr panel, in tabs (Launch, Linux, Network, Streaming, Reports) over a shared live status: options
-// (among them the USB debug shell on Linux and carrying this headset's firmware and calibration to Linux), the root
-// password, the Wi-Fi network (typed, or one of Android's saved networks: WifiSaved), the optics file and SSH (the
-// user's public key, the headset's host key, extra source subnets) for Linux, a live status area (also kept in the
-// app's log for the report), the Android version check against the pre-approved list shipped in the APK, the root
-// request through Magisk's su, the Launch (Launcher, with the root script assets/oqvr/bin/launch.sh), the clean-up and
-// report after the return (AfterReturn, BootReceiver), the firmware and calibration scan (Collect), the report's
-// download and the read-write volume for Linux (Volume: create with a size at 25 % battery or more, check, delete).
+// The open-quest-vr panel, in tabs (Launch, Linux, Network, Streaming, Reports) over a shared live status. This class
+// has the frame, root and the start, the Launch and Reports tabs and the Linux tab's options, root password, optics and
+// delete of the app's storage; VolumeSection has the volume and the add-on, SteamVrSection the
+// SteamVR import, NetworkSection the Network and Streaming tabs, Widgets the views they are made of, Screen the way from
+// background jobs to the screen.
+//
+// Nothing slow runs on the UI thread, and a job never holds this activity (Screen), so Android may make it anew at any
+// time. What changes something as root runs one at a time (Jobs).
+//
+// Settings: kept in /data/misc/oqvr/settings through su (Settings, SettingsStore), so they stay when the app is
+// removed; read at the start once root is granted, written after every change.
 //
 // Root: without a grant, a prompt panel stands in front of every tab but Reports until root is granted or put off.
-// The app only asks Magisk's su for a grant (Magisk shows its own prompt). It never installs or changes Magisk
-// and never touches the boot image; how Magisk got onto the headset is the owner's business.
-// The only permission is RECEIVE_BOOT_COMPLETED: the app cannot use the network, so nothing is ever uploaded.
+// The app only asks su for a grant (the root tool shows its own prompt). It never installs or changes a root tool
+// and never touches the boot image; how root got onto the headset is the owner's business.
+// The app has no network permission, so nothing is ever uploaded.
 package org.openquestvr.userspace;
 
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
-import android.content.Intent;
 import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.DialogInterface;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.AssetFileDescriptor;
 import android.graphics.Typeface;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PersistableBundle;
-import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
-import android.widget.CheckBox;
-import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
-import android.widget.RadioButton;
-import android.widget.RadioGroup;
 import android.widget.ScrollView;
-import android.widget.Switch;
 import android.widget.TextView;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.security.MessageDigest;
 import java.security.SecureRandom;
-import java.text.SimpleDateFormat;
-import java.util.Date;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
-
-import org.json.JSONObject;
 
 public class MainActivity extends Activity {
     static final String PREFS = "options";
-    static final String OPT_LOBBY = "lobby_autostart";
-    static final String OPT_WIFI_OFF = "wifi_off_before_launch";
-    static final String OPT_REPORT = AfterReturn.OPT_REPORT;
-    static final String OPT_USB_SHELL = "usb_debug_shell";
-    static final String OPT_FILES = "carry_firmware_calibration";
-    static final String OPT_LOBBY_CTRL = "lobby_controllers";
-    static final String OPT_LOBBY_6DOF = "lobby_6dof";
-    static final String OPT_AUDIO = "audio";
-    static final String OPT_MIC = "mic";
-    static final String OPT_HAPTICS = "haptics";
-    static final String OPT_PROXIMITY = "proximity";
+    static final int PICK_KEY = 2;
+    static final int PICK_STEAMVR = 3;
+    private static final int PICK_OPTICS = 1;
+    private static final String PREF_ROOT_OK = "root_granted";
+    // The generated root password has not been confirmed as seen (only its hash is kept): when the app ends first, the
+    // next start makes a new one.
+    private static final String PREF_PW_UNSEEN = "root_password_unseen";
+    private static final String[] TABS = {"Launch", "Linux", "Network", "Streaming", "Reports"};
+    private static final int TAB_REPORTS = 4;
 
+    // The process's, not the activity's: a screen made anew goes on where the last one was. Written on the UI thread
+    // only, as are the ones below; these two are read by background jobs too.
+    private static volatile boolean rooted;
+    private static volatile boolean rootAsked;
+    private static boolean rootLater;
+    private static boolean introduced;
+    // This activity is made anew because the settings were just read: they are not read again, whatever they hold.
+    private static boolean settingsJustLoaded;
+    // A generated root password the user has not confirmed seeing.
+    private static volatile String unseenPassword;
+
+    VolumeSection volumes;
+    NetworkSection networks;
+    SteamVrSection steamVr;
+    private Context app;
+    private SharedPreferences prefs;
+    private Widgets w;
     private TextView status;
     private ScrollView statusScroll;
     private Button rootButton;
+    private Button rootBig;
+    private View rootPanel;
+    private Button launchButton;
+    private TextView lastReturn;
+    private TextView selfCheckView;
     private EditText pwField;
     private Button pwButton;
-    private Handler ui;
-    private Button launchButton;
-    private EditText ssidField;
-    private EditText wpaField;
-    private EditText fromField;
-    private EditText pcField;
-    private EditText volumeSize;
-    private TextView volumeState;
-    private TextView lastReturn;
-    private TextView volumeBattery;
-    private static final int PICK_OPTICS = 1;
-    private static final int PICK_KEY = 2;
-    private static final int OPTICS_MAX = 65536;
-
-    static final String PREF_ROOT_OK = "root_granted";
-    static final String[] TABS = {"Launch", "Linux", "Network", "Streaming", "Reports"};
-    static final int TAB_REPORTS = 4;
-
     private final Button[] tabButtons = new Button[TABS.length];
     private final View[] tabPages = new View[TABS.length];
-    private View rootPanel;
-    private Button rootBig;
     private int tab;
-    private boolean rooted;
-    private boolean rootLater;
+    // The dialogs on this screen: they go when it goes.
+    private final List<AlertDialog> dialogs = new ArrayList<AlertDialog>();
+    // A change of an option is written to the settings file; the reference keeps the listener alive.
+    private final SharedPreferences.OnSharedPreferenceChangeListener prefWatch =
+            new SharedPreferences.OnSharedPreferenceChangeListener() {
+                @Override
+                public void onSharedPreferenceChanged(SharedPreferences p, String key) {
+                    if (SettingsStore.known(SettingsStore.SWITCHES, key) || SettingsStore.AUDIO.equals(key)
+                            || SettingsStore.BLUETOOTH.equals(key) || SettingsStore.DETAIL.equals(key)
+                            || SettingsStore.WIFI_PS.equals(key) || WifiCountry.KEY.equals(key)) {
+                        Settings.changed(app);
+                    }
+                }
+            };
+
+    // --- the start ----------------------------------------------------------------------------------------------------
 
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
-        ui = new Handler(Looper.getMainLooper());
-        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-        int pad = dp(16);
+        app = getApplicationContext();
+        prefs = Settings.prefs(this);
+        if (saved == null) {
+            Settings.deleted = false;
+        }
+        prefs.registerOnSharedPreferenceChangeListener(prefWatch);
+        w = new Widgets(this);
+        volumes = new VolumeSection(this, w);
+        networks = new NetworkSection(this, w);
+        steamVr = new SteamVrSection(this, w);
+        setContentView(page());
+        showTab(0);
+        Screen.attach(this);
 
-        // The tabs on top, the selected tab's page (or the root prompt) in the middle, the live status below.
+        if (!introduced) {
+            introduced = true;
+            background("versions", new Runnable() {
+                @Override
+                public void run() {
+                    SteamVrSection.cleanUp(app, false);
+                    sayHeadset(app);
+                }
+            });
+        }
+        say(RootPassword.isSet(Settings.userDir(app)) ? "root password: set (only its hash is stored)"
+                : "root password: none yet (made once root is granted and the settings are read)");
+        say("optics: " + (new File(Settings.userDir(app), Optics.FILE).isFile() ? "your file"
+                : "made at launch from this headset's calibration"));
+        final NetworkSection networks = this.networks;
+        background("network settings", new Runnable() {
+            @Override
+            public void run() {
+                networks.sayAll();
+            }
+        });
+        File last = AfterReturn.latest(app);
+        say("last report: " + (last == null ? "none" : last.getName() + " (\"Download report\" saves a copy)"));
+        showUnseenPassword();
+        // Root first: a grant remembered from before is checked again at once (the root tool asks only if it forgot
+        // it); otherwise the prompt panel stands in front of every tab but Reports until root is granted.
+        if (rooted || prefs.getBoolean(PREF_ROOT_OK, false)) {
+            askRoot();
+        } else {
+            say("root: not asked yet (press \"Ask for root\")");
+            afterRoot();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        prefs.unregisterOnSharedPreferenceChangeListener(prefWatch);
+        Screen.detach(this);
+        for (AlertDialog d : dialogs) {
+            d.dismiss();
+        }
+        super.onDestroy();
+    }
+
+    // Every dialog is shown through here (UI thread).
+    void show(AlertDialog d) {
+        for (int i = dialogs.size() - 1; i >= 0; i--) {
+            if (!dialogs.get(i).isShowing()) {
+                dialogs.remove(i);
+            }
+        }
+        dialogs.add(d);
+        d.show();
+    }
+
+    // The tabs on top, the selected tab's page (or the root prompt) in the middle, the live status below.
+    private View page() {
+        int pad = w.dp(16);
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
-
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setBaselineAligned(false);
-        bar.setPadding(pad, dp(8), pad, 0);
+        LinearLayout bar = w.row();
+        bar.setPadding(pad, w.dp(8), pad, 0);
         for (int i = 0; i < TABS.length; i++) {
             final int which = i;
-            Button b = new Button(this);
-            b.setText(TABS[i]);
-            styled(b);
-            b.setOnClickListener(new View.OnClickListener() {
+            tabButtons[i] = w.plain(TABS[i], new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
                     showTab(which);
                 }
             });
-            tabButtons[i] = b;
-            bar.addView(b, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            bar.addView(tabButtons[i], Widgets.share());
         }
         page.addView(bar);
 
         FrameLayout content = new FrameLayout(this);
-        tabPages[0] = scroll(launchTab(prefs));
-        tabPages[1] = scroll(linuxTab(prefs));
-        tabPages[2] = scroll(networkTab());
-        tabPages[3] = scroll(streamingTab());
-        tabPages[TAB_REPORTS] = scroll(reportsTab(prefs));
+        tabPages[0] = w.scroll(launchTab());
+        tabPages[1] = w.scroll(linuxTab());
+        tabPages[2] = w.scroll(networks.network());
+        tabPages[3] = w.scroll(networks.streaming());
+        tabPages[TAB_REPORTS] = w.scroll(reportsTab());
         for (View v : tabPages) {
             content.addView(v);
         }
-        rootPanel = scroll(rootPrompt());
+        rootPanel = w.scroll(rootPrompt());
         content.addView(rootPanel);
         page.addView(content, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        TextView statusTitle = new TextView(this);
-        statusTitle.setText("Status");
-        statusTitle.setTextSize(16);
-        statusTitle.setPadding(pad, dp(4), pad, 0);
-        page.addView(statusTitle);
-        status = new TextView(this);
+        TextView title = w.text("Status");
+        title.setTextSize(16);
+        title.setPadding(pad, w.dp(4), pad, 0);
+        page.addView(title);
+        status = w.text("");
         status.setTypeface(Typeface.MONOSPACE);
         status.setTextIsSelectable(true);
         status.setPadding(pad, 0, pad, pad);
-        statusScroll = new ScrollView(this);
-        statusScroll.addView(status);
+        statusScroll = w.scroll(status);
         page.addView(statusScroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.7f));
-
-        setContentView(page);
-        showTab(0);
-        checkHeadset();
-        // Root first: a grant remembered from before is checked again at once (Magisk asks only if it forgot it);
-        // otherwise the prompt panel stands in front of every tab but Reports until root is granted.
-        if (prefs.getBoolean(PREF_ROOT_OK, false)) {
-            askRoot();
-        } else {
-            say("root: not asked yet (press \"Ask Magisk for root\")");
-        }
-        if (RootPassword.isSet(userDir())) {
-            say("root password: set (only its hash is stored)");
-        } else {
-            say("root password: none yet, generating one");
-            setPassword("");
-        }
-        say("Wi-Fi for Linux: " + (WifiCredential.isSet(userDir()) ? "saved" : "none"));
-        say("optics: " + (new File(userDir(), "optics.json").isFile() ? "your file" : "made at launch from this headset's calibration"));
-        saySsh();
-        say("streaming pairing key: " + (pairingKeySet() ? "kept (a PC you paired knows this headset)"
-                : "none yet (made at the first launch)"));
-        sayPc(oneLine(readSmall(new File(userDir(), PcAddress.FILE))));
-        if (prefs.getBoolean(Launcher.PREF_PENDING, false)) {
-            say("a launch was armed before: its clean-up and report run now");
-            background(new Runnable() {
-                @Override
-                public void run() {
-                    AfterReturn.ifPending(MainActivity.this, sayer());
-                    final SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-                    ui.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            showLastReturn(p);
-                        }
-                    });
-                }
-            });
-        }
-        File last = AfterReturn.latest(this);
-        say("last report: " + (last == null ? "none" : last.getName() + " (\"Download report\" saves a copy)"));
-    }
-
-    // The last session's end on the Launch tab (UI thread).
-    private void showLastReturn(SharedPreferences prefs) {
-        String why = prefs.getString(AfterReturn.PREF_LAST_RETURN, null);
-        lastReturn.setText("Last Linux session: " + (why == null ? "none read yet" : "ended: " + why));
+        return page;
     }
 
     // The selected tab's page, or the root prompt while root is missing (never in front of Reports).
@@ -224,102 +241,88 @@ public class MainActivity extends Activity {
         rootPanel.setVisibility(prompt ? View.VISIBLE : View.GONE);
     }
 
-    private ScrollView scroll(View v) {
-        ScrollView s = new ScrollView(this);
-        s.addView(v);
-        return s;
-    }
-
-    private LinearLayout column() {
-        LinearLayout c = new LinearLayout(this);
-        c.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(16);
-        c.setPadding(pad, dp(8), pad, pad);
-        return c;
-    }
-
-    private LinearLayout row() {
-        LinearLayout r = new LinearLayout(this);
-        r.setOrientation(LinearLayout.HORIZONTAL);
-        r.setBaselineAligned(false);
-        return r;
-    }
-
-    private TextView heading(String text) {
-        TextView t = new TextView(this);
-        t.setText(text);
-        t.setTextSize(18);
-        t.setPadding(0, dp(12), 0, dp(2));
-        return t;
-    }
-
-    private TextView note(String text) {
-        TextView t = new TextView(this);
-        t.setText(text);
-        t.setTextSize(13);
-        t.setAlpha(0.75f);
-        return t;
-    }
-
-    private Button plain(String label, View.OnClickListener l) {
-        Button b = new Button(this);
-        b.setText(label);
-        b.setOnClickListener(l);
-        return styled(b);
-    }
-
-    // Normal case (the default all-caps nearly doubles a label's width on the headset's narrow panel), one line,
-    // less side padding.
-    private Button styled(Button b) {
-        b.setAllCaps(false);
-        b.setSingleLine(true);
-        b.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        b.setPadding(dp(8), b.getPaddingTop(), dp(8), b.getPaddingBottom());
-        return b;
-    }
-
-    // Equal widths for the buttons of one row.
-    private static LinearLayout.LayoutParams share() {
-        return new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-    }
-
-    private static LinearLayout shared(LinearLayout r) {
-        for (int i = 0; i < r.getChildCount(); i++) {
-            r.getChildAt(i).setLayoutParams(share());
+    // Screen's: TEXT added to the status area, or in place of all of it.
+    void showStatus(String text, boolean anew) {
+        if (anew) {
+            status.setText(text);
+        } else {
+            status.append(text);
         }
-        return r;
+        statusScroll.post(new Runnable() {
+            @Override
+            public void run() {
+                statusScroll.fullScroll(View.FOCUS_DOWN);
+            }
+        });
     }
+
+    // Screen's: a dialog that only tells something.
+    void tell(String title, String text) {
+        show(new AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("OK", null).create());
+    }
+
+    private void say(String line) {
+        Screen.say(app, line);
+    }
+
+    private void background(String what, Runnable job) {
+        Screen.background(app, what, job);
+    }
+
+    private static Launcher launcher(Context app) {
+        return new Launcher(app, Settings.prefs(app), Screen.sayer(app));
+    }
+
+    // The Quest OS build against the APK's lists (Versions): tested, unverified or not supported yet, and whether the
+    // APK carries a loader for this kernel. Never blocks: the launch's own checks and the loader's self-check decide.
+    private static void sayHeadset(Context app) {
+        String version;
+        try {
+            version = app.getPackageManager().getPackageInfo(app.getPackageName(), 0).versionName;
+        } catch (Exception e) {
+            version = "?";
+        }
+        Headset h = new Headset(app);
+        Screen.say(app, "app " + version + ", Android " + Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT + ")");
+        Screen.say(app, "build " + Build.FINGERPRINT);
+        Screen.say(app, "kernel " + h.kernel + (h.procVersionSha.isEmpty() ? " (/proc/version not readable)" : ""));
+        Screen.say(app, h.buildLine());
+        Screen.say(app, h.loaderLine());
+        try {
+            AssetFileDescriptor fd = app.getAssets().openFd("qkx/rootfs.sqfs");
+            Screen.say(app, "release image: " + fd.getLength() + " bytes in this APK");
+            fd.close();
+        } catch (IOException e) {
+            Screen.say(app, "release image: not in this APK");
+        }
+    }
+
+    // --- root ---------------------------------------------------------------------------------------------------------
 
     private View rootPrompt() {
-        LinearLayout c = column();
+        LinearLayout c = w.column();
         c.setGravity(Gravity.CENTER_HORIZONTAL);
-        c.setPadding(dp(32), dp(32), dp(32), dp(32));
-        TextView t = new TextView(this);
-        t.setText("Root needed");
+        c.setPadding(w.dp(32), w.dp(32), w.dp(32), w.dp(32));
+        TextView t = w.text("Root needed");
         t.setTextSize(30);
         t.setGravity(Gravity.CENTER);
         c.addView(t);
-        TextView m = new TextView(this);
-        m.setText("Most of this app needs root from Magisk. Press the button, then allow this app in Magisk's prompt.");
+        TextView m = w.text("Most of this app needs root: a working su on this headset, for this boot. Press the "
+                + "button, then allow this app in your root tool's prompt.");
         m.setTextSize(18);
         m.setGravity(Gravity.CENTER);
-        m.setPadding(0, dp(12), 0, dp(24));
+        m.setPadding(0, w.dp(12), 0, w.dp(24));
         c.addView(m);
-        rootBig = plain("Ask Magisk for root", new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                askRoot();
-            }
-        });
+        rootBig = askButton();
         rootBig.setTextSize(24);
-        rootBig.setMinHeight(dp(96));
-        c.addView(rootBig, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT));
-        TextView n = note("No Magisk? Setting it up is up to you; this app never installs it.");
+        rootBig.setMinHeight(w.dp(96));
+        c.addView(rootBig, Widgets.wide());
+        TextView n = w.note("No root yet? Run your root tool for this boot first. Getting root is up to you; this app "
+                + "never installs a root tool or changes the boot image.");
         n.setGravity(Gravity.CENTER);
-        n.setPadding(0, dp(16), 0, dp(8));
+        n.setPadding(0, w.dp(16), 0, w.dp(8));
         c.addView(n);
-        c.addView(plain("Not now", new View.OnClickListener() {
+        c.addView(w.plain("Not now", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 rootLater = true;
@@ -329,88 +332,406 @@ public class MainActivity extends Activity {
         return c;
     }
 
-    private View launchTab(SharedPreferences prefs) {
-        LinearLayout c = column();
-        TextView title = new TextView(this);
-        title.setText("open-quest-vr");
-        title.setTextSize(24);
-        c.addView(title);
-        c.addView(note("Experimental developer build. Linux runs from RAM; hold the power key 3-6 s to return."));
-        // Why the last Linux session ended (AfterReturn, after each return).
-        lastReturn = new TextView(this);
-        lastReturn.setTextSize(16);
-        lastReturn.setPadding(0, dp(8), 0, 0);
-        lastReturn.setTextIsSelectable(true);
-        showLastReturn(prefs);
-        c.addView(lastReturn);
-
-        LinearLayout buttons = row();
-        buttons.setPadding(0, dp(12), 0, dp(12));
-        launchButton = styled(new Button(this));
-        final boolean canLaunch = Launcher.available(this);
-        launchButton.setText(canLaunch ? "Launch" : "Launch (no boot files in this build)");
-        launchButton.setEnabled(canLaunch);
-        launchButton.setTextSize(20);
-        // A touch through an overlay drawn over the app (another app's window) never launches.
-        launchButton.setFilterTouchesWhenObscured(true);
-        launchButton.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                confirmLaunch();
-            }
-        });
-        c.addView(launchButton, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT));
-        rootButton = plain("Ask Magisk for root", new View.OnClickListener() {
+    private Button askButton() {
+        return w.plain("Ask for root", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 askRoot();
             }
         });
-        buttons.addView(rootButton, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        buttons.addView(button("Remove staged files", new Runnable() {
+    }
+
+    // Root through su: `su -c id`; the root tool shows its grant prompt the first time and remembers the answer.
+    private void askRoot() {
+        rootButton.setEnabled(false);
+        rootBig.setEnabled(false);
+        rootAsked = true;
+        say("root: asking su (your root tool shows its prompt the first time)");
+        final Context app = this.app;
+        background("root", new Runnable() {
             @Override
             public void run() {
-                if (launcher().cleanup(getSharedPreferences(PREFS, MODE_PRIVATE)
-                        .getBoolean(AfterReturn.OPT_WIFI_RESTORE, true))) {
-                    say("staged files: removed");
+                final boolean granted = rootGranted(app);
+                Settings.prefs(app).edit().putBoolean(PREF_ROOT_OK, granted).apply();
+                Screen.post(new Screen.Work() {
+                    @Override
+                    public void run(MainActivity a) {
+                        rooted = granted;
+                        a.rootButton.setEnabled(true);
+                        a.rootBig.setEnabled(true);
+                        a.showTab(a.tab);
+                        a.afterRoot();
+                    }
+                });
+            }
+        });
+    }
+
+    private static boolean rootGranted(Context app) {
+        final StringBuilder id = new StringBuilder();
+        try {
+            int rc = Su.run("id", null, Su.PROMPT_MS, new Su.Lines() {
+                @Override
+                public void line(String line) {
+                    if (id.length() == 0) {
+                        id.append(line);
+                    }
+                }
+            });
+            if (rc == 0 && id.toString().startsWith("uid=0")) {
+                Screen.say(app, "root: granted (" + id.toString().split(" ")[0] + ")");
+                return true;
+            }
+            Screen.say(app, "root: refused or failed (su exit " + rc + "): a working su is required to launch; allow "
+                    + "this app in your root tool and try again");
+        } catch (Su.NoSuException e) {
+            Screen.say(app, "root: no su on this headset: a working su is required to launch. Run your root tool for "
+                    + "this boot first (this app never installs a root tool or changes the boot image)");
+        } catch (Exception e) {
+            Screen.say(app, "root: not granted (" + Bytes.why(e) + "); allow this app in your root tool and try again");
+        }
+        return false;
+    }
+
+    // After the root step (granted or not): with root, the last launch's clean-up and report if they are due, the
+    // settings read from /data/misc/oqvr once (a change there shows the screen anew) and a root password made if there
+    // is none; then the self-check.
+    private void afterRoot() {
+        final Context app = this.app;
+        final boolean granted = rooted;
+        final boolean asked = rootAsked;
+        final boolean load = !settingsJustLoaded;
+        settingsJustLoaded = false;
+        background("start", new Runnable() {
+            @Override
+            public void run() {
+                boolean due = AfterReturn.isDue(Settings.prefs(app)) && !Launcher.RUNNING.get();
+                if (due) {
+                    Screen.say(app, "a launch was armed before: its clean-up and report run "
+                            + (granted ? "now" : "once root is granted"));
+                }
+                if (granted) {
+                    SteamVrSection.cleanUp(app, true);
+                    if (due) {
+                        AfterReturn.ifPending(app, Screen.sayer(app));
+                        Screen.post(new Screen.Work() {
+                            @Override
+                            public void run(MainActivity a) {
+                                a.showLastReturn();
+                            }
+                        });
+                    }
+                    // Not under a launch: it has read the settings already.
+                    if (load && !Launcher.RUNNING.get() && Settings.load(app, Screen.sayer(app))) {
+                        settingsLoaded();
+                        return;
+                    }
+                    boolean lost = unseenPassword == null && Settings.prefs(app).getBoolean(PREF_PW_UNSEEN, false);
+                    if (!Settings.known()) {
+                        // The file may hold one: none is made in its place.
+                        Screen.say(app, "root password: none made while " + SettingsStore.PATH + " cannot be read");
+                    } else if (lost || !RootPassword.isSet(Settings.userDir(app))) {
+                        Screen.say(app, "root password: " + (lost ? "the last generated one was never confirmed as seen"
+                                : "none yet") + ", generating one");
+                        storePassword(app, "");
+                    }
+                }
+                selfCheck(app, granted, asked);
+            }
+        });
+    }
+
+    // The app's settings were replaced by the kept file's: the screen is made anew to show them.
+    static void settingsLoaded() {
+        Screen.post(new Screen.Work() {
+            @Override
+            public void run(MainActivity a) {
+                if (!a.isFinishing()) {
+                    settingsJustLoaded = true;
+                    a.recreate();
                 }
             }
-        }));
-        c.addView(shared(buttons));
+        });
+    }
 
-        c.addView(heading("Android Wi-Fi"));
-        c.addView(option(prefs, OPT_WIFI_OFF, "Off before the launch", true));
-        c.addView(option(prefs, AfterReturn.OPT_WIFI_RESTORE, "Back on after the return", true));
+    // --- the self-check -----------------------------------------------------------------------------------------------
+
+    // One line each, PASS, WARNING or FAIL, on the Launch tab and in the status (off the UI thread); with a FAIL a
+    // screen says what to do. Root's own checks come from launch.sh (selfcheck: the same functions as its launch
+    // check), the storage from store.sh info.
+    private static void selfCheck(Context app, boolean granted, boolean asked) {
+        List<String> lines = new ArrayList<String>();
+        lines.add(SelfCheck.root(granted, granted ? "uid 0" : asked ? "su refused or missing" : "not asked yet"));
+        lines.add(SelfCheck.device(Build.DEVICE, Build.MODEL));
+        Headset h = new Headset(app);
+        lines.add(SelfCheck.os(h.build()));
+        lines.add(SelfCheck.loader(h.loaderLine()));
+        if (granted) {
+            try {
+                lines.addAll(SelfCheck.launchChecks(Su.capture(Launcher.script(app, "launch.sh"), "selfcheck",
+                        1 << 16)));
+            } catch (Exception e) {
+                lines.add(SelfCheck.line(SelfCheck.FAIL, "Checks", "not run (" + Bytes.why(e) + ")"));
+            }
+            LaunchOptions o = new LaunchOptions(Settings.prefs(app).getAll());
+            lines.addAll(SelfCheck.storage(Settings.info(app), o.volume, o.addon,
+                    Volume.REQUIRED ? Volume.LAUNCH_MIN_MIB : 0));
+            if (Volume.REQUIRED && Jobs.running() == null) {
+                Screen.post(new Screen.Work() {
+                    @Override
+                    public void run(final MainActivity a) {
+                        a.background("volume", new Runnable() {
+                            @Override
+                            public void run() {
+                                a.volumes.need();
+                            }
+                        });
+                    }
+                });
+            }
+        }
+        StringBuilder all = new StringBuilder();
+        StringBuilder fails = new StringBuilder();
+        for (String l : lines) {
+            Screen.say(app, "self-check: " + l);
+            all.append(l).append('\n');
+            if (l.startsWith(SelfCheck.FAIL)) {
+                fails.append(l.substring(SelfCheck.FAIL.length()).trim()).append("\n\n");
+            }
+        }
+        final String text = all.toString().trim();
+        Screen.post(new Screen.Work() {
+            @Override
+            public void run(MainActivity a) {
+                a.selfCheckView.setText(text);
+            }
+        });
+        if (granted && fails.length() > 0) {
+            Screen.refusal("Not ready to launch", fails.toString().trim());
+        }
+    }
+
+    // --- the Launch tab -----------------------------------------------------------------------------------------------
+
+    private View launchTab() {
+        LinearLayout c = w.column();
+        TextView title = w.text("open-quest-vr");
+        title.setTextSize(24);
+        c.addView(title);
+        c.addView(w.note("Experimental developer build. Linux runs from RAM; hold the power key 3-6 s to return."));
+        // Why the last Linux session ended (AfterReturn, after each return).
+        lastReturn = w.text("");
+        lastReturn.setTextSize(16);
+        lastReturn.setPadding(0, w.dp(8), 0, 0);
+        lastReturn.setTextIsSelectable(true);
+        showLastReturn();
+        c.addView(lastReturn);
+
+        c.addView(w.heading("Self-check"));
+        selfCheckView = w.text("not run yet");
+        selfCheckView.setTextIsSelectable(true);
+        c.addView(selfCheckView);
+        c.addView(w.button("Check again", new Runnable() {
+            @Override
+            public void run() {
+                selfCheck(app, rooted, rootAsked);
+            }
+        }));
+
+        if (Volume.REQUIRED) {
+            c.addView(volumes.needed());
+        }
+        launchButton = w.plain("", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                confirmLaunch();
+            }
+        });
+        launchButton.setTextSize(20);
+        // A touch through an overlay drawn over the app (another app's window) never launches.
+        launchButton.setFilterTouchesWhenObscured(true);
+        showLaunchButton();
+        c.addView(launchButton, Widgets.wide());
+        LinearLayout buttons = w.row();
+        buttons.setPadding(0, w.dp(12), 0, w.dp(12));
+        rootButton = askButton();
+        buttons.addView(rootButton);
+        buttons.addView(w.button("Remove staged files", new Runnable() {
+            @Override
+            public void run() {
+                removeStaged(app);
+            }
+        }));
+        c.addView(Widgets.shared(buttons));
+
+        c.addView(w.heading("Android Wi-Fi"));
+        c.addView(w.option(SettingsStore.WIFI_OFF, "Off before the launch"));
+        c.addView(w.option(AfterReturn.OPT_WIFI_RESTORE, "Back on after the return"));
         return c;
     }
 
-    private View linuxTab(SharedPreferences prefs) {
-        LinearLayout c = column();
-        c.addView(heading("Lobby"));
-        c.addView(option(prefs, OPT_LOBBY, "Start the lobby after boot", true));
-        c.addView(option(prefs, OPT_LOBBY_CTRL, "Controllers in the lobby", true));
-        c.addView(option(prefs, OPT_LOBBY_6DOF, "6DoF tracking (needs the firmware and calibration)", true));
+    // The last session's end on the Launch tab.
+    private void showLastReturn() {
+        String why = prefs.getString(AfterReturn.PREF_LAST_RETURN, null);
+        lastReturn.setText("Last Linux session: " + (why == null ? "none read yet" : "ended: " + why));
+    }
 
-        c.addView(heading("Sound and sensors"));
-        c.addView(soundChoice(prefs));
-        c.addView(option(prefs, OPT_MIC, "Microphone", true));
-        c.addView(option(prefs, OPT_HAPTICS, "Controller vibration", true));
-        c.addView(option(prefs, OPT_PROXIMITY, "Proximity sleep (screen off when taken off)", true));
+    private void showLaunchButton() {
+        boolean can = Launcher.available(app);
+        boolean running = Launcher.RUNNING.get();
+        launchButton.setText(!can ? "Launch (no boot files in this build)" : running ? "Launching..." : "Launch");
+        launchButton.setEnabled(can && !running);
+    }
 
-        c.addView(heading("Headset"));
-        c.addView(option(prefs, OPT_FILES, "Give Linux this headset's firmware and calibration", true));
-        c.addView(option(prefs, OPT_USB_SHELL, "USB debug shell (root shell over the cable)", false));
+    // The clean-up by hand; as a job of its own, so it never takes the files from under a launch.
+    private static void removeStaged(Context app) {
+        String running = Jobs.begin("the removal of staged files");
+        if (running != null) {
+            Screen.say(app, "STOP staged files: not removed: " + Jobs.busy(running));
+            return;
+        }
+        SharedPreferences prefs = Settings.prefs(app);
+        // After a launch that never reached Linux Wi-Fi comes back whatever the option for after the return says.
+        boolean wifi = prefs.getBoolean(AfterReturn.OPT_WIFI_RESTORE, true)
+                || new LaunchNote(Settings.store(prefs)).neverJumped();
+        String why;
+        try {
+            why = launcher(app).cleanup(wifi);
+        } finally {
+            Jobs.end();
+        }
+        if (why != null) {
+            Screen.refusal("Not everything is back yet", why + ".\n\nWhat to do: try again; if it stays, restart the "
+                    + "headset.");
+        } else {
+            Screen.say(app, "staged files: removed");
+            Settings.saveIfUnsaved(app, Screen.sayer(app));
+        }
+    }
 
-        c.addView(volumeSection(prefs));
+    // When the launch needs the volume, the app looks first and refuses without a usable one; then the confirmation.
+    // The button is off while it looks, so a second tap asks nothing twice.
+    private void confirmLaunch() {
+        String running = Jobs.running();
+        if (running != null) {
+            tell("Not launched", Jobs.busy(running));
+            return;
+        }
+        if (!Volume.REQUIRED) {
+            askLaunch();
+            return;
+        }
+        launchButton.setEnabled(false);
+        final Context app = this.app;
+        final VolumeSection volumes = this.volumes;
+        background("launch", new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    // The last session's end first, if it has not been read yet: it may say the volume did not mount.
+                    AfterReturn.ifPending(app, Screen.sayer(app));
+                    String why = volumes.launchRefusal();
+                    if (why != null) {
+                        Screen.say(app, "STOP launch: " + why);
+                        Screen.refusal("Not launched: no usable volume", why);
+                        return;
+                    }
+                    Screen.post(new Screen.Work() {
+                        @Override
+                        public void run(MainActivity a) {
+                            a.askLaunch();
+                        }
+                    });
+                } finally {
+                    launchButtonAgain();
+                }
+            }
+        });
+    }
 
-        c.addView(heading("Root password (user root)"));
-        LinearLayout pwRow = row();
-        pwField = new EditText(this);
-        pwField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        pwField.setHint("empty: a random 12-digit one");
-        pwRow.addView(pwField, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        pwButton = plain("Set root password", new View.OnClickListener() {
+    private static void launchButtonAgain() {
+        Screen.post(new Screen.Work() {
+            @Override
+            public void run(MainActivity a) {
+                a.showLaunchButton();
+            }
+        });
+    }
+
+    private void askLaunch() {
+        networks.countryFirst(new Runnable() {
+            @Override
+            public void run() {
+                confirmStart();
+            }
+        });
+    }
+
+    private void confirmStart() {
+        w.confirm("Launch Linux now?", "The display goes dark and Linux starts from RAM. Hold the power key 3-6 s to "
+                + "return.", "Launch", new Runnable() {
+                    @Override
+                    public void run() {
+                        launch();
+                    }
+                });
+    }
+
+    // Returns to the screen only when nothing was launched: then with the reason and what to do.
+    private void launch() {
+        launchButton.setEnabled(false);
+        launchButton.setText("Launching...");
+        final Context app = this.app;
+        background("launch", new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Stop stop = launcher(app).launch(Settings.userDir(app),
+                            new LaunchOptions(Settings.prefs(app).getAll()));
+                    String[] r = SelfCheck.refusal(stop.step, stop.getMessage());
+                    Screen.refusal(r[0], stop.getMessage() + ".\n\nWhat to do: " + r[1] + ".");
+                } finally {
+                    launchButtonAgain();
+                }
+            }
+        });
+    }
+
+    // --- the Linux tab ------------------------------------------------------------------------------------------------
+
+    private View linuxTab() {
+        LinearLayout c = w.column();
+        c.addView(w.heading("Lobby"));
+        c.addView(w.option(SettingsStore.LOBBY, "Start the lobby after boot"));
+        c.addView(w.option("lobby_controllers", "Controllers in the lobby"));
+        c.addView(w.option("lobby_6dof", "6DoF tracking (needs the firmware and calibration)"));
+
+        c.addView(w.heading("Sound and sensors"));
+        // Bluetooth: headphones while connected, else the speaker.
+        c.addView(w.choice(SettingsStore.AUDIO, "Sound", SettingsStore.AUDIO_VALUES,
+                new String[] {"Speaker", "Headphones", "Bluetooth", "Off"},
+                LaunchOptions.audio(prefs.getString(SettingsStore.AUDIO, null))));
+        c.addView(w.option("mic", "Microphone"));
+        c.addView(w.option("haptics", "Controller vibration"));
+        c.addView(w.option("proximity", "Proximity sleep (screen off when taken off)"));
+        c.addView(w.option(SettingsStore.AUTO_SLEEP, "Sleep when taken off for 30 s (needs Proximity sleep)"));
+        c.addView(w.choice(SettingsStore.BLUETOOTH, "Bluetooth in Linux (headphones, experimental)", SettingsStore.BLUETOOTH_VALUES,
+                new String[] {"As last time", "On", "Off"},
+                LaunchOptions.bluetooth(prefs.getString(SettingsStore.BLUETOOTH, null))));
+
+        c.addView(w.heading("Headset"));
+        c.addView(w.option(SettingsStore.CARRY_FILES, "Give Linux this headset's firmware and calibration"));
+        c.addView(w.option(SettingsStore.USB_SHELL, "USB debug shell (root shell over the cable)"));
+
+        c.addView(volumes.volume());
+        c.addView(steamVr.view());
+        c.addView(volumes.addon());
+
+        c.addView(w.heading("Root password (user root)"));
+        LinearLayout pwRow = w.row();
+        pwField = w.password("empty: a random 12-digit one");
+        pwRow.addView(pwField, Widgets.share());
+        pwButton = w.plain("Set root password", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 setPassword(pwField.getText().toString());
@@ -419,524 +740,134 @@ public class MainActivity extends Activity {
         pwRow.addView(pwButton);
         c.addView(pwRow);
 
-        c.addView(heading("Optics"));
-        LinearLayout opticsRow = row();
-        opticsRow.addView(plain("Load optics file", new View.OnClickListener() {
+        c.addView(w.heading("Optics"));
+        LinearLayout opticsRow = w.row();
+        opticsRow.addView(w.plain("Load optics file", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                pickOptics();
+                pick(PICK_OPTICS, "optics");
             }
         }));
-        opticsRow.addView(plain("Use the headset's own", new View.OnClickListener() {
+        opticsRow.addView(w.plain("Use the headset's own", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                new File(userDir(), "optics.json").delete();
+                new File(Settings.userDir(app), Optics.FILE).delete();
                 say("optics: made at launch from this headset's calibration");
+                Settings.changed(app);
             }
         }));
-        c.addView(shared(opticsRow));
+        c.addView(Widgets.shared(opticsRow));
+
+        c.addView(w.heading("Delete storage"));
+        c.addView(w.note("Removes everything this app keeps in Android's storage (" + SettingsStore.DIR + "): the "
+                + "read-write volume, the add-on image and the settings. Removing the app alone keeps them; do this "
+                + "first to leave nothing behind."));
+        Button del = w.plain("Delete storage...", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                confirmDeleteStorage();
+            }
+        });
+        del.setTextColor(0xffff6666);
+        c.addView(del);
         return c;
     }
 
-    // The read-write volume: one fixed-size file in Android's storage that Linux uses as its writable disk (create
-    // with a size, check, delete; Check without a volume probes its place), its last result, the battery level and
-    // whether the launch gives it to Linux.
-    private View volumeSection(SharedPreferences prefs) {
-        LinearLayout c = column();
-        c.addView(heading("Read-write volume"));
-        c.addView(note("Linux's writable storage: one file in Android's storage, made once with the size below. "
-                + "Creating it writes the whole size to the headset's storage (battery " + Volume.MIN_BATTERY
-                + " % or more). Deleting it removes everything Linux kept there."));
-        volumeState = new TextView(this);
-        volumeState.setText("Volume: " + prefs.getString(Volume.PREF_STATE, "not checked yet"));
-        c.addView(volumeState);
-        volumeBattery = new TextView(this);
-        c.addView(volumeBattery);
-        showBattery();
-        LinearLayout r1 = row();
-        volumeSize = new EditText(this);
-        volumeSize.setInputType(InputType.TYPE_CLASS_NUMBER);
-        volumeSize.setText(Integer.toString(Volume.DEFAULT_GIB));
-        volumeSize.setHint("GiB, " + Volume.MIN_GIB + " to " + Volume.MAX_GIB);
-        r1.addView(volumeSize, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        r1.addView(plain("Create (GiB)", new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                confirmVolumeCreate();
-            }
-        }));
-        c.addView(r1);
-        LinearLayout r2 = row();
-        r2.addView(button("Check", new Runnable() {
-            @Override
-            public void run() {
-                // Without a volume: whether its place would take one (read only)
-                if ("no volume".equals(volumeJob("check").stop)) {
-                    volumeJob("probe");
-                }
-            }
-        }));
-        r2.addView(plain("Delete", new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                confirmVolumeDelete();
-            }
-        }));
-        c.addView(shared(r2));
-        c.addView(option(prefs, Volume.OPT_FOR_LINUX, "Give Linux the read-write volume", false));
-        return c;
-    }
-
-    // The battery level in percent from the system's sticky battery broadcast (no permission), -1 if unknown.
-    private int batteryPercent() {
-        Intent b = registerReceiver(null, new android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-        if (b == null) {
-            return -1;
-        }
-        int level = b.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1);
-        int scale = b.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1);
-        return level < 0 || scale <= 0 ? -1 : level * 100 / scale;
-    }
-
-    private void showBattery() {
-        final int pct = batteryPercent();
-        ui.post(new Runnable() {
-            @Override
-            public void run() {
-                volumeBattery.setText("Battery: " + (pct < 0 ? "unknown" : pct + " %")
-                        + (Volume.batteryRefusal(pct) == null ? "" : " (too low to create a volume)"));
-            }
-        });
-    }
-
-    private void confirmVolumeCreate() {
-        final String mib = Volume.sizeMib(volumeSize.getText().toString());
-        if (mib == null) {
-            say("volume: the size must be a whole number of GiB, " + Volume.MIN_GIB + " to " + Volume.MAX_GIB);
-            return;
-        }
-        String refused = Volume.batteryRefusal(batteryPercent());
-        showBattery();
-        if (refused != null) {
-            say("STOP volume: " + refused);
-            return;
-        }
-        AlertDialog d = new AlertDialog.Builder(this)
-                .setTitle("Create a " + (Integer.parseInt(mib) / 1024) + " GiB volume?")
-                .setMessage("This writes " + (Integer.parseInt(mib) / 1024) + " GiB to the headset's storage and takes "
-                        + "several minutes. Keep the headset on and charged; the app stays open until it is done.")
-                .setPositiveButton("Create", new android.content.DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(android.content.DialogInterface dialog, int which) {
-                        background(new Runnable() {
-                            @Override
-                            public void run() {
-                                // Checked again right before the write starts.
-                                String why = Volume.batteryRefusal(batteryPercent());
-                                if (why != null) {
-                                    say("STOP volume: " + why);
-                                    return;
-                                }
-                                volumeJob("create " + mib);
-                            }
-                        });
-                    }
-                })
-                .setNegativeButton("Cancel", null)
-                .create();
-        d.show();
-        d.getButton(AlertDialog.BUTTON_POSITIVE).setFilterTouchesWhenObscured(true);
-    }
-
-    private void confirmVolumeDelete() {
-        AlertDialog d = new AlertDialog.Builder(this)
-                .setTitle("Delete the read-write volume?")
-                .setMessage("Everything Linux kept on it is lost.")
-                .setPositiveButton("Delete", new android.content.DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(android.content.DialogInterface dialog, int which) {
-                        background(new Runnable() {
-                            @Override
-                            public void run() {
-                                volumeJob("delete");
-                            }
-                        });
-                    }
-                })
-                .setNegativeButton("Cancel", null)
-                .create();
-        d.show();
-        d.getButton(AlertDialog.BUTTON_POSITIVE).setFilterTouchesWhenObscured(true);
-    }
-
-    // One volume tool run (off the UI thread); its summary becomes the screen's volume line.
-    private Volume.Result volumeJob(String args) {
-        final String verb = args.split(" ")[0];
-        Volume.Result r = launcher().volume(args);
-        final String state = verb + ": " + r.summary();
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(Volume.PREF_STATE, state).apply();
-        showBattery();
-        ui.post(new Runnable() {
-            @Override
-            public void run() {
-                volumeState.setText("Volume: " + state);
-            }
-        });
-        return r;
-    }
-
-    private View networkTab() {
-        LinearLayout c = column();
-        c.addView(heading("Wi-Fi for Linux (WPA2 personal)"));
-        LinearLayout wifiRow = row();
-        ssidField = new EditText(this);
-        ssidField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        ssidField.setHint("network name");
-        wifiRow.addView(ssidField, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        wpaField = new EditText(this);
-        wpaField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        wpaField.setHint("passphrase");
-        wifiRow.addView(wpaField, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        LinearLayout wifiButtons = row();
-        wifiButtons.addView(plain("Save", new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                saveWifi();
-            }
-        }));
-        wifiButtons.addView(plain("Forget", new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                WifiCredential.forget(userDir());
-                say("Wi-Fi for Linux: none (Linux starts without Wi-Fi)");
-            }
-        }));
-        c.addView(wifiRow);
-        c.addView(shared(wifiButtons));
-        c.addView(plain("Use one of Android's saved networks", new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                pickSavedWifi();
-            }
-        }));
-
-        c.addView(heading("SSH for Linux (root over Wi-Fi)"));
-        c.addView(note("Your ssh-ed25519 .pub key; the host key to pin shows in the status."));
-        LinearLayout keyRow = row();
-        keyRow.addView(plain("Load public key", new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                pick(PICK_KEY, "SSH key");
-            }
-        }));
-        keyRow.addView(plain("Remove SSH keys", new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                new File(userDir(), SshSettings.KEYS).delete();
-                new File(userDir(), SshSettings.HOST).delete();
-                say("SSH for Linux: no keys (Linux starts no SSH server); the next key gets a new host key");
-            }
-        }));
-        c.addView(shared(keyRow));
-        c.addView(note("Extra subnets allowed to connect (up to 4; empty: the headset's own only)."));
-        LinearLayout fromRow = row();
-        fromField = new EditText(this);
-        fromField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        fromField.setHint("e.g. 192.168.2.0/24");
-        fromField.setText(oneLine(readSmall(new File(userDir(), SshSettings.FROM))));
-        fromRow.addView(fromField, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        fromRow.addView(plain("Save", new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                saveFrom(fromField.getText().toString());
-            }
-        }));
-        c.addView(fromRow);
-        return c;
-    }
-
-    private View streamingTab() {
-        LinearLayout c = column();
-        c.addView(heading("Streaming from a PC (WiVRn)"));
-        c.addView(note("Pair once: run `wivrnctl pair` on the PC and type its PIN in the lobby."));
-        c.addView(plain("Forget pairing", new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                forgetPairing();
-            }
-        }));
-        c.addView(note("PC address: the lobby lists this PC from the start (needed when the PC is on another subnet; "
-                + "empty: none)."));
-        LinearLayout pcRow = row();
-        pcField = new EditText(this);
-        pcField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        pcField.setHint("e.g. 192.168.1.20 or 192.168.1.20:9757");
-        pcField.setText(oneLine(readSmall(new File(userDir(), PcAddress.FILE))));
-        pcRow.addView(pcField, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        pcRow.addView(plain("Save", new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                savePc(pcField.getText().toString());
-            }
-        }));
-        c.addView(pcRow);
-        CheckBox pcAuto = new CheckBox(this);
-        pcAuto.setText("Connect automatically");
-        pcAuto.setChecked(PcAddress.autoOn(readSmall(new File(userDir(), PcAddress.AUTO_FILE))));
-        pcAuto.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-            @Override
-            public void onCheckedChanged(CompoundButton b, boolean on) {
-                savePcAuto(on);
-            }
-        });
-        c.addView(pcAuto);
-        return c;
-    }
-
-    // Never behind the root prompt: downloading and deleting reports need no root.
-    private View reportsTab(SharedPreferences prefs) {
-        LinearLayout c = column();
-        c.addView(heading("Reports (kept in the app; nothing is uploaded)"));
-        LinearLayout reports = row();
-        reports.addView(button("Make a report", new Runnable() {
-            @Override
-            public void run() {
-                AfterReturn.make(MainActivity.this, sayer());
-            }
-        }));
-        reports.addView(button("Download report", new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    File f = AfterReturn.download(MainActivity.this);
-                    say("report: saved as " + f.getAbsolutePath() + " (copy it off with adb pull or a file manager)");
-                } catch (IOException e) {
-                    say("report: not saved: " + e.getMessage());
-                }
-            }
-        }));
-        reports.addView(button("Delete reports", new Runnable() {
-            @Override
-            public void run() {
-                say("reports: " + AfterReturn.deleteAll(MainActivity.this) + " deleted");
-            }
-        }));
-        c.addView(shared(reports));
-        c.addView(option(prefs, OPT_REPORT, "Make a report after the return", true));
-        c.addView(option(prefs, AfterReturn.OPT_AT_BOOT, "Clean up and report when Android starts", true));
-
-        c.addView(heading("Firmware and calibration"));
-        c.addView(button("Check firmware and calibration", new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    Collect found = AfterReturn.scan(MainActivity.this, launcher());
-                    say(found.lines.get(0));
-                    for (String w : found.warnings) {
-                        say("WARNING " + w);
-                    }
-                } catch (Exception e) {
-                    say("scan: failed: " + e.getMessage());
-                }
-            }
-        }));
-        return c;
-    }
-
-    private Launcher.Say sayer() {
-        return new Launcher.Say() {
-            @Override
-            public void say(String line) {
-                MainActivity.this.say(line);
-            }
-        };
-    }
-
-    private Launcher launcher() {
-        return new Launcher(this, getSharedPreferences(PREFS, MODE_PRIVATE), sayer());
-    }
-
-    // A button that runs its job off the UI thread, one run at a time.
-    private Button button(String label, final Runnable job) {
-        final Button b = styled(new Button(this));
-        b.setText(label);
-        b.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                b.setEnabled(false);
-                background(new Runnable() {
-                    @Override
-                    public void run() {
-                        try {
-                            job.run();
-                        } finally {
-                            ui.post(new Runnable() {
-                                @Override
-                                public void run() {
-                                    b.setEnabled(true);
-                                }
-                            });
-                        }
-                    }
-                });
-            }
-        });
-        return b;
-    }
-
-    private void background(Runnable r) {
-        new Thread(r).start();
-    }
-
-    // The launch only after a confirmation in a dialog (its button also ignores touches through an overlay).
-    private void confirmLaunch() {
-        AlertDialog d = new AlertDialog.Builder(this)
-                .setTitle("Launch Linux now?")
-                .setMessage("The display goes dark and Linux starts from RAM. Hold the power key 3-6 s to return.")
-                .setPositiveButton("Launch", new android.content.DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(android.content.DialogInterface dialog, int which) {
-                        launch();
-                    }
-                })
-                .setNegativeButton("Cancel", null)
-                .create();
-        d.show();
-        d.getButton(AlertDialog.BUTTON_POSITIVE).setFilterTouchesWhenObscured(true);
-    }
-
-    private void launch() {
-        final SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-        final boolean lobby = prefs.getBoolean(OPT_LOBBY, true);
-        final boolean wifiOff = prefs.getBoolean(OPT_WIFI_OFF, true);
-        final boolean usbShell = prefs.getBoolean(OPT_USB_SHELL, false);
-        final boolean files = prefs.getBoolean(OPT_FILES, true);
-        final boolean lobbyCtrl = prefs.getBoolean(OPT_LOBBY_CTRL, true);
-        final boolean lobby6dof = prefs.getBoolean(OPT_LOBBY_6DOF, true);
-        final String audio = Launcher.audioSetting(prefs.getString(OPT_AUDIO, "speaker"));
-        final boolean mic = prefs.getBoolean(OPT_MIC, true);
-        final boolean haptics = prefs.getBoolean(OPT_HAPTICS, true);
-        final boolean proximity = prefs.getBoolean(OPT_PROXIMITY, true);
-        final boolean volume = prefs.getBoolean(Volume.OPT_FOR_LINUX, false);
-        launchButton.setEnabled(false);
-        background(new Runnable() {
-            @Override
-            public void run() {
-                launcher().launch(userDir(), lobby, wifiOff, usbShell, files, lobbyCtrl, lobby6dof, audio, mic,
-                        haptics, proximity, volume);
-                ui.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        launchButton.setEnabled(true);
-                    }
-                });
-            }
-        });
-    }
-
-    // The passphrase is turned into the key off the UI thread (4096 rounds) and never kept.
-    private void saveWifi() {
-        final String ssid = ssidField.getText().toString();
-        final String pass = wpaField.getText().toString();
-        String why = WifiCredential.check(ssid, pass);
+    // The delete of the app's storage: refused with the reason while a launch is armed or another job runs; otherwise
+    // a confirmation that names what goes and its size (store.sh info), then the delete.
+    private void confirmDeleteStorage() {
+        String running = Jobs.running();
+        String why = running != null ? Jobs.busy(running) : Settings.deleteRefusal(app);
         if (why != null) {
-            say("Wi-Fi for Linux: not saved: " + why);
+            say("STOP delete storage: not now: " + why);
+            tell("Nothing was deleted", why);
             return;
         }
-        wpaField.setText("");
-        background(new Runnable() {
+        final Context app = this.app;
+        background("delete storage", new Runnable() {
             @Override
             public void run() {
-                try {
-                    WifiCredential.store(userDir(), ssid, pass);
-                    say("Wi-Fi for Linux: saved");
-                } catch (Exception e) {
-                    say("Wi-Fi for Linux: not saved (" + e.getClass().getSimpleName() + ")");
+                final SettingsStore.Out info = Settings.info(app);
+                if (!info.ok()) {
+                    Screen.say(app, "STOP delete storage: what is there could not be read: " + info.why());
+                    Screen.refusal("Nothing was deleted", "What is there could not be read: " + info.why());
+                    return;
                 }
-            }
-        });
-    }
-
-    // One of the networks Android has saved: the names come from wifinets.sh (root, Android's own Wi-Fi store); the
-    // user picks one, then only that network's passphrase is read, turned into the key off the UI thread and
-    // dropped. Neither the passphrase nor the network's name goes to the status, the log or a report.
-    private void pickSavedWifi() {
-        background(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    String o = AfterReturn.Root.capture(launcher().script("wifinets.sh"), "list", 1 << 16);
-                    final List<WifiSaved.Net> nets = WifiSaved.list(o);
-                    if (nets.isEmpty()) {
-                        say("Wi-Fi for Linux: no saved networks of Android this app can read (type one above)");
-                        return;
-                    }
-                    ui.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            chooseSavedWifi(nets);
-                        }
-                    });
-                } catch (Exception e) {
-                    say("Wi-Fi for Linux: Android's saved networks not read (" + e.getClass().getSimpleName() + ")");
-                }
-            }
-        });
-    }
-
-    private void chooseSavedWifi(final List<WifiSaved.Net> nets) {
-        String[] labels = new String[nets.size()];
-        for (int i = 0; i < labels.length; i++) {
-            WifiSaved.Net n = nets.get(i);
-            labels[i] = n.label + (n.usable() ? "" : n.kind.equals("psk") || n.kind.equals("unreadable")
-                    ? " (passphrase not readable: type it above)" : " (" + n.kind + ": not supported)");
-        }
-        new AlertDialog.Builder(this).setTitle("Android's saved networks")
-                .setItems(labels, new android.content.DialogInterface.OnClickListener() {
+                Screen.dialog(new Screen.Work() {
                     @Override
-                    public void onClick(android.content.DialogInterface d, int which) {
-                        useSavedWifi(nets.get(which));
+                    public void run(final MainActivity a) {
+                        a.w.confirm("Delete this app's storage?", Storage.deleteSummary(info), "Delete", new Runnable() {
+                            @Override
+                            public void run() {
+                                a.background("delete storage", new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        deleteStorage(app);
+                                    }
+                                });
+                            }
+                        });
                     }
-                }).setNegativeButton("Cancel", null).show();
-    }
-
-    private void useSavedWifi(final WifiSaved.Net n) {
-        if (!n.usable()) {
-            say("Wi-Fi for Linux: not saved (that network is " + n.kind + "; WPA2 personal networks only)");
-            return;
-        }
-        background(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    String o = AfterReturn.Root.capture(launcher().script("wifinets.sh"), "psk " + n.index, 1 << 16);
-                    String pass = WifiSaved.passphrase(o, n.index);
-                    o = null;
-                    if (pass == null) {
-                        say("Wi-Fi for Linux: that network's passphrase could not be read; type it above");
-                        return;
-                    }
-                    String why = WifiCredential.check(n.ssid, pass);
-                    if (why != null) {
-                        say("Wi-Fi for Linux: not saved: " + why);
-                        return;
-                    }
-                    WifiCredential.store(userDir(), n.ssid, pass);
-                    pass = null;
-                    say("Wi-Fi for Linux: saved (one of Android's saved networks)");
-                } catch (Exception e) {
-                    say("Wi-Fi for Linux: not saved (" + e.getClass().getSimpleName() + ")");
-                }
+                });
             }
         });
     }
 
-    // The optics file (schema oqvr-optics-1) through Android's document picker; no storage permission needed.
-    private void pickOptics() {
-        pick(PICK_OPTICS, "optics");
+    private static void deleteStorage(Context app) {
+        String running = Jobs.begin("the delete of the storage");
+        if (running != null) {
+            Screen.say(app, "STOP delete storage: not run: " + Jobs.busy(running));
+            Screen.refusal("Nothing was deleted", Jobs.busy(running));
+            return;
+        }
+        SettingsStore.Out o;
+        try {
+            // A create whose app was closed may still be writing there.
+            String why = Volume.storageRefusal(launcher(app).volume("state", null));
+            if (why != null) {
+                Screen.say(app, "STOP delete storage: not run: " + why);
+                Screen.refusal("Nothing was deleted", why);
+                return;
+            }
+            o = Settings.delete(app);
+        } finally {
+            Jobs.end();
+        }
+        for (String l : o.lines) {
+            Screen.say(app, l);
+        }
+        StringBuilder b = new StringBuilder();
+        if (o.ok() || o.end >= 0) {
+            for (String l : Storage.deleted(o)) {
+                Screen.say(app, "delete storage: " + l);
+                b.append(l).append('\n');
+            }
+        }
+        if (!o.ok()) {
+            Screen.say(app, "STOP delete storage: " + o.why());
+            Screen.refusal("Not everything was deleted", o.why());
+            return;
+        }
+        b.append("\nClose the app now: it starts fresh the next time it opens. Changes made before then are not kept.");
+        final String text = b.toString();
+        Screen.dialog(new Screen.Work() {
+            @Override
+            public void run(final MainActivity a) {
+                a.show(new AlertDialog.Builder(a).setTitle("Storage deleted").setMessage(text).setCancelable(false)
+                        .setPositiveButton("Close the app", new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface dialog, int which) {
+                                a.finishAndRemoveTask();
+                            }
+                        }).create());
+            }
+        });
     }
 
-    private void pick(int request, String what) {
+    // --- picked files -------------------------------------------------------------------------------------------------
+
+    // Android's document picker; no storage permission needed.
+    void pick(int request, String what) {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType("*/*");
@@ -947,294 +878,168 @@ public class MainActivity extends Activity {
         }
     }
 
-    // The picked document's bytes, at most max.
-    private ByteArrayOutputStream readPicked(Intent data, int max) throws IOException {
-        InputStream in = getContentResolver().openInputStream(data.getData());
-        if (in == null) {
-            throw new IOException("cannot open it");
-        }
-        ByteArrayOutputStream buf = new ByteArrayOutputStream();
-        byte[] b = new byte[8192];
-        int n;
-        try {
-            while ((n = in.read(b)) > 0) {
-                buf.write(b, 0, n);
-                if (buf.size() > max) {
-                    throw new IOException("larger than " + max + " bytes");
-                }
-            }
-        } finally {
-            in.close();
-        }
-        return buf;
-    }
-
     @Override
-    protected void onActivityResult(int request, int result, Intent data) {
+    protected void onActivityResult(final int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (result != RESULT_OK || data == null || data.getData() == null) {
+        if (result != RESULT_OK || data == null || data.getData() == null
+                || (request != PICK_KEY && request != PICK_OPTICS && request != PICK_STEAMVR)) {
             return;
         }
-        if (request == PICK_KEY) {
-            loadKey(data);
-            return;
-        }
-        if (request != PICK_OPTICS) {
-            return;
-        }
-        try {
-            ByteArrayOutputStream buf = readPicked(data, OPTICS_MAX);
-            JSONObject o = new JSONObject(buf.toString("UTF-8"));
-            if (!"oqvr-optics-1".equals(o.optString("schema"))) {
-                throw new IOException("not an optics file (schema oqvr-optics-1)");
-            }
-            File dir = userDir();
-            if (!dir.isDirectory() && !dir.mkdirs()) {
-                throw new IOException("cannot make the settings directory");
-            }
-            File tmp = new File(dir, "optics.json.new");
-            FileOutputStream out = new FileOutputStream(tmp);
-            try {
-                out.write(buf.toByteArray());
-            } finally {
-                out.close();
-            }
-            if (!tmp.renameTo(new File(dir, "optics.json"))) {
-                tmp.delete();
-                throw new IOException("cannot store it");
-            }
-            say("optics: your file (" + buf.size() + " bytes)");
-        } catch (Exception e) {
-            say("optics: not loaded: " + e.getMessage());
-        }
-    }
-
-    // The user's public key(s) -> authorized_keys, and the host key made once if there is none yet. Only public keys
-    // are shown (fingerprints, and the host key's line for known_hosts), on the screen only (show: never in the app's
-    // log, so never in a report); the host key's private half stays in the settings directory and goes only into the
-    // launch's archive.
-    private void loadKey(Intent data) {
-        try {
-            String keys = SshSettings.authorizedKeys(readPicked(data, 2 * SshSettings.KEYS_BYTES).toString("UTF-8"));
-            SshSettings.store(userDir(), SshSettings.KEYS, keys.getBytes("US-ASCII"));
-            say("SSH for Linux: " + SshSettings.keyFingerprints(keys).size() + " key(s) loaded");
-            for (String f : SshSettings.keyFingerprints(keys)) {
-                show("SSH for Linux: key " + f);
-            }
-            if (hostBlob() == null) {
-                SshSettings.store(userDir(), SshSettings.HOST, SshSettings.newHostKeyFile(new SecureRandom()));
-                say("SSH for Linux: made the headset's host key");
-            }
-            saySsh();
-        } catch (Exception e) {
-            say("SSH for Linux: key not loaded: " + e.getMessage());
-        }
-    }
-
-    // The host key's public blob, or null if there is no valid host key.
-    private byte[] hostBlob() {
-        File f = new File(userDir(), SshSettings.HOST);
-        if (!f.isFile() || f.length() > 4096) {
-            return null;
-        }
-        try {
-            FileInputStream in = new FileInputStream(f);
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] b = new byte[4096];
-            int n;
-            try {
-                while ((n = in.read(b)) > 0) {
-                    out.write(b, 0, n);
+        final Uri from = data.getData();
+        final Context app = this.app;
+        // The document's provider is another app and may be slow.
+        background("picked file", new Runnable() {
+            @Override
+            public void run() {
+                if (request == PICK_STEAMVR) {
+                    SteamVrSection.start(app, from);
+                    return;
                 }
-            } finally {
-                in.close();
+                boolean key = request == PICK_KEY;
+                try {
+                    InputStream in = app.getContentResolver().openInputStream(from);
+                    if (in == null) {
+                        throw new IOException("cannot open it");
+                    }
+                    byte[] b = Bytes.read(in, key ? 2 * SshSettings.KEYS_BYTES : Optics.MAX);
+                    if (key) {
+                        NetworkSection.loadKey(app, b);
+                    } else {
+                        loadOptics(app, b);
+                    }
+                } catch (Exception e) {
+                    Screen.say(app, (key ? "SSH for Linux: key" : "optics:") + " not loaded: " + Bytes.why(e));
+                }
             }
-            return SshSettings.hostPublicBlob(out.toByteArray());
-        } catch (IOException e) {
-            return null;
-        }
+        });
     }
 
-    private void saySsh() {
-        boolean keys = new File(userDir(), SshSettings.KEYS).isFile();
-        byte[] host = hostBlob();
-        if (!keys || host == null) {
-            say("SSH for Linux: off (" + (!keys ? "no public key loaded" : "no host key: load the key again") + ")");
-        } else {
-            say("SSH for Linux: on (the host key to pin is shown on the screen only)");
-            show("  host key " + SshSettings.fingerprint(host));
-            show("  known_hosts: <headset address> " + SshSettings.publicLine(host));
-        }
-        String from = oneLine(readSmall(new File(userDir(), SshSettings.FROM)));
-        say("SSH sources: the headset's own subnet" + (from.isEmpty() ? " only" : ", " + from));
+    private static void loadOptics(Context app, byte[] b) throws IOException {
+        Optics.check(b);
+        Bytes.store(Settings.userDir(app), Optics.FILE, b);
+        Screen.say(app, "optics: your file (" + b.length + " bytes)");
+        Settings.changed(app);
     }
 
-    private boolean pairingKeySet() {
-        return WivrnKey.privateKey(Report.bytes(new File(userDir(), WivrnKey.FILE), WivrnKey.BYTES)) != null;
-    }
-
-    // A new pairing key in place of the old one (never shown or logged): every PC server pairs this headset anew.
-    private void forgetPairing() {
-        try {
-            SshSettings.store(userDir(), WivrnKey.FILE, WivrnKey.newKeyFile(new SecureRandom()));
-            say("streaming pairing key: new; pair again with a PIN (on the PC, `wivrnctl unpair` drops the old one)");
-        } catch (IOException e) {
-            say("streaming pairing key: not changed (" + e.getMessage() + ")");
-        }
-    }
-
-    private void saveFrom(String text) {
-        try {
-            String f = SshSettings.fromText(text);
-            if (f.isEmpty()) {
-                new File(userDir(), SshSettings.FROM).delete();
-            } else {
-                SshSettings.store(userDir(), SshSettings.FROM, f.getBytes("US-ASCII"));
-            }
-            fromField.setText(oneLine(f));
-            say("SSH sources: the headset's own subnet" + (f.isEmpty() ? " only" : ", " + oneLine(f)));
-        } catch (IllegalArgumentException e) {
-            say("SSH sources: not saved: " + e.getMessage());
-        } catch (IOException e) {
-            say("SSH sources: not saved (" + e.getMessage() + ")");
-        }
-    }
-
-    private void savePc(String text) {
-        try {
-            String f = PcAddress.text(text);
-            if (f.isEmpty()) {
-                new File(userDir(), PcAddress.FILE).delete();
-            } else {
-                SshSettings.store(userDir(), PcAddress.FILE, f.getBytes("US-ASCII"));
-            }
-            pcField.setText(oneLine(f));
-            sayPc(oneLine(f));
-        } catch (IllegalArgumentException e) {
-            say("PC address: not saved (not HOST or HOST:PORT)");
-            show("  " + e.getMessage());
-        } catch (IOException e) {
-            say("PC address: not saved (" + e.getMessage() + ")");
-        }
-    }
-
-    private void savePcAuto(boolean on) {
-        try {
-            SshSettings.store(userDir(), PcAddress.AUTO_FILE, PcAddress.autoText(on).getBytes("US-ASCII"));
-            say("PC address: connect automatically " + (on ? "on" : "off"));
-        } catch (IOException e) {
-            say("PC address: connect automatically not saved (" + e.getMessage() + ")");
-        }
-    }
-
-    // The address itself on the screen only (a host name could name the user; the app's log goes into reports).
-    private void sayPc(String pc) {
-        say("PC address: " + (pc.isEmpty() ? "none (the lobby finds a PC on its own subnet)"
-                : "set (listed in the lobby from the start; connect automatically "
-                + (PcAddress.autoOn(readSmall(new File(userDir(), PcAddress.AUTO_FILE))) ? "on" : "off") + ")"));
-        if (!pc.isEmpty()) {
-            show("  PC address " + pc);
-        }
-    }
-
-    private static String oneLine(String s) {
-        return s.trim().replace('\n', ' ');
-    }
-
-    // A small settings file's text, or "" if it is missing or unreadable.
-    private static String readSmall(File f) {
-        if (!f.isFile() || f.length() > 4096) {
-            return "";
-        }
-        try {
-            return readAll(new FileInputStream(f));
-        } catch (IOException e) {
-            return "";
-        }
-    }
-
-    // The files the launch hands to Linux as its user settings.
-    private File userDir() {
-        return new File(getFilesDir(), "oqvr-user");
-    }
+    // --- the root password --------------------------------------------------------------------------------------------
 
     // An empty entry makes a random 12-digit password, shown once. Only the hash is kept; the plain password is never
-    // written, logged or put in the status area. Hashing takes a moment (100000 rounds), so it runs off the UI thread.
-    private void setPassword(String entered) {
-        final boolean generated = entered.isEmpty();
-        final SecureRandom rng = new SecureRandom();
-        final String pw = generated ? RootPassword.generate(rng) : entered;
-        String why = RootPassword.check(pw);
+    // written, logged or put in the status area.
+    private void setPassword(final String entered) {
+        String why = entered.isEmpty() ? null : RootPassword.check(entered);
         if (why != null) {
             say("root password: not set: " + why);
             return;
         }
         pwField.setText("");
         pwButton.setEnabled(false);
-        new Thread(new Runnable() {
+        final Context app = this.app;
+        background("root password", new Runnable() {
             @Override
             public void run() {
-                String result;
-                boolean ok = false;
                 try {
-                    RootPassword.store(userDir(), RootPassword.hash(pw, rng));
-                    ok = true;
-                    result = "root password: set" + (generated ? " (generated; shown once)" : "")
-                            + "; only its hash is stored";
-                } catch (Exception e) {
-                    result = "root password: not stored (" + e.getMessage() + "); the previous one, if any, stays";
-                }
-                say(result);
-                final boolean show = ok && generated;
-                ui.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        pwButton.setEnabled(true);
-                        if (show) {
-                            showOnce(pw);
+                    storePassword(app, entered);
+                } finally {
+                    Screen.post(new Screen.Work() {
+                        @Override
+                        public void run(MainActivity a) {
+                            a.pwButton.setEnabled(true);
                         }
-                    }
-                });
-            }
-        }).start();
-    }
-
-    // The generated password in a dialog kept out of screenshots and casting, with a Copy button: the copy is marked
-    // sensitive (clipboard previews hide it) and cleared after CLIP_CLEAR_MS unless something else was copied since.
-    private void showOnce(final String pw) {
-        final AlertDialog d = new AlertDialog.Builder(this)
-                .setTitle("Root password for Linux")
-                .setMessage(pw + "\n\nShown only now: write it down or copy it.")
-                .setPositiveButton("Done", null)
-                .setNeutralButton("Copy", null)
-                .setCancelable(false)
-                .create();
-        d.getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
-        d.show();
-        d.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                final ClipboardManager cb = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-                ClipData clip = ClipData.newPlainText("root password", pw);
-                markSensitive(clip.getDescription());
-                cb.setPrimaryClip(clip);
-                say("root password: copied to the clipboard (cleared in " + CLIP_CLEAR_MS / 1000 + " s)");
-                ui.postDelayed(new Runnable() {
-                    @Override
-                    public void run() {
-                        clearClip(cb, pw);
-                    }
-                }, CLIP_CLEAR_MS);
+                    });
+                }
             }
         });
     }
 
-    static final long CLIP_CLEAR_MS = 60000;
+    // Off the UI thread: hashing takes a moment (100000 rounds).
+    private static void storePassword(Context app, String entered) {
+        boolean generated = entered.isEmpty();
+        SecureRandom rng = new SecureRandom();
+        final String pw = generated ? RootPassword.generate(rng) : entered;
+        final SharedPreferences prefs = Settings.prefs(app);
+        boolean before = prefs.getBoolean(PREF_PW_UNSEEN, false);
+        try {
+            String hash = RootPassword.hash(pw, rng);
+            prefs.edit().putBoolean(PREF_PW_UNSEEN, generated).commit();
+            RootPassword.store(Settings.userDir(app), hash);
+        } catch (Exception e) {
+            prefs.edit().putBoolean(PREF_PW_UNSEEN, before).commit();
+            Screen.say(app, "root password: not stored (" + Bytes.why(e) + "); the previous one, if any, stays");
+            return;
+        }
+        Screen.say(app, "root password: set" + (generated ? " (generated; shown once)" : "")
+                + "; only its hash is stored");
+        if (generated) {
+            new Handler(Looper.getMainLooper()).post(new Runnable() {
+                @Override
+                public void run() {
+                    unseenPassword = pw;
+                }
+            });
+            Screen.post(new Screen.Work() {
+                @Override
+                public void run(MainActivity a) {
+                    a.showUnseenPassword();
+                }
+            });
+        }
+        Settings.save(app, Screen.sayer(app), false);
+    }
+
+    // The generated password in a dialog kept out of screenshots and casting, shown again on a screen made anew until
+    // Done is pressed. Its Copy button marks the copy sensitive (clipboard previews hide it); the copy is cleared after
+    // CLIP_CLEAR_MS unless something else was copied since.
+    private void showUnseenPassword() {
+        final String pw = unseenPassword;
+        if (pw == null || isFinishing()) {
+            return;
+        }
+        final AlertDialog d = new AlertDialog.Builder(this)
+                .setTitle("Root password for Linux")
+                .setMessage(pw + "\n\nShown only now: write it down or copy it.")
+                .setPositiveButton("Done", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        if (pw.equals(unseenPassword)) {
+                            unseenPassword = null;
+                            prefs.edit().remove(PREF_PW_UNSEEN).apply();
+                        }
+                    }
+                })
+                .setNeutralButton("Copy", null)
+                .setCancelable(false)
+                .create();
+        d.getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
+        show(d);
+        // Set after show(), so that a press does not close the dialog.
+        d.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                copyPassword(app, pw);
+            }
+        });
+    }
+
+    private static final long CLIP_CLEAR_MS = 60000;
     // ClipDescription.EXTRA_IS_SENSITIVE (API 33; older Android ignores it). setExtras is API 24, after the
     // android.jar this builds against, so it is called by name.
-    static final String EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE";
+    private static final String EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE";
 
-    static void markSensitive(ClipDescription d) {
+    private static void copyPassword(Context app, final String pw) {
+        final ClipboardManager cb = (ClipboardManager) app.getSystemService(Context.CLIPBOARD_SERVICE);
+        ClipData clip = ClipData.newPlainText("root password", pw);
+        markSensitive(clip.getDescription());
+        cb.setPrimaryClip(clip);
+        Screen.say(app, "root password: copied to the clipboard (cleared in " + CLIP_CLEAR_MS / 1000 + " s)");
+        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                clearClip(cb, pw);
+            }
+        }, CLIP_CLEAR_MS);
+    }
+
+    private static void markSensitive(ClipDescription d) {
         try {
             PersistableBundle b = new PersistableBundle();
             b.putBoolean(EXTRA_IS_SENSITIVE, true);
@@ -1260,203 +1065,70 @@ public class MainActivity extends Activity {
                 cb.setPrimaryClip(ClipData.newPlainText("", ""));
             }
         } catch (RuntimeException e) {
-            // best effort
+            // best effort: Android refuses the clipboard to an app in the background
         }
     }
 
-    private int dp(int v) {
-        return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
-    }
+    // --- the Reports tab ----------------------------------------------------------------------------------------------
 
-    // The sound on Linux: Speaker (the default), Headphones or Off, kept as audio = speaker|headphone|off.
-    private View soundChoice(final SharedPreferences prefs) {
-        final String[] values = {"speaker", "headphone", "off"};
-        String[] labels = {"Speaker", "Headphones", "Off"};
-        LinearLayout r = row();
-        TextView t = new TextView(this);
-        t.setText("Sound");
-        t.setPadding(0, 0, dp(12), 0);
-        r.addView(t);
-        RadioGroup g = new RadioGroup(this);
-        g.setOrientation(RadioGroup.HORIZONTAL);
-        String cur = Launcher.audioSetting(prefs.getString(OPT_AUDIO, "speaker"));
-        for (int i = 0; i < values.length; i++) {
-            final String v = values[i];
-            RadioButton b = new RadioButton(this);
-            b.setText(labels[i]);
-            b.setId(View.generateViewId());
-            g.addView(b);
-            if (v.equals(cur)) {
-                b.setChecked(true);
-            }
-            b.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-                @Override
-                public void onCheckedChanged(CompoundButton bt, boolean on) {
-                    if (on) {
-                        prefs.edit().putString(OPT_AUDIO, v).apply();
-                        say("option " + OPT_AUDIO + " = " + v);
-                    }
-                }
-            });
-        }
-        r.addView(g);
-        r.setPadding(0, dp(6), 0, dp(6));
-        r.setGravity(Gravity.CENTER_VERTICAL);
-        return r;
-    }
-
-    private Switch option(final SharedPreferences prefs, final String key, String label, boolean dflt) {
-        Switch s = new Switch(this);
-        s.setText(label);
-        s.setChecked(prefs.getBoolean(key, dflt));
-        s.setPadding(0, dp(6), 0, dp(6));
-        s.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-            @Override
-            public void onCheckedChanged(CompoundButton b, boolean on) {
-                prefs.edit().putBoolean(key, on).apply();
-                say("option " + key + " = " + (on ? "on" : "off"));
-            }
-        });
-        return s;
-    }
-
-    // One line in the live status area and the app's log, from any thread.
-    void say(final String line) {
-        AppLog.line(getFilesDir(), line);
-        show(line);
-    }
-
-    // One line in the live status area only (never in the app's log, so never in a report), from any thread.
-    void show(final String line) {
-        final String stamp = new SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(new Date());
-        ui.post(new Runnable() {
+    // Never behind the root prompt: downloading and deleting reports need no root.
+    private View reportsTab() {
+        LinearLayout c = w.column();
+        c.addView(w.heading("Reports (kept in the app; nothing is uploaded)"));
+        LinearLayout reports = w.row();
+        reports.addView(w.button("Make a report", new Runnable() {
             @Override
             public void run() {
-                status.append(stamp + "  " + line + "\n");
-                statusScroll.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        statusScroll.fullScroll(View.FOCUS_DOWN);
-                    }
-                });
+                AfterReturn.make(app, Screen.sayer(app));
             }
-        });
-    }
-
-    private static String readAll(InputStream in) throws IOException {
-        try {
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buf = new byte[8192];
-            int n;
-            while ((n = in.read(buf)) > 0) {
-                out.write(buf, 0, n);
-            }
-            return out.toString("UTF-8");
-        } finally {
-            in.close();
-        }
-    }
-
-    private static String sha256(String s) {
-        try {
-            byte[] d = MessageDigest.getInstance("SHA-256").digest(s.getBytes("UTF-8"));
-            StringBuilder b = new StringBuilder();
-            for (byte x : d) {
-                b.append(String.format(Locale.ROOT, "%02x", x & 0xff));
-            }
-            return b.toString();
-        } catch (Exception e) {
-            return "";
-        }
-    }
-
-    // The Quest OS build against the APK's lists (Versions): tested, unverified or not supported yet, and whether the
-    // APK carries a loader for this kernel. Never blocks: the launch's own checks and the loader's self-check decide.
-    private void checkHeadset() {
-        String kernel = System.getProperty("os.version", "");
-        String procVersion = null;
-        try {
-            procVersion = readAll(new FileInputStream("/proc/version"));
-        } catch (IOException e) {
-            procVersion = null;
-        }
-        String procSha = procVersion == null ? "" : sha256(procVersion);
-        say("app " + versionName() + ", Android " + Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT + ")");
-        say("build " + Build.FINGERPRINT);
-        say("kernel " + kernel + (procVersion == null ? " (/proc/version not readable)" : ""));
-        String json;
-        try {
-            json = readAll(getAssets().open("oqvr/versions.json"));
-        } catch (IOException e) {
-            json = "";
-        }
-        say(Versions.check(json, Build.FINGERPRINT, Build.VERSION.INCREMENTAL, kernel, procSha));
-        String map;
-        try {
-            map = readAll(getAssets().open(Launcher.LOADER_MAP));
-        } catch (IOException e) {
-            map = "";
-        }
-        say(Versions.loader(map, kernel, procSha));
-        try {
-            AssetFileDescriptor fd = getAssets().openFd("qkx/rootfs.sqfs");
-            say("release image: " + fd.getLength() + " bytes in this APK");
-            fd.close();
-        } catch (IOException e) {
-            say("release image: not in this APK");
-        }
-    }
-
-    private String versionName() {
-        try {
-            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
-        } catch (Exception e) {
-            return "?";
-        }
-    }
-
-    // Root through Magisk: run `su -c id`; Magisk shows its grant prompt the first time and remembers the answer.
-    private void askRoot() {
-        rootButton.setEnabled(false);
-        rootBig.setEnabled(false);
-        say("root: asking su (Magisk shows its prompt the first time)");
-        new Thread(new Runnable() {
+        }));
+        reports.addView(w.button("Download report", new Runnable() {
             @Override
             public void run() {
-                String result;
-                boolean ok = false;
                 try {
-                    Process p = Runtime.getRuntime().exec(new String[] {"su", "-c", "id"});
-                    p.getOutputStream().close();
-                    String out = readAll(p.getInputStream()).trim();
-                    readAll(p.getErrorStream());
-                    int rc = p.waitFor();
-                    if (rc == 0 && out.startsWith("uid=0")) {
-                        result = "root: granted (" + out.split(" ")[0] + ")";
-                        ok = true;
-                    } else {
-                        result = "root: refused or failed (su exit " + rc + "): root through Magisk is required to launch; "
-                                + "allow this app in Magisk and try again";
-                    }
+                    File f = AfterReturn.download(app);
+                    say("report: saved as " + f.getAbsolutePath() + " (copy it off with adb pull or a file manager)");
                 } catch (IOException e) {
-                    result = "root: no su on this headset: root through Magisk is required to launch. Setting up Magisk "
-                            + "is up to you (this app never installs Magisk or changes the boot image)";
-                } catch (InterruptedException e) {
-                    result = "root: interrupted";
+                    say("report: not saved: " + Bytes.why(e));
                 }
-                say(result);
-                final boolean granted = ok;
-                ui.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        rootButton.setEnabled(true);
-                        rootBig.setEnabled(true);
-                        rooted = granted;
-                        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(PREF_ROOT_OK, granted).apply();
-                        showTab(tab);
-                    }
-                });
             }
-        }).start();
+        }));
+        reports.addView(w.button("Delete reports", new Runnable() {
+            @Override
+            public void run() {
+                say("reports: " + AfterReturn.deleteAll(app) + " deleted");
+            }
+        }));
+        c.addView(Widgets.shared(reports));
+        c.addView(w.option(AfterReturn.OPT_REPORT, "Make a report after the return"));
+        c.addView(w.option(AfterReturn.OPT_AT_BOOT, "Clean up and report when Android starts"));
+
+        c.addView(w.heading("Firmware and calibration"));
+        c.addView(w.button("Check firmware and calibration", new Runnable() {
+            @Override
+            public void run() {
+                scan(app);
+            }
+        }));
+        return c;
+    }
+
+    private static void scan(Context app) {
+        String running = Jobs.begin("the firmware and calibration check");
+        if (running != null) {
+            Screen.say(app, "scan: not run: " + Jobs.busy(running));
+            return;
+        }
+        try {
+            Collect found = AfterReturn.scan(app, launcher(app));
+            Screen.say(app, found.lines.get(0));
+            for (String line : found.warnings) {
+                Screen.say(app, "WARNING " + line);
+            }
+        } catch (Exception e) {
+            Screen.say(app, "scan: failed: " + Bytes.why(e));
+        } finally {
+            Jobs.end();
+        }
     }
 }

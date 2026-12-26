@@ -33,24 +33,18 @@ W=$(mktemp -d)
 mkdir -p "$W/classes" "$W/dex" "$W/assets/oqvr" "$W/test"
 
 # The password hash against known crypt strings, the launch's pure parts (Wi-Fi key, SSH settings, settings
-# archive, device tree, manifest) and the report's (redaction, sections, scan), on the plain JDK (test/ never goes
-# into the APK).
-P=/recipe/src/org/openquestvr/userspace
-javac -nowarn -encoding UTF-8 -d "$W/test" "$P/Sha512Crypt.java" "$P/RootPassword.java" "$P/Fdt.java" \
-	"$P/UserBundle.java" "$P/SshSettings.java" "$P/WifiCredential.java" "$P/LaunchManifest.java" \
-	"$P/Redact.java" "$P/Report.java" "$P/Collect.java" "$P/UserFiles.java" "$P/WifiSaved.java" "$P/WivrnKey.java" \
-	"$P/PcAddress.java" "$P/Volume.java" \
-	$(find /recipe/test -name '*.java' | sort)
-java -Djava.io.tmpdir="$W" -cp "$W/test" org.openquestvr.userspace.Sha512CryptTest
-java -Djava.io.tmpdir="$W" -cp "$W/test" org.openquestvr.userspace.LaunchPartsTest
-java -Djava.io.tmpdir="$W" -cp "$W/test" org.openquestvr.userspace.ReportTest
+# archive, device tree, manifest), the report's (redaction, sections, scan) and the settings file's and self-check's
+# (format, damage, the start's choice, the screens' text), and what the jobs rest on (the root runner, one job at a
+# time, the options, the launch's note and what follows it), on the plain JDK (test/ never goes into the APK).
+javac -nowarn -encoding UTF-8 -sourcepath /recipe/src -d "$W/test" $(find /recipe/test -name '*.java' | sort)
+for t in Sha512CryptTest LaunchPartsTest ReportTest StoreTest JobTest LaunchTest; do
+	java -Djava.io.tmpdir="$W" -cp "$W/test" "org.openquestvr.userspace.$t"
+done
 
 # Compile against the platform jar (compile only: the headset's framework is used at run time).
 find /recipe/src -name '*.java' | sort > "$W/sources"
-javac -nowarn -source 1.7 -target 1.7 -encoding UTF-8 -bootclasspath "$JAR" -d "$W/classes" @"$W/sources" 2>&1 |
-	grep -v -e 'bootstrap class path' -e 'source value 7 is obsolete' -e 'target value 7 is obsolete' \
-	-e 'To suppress warnings about obsolete' -e '^[0-9]* warning' || true
-[ -n "$(find "$W/classes" -name '*.class')" ] || { echo "in-container: javac produced nothing"; exit 1; }
+javac -nowarn -source 1.7 -target 1.7 -encoding UTF-8 -bootclasspath "$JAR" -d "$W/classes" @"$W/sources" \
+	> "$W/javac.log" 2>&1 || { cat "$W/javac.log"; echo "in-container: javac failed"; exit 1; }
 find "$W/classes" -exec touch -h -d @0 {} +
 "$DX" --dex --min-sdk-version=26 --output="$W/dex/classes.dex" "$W/classes"
 
@@ -60,11 +54,11 @@ find "$W/classes" -exec touch -h -d @0 {} +
 # each script against it before it runs one.
 cp "${VERSIONS_IN:-/recipe/versions.json}" "$W/assets/oqvr/versions.json"
 mkdir -p "$W/assets/oqvr/bin"
-for s in launch.sh after.sh collect.sh userfiles.sh wifinets.sh; do cp "/in/bin/$s" "$W/assets/oqvr/bin/$s"; done
+for s in launch.sh after.sh collect.sh userfiles.sh wifinets.sh store.sh; do cp "/in/bin/$s" "$W/assets/oqvr/bin/$s"; done
 # The read-write volume's tool (volume/oqvr-volume.c), static for the headset's arm64 Android; launch.sh and the app
-# run it through su. Also left in /out, so build.sh checks that the APK carries exactly this file.
-aarch64-linux-gnu-gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static -s -Wl,--build-id=none \
-	-o "$W/assets/oqvr/bin/oqvr-volume.bin" /recipe/volume/oqvr-volume.c
+# run it through su. Also left in /out, so build.sh checks that the APK carries exactly this file
+# (volume/check-tool.sh rebuilds it with the same line to check a built APK against the source).
+sh /recipe/volume/build-tool.sh "$W/assets/oqvr/bin/oqvr-volume.bin"
 cp "$W/assets/oqvr/bin/oqvr-volume.bin" /out/oqvr-volume.bin
 [ -f /in/firmware.txt ] && cp /in/firmware.txt "$W/assets/oqvr/firmware.txt"
 if [ -f /in/rootfs.sqfs ]; then
@@ -120,10 +114,14 @@ else
 		echo "in-container: made a test signing key in the output's test-key/ (never commit it)"
 	fi
 fi
+# APK Signature Scheme v3 (Android 9 and later read it first) is what lets a later key rotation carry a signed
+# lineage; v2 stays alongside it, so tools that read only v2 still verify the APK, and v2's stripping protection
+# records that a v3 signature exists. Both by the one key; no v1 (Android 10, the minimum here, never needs it).
 apksigner sign --ks "$KS" --ks-pass "file:$PASS" --min-sdk-version 29 --v1-signing-enabled false \
-	--v2-signing-enabled true --v3-signing-enabled false --out "$W/signed.apk" "$W/aligned.apk"
-apksigner verify --min-sdk-version 29 -v --print-certs "$W/signed.apk" > "$W/verify.txt"
-grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$W/verify.txt"
+	--v2-signing-enabled true --v3-signing-enabled true --out "$W/signed.apk" "$W/aligned.apk"
+# Both schemes verified, each in its own check, and one signing certificate (verify_signature.sh says why v2 needs
+# its own SDK range).
+sh /recipe/verify_signature.sh "$W/signed.apk" "$W"
 zipalign -c 4096 "$W/signed.apk"
 
 cp "$W/signed.apk" /out/open-quest-vr.apk
@@ -136,7 +134,9 @@ grep -i 'certificate SHA-256 digest' "$W/verify.txt" | head -1 | sed 's/.*: //' 
 	dpkg-query -W openjdk-11-jdk-headless android-sdk-platform-23 dalvik-exchange aapt zipalign apksigner \
 		gcc-aarch64-linux-gnu libc6-dev-arm64-cross | sed 's/^/  /'
 	echo "oqvr-volume.bin sha256: $(sha256sum /out/oqvr-volume.bin | cut -d' ' -f1)"
-	echo "apksigner verify:"
+	echo "apksigner verify (v3, SDK 29 and later):"
 	sed 's/^/  /' "$W/verify.txt"
+	echo "apksigner verify (v2, SDK 24-27):"
+	sed 's/^/  /' "$W/verify-v2.txt"
 } > /out/BUILD-INFO.txt
 rm -rf "$W"

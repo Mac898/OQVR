@@ -6,7 +6,6 @@
 package org.openquestvr.userspace;
 
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.security.SecureRandom;
 
@@ -14,6 +13,8 @@ public final class RootPassword {
     static final String FILE = "root_hash";
     static final int ROUNDS = 100000;
     static final int DIGITS = 12;
+    // The headset lets one machine try 259200 passwords a day (userspace/ssh/wlan0-in.nft.in): eight random digits, the
+    // weakest random password of this length, last it a year. No length helps a common word.
     static final int MIN_LEN = 8;
     static final int MAX_LEN = 64;
     // The same form the headset accepts (oqvr-bringup): nothing else ends up in the shadow file.
@@ -35,7 +36,7 @@ public final class RootPassword {
     // keyboard at the USB console.
     public static String check(String pw) {
         if (pw.length() < MIN_LEN || pw.length() > MAX_LEN) {
-            return "use " + MIN_LEN + " to " + MAX_LEN + " characters";
+            return "it has " + pw.length() + " characters: use " + MIN_LEN + " to " + MAX_LEN + " characters";
         }
         for (int i = 0; i < pw.length(); i++) {
             char c = pw.charAt(i);
@@ -59,35 +60,10 @@ public final class RootPassword {
         if (!isHash(hash)) {
             throw new IOException("not a SHA-512 crypt hash");
         }
-        if (!dir.isDirectory() && !dir.mkdirs()) {
-            throw new IOException("cannot create " + dir);
-        }
-        File tmp = new File(dir, FILE + ".tmp");
-        tmp.delete();
-        FileOutputStream out = new FileOutputStream(tmp);
-        try {
-            owner(tmp);
-            out.write((hash + "\n").getBytes("US-ASCII"));
-            out.getFD().sync();
-        } finally {
-            out.close();
-        }
-        if (!tmp.renameTo(new File(dir, FILE))) {
-            tmp.delete();
-            throw new IOException("cannot replace " + FILE);
-        }
+        Bytes.store(dir, FILE, (hash + "\n").getBytes("US-ASCII"));
     }
 
     public static boolean isSet(File dir) {
         return new File(dir, FILE).isFile();
-    }
-
-    // mode 0600
-    private static void owner(File f) {
-        f.setReadable(false, false);
-        f.setWritable(false, false);
-        f.setExecutable(false, false);
-        f.setReadable(true, true);
-        f.setWritable(true, true);
     }
 }

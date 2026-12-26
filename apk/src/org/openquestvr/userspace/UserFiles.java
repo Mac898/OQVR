@@ -3,8 +3,8 @@
 // The headset's own firmware and calibration for Linux: the files collect.sh copied (as root, read through Android's
 // mounts) into the app's private storage, packed as one plain newc cpio archive. The launch stages it as the loader's
 // extra file (/data/local/tmp/qkx-user.cpio); the loader maps it beside the APK and Linux's bring-up (stage `files`)
-// checks its sha256 against the handoff manifest, every member name and type, and each firmware file against the
-// APK's list of the firmware the image was tested with before it uses any of it.
+// checks its sha256 against the handoff manifest, every member name and type, and every firmware name
+// before it uses any of it.
 //
 // Members, in sorted order: firmware/NAME (NAME = the path under the kernel's firmware directory) and persist/PATH
 // (PATH = the path under Android's /persist), directories 0700 and files 0600, owned by root, then zeros to a 4 KiB
@@ -137,11 +137,7 @@ final class UserFiles {
             tmp.delete();
             throw new IOException("cannot write " + out.getName());
         }
-        StringBuilder s = new StringBuilder();
-        for (byte b : md.digest()) {
-            s.append(String.format(Locale.ROOT, "%02x", b & 0xff));
-        }
-        return new Result(out.length(), s.toString(), files.size());
+        return new Result(out.length(), Bytes.hex(md.digest()), files.size());
     }
 
     private static void walk(File f, String rel, List<String> dirs, List<String> files) throws IOException {

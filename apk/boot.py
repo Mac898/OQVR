@@ -3,7 +3,7 @@
 """boot.py: the Launch's boot directory (apk/build.sh BOOT=) from a kernel build, an initramfs and the loader tools.
 
     apk/boot.py --out DIR [--quest-kexec QK] --kernel Image --initramfs initramfs.cpio.gz --dtb kernel.dtb
-                --iomem iomem.txt [--cmdline-file apk/cmdline.txt | --cmdline TEXT]
+                --iomem iomem.txt [--cmdline-file apk/cmdline.txt | --cmdline TEXT] [--modules modules.tar.gz]
                 [--loader-params apk/loader-params.txt] [--slot 32768] [--console-login]
                 [--loader quest_kexec.ko --helpers DIR]
 
@@ -11,11 +11,17 @@ QK holds tools/prepare.py and tools/handoff-dtb.sh: by default this repository's
 https://github.com/Mac898/quest-kexec). --dtb is the kernel build's sm8250-oculus-hollywood.dtb; --iomem is /proc/iomem as Android
 shows it on the headset (`adb shell su -c 'cat /proc/iomem' > iomem.txt`), which prepare.py places the kernel by.
 
+The command line names no kernel release: each @KERNEL_RELEASE@ in it becomes the release of the kernel it boots,
+read from the Image's banner (`Linux version <release> (`, the release starting with a digit). --modules (the kernel
+build's modules tarball, lib/modules/<release>/...) must hold that same release. A firmware_class.path word under
+/lib/modules/ that names another release is refused: a command line written for another kernel never reaches the
+boot files.
+
 Writes into DIR (replaced if it exists):
   payload/            prepare.py's output for these inputs, the command line and --keep-watchdog
   kernel.img          payload/Image
   initramfs.img       payload/initramfs
-  boot.dtb            payload/boot.dtb, then handoff-dtb.sh (the userspace handoff's two no-map reservations), then
+  boot.dtb            payload/boot.dtb (bootargs: the command line, its release filled in), then handoff-dtb.sh (the userspace handoff's two no-map reservations), then
                       /chosen linux,initrd-end moved past the initramfs by --slot bytes: the Launch appends the
                       user's settings there. --console-login adds oqvr_boot_console=login to /chosen bootargs (the
                       USB console then asks for root's password)
@@ -24,17 +30,24 @@ Writes into DIR (replaced if it exists):
                       HELPERS/marker_read.ko). Without it the loaders come from build.sh's LOADER_BUILD_MAP
   BOOT-INFO.txt, SHA256SUMS
 The defaults are the release's: apk/cmdline.txt (the kernel command line) and apk/loader-params.txt.
+BOOT-INFO.txt names the kernel release.
 """
 import argparse
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tarfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 INITRD_CAP = 2 << 20
 DTB_CAP = (2 << 20) - 4096
+RELEASE_SLOT = "@KERNEL_RELEASE@"
+FW_PATH = "firmware_class.path=/lib/modules/"
+BANNER = re.compile(rb"Linux version ([0-9][!-~]*) \(")
+RELEASE = re.compile(r"[0-9][A-Za-z0-9._+-]*")
 
 
 def sha(p):
@@ -64,6 +77,39 @@ def one_line(path):
     return lines[0].strip()
 
 
+def image_release(path):
+    """The kernel release in the Image's banner (one, or die)."""
+    with open(path, "rb") as f:
+        found = {m.decode("ascii", "replace") for m in BANNER.findall(f.read())}
+    if len(found) != 1 or not RELEASE.fullmatch(next(iter(found))):
+        die(f"{path}: {len(found)} kernel releases in a 'Linux version' banner, not one: {sorted(found)[:3]}")
+    return found.pop()
+
+
+def modules_release(path):
+    """The one <release> of lib/modules/<release>/ in a modules tarball (or die)."""
+    try:
+        with tarfile.open(path) as t:
+            rels = {n.split("/")[2] for n in t.getnames()
+                    if n.lstrip("./").startswith("lib/modules/") and len(n.lstrip("./").split("/")) > 2}
+    except (OSError, tarfile.TarError) as e:
+        die(f"{path}: {e}")
+    rels.discard("")
+    if len(rels) != 1:
+        die(f"{path}: {len(rels)} kernel releases under lib/modules/, not one")
+    return rels.pop()
+
+
+def fill_release(cmdline, release):
+    """The command line with each @KERNEL_RELEASE@ replaced by release; every firmware_class.path under
+    /lib/modules/ must then name that release."""
+    out = cmdline.replace(RELEASE_SLOT, release)
+    for w in out.split():
+        if w.startswith(FW_PATH) and w[len(FW_PATH):].split("/", 1)[0] != release:
+            die(f"the command line's {w} is not the kernel's release {release} (write {RELEASE_SLOT} there)")
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out", required=True)
@@ -75,6 +121,7 @@ def main():
     c = ap.add_mutually_exclusive_group()
     c.add_argument("--cmdline-file", default=os.path.join(HERE, "cmdline.txt"))
     c.add_argument("--cmdline")
+    ap.add_argument("--modules")
     ap.add_argument("--loader-params", default=os.path.join(HERE, "loader-params.txt"))
     ap.add_argument("--slot", type=int, default=32768)
     ap.add_argument("--console-login", action="store_true")
@@ -85,7 +132,10 @@ def main():
         die("--slot must be a multiple of 4096 between 4 KiB and 1 MiB")
     if bool(a.loader) != bool(a.helpers):
         die("--loader and --helpers go together")
-    cmdline = a.cmdline if a.cmdline is not None else one_line(a.cmdline_file)
+    release = image_release(a.kernel)
+    if a.modules and modules_release(a.modules) != release:
+        die(f"{a.modules} is not the modules of kernel release {release}")
+    cmdline = fill_release(a.cmdline if a.cmdline is not None else one_line(a.cmdline_file), release)
     params = one_line(a.loader_params)
     if "execute=1" not in params.split():
         die("the loader parameters lack execute=1")
@@ -142,6 +192,7 @@ def main():
         rev = subprocess.run(["git", "-C", qk, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
         f.write(f"quest-kexec {rev or 'not a git checkout'}\n")
         f.write(f"initrd {start:#x}-{end:#x}: initramfs {ilen} + user slot {a.slot}\n")
+        f.write(f"kernel release: {release}\n")
         f.write(f"console login: {'yes' if a.console_login else 'no'}\n")
         f.write(f"bootargs: {bootargs}\nloader-params: {params}\n")
         f.write("".join(f"{sums[n]}  {n}\n" for n in names))

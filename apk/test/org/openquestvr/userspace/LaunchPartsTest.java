@@ -37,9 +37,9 @@ public final class LaunchPartsTest {
 
     // IEEE 802.11i-2004, H.4.2.
     private static void wpa() throws Exception {
-        expect(WifiCredential.hex(WifiCredential.psk("IEEE", "password")).equals(
+        expect(Bytes.hex(WifiCredential.psk("IEEE", "password")).equals(
                 "f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e"), "psk vector 1");
-        expect(WifiCredential.hex(WifiCredential.psk("ThisIsASSID", "ThisIsAPassword")).equals(
+        expect(Bytes.hex(WifiCredential.psk("ThisIsASSID", "ThisIsAPassword")).equals(
                 "0dc0d6eb90555ed6419756b9a15ec3e3209b63df707dd508d14581f8982721af"), "psk vector 2");
         String conf = WifiCredential.conf("IEEE", "password");
         expect(conf.contains("\tssid=49454545\n") && conf.contains("\tkey_mgmt=WPA-PSK\n")
@@ -112,7 +112,9 @@ public final class LaunchPartsTest {
         }
         expect(tailZero, "zero padding");
         // the sound and sensor switches ride along, each 0600, each at most 16 bytes
-        String[][] sw = {{"audio", "speaker\n"}, {"mic", "on\n"}, {"haptics", "on\n"}, {"proximity", "off\n"}};
+        String[][] sw = {{"audio", "speaker\n"}, {"mic", "on\n"}, {"haptics", "on\n"}, {"proximity", "off\n"},
+            {"auto_sleep", "on\n"},
+            {"bluetooth", "last\n"}};
         for (String[] s : sw) {
             write(new File(d, s[0]), s[1]);
         }
@@ -230,18 +232,18 @@ public final class LaunchPartsTest {
         expect(keysRefused(pub + " a\u0001b"), "control character refused");
         expect(keysRefused("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea==="),
                 "bad base64 refused");
-        expect(SshSettings.base64(new byte[0]).equals("") && SshSettings.base64("f".getBytes(A)).equals("Zg==")
-                && SshSettings.base64("fo".getBytes(A)).equals("Zm8=")
-                && SshSettings.base64("foobar".getBytes(A)).equals("Zm9vYmFy"), "base64 vectors");
-        expect(Arrays.equals(SshSettings.base64Decode("Zm8="), "fo".getBytes(A))
-                && SshSettings.base64Decode("Zm9=") == null && SshSettings.base64Decode("Zm8") == null, "base64 decode");
+        expect(Bytes.base64(new byte[0]).equals("") && Bytes.base64("f".getBytes(A)).equals("Zg==")
+                && Bytes.base64("fo".getBytes(A)).equals("Zm8=")
+                && Bytes.base64("foobar".getBytes(A)).equals("Zm9vYmFy"), "base64 vectors");
+        expect(Arrays.equals(Bytes.unbase64("Zm8="), "fo".getBytes(A))
+                && Bytes.unbase64("Zm9=") == null && Bytes.unbase64("Zm8") == null, "base64 decode");
 
         File d = new File(tmp, "ssh-user");
         d.mkdirs();
         write(new File(d, "client"), "none\n");
-        SshSettings.store(d, SshSettings.FROM, SshSettings.fromText("10.0.1.0/24").getBytes(A));
-        SshSettings.store(d, SshSettings.HOST, SshSettings.hostKeyFile(unhex(v[1][0])));
-        SshSettings.store(d, SshSettings.KEYS, ak.getBytes(A));
+        Bytes.store(d, SshSettings.FROM, SshSettings.fromText("10.0.1.0/24").getBytes(A));
+        Bytes.store(d, SshSettings.HOST, SshSettings.hostKeyFile(unhex(v[1][0])));
+        Bytes.store(d, SshSettings.KEYS, ak.getBytes(A));
         expect(!new File(d, SshSettings.FROM + ".tmp").exists(), "store leaves no temporary file");
         byte[] slot = UserBundle.build(d, 32768);
         GZIPInputStream z = new GZIPInputStream(new ByteArrayInputStream(slot));
@@ -273,7 +275,7 @@ public final class LaunchPartsTest {
         expect(l.length == 4 && l[0].equals("-----BEGIN PRIVATE KEY-----") && l[1].length() == 64 && l[2].length() == 32
                 && l[3].equals("-----END PRIVATE KEY-----") && pem.endsWith("\n") && f.length <= WivrnKey.BYTES,
                 "pairing key PEM form " + f.length);
-        expect(hex(SshSettings.base64Decode(l[1] + l[2])).equals("3046020100300506032b656f043a0438" + alicePriv),
+        expect(hex(Bytes.unbase64(l[1] + l[2])).equals("3046020100300506032b656f043a0438" + alicePriv),
                 "pairing key PKCS#8 bytes");
         expect(hex(WivrnKey.privateKey(f)).equals(alicePriv), "pairing key parsed back");
         expect(WivrnKey.privateKey(pem.substring(0, pem.length() - 1).getBytes(A)) != null, "no final new line: ok");
@@ -292,7 +294,7 @@ public final class LaunchPartsTest {
                 "pairing key secrets: private and public encodings");
         expect(WivrnKey.secrets("junk".getBytes(A)).isEmpty(), "no secrets from a non-key");
         File d = new File(tmp, "wvkey");
-        SshSettings.store(d, WivrnKey.FILE, f);
+        Bytes.store(d, WivrnKey.FILE, f);
         byte[] slot = UserBundle.build(d, 32768);
         GZIPInputStream z = new GZIPInputStream(new ByteArrayInputStream(slot));
         ByteArrayOutputStream o = new ByteArrayOutputStream();
@@ -360,7 +362,7 @@ public final class LaunchPartsTest {
     private static void fdt() throws Exception {
         byte[] in = sampleDtb();
         expect(Arrays.equals(Fdt.parse(in).toBytes(), in), "device tree round trip");
-        expect(Fdt.parse(in).reservedList().equals("oqvr-reserved 1\nr 80000000 600000 a@80000000\n"),
+        expect(Fdt.parse(in).reservedList().equals("oqvr-reserved 1\nr 80000000 600000 a@80000000 no-map\n"),
                 "reserved-memory list: " + Fdt.parse(in).reservedList());
         List<String> r = new ArrayList<String>(Arrays.asList(
                 "0x00000001d654e000-0x00000001d6550000", "0x00000001d6400000-0x00000001d64fffff",
@@ -479,6 +481,63 @@ public final class LaunchPartsTest {
         expect(UserFiles.build(new File(tmp, "empty"), out) == null, "user files: nothing collected -> null");
     }
 
+    // The kept user files archive: stored after a pack, used again only for this APK with the list and the archive
+    // as recorded; any change (archive, list, record, another APK, a missing file) and it is dropped.
+    private static void userFilesCache(File tmp) throws Exception {
+        File src = new File(tmp, "cache-collect"), work = new File(tmp, "cache-work");
+        new File(src, "firmware/qcom").mkdirs();
+        work.mkdirs();
+        write(new File(src, "firmware/qcom/a650_sqe.fw"), "SQE");
+        String apk = "ab".repeat(32), other = "cd".repeat(32);
+        String list = UserFilesCache.INPUTS_HEADER + "\nfirmware/qcom/a650_sqe.fw 3 " + "ef".repeat(32) + "\n";
+        UserFiles.Result r = UserFiles.build(src, new File(work, UserFiles.NAME));
+        expect(!UserFilesCache.usable(work, apk), "cache: nothing kept yet");
+        write(new File(src, "inputs"), list);
+        UserFilesCache.store(work, apk, new File(src, "inputs"), r);
+        expect(!new File(src, "inputs").exists() && new File(work, UserFilesCache.INPUTS).isFile(),
+                "cache: the list moved beside the archive");
+        expect(UserFilesCache.usable(work, apk) && !UserFilesCache.usable(work, other), "cache: usable for its APK only");
+        UserFiles.Result u = UserFilesCache.reuse(work, apk);
+        expect(u != null && u.size == r.size && u.sha256.equals(r.sha256) && u.files == 1, "cache: hit");
+        expect(UserFilesCache.reuse(work, other) == null && !new File(work, UserFiles.NAME).exists()
+                && !new File(work, UserFilesCache.RECORD).exists(), "cache: another APK -> miss, all dropped");
+        String[][] damage = {{UserFiles.NAME, "archive"}, {UserFilesCache.INPUTS, "list"},
+            {UserFilesCache.RECORD, "record"}};
+        for (String[] d : damage) {
+            r = UserFiles.build(src, new File(work, UserFiles.NAME));
+            write(new File(src, "inputs"), list);
+            UserFilesCache.store(work, apk, new File(src, "inputs"), r);
+            byte[] b = Files.readAllBytes(new File(work, d[0]).toPath());
+            b[b.length >> 1] ^= 1;
+            Files.write(new File(work, d[0]).toPath(), b);
+            expect(UserFilesCache.reuse(work, apk) == null && !new File(work, UserFiles.NAME).exists(),
+                    "cache: a changed " + d[1] + " -> miss, dropped");
+        }
+        r = UserFiles.build(src, new File(work, UserFiles.NAME));
+        write(new File(src, "inputs"), "not a list\n");
+        try {
+            UserFilesCache.store(work, apk, new File(src, "inputs"), r);
+            expect(false, "cache: a malformed list must be refused");
+        } catch (IOException e) {
+            expect(!new File(work, UserFilesCache.RECORD).exists(), "cache: a malformed list -> no record");
+        }
+        expect(UserFilesCache.kept(UserFiles.NAME) && UserFilesCache.kept(UserFilesCache.RECORD)
+                && !UserFilesCache.kept("plan") && !UserFilesCache.kept("manifest.json"), "cache: the kept names");
+    }
+
+    // The timing marks: the app's and launch.sh's on one clock, since the start and since the mark before.
+    private static void times() {
+        LaunchTimes t = new LaunchTimes(100000);
+        expect(t.mark("start", 100000).equals("time: start 0.00 s (+0.00)"), "times: start");
+        Object[] m = LaunchTimes.scriptMark("OQVR_MARK ionsec 102.5");
+        expect(m != null && m[0].equals("ionsec") && (Long) m[1] == 102500L, "times: a script mark parsed");
+        expect(t.mark((String) m[0], (Long) m[1]).equals("time: ionsec 2.50 s (+2.50)"), "times: a script mark");
+        expect(t.mark("manifest", 103250).equals("time: manifest 3.25 s (+0.75)"), "times: since the one before");
+        expect(LaunchTimes.scriptMark("OQVR_MARK ionsec ?") == null && LaunchTimes.scriptMark("OQVR_MARK A 1") == null
+                && LaunchTimes.scriptMark("OQVR_MARK x 1 2") == null && LaunchTimes.scriptMark("OQVR_MARK x 1.25")
+                != null, "times: malformed marks ignored");
+    }
+
     // Android's saved networks: names and kinds only from `list`, the one passphrase from `psk N`, XML escapes,
     // quoted and hex SSIDs; an unfinished output gives nothing.
     private static void wifiSaved() throws Exception {
@@ -489,13 +548,20 @@ public final class LaunchPartsTest {
         expect(!n.get(1).usable() && n.get(1).kind.equals("sae"), "wifi saved: sae not usable");
         expect(n.get(2).usable() && n.get(2).label.equals("AB"), "wifi saved: hex name");
         expect(WifiSaved.list(list.replace("OQVR_WIFI_END 0\n", "")).isEmpty(), "wifi saved: unfinished -> none");
-        String psk = "OQVR_WIFI_PSK 1 &quot;pa&lt;ss&quot;word&quot;\nOQVR_WIFI_END 0\n";
-        expect("pa<ss\"word".equals(WifiSaved.passphrase(psk, 1)), "wifi saved: passphrase unescaped");
-        expect(WifiSaved.passphrase(psk, 2) == null, "wifi saved: another index -> none");
-        String hex = "OQVR_WIFI_PSK 3 " + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" + "\n";
-        expect(WifiSaved.passphrase(hex, 3).length() == 64, "wifi saved: raw key");
-        expect(WifiSaved.passphrase("OQVR_WIFI_PSK 1 &bogus;\n", 1) == null, "wifi saved: bad escape refused");
-        expect(WifiSaved.passphrase(psk + psk, 1) == null, "wifi saved: two lines refused");
+        String[] l = list.split("\n");
+        String psk = l[0] + "\nOQVR_WIFI_PSK 1 &quot;pa&lt;ss&quot;word&quot;\nOQVR_WIFI_END 0\n";
+        expect("pa<ss\"word".equals(WifiSaved.passphrase(psk, n.get(0))), "wifi saved: passphrase unescaped");
+        expect(WifiSaved.passphrase(psk, n.get(2)) == null, "wifi saved: another index -> none");
+        expect(WifiSaved.passphrase(psk.replace("Home", "Cafe"), n.get(0)) == null,
+                "wifi saved: another network in that place by now -> none");
+        String hex = l[2] + "\nOQVR_WIFI_PSK 3 "
+                + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nOQVR_WIFI_END 0\n";
+        expect(WifiSaved.passphrase(hex, n.get(2)).length() == 64, "wifi saved: raw key");
+        for (String bad : new String[] {"&bogus;", "&#xFFFFFF;", "&#9999999;"}) {
+            expect(WifiSaved.passphrase(l[0] + "\nOQVR_WIFI_PSK 1 " + bad + "\nOQVR_WIFI_END 0\n", n.get(0)) == null,
+                    "wifi saved: refused: " + bad);
+        }
+        expect(WifiSaved.passphrase(psk + psk, n.get(0)) == null, "wifi saved: two lines refused");
         byte[] ssid = WifiSaved.ssid("&quot;Home &amp; Co&quot;");
         expect(WifiCredential.conf(ssid, "pa<ss\"word").equals(WifiCredential.conf("Home & Co", "pa<ss\"word")),
                 "wifi saved: same network block as typed");
@@ -551,8 +617,9 @@ public final class LaunchPartsTest {
                 && PcAddress.autoOn("offline"), "pc_autoconnect read with the headset's rule (default on)");
         File d = new File(tmp, "pc-user");
         d.mkdirs();
-        SshSettings.store(d, PcAddress.FILE, PcAddress.text("10.0.1.10").getBytes(A));
-        SshSettings.store(d, PcAddress.AUTO_FILE, PcAddress.autoText(false).getBytes(A));
+        Bytes.store(d, PcAddress.FILE, PcAddress.text("10.0.1.10").getBytes(A));
+        Bytes.store(d, PcAddress.AUTO_FILE, PcAddress.autoText(false).getBytes(A));
+        Bytes.store(d, "runtime", "service\n".getBytes(A));
         GZIPInputStream z = new GZIPInputStream(new ByteArrayInputStream(UserBundle.build(d, 32768)));
         ByteArrayOutputStream o = new ByteArrayOutputStream();
         byte[] buf = new byte[4096];
@@ -567,13 +634,21 @@ public final class LaunchPartsTest {
         Object[] ea = m.get("etc/oqvr/user/pc_autoconnect");
         expect(ea != null && (Integer) ea[0] == 0100600 && new String((byte[]) ea[1], A).equals("off\n"),
                 "pc_autoconnect in the archive, 0600, as stored");
+        expect(!m.containsKey("etc/oqvr/user/runtime"), "runtime (no longer a setting: the runtime is the service) "
+                + "left out of the archive");
     }
 
     // The read-write volume screen's parts: the size, the battery rule, the tool's lines.
     private static void volume() {
-        expect("12288".equals(Volume.sizeMib(" 12 ")), "volume: 12 GiB = 12288 MiB");
-        expect("1024".equals(Volume.sizeMib("1")) && "32768".equals(Volume.sizeMib("32")), "volume: 1 and 32 GiB");
-        expect(Volume.sizeMib("0") == null && Volume.sizeMib("33") == null && Volume.sizeMib("1.5") == null
+        expect("10240".equals(Volume.sizeMib(" 10 ")) && "10240".equals(Volume.sizeMib("" + Volume.DEFAULT_GIB)),
+                "volume: the default is 10 GiB = 10240 MiB");
+        expect(Volume.SIZE_CHOICE || Volume.sizeMib("12") == null && Volume.sizeMib("40") == null
+                && Volume.sizeMib("9") == null && Volume.CHOICE_GIB.length == 1, "volume: no other size without the choice");
+        expect(Integer.toString(Volume.MIN_GIB * 1024).equals(Volume.sizeMib("" + Volume.MIN_GIB))
+                && Integer.toString(Volume.MAX_GIB * 1024).equals(Volume.sizeMib("" + Volume.MAX_GIB)),
+                "volume: the least and the most");
+        expect(Volume.CHOICE_NAME.length >= Volume.CHOICE_GIB.length, "volume: every size offered has a name");
+        expect(Volume.sizeMib("" + (Volume.MIN_GIB - 1)) == null && Volume.sizeMib("" + (Volume.MAX_GIB + 1)) == null && Volume.sizeMib("1.5") == null
                 && Volume.sizeMib("") == null && Volume.sizeMib("-4") == null && Volume.sizeMib(null) == null,
                 "volume: other sizes refused");
         expect(Volume.batteryRefusal(25) == null && Volume.batteryRefusal(100) == null, "volume: 25 % may create");
@@ -590,8 +665,113 @@ public final class LaunchPartsTest {
                 + "12288 MiB and 4096 MiB must stay free\nOQVR_VOLUME_END 1\n");
         expect(!st.passed() && st.summary().startsWith("stopped: not enough free space: 1024 MiB free")
                 && st.lines.get(0).startsWith("STOP volume: not enough free space"), "volume: the free-space stop");
+        expect(Volume.storageRefusal(Volume.parse("OQVR_VOLUME_FACT unfinished running\nOQVR_VOLUME_END 0\n")) != null
+                && Volume.storageRefusal(Volume.parse("OQVR_VOLUME_FACT unfinished none\nOQVR_VOLUME_END 0\n")) == null,
+                "volume: the storage is not deleted while one is being made");
         Volume.Result none = Volume.parse("Permission denied\n");
         expect(!none.passed() && none.summary().startsWith("no result"), "volume: no END line");
+        // The probe's facts (oqvr-volume.c probe) decide whether the app offers a create at all.
+        String head = "OQVR_VOLUME info SELinux label of /data/misc: u:object_r:system_data_file:s0\n";
+        String tail = "OQVR_VOLUME ok /data/misc/oqvr takes a volume\nOQVR_VOLUME_END 0\n";
+        Volume.Result empty = Volume.parse(head + "OQVR_VOLUME info volume: none\nOQVR_VOLUME_FACT volume none\n"
+                + tail);
+        expect("no volume".equals(Volume.presence(empty)) && Volume.createRefusal(empty) == null,
+                "volume: probe without a volume -> a create may be offered");
+        Volume.Result there = Volume.parse(head + "OQVR_VOLUME info volume: there (check reads it)\n"
+                + "OQVR_VOLUME_FACT volume there\nOQVR_VOLUME_FACT volume_size 12884901888\n" + tail);
+        expect("a 12 GiB volume is there".equals(Volume.presence(there))
+                && "a 12 GiB volume is there: delete it first to make a new one".equals(Volume.createRefusal(there)),
+                "volume: probe with a 12 GiB volume -> create refused in the app");
+        Volume.Result small = Volume.parse("OQVR_VOLUME_FACT volume there\nOQVR_VOLUME_FACT volume_size 67108864\n"
+                + tail);
+        expect("a 64 MiB volume is there".equals(Volume.presence(small)) && Volume.createRefusal(small) != null,
+                "volume: a 64 MiB volume in MiB, create refused");
+        Volume.Result stopped = Volume.parse("OQVR_VOLUME_FACT volume none\nOQVR_VOLUME stop stat failed\n"
+                + "OQVR_VOLUME_END 1\n");
+        expect(Volume.presence(stopped) == null && Volume.createRefusal(stopped) != null,
+                "volume: a probe that stopped -> no presence, create refused");
+        Volume.Result old = Volume.parse(head + "OQVR_VOLUME info volume: none\n" + tail);
+        expect(Volume.presence(old) == null && Volume.createRefusal(old) != null,
+                "volume: a tool without the volume fact -> create refused");
+        expect(Volume.createRefusal(none) != null, "volume: no result from su -> create refused");
+    }
+
+    private static Volume.Result state(String volume, double freeGib, double keepGib, double reclaimGib, String left) {
+        long g = 1L << 30;
+        return Volume.parse("OQVR_VOLUME ok /data/misc/oqvr takes a volume\nOQVR_VOLUME_FACT volume " + volume
+                + "\nOQVR_VOLUME_FACT free " + (long) (freeGib * g) + "\nOQVR_VOLUME_FACT keep " + (long) (keepGib * g)
+                + "\nOQVR_VOLUME_FACT reclaim " + (long) (reclaimGib * g) + "\nOQVR_VOLUME_FACT unfinished " + left
+                + "\nOQVR_VOLUME_END 0\n");
+    }
+
+    private static boolean has(String s, String... parts) {
+        for (String p : parts) {
+            if (s == null || !s.contains(p)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // A launch that needs the volume: the sizes that fit, the refusals (what was found, the need), a create's progress.
+    private static void volumeNeed() {
+        int least = Volume.LAUNCH_MIN_MIB;
+        for (int g : Volume.CHOICE_GIB) {
+            expect(g <= Volume.MAX_GIB && g * 1024 >= Volume.LAUNCH_MIN_MIB, "need: a launch accepts the size " + g);
+        }
+        expect(Volume.sizeMib("10", least) != null && Volume.sizeMib("9", least) == null, "need: a typed size's least");
+        expect(Volume.choiceRefusal(state("none", 15, 10, 0, "none"), 5) == null, "need: 5 GiB fits exactly");
+        String no = Volume.choiceRefusal(state("none", 14.9, 10, 0, "none"), 5);
+        expect(has(no, "5.0 GiB", "10.0 GiB", "14.9 GiB"), "need: a size that does not fit names need, margin, free");
+        expect(Volume.choiceRefusal(state("none", 49, 10, 0, "none"), 40) != null
+                && Volume.choiceRefusal(state("none", 50, 10, 0, "none"), 40) == null, "need: 40 GiB");
+        expect(Volume.choiceRefusal(state("none", 11, 10, 4, "leftover"), 5) == null,
+                "need: what an unfinished create holds counts as free");
+        expect(Volume.choiceRefusal(state("none", 90, 10, 0, "running"), 5) != null, "need: no second create");
+        Volume.Result good = state("there\nOQVR_VOLUME_FACT volume_size 10737418240", 50, 10, 0, "none");
+        expect(Volume.choiceRefusal(good, 5) != null, "need: no create over a volume");
+        Volume.Result failed = Volume.parse("OQVR_VOLUME stop not root\nOQVR_VOLUME_END 1\n");
+        expect(has(Volume.choiceRefusal(failed, 5), "not root"), "need: a failed state offers no size");
+        expect(Volume.choiceRefusal(Volume.parse("OQVR_VOLUME_FACT volume none\nOQVR_VOLUME_END 0\n"), 5) != null,
+                "need: a state without its numbers offers no size");
+
+        expect(Volume.launchRefusal(good, least) == null, "need: 10 GiB launches");
+        for (int g : new int[] {12, 40}) {
+            Volume.Result larger = state("there\nOQVR_VOLUME_FACT volume_size " + ((long) g << 30), 50, 10, 0, "none");
+            expect(Volume.launchRefusal(larger, least) == null && ("a " + g + " GiB volume is there")
+                    .equals(Volume.presence(larger)), "need: an existing " + g + " GiB volume launches");
+        }
+        expect(has(Volume.launchRefusal(state("none", 50, 10, 0, "none"), least), "No volume", "10.0 GiB", "Launch tab"),
+                "need: none refused, with the need and the next step");
+        expect(has(Volume.launchRefusal(state("none", 50, 10, 2, "leftover"), least), "unfinished", "2.0 GiB", "10.0 GiB"),
+                "need: an unfinished one refused, measured");
+        expect(has(Volume.launchRefusal(state("none", 50, 10, 0, "running"), least), "still being made"),
+                "need: refused while one is being made");
+        Volume.Result small = state("there\nOQVR_VOLUME_FACT volume_size 67108864", 50, 10, 0, "none");
+        expect(has(Volume.launchRefusal(small, least), "64.0 MiB", "10.0 GiB", "lost"), "need: too small, measured");
+        expect(Volume.launchRefusal(small, 64) == null, "need: the least size is the caller's");
+        expect(has(Volume.launchRefusal(failed, least), "not root") && Volume.launchRefusal(new Volume.Result(), least)
+                != null, "need: a failed or missing state refuses");
+
+        Volume.Result p = new Volume.Result();
+        expect(Volume.progress(p) == null, "need: no progress before the first fact");
+        Volume.line(p, "OQVR_VOLUME_FACT groups 2560");
+        Volume.line(p, "OQVR_VOLUME_FACT written 640");
+        expect(has(Volume.progress(p), "25 %", "5.0 GiB"), "need: progress");
+        Volume.line(p, "OQVR_VOLUME_FACT written 2560");
+        expect(has(Volume.progress(p), "checking"), "need: written, not yet done");
+        expect(Volume.mountSetting(true, false, true).equals("on\n") && Volume.mountSetting(false, true, true)
+                .equals("off\n") && Volume.mountSetting(true, true, false).equals("on\n")
+                && Volume.mountSetting(true, true, true).equals("on return\n"), "need: the setting for Linux");
+
+        String bad = Volume.failedAfter(null, "FAIL RAM only: e2fsck -p exit 4: errors left");
+        expect(has(Volume.failedRefusal(bad), "e2fsck -p exit 4", "Try the volume again", "lost")
+                && !bad.contains("RAM only"), "need: a volume Linux could not mount refuses the next launch, with why");
+        expect(bad.equals(Volume.failedAfter(bad, null)) && bad.equals(Volume.failedAfter(bad, "SKIP not asked")),
+                "need: a log that does not say keeps the refusal");
+        expect(Volume.failedAfter(null, null) == null && Volume.failedRefusal(null) == null, "need: no failure, no refusal");
+        expect(Volume.failedAfter(bad, "ok home/ on /home") == null, "need: a mount clears it");
+        expect(Volume.failedAfter(null, "FAIL") != null, "need: a failure without words still refuses");
     }
 
     public static void main(String[] args) throws Exception {
@@ -604,9 +784,12 @@ public final class LaunchPartsTest {
         manifest();
         manifestExtra();
         userFiles(tmp);
+        userFilesCache(tmp);
+        times();
         wifiSaved();
         wivrnKey(tmp);
         volume();
+        volumeNeed();
         if (failures > 0) {
             System.out.println("LaunchPartsTest: " + failures + " failure(s)");
             System.exit(1);

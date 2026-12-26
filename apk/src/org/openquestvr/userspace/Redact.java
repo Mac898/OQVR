@@ -3,10 +3,11 @@
 // The report's redaction: the same rules as the headset's own report tool (initramfs/oqvr-report, its awk `redact`),
 // line for line, so a report made here and one made on Linux hide the same things: MAC addresses; IPv4 addresses
 // except 0.0.0.0, 127.0.0.1, the USB link 10.42.0.1 / 10.42.0.2 and 255.255.255.x netmasks; IPv6 addresses; SSIDs;
-// `.local` host names; host= / server= / hostname= values; PIN numbers. On top of the patterns, the exact strings of
-// the user's own secrets (the Wi-Fi key and network name in its spellings, the root password's hash, the SSH host key,
+// `.local` host names; host= / server= / hostname= values; serial numbers; PIN numbers. On top of the patterns, the
+// exact strings of the user's own secrets (the Wi-Fi key and network name in its spellings, the root password's hash, the SSH host key,
 // the public keys and their fingerprints, the pairing key) are replaced wherever they appear (one of 1 to 3
-// characters, such as a short network name, only as a whole word), this install's APK path and the inode numbers the
+// characters, such as a short network name, only as a whole word), so are the PC's host name and the names in the
+// public keys' comments (whole words, any case), this install's APK path and the inode numbers the
 // launch reports are hidden, and control characters are dropped. Plain Java: tested on the JDK.
 package org.openquestvr.userspace;
 
@@ -19,14 +20,17 @@ final class Redact {
     static final String SECRET = "<secret>";
 
     private static final Pattern MAC = Pattern.compile(
-            "[0-9A-Fa-f][0-9A-Fa-f]([:-][0-9A-Fa-f][0-9A-Fa-f])([:-][0-9A-Fa-f][0-9A-Fa-f])"
-            + "([:-][0-9A-Fa-f][0-9A-Fa-f])([:-][0-9A-Fa-f][0-9A-Fa-f])([:-][0-9A-Fa-f][0-9A-Fa-f])");
+            "[0-9A-Fa-f][0-9A-Fa-f]([:_-][0-9A-Fa-f][0-9A-Fa-f])([:_-][0-9A-Fa-f][0-9A-Fa-f])"
+            + "([:_-][0-9A-Fa-f][0-9A-Fa-f])([:_-][0-9A-Fa-f][0-9A-Fa-f])([:_-][0-9A-Fa-f][0-9A-Fa-f])");
     private static final Pattern V4 = Pattern.compile("[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+");
     private static final Pattern V6 = Pattern.compile("[0-9A-Fa-f]*:[0-9A-Fa-f:]*");
     private static final Pattern HEX2 = Pattern.compile("[0-9A-Fa-f][0-9A-Fa-f]");
-    private static final Pattern LOCAL =Pattern.compile("[A-Za-z0-9][A-Za-z0-9-]*\\.local");
+    private static final Pattern LOCAL = Pattern.compile("[A-Za-z0-9][A-Za-z0-9-]*\\.local");
     private static final Pattern HOST = Pattern.compile(
             "([Hh][Oo][Ss][Tt]|[Ss][Ee][Rr][Vv][Ee][Rr]|[Hh][Oo][Ss][Tt][Nn][Aa][Mm][Ee])[=:] ?[^ ,;\"']+");
+    // androidboot.serialno=, SerialNumber: and a property list's [ro.serialno]: [...
+    private static final Pattern SERIAL = Pattern.compile("[Ss][Ee][Rr][Ii][Aa][Ll]([Nn][Oo]|[ _]?[Nn][Uu][Mm][Bb][Ee][Rr])"
+            + "(=|: ?|\\]: \\[)[^\\] ,;\"']+");
     private static final Pattern PIN = Pattern.compile("[Pp][Ii][Nn]([=:] ?| )[0-9][0-9][0-9][0-9]+");
     private static final Pattern SSID_DQ = Pattern.compile("[Ss][Ss][Ii][Dd]=\"[^\"]*\"");
     private static final Pattern SSID_SQ = Pattern.compile("[Ss][Ss][Ii][Dd] '[^']*'");
@@ -40,9 +44,15 @@ final class Redact {
     private final List<String> secrets = new ArrayList<String>();
     private final List<Pattern> words = new ArrayList<Pattern>();
 
+    Redact(List<String> secrets) {
+        this(secrets, new ArrayList<String>());
+    }
+
+    // names: words of the user's (a host name, a user name) hidden in any case, but only as a whole: a PC called
+    // `linux` must not blot the log out.
     // secrets: exact strings never to appear; one shorter than 4 characters is replaced only as a whole word (not
     // inside a longer run of letters, digits or `_`).
-    Redact(List<String> secrets) {
+    Redact(List<String> secrets, List<String> names) {
         for (String s : secrets) {
             if (s == null || s.isEmpty()) {
                 continue;
@@ -62,6 +72,20 @@ final class Redact {
                 return b.length() - a.length();
             }
         });
+        // Longest first here too: a full host name before its first label.
+        List<String> sorted = new ArrayList<String>(names);
+        java.util.Collections.sort(sorted, new java.util.Comparator<String>() {
+            @Override
+            public int compare(String a, String b) {
+                return b.length() - a.length();
+            }
+        });
+        for (String n : sorted) {
+            if (!n.isEmpty()) {
+                words.add(Pattern.compile("(?<![A-Za-z0-9_])" + Pattern.quote(n) + "(?![A-Za-z0-9_])",
+                        Pattern.CASE_INSENSITIVE));
+            }
+        }
     }
 
     // A whole text: each line through line(), control characters (except tab) dropped, the secrets replaced first.
@@ -115,6 +139,7 @@ final class Redact {
         s = sweep(s, V6, "v6");
         s = sweep(s, LOCAL, "<host>.local");
         s = sweep(s, HOST, "host=<host>");
+        s = sweep(s, SERIAL, "serial=<serial>");
         s = sweep(s, PIN, "PIN <pin>");
         return s;
     }

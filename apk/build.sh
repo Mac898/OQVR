@@ -7,11 +7,11 @@
 #   OUT        output directory (default apk/out): open-quest-vr.apk, .sha256, entries.json, handoff-manifest.json,
 #              BUILD-INFO.txt, signer-cert.sha256, oqvr-volume.bin (the volume tool as built in the container, which
 #              the APK must carry byte for byte); test-key/ when no KEYSTORE is given
-#   ROOTFS     the release root image (rootfs/build-image.py) to carry as assets/qkx/rootfs.sqfs, stored, 4 KiB aligned
+#   ROOTFS     the release root image (meta-oqvr oqvr-image) to carry as assets/qkx/rootfs.sqfs, stored, 4 KiB aligned
 #   VERSIONS   the pre-approved Android versions list (default: apk/versions.json)
 #   FIRMWARE   the firmware files Linux loads, for the app's scan and copy of the headset's own (`oqvr-firmware 1`,
 #              then `fw NAME SHA256` lines, NAME relative to the firmware directory, and `bt SHA256` lines, the
-#              Bluetooth patch and NVM digests the kernel's plan allows; firmware_list.py makes one).
+#              Bluetooth patch and NVM digests the kernel was tested with; firmware_list.py makes one).
 #              Default apk/firmware.txt, the list for the kernel the release ships; FIRMWARE= (empty) builds without
 #              one, and the scan then only lists what it finds
 #   KEYSTORE   a PKCS#12 signing key and KS_PASS a file holding its password. The release key is its owner's and
@@ -26,7 +26,7 @@
 #              ion_secmap.ko (its map is made from LOADER_KERNELS or the versions list's rows with loader "default").
 #              See loader_map.py. Without it the app cannot launch
 #   LOADER_BUILD_MAP  a kernel build's loader directory (its loaders.json, schema 1, and <group>/quest_kexec.ko,
-#              ion_secmap.ko, marker_read.ko): the loaders and helpers come from there, each group's review must have
+#              ion_secmap.ko, marker_read.ko, or each at the map's asset path): the loaders and helpers come from there, each group's review must have
 #              passed; ALLOW_UNREVIEWED=1 for a development build (the map then names the unreviewed groups)
 #   LOADER_KERNELS  with one loader: the `uname -r` patterns it is for (PATTERN[=PROC_VERSION_SHA256], spaces between)
 #   USER_SLOT  bytes kept after the initramfs for the user's settings (default 32768)
@@ -76,7 +76,7 @@ rm -f "$OUT/open-quest-vr.apk" "$OUT/open-quest-vr.apk.sha256" "$OUT/entries.jso
 BIN=$OUT/bin-staged
 rm -rf "$BIN"
 mkdir -p "$BIN"
-for s in launch.sh after.sh collect.sh userfiles.sh wifinets.sh; do
+for s in launch.sh after.sh collect.sh userfiles.sh wifinets.sh store.sh; do
 	case $s in
 	launch.sh | userfiles.sh)
 		[ "$(grep -c '^PKG=' "$HERE/$s")" = 1 ] && [ "$(grep -cxF "PKG=$RELEASE_PACKAGE" "$HERE/$s")" = 1 ] ||
@@ -135,7 +135,8 @@ python3 -I "$HERE/check_apk.py" "$OUT/open-quest-vr.apk" --package "$APK_PACKAGE
 	--version-name "${VERSION_NAME:-0.0.0-dev}" ${ROOTFS:+--expect assets/qkx/rootfs.sqfs="$ROOTFS"} \
 	--expect assets/oqvr/bin/launch.sh="$BIN/launch.sh" --expect assets/oqvr/bin/after.sh="$BIN/after.sh" \
 	--expect assets/oqvr/bin/collect.sh="$BIN/collect.sh" --expect assets/oqvr/bin/userfiles.sh="$BIN/userfiles.sh" \
-	--expect assets/oqvr/bin/wifinets.sh="$BIN/wifinets.sh" --expect assets/oqvr/bin/oqvr-volume.bin="$OUT/oqvr-volume.bin" \
+	--expect assets/oqvr/bin/wifinets.sh="$BIN/wifinets.sh" --expect assets/oqvr/bin/store.sh="$BIN/store.sh" \
+	--expect assets/oqvr/bin/oqvr-volume.bin="$OUT/oqvr-volume.bin" \
 	${FIRMWARE:+--expect assets/oqvr/firmware.txt="$FIRMWARE"} "$@" \
 	--entries "$OUT/entries.json" --manifest "$OUT/handoff-manifest.json"
 python3 -I "$HERE/handoff_fit.py" "$OUT/handoff-manifest.json"

@@ -5,17 +5,17 @@
 #
 #   su -c "sh <files>/bin/collect.sh scan"
 #
-# It only reads and prints; it writes nothing. For each firmware file of the fixed list below: its size and sha256
-# (the app compares them with the files the APK's image was built with and warns on a difference or a missing file;
-# never a stop). For each per-unit calibration file: present or missing and its size only (never its contents or a
-# hash of them). Never read: /persist/secnvm/, /persist/certificates/, any block device.
+# It only reads and prints; it writes nothing. For each firmware file listed below: its size and sha256
+# (the app compares them with the files the APK's image was tested with and warns on a difference or a missing file;
+# never a stop: Linux uses the version this headset has). For each per-unit calibration file: present or missing and
+# its size only (never its contents or a hash of them). Never read: /persist/secnvm/, /persist/certificates/, any block device.
 # The Bluetooth patch and NVM files (BT_FILES in BT_DIRS) have no fixed list: their names carry the chip's ROM
-# version and their contents follow the Android build, so every such file is listed with its size and sha256 (the
-# kernel downloads one only if its sha256 is on the kernel's own reviewed list).
+# version and their contents follow the Android build, so every such file is listed with its size and sha256.
 #
 # Output: `OQVR_COLLECT fw NAME SIZE SHA256 PATH`, `OQVR_COLLECT fw-missing NAME`, `OQVR_COLLECT bt NAME SIZE SHA256
 # PATH`, `OQVR_COLLECT bt-missing PATTERN` (no file of that kind, e.g. qca/htnv??.bin), `OQVR_COLLECT unit NAME SIZE`,
-# `OQVR_COLLECT unit-missing NAME`, `OQVR_COLLECT online COUNT`; last `OQVR_COLLECT_END RC`.
+# `OQVR_COLLECT unit-missing NAME`, `OQVR_COLLECT online COUNT`, `OQVR_COLLECT mcu NAME SIZE SHA256 PATH` (each copy of
+# the headset MCU's firmware found) or `OQVR_COLLECT mcu-missing NAME`; last `OQVR_COLLECT_END RC`.
 #
 # Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) every device path is under it.
 umask 077
@@ -44,15 +44,23 @@ $H/CM710X.bin $V/CM710X.bin
 $H/venus.mdt $M/venus.mdt
 $H/adsp.mdt $M/adsp.mdt
 "
-for i in 00 01 02 03 04 05 06 07 08 09 10 19; do FIRMWARE="$FIRMWARE
-$H/venus.b$i $M/venus.b$i"; done
-for i in 00 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18; do FIRMWARE="$FIRMWARE
-$H/adsp.b$i $M/adsp.b$i"; done
+# The segments of the split images (NAME.mdt is the header, NAME.bNN the parts): the ones this headset has. Which
+# numbers exist is the image's own matter, so another Android build may have more or fewer.
+for i in venus adsp; do
+	for p in "$R$M/$i.b"[0-9][0-9]; do
+		[ -f "$p" ] && FIRMWARE="$FIRMWARE$H/${p##*/} $M/${p##*/}
+"
+	done
+done
 
 # The Bluetooth firmware: where Android keeps it (first directory with a name wins) and the names the kernel asks for
 # (qca/htbtfw<rom>.tlv, qca/htnv<rom>.bin, <rom> two lower-case hex digits read from the chip).
 BT_DIRS="/vendor/bt_firmware/image /vendor/firmware_mnt/image /vendor/firmware"
 BT_FILES="htbtfw.tlv htnv.bin"
+
+# The headset MCU's firmware as Android keeps it (Android installs it on the MCU, where it stays under Linux; Linux
+# never writes it): every copy found, for the report only. Never copied for Linux.
+MCU_FW="/odm/firmware/syncboss.bin /vendor/firmware/syncboss.bin"
 
 # The per-unit calibration (presence and size only).
 P=/persist
@@ -104,6 +112,14 @@ for kind in $BT_FILES; do
 	done
 	[ -n "$seen" ] || echo "OQVR_COLLECT bt-missing qca/${kind%.*}??.${kind#*.}"
 done
+seen=
+for p in $MCU_FW; do
+	[ -f "$R$p" ] || continue
+	set -- $(stat -c %s "$R$p" 2>/dev/null) $(sha256sum "$R$p" 2>/dev/null)
+	echo "OQVR_COLLECT mcu ${p##*/} ${1:-?} ${2:-?} $p"
+	seen=1
+done
+[ -n "$seen" ] || echo "OQVR_COLLECT mcu-missing syncboss.bin"
 echo "$UNIT" | while read -r p; do
 	[ -n "$p" ] || continue
 	if [ -f "$R$p" ]; then

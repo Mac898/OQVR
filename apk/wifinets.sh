@@ -5,14 +5,18 @@
 #
 #   su -c "sh <files>/bin/wifinets.sh list"     the saved networks: names and kinds only, never a passphrase
 #   su -c "sh <files>/bin/wifinets.sh psk N"    the saved passphrase of network N only (the user picked it)
+#   su -c "sh <files>/bin/wifinets.sh country"  the country Android's Wi-Fi uses, or used last
 #
-# It only reads Android's own Wi-Fi store (the first of STORE that exists) and prints; it writes nothing and never
+# It only reads Android's own Wi-Fi store (the first of STORE that exists), or asks Android's Wi-Fi service for the
+# country, and prints; it writes nothing and never
 # changes Android's networks. `list` prints `OQVR_WIFI net N KIND SSID` per network (N from 1 in file order; KIND psk
 # (WPA/WPA2 personal with a readable passphrase), sae, open, other, or unreadable (personal, but the passphrase is not
 # stored as plain text); SSID as the file has it: XML-escaped, quoted text or hex) or `OQVR_WIFI none`. `psk N` prints
-# one line `OQVR_WIFI_PSK N VALUE` (VALUE as the file has it) for a psk network, else nothing. The app reads that line
+# the network's `net` line and `OQVR_WIFI_PSK N VALUE` (VALUE as the file has it) for a psk network, else nothing; the
+# app takes VALUE only when that name is the one the user picked (the list may have changed since). The app reads that line
 # into memory only, derives the key Linux needs and keeps only that (WifiCredential); it is never shown, logged or put
-# in a report. Last line: `OQVR_WIFI_END RC`.
+# in a report. `country` prints `OQVR_WIFI country CC` (two capital letters), or nothing when Android has none or
+# does not answer (10 s for each of two questions). Android's Wi-Fi is never turned on for it. Last line: `OQVR_WIFI_END RC`.
 #
 # Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) every device path is under it.
 umask 077
@@ -28,10 +32,22 @@ STORE="/data/misc/apexdata/com.android.wifi/WifiConfigStore.xml /data/misc/wifi/
 VERB=${1:-}
 WANT=0
 case $VERB in
-list) ;;
+list | country) ;;
 psk) case ${2:-} in '' | *[!0-9]*) echo "usage: wifinets.sh psk N" >&2; exit 2 ;; esac; WANT=$2 ;;
-*) echo "usage: wifinets.sh list | psk N" >&2; exit 2 ;;
+*) echo "usage: wifinets.sh list | psk N | country" >&2; exit 2 ;;
 esac
+
+if [ "$VERB" = country ]; then
+	# Android answers `Wifi Country Code = CC`, or null while its Wi-Fi is off: then the country it remembers. Of the
+	# service's state only that one line's two letters are taken.
+	c=$(timeout 10 cmd wifi get-country-code 2>/dev/null |
+		sed -n 's/^Wifi Country Code = \([A-Z][A-Z]\)[[:space:]]*$/\1/p' | head -n 1)
+	[ -n "$c" ] || c=$(timeout 10 dumpsys wifi 2>/dev/null |
+		sed -n 's/^[[:space:]]*wifi_last_country_code=\([A-Z][A-Z]\)[[:space:]]*$/\1/p' | head -n 1)
+	[ -z "$c" ] || echo "OQVR_WIFI country $c"
+	echo "OQVR_WIFI_END 0"
+	exit 0
+fi
 
 F=
 for s in $STORE; do
@@ -57,7 +73,7 @@ function plain(v) { return (v ~ /^&quot;.*&quot;$/) || (length(v) == 64 && v !~ 
 	else if (ck ~ /SAE$/) kind = "sae"
 	else if (ck ~ /NONE$/) kind = "open"
 	if (verb == "list") print "OQVR_WIFI net " n " " kind " " ssid
-	else if (n == want + 0 && kind == "psk") print "OQVR_WIFI_PSK " n " " psk
+	else if (n == want + 0 && kind == "psk") print "OQVR_WIFI net " n " " kind " " ssid "\nOQVR_WIFI_PSK " n " " psk
 	next
 }
 net && /<string name="SSID">/ { ssid = val($0, "SSID") }

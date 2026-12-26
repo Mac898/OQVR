@@ -2,10 +2,13 @@
 //
 // The firmware and calibration scan: collect.sh's lines (read through Android's mounts by root) against the list of
 // firmware files this APK's image was built with (assets/oqvr/firmware.txt: `oqvr-firmware 1`, then `fw NAME SHA256`
-// lines; a build may carry none). A missing or different file is a warning naming what it affects, never a stop.
-// The Bluetooth patch and NVM files are checked against the list's `bt SHA256` lines instead (the digests Linux's
-// Bluetooth driver is allowed to download, whatever the file's name): a file of a kind none of whose files is listed
-// is named with its digest, since Linux will not use it. Calibration files are reported as present or missing only.
+// lines; a build may carry none). Linux uses the firmware in the version this headset has, so another version is one
+// note per part of the headset, and a missing or unreadable file a warning naming what it affects; never a stop.
+// The Bluetooth patch and NVM files are compared by the list's `bt SHA256` lines (the digests of the tested files,
+// whatever the name): a kind none of whose files is listed is in another version. Calibration files are reported as
+// present or missing only.
+// The headset MCU's firmware (Android installs it on the MCU; it stays there under Linux) is listed with its size and
+// sha256 for the report, never compared or warned about.
 // Plain Java: tested on the JDK.
 package org.openquestvr.userspace;
 
@@ -16,11 +19,20 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 final class Collect {
     static final String KNOWN = "oqvr/firmware.txt";
 
+    // DIR/IMAGE.mdt and .bNN: a split image (group 1) and its segments.
+    static final Pattern SPLIT = Pattern.compile("(.*/(?:venus|adsp))\\.(?:mdt|b[0-9][0-9])");
+
     final List<String> lines = new ArrayList<String>();
+    // The headset MCU's firmware as Android keeps it (for the report's versions too).
+    final List<String> mcu = new ArrayList<String>();
     final List<String> warnings = new ArrayList<String>();
     boolean done;
 
@@ -99,9 +111,14 @@ final class Collect {
         int fw = 0;
         int same = 0;
         int units = 0;
+        // What another version of the firmware is for, with the images it is in.
+        Map<String, Set<String>> own = new TreeMap<String, Set<String>>();
+        // Every firmware file the scan named, with its sha256 ("" for a missing one).
+        Map<String, String> seen = new HashMap<String, String>();
         // Bluetooth, per kind (the name without its ROM digits): whether one of its files is listed, and the others.
         Map<String, Boolean> btOk = new LinkedHashMap<String, Boolean>();
         List<String> btOther = new ArrayList<String>();
+        List<String> btMissing = new ArrayList<String>();
         for (String l : output.split("\n")) {
             String[] w = l.trim().split(" +");
             if (w.length >= 2 && w[0].equals("OQVR_COLLECT_END")) {
@@ -117,37 +134,43 @@ final class Collect {
                 fw++;
                 String want = known == null ? null : known.get(name);
                 String state;
-                if (known == null) {
+                seen.put(name, w[4]);
+                if (!readable(w)) {
+                    state = "UNREADABLE";
+                    c.warnings.add(name + " on this headset is empty or cannot be read: " + feature(name)
+                            + " may not start");
+                } else if (known == null || known.isEmpty()) {
                     state = "found";
-                } else if (want == null) {
-                    state = "found (not in this build's list)";
-                } else if (want.equals(w[4])) {
+                } else if (w[4].equals(want)) {
                     state = "same as this build's";
                     same++;
                 } else {
-                    state = "DIFFERS from this build's";
-                    c.warnings.add(name + " on this headset differs from the one this build was tested with: "
-                            + feature(name) + " may not start");
+                    state = "another version than this build's, used as it is";
+                    other(own, name);
                 }
                 c.lines.add("firmware " + name + " " + w[3] + " B sha256 " + w[4] + " (" + w[5] + "): " + state);
             } else if (kind.equals("fw-missing")) {
                 fw++;
+                seen.put(name, "");
                 c.lines.add("firmware " + name + ": not found");
                 c.warnings.add(name + " not found on this headset: " + feature(name) + " may not start");
             } else if (kind.equals("bt") && w.length >= 6) {
                 String k = btKind(name);
                 boolean ok = btKnown != null && btKnown.contains(w[4]);
                 btOk.put(k, ok || Boolean.TRUE.equals(btOk.get(k)));
-                if (!ok) {
+                if (!readable(w)) {
+                    c.warnings.add(name + " on this headset is empty or cannot be read: Bluetooth may not start");
+                } else if (!ok) {
                     btOther.add(name + " sha256 " + w[4]);
                 }
                 c.lines.add("firmware " + name + " " + w[3] + " B sha256 " + w[4] + " (" + w[5] + "): "
-                        + (btKnown == null ? "found" : ok ? "on this build's Bluetooth list" : "not on this build's "
-                        + "Bluetooth list"));
+                        + (btKnown == null ? "found" : ok ? "same as this build's"
+                        : "not this build's version"));
             } else if (kind.equals("bt-missing")) {
                 btOk.put(btKind(name), false);
-                btOther.add(name + " not found");
+                btMissing.add(name + " not found");
                 c.lines.add("firmware " + name + ": not found");
+                c.warnings.add(name + " not found on this headset: Bluetooth may not start");
             } else if (kind.equals("unit")) {
                 units++;
                 c.lines.add("calibration " + name + ": present" + (w.length >= 4 ? ", " + w[3] + " B" : ""));
@@ -156,27 +179,86 @@ final class Collect {
                 c.warnings.add("calibration " + name + " not found: " + feature(name) + " uses a default");
             } else if (kind.equals("online")) {
                 c.lines.add("calibration online/: " + name + " files");
+            } else if (kind.equals("mcu") && w.length >= 6) {
+                c.mcu.add("mcu_firmware " + name + " " + w[3] + " B sha256 " + w[4] + " (" + w[5] + ")");
+            } else if (kind.equals("mcu-missing")) {
+                c.mcu.add("mcu_firmware " + name + ": not found");
             }
         }
-        if (!btOk.isEmpty()) {
-            boolean all = btKnown != null && !btOk.containsValue(false);
-            StringBuilder u = new StringBuilder();
-            for (String o : btOther) {
-                if (!Boolean.TRUE.equals(btOk.get(btKind(o.split(" ")[0])))) {
-                    u.append(u.length() == 0 ? "" : "; ").append(o);
+        // A split image in the listed version has the listed segments (another version may have others).
+        if (known != null) {
+            for (String name : new TreeSet<String>(known.keySet())) {
+                Matcher m = SPLIT.matcher(name);
+                String mdt = m.matches() ? m.group(1) + ".mdt" : null;
+                if (mdt != null && !seen.containsKey(name) && known.containsKey(mdt)
+                        && known.get(mdt).equals(seen.get(mdt))) {
+                    c.lines.add("firmware " + name + ": not found");
+                    c.warnings.add(name + " not found on this headset: " + feature(name) + " may not start");
                 }
             }
-            c.lines.add(0, "Bluetooth firmware: " + (all ? "known" : "unknown (" + u + ")"));
-            if (!all) {
-                c.warnings.add("Bluetooth firmware unknown to this build (" + u + "): Bluetooth stays off under Linux");
+        }
+        if (!btOk.isEmpty() && (btKnown == null || btKnown.isEmpty())) {
+            c.lines.add(0, "Bluetooth firmware: not compared (this build has no list)");
+        } else if (!btOk.isEmpty()) {
+            StringBuilder u = new StringBuilder();
+            for (String o : btOther) {
+                String n = o.split(" ")[0];
+                if (!Boolean.TRUE.equals(btOk.get(btKind(n)))) {
+                    u.append(u.length() == 0 ? "" : "; ").append(o);
+                    other(own, n);
+                }
             }
+            c.lines.add(0, "Bluetooth firmware: " + (u.length() > 0 ? "another version (" + u + ")"
+                    : btOk.containsValue(false) ? "not complete " + btMissing : "known"));
+        }
+        for (Map.Entry<String, Set<String>> e : own.entrySet()) {
+            StringBuilder n = new StringBuilder();
+            for (String i : e.getValue()) {
+                n.append(n.length() == 0 ? "" : ", ").append(i);
+            }
+            c.warnings.add("the firmware for " + e.getKey() + " (" + n + ") on this headset is another version than the "
+                    + "one this build was tested with. Linux uses this headset's own; if that part does not work, send "
+                    + "a report");
         }
         if (!c.done) {
             c.warnings.add("the scan did not finish");
         }
+        c.lines.addAll(c.mcu);
         c.lines.add(0, "scan: " + fw + " firmware files, " + (known == null ? "no list of known files in this build"
                 : same + " the same as this build's") + "; " + units + " calibration files present");
         return c;
+    }
+
+    // A scan line's size and sha256 are those of a file that could be read and is not empty.
+    private static boolean readable(String[] w) {
+        return w[3].matches("[0-9]*[1-9][0-9]*") && w[4].matches("[0-9a-f]{64}");
+    }
+
+    // File name's image (venus for its segments) under what it is for, in own.
+    private static void other(Map<String, Set<String>> own, String name) {
+        Matcher m = SPLIT.matcher(name);
+        String image = m.matches() ? m.group(1) : name;
+        Set<String> s = own.get(feature(name));
+        if (s == null) {
+            s = new TreeSet<String>();
+            own.put(feature(name), s);
+        }
+        s.add(image.substring(image.lastIndexOf('/') + 1));
+    }
+
+    // The warnings for the firmware a launch carries, from userfiles.sh's list of it (`firmware/NAME SIZE SHA256`
+    // lines). What is missing is not in that list: userfiles.sh names it itself.
+    static List<String> carried(String inputs, Map<String, String> known, Set<String> btKnown) {
+        StringBuilder b = new StringBuilder();
+        for (String l : inputs.split("\n")) {
+            String[] w = l.split(" ");
+            if (w.length == 3 && w[0].startsWith("firmware/")) {
+                String n = w[0].substring("firmware/".length());
+                b.append("OQVR_COLLECT ").append(n.startsWith("qca/") ? "bt " : "fw ").append(n).append(' ')
+                        .append(w[1]).append(' ').append(w[2]).append(" -\n");
+            }
+        }
+        return of(b.append("OQVR_COLLECT_END 0\n").toString(), known, btKnown).warnings;
     }
 
     // qca/htnv20.bin -> qca/htnv.bin; qca/htnv??.bin (a missing kind) the same.
