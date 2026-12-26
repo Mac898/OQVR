@@ -26,11 +26,14 @@ beforehand whether the driver will load the files and whether they look like thi
      reach about 100 deg; the driver takes a corner past the turning point as the turning point); each IMU sensor's rectification
      within 5 deg and 5 % of the fixed axis swap (the runtime's own limit for the 3DoF head path).
   3. the conversion: the driver's KB4 fit (the same pixel grid, every --step px, default 4 as the driver; the same
-     normal equations), which must follow the Fisheye62 radial within 0.25 px up to 75 deg off-axis and within
-     0.2 px on average over the image, and stay increasing over the image.
+     normal equations), which must follow the Fisheye62 radial within KB4_MAX75_PX up to 75 deg off-axis and within
+     KB4_MEAN_PX on average over the image, and stay increasing over the image. The two limits are the error the
+     SLAM lens model already carries: KB4 leaves out Fisheye62's tangential terms, worth up to 2 px to 75 deg and
+     0.8 px on average on factory files; a radial fit within the same bounds adds no more than that.
 
-Output: one line `OQVR_TCAL ok ...` (exit 0) or `OQVR_TCAL refused REASON` (exit 1); usage errors exit 2. The line
-names no calibration value (per-unit data stays out of the logs). --derived FILE writes the converted numbers (per
+Output: one line `OQVR_TCAL ok ...` (exit 0) or `OQVR_TCAL refused REASON` (exit 1); usage errors exit 2. The ok line
+names no calibration value (per-unit data stays out of the logs); a refusal names the subject (camera, sensor,
+matrix), the measure that failed, rounded, and its limit, so a report can tell a near miss from a wrong file. --derived FILE writes the converted numbers (per
 camera f, cx, cy, KB4, T_imu_cam; the IMU's sensors) as JSON for an offline comparison; never on the headset.
 Reads only; writes nothing but --derived. Python standard library only (the root image has no numpy).
 """
@@ -44,6 +47,8 @@ FILES = ("camera_calibration.json", "imu_calibration.json")
 LIMIT_SAMPLES = 4000
 LIMIT_DEG = 120.0
 BISECT_ITERS = 60
+KB4_MAX75_PX = 2.0      # the KB4 fit's largest error to 75 deg off-axis (px)
+KB4_MEAN_PX = 0.8       # the KB4 fit's mean error over the image (px)
 NOMINAL = (0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0)  # raw (X up, Y right, Z forward) -> x right, y up, z back
 
 
@@ -78,7 +83,7 @@ def load_json(path):
     if not os.path.isfile(path):
         refuse(f"{os.path.basename(path)} is not a regular file")
     if st.st_size <= 0 or st.st_size > MAX_BYTES:
-        refuse(f"{os.path.basename(path)}: size {st.st_size} out of range")
+        refuse(f"{os.path.basename(path)}: size {st.st_size} bytes, not 1..{MAX_BYTES}")
     with open(path, "rb") as f:
         raw = f.read(MAX_BYTES + 1)
     try:
@@ -232,19 +237,20 @@ def fit_kb4(cam, step):
 
 def check_rigid(m, what):
     if m[12] != 0.0 or m[13] != 0.0 or m[14] != 0.0 or m[15] != 1.0:
-        refuse(f"{what}: last row is not 0 0 0 1")
+        refuse(f"{what}: last row is {m[12]:g} {m[13]:g} {m[14]:g} {m[15]:g}, not 0 0 0 1")
     for r in range(3):
         for c in range(3):
             s = sum(m[r * 4 + j] * m[c * 4 + j] for j in range(3))
-            if abs(s - (1.0 if r == c else 0.0)) > 1e-6:
-                refuse(f"{what}: rotation is not orthonormal")
+            e = abs(s - (1.0 if r == c else 0.0))
+            if e > 1e-6:
+                refuse(f"{what}: rotation is not orthonormal (row {r} . row {c} off by {e:.1e}, limit 1e-6)")
     det = (m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8])
            + m[2] * (m[4] * m[9] - m[5] * m[8]))
     if abs(det - 1.0) > 1e-6:
-        refuse(f"{what}: rotation determinant is not 1")
+        refuse(f"{what}: rotation determinant is {det:.6g}, not 1 within 1e-6")
     for r in range(3):
         if abs(m[r * 4 + 3]) > 0.5:
-            refuse(f"{what}: translation beyond 0.5 m")
+            refuse(f"{what}: translation {'xyz'[r]} {m[r * 4 + 3]:.3f} m, beyond 0.5 m")
 
 
 def inv_rigid(m):
@@ -306,8 +312,10 @@ def parse_cameras(arr):
         if (w, h) != (640, 480):
             refuse(f"camera {n}: image {w}x{h} is not 640x480")
         f, cx, cy = proj
-        if not (100.0 < f < 500.0) or abs(cx - 320.0) > 40.0 or abs(cy - 240.0) > 40.0:
-            refuse(f"camera {n}: f/cx/cy out of range")
+        if not 100.0 < f < 500.0:
+            refuse(f"camera {n}: f {f:.1f} px out of range (100..500)")
+        if abs(cx - 320.0) > 40.0 or abs(cy - 240.0) > 40.0:
+            refuse(f"camera {n}: principal point {cx:.1f}, {cy:.1f} px is more than 40 px from the centre 320, 240")
         check_rigid(dfc, f"camera {n} DeviceFromCamera")
         cams[n] = {"id": n, "w": w, "h": h, "f": f, "cx": cx, "cy": cy, "f62": f62, "dfc": dfc}
     for n in range(4):
@@ -328,7 +336,8 @@ def parse_sensor(s, name):
     elif is_model(o, "TemperaturePiecewiseLinear"):
         tab = o.get("TemperatureOffsetPairs")
         if not isinstance(tab, list) or not 1 <= len(tab) <= 64:
-            refuse(f"{name}: TemperatureOffsetPairs malformed")
+            n = len(tab) if isinstance(tab, list) else "no"
+            refuse(f"{name}: TemperatureOffsetPairs malformed ({n} rows, want 1..64)")
         rows = [numbers(r, 4) for r in tab]
         if any(r is None for r in rows):
             refuse(f"{name}: TemperatureOffsetPairs row malformed")
@@ -370,24 +379,27 @@ def check(d, step):
     for name in ("gyro", "accel"):
         ang, dev = rect_deviation(imu[name]["rect"])
         if ang > 5.0 or dev > 0.05:
-            refuse(f"{name} rectification is not the axis swap within 5 deg and 5 %")
+            refuse(f"{name} rectification is not the axis swap within 5 deg and 5 % "
+                   f"({ang:.1f} deg, scale {dev * 100:.1f} % off)")
     for n, c in cams.items():
         m = c["dfc"]
         axis = (m[2], m[6], m[10])
         if axis[2] >= 0.0:
-            refuse(f"camera {n} does not look forward")
+            refuse(f"camera {n} does not look forward (optical axis z {axis[2]:+.2f}, must be < 0)")
         if m[11] >= 0.0:
-            refuse(f"camera {n} is not in front of the device origin")
+            refuse(f"camera {n} is not in front of the device origin (z {m[11]:+.3f} m, must be < 0)")
         c["axis"] = axis
         c["pos"] = (m[3], m[7], m[11])
     up = sorted(n for n, c in cams.items() if c["pos"][1] > 0)
     left = sorted(n for n, c in cams.items() if c["pos"][0] < 0)
     if up != [0, 3] or left != [0, 1]:
-        refuse("the camera layout is not upper left 0, lower left 1, lower right 2, upper right 3")
+        refuse("the camera layout is not upper left 0, lower left 1, lower right 2, upper right 3 "
+               f"(upper {','.join(map(str, up)) or 'none'}, left {','.join(map(str, left)) or 'none'})")
     for a, b in ((0, 3), (1, 2)):
         pa, pb = cams[a]["pos"], cams[b]["pos"]
-        if abs(pa[0] + pb[0]) > 0.005 or abs(pa[1] - pb[1]) > 0.005 or abs(pa[2] - pb[2]) > 0.005:
-            refuse(f"cameras {a} and {b} do not mirror each other within 5 mm")
+        miss = max(abs(pa[0] + pb[0]), abs(pa[1] - pb[1]), abs(pa[2] - pb[2]))
+        if miss > 0.005:
+            refuse(f"cameras {a} and {b} do not mirror each other within 5 mm ({miss * 1000:.1f} mm)")
 
     # 3. the conversion (the driver's KB4 fit), with the field-of-view and monotonic checks
     out = {"cameras": {}, "imu": {}}
@@ -398,7 +410,8 @@ def check(d, step):
         kb4, emean, e75, eall, tmax, limit = fit_kb4(c, step)
         k = c["f62"]
         if limit < math.radians(90.0):
-            refuse(f"camera {n}: the Fisheye62 radial stops increasing before 90 deg off-axis")
+            refuse(f"camera {n}: the Fisheye62 radial stops increasing at {math.degrees(limit):.1f} deg, "
+                   "before 90 deg off-axis")
         lim = limit
 
         def ang(px):
@@ -406,15 +419,18 @@ def check(d, step):
         fov_h = math.degrees(ang(c["cx"]) + ang(c["w"] - c["cx"]))
         fov_v = math.degrees(ang(c["cy"]) + ang(c["h"] - c["cy"]))
         if not (120.0 < fov_h < 180.0 and 90.0 < fov_v < 150.0 and math.degrees(tmax) > 80.0):
-            refuse(f"camera {n}: not this headset's wide-angle fisheye")
-        if not (e75 < 0.25 and emean < 0.2):
-            refuse(f"camera {n}: KB4 does not follow the Fisheye62 radial (the SLAM lens model)")
+            refuse(f"camera {n}: not this headset's wide-angle fisheye (field {fov_h:.0f} x {fov_v:.0f} deg, "
+                   f"corners {math.degrees(tmax):.0f} deg; want 120..180 x 90..150, corners > 80)")
+        if not (e75 < KB4_MAX75_PX and emean < KB4_MEAN_PX):
+            refuse(f"camera {n}: KB4 misses the Fisheye62 radial by {e75:.2f} px to 75 deg (limit {KB4_MAX75_PX:.2f}), {emean:.2f} px mean (limit {KB4_MEAN_PX:.2f}), "
+                   f"{eall:.1f} px max")
         prev = 0.0
         for i in range(1, 401):
             t = tmax * i / 400.0
             v = kb4_radial(kb4, t)
             if v <= prev:
-                refuse(f"camera {n}: KB4 radial not increasing over the image")
+                refuse(f"camera {n}: KB4 radial not increasing over the image (turns at {math.degrees(t):.1f} deg "
+                       f"of {math.degrees(tmax):.1f})")
             prev = v
         worst75, worstmean = max(worst75, e75), max(worstmean, emean)
         out["cameras"][str(n)] = {"f": c["f"], "cx": c["cx"], "cy": c["cy"], "kb4": kb4,
