@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Check that programs kept outside the root image find their interpreter and every library they link in it.
+
+    oqvr-needed-check --root ROOT [--place DIR=PATH]... [--lib-dir PATH]... [--image-elf PATH]...
+                      [--dlopen NAME]... [--known-missing NAME]... [--work DIR] [--json FILE] [DIR]...
+
+ROOT is the root image: a directory, or a squashfs file (its library directories are extracted with unsquashfs
+into a temporary directory). Every aarch64 ELF file under each DIR (a tree that is not part of the image, for example
+one a user adds at run time) and each --image-elf path in the image (a file, or a directory searched recursively) must
+resolve its DT_NEEDED entries the way the dynamic loader does: the object's DT_RPATH (when it has no DT_RUNPATH), the
+--lib-dir directories (as LD_LIBRARY_PATH would), its DT_RUNPATH, then the image's /etc/ld.so.conf directories and
+/lib and /usr/lib. $ORIGIN is the object's own directory. --place DIR=PATH says where the tree DIR is mounted on the
+headset (default /run/oqvr-tree/N), so absolute run paths into it resolve inside DIR; other absolute paths resolve in
+ROOT. A --lib-dir is a directory inside one of the trees (as a path on this machine) or a path in the image.
+Libraries found in the image are followed too, so the whole closure is checked. --dlopen NAME checks a library a program opens at run time by name.
+Each program's interpreter must be in the image too: an ELF file's PT_INTERP, and the `#!` line of every script in the
+trees (with `/usr/bin/env NAME`, NAME in /usr/sbin, /usr/bin, /sbin or /bin).
+--known-missing NAME reports NAME as known when it does not resolve instead of failing. --work DIR holds the
+extracted squashfs while the check runs (default: the system's temporary directory).
+
+Prints each object's interpreter and NEEDED entries and where they resolve; exit status 0 when all resolve, 1 when any does not,
+2 on a usage error.
+"""
+import argparse
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+EM_AARCH64 = 183
+PT_LOAD, PT_DYNAMIC, PT_INTERP = 1, 2, 3
+ENV_PATH = ("/usr/sbin", "/usr/bin", "/sbin", "/bin")
+DT_NULL, DT_NEEDED, DT_STRTAB, DT_SONAME, DT_RPATH, DT_RUNPATH = 0, 1, 5, 14, 15, 29
+
+
+def is_elf(path):
+    with open(path, "rb") as f:
+        return f.read(4) == b"\x7fELF"
+
+
+def elf_dynamic(path):
+    """(machine, needed, rpath, runpath, soname) of an ELF64 little-endian file; None if it is not one."""
+    if not is_elf(path):
+        return None
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return None
+    machine = struct.unpack_from("<H", data, 18)[0]
+    phoff, = struct.unpack_from("<Q", data, 32)
+    phentsize, phnum = struct.unpack_from("<HH", data, 54)
+    loads, dyn = [], None
+    for i in range(phnum):
+        o = phoff + i * phentsize
+        if o + 56 > len(data):
+            raise ValueError("%s: program header outside the file" % path)
+        ptype, _flags, off, vaddr, _paddr, filesz = struct.unpack_from("<IIQQQQ", data, o)
+        if ptype == PT_LOAD:
+            loads.append((vaddr, off, filesz))
+        elif ptype == PT_DYNAMIC:
+            dyn = (off, filesz)
+    if dyn is None:
+        return machine, [], None, None, None
+    ents = []
+    for o in range(dyn[0], min(dyn[0] + dyn[1], len(data) - 15), 16):
+        tag, val = struct.unpack_from("<qQ", data, o)
+        if tag == DT_NULL:
+            break
+        ents.append((tag, val))
+    strtab = next((v for t, v in ents if t == DT_STRTAB), None)
+    if strtab is None:
+        raise ValueError("%s: dynamic section without a string table" % path)
+    base = next((off + strtab - va for va, off, sz in loads if va <= strtab < va + sz), None)
+    if base is None:
+        raise ValueError("%s: string table outside every load segment" % path)
+
+    def s(v):
+        end = data.index(b"\0", base + v)
+        return data[base + v:end].decode("utf-8", "replace")
+    needed = [s(v) for t, v in ents if t == DT_NEEDED]
+    one = lambda tag: next((s(v) for t, v in ents if t == tag), None)
+    return machine, needed, one(DT_RPATH), one(DT_RUNPATH), one(DT_SONAME)
+
+
+def elf_interp(path):
+    """The PT_INTERP path of an ELF64 little-endian file, or None."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return None
+    phoff, = struct.unpack_from("<Q", data, 32)
+    phentsize, phnum = struct.unpack_from("<HH", data, 54)
+    for i in range(phnum):
+        o = phoff + i * phentsize
+        if o + 56 > len(data):
+            raise ValueError("%s: program header outside the file" % path)
+        ptype, _flags, off, _vaddr, _paddr, filesz = struct.unpack_from("<IIQQQQ", data, o)
+        if ptype == PT_INTERP:
+            return data[off:off + filesz].split(b"\0", 1)[0].decode("utf-8", "replace")
+    return None
+
+
+def script_interp(path):
+    """(interpreter, NAME or None) of a file starting with #!: NAME is the program `env` is asked to find."""
+    with open(path, "rb") as f:
+        line = f.readline(512)
+    if not line.startswith(b"#!"):
+        return None
+    words = line[2:].decode("utf-8", "replace").split()
+    if not words:
+        return ("", None)
+    name = None
+    if os.path.basename(words[0]) == "env":
+        name = next((w for w in words[1:] if not w.startswith("-") and "=" not in w), None)
+    return (words[0], name)
+
+
+class Image:
+    """The headset's file system: ROOT plus the placed trees, with symlinks resolved inside it."""
+
+    def __init__(self, root, places):
+        self.root = os.path.realpath(root)
+        self.places = sorted(((m.rstrip("/") or "/", os.path.realpath(d)) for m, d in places),
+                             key=lambda p: -len(p[0]))
+
+    def host(self, dev):
+        """Host path of the headset path dev (absolute), following symlinks the way the headset would."""
+        parts = [p for p in dev.split("/") if p]
+        cur = "/"
+        for _ in range(256):
+            if not parts:
+                return self._map(cur)
+            name = parts.pop(0)
+            if name == ".":
+                continue
+            if name == "..":
+                cur = os.path.dirname(cur) or "/"
+                continue
+            nxt = os.path.join(cur, name)
+            h = self._map(nxt)
+            if os.path.islink(h):
+                t = os.readlink(h)
+                parts = [p for p in t.split("/") if p] + parts
+                cur = "/" if t.startswith("/") else cur
+                continue
+            cur = nxt
+        return None
+
+    def _map(self, dev):
+        for m, d in self.places:
+            if dev == m or dev.startswith(m + "/"):
+                return d + dev[len(m):]
+        return self.root + dev
+
+    def dev(self, host):
+        """Headset path of a host path inside ROOT or a placed tree."""
+        host = os.path.realpath(host)
+        for m, d in self.places:
+            if host == d or host.startswith(d + "/"):
+                return m + host[len(d):]
+        if host == self.root or host.startswith(self.root + "/"):
+            return host[len(self.root):] or "/"
+        raise ValueError("%s is neither in the image nor in a placed tree" % host)
+
+
+def ld_conf_dirs(img, path="/etc/ld.so.conf", depth=0):
+    h = img.host(path)
+    out = []
+    if depth > 8 or not h or not os.path.isfile(h):
+        return out
+    for line in open(h, encoding="utf-8", errors="replace"):
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("include "):
+            import glob
+            pat = line.split(None, 1)[1]
+            if not pat.startswith("/"):
+                pat = os.path.join(os.path.dirname(path), pat)
+            for g in sorted(glob.glob(img.host(os.path.dirname(pat)) + "/" + os.path.basename(pat))):
+                out += ld_conf_dirs(img, img.dev(g), depth + 1)
+        else:
+            out.append(line)
+    return out
+
+
+def check(img, objects, lib_dirs, dlopen):
+    sys_dirs = ld_conf_dirs(img) + ["/lib", "/usr/lib"]
+    report, missing, seen = {}, [], set()
+    todo = list(objects)
+
+    def find(name, dirs):
+        for d in dirs:
+            h = img.host(os.path.join(d, name))
+            if h and os.path.isfile(h):
+                return os.path.join(d, name)
+        return None
+
+    opened = {}
+    for n in dlopen:
+        opened[n] = find(n, lib_dirs + sys_dirs)
+        if opened[n] is None:
+            missing.append(("(dlopen)", n))
+        else:
+            todo.append(opened[n])
+
+    def expand(paths, origin):
+        out = []
+        for p in (paths or "").split(":"):
+            if p:
+                out.append(p.replace("${ORIGIN}", origin).replace("$ORIGIN", origin))
+        return out
+
+    while todo:
+        dev = todo.pop(0)
+        if dev in seen:
+            continue
+        seen.add(dev)
+        h = img.host(dev)
+        info = elf_dynamic(h)
+        if info is None:
+            continue
+        machine, needed, rpath, runpath, soname = info
+        ent = {"host": h, "needed": {}, "soname": soname}
+        if machine != EM_AARCH64:
+            ent["error"] = "machine %d, not aarch64" % machine
+            missing.append((dev, "(machine %d)" % machine))
+        origin = os.path.dirname(dev)
+        dirs = ([] if runpath else expand(rpath, origin)) + lib_dirs + expand(runpath, origin) + sys_dirs
+        for n in needed:
+            where = find(n, [os.path.dirname(n)] if "/" in n else dirs)
+            ent["needed"][n] = where
+            if where is None:
+                missing.append((dev, n))
+            else:
+                todo.append(where)
+        report[dev] = ent
+    if opened:
+        report["(dlopen)"] = {"needed": opened}
+    return report, missing
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
+    ap.add_argument("--root", required=True, help="the root image: a directory or a squashfs file")
+    ap.add_argument("--place", action="append", default=[], metavar="DIR=PATH")
+    ap.add_argument("--lib-dir", action="append", default=[], metavar="PATH")
+    ap.add_argument("--image-elf", action="append", default=[], metavar="PATH")
+    ap.add_argument("--dlopen", action="append", default=[], metavar="NAME")
+    ap.add_argument("--known-missing", action="append", default=[], metavar="NAME")
+    ap.add_argument("--work", metavar="DIR")
+    ap.add_argument("--json", metavar="FILE")
+    ap.add_argument("trees", nargs="*", metavar="DIR")
+    a = ap.parse_args()
+
+    places = []
+    for p in a.place:
+        if "=" not in p or not p.split("=", 1)[1].startswith("/"):
+            ap.error("--place takes DIR=/PATH: %s" % p)
+        d, m = p.split("=", 1)
+        places.append((os.path.realpath(d), m))
+    for i, t in enumerate(a.trees):
+        if not os.path.isdir(t):
+            ap.error("%s is not a directory" % t)
+        if os.path.realpath(t) not in [d for d, _ in places]:
+            places.append((os.path.realpath(t), "/run/oqvr-tree/%d" % i))
+
+    def in_tree(p):
+        r = os.path.realpath(p)
+        return os.path.isdir(p) and any(r == d or r.startswith(d + "/") for d, _ in places)
+
+    scripts = []
+    for d, _m in places:
+        for dp, dns, fns in os.walk(d):
+            dns.sort()
+            for fn in sorted(fns):
+                f = os.path.join(dp, fn)
+                if os.path.isfile(f) and not os.path.islink(f):
+                    si = script_interp(f)
+                    if si:
+                        scripts.append((f, si))
+
+    tmp = None
+    root = a.root
+    try:
+        if os.path.isfile(root):
+            if not shutil.which("unsquashfs"):
+                ap.error("unsquashfs is needed to read %s" % root)
+            if a.work and not os.path.isdir(a.work):
+                ap.error("--work %s: no such directory" % a.work)
+            tmp = tempfile.mkdtemp(prefix="oqvr-needed-", dir=a.work)
+            root = os.path.join(tmp, "root")
+            # The library directories, /etc (ld.so.conf) and the paths asked for; the rest of the image is not read.
+            want = ["lib", "usr/lib", "etc"] + [p.strip("/") for p in a.image_elf + a.lib_dir if not in_tree(p)]
+            if scripts:
+                want += [p.strip("/") for p in ENV_PATH] + sorted({i.strip("/") for _f, (i, _n) in scripts if i})
+            r = subprocess.run(["unsquashfs", "-no-xattrs", "-q", "-n", "-d", root, a.root] + want,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            if not os.path.isdir(root):
+                sys.exit("unsquashfs %s failed: %s" % (a.root, r.stderr.strip()[-400:]))
+        elif not os.path.isdir(root):
+            ap.error("--root %s: no such directory or file" % root)
+        img = Image(root, [(m, d) for d, m in places])
+
+        objects = []
+        for d, m in places:
+            for dp, dns, fns in os.walk(d):
+                dns.sort()
+                for fn in sorted(fns):
+                    f = os.path.join(dp, fn)
+                    if os.path.isfile(f) and not os.path.islink(f) and is_elf(f):
+                        objects.append(img.dev(f))
+        for p in a.image_elf:
+            h = img.host(p)
+            if not h or not os.path.exists(h):
+                sys.exit("--image-elf %s: not in the image" % p)
+            if os.path.isdir(h):
+                for dp, dns, fns in os.walk(h):
+                    dns.sort()
+                    objects += [img.dev(os.path.join(dp, fn)) for fn in sorted(fns)
+                                if not os.path.islink(os.path.join(dp, fn)) and is_elf(os.path.join(dp, fn))]
+            else:
+                objects.append(p)
+        if not objects and not scripts:
+            ap.error("no ELF files or scripts to check")
+
+        lib_dirs = [img.dev(p) if in_tree(p) else p for p in a.lib_dir]
+        report, missing = check(img, objects, lib_dirs, a.dlopen)
+        given = set(objects)
+
+        def present(dev):
+            h = img.host(dev) if dev.startswith("/") else None
+            return dev if h and os.path.isfile(h) else None
+        for dev in objects:
+            interp = elf_interp(img.host(dev))
+            if interp is not None and dev in report:
+                report[dev]["interpreter"] = {interp: present(interp)}
+                if not present(interp):
+                    missing.append((dev, interp))
+        for f, (interp, name) in scripts:
+            dev = img.dev(f)
+            ent = report.setdefault(dev, {"host": f, "needed": {}, "script": True})
+            ent["interpreter"] = {interp or "(none)": present(interp)}
+            if not present(interp):
+                missing.append((dev, interp or "(empty #! line)"))
+            elif name:
+                where = next((present(os.path.join(p, name)) for p in ENV_PATH if present(os.path.join(p, name))), None)
+                ent["interpreter"][name] = where
+                if not where:
+                    missing.append((dev, name))
+        for dev in objects + [img.dev(f) for f, _ in scripts] + ["(dlopen)"]:
+            ent = report.get(dev)
+            if not ent:
+                continue
+            print("%s%s" % (dev, "  [%s]" % ent["error"] if "error" in ent else ""))
+            for n, where in ent.get("interpreter", {}).items():
+                print("    %-28s %s" % ("#! " + n if ent.get("script") else "interp " + n, where or "MISSING"))
+            for n, where in ent["needed"].items():
+                print("    %-28s %s" % (n, where or "MISSING"))
+        image_libs = sorted(d for d in report if d not in given and d != "(dlopen)" and not report[d].get("script"))
+        print("image libraries in the closure: %d" % len(image_libs))
+        known = [(o, n) for o, n in missing if n in a.known_missing]
+        missing = [(o, n) for o, n in missing if n not in a.known_missing]
+        print("%d objects checked, %d unresolved, %d known missing" % (len(report), len(missing), len(known)))
+        for dev, n in known:
+            print("known missing %s (needed by %s)" % (n, dev))
+        for dev, n in missing:
+            print("MISSING %s (needed by %s)" % (n, dev))
+        if a.json:
+            with open(a.json, "w") as f:
+                json.dump({"root": a.root, "objects": objects, "image_libraries": image_libs,
+                           "report": report, "missing": [{"object": o, "name": n} for o, n in missing],
+                           "known_missing": [{"object": o, "name": n} for o, n in known]},
+                          f, indent=1, sort_keys=True)
+        return 1 if missing else 0
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

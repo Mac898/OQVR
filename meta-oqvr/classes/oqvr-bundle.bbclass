@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Helpers for the bundle tarballs the headset unpacks with BusyBox (`xzcat | tar -x`), made as the bundle builders
-# under userspace/ make them: every file listed in SHA256SUMS, a reproducible tarball.
+# Helpers for the bundle tarballs the headset unpacks with BusyBox (`xzcat | tar -x`): every file listed in
+# SHA256SUMS, a reproducible tarball.
 
 # oqvr_bundle_sums PARENT NAME: write PARENT/NAME/SHA256SUMS listing every file under NAME as NAME/..., sorted,
-# except SHA256SUMS and BUILD-INFO.txt (the files the headset checks before a run).
+# except SHA256SUMS and BUILD-INFO.txt (the bundle's file list).
 oqvr_bundle_sums() {
 	(cd "$1" && find "$2" -type f ! -path "$2/SHA256SUMS" ! -path "$2/BUILD-INFO.txt" | LC_ALL=C sort |
 		xargs sha256sum) > "$1/$2/SHA256SUMS"
