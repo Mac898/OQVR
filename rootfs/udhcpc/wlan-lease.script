@@ -1,13 +1,25 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# udhcpc script for a Wi-Fi interface on the stage-2 rootfs: it sets the leased address and nothing else.
-# No route (no default gateway, no static routes) and no DNS, so the USB link (usb0, 10.42.0.0/24, the
-# host shell's only path) keeps every route it has. A lease whose subnet overlaps 10.42.0.0/24 is refused
-# and not configured. Only wlan* interfaces are touched. The first router inside the leased subnet is
-# written to /run/wlan-lease.gw, so a ping can reach the gateway and nothing else.
+# udhcpc script for a Wi-Fi interface on the stage-2 rootfs: the leased address, a default route via the lease's
+# router and the lease's DNS servers as the system's resolver, all three only while the lease holds.
+# The USB link (usb0, 10.42.0.0/24, the host shell's only path) keeps every route it has: its connected route is
+# more specific than the default route, so traffic to the link never leaves through wlan0. A lease whose subnet
+# overlaps 10.42.0.0/24 is refused and not configured. Only wlan* interfaces are touched.
+# The router: the first one inside the leased subnet (not the address itself) becomes the default route and is
+# written to /run/wlan-lease.gw; none there: no default route. Static routes from the lease are ignored.
+# DNS: the lease's IPv4 servers, minus any on the USB link or in 0/8 or 127/8 (they would not be reached through
+# wlan0), are given to systemd-resolved for wlan0 (resolvectl; /etc/resolv.conf is resolved's list of upstream
+# servers); none left: wlan0's resolver settings are reverted.
+# deconfig and a refused lease remove the address, the default route and the resolver settings; bound and renew
+# replace all three, so a new router or new DNS servers take over cleanly; an address that stays the same is left
+# alone, since taking it away for a moment would end what uses it.
+# /run/wlan-lease.lease holds the lease in use, `A/N GATEWAY|none SET_AT` (SET_AT: the uptime at which the address was set);
+# none, no lease.
 #   udhcpc -i wlan0 -n -q -s /usr/local/share/udhcpc/wlan-lease.script
-# Output lines: LEASE_OK ip=A/N gw=G|none, LEASE_REFUSED <why>, LEASE_FAIL <event>, LEASE_DECONFIG.
+# Output lines: LEASE_OK ip=A/N gw=G|none route=default|none|FAILED dns=A,B|none|FAILED, LEASE_REFUSED <why>,
+# LEASE_FAIL <event>, LEASE_DECONFIG.
 GW_FILE=/run/wlan-lease.gw
+LEASE_FILE=${GW_FILE%.gw}.lease
 USB_NET=10.42.0.0
 USB_BITS=24
 OCTET='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
@@ -25,10 +37,17 @@ netmask() {
 	if [ "$1" -eq 0 ]; then echo 0; else echo $(( (0xffffffff << (32 - $1)) & 0xffffffff )); fi
 }
 
+# the default route and the resolver settings off wlan*; the address flush removes the route too, this is explicit
+unconfigure() {
+	ip -4 route del default dev "$interface" 2>/dev/null
+	ip -4 addr flush dev "$interface" 2>/dev/null
+	resolvectl revert "$interface" 2>/dev/null
+	rm -f "$GW_FILE" "$LEASE_FILE"
+}
+
 refuse() {
 	echo "LEASE_REFUSED $*"
-	ip -4 addr flush dev "$interface" 2>/dev/null
-	rm -f "$GW_FILE"
+	unconfigure
 	exit 1
 }
 
@@ -39,8 +58,7 @@ esac
 
 case $1 in
 deconfig)
-	ip -4 addr flush dev "$interface"
-	rm -f "$GW_FILE"
+	unconfigure
 	echo LEASE_DECONFIG
 	;;
 bound|renew)
@@ -52,8 +70,14 @@ bound|renew)
 	[ "$m" -gt $USB_BITS ] && m=$USB_BITS
 	nm=$(netmask "$m")
 	[ $(( a & nm )) -ne $(( u & nm )) ] || refuse "ip=$ip/$mask overlaps the USB link $USB_NET/$USB_BITS"
-	ip -4 addr flush dev "$interface"
-	ip -4 addr add "$ip/$mask" dev "$interface" || refuse "ip addr add $ip/$mask failed"
+	was= at=
+	read -r was _ at 2>/dev/null < "$LEASE_FILE"
+	if [ -z "$at" ] || [ "$was" != "$ip/$mask" ] ||
+	   [ "$(ip -4 addr show dev "$interface" 2>/dev/null | awk '$1 == "inet" { print $2 }')" != "$was" ]; then
+		ip -4 addr flush dev "$interface"
+		ip -4 addr add "$ip/$mask" dev "$interface" || refuse "ip addr add $ip/$mask failed"
+		read -r at _ < /proc/uptime
+	fi
 	lm=$(netmask "$mask")
 	gw=
 	for r in $router; do
@@ -64,8 +88,31 @@ bound|renew)
 		fi
 	done
 	rm -f "$GW_FILE"
-	[ -n "$gw" ] && echo "$gw" > "$GW_FILE"
-	echo "LEASE_OK ip=$ip/$mask gw=${gw:-none}"
+	route=none
+	if [ -n "$gw" ]; then
+		echo "$gw" > "$GW_FILE"
+		route=default
+		ip -4 route replace default via "$gw" dev "$interface" || route=FAILED
+	else
+		ip -4 route del default dev "$interface" 2>/dev/null
+	fi
+	um=$(netmask $USB_BITS)
+	ns=
+	for s in $dns; do
+		v=$(ip4 "$s") || continue
+		[ $(( v & um )) -ne $(( u & um )) ] || continue
+		case $s in 0.*|127.*) continue ;; esac
+		ns="$ns $s"
+	done
+	if [ -n "$ns" ]; then
+		resolved=$(echo $ns | tr ' ' ,)
+		resolvectl dns "$interface" $ns || resolved=FAILED
+	else
+		resolved=none
+		resolvectl revert "$interface" 2>/dev/null
+	fi
+	echo "$ip/$mask ${gw:-none} $at" > "$LEASE_FILE.new" && mv -f "$LEASE_FILE.new" "$LEASE_FILE"
+	echo "LEASE_OK ip=$ip/$mask gw=${gw:-none} route=$route dns=$resolved"
 	;;
 leasefail|nak)
 	echo "LEASE_FAIL $1"
