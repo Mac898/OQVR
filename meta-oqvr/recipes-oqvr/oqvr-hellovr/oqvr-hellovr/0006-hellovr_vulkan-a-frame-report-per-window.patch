@@ -1,0 +1,320 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] hellovr_vulkan: a frame report per window
+
+-report SECONDS (1 to 3600) prints one line per window of SECONDS and a
+total at the end: the frames the application handed to the compositor
+(second Submit calls) and their rate, its wait in WaitGetPoses, its time
+from a frame's start to the return of its second Submit, its main
+thread's CPU time per frame; the compositor's counters for this
+application over the window (GetCumulativeStats differences: presents,
+new frames as presents not reprojected, reprojected, dropped, presents
+while timed out) and the means of the compositor's frame timing for the
+window's frames it still holds (GetFrameTimings: frame interval, the
+poses' wait, the application's CPU and GPU time, the compositor's GPU,
+CPU and idle time, presents per frame, mispresents, drops, throttling
+and reprojection reasons). The total line adds the compositor's own
+per-submit means of the application's CPU and GPU time. Per frame only
+monotonic clock reads and sums; the compositor is asked once per window.
+Also say the render target's size per eye.
+
+Upstream-Status: Pending
+---
+ .../hellovr_vulkan/hellovr_vulkan_main.cpp    | 209 ++++++++++++++++++
+ 1 file changed, 209 insertions(+)
+
+diff --git a/samples/hellovr_vulkan/hellovr_vulkan_main.cpp b/samples/hellovr_vulkan/hellovr_vulkan_main.cpp
+index cd9acb0..867385e 100644
+--- a/samples/hellovr_vulkan/hellovr_vulkan_main.cpp
++++ b/samples/hellovr_vulkan/hellovr_vulkan_main.cpp
+@@ -15,6 +15,7 @@
+ #include <inttypes.h>
+ #include <openvr.h>
+ #include <deque>
++#include <time.h>
+ 
+ #include "shared/lodepng.h"
+ #include "shared/Matrices.h"
+@@ -282,6 +283,25 @@ private:
+ 	int m_nMSAASampleCount;
+ 	// Optional scaling factor to render with supersampling (defaults off, use -scale)
+ 	float m_flSuperSampleScale;
++
++	// Frame report (-report SECONDS): per window the application's own frames and times, the compositor's
++	// counters for this application and its frame timing; one line per window and a total at the end.
++	double m_flReportWindow;
++	struct FrameReport_t
++	{
++		double flStart;          // window start, CLOCK_MONOTONIC s
++		uint64_t nFrames;        // second Submit calls (frames handed to the compositor)
++		double flWaitSum, flWaitMax;     // in WaitGetPoses, ms
++		double flRenderSum, flRenderMax; // from the frame's start to the return of its second Submit, ms
++		double flThreadCpu;      // the main thread's CPU time at the window start, s
++	} m_report, m_reportTotal;
++	int m_nReportWindow;
++	uint32_t m_nReportLastFrameIndex;
++	double m_flFrameStart;
++	vr::Compositor_CumulativeStats m_reportStats, m_reportStatsStart;
++	vr::Compositor_FrameTiming m_reportTimings[ 128 ];
++	void ReportFrame( double flWaitMs );
++	void ReportWindow( double flNow, bool bTotal );
+ 	
+ 	vr::IVRSystem *m_pHMD;
+ 	vr::IVRRenderModels *m_pRenderModels;
+@@ -436,6 +456,17 @@ private:
+ 	VulkanRenderModel *m_rTrackedDeviceToRenderModel[ vr::k_unMaxTrackedDeviceCount ];
+ };
+ 
++//-----------------------------------------------------------------------------
++// Purpose: The frame report's clocks: monotonic time and the calling thread's
++//          CPU time, in seconds.
++//-----------------------------------------------------------------------------
++static double ReportClock( clockid_t clk )
++{
++	struct timespec ts;
++	clock_gettime( clk, &ts );
++	return ( double )ts.tv_sec + ( double )ts.tv_nsec * 1e-9;
++}
++
+ //-----------------------------------------------------------------------------
+ // Purpose: Outputs a set of optional arguments to debugging output, using
+ //          the printf format setting specified in fmt*.
+@@ -590,6 +621,10 @@ CMainApplication::CMainApplication( int argc, char *argv[] )
+ 	, m_bHeadless( false )
+ 	, m_nMSAASampleCount( 4 )
+ 	, m_flSuperSampleScale( 1.0f )
++	, m_flReportWindow( 0.0 )
++	, m_nReportWindow( 0 )
++	, m_nReportLastFrameIndex( 0 )
++	, m_flFrameStart( 0.0 )
+ 	, m_iTrackedControllerCount( 0 )
+ 	, m_iTrackedControllerCount_Last( -1 )
+ 	, m_iValidPoseCount( 0 )
+@@ -667,6 +702,13 @@ CMainApplication::CMainApplication( int argc, char *argv[] )
+ 		{
+ 			m_bHeadless = true;
+ 		}
++		else if ( !stricmp( argv[i], "-report" ) && ( argc > i + 1 ) && ( *argv[ i + 1 ] != '-' ) )
++		{
++			m_flReportWindow = atof( argv[ i + 1 ] );
++			if ( !( m_flReportWindow >= 1.0 && m_flReportWindow <= 3600.0 ) )
++				m_flReportWindow = 0.0;
++			i++;
++		}
+ 		else if( !stricmp( argv[i], "-noprintf" ) )
+ 		{
+ 			g_bPrintf = false;
+@@ -1674,6 +1716,8 @@ void CMainApplication::Shutdown()
+ 
+ 	if( m_pHMD )
+ 	{
++		if ( m_flReportWindow > 0.0 )
++			ReportWindow( ReportClock( CLOCK_MONOTONIC ), true );
+ 		vr::VR_Shutdown();
+ 		m_pHMD = NULL;
+ 	}
+@@ -1821,6 +1865,127 @@ bool CMainApplication::HandleInput()
+ 	return bRet;
+ }
+ 
++//-----------------------------------------------------------------------------
++// Purpose: The frame report (-report SECONDS): a frame's wait in WaitGetPoses
++//          counted, and once a window is full its line printed. Per frame only
++//          the clock reads and these sums; the compositor is asked once per
++//          window.
++//-----------------------------------------------------------------------------
++void CMainApplication::ReportFrame( double flWaitMs )
++{
++	m_report.flWaitSum += flWaitMs;
++	if ( flWaitMs > m_report.flWaitMax )
++		m_report.flWaitMax = flWaitMs;
++	double flNow = ReportClock( CLOCK_MONOTONIC );
++	if ( flNow - m_report.flStart >= m_flReportWindow )
++		ReportWindow( flNow, false );
++}
++
++//-----------------------------------------------------------------------------
++// Purpose: One report line: the window's (bTotal false; then the next window
++//          starts) or the whole run's (bTotal true).
++//          Window: the application's frames (second Submit calls) and rate, its
++//          wait in WaitGetPoses, its time from a frame's start to the return of
++//          its second Submit and its main thread's CPU time per frame; the
++//          compositor's counters for this application over the window
++//          (GetCumulativeStats differences: presents, new frames = presents not
++//          reprojected, reprojected, dropped, presents while timed out) and the
++//          means of the compositor's frame timing for the window's frames it
++//          still holds (GetFrameTimings, at most 128).
++//          Total: the same over the run, with the compositor's own per-submit
++//          means of the application's CPU and GPU time.
++//-----------------------------------------------------------------------------
++void CMainApplication::ReportWindow( double flNow, bool bTotal )
++{
++	FrameReport_t &r = bTotal ? m_reportTotal : m_report;
++	double flSecs = flNow - r.flStart;
++	if ( r.flStart <= 0.0 || flSecs <= 0.0 )
++		return;
++	double flCpu = ReportClock( CLOCK_THREAD_CPUTIME_ID ) - r.flThreadCpu;
++	double n = r.nFrames > 0 ? ( double )r.nFrames : 1.0;
++
++	vr::Compositor_CumulativeStats cur;
++	memset( &cur, 0, sizeof( cur ) );
++	vr::VRCompositor()->GetCumulativeStats( &cur, sizeof( cur ) );
++	vr::Compositor_CumulativeStats base;
++	memset( &base, 0, sizeof( base ) );
++	if ( !bTotal )
++		base = m_reportStatsStart;
++	uint32_t nPresents = cur.m_nNumFramePresents - base.m_nNumFramePresents;
++	uint32_t nReproj = cur.m_nNumReprojectedFrames - base.m_nNumReprojectedFrames;
++	uint32_t nDropped = cur.m_nNumDroppedFrames - base.m_nNumDroppedFrames;
++	uint32_t nTimedOut = cur.m_nNumFramePresentsTimedOut - base.m_nNumFramePresentsTimedOut;
++	uint32_t nNew = nPresents >= nReproj ? nPresents - nReproj : 0;
++
++	char head[ 96 ];
++	if ( bTotal )
++		snprintf( head, sizeof( head ), "total" );
++	else
++		snprintf( head, sizeof( head ), "window %d", ++m_nReportWindow );
++	printf( "hellovr: report %s %.2f s: frames %" PRIu64 " %.1f/s; wait mean %.2f max %.2f ms; render+submit mean %.2f max %.2f ms; "
++		"thread cpu %.2f ms/frame; compositor: presents %u new %u %.1f/s reprojected %u dropped %u timed-out presents %u",
++		head, flSecs, r.nFrames, ( double )r.nFrames / flSecs, r.flWaitSum / n, r.flWaitMax, r.flRenderSum / n, r.flRenderMax,
++		1000.0 * flCpu / n, nPresents, nNew, ( double )nNew / flSecs, nReproj, nDropped, nTimedOut );
++
++	if ( bTotal )
++	{
++		double s = cur.m_nNumFrameSubmits > 0 ? ( double )cur.m_nNumFrameSubmits : 1.0;
++		printf( "; per submit (%u): application cpu %.2f gpu %.2f, compositor cpu %.2f gpu %.2f, target %.2f ms\n",
++			cur.m_nNumFrameSubmits, cur.m_flSumApplicationCPUTimeMS / s, cur.m_flSumApplicationGPUTimeMS / s,
++			cur.m_flSumCompositorCPUTimeMS / s, cur.m_flSumCompositorGPUTimeMS / s, cur.m_flSumTargetFrameTimes / s );
++		fflush( stdout );
++		return;
++	}
++
++	m_reportTimings[ 0 ].m_nSize = sizeof( vr::Compositor_FrameTiming );
++	uint32_t nGot = vr::VRCompositor()->GetFrameTimings( m_reportTimings, ( uint32_t )_countof( m_reportTimings ) );
++	if ( nGot > _countof( m_reportTimings ) )
++		nGot = _countof( m_reportTimings );
++	uint32_t k = 0, nPres = 0, nMis = 0, nDrop = 0, nThrottle = 0, nCpuReason = 0, nGpuReason = 0;
++	double fInterval = 0, fPoses = 0, fAppCpu = 0, fAppGpu = 0, fTotalGpu = 0, fCompGpu = 0, fCompCpu = 0, fIdle = 0;
++	uint32_t nLast = m_nReportLastFrameIndex;
++	for ( uint32_t i = 0; i < nGot; i++ )
++	{
++		const vr::Compositor_FrameTiming &t = m_reportTimings[ i ];
++		if ( t.m_nFrameIndex <= m_nReportLastFrameIndex )
++			continue;
++		k++;
++		if ( t.m_nFrameIndex > nLast )
++			nLast = t.m_nFrameIndex;
++		nPres += t.m_nNumFramePresents;
++		nMis += t.m_nNumMisPresented;
++		nDrop += t.m_nNumDroppedFrames;
++		uint32_t th = VR_COMPOSITOR_NUMBER_OF_THROTTLED_FRAMES( t );
++		if ( th > nThrottle )
++			nThrottle = th;
++		nCpuReason += ( t.m_nReprojectionFlags & vr::VRCompositor_ReprojectionReason_Cpu ) ? 1 : 0;
++		nGpuReason += ( t.m_nReprojectionFlags & vr::VRCompositor_ReprojectionReason_Gpu ) ? 1 : 0;
++		fInterval += t.m_flClientFrameIntervalMs;
++		fPoses += t.m_flNewPosesReadyMs - t.m_flWaitGetPosesCalledMs;
++		fAppCpu += t.m_flNewFrameReadyMs - t.m_flNewPosesReadyMs;
++		fAppGpu += t.m_flPreSubmitGpuMs;
++		fTotalGpu += t.m_flTotalRenderGpuMs;
++		fCompGpu += t.m_flCompositorRenderGpuMs;
++		fCompCpu += t.m_flCompositorRenderCpuMs;
++		fIdle += t.m_flCompositorIdleCpuMs;
++	}
++	m_nReportLastFrameIndex = nLast;
++	double d = k > 0 ? ( double )k : 1.0;
++	printf( "; timing of %u of %u frames held: interval %.2f, poses wait %.2f, app cpu %.2f, app gpu %.2f, total gpu %.2f, "
++		"compositor gpu %.2f cpu %.2f idle %.2f ms; presents per frame %.2f, mispresented %u, dropped %u, throttled up to %u, "
++		"reprojection reason cpu %u gpu %u\n",
++		k, nGot, fInterval / d, fPoses / d, fAppCpu / d, fAppGpu / d, fTotalGpu / d, fCompGpu / d, fCompCpu / d, fIdle / d,
++		( double )nPres / d, nMis, nDrop, nThrottle, nCpuReason, nGpuReason );
++	fflush( stdout );
++
++	// The next window.
++	m_reportStatsStart = cur;
++	m_report.flStart = flNow;
++	m_report.nFrames = 0;
++	m_report.flWaitSum = m_report.flWaitMax = m_report.flRenderSum = m_report.flRenderMax = 0.0;
++	m_report.flThreadCpu = ReportClock( CLOCK_THREAD_CPUTIME_ID );
++}
++
+ //-----------------------------------------------------------------------------
+ // Purpose:
+ //-----------------------------------------------------------------------------
+@@ -1876,6 +2041,27 @@ void CMainApplication::ProcessVREvent( const vr::VREvent_t & event )
+ //-----------------------------------------------------------------------------
+ void CMainApplication::RenderFrame()
+ {
++	if ( m_pHMD && m_flReportWindow > 0.0 )
++	{
++		m_flFrameStart = ReportClock( CLOCK_MONOTONIC );
++		if ( m_report.flStart <= 0.0 )
++		{
++			// The report starts with the first frame.
++			memset( &m_report, 0, sizeof( m_report ) );
++			m_report.flStart = m_flFrameStart;
++			m_report.flThreadCpu = ReportClock( CLOCK_THREAD_CPUTIME_ID );
++			m_reportTotal = m_report;
++			memset( &m_reportStatsStart, 0, sizeof( m_reportStatsStart ) );
++			vr::VRCompositor()->GetCumulativeStats( &m_reportStatsStart, sizeof( m_reportStatsStart ) );
++			vr::Compositor_FrameTiming t;
++			memset( &t, 0, sizeof( t ) );
++			t.m_nSize = sizeof( t );
++			if ( vr::VRCompositor()->GetFrameTiming( &t, 0 ) )
++				m_nReportLastFrameIndex = t.m_nFrameIndex;
++			dprintf( "Frame report every %.1f s\n", m_flReportWindow );
++		}
++	}
++
+ 	if ( m_pHMD )
+ 	{
+ 		m_currentCommandBuffer = GetCommandBuffer();
+@@ -1935,6 +2121,19 @@ void CMainApplication::RenderFrame()
+ 		vulkanData.m_nImage = ( uint64_t ) m_rightEyeDesc.m_pImage;
+ 		vr::VRCompositor()->Submit( vr::Eye_Right, &texture, &bounds );
+ 
++		if ( m_flReportWindow > 0.0 )
++		{
++			double flMs = 1000.0 * ( ReportClock( CLOCK_MONOTONIC ) - m_flFrameStart );
++			FrameReport_t *pr[ 2 ] = { &m_report, &m_reportTotal };
++			for ( int i = 0; i < 2; i++ )
++			{
++				pr[ i ]->nFrames++;
++				pr[ i ]->flRenderSum += flMs;
++				if ( flMs > pr[ i ]->flRenderMax )
++					pr[ i ]->flRenderMax = flMs;
++			}
++		}
++
+ 		static bool s_bFirstFrameSubmitted = false;
+ 		if ( !s_bFirstFrameSubmitted )
+ 		{
+@@ -3012,6 +3211,7 @@ bool CMainApplication::SetupStereoRenderTargets()
+ 	m_pHMD->GetRecommendedRenderTargetSize( &m_nRenderWidth, &m_nRenderHeight );
+ 	m_nRenderWidth = ( uint32_t )( m_flSuperSampleScale * ( float ) m_nRenderWidth );
+ 	m_nRenderHeight = ( uint32_t )( m_flSuperSampleScale * ( float ) m_nRenderHeight );
++	dprintf( "Render target %ux%u per eye (recommended size x %.2f)\n", m_nRenderWidth, m_nRenderHeight, m_flSuperSampleScale );
+ 
+ 	CreateFrameBuffer( m_nRenderWidth, m_nRenderHeight, m_leftEyeDesc );
+ 	CreateFrameBuffer( m_nRenderWidth, m_nRenderHeight, m_rightEyeDesc );
+@@ -3408,7 +3608,16 @@ void CMainApplication::UpdateHMDMatrixPose()
+ 	if ( !m_pHMD )
+ 		return;
+ 
++	double flWaitStart = m_flReportWindow > 0.0 ? ReportClock( CLOCK_MONOTONIC ) : 0.0;
+ 	vr::VRCompositor()->WaitGetPoses(m_rTrackedDevicePose, vr::k_unMaxTrackedDeviceCount, NULL, 0 );
++	if ( m_flReportWindow > 0.0 && m_report.flStart > 0.0 )
++	{
++		double flWaitMs = 1000.0 * ( ReportClock( CLOCK_MONOTONIC ) - flWaitStart );
++		m_reportTotal.flWaitSum += flWaitMs;
++		if ( flWaitMs > m_reportTotal.flWaitMax )
++			m_reportTotal.flWaitMax = flWaitMs;
++		ReportFrame( flWaitMs );
++	}
+ 
+ 	m_iValidPoseCount = 0;
+ 	m_strPoseClasses = "";
+-- 
+2.53.0
+

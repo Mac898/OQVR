@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] hellovr_vulkan: report where a fatal signal hit
+
+On a fatal signal write to stderr the signal, the fault address, the program counter, the return
+address and the stack pointer, each with its file and file offset from /proc/self/maps, and a
+backtrace; then the signal ends the process as before (same exit status). Also say when the first
+frame has gone to the compositor.
+
+Upstream-Status: Pending
+---
+ .../hellovr_vulkan/hellovr_vulkan_main.cpp    | 123 ++++++++++++++++++
+ 1 file changed, 123 insertions(+)
+
+diff --git a/samples/hellovr_vulkan/hellovr_vulkan_main.cpp b/samples/hellovr_vulkan/hellovr_vulkan_main.cpp
+index 7773972..6e56006 100644
+--- a/samples/hellovr_vulkan/hellovr_vulkan_main.cpp
++++ b/samples/hellovr_vulkan/hellovr_vulkan_main.cpp
+@@ -28,6 +28,120 @@
+ #define _countof(x) (sizeof(x)/sizeof((x)[0]))
+ #endif
+ 
++#if defined( __linux__ )
++#include <execinfo.h>
++#include <fcntl.h>
++#include <signal.h>
++#include <string.h>
++#include <ucontext.h>
++
++//-----------------------------------------------------------------------------
++// Purpose: On a fatal signal, write where it happened to stderr (the signal, the faulting address, the program
++//          counter, the return address and the stack pointer, each with its file and offset from /proc/self/maps, and
++//          a backtrace), then let the signal end the process as it would have.
++//-----------------------------------------------------------------------------
++static char g_rchCrashMaps[ 256 * 1024 ];
++
++static void CrashWrite( const char *pchText )
++{
++	size_t nLen = strlen( pchText );
++	while ( nLen > 0 )
++	{
++		ssize_t n = write( STDERR_FILENO, pchText, nLen );
++		if ( n <= 0 )
++			return;
++		pchText += n;
++		nLen -= n;
++	}
++}
++
++// One address with the mapping that holds it: "NAME 0xADDR FILE+0xOFFSET" (the offset in the file, as a
++// disassembler or addr2line takes it).
++static void CrashWriteAddress( const char *pchName, uintptr_t unAddress )
++{
++	char rchLine[ 600 ];
++	const char *pchFile = "(no mapping)";
++	uintptr_t unOffset = 0;
++	int fd = open( "/proc/self/maps", O_RDONLY | O_CLOEXEC );
++	if ( fd >= 0 )
++	{
++		size_t nUsed = 0;
++		ssize_t n;
++		while ( nUsed < sizeof( g_rchCrashMaps ) - 1 && ( n = read( fd, g_rchCrashMaps + nUsed, sizeof( g_rchCrashMaps ) - 1 - nUsed ) ) > 0 )
++			nUsed += n;
++		close( fd );
++		g_rchCrashMaps[ nUsed ] = 0;
++		for ( char *pchMap = g_rchCrashMaps; pchMap && *pchMap; )
++		{
++			char *pchEnd = strchr( pchMap, '\n' );
++			if ( pchEnd )
++				*pchEnd = 0;
++			unsigned long long unStart, unEnd, unFileOffset;
++			int nPath = 0;
++			if ( sscanf( pchMap, "%llx-%llx %*s %llx %*s %*s %n", &unStart, &unEnd, &unFileOffset, &nPath ) == 3 &&
++				unAddress >= unStart && unAddress < unEnd )
++			{
++				pchFile = nPath > 0 && pchMap[ nPath ] ? pchMap + nPath : "(anonymous)";
++				unOffset = unAddress - unStart + unFileOffset;
++				break;
++			}
++			pchMap = pchEnd ? pchEnd + 1 : NULL;
++		}
++	}
++	snprintf( rchLine, sizeof( rchLine ), "hellovr: %s 0x%llx %s+0x%llx\n", pchName, ( unsigned long long ) unAddress, pchFile,
++		( unsigned long long ) unOffset );
++	CrashWrite( rchLine );
++}
++
++static void CrashHandler( int nSignal, siginfo_t *pInfo, void *pContext )
++{
++	char rchLine[ 200 ];
++	snprintf( rchLine, sizeof( rchLine ), "hellovr: fatal signal %d (%s), code %d, fault address 0x%llx\n", nSignal,
++		strsignal( nSignal ), pInfo->si_code, ( unsigned long long ) ( uintptr_t ) pInfo->si_addr );
++	CrashWrite( rchLine );
++	ucontext_t *pUContext = ( ucontext_t * ) pContext;
++#if defined( __aarch64__ )
++	CrashWriteAddress( "pc", pUContext->uc_mcontext.pc );
++	CrashWriteAddress( "lr", pUContext->uc_mcontext.regs[ 30 ] );
++	CrashWriteAddress( "sp", pUContext->uc_mcontext.sp );
++#elif defined( __x86_64__ )
++	CrashWriteAddress( "pc", pUContext->uc_mcontext.gregs[ REG_RIP ] );
++	CrashWriteAddress( "sp", pUContext->uc_mcontext.gregs[ REG_RSP ] );
++#endif
++	CrashWrite( "hellovr: backtrace:\n" );
++	void *rpFrames[ 24 ];
++	int nFrames = backtrace( rpFrames, 24 );
++	backtrace_symbols_fd( rpFrames, nFrames, STDERR_FILENO );
++	for ( int i = 0; i < nFrames; i++ )
++		CrashWriteAddress( "frame", ( uintptr_t ) rpFrames[ i ] );
++	// SA_RESETHAND: the signal's own action ends the process when the faulting instruction runs again (or, for a
++	// signal sent, when it is raised again here).
++	if ( pInfo->si_code <= 0 )
++		raise( nSignal );
++}
++
++static void InstallCrashHandler()
++{
++	// backtrace() loads its unwinder on first use: load it now, not in the handler.
++	void *pFrame;
++	backtrace( &pFrame, 1 );
++	static char rchAltStack[ 64 * 1024 ];
++	stack_t altStack = {};
++	altStack.ss_sp = rchAltStack;
++	altStack.ss_size = sizeof( rchAltStack );
++	sigaltstack( &altStack, NULL );
++	struct sigaction action = {};
++	action.sa_sigaction = CrashHandler;
++	action.sa_flags = SA_SIGINFO | SA_RESETHAND | SA_ONSTACK;
++	sigemptyset( &action.sa_mask );
++	const int rnSignals[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP, SIGSYS };
++	for ( size_t i = 0; i < sizeof( rnSignals ) / sizeof( rnSignals[ 0 ] ); i++ )
++		sigaction( rnSignals[ i ], &action, NULL );
++}
++#else
++static void InstallCrashHandler() {}
++#endif
++
+ void ThreadSleep( unsigned long nMilliseconds )
+ {
+ #if defined(_WIN32)
+@@ -1821,6 +1935,13 @@ void CMainApplication::RenderFrame()
+ 		
+ 		vulkanData.m_nImage = ( uint64_t ) m_rightEyeDesc.m_pImage;
+ 		vr::VRCompositor()->Submit( vr::Eye_Right, &texture, &bounds );
++
++		static bool s_bFirstFrameSubmitted = false;
++		if ( !s_bFirstFrameSubmitted )
++		{
++			s_bFirstFrameSubmitted = true;
++			dprintf( "First frame submitted to the compositor\n" );
++		}
+ 	}
+ 
+ 	if ( !m_bHeadless )
+@@ -3861,6 +3982,8 @@ void VulkanRenderModel::Draw( vr::EVREye nEye, VkCommandBuffer pCommandBuffer, V
+ //-----------------------------------------------------------------------------
+ int main(int argc, char *argv[])
+ {
++	InstallCrashHandler();
++
+ 	CMainApplication *pMainApplication = new CMainApplication( argc, argv );
+ 
+ 	if ( !pMainApplication->BInit() )

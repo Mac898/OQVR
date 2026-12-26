@@ -1,0 +1,160 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# oqvr-readout: the CPU and GPU readout of a measured run, sourced by the launchers' test verbs (read only).
+#
+# What kept the CPUs busy or awake between two moments of a run: two snapshots (cpu_snap 0, cpu_snap 1) of each CPU's
+# times (/proc/stat), each policy's time at each frequency (cpufreq stats), each CPU's idle states (entries, time,
+# above, below, rejected), every thread's CPU time (/proc/*/task/*/stat), the interrupt counts and the CPU, cluster and
+# GPU zones, the GPU's clock (GPU_DF: its frequency and time per frequency) and each DRM client's GPU time
+# (/proc/*/fdinfo/*); cpu_report prints the differences, a fixed number of lines, and removes the snapshots (CPU_DIR,
+# RAM); cpu_settings prints the settings that decide how the CPUs are driven, one line.
+# Ticks are USER_HZ (100 per s); cpufreq stats count 10 ms units; idle-state time is in microseconds.
+#
+# The sourcing script sets: R (the test root prefix, empty on the device), RO_TAG (each line's prefix), CPU_DIR (the
+# snapshots' directory, RAM), CPUSYS (the CPUs' sysfs directory), GPU_DF (the GPU's devfreq directory) and
+# RO_FIRST_AT (when the first snapshot is taken, s, for the line that says it was not).
+# Every read is bounded: one line or one file per CPU, policy, idle state, thread or zone; trans_stat is at most a page.
+
+ro_say() { echo "$RO_TAG: $*"; }
+
+cpu_snap() {
+	d=$CPU_DIR/$1
+	mkdir -p "$d" 2>/dev/null || return 0
+	cut -d' ' -f1 "$R/proc/uptime" > "$d/uptime" 2>/dev/null
+	grep '^cpu[0-9]' "$R/proc/stat" > "$d/stat" 2>/dev/null
+	for p in "$CPUSYS"/cpufreq/policy[0-9]*; do
+		[ -r "$p/stats/time_in_state" ] && sed "s/^/${p##*/} /" "$p/stats/time_in_state"
+	done > "$d/freq" 2>/dev/null
+	for s in "$CPUSYS"/cpu[0-9]*/cpuidle/state[0-9]*; do
+		[ -r "$s/time" ] || continue
+		c=${s%/cpuidle/*}
+		echo "${c##*/} ${s##*/}" $(cat "$s/usage" "$s/time" "$s/above" "$s/below" "$s/rejected" 2>/dev/null)
+	done > "$d/idle" 2>/dev/null
+	# "tid ticks last-cpu process/thread" (the name last: it may hold spaces)
+	for p in "$R"/proc/[0-9]*; do
+		read -r pc 2>/dev/null < "$p/comm" || continue
+		for t in "$p"/task/[0-9]*; do
+			read -r st 2>/dev/null < "$t/stat" || continue
+			tc=${st%") "*}
+			tc=${tc#*\(}
+			set -- ${st##*") "}
+			[ $# -ge 37 ] && echo "${t##*/} $((${12} + ${13})) ${37} $pc/$tc"
+		done
+	done > "$d/threads" 2>/dev/null
+	# "count name": each line's sum over the CPUs, its number and the rest of its name
+	awk 'NR == 1 { n = NF; next } { s = 0; for (i = 2; i <= n + 1; i++) s += $i; m = $1
+		for (i = n + 2; i <= NF; i++) m = m " " $i; print s, substr(m, 1, 48) }' "$R/proc/interrupts" > "$d/irq" 2>/dev/null
+	for z in "$R"/sys/class/thermal/thermal_zone[0-9]*; do
+		read -r zt 2>/dev/null < "$z/type" || continue
+		case $zt in cpu* | cluster* | gpu*) read -r v 2>/dev/null < "$z/temp" && echo "${zt%-thermal} $v" ;; esac
+	done > "$d/zones" 2>/dev/null
+	# "cur HZ" and "f HZ MS" per frequency: the time column is the last of each frequency's trans_stat row (a page at
+	# most: the kernel caps the file at one)
+	{
+		read -r v 2>/dev/null < "$GPU_DF/cur_freq" && echo "cur $v"
+		awk '/^[ *]*[0-9]+:/ { l = $0; sub(/^[ *]+/, "", l); split(l, x, ":"); n = split(x[2], y, " "); if (n) print "f", x[1] + 0, y[n] }' \
+			"$GPU_DF/trans_stat"
+	} > "$d/gpu" 2>/dev/null
+	# "client-id ns pid name": one line per DRM client (an open file of a GPU node; one client may be open on several
+	# descriptors: its id once), from one grep over every process's fdinfo
+	grep -s -H -E '^drm-(client-id|engine-gpu):' "$R"/proc/[0-9]*/fdinfo/* 2>/dev/null |
+		awk '{ i = index($0, ":"); f = substr($0, 1, i - 1); l = substr($0, i + 1); split(l, v, /[ \t]+/)
+			if (l ~ /^drm-client-id:/) id[f] = v[2]; else ns[f] = v[2] }
+			END { for (f in ns) { if (!(f in id) || (id[f] in seen)) continue; seen[id[f]] = 1
+				p = f; sub(/\/fdinfo\/.*/, "", p); pid = p; sub(/.*\//, "", pid); c = "?"
+				if ((getline c < (p "/comm")) > 0) close(p "/comm"); print id[f], ns[f], pid, c } }' > "$d/gpuc" 2>/dev/null
+}
+
+cpu_report() {
+	a=$CPU_DIR/0 b=$CPU_DIR/1
+	if [ ! -s "$a/uptime" ] || [ ! -s "$b/uptime" ]; then
+		ro_say "cpu: no readout (the run ended before its first snapshot at $RO_FIRST_AT s)"
+		rm -rf "$CPU_DIR"
+		return 0
+	fi
+	w=$(awk 'NR == FNR { u = $1; next } { printf "%.1f", $1 - u }' "$a/uptime" "$b/uptime")
+	# /proc/stat: user nice system idle iowait irq softirq steal; busy = all but idle and iowait
+	awk -v tag="$RO_TAG" -v w="$w" 'NR == FNR { for (i = 2; i <= 9; i++) a[$1, i] = $i; next }
+		{ t = 0; for (i = 2; i <= 9; i++) { d[i] = $i - a[$1, i]; t += d[i] }
+		  if (t > 0) o = o sprintf(" %s %.2f (irq %.2f)", $1, (t - d[5] - d[6]) / t, (d[7] + d[8]) / t) }
+		END { printf tag ": cpu: busy share over %s s:%s\n", w, o }' "$a/stat" "$b/stat"
+	# per policy: the time-weighted mean frequency, the share at its top frequency, its three most used frequencies
+	awk -v tag="$RO_TAG" 'NR == FNR { a[$1, $2] = $3; next }
+		{ d = $3 - a[$1, $2]; if (d < 0) d = 0; if (!($1 in t)) { o[++n] = $1; t[$1] = 0 }
+		  t[$1] += d; f[$1] += d * $2; if ($2 > mx[$1]) mx[$1] = $2; k[$1, ++m[$1]] = $2; v[$1, m[$1]] = d }
+		END { for (i = 1; i <= n; i++) { p = o[i]; if (t[p] <= 0) continue; top = ""
+			for (r = 0; r < 3; r++) { bj = 0; for (j = 1; j <= m[p]; j++) if (!u[p, j] && (bj == 0 || v[p, j] > v[p, bj])) bj = j
+				if (bj == 0) break; u[p, bj] = 1; top = top sprintf("%s %d MHz %.0f %%", (r ? "," : ""), k[p, bj] / 1000, 100 * v[p, bj] / t[p]) }
+			for (j = 1; j <= m[p]; j++) if (k[p, j] == mx[p]) at = v[p, j]
+			printf tag ": cpu: %s mean %d MHz, %.0f %% at its top %d MHz; most time:%s\n", p, f[p] / t[p] / 1000,
+				100 * at / t[p], mx[p] / 1000, top } }' "$a/freq" "$b/freq"
+	# per CPU: each idle state's share of the time, entries, above/below (entered too deep/too shallow), rejected
+	awk -v tag="$RO_TAG" -v w="$w" 'NR == FNR { a[$1, $2] = $3 " " $4 " " $5 " " $6 " " $7; next }
+		{ split(a[$1, $2], x, " "); if (!($1 in l)) { o[++n] = $1; l[$1] = "" }
+		  l[$1] = l[$1] sprintf(" %s %.0f %% %d x above %d below %d rejected %d", $2, ($4 - x[2]) / (w * 10000),
+			$3 - x[1], $5 - x[3], $6 - x[4], $7 - x[5]) }
+		END { for (i = 1; i <= n; i++) printf tag ": cpu: idle %s:%s\n", o[i], l[o[i]] }' "$a/idle" "$b/idle"
+	# the 12 threads with the most CPU time (a thread new since the first snapshot counts from its start), all threads
+	awk 'NR == FNR { a[$1] = $2; next }
+		{ d = $2 - (($1 in a) ? a[$1] : 0); if (d > 0) { s = $4; for (i = 5; i <= NF; i++) s = s " " $i; print d, $1, $3, s } }' \
+		"$a/threads" "$b/threads" | sort -rn | awk -v tag="$RO_TAG" -v w="$w" '{ all += $1 } NR <= 12 { s = $4; for (i = 5; i <= NF; i++) s = s " " $i
+			o = o sprintf("%s %s %s %.2f (last cpu %s)", (NR > 1 ? ";" : ""), s, $2, $1 / (w * 100), $3) }
+		END { printf tag ": cpu: threads, cores over %s s: all %.2f;%s\n", w, all / (w * 100), o }'
+	# the 8 interrupts with the most counts, per second
+	awk 'NR == FNR { s = $2; for (i = 3; i <= NF; i++) s = s " " $i; a[s] = $1; next }
+		{ s = $2; for (i = 3; i <= NF; i++) s = s " " $i; d = $1 - ((s in a) ? a[s] : 0); if (d > 0) print d, s }' \
+		"$a/irq" "$b/irq" | sort -rn | head -n 8 | awk -v tag="$RO_TAG" -v w="$w" '{ s = $2; for (i = 3; i <= NF; i++) s = s " " $i
+			o = o sprintf("%s %s %.0f", (NR > 1 ? ";" : ""), s, $1 / w) }
+		END { printf tag ": cpu: interrupts per s:%s\n", o }'
+	awk -v tag="$RO_TAG" 'NR == FNR { a[$1] = $2; next } { o = o sprintf(" %s %.1f/%.1f", $1, a[$1] / 1000, $2 / 1000) }
+		END { printf tag ": cpu: zones C at the first/second snapshot:%s\n", o }' "$a/zones" "$b/zones"
+	gpu_report "$a" "$b" "$w"
+	rm -rf "$CPU_DIR"
+}
+
+# The GPU between the snapshots: its clock (the time-weighted mean frequency, the share at its top frequency, its three
+# most used, the frequency at each snapshot) and the GPU time of each DRM client per second of the window (a client's
+# time runs from a submit's start to its end on the GPU, so a submit preempted by another queue counts the other's
+# time too: the shares overlap and their sum can pass 1).
+#   gpu_report DIR0 DIR1 SECONDS
+gpu_report() {
+	if [ -s "$1/gpu" ] && [ -s "$2/gpu" ]; then
+		awk -v tag="$RO_TAG" 'NR == FNR { if ($1 == "cur") c0 = $2; else a[$2] = $3; next }
+			$1 == "cur" { c1 = $2; next }
+			{ d = $3 - a[$2]; if (d < 0) d = 0; k[++m] = $2; v[m] = d; t += d; s += d * $2; if ($2 > mx) mx = $2 }
+			END { if (t <= 0) { printf tag ": gpu: clock: no time counted between the snapshots (now %d MHz)\n", c1 / 1e6; exit }
+				for (r = 0; r < 3; r++) { bj = 0; for (j = 1; j <= m; j++) if (!u[j] && (bj == 0 || v[j] > v[bj])) bj = j
+					if (bj == 0 || v[bj] <= 0) break; u[bj] = 1; top = top sprintf("%s %d MHz %.0f %%", (r ? "," : ""), k[bj] / 1e6, 100 * v[bj] / t) }
+				for (j = 1; j <= m; j++) if (k[j] == mx) at = v[j]
+				printf tag ": gpu: clock: mean %d MHz, %.0f %% at its top %d MHz; most time:%s; %d MHz at the first snapshot, %d at the second\n",
+					s / t / 1e6, 100 * at / t, mx / 1e6, top, c0 / 1e6, c1 / 1e6 }' "$1/gpu" "$2/gpu"
+	else
+		ro_say "gpu: clock: no readout (no ${GPU_DF#"$R"}/cur_freq and trans_stat)"
+	fi
+	if [ -s "$2/gpuc" ]; then
+		awk 'NR == FNR { a[$1] = $2; next }
+			{ d = $2 - (($1 in a) ? a[$1] : 0); if (d < 0) d = 0; n = $4; for (i = 5; i <= NF; i++) n = n " " $i; print d, $3, n }' \
+			"$1/gpuc" "$2/gpuc" | sort -rn | awk -v tag="$RO_TAG" -v w="$3" '{ all += $1 } NR <= 8 { n = $3; for (i = 4; i <= NF; i++) n = n " " $i
+				o = o sprintf("%s %s %s %.3f", (NR > 1 ? ";" : ""), n, $2, $1 / (w * 1e9)) }
+			END { printf tag ": gpu: GPU time per second per client over %s s (spans, overlapping): all %.3f;%s\n", w, all / (w * 1e9), o }'
+	else
+		ro_say "gpu: no client's GPU time (no drm-engine-gpu line in any fdinfo)"
+	fi
+}
+
+# The settings that decide how the CPUs are driven, one line (read only).
+cpu_settings() {
+	g= c= s=
+	for p in "$CPUSYS"/cpufreq/policy[0-9]*; do
+		[ -r "$p/scaling_governor" ] && g="$g ${p##*/} $(echo $(cat "$p/scaling_governor" "$p/scaling_max_freq" 2>/dev/null))"
+	done
+	for x in "$CPUSYS"/cpu[0-9]*; do
+		[ -r "$x/cpu_capacity" ] && c="$c $(cat "$x/cpu_capacity")"
+		[ -r "$x/cpuidle/state1/disable" ] && s="$s$(cat "$x/cpuidle/state1/disable")"
+	done
+	e=$(cat "$R/proc/sys/kernel/sched_energy_aware" 2>/dev/null)
+	r=$(cat "$R/proc/sys/kernel/sched_util_clamp_min_rt_default" 2>/dev/null)
+	read -r k _ 2>/dev/null < "$R/proc/sys/kernel/printk"
+	ro_say "cpu: settings: governor (max kHz)${g:- none}; capacity${c:- none}; state1 disabled by CPU ${s:-none};" \
+		"energy aware ${e:-off (not possible)}; real-time clamp default ${r:-none}; console level ${k:-?}"
+}
