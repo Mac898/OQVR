@@ -14,7 +14,7 @@ S = "${UNPACKDIR}"
 
 inherit oqvr-deploy
 
-# One static binary, as userspace/oqvr-cam/build.sh builds it: the release root is not this distribution's yet.
+# One static binary: it runs from RAM on whatever root is up.
 CFLAGS:append = " -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter"
 LDFLAGS:append = " -static -Wl,--build-id=none"
 

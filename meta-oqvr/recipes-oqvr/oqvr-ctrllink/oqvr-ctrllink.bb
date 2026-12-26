@@ -13,7 +13,7 @@ S = "${UNPACKDIR}"
 
 inherit oqvr-deploy
 
-# One static binary, as userspace/oqvr-ctrllink/in-container.sh builds it, so the image carries a single path.
+# One static binary, so the image carries a single path.
 CFLAGS:append = " -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter"
 LDFLAGS:append = " -static -Wl,--build-id=none"
 

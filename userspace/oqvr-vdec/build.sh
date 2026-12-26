@@ -198,11 +198,11 @@ bundle() {
 	EOF
 	echo "$STREAMS" | while read -r name size _; do echo "$name $size"; done > "$B/SIZES"
 	chmod 755 "$B/run.sh" "$B/rate.sh" "$B/oqvr-vdec" "$B/streamperf.py"
-	# paths relative to OUT, as the headset checks them from /tmp/oqvr: sha256sum -c vdec/SHA256SUMS
+	# the file list, paths relative to OUT (as unpacked in /tmp/oqvr)
 	(cd "$OUT" && sha256sum vdec/oqvr-vdec vdec/run.sh vdec/rate.sh vdec/streamperf.py vdec/VECTORS vdec/RATES vdec/SIZES \
 		vdec/STREAMS.txt vdec/REFERENCE.txt $(sed 's|^\([^ ]*\) .*|vdec/\1|' vdec/REFERENCE.txt) > vdec/SHA256SUMS)
 	tar -C "$OUT" --sort=name --owner=0 --group=0 --numeric-owner --mtime='2026-11-07 00:00' -cf "$OUT/oqvr-vdec.tar" vdec
-	(cd "$OUT" && sha256sum oqvr-vdec.tar vdec/SHA256SUMS && cat vdec/REFERENCE.txt vdec/STREAMS.txt)
+	(cd "$OUT" && sha256sum oqvr-vdec.tar && cat vdec/REFERENCE.txt vdec/STREAMS.txt)
 }
 
 case "${1:-bin}" in

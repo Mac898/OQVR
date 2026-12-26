@@ -3,11 +3,25 @@
  * oqvr-ctrllink: controller wireless link packets and the controller report decoder.
  * Pure functions, no I/O; checked by oqvr-ctrllink --selftest and the host test.
  *
- * Host -> MCU (one packet per write to /dev/syncboss0): the three packets of
- * q2p_cmds[] (wireless mode read GET_DATA 0xd2, beacon start 0x85 argument 0,
- * beacon stop 0x86), the device-list read (GET_DATA 0x7e) and the relay
- * packets of q2p_build_relay() (reads of q2p_read_regs[], data ready = 0).
- * Nothing else is ever built.
+ * Host -> MCU (one packet per write to /dev/syncboss0): the packets of
+ * q2p_cmds[] (wireless mode read GET_DATA 0xd2, the MCU firmware's build block
+ * GET_DATA 0x40, and the beacon start and stop of the two command forms below),
+ * the device-list read (GET_DATA 0x7e) and the relay packets of
+ * q2p_build_relay() (reads of q2p_read_regs[], data ready = 0). Nothing else is
+ * ever built.
+ *
+ * Beacon command forms (the MCU firmware changed the beacon command; the Quest
+ * OS release the headset came from decides which form its firmware takes):
+ *   legacy  start 85 [00] (len 1: force_single_slot 0), stop 86 (len 0);
+ *   enable  start 85 [01 00], stop 85 [00 00] (len 2: enable, force_single_slot).
+ * Both forms are answered with a 0x7d status 0 whether they did anything or
+ * not, so the wireless mode read after each start (2 = beacon) and stop (0 =
+ * idle) is the check. The other form is never sent as a retry: on the older
+ * firmware [01] sets force_single_slot, on the newer one 85 [00] is a stop.
+ *
+ * GET_DATA 0x40 (read only): the MCU answers with its 105-byte build block;
+ * bytes 84..95 are the firmware's 12-hex git commit. Only those 12 characters
+ * are ever printed.
  *
  * MCU -> host: records of a 12-byte driver header + packet [type, seq, len, data].
  * Controller reports are type 0x8f with seq 0 on /dev/syncboss_stream0:
@@ -56,17 +70,29 @@
 #define Q2P_FIELD_LEDCFG	11
 #define Q2P_FIELD_MAX		18
 
-enum { Q2P_CMD_MODE, Q2P_CMD_BEACON_START, Q2P_CMD_BEACON_STOP, Q2P_NCMDS };
+#define Q2P_ITEM_FWVER		0x40
+#define Q2P_FWVER_SHA_OFF	84
+#define Q2P_FWVER_SHA_LEN	12
+
+enum {
+	Q2P_CMD_MODE, Q2P_CMD_BEACON_START, Q2P_CMD_BEACON_STOP, Q2P_CMD_BEACON_START_EN, Q2P_CMD_BEACON_STOP_EN,
+	Q2P_CMD_FWVER, Q2P_NCMDS
+};
 
 /* The only packets oqvr-ctrllink ever writes; byte 1 (seq) is filled in, 1..253 */
-static const uint8_t q2p_cmds[Q2P_NCMDS][4] = {
+static const uint8_t q2p_cmds[Q2P_NCMDS][5] = {
 	{ 0x02, 0x00, 0x01, Q2P_ITEM_MODE },
 	{ 0x85, 0x00, 0x01, 0x00 },
-	{ 0x86, 0x00, 0x00, 0x00 },
+	{ 0x86, 0x00, 0x00 },
+	{ 0x85, 0x00, 0x02, 0x01, 0x00 },
+	{ 0x85, 0x00, 0x02, 0x00, 0x00 },
+	{ 0x02, 0x00, 0x01, Q2P_ITEM_FWVER },
 };
-static const size_t q2p_cmd_len[Q2P_NCMDS] = { 4, 4, 3 };
+static const size_t q2p_cmd_len[Q2P_NCMDS] = { 4, 4, 3, 5, 5, 4 };
 /* reply type each command waits for */
-static const uint8_t q2p_cmd_reply[Q2P_NCMDS] = { Q2P_ITEM_MODE, Q2P_TYPE_STATUS, Q2P_TYPE_STATUS };
+static const uint8_t q2p_cmd_reply[Q2P_NCMDS] = {
+	Q2P_ITEM_MODE, Q2P_TYPE_STATUS, Q2P_TYPE_STATUS, Q2P_TYPE_STATUS, Q2P_TYPE_STATUS, Q2P_ITEM_FWVER
+};
 
 static inline size_t q2p_build(uint8_t *out, int cmd, uint8_t seq)
 {
@@ -75,6 +101,58 @@ static inline size_t q2p_build(uint8_t *out, int cmd, uint8_t seq)
 	memcpy(out, q2p_cmds[cmd], q2p_cmd_len[cmd]);
 	out[1] = seq;
 	return q2p_cmd_len[cmd];
+}
+
+/* The beacon command forms; the names are the setting's words */
+enum { Q2P_BEACON_LEGACY, Q2P_BEACON_ENABLE };
+static const char *const q2p_beacon_names[] = { "legacy", "enable" };
+
+/* The form a setting's first line names ("legacy" or "enable", an optional newline), else -1 */
+static inline int q2p_beacon_form(const char *s, size_t n)
+{
+	int f;
+
+	if (n && s[n - 1] == '\n')
+		n--;
+	for (f = Q2P_BEACON_LEGACY; f <= Q2P_BEACON_ENABLE; f++)
+		if (n == strlen(q2p_beacon_names[f]) && !memcmp(s, q2p_beacon_names[f], n))
+			return f;
+	return -1;
+}
+
+/* The start (@start 1) or stop command of a form */
+static inline int q2p_beacon_cmd(int form, int start)
+{
+	if (form == Q2P_BEACON_ENABLE)
+		return start ? Q2P_CMD_BEACON_START_EN : Q2P_CMD_BEACON_STOP_EN;
+	return start ? Q2P_CMD_BEACON_START : Q2P_CMD_BEACON_STOP;
+}
+
+/*
+ * The git commit of a GET_DATA 0x40 reply's build block (@n bytes at @d): its
+ * 12 hex characters at offset 84, lower case, into @out (13 bytes). 0 when the
+ * reply is too short or those bytes are not hex (@out is then "").
+ */
+static inline int q2p_fw_sha(const uint8_t *d, size_t n, char *out)
+{
+	int i;
+
+	out[0] = 0;
+	if (n < Q2P_FWVER_SHA_OFF + Q2P_FWVER_SHA_LEN)
+		return 0;
+	for (i = 0; i < Q2P_FWVER_SHA_LEN; i++) {
+		uint8_t c = d[Q2P_FWVER_SHA_OFF + i];
+
+		if (c >= 'A' && c <= 'F')
+			c += 'a' - 'A';
+		if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+			out[0] = 0;
+			return 0;
+		}
+		out[i] = (char)c;
+	}
+	out[Q2P_FWVER_SHA_LEN] = 0;
+	return 1;
 }
 
 /*

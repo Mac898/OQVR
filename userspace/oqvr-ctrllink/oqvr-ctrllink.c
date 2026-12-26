@@ -9,16 +9,22 @@
  *   oqvr-ctrllink --selftest
  *
  * Order: open control0 and stream0, then syncboss0 (the MCU starts); read the
- * wireless mode (GET_DATA 0xd2); beacon start (0x85 00); unless --no-enum,
+ * MCU firmware's git commit (GET_DATA 0x40, its 12 hex characters only); read the
+ * wireless mode (GET_DATA 0xd2); beacon start in the form of /tmp/oqvr/beacon_form
+ * (ctrllink_proto.h: legacy 85 [00], enable 85 [01 00]; no file = legacy) and the
+ * mode read again (`beacon FORM: mode N after start`, 2 expected); unless --no-enum,
  * once controllers report (at most 8 s): the connected-device list (GET_DATA
  * 0x7e) and per controller the version, capability, battery and IMU info/config
  * registers (relay reads, raw bytes printed) and data ready (relay write of
  * register 0x09 = 0); decode the 0x8f
  * reports for N seconds (button/touch/battery changes as they happen, stick
  * and triggers at most 10 per second per controller, a summary every second);
- * beacon stop (0x86); read the mode again; close (the driver shuts the MCU
- * down). SIGINT/SIGTERM end the capture early and still stop the beacon.
- * Writes only the three packets of q2p_cmds[], the device-list read and the
+ * beacon stop in the same form (legacy 86, enable 85 [00 00]); read the mode
+ * again (`beacon FORM: mode N after stop`, 0 expected); close (the driver shuts
+ * the MCU down). SIGINT/SIGTERM end the capture early and still stop the beacon.
+ * A mode other than the expected one is printed as a mismatch and makes the exit
+ * code 1; the other form is never tried.
+ * Writes only the packets of q2p_cmds[], the device-list read and the
  * relay packets q2p_build_relay() builds; with --cal-read also the register 0x2b
  * reads of q2p_build_cal_read(), with --led-schedule the 0xef / 0x64 / register
  * 0x28 packets of q2p_build_nice_slots(), q2p_build_nice_commit() and
@@ -68,6 +74,8 @@
 #define DEV_CONTROL	"/dev/syncboss_control0"
 #define MAXCTRL		4
 #define REPLY_MS	3000
+/* The beacon command form, one line `legacy` or `enable`, written by the init from the launch's setting */
+#define BEACON_FILE	"/tmp/oqvr/beacon_form"
 
 static volatile sig_atomic_t stop_req;
 static int quiet, raw, no_enum;
@@ -220,7 +228,7 @@ static void on_control_pkt(void *ctx, uint8_t type, uint8_t seq, const uint8_t *
 	struct waitreply *w = ctx;
 
 	if (w && !w->got && seq == w->seq &&
-	    (type == w->type || (w->type == Q2P_RELAY && type == Q2P_TYPE_STATUS))) {
+	    (type == w->type || ((w->type == Q2P_RELAY || w->type == Q2P_ITEM_FWVER) && type == Q2P_TYPE_STATUS))) {
 		w->got = 1;
 		w->got_type = type;
 		w->len = n;
@@ -530,8 +538,9 @@ static int enumerate(int mcu, int ctl, int stream, uint8_t *seq)
 /* Send one allowed command and wait for its reply. Returns 0 and fills @w, or -1. */
 static int command(int mcu, int ctl, int stream, int cmd, uint8_t seq, struct waitreply *w)
 {
-	static const char *names[] = { "mode", "beacon-start", "beacon-stop" };
-	uint8_t pkt[4];
+	static const char *names[] = { "mode", "beacon-start", "beacon-stop", "beacon-start", "beacon-stop",
+				       "mcu-firmware" };
+	uint8_t pkt[8];
 	size_t len = q2p_build(pkt, cmd, seq);
 	uint64_t deadline;
 
@@ -539,7 +548,10 @@ static int command(int mcu, int ctl, int stream, int cmd, uint8_t seq, struct wa
 	w->seq = seq;
 	w->type = q2p_cmd_reply[cmd];
 	if (!len || write(mcu, pkt, len) != (ssize_t)len) {
-		printf("oqvr-ctrllink %.3f %s: write failed: %s\n", tsec(), names[cmd], strerror(errno));
+		int e = errno;
+
+		printf("oqvr-ctrllink %.3f %s: write failed: %s%s\n", tsec(), names[cmd], strerror(e),
+		       e == EPERM ? " (refused by the kernel: no allowlist entry)" : "");
 		return -1;
 	}
 	deadline = now_ns() + REPLY_MS * 1000000ull;
@@ -554,9 +566,11 @@ static int command(int mcu, int ctl, int stream, int cmd, uint8_t seq, struct wa
 		printf("oqvr-ctrllink %.3f %s: no reply in %d ms\n", tsec(), names[cmd], REPLY_MS);
 		return -1;
 	}
-	if (w->type == Q2P_TYPE_STATUS)
+	if (w->type == Q2P_TYPE_STATUS || w->got_type == Q2P_TYPE_STATUS)
 		printf("oqvr-ctrllink %.3f %s: status 0x%" PRIx64 "\n", tsec(), names[cmd],
 		       w->len >= 4 ? q2p_le(w->data, 4) : (uint64_t)-1);
+	else if (cmd == Q2P_CMD_FWVER)
+		;	/* the caller prints the git commit only */
 	else
 		printf("oqvr-ctrllink %.3f %s: %d (0 idle, 1 device management, 2 beacon)\n", tsec(),
 		       names[cmd], w->len >= 1 ? w->data[0] : -1);
@@ -655,11 +669,69 @@ static void summary(double dt, uint32_t *last_imu)
 	}
 }
 
+/* The beacon form from BEACON_FILE; a missing or unreadable file, or another word, is the legacy form */
+static int beacon_form(void)
+{
+	char b[32];
+	ssize_t n = -1;
+	int fd = open(BEACON_FILE, O_RDONLY | O_CLOEXEC), f;
+
+	if (fd >= 0) {
+		n = read(fd, b, sizeof(b));
+		close(fd);
+	}
+	f = n > 0 ? q2p_beacon_form(b, (size_t)n) : -1;
+	if (f < 0) {
+		printf("oqvr-ctrllink %.3f beacon form legacy (%s %s)\n", tsec(), BEACON_FILE,
+		       n > 0 ? "names no form" : "missing");
+		return Q2P_BEACON_LEGACY;
+	}
+	printf("oqvr-ctrllink %.3f beacon form %s (%s)\n", tsec(), q2p_beacon_names[f], BEACON_FILE);
+	return f;
+}
+
+/* The MCU firmware's git commit (GET_DATA 0x40): only its 12 hex characters are printed, never the rest */
+static void mcu_firmware(int mcu, int ctl, int stream)
+{
+	struct waitreply w;
+	char sha[Q2P_FWVER_SHA_LEN + 1];
+
+	if (command(mcu, ctl, stream, Q2P_CMD_FWVER, 6, &w) != 0 || w.got_type != Q2P_ITEM_FWVER)
+		return;
+	if (q2p_fw_sha(w.data, w.len, sha))
+		printf("oqvr-ctrllink %.3f mcu firmware git %s\n", tsec(), sha);
+	else
+		printf("oqvr-ctrllink %.3f mcu firmware: a %zu-byte build block without a git commit at %d\n", tsec(),
+		       w.len, Q2P_FWVER_SHA_OFF);
+}
+
+/* The wireless mode after a beacon start (2 expected) or stop (0): `beacon FORM: mode N after start|stop`. 0 if as expected. */
+static int beacon_check(int mcu, int ctl, int stream, int form, int start, uint8_t seq)
+{
+	struct waitreply w;
+	int want = start ? 2 : 0, mode;
+
+	if (command(mcu, ctl, stream, Q2P_CMD_MODE, seq, &w) != 0 || w.len < 1) {
+		printf("oqvr-ctrllink %.3f beacon %s: mode unknown after %s (no reply)\n", tsec(), q2p_beacon_names[form],
+		       start ? "start" : "stop");
+		return -1;
+	}
+	mode = w.data[0];
+	if (mode == want) {
+		printf("oqvr-ctrllink %.3f beacon %s: mode %d after %s\n", tsec(), q2p_beacon_names[form], mode,
+		       start ? "start" : "stop");
+		return 0;
+	}
+	printf("oqvr-ctrllink %.3f beacon %s: mode %d after %s, expected %d (mismatch)\n", tsec(), q2p_beacon_names[form],
+	       mode, start ? "start" : "stop", want);
+	return -1;
+}
+
 int selftest(void);
 
 int main(int argc, char **argv)
 {
-	int seconds = 20, i, mcu, ctl, stream, rc = 0, beacon = 0;
+	int seconds = 20, i, mcu, ctl, stream, rc = 0, beacon = 0, form;
 	uint32_t last_imu[MAXCTRL] = { 0 };
 	struct waitreply w;
 	uint64_t end, next_sum;
@@ -702,13 +774,13 @@ int main(int argc, char **argv)
 		}
 	}
 	if (seconds < 1 || seconds > 120) {
-		fprintf(stderr, "oqvr-ctrllink: --seconds must be 1..120\n");
+		fprintf(stderr, "oqvr-ctrllink: --seconds must be 1..120 (given %d)\n", seconds);
 		return 2;
 	}
 	if (led_on < 1 || led_on > 35 || led_delay_adj < -20000 || led_delay_adj > 20000 || (cal_out && !cal_read) ||
 	    (prox && (cal_read || led_sched))) {
-		fprintf(stderr, "oqvr-ctrllink: --led-ontime 1..35, --led-delay-adj -20000..20000, --cal-out needs --cal-read, "
-			"not with --prox-cal\n");
+		fprintf(stderr, "oqvr-ctrllink: --led-ontime 1..35 (given %u), --led-delay-adj -20000..20000 (given %d), "
+			"--cal-out needs --cal-read, not with --prox-cal\n", led_on, led_delay_adj);
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -740,11 +812,16 @@ int main(int argc, char **argv)
 		return rc;
 	}
 
+	form = beacon_form();
+	mcu_firmware(mcu, ctl, stream);
 	command(mcu, ctl, stream, Q2P_CMD_MODE, 1, &w);
-	if (command(mcu, ctl, stream, Q2P_CMD_BEACON_START, 2, &w) == 0 && w.len >= 4 &&
+	if (command(mcu, ctl, stream, q2p_beacon_cmd(form, 1), 2, &w) == 0 && w.len >= 4 &&
 	    q2p_le(w.data, 4) == 0)
 		beacon = 1;
 	else
+		rc = 1;
+	/* the status says nothing about the form: the mode read does (no retry with the other form) */
+	if (beacon && beacon_check(mcu, ctl, stream, form, 1, 5))
 		rc = 1;
 
 	uint8_t seq = 10;
@@ -798,9 +875,10 @@ int main(int argc, char **argv)
 	}
 
 	/* beacon stop even if the start reply was lost */
-	if (command(mcu, ctl, stream, Q2P_CMD_BEACON_STOP, 3, &w) != 0)
+	if (command(mcu, ctl, stream, q2p_beacon_cmd(form, 0), 3, &w) != 0)
 		rc = 1;
-	command(mcu, ctl, stream, Q2P_CMD_MODE, 4, &w);
+	if (beacon_check(mcu, ctl, stream, form, 0, 4))
+		rc = 1;
 	for (i = 0; i < MAXCTRL; i++)
 		if (ctrls[i].reports)
 			printf("oqvr-ctrllink total %s id-hash %04x reports %u items %u imu %u bad %u joined %u unknown %u\n",
@@ -847,14 +925,36 @@ static size_t put_hdr(uint8_t *d, uint64_t id, uint8_t hand)
 int selftest(void)
 {
 	struct q2p_ctrl cs[2];
-	uint8_t d[96], pkt[4];
+	uint8_t d[96], pkt[8];
 	size_t n;
 	int i, a, b, c;
 
-	/* builder: only the three packets, only user seqs */
+	/* builder: only the fixed packets, only user seqs; both beacon forms byte for byte */
 	CHECK(q2p_build(pkt, Q2P_CMD_MODE, 7) == 4 && pkt[0] == 0x02 && pkt[1] == 7 && pkt[2] == 1 && pkt[3] == 0xd2);
 	CHECK(q2p_build(pkt, Q2P_CMD_BEACON_START, 8) == 4 && pkt[0] == 0x85 && pkt[2] == 1 && pkt[3] == 0);
 	CHECK(q2p_build(pkt, Q2P_CMD_BEACON_STOP, 9) == 3 && pkt[0] == 0x86 && pkt[2] == 0);
+	CHECK(q2p_build(pkt, Q2P_CMD_BEACON_START_EN, 8) == 5 && !memcmp(pkt, "\x85\x08\x02\x01\x00", 5));
+	CHECK(q2p_build(pkt, Q2P_CMD_BEACON_STOP_EN, 9) == 5 && !memcmp(pkt, "\x85\x09\x02\x00\x00", 5));
+	CHECK(q2p_build(pkt, Q2P_CMD_FWVER, 6) == 4 && !memcmp(pkt, "\x02\x06\x01\x40", 4));
+	CHECK(q2p_beacon_cmd(Q2P_BEACON_LEGACY, 1) == Q2P_CMD_BEACON_START &&
+	      q2p_beacon_cmd(Q2P_BEACON_LEGACY, 0) == Q2P_CMD_BEACON_STOP &&
+	      q2p_beacon_cmd(Q2P_BEACON_ENABLE, 1) == Q2P_CMD_BEACON_START_EN &&
+	      q2p_beacon_cmd(Q2P_BEACON_ENABLE, 0) == Q2P_CMD_BEACON_STOP_EN);
+	CHECK(q2p_beacon_form("legacy\n", 7) == Q2P_BEACON_LEGACY && q2p_beacon_form("enable", 6) == Q2P_BEACON_ENABLE);
+	CHECK(q2p_beacon_form("enabled\n", 8) < 0 && q2p_beacon_form("", 0) < 0 && q2p_beacon_form("Enable", 6) < 0 &&
+	      q2p_beacon_form("enable\n\n", 8) < 0);
+	{
+		/* the 0x40 build block: the 12 hex characters at 84 only */
+		uint8_t blk[105];
+		char sha[13];
+
+		memset(blk, 'x', sizeof(blk));
+		memcpy(blk + 84, "4A1cd5eb550c", 12);
+		CHECK(q2p_fw_sha(blk, sizeof(blk), sha) && !strcmp(sha, "4a1cd5eb550c"));
+		CHECK(!q2p_fw_sha(blk, 95, sha) && sha[0] == 0);
+		blk[90] = 'g';
+		CHECK(!q2p_fw_sha(blk, sizeof(blk), sha) && sha[0] == 0);
+	}
 	CHECK(q2p_build(pkt, Q2P_NCMDS, 1) == 0 && q2p_build(pkt, -1, 1) == 0);
 	CHECK(q2p_build(pkt, Q2P_CMD_MODE, 0) == 0 && q2p_build(pkt, Q2P_CMD_MODE, 254) == 0);
 	{
