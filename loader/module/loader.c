@@ -21,6 +21,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/pm_runtime.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
@@ -33,6 +34,7 @@
 #include "core.h" /* Matching kernel's drivers/usb/dwc3; no guessed offsets. */
 #include "qkx_handoff.h"
 #include "qkx_internal.h"
+#include "unwind.h"
 
 #define QKX_LO 0x90000000ULL
 #define QKX_HI 0x93400000ULL
@@ -78,7 +80,7 @@ static char *bypass_devices;
 static bool bypass_resolve_only;
 static bool selfcheck_only;
 module_param(selfcheck_only, bool, 0);
-MODULE_PARM_DESC(selfcheck_only, "Validate the other parameters and run the kernel compatibility self-check for the mode they select, then return -ECANCELED (passed) or the refusal, with nothing opened, staged or changed");
+MODULE_PARM_DESC(selfcheck_only, "Validate the other parameters and run the kernel compatibility self-check for the mode they select, with execute=1 also the jump's own read-only checks (devices, boot mode, SMMU streams, the handoff files, their policy and key), then return -ECANCELED (passed) or the refusal, with nothing staged or changed");
 module_param(image, charp, 0);
 module_param(initrd, charp, 0);
 module_param(dtb, charp, 0);
@@ -106,7 +108,7 @@ MODULE_PARM_DESC(syncboss_spi, "SPI device name of the syncboss MCU (board-speci
 module_param(kernel_text_offset, ulong, 0);
 MODULE_PARM_DESC(kernel_text_offset, "ARM64 Image text_offset; entry = 0x90000000 + this. Default 0x80000 (downstream Oculus 4.19). Pass 0 for a mainline Image whose header text_offset is 0. Must equal the Image header's text_offset.");
 module_param(bypass_devices, charp, 0);
-MODULE_PARM_DESC(bypass_devices, "'/'-separated list of DT platform device names whose non-secure apps_smmu context bank is put into CB-level stage-1 bypass (clear SCTLR.M -> IOVA=PA) just before the jump, so a target kernel that leaves apps_smmu disabled can DMA with physical addresses. Separator is '/': it can't appear in a dev_name and is not shell-special, so the value needs no quoting through run.sh/adb/device-sh (a shell-special separator would be split by a shell layer and silently half-apply). Any char outside [alnum . , - _ @ : /] is rejected with -EINVAL. Each name is resolved to its SMMU master and flipped all-or-nothing under runtime guards (single stream, SMR mask==0, secure-SID denylist, CB-exclusivity, geometry, already-bypassed abort, readback+restore). The caller is responsible for the target being safe to bypass (quiesced, not a shared wrapper CB co-used by an active sibling) - the loader's guards are a backstop, not a vetting. The named device is resolved by walking UP to its arm-smmu master, so name the fwspec-bearing node or a descendant of it. USB only: bypass_devices=a600000.dwc3 (its parent a600000.ssusb carries the stream; the gadget is suspended anyway). USB+syncboss: bypass_devices=a600000.dwc3/8c0000.qcom,qupv3_2_geni_se plus suspend_syncboss=1 (name the QUP WRAPPER, not the SE, which is a DT sibling; no quoting needed). Default empty.");
+MODULE_PARM_DESC(bypass_devices, "'/'-separated list of DT platform device names whose non-secure apps_smmu context bank is put into CB-level stage-1 bypass (clear SCTLR.M -> IOVA=PA) just before the jump, so a target kernel that leaves apps_smmu disabled can DMA with physical addresses. Separator is '/': it can't appear in a dev_name and is not shell-special, so the value needs no quoting through run.sh/adb/device-sh (a shell-special separator would be split by a shell layer and silently half-apply). Any char outside [alnum . , - _ @ : /] is rejected with -EINVAL. Each name is resolved to its SMMU master and flipped all-or-nothing under runtime guards (single stream, SMR mask==0, secure-SID denylist, CB-exclusivity, geometry, already-bypassed abort, readback+restore). The caller is responsible for the target being safe to bypass (quiesced) - the loader's guards are a backstop, not a vetting. For a QUP wrapper, every other serial engine linked to it by qcom,wrapper-core must reach runtime suspend within 1 s and is then held there until the jump (the syncboss SPI controller under suspend_syncboss=1 is quiesced by that suspend instead); otherwise the jump is refused before any CB is written. The named device is resolved by walking UP to its arm-smmu master, so name the fwspec-bearing node or a descendant of it. USB only: bypass_devices=a600000.dwc3 (its parent a600000.ssusb carries the stream; the gadget is suspended anyway). USB+syncboss: bypass_devices=a600000.dwc3/8c0000.qcom,qupv3_2_geni_se plus suspend_syncboss=1 (name the QUP WRAPPER, not the SE, which is a DT sibling; no quoting needed). Default empty.");
 module_param(bypass_resolve_only, bool, 0);
 MODULE_PARM_DESC(bypass_resolve_only, "Dry run: resolve every bypass_devices entry read-only through all guards and log each resolved CB/SID, then stop WITHOUT writing any CB and WITHOUT jumping. For a Phase-A pre-flight to confirm a multi-entry set resolves as expected before the real run. Requires bypass_devices and execute=0; pure register reads, no device risk.");
 module_param(disconnect_qmp, bool, 0);
@@ -802,6 +804,10 @@ struct qkx_bypass_stream {
 	phys_addr_t cb_phys;
 	u32 orig_sctlr;
 	bool applied;
+	/* The master's DT node (set by resolve): the node the serial engines
+	 * sharing a QUP wrapper's stream point at. Pointer compare and phandle
+	 * read only; the master stays bound while we run (userspace frozen). */
+	const struct device_node *master_np;
 };
 
 /* find_dev signature (bus_find_device_by_name), passed down from qkx_execute. */
@@ -903,7 +909,7 @@ static int qkx_stream_resolve(struct qkx_bypass_stream *s, void __iomem *gr0,
 	/* CB-exclusivity: exactly one TRANSLATE S2CR may target this CB, else
 	 * bypassing it would also bypass an unrelated stream. NOTE: this catches
 	 * several SIDs sharing a CB; it does NOT catch one wrapper SID shared by
-	 * several devices (e.g. a QUP SE-DMA wrapper) — that is a run-plan pre-flight. */
+	 * several devices (a QUP wrapper's serial engines) — qkx_qup_check does. */
 	cb_users = 0;
 	for (n = 0; n < numsmrg; n++) {
 		u32 r = readl_relaxed(gr0 + QKX_SMMU_GR0_S2CR(n));
@@ -934,6 +940,7 @@ static int qkx_stream_resolve(struct qkx_bypass_stream *s, void __iomem *gr0,
 	s->idx = idx;
 	s->cbndx = cbndx;
 	s->cb_phys = QKX_APPS_SMMU_PHYS + cb_off;
+	s->master_np = dev->of_node;
 	pr_emerg("quest_kexec: bypass: resolved %s -> master %s sid=%#x idx=%d CB%u @%pa\n",
 		 name, dev_name(dev), sid, idx, cbndx, &s->cb_phys);
 	ret = 0;
@@ -1044,12 +1051,314 @@ static int qkx_stream_undo(struct qkx_bypass_stream *s)
 	return 0;
 }
 
+/* Serial engines sharing a bypassed stream. A QUP wrapper's apps_smmu stream
+ * carries the SE-DMA of every serial engine (SE) on that wrapper, and each SE's
+ * DT node points at its wrapper with "qcom,wrapper-core" (read by the i2c,
+ * HS-UART and SPI GENI drivers at probe). Clearing SCTLR.M on that context bank
+ * makes any SE-DMA still running, or started before the jump, use its IOVA as
+ * a physical address: stray writes into memory, or a secure-region access.
+ *
+ * The check decides from runtime PM and never reads SE registers. The GENI SE
+ * drivers keep an SE runtime-active for the whole of a transfer: the i2c driver
+ * takes a runtime reference before it programs SE-DMA and drops it only after
+ * the transfer completed or was cancelled and its buffers were unmapped; the
+ * HS-UART runtime suspend stops the RX sequencer (and with it RX DMA) first and
+ * stays active if that fails. So a runtime-suspended SE has no DMA armed. The
+ * SE registers that would show a transfer (SE_DMA_DEBUG_REG0, SE_DMA_TX/RX_LEN,
+ * SE_GENI_STATUS) are not read: their clocks cannot be proven on here (a runtime
+ * suspend that fails after turning the clocks off leaves the status active),
+ * and a read of an unclocked SE can stall the bus.
+ *
+ * A suspended SE is then held there by disabling its runtime PM: any later
+ * resume fails with -EACCES, and the i2c driver refuses a transfer outright
+ * while its runtime PM is disabled. The HS-UART driver powers itself on by
+ * hand when runtime PM is disabled, but only from tty open, close and ioctl
+ * calls, which come from userspace (frozen). The hold lasts until the jump
+ * and is re-checked on the last CPU just before it; every return to Android
+ * re-enables runtime PM first.
+ *
+ * The SE whose client was quiesced by the loader itself (the syncboss SPI
+ * controller under suspend_syncboss=1) is logged, not held: its client's
+ * suspend is what quiesces it, as before.
+ */
+#define QKX_QUP_COMPAT "qcom,qupv3-geni-se"
+#define QKX_QUP_LINK "qcom,wrapper-core"
+/* Longer than the SE drivers' autosuspend delays (i2c 250 ms, HS-UART 150 ms,
+ * SPI 250 ms), so an SE that finished its last transfer suspends in time. */
+#define QKX_QUP_WAIT_MS 1000
+#define QKX_QUP_POLL_MS 10
+
+struct qkx_qup_sib {
+	struct device *dev;
+	bool exempt;	/* quiesced by its client's suspend: logged only */
+	bool pinned;	/* runtime PM disabled by us while suspended */
+};
+
+static struct {
+	int (*for_each_dev)(struct bus_type *, struct device *, void *,
+			    int (*)(struct device *, void *));
+	struct property *(*find_prop)(const struct device_node *, const char *, int *);
+	int (*is_compat)(const struct device_node *, const char *);
+	void (*rpm_disable)(struct device *, bool);
+	void (*rpm_enable)(struct device *);
+	int (*rpm_suspend)(struct device *, int);
+	struct device *(*get_dev)(struct device *);
+} qkx_qup;
+static struct qkx_qup_sib *qkx_qup_sibs;
+static unsigned int qkx_qup_n;
+
+struct qkx_qup_scan {
+	const struct device_node *wrapper;
+	struct qkx_qup_sib *sibs;	/* NULL: count only */
+	unsigned int n, max;
+};
+
+static int qkx_qup_scan_one(struct device *dev, void *data)
+{
+	struct qkx_qup_scan *sc = data;
+	struct property *p;
+	int len = 0;
+
+	if (!dev->of_node)
+		return 0;
+	p = qkx_qup.find_prop(dev->of_node, QKX_QUP_LINK, &len);
+	if (!p || !p->value || len != sizeof(__be32) ||
+	    be32_to_cpup(p->value) != sc->wrapper->phandle)
+		return 0;
+	if (sc->sibs && sc->n < sc->max)
+		sc->sibs[sc->n].dev = qkx_qup.get_dev(dev);
+	sc->n++;
+	return 0;
+}
+
+struct qkx_rpm_state {
+	int status, usage, error;
+	unsigned int depth;
+	bool pending, bound;
+};
+
+/* Read without dev->power.lock. The decision rests only on runtime_status
+ * read after __pm_runtime_disable() returned: with runtime PM disabled the PM
+ * core changes no status by itself (rpm_suspend and rpm_resume both return
+ * -EACCES), so that read is stable. The other fields are for the log. */
+static void qkx_rpm_read(struct device *dev, struct qkx_rpm_state *st)
+{
+	st->status = READ_ONCE(dev->power.runtime_status);
+	st->depth = dev->power.disable_depth;
+	st->usage = atomic_read(&dev->power.usage_count);
+	st->error = READ_ONCE(dev->power.runtime_error);
+	st->pending = dev->power.request_pending;
+	st->bound = READ_ONCE(dev->driver) != NULL;
+}
+
+static const char *qkx_rpm_name(int status)
+{
+	static const char *const names[] = {
+		[RPM_ACTIVE] = "active", [RPM_RESUMING] = "resuming",
+		[RPM_SUSPENDED] = "suspended", [RPM_SUSPENDING] = "suspending",
+	};
+
+	return status >= 0 && (unsigned int)status < ARRAY_SIZE(names) ? names[status] : "?";
+}
+
+/* Every SE's measured state, one line each, so a refusal carries its
+ * evidence: status/d<disable_depth>/u<usage_count>/e<runtime_error>, plus
+ * "pending" (a runtime PM request queued), "unbound" (no driver), "held"
+ * (runtime PM disabled by us) or "client-quiesced" (logged only). */
+static void qkx_qup_log(const char *what, unsigned int ms)
+{
+	unsigned int i;
+
+	for (i = 0; i < qkx_qup_n; i++) {
+		struct qkx_rpm_state st;
+
+		qkx_rpm_read(qkx_qup_sibs[i].dev, &st);
+		pr_emerg("quest_kexec: bypass: serial engine %s %s/d%u/u%d/e%d%s%s%s%s (%s, %u ms)\n",
+			 dev_name(qkx_qup_sibs[i].dev), qkx_rpm_name(st.status),
+			 st.depth, st.usage, st.error,
+			 st.pending ? "/pending" : "",
+			 st.bound ? "" : "/unbound",
+			 qkx_qup_sibs[i].pinned ? "/held" : "",
+			 qkx_qup_sibs[i].exempt ? "/client-quiesced" : "",
+			 what, ms);
+	}
+}
+
+/* Undo the hold on every SE and forget them. Idempotent; called on every
+ * return to Android after a check. */
+static void qkx_qup_release(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < qkx_qup_n; i++) {
+		if (qkx_qup_sibs[i].pinned)
+			qkx_qup.rpm_enable(qkx_qup_sibs[i].dev);
+		put_device(qkx_qup_sibs[i].dev);
+	}
+	kfree(qkx_qup_sibs);
+	qkx_qup_sibs = NULL;
+	qkx_qup_n = 0;
+}
+
+/* Hold one SE runtime-suspended if it is. Returns true when held. */
+static bool qkx_qup_hold(struct qkx_qup_sib *sib)
+{
+	struct qkx_rpm_state st;
+
+	qkx_rpm_read(sib->dev, &st);
+	if (st.status != RPM_SUSPENDED)
+		return false;
+	/* check_resume=true: a queued resume request is carried out first, so
+	 * a pending transfer is not lost; the device then reads active below. */
+	qkx_qup.rpm_disable(sib->dev, true);
+	qkx_rpm_read(sib->dev, &st);
+	if (st.status == RPM_SUSPENDED) {
+		sib->pinned = true;
+		return true;
+	}
+	/* It resumed under us: give it back, re-arm its autosuspend (a no-op
+	 * while it is in use) and look again on the next poll. */
+	qkx_qup.rpm_enable(sib->dev);
+	qkx_qup.rpm_suspend(sib->dev, RPM_ASYNC | RPM_AUTO);
+	return false;
+}
+
+/* For every resolved stream whose master is a QUP wrapper: find the SEs on it
+ * and, unless dry, wait up to QKX_QUP_WAIT_MS for each (but the one quiesced by
+ * its client) to be runtime-suspended and hold it there. Any SE still not
+ * suspended at the deadline refuses the bypass (-EBUSY) with nothing held and
+ * no CB written. A wrapper with no SE found refuses (-ENODEV): this kernel's
+ * DT does not link SEs the way this check expects. dry: log only. */
+static int qkx_qup_check(const struct qkx_bypass_stream *streams, int n,
+			 struct bus_type *bus, struct device *quiesced, bool dry)
+{
+	struct qkx_qup_scan sc;
+	ktime_t t0 = ktime_get();
+	unsigned int total = 0, i, waited;
+	int s;
+
+	qkx_qup.for_each_dev = (void *)lookup("bus_for_each_dev");
+	qkx_qup.find_prop = (void *)lookup("of_find_property");
+	qkx_qup.is_compat = (void *)lookup("of_device_is_compatible");
+	qkx_qup.rpm_disable = (void *)lookup("__pm_runtime_disable");
+	qkx_qup.rpm_enable = (void *)lookup("pm_runtime_enable");
+	qkx_qup.rpm_suspend = (void *)lookup("__pm_runtime_suspend");
+	qkx_qup.get_dev = (void *)lookup("get_device");
+	if (!qkx_qup.for_each_dev || !qkx_qup.find_prop || !qkx_qup.is_compat ||
+	    !qkx_qup.rpm_disable || !qkx_qup.rpm_enable || !qkx_qup.rpm_suspend ||
+	    !qkx_qup.get_dev) {
+		pr_emerg("quest_kexec: bypass: serial-engine check symbols missing; refusing\n");
+		return -ENOENT;
+	}
+	/* Count, then collect (nothing binds or unbinds while we are frozen; a
+	 * different count on the second pass refuses). */
+	for (s = 0; s < n; s++) {
+		if (!streams[s].master_np)
+			continue;
+		sc = (struct qkx_qup_scan){ .wrapper = streams[s].master_np };
+		if (streams[s].master_np->phandle)
+			qkx_qup.for_each_dev(bus, NULL, &sc, qkx_qup_scan_one);
+		if (!sc.n && qkx_qup.is_compat(streams[s].master_np, QKX_QUP_COMPAT)) {
+			pr_emerg("quest_kexec: bypass: QUP wrapper %s has no serial engine linked by %s; unknown layout, refusing\n",
+				 streams[s].lookup, QKX_QUP_LINK);
+			return -ENODEV;
+		}
+		total += sc.n;
+	}
+	if (!total)
+		return 0;
+	qkx_qup_sibs = kcalloc(total, sizeof(*qkx_qup_sibs), GFP_KERNEL);
+	if (!qkx_qup_sibs)
+		return -ENOMEM;
+	for (s = 0; s < n; s++) {
+		if (!streams[s].master_np || !streams[s].master_np->phandle)
+			continue;
+		sc = (struct qkx_qup_scan){
+			.wrapper = streams[s].master_np,
+			.sibs = qkx_qup_sibs + qkx_qup_n, .max = total - qkx_qup_n,
+		};
+		qkx_qup.for_each_dev(bus, NULL, &sc, qkx_qup_scan_one);
+		qkx_qup_n += min(sc.n, sc.max);
+		if (sc.n > sc.max)
+			break;
+	}
+	if (qkx_qup_n != total) {
+		pr_emerg("quest_kexec: bypass: serial engines changed while counting (%u then %u); refusing\n",
+			 total, qkx_qup_n);
+		qkx_qup_release();
+		return -EBUSY;
+	}
+	for (i = 0; i < qkx_qup_n; i++) {
+		struct device *d = quiesced;
+		int hops;
+
+		for (hops = 0; d && hops < 8; d = d->parent, hops++)
+			if (d == qkx_qup_sibs[i].dev)
+				qkx_qup_sibs[i].exempt = true;
+	}
+	if (dry) {
+		qkx_qup_log("found (dry run, nothing held)", 0);
+		qkx_qup_release();
+		return 0;
+	}
+	for (;;) {
+		int busy = -1;
+
+		for (i = 0; i < qkx_qup_n; i++)
+			if (!qkx_qup_sibs[i].exempt && !qkx_qup_sibs[i].pinned &&
+			    !qkx_qup_hold(&qkx_qup_sibs[i]) && busy < 0)
+				busy = i;
+		waited = (unsigned int)ktime_ms_delta(ktime_get(), t0);
+		if (busy < 0) {
+			qkx_qup_log("idle, held for the jump", waited);
+			return 0;
+		}
+		if (waited >= QKX_QUP_WAIT_MS) {
+			struct qkx_rpm_state st;
+
+			qkx_qup_log("at the refusal", waited);
+			qkx_rpm_read(qkx_qup_sibs[busy].dev, &st);
+			pr_emerg("quest_kexec: bypass: serial engine %s still %s (usage %d) after %u ms of %u ms; refusing the bypass, no CB written\n",
+				 dev_name(qkx_qup_sibs[busy].dev), qkx_rpm_name(st.status),
+				 st.usage, waited, QKX_QUP_WAIT_MS);
+			qkx_qup_release();
+			return -EBUSY;
+		}
+		msleep(QKX_QUP_POLL_MS);
+	}
+}
+
+/* On the last CPU, just before the jump: every held SE must still be held and
+ * suspended. Past the point of no return there is no way back to Android, so
+ * a broken hold resets the device (which re-initialises the SMMU) rather than
+ * jumping with a possibly running transfer on a bypassed stream. */
+static void qkx_qup_final(void)
+{
+	unsigned int i;
+
+	if (!qkx_qup_n)
+		return;
+	for (i = 0; i < qkx_qup_n; i++) {
+		struct qkx_rpm_state st;
+
+		if (!qkx_qup_sibs[i].pinned)
+			continue;
+		qkx_rpm_read(qkx_qup_sibs[i].dev, &st);
+		if (st.status != RPM_SUSPENDED || !st.depth) {
+			qkx_qup_log("lost their hold before the jump", 0);
+			panic("quest_kexec: serial engine %s left suspend before the jump",
+			      dev_name(qkx_qup_sibs[i].dev));
+		}
+	}
+	qkx_qup_log("still suspended at the jump", 0);
+}
+
 /* Resolve every configured stream read-only, then apply them all-or-nothing:
  * any resolve failure aborts before any write; any apply failure undoes the
  * streams already flipped. */
 static int qkx_bypass_all(struct qkx_bypass_stream *streams, int n,
 			  struct bus_type *platform_bus, qkx_find_dev_fn find_dev,
-			  bool dry)
+			  struct device *quiesced, bool dry)
 {
 	void __iomem *gr0;
 	const void *apps_smmu;
@@ -1088,6 +1397,11 @@ static int qkx_bypass_all(struct qkx_bypass_stream *streams, int n,
 				ret = -EINVAL;
 				goto out;
 			}
+	/* Before any CB write: the other serial engines on a QUP wrapper's
+	 * stream must be idle and held so for the jump (dry: listed only). */
+	ret = qkx_qup_check(streams, n, platform_bus, quiesced, dry);
+	if (ret)
+		goto out;
 	if (dry) {
 		/* bypass_resolve_only: every stream resolved read-only and passed all
 		 * guards; stop before any CB write so a Phase-A pre-flight can confirm
@@ -1121,6 +1435,8 @@ static int qkx_bypass_all(struct qkx_bypass_stream *streams, int n,
 	}
 	ret = 0;
 out:
+	if (ret)
+		qkx_qup_release();
 	iounmap(gr0);
 	return ret;
 }
@@ -1180,7 +1496,7 @@ static bool qkx_bypass_configured(void)
  * it resolves + flips; from qkx_init with bypass_resolve_only (dry=true) it
  * resolves + logs only. Owns the copy of bypass_devices the lookups point into. */
 static int qkx_run_bypass(struct bus_type *platform_bus, qkx_find_dev_fn find_dev,
-			  bool dry)
+			  struct device *quiesced, bool dry)
 {
 	struct qkx_bypass_stream streams[QKX_BYPASS_MAX];
 	char *copy;
@@ -1206,9 +1522,125 @@ static int qkx_run_bypass(struct bus_type *platform_bus, qkx_find_dev_fn find_de
 		kfree(copy);
 		return -EINVAL;
 	}
-	ret = qkx_bypass_all(streams, n, platform_bus, find_dev, dry);
+	ret = qkx_bypass_all(streams, n, platform_bus, find_dev, quiesced, dry);
 	kfree(copy);
 	return ret;
+}
+
+/* The window the payload is copied to must be System RAM as a whole. */
+static int qkx_check_window(void)
+{
+	int (*walk_ram)(u64, u64, void *, int (*)(struct resource *, void *)) =
+		(void *)lookup("walk_system_ram_res");
+	int ret;
+
+	if (!walk_ram)
+		return -ENOENT;
+	ram_found = false;
+	ret = walk_ram(QKX_LO, QKX_HI - 1, NULL, qkx_ram_cb);
+	if (ret || !ram_found) {
+		qkx_refuse("%#llx-%#llx is not one range of System RAM (walk returned %d)",
+			   QKX_LO, QKX_HI - 1, ret);
+		return -ERANGE;
+	}
+	return 0;
+}
+
+/* What qkx_execute() needs from this kernel and this board, checked before
+ * anything is staged or changed, so that a kernel it does not fit is refused
+ * with Android untouched instead of after the freeze. Reads only: kernel
+ * memory, and the apps_smmu's stream registers (the bypass_resolve_only path).
+ * qkx_execute() checks the same again when it takes its own references. */
+static int qkx_preflight(void)
+{
+	const u32 *mode = (void *)lookup("__boot_cpu_mode");
+	bool (*stuck)(void) = (void *)lookup("cpus_are_stuck_in_kernel");
+	struct bus_type *platform_bus = (void *)lookup("platform_bus_type");
+	qkx_find_dev_fn find_dev = (void *)lookup("bus_find_device_by_name");
+	struct bus_type *spi_bus = suspend_syncboss ? (void *)lookup("spi_bus_type") : NULL;
+	enum { GPU, WDT, USB, QMP, MCU };
+	const struct {
+		const char *name;
+		struct bus_type *bus;
+		bool wanted;
+	} need[] = {
+		[GPU] = { "3d00000.qcom,kgsl-3d0", platform_bus, true },
+		[WDT] = { "17c10000.qcom,wdt", platform_bus, true },
+		[USB] = { "a600000.dwc3", platform_bus, true },
+		[QMP] = { "c300000.qcom,qmp-aop", platform_bus, disconnect_qmp },
+		[MCU] = { syncboss_spi, spi_bus, suspend_syncboss },
+	};
+	struct device *dev, *quiesced = NULL;
+	unsigned int i;
+	int ret;
+
+	if (!mode || !stuck || !platform_bus || !find_dev || (suspend_syncboss && !spi_bus))
+		return -ENOENT;
+	ret = qkx_check_window();
+	if (ret)
+		return ret;
+	if (read_sysreg(CurrentEL) != 4 || mode[0] != 0xe11 || mode[1] != 0xe11) {
+		qkx_refuse("CurrentEL %#llx, boot modes %#x and %#x; expected 0x4, 0xe11 and 0xe11 (EL1)",
+			   (u64)read_sysreg(CurrentEL), mode[0], mode[1]);
+		return -EOPNOTSUPP;
+	}
+	if (stuck()) {
+		qkx_refuse("a CPU is stuck in the kernel, expected none");
+		return -EBUSY;
+	}
+	for (i = 0; i < ARRAY_SIZE(need); i++) {
+		const void *priv, *back;
+
+		if (!need[i].wanted)
+			continue;
+		dev = find_dev(need[i].bus, NULL, need[i].name);
+		priv = dev ? dev_get_drvdata(dev) : NULL;
+		/* a preserved watchdog is only its registers: no driver call */
+		if (i == WDT && dev && preserve_watchdog) {
+			put_device(dev);
+			continue;
+		}
+		if (!dev || !dev->driver || !priv) {
+			qkx_refuse("device %s: %s, expected a device with a bound driver",
+				   need[i].name, !dev ? "not found" :
+				   !dev->driver ? "no driver bound" : "no driver data");
+			put_device(dev);
+			return -ENODEV;
+		}
+		/* struct dwc3 and the qmp_device mirror point back at their device */
+		back = i == USB ? ((const struct dwc3 *)priv)->dev :
+			i == QMP ? ((const struct qkx_qmp_device *)priv)->dev : dev;
+		if (back != dev) {
+			qkx_refuse("device %s: its driver data does not point back at it",
+				   need[i].name);
+			put_device(dev);
+			return -EPROTO;
+		}
+		if (i == MCU) {
+			if (!dev->driver->pm || !dev->driver->pm->suspend ||
+			    !dev->driver->pm->resume) {
+				qkx_refuse("device %s: driver %s has no suspend and resume, expected both",
+					   need[i].name, dev->driver->name);
+				put_device(dev);
+				return -ENODEV;
+			}
+			quiesced = dev;		/* kept for the list below */
+			continue;
+		}
+		put_device(dev);
+	}
+	ret = qkx_run_bypass(platform_bus, find_dev, quiesced, true);
+	put_device(quiesced);
+	if (ret)
+		qkx_refuse("bypass_devices=%s does not resolve here (%d; the bypass lines above say why)",
+			   bypass_devices, ret);
+	return ret;
+}
+
+/* The glue's own state (dwc3-msm): controller clocks off. */
+static bool qkx_usb_clocks_off(void *dwc)
+{
+	return atomic_read(&((struct dwc3 *)dwc)->in_lpm);
 }
 
 static int __maybe_unused qkx_execute(void)
@@ -1251,7 +1683,7 @@ static int __maybe_unused qkx_execute(void)
 	struct device *gpu, *watchdog, *usb_core = NULL, *rpmh_dev = NULL;
 	struct device *syncboss = NULL, *qmp_dev = NULL;
 	struct task_struct *wakeup_suppressor = NULL;
-	bool syncboss_suspended = false;
+	struct qkx_undo undo = { };	/* what to start again if we stop */
 	void __iomem *wdt_regs = NULL;
 	bool sleep_locked = false;
 	bool froze = false;
@@ -1269,7 +1701,7 @@ static int __maybe_unused qkx_execute(void)
 	if (!freeze_users || !thaw_users || !sleep_lock || !sleep_unlock ||
 	    !events_check_enabled || !qkx_pm_abort_suspend || !gpu_suspend || !gpu_resume ||
 	    !watchdog_disable || !platform_bus || !find_dev ||
-	    !suspend_dwc3_gadget || (qkx_bypass_configured() && !resume_dwc3_gadget) ||
+	    !suspend_dwc3_gadget || !resume_dwc3_gadget ||
 	    (suspend_syncboss && !spi_bus))
 		return -ENOENT;
 	/* No EL2 recovery/HVC assumptions: this implementation supports EL1 boot. */
@@ -1377,47 +1809,40 @@ static int __maybe_unused qkx_execute(void)
 	 * this flag to pet+disarm the watchdog and re-enable wakeup-event checking
 	 * before handing control back to Android. */
 	froze = true;
+	undo.thaw_users = thaw_users;
 	/* Userspace handoff (handoff=1): open and check the APK(s), copy the FBE
 	 * key into the staged key page, freeze /data, map extents. Runs before
 	 * any device is suspended so a refusal unwinds with nothing but a thaw.
 	 * qkx_handoff_prepare() unwinds itself on failure (wipe + thaw_super). */
 	if (qkx_handoff_enabled()) {
 		qkx_phase(81, "preparing userspace handoff; freezes /data", false);
-		ret = qkx_handoff_prepare();
+		ret = qkx_handoff_prepare(wdt_regs);
 		pr_emerg("quest_kexec: handoff prepare returned %d\n", ret);
-		if (ret) {
-			thaw_users();
+		if (ret)
 			goto release_devices;
-		}
 	}
 	qkx_phase(9, "calling GPU suspend", false);
+	/* Recorded first: a GPU suspend that failed is resumed too. */
+	undo.gpu_resume = gpu_resume;
+	undo.gpu = gpu;
 	ret = gpu_suspend(gpu);
 	pr_emerg("quest_kexec: PHASE 10: GPU suspend returned %d\n", ret);
-	if (ret) {
-		gpu_resume(gpu);
-		qkx_handoff_abort();
-		thaw_users();
+	if (ret)
 		goto release_devices;
-	}
 	if (suspend_syncboss) {
 		qkx_phase(10, "suspending Android syncboss SPI streaming", false);
 		ret = syncboss->driver->pm->suspend(syncboss);
 		pr_emerg("quest_kexec: syncboss suspend returned %d\n", ret);
-		if (ret) {
-			gpu_resume(gpu);
-			qkx_handoff_abort();
-			thaw_users();
+		if (ret)
 			goto release_devices;
-		}
-		syncboss_suspended = true;
+		undo.mcu_resume = syncboss->driver->pm->resume;
+		undo.mcu = syncboss;
 	}
 	if (preflight_only >= 2) {
 		int resume_ret;
 		if (preflight_only == 3)
 			ret = qkx_test_cpus();
-		resume_ret = gpu_resume(gpu);
-		qkx_handoff_abort();
-		thaw_users();
+		resume_ret = qkx_undo_all(&undo, qkx_handoff_abort);
 		pr_emerg("quest_kexec: rehearsal restored userspace; GPU resume=%d test=%d\n",
 			resume_ret, ret);
 		if (!ret)
@@ -1428,7 +1853,7 @@ static int __maybe_unused qkx_execute(void)
 	 * Qualcomm glue power domain. Full driver unbind hard-resets the board. */
 	{
 		struct dwc3 *dwc = dev_get_drvdata(usb_core);
-		int in_lpm = atomic_read(&dwc->in_lpm);
+		bool in_lpm = qkx_usb_clocks_off(dwc);
 
 		pr_emerg("quest_kexec: DWC3 in_lpm=%d gadget_driver=%s\n",
 			in_lpm, dwc->gadget_driver ? "bound" : "none");
@@ -1445,6 +1870,9 @@ static int __maybe_unused qkx_execute(void)
 			pr_emerg("quest_kexec: DWC3 gadget suspend returned %d\n", ret);
 			if (ret)
 				panic("quest_kexec: DWC3 gadget suspend failed (%d)", ret);
+			undo.usb_resume = resume_dwc3_gadget;
+			undo.usb_clocks_off = qkx_usb_clocks_off;
+			undo.usb = dwc;
 		}
 	}
 	/* With the masters quiesced (no in-flight DMA) optionally hand each
@@ -1456,22 +1884,15 @@ static int __maybe_unused qkx_execute(void)
 	 * stale stock translation and corrupt RAM. */
 	if (qkx_bypass_configured()) {
 		qkx_phase(101, "applying configured apps_smmu identity-DMA bypass set", false);
-		ret = qkx_run_bypass(platform_bus, find_dev, false);
+		ret = qkx_run_bypass(platform_bus, find_dev, undo.mcu, false);
 		pr_emerg("quest_kexec: SMMU bypass set returned %d\n", ret);
 		if (ret) {
 			pr_emerg("quest_kexec: SMMU bypass set not fully applied; aborting jump\n");
 			/* qkx_run_bypass is all-or-nothing: every CB it flipped is already
-			 * restored. Resume the dwc3 gadget we suspended (syncboss is resumed
-			 * in release_devices) so Android USB survives, then unwind. */
-			resume_dwc3_gadget(dev_get_drvdata(usb_core));
-			gpu_resume(gpu);
-			qkx_handoff_abort();
-			thaw_users();
+			 * restored and every serial engine it held released. */
 			goto release_devices;
 		}
 	}
-	put_device(usb_core);
-	usb_core = NULL;
 
 	/* Invoke the driver's complete operation: secure SCM call, disable mutex,
 	 * application watchdog, IRQ and timer teardown. No sysfs write is used.
@@ -1486,11 +1907,10 @@ static int __maybe_unused qkx_execute(void)
 	if (ret != 1) {
 		if (ret >= 0)
 			ret = -EIO;
-		gpu_resume(gpu);
-		qkx_handoff_abort();
-		thaw_users();
 		goto release_devices;
 	}
+	put_device(usb_core);
+	usb_core = NULL;
 	if (disconnect_qmp) {
 		qkx_phase(109, "cleanly disconnecting Android AOP QMP", false);
 		ret = qkx_disconnect_aop_qmp(qmp_dev);
@@ -1597,6 +2017,7 @@ static int __maybe_unused qkx_execute(void)
 				 readl_relaxed(wdt_regs + 0x08));
 		}
 	}
+	qkx_qup_final();
 	qkx_phase(15, "single CPU; flushing payload and entering physical trampoline", false);
 	if (watchdog_control) {
 		/* Second calibration point: exactly twice the first control's ticks. */
@@ -1625,12 +2046,13 @@ static int __maybe_unused qkx_execute(void)
 	qkx_enter(virt_to_phys(pgd_page), virt_to_phys(code_page),
 		virt_to_phys(first_desc), QKX_ENTRY, QKX_DTB);
 release_devices:
-	/* Idempotent: wipes the key page and thaws /data if a handoff was
-	 * prepared. Every earlier thaw_users() site already called it first. */
-	qkx_handoff_abort();
-	if (syncboss_suspended && syncboss && syncboss->driver &&
-	    syncboss->driver->pm && syncboss->driver->pm->resume)
-		syncboss->driver->pm->resume(syncboss);
+	/* Idempotent: re-enables runtime PM on any serial engine the bypass
+	 * check held (normally already done where the bypass refused). */
+	qkx_qup_release();
+	/* Every exit's way back: what this run stopped is started again, /data
+	 * and userspace last. Nothing to undo before the freeze or after a
+	 * rehearsal. */
+	qkx_undo_all(&undo, qkx_handoff_abort);
 	if (wakeup_suppressor) {
 		atomic_set(&qkx_suppress_wakeup_abort, 0);
 		kthread_stop(wakeup_suppressor);
@@ -1807,7 +2229,6 @@ static int __init qkx_init(void)
 	u64 ksize, rsize, dsize, image_size, flags, image_limit, dtb_limit;
 	loff_t pos = 0;
 	int ret;
-	int (*walk_ram)(u64, u64, void *, int (*)(struct resource *, void *));
 	/* Handoff regions: metadata ends where the initrd starts; the key page is
 	 * the last page of the window and of the (handoff-shrunk) DTB slot. */
 	BUILD_BUG_ON(QKX_HANDOFF_META_PA + QKX_HANDOFF_META_SIZE != QKX_INITRD);
@@ -1823,6 +2244,12 @@ static int __init qkx_init(void)
 	    (bypass_resolve_only && execute) ||
 	    (bypass_resolve_only && !qkx_bypass_configured()))
 		return -EINVAL;
+	/* A failed watchdog disable returns to Android after the bypass, whose
+	 * streams nothing restores by then: only the path that defers it. */
+	if (execute && qkx_bypass_configured() && !preserve_watchdog) {
+		pr_err("quest_kexec: bypass_devices needs preserve_watchdog=1\n");
+		return -EINVAL;
+	}
 	if ((execute && (test_transition || test_cpus)) || (test_transition && test_cpus))
 		return -EINVAL;
 	/* Parse-validate bypass_devices up front (count/dedup) so a malformed or
@@ -1871,6 +2298,15 @@ static int __init qkx_init(void)
 		};
 
 		ret = qkx_selfcheck(qkx_mode_groups(), tables, counts, ARRAY_SIZE(tables));
+		if (!ret && execute)
+			ret = qkx_preflight();
+		/* A launch that needs its volume learns here, before anything
+		 * changes, when the volume would not go along; so does one whose
+		 * /data this loader cannot hand over. */
+		if (!ret && selfcheck_only && qkx_handoff_enabled())
+			ret = qkx_handoff_volume_precheck();
+		if (!ret && selfcheck_only && qkx_handoff_enabled())
+			ret = qkx_handoff_precheck();
 		pr_emerg("quest_kexec: selfcheck returned %d\n", ret);
 		if (ret)
 			return ret;
@@ -1886,7 +2322,7 @@ static int __init qkx_init(void)
 
 		if (!platform_bus || !find_dev)
 			return -ENOENT;
-		ret = qkx_run_bypass(platform_bus, find_dev, true);
+		ret = qkx_run_bypass(platform_bus, find_dev, NULL, true);
 		pr_emerg("quest_kexec: bypass_resolve_only dry run returned %d; no CB write, no jump\n",
 			 ret);
 		return ret;
@@ -1910,31 +2346,26 @@ static int __init qkx_init(void)
 		restart(NULL);
 		return -EIO;
 	}
+	/* Host prepare_boot.py also rejects nested reserved iomem regions. */
+	ret = qkx_check_window();
+	if (ret)
+		return ret;
+	/* From here every return to Android goes through `restore`: a partial
+	 * core-hang configure is undone too. */
 	if (core_hang_control) {
 		ret = qkx_core_hang_configure();
-		if (ret) {
-			/* A partial configure still hands control back to Android,
-			 * so undo whatever it changed before returning. */
-			if (core_hang_control == 2)
-				qkx_core_hang_restore();
-			return ret;
-		}
+		if (ret)
+			goto restore;
 	}
 	if (secure_watchdog_control) {
 		ret = qkx_secure_watchdog_configure();
 		if (ret)
-			return ret;
+			goto restore;
 	}
-	walk_ram = (void *)lookup("walk_system_ram_res");
-	if (!walk_ram)
-		return -ENOENT;
-	ret = walk_ram(QKX_LO, QKX_HI - 1, NULL, qkx_ram_cb);
-	if (ret || !ram_found)
-		return -ERANGE;
-	/* Host prepare_boot.py also rejects nested reserved iomem regions. */
+	ret = -ENOMEM;
 	owned = vzalloc(QKX_MAX_PAGES * sizeof(*owned));
 	if (!owned)
-		return -ENOMEM;
+		goto restore;
 	kf = qkx_open(image);
 	if (IS_ERR(kf)) { ret = PTR_ERR(kf); kf = NULL; goto out; }
 	rf = qkx_open(initrd);
@@ -1958,7 +2389,7 @@ static int __init qkx_init(void)
 	flags = get_unaligned_le64(kh + 24);
 	ret = -EINVAL;
 	if (memcmp(kh + 56, "ARM\x64", 4) || get_unaligned_le64(kh + 8) != kernel_text_offset ||
-	    kernel_text_offset >= QKX_INITRD - QKX_LO ||
+	    kernel_text_offset >= image_limit - QKX_LO ||
 	    image_size < ksize || image_size > image_limit - QKX_ENTRY ||
 	    (flags & 1) || !(flags & 8) || ((flags & 6) != 0 && (flags & 6) != 2))
 		goto out;
@@ -2002,6 +2433,7 @@ out:
 		pr_err("quest_kexec: staging/validation failed: %d\n", ret);
 		qkx_release();
 	}
+restore:
 	/* Reaching here means we are returning to Android (a successful jump never
 	 * returns). If core_hang_control==2 disabled core-hang detection above,
 	 * re-arm it so Android is handed back the state it started with. */

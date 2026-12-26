@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Loader internals shared between loader.c and handoff.c (one module). */
+/* Loader internals shared between loader.c, handoff.c and selfcheck.c (one
+ * module). ion_secmap.c includes selfcheck.c too. */
 #ifndef QKX_INTERNAL_H
 #define QKX_INTERNAL_H
 
@@ -21,8 +22,10 @@ int qkx_read(struct file *f, void *buf, size_t size, loff_t *pos);
 bool qkx_handoff_enabled(void);
 bool qkx_handoff_selftest_requested(void);
 int qkx_handoff_check_params(bool execute);
+int qkx_handoff_volume_precheck(void);
+int qkx_handoff_precheck(void);
 int qkx_handoff_stage(void);
-int qkx_handoff_prepare(void);
+int qkx_handoff_prepare(void __iomem *wdt);
 void qkx_handoff_abort(void);
 void qkx_handoff_release(void);
 int qkx_handoff_selftest(void);
@@ -40,6 +43,12 @@ int qkx_handoff_selftest(void);
 #define QKX_G_SCM	0x100	/* core_hang_control=, secure_watchdog_control= */
 #define QKX_G_WARM	0x200	/* warm_reset_test=1 */
 #define QKX_G_HANDOFF	0x400	/* handoff=1, key_selftest=1 */
+#define QKX_G_SECMAP	0x800	/* ion_secmap.ko */
+
+/* Why a check refuses, in one line the app shows: what was checked, what this
+ * kernel has and what the module expects. */
+#define qkx_refuse(fmt, ...) \
+	pr_emerg("quest_kexec: selfcheck: refused: " fmt "\n", ##__VA_ARGS__)
 
 struct qkx_layout {
 	const char *type;	/* BTF struct/union name (the kernel's, also for a mirror) */

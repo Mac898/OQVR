@@ -102,8 +102,16 @@ static const struct qkx_sym qkx_syms[] = {
 	D("platform_bus_type", QKX_G_EXEC | QKX_G_BYPASS, sizeof(struct bus_type)),
 	T("bus_find_device_by_name", QKX_G_EXEC | QKX_G_BYPASS,
 	  "struct device*(struct bus_type*,struct device*,char*)"),
+	/* bypass_devices=: the serial-engine check on a QUP wrapper's stream */
+	T("bus_for_each_dev", QKX_G_BYPASS, "int(struct bus_type*,struct device*,void*,fn*)"),
+	T("of_find_property", QKX_G_BYPASS, "struct property*(struct device_node*,char*,int*)"),
+	T("of_device_is_compatible", QKX_G_BYPASS, "int(struct device_node*,char*)"),
+	T("__pm_runtime_disable", QKX_G_BYPASS, "void(struct device*,bool)"),
+	T("pm_runtime_enable", QKX_G_BYPASS, "void(struct device*)"),
+	T("__pm_runtime_suspend", QKX_G_BYPASS, "int(struct device*,int)"),
+	T("get_device", QKX_G_BYPASS, "struct device*(struct device*)"),
 	T("dwc3_gadget_suspend", QKX_G_EXEC, "int(struct dwc3*)"),
-	TO("dwc3_gadget_resume", QKX_G_EXEC, "int(struct dwc3*)"),
+	T("dwc3_gadget_resume", QKX_G_EXEC, "int(struct dwc3*)"),
 	TO("pm_get_active_wakeup_sources", QKX_G_EXEC, "void(char*,size_t)"),
 	D("spi_bus_type", QKX_G_SYNCBOSS, sizeof(struct bus_type)),
 	TO("rpmh_flush", QKX_G_RPMH, "int(struct device*)"),
@@ -131,6 +139,9 @@ static const struct qkx_sym qkx_syms[] = {
 	T("dm_table_get_num_targets", QKX_G_HANDOFF, "unsigned int(struct dm_table*)"),
 	T("dm_table_get_target", QKX_G_HANDOFF, "struct dm_target*(struct dm_table*,unsigned int)"),
 	T("dm_put", QKX_G_HANDOFF, "void(struct mapped_device*)"),
+	/* ion_secmap.ko */
+	D("kgsl_driver", QKX_G_SECMAP, sizeof(void *)),
+	DO("kgsl_secure_guard_page", QKX_G_SECMAP, sizeof(void *)),
 };
 
 #undef T
@@ -518,8 +529,7 @@ static int qkx_check_func(const struct qkx_btf *b, const char *name, const char 
 			break;
 		}
 		if (strcmp(got, sig)) {
-			pr_emerg("quest_kexec: selfcheck: %s prototype '%s', expected '%s'\n",
-				 name, got, sig);
+			qkx_refuse("%s has the prototype '%s', expected '%s'", name, got, sig);
 			verdict = QKX_MISMATCH;
 			break;
 		}
@@ -554,8 +564,9 @@ static int qkx_check_field(const struct qkx_btf *b, const struct qkx_layout *l)
 			if (qkx_btf_size(b, m[3 * i + 1], &size, 0))
 				return QKX_UNVERIFIED;
 			if (bitsize || bits != l->offset * 8 || (l->size && size != l->size)) {
-				pr_emerg("quest_kexec: selfcheck: %s.%s at bit %u size %llu (bitfield %u), compiled %u/%u\n",
-					 l->type, l->member, bits, size, bitsize, l->offset, l->size);
+				qkx_refuse("%s.%s is at bit %u, %llu bytes (bitfield %u), expected bit %u, %u bytes (0: any)",
+					   l->type, l->member, bits, size, bitsize,
+					   l->offset * 8, l->size);
 				return QKX_MISMATCH;
 			}
 		}
@@ -588,8 +599,7 @@ static int qkx_check_enum(const struct qkx_btf *b, const struct qkx_layout *l)
 			}
 			found++;
 			if (v != l->offset) {
-				pr_emerg("quest_kexec: selfcheck: enum %s = %lld, compiled %u\n",
-					 l->member, v, l->offset);
+				qkx_refuse("enum %s is %lld, expected %u", l->member, v, l->offset);
 				return QKX_MISMATCH;
 			}
 		}
@@ -639,8 +649,11 @@ int qkx_selfcheck(u32 groups, const struct qkx_layout *const *tables, const size
 	groups |= QKX_G_ALL;
 	/* Identity: /proc/version's text, for the log and the release list. */
 	banner = (const char *)qkx_lookup("linux_banner");
-	if (!banner || strncmp(banner, "Linux version ", 14))
+	if (!banner || strncmp(banner, "Linux version ", 14)) {
+		qkx_refuse("linux_banner %s, expected 'Linux version ...'",
+			   banner ? "has another text" : "is not in kallsyms");
 		return -ENOENT;
+	}
 	for (i = 0; i < QKX_BANNER_MAX && banner[i] && banner[i] != '\n'; i++)
 		;
 	pr_info("quest_kexec: selfcheck: %.*s\n", (int)i, banner);
@@ -655,8 +668,11 @@ int qkx_selfcheck(u32 groups, const struct qkx_layout *const *tables, const size
 	stext = qkx_lookup("_stext");
 	etext = qkx_lookup("_etext");
 	end = qkx_lookup("_end");
-	if (!each || !size_off || !qkx_in(etext, stext, end))
+	if (!each || !size_off || !qkx_in(etext, stext, end)) {
+		qkx_refuse("kallsyms: on_each_symbol %d, lookup_size_offset %d, _stext < _etext < _end %d, expected 1 for each",
+			   !!each, !!size_off, qkx_in(etext, stext, end));
 		return -ENOENT;
+	}
 	count = kzalloc(sizeof(*count), GFP_KERNEL);
 	if (!count)
 		return -ENOMEM;
@@ -669,6 +685,7 @@ int qkx_selfcheck(u32 groups, const struct qkx_layout *const *tables, const size
 		unsigned long a = count->addr[i];
 		bool ok;
 
+		symsize = symoff = 0;
 		if (!(s->groups & groups) || (!count->n[i] && s->optional))
 			continue;
 		ok = count->n[i] == 1 && qkx_lookup(s->name) == a &&
@@ -678,8 +695,11 @@ int qkx_selfcheck(u32 groups, const struct qkx_layout *const *tables, const size
 		else if (ok)
 			ok = qkx_in(a, etext, end) && symsize >= s->min_size;
 		if (!ok) {
-			pr_emerg("quest_kexec: selfcheck: symbol %s: %u in the kernel, unusable\n",
-				 s->name, count->n[i]);
+			qkx_refuse("symbol %s: %u in the kernel, %s, %lu bytes, offset %lu; expected 1 in %s, at least %u bytes, offset 0",
+				   s->name, count->n[i],
+				   qkx_in(a, stext, etext) ? "text" : qkx_in(a, etext, end) ? "data" : "elsewhere",
+				   symsize, symoff, s->kind == QKX_TEXT ? "text" : "data",
+				   s->kind == QKX_TEXT ? 1 : s->min_size);
 			mismatch++;
 		}
 	}
@@ -699,6 +719,8 @@ int qkx_selfcheck(u32 groups, const struct qkx_layout *const *tables, const size
 		if (!(s->groups & groups) || s->kind != QKX_TEXT)
 			continue;
 		v = have_btf ? qkx_check_func(&btf, s->name, s->sig) : QKX_UNVERIFIED;
+		if (v == QKX_UNVERIFIED && have_btf)
+			pr_info("quest_kexec: selfcheck: %s() not in BTF\n", s->name);
 		mismatch += v == QKX_MISMATCH;
 		unverified += v == QKX_UNVERIFIED;
 		verified += v == QKX_OK;
@@ -732,7 +754,10 @@ int qkx_selfcheck(u32 groups, const struct qkx_layout *const *tables, const size
 		 verified, unverified, mismatch);
 	if (mismatch)
 		return -EPROTO;
-	if (unverified && !known)
+	if (unverified && !known) {
+		qkx_refuse("%u of %u names and layouts cannot be verified (BTF %s) and release %s is not one this module was checked against; expected 0",
+			   unverified, verified + unverified, have_btf ? "read" : "absent", rel);
 		return -ENODEV;
+	}
 	return 0;
 }

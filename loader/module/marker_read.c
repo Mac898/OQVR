@@ -1,178 +1,173 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Read-only diagnostic for the Quest kexec log in unused reserved ramoops RAM. */
+/*
+ * linux_log=1: reads Linux's own dump record and console zones (linux_log.h)
+ * from Android's reserved ramoops RAM into /proc/oqvr_linux_log/{zones,dmesg,
+ * console}, for the app's report after the warm return. Reads only, never
+ * prints their text (Android's own console zone would keep it). Without
+ * linux_log=1 it refuses to load and touches nothing.
+ */
 #include <linux/io.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/of.h>
+#include <linux/of_address.h>
+#include <linux/proc_fs.h>
 #include <linux/slab.h>
+#include <linux/uaccess.h>
 #include <linux/vmalloc.h>
+#include "linux_log.h"
 
-/* hollywood (Q2) target kernel writes the QKX log here; 0x9ba80000 is inside the
- * hollywood ramoops pmsg zone. Must match QKX_LOG_PHYS in the target kernel
- * (oculus-linux-kernel-target init/main.c). */
-#define QKX_LOG_PHYS 0x9ba30000ULL
-#define QKX_LOG_SIZE 0x10000
-#define QKX_LOG_MAGIC 0x514b584c
-#define QKX_LOG_PAGES (QKX_LOG_SIZE / PAGE_SIZE)
-/* Must match include/linux/qkx_diag.h in the diagnostic kernel. */
-#define QKX_CTXAREA_SIZE 0x3000
-#define QKX_CTXAREA_MAGIC 0x514b5843
+static bool linux_log;
+module_param(linux_log, bool, 0);
 
-struct qkx_ctx {
-	u64 fn;
-	s32 irq;
-	char what[48];
-	u64 since;
-	u64 arg0, arg1;
-};
+/* Each zone's ordered text, and the zones' summary. */
+static struct {
+	char *buf;
+	size_t len;
+} ll_text[LINUX_LOG_ZONES + 1];
+static struct proc_dir_entry *ll_dir;
 
-struct qkx_ctxarea {
-	u32 magic, nr_cpus, nr_kinds, rec_size;
-	u64 text, last_pet;
-	struct qkx_ctx rec[];
-};
-
-/* Print per-CPU "inside" records; fn is printed relative to runtime _text. */
-static void qkx_dump_ctxarea(void *base)
+static ssize_t ll_read(struct file *f, char __user *ubuf, size_t n, loff_t *pos)
 {
-	static const char * const kinds[] = { "hardirq", "sysfs-attr(unused)", "scm", "clk", "gdsc", "spmi", "cache", "cpu-pm", "irq-mask", "ufs-mmio" };
-	struct qkx_ctxarea *a = base + QKX_LOG_SIZE - QKX_CTXAREA_SIZE;
-	u32 cpu, k, n = 0;
+	unsigned long i = (unsigned long)PDE_DATA(file_inode(f));
 
-	if (a->magic != QKX_CTXAREA_MAGIC || a->rec_size != sizeof(struct qkx_ctx) ||
-	    a->nr_cpus > 64 || a->nr_kinds > 16 ||
-	    sizeof(*a) + a->nr_cpus * a->nr_kinds * sizeof(struct qkx_ctx) > QKX_CTXAREA_SIZE) {
-		pr_emerg("qkxctx: no context area (magic=%08x rec=%u)\n", a->magic, a->rec_size);
-		return;
-	}
-	pr_emerg("qkxctx: text=%llx last_pet=%llu.%09llu\n", a->text,
-		 a->last_pet / 1000000000ULL, a->last_pet % 1000000000ULL);
-	for (cpu = 0; cpu < a->nr_cpus; cpu++)
-		for (k = 0; k < a->nr_kinds; k++) {
-			struct qkx_ctx *c = &a->rec[cpu * a->nr_kinds + k];
+	if (i > LINUX_LOG_ZONES)
+		return -EINVAL;
+	return simple_read_from_buffer(ubuf, n, pos, ll_text[i].buf, ll_text[i].len);
+}
 
-			if (!c->fn)
-				continue;
-			c->what[sizeof(c->what) - 1] = 0;
-			pr_emerg("qkxctx: cpu%u %s since=%llu.%09llu irq/arg=%d what=%s fn=_text+%llx arg=%llx/%llx\n",
-				 cpu, k < ARRAY_SIZE(kinds) ? kinds[k] : "?",
-				 c->since / 1000000000ULL, c->since % 1000000000ULL,
-				 c->irq, c->what, c->fn - a->text, c->arg0, c->arg1);
-			n++;
-		}
-	pr_emerg("qkxctx: %u active records\n", n);
-	for (cpu = 0; cpu < 8; cpu++) {
-		u64 *h = (void *)a + 0x2800 + cpu * 22 * sizeof(u64);
-		u64 cnt = h[0];
+static const struct file_operations ll_fops = {
+	.owner = THIS_MODULE,
+	.read = ll_read,
+	.llseek = default_llseek,
+};
 
-		if (!cnt)
-			continue;
-		/* oldest to newest; bit0 = user mode */
-		for (k = 0; k < 7 && k < cnt; k++) {
-			u64 slot = 1 + ((cnt - k) % 7) * 3;
-			u64 pc = h[slot], daif = h[slot + 1], gic = h[slot + 2];
+static void ll_free(void)
+{
+	unsigned int i;
 
-			pr_emerg("qkxpc: cpu%u tick=%llu %s %s%llx daif=%llx pmr=%x grp=%x\n",
-				 cpu, cnt - k, (pc & 1) ? "user" : "kern",
-				 (pc & 1) ? "" : "_text+",
-				 (pc & 1) ? pc & ~1ULL : pc - a->text, daif,
-				 (u32)gic, (u32)(gic >> 32));
-		}
+	proc_remove(ll_dir);
+	ll_dir = NULL;
+	for (i = 0; i <= LINUX_LOG_ZONES; i++) {
+		kvfree(ll_text[i].buf);
+		ll_text[i].buf = NULL;
 	}
 }
 
-struct qkx_log_header {
-	u32 magic;
-	u32 write_pos;
-	u32 wraps;
-	u32 reserved;
-};
+/*
+ * Map only when Android's own ramoops node (its pstore region, ordinary
+ * non-secure RAM that Android maps and writes itself) holds the whole range,
+ * and every page is RAM with a struct page.
+ */
+static void *ll_map(char *why, size_t whylen)
+{
+	struct page *pages[LINUX_LOG_SIZE / PAGE_SIZE];
+	struct device_node *np;
+	struct resource r;
+	unsigned int i;
+	int err;
 
-static bool write_test;
-module_param(write_test, bool, 0);
-/* Invalidate a stale log before a run so it can't be mistaken for a new one. */
-static bool clear;
-module_param(clear, bool, 0);
+	np = of_find_compatible_node(NULL, NULL, "ramoops");
+	if (!np) {
+		snprintf(why, whylen, "no ramoops node in Android's device tree");
+		return NULL;
+	}
+	err = of_address_to_resource(np, 0, &r);
+	of_node_put(np);
+	if (err) {
+		snprintf(why, whylen, "Android's ramoops node has no address (%d)", err);
+		return NULL;
+	}
+	if (r.start > LINUX_LOG_PHYS ||
+	    r.end < LINUX_LOG_PHYS + LINUX_LOG_SIZE - 1) {
+		snprintf(why, whylen, "Android's ramoops region %pR does not hold %#llx+%#x",
+			 &r, LINUX_LOG_PHYS, LINUX_LOG_SIZE);
+		return NULL;
+	}
+	for (i = 0; i < ARRAY_SIZE(pages); i++) {
+		unsigned long pfn = (LINUX_LOG_PHYS >> PAGE_SHIFT) + i;
+
+		if (!pfn_valid(pfn)) {
+			snprintf(why, whylen, "page %#lx is not RAM with a struct page", pfn);
+			return NULL;
+		}
+		pages[i] = pfn_to_page(pfn);
+	}
+	return vmap(pages, ARRAY_SIZE(pages), VM_MAP | VM_IOREMAP,
+		    pgprot_writecombine(PAGE_KERNEL));
+}
+
+static int ll_init(void)
+{
+	char why[160] = "";
+	char *sum;
+	size_t sl = 0;
+	void *base;
+	unsigned int i;
+	int err = -ENOMEM;
+
+	sum = kvzalloc(1024, GFP_KERNEL);
+	if (!sum)
+		return -ENOMEM;
+	ll_text[LINUX_LOG_ZONES].buf = sum;
+	base = ll_map(why, sizeof(why));
+	if (!base) {
+		sl += scnprintf(sum + sl, 1024 - sl, "unread %s\n", why[0] ? why : "vmap failed");
+	} else {
+		for (i = 0; i < LINUX_LOG_ZONES; i++) {
+			const struct linux_log_zone *z = &linux_log_zones[i];
+			unsigned int cap = z->size - LINUX_LOG_HDR, sig, start, used;
+			long n;
+
+			ll_text[i].buf = kvmalloc(cap, GFP_KERNEL);
+			if (!ll_text[i].buf) {
+				vunmap(base);
+				goto fail;
+			}
+			n = linux_log_copy(base, z, (unsigned char *)ll_text[i].buf, cap,
+					   &sig, &start, &used);
+			if (n < 0) {
+				ll_text[i].len = 0;
+				sl += scnprintf(sum + sl, 1024 - sl,
+						"%s invalid at %#llx: sig %08x start %u size %u capacity %u\n",
+						z->name, LINUX_LOG_PHYS + z->off, sig, start, used, cap);
+			} else {
+				ll_text[i].len = n;
+				sl += scnprintf(sum + sl, 1024 - sl,
+						"%s valid at %#llx: start %u size %u capacity %u\n",
+						z->name, LINUX_LOG_PHYS + z->off, start, used, cap);
+			}
+		}
+		vunmap(base);
+	}
+	ll_text[LINUX_LOG_ZONES].len = sl;
+	ll_dir = proc_mkdir("oqvr_linux_log", NULL);
+	if (!ll_dir)
+		goto fail;
+	if (!proc_create_data("zones", 0400, ll_dir, &ll_fops, (void *)(unsigned long)LINUX_LOG_ZONES))
+		goto fail;
+	for (i = 0; i < LINUX_LOG_ZONES; i++)
+		if (!proc_create_data(linux_log_zones[i].name, 0400, ll_dir, &ll_fops, (void *)(unsigned long)i))
+			goto fail;
+	/* Counts only: the zones' text never goes to this kernel's log. */
+	pr_info("qkx_marker_read: linux_log: %s", sum);
+	return 0;
+fail:
+	ll_free();
+	return err;
+}
 
 static int __init qkx_marker_read_init(void)
 {
-	struct page *pages[QKX_LOG_PAGES];
-	struct qkx_log_header *h;
-	char *ordered;
-	void *base;
-	u32 capacity = QKX_LOG_SIZE - QKX_CTXAREA_SIZE - sizeof(*h);
-	u32 pos, wraps, used, first, out = 0;
-	unsigned int i;
-
-	for (i = 0; i < QKX_LOG_PAGES; i++)
-		pages[i] = pfn_to_page((QKX_LOG_PHYS >> PAGE_SHIFT) + i);
-	base = vmap(pages, QKX_LOG_PAGES, VM_MAP | VM_IOREMAP,
-		    pgprot_writecombine(PAGE_KERNEL));
-	if (!base)
-		return -ENOMEM;
-	h = base;
-	if (clear) {
-		WRITE_ONCE(h->magic, 0);
-		wmb();
-		pr_emerg("qkx_marker_read: cleared retained log\n");
-		vunmap(base);
-		return 0;
-	}
-	if (write_test) {
-		static const char test[] = "QKX_WARM_RESET_RETENTION_TEST_v1\n";
-
-		memset(base, 0, QKX_LOG_SIZE);
-		memcpy(base + sizeof(*h), test, sizeof(test) - 1);
-		WRITE_ONCE(h->write_pos, sizeof(test) - 1);
-		WRITE_ONCE(h->wraps, 0);
-		WRITE_ONCE(h->magic, QKX_LOG_MAGIC);
-		wmb();
-		pr_emerg("qkx_marker_read: wrote warm-reset retention test\n");
-	}
-	if (READ_ONCE(h->magic) != QKX_LOG_MAGIC) {
-		pr_emerg("qkx_marker_read: no retained log; magic=%08x\n",
-			 READ_ONCE(h->magic));
-		vunmap(base);
-		return 0;
-	}
-	pos = min_t(u32, READ_ONCE(h->write_pos), capacity - 1);
-	wraps = READ_ONCE(h->wraps);
-	used = wraps ? capacity : pos;
-	first = wraps ? pos : 0;
-	ordered = kmalloc(used + 1, GFP_KERNEL);
-	if (!ordered) {
-		vunmap(base);
-		return -ENOMEM;
-	}
-	if (used) {
-		u32 tail = min(used, capacity - first);
-		memcpy(ordered, base + sizeof(*h) + first, tail);
-		memcpy(ordered + tail, base + sizeof(*h), used - tail);
-	}
-	ordered[used] = '\0';
-	qkx_dump_ctxarea(base);
-	vunmap(base);
-
-	pr_emerg("qkx_marker_read: retained log bytes=%u wraps=%u pos=%u\n",
-		 used, wraps, pos);
-	while (out < used) {
-		u32 len = 0;
-
-		while (out + len < used && len < 220 && ordered[out + len] != '\n')
-			len++;
-		pr_emerg("qkxlog: %.*s\n", (int)len, ordered + out);
-		out += len;
-		if (out < used && ordered[out] == '\n')
-			out++;
-	}
-	kfree(ordered);
-	return 0;
+	return linux_log ? ll_init() : -EINVAL;
 }
 
 static void __exit qkx_marker_read_exit(void)
 {
+	ll_free();
 }
 
 module_init(qkx_marker_read_init);
 module_exit(qkx_marker_read_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Read retained Quest kexec log from reserved RAM");
+MODULE_DESCRIPTION("Read Linux's retained log from Android's ramoops RAM");

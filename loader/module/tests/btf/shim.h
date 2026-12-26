@@ -20,6 +20,7 @@ struct key_type { const char *name; };
 struct module;
 struct mutex { int x; };
 extern struct mutex module_mutex;
+#define __iomem
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define GFP_KERNEL 0
 #define O_RDONLY_ 0
@@ -40,7 +41,9 @@ struct file { FILE *fp; long size; };
 struct inode { long size; };
 static inline struct file *filp_open(const char *p, int fl, int m)
 {
-	struct file *f; struct stat st; FILE *fp = fopen(p, "rb"); (void)fl; (void)m;
+	struct file *f; struct stat st; FILE *fp; (void)fl; (void)m;
+	if (getenv("QKX_BTF")) p = getenv("QKX_BTF");	/* another kernel's BTF */
+	fp = fopen(p, "rb");
 	if (!fp) return NULL;
 	f = calloc(1, sizeof(*f)); f->fp = fp;
 	/* sysfs reports the bin attribute size as st_size */

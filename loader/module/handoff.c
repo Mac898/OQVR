@@ -25,6 +25,14 @@
  * record. Its shape and policy are also checked once at staging time, before
  * anything is frozen, so the common refusal happens at insmod.
  *
+ * Optionally a read-only add-on image goes after it: addon= (exactly
+ * QKX_ADDON_PATH, at most QKX_ADDON_MAX bytes), a file the app placed in its
+ * system-DE directory for the target to mount read-only (a squashfs of
+ * programs the user supplies). It gets exactly the extra file's checks, at
+ * staging and at the jump, and is mapped as one more read-only file record.
+ * Every file record, this one included, holds at most QKX_FILE_MAX_EXTENTS
+ * extents, the consumer's per-file limit.
+ *
  * Optionally a read-write volume goes last: volume= (exactly QKX_VOLUME_PATH),
  * a fixed-size file the app created pinned in a system-DE directory and wrote
  * in full, with a canary in the first and last block of every 2 MiB group
@@ -32,10 +40,16 @@
  * flag set, pin GC-failure count far below f2fs's unpin threshold, no atomic
  * write and no writer holding it open, checkpointing enabled, its first canary
  * (read through the VFS) carrying volume_nonce=, a whole number of groups with
- * every extent boundary on a group boundary, and extents disjoint from every
- * other mapped file and from each other. Its record carries QKX_FILE_F_RW and
- * a trailer. Any volume failure only drops the volume: the jump goes on with
- * the other files, never with a guessed map.
+ * every extent boundary on a group boundary, at most QKX_FILE_MAX_EXTENTS
+ * extents, and extents disjoint from every other mapped file and from each
+ * other. Its record carries QKX_FILE_F_RW and
+ * a trailer. A volume_* value out of form or range refuses the load
+ * (qkx_handoff_check_params). After that any volume failure only drops the
+ * volume: the jump goes on with the other files, never with a guessed map. With volume_required=1 (a launch
+ * whose Linux must not start without it) the same failure refuses the jump
+ * instead: the self-check mode (selfcheck_only=1, run while the display is
+ * still on) makes the volume's checks that need no freeze, and a failure at
+ * the jump unwinds like any other file's (/data thawed, back to Android).
  *
  * Every self-check reads only non-secret fields before any key byte is
  * touched. Any failure refuses the jump: the key page is wiped, /data is
@@ -52,6 +66,7 @@
 #include <linux/ctype.h>
 #include <linux/device-mapper.h>
 #include <linux/genhd.h>
+#include <linux/io.h>
 #include <linux/key.h>
 #include <linux/kthread.h>
 #include <linux/module.h>
@@ -62,6 +77,7 @@
 #include <linux/slab.h>
 #include <linux/sort.h>
 #include <linux/string.h>
+#include <linux/stringify.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include <crypto/algapi.h>
@@ -86,9 +102,14 @@
 #define QKX_FS_BLOCK 4096
 #define QKX_EXTRA_PATH "/data/local/tmp/qkx-user.cpio"
 #define QKX_EXTRA_MAX (64ULL << 20)	/* <= 16384 blocks: one file's extent limit in the consumer */
+#define QKX_ADDON_PATH "/data/misc/oqvr/addon.sqfs"
+#define QKX_ADDON_MAX (2ULL << 30)	/* 524288 blocks */
 #define QKX_VOLUME_PATH "/data/misc/oqvr/rw-volume.img"
 #define QKX_VOL_GROUP_BYTES ((u64)QKX_VOL_GROUP_BLOCKS * QKX_FS_BLOCK)
 #define QKX_MAX_EXTENTS_ALL (QKX_HANDOFF_META_SIZE / sizeof(struct qkx_meta_extent_v1))
+/* The apps watchdog is petted after this many blocks mapped (1 GiB). */
+#define QKX_PET_BLOCKS (1U << 18)
+#define QKX_WDT_RST 0x04		/* the register loader.c pets it with */
 
 static unsigned int handoff;
 static char *apk[QKX_HANDOFF_MAX_FILES];
@@ -105,11 +126,15 @@ static unsigned int handoff_freeze_timeout_ms = 10000;
 static char *extra;
 static unsigned long long extra_ino;
 static unsigned long long extra_size;
+static char *addon;
+static unsigned long long addon_ino;
+static unsigned long long addon_size;
 static char *volume;
 static unsigned long long volume_ino;
 static unsigned long long volume_size;
 static char *volume_nonce;
-static unsigned int n_files;		/* n_apk, + 1 with extra= (the volume is not counted) */
+static bool volume_required;
+static unsigned int n_files;		/* n_apk, + 1 with extra=, + 1 with addon= (the volume is not counted) */
 
 module_param(handoff, uint, 0);
 MODULE_PARM_DESC(handoff, "Userspace handoff: 0 off (default), 1 FBE extent route (one key page + extent map for the APK(s) in apk=). 2 (metadata key, path B) is not implemented. Requires execute=1.");
@@ -135,14 +160,22 @@ module_param(extra_ino, ullong, 0);
 MODULE_PARM_DESC(extra_ino, "Inode number of extra=, as stat on the device reports it");
 module_param(extra_size, ullong, 0);
 MODULE_PARM_DESC(extra_size, "Size in bytes of extra=, as stat on the device reports it (at most 64 MiB)");
+module_param(addon, charp, 0);
+MODULE_PARM_DESC(addon, "Optional read-only add-on image mapped after extra=, handoff=1 only: exactly " QKX_ADDON_PATH);
+module_param(addon_ino, ullong, 0);
+MODULE_PARM_DESC(addon_ino, "Inode number of addon=, as stat on the device reports it");
+module_param(addon_size, ullong, 0);
+MODULE_PARM_DESC(addon_size, "Size in bytes of addon=, as stat on the device reports it (at most 2 GiB)");
 module_param(volume, charp, 0);
-MODULE_PARM_DESC(volume, "Optional read-write volume mapped last, handoff=1 only: exactly " QKX_VOLUME_PATH ". Any volume check failing drops only the volume");
+MODULE_PARM_DESC(volume, "Optional read-write volume mapped last, handoff=1 only: exactly " QKX_VOLUME_PATH ". A volume_* value out of range refuses the load; after that a volume check failing drops only the volume");
 module_param(volume_ino, ullong, 0);
 MODULE_PARM_DESC(volume_ino, "Inode number of volume=, as stat on the device reports it");
 module_param(volume_size, ullong, 0);
-MODULE_PARM_DESC(volume_size, "Size in bytes of volume=: a multiple of 2 MiB, 64 MiB to 32 GiB");
+MODULE_PARM_DESC(volume_size, "Size in bytes of volume=: a multiple of 2 MiB, 64 MiB to 90 GiB");
 module_param(volume_nonce, charp, 0);
 MODULE_PARM_DESC(volume_nonce, "The volume's nonce, 32 hex digits, as the app wrote it into every canary");
+module_param(volume_required, bool, 0);
+MODULE_PARM_DESC(volume_required, "With volume=: a volume check failing refuses the jump instead of dropping the volume; with selfcheck_only=1 the checks that need no freeze are made at once");
 
 /* dm-default-key private target state (drivers/md/dm-default-key.c), read for
  * its non-secret geometry fields only. Mirrored up to sector_size. */
@@ -243,10 +276,14 @@ static char *manifest_buf;
 static size_t manifest_len;
 /* The volume: files[n_files] while vol_on. Buffers are allocated at staging. */
 static bool vol_on;
+static int vol_err;			/* why the volume was dropped (qkx_vol_drop) */
 static u8 vol_nonce[16];
 static u32 vol_pin_failures, vol_pin_threshold;
 static u8 *vol_block;			/* one 4 KiB block, the first canary */
 static u64 *ext_sort;			/* QKX_MAX_EXTENTS_ALL entries: pblk << 32 | index */
+static void __iomem *map_wdt;		/* the preserved apps watchdog while mapping, or NULL */
+static u64 map_last, map_worst;		/* ns: the last step of 1024 blocks, the slowest one of this file */
+static u32 map_worst_at;		/* and its block */
 
 bool qkx_handoff_enabled(void)
 {
@@ -296,26 +333,75 @@ static bool qkx_apk_path_ok(const char *p)
 }
 
 /* File i of the handoff: the APKs first, then extra= (if given) as file n_apk,
- * then volume= (if given) as file n_files. */
-static const char *qkx_file_path(unsigned int i)
+ * then addon= (if given), then volume= (if given) as file n_files. */
+enum qkx_kind { QKX_K_APK, QKX_K_EXTRA, QKX_K_ADDON, QKX_K_VOLUME };
+
+static enum qkx_kind qkx_file_kind(unsigned int i)
 {
 	if (i < n_apk)
+		return QKX_K_APK;
+	if (extra && i == n_apk)
+		return QKX_K_EXTRA;
+	if (addon && i == n_apk + (extra ? 1 : 0))
+		return QKX_K_ADDON;
+	return QKX_K_VOLUME;
+}
+
+/* The kind of file i for the log's lines; [i] is its number in the metadata. */
+static const char *qkx_file_word(unsigned int i)
+{
+	switch (qkx_file_kind(i)) {
+	case QKX_K_APK:
+		return "apk";
+	case QKX_K_EXTRA:
+		return "extra";
+	case QKX_K_ADDON:
+		return "addon";
+	default:
+		return "volume";
+	}
+}
+
+static const char *qkx_file_path(unsigned int i)
+{
+	switch (qkx_file_kind(i)) {
+	case QKX_K_APK:
 		return apk[i];
-	return extra && i == n_apk ? extra : volume;
+	case QKX_K_EXTRA:
+		return extra;
+	case QKX_K_ADDON:
+		return addon;
+	default:
+		return volume;
+	}
 }
 
 static unsigned long long qkx_file_ino(unsigned int i)
 {
-	if (i < n_apk)
+	switch (qkx_file_kind(i)) {
+	case QKX_K_APK:
 		return apk_ino[i];
-	return extra && i == n_apk ? extra_ino : volume_ino;
+	case QKX_K_EXTRA:
+		return extra_ino;
+	case QKX_K_ADDON:
+		return addon_ino;
+	default:
+		return volume_ino;
+	}
 }
 
 static unsigned long long qkx_file_size(unsigned int i)
 {
-	if (i < n_apk)
+	switch (qkx_file_kind(i)) {
+	case QKX_K_APK:
 		return apk_size[i];
-	return extra && i == n_apk ? extra_size : volume_size;
+	case QKX_K_EXTRA:
+		return extra_size;
+	case QKX_K_ADDON:
+		return addon_size;
+	default:
+		return volume_size;
+	}
 }
 
 int qkx_handoff_check_params(bool execute)
@@ -323,7 +409,8 @@ int qkx_handoff_check_params(bool execute)
 	unsigned int i;
 	bool any = n_apk || n_apk_ino || n_apk_size || apk_package || apk_manifest;
 	bool any_extra = extra || extra_ino || extra_size;
-	bool any_vol = volume || volume_ino || volume_size || volume_nonce;
+	bool any_addon = addon || addon_ino || addon_size;
+	bool any_vol = volume || volume_ino || volume_size || volume_nonce || volume_required;
 
 	BUILD_BUG_ON(sizeof(struct qkx_key_entry_v1) != 88);
 	BUILD_BUG_ON(sizeof(struct qkx_key_page_v1) != 216);
@@ -332,7 +419,14 @@ int qkx_handoff_check_params(bool execute)
 	BUILD_BUG_ON(sizeof(struct qkx_meta_extent_v1) != 12);
 	BUILD_BUG_ON(sizeof(struct qkx_meta_volume_v1) != 32);
 	BUILD_BUG_ON(sizeof(struct qkx_vol_canary_v1) != 52);
-	BUILD_BUG_ON(QKX_VOL_MAX_BYTES / QKX_VOL_GROUP_BYTES > 16384);
+	/* The most fragmented files, the volume's trailer and the longest
+	 * manifest fit the region; a file's blocks are counted in 32 bits. */
+	BUILD_BUG_ON(sizeof(struct qkx_meta_v1) + QKX_HANDOFF_MAX_FILES *
+		     (sizeof(struct qkx_meta_file_v1) +
+		      QKX_FILE_MAX_EXTENTS * sizeof(struct qkx_meta_extent_v1)) +
+		     sizeof(struct qkx_meta_volume_v1) + 7 + QKX_MANIFEST_MAX >
+		     QKX_HANDOFF_META_SIZE);
+	BUILD_BUG_ON(QKX_VOL_MAX_BYTES / QKX_FS_BLOCK > U32_MAX);
 	BUILD_BUG_ON(QKX_HANDOFF_KEYS_SIZE != PAGE_SIZE);
 
 	if (handoff > 1) {
@@ -342,7 +436,7 @@ int qkx_handoff_check_params(bool execute)
 	}
 	n_files = 0;
 	if (!handoff && !key_selftest)
-		return (any || any_extra || any_vol || raw_read_ok) ? -EINVAL : 0;
+		return (any || any_extra || any_addon || any_vol || raw_read_ok) ? -EINVAL : 0;
 	if (handoff && key_selftest)
 		return -EINVAL;
 	if (handoff && !execute)
@@ -369,12 +463,24 @@ int qkx_handoff_check_params(bool execute)
 			  n_apk >= QKX_HANDOFF_MAX_FILES))
 		return -EINVAL;
 	n_files = n_apk + (extra ? 1 : 0);
+	if (any_addon && (!handoff || !addon || strcmp(addon, QKX_ADDON_PATH) ||
+			  !addon_ino || addon_ino >= (1ULL << 29) ||
+			  !addon_size || addon_size > QKX_ADDON_MAX ||
+			  n_files >= QKX_HANDOFF_MAX_FILES))
+		return -EINVAL;
+	n_files += addon ? 1 : 0;
 	vol_on = false;
 	if (any_vol) {
+		if (volume_size < QKX_VOL_MIN_BYTES || volume_size > QKX_VOL_MAX_BYTES ||
+		    volume_size % QKX_VOL_GROUP_BYTES) {
+			pr_err("quest_kexec: handoff: volume_size=%llu: a volume is %llu to %llu bytes in steps of %llu\n",
+			       volume_size, QKX_VOL_MIN_BYTES, QKX_VOL_MAX_BYTES,
+			       QKX_VOL_GROUP_BYTES);
+			return -EINVAL;
+		}
 		if (!handoff || !volume || strcmp(volume, QKX_VOLUME_PATH) ||
 		    !volume_ino || volume_ino >= (1ULL << 29) ||
-		    volume_size < QKX_VOL_MIN_BYTES || volume_size > QKX_VOL_MAX_BYTES ||
-		    volume_size % QKX_VOL_GROUP_BYTES || n_files >= QKX_HANDOFF_MAX_FILES ||
+		    n_files >= QKX_HANDOFF_MAX_FILES ||
 		    !volume_nonce || strlen(volume_nonce) != 32 ||
 		    hex2bin(vol_nonce, volume_nonce, sizeof(vol_nonce)))
 			return -EINVAL;
@@ -383,14 +489,20 @@ int qkx_handoff_check_params(bool execute)
 	return 0;
 }
 
-/* Drop the volume (any volume check failed): the jump goes on without it. */
+/* Drop the volume (any volume check failed): the jump goes on without it, or
+ * with volume_required=1 the caller refuses the jump with vol_err. The app
+ * shows the "volume refused" line's text. */
 static void qkx_vol_drop(const char *why, int err)
 {
 	struct qkx_hfile *h = &files[n_files];
 
-	pr_emerg("quest_kexec: handoff: volume dropped: %s (%d); the jump goes on without it\n",
-		 why, err);
+	if (volume_required)
+		pr_emerg("quest_kexec: volume refused: %s (%d)\n", why, err);
+	else
+		pr_emerg("quest_kexec: handoff: volume dropped: %s (%d); the jump goes on without it\n",
+			 why, err);
 	vol_on = false;
+	vol_err = err ? err : -EINVAL;
 	if (h->f)
 		filp_close(h->f, NULL);
 	h->f = NULL;
@@ -400,7 +512,7 @@ static void qkx_vol_drop(const char *why, int err)
 /* Staging time (normal process context, before any freeze): allocate and
  * enqueue every page the handoff will need, so nothing allocates after /data
  * is frozen (reclaim could otherwise try to write back to the frozen fs). */
-static int qkx_extra_precheck(void);
+static int qkx_ro_precheck(unsigned int i);
 
 int qkx_handoff_stage(void)
 {
@@ -411,8 +523,8 @@ int qkx_handoff_stage(void)
 
 	if (!handoff)
 		return 0;
-	if (extra) {
-		ret = qkx_extra_precheck();
+	for (i = n_apk; i < n_files; i++) {
+		ret = qkx_ro_precheck(i);
 		if (ret)
 			return ret;
 	}
@@ -487,9 +599,15 @@ static int qkx_get_v1_context(struct inode *inode, struct fscrypt_context_v1 *ct
 
 	if (!IS_ENCRYPTED(inode) || !inode->i_sb->s_cop || !inode->i_sb->s_cop->get_context)
 		return -ENODATA;
+	/* A v2 context is longer than a v1 one: get_context() then says
+	 * -ERANGE and copies nothing. */
+	memset(ctx, 0, sizeof(*ctx));
 	n = inode->i_sb->s_cop->get_context(inode, ctx, sizeof(*ctx));
-	if (n != sizeof(*ctx) || ctx->version != FSCRYPT_CONTEXT_V1)
+	if (n != sizeof(*ctx) || ctx->version != FSCRYPT_CONTEXT_V1) {
+		pr_emerg("quest_kexec: handoff: inode %lu: fscrypt context of %d bytes (or an error), version %u; expected %zu and %u\n",
+			 inode->i_ino, n, ctx->version, sizeof(*ctx), FSCRYPT_CONTEXT_V1);
 		return -EPROTO;
+	}
 	return 0;
 }
 
@@ -532,7 +650,7 @@ static int qkx_open_check(unsigned int i, struct qkx_hfile *h,
 	if (IS_ERR(h->f)) {
 		ret = PTR_ERR(h->f);
 		h->f = NULL;
-		pr_emerg("quest_kexec: handoff: apk[%u] open failed %d\n", i, ret);
+		pr_emerg("quest_kexec: handoff: %s[%u] open failed %d\n", qkx_file_word(i), i, ret);
 		return ret;
 	}
 	inode = h->inode = file_inode(h->f);
@@ -544,14 +662,15 @@ static int qkx_open_check(unsigned int i, struct qkx_hfile *h,
 	    inode->i_blkbits != 12 ||
 	    inode->i_ino != qkx_file_ino(i) || i_size_read(inode) != qkx_file_size(i) ||
 	    qkx_inline_or_compressed(h->f)) {
-		pr_emerg("quest_kexec: handoff: apk[%u] file check failed (ino match=%d size match=%d)\n",
-			 i, inode->i_ino == qkx_file_ino(i), i_size_read(inode) == qkx_file_size(i));
+		pr_emerg("quest_kexec: handoff: %s[%u] file check failed (ino match=%d size match=%d)\n",
+			 qkx_file_word(i), i, inode->i_ino == qkx_file_ino(i), i_size_read(inode) == qkx_file_size(i));
 		return -EINVAL;
 	}
 	/* L2: on-disk context and in-core policy must agree and be v1/127/4. */
 	ret = qkx_get_v1_context(inode, &ctx);
 	if (ret) {
-		pr_emerg("quest_kexec: handoff: apk[%u] has no v1 fscrypt context (%d)\n", i, ret);
+		pr_emerg("quest_kexec: handoff: %s[%u] has no v1 fscrypt context (%d)\n",
+			 qkx_file_word(i), i, ret);
 		return ret;
 	}
 	ci = READ_ONCE(inode->i_crypt_info);
@@ -569,24 +688,31 @@ static int qkx_open_check(unsigned int i, struct qkx_hfile *h,
 		   FSCRYPT_KEY_DESCRIPTOR_SIZE) ||
 	    memcmp(ctx.master_key_descriptor, dir_ctx->master_key_descriptor,
 		   FSCRYPT_KEY_DESCRIPTOR_SIZE)) {
-		pr_emerg("quest_kexec: handoff: apk[%u] policy check failed (ci=%d inline=%d contents=%u filenames=%u flags=%#x)\n",
-			 i, !!ci, ci ? ci->ci_inlinecrypt : 0,
-			 ctx.contents_encryption_mode, ctx.filenames_encryption_mode, ctx.flags);
+		pr_emerg("quest_kexec: handoff: %s[%u] policy check failed (ci=%d inline=%d contents=%u filenames=%u flags=%#x; expected 1 1 %u %u, padding flags only, /data/app's key)\n",
+			 qkx_file_word(i), i, !!ci, ci ? ci->ci_inlinecrypt : 0,
+			 ctx.contents_encryption_mode, ctx.filenames_encryption_mode, ctx.flags,
+			 FSCRYPT_MODE_PRIVATE, FSCRYPT_MODE_AES_256_CTS);
 		return -EINVAL;
 	}
 	memcpy(h->desc, ctx.master_key_descriptor, sizeof(h->desc));
-	pr_emerg("quest_kexec: handoff: apk[%u] ino=%lu policy ok (verity=%d)\n",
-		 i, inode->i_ino, !!IS_VERITY(inode));
+	pr_emerg("quest_kexec: handoff: %s[%u] ino=%lu policy ok (verity=%d)\n",
+		 qkx_file_word(i), i, inode->i_ino, !!IS_VERITY(inode));
 	return 0;
 }
 
-/* Staging time, before anything is frozen: extra= must already have the shape
- * and policy qkx_open_check() requires at the jump (regular f2fs file, 4 KiB
- * blocks, not inline or compressed, this inode and size, a v1 context with the
- * same descriptor as /data/app). Non-secret fields only; the file is closed
- * again. A refusal here fails the insmod with nothing frozen. */
-static int qkx_extra_precheck(void)
+/* Staging time, before anything is frozen: extra= and addon= (file i) must
+ * already have the shape and policy qkx_open_check() requires at the jump
+ * (regular f2fs file, 4 KiB blocks, not inline or compressed, this inode and
+ * size, a v1 context with the same descriptor as /data/app). Non-secret fields
+ * only; the file is closed again. A refusal here fails the insmod with nothing
+ * frozen. The file is opened as qkx_open_check() opens it: its path is one of
+ * the fixed paths qkx_handoff_check_params() accepts, and the add-on image
+ * lives outside /data/local/tmp, so qkx_open() (the boot files' opener, which
+ * accepts only /data/local/tmp) would refuse it. */
+static int qkx_ro_precheck(unsigned int i)
 {
+	const char *what = qkx_file_kind(i) == QKX_K_ADDON ? "addon" : "extra";
+	unsigned long long want_ino = qkx_file_ino(i), want_size = qkx_file_size(i);
 	struct fscrypt_context_v1 dir_ctx, ctx;
 	struct inode *inode;
 	struct file *f;
@@ -599,36 +725,37 @@ static int qkx_extra_precheck(void)
 	filp_close(f, NULL);
 	if (ret)
 		return ret;
-	f = qkx_open(extra);
+	f = filp_open(qkx_file_path(i), O_RDONLY | O_NOFOLLOW | O_LARGEFILE, 0);
 	if (IS_ERR(f)) {
-		pr_err("quest_kexec: handoff: extra open failed %ld\n", PTR_ERR(f));
+		pr_err("quest_kexec: handoff: %s open failed %ld\n", what, PTR_ERR(f));
 		return PTR_ERR(f);
 	}
 	inode = file_inode(f);
 	ret = -EINVAL;
-	if (strcmp(inode->i_sb->s_type->name, "f2fs") || inode->i_blkbits != 12 ||
-	    inode->i_ino != extra_ino || i_size_read(inode) != extra_size ||
+	if (!S_ISREG(inode->i_mode) || strcmp(inode->i_sb->s_type->name, "f2fs") ||
+	    inode->i_blkbits != 12 ||
+	    inode->i_ino != want_ino || i_size_read(inode) != want_size ||
 	    qkx_inline_or_compressed(f)) {
-		pr_err("quest_kexec: handoff: extra file check failed (ino match=%d size match=%d)\n",
-		       inode->i_ino == extra_ino, i_size_read(inode) == extra_size);
+		pr_err("quest_kexec: handoff: %s file check failed (ino match=%d size match=%d)\n",
+		       what, inode->i_ino == want_ino, i_size_read(inode) == want_size);
 		goto out;
 	}
 	ret = qkx_get_v1_context(inode, &ctx);
 	if (ret) {
-		pr_err("quest_kexec: handoff: extra has no v1 fscrypt context (%d)\n", ret);
+		pr_err("quest_kexec: handoff: %s has no v1 fscrypt context (%d)\n", what, ret);
 		goto out;
 	}
 	if (!qkx_v1_policy_ok(FSCRYPT_POLICY_V1, ctx.contents_encryption_mode,
 			      ctx.filenames_encryption_mode, ctx.flags) ||
 	    memcmp(ctx.master_key_descriptor, dir_ctx.master_key_descriptor,
 		   FSCRYPT_KEY_DESCRIPTOR_SIZE)) {
-		pr_err("quest_kexec: handoff: extra policy differs from /data/app (contents=%u filenames=%u flags=%#x)\n",
-		       ctx.contents_encryption_mode, ctx.filenames_encryption_mode, ctx.flags);
+		pr_err("quest_kexec: handoff: %s policy differs from /data/app (contents=%u filenames=%u flags=%#x)\n",
+		       what, ctx.contents_encryption_mode, ctx.filenames_encryption_mode, ctx.flags);
 		ret = -EINVAL;
 		goto out;
 	}
-	pr_info("quest_kexec: handoff: extra ino=%lu size=%lld precheck ok (file %u)\n",
-		inode->i_ino, i_size_read(inode), n_apk);
+	pr_info("quest_kexec: handoff: %s ino=%lu size=%lld precheck ok (file %u)\n",
+		what, inode->i_ino, i_size_read(inode), i);
 	ret = 0;
 out:
 	filp_close(f, NULL);
@@ -651,17 +778,29 @@ static int qkx_resolve_partition(struct super_block *sb)
 		return -ENODEV;
 	}
 	t = syms.dm_get_live_table(md, &srcu);
-	if (!t || syms.dm_num_targets(t) != 1)
+	if (!t || syms.dm_num_targets(t) != 1) {
+		pr_emerg("quest_kexec: handoff: /data's table has %u targets, expected 1\n",
+			 t ? syms.dm_num_targets(t) : 0);
 		goto out;
+	}
 	ti = syms.dm_get_target(t, 0);
 	if (!ti || !ti->type || !ti->type->name || strcmp(ti->type->name, "default-key") ||
-	    ti->begin != 0 || ti->len != get_capacity(sb->s_bdev->bd_disk))
+	    ti->begin != 0 || ti->len != get_capacity(sb->s_bdev->bd_disk)) {
+		pr_emerg("quest_kexec: handoff: /data's target is '%s' at %llu, %llu sectors; expected 'default-key' at 0, %llu\n",
+			 ti && ti->type && ti->type->name ? ti->type->name : "?",
+			 ti ? (u64)ti->begin : 0, ti ? (u64)ti->len : 0,
+			 (u64)get_capacity(sb->s_bdev->bd_disk));
 		goto out;
+	}
 	dkc = ti->private;
 	if (!dkc || !dkc->dev || !dkc->dev->bdev || dkc->start != 0 ||
 	    dkc->sector_size != 4096 || !dkc->cipher_string ||
-	    strcmp(dkc->cipher_string, "aes-xts-plain64"))
+	    strcmp(dkc->cipher_string, "aes-xts-plain64")) {
+		pr_emerg("quest_kexec: handoff: /data's default-key target: start %llu, %u-byte sectors, cipher '%s'; expected 0, 4096, 'aes-xts-plain64'\n",
+			 dkc ? (u64)dkc->start : 0, dkc ? dkc->sector_size : 0,
+			 dkc && dkc->cipher_string ? dkc->cipher_string : "?");
 		goto out;
+	}
 	pb = dkc->dev->bdev;
 	if (!pb->bd_part || pb == pb->bd_contains || !pb->bd_part->info ||
 	    !pb->bd_part->info->uuid[0])
@@ -832,16 +971,43 @@ static int qkx_bmap(struct inode *inode, u32 lblk, u32 *pblk)
 	return 0;
 }
 
+/*
+ * After every block mapped (n: how many of this pass). Userspace is frozen
+ * here and Android's own petting of the watchdog may stall, so a large file's
+ * map could outlast its 12 s: pet it, but only as the map moves on, so that a
+ * map that hangs still ends in the watchdog's reset.
+ */
+static void qkx_map_step(u32 n)
+{
+	u64 now;
+
+	if (n & 1023)
+		return;
+	now = ktime_get_ns();
+	if (now - map_last > map_worst) {
+		map_worst = now - map_last;
+		map_worst_at = n;
+	}
+	map_last = now;
+	if (map_wdt && !(n & (QKX_PET_BLOCKS - 1)))
+		writel_relaxed(1, map_wdt + QKX_WDT_RST);
+	cond_resched();
+}
+
 /* L6: map one file into out[], coalescing runs; then map again and compare. */
 static int qkx_map_file(struct qkx_hfile *h, struct qkx_meta_extent_v1 *ext,
 			size_t max_ext, u32 *n_ext)
 {
 	u32 nblk = DIV_ROUND_UP_ULL(i_size_read(h->inode), QKX_FS_BLOCK);
 	u32 lblk, pblk, n = 0, e, off;
-	int ret;
+	int ret, cpu = task_cpu(current);
+	u64 t0 = ktime_get_ns(), t1;
 
 	if (qkx_mapping_busy(h->inode))
 		return -EBUSY;
+	map_last = t0;
+	map_worst = 0;
+	map_worst_at = 0;
 	for (lblk = 0; lblk < nblk; lblk++) {
 		ret = qkx_bmap(h->inode, lblk, &pblk);
 		if (ret)
@@ -850,27 +1016,35 @@ static int qkx_map_file(struct qkx_hfile *h, struct qkx_meta_extent_v1 *ext,
 		    le32_to_cpu(ext[n - 1].lblk) + le32_to_cpu(ext[n - 1].len) == lblk) {
 			le32_add_cpu(&ext[n - 1].len, 1);
 		} else {
-			if (n == max_ext)
+			if (n == max_ext) {
+				pr_emerg("quest_kexec: handoff: %s: more than %zu extents (%u of %u blocks mapped)\n",
+					 h->name, max_ext, lblk, nblk);
 				return -E2BIG;
+			}
 			ext[n].lblk = cpu_to_le32(lblk);
 			ext[n].pblk = cpu_to_le32(pblk);
 			ext[n].len = cpu_to_le32(1);
 			n++;
 		}
-		if (!(lblk & 1023))
-			cond_resched();
+		qkx_map_step(lblk);
 	}
+	t1 = ktime_get_ns();
 	/* Second pass: the map must be stable. */
 	for (e = 0; e < n; e++) {
 		for (off = 0; off < le32_to_cpu(ext[e].len); off++) {
 			ret = qkx_bmap(h->inode, le32_to_cpu(ext[e].lblk) + off, &pblk);
 			if (ret || pblk != le32_to_cpu(ext[e].pblk) + off)
 				return -ESTALE;
+			qkx_map_step(le32_to_cpu(ext[e].lblk) + off);
 		}
-		cond_resched();
 	}
 	if (qkx_mapping_busy(h->inode))
 		return -EBUSY;
+	/* A slow first pass alone is the disk (f2fs reads its node blocks), two
+	 * slow ones are the CPU, a high maximum is one stall. */
+	pr_emerg("quest_kexec: handoff: %s: %u blocks mapped in %llu + %llu us, slowest 1024 %llu us at %u, CPU %d to %d\n",
+		 h->name, nblk, (t1 - t0) / 1000, (ktime_get_ns() - t1) / 1000,
+		 map_worst / 1000, map_worst_at, cpu, task_cpu(current));
 	*n_ext = n;
 	return 0;
 }
@@ -920,14 +1094,14 @@ static u32 qkx_crc32c(const void *p, size_t len)
 }
 
 /* The volume's shape and f2fs state, non-secret fields only. Called before the
- * freeze and again after it. */
-static int qkx_vol_inode_check(struct inode *inode)
+ * freeze and again after it (sb: /data's superblock). */
+static int qkx_vol_inode_check(struct inode *inode, struct super_block *sb)
 {
 	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
 	u64 thr = sbi->gc_pin_file_threshold;
 	u32 fails = F2FS_I(inode)->i_gc_failures[GC_FAILURE_PIN];
 
-	if (inode->i_sb != data_sb || i_size_read(inode) != volume_size)
+	if (inode->i_sb != sb || i_size_read(inode) != volume_size)
 		return -EINVAL;
 	if (!is_inode_flag_set(inode, FI_PIN_FILE)) {
 		pr_emerg("quest_kexec: handoff: volume is not pinned\n");
@@ -972,45 +1146,106 @@ static bool qkx_vol_canary_ok(u8 *blk, u32 which, u64 group, u64 n_groups)
 		!memchr_inv(blk + sizeof(*c), 0, QKX_FS_BLOCK - sizeof(*c));
 }
 
-/* Before the freeze: open and check the volume as file n_files (L2, L3, the
- * same descriptor as /data/app, the blk-crypto cross-check), its f2fs state,
- * and its first canary read through the VFS. Failure drops the volume. */
-static void qkx_vol_open(void)
+/* Open and check the volume as file n_files: L2, L3 (its key descriptor is
+ * /data/app's), its f2fs state on sb (NULL: whichever /data/app is on), and
+ * its first canary read through the VFS. NULL, or what failed with *err. */
+static const char *qkx_vol_check(struct super_block *sb, int *err)
 {
 	struct fscrypt_context_v1 dir_ctx;
 	struct qkx_hfile *h = &files[n_files];
 	struct file *dir;
 	loff_t pos = 0;
-	int ret;
+
+	dir = filp_open("/data/app", O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0);
+	if (IS_ERR(dir)) {
+		*err = PTR_ERR(dir);
+		return "/data/app";
+	}
+	if (!sb)
+		sb = file_inode(dir)->i_sb;
+	*err = qkx_get_v1_context(file_inode(dir), &dir_ctx);
+	filp_close(dir, NULL);
+	if (*err)
+		return "/data/app policy";
+	*err = qkx_open_check(n_files, h, &dir_ctx);
+	if (*err)
+		return "file or policy check";
+	*err = qkx_vol_inode_check(h->inode, sb);
+	if (*err)
+		return "f2fs state";
+	*err = qkx_read(h->f, vol_block, QKX_FS_BLOCK, &pos);
+	if (*err)
+		return "first canary read";
+	if (!qkx_vol_canary_ok(vol_block, 0, 0, volume_size / QKX_VOL_GROUP_BYTES))
+		*err = -EBADMSG;
+	memset(vol_block, 0, QKX_FS_BLOCK);
+	return *err ? "first canary" : NULL;
+}
+
+/* volume_required=1 in the self-check mode, with Android still running and its
+ * display on: the volume's checks that need no freeze. Reads only; the file is
+ * closed again and nothing is kept. 0, or why the launch would be refused. */
+int qkx_handoff_volume_precheck(void)
+{
+	const char *why;
+	int ret = 0;
+
+	if (!volume_required || !vol_on)
+		return 0;	/* qkx_handoff_check_params() refused volume_required without a volume */
+	vol_block = kzalloc(QKX_FS_BLOCK, GFP_KERNEL);
+	if (!vol_block)
+		return -ENOMEM;
+	why = qkx_vol_check(NULL, &ret);
+	if (why)
+		qkx_vol_drop(why, ret);
+	if (files[n_files].f)
+		filp_close(files[n_files].f, NULL);
+	files[n_files].f = NULL;
+	files[n_files].inode = NULL;
+	kfree(vol_block);
+	vol_block = NULL;
+	return why ? vol_err : 0;
+}
+
+/* The self-check mode (selfcheck_only=1), with Android still running: the
+ * jump's checks of /data, its key and the files to hand over that need no
+ * freeze (qkx_open_all, the blk-crypto cross-check; what key_selftest=1 does
+ * before its raw read). A headset whose /data is set up another way is refused
+ * here, not after the display went off and userspace was frozen. Reads only; no
+ * key byte is kept and every file is closed again. */
+int qkx_handoff_precheck(void)
+{
+	unsigned int i;
+	int ret = qkx_open_all(n_files);
+
+	for (i = 0; !ret && i < n_files; i++)
+		ret = memcmp(files[i].desc, files[0].desc, sizeof(files[0].desc)) ? -EINVAL :
+			qkx_get_key(&files[i], NULL, NULL);
+	if (ret)
+		qkx_refuse("/data, its key or the files to hand over are not as this loader expects (%d; the handoff lines above say why)",
+			   ret);
+	qkx_handoff_abort();
+	return ret;
+}
+
+/* Before the freeze: qkx_vol_check(), the same descriptor as the APK's and the
+ * blk-crypto cross-check. Failure drops the volume. */
+static void qkx_vol_open(void)
+{
+	struct qkx_hfile *h = &files[n_files];
+	const char *why;
+	int ret = 0;
 
 	if (!vol_on)
 		return;
-	dir = filp_open("/data/app", O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0);
-	if (IS_ERR(dir))
-		return qkx_vol_drop("/data/app", PTR_ERR(dir));
-	ret = qkx_get_v1_context(file_inode(dir), &dir_ctx);
-	filp_close(dir, NULL);
-	if (ret)
-		return qkx_vol_drop("/data/app policy", ret);
-	ret = qkx_open_check(n_files, h, &dir_ctx);
-	if (ret)
-		return qkx_vol_drop("file or policy check", ret);
+	why = qkx_vol_check(data_sb, &ret);
+	if (why)
+		return qkx_vol_drop(why, ret);
 	if (memcmp(h->desc, files[0].desc, sizeof(h->desc)))
 		return qkx_vol_drop("key descriptor differs", -EINVAL);
-	ret = qkx_vol_inode_check(h->inode);
-	if (ret)
-		return qkx_vol_drop("f2fs state", ret);
 	ret = qkx_get_key(h, NULL, NULL);
 	if (ret)
 		return qkx_vol_drop("blk-crypto cross-check", ret);
-	ret = qkx_read(h->f, vol_block, QKX_FS_BLOCK, &pos);
-	if (ret)
-		return qkx_vol_drop("first canary read", ret);
-	if (!qkx_vol_canary_ok(vol_block, 0, 0, volume_size / QKX_VOL_GROUP_BYTES))
-		ret = -EBADMSG;
-	memset(vol_block, 0, QKX_FS_BLOCK);
-	if (ret)
-		return qkx_vol_drop("first canary", ret);
 	pr_emerg("quest_kexec: handoff: volume ino=%lu size=%llu pinned (gc failures %u/%u), first canary ok\n",
 		 h->inode->i_ino, volume_size, vol_pin_failures, vol_pin_threshold);
 }
@@ -1061,12 +1296,13 @@ static size_t qkx_vol_map(size_t pos)
 	struct qkx_meta_extent_v1 *ext = (void *)(fr + 1);
 	struct qkx_meta_volume_v1 *vt;
 	u32 n_ext, j, n_groups = volume_size / QKX_VOL_GROUP_BYTES;
+	const char *why = "extent map";
 	size_t max_ext, end;
 	int ret;
 
 	if (!vol_on)
 		return pos;
-	ret = qkx_vol_inode_check(h->inode);	/* again, now frozen */
+	ret = qkx_vol_inode_check(h->inode, data_sb);	/* again, now frozen */
 	if (ret)
 		goto drop;
 	/* Room for the record, the trailer and the manifest after the caller
@@ -1076,7 +1312,12 @@ static size_t qkx_vol_map(size_t pos)
 		goto drop;
 	max_ext = (QKX_HANDOFF_META_SIZE - manifest_len - 7 - pos - sizeof(*fr) - sizeof(*vt)) /
 		sizeof(*ext);
-	ret = qkx_map_file(h, ext, min_t(size_t, max_ext, n_groups), &n_ext);
+	/* The consumer's limit too, whatever the size: over it, it would refuse
+	 * every file's record, not only the volume's. */
+	max_ext = min3(max_ext, (size_t)n_groups, (size_t)QKX_FILE_MAX_EXTENTS);
+	ret = qkx_map_file(h, ext, max_ext, &n_ext);
+	if (ret == -E2BIG && max_ext == QKX_FILE_MAX_EXTENTS)
+		why = "extents: more than " __stringify(QKX_FILE_MAX_EXTENTS) ", storage too fragmented";
 	if (ret)
 		goto drop;
 	/* Every physical run is whole groups: each one starts and ends with a
@@ -1107,7 +1348,7 @@ static size_t qkx_vol_map(size_t pos)
 	return end;
 drop:
 	memset(meta_buf + pos, 0, QKX_HANDOFF_META_SIZE - pos);
-	qkx_vol_drop("extent map", ret);
+	qkx_vol_drop(why, ret);
 	return pos;
 }
 
@@ -1129,9 +1370,11 @@ static int qkx_build_meta(const u8 *nonce)
 			return -E2BIG;
 		max_ext = (QKX_HANDOFF_META_SIZE - manifest_len - pos) /
 			sizeof(struct qkx_meta_extent_v1);
-		ret = qkx_map_file(&files[i], (void *)(meta_buf + pos), max_ext, &n_ext);
+		ret = qkx_map_file(&files[i], (void *)(meta_buf + pos),
+				   min_t(size_t, max_ext, QKX_FILE_MAX_EXTENTS), &n_ext);
 		if (ret) {
-			pr_emerg("quest_kexec: handoff: apk[%u] extent map failed %d\n", i, ret);
+			pr_emerg("quest_kexec: handoff: %s[%u] extent map failed %d\n",
+				 qkx_file_word(i), i, ret);
 			return ret;
 		}
 		fr->ino = cpu_to_le64(files[i].inode->i_ino);
@@ -1141,11 +1384,13 @@ static int qkx_build_meta(const u8 *nonce)
 		strscpy(fr->name, files[i].name, sizeof(fr->name));
 		pos += (size_t)n_ext * sizeof(struct qkx_meta_extent_v1);
 		total += n_ext;
-		pr_emerg("quest_kexec: handoff: apk[%u] ino=%lu blocks=%llu extents=%u\n", i,
-			 files[i].inode->i_ino,
+		pr_emerg("quest_kexec: handoff: %s[%u] ino=%lu blocks=%llu extents=%u\n",
+			 qkx_file_word(i), i, files[i].inode->i_ino,
 			 DIV_ROUND_UP_ULL(i_size_read(files[i].inode), QKX_FS_BLOCK), n_ext);
 	}
 	pos = qkx_vol_map(pos);
+	if (volume_required && !vol_on)
+		return vol_err;
 	pos = ALIGN(pos, 8);
 	if (pos + manifest_len > QKX_HANDOFF_META_SIZE)
 		return -E2BIG;
@@ -1210,8 +1455,9 @@ void qkx_handoff_release(void)
 }
 
 /* Execute path, after freeze_processes(). 0 = handoff staged, ready to jump.
- * On error everything is already unwound (key wiped, /data thawed). */
-int qkx_handoff_prepare(void)
+ * On error everything is already unwound (key wiped, /data thawed). wdt: the
+ * preserved apps watchdog's registers, petted while mapping, or NULL. */
+int qkx_handoff_prepare(void __iomem *wdt)
 {
 	struct qkx_key_page_v1 *kp = key_src;
 	u8 nonce[16];
@@ -1235,18 +1481,24 @@ int qkx_handoff_prepare(void)
 	ret = qkx_get_key(&files[0], kp->keys[0].key, NULL);
 	if (ret)
 		goto fail;
-	/* extra=: the key Android programs for it must be the same one too. */
-	if (n_files > n_apk) {
-		ret = qkx_get_key(&files[n_apk], NULL, NULL);
+	/* extra= and addon=: the key Android programs for each must be the same one too. */
+	for (i = n_apk; i < n_files; i++) {
+		ret = qkx_get_key(&files[i], NULL, NULL);
 		if (ret)
 			goto fail;
 	}
-	qkx_vol_open();		/* failure drops only the volume */
+	qkx_vol_open();		/* failure drops only the volume, unless it is required */
+	if (volume_required && !vol_on) {
+		ret = vol_err;
+		goto fail;
+	}
 	ret = qkx_freeze_data();
 	if (ret)
 		goto fail;
 	get_random_bytes(nonce, sizeof(nonce));
+	map_wdt = wdt;
 	ret = qkx_build_meta(nonce);
+	map_wdt = NULL;
 	if (ret)
 		goto fail;
 	kp->magic = cpu_to_le32(QKX_KEYS_MAGIC);

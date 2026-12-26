@@ -3,7 +3,14 @@
  * Read-only list of the physical ranges stock ION has handed to secure VMs:
  * live buffers carrying ION_FLAG_SECURE or a CP flag, and the pages parked in
  * the system heap's secure pools. Those pages stay hyp-assigned across kexec,
- * and touching one from the next kernel hangs the CPU.
+ * and touching one from the next kernel hangs the CPU. It also says where this
+ * kernel placed the device tree's memory pools that have no fixed address.
+ *
+ * Every structure read here is private to stock ION, kgsl or arm-smmu, so no
+ * symbol CRC covers it: the loader's self-check (selfcheck.c, part of this
+ * module too) compares the ones below with the running kernel first. A kernel
+ * they do not fit gets no `ionsec: begin`; a list that turns out incomplete gets
+ * `ionsec: refused` and no `ionsec: total`. The launch stops on either.
  */
 #include <linux/module.h>
 #include <linux/fs.h>
@@ -15,25 +22,39 @@
 #include "ion.h"			/* -I .../drivers/staging/android/ion (KSRC) */
 #include "ion_system_heap.h"
 #include <linux/kprobes.h>
-#include "kgsl_device.h"
+#include <linux/delay.h>
+#include "selfcheck.c"	/* one file per helper module */
 
-/* Neither is exported; resolved at load time through a kprobe address. */
-static struct kgsl_driver *kgsl_drv;
+/* selfcheck.c takes these two from the module it is part of. */
+unsigned long (*qkx_lookup)(const char *);
 
-static unsigned long lookup(const char *name)
+int qkx_read(struct file *f, void *buf, size_t size, loff_t *pos)
 {
-	static unsigned long (*kln)(const char *);
+	while (size) {
+		ssize_t n = kernel_read(f, buf, size, pos);
 
-	if (!kln) {
-		struct kprobe kp = { .symbol_name = "kallsyms_lookup_name" };
-
-		if (register_kprobe(&kp))
-			return 0;
-		kln = (void *)kp.addr;
-		unregister_kprobe(&kp);
+		if (n <= 0)
+			return n < 0 ? n : -EIO;
+		buf += n;
+		size -= n;
 	}
-	return kln(name);
+	return 0;
 }
+
+static int resolve(void)
+{
+	struct kprobe kp = { .symbol_name = "kallsyms_lookup_name" };
+	int ret = register_kprobe(&kp);
+
+	if (ret)
+		return ret;
+	qkx_lookup = (void *)kp.addr;
+	unregister_kprobe(&kp);
+	return 0;
+}
+
+/* Why the list cannot be trusted; NULL while it can. */
+static const char *incomplete;
 
 #define SECURE_FLAGS	(ION_FLAG_SECURE | GENMASK(30, 17))
 
@@ -78,78 +99,107 @@ static void dump_buffer(struct ion_buffer *buf, const char *what)
 		emit(sg_phys(sg), sg->length);
 }
 
-static unsigned long sg_total(struct sg_table *sgt)
+static unsigned long sg_total(struct sg_table *sgt, bool print)
 {
 	struct scatterlist *sg;
 	unsigned long n = 0;
 	int i;
 
 	for_each_sg(sgt->sgl, sg, sgt->nents, i) {
-		emit(sg_phys(sg), sg->length);
+		if (print)
+			emit(sg_phys(sg), sg->length);
 		n += sg->length;
 	}
 	return n;
 }
 
+#include "kgsl_secmap.h"
 #include "smmu_secmap.h"
+#include "pool_secmap.h"
 
-/* The GPU driver locks its secure buffers to VMID_CP_PIXEL on its own. */
-static void dump_kgsl(void)
-{
-	struct kgsl_process_private *private;
-	struct kgsl_global_memdesc *md;
-	struct kgsl_device *device;
-	struct kgsl_mem_entry *entry;
-	struct page **guard;
-	unsigned long found = 0;
-	int id;
-
-	kgsl_drv = (struct kgsl_driver *)lookup("kgsl_driver");
-	if (!kgsl_drv) {
-		pr_info("ionsec: kgsl_driver not found\n");
-		return;
-	}
-	device = kgsl_drv->devp[0];
-	guard = (struct page **)lookup("kgsl_secure_guard_page");
-	if (guard && *guard) {
-		emit(page_to_phys(*guard), PAGE_SIZE);
-		found += PAGE_SIZE;
-	}
-	if (device)
-		list_for_each_entry(md, &device->globals, node)
-			if ((md->memdesc.flags & KGSL_MEMFLAGS_SECURE) &&
-			    md->memdesc.sgt)
-				found += sg_total(md->memdesc.sgt);
-
-	spin_lock(&kgsl_drv->proclist_lock);
-	list_for_each_entry(private, &kgsl_drv->process_list, list) {
-		spin_lock(&private->mem_lock);
-		idr_for_each_entry(&private->mem_idr, entry, id)
-			if ((entry->memdesc.flags & KGSL_MEMFLAGS_SECURE) &&
-			    entry->memdesc.sgt)
-				found += sg_total(entry->memdesc.sgt);
-		spin_unlock(&private->mem_lock);
-	}
-	spin_unlock(&kgsl_drv->proclist_lock);
-
-	pr_info("ionsec: kgsl secure found %lu KiB, driver counts %ld KiB\n",
-		found >> 10, atomic_long_read(&kgsl_drv->stats.secure) >> 10);
-}
+static const struct qkx_layout secmap_layout[] = {
+	QKX_FIELD(QKX_G_SECMAP, "ion_device", struct ion_device, dev),
+	QKX_FIELD(QKX_G_SECMAP, "ion_device", struct ion_device, buffers),
+	QKX_FIELD(QKX_G_SECMAP, "ion_device", struct ion_device, buffer_lock),
+	QKX_FIELD(QKX_G_SECMAP, "ion_device", struct ion_device, lock),
+	QKX_FIELD(QKX_G_SECMAP, "ion_device", struct ion_device, heaps),
+	/* node and list are an unnamed union at the start: dev follows it */
+	QKX_FIELD(QKX_G_SECMAP, "ion_buffer", struct ion_buffer, dev),
+	QKX_FIELD(QKX_G_SECMAP, "ion_buffer", struct ion_buffer, heap),
+	QKX_FIELD(QKX_G_SECMAP, "ion_buffer", struct ion_buffer, flags),
+	QKX_FIELD(QKX_G_SECMAP, "ion_buffer", struct ion_buffer, size),
+	QKX_FIELD(QKX_G_SECMAP, "ion_buffer", struct ion_buffer, sg_table),
+	QKX_FIELD(QKX_G_SECMAP, "ion_heap", struct ion_heap, node),
+	QKX_FIELD(QKX_G_SECMAP, "ion_heap", struct ion_heap, type),
+	QKX_FIELD(QKX_G_SECMAP, "ion_heap", struct ion_heap, flags),
+	QKX_FIELD(QKX_G_SECMAP, "ion_heap", struct ion_heap, name),
+	QKX_FIELD(QKX_G_SECMAP, "ion_heap", struct ion_heap, free_list),
+	QKX_FIELD(QKX_G_SECMAP, "ion_heap", struct ion_heap, free_lock),
+	QKX_FIELD(QKX_G_SECMAP, "ion_system_heap", struct ion_system_heap, heap),
+	QKX_FIELD(QKX_G_SECMAP, "ion_system_heap", struct ion_system_heap, secure_pools),
+	QKX_FIELD(QKX_G_SECMAP, "ion_page_pool", struct ion_page_pool, high_items),
+	QKX_FIELD(QKX_G_SECMAP, "ion_page_pool", struct ion_page_pool, low_items),
+	QKX_FIELD(QKX_G_SECMAP, "ion_page_pool", struct ion_page_pool, mutex),
+	QKX_FIELD(QKX_G_SECMAP, "ion_page_pool", struct ion_page_pool, order),
+	QKX_FIELD(QKX_G_SECMAP, "kgsl_driver", struct kgsl_driver, devp),
+	QKX_FIELD(QKX_G_SECMAP, "kgsl_driver", struct kgsl_driver, process_list),
+	QKX_FIELD(QKX_G_SECMAP, "kgsl_driver", struct kgsl_driver, proclist_lock),
+	QKX_FIELD(QKX_G_SECMAP, "kgsl_driver", struct kgsl_driver, stats),
+	QKX_FIELD(QKX_G_SECMAP, "kgsl_device", struct kgsl_device, globals),
+	QKX_FIELD(QKX_G_SECMAP, "kgsl_device", struct kgsl_device, mmu),
+	QKX_FIELD(QKX_G_SECMAP, "kgsl_mmu", struct kgsl_mmu, securepagetable),
+	QKX_FIELD(QKX_G_SECMAP, "kgsl_global_memdesc", struct kgsl_global_memdesc, memdesc),
+	QKX_FIELD(QKX_G_SECMAP, "kgsl_global_memdesc", struct kgsl_global_memdesc, node),
+	QKX_FIELD(QKX_G_SECMAP, "kgsl_memdesc", struct kgsl_memdesc, sgt),
+	QKX_FIELD(QKX_G_SECMAP, "kgsl_memdesc", struct kgsl_memdesc, flags),
+	QKX_FIELD(QKX_G_SECMAP, "kgsl_mem_entry", struct kgsl_mem_entry, memdesc),
+	QKX_FIELD(QKX_G_SECMAP, "kgsl_process_private", struct kgsl_process_private, list),
+	QKX_FIELD(QKX_G_SECMAP, "kgsl_process_private", struct kgsl_process_private, mem_lock),
+	QKX_FIELD(QKX_G_SECMAP, "kgsl_process_private", struct kgsl_process_private, mem_idr),
+	QKX_FIELD(QKX_G_SECMAP, "kgsl_pagetable", struct kgsl_pagetable, priv),
+	QKX_FIELD(QKX_G_SECMAP, "kgsl_iommu_pt", struct kgsl_iommu_pt, domain),
+	QKX_FIELD(QKX_G_SECMAP, "arm_smmu_domain", struct secmap_smmu_domain, pgtbl_ops),
+	QKX_FIELD(QKX_G_SECMAP, "arm_smmu_domain", struct secmap_smmu_domain, stage),
+	QKX_FIELD(QKX_G_SECMAP, "arm_smmu_domain", struct secmap_smmu_domain, cb_lock),
+	QKX_FIELD(QKX_G_SECMAP, "arm_smmu_domain", struct secmap_smmu_domain, pgtbl_cfg),
+	QKX_FIELD(QKX_G_SECMAP, "arm_smmu_domain", struct secmap_smmu_domain, slave_side_secure),
+	QKX_FIELD(QKX_G_SECMAP, "arm_smmu_domain", struct secmap_smmu_domain, secure_vmid),
+	QKX_FIELD(QKX_G_SECMAP, "arm_smmu_domain", struct secmap_smmu_domain, assign_lock),
+	QKX_FIELD(QKX_G_SECMAP, "arm_smmu_domain", struct secmap_smmu_domain, secure_pool_list),
+	QKX_FIELD(QKX_G_SECMAP, "arm_smmu_domain", struct secmap_smmu_domain, domain),
+	QKX_FIELD(QKX_G_SECMAP, "io_pgtable_cfg", struct io_pgtable_cfg, pgsize_bitmap),
+	QKX_FIELD(QKX_G_SECMAP, "io_pgtable_cfg", struct io_pgtable_cfg, ias),
+	QKX_FIELD(QKX_G_SECMAP, "arm_smmu_secure_pool_chunk", struct secmap_pool_chunk, addr),
+	QKX_FIELD(QKX_G_SECMAP, "arm_smmu_secure_pool_chunk", struct secmap_pool_chunk, size),
+	QKX_FIELD(QKX_G_SECMAP, "arm_smmu_secure_pool_chunk", struct secmap_pool_chunk, list),
+	QKX_ENUM(QKX_G_SECMAP, DOMAIN_ATTR_TTBR0),
+	QKX_ENUM(QKX_G_SECMAP, DOMAIN_ATTR_SECURE_VMID),
+};
 
 static int __init ion_secmap_init(void)
 {
 	struct ion_device *idev;
 	struct ion_heap *heap;
 	struct rb_node *n;
+	const struct qkx_layout *const tables[] = { secmap_layout };
+	const size_t counts[] = { ARRAY_SIZE(secmap_layout) };
 	struct file *f;
 	int vmid, i;
 
+	i = resolve();
+	if (!i)
+		i = qkx_selfcheck(QKX_G_SECMAP, tables, counts, ARRAY_SIZE(tables));
+	if (i) {
+		pr_info("ionsec: the self-check refused this kernel (%d), nothing read\n", i);
+		return i;
+	}
 	f = filp_open("/dev/ion", O_RDONLY, 0);
 	if (IS_ERR(f))
 		return PTR_ERR(f);
 	idev = container_of((struct miscdevice *)f->private_data,
 			    struct ion_device, dev);
 	pr_info("ionsec: begin\n");
+	dump_pools();
 
 	mutex_lock(&idev->buffer_lock);
 	for (n = rb_first(&idev->buffers); n; n = rb_next(n))
@@ -181,7 +231,10 @@ static int __init ion_secmap_init(void)
 	dump_kgsl();
 	dump_smmu_tables();
 	emit(0, 0);
-	pr_info("ionsec: total %lu KiB\n", total >> 10);
+	if (incomplete)
+		pr_info("ionsec: refused: %s; the list above is not complete\n", incomplete);
+	else
+		pr_info("ionsec: total %lu KiB\n", total >> 10);
 	filp_close(f, NULL);
 	return -EAGAIN;
 }

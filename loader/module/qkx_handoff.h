@@ -79,10 +79,18 @@ typedef uint8_t u8;
 #define QKX_VOL_CANARY_MAGIC	"OQVRVOL1"
 #define QKX_VOL_CANARY_VERSION	1
 #define QKX_VOL_MIN_BYTES	(64ULL << 20)
-#define QKX_VOL_MAX_BYTES	(32ULL << 30)	/* <= 16384 groups and extents */
+/*
+ * The largest volume. What grows with it is the time the loader maps it with
+ * /data frozen and the display dark: at the slowest rate seen, 0.35 us a block
+ * for both passes, 90 GiB take 8.3 s. The extents have their own limit, and
+ * the app one for what the kernel of its release checks in time
+ * (apk/volume/volume.h).
+ */
+#define QKX_VOL_MAX_BYTES	(90ULL << 30)
 
 #define QKX_HANDOFF_MAX_KEYS	2
 #define QKX_HANDOFF_MAX_FILES	4
+#define QKX_FILE_MAX_EXTENTS	16384	/* per file record: a consumer refuses every record if one has more */
 
 struct qkx_key_entry_v1 {
 	QKX_LE16 type;
@@ -134,8 +142,9 @@ struct qkx_meta_file_v1 {
 	QKX_LE16 flags;			/* QKX_FILE_F_*; 0 = read-only file */
 	QKX_LE32 n_ext;
 	char name[64];			/* basename (base.apk, split_*.apk; the loader's
-					 * extra= file qkx-user.cpio, then the
-					 * volume), NUL-terminated */
+					 * extra= file qkx-user.cpio, its addon=
+					 * image addon.sqfs, then the volume),
+					 * NUL-terminated */
 	/* struct qkx_meta_extent_v1 ext[n_ext]; */
 	/* QKX_FILE_F_RW only: struct qkx_meta_volume_v1 */
 } QKX_PACKED;

@@ -2,22 +2,10 @@
 /* Host test of selfcheck.c's BTF reader against /sys/kernel/btf/vmlinux, with
  * bpftool's dump as the oracle. Build: cc -I. -I<module> test.c */
 #include "shim.h"
-#define QKX_INTERNAL_H
-#define QKX_G_ALL 1
-#define QKX_G_STAGE 2
-#define QKX_G_EXEC 4
-#define QKX_G_QMP 8
-#define QKX_G_BYPASS 16
-#define QKX_G_SYNCBOSS 32
-#define QKX_G_RPMH 64
-#define QKX_G_CPUTEST 128
-#define QKX_G_SCM 256
-#define QKX_G_WARM 512
-#define QKX_G_HANDOFF 1024
-struct qkx_layout { const char *type; const char *member; u32 offset; u32 size; u32 groups; bool is_enum; };
+#include "../../selfcheck.c"
+
 struct mutex module_mutex;
 unsigned long (*qkx_lookup)(const char *);
-#include "selfcheck.c"
 
 static int fails;
 static void expect(const char *what, int got, int want)
