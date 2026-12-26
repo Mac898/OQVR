@@ -1,9 +1,9 @@
 # wivrn patches
 
-The series on upstream WiVRn `ea57db02f4ad5cfcd7d05d5e6d29fdd17faacdfe` (v26.9-124), applied in the order of
-`patches/series` with `git apply` by `build.sh`. The patches are under GPL-3.0-or-later. Each patch's message says
-why. The switches are environment variables of the client. The server patches apply to a WiVRn server built from the
-same commit; the headset build leaves the server out.
+The series on upstream WiVRn v26.11 (`b0c05813fec30edaca338ece79ab9910999dff87`), applied in the order of
+`patches/series` by `meta-oqvr`'s `oqvr-wivrn` recipe. The patches are under GPL-3.0-or-later. Each patch's message says
+why. The switches are environment variables of the client. The server patches (0012, 0013,
+0020-0023, 0033 and 0037) apply to a WiVRn server built from the same commit; the headset build leaves the server out.
 
 - [0001](patches/0001-Decode-with-venus-through-V4L2-fall-back-to-FFmpeg.patch): V4L2 decoding on venus, with the CAPTURE queue set up after the first source change. `WIVRN_FFMPEG_FALLBACK` also builds the FFmpeg decoder for codecs no V4L2 decoder handles. `OQVR_STREAM_DECODER=v4l2|ffmpeg` forces one. `OQVR_STREAM_FFMPEG_THREADS` (default 4).
 - [0002](patches/0002-Run-on-a-minimal-Linux-system.patch): runs on a minimal Linux system: only the locale facets the client uses, a clean exit on SIGTERM and SIGHUP within 10 s, `OQVR_STREAM_WORKER_CPUS` for the worker threads.
@@ -31,6 +31,19 @@ same commit; the headset build leaves the server out.
 - [0024](patches/0024-client-Keep-five-decoded-frames-per-stream.patch): `OQVR_STREAM_IMAGE_SLOTS` (2..8, default 5; upstream 3) sets the decoded frames kept per stream, so a frame waiting for its display time is not replaced unseen.
 - [0025](patches/0025-client-Add-the-coded-size-and-keyframe-flag-to-the-f.patch): the per-frame CSV gains the coded size and a keyframe flag.
 - [0026](patches/0026-client-Make-the-vibration-strength-a-gain-not-a-cap.patch): `OQVR_HAPTIC_MAX` scales each amplitude instead of clamping it, so a lower strength keeps weak and strong vibrations apart.
-- [0027](patches/0027-client-Connect-by-itself-to-a-server-added-by-hand.patch): a server added by hand with autoconnect is connected to by itself, as an announced one is.
+- [0027](patches/0027-client-Connect-by-itself-to-a-server-added-by-hand-w.patch): a server added by hand with autoconnect is connected to by itself, as an announced one is.
 - [0028](patches/0028-client-Retry-a-server-added-by-hand-until-it-answers.patch): a hand-added server that refused an automatic try is tried again every 5 s while nothing is connected. Closing the connection window or cancelling the PIN stops the retries.
 - [0029](patches/0029-client-OQVR_STREAM_DECODE_FILTER-linear-filters-the-.patch): `OQVR_STREAM_DECODE_FILTER=linear` filters the decoded picture and reconstructs its chroma linearly (default: nearest, as before).
+- [0030](patches/0030-client-OQVR_STREAM_DECODE_FILTER-also-sets-the-FFmpe.patch): the FFmpeg decoder's picture is sampled with the same `OQVR_STREAM_DECODE_FILTER` setting.
+- [0031](patches/0031-client-V4L2-10-bit-probe-sets-the-codec-first-and-ne.patch): the V4L2 decoder's 10-bit probe sets the codec before it asks for P010, and 10-bit is offered only when Vulkan can sample P010.
+- [0032](patches/0032-client-OQVR_STREAM_FFMPEG_10BIT-1-offers-10-bit-from.patch): `OQVR_STREAM_FFMPEG_10BIT=1` also offers 10-bit H.265 and AV1 from the FFmpeg decoder (converted to 8-bit RGBA for display; default off).
+- [0033](patches/0033-server-Recentre-against-the-head-pose-sent-with-the-.patch): server: a recentre from the headset restarts the head's pose history from the head pose that comes with the request and recentres against it (the headset's recentre also moves its stage, so the history before it is in the old space; the first press landed off by the head's turn since the previous one).
+- [0034](patches/0034-client-Keep-the-lobby-s-window-in-place-when-only-th.patch): the lobby's window is placed in front of the head again only when the session is shown again, when the lobby comes back or on a reference space change, no longer when a system menu takes the focus and gives it back.
+- [0035](patches/0035-client-Load-the-speaker-s-limiters-and-tuning-from-a.patch): `OQVR_AUDIO_TUNE=<library>` passes the speaker's sound through a library just before the device ([oqvr-speaker](../sound/README.md)). It holds the speaker's limiters: if it is named and does not load, there is no sound.
+- [0036](patches/0036-client-Bitrate-ceiling-keep-it-through-settings-pack.patch): the bitrate ceiling stays in force when a setting is changed in the stream and when a stream is described anew. A passing stall lowers it from the bitrate in force, not from the rate returned in that second, and nothing changes it in a stream's first 3 s.
+- [0037](patches/0037-server-VAAPI-open-the-encoder-anew-for-a-new-bitrate.patch): server: a VAAPI encoder is opened anew for a new bitrate or frame rate, at most every 500 ms; before, the new rate had next to no effect.
+- [0038](patches/0038-Fix-invalid-access-when-a-server-has-no-protocol-fie.patch): a server announced without a `protocol` field is listed as incompatible; before, reading the missing field could crash the client.
+- [0039](patches/0039-Do-not-let-discovery-replace-a-server-added-by-hand.patch): an announced server no longer replaces the address of one added by hand.
+- [0040](patches/0040-client-Forward-the-headset-s-keyboards-mice-and-game.patch): keyboards and mice connected to the headset (Bluetooth or USB) are read from their input nodes, taken for the client alone, and sent to the PC, as the Android client does. With the gamepad they are forwarded by default; the server must allow it (`hid-forwarding`).
+- [0041](patches/0041-client-Notice-a-lost-connection-say-so-and-connect-a.patch): when nothing comes from the server for a second, the client says that the PC does not answer; after 30 s it leaves the stream. After a lost stream it tries the same server every 5 s if its autoconnect is on, and says that the connection was lost if not. A try to connect ends after 10 s, and a send on a dead connection no longer ends the client.
+- [0042](patches/0042-client-Show-a-notice-from-the-caller-in-the-lobby.patch): the lobby shows the line in `OQVR_LOBBY_NOTICE` until the user closes it (why the last session ended), and connects to no server by itself until then.

@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 19:22:16 +1100
+Subject: [PATCH 35/39] client: Load the speaker's limiters and tuning from a
+ library
+
+---
+ client/audio/alsa/audio.cpp | 65 ++++++++++++++++++++++++++++++++++++-
+ client/audio/alsa/audio.h   |  4 +++
+ 2 files changed, 68 insertions(+), 1 deletion(-)
+
+diff --git a/client/audio/alsa/audio.cpp b/client/audio/alsa/audio.cpp
+index 9dad77bd..f267ea15 100644
+--- a/client/audio/alsa/audio.cpp
++++ b/client/audio/alsa/audio.cpp
+@@ -42,6 +42,8 @@
+ #include <string>
+ #include <vector>
+ 
++#include <dlfcn.h>
++
+ namespace wivrn::alsa_audio
+ {
+ namespace
+@@ -256,6 +258,64 @@ public:
+ 	}
+ };
+ 
++// OQVR_AUDIO_TUNE: a library that limits and tunes the speaker's sound just before the device (S16 stereo, in place).
++// The limits protect the speaker, so when the library is named and does not work there is no sound: the constructor
++// throws.
++class speaker_tune
++{
++	void * lib = nullptr;
++	void * state = nullptr;
++	void (*destroy)(void *) = nullptr;
++	int (*process)(void *, int16_t *, size_t) = nullptr;
++	int on = 0;
++
++public:
++	unsigned delay = 0; // frames it adds
++
++	speaker_tune(unsigned rate, unsigned channels)
++	{
++		const std::string path = env_device("OQVR_AUDIO_TUNE");
++		if (path.empty())
++			return;
++		if (channels != 2)
++			throw std::runtime_error(std::format("{} takes 2 channels, not {}", path, channels));
++		std::unique_ptr<void, int (*)(void *)> handle(dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL), dlclose);
++		if (not handle)
++			throw std::runtime_error(dlerror());
++		auto create = reinterpret_cast<void * (*)(unsigned)>(dlsym(handle.get(), "oqvr_speaker_new"));
++		auto get_delay = reinterpret_cast<unsigned (*)()>(dlsym(handle.get(), "oqvr_speaker_delay"));
++		destroy = reinterpret_cast<void (*)(void *)>(dlsym(handle.get(), "oqvr_speaker_free"));
++		process = reinterpret_cast<int (*)(void *, int16_t *, size_t)>(dlsym(handle.get(), "oqvr_speaker_s16"));
++		if (create and get_delay and destroy and process)
++			state = create(rate);
++		if (not state)
++			throw std::runtime_error(std::format("{} does not work at {} Hz", path, rate));
++		lib = handle.release();
++		delay = get_delay();
++		spdlog::info("ALSA speaker: limiters and tuning {} loaded, {:.1f} ms", path, delay * 1000.0 / rate);
++	}
++	speaker_tune(const speaker_tune &) = delete;
++	speaker_tune & operator=(const speaker_tune &) = delete;
++	~speaker_tune()
++	{
++		if (state)
++			destroy(state);
++		if (lib)
++			dlclose(lib);
++	}
++
++	void operator()(int16_t * samples, size_t frames)
++	{
++		if (not state)
++			return;
++		if (const int now = process(state, samples, frames); now != on)
++		{
++			on = now;
++			spdlog::info("ALSA speaker: sound tuning {}", on ? "on" : "off");
++		}
++	}
++};
++
+ // Recovery after an error from a read or write: true if the stream can go on.
+ bool recover(snd_pcm_t * pcm, int err, const char * name)
+ {
+@@ -408,8 +468,10 @@ void audio::speaker_loop()
+ 	const auto & dev = *desc.speaker;
+ 	pcm_setup setup;
+ 	pcm_ptr pcm;
++	std::optional<speaker_tune> tune;
+ 	try
+ 	{
++		tune.emplace(dev.sample_rate, dev.num_channels);
+ 		pcm = open_pcm(speaker_device, SND_PCM_STREAM_PLAYBACK, dev.num_channels, true, dev.sample_rate, true, period_ms, periods, true, setup);
+ 		check(snd_pcm_nonblock(pcm.get(), 1), "nonblock");
+ 	}
+@@ -889,6 +951,7 @@ void audio::speaker_loop()
+ 		if (check)
+ 			check->period(reinterpret_cast<const int16_t *>(buf.data()), setup.period, written < period_bytes or dropped_before);
+ 		dropped_before = false;
++		(*tune)(reinterpret_cast<int16_t *>(buf.data()), setup.period);
+ 
+ 		if (written == 0)
+ 		{
+@@ -934,7 +997,7 @@ void audio::speaker_loop()
+ 			delay = 0;
+ 		int64_t latency = std::numeric_limits<int64_t>::min();
+ 		if (first_ts != std::numeric_limits<int64_t>::min())
+-			latency = instance.now() + int64_t(double(delay) * ns_per_frame) - first_ts;
++			latency = instance.now() + int64_t(double(delay + snd_pcm_sframes_t(tune->delay)) * ns_per_frame) - first_ts;
+ 
+ 		// Write the period (non-blocking; wait for room, checking for the exit).
+ 		snd_pcm_uframes_t done = 0;
+diff --git a/client/audio/alsa/audio.h b/client/audio/alsa/audio.h
+index 82dd288f..b10da90c 100644
+--- a/client/audio/alsa/audio.h
++++ b/client/audio/alsa/audio.h
+@@ -60,6 +60,10 @@
+ //                               data, and the first two samples after such a period: the edge where the data comes
+ //                               back) and one log line per discontinuity (time and size only, up to 200). No sound is
+ //                               kept (0 or unset: off)
++//   OQVR_AUDIO_TUNE=<library>   speaker: a library that processes each period just before it is written (unset, empty or
++//                               "off": none): oqvr_speaker_new(rate), oqvr_speaker_s16(state, samples, frames) in place,
++//                               oqvr_speaker_delay(), oqvr_speaker_free(state). Stereo only; with one that does not
++//                               load there is no sound (logged): it holds the speaker's limits
+ // Samples are S16_LE interleaved, as on the wire. The speaker plays the server's channels; the microphone is captured
+ // with the device's channel count (2 preferred) and mixed down to the mono stream sent to the server.
+ 
+-- 
+2.53.0
+

@@ -1,0 +1,499 @@
+From d95cda7c6d2d40677837177912347cd04a8e1404 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Fri, 25 Dec 2026 21:46:12 +1100
+Subject: [PATCH] client: Forward the headset's keyboards, mice and gamepads to
+ the PC
+
+---
+ client/application.cpp           |  28 ++++
+ client/application.h             |   6 +
+ client/configuration.h           |   9 +-
+ client/linux/hid.cpp             | 220 +++++++++++++++++++++++++++++++
+ client/linux/hid.h               |  80 +++++++++++
+ client/scenes/gui_settings.cpp   |   2 -
+ client/scenes/stream.cpp         |   8 ++
+ client/scenes/stream.h           |   1 +
+ client/scenes/stream_network.cpp |   5 +
+ 9 files changed, 356 insertions(+), 3 deletions(-)
+ create mode 100644 client/linux/hid.cpp
+ create mode 100644 client/linux/hid.h
+
+diff --git a/client/application.cpp b/client/application.cpp
+index 5f53238f..8d10ccb4 100644
+--- a/client/application.cpp
++++ b/client/application.cpp
+@@ -1821,6 +1821,9 @@ void application::loop()
+ 	battery_monitor->poll_batteries();
+ 
+ 	auto scene = current_scene();
++#ifndef __ANDROID__
++	poll_hid(scene.get());
++#endif
+ 	if (not is_session_running())
+ 	{
+ 		if (not timestamp_unsynchronized)
+@@ -1980,6 +1983,31 @@ constexpr unsigned STOP_TIMEOUT_S = 10;
+ std::atomic<int> stop_signal{0};
+ } // namespace
+ 
++void application::poll_hid(::scene * scene)
++{
++	// Read without a scene too, so that nothing old is sent to the next one
++	for (const auto & e: hid_devices.poll())
++	{
++		if (not scene)
++			continue;
++		switch (e.type)
++		{
++			case linux_hid::event::kind::key:
++				e.down ? scene->on_input_key_down(e.code) : scene->on_input_key_up(e.code);
++				break;
++			case linux_hid::event::kind::button:
++				e.down ? scene->on_input_button_down(e.code) : scene->on_input_button_up(e.code);
++				break;
++			case linux_hid::event::kind::move:
++				scene->on_input_mouse_move(e.x, e.y);
++				break;
++			case linux_hid::event::kind::scroll:
++				scene->on_input_scroll(e.x, e.y);
++				break;
++		}
++	}
++}
++
+ void application::run()
+ {
+ 	struct sigaction act{};
+diff --git a/client/application.h b/client/application.h
+index 7b204170..fb21f45f 100644
+--- a/client/application.h
++++ b/client/application.h
+@@ -23,6 +23,8 @@
+ #ifdef __ANDROID__
+ #include "android/hid.h"
+ #include <android_native_app_glue.h>
++#else
++#include "linux/hid.h"
+ #endif
+ 
+ #include "configuration.h"
+@@ -87,6 +89,10 @@ private:
+ 	bool resumed = false;
+ 
+ 	android_hid::input_handler input_handler{};
++#else
++	linux_hid::devices hid_devices;
++
++	void poll_hid(scene *);
+ #endif
+ 
+ 	static inline const char engine_name[] = "No engine";
+diff --git a/client/configuration.h b/client/configuration.h
+index 62efdbf8..d5c7f8c2 100644
+--- a/client/configuration.h
++++ b/client/configuration.h
+@@ -82,10 +82,17 @@ public:
+ 	bool passthrough_boundary_enabled = false;
+ 	bool mic_unprocessed_audio = false;
+ 
+-	// Input forwarding, per device. Off by default; only effective if the server permits it.
++	// Input forwarding, per device. Only effective if the server permits it.
++#ifdef __ANDROID__
+ 	bool forward_keyboard = false;
+ 	bool forward_mouse = false;
+ 	bool forward_gamepad = false;
++#else
++	// The headset has no other use for them
++	bool forward_keyboard = true;
++	bool forward_mouse = true;
++	bool forward_gamepad = true;
++#endif
+ 	bool emulated_gamepad = false;
+ 
+ 	std::underlying_type_t<wivrn::from_headset::body_part_mask> body_part_mask = ~0;
+diff --git a/client/linux/hid.cpp b/client/linux/hid.cpp
+new file mode 100644
+index 00000000..232d5592
+--- /dev/null
++++ b/client/linux/hid.cpp
+@@ -0,0 +1,220 @@
++/*
++ * WiVRn VR streaming
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++#include "hid.h"
++
++#include <array>
++#include <cerrno>
++#include <cstdlib>
++#include <fcntl.h>
++#include <fstream>
++#include <sstream>
++#include <sys/ioctl.h>
++#include <system_error>
++#include <unistd.h>
++#include <linux/input.h>
++
++namespace
++{
++using namespace std::chrono_literals;
++using linux_hid::event;
++
++constexpr auto scan_period = 2s;
++
++// A capability bitmap as sysfs prints it: words of an unsigned long in hexadecimal, the highest first
++std::vector<unsigned long> read_bits(const std::filesystem::path & path)
++{
++	std::vector<unsigned long> words;
++	std::ifstream file(path);
++	for (std::string word; file >> word;)
++		words.insert(words.begin(), std::strtoul(word.c_str(), nullptr, 16));
++	return words;
++}
++
++bool has_bit(const std::vector<unsigned long> & words, unsigned bit)
++{
++	constexpr unsigned width = 8 * sizeof(unsigned long);
++	return bit / width < words.size() and (words[bit / width] >> (bit % width) & 1);
++}
++
++bool wanted(const std::filesystem::path & device)
++{
++	unsigned bus = 0;
++	std::ifstream(device / "id/bustype") >> std::hex >> bus;
++	// Not the headset's own power and volume keys, nor a program's virtual device
++	if (bus != BUS_USB and bus != BUS_BLUETOOTH)
++		return false;
++
++	auto keys = read_bits(device / "capabilities/key");
++	auto rel = read_bits(device / "capabilities/rel");
++	bool keyboard = has_bit(keys, KEY_A) and has_bit(keys, KEY_Z) and has_bit(keys, KEY_SPACE) and has_bit(keys, KEY_ENTER);
++	bool mouse = has_bit(keys, BTN_LEFT) and has_bit(rel, REL_X) and has_bit(rel, REL_Y);
++	return keyboard or mouse;
++}
++
++// The event for a key or a button, if the protocol has one
++bool key_event(uint16_t code, bool down, std::vector<event> & out)
++{
++	if (code >= BTN_LEFT and code <= BTN_MIDDLE)
++		out.push_back({.type = event::kind::button, .code = uint8_t(code - BTN_LEFT), .down = down});
++	else if (code > 0 and code <= 0xff and code != KEY_POWER)
++		out.push_back({.type = event::kind::key, .code = uint8_t(code), .down = down});
++	else
++		return false;
++	return true;
++}
++} // namespace
++
++linux_hid::devices::devices(std::filesystem::path sys, std::filesystem::path dev) :
++        sys(std::move(sys)), dev(std::move(dev))
++{
++}
++
++linux_hid::devices::~devices()
++{
++	for (auto & [name, d]: open_devices)
++		::close(d.fd);
++}
++
++void linux_hid::devices::scan()
++{
++	std::set<std::string> present;
++	std::error_code ec;
++	for (auto it = std::filesystem::directory_iterator(sys, ec); not ec and it != std::filesystem::directory_iterator{}; it.increment(ec))
++	{
++		auto name = it->path().filename().string();
++		if (not name.starts_with("event"))
++			continue;
++		if (not known.contains(name) and wanted(it->path() / "device"))
++		{
++			int fd = ::open((dev / name).c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
++			// The device manager may still be setting its access rights: tried again at the next scan
++			if (fd < 0)
++				continue;
++			// For the PC alone: not also for the kernel's console and its magic keys. Best effort
++			::ioctl(fd, EVIOCGRAB, 1);
++			open_devices[name].fd = fd;
++		}
++		present.insert(name);
++	}
++	known = std::move(present);
++}
++
++bool linux_hid::devices::read_events(device & d, std::vector<event> & out)
++{
++	std::array<input_event, 64> buffer;
++	while (true)
++	{
++		ssize_t size = ::read(d.fd, buffer.data(), sizeof(buffer));
++		if (size < 0 and errno == EINTR)
++			continue;
++		if (size < 0 and errno == EAGAIN)
++			return true;
++		if (size <= 0)
++			return false;
++
++		for (size_t i = 0; i < size / sizeof(input_event); ++i)
++		{
++			const auto & e = buffer[i];
++			if (e.type == EV_SYN and e.code == SYN_DROPPED)
++			{
++				d.dropped = true;
++			}
++			else if (e.type == EV_SYN and e.code == SYN_REPORT)
++			{
++				if (d.dropped)
++				{
++					// Events were lost: release what is not held any more
++					d.dropped = false;
++					std::array<uint8_t, KEY_MAX / 8 + 1> keys{};
++					if (::ioctl(d.fd, EVIOCGKEY(sizeof(keys)), keys.data()) < 0)
++						keys = {};
++					std::erase_if(d.held, [&](uint16_t code) {
++						if (keys[code / 8] >> (code % 8) & 1)
++							return false;
++						key_event(code, false, out);
++						return true;
++					});
++				}
++				if (d.x or d.y)
++					out.push_back({.type = event::kind::move, .x = float(d.x), .y = float(d.y)});
++				if (d.wheel or d.hwheel)
++					out.push_back({.type = event::kind::scroll, .x = float(d.hwheel), .y = float(d.wheel)});
++				d.x = d.y = d.wheel = d.hwheel = 0;
++			}
++			else if (d.dropped)
++			{
++				continue;
++			}
++			else if (e.type == EV_KEY and e.value != 2) // 2: repeated by the kernel, the PC repeats by itself
++			{
++				if (key_event(e.code, e.value != 0, out))
++				{
++					if (e.value)
++						d.held.insert(e.code);
++					else
++						d.held.erase(e.code);
++				}
++			}
++			else if (e.type == EV_REL)
++			{
++				switch (e.code)
++				{
++					case REL_X:
++						d.x += e.value;
++						break;
++					case REL_Y:
++						d.y += e.value;
++						break;
++					case REL_WHEEL:
++						d.wheel += e.value;
++						break;
++					case REL_HWHEEL:
++						d.hwheel += e.value;
++						break;
++				}
++			}
++		}
++	}
++}
++
++std::vector<linux_hid::event> linux_hid::devices::poll()
++{
++	if (auto now = std::chrono::steady_clock::now(); now >= next_scan)
++	{
++		next_scan = now + scan_period;
++		scan();
++	}
++
++	std::vector<event> out;
++	for (auto it = open_devices.begin(); it != open_devices.end();)
++	{
++		auto & [name, d] = *it;
++		if (read_events(d, out))
++		{
++			++it;
++			continue;
++		}
++		for (uint16_t code: d.held)
++			key_event(code, false, out);
++		::close(d.fd);
++		// The same name may be another device soon
++		known.erase(name);
++		it = open_devices.erase(it);
++	}
++	return out;
++}
+diff --git a/client/linux/hid.h b/client/linux/hid.h
+new file mode 100644
+index 00000000..621afbee
+--- /dev/null
++++ b/client/linux/hid.h
+@@ -0,0 +1,80 @@
++/*
++ * WiVRn VR streaming
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <chrono>
++#include <cstdint>
++#include <filesystem>
++#include <map>
++#include <set>
++#include <string>
++#include <vector>
++
++namespace linux_hid
++{
++
++struct event
++{
++	enum class kind : uint8_t
++	{
++		key,    // code: KEY_*, down
++		button, // code: 0 left, 1 right, 2 middle, down
++		move,   // x, y
++		scroll, // x, y
++	};
++	kind type;
++	uint8_t code = 0;
++	bool down = false;
++	float x = 0;
++	float y = 0;
++};
++
++// The keyboards and mice connected to the headset (Bluetooth or USB), read from evdev. The headset's own keys are never
++// opened. Taken for this program alone while they are open.
++class devices
++{
++	struct device
++	{
++		int fd = -1;
++		std::set<uint16_t> held;
++		bool dropped = false;
++		int x = 0, y = 0;
++		int wheel = 0, hwheel = 0;
++	};
++
++	std::filesystem::path sys;
++	std::filesystem::path dev;
++	std::map<std::string, device> open_devices;
++	std::set<std::string> known; // event nodes already looked at
++	std::chrono::steady_clock::time_point next_scan{};
++
++	void scan();
++	// False if the device is gone
++	bool read_events(device &, std::vector<event> &);
++
++public:
++	devices(std::filesystem::path sys = "/sys/class/input", std::filesystem::path dev = "/dev/input");
++	devices(const devices &) = delete;
++	devices & operator=(const devices &) = delete;
++	~devices();
++
++	// What happened since the last call, without waiting. A device that disappears releases what it held.
++	std::vector<event> poll();
++};
++
++} // namespace linux_hid
+diff --git a/client/scenes/gui_settings.cpp b/client/scenes/gui_settings.cpp
+index 5f4fcd10..cfaea761 100644
+--- a/client/scenes/gui_settings.cpp
++++ b/client/scenes/gui_settings.cpp
+@@ -545,7 +545,6 @@ void settings_devices(const settings_context & ctx)
+ 	auto & default_config = ctx.default_config;
+ 	std::vector<setting> list;
+ 
+-#ifdef __ANDROID__
+ 	list.push_back({
+ 	        .id = "##keyboard",
+ 	        .label = _C("setting name", "Keyboard"),
+@@ -565,7 +564,6 @@ void settings_devices(const settings_context & ctx)
+ 	        .set_bool = [&config](bool v) { config.forward_mouse = v; config.save(); },
+ 	        .default_bool = default_config.forward_mouse,
+ 	});
+-#endif
+ 
+ 	list.push_back({
+ 	        .id = "##gamepad",
+diff --git a/client/scenes/stream.cpp b/client/scenes/stream.cpp
+index 3040cbfd..f915a3af 100644
+--- a/client/scenes/stream.cpp
++++ b/client/scenes/stream.cpp
+@@ -1720,7 +1720,15 @@ bool scenes::stream::forward_hid_input(from_headset::hid::input_t packet, bool d
+ {
+ 	// hid_forwarding is whether the server permits it; device_enabled is the headset toggle.
+ 	if (not hid_forwarding or not device_enabled)
++	{
++		if (device_enabled and hid_refused.exchange(false))
++		{
++			auto toast = gui_toast.lock();
++			toast->emplace(_("The server does not allow forwarded input devices"), true);
++			gui_status_last_change = instance.now();
++		}
+ 		return false;
++	}
+ 	network_session->send_control(from_headset::hid::input{packet});
+ 	return true;
+ }
+diff --git a/client/scenes/stream.h b/client/scenes/stream.h
+index cd94e3d5..e195c3c4 100644
+--- a/client/scenes/stream.h
++++ b/client/scenes/stream.h
+@@ -124,6 +124,7 @@ private:
+ 	std::atomic<XrTime> scheduled_derived_pose = 0; // Tracking thread will compute derived pose when time is reached
+ 	std::atomic<bool> recenter_requested = false;
+ 	std::atomic<bool> hid_forwarding = false;
++	std::atomic<bool> hid_refused = false; // by the server, and the user was not told yet
+ 	std::atomic<XrDuration> display_time_phase = 0;
+ 	std::atomic<XrDuration> display_time_period = 0;
+ 	XrTime last_display_time = 0;
+diff --git a/client/scenes/stream_network.cpp b/client/scenes/stream_network.cpp
+index 99a85aca..890f3d48 100644
+--- a/client/scenes/stream_network.cpp
++++ b/client/scenes/stream_network.cpp
+@@ -85,12 +85,17 @@ void scenes::stream::operator()(to_headset::feature_control && control)
+ 	{
+ 		case wivrn::to_headset::feature_control::hid_input:
+ 			hid_forwarding = control.state;
++#ifdef __ANDROID__
+ 			if (not control.state and (application::get_config().forward_keyboard or application::get_config().forward_mouse or application::get_config().forward_gamepad))
+ 			{
+ 				auto toast = gui_toast.lock();
+ 				toast->emplace(_("The server does not allow forwarded input devices"), true);
+ 				gui_status_last_change = instance.now();
+ 			}
++#else
++			// On by default: said when a keyboard or a mouse is used
++			hid_refused = not control.state;
++#endif
+ 			return;
+ 		case wivrn::to_headset::feature_control::microphone:
+ 			if (audio_handle)

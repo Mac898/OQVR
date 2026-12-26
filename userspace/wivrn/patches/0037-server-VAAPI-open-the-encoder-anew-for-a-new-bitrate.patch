@@ -1,0 +1,338 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 19:37:32 +1100
+Subject: [PATCH 37/39] server: VAAPI: open the encoder anew for a new bitrate
+ or frame rate
+
+FFmpeg's VAAPI encoders read bit_rate when they are opened. Changing it later had
+next to no effect, so the headset's bitrate control and its ceiling did
+nothing with a VAAPI encoder. A new rate now opens a new encoder on the same
+frames (4 to 9 ms on a Radeon RX 9070 XT), at most every 500 ms.
+A rate equal to the one in force no longer costs a keyframe.
+---
+ .../encoder/ffmpeg/video_encoder_ffmpeg.cpp   |  24 ++-
+ server/encoder/ffmpeg/video_encoder_ffmpeg.h  |  14 +-
+ server/encoder/ffmpeg/video_encoder_va.cpp    | 161 +++++++++++-------
+ server/encoder/ffmpeg/video_encoder_va.h      |  10 +-
+ 4 files changed, 134 insertions(+), 75 deletions(-)
+
+diff --git a/server/encoder/ffmpeg/video_encoder_ffmpeg.cpp b/server/encoder/ffmpeg/video_encoder_ffmpeg.cpp
+index 54424498..310b74f2 100644
+--- a/server/encoder/ffmpeg/video_encoder_ffmpeg.cpp
++++ b/server/encoder/ffmpeg/video_encoder_ffmpeg.cpp
+@@ -70,16 +70,20 @@ bool video_encoder_ffmpeg::once = set_log_level();
+ std::optional<wivrn::video_encoder::data> video_encoder_ffmpeg::encode(uint8_t slot, uint64_t frame_index)
+ {
+ 	auto & idr_handler = (default_idr_handler &)*idr;
+-	if (auto bitrate = pending_bitrate.exchange(0))
++	if (auto value = pending_bitrate.exchange(0); value and value != bitrate)
+ 	{
+-		idr_handler.reset();
+-		encoder_ctx->bit_rate = bitrate;
+-		encoder_ctx->rc_max_rate = bitrate;
++		bitrate = value;
++		rate_pending = true;
++	}
++	if (auto value = pending_framerate.exchange(0); value and value != framerate)
++	{
++		framerate = value;
++		rate_pending = true;
+ 	}
+-	if (auto framerate = pending_framerate.exchange(0))
++	if (rate_pending and set_rate(bitrate, framerate))
+ 	{
++		rate_pending = false;
+ 		idr_handler.reset();
+-		encoder_ctx->framerate = AVRational{.num = int(framerate * 1000), .den = 1000};
+ 	}
+ 
+ 	bool is_idr = idr_handler.get_type(frame_index, stream_idx) == default_idr_handler::frame_type::i;
+@@ -108,6 +112,14 @@ std::optional<wivrn::video_encoder::data> video_encoder_ffmpeg::encode(uint8_t s
+ 	throw std::runtime_error("frame encoding failed, code " + std::to_string(err));
+ }
+ 
++bool video_encoder_ffmpeg::set_rate(int64_t bitrate, float framerate)
++{
++	encoder_ctx->bit_rate = bitrate;
++	encoder_ctx->rc_max_rate = bitrate;
++	encoder_ctx->framerate = AVRational{.num = int(framerate * 1000), .den = 1000};
++	return true;
++}
++
+ video_encoder_ffmpeg::mute_logs::mute_logs()
+ {
+ 	if (not getenv("FFMPEG_LOG_LEVEL"))
+diff --git a/server/encoder/ffmpeg/video_encoder_ffmpeg.h b/server/encoder/ffmpeg/video_encoder_ffmpeg.h
+index 7bcbdeef..7c7725e7 100644
+--- a/server/encoder/ffmpeg/video_encoder_ffmpeg.h
++++ b/server/encoder/ffmpeg/video_encoder_ffmpeg.h
+@@ -19,6 +19,7 @@
+ 
+ #pragma once
+ 
++#include "encoder/encoder_settings.h"
+ #include "encoder/video_encoder.h"
+ #include "ffmpeg_helper.h"
+ #include "utils/wivrn_vk_bundle.h"
+@@ -39,13 +40,24 @@ public:
+ 
+ protected:
+ 	video_encoder_ffmpeg(vk_bundle & vk, uint8_t stream_idx, const encoder_settings & settings) :
+-	        wivrn::video_encoder(vk, stream_idx, vk.queue.family_index, settings, std::make_unique<default_idr_handler>(), true) {}
++	        wivrn::video_encoder(vk, stream_idx, vk.queue.family_index, settings, std::make_unique<default_idr_handler>(), true),
++	        bitrate(settings.bitrate),
++	        framerate(settings.fps) {}
+ 
+ 	virtual void push_frame(bool idr, uint8_t slot) = 0;
+ 
++	// A new bitrate or frame rate for the encoder (never 0), before the next frame is pushed. Returns false when it
++	// cannot take it yet: asked again at the next frame. After true, the next frame is a keyframe.
++	virtual bool set_rate(int64_t bitrate, float framerate);
++
+ 	av_codec_context_ptr encoder_ctx;
+ 
+ private:
+ 	static bool once;
++
++	// the rates asked for last, and whether the encoder has them
++	int64_t bitrate;
++	float framerate;
++	bool rate_pending = false;
+ };
+ } // namespace wivrn
+diff --git a/server/encoder/ffmpeg/video_encoder_va.cpp b/server/encoder/ffmpeg/video_encoder_va.cpp
+index 0730e7f4..641d3b60 100644
+--- a/server/encoder/ffmpeg/video_encoder_va.cpp
++++ b/server/encoder/ffmpeg/video_encoder_va.cpp
+@@ -174,7 +174,8 @@ video_encoder_va::video_encoder_va(wivrn::vk_bundle & vk,
+                                    uint8_t stream_idx) :
+         video_encoder_ffmpeg(vk, stream_idx, settings),
+         vk{vk},
+-        cmd_pool{make_cmd_pool(vk, stream_idx)}
++        cmd_pool{make_cmd_pool(vk, stream_idx)},
++        settings{settings}
+ {
+ 	auto command_buffers = vk.device.allocateCommandBuffers(
+ 	        {.commandPool = *cmd_pool,
+@@ -216,7 +217,7 @@ video_encoder_va::video_encoder_va(wivrn::vk_bundle & vk,
+ 			break;
+ 	}
+ 
+-	auto vaapi_frame_ctx = make_hwframe_ctx(vaapi_hw_ctx.get(), AV_PIX_FMT_VAAPI, sw_format, extent.width, extent.height);
++	vaapi_frame_ctx = make_hwframe_ctx(vaapi_hw_ctx.get(), AV_PIX_FMT_VAAPI, sw_format, extent.width, extent.height);
+ 	assert(av_pix_fmt_count_planes(sw_format) == 2);
+ 
+ 	err = av_hwframe_ctx_create_derived(&tmp,
+@@ -230,70 +231,8 @@ video_encoder_va::video_encoder_va(wivrn::vk_bundle & vk,
+ 	}
+ 	drm_frame_ctx = av_buffer_ptr(tmp);
+ 
+-	const char * encoder_name = encoder(settings.codec);
+-	const AVCodec * codec = avcodec_find_encoder_by_name(encoder_name);
+-	if (codec == nullptr)
+-	{
+-		throw std::runtime_error(std::string("Failed to find encoder ") + encoder_name);
+-	}
+-
+-	encoder_ctx = av_codec_context_ptr(avcodec_alloc_context3(codec));
+-	if (not encoder_ctx)
+-	{
+-		throw std::runtime_error("failed to allocate VAAPI encoder");
+-	}
+-
+-	AVDictionary * opts = nullptr;
+-	av_dict_set(&opts, "async_depth", "1", 0);
+-	switch (settings.codec)
+-	{
+-		case video_codec::h264:
+-			encoder_ctx->profile = AV_PROFILE_H264_CONSTRAINED_BASELINE;
+-			av_dict_set(&opts, "coder", "cavlc", 0);
+-			av_dict_set(&opts, "rc_mode", "CBR", 0);
+-			break;
+-		case video_codec::h265:
+-			// bit_depth is either 8 or 10 here
+-			encoder_ctx->profile = settings.bit_depth == 10 ? AV_PROFILE_HEVC_MAIN_10 : AV_PROFILE_HEVC_MAIN;
+-			break;
+-		case video_codec::av1:
+-			encoder_ctx->profile = AV_PROFILE_AV1_MAIN;
+-			break;
+-		case video_codec::raw:
+-			throw std::runtime_error("raw codec not supported");
+-	}
+-	for (auto option: settings.options)
+-	{
+-		av_dict_set(&opts, option.first.c_str(), option.second.c_str(), 0);
+-	}
+-
+-	encoder_ctx->width = extent.width;
+-	encoder_ctx->height = extent.height;
+-	encoder_ctx->time_base = {std::chrono::steady_clock::duration::period::num,
+-	                          std::chrono::steady_clock::duration::period::den};
+-	encoder_ctx->framerate = AVRational{(int)settings.fps * 1000, 1000};
+-	encoder_ctx->sample_aspect_ratio = AVRational{1, 1};
+-	encoder_ctx->pix_fmt = AV_PIX_FMT_VAAPI;
+-	encoder_ctx->color_range = AVCOL_RANGE_JPEG;
+-	encoder_ctx->colorspace = AVCOL_SPC_BT709;
+-	encoder_ctx->color_trc = AVCOL_TRC_BT709;
+-	encoder_ctx->color_primaries = AVCOL_PRI_BT709;
+-	encoder_ctx->max_b_frames = 0;
+-	encoder_ctx->bit_rate = settings.bitrate;
+-	encoder_ctx->gop_size = std::numeric_limits<decltype(encoder_ctx->gop_size)>::max();
+-	encoder_ctx->hw_frames_ctx = av_buffer_ref(vaapi_frame_ctx.get());
+-
+-	err = avcodec_open2(encoder_ctx.get(), codec, &opts);
+-	av_dict_free(&opts);
+-	if (err < 0)
+-	{
+-		throw std::system_error(err, av_error_category(), "Cannot open video encoder codec");
+-	}
+-
+-	if (encoder_ctx->delay != 0)
+-	{
+-		U_LOG_W("Encoder %d reports a %d frame delay, reprojection will fail", stream_idx, encoder_ctx->delay);
+-	}
++	encoder_ctx = open_encoder(settings.bitrate, settings.fps);
++	opened = std::chrono::steady_clock::now();
+ 
+ 	const bool has_modifiers =
+ 	        std::ranges::any_of(vk.device_extensions, [](const char * ext) {
+@@ -557,6 +496,96 @@ void video_encoder_va::present_image(vk::Image y_cbcr, vk::SemaphoreSubmitInfo,
+ 	                       *in[slot].fence);
+ }
+ 
++av_codec_context_ptr video_encoder_va::open_encoder(int64_t bitrate, float framerate)
++{
++	const char * encoder_name = encoder(settings.codec);
++	const AVCodec * codec = avcodec_find_encoder_by_name(encoder_name);
++	if (codec == nullptr)
++	{
++		throw std::runtime_error(std::string("Failed to find encoder ") + encoder_name);
++	}
++
++	av_codec_context_ptr encoder_ctx(avcodec_alloc_context3(codec));
++	if (not encoder_ctx)
++	{
++		throw std::runtime_error("failed to allocate VAAPI encoder");
++	}
++
++	AVDictionary * opts = nullptr;
++	av_dict_set(&opts, "async_depth", "1", 0);
++	switch (settings.codec)
++	{
++		case video_codec::h264:
++			encoder_ctx->profile = AV_PROFILE_H264_CONSTRAINED_BASELINE;
++			av_dict_set(&opts, "coder", "cavlc", 0);
++			av_dict_set(&opts, "rc_mode", "CBR", 0);
++			break;
++		case video_codec::h265:
++			// bit_depth is either 8 or 10 here
++			encoder_ctx->profile = settings.bit_depth == 10 ? AV_PROFILE_HEVC_MAIN_10 : AV_PROFILE_HEVC_MAIN;
++			break;
++		case video_codec::av1:
++			encoder_ctx->profile = AV_PROFILE_AV1_MAIN;
++			break;
++		case video_codec::raw:
++			throw std::runtime_error("raw codec not supported");
++	}
++	for (auto option: settings.options)
++	{
++		av_dict_set(&opts, option.first.c_str(), option.second.c_str(), 0);
++	}
++
++	encoder_ctx->width = extent.width;
++	encoder_ctx->height = extent.height;
++	encoder_ctx->time_base = {std::chrono::steady_clock::duration::period::num,
++	                          std::chrono::steady_clock::duration::period::den};
++	encoder_ctx->framerate = AVRational{int(framerate * 1000), 1000};
++	encoder_ctx->sample_aspect_ratio = AVRational{1, 1};
++	encoder_ctx->pix_fmt = AV_PIX_FMT_VAAPI;
++	encoder_ctx->color_range = AVCOL_RANGE_JPEG;
++	encoder_ctx->colorspace = AVCOL_SPC_BT709;
++	encoder_ctx->color_trc = AVCOL_TRC_BT709;
++	encoder_ctx->color_primaries = AVCOL_PRI_BT709;
++	encoder_ctx->max_b_frames = 0;
++	encoder_ctx->bit_rate = bitrate;
++	encoder_ctx->gop_size = std::numeric_limits<decltype(encoder_ctx->gop_size)>::max();
++	encoder_ctx->hw_frames_ctx = av_buffer_ref(vaapi_frame_ctx.get());
++
++	int err = avcodec_open2(encoder_ctx.get(), codec, &opts);
++	av_dict_free(&opts);
++	if (err < 0)
++	{
++		throw std::system_error(err, av_error_category(), "Cannot open video encoder codec");
++	}
++
++	if (encoder_ctx->delay != 0)
++	{
++		U_LOG_W("Encoder %d reports a %d frame delay, reprojection will fail", stream_idx, encoder_ctx->delay);
++	}
++
++	return encoder_ctx;
++}
++
++// FFmpeg's VAAPI encoders read the rates only when they are opened. A new rate therefore opens a new encoder on the same
++// frames (a few milliseconds), at most twice a second: the headset's bitrate control sends one with every frame.
++bool video_encoder_va::set_rate(int64_t bitrate, float framerate)
++{
++	const auto now = std::chrono::steady_clock::now();
++	if (now - opened < std::chrono::milliseconds(500))
++		return false;
++	opened = now;
++	try
++	{
++		encoder_ctx = open_encoder(bitrate, framerate);
++		U_LOG_I("Encoder %d: %.1f Mbit/s at %.0f fps", stream_idx, bitrate * 1e-6, framerate);
++	}
++	catch (const std::exception & e)
++	{
++		U_LOG_W("Encoder %d keeps its bitrate: %s", stream_idx, e.what());
++	}
++	return true;
++}
++
+ void video_encoder_va::push_frame(bool idr, uint8_t slot)
+ {
+ 	if (vk.device.waitForFences(*in[slot].fence, true, 1'000'000'000) == vk::Result::eTimeout)
+diff --git a/server/encoder/ffmpeg/video_encoder_va.h b/server/encoder/ffmpeg/video_encoder_va.h
+index d63f1195..470614a8 100644
+--- a/server/encoder/ffmpeg/video_encoder_va.h
++++ b/server/encoder/ffmpeg/video_encoder_va.h
+@@ -24,13 +24,12 @@
+ #include "video_encoder_ffmpeg.h"
+ 
+ #include <array>
++#include <chrono>
+ #include <vector>
+ #include <vulkan/vulkan_raii.hpp>
+ 
+ namespace wivrn
+ {
+-struct encoder_settings;
+-
+ class video_encoder_va : public video_encoder_ffmpeg
+ {
+ 	vk_bundle & vk;
+@@ -45,7 +44,10 @@ class video_encoder_va : public video_encoder_ffmpeg
+ 		vk::raii::Image chroma = nullptr;
+ 		std::vector<vk::raii::DeviceMemory> mem;
+ 	};
++	const encoder_settings settings;
++	av_buffer_ptr vaapi_frame_ctx;
+ 	av_buffer_ptr drm_frame_ctx;
++	std::chrono::steady_clock::time_point opened{};
+ 	std::array<in_t, num_slots> in;
+ 
+ 	gpu_timestamp_pool ts_pool;
+@@ -57,5 +59,9 @@ public:
+ 
+ protected:
+ 	void push_frame(bool idr, uint8_t slot) override;
++	bool set_rate(int64_t bitrate, float framerate) override;
++
++private:
++	av_codec_context_ptr open_encoder(int64_t bitrate, float framerate);
+ };
+ } // namespace wivrn
+-- 
+2.53.0
+

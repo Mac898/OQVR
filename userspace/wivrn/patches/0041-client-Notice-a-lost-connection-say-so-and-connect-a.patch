@@ -1,0 +1,734 @@
+From ea96c21ce04c868778314af83f780e4506c7cb2f Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 26 Dec 2026 07:01:51 +1100
+Subject: [PATCH] client: Notice a lost connection, say so and connect again
+
+---
+ client/scenes/app_launcher.cpp    |   6 +-
+ client/scenes/app_launcher.h      |   3 +-
+ client/scenes/lobby.cpp           | 108 ++++++++++++++++++++----------
+ client/scenes/lobby.h             |   5 +-
+ client/scenes/lobby_gui.cpp       |   7 +-
+ client/scenes/stream.cpp          |  38 +++++++----
+ client/scenes/stream.h            |  35 ++++++++++
+ client/scenes/stream_gui.cpp      |  29 ++++----
+ client/scenes/stream_network.cpp  |  11 ++-
+ client/scenes/stream_tracking.cpp |   2 +-
+ client/utils/silence.h            |  65 ++++++++++++++++++
+ client/wivrn_client.h             |   7 ++
+ common/wivrn_sockets.cpp          |  22 +++++-
+ 13 files changed, 264 insertions(+), 74 deletions(-)
+ create mode 100644 client/utils/silence.h
+
+diff --git a/client/scenes/app_launcher.cpp b/client/scenes/app_launcher.cpp
+index 0b2eb343..f658a6f0 100644
+--- a/client/scenes/app_launcher.cpp
++++ b/client/scenes/app_launcher.cpp
+@@ -110,7 +110,7 @@ app_launcher::app_launcher(
+ 	default_icon = textures.load_texture("assets://default_icon.ktx2");
+ }
+ 
+-app_launcher::clicked app_launcher::draw_gui(imgui_context & imgui_ctx, const std::string & cancel)
++app_launcher::clicked app_launcher::draw_gui(imgui_context & imgui_ctx, const std::string & cancel, bool no_answer)
+ {
+ 	auto & config = application::get_config();
+ 
+@@ -157,7 +157,9 @@ app_launcher::clicked app_launcher::draw_gui(imgui_context & imgui_ctx, const st
+ 
+ 	const float header_top = ImGui::GetCursorPosY();
+ 	const std::string subtitle = _S("Pick an application to start streaming, or start one on the PC.");
+-	if (server_name.empty())
++	if (no_answer)
++		ui::page_header(_("The PC does not answer"), _("The stream goes on when it does. Check the Wi-Fi and the PC."));
++	else if (server_name.empty())
+ 		ui::page_header(_cS("status in the title bar", "Connected"), subtitle);
+ 	else
+ 		ui::page_header(fmt::format(_F("Connected to {}"), server_name), subtitle);
+diff --git a/client/scenes/app_launcher.h b/client/scenes/app_launcher.h
+index d0c8776f..6d7f6959 100644
+--- a/client/scenes/app_launcher.h
++++ b/client/scenes/app_launcher.h
+@@ -57,7 +57,8 @@ public:
+ 		Start,
+ 	};
+ 	// cancel: text to display on the quit/disconnect/cancel button
+-	clicked draw_gui(imgui_context &, const std::string & cancel);
++	// no_answer: nothing comes from the server
++	clicked draw_gui(imgui_context &, const std::string & cancel, bool no_answer = false);
+ 
+ 	void reset()
+ 	{
+diff --git a/client/scenes/lobby.cpp b/client/scenes/lobby.cpp
+index fc3f1a45..044a9300 100644
+--- a/client/scenes/lobby.cpp
++++ b/client/scenes/lobby.cpp
+@@ -941,6 +941,77 @@ static void stick_finger_to_gui(std::array<xr::hand_tracker::joint, XR_HAND_JOIN
+ 	}
+ }
+ 
++void scenes::lobby::connect_automatically()
++{
++	const auto & servers = application::get_config().servers;
++	for (auto && [cookie, data]: servers)
++	{
++		// A server added by hand is never announced, so never visible: its autoconnect alone counts (one
++		// try each time the lobby gains focus, as for an announced one).
++		bool reachable = data.visible or (data.manual and data.autoconnect);
++		if (reachable && (data.autoconnect || force_autoconnect) && data.compatible && autoconnect_enabled)
++		{
++			autoconnect_enabled = false;
++			if (not data.visible)
++			{
++				// a server added by hand: retried until it answers (retry_period)
++				retry_cookie = cookie;
++				retry_error.clear();
++				retry_count = 0;
++			}
++			connect(data, not data.visible);
++			break;
++		}
++	}
++	if (not async_session.valid() and not retry_cookie.empty() and std::chrono::steady_clock::now() >= retry_at)
++	{
++		auto it = servers.find(retry_cookie);
++		if (it != servers.end() and it->second.autoconnect and it->second.compatible)
++		{
++			retry_count++;
++			connect(it->second, true, true);
++		}
++		else
++		{
++			spdlog::info("Automatic connection: retries stopped (the server was removed or its autoconnect turned off)");
++			retry_cookie.clear();
++		}
++	}
++}
++
++// The connection of the stream shown last has ended (next_scene, shut down)
++void scenes::lobby::stream_ended()
++{
++	current_tab = tab::server_list;
++	if (async_error)
++		return; // shown until the user closes it
++
++	// The server's own reason comes first: trying again would only repeat it
++	if (auto error = next_scene->pop_stream_error())
++	{
++		async_error = std::move(*error);
++		return;
++	}
++	if (not next_scene->take_connection_lost())
++		return;
++
++	for (const auto & [cookie, data]: application::get_config().servers)
++	{
++		if (data.service.name == server_name and data.autoconnect and data.compatible)
++		{
++			spdlog::info("Automatic connection: the stream from {} was lost; trying again every {} s", server_name, retry_period.count());
++			autoconnect_enabled = false;
++			retry_cookie = cookie;
++			retry_error.clear();
++			retry_count = 0;
++			retry_at = std::chrono::steady_clock::now() + retry_period;
++			next_scene.reset();
++			return;
++		}
++	}
++	async_error = _("The connection to the PC was lost.");
++}
++
+ void scenes::lobby::render(const XrFrameState & frame_state)
+ {
+ 	if (async_session.valid() && async_session.poll() == utils::future_status::ready)
+@@ -1003,7 +1074,7 @@ void scenes::lobby::render(const XrFrameState & frame_state)
+ 				break;
+ 
+ 			case scenes::stream::state::shutdown:
+-				current_tab = tab::server_list;
++				stream_ended();
+ 				break;
+ 
+ 			default:
+@@ -1026,40 +1097,7 @@ void scenes::lobby::render(const XrFrameState & frame_state)
+ 		}
+ 		else
+ 		{
+-			const auto & servers = application::get_config().servers;
+-			for (auto && [cookie, data]: servers)
+-			{
+-				// A server added by hand is never announced, so never visible: its autoconnect alone counts (one
+-				// try each time the lobby gains focus, as for an announced one).
+-				bool reachable = data.visible or (data.manual and data.autoconnect);
+-				if (reachable && (data.autoconnect || force_autoconnect) && data.compatible && autoconnect_enabled)
+-				{
+-					autoconnect_enabled = false;
+-					if (not data.visible)
+-					{
+-						// a server added by hand: retried until it answers (retry_period)
+-						retry_cookie = cookie;
+-						retry_error.clear();
+-						retry_count = 0;
+-					}
+-					connect(data, not data.visible);
+-					break;
+-				}
+-			}
+-			if (not async_session.valid() and not retry_cookie.empty() and std::chrono::steady_clock::now() >= retry_at)
+-			{
+-				auto it = servers.find(retry_cookie);
+-				if (it != servers.end() and it->second.manual and it->second.autoconnect and it->second.compatible)
+-				{
+-					retry_count++;
+-					connect(it->second, true, true);
+-				}
+-				else
+-				{
+-					spdlog::info("Automatic connection: retries stopped (the server was removed or its autoconnect turned off)");
+-					retry_cookie.clear();
+-				}
+-			}
++			connect_automatically();
+ 		}
+ 	}
+ 
+diff --git a/client/scenes/lobby.h b/client/scenes/lobby.h
+index d008087a..65d7637a 100644
+--- a/client/scenes/lobby.h
++++ b/client/scenes/lobby.h
+@@ -67,7 +67,8 @@ class lobby : public scene_impl<lobby>
+ 	bool autoconnect_enabled = true;
+ 
+ 	// A server added by hand with autoconnect is never announced, so nothing tells the lobby when it comes up: after
+-	// an automatic try it refused, it is tried again every retry_period while nothing is connected. Its first
++	// an automatic try it refused, it is tried again every retry_period while nothing is connected. The same for any
++	// server with autoconnect whose stream was lost (a crash, a restart, the network). Its first
+ 	// failure is logged as usual, then one line per change (another error, an answer, the retries stopping); a retry
+ 	// opens no window unless the server asks for the PIN.
+ 	static constexpr std::chrono::seconds retry_period{5};
+@@ -76,6 +77,8 @@ class lobby : public scene_impl<lobby>
+ 	std::string retry_cookie;       // the server being retried; empty: none
+ 	std::string retry_error;        // its last error, logged once
+ 	int retry_count = 0;
++	void connect_automatically();
++	void stream_ended();
+ 	std::chrono::steady_clock::time_point retry_at;
+ 
+ 	// Last known uinput forwarding state of the connected server, kept after disconnection so the
+diff --git a/client/scenes/lobby_gui.cpp b/client/scenes/lobby_gui.cpp
+index 116b3607..9d12784c 100644
+--- a/client/scenes/lobby_gui.cpp
++++ b/client/scenes/lobby_gui.cpp
+@@ -240,7 +240,7 @@ void scenes::lobby::gui_connected(XrTime predicted_display_time)
+ {
+ 	assert(next_scene);
+ 
+-	if (next_scene->apps.draw_gui(*imgui_ctx, _("Disconnect")) == app_launcher::Cancel)
++	if (next_scene->apps.draw_gui(*imgui_ctx, _("Disconnect"), next_scene->server_quiet()) == app_launcher::Cancel)
+ 	{
+ 		next_scene->exit();
+ 		current_tab = tab::server_list;
+@@ -368,7 +368,10 @@ void scenes::lobby::gui_server_list()
+ 	// header with an Add server button on the right
+ 	const ImVec2 hstart = ImGui::GetCursorPos();
+ 	const float header_avail = ImGui::GetContentRegionAvail().x;
+-	ui::page_header(_cS("page header title", "Computers"), _cS("page header subtitle", "Pick a PC running the WiVRn server to stream from."));
++	std::string subtitle = _C("page header subtitle", "Pick a PC running the WiVRn server to stream from.");
++	if (not retry_cookie.empty())
++		subtitle = fmt::format(_F("Connecting to {}: tried every {} s until it answers."), server_name, retry_period.count());
++	ui::page_header(_cS("page header title", "Computers"), subtitle);
+ 	const ImVec2 hend = ImGui::GetCursorPos();
+ 
+ 	const std::string add_label = _("Add server");
+diff --git a/client/scenes/stream.cpp b/client/scenes/stream.cpp
+index f915a3af..823b88b5 100644
+--- a/client/scenes/stream.cpp
++++ b/client/scenes/stream.cpp
+@@ -917,7 +917,7 @@ void scenes::stream::render(const XrFrameState & frame_state)
+ 	{
+ 		// The same packet as the in-stream bitrate control, with the ceiling in place of the configured bitrate.
+ 		const auto & config = application::get_config();
+-		network_session->send_control(from_headset::settings_changed{
++		send_control(from_headset::settings_changed{
+ 		        .preferred_refresh_rate = config.preferred_refresh_rate,
+ 		        .minimum_refresh_rate = config.minimum_refresh_rate.value_or(0),
+ 		        .fps_divider = config.fps_divider,
+@@ -944,11 +944,12 @@ void scenes::stream::render(const XrFrameState & frame_state)
+ 
+ 	if (state_ == state::stalled)
+ 	{
+-		network_session->send_control(from_headset::get_application_list{
+-		        .language = application::get_messages_info().language,
+-		        .country = application::get_messages_info().country,
+-		        .variant = application::get_messages_info().variant,
+-		});
++		if (not server_silence.quiet())
++			send_control(from_headset::get_application_list{
++			        .language = application::get_messages_info().language,
++			        .country = application::get_messages_info().country,
++			        .variant = application::get_messages_info().variant,
++			});
+ 
+ 		next_gui_status = stream_tab::hidden;
+ 		application::pop_scene();
+@@ -1375,7 +1376,7 @@ void scenes::stream::render(const XrFrameState & frame_state)
+ 			auto & packet = packets.emplace_back();
+ 			wivrn_session::control_socket_t::serialize(packet, *foveation_packet);
+ 		}
+-		if (not packets.empty())
++		if (not packets.empty() and not server_silence.quiet())
+ 		{
+ 			try
+ 			{
+@@ -1439,6 +1440,15 @@ void scenes::stream::render(const XrFrameState & frame_state)
+ void scenes::stream::exit()
+ {
+ 	state_ = state::shutdown;
++	if (network_session)
++		network_session->shutdown();
++}
++
++void scenes::stream::lost()
++{
++	if (state_ != state::shutdown)
++		connection_lost = true;
++	exit();
+ }
+ 
+ void scenes::stream::setup(const to_headset::video_stream_description & description)
+@@ -1655,13 +1665,13 @@ void scenes::stream::on_xr_event(const xr::event & event)
+ 				recenter_requested = true;
+ 			break;
+ 		case XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB:
+-			network_session->send_control(from_headset::refresh_rate_changed{
++			send_control(from_headset::refresh_rate_changed{
+ 			        .from = event.refresh_rate_changed.fromDisplayRefreshRate,
+ 			        .to = event.refresh_rate_changed.toDisplayRefreshRate,
+ 			});
+ 			break;
+ 		case XR_TYPE_EVENT_DATA_VISIBILITY_MASK_CHANGED_KHR:
+-			network_session->send_control(from_headset::visibility_mask_changed{
++			send_control(from_headset::visibility_mask_changed{
+ 			        .data = get_visibility_mask(instance, session, event.visibility_mask_changed.viewIndex),
+ 			        .view_index = uint8_t(event.visibility_mask_changed.viewIndex),
+ 			});
+@@ -1669,16 +1679,16 @@ void scenes::stream::on_xr_event(const xr::event & event)
+ 		case XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED:
+ 			// Override session state if the GUI is interactable
+ 			if (event.state_changed.state == XR_SESSION_STATE_FOCUSED and is_gui_interactable())
+-				network_session->send_control(from_headset::session_state_changed{
++				send_control(from_headset::session_state_changed{
+ 				        .state = XR_SESSION_STATE_VISIBLE,
+ 				});
+ 			else
+-				network_session->send_control(from_headset::session_state_changed{
++				send_control(from_headset::session_state_changed{
+ 				        .state = event.state_changed.state,
+ 				});
+ 			break;
+ 		case XR_TYPE_EVENT_DATA_USER_PRESENCE_CHANGED_EXT:
+-			network_session->send_control(from_headset::user_presence_changed{
++			send_control(from_headset::user_presence_changed{
+ 			        .present = (bool)event.user_presence_changed.isUserPresent,
+ 			        .change_time = instance.now(),
+ 			});
+@@ -1709,7 +1719,7 @@ void scenes::stream::on_battery_update(battery::device device, const battery::ba
+ 				__builtin_unreachable();
+ 		}
+ 	}();
+-	network_session->send_control(from_headset::battery{
++	send_control(from_headset::battery{
+ 	        .device = id,
+ 	        .charge = battery.charge,
+ 	        .charging = battery.charging,
+@@ -1729,7 +1739,7 @@ bool scenes::stream::forward_hid_input(from_headset::hid::input_t packet, bool d
+ 		}
+ 		return false;
+ 	}
+-	network_session->send_control(from_headset::hid::input{packet});
++	send_control(from_headset::hid::input{packet});
+ 	return true;
+ }
+ 
+diff --git a/client/scenes/stream.h b/client/scenes/stream.h
+index e195c3c4..2a109b8e 100644
+--- a/client/scenes/stream.h
++++ b/client/scenes/stream.h
+@@ -29,6 +29,7 @@
+ #include "scene.h"
+ #include "scenes/input_profile.h"
+ #include "stream_defoveator.h"
++#include "utils/silence.h"
+ #include "utils/thread_safe.h"
+ #include "wifi_lock.h"
+ #include "wivrn_client.h"
+@@ -153,6 +154,8 @@ private:
+ 	std::vector<std::tuple<device_id, XrAction, XrActionType>> input_actions;
+ 
+ 	std::atomic<state> state_ = state::initializing;
++	std::atomic<bool> connection_lost = false;
++	utils::silence server_silence;
+ 
+ 	void set_state(state new_state)
+ 	{
+@@ -322,13 +325,45 @@ public:
+ 		return hid_forwarding;
+ 	}
+ 
++	// Ends the stream and its connection: nothing waits for a server that no longer reads
+ 	void exit();
++	// The connection ended, and nobody here asked for it: true once
++	bool take_connection_lost()
++	{
++		return connection_lost.exchange(false);
++	}
++	// Nothing comes from the server
++	bool server_quiet() const
++	{
++		return server_silence.quiet();
++	}
+ 	void start_application(std::string appid);
+ 
+ 	static meta & get_meta_scene();
+ 	std::optional<std::string> pop_stream_error();
+ 
+ private:
++	void lost();
++
++	// For the threads that draw: a connection that has just ended is the network thread's to report, and an exception
++	// there would end the client.
++	template <typename T>
++	void send_control(T && packet)
++	{
++		if (state_ == state::shutdown)
++			return;
++		try
++		{
++			network_session->send_control(std::forward<T>(packet));
++		}
++		catch (std::exception & e)
++		{
++			spdlog::info("Exception while sending, exiting: {}", e.what());
++			lost();
++		}
++	}
++	void send_settings();
++
+ 	void process_packets();
+ 	void tracking();
+ 	void read_actions();
+diff --git a/client/scenes/stream_gui.cpp b/client/scenes/stream_gui.cpp
+index 3dfd322b..689b6025 100644
+--- a/client/scenes/stream_gui.cpp
++++ b/client/scenes/stream_gui.cpp
+@@ -385,9 +385,10 @@ void scenes::stream::gui_compact_view()
+ 	}
+ }
+ 
+-static void send_settings_changed_packet(xr::session & session, wivrn_session * network, const configuration & config)
++void scenes::stream::send_settings()
+ {
+-	network->send_control(
++	const auto & config = application::get_config();
++	send_control(
+ 	        from_headset::settings_changed{
+ 	                .preferred_refresh_rate = config.preferred_refresh_rate,
+ 	                .minimum_refresh_rate = config.minimum_refresh_rate.value_or(0),
+@@ -410,7 +411,7 @@ void scenes::stream::gui_settings(float)
+ 	        .imgui_ctx = *imgui_ctx,
+ 	        .in_game = true,
+ 	        .server_hid_forwarding = hid_forwarding_enabled(),
+-	        .on_streaming_changed = [this] { send_settings_changed_packet(session, network_session.get(), application::get_config()); },
++	        .on_streaming_changed = [this] { send_settings(); },
+ 	        .enter_foveation_adjust = [this] { next_gui_status = stream_tab::foveation_settings; },
+ 	        .on_foveation_override_changed = [this] {
+ 		        const auto & config = application::get_config();
+@@ -440,7 +441,7 @@ void scenes::stream::gui_settings(float)
+ 			break;
+ 		case settings_page::tracking:
+ 			if (wivrn::gui::settings_tracking(ctx))
+-				send_settings_changed_packet(session, network_session.get(), ctx.config);
++				send_settings();
+ 			break;
+ 		case settings_page::system:
+ 			wivrn::gui::settings_system(ctx);
+@@ -473,7 +474,7 @@ void scenes::stream::gui_bitrate_settings(float predicted_display_period)
+ 		next_gui_status = stream_tab::settings;
+ 	}
+ 
+-	send_settings_changed_packet(session, network_session.get(), application::get_config());
++	send_settings();
+ }
+ 
+ void scenes::stream::gui_foveation_settings(float predicted_display_period)
+@@ -533,7 +534,7 @@ void scenes::stream::gui_applications()
+ 	if (now - running_application_req > 1'000'000'000)
+ 	{
+ 		running_application_req = now;
+-		network_session->send_control(from_headset::get_running_applications{});
++		send_control(from_headset::get_running_applications{});
+ 	}
+ 
+ 	wivrn::ui::page_header(_cS("page header title", "Applications"), _cS("page header subtitle", "Running XR applications on the server."));
+@@ -587,7 +588,7 @@ void scenes::stream::gui_applications()
+ 
+ 			ImGui::SetCursorScreenPos(row.trailing(x, {stop_w, ctrl_h}));
+ 			if (wivrn::ui::button(stop_label, wivrn::ui::button_style::danger, {stop_w, 0}))
+-				network_session->send_control(from_headset::stop_application{.id = app.id});
++				send_control(from_headset::stop_application{.id = app.id});
+ 			if (ImGui::IsItemHovered())
+ 				imgui_ctx->tooltip(_S("Request to quit, may be ignored by the application"));
+ 			x -= stop_w + gap;
+@@ -599,7 +600,7 @@ void scenes::stream::gui_applications()
+ 			}
+ 
+ 			if (row.clicked and interactive)
+-				network_session->send_control(from_headset::set_active_application{.id = app.id});
++				send_control(from_headset::set_active_application{.id = app.id});
+ 
+ 			wivrn::ui::end_list_row();
+ 			ImGui::PopID();
+@@ -651,15 +652,15 @@ void scenes::stream::draw_gui(XrTime predicted_display_time, XrDuration predicte
+ 
+ 		// Override session state if the GUI is interactable
+ 		if (not is_gui_interactable())
+-			network_session->send_control(from_headset::session_state_changed{
++			send_control(from_headset::session_state_changed{
+ 			        .state = application::get_session_state(),
+ 			});
+ 		else if (application::get_session_state() == XR_SESSION_STATE_FOCUSED)
+-			network_session->send_control(from_headset::session_state_changed{
++			send_control(from_headset::session_state_changed{
+ 			        .state = XR_SESSION_STATE_VISIBLE,
+ 			});
+ 
+-		network_session->send_control(from_headset::stream_tab_changed{.tab = new_status});
++		send_control(from_headset::stream_tab_changed{.tab = new_status});
+ 	}
+ 
+ 	bool interactable = true;
+@@ -941,7 +942,7 @@ void scenes::stream::draw_gui(XrTime predicted_display_time, XrDuration predicte
+ 
+ 		if (request_disconnect)
+ 		{
+-			network_session->send_control(from_headset::get_running_applications{});
++			send_control(from_headset::get_running_applications{});
+ 			ImGui::OpenPopup("confirm disconnect");
+ 		}
+ 
+@@ -976,7 +977,7 @@ void scenes::stream::draw_gui(XrTime predicted_display_time, XrDuration predicte
+ 			if (button(kill_apps, wivrn::ui::button_style::danger, {kill_apps_w, 0}))
+ 			{
+ 				for (const auto & app: running_applications.lock()->applications)
+-					network_session->send_control(from_headset::stop_application{.id = app.id});
++					send_control(from_headset::stop_application{.id = app.id});
+ 				exit();
+ 				ImGui::CloseCurrentPopup();
+ 			}
+@@ -1006,7 +1007,7 @@ void scenes::stream::draw_gui(XrTime predicted_display_time, XrDuration predicte
+ 			if (wivrn::ui::nav_item(ICON_FA_ROCKET, _cS("tab label", "Start"), false))
+ 			{
+ 				apps.reset();
+-				network_session->send_control(from_headset::get_application_list{
++				send_control(from_headset::get_application_list{
+ 				        .language = application::get_messages_info().language,
+ 				        .country = application::get_messages_info().country,
+ 				        .variant = application::get_messages_info().variant,
+diff --git a/client/scenes/stream_network.cpp b/client/scenes/stream_network.cpp
+index 890f3d48..9d8a3210 100644
+--- a/client/scenes/stream_network.cpp
++++ b/client/scenes/stream_network.cpp
+@@ -36,11 +36,16 @@ void scenes::stream::process_packets()
+ 		try
+ 		{
+ 			network_session->poll(*this, std::chrono::milliseconds(500));
++			const bool was_quiet = server_silence.quiet();
++			if (server_silence.update(network_session->bytes_received(), utils::silence::clock::now()))
++				throw std::runtime_error(fmt::format("nothing from the server for {} s", utils::silence::gone_after.count()));
++			if (server_silence.quiet() != was_quiet)
++				spdlog::info("Stream: {}", was_quiet ? "the server answers again" : "nothing comes from the server any more");
+ 		}
+ 		catch (std::exception & e)
+ 		{
+ 			spdlog::info("Exception in network thread, exiting: {}", e.what());
+-			exit();
++			lost();
+ 		}
+ 	}
+ }
+@@ -149,6 +154,8 @@ void scenes::stream::operator()(audio_data && data)
+ 
+ void scenes::stream::send_feedback(const wivrn::from_headset::feedback & feedback)
+ {
++	if (server_silence.quiet())
++		return;
+ 	try
+ 	{
+ 		network_session->send_control(wivrn::from_headset::feedback{feedback});
+@@ -176,7 +183,7 @@ void scenes::stream::operator()(to_headset::running_applications && apps)
+ 
+ void scenes::stream::start_application(std::string appid)
+ {
+-	network_session->send_control(wivrn::from_headset::start_app{
++	send_control(wivrn::from_headset::start_app{
+ 	        .app_id = std::move(appid),
+ 	});
+ }
+diff --git a/client/scenes/stream_tracking.cpp b/client/scenes/stream_tracking.cpp
+index c6e26cc8..54900e51 100644
+--- a/client/scenes/stream_tracking.cpp
++++ b/client/scenes/stream_tracking.cpp
+@@ -638,7 +638,7 @@ void scenes::stream::tracking()
+ 		catch (std::exception & e)
+ 		{
+ 			spdlog::info("Exception in tracking thread, exiting: {}", e.what());
+-			exit();
++			lost();
+ 		}
+ 	}
+ }
+diff --git a/client/utils/silence.h b/client/utils/silence.h
+new file mode 100644
+index 00000000..500db587
+--- /dev/null
++++ b/client/utils/silence.h
+@@ -0,0 +1,65 @@
++/*
++ * WiVRn VR streaming
++ * Copyright (C) 2026  mac <xmachd@gmail.com>
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++
++namespace utils
++{
++// Whether the server still says anything. It asks for the headset's clock at least ten times a second for as long as
++// the session lasts, with or without an application or a picture, so a second without a byte is the network or the PC,
++// not a pause. A PC that sleeps, loses power or changes its address ends no connection: only this tells.
++class silence
++{
++public:
++	using clock = std::chrono::steady_clock;
++
++	// No use sending: it would only fill the control connection's buffer, and a full one holds the sender up.
++	static constexpr std::chrono::milliseconds quiet_after{1000};
++	// Gone. A headset that lost its access point has joined it again and has its address by then.
++	static constexpr std::chrono::seconds gone_after{30};
++
++	// The bytes received so far, on the network thread; true once the server is gone. The time counts from the
++	// first byte: a server may take long to start a session.
++	bool update(uint64_t bytes, clock::time_point now)
++	{
++		if (bytes != seen)
++		{
++			seen = bytes;
++			heard = now;
++		}
++		const auto t = heard == clock::time_point{} ? clock::duration{} : now - heard;
++		quiet_ = t >= quiet_after;
++		return t >= gone_after;
++	}
++
++	// From any thread
++	bool quiet() const
++	{
++		return quiet_;
++	}
++
++private:
++	uint64_t seen = 0;
++	clock::time_point heard{};
++	std::atomic<bool> quiet_ = false;
++};
++} // namespace utils
+diff --git a/client/wivrn_client.h b/client/wivrn_client.h
+index f9249df7..385064b9 100644
+--- a/client/wivrn_client.h
++++ b/client/wivrn_client.h
+@@ -24,6 +24,7 @@
+ #include "wivrn_sockets.h"
+ #include <chrono>
+ #include <poll.h>
++#include <sys/socket.h>
+ 
+ using namespace wivrn;
+ 
+@@ -118,6 +119,12 @@ public:
+ 		return r;
+ 	}
+ 
++	// Ends the connection for both ends; a send or a receive that waits on it returns
++	void shutdown()
++	{
++		::shutdown(control.get_fd(), SHUT_RDWR);
++	}
++
+ 	uint64_t bytes_received() const
+ 	{
+ 		return bytes_received_;
+diff --git a/common/wivrn_sockets.cpp b/common/wivrn_sockets.cpp
+index 59fe2321..7d414bc0 100644
+--- a/common/wivrn_sockets.cpp
++++ b/common/wivrn_sockets.cpp
+@@ -218,6 +218,24 @@ void wivrn::TCP::init()
+ 	mutex = std::make_unique<std::mutex>();
+ }
+ 
++namespace
++{
++// A PC that sleeps or is gone answers nothing, and the kernel's own limit for that is two minutes
++constexpr unsigned int connect_timeout_ms = 10'000;
++
++int connect_bounded(int fd, const sockaddr * sa, socklen_t size)
++{
++	setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &connect_timeout_ms, sizeof(connect_timeout_ms));
++	const int r = connect(fd, sa, size);
++	const int error = errno;
++	// Only for the connection's start
++	const unsigned int none = 0;
++	setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &none, sizeof(none));
++	errno = error;
++	return r;
++}
++} // namespace
++
+ wivrn::TCP::TCP(int fd)
+ {
+ 	this->fd = fd;
+@@ -232,7 +250,7 @@ wivrn::TCP::TCP(sockaddr_in6 sa)
+ 		throw std::system_error{errno, std::generic_category()};
+ 	fcntl(fd, F_SETFD, FD_CLOEXEC);
+ 
+-	if (connect(fd, (sockaddr *)&sa, sizeof(sa)) < 0)
++	if (connect_bounded(fd, (sockaddr *)&sa, sizeof(sa)) < 0)
+ 	{
+ 		::close(fd);
+ 		throw std::system_error{errno, std::generic_category()};
+@@ -248,7 +266,7 @@ wivrn::TCP::TCP(sockaddr_in sa)
+ 		throw std::system_error{errno, std::generic_category()};
+ 	fcntl(fd, F_SETFD, FD_CLOEXEC);
+ 
+-	if (connect(fd, (sockaddr *)&sa, sizeof(sa)) < 0)
++	if (connect_bounded(fd, (sockaddr *)&sa, sizeof(sa)) < 0)
+ 	{
+ 		::close(fd);
+ 		throw std::system_error{errno, std::generic_category()};
+-- 
+2.53.0
+

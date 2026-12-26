@@ -2,13 +2,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # oqvr-vol: the playback volume of the headset card (Quest2) at run time, in 3 dB steps: for the volume keys and by hand.
 #
-#   oqvr-vol [get|up|down|set DB] [headphone|speaker]
+#   oqvr-vol [get|up|down|set DB] [headphone|speaker|bluetooth]
 #
 # The level is the cm710x DAC's digital volume in dB (0 = the DAC's full scale; 'Headphone Playback Volume' or
 # 'Speaker Playback Volume', 0.75 dB a control step: value = 87 + DB / 0.75). Without an output named, the one in use:
+# bluetooth while the sound server (oqvr-sound) has a program's sound and plays to Bluetooth headphones; else
 # headphone when 'Headphone Out Switch' is on, else speaker. Ceilings: headphone 0 dB (the control's top), speaker
-# -4 dB (louder distorts the small speaker): -6 dB on the 3 dB grid, and the control never above 81 (-4.5 dB).
+# -3 dB (control 83), bluetooth 0 dB (the headphones' own full volume).
 # Floor -60 dB.
+# The speaker goes up in one step to -18 dB, where a full-scale sound is still within its limits (oqvr-speaker), then 3 dB
+# at a time with 0.2 s after each: the limiters follow the volume within about 0.15 s.
+# Bluetooth headphones: the server's volume of that output (wpctl), which it sends to headphones that take one. It is the
+# cube root of the level: value = 10 ^ (DB / 60).
 # Only the volume control changes: no routing, no switch, nothing else on the card.
 # Prints: oqvr-vol: OUTPUT DB dB (CONTROL VALUE)
 set -u
@@ -19,23 +24,35 @@ amx() {
 	else ALSA_CONFIG_DIR=$B/share/alsa $B/lib/ld-linux-aarch64.so.1 --library-path $B/lib $B/bin/amixer "$@"; fi
 }
 fail() { echo "oqvr-vol: $*" >&2; exit 1; }
+PW=${OQVR_VOL_PW:-/run/oqvr-pw}
+wp() { PIPEWIRE_RUNTIME_DIR=$PW timeout 3 wpctl "$@" 2>/dev/null < /dev/null; }
+bt_plays() { [ -e "$PW/used" ] && [ -S "$PW/pipewire-0" ] && wp inspect @DEFAULT_AUDIO_SINK@ | grep -q 'node\.name = "bluez_output'; }
 cmd=${1:-get}; arg=; out=
 case "$cmd" in
 get|up|down) out=${2:-} ;;
 set) arg=${2:-}; out=${3:-} ;;
-*) fail "usage: oqvr-vol [get|up|down|set DB] [headphone|speaker]" ;;
+*) fail "usage: oqvr-vol [get|up|down|set DB] [headphone|speaker|bluetooth]" ;;
 esac
 # the value of a control (first channel): amixer cget prints '  : values=55,55'
 cget() { amx -c Quest2 cget name="$1" 2>/dev/null | sed -n 's/^ *: values=\([a-z0-9]*\).*/\1/p' | head -n 1; }
+[ -n "$out" ] || ! bt_plays || out=bluetooth
 if [ -z "$out" ]; then
 	case "$(cget 'Headphone Out Switch')" in on) out=headphone ;; off) out=speaker ;; *) fail "card Quest2 not found" ;; esac
 fi
 case "$out" in
 headphone) ctl='Headphone Playback Volume'; top=0 ;;
-speaker) ctl='Speaker Playback Volume'; top=-6 ;;
-*) fail "output: headphone or speaker" ;;
+speaker) ctl='Speaker Playback Volume'; top=-3 ;;
+bluetooth) bt_plays || fail "no Bluetooth headphones play"; ctl=volume top=0 ;;
+*) fail "output: headphone, speaker or bluetooth" ;;
 esac
-v=$(cget "$ctl")
+if [ "$out" = bluetooth ]; then
+	# The nearest step as the control's value: wpctl prints two digits
+	v=$(wp get-volume @DEFAULT_AUDIO_SINK@ | awk '$1 == "Volume:" && $2 > 0 {
+		s = 20 * log($2) / log(10); print 87 + 4 * (s < -20 ? -20 : s > 0 ? 0 : int(s - 0.5)); exit }
+		$1 == "Volume:" { print 7; exit }')
+else
+	v=$(cget "$ctl")
+fi
 case "$v" in ''|*[!0-9]*) fail "cannot read '$ctl'" ;; esac
 # value -> quarter dB: (v - 87) * 3; g = that rounded down to the 3 dB grid (12 quarters)
 q=$(( (v - 87) * 3 ))
@@ -48,13 +65,28 @@ get)
 up) db=$((g / 4 + 3)) ;;
 down) if [ "$q" -eq "$g" ]; then db=$((g / 4 - 3)); else db=$((g / 4)); fi ;;
 set)
-	case "$arg" in -[0-9]|-[0-9][0-9]|0) ;; *) fail "set DB: 0 or a negative whole number of dB" ;; esac
-	[ $((arg % 3)) -eq 0 ] || fail "set DB: a multiple of 3"
+	case "$arg" in -[0-9]|-[0-9][0-9]|0) ;; *) fail "set DB: 0 or a negative whole number of dB (got '$(printf '%s' "$arg" | tr -c ' -~' '?' | cut -c 1-16)')" ;; esac
+	[ $((arg % 3)) -eq 0 ] || fail "set DB: a multiple of 3 (got $arg)"
 	db=$arg ;;
 esac
 [ "$db" -gt "$top" ] && db=$top
 [ "$db" -lt -60 ] && db=-60
 nv=$((87 + db * 4 / 3))
-[ "$out" = speaker ] && [ "$nv" -gt 81 ] && fail "the speaker's ceiling is -4 dB (control 81)"
-amx -q -c Quest2 cset name="$ctl" "$nv,$nv" || fail "cannot set '$ctl'"
+[ "$out" = speaker ] && [ "$nv" -gt 83 ] && fail "the speaker's ceiling is -3 dB (control $nv, limit 83)"
+if [ "$out" = bluetooth ]; then
+	set=$(awk -v d="$db" 'BEGIN { printf "%.3f", 10 ^ (d / 60) }')
+	# writes: the headphones' volume in the sound server
+	wp set-volume @DEFAULT_AUDIO_SINK@ "$set" > /dev/null || fail "cannot set the headphones' volume"
+	echo "oqvr-vol: bluetooth $db dB ($ctl $set)"
+	exit 0
+fi
+cur=$v
+while [ "$out" = speaker ] && [ "$nv" -gt "$cur" ] && [ "$nv" -gt 63 ]; do
+	# writes: the speaker's volume control
+	if [ "$cur" -lt 63 ]; then cur=63; else cur=$((cur + 4)); fi
+	[ "$cur" -le "$nv" ] || cur=$nv
+	amx -q -c Quest2 cset name="$ctl" "$cur,$cur" || fail "cannot set '$ctl'"
+	[ "$cur" -le 63 ] || sleep 0.2
+done
+[ "$cur" -eq "$nv" ] || amx -q -c Quest2 cset name="$ctl" "$nv,$nv" || fail "cannot set '$ctl'"
 echo "oqvr-vol: $out $db dB ($ctl $nv)"

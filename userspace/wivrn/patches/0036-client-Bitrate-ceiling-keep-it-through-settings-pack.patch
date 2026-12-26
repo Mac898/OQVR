@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 19:37:32 +1100
+Subject: [PATCH 36/39] client: Bitrate ceiling: keep it through settings
+ packets, judge stalls apart
+
+- A settings packet (any change on the in-stream settings pages) carried the
+  configured bitrate and undid the ceiling while the client still counted on it.
+  It now carries the ceiling in force. A bitrate the user sets while streaming
+  is the new upper end.
+- Frames skipped while the median decode time stays normal are a passing stall.
+  The rate returned in that second says nothing about the decoder's speed, yet
+  85 % of it became the ceiling (seen: 189 Mbit/s for a decoder that did 281).
+  It now asks for 85 % of the bitrate in force.
+- No change in a stream's first 3 s, while the decoder is set up.
+- A stream described anew keeps the ceiling in force.
+---
+ client/decoder/rate_ceiling.cpp | 41 +++++++++++++++++++++++++++++----
+ client/decoder/rate_ceiling.h   | 25 +++++++++++++++++---
+ client/scenes/stream_gui.cpp    |  3 ++-
+ 3 files changed, 61 insertions(+), 8 deletions(-)
+
+diff --git a/client/decoder/rate_ceiling.cpp b/client/decoder/rate_ceiling.cpp
+index 3f0149b8..325834ff 100644
+--- a/client/decoder/rate_ceiling.cpp
++++ b/client/decoder/rate_ceiling.cpp
+@@ -33,9 +33,21 @@ logic::logic(uint32_t configured_bps, double frame_period_ms) :
+ {
+ }
+ 
++bool logic::saturated(const window & w) const
++{
++	return w.decoded_frames > 0 and w.decode_p50_ms > 2 * period_ms_;
++}
++
+ bool logic::overloaded(const window & w) const
+ {
+-	return w.skipped > 0 or (w.decoded_frames > 0 and w.decode_p50_ms > 2 * period_ms_);
++	return w.skipped > 0 or saturated(w);
++}
++
++void logic::set_configured(uint32_t bps)
++{
++	const bool limited = target_ < configured_;
++	configured_ = bps;
++	target_ = limited ? std::min(target_, bps) : bps;
+ }
+ 
+ std::optional<uint32_t> logic::update(const window & w, int64_t now_ns)
+@@ -54,8 +66,12 @@ std::optional<uint32_t> logic::update(const window & w, int64_t now_ns)
+ 		// little to do (a hold waiting for a keyframe) says nothing about its speed.
+ 		if (w.seconds < 0.5 or w.decoded_frames < 30)
+ 			return std::nullopt;
+-		speed_bps_ = double(w.decoded_bytes) * 8 / w.seconds;
+-		double want = speed_bps_ * share;
++		double want = double(target_) * share;
++		if (saturated(w))
++		{
++			speed_bps_ = double(w.decoded_bytes) * 8 / w.seconds;
++			want = speed_bps_ * share;
++		}
+ 		want = std::max(want, double(target_) / 2); // at most half per step
+ 		want = std::max(want, double(floor_bps));
+ 		if (want >= double(target_) * 0.95)
+@@ -133,7 +149,13 @@ void start(uint32_t configured_bps, float frame_rate)
+ 	if (not s.on)
+ 		return;
+ 	const double period_ms = frame_rate > 0 ? 1000.0 / frame_rate : 1000.0 / 60;
+-	s.rule.emplace(configured_bps, period_ms);
++	if (s.rule)
++	{
++		s.rule->set_configured(configured_bps);
++		s.rule->set_period(period_ms);
++	}
++	else
++		s.rule.emplace(configured_bps, period_ms);
+ 	reset_window(s, 0);
+ 	spdlog::info("Decode ceiling on: from {:.0f} Mbit/s, overload above {:.1f} ms decode (median), {:.0f} % of the measured speed",
+ 	             configured_bps * 1e-6,
+@@ -180,6 +202,7 @@ std::optional<uint32_t> poll(int64_t now_ns)
+ 	if (s.window_start_ns == 0)
+ 	{
+ 		reset_window(s, now_ns);
++		s.rule->begin(now_ns);
+ 		return std::nullopt;
+ 	}
+ 	if (now_ns - s.window_start_ns < 1'000'000'000)
+@@ -204,6 +227,16 @@ std::optional<uint32_t> poll(int64_t now_ns)
+ 	return change;
+ }
+ 
++uint32_t bitrate_to_ask(uint32_t configured_bps)
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	if (not s.rule)
++		return configured_bps;
++	s.rule->set_configured(configured_bps);
++	return s.rule->target();
++}
++
+ uint32_t current_bps()
+ {
+ 	auto & s = st();
+diff --git a/client/decoder/rate_ceiling.h b/client/decoder/rate_ceiling.h
+index e36499c3..55f0eb32 100644
+--- a/client/decoder/rate_ceiling.h
++++ b/client/decoder/rate_ceiling.h
+@@ -23,8 +23,11 @@
+ // picture back is over two frame periods, or the decode bound had to skip frames), the coded bits it returned per
+ // second are its speed for this content, and the client asks the server for 85 % of that (the same settings packet
+ // the in-stream bitrate control sends). After 20 s without overload it asks for 10 % more, up to the bitrate it
+-// started with, but not above 85 % of the speed last measured until 120 s have passed without overload (the speed
+-// depends on the content). The server starts a keyframe at every change, so changes are at least 3 s apart.
++// is set to, but not above 85 % of the speed last measured until 120 s have passed without overload (the speed
++// depends on the content). Frames skipped while the median stays normal are a passing stall, not a measure of the speed:
++// the client then asks for 85 % of the bitrate in force. The server starts a keyframe at every change, so changes are at
++// least 3 s apart, and none comes in a stream's first 3 s (the decoder is still being set up). A bitrate the user sets
++// meanwhile is the new upper end; a lower ceiling in force stays.
+ #pragma once
+ 
+ #include <cstddef>
+@@ -56,6 +59,17 @@ public:
+ 	logic(uint32_t configured_bps, double frame_period_ms);
+ 
+ 	bool overloaded(const window & w) const;
++	// The stream starts at now_ns: no change in its first hold_ns.
++	void begin(int64_t now_ns)
++	{
++		last_change_ns_ = now_ns;
++	}
++	// The user's bitrate and the stream's frame period, set again while streaming.
++	void set_configured(uint32_t bps);
++	void set_period(double frame_period_ms)
++	{
++		period_ms_ = frame_period_ms;
++	}
+ 	// One window ending at now_ns: the new bitrate to ask for, when a change is due.
+ 	std::optional<uint32_t> update(const window & w, int64_t now_ns);
+ 
+@@ -73,6 +87,8 @@ public:
+ 	}
+ 
+ private:
++	bool saturated(const window & w) const;
++
+ 	uint32_t configured_;
+ 	uint32_t target_;
+ 	double period_ms_;
+@@ -82,7 +98,8 @@ private:
+ };
+ 
+ bool enabled();
+-// A stream starts (the bitrate the client asked for, the stream's frame rate) / ends.
++// A stream starts (the bitrate the client asked for, the stream's frame rate) / ends. A start without an end before it (the
++// server described its stream anew) keeps the ceiling in force.
+ void start(uint32_t configured_bps, float frame_rate);
+ void stop();
+ // From the decoder (any thread): a picture returned for a frame of `bytes` coded bytes, decode_ns after it was
+@@ -92,6 +109,8 @@ void decoded(size_t bytes, int64_t decode_ns);
+ void skipped(unsigned n);
+ // From the render loop: closes a window each second; the bitrate to send to the server when one is due.
+ std::optional<uint32_t> poll(int64_t now_ns);
++// The bitrate for a settings packet, when the user has it set to configured_bps: that, or the ceiling while one is in force.
++uint32_t bitrate_to_ask(uint32_t configured_bps);
+ // The ceiling in force, for the stats line (0: none, the stream runs at the bitrate it started with).
+ uint32_t current_bps();
+ } // namespace wivrn::rate_ceiling
+diff --git a/client/scenes/stream_gui.cpp b/client/scenes/stream_gui.cpp
+index 0911e9e1..3dfd322b 100644
+--- a/client/scenes/stream_gui.cpp
++++ b/client/scenes/stream_gui.cpp
+@@ -22,6 +22,7 @@
+ #include "application.h"
+ #include "configuration.h"
+ #include "constants.h"
++#include "decoder/rate_ceiling.h"
+ #include "gui_common.h"
+ #include "gui_settings.h"
+ #include "imgui.h"
+@@ -391,7 +392,7 @@ static void send_settings_changed_packet(xr::session & session, wivrn_session *
+ 	                .preferred_refresh_rate = config.preferred_refresh_rate,
+ 	                .minimum_refresh_rate = config.minimum_refresh_rate.value_or(0),
+ 	                .fps_divider = config.fps_divider,
+-	                .bitrate_bps = config.bitrate_bps,
++	                .bitrate_bps = wivrn::rate_ceiling::bitrate_to_ask(config.bitrate_bps),
+ 	                .mirror_gamepad = config.forward_gamepad,
+ 	                .enabled_body_parts = config.body_part_mask,
+ 	        });
+-- 
+2.53.0
+

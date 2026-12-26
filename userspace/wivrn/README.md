@@ -1,96 +1,68 @@
 # wivrn
 
-The [WiVRn](https://github.com/WiVRn/WiVRn) streaming client on the headset, built as a native Linux OpenXR
-application (not the Android APK). One process, `wivrn-client`, loads the Khronos OpenXR loader, which loads Monado's
-in-process runtime from the [monado](../monado/README.md) bundle (quest2 driver, the q2kms panel target) on Turnip.
-Video is decoded by the SM8250 video core through V4L2 (venus or iris, zero-copy DMA-buf into Vulkan) or, as a
-fallback, by FFmpeg's software decoders on the CPU. Sound plays through ALSA.
+The [WiVRn](https://github.com/WiVRn/WiVRn) client as a native Linux program: the headset's lobby and the stream from a
+PC. It is a client of [Monado's service](../monado/README.md). The video core decodes the picture (FFmpeg on the CPU is
+the fallback), and sound goes through ALSA. For use from the app, see the
+[user guide](../../docs/user-guide.md#the-lobby-and-pairing).
 
-`patches/` holds 29 patches on upstream WiVRn `ea57db02f4ad5cfcd7d05d5e6d29fdd17faacdfe` (v26.9-124)
-([PATCHES.md](PATCHES.md), with the client switches each patch adds).
+| File | What |
+|---|---|
+| `lobby` | what the headset starts at boot: puts the user's settings and calibration in place, then runs `oqvr-wv-run` |
+| `oqvr-wv-run` | starts the service, then the client. Its header lists every setting |
+| `oqvr-wivrn-sandbox.conf`, `oqvr-wivrn.rules`, `oqvr-wivrn-sysctl.conf` | [the client's sandbox](#the-clients-sandbox) |
+| `oqvr-vol` | the volume while the client runs |
+| `oqvr-wv-decbench.c` | a benchmark of software decoding |
+| `server-build.sh` | builds the PC's server from the same source |
+| `patches/` | 42 patches on WiVRn v26.11, GPL-3.0-or-later; [PATCHES.md](PATCHES.md) lists them with their switches |
 
-```
-userspace/turnip/build.sh    # first: the Turnip bundle
-userspace/monado/build.sh    # then: the Monado bundle
-userspace/wivrn/build.sh     # -> userspace/wivrn/out/oqvr-wv.tar.xz, out/bundle/wv/
-```
+The patches make the client run without Android, decode through V4L2, play through ALSA and recover from late and lost
+frames. Some change only the PC server ([building it](../../docs/building.md#5-the-pc-server)). The recipe
+`meta-oqvr/recipes-oqvr/oqvr-wivrn` pins the upstream commit and builds the bundle.
 
-Needs `podman`, `git` and `curl`, and network access to snapshot.debian.org, ffmpeg.org and github.com: KTX-Software,
-and WiVRn's own FetchContent sources (the OpenXR loader, libktx, Boost), which WiVRn pins by SHA256. Unless
-`OQVR_BUILD_WIVRN_SRC` names a checkout that has the commit, it also fetches WiVRn's repository. The build exports
-the upstream commit with `git archive`, applies `patches/series` with `git apply`, and cross-builds in the image and
-Debian snapshot Turnip and Monado use ([shared switches](../README.md#building)). It stops if Debian's arm64 glibc
-is not the Monado bundle's. `WIVRN_PATCHED` builds a commit that already has the series instead (see `build.sh`).
+No patch changes the protocol, so the client should also work with a stock v26.11 server. The move to v26.11, the sandbox and
+the forwarding of input devices have not run on a headset yet; the version before them has.
 
-- WiVRn: `WIVRN_BUILD_CLIENT=ON`, server, dashboard and wivrnctl off, `WIVRN_USE_V4L2=ON`, `WIVRN_FFMPEG_FALLBACK=ON`,
-  `WIVRN_USE_PIPEWIRE=OFF`, `WIVRN_USE_ALSA=ON` (no sound server on the headset); the OpenXR loader (1.1.59 or
-  newer is required; Debian's is older), libktx and Boost (static, Boost.Locale without ICU) from WiVRn's pinned
-  sources; OpenSSL, fontconfig, freetype, harfbuzz, curl and alsa-lib from Debian.
-- FFmpeg 7.1.2: libavcodec with the H.264 and HEVC decoders and parsers only, libavutil, libswscale; no external
-  libraries. The tarball's sha256 is checked in `in-container.sh`.
-- `amixer` from Debian's alsa-utils and alsa-lib's configuration files, for the mixer setup of `oqvr-wv-run` and
-  `oqvr-vol`.
-- `oqvr-wv-decbench`, a software decode benchmark built against the same FFmpeg.
-- The `ktx` tool that encodes the client's textures at build time, built for the host from KTX-Software 4.4.2 (the
-  release WiVRn pins for libktx).
+## Running it by hand
 
-Glibc, libdrm, zlib, Turnip, the Vulkan loader, libstdc++, libgcc_s, Monado and `oqvr-cam-ctl` are copied from the
-Monado bundle (`MONADO`, default `userspace/monado/out/bundle/monado`). The release uses the SLAM-enabled runtime
-([slam](../slam/README.md)). The rest of the library closure comes from Debian arm64.
+From a shell on the headset:
 
-Bundle (the root image carries it at `/opt/oqvr/wv`; it runs from `/tmp/oqvr/wv`, a link the lobby makes):
-
-```
-wv/bin/wivrn-client              the client
-wv/bin/oqvr-wv-run               starts it with the bundle's runtime, Vulkan loader and Turnip
-wv/bin/oqvr-vol                  the playback volume while the client runs, in 3 dB steps
-wv/bin/oqvr-cam-ctl              the driver's camera start and stop, from monado/
-wv/bin/oqvr-wv-decbench          software decode benchmark
-wv/bin/amixer                    sets the sound card's mixer
-wv/lib/libopenxr_loader.so.1     the Khronos OpenXR loader (WiVRn's pinned FetchContent)
-wv/lib/libavcodec.so.61 libavutil.so.59 libswscale.so.8   FFmpeg
-wv/lib/libopenxr_monado.so libvulkan.so.1 libvulkan_freedreno.so ld-linux-aarch64.so.1 libc.so.6 libm.so.6
-       libdrm.so.2 libz.so.1 libstdc++.so.6 libgcc_s.so.1   from monado/
-wv/lib/...                       the rest of the closure (fontconfig, freetype, harfbuzz, curl, OpenSSL ...)
-wv/share/openxr_monado.json turnip_icd.json   manifests with absolute paths under /tmp/oqvr/wv
-wv/share/fonts.conf fonts/       fontconfig with DejaVu Sans only (the client asks for "Noto Sans"; any font serves)
-wv/share/wivrn/assets share/locale   the client's textures, models and translations
-wv/share/alsa/                   alsa-lib's configuration
-wv/BUILD-INFO.txt SHA256SUMS
+```sh
+/tmp/oqvr/wv/bin/oqvr-wv-run lobby [SECONDS]          # the lobby; finds servers by itself
+/tmp/oqvr/wv/bin/oqvr-wv-run connect HOST [SECONDS]   # stream from the server at HOST
+/tmp/oqvr/wv/bin/oqvr-wv-run service [SECONDS]        # Monado's service without the client
+/tmp/oqvr/wv/bin/oqvr-wv-run decoders                 # list the video decoders
 ```
 
-`lobby` is the root image's `/opt/oqvr/lobby`, which the bring-up starts. It links `/tmp/oqvr/wv` to the image's
-bundle, copies the user's optics and proximity calibration into `/tmp/oqvr/cal`, reads the user's settings (sound,
-microphone, vibration, proximity, PC address, controllers, 6DoF) and runs `oqvr-wv-run lobby`. It starts a new session after a crash. Its
-header lists every setting.
+Only one of them can run at a time. SIGTERM or Ctrl-C ends a run cleanly. The settings are environment variables:
 
-## Running it
+| Variable | Default | Meaning |
+|---|---|---|
+| `OQVR_WV_CODEC` | `h265` | `h264` shows picture artefacts |
+| `OQVR_WV_MBPS` | 130 | bitrate in Mbit/s |
+| `OQVR_WV_HZ` | `panel` | refresh rate asked of the server: `72`, `90`, `120` or `auto` |
+| `OQVR_WV_AUDIO` | `off` | `speaker`, `headphone` or `bluetooth` |
+| `OQVR_WV_MIC` | `off` | `on` offers the microphone, open only while the PC uses it |
+| `OQVR_WV_SLAM` | 0 | 1 for 6DoF head tracking |
+| `OQVR_CTRL_ENABLE`, `OQVR_CTRL_6DOF` | 0 | the controllers, and their position |
+| `OQVR_CTRL_HAPTICS` | 0 | 1 passes the application's vibration on |
+| `OQVR_WV_PIN` | none | the server's pairing PIN |
 
-The client needs the optics file at `/tmp/oqvr/cal/optics.json` (see the Monado README) and the bundle at
-`/tmp/oqvr/wv` (unpacked there, or linked as the lobby does; it writes nothing into it):
+`oqvr-vol up`, `down` and `set DB` change the volume during a run, also that of Bluetooth headphones while they play.
 
-```
-/tmp/oqvr/wv/bin/oqvr-wv-run lobby [SECONDS]          # the lobby on the panel; servers are discovered over mDNS
-/tmp/oqvr/wv/bin/oqvr-wv-run connect HOST [SECONDS]   # stream from the WiVRn server at HOST (port 9757)
-/tmp/oqvr/wv/bin/oqvr-wv-run decoders                 # the V4L2 video nodes the client can use
-```
+In the headset's sleep the client ends and the service stays loaded in an idle mode: display, cameras, tracking and the
+sensor hub stop ([sleep](../../initramfs/README.md#sleep)).
 
-Pass the pairing PIN as `OQVR_WV_PIN=NNNNNN` (the server shows it), or start the server with `--no-encrypt` on a
-trusted network. With the bring-up's pairing key in place a PC pairs once ([user guide](../../docs/user-guide.md#the-lobby-and-pairing)).
-Config, keys and cache go to `/tmp/oqvr/wv-cache` (RAM). The stream settings are written to the client's config at
-each start: `OQVR_WV_CODEC` (h265 by default, `h264` is the opt-out), `OQVR_WV_MBPS` and `OQVR_WV_HZ`.
+## The client's sandbox
 
-Sound is off unless asked for. `OQVR_WV_AUDIO=speaker` or `headphone` sets the card's mixer for that output at
-`OQVR_WV_VOLUME` dB (the speaker at most -4) and offers it to the server; `OQVR_WV_MIC=on` offers the microphone,
-which the client opens only while the server uses it. `oqvr-vol up|down|set DB` changes the level while it runs.
+The client reads what the network sends, so it does not run as root. `oqvr-wv-run` starts it as the user `wivrn` in the unit
+`oqvr-wivrn.service`, with no capabilities, a read-only system and only these devices: the GPU, the video decoder, the
+playback side of the sound card, keyboards and mice connected to the headset, and the microphone when it is on. It cannot
+open the display, the cameras or the sensor hub.
 
-Tracking is 3DoF from the IMU unless `OQVR_WV_SLAM=1`: head SLAM from the oqvr-slam add-on in `/tmp/oqvr/slam`, the
-cameras through `/tmp/oqvr/oqvr-cam` and `oqvr-cam-ctl`, and the headset's tracking calibration in `/tmp/oqvr/tcal`.
-`OQVR_CTRL_ENABLE=1` adds the controllers, and `OQVR_CTRL_6DOF=1` their LED tracker.
+If the client does not start, `journalctl -u oqvr-wivrn.service` has the reason. `OQVR_WV_SANDBOX=0` runs it as root instead.
 
-The streamed application's vibrations reach the controllers with `OQVR_CTRL_HAPTICS=1`. `OQVR_HAPTIC_MAX` and
-`OQVR_HAPTIC_HANDS` limit them; the client's own hover pulse is off.
+## Keyboards, mice and gamepads
 
-Without SECONDS the client runs until it is stopped: SIGTERM, SIGINT or SIGHUP end its session cleanly within 10 s.
-With SECONDS a timer sends that SIGTERM. The display target's watchdog gives the console back and ends the process
-when the compositor stalls. `oqvr-wv-run`'s header lists every switch it takes.
+What is [paired with the headset](../../rootfs/README.md#bluetooth) goes to the PC during a stream, **also what you type**.
+OpenXR programs there get a gamepad without a setting. For everything else the server makes input devices on the PC, if its
+configuration has `"hid-forwarding": true` and it may write to `/dev/uinput`. The client's Devices page turns each kind off.
