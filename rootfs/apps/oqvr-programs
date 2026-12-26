@@ -1,0 +1,215 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""oqvr-programs: the list of programs WayVR shows, from the installed set. Root; oqvr-programs.service runs it before
+WayVR starts and after every change of the set (oqvr-apps).
+
+One entry per name `oqvr-launch list` prints, which are the names it starts, so the two cannot differ. A package describes
+its program NAME with an ordinary usr/share/applications/NAME.desktop and an icon. Of those, only what is shown is used: Name,
+Icon, Categories, and NoDisplay or Hidden, which leave it out. The entry written here always runs `oqvr-open NAME`;
+the package's own Exec, and anything else it says, is never used. Without a .desktop file the name is NAME. Steam Link and
+SteamVR, which are not of the set, have their names here.
+
+The set's files are not trusted. A child process reads them, with the set as its root directory and as the user nobody,
+so that a link in a package shows nothing of the headset's own files; regular files only, of a bounded size.
+
+Writes: RAM, under OUT. Each file is put in place by its rename, because WayVR watches the directory.
+Test mode: OQVR_TEST_ROOT as for oqvr-apps; run by an ordinary user, the child then stays that user and changes no root.
+"""
+import json
+import os
+import re
+import signal
+import stat
+import struct
+import subprocess
+import sys
+
+R = os.environ.get("OQVR_TEST_ROOT", "")
+if R and not os.path.isfile(R + "/OQVR_TEST_ROOT"):
+    sys.exit(64)
+MAIN = R + "/run/oqvr-apps/main"
+FACTORY = R + "/usr/lib/oqvr-apps/root"
+OUT = R + "/run/oqvr-programs"
+SHOWN = "/run/oqvr-programs"        # OUT as WayVR sees it
+APPLICATIONS = "usr/share/applications"
+ICONS = "usr/share/icons/hicolor"
+SIZES = ("scalable", "256x256", "192x192", "128x128", "96x96", "72x72", "64x64", "48x48")
+NOBODY = 65534
+TEXT_MAX = 64 << 10
+ICON_MAX = 512 << 10
+PIXELS_MAX = 1024
+NAME_MAX = 60
+READ_SECS = 20
+# Not of the set: oqvr-launch's own names
+FIXED = {"steamlink": "Steam Link", "steamvr": "SteamVR"}
+
+
+def say(text):
+    print("oqvr-programs: " + text, flush=True)
+
+
+# ---- in the child ---------------------------------------------------------------------------------------------------
+def content(path, size):
+    """The regular file PATH, or None. Never waits: a FIFO opens at once and is not regular."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        data = f.read(size + 1)
+    return data if len(data) <= size else None
+
+
+def fields(data):
+    """The untranslated keys of the group [Desktop Entry]."""
+    got, inside = {}, False
+    for line in data.decode("utf-8", "replace").split("\n"):
+        line = line.strip()
+        if line.startswith("["):
+            inside = line == "[Desktop Entry]"
+        elif inside and "=" in line and not line.startswith("#"):
+            k, v = line.split("=", 1)
+            got.setdefault(k.strip(), v.strip())
+    return got
+
+
+def icon_kind(data):
+    if data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) > 24:
+        w, h = struct.unpack(">II", data[16:24])
+        return "png" if 0 < w <= PIXELS_MAX and 0 < h <= PIXELS_MAX else None
+    return "svg" if b"<svg" in data[:4096] else None
+
+
+def icon(name):
+    if name.startswith("/"):
+        paths = [name]
+    elif re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}", name):
+        name = re.sub(r"\.(png|svg)$", "", name)
+        paths = [f"{ICONS}/{s}/apps/{name}.{e}" for s in SIZES for e in ("svg", "png")]
+        paths += [f"usr/share/pixmaps/{name}.{e}" for e in ("svg", "png")]
+    else:
+        return None, None
+    for p in paths:
+        data = content(p, ICON_MAX)
+        if data and icon_kind(data):
+            return icon_kind(data), data
+    return None, None
+
+
+def read_set(root, names, out):
+    """One line of JSON for each of NAMES that has a .desktop file, to the file OUT."""
+    if os.geteuid() == 0:
+        os.chroot(root)
+        os.setgroups([])
+        os.setresgid(NOBODY, NOBODY, NOBODY)
+        os.setresuid(NOBODY, NOBODY, NOBODY)
+        os.chdir("/")
+    else:
+        os.chdir(root)
+    for n in names:
+        data = content(f"{APPLICATIONS}/{n}.desktop", TEXT_MAX)
+        if data is None:
+            continue
+        d = fields(data)
+        kind, image = icon(d.get("Icon", ""))
+        out.write(json.dumps({"name": n, "title": d.get("Name", ""), "categories": d.get("Categories", ""),
+                              "hidden": "true" in (d.get("NoDisplay"), d.get("Hidden")),
+                              "kind": kind, "icon": image.hex() if image else ""}) + "\n")
+        out.flush()
+
+
+def described(root, names):
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(r)
+            signal.alarm(READ_SECS)
+            with os.fdopen(w, "w") as out:
+                read_set(root, names, out)
+        except BaseException as e:  # noqa: BLE001  the child never returns into the parent's code
+            say(f"reading the set: {type(e).__name__}: {e}")
+            os._exit(1)
+        os._exit(0)
+    os.close(w)
+    got = {}
+    with os.fdopen(r) as f:
+        for line in f:
+            try:
+                d = json.loads(line)
+            except ValueError:      # cut off by the child's end
+                break
+            got[d["name"]] = d
+    st = os.waitpid(pid, 0)[1]
+    if st:
+        say(f"reading the packages' descriptions ended early (status {st}): the other programs are listed by their names")
+    return got
+
+
+# ---- in the parent --------------------------------------------------------------------------------------------------
+def title(text, name):
+    """TEXT as one line without anything that is not a printable character (control and direction characters)."""
+    text = text.replace("\\s", " ").replace("\\", " ")
+    text = " ".join("".join(c if c.isprintable() else " " for c in text).split())
+    return text[:NAME_MAX].strip() or name
+
+
+def entry(name, d, image):
+    lines = ["[Desktop Entry]", "Type=Application", f"Name={title(d.get('title', ''), name)}", f"Exec=/usr/bin/oqvr-open {name}"]
+    cats = [c for c in d.get("categories", "").split(";") if re.fullmatch(r"[A-Za-z0-9-]{1,40}", c) and c != "ConsoleOnly"]
+    if cats:
+        lines.append(f"Categories={';'.join(cats[:8])};")
+    if image:
+        lines.append(f"Icon={SHOWN}/share/icons/{image}")
+    return ("\n".join(lines) + "\n").encode()
+
+
+def put(directory, files):
+    """DIRECTORY holds FILES {name: contents} and nothing else."""
+    os.makedirs(directory, exist_ok=True)
+    os.chmod(directory, 0o755)
+    for n in os.listdir(directory):
+        if n not in files:
+            os.unlink(f"{directory}/{n}")
+    for n, data in files.items():
+        p = f"{directory}/{n}"
+        try:
+            with open(p, "rb") as f:
+                if f.read() == data:
+                    continue
+        except FileNotFoundError:
+            pass
+        t = f"{directory}/.new"
+        with open(t, "wb") as f:
+            f.write(data)
+        os.chmod(t, 0o644)
+        os.rename(t, p)
+
+
+def main():
+    p = subprocess.run([R + "/usr/bin/oqvr-launch", "list"], stdout=subprocess.PIPE, text=True, timeout=40)
+    names = [n for n in p.stdout.split("\n") if re.fullmatch(r"[a-z0-9][a-z0-9._+-]{0,63}", n)]
+    # without a mount of its own MAIN is an empty directory, and the names are the factory's
+    ours = [n for n in names if n not in FIXED]
+    d = described(MAIN if os.path.isdir(MAIN + "/usr") else FACTORY, ours) if ours else {}
+    d.update({n: {"title": FIXED[n], "categories": "Game;"} for n in names if n in FIXED})
+    entries, icons = {}, {}
+    for n in names:
+        e = d.get(n, {})
+        if e.get("hidden"):
+            continue
+        image = f"{n}.{e['kind']}" if e.get("kind") in ("png", "svg") else None
+        if image:
+            icons[image] = bytes.fromhex(e["icon"])
+        entries[n + ".desktop"] = entry(n, e, image)
+    os.makedirs(OUT + "/share", exist_ok=True)
+    put(OUT + "/share/icons", icons)
+    put(OUT + "/share/applications", entries)
+    say(f"{len(entries)} program(s): {' '.join(sorted(x[:-8] for x in entries))[:400]}")
+
+
+if __name__ == "__main__":
+    os.umask(0o022)
+    main()

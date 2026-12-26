@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""oqvr-apps-check LAYER FACTORY BASE AFTER BELOW JOB: may the packages in LAYER join the applications' root?
+oqvr-apps-check --request JOB: is every package file of JOB named after the one package in it? Before opkg sees them.
+oqvr-apps-check --runtime TREE: the applications in TREE that ask for the runtime profile, `APPLICATION PACKAGE` a line.
+
+LAYER is the tree an installation wrote over the factory's tree FACTORY (an overlay's upper directory); BASE is the root
+the headset runs from; AFTER and BELOW are the set with LAYER and without it; JOB holds the request: `do` (install, or
+remove and the names) and the .ipk files. Nothing in LAYER can reach BASE; these files are refused because they belong
+there, would do nothing here, or would widen what an application may do:
+
+  kernel module    a .ko file, or anything under usr/lib/modules
+  firmware         anything under usr/lib/firmware
+  udev rule        a file under udev/rules.d or udev/hwdb.d
+  unit             a systemd unit or drop-in named oqvr-*, or for a unit BASE has and FACTORY has not
+  base path        a file of ours that BASE has and FACTORY has not (oqvr in its path, or under usr/local)
+  base interface   another oqvr-base-api package: that number is the root image's
+  setuid           a setuid or setgid file
+  capability       a file with capabilities
+  device           a device node
+  profile          an application that asks for the runtime profile and is in no package's list of files
+  loader           a new etc/ld.so.preload: every program would load what it names
+
+And, as all applications share the root, no package changes what is not its own, by its files or by its scripts:
+
+  other package    a file of the set changed or gone that belongs to a package the request does not name. A link that no
+                   package lists (update-alternatives makes them) belongs to the package of the file it leads to
+  no package       a file of the set changed or gone that belongs to no package, but for opkg's own records, the account
+                   files (programs see the root image's) and var/cache
+  record           opkg's database says something else than the package files do: a record, new or changed, of a package
+                   the request does not name; a name, version, dependency, script or file that the package file has not
+  contents         a file that is not as its package file has it: changed by a script, or by another package
+  package file     not the one form opkg-build makes, not one package's, or named after another package
+
+A package may still add files that another program looks for by name (a plugin). A udev rule, unit or setuid file that
+the factory's tree has may be replaced by its package's: it has no effect there, no systemd or udev reads that root and
+it is mounted without setuid.
+One line per refused file on stdout, `PACKAGE: /PATH: RULE`. Exit 0 = nothing refused, 1 = refused, 2 = not checked.
+"""
+import io
+import os
+import re
+import stat
+import sys
+import tarfile
+
+INFO = "var/lib/opkg/info"
+STATUS = "var/lib/opkg/status"
+# What opkg's status file repeats of a package's control file
+FIELDS = ("version", "architecture", "depends", "recommends", "suggests", "provides", "replaces", "conflicts")
+APPS = "usr/share/oqvr-apps/apps"
+# Changed by any installation: opkg's records, the accounts a package's script adds (programs do not see them: the units
+# bind the root image's passwd and group over them), caches.
+SHARED = re.compile(r"(var/lib/opkg|usr/lib/opkg/alternatives|var/cache)/|etc/(passwd|group|shadow|gshadow)-?$")
+
+
+def norm(path):
+    """PATH relative to the root, bin, sbin and lib as the directories they lead to."""
+    return re.sub(r"^(lib|bin|sbin)/", r"usr/\1/", os.path.normpath("/" + path).lstrip("/"))
+
+
+def listed(tree):
+    """{package: {path}} from the file lists opkg wrote into the tree, without directories."""
+    out, d = {}, os.path.join(tree, INFO)
+    for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        if f.endswith(".list") and stat.S_ISREG(os.lstat(os.path.join(d, f)).st_mode):
+            with open(os.path.join(d, f), errors="replace") as fh:
+                rows = [line.rstrip("\n").split("\t") for line in fh if line.strip()]
+            out[f[:-5]] = {norm(x[0]) for x in rows if not re.fullmatch(r"0*4\d{4}", x[1] if len(x) > 1 else "")}
+    return out
+
+
+def owners(tree):
+    """{path: its packages}"""
+    out = {}
+    for pkg, paths in listed(tree).items():
+        for p in paths:
+            out.setdefault(p, set()).add(pkg)
+    return out
+
+
+def has(root, path):
+    """ROOT has a file or symlink at PATH (a directory does not count)."""
+    p = os.path.join(root, path)
+    return os.path.lexists(p) and (os.path.islink(p) or not os.path.isdir(p))
+
+
+def at(root, path):
+    """lstat of PATH in ROOT; None if it is not there, or if a link or a file is on the way to it."""
+    cur, parts = root, path.split("/")
+    try:
+        for x in parts[:-1]:
+            cur = os.path.join(cur, x)
+            if not stat.S_ISDIR(os.lstat(cur).st_mode):
+                return None
+        return os.lstat(os.path.join(cur, parts[-1]))
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def content(root, path, st):
+    if stat.S_ISLNK(st.st_mode):
+        return os.readlink(os.path.join(root, path))
+    if not stat.S_ISREG(st.st_mode):
+        return st.st_rdev
+    with open(os.path.join(root, path), "rb") as f:
+        return f.read()
+
+
+def same(a, b, path):
+    """PATH is the same file in the trees A and B."""
+    x, y = at(a, path), at(b, path)
+    if x is None or y is None:
+        return x is y
+    return ((x.st_mode, x.st_uid, x.st_gid, x.st_size) == (y.st_mode, y.st_uid, y.st_gid, y.st_size) and
+            content(a, path, x) == content(b, path, y))
+
+
+def files_under(root, path):
+    """The files and links at or under PATH, for a PATH that is there."""
+    if not stat.S_ISDIR(at(root, path).st_mode):
+        return [path]
+    out = []
+    for d, dirs, files in os.walk(os.path.join(root, path), onerror=fault):
+        out += [os.path.relpath(os.path.join(d, f), root) for f in files + [x for x in dirs if os.path.islink(os.path.join(d, x))]]
+    return out
+
+
+def changed(layer, after, below):
+    """The files and links of the set BELOW that LAYER changes, hides or removes."""
+    out = set()
+    for d, dirs, files in os.walk(layer, onerror=fault):
+        rel = os.path.relpath(d, layer)
+        rel = "" if rel == "." else rel + "/"
+        for name in files + dirs:
+            p = rel + name
+            st = at(below, p)
+            if st is None:
+                continue
+            real = name in dirs and not os.path.islink(os.path.join(d, name))
+            if not (real if stat.S_ISDIR(st.st_mode) else same(after, below, p)):
+                out.update(files_under(below, p))
+        st = at(below, rel.rstrip("/")) if rel else None
+        if st and stat.S_ISDIR(st.st_mode):             # a directory made anew hides the old one without a mark per file
+            for name in set(os.listdir(os.path.join(below, rel))) - set(os.listdir(os.path.join(after, rel))):
+                out.update(files_under(below, rel + name))
+    return sorted(out)
+
+
+def leads(path, target):
+    """Where the link PATH with TARGET leads to, relative to the root."""
+    return norm(os.path.join(os.path.dirname(path), target))
+
+
+def owner(tree, own, path):
+    """The packages of PATH, and for a link in no package those of the file it leads to."""
+    for _ in range(8):
+        if path in own:
+            return own[path]
+        st = at(tree, path)
+        if st is None or not stat.S_ISLNK(st.st_mode):
+            break
+        path = leads(path, os.readlink(os.path.join(tree, path)))
+    return set()
+
+
+def stanzas(text, what):
+    """{package: {field in lower case: value}} of a control or status file; ValueError if it can be read in two ways."""
+    out = {}
+    for par in re.split(r"\n[ \t\r]*\n", text):
+        fields, k = {}, None
+        for line in par.splitlines():
+            if not line.strip():
+                continue
+            if line[0] in " \t" and k:
+                fields[k] += "\n" + line
+                continue
+            k, colon, v = line.partition(":")
+            k = k.strip().lower()
+            if not colon or k in fields:
+                raise ValueError(f"{what}: {'field twice' if colon else 'not a field'}: {line[:80]!r}")
+            fields[k] = v.strip()
+        if fields:
+            name = fields.get("package", "")
+            if not re.fullmatch(r"[a-z0-9][a-z0-9+.-]*", name) or name in out:
+                raise ValueError(f"{what}: package name {name[:80]!r} {'twice' if name in out else 'is not one'}")
+            out[name] = fields
+    return out
+
+
+def words(value):
+    """A field's comma-separated entries, however they are spaced and ordered."""
+    return sorted(re.sub(r"\s+", "", x) for x in value.split(",") if x.strip())
+
+
+def package(path):
+    """(name, control fields, {control member: contents}, {path: link target or contents}) of an .ipk file; ValueError if
+    it is not as opkg-build makes them."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    parts, i = [], 8
+    while i + 60 <= len(raw):
+        n = int(raw[i + 48:i + 58])
+        parts.append((raw[i:i + 16].decode("ascii").strip().rstrip("/"), raw[i + 60:i + 60 + n]))
+        i += 60 + n + n % 2
+    if raw[:8] != b"!<arch>\n" or [re.sub(r"\.tar\.\w+$", "", n) for n, _ in parts] != ["debian-binary", "control", "data"]:
+        raise ValueError("not debian-binary, control and data in an ar file")
+    with tarfile.open(fileobj=io.BytesIO(parts[1][1])) as t:
+        control = {norm(m.name): t.extractfile(m).read() for m in t if m.isreg()}
+    said = stanzas(control.get("control", b"").decode(errors="replace"), "control")
+    if len(said) != 1:
+        raise ValueError(f"names {len(said)} packages: {' '.join(said)}")
+    (name, fields), = said.items()
+    data = {}
+    with tarfile.open(fileobj=io.BytesIO(parts[2][1])) as t:
+        for m in t:
+            if m.issym():
+                data[norm(m.name)] = m.linkname
+            elif m.isreg() or m.islnk():
+                data[norm(m.name)] = t.extractfile(m).read()
+    return name, fields, control, data
+
+
+def request(job):
+    """({package: (fields, control members, data) of its package file}, [refusal]) of the .ipk files in JOB."""
+    out, bad = {}, []
+    for f in sorted(x for x in os.listdir(job) if x.endswith(".ipk")):
+        try:
+            name, *rest = package(os.path.join(job, f))
+        except Exception as e:                          # whatever a damaged file makes the readers raise
+            bad.append(f"{f}: /: package file: {type(e).__name__}: {e}")
+            continue
+        if f.split("_")[0] != name:
+            bad.append(f"{f}: /: package file: it holds the package {name}, its name says {f.split('_')[0]}")
+        elif name in out:
+            bad.append(f"{f}: /: package file: the request has another file of the package {name}")
+        out[name] = rest
+    return out, bad
+
+
+def database(tree):
+    """opkg's status file in TREE, as stanzas() gives it."""
+    st = at(tree, STATUS)
+    if st is None or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"/{STATUS} is not a file")
+    return stanzas(content(tree, STATUS, st).decode(errors="replace"), "/" + STATUS)
+
+
+def records(layer, after, below, asked, files):
+    """[line] for what opkg's database says after the request and the package FILES, or the database before, do not."""
+    who, bad = " ".join(sorted(asked)), []
+    d = os.path.join(layer, INFO)
+    for f in sorted(os.listdir(d)) if at(layer, INFO) else []:
+        p, (name, _, kind) = f"{INFO}/{f}", f.rpartition(".")
+        st = at(after, p)
+        if st is None or same(after, below, p):
+            continue                                    # removed (not_its_own asks whose it was), or as it was
+        if name not in asked:
+            bad.append(f"{who}: /{p}: record: opkg's, of a package the request does not name")
+        elif name not in files:
+            bad.append(f"{who}: /{p}: record: of a package the request removes")
+        elif kind != "list" and content(after, p, st) != files[name][1].get(kind):
+            bad.append(f"{name}: /{p}: record: not as in the package file")
+    now, was, lists = database(after), database(below), listed(after)
+    for name in sorted(now.keys() | was.keys() | files.keys()):
+        new, old = now.get(name), was.get(name)
+        if name not in asked:
+            if new != old:
+                k = min(x for x in {**(new or {}), **(old or {})} if (new or {}).get(x) != (old or {}).get(x))
+                bad.append(f"{who}: /{STATUS}: record: of {name}, which the request does not name: {k} is "
+                           f"{(new or {}).get(k)!r}, was {(old or {}).get(k)!r}")
+        elif name in files:
+            fields, _, data = files[name]
+            if not new or name not in lists or at(after, f"{INFO}/{name}.control") is None:
+                bad.append(f"{name}: /{STATUS}: record: opkg has none of this package")
+                continue
+            bad += [f"{name}: /{STATUS}: record: {k} is {new.get(k)!r}, the package file says {fields.get(k)!r}"
+                    for k in FIELDS if words(new.get(k, "")) != words(fields.get(k, ""))]
+            bad += [f"{name}: /{p}: record: opkg's list of the package's files names it, the package file does not hold it"
+                    for p in sorted(lists[name] - data.keys())]
+        elif new and new.get("status", "").endswith(" installed"):
+            bad.append(f"{name}: /{STATUS}: record: still installed, the request removes it")
+    return bad
+
+
+def not_its_own(layer, after, below, job):
+    """[line] for what the request changes that does not belong to its packages."""
+    with open(os.path.join(job, "do")) as f:
+        op, *names = f.read().split()
+    files, bad = request(job) if op == "install" else ({}, [])
+    asked, had, has_now, own = set(names) | files.keys(), owners(below), listed(after), owners(after)
+    bad += records(layer, after, below, asked, files)
+    for name, (_, _, data) in files.items():
+        for p, want in data.items():
+            st = at(after, p)
+            now = content(after, p, st) if st and (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)) else None
+            # update-alternatives writes a package's own link again, with the whole path
+            if now == want or isinstance(now, str) and isinstance(want, str) and leads(p, now) == leads(p, want):
+                continue
+            if now is None or not same(after, below, p):    # opkg keeps a changed configuration file as it was
+                bad.append(f"{name}: /{p}: contents: not as in the package file (a script, or another package)")
+    who = " ".join(sorted(asked))
+    for p in changed(layer, after, below):
+        if os.path.dirname(p) == INFO:
+            if os.path.basename(p).rsplit(".", 1)[0] not in asked and at(after, p) is None:
+                bad.append(f"{who}: /{p}: record: opkg's, of a package the request does not name")
+            continue
+        if SHARED.match(p):
+            continue
+        theirs = owner(below, had, p)
+        if not theirs:
+            bad.append(f"{who}: /{p}: no package: the set's own file")
+        elif not theirs <= asked:
+            bad.append(f"{who}: /{p}: other package: it belongs to {' '.join(sorted(theirs - asked))}")
+        elif p not in had and at(after, p) and theirs & has_now.keys() and not owner(after, own, p) <= theirs:
+            bad.append(f"{who}: /{p}: other package: a link of {' '.join(sorted(theirs))}, which is still there")
+    if at(after, "etc/ld.so.preload") and not at(below, "etc/ld.so.preload"):
+        bad.append(f"{who}: /etc/ld.so.preload: loader: every program would load what it names")
+    return bad
+
+
+def capable(path):
+    try:
+        return bool(os.getxattr(path, "security.capability", follow_symlinks=False))
+    except OSError:
+        return False
+
+
+def rule(path, st, layer, factory, base):
+    """Why PATH of the layer is refused (None = it is not)."""
+    if stat.S_ISCHR(st.st_mode) and st.st_rdev == 0:
+        return None                                     # the mark of a removed file
+    if stat.S_ISCHR(st.st_mode) or stat.S_ISBLK(st.st_mode):
+        return f"device: node {os.major(st.st_rdev)}:{os.minor(st.st_rdev)}"
+    new = not has(factory, path)
+    if path.startswith("usr/lib/modules/") or re.search(r"\.ko(\.\w+)?$", path):
+        return "kernel module: modules come with the kernel only"
+    if path.startswith("usr/lib/firmware/"):
+        return "firmware: the headset's own only"
+    if new and re.search(r"(^|/)udev/(rules|hwdb)\.d/", path):
+        return "udev rule: the root image alone sets devices up"
+    m = re.match(r"(?:usr/lib|etc)/systemd/(?:system|user)/([^/]+)", path)
+    if m:
+        unit = re.sub(r"\.(d|wants|requires)$", "", m[1])
+        if any(x.startswith("oqvr-") for x in path.split("/")):
+            return "unit: oqvr-* units are the root image's"
+        if new and any(has(base, f"{d}/systemd/{k}/{unit}") for d in ("usr/lib", "etc") for k in ("system", "user")):
+            return f"unit: the root image has {unit}"
+    if new and (path.startswith("usr/local/") or "oqvr" in path) and has(base, path):
+        return "base path: the root image has this file"
+    if path.startswith(INFO + "/oqvr-base-api."):
+        return "base interface: oqvr-base-api belongs to the root image"
+    if stat.S_ISREG(st.st_mode):
+        if new and st.st_mode & (stat.S_ISUID | stat.S_ISGID):
+            return f"setuid: mode {stat.S_IMODE(st.st_mode):o}"
+        if capable(os.path.join(layer, path)):
+            return "capability: a file with capabilities"
+    return None
+
+
+def runtime(tree):
+    """[(application, its package or None)] of the descriptions in TREE with profile=runtime."""
+    d, own, out = os.path.join(tree, APPS), owners(tree), []
+    if os.path.realpath(d) != os.path.join(os.path.realpath(tree), APPS) or not os.path.isdir(d):
+        return out                                      # none, or a symlink on the way: oqvr-apps start finds no profile
+    for f in sorted(os.listdir(d)):
+        p = os.path.join(d, f)
+        if re.fullmatch(r"[a-z0-9][a-z0-9._-]*", f) and stat.S_ISREG(os.lstat(p).st_mode):
+            with open(p, errors="replace") as fh:
+                if re.search(r"^profile=runtime$", fh.read(), re.M):
+                    out.append((f, min(own.get(f"{APPS}/{f}", ()), default=None)))
+    return out
+
+
+def fault(e):
+    raise e
+
+
+def check(layer, factory, base, after, below, job):
+    own, bad = owners(layer), []
+    for d, dirs, files in os.walk(layer, onerror=fault):
+        dirs.sort()
+        for f in sorted(files) + [x for x in dirs if os.path.islink(os.path.join(d, x))]:
+            path = os.path.relpath(os.path.join(d, f), layer)
+            why = rule(path, os.lstat(os.path.join(d, f)), layer, factory, base)
+            if why:
+                who = f.rsplit(".", 1)[0] if os.path.dirname(path) == INFO else " ".join(sorted(own.get(path, "?")))
+                bad.append(f"{who}: /{path}: {why}")
+    bad += [f"?: /{APPS}/{a}: profile: runtime, in no package" for a, p in runtime(layer) if not p]
+    return bad + not_its_own(layer, after, below, job)
+
+
+def main(argv):
+    if len(argv) == 2 and argv[0] == "--runtime" and os.path.isdir(argv[1]):
+        print("".join(f"{a} {p}\n" for a, p in runtime(argv[1]) if p), end="")
+        return 0
+    if len(argv) == 2 and argv[0] == "--request" and os.path.isdir(argv[1]):
+        bad = request(argv[1])[1]
+        print("".join(b + "\n" for b in bad), end="")
+        return 1 if bad else 0
+    if len(argv) != 6 or not all(os.path.isdir(a) for a in argv):
+        print(__doc__.splitlines()[0], file=sys.stderr)
+        return 2
+    try:
+        bad = check(*argv)
+    except (OSError, ValueError) as e:
+        print(f"not checked: {e}")
+        return 2
+    print("".join(b + "\n" for b in bad), end="")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

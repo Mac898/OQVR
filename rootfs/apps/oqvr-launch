@@ -1,0 +1,110 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# oqvr-launch: starts one installed program for WayVR. Root; oqvr-launch.socket runs it once per connection
+# (oqvr-launch@.service), and only the user wayvr can connect.
+#
+# The request is one line: the NAME of an application of the installed set (oqvr-apps). Nothing else is taken from the
+# caller: no command, path, argument or environment. A name that holds anything but a-z 0-9 . _ + - is refused, and what
+# the name stands for is looked up in the set by oqvr-apps, which starts the program's own unit. Programs that would run
+# with the runtime profile (as root) are refused.
+#
+# Two names are not of the set: `steamlink` and `steamvr`, while this launch has a SteamVR image. They start what the
+# system menu's Steam Link starts, and SteamVR by itself. A package's program of such a name is not offered.
+#
+# The answer is one line: `ok TEXT`, or `err TEXT` with the reason. Refused too: while another request is at work, during a
+# return to Android, while the headset sleeps, after a stop for heat or battery, and while kept packages are not in use
+# yet: opening the set can then take minutes, longer than a request, so it goes on outside this one
+# (oqvr-apps-late.service). A program that runs already is `ok`.
+#
+#   oqvr-launch list     (as root, oqvr-programs) the names a request may ask for, one per line. It also has the set opened
+#                        if packages are kept and not in use yet; that makes the list again
+#
+# Writes: RAM (its lock, and what oqvr-apps start writes).
+# Test mode: OQVR_TEST_ROOT as for oqvr-apps.
+set -u
+R=
+if [ -n "${OQVR_TEST_ROOT:-}" ]; then
+	[ -f "$OQVR_TEST_ROOT/OQVR_TEST_ROOT" ] || exit 64
+	R=$OQVR_TEST_ROOT
+fi
+APPS=$R/usr/bin/oqvr-apps
+RUN=$R/run/oqvr-launch
+STEAMVR=$R/usr/bin/oqvr-steamvr
+STATE=$R/tmp/oqvr
+SLEEP_LOCK=$STATE/sleep/sequence.lock
+READ_SECS=3
+NAME_MAX=64
+START_SECS=30
+
+answer() {
+	echo "$*"
+	[ -n "$R" ] || [ -z "$name" ] || echo "oqvr-launch: $name: $*" 2>/dev/null > /dev/kmsg
+	exit 0
+}
+line() { l=; read -r l 2>/dev/null < "$1"; echo "$l"; }
+# The mark of a return, the lock of one already under way, and the set's own mark once a return has undone it
+returning() { [ -e "$STATE/boot-return" ] || [ -e "$STATE/boot-warm.lock" ] || [ -e "$R/run/oqvr-apps/released" ]; }
+# 0 if packages are kept and the set is not open yet: its opening is started.
+not_ready() {
+	[ -e "$R/var/lib/oqvr-apps/last" ] && ! grep -q " /run/oqvr-apps/main " "$R/proc/mounts" || return 1
+	systemctl --no-block start oqvr-apps-late.service 8>&-
+	return 0
+}
+# This launch has a SteamVR image, and the image its launcher (as the system menu decides it).
+steam() { [ -x "$STEAMVR" ] && [ -s "$STATE/addon" ]; }
+
+if [ "${1:-}" = list ]; then
+	! returning || exit 0
+	not_ready
+	"$APPS" programs | while read -r n; do
+		case $n in steamlink | steamvr) continue ;; esac
+		[ ${#n} -gt $NAME_MAX ] || echo "$n"
+	done
+	! steam || printf 'steamlink\nsteamvr\n'
+	exit 0
+fi
+
+# The answer to a start that ended with $1, from the last line of its output (out).
+done_() {
+	[ "$1" != 0 ] || answer "ok $name started"
+	out=$(printf '%s\n' "$out" | tail -n 1 | tr -cd ' -~' | cut -c 1-200)
+	out=${out#oqvr-*: } out=${out#refused: }
+	answer "err ${out:-$name did not start (exit $1)}"
+}
+
+name=
+IFS= read -r -t $READ_SECS -n $((NAME_MAX + 1)) name
+asked=$name
+name=
+case $asked in
+'' | [!a-z0-9]* | *[!a-z0-9._+-]*) answer "err not the name of a program" ;;
+esac
+[ ${#asked} -le $NAME_MAX ] || answer "err not the name of a program"
+name=$asked
+
+# writes: its lock, in RAM
+mkdir -p "$RUN" && exec 8> "$RUN/lock" || answer "err cannot write ${RUN#"$R"}"
+flock -n 8 || answer "err another program is being started"
+
+! returning || answer "err the headset is returning to Android"
+[ ! -e "$STATE/sleep/asleep" ] || answer "err the headset is asleep"
+# A sleep marks itself only once the programs have ended; its lock is held from its start (and during a wake)
+[ ! -e "$SLEEP_LOCK" ] || flock -n "$SLEEP_LOCK" true 8>&- || answer "err the headset is going to sleep or waking up"
+case "$(line "$STATE/client/state")|$(line "$STATE/client/stop")|$(line "$STATE/monitor/state")" in
+"stopped monitor: "* | *"|monitor: "* | *"|level=stop "* | *"|level=held "* | *"|level=return "*)
+	answer "err stopped for heat or a low battery" ;;
+esac
+case $name in
+steamlink | steamvr)
+	steam || answer "err this launch has no SteamVR image"
+	unit=oqvr-vr@steamvr.service
+	set -- session steamvr check
+	[ $name = steamvr ] || { unit=oqvr-steamlink.service; set -- stream check; }
+	out=$(timeout $START_SECS "$STEAMVR" "$@" 2>&1 < /dev/null 8>&-) && out=$(systemctl --no-block start $unit 2>&1 8>&-)
+	done_ $? ;;
+esac
+! not_ready || answer "err the installed programs are being made ready: try again in a minute"
+
+if systemctl is-active -q "oqvr-app@$name.service" 8>&-; then answer "ok $name runs already"; fi
+out=$(timeout $START_SECS "$APPS" start "$name" --ordinary 2>&1 < /dev/null 8>&-)
+done_ $?

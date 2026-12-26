@@ -1,0 +1,633 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# oqvr-apps: the applications' own root on the headset, and the packages added to it (root side).
+#
+# The root image holds a second root tree, FACTORY: the applications with their libraries, opkg and its database
+# (meta-oqvr's oqvr-apps-image). Programs run in it only from the units oqvr-app@ and oqvr-app-runtime@, whose root it
+# is, so whatever path a package holds lands in that root and never in the one the headset runs from. The set in use is
+# MAIN: FACTORY alone, or FACTORY under one read-only layer per installation (overlayfs). A new layer is made by opkg
+# in a unit of its own (oqvr-apps-opkg: that root, no device, no network), checked (oqvr-apps-check), and only then part
+# of the set; a program that already runs keeps the set it was started in.
+#
+# Applications with the runtime profile are root and have a root of their own, OWN: FACTORY and the layers up to the
+# first one that is not trusted. Trusted: everything in it is built from main, or was installed with --accept-runtime.
+# So no file another package adds is ever in the view of a program that runs as root.
+#
+#   oqvr-apps open                 the set mounted at MAIN; if the added layers do not work, the factory's alone
+#   oqvr-apps install DIR [--session] [--unmerged] [--accept-runtime]
+#                                  the packages of DIR (opkg's .ipk files and `request`, one line per file: SHA256
+#                                  FILE main|unmerged COMMIT) as one new layer: kept on the volume, or with --session,
+#                                  or without a usable volume, in RAM until the next boot. --unmerged: needed for a
+#                                  file not built from main, which is never kept. --accept-runtime: needed once for
+#                                  an application that asks for the runtime profile, and every time for one that is
+#                                  not built from main; other packages not built from main join OWN only with it
+#   oqvr-apps remove PACKAGE... [--session]   a new layer without them
+#   oqvr-apps rollback             the newest layer dropped (a session's before a kept one)
+#   oqvr-apps reset [--all]        the session's layers dropped; with --all also everything on the volume: the
+#                                  factory's set
+#   oqvr-apps list                 the set: its layers and their packages, the applications with the runtime profile,
+#                                  what the release replaced
+#   oqvr-apps start|stop NAME      the application NAME (APPS_DIR/NAME in the set: `exec=COMMAND`,
+#                                  `profile=app|runtime` and `kind=window|vr`) in its unit. start NAME --ordinary: refused if it would have
+#                                  the runtime profile, and one of the kind vr takes the lobby's place
+#                                  (oqvr-vr@NAME.service, which then runs start NAME --session) (oqvr-launch). stop without NAME: every application but
+#                                  those with the runtime profile (oqvr-sleep)
+#   oqvr-apps programs             the applications that `start NAME --ordinary` accepts, one name per line (the list of
+#                                  programs: oqvr-launch, oqvr-programs)
+#   oqvr-apps release              every program of the set killed and every mount undone, at most 2 x RELEASE_WAIT s: the
+#                                  return to Android runs it before it closes the volume
+#
+# Layers: VOL/ID/N on the app's read-write volume, LAYERS/N in RAM. A layer counts once its file `ok` is there, written
+# last. A dropped layer only loses that file: a running program may still have it open, so its files go at the next boot.
+# In a layer: `u` its files, `packages` what the request said, `trusted` if it is, `runtime` the applications of the set with the runtime
+# profile (APPLICATION PACKAGE, as long as the package is installed), and in a kept one `ipk` the package files.
+#
+# A new release: ID names the factory tree a layer was made on, and opkg's database in it only fits that tree. So at the
+# first start of another release its kept packages are installed again from their files, on the new factory's tree. A
+# package the new release has itself is not: the release's replaces it. One that does not install waits for the next
+# release. Both are in VOL/ID/notes and in `list`; the older release's directory stays as it is, and is used again
+# when that release runs again. Only reset --all deletes it.
+#
+# Writes: RAM (RUN), and the volume through its mounted filesystem (VOL) only. Nothing here formats, checks or closes
+# the volume (oqvr-rwvol does). One module load, overlay, through the bring-up's plan (oqvr-bringup group apps),
+# before the first layer; without layers no overlay is mounted.
+#
+# Exit: 0 done, 1 failed, 2 refused (nothing changed), 64 usage.
+# Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) every path below is under it.
+set -u
+R=
+if [ -n "${OQVR_TEST_ROOT:-}" ]; then
+	case $OQVR_TEST_ROOT in /?*) ;; *) echo "oqvr-apps: bad OQVR_TEST_ROOT" >&2; exit 64 ;; esac
+	[ -f "$OQVR_TEST_ROOT/OQVR_TEST_ROOT" ] || { echo "oqvr-apps: OQVR_TEST_ROOT has no marker file" >&2; exit 64; }
+	R=$OQVR_TEST_ROOT
+fi
+BASE=$R/usr/lib/oqvr-apps
+FACTORY=$BASE/root
+RUN=$R/run/oqvr-apps
+MAIN=$RUN/main
+OWN=$RUN/own
+NEXT=$RUN/next
+BELOW=$RUN/below
+LAYERS=$RUN/l
+VOL_DEV=qkx-vol
+VOL_DIR=$R/var/lib
+VOL=$VOL_DIR/oqvr-apps
+MOUNTS=$R/proc/mounts
+APPS_DIR=usr/share/oqvr-apps/apps
+INFO=var/lib/opkg/info
+NETGUARD=$R/usr/bin/oqvr-netguard
+STEAMVR=$R/usr/bin/oqvr-steamvr
+CGROUP=$R/sys/fs/cgroup/oqvr.slice/oqvr-apps.slice
+RELEASE_WAIT=1
+# libmount's newer mount interface takes at most 255 characters per option: a few layers' paths are longer
+export LIBMOUNT_FORCE_MOUNT2=always
+
+say() {
+	echo "oqvr-apps: $*"
+	[ -n "$R" ] || echo "oqvr-apps: $*" 2>/dev/null > /dev/kmsg
+	return 0
+}
+fail() { say "$2"; exit "$1"; }
+usage() { sed -n 's/^#   oqvr-apps /oqvr-apps /p' "$0" >&2; exit 64; }
+name_ok() { case $1 in '' | [!a-z0-9]* | *[!a-z0-9+._-]*) return 1 ;; esac; }
+word() { w=; read -r w _ 2>/dev/null < "$1"; echo "$w"; }
+mounted() { grep -q " ${1#"$R"} " "$MOUNTS"; }
+
+lock() {
+	mkdir -p "$RUN" "$LAYERS" "$MAIN" "$OWN" "$NEXT" "$BELOW" && exec 9> "$RUN/lock" || fail 1 "cannot write ${RUN#"$R"}"
+	flock -n 9 || fail 2 "refused: another oqvr-apps is at work"
+	ID=$(word "$BASE/id")
+	case $ID in '' | *[!0-9a-f]*) fail 1 "no application root in this image (${BASE#"$R"}/id)" ;; esac
+	KEPT=$VOL/$ID
+}
+
+# VOL_DIR is the read-write volume's bind: mounted read-write from the device-mapper device VOL_DEV; else WHY.
+on_volume() {
+	m=$(awk -v d="${VOL_DIR#"$R"}" '$2 == d { s = $1 " " $4 } END { print s }' "$MOUNTS")
+	src=${m%% *} opts=${m#* }
+	case $src in
+	/dev/dm-[0-9]*) src=/dev/mapper/$(cat "$R/sys/block/${src#/dev/}/dm/name" 2>/dev/null) ;;
+	esac
+	[ "$src" = "/dev/mapper/$VOL_DEV" ] || { WHY="${VOL_DIR#"$R"} is on ${src:-nothing of its own}, not on the volume"; return 1; }
+	case ,$opts, in *,rw,*) ;; *) WHY="the volume is not mounted read-write ($opts)"; return 1 ;; esac
+}
+# The complete layers under directory $1, newest first, one number per line.
+layers_in() {
+	for l in "$1"/[0-9]*; do [ -f "$l/ok" ] && echo "${l##*/}"; done | sort -rn
+}
+# LOWER = the set's layers, topmost first, a colon after each: the session's (not with $1) over the kept ones. TRUSTED =
+# those of OWN. APART = the directories of the others: a trusted layer over one that is not is among them, as the other's
+# programs were there for its scripts to run.
+lower() {
+	LOWER= TRUSTED= APART=
+	if on_volume; then
+		for n in $(layers_in "$KEPT" | sort -n); do add_lower "$KEPT/$n"; done
+	fi
+	[ -z "${1:-}" ] || return 0
+	for n in $(layers_in "$LAYERS" | sort -n); do add_lower "$LAYERS/$n"; done
+}
+add_lower() {
+	LOWER=$1/u:$LOWER
+	if [ -z "$APART" ] && [ -f "$1/trusted" ]; then TRUSTED=$1/u:$TRUSTED; else APART="$APART $1"; fi
+}
+# The package files of the layers APART
+apart() { for l in $APART; do sed 's/ sha256 .*//' "$l/packages"; done | tr '\n' ' '; }
+
+# The set's topmost layer's `runtime` file: the applications with the runtime profile, one `APPLICATION PACKAGE` a line.
+granted() {
+	n=$(layers_in "$LAYERS" | head -n 1) d=$LAYERS
+	if [ -z "$n" ] && on_volume; then n=$(layers_in "$KEPT" | head -n 1) d=$KEPT; fi
+	[ -z "$n" ] || cat "$d/$n/runtime"
+}
+
+overlay_ready() {
+	grep -qw overlay "$R/proc/filesystems" && return 0
+	st=$R/tmp/oqvr/boot-bringup/apps.status
+	# A failed load is not tried again on this boot
+	[ "$(word "$st")" != FAIL ] || { WHY="the overlay module did not load on this boot"; return 1; }
+	# writes: one module load, overlay, by the bring-up's plan
+	oqvr-bringup group apps > /dev/null 2>&1
+	grep -qw overlay "$R/proc/filesystems" || { WHY="no overlayfs (stage apps: $(cat "$st" 2>/dev/null))"; return 1; }
+}
+OVL=nodev,nosuid,index=off,metacopy=off,redirect_dir=nofollow
+
+# writes: mounts, here and below (the kernel's mount table only)
+# A bind is in one propagation group with its source: what is later mounted on it, a set with layers, would appear on
+# FACTORY as well. So a group of its own; not private, as an unmount has to reach the units that have a copy.
+use_factory() {
+	mount --bind "$FACTORY" "$1" && mount --make-private "$1" && mount --make-shared "$1" &&
+		mount -o remount,bind,ro,nodev,nosuid "$1"
+}
+# FACTORY under the layers $2 at $1, read-only.
+use_layers() {
+	[ -n "$2" ] || { use_factory "$1"; return; }
+	mount -t overlay -o "ro,$OVL,lowerdir=$2$FACTORY" oqvr-apps "$1"
+}
+# The set as it is now, mounted on top of what MAIN and OWN show: a new program gets the new one, a running one keeps
+# its own.
+use_set() {
+	[ ! -e "$RUN/released" ] || { WHY="the headset is returning to Android"; return 1; }
+	lower
+	[ -z "$LOWER" ] || overlay_ready || return 1
+	WHY=$(use_layers "$OWN" "$TRUSTED" 2>&1) || return 1
+	WHY=$(use_layers "$MAIN" "$LOWER" 2>&1) || { umount "$OWN"; return 1; }
+	set_changed
+}
+# The list of programs is made again (oqvr-programs.service), now and not once more later: a list being made is started over.
+set_changed() { systemctl --no-block restart oqvr-programs.service > /dev/null 2>&1; return 0; }
+count() { echo "the factory's set and $(printf %s "$LOWER" | tr -cd : | wc -c) layer(s)"; }
+
+open_set() {
+	mounted "$MAIN" && return 0
+	if on_volume; then
+		new_release
+		# Nothing runs from a layer yet: what a cut installation or a rollback left goes now
+		for l in "$KEPT"/[0-9]*; do
+			[ -d "$l" ] && [ ! -f "$l/ok" ] || continue
+			l=${l##*/}
+			# writes: the volume (the files of a layer that is not in use)
+			rm -rf "${KEPT:?}/${l:?}"
+		done
+	fi
+	use_set && { say "open: $(count)"; return 0; }
+	say "the added packages are not used: $WHY; the factory's set instead"
+	: > "$RUN/factory-only"
+	use_factory "$OWN" && use_factory "$MAIN" || fail 1 "no application root: the bind failed"
+	set_changed
+}
+
+# KEPT is this release's: nothing is left to take over. Written before its first layer.
+mark_kept() {
+	[ -f "$KEPT/taken" ] && [ "$(word "$VOL/last")" = "$ID" ] && return 0
+	# writes: the volume (two small files)
+	mkdir -p -m 0700 "$VOL" && mkdir -p "$KEPT" && : > "$KEPT/taken" && sync && echo "$ID" > "$VOL/last" && sync
+}
+
+# The packages kept under directory $1 (another release's), the newest file of each, in the order of their
+# installation: `FILE SHA256 ORIGIN COMMIT`, FILE relative to VOL.
+kept_files() {
+	{
+		sed -n 's/^waiting //p' "$1/notes" 2>/dev/null
+		for n in $(layers_in "$1" | sort -n); do
+			while read -r f a b c d; do
+				if [ "$f" = removed ]; then echo "removed $a"; else echo "${1##*/}/$n/ipk/$f $b $c $d"; fi
+			done < "$1/$n/packages"
+		done
+	} | awk '$1 == "removed" { delete at[$2]; next }
+		{ p = $1; sub(/.*\//, "", p); sub(/_.*/, "", p); at[p] = NR; line[p] = $0 }
+		END { for (p in at) print at[p], line[p] }' | sort -n | cut -d ' ' -f 2-
+}
+
+# The first start of a release with packages kept on another one (the header's "A new release").
+new_release() {
+	old=$(word "$VOL/last")
+	case $old in '' | "$ID" | *[!0-9a-f]*) return 0 ;; esac
+	if [ -f "$KEPT/taken" ] || [ ! -d "$VOL/$old" ]; then
+		mark_kept || say "cannot write ${VOL#"$R"}"
+		return 0
+	fi
+	# Cut on this boot (below): what it installed so far may be in use, so not again before the next one
+	[ ! -d "$RUN/take" ] || return 0
+	overlay_ready || { say "the packages kept on release $old are not taken over on this boot: $WHY"; return 0; }
+	# writes: the volume (this release's directory, new or left by a cut take-over: no installation was made in it yet)
+	rm -rf "${KEPT:?}"
+	mkdir -p "$KEPT" "$RUN/take" && : > "$RUN/take/files" && : > "$KEPT/notes" || { say "cannot write ${KEPT#"$R"}"; return 0; }
+	kept_files "$VOL/$old" > "$RUN/take/all"
+	while read -r f rest; do
+		p=${f##*/}
+		if [ -e "$FACTORY/$INFO/${p%%_*}.control" ]; then
+			say "replaced by this release's own: ${p%%_*} (was ${f##*/}, kept on release $old)"
+			echo "replaced $f $rest" >> "$KEPT/notes"
+		else
+			echo "$f $rest" >> "$RUN/take/files"
+		fi
+	done < "$RUN/take/all"
+	n=$(layers_in "$VOL/$old" | head -n 1)
+	{ [ -z "$n" ] || cat "$VOL/$old/$n/runtime"; sed -n 's/^granted //p' "$VOL/$old/notes" 2>/dev/null; } > "$RUN/take/runtime"
+	if [ -s "$RUN/take/files" ] && ! (take "$RUN/take/files"); then
+		! cut_short || return 0
+		# One package must not keep the others out
+		while read -r l; do
+			echo "$l" > "$RUN/take/one"
+			(take "$RUN/take/one") < /dev/null && continue
+			! cut_short || return 0
+			say "kept on release $old, does not install on this one: ${l%% *}"
+			echo "waiting $l" >> "$KEPT/notes"
+			p=${l%% *} p=${p##*/}
+			awk -v p="${p%%_*}" '$2 == p { print "granted " $0 }' "$RUN/take/runtime" >> "$KEPT/notes"
+		done < "$RUN/take/files"
+	fi
+	mark_kept || say "cannot write ${VOL#"$R"}"
+}
+# The take-over's opkg was stopped (the return, a heat stop), or its unit did not start: that says nothing about a package.
+cut_short() {
+	[ -e "$RUN/released" ] || [ -e "$RUN/take/cut" ] || return 1
+	say "the take-over of the packages kept on release $old was cut: again at the next boot"
+}
+# One new kept layer from the lines of file $1; in a subshell: a failure ends only that.
+take() {
+	KEEP=1 TAKE=1
+	job_dir
+	cat "$RUN/take/runtime" >> "$RUN/job/runtime"
+	while read -r f sha origin commit; do add_file "$VOL/$f" "$sha" "$origin" "$commit"; done < "$1"
+	echo install > "$RUN/job/do"
+	new_layer
+}
+
+# opkg's work on a new layer over the set, then the layer's check; the caller has put the job into RUN/job. Sets NEW.
+new_layer() {
+	[ ! -e "$RUN/released" ] || fail 1 "the headset is returning to Android"
+	d=$LAYERS
+	overlay_ready || fail 1 "$WHY"
+	if [ -n "$KEEP" ]; then
+		[ -n "$TAKE" ] || mark_kept || fail 1 "cannot write ${VOL#"$R"}"
+		d=$KEPT
+	fi
+	# Before opkg sees them: from here on a file's name says which package it is
+	oqvr-apps-check --request "$RUN/job" > "$RUN/check.log" 2>&1 || {
+		while read -r l; do say "refused: $l"; done < "$RUN/check.log"
+		fail 2 "nothing installed; the set is as it was"
+	}
+	lower "$KEEP"
+	unmerged=$(awk '$4 == "unmerged" { printf " %s", $1 }' "$RUN/job/packages")
+	n=0
+	for l in "$d"/[0-9]*; do
+		l=${l##*/}
+		case $l in *[!0-9]*) ;; *) [ "$l" -le "$n" ] || n=$l ;; esac
+	done
+	NEW=$d/$((n + 1))
+	# writes: the new layer, in RAM or on the volume
+	mkdir -p "$NEW/u" "$NEW/w" && chmod 0755 "$NEW/u" || drop "cannot make ${NEW#"$R"}"
+	WHY=$(mount -t overlay -o "$OVL,lowerdir=$LOWER$FACTORY,upperdir=$NEW/u,workdir=$NEW/w" oqvr-apps "$NEXT" 2>&1) || drop "$WHY"
+	: > "$RUN/opkg.log"
+	systemctl start oqvr-apps-opkg.service
+	rc=$?
+	if [ $rc != 0 ] && [ -n "$TAKE" ]; then
+		# opkg's own failure is an exit status below systemd's (200 and more)
+		r=$(systemctl show -P Result oqvr-apps-opkg.service) x=$(systemctl show -P ExecMainStatus oqvr-apps-opkg.service)
+		[ "$r" = exit-code ] && [ "${x:-200}" -lt 200 ] || : > "$RUN/take/cut"
+	fi
+	# The runtime profile stays with an application as long as its package is installed
+	: > "$RUN/job/still"
+	while read -r a p; do
+		[ ! -e "$NEXT/$INFO/$p.control" ] || echo "$a $p" >> "$RUN/job/still"
+	done < "$RUN/job/runtime"
+	umount "$NEXT" || fail 1 "the new layer is still in use; the set is as it was"
+	# The loader's cache stays the factory's, whatever a package's script or ldconfig made of it: it says for every
+	# program which library file it gets. A library it does not name is still found in /usr/lib.
+	# writes: one file of the new layer
+	[ -L "$NEW/u/etc" ] || rm -f "${NEW:?}/u/etc/ld.so.cache"
+	# The check compares the set with the new layer, as it would be used (NEXT), with the one without it (BELOW)
+	crc=0
+	if [ $rc = 0 ]; then
+		use_layers "$BELOW" "$LOWER" > "$RUN/check.log" 2>&1 && use_layers "$NEXT" "$NEW/u:$LOWER" > "$RUN/check.log" 2>&1 &&
+			oqvr-apps-check "$NEW/u" "$FACTORY" "$R/" "$NEXT" "$BELOW" "$RUN/job" > "$RUN/check.log" 2>&1
+		crc=$?
+		for m in "$NEXT" "$BELOW"; do
+			! mounted "$m" || umount "$m" || fail 1 "the new layer is still in use by its check; the set is as it was"
+		done
+	fi
+	sed 's/^/  opkg: /' "$RUN/opkg.log"
+	[ $rc = 0 ] || drop "opkg failed: $(grep '[^ ]' "$RUN/opkg.log" | tail -n 1)"
+	[ $crc = 0 ] || {
+		while read -r l; do say "refused: $l"; done < "$RUN/check.log"
+		drop "nothing installed" 2
+	}
+	runtime_ok
+	cp "$RUN/job/packages" "$NEW/packages" && sort -u "$RUN/job/still" > "$NEW/runtime" || drop "cannot write ${NEW#"$R"}"
+	if [ -n "$KEEP" ]; then
+		mkdir "$NEW/ipk" || drop "cannot write ${NEW#"$R"}/ipk"
+		for f in "$RUN"/job/*.ipk; do
+			[ ! -f "$f" ] || cp "$f" "$NEW/ipk/" || drop "cannot write ${NEW#"$R"}/ipk"
+		done
+	fi
+	[ -n "$unmerged" ] && [ -z "$RUNTIME" ] || : > "$NEW/trusted" || drop "cannot write ${NEW#"$R"}"
+	[ -z "$KEEP" ] || sync
+	: > "$NEW/ok"
+	[ -z "$KEEP" ] || sync
+	use_set || { rm -f "${NEW:?}/ok"; drop "the new set does not mount: $WHY"; }
+}
+# The new layer's applications that ask for the runtime profile: each is built from main and has it already (the same
+# package in the set or in the factory's tree), or the user accepts it now, or nothing is installed. They have to be in
+# OWN too. Other packages need no question: those not accepted are not in OWN.
+runtime_ok() {
+	oqvr-apps-check --runtime "$NEW/u" > "$RUN/job/asks" || drop "the applications' profiles cannot be read"
+	oqvr-apps-check --runtime "$FACTORY" > "$RUN/job/factory" || drop "the factory's profiles cannot be read"
+	new=
+	while read -r a p; do
+		[ -z "$unmerged" ] && grep -qxF "$a $p" "$RUN/job/still" "$RUN/job/factory" || new="$new $a"
+		echo "$a $p" >> "$RUN/job/still"
+	done < "$RUN/job/asks"
+	[ ! -s "$RUN/job/asks" ] || [ -z "$APART" ] ||
+		drop "refused: $(sed 's/ .*//' "$RUN/job/asks" | sort -u | tr '\n' ' ')would run as root over packages nobody accepted for that: $(apart)(oqvr-apps reset or rollback first)" 2
+	if [ -n "$new" ]; then
+		say "WARNING: with the runtime profile an application runs as root with the display, the GPU, the cameras, the video"
+		say "WARNING: decoder, the sound card and the controllers' link, for as long as it is installed. It is asked for by:$new"
+		[ -z "$unmerged" ] || say "WARNING: not built from main, and in the root of every such application:$unmerged"
+		[ -n "$RUNTIME" ] || drop "refused: only for a program you trust (--accept-runtime)" 2
+		say "accepted: the runtime profile for$new"
+	elif [ -n "$APART" ]; then
+		say "applications with the runtime profile do not see this change: it is over packages nobody accepted for them: $(apart)"
+	elif [ -n "$unmerged" ] && [ -n "$RUNTIME" ]; then
+		say "WARNING: not built from main, accepted for the applications that run as root:$unmerged"
+	elif [ -n "$unmerged" ]; then
+		say "applications with the runtime profile do not see these (--accept-runtime):$unmerged"
+	fi
+}
+drop() {
+	# writes: the new layer's files, which nothing used yet (RAM or the volume)
+	rm -rf "${NEW:?}"
+	fail "${2:-1}" "$1; the set is as it was"
+}
+new_job() {
+	open_set
+	[ ! -e "$RUN/factory-only" ] || fail 2 "refused: the added packages do not work on this boot (oqvr-apps rollback or reset)"
+	# The volume may have come after the set was opened
+	! on_volume || new_release
+	job_dir
+}
+job_dir() {
+	rm -rf "${RUN:?}/job"
+	mkdir -p "$RUN/job" && : > "$RUN/job/packages" && granted > "$RUN/job/runtime" || fail 1 "cannot make ${RUN#"$R"}/job"
+}
+
+# Where the new layer goes: KEEP=1 the volume, empty RAM, and then why (WHERE) for the user.
+where() {
+	KEEP= WHERE=
+	if [ -n "$SESSION" ]; then WHERE="as asked"
+	elif [ -n "${1:-}" ]; then WHERE="not built from main:$1"
+	elif ! on_volume; then WHERE="no usable read-write volume: $WHY"
+	elif [ -d "$RUN/take" ] && [ ! -f "$KEPT/taken" ]; then WHERE="the kept packages are taken over at the next boot first"
+	else KEEP=1
+	fi
+}
+stored() {
+	if [ -n "$KEEP" ]; then say "stored: kept on the volume"
+	else say "stored: in RAM only, gone at the next boot ($WHERE)"
+	fi
+}
+# The file $1 (sha256 $2, origin $3, commit $4) into the job.
+add_file() {
+	f=${1##*/}
+	[ -f "$1" ] && [ ! -L "$1" ] || fail 2 "refused: no file $f"
+	cp "$1" "$RUN/job/$f" || fail 1 "cannot copy $f"
+	have=$(sha256sum < "$RUN/job/$f")
+	have=${have%% *}
+	[ "$have" = "$2" ] || fail 2 "refused: $f has sha256 $have, the request says $2"
+	echo "$f sha256 $2 $3 ${4:-?}" >> "$RUN/job/packages"
+}
+
+install_() {
+	[ $# = 1 ] || usage
+	dir=$1
+	[ -f "$dir/request" ] || fail 2 "refused: no $dir/request"
+	new_job
+	unm=
+	while read -r sha f origin commit _; do
+		case $f in */* | .* | *[!A-Za-z0-9+.~_-]*) fail 2 "refused: bad file name '$f'" ;; *.ipk) ;; *) fail 2 "refused: '$f' is not an .ipk file" ;; esac
+		case $origin in
+		main) ;;
+		unmerged) unm="$unm $f" ;;
+		*) fail 2 "refused: $f: origin '$origin' is neither main nor unmerged" ;;
+		esac
+		add_file "$dir/$f" "$sha" "$origin" "$commit"
+	done < "$dir/request"
+	[ -s "$RUN/job/packages" ] || fail 2 "refused: the request names no package"
+	if [ -n "$unm" ]; then
+		[ -n "$UNMERGED" ] || fail 2 "refused: not built from main (--unmerged accepts it for this session):$unm"
+		say "WARNING: not built from main:$unm"
+	fi
+	where "$unm"
+	[ -z "$KEEP" ] || [ -z "$(layers_in "$LAYERS")" ] ||
+		fail 2 "refused: this session's own packages lie over the kept ones: oqvr-apps reset (or rollback) first, or --session"
+	echo install > "$RUN/job/do"
+	new_layer
+	while read -r l; do say "installed $l"; done < "$NEW/packages"
+	stored
+	say "programs started from now on use it"
+}
+remove_() {
+	[ $# -gt 0 ] || usage
+	for p in "$@"; do name_ok "$p" || fail 2 "refused: bad package name '$p'"; done
+	new_job
+	for p in "$@"; do echo "removed $p"; done > "$RUN/job/packages"
+	echo "remove $*" > "$RUN/job/do"
+	where
+	# With layers of this session, which are above the kept ones: like them, until the next boot
+	[ -z "$KEEP" ] || [ -z "$(layers_in "$LAYERS")" ] || KEEP= WHERE="this session has packages of its own"
+	new_layer
+	say "removed $*"
+	stored
+}
+rollback() {
+	d=$LAYERS
+	n=$(layers_in "$d" | head -n 1)
+	if [ -z "$n" ] && on_volume; then
+		d=$KEPT
+		n=$(layers_in "$d" | head -n 1)
+	fi
+	[ -n "$n" ] || fail 2 "nothing to roll back: this is the factory's set"
+	what=$(tr '\n' ';' < "$d/$n/packages")
+	# writes: the layer's mark, in RAM or on the volume
+	rm -f "${d:?}/${n:?}/ok"
+	use_set || fail 1 "$WHY"
+	rm -f "${RUN:?}/factory-only"
+	say "rolled back: $what"
+}
+reset_() {
+	[ -z "$ALL" ] || on_volume || fail 2 "refused: --all: $WHY"
+	# writes: the layers' marks, in RAM and (--all) on the volume, with the directories of other releases there
+	rm -f "${LAYERS:?}"/[0-9]*/ok
+	if [ -n "$ALL" ]; then
+		rm -f "${KEPT:?}"/[0-9]*/ok "${KEPT:?}/notes"
+		for l in "$VOL"/*/; do
+			l=${l%/} l=${l##*/}
+			case $l in "$ID" | *[!0-9a-f]*) ;; *) rm -rf "${VOL:?}/${l:?}" ;; esac
+		done
+	fi
+	use_set || fail 1 "$WHY"
+	rm -f "${RUN:?}/factory-only"
+	say "reset: $(count)"
+}
+list() {
+	mounted "$MAIN" || echo "not open"
+	[ ! -e "$RUN/factory-only" ] || echo "the factory's set only: the added packages do not work on this boot"
+	for n in $(layers_in "$LAYERS"); do sed "s/^/session $n /" "$LAYERS/$n/packages"; done
+	if on_volume; then
+		for n in $(layers_in "$KEPT"); do sed "s/^/kept $n /" "$KEPT/$n/packages"; done
+		sed '/^granted /d; s/^replaced /replaced by the release: /; s/^waiting /does not install on this release: /' "$KEPT/notes" 2>/dev/null
+		for l in "$VOL"/*/; do
+			l=${l%/} l=${l##*/}
+			case $l in "$ID" | *[!0-9a-f]*) ;; *) echo "release $l: $(du -sk "$VOL/$l" | cut -f 1) KB of kept packages" ;; esac
+		done
+	else
+		echo "nothing can be kept: $WHY"
+	fi
+	granted | sed 's/^/runtime profile: /'
+	lower
+	[ -z "$APART" ] || echo "not seen by applications with the runtime profile: $(apart)"
+	echo "factory $ID"
+}
+
+# EXEC, PROFILE and KIND (window: beside the lobby; vr: an OpenXR program, in its place) of the application $1 in the tree $2. Its values reach only the unit's shell, inside the sandbox.
+describe() {
+	case $1 in *+*) false ;; *) name_ok "$1" ;; esac || fail 2 "refused: bad application name '$1'"
+	f=$2/$APPS_DIR/$1
+	EXEC= PROFILE=app KIND=window
+	[ -f "$f" ] && [ ! -L "$f" ] || return 1
+	EXEC=$(sed -n 's/^exec=//p' "$f" | head -n 1)
+	[ "$(sed -n 's/^profile=//p' "$f" | head -n 1)" != runtime ] || PROFILE=runtime
+	[ "$(sed -n 's/^kind=//p' "$f" | head -n 1)" != vr ] || KIND=vr
+	case $EXEC in
+	*[!A-Za-z0-9/._+=:,@%\ -]*) fail 2 "refused: $1: exec= holds a character other than letters, digits, blanks and /._+=:,@%-" ;;
+	/*) ;;
+	*) fail 2 "refused: $1: exec= is not an absolute path" ;;
+	esac
+}
+# The application $1 of the set (the factory's while it is not open): the unit it runs in (UNIT), what describe says, and
+# ASKED=1 if it asks for the runtime profile, which nobody accepted.
+unit_for() {
+	tree=$MAIN
+	mounted "$MAIN" || tree=$FACTORY
+	describe "$1" "$tree" || fail 2 "refused: no application '$1' (/$APPS_DIR/$1 in the set)"
+	UNIT=oqvr-app ASKED=
+	[ "$PROFILE" = runtime ] || return 0
+	if cmp -s "$FACTORY/$APPS_DIR/$1" "$tree/$APPS_DIR/$1" || granted | cut -d ' ' -f 1 | grep -qxF "$1"; then UNIT=oqvr-app-runtime
+	else ASKED=1
+	fi
+}
+# May oqvr-launch start $1? After unit_for. The list and the start both ask here.
+ordinary() { [ "$UNIT" = oqvr-app ] || fail 2 "refused: $1 runs as root (the runtime profile): not from here"; }
+programs() {
+	KEPT=$VOL/$(word "$BASE/id")        # for granted: no lock here
+	tree=$MAIN
+	mounted "$MAIN" || tree=$FACTORY
+	for f in "$tree/$APPS_DIR"/*; do
+		[ -f "$f" ] || continue
+		# a subshell each: a refusal ends only that, and is not said here
+		(say() { :; }; unit_for "${f##*/}" && ordinary "${f##*/}" && echo "${f##*/}")
+	done
+	return 0
+}
+start() {
+	open_set
+	unit_for "$1"
+	[ -z "$ASKED" ] || say "$1 asks for the runtime profile, which nobody accepted when it was installed: started as an ordinary application"
+	[ -z "${2:-}" ] || ordinary "$1"
+	if [ "${2:-}" = --ordinary ] && [ $KIND = vr ]; then
+		[ -x "$STEAMVR" ] || fail 2 "refused: this image cannot run a program in the lobby's place"
+		WHY=$("$STEAMVR" session "$1" check 2>&1) || { WHY=${WHY##*oqvr-steamvr: }; fail 2 "refused: ${WHY:-$1 cannot start now}"; }
+		systemctl --no-block start "oqvr-vr@$1.service" || fail 1 "oqvr-vr@$1.service failed to start"
+		say "started $1 in the lobby's place"
+		return 0
+	fi
+	unit=$UNIT
+	if [ $unit = oqvr-app-runtime ]; then
+		describe "$1" "$OWN" && [ "$PROFILE" = runtime ] ||
+			fail 2 "refused: '$1' with the runtime profile is not in the root of such applications (oqvr-apps list)"
+	fi
+	mkdir -p "$RUN/env" "$RUN/homes" && printf 'OQVR_APP_EXEC=%s\n' "$EXEC" > "$RUN/env/$1" || fail 1 "cannot write ${RUN#"$R"}/env"
+	if [ $unit = oqvr-app ]; then
+		# The unit asks again: here the refusal is on the terminal
+		WHY=$("$NETGUARD" 2>&1) || fail 2 "refused: $1 does not start: ${WHY:-$NETGUARD failed}"
+		mkdir -p -m 0700 "$RUN/homes/$1" && chown oqvr-app:oqvr-app "$RUN/homes/$1" || fail 1 "cannot make $1's home"
+	fi
+	systemctl start "$unit@$1.service" || fail 1 "$unit@$1.service failed to start (journalctl -u $unit@$1)"
+	say "started $1 ($unit)"
+}
+release() {
+	[ -d "$RUN" ] || { say "released: never opened"; return 0; }
+	: > "$RUN/released"
+	# writes: SIGKILL to every process of the applications' cgroup
+	[ ! -e "$CGROUP/cgroup.kill" ] || echo 1 2>/dev/null > "$CGROUP/cgroup.kill"
+	n=0
+	while [ $n -lt $((RELEASE_WAIT * 10)) ] && grep -qs '^populated 1' "$CGROUP/cgroup.events"; do sleep 0.1; n=$((n + 1)); done
+	# An installation ends on its own now: its opkg is gone, and it starts no other
+	flock -w $RELEASE_WAIT "$RUN/lock" true || say "release: an installation still runs"
+	left=
+	for m in "$BELOW" "$NEXT" "$MAIN" "$OWN"; do
+		while mounted "$m"; do umount "$m" 2>/dev/null || { left="$left ${m#"$R"}"; break; }; done
+	done
+	[ -z "$left" ] || { say "release: still in use:$left"; return 1; }
+	say "released"
+}
+
+[ "$(id -u)" = 0 ] || fail 2 "refused: needs root"
+KEEP= TAKE= SESSION= UNMERGED= RUNTIME= ALL=
+op=${1:-}
+[ $# = 0 ] || shift
+case $op in
+install | remove | reset)
+	args=
+	for a in "$@"; do
+		case $op:$a in
+		install:--session | remove:--session) SESSION=1 ;;
+		install:--unmerged) UNMERGED=1 ;;
+		install:--accept-runtime) RUNTIME=1 ;;
+		reset:--all) ALL=1 ;;
+		*:-*) usage ;;
+		*) case $a in *[!A-Za-z0-9/._+-]*) usage ;; esac; args="$args $a" ;;
+		esac
+	done
+	# shellcheck disable=SC2086
+	set -- $args
+	;;
+esac
+case $op in
+open) lock; open_set ;;
+install) lock; install_ "$@" ;;
+remove) lock; remove_ "$@" ;;
+rollback) lock; rollback ;;
+reset) lock; reset_ ;;
+list) lock; list ;;
+programs) programs ;;
+start)
+	case ${2:-} in '' | --ordinary | --session) ;; *) usage ;; esac
+	lock; start "${1:-}" "${2:-}" ;;
+stop)
+	[ $# != 0 ] || { systemctl stop "oqvr-app@*.service"; exit; }
+	name_ok "$1" || usage
+	systemctl stop "oqvr-app@$1.service" "oqvr-app-runtime@$1.service" ;;
+release) release ;;
+*) usage ;;
+esac
