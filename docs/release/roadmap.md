@@ -1,15 +1,15 @@
 # Roadmap
 
-Each release is a developer beta until 1.0. There are no dates, and the plan changes as work lands. The latest release is
+Each release is a developer beta until 1.0. There are no dates, and the plan changes as work lands. The next release is
 [beta0.6](beta0.6.md); what works today is in the [README](../../README.md#status).
 
 ## beta0.6
 
-Released. The [release notes](beta0.6.md) say which of these have run on a headset.
+In its last tests. The [release notes](beta0.6.md) say which of these have run on a headset.
 
 - The build system moved to Yocto.
 - Steam Link beside WiVRn, and SteamVR on the headset itself (experimental).
-- SteamVR imported from Valve's download, without a PC.
+- SteamVR imported from Valve's download, made on the headset or copied from a PC.
 - A Programs menu for installed applications.
 - Bluetooth headphones, gamepads and keyboards, paired from the menu.
 - The system menu, and warnings inside the headset.

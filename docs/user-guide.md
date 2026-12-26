@@ -90,9 +90,9 @@ The volume is the one place where Linux may write: a 10 GiB file in Android's st
 keeps Bluetooth pairings, some settings, games and logs across sessions. **Keep nothing on it that you cannot lose.**
 
 **Back up first.** Linux writes to this file on Android's storage itself. A fault could damage Android's data and at worst
-need a factory reset. It has only been tested on the Quest OS kernel `4.19.325-cip124-st8`
-([what was tested](hardware/storage.md#what-was-tested)). On the other supported kernels the code was compared with that
-one. On any other kernel the launch leaves the volume out.
+need a factory reset. The volume can be used on every Quest OS version this release supports. It has been tested on one, with
+kernel `4.19.325-cip124-st8` ([what was tested](hardware/storage.md#what-was-tested)); for the others, the storage code of
+their kernels was compared with that one's.
 
 Create, check and delete it on the Linux tab. Creating needs 25 % battery and leaves at least 4 GiB, and a tenth of
 Android's storage, free. Then turn on "Give Linux the read-write volume".
@@ -102,12 +102,19 @@ says so after the return. Delete and Create then make an empty one.
 
 ## Get SteamVR
 
-Steam Link and SteamVR need Valve's own files, which this project may not include. You download them from Valve on the
-headset, and the app imports them. No PC is needed. (not yet run on a headset)
+Steam Link and SteamVR need Valve's own files, which this project may not include. You download Valve's Steam Frame image,
+about 4 GB, and the app imports SteamVR from it. (not yet run on a headset)
 
-1. On the Linux tab, under "Get SteamVR", press **Valve's download page**. Read the licence there and download the Steam
-   Frame image, about 4 GB.
-2. Back in the app, press **Import the download** and pick the file, usually in Downloads. Leave the app open: it takes
+1. Get the image onto the headset, in one of two ways. Read the licence on Valve's page first.
+   - **On the headset:** on the Linux tab, under "Get SteamVR", press **Valve's download page** and download the image.
+   - **From a PC:** download it from [Valve's page](https://store.steampowered.com/steamos/download/?ver=steamframe), do not
+     unpack it, and copy it over the USB cable while the headset runs Android:
+
+     ```sh
+     adb push steamframe-*.img.bz2 /sdcard/Download/
+     ```
+
+2. In the app, press **Import the download** and pick the file, usually in Downloads. Leave the app open: it takes
    several minutes. **Cancel** changes nothing.
 3. The app then offers to delete the download. Linux gets SteamVR at the next launch.
 

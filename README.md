@@ -44,16 +44,16 @@ the code is here and has not run on a headset.
 | Charging | Works with limits: at most 0.5 A, up to 4.10 V, so the battery can drain with the cable in |
 | Internal storage | Read only. One optional 10 GiB file that the app owns is writable ([what was tested](docs/hardware/storage.md#what-was-tested)) |
 | OpenXR (Monado) with 6DoF head tracking | Works with limits: the lobby runs at 120 Hz. The boundary: not tried yet |
-| Streaming from a PC (WiVRn, 120 fps) | Works with limits: a 25-minute worn session with head tracking peaked at 73.6 C. The client's move to WiVRn v26.11: not run |
+| Streaming from a PC (WiVRn, 120 fps) | Works with limits: a 25-minute worn session with head tracking peaked at 73.6 C. WiVRn v26.11 has streamed, not yet worn |
 | Controllers: buttons, orientation, vibration | Works. No pairing in Linux |
 | Controllers: position from their LEDs | Experimental: can lose tracking in very fast play and close to the headset |
-| System menu on the Meta button, WayVR overlay | Experimental: used worn over the lobby. The Programs list works, seen on a table |
+| System menu on the Meta button, WayVR overlay | Experimental: used worn over the lobby. The Programs list works |
 | SteamVR on the headset | Experimental: runs, with few new frames per second ([numbers](userspace/steamlink/README.md#frame-rates)) |
-| Steam Link | Experimental: streams on a table. This version has not been worn ([what was run](userspace/steamlink/README.md#steam-link)) |
+| Steam Link | Experimental: streams, but this version has not been worn yet ([what was run](userspace/steamlink/README.md#steam-link)) |
 | Bluetooth | Experimental: headphones and a gamepad pair from the menu; the headphones play sound. Keyboards, mice and gamepads in applications: not run |
 | SteamVR imported from Valve's download | Not run |
 | Installing applications as packages | Not run |
-| Sleep | Works on the power key. Falling asleep when taken off works on a table, with a hand for a face. Suspending the system: off, one suspend has run |
+| Sleep | Works on the power key. Falling asleep when taken off works, tried by covering the sensor by hand. Suspending the system: off, one suspend has run |
 | Launch from the app, return to Android | Works, for developers |
 | Hand tracking, games on the headset | Not run: build options, off by default |
 

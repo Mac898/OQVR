@@ -1,6 +1,6 @@
 # OQVR Beta v0.6
 
-Released @@date.
+Not released yet: the last tests are running.
 
 For developers: it needs a rooted Android on the headset. Read [safety.md](../safety.md) first. Installing, the settings and
 day-to-day use are in the [user guide](../user-guide.md). What works in general is in the [status table](../../README.md#status).
@@ -16,7 +16,7 @@ day-to-day use are in the [user guide](../user-guide.md). What works in general 
 - **Sleep when the headset is taken off**, and a quicker wake.
 - **A read-write volume** of 10 GiB, optional: pairings, settings, installed applications and logs outlive the session. Linux
   writes to it on Android's storage itself. A fault could damage Android's data and at worst need a factory reset: **back up
-  first**. It has only run on the tested Quest OS kernel.
+  first**. It can be used on every supported Quest OS version, and has been tested on one.
 - **A boundary**: a circle of 1 m. Do not rely on it for your safety.
 - **Heat limits like Android's**: a hot processor is slowed down first, and streams stop only at 110 C.
 - **The speaker** has limiters that protect it and a tuning chosen by ear.
@@ -30,17 +30,17 @@ One headset, on Quest OS `UP1A.231005.007.A1` (`52056330088900150`).
 
 | | Result |
 |---|---|
-| Steam Link, worn, 120 Hz | @@ |
-| An OpenXR application on the headset at 120 Hz | @@ |
+| Steam Link, 120 Hz | streamed for ten minutes without a stall. This version has not been worn yet |
+| An OpenXR application on the headset at 120 Hz | works: 119.8 new pictures per second |
 | Coming back to the lobby after a stream | works: ended from the PC, from the menu and by sleep, held in the hands |
 | Bluetooth headphones over Wi-Fi and Bluetooth together | paired from the menu, reconnected; the PC's sound plays on them |
 | Sleep on the power key and wake | works; about 1.1 W asleep |
-| Falling asleep when taken off, waking when put on | works on a table, with a hand for a face |
+| Falling asleep when taken off, waking when put on | works, tried by covering the sensor by hand |
 | Return to Android | works; Android is back after about a minute |
-| Importing SteamVR on the headset | @@ |
+| Importing SteamVR on the headset | not run |
 | The Programs list | works: shows Steam Link and SteamVR, and starts SteamVR (its home is empty) |
 
-**Built, but never run on a headset:** the boundary, keyboards and mice, @@the room view through the
+**Built, but never run on a headset:** the boundary, keyboards and mice, the room view through the
 cameras, suspending the system, hand tracking and games. The clock limits for a hot chip have not been reached.
 
 ## Supported Quest OS and requirements
@@ -67,9 +67,9 @@ sha256 is `84ec458169aadca424399243358f8142628ee662db3f658fd580acf1a727b7a4`.
 - A worn session of beta0.5 with a WiVRn stream at 120 fps and tracking on: the hottest CPU zone reached 73.6 C, the battery 46 C,
   and the battery went from 95 to 64 % in 56 minutes.
 - Light sleep: about 270 mA from the battery (1.1 W).
-- Steam Link on a table, with a simulated turn of the head: the stream's picture trails the head by about 1 ms, like a scene
+- Steam Link, with a simulated turn of the head: the stream's picture trails the head by about 1 ms, like a scene
   drawn on the headset.
-- Steam Link on a table, 60 and 90 s streams: about 0.5 to 1.5 % of the frames were not shown in most runs, 4 % in one.
+- Steam Link, not worn, 60 and 90 s streams: about 0.5 to 1.5 % of the frames were not shown in most runs, 4 % in one.
 
 ## Known limits
 

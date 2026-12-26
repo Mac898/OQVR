@@ -7,7 +7,7 @@ servers. It does two things:
 - **Protects the speaker, always.** A high-pass filter and limiters hold back deep bass, long loud passages and peaks.
   The limits are constants in `oqvr-speaker.h` and no setting changes them. **They are chosen without data:** no data
   sheet or measurement says what this speaker can take.
-- **Tunes the sound, on by default.** More bass and treble and four cuts, chosen by ear with music and the headset on a table,
+- **Tunes the sound, on by default.** More bass and treble and four cuts, chosen by ear with music and the headset not worn,
   not from a measurement. The values are in `preset`.
 
 ```sh

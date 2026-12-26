@@ -4,7 +4,7 @@
 Runs the user's own arm64 SteamVR on the headset, and Steam Link, which streams from SteamVR on a PC.
 
 - SteamVR on the headset runs and shows its test scene.
-- Steam Link streams from a PC, so far on a table ([what was run](#steam-link)). This version has not been worn.
+- Steam Link streams from a PC ([what was run](#steam-link)). This version has not been worn yet.
 
 SteamVR is never part of a build or a release: the app or you make an image of your own copy. The files here are in the root image
 only when it was built with `OQVR_STEAMLINK=1` ([meta-oqvr/](../../meta-oqvr/README.md#options)), which is off by default.
@@ -89,14 +89,14 @@ fewer new ones; the rest repeat an earlier frame with a newer head pose. (observ
 |---|---|
 | light scene at the size SteamVR picks | 36 to 40 |
 | half the width and height | 55 to 83 |
-| the same, with `OVRD_DISPLAY_SCANOUT=1` | 105 on a table, 94 worn |
+| the same, with `OVRD_DISPLAY_SCANOUT=1` | 105 not worn, 94 worn |
 | `xrtest`, without SteamVR, at full size | 120 |
 
 The GPU is the limit: the light scene and SteamVR's compositor together take longer than one refresh.
 
 ## Steam Link
 
-What was run, on a table: in the first streams, of 20, 60 and 300 s, about 120 frames per second were made, sent and decoded
+What was run, without wearing the headset: in the first streams, of 20, 60 and 300 s, about 120 frames per second were made, sent and decoded
 until SteamVR on the PC went into standby, 14 to 19 s into each. In a simulated turn of the head, a
 stream's picture now trails it by about 1 ms, like a scene drawn on the headset. It was 56 ms before `link` used the tiled
 renderer. (observed) A worn session of this version is still to do.

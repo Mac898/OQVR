@@ -70,7 +70,7 @@ on the USB cable's network link. Heat or a low battery ends a session ([user gui
 
 - Latency from submit to photon: +1.67 ms with Linux against the stock system. The measurement could not separate
   this from the stock system's value.
-- A 20-minute run on a table: highest temperature 68.9 C, no frames lost.
+- A 20-minute run, not worn: highest temperature 68.9 C, no frames lost.
 - The lobby and apps are paced at 120 Hz. HEVC streams at 120 fps decode clean.
 - A worn session of about 56 minutes in Linux, about 25 of them streaming Beat Saber (Hard and Expert) from a PC with
   head tracking and controller LED tracking on: the hottest CPU zone reached 73.6 C with the fan at full, the battery
