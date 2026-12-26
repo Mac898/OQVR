@@ -1,0 +1,305 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# oqvr-return REASON | --request: stage 2's warm return to Android (the root image, under systemd): a critical unit's
+# OnFailure=, the return request path unit, the monitor, a thermal trip's poweroff_cmd. Stage 1 has its own
+# (oqvr-init-return, in the initramfs); the steps both share are in /usr/lib/oqvr/return.sh.
+#   --request    the reason is the return request's first line (/tmp/oqvr/boot-return: who asked and why, written
+#                by the power key's hold, the menu, the lobby, oqvr-ssh or a PC tool)
+#   0. at a critical thermal trip (thermal-critical, run by the kernel) the load goes first: the client, SteamVR and
+#      the games are killed (load_off), whatever the volume's state; in the background, waited for at most LOAD_WAIT s;
+#   1. one return at a time (the lock /tmp/oqvr/boot-warm.lock, which also turns the status LED to the return colour
+#      and stops an LED code); a second caller only logs and holds while the lock's owner runs;
+#   2. the power key's sleep woken (deep idle and the fan back, the display left dark; at most SLEEP_WAIT s);
+#      At a critical thermal trip (the reason thermal-critical), also the zones at or above their critical trip, each
+#      with its reading and limit, in the kernel log and pmsg (read in the background, waited for at most CRIT_WAIT s);
+#   3. the reason in the kernel log (the OQVR-BOOT-WARM-MARKER line at the error level) and in pmsg
+#      (`return: REASON`, read from pstore after the return);
+#   4. in the background: sync started for the read-write volume (not waited for: its writers end meanwhile, and its
+#      close waits for the rest), Bluetooth ended if it was started (oqvr-bt down: its pairings written, the radio's
+#      core powered off before Android starts; at most BT_WAIT s, then its daemon is killed so that it does not keep
+#      the volume busy; a start that has not finished is not waited for: its daemon is killed at once), the read-write
+#      volume closed (only on a boot that has it read-write, at most VOL_WAIT s; with the games launcher in the image,
+#      its `release` first, which kills the games units and unmounts their image so that nothing of theirs keeps the
+#      volume busy: at most GAMES_WAIT s, then SIGKILL, so the close keeps its own VOL_WAIT s whatever the games do;
+#      with the applications' root opened on this boot, its `release` too, for the same reason: at most APPS_WAIT s;
+#      with the session logs' copier in the image, its last copy and its end just before the close: at most LOGS_WAIT s,
+#      then SIGKILL, on top too), then `r` to /proc/oqvr_boot_warm_reset (PON warm reset + PS_HOLD);
+#   5. if the device is still up WARM_WAIT s later (plus the waits of step 4): the kernel's panic path (sysrq c). If
+#      the trigger is not armed: step 4 without its write, then the panic path; at once for thermal-critical.
+# A return killed before it ends (a unit's watchdog or stop, the OOM killer) must not block the next one, and the
+# monitor's unit watchdog must not end a return it started:
+#   - the lock records its owner (this shell's pid and start time), and a caller that finds a lock whose owner is gone
+#     takes it over instead of holding (an owner record still missing after OWNER_WAIT s counts as gone: the owner
+#     writes it right after it takes the lock);
+#   - under a unit with a watchdog (WATCHDOG_USEC set; the monitor execs this program), WATCHDOG=1 every second
+#     while this shell is alive, for at most SLEEP_WAIT + WARM_WAIT + the waits of step 4 + PET_SLACK s: longer than
+#     the panic path's own bound, so the unit's watchdog cannot end the return before the reset or the panic path,
+#     and a dead return still lets it fire.
+# Its lines go to the kernel log only: stdout is the journal, which forwards to the kernel log.
+# Writes: /tmp/oqvr (its own state), /dev/kmsg, /dev/pmsg0, /proc/oqvr_boot_warm_reset, /proc/sysrq-trigger, and
+# through oqvr-rwvol the volume's close, oqvr-logsave stop its copier's end, oqvr-games release and oqvr-apps release their units' end. Every wait is bounded. No reboot, no
+# kexec.
+# Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) every path is under it.
+# At a critical trip the kernel resets by itself 60 s after it started this program
+# (CONFIG_THERMAL_EMERGENCY_POWEROFF_DELAY_MS): these waits, WARM_WAIT and HOLD_CHECK must add up to less.
+VOL_WAIT=10
+GAMES_WAIT=6
+APPS_WAIT=3
+BT_WAIT=5
+LOGS_WAIT=3
+SLEEP_WAIT=3
+CRIT_WAIT=1
+LOAD_WAIT=1
+OWNER_WAIT=5
+PET_SLACK=5
+
+R=
+if [ -n "${OQVR_TEST_ROOT:-}" ]; then
+	case $OQVR_TEST_ROOT in /?*) ;; *) echo "oqvr-return: bad OQVR_TEST_ROOT" >&2; exit 2 ;; esac
+	[ -f "$OQVR_TEST_ROOT/OQVR_TEST_ROOT" ] || { echo "oqvr-return: OQVR_TEST_ROOT has no marker file" >&2; exit 2; }
+	R=$OQVR_TEST_ROOT
+fi
+RET_NAME=oqvr-return
+RET_ECHO=
+. "$R/usr/lib/oqvr/return.sh" || { echo "oqvr-return: no $R/usr/lib/oqvr/return.sh" >&2; exit 2; }
+
+# The kernel names only the zone at a critical trip: the reading and the limit of every zone at or above one, else
+# the zones' highest reading. The derived zones (lib/service.sh, mon_zclass) are left out: they have no critical trip, and
+# with a sensor dead their value is a fail-safe, not a temperature.
+crit_zones() {
+	cz=
+	ch=
+	chn=
+	for z in "$R"/sys/class/thermal/thermal_zone*; do
+		zt=
+		zv=
+		read -r zt 2>/dev/null < "$z/type"
+		read -r zv 2>/dev/null < "$z/temp"
+		case ${zv#-} in ''|*[!0-9]*) continue ;; esac
+		case $zt in fan-thermal|cpu-gold-thermal|cpu-prime-thermal|gpu-max-thermal) continue ;; esac
+		if [ -z "$ch" ] || [ "$zv" -gt "$ch" ]; then ch=$zv; chn=$zt; fi
+		for tt in "$z"/trip_point_*_type; do
+			tk=
+			tv=
+			read -r tk 2>/dev/null < "$tt"
+			[ "$tk" = critical ] || continue
+			read -r tv 2>/dev/null < "${tt%_type}_temp"
+			case $tv in ''|*[!0-9]*) continue ;; esac
+			[ "$zv" -lt "$tv" ] || cz="$cz $zt:$zv>=$tv"
+		done
+	done
+	log "critical thermal trip: ${cz:-no zone at its critical trip now; hottest ${chn:-none}:${ch:-unreadable}} (milli-C)"
+	pmsg "return: critical zones:${cz:- none now, hottest ${chn:-none}:${ch:-unreadable}}"
+	: > "$T/crit-zones"
+}
+
+# The heat has passed every softer limit (the monitor's client stop and the kernel's throttling), so what makes it is
+# killed at once, not asked. A SIGKILL is safe here: the kernel closes the display, the GPU and the sensor hub for them,
+# and the reset follows. By cgroup, which needs no service manager: the only scopes systemd-run makes here are the
+# client's (oqvr-client start: its supervisor, the runtime and the overlay), the rest are units of their own (the
+# streaming client itself: oqvr-wivrn.service) and the slice of the applications' root.
+load_kill() {
+	lk=
+	for lg in "$R"/sys/fs/cgroup/system.slice/run-*.scope "$R"/sys/fs/cgroup/system.slice/oqvr-games-*.service \
+		"$R"/sys/fs/cgroup/system.slice/oqvr-steamvr*.service "$R"/sys/fs/cgroup/system.slice/oqvr-wivrn.service \
+		"$R"/sys/fs/cgroup/oqvr.slice/oqvr-apps.slice; do
+		[ -e "$lg/cgroup.kill" ] || continue
+		# writes: SIGKILL to every process of the load's cgroup
+		if echo 1 2>/dev/null > "$lg/cgroup.kill"; then lr=; else lr="(kill failed)"; fi
+		lk="$lk ${lg##*/}$lr"
+	done
+	log "critical thermal trip: load killed first:${lk:- none runs}"
+	: > "$T/load-killed"
+}
+# In the background with a file for its end: the write takes a lock all cgroups share, and a kernel fault that left it
+# held must not keep the return from the reset. Normally it ends at once.
+load_off() {
+	rm -f "$T/load-killed"
+	load_kill < /dev/null > /dev/null 2>&1 &
+	n=0
+	while [ "$n" -lt $((LOAD_WAIT * 10)) ] && [ ! -e "$T/load-killed" ]; do sleep 0.1; n=$((n + 1)); done
+	[ -e "$T/load-killed" ] || log "critical thermal trip: killing the load has not ended within ${LOAD_WAIT}s; returning anyway"
+	# A client outside a scope (no scope could be made, or started from a shell): one SIGTERM each.
+	[ ! -x "$R/usr/bin/oqvr-client" ] || "$R/usr/bin/oqvr-client" stop --no-wait "critical thermal trip" > /dev/null 2>&1 < /dev/null &
+}
+
+# The power key's sleep: its guard puts the idle setting and the fan back on this request, the display stays dark.
+ret_wake() {
+	ret_owner
+	if [ "$1" = thermal-critical ]; then
+		n=0
+		while [ "$n" -lt $((CRIT_WAIT * 10)) ] && [ ! -e "$T/crit-zones" ]; do sleep 0.1; n=$((n + 1)); done
+	fi
+	[ -e "$T/sleep/asleep" ] || return 0
+	echo "return: $1" 2>/dev/null > "$T/sleep-wake"
+	n=0
+	while [ "$n" -lt "$SLEEP_WAIT" ] && [ -e "$T/sleep/asleep" ]; do sleep 1; n=$((n + 1)); done
+}
+
+# The app's read-write volume, only when the handoff made it read-write this boot: closed by the image's oqvr-rwvol
+# (unmount, cache flush, the volume's devices removed), its result as one pmsg record for the app.
+vol=
+grep -q '^volume read-write ' "$R/sys/kernel/quest2_handoff/status" 2>/dev/null && vol=1
+# The games launcher's units write the user's home on the volume and run from an image on it (a loop mount): they end
+# before the close.
+games=$R/usr/bin/oqvr-games
+[ -x "$games" ] || games=
+vol_wait=$VOL_WAIT
+[ -z "$games" ] || vol_wait=$((VOL_WAIT + GAMES_WAIT))
+# The applications' set can have layers on the volume: its programs end and its mounts go before the close. Only when
+# it was opened on this boot.
+apps=$R/usr/bin/oqvr-apps
+[ -x "$apps" ] && [ -d "$R/run/oqvr-apps" ] || apps=
+[ -z "$apps" ] || vol_wait=$((vol_wait + APPS_WAIT))
+# The copier of the session's logs writes on the volume: it ends before the close too.
+logsave=$R/usr/local/sbin/oqvr-logsave
+[ -x "$logsave" ] || logsave=
+[ -z "$logsave" ] || vol_wait=$((vol_wait + LOGS_WAIT))
+# Bluetooth, only when oqvr-bt started it this boot: its pairings may be on the volume, so it ends before the close.
+bt=
+bt_wait=0
+if [ -e "$R/run/oqvr-bt/up" ]; then
+	read -r bt 2>/dev/null < "$R/run/oqvr-bt/up"
+	bt=${bt:-starting}
+	case $bt in up|stopping) bt=up bt_wait=$BT_WAIT ;; esac
+fi
+ret_close_wait() {
+	[ -z "$vol" ] || RET_CLOSE_WAIT=$vol_wait
+	RET_CLOSE_WAIT=$((RET_CLOSE_WAIT + bt_wait))
+}
+# bluetoothd ended at once: stopped first, or systemd would start it again; then its processes, by its unit's cgroup.
+bt_kill() {
+	sc=$R/usr/bin/systemctl
+	[ ! -x "$sc" ] || timeout -s KILL 1 "$sc" --no-block stop oqvr-bluetoothd.service > /dev/null 2>&1 < /dev/null
+	while read -r p; do kill -9 "$p"; done 2>/dev/null < "$R/sys/fs/cgroup/system.slice/oqvr-bluetoothd.service/cgroup.procs"
+}
+# In the background with a file for its end: a radio that does not answer can hold the kernel call, never the return.
+bt_down() {
+	if [ "$bt" != up ]; then
+		# This return is not a start that never ended: it does not count as one (oqvr-bt want).
+		rm -f "$R/run/bluetooth/oqvr-tries"
+		bt_kill
+		log "bluetooth: its start had not finished; not waited for"
+		return 0
+	fi
+	(
+		"$R/usr/local/sbin/oqvr-bt" down > /dev/null 2>&1
+		: > "$T/bt-down"
+	) < /dev/null &
+	n=0
+	while [ "$n" -lt "$bt_wait" ] && [ ! -e "$T/bt-down" ]; do sleep 1; n=$((n + 1)); done
+	if [ -e "$T/bt-down" ]; then
+		log "bluetooth: off"
+	else
+		log "bluetooth: not off within ${bt_wait}s; returning"
+		bt_kill
+	fi
+}
+vol_close() {
+	if [ -n "$games" ]; then
+		# Output to a file, not a pipe: a child left in the kernel (a stuck unmount) must not hold this up.
+		timeout -s KILL "$GAMES_WAIT" "$games" release > "$T/games-release" 2>&1
+		gr=$?
+		while read -r gl; do log "volume: $gl"; done < "$T/games-release"
+		[ "$gr" = 0 ] || log "volume: oqvr-games release: exit $gr (137: ended after ${GAMES_WAIT}s); closing anyway"
+	fi
+	if [ -n "$apps" ]; then
+		# To a file, as above.
+		timeout -s KILL "$APPS_WAIT" "$apps" release > "$T/apps-release" 2>&1
+		gr=$?
+		while read -r gl; do log "volume: $gl"; done < "$T/apps-release"
+		[ "$gr" = 0 ] || log "volume: oqvr-apps release: exit $gr (137: ended after ${APPS_WAIT}s); closing anyway"
+	fi
+	if [ -n "$logsave" ]; then
+		# To a file, as above.
+		timeout -s KILL "$LOGS_WAIT" "$logsave" stop > "$T/logsave-stop.out" 2>&1
+		gr=$?
+		while read -r gl; do log "volume: $gl"; done < "$T/logsave-stop.out"
+		[ "$gr" = 0 ] || log "volume: oqvr-logsave stop: exit $gr (137: ended after ${LOGS_WAIT}s); closing anyway"
+	fi
+	rw=$R/usr/local/sbin/oqvr-rwvol
+	if [ -x "$rw" ]; then
+		"$rw" close 2>&1 | {
+			vs= vi= ve=
+			while read -r vl; do
+				log "volume: $vl"
+				case $vl in
+				"OQVR_RWVOL stop "*) vs=${vl#OQVR_RWVOL stop } ;;
+				"OQVR_RWVOL idle "*) vi=${vl#OQVR_RWVOL idle } ;;
+				"OQVR_RWVOL_END 0") ve=1; pmsg "volume: closed" ;;
+				"OQVR_RWVOL_END 3") ve=1; pmsg "volume: ${vi:-not mounted in this boot}" ;;
+				OQVR_RWVOL_END*) ve=1; pmsg "volume: close failed: ${vs:-exit ${vl#OQVR_RWVOL_END }}" ;;
+				esac
+			done
+			[ -n "$ve" ] || { log "volume: the close ended without a result"; pmsg "volume: close failed: it ended without a result"; }
+		}
+	else
+		log "volume: no oqvr-rwvol (nothing of ours mounted it)"
+		pmsg "volume: not mounted in this boot (the image has no oqvr-rwvol)"
+	fi
+	: > "$T/volume-closed"
+}
+ret_close() {
+	if [ -n "$vol" ]; then sync & fi
+	[ -z "$bt" ] || bt_down
+	[ -n "$vol" ] || return 0
+	vol_close < /dev/null &
+	n=0
+	while [ "$n" -lt "$vol_wait" ] && [ ! -e "$T/volume-closed" ]; do sleep 1; n=$((n + 1)); done
+	[ -e "$T/volume-closed" ] || { log "volume: not closed within ${vol_wait}s; returning without it (ext4's journal replays at the next open)"; pmsg "volume: not closed within ${vol_wait} s"; : > "$T/volume-late"; }
+}
+# The panic path: a volume whose close never got to a record.
+ret_late() {
+	[ -n "$vol" ] && [ ! -e "$T/volume-closed" ] && [ ! -e "$T/volume-late" ] || return 0
+	log "volume: not closed: $1; its journal replays at the next open"
+	pmsg "volume: close failed: not closed before the panic path"
+}
+
+# The lock's owner, the keep-alive under a unit watchdog, and a lock left by a return that is gone.
+ret_start() { st=; read -r st 2>/dev/null < "$R/proc/$1/stat"; st=${st##*) }; set -- $st; echo "${20:-}"; }
+ret_owner() {
+	echo "$$ $(ret_start $$)" 2>/dev/null > "$T/boot-warm.lock/owner"
+	[ -n "${WATCHDOG_USEC:-}" ] || return 0
+	fg=$$
+	pw=$((SLEEP_WAIT + CRIT_WAIT + WARM_WAIT + vol_wait + bt_wait + PET_SLACK))
+	(
+		p=0
+		while [ "$p" -lt "$pw" ] && kill -0 "$fg" 2>/dev/null; do
+			systemd-notify WATCHDOG=1 2>/dev/null
+			sleep 1
+			p=$((p + 1))
+		done
+	) < /dev/null > /dev/null 2>&1 &
+}
+ret_stale() {
+	l=$T/boot-warm.lock
+	set -- $(ls -di "$l" 2>/dev/null)
+	ino=${1:-}
+	[ -n "$ino" ] || return 0
+	w=0
+	while :; do
+		o=
+		read -r o 2>/dev/null < "$l/owner"
+		set -- $(ls -di "$l" 2>/dev/null)
+		[ "${1:-}" = "$ino" ] || return 0
+		[ -n "$o" ] || [ "$w" -ge "$OWNER_WAIT" ] || { sleep 1; w=$((w + 1)); continue; }
+		break
+	done
+	set -- $o
+	case ${1:-} in
+	''|*[!0-9]*) ;;
+	*) kill -0 "$1" 2>/dev/null && [ "$(ret_start "$1")" = "${2:-}" ] && return 0 ;;
+	esac
+	# One caller per left lock (its inode) takes it over; the others hold as usual.
+	mkdir "$T/boot-warm.claim.$ino" 2>/dev/null || return 0
+	log "return lock left by a return that is gone (owner ${o:-not recorded}: $(cat "$T/boot-warm" 2>/dev/null)); taking it over"
+	rm -rf "$l"
+}
+if [ "${1:-}" = thermal-critical ]; then
+	# The zones are read beside it: a sensor's read that hangs must not keep the load on.
+	crit_zones < /dev/null > /dev/null 2>&1 &
+	load_off
+fi
+ret_stale
+
+ret_run "$@"

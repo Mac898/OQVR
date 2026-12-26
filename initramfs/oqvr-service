@@ -1,0 +1,604 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# oqvr-service NAME: stage 2's long-running services (the root image), one per process, each run by its systemd
+# unit. Stage 1 has its own (oqvr-init-service, in the initramfs); the parts both run are in
+# /usr/lib/oqvr/service.sh (the LED worker, the kernel log follower, the monitor).
+#   led        the front status LED's stages
+#   klog       the kernel log follower: /tmp/kernel.log (bounded) and the monitor's kernel-log counters
+#   monitor    battery, thermal and fan limits (reads only; its actions: the client stop, with the applications'
+#              slice and the games and SteamVR units' when installed, and the return to Android, oqvr-return). It reports ready to systemd, then WATCHDOG=1 after
+#              every pass: a hang or an exit is the unit's failure, whose OnFailure= is the return
+#   deadman    host mode (oqvr_boot_deadman=SECONDS on the kernel command line): the PC's heartbeat dead-man
+#   usb-net    the USB link: usb0 at 10.42.0.2/24, a one-lease DHCP server for the PC, the link's state logged
+#   telnet     the USB development shell on 10.42.0.2:23, for the PC on the cable only, as stage 1 decided
+#              (/tmp/oqvr/usb-shell)
+#   sleepkey   the power key's soft sleep (oqvr-sleepkey run), if oqvr_sleep_mode= on the command line asks for it
+# Moved out of the init (initramfs/init.sh), from which these parts derive (GPL-2.0-only, see initramfs/README.md).
+# Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) every path is under it.
+
+# oqvr_boot_deadman=: absent = off; present but malformed = DEADMAN_DEFAULT; clamped to MIN..MAX.
+DEADMAN_DEFAULT=600
+DEADMAN_MIN=120
+DEADMAN_MAX=3600
+# The USB link: how long after the service starts a PC that never configures the gadget is logged (no reset).
+USB_CFG_WAIT=120
+
+R=
+LOG_OUT=/dev/kmsg
+if [ -n "${OQVR_TEST_ROOT:-}" ]; then
+	case $OQVR_TEST_ROOT in /?*) ;; *) echo "oqvr-service: bad OQVR_TEST_ROOT" >&2; exit 2 ;; esac
+	[ -f "$OQVR_TEST_ROOT/OQVR_TEST_ROOT" ] || { echo "oqvr-service: OQVR_TEST_ROOT has no marker file" >&2; exit 2; }
+	R=$OQVR_TEST_ROOT
+	LOG_OUT=$R/console.log
+fi
+export PATH=$R/bin:$R/sbin:$R/usr/bin:$R/usr/sbin:/usr/bin:/bin:/usr/sbin:/sbin
+SVC_NAME=oqvr-service
+SVC=${1:-}
+. "$R/usr/lib/oqvr/service.sh" || { echo "oqvr-service: no $R/usr/lib/oqvr/service.sh" >&2; exit 2; }
+
+# The power-key sleep (oqvr-sleep) keeps the mark /tmp/oqvr/sleep/asleep while it has the
+# display blanked and the CPUs' deep idle allowed. A monitor action or a return asks its guard to light the
+# display and put the idle setting back: /tmp/oqvr/sleep-wake holds the reason (this writes /tmp only). $1 = the
+# reason, $2 = seconds to wait for the mark to go (0 = none); never longer, whatever the guard does.
+sleep_wake() {
+	[ -e "$R/tmp/oqvr/sleep/asleep" ] || return 0
+	echo "$1" 2>/dev/null > "$R/tmp/oqvr/sleep-wake"
+	log "sleep: wake requested ($1)"
+	sw=0
+	while [ "$sw" -lt "$2" ] && [ -e "$R/tmp/oqvr/sleep/asleep" ]; do
+		sleep 1
+		sw=$((sw + 1))
+	done
+	[ "$2" -gt 0 ] && [ -e "$R/tmp/oqvr/sleep/asleep" ] && log "sleep: still marked asleep after ${2}s; going on"
+	return 0
+}
+
+# Heartbeat dead-man (host mode: oqvr_boot_deadman=SECONDS on the kernel command line, the last one wins; empty or
+# not a number: DEADMAN_DEFAULT; clamped to DEADMAN_MIN..DEADMAN_MAX): the return DEADMAN s after the last
+# heartbeat; before the first one, DEADMAN s after boot. `tools/dev heartbeat` writes the target's uptime (seconds,
+# from /proc/uptime) into /tmp/oqvr/boot-heartbeat. New content counts only if it is a plain number of seconds, not
+# ahead of the current uptime and newer than the last accepted one; anything else (partial, garbled, future, stale)
+# is logged once and never accepted later. The deadline never moves earlier; /tmp/oqvr/boot-deadline shows it.
+# Without oqvr_boot_deadman= (DEADMAN 0) the loop still checks heartbeats (so `tools/dev heartbeat` reports the same
+# way) but never returns for a missing one; /tmp/oqvr/boot-deadline says deadline_uptime=off. The return request
+# (/tmp/oqvr/boot-return) is the path unit's (oqvr-return-request.path), not this loop's.
+deadman_arg() {
+	DEADMAN=
+	dm_set=
+	set -f
+	for arg in $(cat "$R/proc/cmdline" 2>/dev/null); do
+		case $arg in
+		oqvr_boot_deadman=*) DEADMAN=${arg#oqvr_boot_deadman=}; dm_set=1 ;;
+		esac
+	done
+	set +f
+	case $dm_set:$DEADMAN in
+	:*) DEADMAN=0 ;;
+	1:|1:*[!0-9]*) DEADMAN=$DEADMAN_DEFAULT ;;
+	*)
+		if to_num "$DEADMAN"; then
+			DEADMAN=$NUM
+			[ "$DEADMAN" -lt "$DEADMAN_MIN" ] && DEADMAN=$DEADMAN_MIN
+			[ "$DEADMAN" -gt "$DEADMAN_MAX" ] && DEADMAN=$DEADMAN_MAX
+		else
+			DEADMAN=$DEADMAN_MAX
+		fi
+		;;
+	esac
+}
+deadman() {
+	trap '' HUP INT TERM
+	deadman_arg
+	echo "timeout=$DEADMAN pid=$$" > "$R/tmp/oqvr/boot-deadman"
+	if [ "$DEADMAN" -eq 0 ]; then
+		log "dead-man off (no oqvr_boot_deadman= on the cmdline): no return for a missing host heartbeat"
+	else
+		log "dead-man armed: return ${DEADMAN}s after the last heartbeat (/tmp/oqvr/boot-heartbeat; none yet: uptime ${DEADMAN}s)"
+	fi
+	base=0
+	hb=
+	seen=
+	warned=
+	n=0
+	shown=
+	while :; do
+		uptime_s
+		raw=
+		read -r raw _ 2>/dev/null < "$R/tmp/oqvr/boot-heartbeat"
+		if [ -n "$raw" ] && [ "$raw" != "$seen" ]; then
+			seen=$raw
+			if [ -n "$UP_OK" ] && to_num "${raw%%.*}" && [ "$NUM" -le "$UP" ] &&
+			   [ "$NUM" -gt "$base" ]; then
+				base=$NUM
+				n=0
+				if [ "$DEADMAN" -eq 0 ]; then
+					[ -n "$hb" ] || log "dead-man: off; first heartbeat at uptime ${base}s noted (no reset for a missing one)"
+				elif [ -z "$hb" ]; then
+					log "dead-man: first heartbeat at uptime ${base}s; reset at uptime $((base + DEADMAN))s unless refreshed"
+				elif [ -n "$warned" ]; then
+					log "dead-man: heartbeat at uptime ${base}s; reset postponed to uptime $((base + DEADMAN))s"
+				fi
+				hb=$base
+				warned=
+			else
+				log "dead-man: ignored heartbeat '$raw' (uptime ${UP}s, last accepted ${hb:-none})"
+			fi
+		fi
+		if [ "$DEADMAN" -eq 0 ]; then
+			if [ "$shown" != "off-$hb" ]; then
+				echo "deadline_uptime=off heartbeat=${hb:-none}" > "$R/tmp/oqvr/boot-deadline"
+				shown=off-$hb
+			fi
+		else
+			deadline=$((base + DEADMAN))
+			if [ "$shown" != "$deadline" ]; then
+				echo "deadline_uptime=$deadline heartbeat=${hb:-none}" > "$R/tmp/oqvr/boot-deadline"
+				shown=$deadline
+			fi
+			[ "$UP" -ge "$deadline" ] && break
+			# Coarse backstop if uptime stopped advancing: each pass sleeps >= 5 s, and n
+			# restarts only at an accepted heartbeat, so this never fires early.
+			[ $((n * 5)) -ge "$DEADMAN" ] && break
+			if [ -z "$warned" ] && [ $((UP + 60)) -ge "$deadline" ]; then
+				log "dead-man: return to Android in <= 60 s (no heartbeat since uptime ${hb:-0}s)"
+				warned=1
+			fi
+			n=$((n + 1))
+		fi
+		sleep 5
+	done
+	logk "dead-man: no heartbeat for ${DEADMAN}s"
+	exec oqvr-return "dead-man: no heartbeat for ${DEADMAN}s (last ${hb:-none}, oqvr_boot_deadman=$DEADMAN)"
+}
+
+# The monitor's actions (outside the tested block).
+mon_client_up() { command -v oqvr-client > /dev/null 2>&1 && oqvr-client alive 2>/dev/null; }
+# A games unit with a process in it (they can outlive the client), read from its cgroup: no call that could wait.
+mon_games_up() {
+	[ -x "$R/usr/bin/oqvr-games" ] &&
+		grep -qs '^populated 1' "$R"/sys/fs/cgroup/system.slice/oqvr-games-*.service/cgroup.events
+}
+# The same for SteamVR's units: they end with Monado's service by watching for its socket, which stays behind when the
+# service is killed, and their own shutdown has no time limit then.
+mon_steamvr_up() {
+	[ -x "$R/usr/bin/oqvr-steamvr" ] &&
+		grep -qs '^populated 1' "$R"/sys/fs/cgroup/system.slice/oqvr-steamvr*.service/cgroup.events
+}
+# The same for the programs of the applications' root, by their slice: whatever they are called.
+mon_apps_up() { grep -qs '^populated 1' "$R/sys/fs/cgroup/oqvr.slice/oqvr-apps.slice/cgroup.events"; }
+# What the stop rules count as our load (the sample's client=).
+mon_client_alive() { mon_client_up || mon_games_up || mon_steamvr_up || mon_apps_up; }
+# The same without a client in its idle mode (the lobby while the headset is asleep): it draws and streams nothing, and
+# the kernel refuses a suspend while the sensor hub still streams to anyone.
+mon_client_busy() { oqvr-client busy || mon_games_up || mon_steamvr_up || mon_apps_up; }
+# $2 = return: a return follows, so a sleeping headset's display stays off (oqvr-sleep's guard knows it by the reason's
+# first word): lighting it would only load a battery that may be at its floor.
+mon_act_stop() {
+	sleep_wake "${2:+$2: }monitor: $1" 0
+	if command -v oqvr-client > /dev/null 2>&1; then
+		oqvr-client stop --no-wait "monitor: $1" > /dev/null 2>&1 < /dev/null &
+	else
+		log "monitor: no oqvr-client; nothing to stop ($1)"
+	fi
+	# The games launcher's units are units of their own, not the client's: stopped too (SIGTERM, then the service
+	# manager's SIGKILL after each unit's stop timeout), in the background like the client's stop.
+	if [ -x "$R/usr/bin/oqvr-games" ]; then
+		log "monitor: games units stop ($1)"
+		"$R/usr/bin/oqvr-games" stop > /dev/null 2>&1 < /dev/null &
+	fi
+	# SteamVR's units (the compositor, the test application, Steam Link's client) likewise.
+	if [ -x "$R/usr/bin/oqvr-steamvr" ]; then
+		log "monitor: SteamVR units stop ($1)"
+		"$R/usr/bin/oqvr-steamvr" stop > /dev/null 2>&1 < /dev/null &
+	fi
+	# The applications' slice: SIGTERM to every unit in it, then the service manager's SIGKILL after each one's timeout.
+	if mon_apps_up; then
+		log "monitor: applications stop ($1)"
+		systemctl stop oqvr-apps.slice > /dev/null 2>&1 < /dev/null &
+	fi
+}
+# The return: the client stop first (bounded wait), then the record (reason and the last samples to pmsg and
+# the kernel log), then oqvr-return, which never returns.
+mon_act_return() {
+	log "monitor: RETURN: $1"
+	mon_act_stop "$1" return
+	mw=0
+	while [ "$mw" -lt "$MON_STOP_WAIT" ] && mon_client_up; do
+		sleep 1
+		mw=$((mw + 1))
+	done
+	uptime_s
+	[ "$mw" -gt 0 ] && log "monitor: waited ${mw}s for the client"
+	tail -n "$MON_KEEP" "$LOGDIR/monitor" 2>/dev/null | while IFS= read -r ml; do
+		log "monitor: last $ml"
+		pmsg_put "last $ml"
+	done
+	pmsg_put "monitor return: $1"
+	exec oqvr-return "monitor: $1"
+}
+
+# The service manager's readiness and watchdog messages (the unit is Type=notify with WatchdogSec).
+mon_ready() { systemd-notify --ready --status="monitor: every ${MON_PERIOD}s" 2>/dev/null; return 0; }
+mon_pass_done() { systemd-notify WATCHDOG=1 2>/dev/null; return 0; }
+
+# --- Deep sleep: the system suspended between two passes ---------------------------------------------------
+# Off unless oqvr_sleep_mode= on the command line holds the word `deep` or `deeplong`, or DEEP_FILE holds one of them
+# (it wins; `off` turns it off; a number after the word ends it once that many suspends were made since boot, and
+# `radiosoff` counts there as on the command line). While the headset is in its soft sleep with nothing left to do, the
+# monitor suspends the system instead of waiting for its next pass: a suspend freezes this monitor, so it is the monitor that asks for each one,
+# only after a pass that found nothing (or only the low-battery message), and the next pass follows at once when it is over. The kernel's sleep
+# guard (quest2-sleep-guard) refuses everything else: it wakes the headset by the RTC's alarm after at most 20 s
+# (`deeplong`: 120 s once 50 alarms in a row came in time), with charging off meanwhile, no cable in and the SoC
+# watchdog running (not for `deeplong`'s long ones).
+# No battery, temperature or gauge rule waits longer for it than one suspend: a first read over any limit is a
+# level that isn't `none` nor that message, and passes are MON_PERIOD s apart again until it is.
+DEEP_FILE=$R/tmp/oqvr/deep-sleep
+DEEP_GUARD=
+# The mode the guard's switches were last written for
+DEEP_SET=
+# Wi-Fi's and Bluetooth's drivers keep it awake, as a suspend would cut off their firmware: after DEEP_RADIO_S seconds
+# asleep on battery both are turned off until the wake (oqvr-radios.service), once per sleep. The word `keepradios` in
+# oqvr_sleep_mode= leaves them on; the system is then not suspended while either is. With the word `radiosoff` they go
+# off with the deep sleep itself, without that wait. Not yet the default: the switch-off has not run on the headset.
+DEEP_RADIO_S=600
+# Passes asleep before the first suspend, and after anything but the alarm has ended one (a key press, a cable)
+DEEP_SETTLE=3
+# The hottest zone (milli-C) for a suspend, which stops the fan: well under the 50 C at which the sleep's guard lets
+# the fan be off, and 40 C below the first stop level
+DEEP_ZONE_MAX=45000
+# Refused suspends in a row before it waits DEEP_RETRY passes
+DEEP_FAILS=3
+DEEP_RETRY=60
+deep_mode() {
+	DEEP=off
+	DEEP_KEEP=
+	DEEP_NOW=
+	set -f
+	for arg in $(cat "$R/proc/cmdline" 2>/dev/null); do
+		case $arg in
+		oqvr_sleep_mode=*)
+			DEEP=off
+			DEEP_KEEP=
+			DEEP_NOW=
+			case ,${arg#oqvr_sleep_mode=}, in
+			*,deeplong,*) DEEP=deeplong ;;
+			*,deep,*) DEEP=deep ;;
+			esac
+			case ,${arg#oqvr_sleep_mode=}, in *,keepradios,*) DEEP_KEEP=1 ;; esac
+			case ,${arg#oqvr_sleep_mode=}, in *,radiosoff,*) DEEP_NOW=1 ;; esac
+			;;
+		esac
+	done
+	set +f
+	df=
+	dc=
+	deep_max=
+	read -r df dc 2>/dev/null < "$DEEP_FILE"
+	case $df in deep|deeplong|off) DEEP=$df; to_num "${dc%% *}" && deep_max=$NUM ;; esac
+	case " $dc " in *" radiosoff "*) DEEP_NOW=1 ;; esac
+}
+deep_why() { DEEP_WHY=$1; return 1; }
+# Whether this pass lets the system suspend; DEEP_WHY = why not.
+deep_ready() {
+	DEEP_WHY=
+	[ -e "$R/tmp/oqvr/sleep/asleep" ] || { deep_n=0; deep_since=; deep_radios=; deep_why "awake"; return 1; }
+	# The light sleep counts for the radios' time, but the sensor hub is up in it (to see the headset being put on) and
+	# the kernel's guard would refuse
+	if [ "$MC_INPUT" = no ]; then deep_since=${deep_since:-$UP}; else deep_since=; fi
+	[ ! -e "$R/tmp/oqvr/sleep/watch" ] || { deep_n=0; deep_why "the light sleep"; return 1; }
+	deep_n=$((deep_n + 1))
+	[ "$deep_n" -gt "$DEEP_SETTLE" ] || { deep_why "settling"; return 1; }
+	[ "$deep_wait" -le 0 ] || { deep_wait=$((deep_wait - 1)); deep_why "refused before"; return 1; }
+	# The low-battery message alone does not keep it awake: that drains the battery faster. The kernel's guard has the
+	# limit for a suspend (its capacity and voltage minimum) and refuses under it.
+	[ "$ms_l" = none ] || [ "$ms_w:$ms_rest" = cap:none ] || { deep_why "the monitor's level is $ms_l ($ms_w)"; return 1; }
+	[ "$MCL" = none ] || ! mon_client_busy || { deep_why "a client runs"; return 1; }
+	for df in sleep-wake boot-return; do
+		[ -e "$R/tmp/oqvr/$df" ] && { deep_why "$df is there"; return 1; }
+	done
+	df=
+	read -r df _ 2>/dev/null < "$R/tmp/oqvr/boot-deadman"
+	[ "$df" = timeout=0 ] || { deep_why "a host drives this boot (${df:-no dead-man state})"; return 1; }
+	[ "$MC_INPUT" = no ] || { deep_why "cable in (${MC_INPUT:-unknown})"; return 1; }
+	[ "$MF_PWM" = 0 ] || { deep_why "the fan runs (pwm ${MF_PWM:-unreadable})"; return 1; }
+	# While suspended nothing here reads a zone: each one there was must answer before it
+	if [ -n "$MZ_GONE" ]; then
+		dz=0 dg=0
+		for df in $MZ_ALL; do dz=$((dz + 1)); done
+		for df in $MZ_GONE; do dg=$((dg + 1)); done
+		deep_why "thermal zones gone or unreadable: $MZ_GONE ($((dz - dg)) read, all $dz there were since the bring-up needed)"
+		return 1
+	fi
+	{ [ -n "$MZ_HOTV" ] && [ "$MZ_HOTV" -lt "$DEEP_ZONE_MAX" ]; } ||
+		{ deep_why "too warm (${MZ_HOT:-?} ${MZ_HOTV:-?})"; return 1; }
+	return 0
+}
+# 0 if no radio driver is loaded; else DEEP_WHY, and once per sleep, when it is time, the request to turn both off.
+deep_radio() {
+	dr=
+	for df in ath11k_pci pci_pwrctrl_pwrseq hci_uart; do
+		[ -e "$R/sys/module/$df/refcnt" ] && dr=${dr:+$dr }$df
+	done
+	df=
+	read -r df 2>/dev/null < "$R/tmp/oqvr/radios"
+	[ "$df" != busy ] || { deep_why "Wi-Fi and Bluetooth are being turned off or on"; return 1; }
+	[ -n "$dr" ] || return 0
+	if [ -n "$DEEP_KEEP" ]; then
+		deep_why "radio drivers loaded: $dr (keepradios)"
+	elif [ -n "$deep_radios" ] && [ "$df" != on ]; then
+		# (`on`: a wake too short for a pass to see has brought them back; asked again)
+		deep_why "radio drivers loaded: $dr (asked to turn off at ${deep_radios}s)"
+	elif [ -z "$DEEP_NOW" ] && [ $((UP - deep_since)) -lt "$DEEP_RADIO_S" ]; then
+		deep_why "radio drivers loaded: $dr (off after ${DEEP_RADIO_S}s asleep on battery)"
+	else
+		deep_radios=$UP
+		log "deep sleep: Wi-Fi and Bluetooth off until the wake ($dr)"
+		mon_radios_off
+		deep_why "radio drivers loaded: $dr (asked to turn off at ${deep_radios}s)"
+	fi
+	return 1
+}
+# Never waits: the monitor has its own watchdog.
+# writes: starts oqvr-radios.service (its writes: oqvr-bringup radios-off and radios-on)
+mon_radios_off() { timeout 5 systemctl --no-block start oqvr-radios.service > /dev/null 2>&1 < /dev/null 9<&- & }
+# DEEP_GUARD = the kernel's sleep guard, enabled and its alarm tested; 1 if there is none.
+deep_guard() {
+	for DEEP_GUARD in "$R"/sys/bus/platform/drivers/quest2-sleep-guard/*/request; do :; done
+	DEEP_GUARD=${DEEP_GUARD%/request}
+	[ -e "$DEEP_GUARD/request" ] || { DEEP_GUARD=; deep_why "the kernel has no sleep guard"; return 1; }
+	deep_switch || return 1
+	deep_status
+	if [ "$DS_TESTED" != 1 ]; then
+		# writes: the wake alarm 3 s ahead, awake
+		echo 1 2>/dev/null > "$DEEP_GUARD/test" || { deep_why "the wake alarm's test failed"; return 1; }
+		log "deep sleep: the wake alarm came in its test"
+	fi
+}
+# The guard's switches as the mode has them. A mode that changes while asleep is written again: 120 s suspends have no
+# watchdog, and must end with `deeplong`.
+deep_switch() {
+	dl=0
+	[ "$DEEP" = deeplong ] && dl=1
+	DEEP_SET=
+	# writes: the sleep guard's two switches
+	{ echo 1 > "$DEEP_GUARD/enable" && echo "$dl" > "$DEEP_GUARD/enable_long"; } 2>/dev/null ||
+		{ deep_why "the sleep guard's switches can't be written for $DEEP"; return 1; }
+	DEEP_SET=$DEEP
+}
+deep_status() {
+	DS_TESTED=
+	DS_FAILED=
+	DS_MAX=
+	DS_N=
+	while read -r dk dv _; do
+		case $dk in
+		alarm_tested) DS_TESTED=$dv ;;
+		alarm_failed) DS_FAILED=$dv ;;
+		max_s) DS_MAX=$dv ;;
+		suspends) DS_N=$dv ;;
+		esac
+	done 2>/dev/null < "$DEEP_GUARD/status"
+}
+# The guard's switches off again
+deep_off() {
+	[ -n "$DEEP_GUARD" ] || return 0
+	# writes: the sleep guard's two switches
+	{ echo 0 > "$DEEP_GUARD/enable" && echo 0 > "$DEEP_GUARD/enable_long"; } 2>/dev/null
+	log "deep sleep: off after ${DS_N:-0} suspends"
+	DEEP_GUARD=
+	DEEP_SET=
+}
+deep_note() {
+	[ "$1" = "$deep_noted" ] || log "deep sleep: $1"
+	deep_noted=$1
+}
+# The monitor's hook: 0 after a suspend (the next pass follows at once), 1 when there was none.
+MON_SUSPEND=1
+deep_n=0
+deep_wait=0
+deep_fails=0
+deep_noted=
+deep_since=
+deep_radios=
+mon_suspend() {
+	deep_mode
+	[ "$DEEP" = off ] && { deep_off; return 1; }
+	deep_ready || {
+		case $DEEP_WHY in awake|settling) deep_noted= ;; *) deep_note "not now: $DEEP_WHY" ;; esac
+		[ "$DEEP_WHY" = awake ] && deep_off
+		return 1
+	}
+	# No sleep, wake or fan sequence meanwhile: they hold the same lock (oqvr-sleep, lock_try), and wait for it. The
+	# kernel's lock on an open file: it ends with its holder.
+	dlock=$R/tmp/oqvr/sleep/sequence.lock
+	[ -e "$dlock" ] || true 2>/dev/null >> "$dlock"
+	# (a failed redirection of `exec` alone would end the shell)
+	{ command exec 9< "$dlock"; } 2>/dev/null || return 1
+	flock -n 9 || { exec 9<&-; return 1; }
+	echo $$ 2>/dev/null > "$dlock"
+	deep_go
+	dr=$?
+	flock -u 9
+	exec 9<&-
+	return $dr
+}
+deep_go() {
+	# Taken after the look at the mark and for a wake request (which the sleep's guard serves under this lock): look again
+	[ -e "$R/tmp/oqvr/sleep/asleep" ] && [ ! -e "$R/tmp/oqvr/sleep-wake" ] || return 1
+	deep_ok=
+	if [ -z "$DEEP_GUARD" ]; then deep_guard; else [ "$DEEP_SET" = "$DEEP" ] || deep_switch; fi &&
+	{
+		deep_status
+		if [ "$DS_FAILED" != 0 ]; then
+			deep_note "off until reboot: a wake alarm failed or the clock went on (${DEEP_GUARD##*/}/status)"
+			return 1
+		fi
+		if [ -n "$deep_max" ] && to_num "$DS_N" && [ "$NUM" -ge "$deep_max" ]; then
+			deep_note "done: $DS_N suspends since boot (asked for $deep_max)"
+			return 1
+		fi
+		[ "$DS_TESTED" = 1 ] && to_num "$DS_MAX" && deep_s=$NUM && deep_ok=1
+	}
+	# Last: the radios are not turned off for a suspend that something else rules out
+	if [ -n "$deep_ok" ] && ! deep_radio; then
+		deep_note "not now: $DEEP_WHY"
+		return 1
+	fi
+	uptime_s
+	dt=$UP
+	# writes: one suspend of at most deep_s seconds, which the sleep guard checks and ends
+	if [ -n "$deep_ok" ] && { echo "$deep_s" > "$DEEP_GUARD/request" && echo freeze > "$R/sys/power/state"; } 2>/dev/null; then
+		deep_fails=0
+		uptime_s
+		[ -n "$deep_noted" ] && [ "$deep_noted" = on ] || log "deep sleep: suspended for $((UP - dt)) s (at most $deep_s s at a time)"
+		deep_noted=on
+		# Ended early: a key or a cable, whose handling comes first
+		[ $((UP - dt)) -ge $((deep_s - 2)) ] || deep_n=0
+		return 0
+	fi
+	deep_fails=$((deep_fails + 1))
+	deep_note "refused: ${DEEP_WHY:-see the kernel log}"
+	[ "$deep_fails" -lt "$DEEP_FAILS" ] || { deep_fails=0; deep_wait=$DEEP_RETRY; }
+	return 1
+}
+
+# --- The USB link ---------------------------------------------------------------------------------------
+# Stage 1 made the gadget (configfs, one ECM function) and bound it to the UDC; this brings usb0 up at 10.42.0.2/24
+# with a DHCP server that leases the PC its one address (10.42.0.1), then logs the link's state: a PC that never
+# configures the gadget within USB_CFG_WAIT s is logged once, no reset (the headset may run without a cable, over
+# Wi-Fi + SSH; a PC plugged in later still gets the link). LED: green while bound, green heartbeat once configured.
+usb_net() {
+	udc=
+	read -r udc 2>/dev/null < "$R/tmp/oqvr/usb-udc"
+	if [ -z "$udc" ]; then
+		log "no UDC bound by stage 1: no USB link"
+		hold_forever
+	fi
+	# `ip`, not ifconfig: the root image's BusyBox has no ifconfig. `replace` keeps a restart of this unit idempotent.
+	ip link set lo up
+	un=0
+	# writes: the USB link's address (usb0, the gadget's ECM interface), again every 3 s until it is set
+	until ip addr replace 10.42.0.2/24 dev usb0 && ip link set usb0 up; do
+		[ $un -gt 0 ] || log "usb0 not up; trying again every 3 s"
+		un=$((un + 1))
+		sleep 3
+	done
+	[ $un -eq 0 ] || log "usb0 up after $un tries"
+	cat > "$R/tmp/oqvr/udhcpd.conf" <<EOC
+interface usb0
+start 10.42.0.1
+end 10.42.0.1
+max_leases 1
+lease_file /tmp/oqvr/udhcpd.leases
+option subnet 255.255.255.0
+option lease 86400
+EOC
+	touch "$R/tmp/oqvr/udhcpd.leases"
+	udhcpd "$R/tmp/oqvr/udhcpd.conf"
+	uptime_s
+	cfg_deadline=$((UP + USB_CFG_WAIT))
+	last=
+	cfg_late=
+	cfg=
+	while :; do
+		st=
+		read -r st 2>/dev/null < "$R/sys/class/udc/$udc/state"
+		if [ "$st" != "$last" ]; then
+			log "UDC state: ${st:-unreadable}"
+			last=$st
+		fi
+		case $st in
+		configured|suspended)
+			if [ -z "$cfg" ]; then
+				cfg=1
+				led_stage green-hb
+				stage usb configured
+			fi
+			;;
+		esac
+		uptime_s
+		if [ -z "$cfg" ] && [ -z "$cfg_late" ] && [ "$UP" -ge "$cfg_deadline" ]; then
+			cfg_late=1
+			log "USB not configured ${USB_CFG_WAIT}s after the link came up (state ${st:-unreadable}); no reset: carrying on (telnet once a host configures the link; Wi-Fi + SSH otherwise)"
+			stage usb no-host "state=${st:-unreadable}"
+		fi
+		sleep 1
+	done
+}
+
+# The USB development shell: telnetd on the USB link's address only, never on 0.0.0.0 (a network brought up later,
+# Wi-Fi, must not expose it). Stage 1 decided whether it runs and how (/tmp/oqvr/usb-shell: `on /bin/sh`, `on
+# /bin/login` with oqvr_boot_console= on the command line, or `off WHY`: the user's switch is off, or the launch's
+# settings did not arrive). The bind fails while usb0 lacks 10.42.0.2; the unit restarts it.
+# It asks for no password, so -A: the kernel drops what does not come from the PC's address before it reaches the
+# listener, whether or not the network filter loaded. The address alone does not keep others out: any program on the
+# headset reaches it over lo, and a machine on the Wi-Fi network through wlan0. Neither can use the PC's address: the
+# answers to it go out over usb0. Not bound to the device usb0: that keeps out wlan0 but not the headset's own programs
+# (the kernel counts a connection to usb0's address as received on usb0).
+telnet() {
+	us=
+	read -r us sh _ 2>/dev/null < "$R/tmp/oqvr/usb-shell"
+	if [ "$us" != on ]; then
+		log "USB shell off: $(cut -d' ' -f2- "$R/tmp/oqvr/usb-shell" 2>/dev/null)"
+		: > "$R/tmp/oqvr/usb-shell-off"
+		hold_forever
+	fi
+	# No link on this boot (stage 1 found no USB controller): nothing to bind to, ever.
+	if [ ! -s "$R/tmp/oqvr/usb-udc" ]; then
+		log "USB shell off: no USB link on this boot"
+		: > "$R/tmp/oqvr/usb-shell-off"
+		hold_forever
+	fi
+	case $sh in /bin/sh|/bin/login) ;; *) log "USB shell: unknown console '$sh'"; exit 1 ;; esac
+	log "USB console: $sh, for 10.42.0.1 only"
+	exec telnetd -F -l "$sh" -b 10.42.0.2:23 -A 10.42.0.1
+}
+
+# The power key's soft sleep. oqvr_sleep_mode= on the command line (last one wins) is a comma list: `on` (or 1) starts
+# it; the others turn one of the hook's parts off (oqvr-sleep's header): noled (the blue sleep colour), noblank,
+# noidle, nocue, nofan, nodpms (the display's power-off while asleep); `deep`, `deeplong`, `keepradios` and `radiosoff`
+# are the monitor's (deep sleep, above): only a sleep by the key or the menu becomes that one.
+# When it sleeps by itself, off the head, is the user's setting /tmp/oqvr/user/auto_sleep (oqvr-sleepd's --auto-file).
+# Absent: not started (this service then holds, doing nothing). Its unit never runs on a host-driven boot (the host runs its own; two daemons on one key would
+# both act).
+sleepkey() {
+	sl_args=
+	set -f
+	for arg in $(cat "$R/proc/cmdline" 2>/dev/null); do
+		case $arg in oqvr_sleep_mode=*) sl_args=${arg#oqvr_sleep_mode=} ;; esac
+	done
+	sl_on=
+	sl_bad=
+	for w in $(echo "$sl_args" | tr ',' ' '); do
+		case $w in
+		on|1) sl_on=1 ;;
+		noled) export OQVR_SLEEP_LED=0 ;;
+		nodpms) export OQVR_SLEEP_DPMS=0 ;;
+		noblank) export OQVR_SLEEP_BLANK=0 ;;
+		noidle) export OQVR_SLEEP_CPUIDLE=0 ;;
+		nocue) export OQVR_SLEEP_CUE=0 ;;
+		nofan) export OQVR_SLEEP_FAN=0 ;;
+		deep|deeplong|keepradios|radiosoff) ;; # the monitor's (mon_suspend)
+		*) sl_bad="$sl_bad $w" ;;
+		esac
+	done
+	set +f
+	[ -n "$sl_bad" ] && log "unknown oqvr_sleep_mode= words ignored:$sl_bad"
+	if [ -z "$sl_on" ]; then
+		log "off (no oqvr_sleep_mode=on on the command line)"
+		hold_forever
+	fi
+	log "on: oqvr_sleep_mode=$sl_args"
+	exec oqvr-sleepkey run --auto-file "$R/tmp/oqvr/user/auto_sleep"
+}
+
+case $SVC in
+led) led_worker ;;
+klog) klog ;;
+monitor) monitor ;;
+deadman) deadman ;;
+usb-net) usb_net ;;
+telnet) telnet ;;
+sleepkey) sleepkey ;;
+*) echo "usage: oqvr-service led|klog|monitor|deadman|usb-net|telnet|sleepkey" >&2; exit 2 ;;
+esac

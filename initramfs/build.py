@@ -1,46 +1,34 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Pack the mainline init (init.sh), a static ARM64 BusyBox, a static kexec and optional Adreno
-firmware into a reproducible gzip newc initramfs.
+"""Pack stage 1 of the mainline init (init.sh) and a static ARM64 BusyBox into a reproducible gzip newc initramfs.
 
-    python3 -I initramfs/build.py [--busybox PATH] [--kexec PATH]
-        [--firmware-dir DIR] [--busybox-sha256 HEX] [--kexec-sha256 HEX]
-        [--firmware-sha256 FILE=HEX ...] [--output PATH]
+    python3 -I initramfs/build.py --busybox PATH [--busybox-sha256 HEX] --bringup-plan PLAN
+        --boot-modules DIR|TARBALL [--output PATH]
 
-All inputs are explicit. BusyBox and kexec default to what build-static-tools.sh writes to
-initramfs/out/static/ (BusyBox 1.36.1, kexec-tools 2.0.32); both must be static little-endian ARM64 ELF.
-The optional sha256 flags pin them; the sha256 of every input is printed either way. Same inputs give
-the same bytes: fixed inode numbers, uid/gid 0, mtime 0, gzip mtime 0.
+All inputs are explicit. BusyBox must be a static little-endian ARM64 ELF (BusyBox 1.36.1 with
+busybox.config.fragment); the optional sha256 flag pins it, and the sha256 of every input is printed either way.
+Same inputs give the same bytes: fixed inode numbers, uid/gid 0, mtime 0, gzip mtime 0.
 
 Applet links are made here, not at boot: one `bin/<applet> -> busybox` symlink for every name in
-busybox-applets.txt (the `busybox --list` of the BusyBox that build-static-tools.sh builds) except
-STRIPPED. The shell has no standalone applet lookup, so a stripped name is "not found" from the telnet
-shell. That is a speed bump (`/bin/busybox reboot` still works); tools/dev's denylist is the real guard.
-The init never runs reboot: the return to Android goes through /proc/oqvr_boot_warm_reset or a watchdog bite.
+busybox-applets.txt except STRIPPED. Stage 1 has no shell for anyone: the archive is the trust chain and the way
+back only, and everything it runs is listed here.
 
-Also in the archive: /bin/oqvr-client, /bin/oqvr-report, /bin/oqvr-status, /bin/oqvr-bringup, /bin/oqvr-sleep,
-/bin/oqvr-sleepkey and /bin/oqvr-ctrlcal (SCRIPTS: shell programs from this directory), with --sleepd PATH the power key's sleep daemon
-/bin/oqvr-sleepd (static ARM64, from build-oqvr-sleepd.sh; without it the archive has no daemon and oqvr-sleepkey says so), with
---menud PATH the in-headset menus' backend /bin/oqvr-menud (static ARM64, from build-oqvr-menud.sh; oqvr-bringup starts
-it only when the plan has `start menud`), /etc/klog-patterns (the kernel-log line classes the init counts and the host tools
-judge by: klog-patterns in this directory), /sbin/kexec (run only by `tools/dev kexec-self`), insmod/rmmod links (modprobe stays
-stripped, so nothing autoloads), and, with --firmware-dir, Adreno 650 firmware at the /lib/firmware paths
-the kernel requests: a650_sqe.fw and a650_gmu.bin (linux-firmware or your own device) and a650_zap.elf
-(signed for the device, so it has to come from your own headset). It is read from RAM at the first
-render-node open after the GPU modules load. Without --firmware-dir no firmware is added, and no other
-firmware ever is. An archive built with firmware must not be redistributed.
+In the archive: /init, /bin/busybox and its links, the stage-1 programs /bin/oqvr-init-service (the status LED, the
+kernel log follower and the monitor while stage 1 runs), /bin/oqvr-init-return (the warm return) and
+/bin/oqvr-init-bringup (SCRIPTS), the libraries they source in /lib/oqvr (LIBS: the parts stage 2's own programs in the
+root image share with them), /etc/klog-patterns (the kernel-log line classes the monitor counts and the host tools judge by), the bring-up's plan
+as /etc/oqvr/bringup.plan and the .ko files its display and ufs groups load (/lib/oqvr-boot/<path>, from a directory:
+DIR/<path> for each such `mod` line, or from the modules tarball: lib/modules/<release>/<path>; each file's sha256
+must equal its pin in the plan), the mount points stage 1 uses (/run, /newroot) and the device nodes console, kmsg
+and null. No firmware, no other program. The plan: bringup.plan in this directory pinned to the build by
+plan_repin.py.
 
-With --bringup-plan PLAN the archive carries the bring-up's plan as /etc/oqvr/bringup.plan (the init then runs
-oqvr-bringup when no host drives the boot), and with --boot-modules the .ko files the plan's display and ufs
-groups load first, as /lib/oqvr-boot/<path>: from a directory (DIR/<path> for each such `mod` line) or from the
-modules tarball (lib/modules/<release>/<path>); each file's sha256 must equal its pin in the plan. bringup.plan in
-this directory is the release's plan. --root-sha HEX adds `pin root HEX` after the plan's other pins: the bring-up
-then mounts only the root image with that sha256. Without a plan the init never starts the bring-up.
+Nothing in the archive names a root image: stage 1 checks the image against the launching app's manifest, so a new
+root image needs no new initramfs. A plan with a `pin root` line is refused (stage 1 no longer reads one).
 """
 import argparse
 import gzip
 import hashlib
-import re
 import stat
 import struct
 import sys
@@ -48,40 +36,27 @@ import tarfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-BUILD_HINT = " (build it with initramfs/build-static-tools.sh, or pass --busybox/--kexec)"
-STATIC_DIR = HERE / "out" / "static"
-DEFAULT_BUSYBOX = STATIC_DIR / "busybox"
-DEFAULT_KEXEC = STATIC_DIR / "kexec"
-# (path in the archive, source file name in --firmware-dir)
-FIRMWARE = (
-    ("lib/firmware/qcom/a650_sqe.fw", "a650_sqe.fw"),
-    ("lib/firmware/qcom/a650_gmu.bin", "a650_gmu.bin"),
-    ("lib/firmware/qcom/sm8250/oculus/hollywood/a650_zap.mbn", "a650_zap.elf"),
-)
 DEFAULT_OUTPUT = HERE / "out" / "initramfs.cpio.gz"
 MAX_SIZE = 0x200000  # payload staging layout of the boot vehicle: initrd at 0x93000000, <= 2 MiB
 APPLETS = HERE / "busybox-applets.txt"
-# Shell programs next to init.sh, installed as /bin/<name> (0755): the client supervisor, the status and the
-# report for a shell (docs/initramfs.md).
-SCRIPTS = ("oqvr-client", "oqvr-report", "oqvr-status", "oqvr-bringup", "oqvr-sleep", "oqvr-sleepkey", "oqvr-ctrlcal")
-BINARIES = ("oqvr-sleepd", "oqvr-menud")   # static programs from --sleepd and --menud (bin/<name>)
-KLOG_PATTERNS = HERE / "klog-patterns"   # /etc/klog-patterns: one set for the init and the host tools
+# Shell programs next to init.sh, installed as /bin/<name> (0755): stage 1's services, the return, the bring-up.
+SCRIPTS = ("oqvr-init-service", "oqvr-init-return", "oqvr-init-bringup")
+# The shell libraries they source, lib/<name> here, installed as /lib/oqvr/<name> (0644). Stage 2's programs source
+# the same files from the root image (/usr/lib/oqvr).
+LIBS = ("bringup.sh", "service.sh", "return.sh")
+KLOG_PATTERNS = HERE / "klog-patterns"   # /etc/klog-patterns: one set for the monitor and the host tools
 # The bring-up's boot set: the plan groups whose modules come from the initramfs (the rest from the root image).
 BOOT_GROUPS = ("display", "ufs")
-# The bring-up's optics stage: the optics file maker and the lens profile, from userspace/monado.
-OPTICS_DIR = HERE.parent / "userspace" / "monado"
-OPTICS_FILES = ("make_optics.py", "lens-profile.json")
 # Applets with no link in the initramfs: power state (PMIC PS_HOLD / shutdown), raw block and
 # flash writers, /dev/mem, the userspace watchdog daemon (it would keep pinging and defeat the
-# init's reset paths), RTC writers and suspend, I2C writers, and modprobe: with it gone, the
+# init's watchdog petting), RTC writers and suspend, I2C writers, and modprobe: with it gone, the
 # kernel's request_module() (CONFIG_MODPROBE_PATH /sbin/modprobe) finds nothing, so no module
-# ever autoloads. insmod and rmmod are linked (fixed `tools/dev mod-load`/`mod-unload` commands
-# with an allowlist file; the denylist still refuses them in free-form commands).
+# ever autoloads. insmod is linked for the bring-up's plan loads.
 STRIPPED = frozenset("""
     reboot poweroff halt
     dd devmem shred
     mkfs.ext2 mke2fs mkfs.vfat mkdosfs mkfs.minix mkswap fdisk fdformat blkdiscard hdparm
-    fsfreeze freeramdisk nandwrite ubiattach ubidetach ubimkvol ubirmvol ubirsvol
+    swapon fstrim fsfreeze freeramdisk nandwrite ubiattach ubidetach ubimkvol ubirmvol ubirsvol
     ubiupdatevol ubirename
     watchdog hwclock rtcwake i2cset i2ctransfer
     modprobe
@@ -123,52 +98,11 @@ def check_static_arm64(path, b):
     return b
 
 
-def firmware_pins(items):
-    """{source file name: sha256} from --firmware-sha256 FILE=HEX arguments."""
-    names = {src for _, src in FIRMWARE}
-    pins = {}
-    for item in items or []:
-        name, _, sha = item.partition("=")
-        if name not in names or len(sha) != 64 or name in pins:
-            raise SystemExit(f"--firmware-sha256 {item!r}: want FILE=HEX once per file, FILE one of {sorted(names)}")
-        pins[name] = sha
-    return pins
-
-
-def firmware_entries(fwdir, pins=None):
-    """Directory entries (parents first) and 0644 file entries for the FIRMWARE files found in fwdir."""
-    present = [(dest, src) for dest, src in FIRMWARE if (fwdir / src).is_file()]
-    missing = [src for src in (pins or {}) if not (fwdir / src).is_file()]
-    if missing:
-        raise SystemExit(f"{fwdir}: pinned firmware {missing} not found")
-    if not present:
-        raise SystemExit(f"{fwdir}: none of {', '.join(src for _, src in FIRMWARE)} found")
-    for dest, src in FIRMWARE:
-        if (dest, src) not in present:
-            print(f"warning: {fwdir / src} not found; the GPU will not probe without it", file=sys.stderr)
-    dirs, files = [], []
-    for dest, src in present:
-        parts = dest.split("/")
-        for i in range(1, len(parts)):
-            d = "/".join(parts[:i])
-            if d not in dirs:
-                dirs.append(d)
-        files.append((dest, stat.S_IFREG | 0o644, read_input(fwdir / src, (pins or {}).get(src), what=f"firmware {src}"), 0, 0))
-    return [(d, stat.S_IFDIR | 0o755, b"", 0, 0) for d in dirs] + files
-
-
-def plan_with_root(plan, root_sha):
-    """The plan with `pin root ROOT_SHA` after its last pin line."""
-    if not re.fullmatch(r"[0-9a-f]{64}", root_sha):
-        raise SystemExit("--root-sha: 64 lowercase hex digits")
-    lines = plan.decode().splitlines(keepends=True)
-    if any(l.startswith("pin root ") for l in lines):
-        raise SystemExit("--root-sha: the plan already pins a root image")
-    at = max((i for i, l in enumerate(lines) if l.startswith(("pin ", "release "))), default=None)
-    if at is None:
-        raise SystemExit("--root-sha: the plan has no release line")
-    lines.insert(at + 1, f"pin root {root_sha}\n")
-    return "".join(lines).encode()
+def check_plan(plan, plan_path):
+    """Refuse a plan that pins a root image: the launching app's manifest is the one root check."""
+    if any(l.split()[:2] == ["pin", "root"] for l in plan.decode().splitlines()):
+        raise SystemExit(f"{plan_path}: a `pin root` line; stage 1 checks the root image against the launching "
+                         "app's manifest only")
 
 
 def boot_module_reader(src, plan):
@@ -222,10 +156,7 @@ def bringup_entries(plan, plan_path, boot_src):
         files.append((f"lib/oqvr-boot/{path}", stat.S_IFREG | 0o644, data, 0, 0))
     if not files:
         raise SystemExit(f"{plan_path}: no {'/'.join(BOOT_GROUPS)} module lines for --boot-modules")
-    # The optics stage's tool: make_optics.py and its lens profile (lib/oqvr-optics), run in the image's chroot.
-    optics = [("lib/oqvr-optics", stat.S_IFDIR | 0o755, b"", 0, 0)] + [
-        (f"lib/oqvr-optics/{n}", stat.S_IFREG | 0o644, (OPTICS_DIR / n).read_bytes(), 0, 0) for n in OPTICS_FILES]
-    return out + [(d, stat.S_IFDIR | 0o755, b"", 0, 0) for d in dirs if d != "lib"] + files + optics
+    return out + [(d, stat.S_IFDIR | 0o755, b"", 0, 0) for d in dirs if d != "lib"] + files
 
 
 def applet_links():
@@ -242,28 +173,12 @@ def applet_links():
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--busybox", type=Path, default=DEFAULT_BUSYBOX,
-                    help="static aarch64 BusyBox (default: %(default)s, from build-static-tools.sh)")
-    ap.add_argument("--kexec", type=Path, default=DEFAULT_KEXEC,
-                    help="static aarch64 kexec (default: %(default)s, from build-static-tools.sh)")
-    ap.add_argument("--firmware-dir", type=Path, default=None,
-                    help="optional directory with a650_sqe.fw, a650_gmu.bin, a650_zap.elf (default: none, no firmware)")
+    ap.add_argument("--busybox", type=Path, required=True, help="static aarch64 BusyBox")
     ap.add_argument("--busybox-sha256", help="refuse unless the BusyBox has this sha256")
-    ap.add_argument("--kexec-sha256", help="refuse unless the kexec has this sha256")
-    ap.add_argument("--firmware-sha256", action="append", metavar="FILE=HEX",
-                    help="refuse unless firmware FILE (a source name in --firmware-dir) has this sha256; repeatable")
-    ap.add_argument("--bringup-plan", type=Path, default=None,
-                    help="the bring-up plan (the release's: bringup.plan here) as /etc/oqvr/bringup.plan "
-                         "(default: none, no bring-up)")
-    ap.add_argument("--root-sha", help="with --bringup-plan: add `pin root HEX`, the root image's sha256")
-    ap.add_argument("--boot-modules", type=Path, default=None,
+    ap.add_argument("--bringup-plan", type=Path, required=True,
+                    help="the bring-up plan (bringup.plan here, after plan_repin.py) as /etc/oqvr/bringup.plan")
+    ap.add_argument("--boot-modules", type=Path, required=True,
                     help="the plan's display and ufs .ko files: a directory (kernel/... paths) or the modules tarball")
-    ap.add_argument("--sleepd", type=Path, default=None,
-                    help="static aarch64 oqvr-sleepd (build-oqvr-sleepd.sh) as /bin/oqvr-sleepd (default: none)")
-    ap.add_argument("--sleepd-sha256", help="refuse unless the oqvr-sleepd has this sha256")
-    ap.add_argument("--menud", type=Path, default=None,
-                    help="static aarch64 oqvr-menud (build-oqvr-menud.sh) as /bin/oqvr-menud (default: none)")
-    ap.add_argument("--menud-sha256", help="refuse unless the oqvr-menud has this sha256")
     ap.add_argument("--init", type=Path, default=HERE / "init.sh")
     ap.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     a = ap.parse_args()
@@ -271,14 +186,12 @@ def main():
     init = a.init.read_bytes()
     if not init.startswith(b"#!/bin/busybox sh\n"):
         raise SystemExit(f"{a.init}: must start with #!/bin/busybox sh")
-    busybox = check_static_arm64(a.busybox, read_input(a.busybox, a.busybox_sha256, "busybox", BUILD_HINT))
-    kexec = check_static_arm64(a.kexec, read_input(a.kexec, a.kexec_sha256, "kexec", BUILD_HINT))
-    dirs = ["bin", "sbin", "dev", "dev/pts", "proc", "sys", "config", "etc", "root", "tmp"]
+    busybox = check_static_arm64(a.busybox, read_input(a.busybox, a.busybox_sha256, "busybox"))
+    dirs = ["bin", "dev", "dev/pts", "proc", "sys", "config", "etc", "lib", "lib/oqvr", "run", "tmp", "newroot"]
     entries = [(d, stat.S_IFDIR | 0o755, b"", 0, 0) for d in dirs]
     entries += [("bin/busybox", stat.S_IFREG | 0o755, busybox, 0, 0)]
     entries += [(f"bin/{n}", stat.S_IFLNK | 0o777, b"busybox", 0, 0) for n in applet_links()]
-    entries += [("sbin/kexec", stat.S_IFREG | 0o755, kexec, 0, 0)]
-    clash = sorted((set(SCRIPTS) | set(BINARIES)) & set(applet_links()))
+    clash = sorted(set(SCRIPTS) & set(applet_links()))
     if clash:
         raise SystemExit(f"scripts named like applets: {clash}")
     for n in SCRIPTS:
@@ -286,38 +199,19 @@ def main():
         if not body.startswith(b"#!/bin/sh\n"):
             raise SystemExit(f"{HERE / n}: must start with #!/bin/sh")
         entries += [(f"bin/{n}", stat.S_IFREG | 0o755, body, 0, 0)]
-    if a.sleepd is not None:
-        sleepd = check_static_arm64(a.sleepd, read_input(a.sleepd, a.sleepd_sha256, "oqvr-sleepd"))
-        entries += [("bin/oqvr-sleepd", stat.S_IFREG | 0o755, sleepd, 0, 0)]
-    elif a.sleepd_sha256:
-        raise SystemExit("--sleepd-sha256 needs --sleepd")
-    if a.menud is not None:
-        menud = check_static_arm64(a.menud, read_input(a.menud, a.menud_sha256, "oqvr-menud"))
-        entries += [("bin/oqvr-menud", stat.S_IFREG | 0o755, menud, 0, 0)]
-    elif a.menud_sha256:
-        raise SystemExit("--menud-sha256 needs --menud")
-    if a.firmware_dir is not None:
-        entries += firmware_entries(a.firmware_dir, firmware_pins(a.firmware_sha256))
-    elif a.firmware_sha256:
-        raise SystemExit("--firmware-sha256 needs --firmware-dir")
-    if a.bringup_plan is not None:
-        if a.boot_modules is not None and a.firmware_dir is None:
-            entries += [("lib", stat.S_IFDIR | 0o755, b"", 0, 0)]
-        plan = a.bringup_plan.read_bytes()
-        if a.root_sha:
-            plan = plan_with_root(plan, a.root_sha)
-        entries += bringup_entries(plan, a.bringup_plan, a.boot_modules)
-    elif a.boot_modules is not None or a.root_sha:
-        raise SystemExit("--boot-modules and --root-sha need --bringup-plan")
+    for n in LIBS:
+        body = (HERE / "lib" / n).read_bytes()
+        if body.startswith(b"#!") or not body.startswith(b"# SPDX-License-Identifier: "):
+            raise SystemExit(f"{HERE / 'lib' / n}: a sourced library: no #! line, the licence line first")
+        entries += [(f"lib/oqvr/{n}", stat.S_IFREG | 0o644, body, 0, 0)]
+    plan = a.bringup_plan.read_bytes()
+    check_plan(plan, a.bringup_plan)
+    entries += bringup_entries(plan, a.bringup_plan, a.boot_modules)
     entries += [
         ("init", stat.S_IFREG | 0o755, init, 0, 0),
         ("dev/console", stat.S_IFCHR | 0o600, b"", 5, 1),
         ("dev/kmsg", stat.S_IFCHR | 0o600, b"", 1, 11),
         ("dev/null", stat.S_IFCHR | 0o666, b"", 1, 3),
-        # Root is locked: no password login until oqvr-bringup installs the hash the user set.
-        ("etc/passwd", stat.S_IFREG | 0o644, b"root:x:0:0:root:/root:/bin/sh\n", 0, 0),
-        ("etc/shadow", stat.S_IFREG | 0o600, b"root:*::0:::::\n", 0, 0),
-        ("etc/group", stat.S_IFREG | 0o644, b"root:x:0:\n", 0, 0),
         ("etc/klog-patterns", stat.S_IFREG | 0o644, KLOG_PATTERNS.read_bytes(), 0, 0),
         ("TRAILER!!!", 0, b"", 0, 0),
     ]

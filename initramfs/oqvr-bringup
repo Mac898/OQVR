@@ -1,357 +1,218 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# oqvr-bringup: bring the headset up without a host, from a generated plan.
+# oqvr-bringup VERB: stage 2 of the bring-up (the root image under systemd), one unit per verb, on a boot that runs on
+# its own. Stage 1 brought up the display, UFS and the root image itself (oqvr-init-bringup, in the initramfs); the
+# parts both run (the stage lines, the plan's module loads, the group runner) are in /usr/lib/oqvr/bringup.sh.
+#   oqvr-bringup group NAME   one module group (cameras, wifi, decoder, audio, gpu) with its gates
+#                             or apps (overlayfs), which no unit loads: oqvr-apps asks for it before the first added
+#                             package of a boot
+#   oqvr-bringup filter       (every boot, before the USB shell and Wi-Fi) the network input filter
+#   oqvr-bringup VERB         volume, tcal, optics, menud, net (with ssh), ctrlcal, client, bt
+#   oqvr-bringup bt-off       Bluetooth off again (oqvr-bt's unit ended: the menu's switch, a failed or late start)
+#   oqvr-bringup done         (after the module groups and the client) the summary line: failed groups by name,
+#                             skipped groups apart (a skip is never a failure), then `; no lobby: WHY` when the lobby
+#                             was asked for and not started
+#   oqvr-bringup status       one line per stage of this boot (stage 1's too)
 #
-#   oqvr-bringup auto       the whole bring-up (the init starts it when no host drives the boot): the modules, the
-#                         root image from the userdata handoff, Wi-Fi and SSH if the user gave a credential, and
-#                         the client if asked for
-#   oqvr-bringup modules    the module groups only (display, ufs, cameras, decoder, audio, gpu) from the boot set
-#                         and /lib/modules/<release>: a host-driven boot runs this to test the same loads
-#   oqvr-bringup status     one line per stage of this boot
+# Its own paths: stage 1's copies in /tmp/oqvr (= /run/oqvr, carried over switch_root): the plan (bringup.plan), the
+# user's settings (user/), the stage results (boot-bringup/); the image's own module tree /lib/modules/<release> and
+# programs (/usr/bin, /opt/oqvr).
 #
-# The plan (/etc/oqvr/bringup.plan, generated, never edited by hand) lists every module in load order with its
-# file, sha256 pin, parameters and preconditions, exactly as the host tools load them one by one; for each module
-# this program does what the host's module-load command does: the release check, the file's sha256 against its
-# pin, the `loaded:` preconditions, nothing if it is already loaded, then one insmod with the listed parameters.
-# A `bound:` precondition is waited for (BOUND_WAIT s) instead of failing at once. A failed load is never retried:
-# it fails its group, the group's later modules and the groups that need it are skipped, the rest go on.
+# The plan (generated, never edited by hand) lists every module in load order with its file, sha256 pin, parameters
+# and preconditions, exactly as the host tools load them one by one; for each module this program does what the
+# host's module-load command does: the release check, the file's sha256 against its pin, the `loaded:`
+# preconditions, nothing if it is already loaded, then one insmod with the listed parameters. A `bound:`
+# precondition is waited for (BOUND_WAIT s) instead of failing at once. A failed load is never retried: it fails its
+# group, the group's later modules and the groups that need it are skipped, the rest go on.
 #
-# Stages, in order (each ends in one line `stage NAME ok|FAIL|SKIP DETAIL t=<uptime>s` in the kernel log, so on
-# the console and in the pstore console, in /tmp/oqvr/log/stages and in pmsg; the init writes its own the same way):
-#   display  the display modules from the initramfs's boot set. Check: after the LCDB regulator loads, its probe
-#            snapshot shows the module off and ready, else the panel is not loaded (the panel's supplies are only
-#            switched from a known state).
-#   ufs      the UFS modules from the boot set. Check: every disk and partition reads ro=1, else the headset
-#            returns to Android (the storage must never be writable; the request's line "storage check: WHY" is
-#            the reason the app shows after the return). The one exception is the read-write
-#            volume: when the handoff consumer reports it live, the partition under its qkx-volt device may
-#            read ro=0 (the UFS driver's write allowlist still limits it to the volume's blocks); the whole disk
-#            and every other partition must still read ro=1. A handoff still waiting is given UFS_WAIT s first.
-#   root     (auto) the release image: the userdata handoff's read-only decrypted APK (qkx-apk0), the image entry
-#            named in the handoff manifest attached read-only, its sha256 against the manifest (and the plan's pin
-#            if it has one), then a read-only mount at /stage2. Check: the sha256 (the modules and firmware the
-#            kernel reads from the image are exactly the release's). The module tree /lib/modules/<release> is
-#            the image's. Then the user's defaults: a file of USER_DEFAULTS missing from /etc/oqvr/user is copied
-#            there from the image's opt/oqvr/user-default/ (the client choice and the optics file; a Wi-Fi credential
-#            or an SSH key never has a default).
-#   files    (auto) the headset's own firmware and calibration that the launcher app collected on Android and the
-#            loader carried as the handoff's extra file (USER_FILES, a newc cpio; the handoff's qkx-apk<N>): its
-#            sha256 against the manifest, every name and type checked before anything is unpacked (firmware/NAME and
-#            persist/PATH, regular files and directories only), unpacked into RAM. Each firmware file is used only if
-#            the APK's list of the firmware the image was tested with (FW_LIST, its sha256 from the manifest) has
-#            NAME with that sha256: it goes to /lib/firmware/NAME in the RAM root, where the kernel's firmware search
-#            looks after firmware_class.path (the image's own copy, if it has one, comes first). A Bluetooth patch or
-#            NVM file (qca/htbtfw<rom>.tlv, qca/htnv<rom>.bin) is used if the list has its sha256 on a `bt` line, the
-#            digests the plan gives btqca (which downloads only those); one kernel log line per such file names its
-#            sha256 and whether it is known. Anything else is left out and named. The per-unit calibration goes to
-#            /tmp/oqvr/persist (RAM; the stage-2 programs see it through the /tmp bind). No extra file: SKIP.
-#            Nothing is written to storage; a failure here stops nothing else (a group whose firmware is missing
-#            fails on its own).
-#   rootpw   (auto) the root password: /etc/oqvr/user/root_hash, a SHA-512 crypt hash the user's app made, becomes
-#            root's entry in this RAM root's /etc/shadow, which the SSH server and the USB console's login read.
-#            No file: SKIP; anything but such a hash: FAIL. Either way root stays locked (the archive's `*`).
-#            Then the streaming client's pairing key: /etc/oqvr/user/wivrn_key (the WiVRn client's X448 private key in
-#            PEM, made once by the user's app so a PC server that paired this headset knows it on every boot) is copied
-#            to /tmp/oqvr/wv-cache/config/wivrn/private_key.pem (RAM, mode 600, directories 700), where the client
-#            reads its key. Only a file of that shape is taken; no file or another shape: the client makes a new key in
-#            RAM as before (a PIN pairing then lasts for this boot only). One kernel log line, never the key.
-#   optics   (auto) with no optics.json among the user's settings: the lobby's optics file made from this headset's
+# Stages (each ends in one line `stage NAME ok|FAIL|SKIP DETAIL t=<uptime>s` in the kernel log, so on the console and
+# in the pstore console, in /tmp/oqvr/log/stages and in pmsg):
+#   volume   (first, before /var/lib's RAM copy) the app's read-write volume on /home and /var/lib, only when the
+#            user's settings ask for it (/tmp/oqvr/user/volume_mount says `on`: the app's launch with the volume) and
+#            the handoff made it read-write; then the image's oqvr-rwvol system (a new volume gets ext4, else e2fsck -p;
+#            its layout; its home/ and var-lib/ bound). ok: the line names both and the free space. Not asked: SKIP
+#            (a volume handed over without the setting stays unmounted: a boot with no writer). Asked but no
+#            read-write volume, or any refusal of oqvr-rwvol: FAIL with the reason, and the boot goes on with the
+#            image's /home and /var/lib's RAM copy. Once per boot: never retried, never repaired or formatted here.
+#            A launch that must not go on without the volume says `on return`: a FAIL then also asks for the return
+#            to Android, with the reason (`volume: ...`) for the app, which refuses the next launch until the user
+#            asks to try the volume again (so a volume that never mounts cannot make launches return over and over).
+#            `volume-end` (the unit's ExecStopPost) does the same for a run its unit's time limit cut short.
+#   filter   (every boot, host-driven ones too, before the USB shell's telnetd and the wifi group) the network input
+#            filter: the image's SSH bundle copied to /tmp/oqvr/ssh, then `oqvr-ssh filter`. Besides Wi-Fi's rules it
+#            holds those of the USB shell: only root's programs and the PC on the cable reach it. A failure: FAIL with
+#            the reason, and the boot goes on (the shell too); the wifi group's own gate still loads it or stays off.
+#   optics  with no optics.json among the user's settings: the lobby's optics file made from this headset's
 #            own calibration, the files stage's screen_offset.json and the IPD sensor's readings at the three detents
-#            (IPD_*_ADC), by make_optics.py and the lens profile in /lib/oqvr-optics, run in the image's chroot on a RAM
-#            copy, then placed among the user's settings (RAM). A user's own optics file: SKIP; no calibration: SKIP.
-#   tcal     (auto, in the background from here on) the headset's own tracking calibration for head SLAM and the
+#            (IPD_*_ADC), by make_optics.py and the lens profile in /usr/share/oqvr-optics, run on a RAM copy, then
+#            placed among the user's settings (RAM). A user's own optics file: SKIP; no calibration: SKIP. A failed
+#            run: FAIL with the tool's own error line, else its output's last line (a traceback's exception), else its
+#            exit status.
+#   tcal     the headset's own tracking calibration for head SLAM and the
 #            controllers' LED tracker: the two factory files the files stage put in /tmp/oqvr/persist/calibration
-#            (camera_calibration.json, imu_calibration.json) copied into RAM, checked by the image's oqvr-tcal (in
-#            the image's chroot: the rules the Monado driver loads them by, this headset model's layout, the driver's
-#            KB4 conversion; the copy is what is checked), then moved to /tmp/oqvr/tcal with a SHA256SUMS, where the
+#            (camera_calibration.json, imu_calibration.json) copied into RAM, checked by the image's oqvr-tcal (the
+#            rules the Monado driver loads them by, this headset model's layout, the driver's
+#            KB4 conversion; the copy is what is checked), then moved to /tmp/oqvr/tcal, where the
 #            client's start script points the driver (OQVR_HMD_CALIB_DIR; the driver converts them itself at start).
 #            No files from the app: SKIP; refused: FAIL with the reason, nothing placed. Either way the lobby's
 #            tracking stays 3DoF, as before. Never a stop for anything else.
-#   menud    (auto, off unless the plan has the line `start menud`) the in-headset menus' backend, oqvr-menud from the
-#            initramfs, in the background (its socket /tmp/oqvr/menu/sock, which the image's programs see through the
-#            /tmp bind), restarted MENUD_WAIT s after it ends. Always without --wifi and --bt: its Wi-Fi changes
-#            (scan, connect) and Bluetooth actions stay off; forget removes a network from wpa_supplicant's memory
-#            only; its other verbs only use the existing paths (oqvr-vol, oqvr-client, the power key's sleep
-#            request, the return request). No plan line: SKIP; no binary: SKIP.
-#   cameras, wifi, decoder, audio, gpu   the rest of the plan, in that order. The wifi group loads only when
-#            /etc/oqvr/user holds a Wi-Fi credential (else `stage wifi SKIP no credential`: no radio powered for
-#            nothing). Wi-Fi check: the wlan0 filter is live as built (`oqvr-ssh filter`) before any Wi-Fi module
+#   menud    the in-headset menus' backend, oqvr-menud (its socket /tmp/oqvr/menu/sock), run by its unit
+#            and restarted by it. Always without --wifi: its Wi-Fi changes (scan, connect) stay off. With --bt (its
+#            Bluetooth switch and actions) only when the plan has a bluetooth group and the user's setting is not
+#            `setup`; it still refuses the actions while there is no controller. Forget removes a network from wpa_supplicant's memory only; its
+#            other verbs only use the existing paths (oqvr-vol, oqvr-client, the power key's sleep request, the return request).
+#   cameras, wifi, decoder, audio, gpu   the rest of the plan, one unit per group, side by side (only audio after
+#            decoder: oqvr-units). A module two groups share is loaded by one of them; the other finds it loaded
+#            (also when both start its load at once: the kernel loads a module once). The wifi group loads only when
+#            /tmp/oqvr/user holds a Wi-Fi credential (else `stage wifi SKIP no credential`: no radio powered for
+#            nothing). Wi-Fi check: the wlan0 filter is loaded (`oqvr-ssh filter`) before any Wi-Fi module
 #            loads (the root telnet shell must never be reachable over Wi-Fi; telnet also binds the USB address
 #            only). GPU check: after its loads, 3d00000.gpu has a driver and renderD128 exists (within
 #            BOUND_WAIT s), else the group fails: every module can load while the GPU itself stays unbound. GPU and
 #            decoder check: their firmware files (GPU_FW, DECODER_FW) are where the kernel's firmware search finds
 #            them, else the group fails naming the missing files: the drivers load it only at the first open.
-#   net, ssh (auto, in the background while the decoder, audio and gpu groups load) the association with the
-#            credential in /etc/oqvr/user (the user's own configuration in RAM, which the app sends at each launch;
-#            with no network set these stages SKIP), moved to RAM in the chroot and deleted once wpa_supplicant has read
-#            it, a DHCP lease, then dropbear on the wlan0 address (`oqvr-ssh up`). SSH answers the leased subnet, plus
-#            the user's extra source subnets in /etc/oqvr/user/ssh_from if any (0..4 subnets A.B.C.D/N, separated by
+#   country  (first in the net unit, once wlan0 exists) /tmp/oqvr/user/wifi_country (two capital letters; none: SKIP, the
+#            chip's own default) handed to the Wi-Fi chip with `iw reg set`, before wpa_supplicant's first scan. The
+#            chip's firmware answers with its own rules for that country, and the driver intersects them with the chip's
+#            default when that names a country: never more than the chip's own data allows. ok once `iw reg get` names
+#            the country for the chip, within COUNTRY_WAIT s; else FAIL naming what the chip keeps. Its line names the
+#            chip's country before (00: the world domain). The association goes
+#            on either way, on the rules the chip has.
+#   net, ssh (after the wifi group, the decoder and audio groups) the association with the
+#            credential in /tmp/oqvr/user (the user's own configuration in RAM, which the app sends at each launch;
+#            with no network set these stages SKIP), moved to /run/oqvr-wifi (RAM, mode 600) and kept there while the unit
+#            runs; a DHCP lease, renewed; wlan0's power saving as /tmp/oqvr/user/wifi_power_save asks
+#            (`oqvr-wifi-ps apply`); then dropbear on the wlan0 address (`oqvr-ssh up`). SSH answers the leased subnet, plus
+#            the user's extra source subnets in /tmp/oqvr/user/ssh_from if any (0..4 subnets A.B.C.D/N, separated by
 #            blanks or new lines: a PC on another routed subnet of the same network), passed to `oqvr-ssh up` as
 #            SRC, which checks each one fully. A setting that is not that shape, or that oqvr-ssh refuses, is left
 #            out as a whole: SSH then answers the leased subnet only, and the ssh stage's line says why.
-#   ctrlcal  (auto, in the background after the cameras group) the controllers' calibration into RAM
+#   ctrlcal  (after the cameras group and the client's start) the controllers' calibration into RAM
 #            (oqvr-ctrlcal read: the image's oqvr-ctrllink, read-only calibration reads, bounded, at most once unless no
-#            controller was awake), for the controllers' 6DoF tracker. No controller reporting: SKIP (a client asking
-#            for controller 6DoF reads again). It never stops anything else.
-#   client   (auto, in the background beside net) only if /etc/oqvr/user/client says `lobby`: the image's lobby
-#            program (opt/oqvr/lobby, the WiVRn lobby) through oqvr-client once the display, the GPU and the root image
-#            are up and the ctrlcal stage has ended (at most CTRLCAL_WAIT s: the two never share the MCU device) and
-#            the tcal stage has ended (at most TCAL_WAIT s: the lobby picks 6DoF or 3DoF from its result); it does
-#            not wait for the network (the lobby runs without one). Nothing else starts by itself.
-#   bluetooth, bt   (auto, in the background after the gpu group) only if the plan has a bluetooth group and
-#            /etc/oqvr/user/bluetooth says `on`; else SKIP (no radio powered for nothing). A plan whose hci_uart line
-#            carries query_only (the host's version query) is never loaded here. Before any load (reads only): the
-#            plan's btqca line has exactly one parameter, fw_sha256=, a list of sha256 digests (the reviewed
+#            controller was awake), for the controllers' 6DoF tracker. No controller reporting, or a client running
+#            (its runtime's driver reads a controller's calibration itself over its own link when that controller
+#            reports, and the runtime waits for a read in progress before it opens the MCU device, so the two never
+#            share it): SKIP. It never stops or holds up anything else.
+#   client   only if /tmp/oqvr/user/client says `lobby`: the image's lobby program (opt/oqvr/lobby, the
+#            WiVRn lobby) through oqvr-client once the display, the GPU and the root image are up; its unit starts
+#            after the audio group's unit (the lobby's sound is on by default) and the tcal unit (the lobby picks
+#            6DoF or 3DoF from its result), not after the controllers'
+#            calibration and not after the network (the lobby runs without either). No optics file (the
+#            optics stage failed or skipped, and none from the user): FAIL `no lobby: ...` with the optics stage's
+#            reason, nothing started (the lobby would refuse).
+#   bluetooth, bt   (after every module group) only if the plan has a bluetooth group and
+#            /tmp/oqvr/user/bluetooth says `on`; or `last` and the image's oqvr-bt remembers it as on when Linux last
+#            ran (never turned on, or no volume to remember it on: off); or `setup` (the controller set up and asked
+#            whether it waits for its address, then Bluetooth off again: a check that starts no daemon and leaves
+#            nothing powered); else SKIP (no radio powered for nothing). oqvr-bt also answers off after starts that
+#            never ended (its header), so that a hang here cannot come back at every launch. A plan whose hci_uart line carries query_only (the host's version query) is never loaded here. Before any load (reads only): the
+#            plan's btqca line has exactly one parameter, fw_sha256=, a list of sha256 digests (the tested
 #            firmware); the UART rate the plan names (`pin bt-speed`) is the device tree's (`max-speed` of the
 #            Bluetooth node; none: the driver's 3000000); the firmware search path (as for the GPU) holds a patch
-#            qca/htbtfw*.tlv and a configuration qca/htnv*.bin whose sha256 are in that list (the line names every
-#            unknown file with its digest; none known: SKIP, nothing loaded); no hci device exists yet. Then the
-#            group, in plan order; the last module, hci_uart, powers the Bluetooth core up, and its driver downloads
-#            the patch and configuration into the core's RAM (only a listed digest is sent: the kernel checks it
-#            again). Check (bt): within BT_WAIT s the kernel logs the setup as completed, with no line of a refused
-#            or unlisted file, a failed download, a dropped (filtered) HCI command, a power-on retry, a command
-#            timeout or the UART's wrong-firmware line. Then the image's oqvr-bt up: the unit address from
-#            /etc/oqvr/user/bt_addr if there is one (btmgmt public-addr, volatile), the system D-Bus, bluetoothd,
-#            PipeWire and WirePlumber (Bluetooth audio only), and the kernel log checked again. Any failure turns
-#            Bluetooth off (oqvr-bt down, then the profile modules, hci_uart, btqca and bluetooth unloaded: the core
-#            powered down) with
-#            a FAIL line; nothing else stops.
-# Only the two checks marked above can stop anything beyond their own group, and the UFS one is the return to
-# Android. Nothing here holds the init: the shell on USB, the monitor, the watchdog petter and the way back to
-# Android (the return request, the power key's long press) run on their own whatever stage this is in.
+#            qca/htbtfw*.tlv and a configuration qca/htnv*.bin (else SKIP naming what is missing, nothing loaded);
+#            no hci device exists yet. The headset's own files are used whatever their version (the line names a kind
+#            none of whose files is the tested one): btqca gets their digests as its list, in a RAM copy of the plan.
+#            Then the group, in plan order; the last module, hci_uart, powers the Bluetooth core up, and its driver
+#            downloads the patch and configuration into the core's RAM (only a listed digest is sent: the kernel
+#            checks that each file is still the one hashed here). Check (bt): within BT_WAIT s the kernel logs the
+#            setup as completed, or within BT_RETRY_WAIT s if
+#            the driver had to try again (a failed download, a power-on retry, a command timeout, a controller that
+#            failed: the stage line says how many such lines). A line that no retry mends ends the start at once: an
+#            unlisted or unreadable file, a dropped (filtered) HCI command or packet, a failure of the power
+#            sequencer, the UART's wrong-firmware line, a controller that the driver has given up. Then the
+#            image's oqvr-bt up: Linux's own address (random, kept with the pairings; btmgmt public-addr, volatile),
+#            bluetoothd and the sound server, and the kernel log checked again. Any failure turns Bluetooth off
+#            (oqvr-bt down, then the profile modules, hci_uart and btqca unloaded: the core powered down) with a FAIL
+#            line, which names a module that would not unload; nothing else stops or waits (no unit is ordered after
+#            this one), and what is remembered stays, so the next launch tries again. Later in the
+#            session `oqvr-bt watch` ends the unit when Bluetooth fails; bt-off then writes its reason as the FAIL line.
+#   radios   (oqvr-radios.service, which the monitor starts before the deep sleep of a long sleep on battery) Bluetooth and
+#            Wi-Fi off, whichever runs: their units stopped (SSH over Wi-Fi ends with them), ath11k_pci and then
+#            pci-pwrctrl-pwrseq unloaded (which takes the chip's power), the chip's PCI device removed (never the root
+#            port); then it waits for the wake. radios-on (the unit's end, however it ended) turns on again what was on:
+#            the bus scanned, the wifi group, the units. Not while a return to Android is under way. /tmp/oqvr/radios
+#            says busy, off or on; the monitor asks for no suspend while it says busy.
+# Only the wlan0 filter gate and the GPU check stop anything beyond their own group (Wi-Fi stays off; no client).
+# Nothing here holds anything else: each verb is its own unit, and the way back to Android (the return request, the
+# power key's long press, the monitor) runs on its own.
 # Every line that changes the device's state is marked `# writes:` for the review.
 #
 # Never logged: the Wi-Fi credential or its contents, keys. Test mode: with OQVR_TEST_ROOT (a directory holding
 # the file OQVR_TEST_ROOT) every path is under it.
 set -u
-BOUND_WAIT=10
-UFS_WAIT=30
-HANDOFF_WAIT=660
 ASSOC_WAIT=30
 WLAN_WAIT=30
-CTRLCAL_WAIT=60
-MENUD_WAIT=5
-ENTRY=assets/qkx/rootfs.sqfs
-# The user's files: the loader's extra file, its size limit (the loader's), the APK's firmware list, the archive's
-# member limit.
-USER_FILES=qkx-user.cpio
-USER_FILES_MAX=67108864
-USER_FILES_MEMBERS=512
-FW_LIST=assets/oqvr/firmware.txt
-# The user's files that may come from the image's defaults when /etc/oqvr/user lacks them (never a credential or a key).
-USER_DEFAULTS="client optics.json"
-# The pairing key's size limit (an X448 key in PEM is 156 bytes) and where the WiVRn client reads it
-# (XDG_CONFIG_HOME/wivrn of the client's start script).
-WV_KEY_BYTES=1024
-WV_KEY_DIR=tmp/oqvr/wv-cache/config/wivrn
+WIFI_RETRY=30
+# Test mode only: net ends after this many passes (empty: never).
+NET_PASSES=
+COUNTRY_WAIT=5
 # The tracking calibration: the factory files the files stage delivers, where the client's start script reads them
-# (its TCAL, the driver's OQVR_HMD_CALIB_DIR), the size limit of each (the driver's), the image's checker, and how
-# long the client waits for the check.
+# (its TCAL, the driver's OQVR_HMD_CALIB_DIR), the size limit of each (the driver's), and the image's checker.
 TCAL_SRC=tmp/oqvr/persist/calibration
 TCAL_DIR=tmp/oqvr/tcal
 TCAL_FILES="camera_calibration.json imu_calibration.json"
 TCAL_BYTES=1048576
 TCAL_CHECK=/opt/oqvr/bin/oqvr-tcal
-TCAL_WAIT=60
-# The optics stage: the tool (make_optics.py, lens-profile.json) in the initramfs, the headset's screen_offset.json and
-# IPD sensor readings from the files stage, the work directory in RAM (seen as /tmp/oqvr/... in the image's chroot).
-OPTICS_TOOL=lib/oqvr-optics
+# The optics stage: the tool (make_optics.py, lens-profile.json) in the image, the headset's screen_offset.json and
+# IPD sensor readings from the files stage, the work directory in RAM.
+OPTICS_TOOL=usr/share/oqvr-optics
 OPTICS_SRC=tmp/oqvr/persist
 OPTICS_WORK=tmp/oqvr/optics.new
 OPTICS_BYTES=65536
-# At most this many extra SSH source subnets (/etc/oqvr/user/ssh_from), and its size limit in bytes.
+# Where the lobby keeps its copy of the optics file (its CAL directory).
+LOBBY_CAL=tmp/oqvr/cal
+# At most this many extra SSH source subnets (/tmp/oqvr/user/ssh_from), and its size limit in bytes.
 SSH_FROM_MAX=4
 SSH_FROM_BYTES=256
 S2_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# The read-write volume: the user's setting that asks for it, the handoff's status, the image's volume tool.
+VOL_SETTING=volume_mount
+HO_STATUS=sys/kernel/quest2_handoff/status
+RWVOL=usr/local/sbin/oqvr-rwvol
 # Bluetooth: the setup's time limit after the HCI UART driver loads, the device tree node whose max-speed sets the
 # UART rate (none: the driver's default for this chip), the modules unloaded to power the core down (in this order;
-# the libraries stay), and the kernel's lines: setup done, a file sent, and everything that turns Bluetooth off.
+# the Bluetooth core is built into the kernel), and the kernel's lines: setup done, a file sent, what the driver tries
+# again by itself (four tries, up to 10 s each while the controller does not answer), and what ends the start at once.
 BT_WAIT=20
+BT_RETRY_WAIT=60
 BT_DT=sys/bus/platform/devices/998000.serial/of_node/bluetooth
 BT_DEFAULT_SPEED=3000000
-BT_UNLOAD="rfcomm hidp hci_uart btqca bluetooth"
+BT_UNLOAD="rfcomm hidp hci_uart btqca"
 BT_DONE='QCA setup on UART is completed'
 BT_DL='QCA Downloading '
-BT_BAD='is not listed, not downloaded|QCA Failed to (download|request file)|dropped HCI command|Retry BT power ON|hci0: command 0x[0-9a-f]+ tx timeout|998000\.serial: Invalid FW loaded'
+BT_BAD='QCA Failed to (download|request file)|Retry BT power ON|hci0: command (0x[0-9a-f]+ )?tx timeout|hci0: Opcode 0x[0-9a-f]+ failed: -110|hci0: controller (failed|crashed)'
+BT_STOP='is not listed, not downloaded|cannot be read|dropped HCI (command|packet)|998000\.serial: Invalid FW loaded|crash the soc to collect|Failed to (disable|enable) (target|dependencies)|it stays off'
+BT_MARK=
 
 R=
 if [ -n "${OQVR_TEST_ROOT:-}" ]; then
 	case $OQVR_TEST_ROOT in /?*) ;; *) echo "oqvr-bringup: bad OQVR_TEST_ROOT" >&2; exit 2 ;; esac
 	[ -f "$OQVR_TEST_ROOT/OQVR_TEST_ROOT" ] || { echo "oqvr-bringup: OQVR_TEST_ROOT has no marker file" >&2; exit 2; }
 	R=$OQVR_TEST_ROOT
-	UFS_WAIT=${OQVR_TEST_UFS_WAIT:-$UFS_WAIT}
+	NET_PASSES=${OQVR_TEST_NET_PASSES:-}
 	WLAN_WAIT=${OQVR_TEST_WLAN_WAIT:-$WLAN_WAIT}
-	MENUD_WAIT=${OQVR_TEST_MENUD_WAIT:-$MENUD_WAIT}
+	ASSOC_WAIT=${OQVR_TEST_ASSOC_WAIT:-$ASSOC_WAIT}
+	WIFI_RETRY=${OQVR_TEST_WIFI_RETRY:-$WIFI_RETRY}
 	BT_WAIT=${OQVR_TEST_BT_WAIT:-$BT_WAIT}
+	[ -z "${OQVR_TEST_BT_WAIT:-}" ] || BT_RETRY_WAIT=$((BT_WAIT * 3))
 fi
-PLAN=$R/etc/oqvr/bringup.plan
-BOOT=$R/lib/oqvr-boot
-USERCFG=$R/etc/oqvr/user
-S2=$R/stage2
+BU_NAME=oqvr-bringup
+STAGE_ECHO=
+PLAN=$R/tmp/oqvr/bringup.plan
+USERCFG=$R/tmp/oqvr/user
 ST=$R/tmp/oqvr/boot-bringup
 LOGDIR=$R/tmp/oqvr/log
+. "$R/usr/lib/oqvr/bringup.sh" || { echo "oqvr-bringup: no $R/usr/lib/oqvr/bringup.sh" >&2; exit 2; }
 
-# --- output ---------------------------------------------------------------------------------------------------
-kmsg() {
-	if [ -z "$R" ]; then echo "oqvr-bringup: $*" > /dev/kmsg 2>/dev/null; else echo "oqvr-bringup: $*" >> "$R/console.log"; fi
-}
-uptime_f() { UPF=; read -r UPF _ 2>/dev/null < "$R/proc/uptime"; }
-# stage NAME STATUS [DETAIL]: the line, its copies, and the status file the later stages read.
-stage() {
-	uptime_f
-	l="stage $1 $2${3:+ $3} t=${UPF:-?}s"
-	l=$(printf '%s' "$l" | tr -c ' -~' '?')
-	kmsg "$l"
-	echo "$l"
-	echo "$l" >> "$LOGDIR/stages" 2>/dev/null
-	p=$R/dev/pmsg0
-	if [ -c "$p" ] || { [ -n "$R" ] && [ -f "$p" ]; }; then
-		echo "oqvr ${UPF%%.*} $l" >> "$p" 2>/dev/null
-	fi
-	echo "$2${3:+ $3}" > "$ST/$1.status"
-}
-status_of() { s=; read -r s _ 2>/dev/null < "$ST/$1.status"; echo "${s:-none}"; }
-
-# --- the plan ---------------------------------------------------------------------------------------------------
-REL=
-plan_load() {
-	[ -r "$PLAN" ] || { kmsg "no plan at $PLAN"; return 1; }
-	REL=$(awk '$1 == "release" { print $2; exit }' "$PLAN")
-	run=
-	read -r run 2>/dev/null < "$R/proc/sys/kernel/osrelease"
-	if [ -z "$REL" ] || [ "$run" != "$REL" ]; then
-		kmsg "plan release ${REL:-none} is not the running kernel ${run:-?}: nothing loaded"
-		return 1
-	fi
-}
-pin() { awk -v k="$1" '$1 == "pin" && $2 == k { print $3; exit }' "$PLAN"; }
-
-# 0 once platform device $1 has a driver, waiting up to BOUND_WAIT s.
-bound() {
-	bn=0
-	while [ ! -e "$R/sys/bus/platform/devices/$1/driver" ]; do
-		[ "$bn" -ge $((BOUND_WAIT * 5)) ] && return 1
-		sleep 0.2
-		bn=$((bn + 1))
-	done
-	return 0
-}
-is_loaded() { grep -q "^$1 " "$R/proc/modules" 2>/dev/null; }
-
-# modload GROUP LABEL PATH TOKENS...: the host's module-load checks, then one insmod. 0 = loaded or already
-# loaded; 1 = not loaded (MOD_WHY says why).
-modload() {
-	g=$1 label=$2 path=$3
-	shift 3
-	name=${path##*/}
-	name=$(echo "${name%.ko}" | tr - _)
-	f=$BOOT/$path
-	[ -f "$f" ] || f=$R/lib/modules/$REL/$path
-	[ -f "$f" ] || { MOD_WHY="MOD_NO_KO $path"; return 1; }
-	sha=
-	params=
-	for w in "$@"; do
-		case $w in
-		sha256:*) sha=${w#sha256:} ;;
-		loaded:*|bound:*) ;;
-		*=*) params="$params $w" ;;
-		esac
-	done
-	sha256sum "$f" 2>/dev/null | grep -q "^$sha " || { MOD_WHY="MOD_SHA_BAD $path"; return 1; }
-	for w in "$@"; do
-		case $w in
-		loaded:*) is_loaded "${w#loaded:}" || { MOD_WHY="MOD_NEED_MISSING $w"; return 1; } ;;
-		bound:*) bound "${w#bound:}" || { MOD_WHY="MOD_NEED_MISSING $w (after ${BOUND_WAIT}s)"; return 1; } ;;
-		esac
-	done
-	if is_loaded "$name"; then
-		echo "MOD $g $label already"
-		return 0
-	fi
-	# writes: one module load, the plan's file (sha256 checked above) with the plan's parameters only
-	insmod "$f"$params 2>> "$ST/insmod.err"
-	r=$?
-	echo "MOD $g $label rc=$r"
-	[ "$r" = 0 ] && return 0
-	MOD_WHY="MOD_INSMOD $name rc=$r"
-	return 1
-}
-
-# The LCDB regulator's probe snapshot, from every kernel log line that names the LCDB device since boot (not a
-# window of the newest lines: later lines of other drivers cannot push it out): one snapshot, MODULE_EN 0x46 = 00,
-# MODULE_RDY 0x45 bit 7 set, no refusal line (the lcdbr class of /etc/klog-patterns: already enabled, not ready,
-# ...), no supply fault line (lcdbf) and no probe failure. Fail-safe: anything else means no panel load.
-LCDB_DEV=lcdb@ec00
-gate_lcdb() {
-	t=$(dmesg 2>/dev/null | grep -F "$LCDB_DEV")
-	[ "$(echo "$t" | grep -c 'registers at probe: ')" = 1 ] || { GATE_WHY="LCDB probe snapshot missing or repeated"; return 1; }
-	pr=$(sed -n 's/^lcdbr cs //p' "$R/etc/klog-patterns" 2>/dev/null)
-	pf=$(sed -n 's/^lcdbf cs //p' "$R/etc/klog-patterns" 2>/dev/null)
-	[ -n "$pr" ] && [ -n "$pf" ] || { GATE_WHY="no /etc/klog-patterns (lcdbr, lcdbf)"; return 1; }
-	if echo "$t" | grep -qE "$pr|$pf|probe failed|probe of [^ ]+ failed"; then
-		GATE_WHY="LCDB probe line: refused, faulted or failed"
-		return 1
-	fi
-	s=" $(echo "$t" | sed -n 's/.*registers at probe: //p') "
-	case $s in *" 46=00 "*) ;; *) GATE_WHY="LCDB MODULE_EN 0x46 not 00 at probe"; return 1 ;; esac
-	r45=${s##* 45=}
-	r45=${r45%% *}
-	case $r45 in [89a-f][0-9a-f]) return 0 ;; esac
-	GATE_WHY="LCDB MODULE_RDY 0x45 bit 7 clear at probe"
-	return 1
-}
-
-# The partition under the read-write volume's qkx-volt device, if the handoff consumer reports the volume live
-# (status line "volume read-write qkx-vol ..."); empty otherwise (reads only).
-ufs_volume_part() {
-	grep -q '^volume read-write qkx-vol' "$R/sys/kernel/quest2_handoff/status" 2>/dev/null || return 0
-	for d in "$R"/sys/block/dm-*; do
-		[ "$(cat "$d/dm/name" 2>/dev/null)" = qkx-volt ] || continue
-		set -- "$d"/slaves/*
-		[ $# = 1 ] && [ -e "$1" ] && echo "${1##*/}"
-		return 0
-	done
-}
-
-# Every UFS disk and partition reads ro=1 (sda waited for up to UFS_WAIT s), but the read-write volume's own
-# partition (ufs_volume_part). A handoff consumer still waiting for the partition is given UFS_WAIT s to finish
-# first, so a volume set up meanwhile is seen. UFS_RW=1 if one reads writable.
-check_ufs_ro() {
-	UFS_RW=
-	un=0
-	while [ ! -e "$R/sys/block/sda" ]; do
-		[ "$un" -ge "$UFS_WAIT" ] && { GATE_WHY="no sda after ${UFS_WAIT}s"; return 1; }
-		sleep 1
-		un=$((un + 1))
-	done
-	un=0
-	while grep -q '^state waiting' "$R/sys/kernel/quest2_handoff/status" 2>/dev/null && [ "$un" -lt "$UFS_WAIT" ]; do
-		sleep 1
-		un=$((un + 1))
-	done
-	volpart=$(ufs_volume_part)
-	for b in "$R"/sys/block/sd* "$R"/sys/block/sd*/sd*; do
-		[ -e "$b/ro" ] || continue
-		ro=
-		read -r ro < "$b/ro"
-		[ "$ro" = 1 ] && continue
-		# The volume's partition only, never a whole disk (sd* at the top level)
-		[ -n "$volpart" ] && [ "${b##*/}" = "$volpart" ] && [ "${b%/*}" != "$R/sys/block" ] && continue
-		UFS_RW=1
-		GATE_WHY="${b##*/} reads ro=${ro:-?}"
-		return 1
-	done
-	return 0
-}
-
-# `oqvr-ssh filter` from the bundle in /tmp/oqvr/ssh after its pinned SHA256SUMS check: the host's ssh.filter line.
+# --- the gates and checks -------------------------------------------------------------------------------------------
+# `oqvr-ssh filter` from the bundle in /tmp/oqvr/ssh: the host's ssh.filter line.
 gate_wlan_filter() {
+	[ -d "$R/tmp/oqvr/ssh" ] || cp -a "$R/opt/oqvr/ssh" "$R/tmp/oqvr/ssh" 2>/dev/null
 	[ -d "$R/tmp/oqvr/ssh" ] || { GATE_WHY="no oqvr-ssh bundle"; return 1; }
 	# writes: the wlan0 ingress filter (one nftables table; the host's ssh.filter line)
-	o=$(cd "$R/tmp/oqvr" && sha256sum ssh/SHA256SUMS | grep -q "^$(pin oqvr-ssh-sums) " && sha256sum -c -s ssh/SHA256SUMS &&
-		ssh/bin/oqvr-ssh filter 2>&1)
+	o=$(cd "$R/tmp/oqvr" && ssh/bin/oqvr-ssh filter 2>&1)
 	echo "$o" | grep -qx OQVR_SSH_FILTER_OK && return 0
-	GATE_WHY="the wlan0 filter is not live as built ($(echo "$o" | grep '^OQVR_SSH_' | tail -n 1))"
+	GATE_WHY="the wlan0 filter is not loaded ($(echo "$o" | grep '^OQVR_SSH_' | tail -n 1))"
 	return 1
 }
 
@@ -369,12 +230,14 @@ check_gpu_bound() {
 	return 0
 }
 
-# The firmware a group needs at its first use (the GPU's and the decoder's drivers request it only when the device is
-# first opened, so their loads succeed without it): every file must be found where the kernel's firmware search looks
+# The firmware a group needs (the GPU's driver requests it only when the device is first opened, so its loads succeed
+# without it; the decoder's and the audio DSP's drivers request it as they load): every file must be found where the kernel's firmware search looks
 # (firmware_class.path, then /lib/firmware/updates/<release>, /lib/firmware/updates, /lib/firmware/<release>,
 # /lib/firmware), else the group fails naming the missing files (reads only).
 GPU_FW="qcom/a650_sqe.fw qcom/a650_gmu.bin qcom/sm8250/oculus/hollywood/a650_zap.mbn"
+WIFI_FW="ath11k/QCA6390/hw2.0/amss.bin ath11k/QCA6390/hw2.0/m3.bin ath11k/QCA6390/hw2.0/board.bin"
 DECODER_FW="qcom/sm8250/oculus/hollywood/venus.mdt"
+AUDIO_FW="qcom/sm8250/oculus/hollywood/adsp.mdt qcom/sm8250/oculus/hollywood/CM710X.bin"
 # The kernel's firmware search directories, in its order (FW_DIRS, without $R).
 fw_dirs() {
 	fwp=
@@ -396,50 +259,38 @@ check_firmware() {
 	return 1
 }
 
-# group NAME: the plan's lines of group NAME in order; one stage line.
-group() {
-	g=$1
-	n=0
-	ok=1
-	why=
-	while read -r kind pg rest <&3; do
-		[ "$pg" = "$g" ] || continue
-		case $kind in
-		mod)
-			# shellcheck disable=SC2086
-			if ! modload "$g" $rest < /dev/null; then ok=; why="${rest%% *}: $MOD_WHY"; break; fi
-			n=$((n + 1))
-			;;
-		gate|check)
-			case $rest in
-			lcdb) gate_lcdb ;;
-			ro) check_ufs_ro ;;
-			wlan-filter) gate_wlan_filter < /dev/null ;;
-			*) GATE_WHY="unknown $kind $rest"; false ;;
-			esac || { ok=; why=$GATE_WHY; break; }
-			;;
-		esac
-	done 3< "$PLAN"
-	if [ -n "$ok" ] && [ "$g" = gpu ]; then
-		{ check_gpu_bound && check_firmware "$GPU_FW"; } || { ok=; why=$GATE_WHY; }
-	fi
-	if [ -n "$ok" ] && [ "$g" = decoder ]; then
-		check_firmware "$DECODER_FW" || { ok=; why=$GATE_WHY; }
-	fi
-	if [ -n "$ok" ]; then
-		stage "$g" ok "$n modules"
-		return 0
-	fi
-	stage "$g" FAIL "$why"
-	if [ "$g" = ufs ] && [ -n "${UFS_RW:-}" ]; then
-		# The request's one line is the reason the app shows after the return; an earlier request stays as it was.
-		# writes: the init's return request (a /tmp file; the init then does its warm return to Android)
-		if [ ! -e "$R/tmp/oqvr/boot-return" ]; then
-			echo "storage check: $why (the storage must never be writable)" > "$R/tmp/oqvr/boot-return"
-		fi
-	fi
+# The audio DSP runs: its firmware boots after its driver's load has returned, so every module loads even when the
+# secure world refuses the image. Its state reads `running` within BOUND_WAIT s (reads only).
+ADSP_DEV=17300000.remoteproc
+check_adsp_running() {
+	bn=0
+	while :; do
+		as=
+		for f in "$R/sys/bus/platform/devices/$ADSP_DEV/remoteproc"/remoteproc*/state; do
+			read -r as 2>/dev/null < "$f"
+		done
+		[ "$as" = running ] && return 0
+		[ "$bn" -ge $((BOUND_WAIT * 5)) ] && break
+		sleep 0.2
+		bn=$((bn + 1))
+	done
+	GATE_WHY="the audio DSP is ${as:-absent}, not running, after ${BOUND_WAIT}s"
 	return 1
 }
+
+group_gate() {
+	case $2 in
+	wlan-filter) gate_wlan_filter ;;
+	*) GATE_WHY="unknown $1 $2 (stage 1's gates are not stage 2's)"; false ;;
+	esac
+}
+group_checks() {
+	case $1 in
+	gpu) check_gpu_bound && check_firmware "$GPU_FW" ;;
+	audio) check_firmware "$AUDIO_FW" && check_adsp_running ;;
+	esac
+}
+group_failed() { :; }
 
 # needs NAME STAGE...: 0 if every STAGE is ok, else a SKIP line for NAME.
 needs() {
@@ -451,244 +302,9 @@ needs() {
 	done
 }
 
-# --- the root image ----------------------------------------------------------------------------------------------
-# The handoff manifest's entry NAME of type FS_TYPE (default: ENTRY, squashfs): ENT_OFF, ENT_LEN, ENT_SHA (one JSON
-# object per line once braces split it).
-manifest_entry() {
-	ENT_OFF= ENT_LEN= ENT_SHA=
-	e=$(tr -d '\r\n' < "$R/sys/kernel/quest2_handoff/manifest" 2>/dev/null | tr '{}' '\n\n' |
-		grep "\"name\"[[:space:]]*:[[:space:]]*\"${1:-$ENTRY}\"" |
-		grep "\"fs_type\"[[:space:]]*:[[:space:]]*\"${2:-squashfs}\"")
-	[ "$(echo "$e" | grep -c .)" = 1 ] || return 1
-	ENT_OFF=$(echo "$e" | sed -n 's/.*"offset"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
-	ENT_LEN=$(echo "$e" | sed -n 's/.*"length"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
-	ENT_SHA=$(echo "$e" | sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p')
-	[ -n "$ENT_OFF" ] && [ -n "$ENT_LEN" ] && [ "$ENT_LEN" -gt 0 ] && [ -n "$ENT_SHA" ]
-}
-
-root_image() {
-	ho=$R/sys/kernel/quest2_handoff
-	while :; do
-		st=$(sed -n 's/^state //p' "$ho/status" 2>/dev/null)
-		case $st in "waiting for the userdata partition") ;; *) break ;; esac
-		uptime_f
-		[ "${UPF%%.*}" -ge "$HANDOFF_WAIT" ] && break
-		sleep 1
-	done
-	[ "$st" = "done; keys wiped" ] || { stage root FAIL "handoff: ${st:-no status}"; return 1; }
-	dm=
-	for d in "$R"/sys/block/dm-*; do
-		[ "$(cat "$d/dm/name" 2>/dev/null)" = qkx-apk0 ] && dm=${d##*/}
-	done
-	[ -n "$dm" ] || { stage root FAIL "no qkx-apk0 device"; return 1; }
-	[ "$(cat "$R/sys/block/$dm/ro" 2>/dev/null)" = 1 ] || { stage root FAIL "qkx-apk0 is not read-only"; return 1; }
-	manifest_entry || { stage root FAIL "the manifest has no single squashfs entry $ENTRY"; return 1; }
-	want=$(pin root)
-	if [ -n "$want" ] && [ "$want" != "$ENT_SHA" ]; then
-		stage root FAIL "the manifest's image is not this release's"
-		return 1
-	fi
-	loop=$(pin handoff-loop)
-	lp=$R/dev/$loop
-	[ "$(cat "$R/sys/block/$loop/size" 2>/dev/null)" = 0 ] || { stage root FAIL "$loop is not free"; return 1; }
-	# writes: a read-only loop device over the read-only qkx-apk0 at the image's offset (RAM state only)
-	losetup -r -o "$ENT_OFF" "$lp" "$R/dev/$dm" || { stage root FAIL "losetup rc=$?"; return 1; }
-	[ "$(cat "$R/sys/block/$loop/ro" 2>/dev/null)" = 1 ] || { stage root FAIL "$loop is not read-only"; return 1; }
-	got=$(head -c "$ENT_LEN" "$lp" | sha256sum)
-	[ "${got%% *}" = "$ENT_SHA" ] || { stage root FAIL "image sha256 differs from the manifest"; return 1; }
-	mkdir -p "$S2"
-	# writes: the image mounted read-only (squashfs; RAM state only)
-	mount -t squashfs -o ro "$lp" "$S2" || { stage root FAIL "mount rc=$?"; return 1; }
-	# writes: a RAM /run in it (tmpfs)
-	mount -t tmpfs -o size=16m,mode=0755 oqvr-run "$S2/run" || { stage root FAIL "tmpfs on /run failed"; return 1; }
-	for d in proc sys dev tmp; do
-		# writes: the stage-2 binds of /proc, /sys, /dev and /tmp, as the host's s2-up makes them
-		mount -o rbind "/$d" "$S2/$d" || { stage root FAIL "bind /$d failed"; return 1; }
-	done
-	# writes: the binds made private (unmounting them never propagates back), as s2-up
-	mount --make-rprivate "$S2" || { stage root FAIL "rprivate failed"; return 1; }
-	if grep " $S2/" "$R/proc/mounts" 2>/dev/null | grep -q -e ' debugfs ' -e " $S2/sys/kernel/debug "; then
-		stage root FAIL "debugfs under the image"
-		return 1
-	fi
-	[ -d "$S2/lib/modules/$REL/kernel" ] || { stage root FAIL "the image has no modules for $REL"; return 1; }
-	mkdir -p "$R/lib/modules"
-	[ -e "$R/lib/modules/$REL" ] || ln -s "$S2/lib/modules/$REL" "$R/lib/modules/$REL"
-	[ -d "$R/tmp/oqvr/ssh" ] || cp -a "$S2/opt/oqvr/ssh" "$R/tmp/oqvr/ssh" 2>/dev/null
-	stage root ok "image ${ENT_SHA%"${ENT_SHA#????????????}"} read-only"
-}
-
-# The handoff manifest's file NAME (an `apks` element: the loader's extra file): F_SIZE, F_SHA.
-manifest_file() {
-	F_SIZE= F_SHA=
-	e=$(tr -d '\r\n' < "$R/sys/kernel/quest2_handoff/manifest" 2>/dev/null | tr '{}' '\n\n' |
-		grep "\"name\"[[:space:]]*:[[:space:]]*\"$1\"" | grep '"entries"')
-	[ "$(echo "$e" | grep -c .)" = 1 ] || return 1
-	F_SIZE=$(echo "$e" | sed -n 's/.*"size"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
-	F_SHA=$(echo "$e" | sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p')
-	[ -n "$F_SIZE" ] && [ "$F_SIZE" -gt 0 ] && [ -n "$F_SHA" ]
-}
-
-# The dm device (dm-N) whose dm name is $1, if it reads read-only.
-dm_of() {
-	DM=
-	for d in "$R"/sys/block/dm-*; do
-		[ "$(cat "$d/dm/name" 2>/dev/null)" = "$1" ] && DM=${d##*/}
-	done
-	[ -n "$DM" ] && [ "$(cat "$R/sys/block/$DM/ro" 2>/dev/null)" = 1 ]
-}
-
-# The user's files (the stage `files` in the header). Works in UF (RAM), removed at the end whatever happens.
-user_files() {
-	ho=$R/sys/kernel/quest2_handoff
-	idx=$(sed -n "s/^file \([0-9]\) name $USER_FILES ino .*/\1/p" "$ho/status" 2>/dev/null | head -n 1)
-	[ -n "$idx" ] || { stage files SKIP "no user files in this launch (none collected)"; return 0; }
-	grep -q "^file $idx name $USER_FILES .* device qkx-apk$idx\$" "$ho/status" ||
-		{ stage files FAIL "the handoff did not set up $USER_FILES"; return 1; }
-	dm_of "qkx-apk$idx" || { stage files FAIL "no read-only qkx-apk$idx device"; return 1; }
-	udm=$DM
-	manifest_file "$USER_FILES" || { stage files FAIL "the manifest does not list $USER_FILES once"; return 1; }
-	[ "$F_SIZE" -le "$USER_FILES_MAX" ] || { stage files FAIL "$USER_FILES is over $USER_FILES_MAX bytes"; return 1; }
-	UF=$R/tmp/oqvr/userfiles
-	[ ! -e "$UF" ] || { stage files FAIL "the work directory already exists"; return 1; }
-	( umask 077 && mkdir -p "$UF/in" ) || { stage files FAIL "no work directory"; return 1; }
-	user_files_in "$udm"
-	r=$?
-	uf_clean
-	return $r
-}
-
-# The work directory removed file by file, then its directories, never past its own filesystem (no recursive rm).
-uf_clean() {
-	find "$UF" -xdev -type f -exec rm -f {} \; 2>/dev/null
-	find "$UF" -xdev -depth -type d -exec rmdir {} \; 2>/dev/null
-}
-
-user_files_in() {
-	# writes: the archive copied into RAM once (tmpfs); only that copy is checked and used
-	head -c "$F_SIZE" "$R/dev/$1" > "$UF/a.cpio" || { stage files FAIL "read failed"; return 1; }
-	got=$(sha256sum "$UF/a.cpio")
-	[ "${got%% *}" = "$F_SHA" ] || { stage files FAIL "$USER_FILES sha256 differs from the manifest"; return 1; }
-	l=$(cpio -tv < "$UF/a.cpio" 2>/dev/null) || { stage files FAIL "$USER_FILES is not a cpio archive"; return 1; }
-	[ "$(echo "$l" | grep -c .)" -le "$USER_FILES_MEMBERS" ] ||
-		{ stage files FAIL "more than $USER_FILES_MEMBERS members"; return 1; }
-	# `cpio -tv`: MODE UID/GID SIZE DATE TIME NAME, six fields (a name with a blank has more: refused)
-	bad=$(echo "$l" | awk '{ t = substr($1, 1, 1); n = $NF
-		if (t != "-" && t != "d") { print "type " t " " n; exit }
-		if (NF != 6) { print "name " n; exit }
-		if (n !~ /^(firmware|persist)(\/[A-Za-z0-9._-]+)*$/ || n ~ /(^|\/)\.\.?(\/|$)/) { print "name " n; exit } }')
-	[ -z "$bad" ] || { stage files FAIL "refused: $(printf '%s' "$bad" | cut -c 1-80)"; return 1; }
-	# writes: the checked archive unpacked into RAM
-	(cd "$UF/in" && cpio -i -d < "$UF/a.cpio" 2>/dev/null) || { stage files FAIL "unpack failed"; return 1; }
-	rm -f "$UF/a.cpio"
-
-	nfw=0 nok=0 left=
-	if [ -d "$UF/in/firmware" ]; then
-		fwl=
-		if dm_of qkx-apk0 && manifest_entry "$FW_LIST" raw; then
-			tail -c +$((ENT_OFF + 1)) "$R/dev/$DM" 2>/dev/null | head -c "$ENT_LEN" > "$UF/fw.txt"
-			got=$(sha256sum "$UF/fw.txt")
-			[ "${got%% *}" = "$ENT_SHA" ] && [ "$(head -n 1 "$UF/fw.txt")" = "oqvr-firmware 1" ] && fwl=$UF/fw.txt
-		fi
-		for f in $(cd "$UF/in/firmware" && find . -type f | sed 's#^\./##' | sort); do
-			nfw=$((nfw + 1))
-			want=
-			[ -n "$fwl" ] && want=$(awk -v n="$f" '$1 == "fw" && $2 == n { print $3; exit }' "$fwl")
-			got=$(sha256sum "$UF/in/firmware/$f")
-			got=${got%% *}
-			case $f in qca/htbtfw[0-9a-f][0-9a-f].tlv | qca/htnv[0-9a-f][0-9a-f].bin)
-				# the Bluetooth patch and NVM: by digest only (the name carries the chip's ROM version)
-				want=
-				[ -n "$fwl" ] && want=$(awk -v d="$got" '$1 == "bt" && $2 == d { print $2; exit }' "$fwl")
-				kmsg "bluetooth firmware $f sha256 $got: ${want:+known}${want:-unknown, not used}"
-				;;
-			esac
-			if [ -z "$want" ] || [ "$got" != "$want" ]; then
-				left="$left ${f##*/}"
-				continue
-			fi
-			d=$R/lib/firmware/$f
-			if [ -e "$d" ]; then
-				# The initramfs's own copy (the GPU's): kept as built.
-				nok=$((nok + 1))
-				continue
-			fi
-			# writes: one checked firmware file into the RAM root's /lib/firmware
-			mkdir -p "${d%/*}" && mv "$UF/in/firmware/$f" "$d" && nok=$((nok + 1)) || left="$left ${f##*/}"
-		done
-		[ -n "$fwl" ] || left=" (no firmware list in the APK: none used)$left"
-	fi
-	ncal=0
-	if [ -d "$UF/in/persist" ]; then
-		if [ -e "$R/tmp/oqvr/persist" ]; then
-			left="$left (calibration: /tmp/oqvr/persist already exists)"
-		else
-			# writes: the per-unit calibration into RAM (/tmp/oqvr/persist, root only)
-			mv "$UF/in/persist" "$R/tmp/oqvr/persist" && chmod 700 "$R/tmp/oqvr/persist" &&
-				ncal=$(find "$R/tmp/oqvr/persist" -type f | grep -c .)
-		fi
-	fi
-	d="firmware $nok of $nfw in /lib/firmware, calibration $ncal files in /tmp/oqvr/persist"
-	[ -z "$left" ] || d="$d; left out:$(printf '%s' "$left" | cut -c 1-160)"
-	stage files ok "$d"
-}
-
-# A file of USER_DEFAULTS missing from /etc/oqvr/user, copied there from the image's opt/oqvr/user-default/ (RAM only).
-user_defaults() {
-	ud=$S2/opt/oqvr/user-default
-	[ -d "$ud" ] || return 0
-	mkdir -p "$USERCFG" || return 0
-	took=
-	for f in $USER_DEFAULTS; do
-		[ -f "$ud/$f" ] && [ ! -e "$USERCFG/$f" ] || continue
-		# writes: one default file into the user's configuration in RAM (/etc/oqvr/user)
-		cp "$ud/$f" "$USERCFG/$f" && took="$took $f"
-	done
-	[ -n "$took" ] && kmsg "user defaults from the image:$took"
-	return 0
-}
-
-# The user's root password hash into root's /etc/shadow entry (RAM). Only a SHA-512 crypt string is taken: the
-# salt and hash alphabets leave no room for a field separator or a second line. Never logged.
-root_password() {
-	h=
-	[ -f "$USERCFG/root_hash" ] || { stage rootpw SKIP "no root_hash in /etc/oqvr/user: root stays locked"; return 0; }
-	[ "$(grep -c '' "$USERCFG/root_hash")" = 1 ] && read -r h < "$USERCFG/root_hash"
-	echo "$h" | grep -Eqx '\$6\$(rounds=[1-9][0-9]{3,8}\$)?[./0-9A-Za-z]{1,16}\$[./0-9A-Za-z]{86}' ||
-		{ stage rootpw FAIL "root_hash is not one SHA-512 crypt hash: root stays locked"; return 1; }
-	# writes: root's password hash into the RAM /etc/shadow (the initramfs's own file, never storage)
-	( umask 077 && echo "root:$h::0:::::" > "$R/etc/shadow.new" && mv "$R/etc/shadow.new" "$R/etc/shadow" ) ||
-		{ rm -f "$R/etc/shadow.new"; stage rootpw FAIL "the shadow file was not written"; return 1; }
-	stage rootpw ok "root password set"
-}
-
-# The user's WiVRn pairing key into the client's config directory in RAM (one PEM private key; never logged).
-wivrn_key() {
-	f=$USERCFG/wivrn_key
-	[ -f "$f" ] || return 0
-	n=$(wc -c < "$f" 2>/dev/null) || n=
-	if [ -z "$n" ] || [ "$n" -gt $WV_KEY_BYTES ] 2>/dev/null || [ "$(head -n 1 "$f")" != "-----BEGIN PRIVATE KEY-----" ] ||
-		[ "$(tail -n 1 "$f")" != "-----END PRIVATE KEY-----" ] ||
-		grep -vqE '^(-----(BEGIN|END) PRIVATE KEY-----|[A-Za-z0-9+/=]{1,76})$' "$f"; then
-		kmsg "wivrn_key ignored: not one PEM private key of at most $WV_KEY_BYTES bytes (the client makes its own)"
-		return 0
-	fi
-	# writes: the pairing key into RAM (/tmp/oqvr/wv-cache/config/wivrn/private_key.pem, 600; directories 700)
-	if ( umask 077 && mkdir -p "$R/$WV_KEY_DIR" &&
-		chmod 700 "$R/tmp/oqvr/wv-cache" "$R/tmp/oqvr/wv-cache/config" "$R/$WV_KEY_DIR" &&
-		cp "$f" "$R/$WV_KEY_DIR/private_key.pem.new" && chmod 600 "$R/$WV_KEY_DIR/private_key.pem.new" &&
-		mv "$R/$WV_KEY_DIR/private_key.pem.new" "$R/$WV_KEY_DIR/private_key.pem" ); then
-		kmsg "wivrn_key placed for the streaming client"
-	else
-		rm -f "$R/$WV_KEY_DIR/private_key.pem.new"
-		kmsg "wivrn_key not placed (the client makes its own)"
-	fi
-	return 0
-}
-
 # --- the tracking calibration -----------------------------------------------------------------------------------
-# The stage `tcal` in the header. The check runs in the image's chroot (its python3) on the copy in TCAL_DIR.new;
-# only a copy it passed becomes TCAL_DIR.
+# The stage `tcal` in the header. The check runs the image's python3 on the copy in TCAL_DIR.new; only a copy it
+# passed becomes TCAL_DIR.
 tcal() {
 	f=$(status_of files)
 	[ "$f" = ok ] || { stage tcal SKIP "no calibration from the app (files $f): the lobby's tracking stays 3DoF"; return 0; }
@@ -698,11 +314,11 @@ tcal() {
 	[ ! -e "$R/$TCAL_DIR" ] || { stage tcal SKIP "/$TCAL_DIR already exists (left as it is)"; return 0; }
 	[ ! -e "$R/$TCAL_DIR.new" ] ||
 		{ stage tcal FAIL "/$TCAL_DIR.new already exists: the lobby's tracking stays 3DoF"; return 1; }
-	[ -f "$S2$TCAL_CHECK" ] || { stage tcal SKIP "the image has no $TCAL_CHECK: the lobby's tracking stays 3DoF"; return 0; }
+	[ -f "$R$TCAL_CHECK" ] || { stage tcal SKIP "the image has no $TCAL_CHECK: the lobby's tracking stays 3DoF"; return 0; }
 	for x in $TCAL_FILES; do
 		n=$(wc -c < "$R/$TCAL_SRC/$x" 2>/dev/null) || n=
 		[ -n "$n" ] && [ "$n" -gt 0 ] && [ "$n" -le $TCAL_BYTES ] 2>/dev/null ||
-			{ stage tcal FAIL "$x is not 1..$TCAL_BYTES bytes: the lobby's tracking stays 3DoF"; return 1; }
+			{ stage tcal FAIL "$x is ${n:-unreadable}${n:+ bytes}, not 1..$TCAL_BYTES bytes: the lobby's tracking stays 3DoF"; return 1; }
 	done
 	# writes: the two files copied into RAM for the check (/tmp/oqvr/tcal.new, root only)
 	( umask 077 && mkdir "$R/$TCAL_DIR.new" && cd "$R/$TCAL_SRC" && cp $TCAL_FILES "$R/$TCAL_DIR.new/" ) ||
@@ -712,15 +328,14 @@ tcal() {
 	"OQVR_TCAL ok "*) ;;
 	"OQVR_TCAL refused "*)
 		tcal_clean
-		stage tcal FAIL "refused: $(printf '%s' "${o#OQVR_TCAL refused }" | cut -c 1-120): the lobby's tracking stays 3DoF"
+		stage tcal FAIL "refused: $(printf '%s' "${o#OQVR_TCAL refused }" | cut -c 1-160): the lobby's tracking stays 3DoF"
 		return 1 ;;
 	*) tcal_clean; stage tcal FAIL "no result from $TCAL_CHECK: the lobby's tracking stays 3DoF"; return 1 ;;
 	esac
-	# writes: the checked files where the client's start script reads them (/tmp/oqvr/tcal), with their sums in the
-	# calibration bundle's form (paths tcal/NAME relative to /tmp/oqvr)
-	mv "$R/$TCAL_DIR.new" "$R/$TCAL_DIR" &&
-		(cd "$R/${TCAL_DIR%/*}" && sha256sum $(for x in $TCAL_FILES; do echo "tcal/$x"; done) > tcal/SHA256SUMS) ||
-		{ stage tcal FAIL "not placed: the lobby's tracking stays 3DoF"; return 1; }
+	# writes: the directory where the client's start script reads them (/tmp/oqvr/tcal): one rename, so a reader that
+	# finds it finds both files whole
+	mv "$R/$TCAL_DIR.new" "$R/$TCAL_DIR" ||
+		{ tcal_clean; stage tcal FAIL "not placed: the lobby's tracking stays 3DoF"; return 1; }
 	stage tcal ok "the headset's own calibration checked into /$TCAL_DIR (head SLAM, controller 6DoF)"
 }
 
@@ -733,9 +348,9 @@ optics() {
 	[ -f "$so" ] || { stage optics SKIP "no screen_offset.json from the app: no lobby without an optics file"; return 0; }
 	n=$(wc -c < "$so" 2>/dev/null) || n=
 	[ -n "$n" ] && [ "$n" -gt 0 ] && [ "$n" -le $OPTICS_BYTES ] 2>/dev/null ||
-		{ stage optics FAIL "screen_offset.json is not 1..$OPTICS_BYTES bytes"; return 1; }
+		{ stage optics FAIL "screen_offset.json is ${n:-unreadable}${n:+ bytes}, not 1..$OPTICS_BYTES bytes"; return 1; }
 	for x in make_optics.py lens-profile.json; do
-		[ -f "$R/$OPTICS_TOOL/$x" ] || { stage optics FAIL "the initramfs has no /$OPTICS_TOOL/$x"; return 1; }
+		[ -f "$R/$OPTICS_TOOL/$x" ] || { stage optics FAIL "the image has no /$OPTICS_TOOL/$x"; return 1; }
 	done
 	# The IPD sensor's readings at the three detents (IPD_MIN_ADC, IPD_MID_ADC, IPD_MAX_ADC: one integer each); all
 	# three or none (the driver then uses the middle detent).
@@ -756,7 +371,7 @@ optics() {
 	o=$(s2 "timeout 60 python3 -I /$OPTICS_WORK/make_optics.py --screen-offset /$OPTICS_WORK/screen_offset.json --profile /$OPTICS_WORK/lens-profile.json ${codes:+--ipd-codes $codes} --out /$OPTICS_WORK/optics.json; echo OPTICS_RC=\$?" 2>&1)
 	if ! echo "$o" | grep -qx 'OPTICS_RC=0' || [ ! -s "$R/$OPTICS_WORK/optics.json" ]; then
 		optics_clean
-		stage optics FAIL "make_optics: $(echo "$o" | grep -m 1 'make_optics: error' | cut -c 1-120)"
+		stage optics FAIL "$(optics_why "$o")"
 		return 1
 	fi
 	# writes: the made optics file into the user's configuration in RAM (optics.json beside the other settings)
@@ -764,6 +379,24 @@ optics() {
 		{ optics_clean; stage optics FAIL "not placed"; return 1; }
 	optics_clean
 	stage optics ok "made from this headset's screen_offset.json (IPD sensor codes ${codes:-none: detent mid})"
+}
+
+# A stage's detail: its status file's words after the status.
+detail_of() { d=; read -r _ d 2>/dev/null < "$ST/$1.status"; echo "$d"; }
+
+# The reason of a failed make_optics.py run from its output ($1): its own error line, else its last line (a Python
+# traceback ends in the exception, e.g. a module the image lacks), else its exit status (124: the time limit).
+optics_why() {
+	w=$(printf '%s\n' "$1" | grep -m 1 'make_optics: error')
+	[ -n "$w" ] || w=$(printf '%s\n' "$1" | grep -v '^OPTICS_RC=' | grep -v '^[[:space:]]*$' | tail -n 1)
+	rc=$(printf '%s\n' "$1" | sed -n 's/^OPTICS_RC=//p' | tail -n 1)
+	case $rc in
+	0) w="exit status 0 but no optics file" ;;
+	124) w="timed out after 60 s${w:+ ($w)}" ;;
+	'') [ -n "$w" ] || w="no exit status (the tool did not run)" ;;
+	*) [ -n "$w" ] || w="exit status $rc, no output" ;;
+	esac
+	printf 'make_optics: %s' "$(printf '%s' "${w#make_optics: }" | cut -c 1-140)"
 }
 
 optics_clean() {
@@ -779,41 +412,131 @@ tcal_clean() {
 }
 
 # --- network, ssh, client ---------------------------------------------------------------------------------------
-s2() { chroot "$S2" /bin/sh -c "export PATH=$S2_PATH HOME=/root TERM=vt100; $1"; }
+# A command with the image's own PATH (test mode: through chroot into the test root, which the tests stand in for).
+s2() {
+	if [ -n "$R" ]; then chroot "$R" /bin/sh -c "export PATH=$S2_PATH HOME=/root TERM=vt100; $1"; return; fi
+	/bin/sh -c "export PATH=$S2_PATH HOME=/root TERM=vt100; $1"
+}
 
+# The country the Wi-Fi chip has now (reads only).
+chip_country() { s2 'iw reg get' 2>/dev/null | sed -n '/^phy#/,$ s/^country \(..\):.*/\1/p' | head -n 1; }
+# The user's country -> the Wi-Fi chip (the stage `country` in the header).
+wifi_country() {
+	was=$(chip_country)
+	was="the Wi-Fi chip's own default (${was:-unknown})"
+	[ -f "$USERCFG/wifi_country" ] || { stage country SKIP "none set: $was"; return; }
+	cc=
+	read -r cc < "$USERCFG/wifi_country"
+	case $cc in
+	[A-Z][A-Z]) ;;
+	*) stage country FAIL "the setting is not two capital letters: $was"; return ;;
+	esac
+	# writes: the country the Wi-Fi chip is asked for (its RAM; the chip's firmware applies its own rules for it)
+	s2 "iw reg set $cc" > /dev/null 2>&1 || { stage country FAIL "iw reg set $cc refused: $was"; return; }
+	i=0
+	while :; do
+		now=$(chip_country)
+		[ "$now" = "$cc" ] && { stage country ok "$cc, before: $was"; return; }
+		[ $i -ge $((COUNTRY_WAIT * 5)) ] && break
+		sleep 0.2
+		i=$((i + 1))
+	done
+	stage country FAIL "asked for $cc, the Wi-Fi chip keeps ${now:-an unknown country} after ${COUNTRY_WAIT}s"
+}
+
+# 0 while the program with the pid file /run/$1.pid runs.
+pid_runs() { pr=; read -r pr _ 2>/dev/null < "$R/run/$1.pid"; case $pr in ''|*[!0-9]*) return 1 ;; esac; kill -0 "$pr" 2>/dev/null; }
+
+wifi_start() {
+	rm -f "$R/run/wpa_supplicant.pid"
+	# writes: wpa_supplicant on wlan0 (the host's association line 1, the credential kept)
+	o=$(s2 'wpa_supplicant -B -D nl80211 -i wlan0 -c /run/oqvr-wifi/wpa.conf -C /run/wpa_supplicant -P /run/wpa_supplicant.pid >/dev/null 2>&1; echo WPA_RC=$?')
+	echo "$o" | grep -q '^WPA_RC=0$'
+}
+
+dhcp_start() {
+	rm -f "$R/run/udhcpc.wlan0.pid"
+	# In the background from its first lease on, or after its first round without one: it asks again every 10 s, and
+	# renews the lease for as long as it runs.
+	# writes: wlan0's leased address, default route and DNS servers, at every lease and renewal
+	s2 'udhcpc -b -i wlan0 -p /run/udhcpc.wlan0.pid -t 5 -T 3 -A 10 -s /usr/local/share/udhcpc/wlan-lease.script >/dev/null 2>&1'
+}
+
+associated() { s2 'wpa_cli -p /run/wpa_supplicant -i wlan0 status 2>/dev/null' | grep -qx wpa_state=COMPLETED; }
+
+# The network for as long as the headset runs: this never ends by itself once wpa_supplicant started (no network in
+# reach is a wait, not a fault). A program of it that ends is started again WIFI_RETRY s later from here, since the end
+# of this unit would take the SSH sessions with it.
 net() {
-	[ -f "$USERCFG/wpa_supplicant.conf" ] || { stage net SKIP "no Wi-Fi credential in /etc/oqvr/user"; return 1; }
+	cred=$R/run/oqvr-wifi/wpa.conf
+	[ -f "$USERCFG/wpa_supplicant.conf" ] || [ -f "$cred" ] || { stage net SKIP "no Wi-Fi credential in /tmp/oqvr/user"; return 1; }
 	needs net wifi root || return 1
 	# wlan0 appears only once the chip has booted its firmware, which goes on after the wifi group's modules load
 	i=0
 	while [ ! -e "$R/sys/class/net/wlan0" ] && [ $i -lt $WLAN_WAIT ]; do sleep 1; i=$((i + 1)); done
 	[ -e "$R/sys/class/net/wlan0" ] || { stage net FAIL "wlan0 did not appear within ${WLAN_WAIT}s"; return 1; }
-	# The credential moves to the chroot's RAM /run and is deleted there once wpa_supplicant has read it.
-	( umask 077 && mkdir -m 700 -p "$S2/run/oqvr-wifi" && cp "$USERCFG/wpa_supplicant.conf" "$S2/run/oqvr-wifi/wpa.conf" &&
-		chmod 600 "$S2/run/oqvr-wifi/wpa.conf" ) || { stage net FAIL "credential not placed"; return 1; }
-	rm -f "$USERCFG/wpa_supplicant.conf"
-	# writes: wpa_supplicant on wlan0 (the host's association line 1)
-	o=$(s2 'wpa_supplicant -B -D nl80211 -i wlan0 -c /run/oqvr-wifi/wpa.conf -C /run/wpa_supplicant -P /run/wpa_supplicant.pid >/dev/null 2>&1; echo WPA_RC=$?; rm -f /run/oqvr-wifi/wpa.conf; rmdir /run/oqvr-wifi && echo CRED_GONE')
-	echo "$o" | grep -q '^WPA_RC=0$' || { rm -f "$S2/run/oqvr-wifi/wpa.conf"; stage net FAIL "wpa_supplicant did not start"; return 1; }
-	told=
-	while :; do
-		o=$(s2 'i=0; while [ $i -lt 30 ]; do wpa_cli -p /run/wpa_supplicant -i wlan0 status 2>/dev/null | grep -qx wpa_state=COMPLETED && break; i=$((i + 1)); sleep 1; done; echo WAITED=$i; wpa_cli -p /run/wpa_supplicant -i wlan0 status | grep -E '"'"'^(wpa_state|key_mgmt|pairwise_cipher|group_cipher|freq|mode)='"'"'; echo END')
-		echo "$o" | grep -qx wpa_state=COMPLETED && break
-		[ -n "$told" ] || stage net wait "no association after ${ASSOC_WAIT}s; wpa_supplicant keeps trying"
-		told=1
+	wifi_country
+	# The credential moves to /run/oqvr-wifi (RAM, root's alone) and stays there: wpa_supplicant started again needs it.
+	if [ -f "$USERCFG/wpa_supplicant.conf" ]; then
+		( umask 077 && mkdir -m 700 -p "$R/run/oqvr-wifi" && cp "$USERCFG/wpa_supplicant.conf" "$cred" &&
+			chmod 600 "$cred" ) || { stage net FAIL "credential not placed"; return 1; }
+		rm -f "$USERCFG/wpa_supplicant.conf"
+	fi
+	wifi_start || { stage net FAIL "wpa_supplicant did not start"; return 1; }
+	dhcp= lease= told= link= n=0 k=0
+	while [ -z "$NET_PASSES" ] || [ "$k" -lt "$NET_PASSES" ]; do
+		k=$((k + 1))
+		if [ -n "$lease" ]; then sleep 5; else sleep 1; fi
+		# No wlan0 or a return asked for: the Wi-Fi is being taken down, nothing to mend.
+		[ -e "$R/sys/class/net/wlan0" ] && [ ! -e "$R/tmp/oqvr/boot-return" ] || continue
+		if ! pid_runs wpa_supplicant; then
+			stage net wait "wpa_supplicant ended; again in ${WIFI_RETRY}s"
+			sleep "$WIFI_RETRY"
+			[ -e "$R/sys/class/net/wlan0" ] && [ ! -e "$R/tmp/oqvr/boot-return" ] && wifi_start
+			told= n=0
+			continue
+		fi
+		if [ -z "$dhcp" ]; then
+			if associated; then
+				dhcp=1 n=0 told=
+				dhcp_start
+			else
+				n=$((n + 1))
+				[ $n -lt $ASSOC_WAIT ] || [ -n "$told" ] || { told=1; stage net wait "no association after ${ASSOC_WAIT}s; wpa_supplicant keeps trying"; }
+				continue
+			fi
+		elif ! pid_runs udhcpc.wlan0; then
+			stage net wait "udhcpc ended; again in ${WIFI_RETRY}s"
+			sleep "$WIFI_RETRY"
+			dhcp= lease= n=0 told=
+			continue
+		fi
+		# Associated again, perhaps to another network: the lease is asked for now, not at half its time.
+		l=
+		read -r l 2>/dev/null < "$R/sys/class/net/wlan0/operstate"
+		[ "$l" = up ] && [ "$link" = down ] && kill -USR1 "$pr" 2>/dev/null
+		if [ "$l" = up ]; then link=up; else link=down; fi
+		# The lease script's line: ADDRESS/BITS GATEWAY SET_AT (SET_AT changes when the address was set anew).
+		l=
+		read -r l 2>/dev/null < "$R/run/wlan-lease.lease"
+		if [ -z "$l" ]; then
+			[ -n "$told" ] || stage net wait "no DHCP lease yet; asking again"
+			told=1 lease=
+		elif [ "$l" != "$lease" ]; then
+			lease=$l told=
+			ADDR=${l%%/*}
+			GW=${l#* }
+			GW=${GW%% *}
+			# writes: wlan0's power saving as the user's setting asks, off if a client waits for the network already (oqvr-wifi-ps)
+			s2 'oqvr-wifi-ps apply'
+			stage net ok "wlan0 $ADDR"
+			# SSH listens on the address: moved with it (`down` first, for the listener of the one before).
+			# writes: dropbear, its keys in RAM, its routes and the filter's set removed
+			[ ! -e "$R/run/oqvr-wifi/ssh-up" ] || (cd "$R/tmp/oqvr" && ssh/bin/oqvr-ssh down) > /dev/null 2>&1
+			: > "$R/run/oqvr-wifi/ssh-up"
+			ssh_up
+		fi
 	done
-	while :; do
-		# writes: the leased address on wlan0 (the host's association line 3; no route, no DNS)
-		o=$(s2 'udhcpc -i wlan0 -n -q -t 5 -T 3 -s /usr/local/share/udhcpc/wlan-lease.script; echo UDHCPC_RC=$?')
-		echo "$o" | grep -q '^UDHCPC_RC=0$' && break
-		[ -n "$told" ] && [ "$told" = lease ] || stage net wait "no DHCP lease yet; asking again"
-		told=lease
-		sleep 10
-	done
-	GW=$(s2 'cat /run/wlan-lease.gw' | head -n 1)
-	ADDR=$(s2 'ip -4 addr show dev wlan0' | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -n 1)
-	stage net ok "wlan0 ${ADDR:-?}"
-	ssh_up
 }
 
 # The user's extra SSH source subnets -> SSH_FROM (blank-separated; empty: none) and, if the setting is left out,
@@ -836,17 +559,16 @@ ssh_from() {
 	SSH_FROM=${SSH_FROM% }
 }
 
-# oqvr-ssh up GW [SRC ...] from the bundle in /tmp/oqvr/ssh after its pinned SHA256SUMS check (output in o).
+# oqvr-ssh up GW [SRC ...] from the bundle in /tmp/oqvr/ssh (output in o).
 ssh_up_cmd() {
 	# The host's ssh.up line, the sources after the gateway as a host-driven boot passes them.
 	# writes: dropbear on the wlan0 address, the routes (host subnet, extra sources), the filter set's elements
-	o=$(cd "$R/tmp/oqvr" && sha256sum ssh/SHA256SUMS | grep -q "^$(pin oqvr-ssh-sums) " && sha256sum -c -s ssh/SHA256SUMS &&
-		ssh/bin/oqvr-ssh up "$GW" "$@" 2>&1)
+	o=$(cd "$R/tmp/oqvr" && ssh/bin/oqvr-ssh up "$GW" "$@" 2>&1)
 }
 
 ssh_up() {
 	[ -f "$USERCFG/authorized_keys" ] && [ -f "$USERCFG/host_ed25519" ] ||
-		{ stage ssh SKIP "no SSH keys in /etc/oqvr/user"; return 1; }
+		{ stage ssh SKIP "no SSH keys in /tmp/oqvr/user"; return 1; }
 	( umask 077 && mkdir -p "$R/tmp/oqvr/ssh-key" && cp "$USERCFG/host_ed25519" "$USERCFG/authorized_keys" "$R/tmp/oqvr/ssh-key/" ) ||
 		{ stage ssh FAIL "keys not placed"; return 1; }
 	case $GW in [0-9]*.[0-9]*.[0-9]*.[0-9]*) ;; *) stage ssh FAIL "no gateway from the lease"; return 1 ;; esac
@@ -871,6 +593,12 @@ ssh_up() {
 # The controllers' calibration read (oqvr-ctrlcal, bounded by its own limits), once the image is up.
 ctrlcal() {
 	needs ctrlcal root || return 1
+	# After the client's start, never beside it: the client's runtime reads a controller's calibration itself, over
+	# its own link, when that controller reports (and takes the same lock before it opens the MCU device).
+	if oqvr-client alive > /dev/null 2>&1; then
+		stage ctrlcal SKIP "a client runs: it reads the calibration itself when it wants controller 6DoF"
+		return 0
+	fi
 	# writes: the controllers' calibration read (oqvr-ctrlcal read: oqvr-ctrllink --cal-read, MCU commands and read-only
 	# controller register reads; the blobs in RAM)
 	o=$(oqvr-ctrlcal read < /dev/null 2>&1 | grep '^CTRLCAL ' | tail -n 1)
@@ -883,35 +611,36 @@ ctrlcal() {
 	esac
 }
 
-# The menus' backend (the stage `menud` in the header). The loop runs as a grandchild, so the final wait of this
-# program does not wait for it; its pid (the loop's) is in $ST/menud.pid.
+# The menus' backend (the stage `menud` in the header): this process becomes oqvr-menud (its unit restarts it).
 menud() {
-	awk '$1 == "start" && $2 == "menud" && NF == 2 { f = 1 } END { exit !f }' "$PLAN" 2>/dev/null ||
-		{ stage menud SKIP "not in the plan"; return 0; }
-	command -v oqvr-menud > /dev/null 2>&1 || { stage menud SKIP "the initramfs has no oqvr-menud"; return 0; }
-	# writes: starts the menus' backend (a root-only socket in /tmp/oqvr/menu; never --wifi or --bt)
-	( (while :; do
-		oqvr-menud --log "$LOGDIR/menud.log"
-		sleep $MENUD_WAIT
-	done) < /dev/null > /dev/null 2>&1 &
-	echo $! > "$ST/menud.pid" )
-	stage menud ok "socket /tmp/oqvr/menu/sock, Wi-Fi changes off"
+	command -v oqvr-menud > /dev/null 2>&1 || { stage menud SKIP "the image has no oqvr-menud"; return 0; }
+	b=
+	if grep -q '^mod bluetooth ' "$PLAN" && [ "$(bt_setting)" != setup ]; then b=--bt; fi
+	stage menud ok "socket /tmp/oqvr/menu/sock, Wi-Fi changes off, Bluetooth actions $([ -n "$b" ] && echo on || echo off)"
+	# writes: the menus' backend (a root-only socket in /tmp/oqvr/menu; never --wifi; --bt: BlueZ's own client only)
+	exec oqvr-menud --log "$LOGDIR/menud.log" $b
 }
 
 client() {
 	c=
 	read -r c 2>/dev/null < "$USERCFG/client"
-	[ "$c" = lobby ] || { stage client SKIP "not asked for (/etc/oqvr/user/client)"; return 0; }
-	while [ "$(status_of gpu)" = none ]; do sleep 1; done
-	cw=0
-	while [ "$(status_of ctrlcal)" = none ] && [ "$cw" -lt "$CTRLCAL_WAIT" ]; do sleep 1; cw=$((cw + 1)); done
-	tw=0
-	while [ "$(status_of tcal)" = none ] && [ "$tw" -lt "$TCAL_WAIT" ]; do sleep 1; tw=$((tw + 1)); done
+	[ "$c" = lobby ] || { stage client SKIP "not asked for (/tmp/oqvr/user/client)"; return 0; }
 	needs client display gpu root || return 1
-	[ -x "$S2/opt/oqvr/lobby" ] || { stage client SKIP "the image has no opt/oqvr/lobby"; return 1; }
+	[ -x "$R/opt/oqvr/lobby" ] || { stage client SKIP "the image has no opt/oqvr/lobby"; return 1; }
+	# The lobby refuses to start without an optics file (the user's, or the one an earlier start of this boot put in
+	# its calibration directory): not started, and the reason named here rather than only in its own log.
+	if [ ! -f "$USERCFG/optics.json" ] && [ ! -f "$R/$LOBBY_CAL/optics.json" ]; then
+		case $(status_of optics) in
+		FAIL) stage client FAIL "no lobby: optics failed ($(detail_of optics | cut -c 1-120))" ;;
+		none) stage client FAIL "no lobby: no optics file (the optics stage did not run)" ;;
+		*) d=$(detail_of optics); stage client FAIL "no lobby: no optics file (${d%: no lobby without an optics file})" ;;
+		esac
+		return 1
+	fi
 	# writes: starts the image's lobby program under oqvr-client (display, GPU, decoder: as a client started from
-	# a shell; it reads the user's optics file from /etc/oqvr/user itself)
-	oqvr-client start "$S2/opt/oqvr/lobby" > /dev/null 2>&1
+	# a shell; it reads the user's settings from /tmp/oqvr/user itself)
+	o=$(oqvr-client start /opt/oqvr/lobby 2>&1 > /dev/null) ||
+		{ stage client FAIL "not started: $(printf '%s' "$o" | tail -n 1 | cut -c 1-120)"; return 1; }
 	stage client ok "$(oqvr-client status 2>/dev/null)"
 }
 
@@ -919,21 +648,27 @@ client() {
 # The plan's mod line for module LABEL in the bluetooth group (its words after the path), or nothing.
 bt_line() { awk -v l="$1" '$1 == "mod" && $2 == "bluetooth" && $3 == l { $1 = $2 = $3 = $4 = ""; print; exit }' "$PLAN"; }
 
-# The kernel log's count of lines matching $1 (extended regex).
-bt_count() { dmesg 2>/dev/null | grep -cE "$1"; }
+# The user's setting: on, last, setup or anything else (off).
+bt_setting() { v=; read -r v 2>/dev/null < "$USERCFG/bluetooth"; echo "$v"; }
 
-# The UART rate the device tree sets: max-speed of the Bluetooth node (a big-endian u32), else the driver's default.
+# The UART rate the device tree sets: max-speed of the Bluetooth node (a big-endian u32), else the driver's default. If
+# it cannot be read: why, which is never a rate. Not od: the image's has no options for the length and the format.
 bt_dt_speed() {
 	f=$R/$BT_DT/max-speed
 	if [ -f "$f" ]; then
-		od -An -tu1 -N4 "$f" 2>/dev/null | awk 'NF == 4 { print (($1 * 256 + $2) * 256 + $3) * 256 + $4 }'
+		hexdump -v -n 4 -e '4/1 "%u " "\n"' "$f" 2>&1 | awk '
+			NF == 4 && !/[^0-9 ]/ { print (($1 * 256 + $2) * 256 + $3) * 256 + $4; n = 1; exit }
+			{ print "unreadable (" substr($0, 1, 120) ")"; n = 1; exit }
+			END { if (!n) print "unreadable (empty)" }'
 	else
 		echo "$BT_DEFAULT_SPEED"
 	fi
 }
 
-# Everything before the first load (reads only). BT_DIGESTS: the plan's list; BT_FW: the files found. 0 = go; else
-# BT_STATUS (SKIP or FAIL) and GATE_WHY.
+# Everything before the first load (reads only). BT_DIGESTS: the digests of the headset's own files, for btqca (at most
+# BT_FILES_MAX: the kernel takes a parameter of 1024 bytes); BT_FW: the files found. 0 = go; else BT_STATUS (SKIP or
+# FAIL) and GATE_WHY.
+BT_FILES_MAX=15
 bt_pre() {
 	BT_STATUS=FAIL
 	hu=$(bt_line hci_uart)
@@ -948,8 +683,8 @@ bt_pre() {
 	for w in "$@"; do
 		case $w in sha256:*|loaded:*|bound:*) ;; *) p="$p $w" ;; esac
 	done
-	BT_DIGESTS=${p# fw_sha256=}
-	[ "$p" != "$BT_DIGESTS" ] && echo "$BT_DIGESTS" | grep -Eqx '[0-9a-f]{64}(,[0-9a-f]{64})*' ||
+	tested=${p# fw_sha256=}
+	[ "$p" != "$tested" ] && echo "$tested" | grep -Eqx '[0-9a-f]{64}(,[0-9a-f]{64})*' ||
 		{ GATE_WHY="the plan's btqca line is not exactly one fw_sha256= digest list"; return 1; }
 	want=$(pin bt-speed)
 	got=$(bt_dt_speed)
@@ -957,155 +692,414 @@ bt_pre() {
 		{ GATE_WHY="UART rate: the plan says ${want:-nothing}, the device tree ${got:-unreadable}"; return 1; }
 	[ -z "$(ls "$R/sys/class/bluetooth" 2>/dev/null)" ] || { GATE_WHY="an hci device exists before the load"; return 1; }
 	fw_dirs
-	seen= known= unknown= np=0 nn=0
+	seen= known= other= BT_DIGESTS= nd=0
 	for d in $FW_DIRS; do
 		for f in "$R$d"/qca/htbtfw*.tlv "$R$d"/qca/htnv*.bin; do
-			[ -f "$f" ] || continue
+			[ -s "$f" ] || continue
 			n=${f##*/}
 			case " $seen " in *" $n "*) continue ;; esac   # the kernel takes the first one it finds
 			seen="$seen $n"
 			s=$(sha256sum "$f")
 			s=${s%% *}
 			case ",$BT_DIGESTS," in
-			*",$s,"*)
-				known="$known $n"
-				case $n in htbtfw*) np=$((np + 1)) ;; *) nn=$((nn + 1)) ;; esac ;;
-			*) unknown="$unknown $n (${s%"${s#????????????}"})" ;;
+			*",$s,"*) ;;
+			*) BT_DIGESTS="$BT_DIGESTS${BT_DIGESTS:+,}$s" nd=$((nd + 1)) ;;
+			esac
+			case ",$tested," in
+			*",$s,"*) known="$known $n" ;;
+			*) other="$other $n:${s%"${s#????????????}"}" ;;
 			esac
 		done
 	done
-	BT_FW="known:${known:- none}${unknown:+; unknown:$unknown}"
-	if [ "$np" = 0 ] || [ "$nn" = 0 ]; then
-		BT_STATUS=SKIP GATE_WHY="Bluetooth firmware: no known patch and configuration ($BT_FW)"
+	# A file for another ROM version is not news while one of its kind is the tested one
+	o=
+	for n in $other; do
+		case " $known" in *" ${n%%[0-9]*}"*) ;; *) o="$o ${n%:*} (${n#*:})" ;; esac
+	done
+	other=$o
+	BT_FW="tested:${known:- none}${other:+; another version:$other}"
+	miss=
+	case $seen in *" htbtfw"*) ;; *) miss="$miss qca/htbtfw*.tlv" ;; esac
+	case $seen in *" htnv"*) ;; *) miss="$miss qca/htnv*.bin" ;; esac
+	if [ -n "$miss" ]; then
+		BT_STATUS=SKIP GATE_WHY="Bluetooth firmware not found:$miss"
 		return 1
 	fi
+	[ "$nd" -le $BT_FILES_MAX ] || { GATE_WHY="$nd Bluetooth firmware files, over the kernel's $BT_FILES_MAX"; return 1; }
+}
+
+# The bluetooth group with btqca's list set to BT_DIGESTS (the plan's holds the tested files' only).
+bt_group() {
+	bp=$ST/bt.plan
+	# writes: a copy of the plan in RAM, with that one parameter's value replaced
+	awk -v d="$BT_DIGESTS" '$1 == "mod" && $2 == "bluetooth" && $3 == "btqca" {
+		sub(/ fw_sha256=[0-9a-f,]*/, " fw_sha256=" d) } { print }' "$PLAN" > "$bp" ||
+		{ stage bluetooth FAIL "the plan's copy was not written"; return 1; }
+	PLAN=$bp
+	group bluetooth
 }
 
 # Bluetooth off: the image's daemons stopped, then the driver modules unloaded (hci_uart powers the core down).
+# BT_LEFT: the modules that would not unload, in words for a stage line; empty: none.
 bt_off() {
+	BT_LEFT=
 	[ "$(status_of root)" = ok ] && s2 'oqvr-bt down' > /dev/null 2>&1
 	for m in $BT_UNLOAD; do
 		# writes: one module unload (hci_uart: the Bluetooth core powered down, BT_EN low)
-		is_loaded "$m" && rmmod "$m" 2>> "$ST/insmod.err"
+		is_loaded "$m" || continue
+		rmmod "$m" 2>> "$ST/insmod.err" || BT_LEFT="$BT_LEFT $m"
 	done
+	[ -z "$BT_LEFT" ] || BT_LEFT="; still loaded:$BT_LEFT, so the controller may be on and the next start fails"
+	return 0
 }
 
-# The new kernel-log lines since BT_BASE: BT_NEW_DONE, BT_NEW_DL, BT_NEW_BAD.
+# The kernel log's lines since this start's mark in it, counted: BT_NEW_DONE, BT_NEW_DL, BT_NEW_BAD (BT_BAD's),
+# BT_NEW_STOP (BT_STOP's), and BT_BAD_LINE, the last one of BT_STOP, else of BT_BAD. The whole log if the mark is not there: a long session's log overwrites itself, so a count taken
+# before the start would be no base to subtract.
 bt_klog() {
-	BT_NEW_DONE=$(($(bt_count "$BT_DONE") - BT_BASE_DONE))
-	BT_NEW_DL=$(($(bt_count "$BT_DL") - BT_BASE_DL))
-	BT_NEW_BAD=$(($(bt_count "$BT_BAD") - BT_BASE_BAD))
+	kl=$(dmesg 2>/dev/null | M="$BT_MARK" A="$BT_DONE" B="$BT_DL" C="$BT_BAD" D="$BT_STOP" awk '
+		ENVIRON["M"] != "" && index($0, ENVIRON["M"]) { a = b = c = d = 0; l = m = ""; next }
+		$0 ~ ENVIRON["A"] { a++ } $0 ~ ENVIRON["B"] { b++ } $0 ~ ENVIRON["D"] { d++; m = $0; next }
+		$0 ~ ENVIRON["C"] { c++; l = $0 }
+		END { print a + 0, b + 0, c + 0, d + 0, d ? m : l }')
+	read -r BT_NEW_DONE BT_NEW_DL BT_NEW_BAD BT_NEW_STOP BT_BAD_LINE <<-EOK
+		${kl:-0 0 0 0}
+	EOK
+	BT_BAD_LINE=$(printf '%s' "$BT_BAD_LINE" | sed 's/^\[[^]]*\] *//; s/^Bluetooth: //' | cut -c 1-90)
 }
 
+# A start that ended before the driver was loaded, with the stage `bluetooth`: its reason for the menus too.
+bt_refused() { detail_of bluetooth > "$ST/bt.why"; }
 bt() {
+	# What an earlier start said is not this one's
+	rm -f "$ST/bt.status" "$ST/bt.why"
 	grep -q '^mod bluetooth ' "$PLAN" || { stage bluetooth SKIP "not in the plan"; return 0; }
-	v=
-	read -r v 2>/dev/null < "$USERCFG/bluetooth"
-	[ "$v" = on ] || { stage bluetooth SKIP "off (/etc/oqvr/user/bluetooth)"; return 0; }
-	needs bluetooth root || return 1
-	bt_pre || { stage bluetooth "$BT_STATUS" "$GATE_WHY"; return 1; }
-	addr=
-	if [ -f "$USERCFG/bt_addr" ]; then
-		read -r addr < "$USERCFG/bt_addr"
-		echo "$addr" | grep -Eqx '([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}' ||
-			{ stage bluetooth FAIL "bt_addr is not one address XX:XX:XX:XX:XX:XX"; return 1; }
+	want_bt=$(bt_setting)
+	case $want_bt in on|last|setup) ;; *) stage bluetooth SKIP "off (/tmp/oqvr/user/bluetooth)"; return 0 ;; esac
+	needs bluetooth root || { bt_refused; return 1; }
+	bt_pre || { stage bluetooth "$BT_STATUS" "$GATE_WHY"; bt_refused; return 1; }
+	if [ "$want_bt" != setup ]; then
+		o=$(s2 "oqvr-bt want $want_bt" 2>&1 | grep '^OQVR_BT_' | tail -n 1)
+		case $o in
+		"OQVR_BT_WANT on "*) ;;
+		"OQVR_BT_WANT off "*) stage bluetooth SKIP "off (${o#OQVR_BT_WANT off })"
+			# The only one of its reasons that refuses what the user asked for
+			case $o in *"never ended"*) bt_refused ;; esac
+			return 0 ;;
+		*) stage bluetooth FAIL "no answer from oqvr-bt want"; bt_refused; return 1 ;;
+		esac
 	fi
-	BT_BASE_DONE=$(bt_count "$BT_DONE")
-	BT_BASE_DL=$(bt_count "$BT_DL")
-	BT_BASE_BAD=$(bt_count "$BT_BAD")
-	group bluetooth || { bt_off; return 1; }
+	uptime_f
+	BT_MARK="bluetooth start at ${UPF:-?}"
+	kmsg "$BT_MARK"
+	# Not a result: if the unit's time limit ends this start, bt-off finds it and says so.
+	echo starting > "$ST/bt.status"
+	bt_group || { rm -f "$ST/bt.status"; bt_off; bt_refused; return 1; }
 	i=0
+	w=$BT_WAIT
 	while :; do
 		bt_klog
-		[ "$BT_NEW_BAD" -gt 0 ] || [ "$BT_NEW_DONE" -gt 0 ] || [ "$i" -ge "$BT_WAIT" ] && break
+		[ "$BT_NEW_BAD" = 0 ] || w=$BT_RETRY_WAIT
+		[ "$BT_NEW_STOP" -gt 0 ] || [ "$BT_NEW_DONE" -gt 0 ] || [ "$i" -ge "$w" ] && break
 		sleep 1
 		i=$((i + 1))
 	done
 	why=
-	if [ "$BT_NEW_BAD" -gt 0 ]; then
-		why="$BT_NEW_BAD refused, failed or dropped line(s) in the kernel log"
+	if [ "$BT_NEW_STOP" -gt 0 ]; then
+		why="$BT_NEW_STOP refused, failed or dropped line(s) in the kernel log: $BT_BAD_LINE"
 	elif [ "$BT_NEW_DONE" = 0 ]; then
-		why="no completed setup within ${BT_WAIT}s"
+		why="no completed setup within ${w}s"
+		[ "$BT_NEW_BAD" = 0 ] || why="$why, $BT_NEW_BAD failed line(s), the last: $BT_BAD_LINE"
 	elif [ ! -e "$R/sys/class/bluetooth/hci0" ]; then
 		why="no hci0 after the setup"
-	else
-		# writes: the image's Bluetooth daemons; the unit address (volatile) if one is given
-		o=$(s2 "oqvr-bt up $addr" 2>&1 | grep '^OQVR_BT_' | tail -n 1)
+	elif [ "$want_bt" = setup ]; then
+		o=$(s2 "oqvr-bt check" 2>&1 | grep '^OQVR_BT_' | tail -n 1)
 		bt_klog
 		case $o in
-		"OQVR_BT_UP "*) [ "$BT_NEW_BAD" = 0 ] || why="$BT_NEW_BAD refused, failed or dropped line(s) after oqvr-bt up" ;;
+		"OQVR_BT_CHECK "*) [ "$BT_NEW_STOP" = 0 ] || why="$BT_NEW_STOP refused, failed or dropped line(s) after the setup: $BT_BAD_LINE" ;;
+		*) why=${o#OQVR_BT_FAIL }; why=${why:-no result from oqvr-bt} ;;
+		esac
+	else
+		# writes: the controller's address (volatile), the image's Bluetooth daemon and sound server
+		o=$(s2 "oqvr-bt up" 2>&1 | grep '^OQVR_BT_' | tail -n 1)
+		bt_klog
+		case $o in
+		"OQVR_BT_UP "*) [ "$BT_NEW_STOP" = 0 ] || why="$BT_NEW_STOP refused, failed or dropped line(s) after oqvr-bt up: $BT_BAD_LINE" ;;
 		"") why="no result from oqvr-bt" ;;
 		*) why=${o#OQVR_BT_FAIL } ;;
 		esac
 	fi
 	if [ -n "$why" ]; then
 		bt_off
-		stage bt FAIL "$(printf '%s' "$why" | cut -c 1-120); Bluetooth off"
+		stage bt FAIL "$(printf '%s' "$why" | cut -c 1-160); Bluetooth off$BT_LEFT"
 		return 1
 	fi
-	a=${o#*addr=}
-	stage bt ok "hci0 ${a%% *}, $BT_NEW_DL file(s) downloaded ($BT_FW), bluetoothd and PipeWire up"
+	rec=
+	[ "$BT_NEW_BAD" = 0 ] || rec="; the driver recovered, $BT_NEW_BAD failed line(s), the last: $BT_BAD_LINE"
+	if [ "$want_bt" = setup ]; then
+		bt_off
+		[ -z "$BT_LEFT" ] || { stage bt FAIL "setup only: done$BT_LEFT"; return 1; }
+		stage bt ok "setup only: hci0 ${o#OQVR_BT_CHECK }, $BT_NEW_DL file(s) downloaded ($BT_FW); Bluetooth off again$rec"
+		return 0
+	fi
+	case $o in
+	*" keys=volume"*) k="address and pairings kept on the volume" ;;
+	*" keys=ram-unwritable"*) k="the volume takes no write (is it full?): a new address, and pairings end with this boot" ;;
+	*) k="no volume: a new address each boot, and pairings end with this one" ;;
+	esac
+	case $o in *" sound=yes "*) ;; *) k="$k; no sound server: no headphones" ;; esac
+	case $o in *" remembered=no "*) k="$k; that it is on could not be remembered" ;; esac
+	stage bt ok "hci0 up, $BT_NEW_DL file(s) downloaded ($BT_FW), $k$rec"
+}
+
+# --- both radios off for a long sleep (the verbs radios and radios-on in the header) ---------------------------------
+RADIOS=$R/tmp/oqvr/radios
+WIFI_PCI=sys/bus/pci/devices/0000:01:00.0
+RADIO_UNLOAD=20
+# One module unload, in the background: a driver whose chip hangs can block it for good. 0 = gone within RADIO_UNLOAD s.
+radio_unload() {
+	is_loaded "$1" || return 0
+	# writes: one module unload
+	rmmod "$1" 2>> "$ST/insmod.err" < /dev/null &
+	i=0
+	while is_loaded "$1"; do
+		[ $i -lt $((RADIO_UNLOAD * 5)) ] || return 1
+		sleep 0.2
+		i=$((i + 1))
+	done
+}
+returning() { [ -e "$R/tmp/oqvr/boot-return" ] || [ -e "$R/tmp/oqvr/boot-warm.lock" ]; }
+radios_off() {
+	was=
+	is_loaded hci_uart && was=bt
+	is_loaded ath11k_pci && was="${was:+$was }wifi"
+	[ -n "$was" ] || { stage radios SKIP "neither is on"; return 0; }
+	returning && { stage radios SKIP "a return to Android is under way"; return 0; }
+	echo busy > "$RADIOS"
+	echo "$was" > "$ST/radios.was"
+	left=
+	case $was in
+	*bt*)
+		# writes: Bluetooth off as the menu does it (oqvr-bt down, its modules unloaded)
+		s2 'timeout 60 systemctl stop oqvr-bt.service' > /dev/null 2>&1
+		is_loaded hci_uart && left=hci_uart
+		;;
+	esac
+	case $was in
+	*wifi*)
+		# writes: wpa_supplicant, the DHCP client and dropbear stopped, wlan0 down
+		s2 'timeout 60 systemctl stop oqvr-wifi.service; ip link set wlan0 down' > /dev/null 2>&1
+		stage net SKIP "off while asleep"
+		# In this order: the power goes with the second, which also puts the PCIe link in its state for that
+		if radio_unload ath11k_pci && radio_unload pci_pwrctrl_pwrseq; then
+			# writes: the unpowered chip's PCI device removed; never the root port
+			[ -e "$R/$WIFI_PCI/driver" ] || [ ! -e "$R/$WIFI_PCI/remove" ] || echo 1 > "$R/$WIFI_PCI/remove"
+		else
+			for m in ath11k_pci pci_pwrctrl_pwrseq; do is_loaded "$m" && left="${left:+$left }$m"; done
+		fi
+		;;
+	esac
+	echo off > "$RADIOS"
+	if [ -n "$left" ]; then stage radios FAIL "still loaded: $left"; else stage radios ok "off until the wake ($was)"; fi
+}
+radios_wait() { while [ -e "$R/tmp/oqvr/sleep/asleep" ] && ! returning; do sleep 2; done; }
+radios_on() {
+	was=
+	read -r was 2>/dev/null < "$ST/radios.was" || return 0
+	returning && return 0
+	echo busy > "$RADIOS"
+	case $was in
+	*wifi*)
+		# The chip's PCI device again, and with it the one the power driver binds to; as at boot, the chip has no
+		# power yet
+		# writes: one PCI bus scan
+		[ -e "$R/$WIFI_PCI" ] || is_loaded pci_pwrctrl_pwrseq || echo 1 > "$R/sys/bus/pci/rescan"
+		# writes: the wifi group as at boot (the wlan0 filter first)
+		group wifi
+		[ "$(status_of wifi)" = ok ] && s2 'timeout 10 systemctl --no-block start oqvr-wifi.service' > /dev/null 2>&1
+		;;
+	esac
+	# writes: Bluetooth's start as at boot
+	case $was in *bt*) s2 'timeout 10 systemctl --no-block start oqvr-bt.service' > /dev/null 2>&1 ;; esac
+	rm -f "$ST/radios.was"
+	echo on > "$RADIOS"
+	stage radios ok "on again ($was)"
+}
+
+# --- stage 2: the summary ---------------------------------------------------------------------------------------
+# One line over the groups: failed ones by name, skipped ones apart. A group skipped on purpose (Wi-Fi without a
+# credential, Bluetooth off) is not a failure.
+DONE_GROUPS="display ufs root files cameras wifi decoder audio gpu"
+# --- the read-write volume (header: volume) -----------------------------------------------------------------------
+volume() {
+	if [ -e "$ST/volume.status" ]; then
+		echo "oqvr-bringup: volume ran on this boot already ($(status_of volume)); never again on a boot"
+		return 0
+	fi
+	want=
+	ifnot=
+	read -r want ifnot _ 2>/dev/null < "$USERCFG/$VOL_SETTING"
+	vl=$(grep -m 1 '^volume ' "$R/$HO_STATUS" 2>/dev/null)
+	vl=${vl#volume }
+	if [ "$want" != on ]; then
+		case $vl in
+		"read-write qkx-vol,"*) stage volume SKIP "RAM only: the volume was handed over, the launch did not ask to mount it" ;;
+		*) stage volume SKIP "RAM only: no volume asked for" ;;
+		esac
+		return 0
+	fi
+	case $vl in
+	"read-write qkx-vol,"*) ;;
+	'') volume_fail "asked for, but the handoff has no volume (the launch left it out)"; return 0 ;;
+	*) volume_fail "asked for, but the handoff did not make it read-write ($vl)"; return 0 ;;
+	esac
+	# writes: the volume's own device only (oqvr-rwvol system): ext4 made on a new volume or checked (e2fsck -p),
+	# mounted on /run/oqvr-vol, its layout and the image's /var/lib entries it lacks, home/ and var-lib/ bound on
+	# /home and /var/lib
+	out=$("$R/$RWVOL" system 2>&1)
+	printf '%s\n' "$out"
+	okl=$(printf '%s\n' "$out" | sed -n 's/^OQVR_RWVOL ok system: //p' | tail -n 1)
+	stl=$(printf '%s\n' "$out" | sed -n 's/^OQVR_RWVOL stop //p' | tail -n 1)
+	if printf '%s\n' "$out" | grep -qx 'OQVR_RWVOL_END 0' && [ -n "$okl" ]; then
+		stage volume ok "$okl"
+	else
+		volume_fail "${stl:-oqvr-rwvol ended without a result}"
+	fi
+}
+# The unit has ended. A run cut short (its time limit, a crash) left no stage line: a FAIL like any other, with the
+# return where the launch asked for that (`on return`), so the headset does not stay in RAM then.
+volume_end() {
+	[ ! -e "$ST/volume.status" ] || return 0
+	want= ifnot=
+	read -r want ifnot _ 2>/dev/null < "$USERCFG/$VOL_SETTING"
+	[ "$want" = on ] || return 0
+	volume_fail "its set-up was cut short (${SERVICE_RESULT:-no result})"
+}
+# Asked for and not mounted (WHY): the stage line, and the return request when the launch asked for that.
+volume_fail() {
+	stage volume FAIL "RAM only: $1"
+	[ "$ifnot" = return ] && [ ! -e "$R/tmp/oqvr/boot-return" ] || return 0
+	# writes: the init's return request (a /tmp file; the init then does its warm return to Android)
+	# (written under another name first: the return starts on the file's existence)
+	echo "volume: $1" > "$R/tmp/oqvr/boot-return.$$" &&
+		mv "$R/tmp/oqvr/boot-return.$$" "$R/tmp/oqvr/boot-return" || : > "$R/tmp/oqvr/boot-return"
+}
+
+done_line() {
+	bad= skip=
+	for x in $DONE_GROUPS; do
+		case $(status_of "$x") in
+		ok) ;;
+		SKIP) skip="$skip $x" ;;
+		*) bad="$bad $x" ;;
+		esac
+	done
+	nb=$(echo $bad | wc -w)
+	ns=$(echo $skip | wc -w)
+	# The lobby asked for but not started: its stage's reason after the groups' count (a group count of 0 failed
+	# would otherwise read as a boot that reached the lobby).
+	lb=
+	[ "$(status_of client)" = FAIL ] && lb="; $(detail_of client | cut -c 1-140)"
+	# What else has failed by now, beside the module groups (each has its own line with the reason).
+	ot=
+	for x in filter volume optics tcal ctrlcal net ssh bluetooth bt; do
+		[ "$x" = optics ] && [ -n "$lb" ] && continue		# the client's own reason names it
+		[ "$(status_of "$x")" = FAIL ] && ot="$ot $x"
+	done
+	stage bringup done "mode=auto, $nb failed${bad:+ (${bad# })}, $ns skipped${skip:+ (${skip# })}$lb${ot:+; also failed:$ot}"
 }
 
 # --- main -------------------------------------------------------------------------------------------------------
-case ${1:-} in
-auto|modules) MODE=$1 ;;
+VERB=${1:-}
+case $VERB in
 status)
 	for f in "$ST"/*.status; do [ -e "$f" ] && echo "$(basename "$f" .status) $(cat "$f")"; done
 	exit 0
 	;;
-*) echo "usage: oqvr-bringup auto|modules|status" >&2; exit 2 ;;
+volume)
+	# Needs no plan: the user's setting, the handoff and the image's tool only
+	mkdir -p "$ST" "$LOGDIR"
+	volume
+	[ "$(status_of volume)" = FAIL ] && exit 1
+	exit 0
+	;;
+filter)
+	# Needs no plan (a host-driven boot has none that must match): the image's bundle and the kernel only
+	mkdir -p "$ST" "$LOGDIR"
+	gate_wlan_filter && { stage filter ok "Wi-Fi and the USB shell are filtered"; exit 0; }
+	stage filter FAIL "$GATE_WHY: any program on the headset, and any machine the PC forwards, can reach the USB shell if it is on"
+	exit 1
+	;;
+bt-off)
+	# The end of oqvr-bt.service, however it ended; needs no plan and does nothing if Bluetooth never started.
+	mkdir -p "$ST" "$LOGDIR"
+	bt_off
+	why=
+	read -r why 2>/dev/null < "$R/run/oqvr-bt/fault" && rm -f "$R/run/oqvr-bt/fault"
+	case $(status_of bt) in
+	ok) if [ -n "$why$BT_LEFT" ]; then stage bt FAIL "${why:-turned off}${why:+; Bluetooth off}$BT_LEFT"; else stage bt SKIP "turned off"; fi ;;
+	starting) stage bt FAIL "its start was cut short (stopped, or over its time limit); Bluetooth off$BT_LEFT" ;;
+	esac
+	exit 0
+	;;
+volume-end)
+	mkdir -p "$ST" "$LOGDIR"
+	volume_end
+	exit 0
+	;;
+group|tcal|optics|menud|net|ctrlcal|client|bt|radios|radios-on|done) ;;
+*) echo "usage: oqvr-bringup filter | volume | volume-end | group NAME | tcal | optics | menud | net | ctrlcal | client | bt | bt-off | radios | radios-on | done | status" >&2; exit 2 ;;
 esac
 mkdir -p "$ST" "$LOGDIR"
-if [ -e "$ST/started" ]; then
-	kmsg "already ran on this boot; nothing loaded"
-	echo "BRINGUP_REFUSED already ran"
-	exit 1
-fi
-echo "$MODE" > "$ST/started"
-plan_load || { stage bringup FAIL "no usable plan"; exit 1; }
-group display
-group ufs
-if [ "$MODE" = auto ]; then
-	if needs root ufs; then root_image; fi
-	[ "$(status_of root)" = ok ] && user_defaults
-	if needs files root; then user_files; fi
-	root_password
-	wivrn_key
-	optics
-	menud
-	tcal > /dev/null &
-	tree=root
-else
-	if [ -d "$R/lib/modules/$REL/kernel" ]; then echo ok > "$ST/tree.status"; else echo FAIL > "$ST/tree.status"; fi
-	tree=tree
-fi
-needs cameras "$tree" && group cameras
-if [ "$MODE" = auto ]; then
-	if needs wifi "$tree"; then
-		if [ -f "$USERCFG/wpa_supplicant.conf" ]; then group wifi; else stage wifi SKIP "no credential"; fi
-	fi
-	# The network, the controllers' calibration and the client (if asked for) in the background, each on its own: the
-	# association waits for the access point, the client for the GPU group and the calibration read; none holds the
-	# remaining groups.
-	net > /dev/null &
-	ctrlcal > /dev/null &
-	client > /dev/null &
-else
-	stage wifi SKIP "modules mode (the host's wifi-ssh step)"
-fi
-needs decoder "$tree" && group decoder
-needs audio "$tree" && group audio
-needs gpu "$tree" display && group gpu
-if [ "$MODE" = auto ]; then
-	bt > /dev/null &
-fi
-bad=0
-for x in display ufs root cameras wifi decoder audio gpu; do
-	[ "$MODE" = modules ] && { [ "$x" = root ] || [ "$x" = wifi ]; } && continue
-	[ "$(status_of "$x")" = ok ] || bad=$((bad + 1))
+plan_load || { stage "$VERB${2:+-$2}" FAIL "no usable plan"; exit 1; }
+MODDIR=$R/lib/modules/$REL
+case $VERB in
+group)
+	case ${2:-} in
+	cameras) needs cameras root && group cameras ;;
+	wifi)
+		if needs wifi root; then
+			if [ ! -f "$USERCFG/wpa_supplicant.conf" ]; then
+				stage wifi SKIP "no credential"
+			elif check_firmware "$WIFI_FW"; then
+				group wifi
+			else
+				stage wifi FAIL "$GATE_WHY"   # named at once, instead of a missing wlan0 after the wait for it
+			fi
+		fi
+		;;
+	decoder)
+		# Without its firmware the core never binds: say so at once instead of after the wait for it
+		if needs decoder root; then
+			if check_firmware "$DECODER_FW"; then group decoder; else stage decoder FAIL "$GATE_WHY"; fi
+		fi
+		;;
+	audio) needs audio root && group audio ;;
+	gpu) needs gpu root display && group gpu ;;
+	apps) needs apps root && group apps ;;
+	*) echo "oqvr-bringup: group cameras|wifi|decoder|audio|gpu|apps" >&2; exit 2 ;;
+	esac
+	;;
+tcal) tcal ;;
+optics) optics ;;
+menud) menud ;;
+net) net ;;
+ctrlcal) ctrlcal ;;
+client) client ;;
+bt) bt ;;
+radios) radios_off; radios_wait ;;
+radios-on) radios_on ;;
+done) done_line ;;
+esac
+# A unit's result: only a failure of its own stage fails it (a SKIP or a stage that needs another is not one).
+case $VERB in
+group) own=$2 ;;
+net) own="net ssh" ;;
+bt) own="bluetooth bt" ;;
+done | radios) own= ;;
+*) own=$VERB ;;
+esac
+for x in $own; do
+	[ "$(status_of "$x")" = FAIL ] && exit 1
 done
-stage bringup done "mode=$MODE, $bad group(s) not ok"
-echo BRINGUP_DONE
-wait
 exit 0

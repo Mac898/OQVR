@@ -1,0 +1,121 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# oqvr-wifi-ps: the Wi-Fi station's power saving, off while a client streams from a PC.
+#
+# With power saving on (the kernel's default) the radio sleeps between beacons, and a packet from the PC waits in the
+# access point until it wakes: up to about 0.3 s when the headset sends nothing itself.
+#
+#   oqvr-wifi-ps status      the setting, whether a stream holds power saving off, and the state the kernel has. Reads only
+#   oqvr-wifi-ps apply       the state the setting and the streams ask for (the bring-up, once wlan0 has its lease)
+#   oqvr-wifi-ps stream      a stream runs, then apply  (oqvr-wifi-awake.service's start)
+#   oqvr-wifi-ps idle        no stream runs any more, then apply  (the same unit's end, however it ended)
+#   oqvr-wifi-ps hold PID    returns once the process PID has ended  (oqvr-wifi-hold@PID.service)
+#
+# Who calls it: oqvr-wifi-awake.service runs as long as another unit wants it (StopWhenUnneeded): Steam Link's client
+# (oqvr-steamvr-vrlink.service), or oqvr-wifi-hold@PID.service, which oqvr-wv-run starts for each WiVRn client it
+# starts. So power saving comes back when the last of them ends, by itself, by a stop, by the power key's sleep or by
+# a crash.
+#
+# The user's setting, the first word of /tmp/oqvr/user/wifi_power_save:
+#   auto (default; also a missing file or any other value)   off while a client streams, else on
+#   off                                                      always off
+#   on                                                       always on, also while a client streams
+#
+# Device write: one line below (nl80211's power-save switch of wlan0, by the image's iw), and only when the kernel has
+# the other state; nothing on the radio's storage. The state read back is the kernel's: the chip has no read for it.
+# Without wlan0 nothing is written; the bring-up applies the state once it is there. Each change is one line in
+# /tmp/oqvr/log/wifi-ps.
+# Exit: 0 done (or nothing to do), 1 failed, 2 usage.
+# Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) every path is under it.
+set -u
+R=
+if [ -n "${OQVR_TEST_ROOT:-}" ]; then
+	case $OQVR_TEST_ROOT in /?*) ;; *) echo "oqvr-wifi-ps: bad OQVR_TEST_ROOT" >&2; exit 2 ;; esac
+	[ -f "$OQVR_TEST_ROOT/OQVR_TEST_ROOT" ] || { echo "oqvr-wifi-ps: OQVR_TEST_ROOT has no marker file" >&2; exit 2; }
+	R=$OQVR_TEST_ROOT
+fi
+IF=wlan0
+SETTING=$R/tmp/oqvr/user/wifi_power_save
+LOG=$R/tmp/oqvr/log/wifi-ps
+# The mark that a stream runs, and the lock around the mark and the write.
+STREAM=$R/run/oqvr-wlan-stream
+LOCK=$R/run/oqvr-wlan-stream.lock
+
+say() {
+	u=
+	read -r u _ 2>/dev/null < "$R/proc/uptime"
+	echo "oqvr-wifi-ps: $*"
+	echo "[${u:-?}] $*" 2>/dev/null >> "$LOG"
+	return 0
+}
+
+setting() {
+	v=
+	read -r v _ 2>/dev/null < "$SETTING"
+	case $v in on|off) echo "$v" ;; *) echo auto ;; esac
+}
+
+# The kernel's state: on, off, or nothing when it cannot be read.
+state() { timeout 3 iw dev $IF get power_save 2>/dev/null | sed -n 's/^[[:space:]]*Power save: \(on\|off\)$/\1/p'; }
+
+apply() {
+	s=$(setting)
+	want=$s
+	why="always $s (the setting)"
+	if [ "$s" = auto ]; then
+		if [ -e "$STREAM" ]; then want=off why="a client streams"; else want=on why="no stream"; fi
+	fi
+	[ -e "$R/sys/class/net/$IF" ] || { say "no $IF yet: nothing written ($why)"; return 0; }
+	was=$(state)
+	[ "$was" = "$want" ] && { say "power saving $want already: $why"; return 0; }
+	# writes: the radio's power saving on or off (nl80211 on wlan0; the driver tells the running firmware, nothing stored)
+	timeout 3 iw dev $IF set power_save "$want"
+	rc=$?
+	now=$(state)
+	[ "$now" = "$want" ] || { say "FAIL: power saving $want refused (iw exit $rc), the kernel has ${now:-no answer}: $why"; return 1; }
+	say "power saving $want, before: ${was:-unknown}: $why"
+}
+
+# The start time of process $1 (its stat's field 22: a later process with the same number has another), or nothing
+# when it has ended.
+started() {
+	l=
+	read -r l 2>/dev/null < "$R/proc/$1/stat" || return 0
+	set -f
+	# After the name's closing bracket: field 3 (the state) on.
+	set -- ${l##*) }
+	case ${1:-Z} in Z|X) ;; *) echo "${20:-}" ;; esac
+}
+
+# One change at a time. (10 s here and at most 9 s of iw calls stay inside the units' 20 s.)
+locked() { exec 9> "$LOCK" && flock -w 10 9 || { say "FAIL: the lock $LOCK stayed taken"; exit 1; }; }
+
+case ${1:-} in
+status)
+	[ -e "$STREAM" ] && h=yes || h=no
+	n=$(state)
+	echo "WIFI_PS setting=$(setting) stream=$h power_save=${n:-unknown}"
+	;;
+apply)
+	locked
+	apply || exit 1
+	;;
+stream)
+	locked
+	: > "$STREAM" || say "warning: no mark $STREAM"
+	apply || exit 1
+	;;
+idle)
+	# Before the lock: should it stay taken, no mark is left that keeps power saving off.
+	rm -f "$STREAM"
+	locked
+	apply || exit 1
+	;;
+hold)
+	case ${2:-} in ''|0|1|*[!0-9]*) echo "usage: oqvr-wifi-ps hold PID" >&2; exit 2 ;; esac
+	t=$(started "$2")
+	while [ -n "$t" ] && [ "$(started "$2")" = "$t" ]; do sleep 2; done
+	;;
+*) echo "usage: oqvr-wifi-ps status | apply | stream | idle | hold PID" >&2; exit 2 ;;
+esac
+exit 0

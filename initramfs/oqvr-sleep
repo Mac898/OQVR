@@ -2,20 +2,38 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # oqvr-sleep: the sleep and wake sequences that oqvr-sleepd runs for the power key.
 #
-#   oqvr-sleep sleep       stop the streaming client, blank the display (backlight 0), let CPUs 0-6 use their deep idle
-#                       state, mark the headset asleep; a guard process undoes it if the daemon ends
-#   oqvr-sleep wake        light the display (backlight 800), CPUs back to their boot setting, clear the mark, start the
-#                       client again (the user's press)
+#   oqvr-sleep sleep       stop the streaming client (or put it into its idle mode, OQVR_SLEEP_IDLE), blank the display
+#                       (backlight 0), let CPUs 0-6 use their deep idle state, mark the headset asleep; a guard
+#                       process undoes it if the daemon ends
+#   oqvr-sleep light       the same, but the runtime's idle mode keeps the proximity sensor on (OQVR_SLEEP_DIR/watch, made here,
+#                       is its sign for that), so that oqvr-sleepd wakes the headset when it is put on. The sensor hub
+#                       stays up for it, so the system is not suspended. The units of the games launcher, SteamVR and
+#                       the installed programs are stopped as in `sleep`, but not while a hold counts (oqvr-sleepd.c, "Holds")
+#   oqvr-sleep pause       the light sleep that ends nothing: the game frozen (PAUSE_UNITS), the backlight 0, the headset
+#                       marked asleep. The runtime runs on (it can't go idle with a program connected), and with it the
+#                       panel's power, tracking and the proximity sensor, so the fan and the CPUs' idle setting are
+#                       left alone. `light` or `sleep` after it ends what it kept
+#   oqvr-sleep deepen      from `light` to `sleep`: the sensor off (the watch file removed), every hold removed and what
+#                       they kept ended
+#   oqvr-sleep wake        CPUs back to their boot setting, clear the mark, start the client again (the user's press;
+#                       after an idle sleep: resume it, a new start if that fails), then light the display (backlight
+#                       800) at the client's first frame (OQVR_SLEEP_FRAME_FILE), so the text console is never seen
+#                       between the two
 #   oqvr-sleep resume      as wake, without starting the client: the guard, the init's wake request, the daemon's exit,
-#                       a failed cue
+#                       a failed cue (a client in its idle mode stays so: the next press sleeps, the one after wakes it)
 #   oqvr-sleep cue         the in-headset sign that releasing the power key now returns to Android: the display off for
 #                       300 ms, then on again; only while the headset is awake and the display lit at 800
 #   oqvr-sleep guard PID   (started by sleep, not by hand) resume when PID (the daemon) ends or the init asks for a wake;
 #                       with OQVR_SLEEP_FAN=1 it also watches the temperatures and turns the fan back on
 #   oqvr-sleep status      print the mark, the backlight, the CPUs' idle setting and the client's processes
+#   oqvr-sleep check asleep|awake   reads only: whether the headset is fully asleep, or fully awake again; one line
+#                       per part and one result line (check_asleep, check_awake below). Exit 0 all right, 1 not
 #
 # Device writes: only the lines in the block "The device writes" below, nothing else (the backlight and CPU idle
-# lines always; the fan and display power lines only with their switches). No MCU command, no module load. Without
+# lines always; the fan and display power lines only with their switches). `pause` and the thaw write one more file, a
+# unit's cgroup.freeze, which is the kernel's process control and no device. No MCU command, no module load (the idle
+# request makes the client's runtime stop its cameras and controllers and give the display back, as its own end
+# does, and the resume start them again as its start does: the runtime's writes, not this program's). Without
 # OQVR_SLEEP_DPMS=1 the panel stays powered and its video keeps running while blanked.
 # Every blank can be undone: a failed read-back lights the display again at once; a second press, the init's wake
 # request (/tmp/oqvr/sleep-wake: the monitor's actions and the return to Android) and the daemon's end run wake or resume.
@@ -30,6 +48,15 @@
 #                                        to OQVR_SLEEP_DIR/client.log); empty: the client is not restarted
 #   OQVR_SLEEP_SUPERVISOR=oqvr-client         the init's client supervisor; if it is on PATH, sleep stops the client
 #                                        through it and wake starts it again with its saved command; empty: not used
+#   OQVR_SLEEP_IDLE=1                       1: with the supervisor, sleep first asks it for the client's idle mode
+#                                        (`oqvr-client idle`: the lobby stops the app and keeps its runtime, which
+#                                        gives the display back to the console and stops the cameras and controllers),
+#                                        marked by OQVR_SLEEP_DIR/idled, and wake resumes it (`oqvr-client resume`):
+#                                        no cold start. A client without an idle mode, or one that fails: stopped as
+#                                        before; a failed resume: the client stopped and started anew. The mark is there
+#                                        from the request on, so a sleep cut short in it is resumed too. 0: always the stop
+#   OQVR_SLEEP_IDLE_WAIT=20                 seconds the idle request and the resume may each take (1..120; each takes
+#                                        1 to 2). A whole sleep or wake has to fit in oqvr-sleepd's --hook-max-s
 #   OQVR_SLEEP_BLANK=1                      0: sleep leaves the backlight as it is (wake still lights it at 800)
 #   OQVR_SLEEP_CPUIDLE=1                    0: sleep leaves the CPUs' idle setting as it is (wake still puts it back)
 #   OQVR_SLEEP_CUE=1                        0: `cue` does nothing
@@ -39,16 +66,20 @@
 #   OQVR_SLEEP_LED_FILE=/tmp/oqvr/led-sleep  the request file: "asleep" while asleep, removed when awake
 #   OQVR_SLEEP_FAN=1                        1: sleep turns the fan off (pwm1 0) when it runs at the cooling map's idle
 #                                        duty 84 (cooling state 0), every zone reads under FAN_OFF_RAW and the fan
-#                                        zone under FAN_OFF_ZONE, and the guard runs; the guard turns it back on (84)
-#                                        when the fan zone reaches FAN_ON_ZONE, any zone FAN_ON_RAW, a zone or the fan
-#                                        cannot be read, the fan keeps spinning, or the guard ends; wake and resume
+#                                        zone under FAN_OFF_ZONE, the guard runs and no client does, except one in
+#                                        its idle mode; the guard turns it back on (84) within about 5 s when a client
+#                                        runs or is being started, whoever started it, the fan zone reaches
+#                                        FAN_ON_ZONE, any zone FAN_ON_RAW, a zone or the fan cannot be read, the fan
+#                                        keeps spinning, or the guard ends; wake and resume
 #                                        put 84 back. A duty the kernel set meanwhile (a trip: 138/175/255) is left
 #                                        as it is. While asleep with the fan on (too warm at the sleep, or back on
 #                                        after the fan zone reached FAN_ON_ZONE) the guard checks again every 5 s and
 #                                        turns it off once the same conditions hold with the fan zone under
-#                                        FAN_REOFF_ZONE (hysteresis against FAN_ON_ZONE), at most FAN_REOFF_MAX times
-#                                        a sleep; never again in that sleep after a back-on for any other reason (a
-#                                        read failed, the fan kept turning). 0: the fan is never touched
+#                                        FAN_REOFF_ZONE (hysteresis against FAN_ON_ZONE), as often as that happens.
+#                                        After a back-on because a read failed: once the reads have been good for
+#                                        FAN_GOOD re-checks in a row. Never again in that sleep after a fault of the
+#                                        fan itself (it kept turning, the off write did not read back). 0: the fan
+#                                        is never touched
 #   OQVR_SLEEP_DPMS=1                       1: once the backlight is confirmed at 0 (and the CPUs' idle set), the
 #                                        display is powered off through the console's blank (DRM DPMS: the panel, its
 #                                        supplies, the DSI links and the display pipeline), checked by
@@ -58,11 +89,24 @@
 #                                        panel errors in the kernel log after it: logged, powered off again in the
 #                                        error case, and the wake goes on; nothing loops). A wake the init asks for
 #                                        before a return to Android leaves it off (the reset powers it from cold).
+#                                        After a power-on that failed, the next press tries it again.
 #                                        Only a display this program powered off is powered on. 0: never touched.
+#   OQVR_SLEEP_FRAME_FILE=/tmp/oqvr/lobby/first-frame   the mark the client's runtime creates at the end of its first
+#                                        presented frame (the lobby's OQVR_KMS_FIRST_FRAME_FILE); removed just
+#                                        before wake starts the client
+#   OQVR_SLEEP_FRAME_WAIT=8                 wake, when it started the client and this program had blanked the display:
+#                                        the backlight stays at 0 (the panel powered, its picture unseen) until that
+#                                        mark is there, at most this many seconds (0..20), or until the client is no
+#                                        longer running (the supervisor's alive, once a second); then it is lit at 800
+#                                        as always. A signal meanwhile lights it before the exit. 0: lit before the
+#                                        client starts (the console shows until its first frame)
 #   OQVR_SLEEP_PMSG=/dev/pmsg0              the sleep's events (sleep, wake, resume, failures) also go there (the
 #                                        pstore ring that survives the warm return), if it is a character device
 #   OQVR_SLEEP_WAKE_REQUEST=/tmp/oqvr/sleep-wake   the init's wake request, served by the guard while asleep
 #   OQVR_SLEEP_DAEMON_PID                         set by oqvr-sleepd: the daemon the guard watches (no guard without it)
+#   OQVR_SLEEP_GUARD_WAIT=100                seconds the guard waits for a sequence that runs before it resumes without its
+#                                        lock: past the time oqvr-sleepd gives a hook (its --hook-max-s, 90, and 5 more
+#                                        until the SIGKILL), so only one that can't be killed is not waited for
 #   OQVR_SLEEP_SHELL=sh                     the shell the guard runs under
 #   OQVR_SLEEP_KLOG_FILE=/tmp/kernel.log    the init's copy of the kernel log (its follower); OQVR_SLEEP_KMSG=/dev/kmsg
 #                                        the kernel log a marker line goes to (the check below; tests only)
@@ -88,15 +132,22 @@ LED=${OQVR_SLEEP_LED:-1}
 LEDFILE=${OQVR_SLEEP_LED_FILE:-/tmp/oqvr/led-sleep}
 FAN=${OQVR_SLEEP_FAN:-1}
 DPMS=${OQVR_SLEEP_DPMS:-1}
-SLEEPD=${OQVR_SLEEP_DAEMON:-/bin/oqvr-sleepd}
+SLEEPD=${OQVR_SLEEP_DAEMON:-/usr/bin/oqvr-sleepd}
 PMSG=${OQVR_SLEEP_PMSG:-/dev/pmsg0}
 KLOG_FILE=${OQVR_SLEEP_KLOG_FILE:-/tmp/kernel.log}
 KMSG=${OQVR_SLEEP_KMSG:-/dev/kmsg}
 WAKEREQ=${OQVR_SLEEP_WAKE_REQUEST:-/tmp/oqvr/sleep-wake}
+# The light sleep's sign: the runtime keeps the proximity sensor on while it is there (its OQVR_PROX_WATCH_FILE)
+WATCH=$DIR/watch
 DPID=${OQVR_SLEEP_DAEMON_PID:-}
 GSHELL=${OQVR_SLEEP_SHELL:-sh}
 SUP=${OQVR_SLEEP_SUPERVISOR-oqvr-client}
 [ -n "$SUP" ] && ! command -v "$SUP" > /dev/null 2>&1 && SUP=
+FRAME=${OQVR_SLEEP_FRAME_FILE:-/tmp/oqvr/lobby/first-frame}
+FRAME_WAIT=${OQVR_SLEEP_FRAME_WAIT:-8}
+IDLE=${OQVR_SLEEP_IDLE:-1}
+IDLE_WAIT=${OQVR_SLEEP_IDLE_WAIT:-20}
+GUARD_WAIT=${OQVR_SLEEP_GUARD_WAIT:-100}
 
 BL=$SYS/sys/class/backlight/ae94000.dsi.0/brightness
 # The kernel-log lines that follow a failed panel command (a failed backlight write has no other sign: the panel
@@ -110,9 +161,13 @@ log() {
 	echo "oqvr-sleep: [${up:-?}] $*" >> "$DIR/log" 2>/dev/null
 }
 
-for v in "$BLANK" "$CPUIDLE" "$CUE" "$LED" "$FAN" "$DPMS"; do
-	case $v in 0 | 1) ;; *) echo "oqvr-sleep: OQVR_SLEEP_BLANK, _CPUIDLE, _CUE, _LED, _FAN and _DPMS are 0 or 1" >&2; exit 2 ;; esac
+for v in "$BLANK" "$CPUIDLE" "$CUE" "$LED" "$FAN" "$DPMS" "$IDLE"; do
+	case $v in 0 | 1) ;; *) echo "oqvr-sleep: OQVR_SLEEP_BLANK, _CPUIDLE, _CUE, _LED, _FAN, _DPMS and _IDLE are 0 or 1" >&2; exit 2 ;; esac
 done
+case $IDLE_WAIT in
+[1-9] | [1-9][0-9] | 1[01][0-9] | 120) ;;
+*) echo "oqvr-sleep: OQVR_SLEEP_IDLE_WAIT must be 1..120" >&2; exit 2 ;;
+esac
 case $WAIT in
 '' | *[!0-9]*) echo "oqvr-sleep: OQVR_SLEEP_CLIENT_WAIT must be 1..60" >&2; exit 2 ;;
 esac
@@ -124,7 +179,10 @@ case $CLIENT in
 /*) ;;
 *) echo "oqvr-sleep: OQVR_SLEEP_CLIENT must start with /" >&2; exit 2 ;;
 esac
+case $GUARD_WAIT in [1-9] | [1-9][0-9] | [1-9][0-9][0-9]) ;; *) echo "oqvr-sleep: OQVR_SLEEP_GUARD_WAIT must be 1..999" >&2; exit 2 ;; esac
 case $DPID in '' | [1-9] | [1-9]*[0-9]) ;; *) echo "oqvr-sleep: OQVR_SLEEP_DAEMON_PID must be a pid" >&2; exit 2 ;; esac
+case $FRAME in /*) ;; *) echo "oqvr-sleep: OQVR_SLEEP_FRAME_FILE must start with /" >&2; exit 2 ;; esac
+case $FRAME_WAIT in [0-9] | 1[0-9] | 20) ;; *) echo "oqvr-sleep: OQVR_SLEEP_FRAME_WAIT must be 0..20" >&2; exit 2 ;; esac
 mkdir -p "$DIR" || exit 1
 
 # --- The device writes: these lines are all this program ever writes to the device -----------------------------
@@ -133,8 +191,8 @@ mkdir -p "$DIR" || exit 1
 # level the panel driver is loaded with. No other value.
 bl_off() { echo 0 > "$BL"; }
 bl_on() { echo 800 > "$BL"; }
-# The deep idle state (state1, per-CPU power collapse) of one CPU, 0 to 6 only: 0 = allowed, 1 = off (the boot
-# setting). CPU 7 is never touched.
+# The deep idle state (state1, per-CPU power collapse) of one CPU, 0 to 6 only: 0 = allowed, 1 = off. CPU 7 is
+# never touched.
 idle_allow() { case $1 in [0-6]) echo 0 > "$SYS/sys/devices/system/cpu/cpu$1/cpuidle/state1/disable" ;; *) return 1 ;; esac; }
 idle_off() { case $1 in [0-6]) echo 1 > "$SYS/sys/devices/system/cpu/cpu$1/cpuidle/state1/disable" ;; *) return 1 ;; esac; }
 # OQVR_SLEEP_FAN=1 only: the fan's duty through the mainline pwm-fan hwmon's pwm1, the node tools/dev's fan-test and
@@ -155,15 +213,18 @@ DPMS_F=$SYS/sys/class/drm/card0-DSI-1/dpms
 # zones): 60 C (hyst 7) -> duty 138, 65 C -> 175, 70 C (hyst 10) -> 255. Off only below FAN_OFF_ZONE on that zone and
 # FAN_OFF_RAW on every zone; the guard turns it back on at FAN_ON_ZONE (the lowest trip less 10 C: its old hysteresis,
 # and fan-duty's idle bound) or FAN_ON_RAW on any zone (a raw zone runs up to about 5 C over the mean at p90).
-FAN_OFF_ZONE=45000
+FAN_OFF_ZONE=48000
 FAN_OFF_RAW=50000
 FAN_ON_ZONE=50000
 FAN_ON_RAW=55000
 FAN_IDLE=84
 # The guard's re-check while asleep: off again only under FAN_REOFF_ZONE on the fan zone (1 C under the sleep's own
-# check, 6 C under FAN_ON_ZONE, so it does not flap) and FAN_OFF_RAW on every zone, at most FAN_REOFF_MAX times a sleep.
-FAN_REOFF_ZONE=44000
-FAN_REOFF_MAX=12
+# check, 3 C under FAN_ON_ZONE, so it does not flap) and FAN_OFF_RAW on every zone. No count: every off has to pass the
+# same limits, however often a long sleep crosses them.
+FAN_REOFF_ZONE=47000
+# Re-checks (5 s each) in a row with the zones and the fan readable before the fan may go off after a failed read: with
+# the fan off, a sensor that comes and goes must not be what watches the heat.
+FAN_GOOD=12
 
 # plog TEXT: log, and one record in pmsg (the warm return keeps it; Android shows it as pmsg-ramoops-0). Printable
 # ASCII only, the same "oqvr <uptime> <text>" form as the init's records.
@@ -275,7 +336,7 @@ dpms_off() {
 }
 
 # The display powered on again, if this program powered it off. $1 = return: a return to Android follows, leave it off.
-# 1 = not confirmed on (logged; the wake goes on).
+# 1 = not confirmed on (logged; the wake goes on; the mark kept, so the next wake tries again).
 dpms_on() {
 	[ -e "$DIR/poweroff" ] || return 0
 	rm -f "$DIR/poweroff"
@@ -299,6 +360,7 @@ dpms_on() {
 			[ "$fb" = 0 ] && fast_count
 			if [ -n "$FC" ] && [ "$FC" -gt 0 ]; then
 				vt_blank > /dev/null 2>&1
+				: > "$DIR/poweroff"
 				log "display power: on with $FC new panel error lines in the kernel log: powered off again, the display did not come back; the wake goes on"
 				return 1
 			fi
@@ -307,6 +369,7 @@ dpms_on() {
 		fi
 		log "display power: on not confirmed (vt unblank rc $r, dpms '${DPMSV}', try $t)"
 	done
+	: > "$DIR/poweroff"
 	log "display power: still '${DPMSV}' after one retry: left; the wake goes on (the way back to Android does not need the display)"
 	return 1
 }
@@ -349,6 +412,11 @@ blank() {
 		log "display: no kernel-log copy at $KLOG_FILE, so a blank could not be checked: not blanked"
 		return 1
 	fi
+	bl_read
+	if [ -n "$PAUSED" ] && [ -e "$DIR/blanked" ] && [ "$BLV" = 0 ]; then
+		log "display: still blanked by the pause"
+		return 0
+	fi
 	: > "$DIR/blanked"
 	if bl_set off; then
 		log "display: blanked ($BL_WHY)"
@@ -359,7 +427,8 @@ blank() {
 	return 1
 }
 
-# Every CPU 0-6 whose state1 is a cpu-sleep state: $1 = 0 (allow) or 1 (boot setting), read back.
+# Every CPU 0-6 whose state1 is a cpu-sleep state: $1 = 0 (allow) or boot (each CPU's boot setting: the kernel's
+# default for its state1, state1/default_status enabled = 0, disabled = 1; 1 where it reads neither), read back.
 # 0 = every write read back as written.
 cpu_idle() {
 	bad=
@@ -376,16 +445,24 @@ cpu_idle() {
 		cpu-sleep-*) ;;
 		*) log "cpu idle: cpu$c state1 is '${n}', not a cpu-sleep state: not touched"; continue ;;
 		esac
+		want=0
+		tag=$c
+		if [ "$1" = boot ]; then
+			want=
+			read -r want 2>/dev/null < "$d/default_status"
+			case $want in enabled) want=0 ;; *) want=1 ;; esac
+			tag=$c=$want
+		fi
 		v=
 		read -r v 2>/dev/null < "$d/disable"
-		if [ "$v" = "$1" ]; then
-			done_="$done_ $c"
+		if [ "$v" = "$want" ]; then
+			done_="$done_ $tag"
 			continue
 		fi
-		if [ "$1" = 0 ]; then idle_allow "$c"; else idle_off "$c"; fi
+		if [ "$want" = 0 ]; then idle_allow "$c"; else idle_off "$c"; fi
 		v=
 		read -r v 2>/dev/null < "$d/disable"
-		if [ "$v" = "$1" ]; then done_="$done_ $c"; else bad="$bad cpu$c='$v'"; fi
+		if [ "$v" = "$want" ]; then done_="$done_ $tag"; else bad="$bad cpu$c='$v'"; fi
 	done
 	if [ -n "$bad" ]; then
 		log "cpu idle: disable=$1 not read back on:$bad (set on:${done_:- none})"
@@ -429,6 +506,13 @@ fan_temps() {
 	done
 }
 
+# 0 if a client that draws runs or is being started, whoever started it: one in its idle mode does not count.
+client_works() {
+	if [ -n "$SUP" ]; then "$SUP" starting || "$SUP" busy; return; fi
+	client_pids
+	[ -n "$CPIDS" ]
+}
+
 # FCUR = the pwm-fan cooling device's state ('' if none).
 fan_cdev() {
 	FCUR=
@@ -441,7 +525,7 @@ fan_cdev() {
 
 # The fan off (only from the idle duty, cool): $1 = the fan zone's bound (FAN_OFF_ZONE at the sleep, FAN_REOFF_ZONE in
 # the guard's re-check). Remembered in DIR/fanoff (the rpm before and the time). 0 = off (FAN_MSG says how); 1 = left
-# on (FAN_WHY says why, FAN_KEY its kind: hwmon, duty, warm); 2 = the off write did not read back (put back on).
+# on (FAN_WHY says why, FAN_KEY its kind: hwmon, duty, warm, client); 2 = the off write did not read back (put back on).
 fan_off() {
 	FAN_MSG=
 	FAN_WHY=
@@ -467,6 +551,11 @@ fan_off() {
 		FAN_KEY=warm
 		return 1
 	fi
+	if client_works; then
+		FAN_WHY="a client runs or is being started"
+		FAN_KEY=client
+		return 1
+	fi
 	r0=
 	read -r r0 2>/dev/null < "$FAN_H/fan1_input"
 	up=$(cut -d' ' -f1 "$PROC/uptime" 2>/dev/null)
@@ -476,7 +565,7 @@ fan_off() {
 	read -r v 2>/dev/null < "$FAN_H/pwm1"
 	if [ "$v" != 0 ]; then
 		log "fan: off not read back ('${v}'): back on"
-		: > "$DIR/fanhold"
+		echo fault > "$DIR/fanhold"
 		fan_restore "the off write did not read back"
 		return 2
 	fi
@@ -504,25 +593,42 @@ fan_sleep() {
 # The guard's re-check (every 5 s while asleep, the fan on and not held): off once fan_off's conditions hold with
 # the fan zone under FAN_REOFF_ZONE. Only with the mark at "asleep" (the sleep sequence and its own fan step done)
 # and the lock free (never during a sleep, wake or resume sequence). A "left on" is logged when its kind changes.
-FAN_REOFFS=0
+# DIR/fanhold: `read` after a failed read, `fault` after a fault of the fan itself, which stays for the sleep.
+FAN_GOODS=0
 FAN_LAST=
+# 0 once the zones, the fan zone and the fan's speed have been readable FAN_GOOD times in a row.
+fan_reads_good() {
+	fan_temps
+	fg=
+	fan_find && read -r fg 2>/dev/null < "$FAN_H/fan1_input"
+	case $fg in '' | *[!0-9]*) fg= ;; esac
+	if [ "$TN" = 0 ] || [ -z "$TFAN" ] || [ -z "$fg" ]; then
+		FAN_GOODS=0
+		return 1
+	fi
+	FAN_GOODS=$((FAN_GOODS + 1))
+	[ "$FAN_GOODS" -ge "$FAN_GOOD" ]
+}
 fan_recheck() {
 	[ "$FAN" = 1 ] || return 0
 	[ -e "$DIR/fanoff" ] && return 0
-	[ -e "$DIR/fanhold" ] && return 0
-	[ "$FAN_REOFFS" -lt "$FAN_REOFF_MAX" ] || return 0
-	mkdir "$DIR/lock" 2>/dev/null || return 0
-	echo $$ > "$DIR/lock/pid"
-	LOCKED=1
+	if [ -e "$DIR/fanhold" ]; then
+		fh=
+		read -r fh 2>/dev/null < "$DIR/fanhold"
+		[ "$fh" = read ] || return 0
+		fan_reads_good || return 0
+		rm -f "$DIR/fanhold"
+		log "fan: readable again on $FAN_GOODS checks in a row (fan zone $TFAN, hottest zone $TMAX, $fg rpm): may go off again"
+	fi
+	lock_try || return 0
 	m=
 	read -r m _ 2>/dev/null < "$DIR/asleep"
 	if [ "$m" = asleep ]; then
 		fan_off "$FAN_REOFF_ZONE"
 		case $? in
 		0)
-			FAN_REOFFS=$((FAN_REOFFS + 1))
 			FAN_LAST=
-			log "fan: off by the guard's re-check ($FAN_MSG; $FAN_REOFFS of $FAN_REOFF_MAX this sleep)"
+			log "fan: off by the guard's re-check ($FAN_MSG)"
 			;;
 		1)
 			[ "$FAN_KEY" = "$FAN_LAST" ] || log "fan: re-check: left on ($FAN_WHY)"
@@ -555,22 +661,32 @@ fan_restore() {
 	[ "$v" = "$FAN_IDLE" ]
 }
 
-# The guard's fan watch (every 5 s while DIR/fanoff exists): back on when hot, unreadable, or not stopping.
+# Back on because a read failed ($1); it may go off again after FAN_GOOD good ones.
+fan_unread() {
+	echo read > "$DIR/fanhold"
+	FAN_GOODS=0
+	fan_restore "$1"
+}
+
+# The guard's fan watch (every 5 s while DIR/fanoff exists): back on when hot, unreadable, or not stopping,
+# and when a client was started meanwhile (the re-check turns it off again once that client has ended or gone idle).
 fan_watch() {
 	[ -e "$DIR/fanoff" ] || return 0
 	fan_temps
 	if [ "$TN" = 0 ] || [ -z "$TFAN" ]; then
-		: > "$DIR/fanhold"
-		fan_restore "the zones cannot be read"
+		fan_unread "the zones cannot be read ($TN zones, fan zone '${TFAN}')"
 		return 0
 	fi
 	if [ "$TFAN" -ge "$FAN_ON_ZONE" ] || [ "$TMAX" -ge "$FAN_ON_RAW" ]; then
 		fan_restore "fan zone $TFAN, hottest zone $TMAX"
 		return 0
 	fi
+	if client_works; then
+		fan_restore "a client runs or is being started"
+		return 0
+	fi
 	if ! fan_find; then
-		: > "$DIR/fanhold"
-		fan_restore "the fan cannot be read"
+		fan_unread "the fan cannot be read (not exactly one pwm-fan hwmon)"
 		return 0
 	fi
 	r0=
@@ -581,46 +697,69 @@ fan_watch() {
 	r=
 	read -r r 2>/dev/null < "$FAN_H/fan1_input"
 	case $r0:$t0:$r:$up in
-	*[!0-9:]* | *::* | :* | *:) : > "$DIR/fanhold"; fan_restore "the fan's speed cannot be read"; return 0 ;;
+	*[!0-9:]* | *::* | :* | *:) fan_unread "the fan's speed cannot be read (before '${r0}', now '${r}')"; return 0 ;;
 	esac
 	# 10 s after the off write the fan must have slowed below 70 % of its speed before (else the off is not one)
 	if [ $((up - t0)) -ge 10 ] && [ "$r0" -gt 0 ] && [ $((r * 10)) -ge $((r0 * 7)) ]; then
-		: > "$DIR/fanhold"
+		echo fault > "$DIR/fanhold"
 		fan_restore "the fan still turns at $r rpm (before $r0)"
 	fi
 	return 0
 }
 
-# The lock: one sequence at a time (a sleep, a wake, a resume or a cue). Taken from a holder that has ended.
-# $1 = what wants it; $2 = 1: go on without it after 20 s (resume: lighting the display never waits for ever).
+# The lock: one sequence at a time (a sleep, a wake, a resume or a cue), and none during the monitor's suspend
+# (oqvr-service). It is the kernel's lock on an open file, so it ends with its holder and is never taken from a live one.
+# What a sequence starts and leaves running gets no fd 9; what it waits for may outlive a killed holder for a moment.
+# The file's content is only for the log.
+LOCKF=$DIR/sequence.lock
+LOCKED=
+lock_try() {
+	# (a failed redirection of `exec` alone would end the shell)
+	[ -e "$LOCKF" ] || true 2>/dev/null >> "$LOCKF"
+	{ command exec 9< "$LOCKF"; } 2>/dev/null || return 1
+	if flock -n 9; then
+		LOCKED=1
+		echo $$ 2>/dev/null > "$LOCKF"
+		return 0
+	fi
+	exec 9<&-
+	return 1
+}
+unlock() {
+	[ -n "$LOCKED" ] || return 0
+	LOCKED=
+	flock -u 9
+	exec 9<&-
+}
+trap 'unlock' EXIT
+lock_holder() { LH=; read -r LH 2>/dev/null < "$LOCKF"; LH=${LH:-?}; }
+# A resume that goes on without the lock says so to the sequence that has it, which then doesn't end asleep (sleep_end),
+# and takes the mark away first, so that the monitor doesn't suspend the system meanwhile.
+woken() {
+	: > "$DIR/woken"
+	rm -f "$DIR/asleep"
+}
+# $1 = what wants it; $2 = 1: go on without it after 20 s (lighting the display never waits for ever).
 lock() {
 	n=0
-	while ! mkdir "$DIR/lock" 2>/dev/null; do
-		h=
-		read -r h 2>/dev/null < "$DIR/lock/pid"
-		if [ -n "$h" ] && ! kill -0 "$h" 2>/dev/null; then
-			log "lock: holder $h has ended: taken over"
-			rm -rf "$DIR/lock"
-			continue
-		fi
+	until lock_try; do
 		n=$((n + 1))
 		if [ "$n" -ge 200 ]; then
+			lock_holder
 			if [ "${2:-0}" = 1 ]; then
-				log "lock: held by ${h:-?} for 20 s: $1 goes on without it"
+				log "lock: held by $LH for 20 s: $1 goes on without it"
+				woken
 				return 0
 			fi
-			log "lock: held by ${h:-?} for 20 s: $1 not run"
+			log "lock: held by $LH for 20 s: $1 not run"
 			return 1
 		fi
 		sleep 0.1
 	done
-	echo $$ > "$DIR/lock/pid"
-	LOCKED=1
 	return 0
 }
-LOCKED=
-unlock() { [ -n "$LOCKED" ] && rm -rf "$DIR/lock"; LOCKED=; }
-trap 'unlock' EXIT
+# 1 in a sleep that follows `pause`
+PAUSED=
 
 # CPIDS = the client's pids (space-separated). Reads /proc/<pid>/cmdline only.
 client_pids() {
@@ -630,7 +769,7 @@ client_pids() {
 		pid=${p##*/}
 		[ "$pid" = "$$" ] && continue
 		# argv, one per line (NUL -> newline); a read failure (process gone) gives nothing
-		args=$(tr '\000' '\n' < "$p/cmdline" 2>/dev/null) || continue
+		args=$(tr '\000' '\n' 2>/dev/null < "$p/cmdline") || continue
 		[ -n "$args" ] || continue
 		a0=${args%%
 *}
@@ -659,7 +798,7 @@ client_pids() {
 running() {
 	kill -0 "$1" 2>/dev/null || return 1
 	st=
-	read -r st < "$PROC/$1/stat" 2>/dev/null || return 1
+	read -r st 2>/dev/null < "$PROC/$1/stat" || return 1
 	st=${st##*) }
 	case $st in Z* | X*) return 1 ;; esac
 	return 0
@@ -682,19 +821,25 @@ proc_id() {
 	return 0
 }
 
-# Through the supervisor: one stop request (one SIGTERM, never SIGKILL), then up to WAIT s for the client to end.
+# 0 if the supervisor has a client, or one whose start is under way (in this order: a start may end in between).
+sup_up() { "$SUP" starting || "$SUP" alive; }
+
+# Through the supervisor: one stop request (one SIGTERM, never SIGKILL), then up to WAIT s for the client to end. A
+# start under way, whoever asked for it, takes the request too and does not run its client (it gives up after 10 s;
+# a supervisor later than that still finds the request).
+# $1 = the reason (default: the sleep).
 sup_stop() {
-	if ! "$SUP" alive; then
+	if ! sup_up; then
 		log "client: none running ($SUP)"
 		return 0
 	fi
 	log "client: stop through $SUP"
-	"$SUP" stop "power-key sleep" || return 1
+	"$SUP" stop --no-wait "${1:-power-key sleep}" 9<&- || return 1
 	n=0
 	while [ "$n" -lt "$WAIT" ]; do
 		sleep 1
 		n=$((n + 1))
-		if ! "$SUP" alive; then
+		if ! sup_up; then
 			log "client: ended after ${n} s"
 			return 0
 		fi
@@ -703,7 +848,106 @@ sup_stop() {
 	return 1
 }
 
+# sup_ask idle|resume: the supervisor's idle request or resume (OQVR_SLEEP_IDLE), at most IDLE_WAIT s; SA_RC its exit
+# (0 done, 3 no idle mode, else failed), SA_ERR its reason.
+sup_ask() {
+	"$SUP" "$1" "$IDLE_WAIT" 2> "$DIR/sup-ask.err" 9<&-
+	SA_RC=$?
+	SA_ERR=$(head -c 300 "$DIR/sup-ask.err" 2>/dev/null | tr '\n' ' ')
+	rm -f "$DIR/sup-ask.err"
+	return $SA_RC
+}
+# The client's idle mode instead of its stop: 0 = done (the mark DIR/idled), 1 = not done (the stop follows).
+idle_client() {
+	rm -f "$DIR/idled"
+	[ "$IDLE" = 1 ] && [ -n "$SUP" ] && [ -z "$START" ] || return 1
+	"$SUP" alive || return 1
+	# The mark before the request: when this is ended while it waits, the client still goes idle, and only a resume
+	# brings it back.
+	: > "$DIR/idled"
+	if sup_ask idle; then
+		log "client: idle through $SUP (the app stopped; the runtime kept, the display given back)"
+		return 0
+	fi
+	rm -f "$DIR/idled"
+	if [ "$SA_RC" = 3 ]; then log "client: no idle mode (${SA_ERR:-exit 3}): stopped instead"
+	else log "client: idle failed (${SA_ERR:-exit $SA_RC}): stopped instead"
+	fi
+	return 1
+}
+
+# The programs that run in units of their own, not in the client's processes: the games launcher's, SteamVR's and the
+# installed programs' (not one that runs as root: that one may be the runtime). $1 = one of UNITS. 0 if one of its units
+# has a process in it.
+UNITS="games steamvr apps"
+units_up() {
+	case $1 in
+	games) set -- games system.slice/oqvr-games- ;;
+	apps) set -- apps oqvr.slice/oqvr-apps.slice/oqvr-app@ ;;
+	*) set -- steamvr system.slice/oqvr-steamvr ;;
+	esac
+	[ -x "$SYS/usr/bin/oqvr-$1" ] &&
+		grep -qs '^populated 1' "$SYS/sys/fs/cgroup/$2"*.service/cgroup.events
+}
+# What `pause` freezes: only programs that nothing else waits for. Not Steam's client (its downloads and login go on, and
+# a game it started itself with them), not its X server (a frozen one would hang Steam), not SteamVR (programs that watch
+# each other). The kernel still kills a frozen process, but one asked to end does so only once it is thawed.
+PAUSE_UNITS=oqvr-games-game.service
+# The write that freezes (1) or thaws (0) unit $2
+freeze_set() { echo "$1" 2>/dev/null > "$SYS/sys/fs/cgroup/system.slice/$2/cgroup.freeze"; }
+# Never fails the sleep: a program that is not frozen within 2 s is thawed and runs on in the dark.
+pause_units() {
+	for u in $PAUSE_UNITS; do
+		e=$SYS/sys/fs/cgroup/system.slice/$u/cgroup.events
+		grep -qs '^populated 1' "$e" || continue
+		freeze_set 1 "$u"
+		n=0
+		until grep -qs '^frozen 1' "$e"; do
+			[ "$n" -lt 20 ] || { freeze_set 0 "$u"; log "pause: $u is not frozen after 2 s: it runs on"; continue 2; }
+			sleep 0.1
+			n=$((n + 1))
+		done
+		log "pause: $u frozen"
+	done
+}
+# Whatever froze them
+thaw_units() {
+	for u in $PAUSE_UNITS; do
+		v=
+		read -r v 2>/dev/null < "$SYS/sys/fs/cgroup/system.slice/$u/cgroup.freeze"
+		[ "$v" = 1 ] || continue
+		if freeze_set 0 "$u"; then log "pause: $u goes on"; else plog "pause: $u could not be thawed"; fi
+	done
+	rm -f "$DIR/paused"
+}
+held() { "$SLEEPD" --hold active 2>/dev/null; }
+# Stopped through their launchers before the client, as the monitor stops them: left running they would load the
+# headset with the fan off, against a runtime that is idle or gone. At most UNITS_WAIT s; the service manager's own
+# stop goes on after that. Never fails the sleep. A wake does not start them again.
+UNITS_WAIT=12
+units_stop() {
+	us=
+	for u in $UNITS; do
+		units_up "$u" || continue
+		us="$us $u"
+		"$SYS/usr/bin/oqvr-$u" stop > /dev/null 2>&1 < /dev/null 9<&- &
+	done
+	[ -n "$us" ] || return 0
+	log "units: stopping$us"
+	n=0
+	while units_up games || units_up steamvr || units_up apps; do
+		if [ "$n" -ge "$UNITS_WAIT" ]; then
+			log "units: still running after $n s: the sleep goes on, their stop too"
+			return 0
+		fi
+		sleep 1
+		n=$((n + 1))
+	done
+	log "units: ended after $n s (a wake does not start them again)"
+}
+
 stop_client() {
+	idle_client && return 0
 	[ -n "$SUP" ] && { sup_stop; return; }
 	client_pids
 	if [ -z "$CPIDS" ]; then
@@ -727,14 +971,28 @@ stop_client() {
 	return 1
 }
 
+# CSTARTED=1 when this started the client (it was not running). The first-frame mark of an earlier run
+# (OQVR_SLEEP_FRAME_FILE) is removed just before a start.
+CSTARTED=
 start_client() {
 	if [ -n "$SUP" ] && [ -z "$START" ]; then
+		if [ -e "$DIR/idled" ]; then
+			rm -f "$DIR/idled" "$FRAME"
+			if sup_ask resume; then
+				CSTARTED=1
+				log "client: resumed through $SUP (the runtime awake, the app started again)"
+				return 0
+			fi
+			log "client: resume failed (${SA_ERR:-exit $SA_RC}): the client stopped and started anew"
+			sup_stop "power-key wake: the resume failed" || log "client: not stopped: no new start"
+		fi
 		if "$SUP" alive; then
 			log "client: already running: not started again"
-		elif "$SUP" start; then
+		elif rm -f "$FRAME" && "$SUP" start 9<&-; then
+			CSTARTED=1
 			log "client: started again through $SUP (its saved command)"
 		else
-			log "client: $SUP has no saved command: not started"
+			log "client: not started: $SUP start failed"
 		fi
 		return 0
 	fi
@@ -748,21 +1006,114 @@ start_client() {
 		return 0
 	fi
 	log "client: starting (output to $DIR/client.log)"
-	setsid sh -c "$START" > "$DIR/client.log" 2>&1 < /dev/null &
+	rm -f "$FRAME"
+	setsid sh -c "$START" > "$DIR/client.log" 2>&1 < /dev/null 9<&- &
+	CSTARTED=1
 	return 0
 }
 
+# OQVR_SLEEP_FRAME_WAIT: after a wake started the client, 0 once its first frame's mark is there; 1 when the wait
+# ended without it (FW_WHY says why: the time, or the client no longer running). FW_S = the tenths of a second waited.
+frame_wait() {
+	FW_S=0
+	FW_WHY=
+	while [ "$FW_S" -lt $((FRAME_WAIT * 10)) ]; do
+		[ -e "$FRAME" ] && return 0
+		if [ -n "$SUP" ] && [ -z "$START" ] && [ $((FW_S % 10)) = 9 ] && ! "$SUP" alive; then
+			FW_WHY="the client is no longer running"
+			return 1
+		fi
+		sleep 0.1
+		FW_S=$((FW_S + 1))
+	done
+	[ -e "$FRAME" ] && return 0
+	FW_WHY="no first frame within $FRAME_WAIT s"
+	return 1
+}
+
 # The display and the CPUs back to awake, the mark cleared. 0 = the display confirmed lit and the CPUs back.
+# $1 = return: a return to Android follows (the display stays powered off and unlit); dark: powered on, but the backlight is
+# left at 0 (the wake lights it at the client's first frame).
 back_awake() {
 	rc=0
+	thaw_units
 	dpms_on "${1:-}" || rc=1
-	unblank || rc=1
-	cpu_idle 1 || rc=1
+	case ${1:-} in dark | return) ;; *) unblank || rc=1 ;; esac
+	cpu_idle boot || rc=1
 	fan_restore "awake" || rc=1
+	rm -f "$WATCH"
 	rm -f "$DIR/fanhold"
 	rm -f "$DIR/asleep"
+	# Served, whoever woke; only now, so that one cut short leaves it for the next
+	rm -f "$WAKEREQ"
 	led_awake
 	return $rc
+}
+
+# check: one line per part, CK_BAD counts the wrong ones. ck NAME WANT GOT: right when they are equal.
+CK_BAD=0
+ck() {
+	if [ "$2" = "$3" ]; then echo "ok   $1: $3"; else echo "BAD  $1: '$3', not '$2'"; CK_BAD=$((CK_BAD + 1)); fi
+}
+ck_exists() { if [ -e "$1" ]; then echo yes; else echo no; fi; }
+# What both states read: the mark, the display's power, CPUs 0-6 with the deep idle state off, the last thing the
+# sensor hub's driver said (none in the kernel-log copy: not judged), the units.
+ck_reads() {
+	CK_M=awake
+	[ -e "$DIR/asleep" ] && read -r CK_M _ 2>/dev/null < "$DIR/asleep"
+	dpms_read
+	bl_read
+	CK_SHALLOW=
+	for c in 0 1 2 3 4 5 6; do
+		v=
+		read -r v 2>/dev/null < "$SYS/sys/devices/system/cpu/cpu$c/cpuidle/state1/disable"
+		[ "$v" = 0 ] || CK_SHALLOW="$CK_SHALLOW cpu$c"
+	done
+	CK_MCU=$(grep -oE 'MCU (asleep|awake) after' "$KLOG_FILE" 2>/dev/null | tail -n 1 | cut -d' ' -f2)
+	CK_UNITS=
+	for u in $UNITS; do units_up "$u" && CK_UNITS="$CK_UNITS $u"; done
+	CK_CLIENT=none
+	if [ -n "$SUP" ]; then "$SUP" alive && CK_CLIENT=running; else client_pids; [ -n "$CPIDS" ] && CK_CLIENT=running; fi
+	[ "$CK_CLIENT" = running ] && [ -e "$DIR/idled" ] && CK_CLIENT=idle
+}
+check_asleep() {
+	ck_reads
+	ck "mark" "$([ -e "$DIR/paused" ] && echo paused || echo asleep)" "$CK_M"
+	ck "backlight" 0 "$BLV"
+	if [ -e "$DIR/paused" ]; then
+		ck "client" running "$CK_CLIENT"
+		for u in $PAUSE_UNITS; do
+			e=$SYS/sys/fs/cgroup/system.slice/$u/cgroup.events
+			grep -qs '^populated 1' "$e" && ck "$u frozen" yes "$(grep -q '^frozen 1' "$e" && echo yes || echo no)"
+		done
+		echo "ok   light sleep, programs kept:${CK_UNITS:- none}"
+		return
+	fi
+	ck "display power" Off "$DPMSV"
+	ck "CPUs without deep idle" "" "$CK_SHALLOW"
+	[ "$CK_CLIENT" = none ] || ck "client" idle "$CK_CLIENT"
+	if [ -e "$WATCH" ] && held; then echo "ok   units kept by a hold:${CK_UNITS:- none}"; else ck "units running" "" "$CK_UNITS"; fi
+	# The light sleep: the hub is up for the proximity sensor (asleep if that did not start: only the key wakes then)
+	if [ -e "$WATCH" ]; then
+		if grep -qs 'no sensor' "$DIR/state"; then
+			ck "the sensor that wakes it" reads "says nothing: only the key wakes"
+		else
+			echo "ok   light sleep: sensor hub ${CK_MCU:-not said}"
+		fi
+	else
+		[ -z "$CK_MCU" ] || ck "sensor hub" asleep "$CK_MCU"
+	fi
+}
+check_awake() {
+	ck_reads
+	ck "mark" awake "$CK_M"
+	ck "display power" On "$DPMSV"
+	ck "backlight at 0" no "$([ "${BLV:-0}" = 0 ] && echo yes || echo no)"
+	ck "client" running "$CK_CLIENT"
+	ck "first frame shown" yes "$(ck_exists "$FRAME")"
+	ck "display still marked off" no "$(ck_exists "$DIR/poweroff")"
+	ck "fan still marked off" no "$(ck_exists "$DIR/fanoff")"
+	[ -z "$CK_MCU" ] || ck "sensor hub" awake "$CK_MCU"
 }
 
 # The guard: started by sleep with the daemon's pid. It lives while the mark exists and resumes when the daemon
@@ -772,32 +1123,60 @@ start_guard() {
 		log "guard: none (no oqvr-sleepd pid; run by hand: \`oqvr-sleep wake\` undoes it)"
 		return 0
 	fi
-	setsid $GSHELL "$0" guard "$DPID" < /dev/null >> "$DIR/guard.log" 2>&1 &
-	echo $! > "$DIR/guard.pid"
+	setsid $GSHELL "$0" guard "$DPID" < /dev/null >> "$DIR/guard.log" 2>&1 9<&- &
+	# In one step: the guard runs already, and one that reads another pid or none there ends
+	echo $! > "$DIR/guard.pid.new" && mv -f "$DIR/guard.pid.new" "$DIR/guard.pid"
 	log "guard: watching oqvr-sleepd $DPID and $WAKEREQ"
 }
 
+# A wake request with no sleep to end is an old one. One that comes while the headset is asleep stays for the guard,
+# also when another sleep follows (`light` or `sleep` after a pause).
+old_request() { [ -e "$DIR/asleep" ] || rm -f "$WAKEREQ"; }
+# The last look of `sleep`, `light` and `pause` ($1), after their final mark: a resume that went on without the lock
+# meanwhile (woken) is not undone by them. Its sign comes before it takes the mark away, so one of the two sees the other.
+sleep_end() {
+	[ -e "$DIR/woken" ] || return 0
+	back_awake
+	plog "$1: failed (woken meanwhile: the display is lit)"
+	exit 1
+}
+
 case ${1:-} in
-sleep)
-	lock sleep || exit 1
-	log "sleep: begin"
+sleep | light)
+	lock "$1" || exit 1
+	rm -f "$DIR/woken"
+	log "$1: begin"
+	# Before the client goes idle: that is when the runtime looks. Any end of this but a sleep takes it away again.
+	if [ "$1" = light ]; then : > "$WATCH"; else rm -f "$WATCH"; fi
+	# After a pause the display is dark already
+	[ -e "$DIR/paused" ] && PAUSED=1
+	old_request
+	thaw_units
+	if [ "$1" = light ] && held; then
+		log "units: a hold counts: left running"
+	else
+		units_stop
+		[ "$1" = light ] || rm -rf "$DIR/holds"
+	fi
+	# A runtime left idle by the guard's resume stays without its sensor here: it says nothing awake, so no light sleep
+	# begins by itself then
 	if ! stop_client; then
+		rm -f "$WATCH"
 		plog "sleep: failed (nothing on the device was changed)"
 		exit 1
 	fi
-	rm -f "$WAKEREQ"
 	echo "sleeping $(cut -d' ' -f1 "$PROC/uptime" 2>/dev/null)" > "$DIR/asleep"
 	start_guard
 	if ! blank; then
-		rm -f "$DIR/asleep"
+		rm -f "$DIR/asleep" "$WATCH"
 		plog "sleep: failed (the display is lit)"
 		exit 1
 	fi
 	if [ "$CPUIDLE" = 1 ]; then
 		if ! cpu_idle 0; then
-			cpu_idle 1
+			cpu_idle boot
 			unblank
-			rm -f "$DIR/asleep"
+			rm -f "$DIR/asleep" "$WATCH"
 			plog "sleep: failed (the CPUs' idle setting put back, the display lit)"
 			exit 1
 		fi
@@ -808,15 +1187,67 @@ sleep)
 	fan_sleep
 	echo "asleep $(cut -d' ' -f1 "$PROC/uptime" 2>/dev/null)" > "$DIR/asleep"
 	led_asleep
-	plog "sleep: done (blank=$BLANK cpuidle=$CPUIDLE led=$LED fan=$FAN dpms=$DPMS$([ -e "$DIR/poweroff" ] && echo :off))"
+	sleep_end "$1"
+	plog "$1: done (blank=$BLANK cpuidle=$CPUIDLE led=$LED fan=$FAN dpms=$DPMS$([ -e "$DIR/poweroff" ] && echo :off))"
+	exit 0
+	;;
+pause)
+	lock pause || exit 1
+	rm -f "$DIR/woken"
+	log "pause: begin"
+	old_request
+	: > "$WATCH"
+	: > "$DIR/paused"
+	echo "sleeping $(cut -d' ' -f1 "$PROC/uptime" 2>/dev/null)" > "$DIR/asleep"
+	start_guard
+	if ! blank; then
+		thaw_units
+		rm -f "$DIR/asleep" "$WATCH"
+		plog "pause: failed (the display is lit)"
+		exit 1
+	fi
+	pause_units
+	echo "paused $(cut -d' ' -f1 "$PROC/uptime" 2>/dev/null)" > "$DIR/asleep"
+	led_asleep
+	sleep_end pause
+	plog "pause: done (the runtime and its programs left running)"
+	exit 0
+	;;
+deepen)
+	rm -f "$WATCH"
+	units_stop
+	rm -rf "$DIR/holds"
+	plog "deepen: the proximity sensor off; the power key wakes"
 	exit 0
 	;;
 wake | resume)
 	lock "$1" 1
 	log "$1: begin"
 	rc=0
-	back_awake || rc=1
-	[ "$1" = wake ] && start_client
+	# A wake after a sleep that blanked the display keeps the backlight at 0 until the client's first frame (header,
+	# OQVR_SLEEP_FRAME_WAIT); one that starts no client lights it at once. resume and OQVR_SLEEP_FRAME_WAIT=0 light
+	# it before the client starts, as before.
+	bl_read
+	if [ "$1" = wake ] && [ "$FRAME_WAIT" != 0 ] && [ -e "$BL" ] && { [ -e "$DIR/blanked" ] || [ "$BLV" = 0 ]; }; then
+		# Whatever ends this from here on (a signal, an error), the display is lit first.
+		DARK=1
+		trap '[ -n "$DARK" ] && DARK= && unblank; unlock' EXIT
+		trap 'exit 1' TERM INT HUP
+		back_awake dark || rc=1
+		start_client
+		if [ -z "$CSTARTED" ]; then
+			log "display: no client started: lit now"
+		elif frame_wait; then
+			log "display: the client's first frame after $((FW_S / 10)).$((FW_S % 10)) s: lit now"
+		else
+			log "display: $FW_WHY: lit now"
+		fi
+		DARK=
+		unblank || rc=1
+	else
+		back_awake || rc=1
+		[ "$1" = wake ] && start_client
+	fi
 	if [ "$rc" = 0 ]; then plog "$1: done"; else plog "$1: done with a failed step"; fi
 	exit $rc
 	;;
@@ -866,25 +1297,39 @@ guard)
 	}
 	trap guard_end EXIT
 	trap 'exit 1' HUP INT TERM
-	why=
+	# 1 once a newer guard has taken over
+	own() { g=; read -r g 2>/dev/null < "$DIR/guard.pid"; [ "$g" = "$$" ]; }
 	ticks=0
-	gret=
-	while [ -z "$why" ]; do
-		g=
-		read -r g 2>/dev/null < "$DIR/guard.pid"
-		[ "$g" = "$$" ] || exit 0
-		[ -e "$DIR/asleep" ] || exit 0
+	waited=0
+	gsaid=
+	while :; do
+		own && [ -e "$DIR/asleep" ] || exit 0
+		why=
 		if [ -e "$WAKEREQ" ]; then
-			r=
-			read -r r 2>/dev/null < "$WAKEREQ"
-			rm -f "$WAKEREQ"
-			why="the init asks for a wake (${r:-no reason})"
-			case $r in return:*) gret=return ;; esac
+			why="the init asks for a wake"
 		elif [ -z "$gid" ] || ! proc_id "$gd" || [ "$ID" != "$gid" ]; then
 			why="oqvr-sleepd $gd has ended"
-		else
+		fi
+		if [ -n "$why" ]; then
+			# A sequence that runs is waited for, the fan watched meanwhile and the request left where it is: the
+			# sleep that runs may start a guard of its own, which then serves it.
+			lock_try && break
+			if [ "$waited" -ge $((GUARD_WAIT * 10)) ]; then
+				lock_holder
+				log "guard: $why; the lock is held by $LH for $GUARD_WAIT s: goes on without it"
+				break
+			fi
+			[ -n "$gsaid" ] || { lock_holder; log "guard: $why; waits for the sequence of $LH"; }
+			gsaid=1
+			waited=$((waited + 1))
 			ticks=$((ticks + 1))
-			if [ "$ticks" -ge 10 ]; then
+			[ $((ticks % 50)) != 0 ] || fan_watch
+			sleep 0.1
+		else
+			waited=0
+			gsaid=
+			ticks=$((ticks + 5))
+			if [ "$ticks" -ge 50 ]; then
 				ticks=0
 				fan_watch
 				fan_recheck
@@ -892,15 +1337,31 @@ guard)
 			sleep 0.5
 		fi
 	done
-	lock guard 1
+	# Under the lock, what was seen before it may be over: another woke the headset, or a newer sleep has its own guard
+	own || exit 0
 	if [ ! -e "$DIR/asleep" ]; then
 		log "guard: $why, but already awake"
 		exit 0
 	fi
+	[ -n "$LOCKED" ] || woken
+	gret=
+	if [ -e "$WAKEREQ" ]; then
+		r=
+		read -r r 2>/dev/null < "$WAKEREQ"
+		why="the init asks for a wake (${r:-no reason})"
+		case $r in return:*) gret=return ;; esac
+	fi
 	log "guard: $why: resume"
 	if back_awake "$gret"; then plog "guard: resumed ($why)"; else plog "guard: resumed with a failed step ($why)"; fi
-	rm -f "$DIR/guard.pid"
+	own && rm -f "$DIR/guard.pid"
 	exit 0
+	;;
+check)
+	case ${2:-} in asleep | awake) ;; *) echo "usage: oqvr-sleep check asleep|awake" >&2; exit 2 ;; esac
+	"check_$2"
+	if [ "$CK_BAD" = 0 ]; then echo "OQVR_SLEEP_CHECK $2 PASS"; exit 0; fi
+	echo "OQVR_SLEEP_CHECK $2 FAIL ($CK_BAD wrong)"
+	exit 1
 	;;
 status)
 	client_pids
@@ -924,11 +1385,14 @@ status)
 	else
 		echo "fan: none"
 	fi
+	echo "programs kept: $([ -e "$DIR/paused" ] && echo yes || echo no)"
+	echo "light sleep: $([ -e "$WATCH" ] && echo yes || echo no)"
+	echo "idle mode: by sleep $([ -e "$DIR/idled" ] && echo yes || echo no)"
 	echo "client: ${CPIDS:-none}"
 	exit 0
 	;;
 *)
-	echo "usage: oqvr-sleep sleep|wake|resume|cue|status" >&2
+	echo "usage: oqvr-sleep sleep|light|pause|deepen|wake|resume|cue|check asleep|awake|status" >&2
 	exit 2
 	;;
 esac

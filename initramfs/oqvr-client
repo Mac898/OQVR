@@ -4,10 +4,30 @@
 #
 #   oqvr-client start [COMMAND...]   start COMMAND (run with sh -c) and supervise it; without
 #                                  COMMAND the last one given. Refused while a supervised client still runs.
-#   oqvr-client stop [REASON]        one SIGTERM to the client, never SIGKILL. The supervised client if there is
-#                                  one, otherwise every display client found by name (below). Returns at once.
+#                                  Exit 0 = the client was started, 1 = not (the reason on stderr): refused, no
+#                                  supervisor within START_WAIT s (one that still comes up later starts the client,
+#                                  unless a stop was asked for meanwhile), or stopped before it started.
+#   oqvr-client next COMMAND...      COMMAND as the saved one, for the next start without one (a wake, a shell);
+#                                  nothing is started, and a client that runs is left as it is
+#   oqvr-client stop [--no-wait | --wait SECONDS] [REASON]
+#                                  one SIGTERM to the supervised client (if one runs) and to every display client
+#                                  found by name (below), never SIGKILL; then waits at most SECONDS (0..120,
+#                                  default STOP_WAIT) until the supervised client has ended and been recorded and no
+#                                  display client is left, and prints the outcome. Exit 0 = all ended (or nothing
+#                                  ran), 1 = still running after SECONDS (named on stderr; nothing more is sent).
+#                                  --no-wait (= --wait 0): return at once, for callers with their own bounded wait.
 #   oqvr-client status               one line: running PID, stopped REASON, exited RC or none
 #   oqvr-client alive                exit 0 if a client runs (supervised or found by name), else 1
+#   oqvr-client starting             exit 0 while a start is under way: its client does not run yet, but will unless a stop
+#                                  comes (also in the moment between a client's end and its record), else 1. To ask
+#                                  whether anything runs or is about to, ask this first, then alive or busy
+#   oqvr-client busy                 like alive, but a supervised client in its idle mode, with all it started, counts as
+#                                  none: exit 0 if any other client runs, else 1
+#   oqvr-client idle [SECONDS]       ask the supervised client for its idle mode (the lobby: the app stopped, the
+#   oqvr-client resume [SECONDS]     runtime kept with the display released) or to resume from it, and wait at most
+#                                  SECONDS (1..120, default 50) for its answer. Exit 0 = done, 1 = failed or no
+#                                  answer (the reason on stderr), 3 = the supervised client has no idle mode (none
+#                                  runs, or it never announced one): nothing was sent.
 #
 # A client that ends, for whatever reason, is never started again by this program: only the next `start` (the
 # user's power-key press through oqvr-sleep, or a shell) starts it. The monitor in the init uses `stop` when a rule
@@ -16,14 +36,25 @@
 # wivrn-client, oqvr-xrtest, oqvr-gpu, deqp-vk, or ld-linux-aarch6 (a client run through its bundle's
 # loader). Each pid gets at most one signal from `stop`.
 #
-# Files (under /tmp/oqvr/client): cmd (the start command), state, pid (the client), sup (the supervisor), stop (a
-# pending stop request with its reason), signalled (pids already sent SIGTERM). The client's output goes to
-# /tmp/oqvr/log/client.log, bounded to CLIENT_LOG_MAX bytes (two older files kept: client.log.1, client.log.2).
+# Files (under /tmp/oqvr/client): cmd (the start command), state, pid (the client), sup (the supervisor; while a
+# start is under way, the process that brings it up), ran (the supervisor has started the client or, for a stop, not),
+# cpus (the CPUs the client may use), stop (a
+# pending stop request with its reason), signalled (pids already sent SIGTERM); for the idle mode idle-want (idle or
+# awake, written here before the client's SIGUSR2) and idle (the client's answers, "PID SEQ STATE": a client
+# announces its idle mode by writing it with its own pid). The client's output goes to
+# /tmp/oqvr/log/client.log, bounded to CLIENT_LOG_MAX bytes (two older files kept: client.log.1, client.log.2). A
+# client that exits by itself leaves one pmsg record `client: exited by itself (rc N)`, with the lobby's last
+# `lobby: refused: ...` or `lobby: FAULT: ...` line if its log has one (the record survives the return to Android).
 #
 # Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) every path is under it, and signals
 # to processes this program did not start are recorded in signalled, not sent.
 set -u
 CLIENT_LOG_MAX=4194304
+# The default bound of `stop`: the clients' own clean ends after a SIGTERM (the runtime's service and the overlay
+# get at most 10 s each), plus the supervisor's poll.
+STOP_WAIT=25
+# The bound of `start`: the supervisor's coming up, which on a busy headset waits for the service manager's scope.
+START_WAIT=10
 NAMES="wivrn-client oqvr-xrtest oqvr-gpu deqp-vk ld-linux-aarch6"
 
 R=
@@ -42,6 +73,20 @@ note() {
 	echo "oqvr-client: [${UPF:-?}] $*" >> "$LOGDIR/client-events" 2>/dev/null
 	# The kernel log (and so the pstore console) gets the same line, on the device only.
 	[ -z "$R" ] && [ -w /dev/kmsg ] && echo "oqvr-client: $*" > /dev/kmsg 2>/dev/null
+	return 0
+}
+
+# pmsg_put TEXT: one record in pmsg (/dev/pmsg0: the ramoops ring kept across the warm return, read after it from
+# Android as pmsg-ramoops-0), in the init's form "oqvr <uptime> <text>", printable ASCII only. No device (or test
+# mode without the fake file): nothing.
+pmsg_put() {
+	pm=$R/dev/pmsg0
+	if [ -c "$pm" ] || { [ -n "$R" ] && [ -f "$pm" ]; }; then
+		up
+		pu=${UPF%%.*}
+		# writes: one log record into the pmsg ring (RAM)
+		echo "oqvr ${pu:-?} $(printf '%s' "$*" | tr -c ' -~' '?')" >> "$pm" 2>/dev/null
+	fi
 	return 0
 }
 
@@ -80,6 +125,33 @@ by_name() {
 	BYNAME=${BYNAME# }
 }
 
+# 0 if the supervised client says it is in its idle mode; sp = its pid.
+sup_idle() {
+	sp=
+	read -r sp 2>/dev/null < "$D/pid"
+	ip= s0= ist=
+	read -r ip s0 ist 2>/dev/null < "$D/idle"
+	[ -n "$sp" ] && [ "$ip" = "$sp" ] && [ "$ist" = idle ]
+}
+
+# 0 if process $1 was started by process $2, directly or through others.
+started_by() {
+	q=$1 k=0
+	while [ $k -lt 16 ]; do
+		l=
+		read -r l 2>/dev/null < "$R/proc/$q/stat" || return 1
+		l=${l##*) }
+		l=${l#* }
+		q=${l%% *}
+		[ "$q" = "$2" ] && return 0
+		[ "$q" -gt 1 ] 2>/dev/null || return 1
+		k=$((k + 1))
+	done
+	return 1
+}
+
+# sup names process $1, in one step: a reader never finds the file empty, which would hide a start under way.
+sup_is() { echo "$1" > "$D/sup.$1" && mv -f "$D/sup.$1" "$D/sup"; }
 sup_alive() { s=; read -r s 2>/dev/null < "$D/sup"; alive_own "$s"; }
 
 # term PID OWN: one SIGTERM, recorded; OWN=1 for the supervised client (always sent, also in test mode).
@@ -94,15 +166,35 @@ term() {
 	return 0
 }
 
+# 0 while child $1 has not run its program yet. Until then it has this shell's command line, and this shell's TERM trap,
+# which would swallow a signal.
+unborn() {
+	uc=$(tr '\0' ' ' 2>/dev/null < "/proc/$1/cmdline")
+	[ -n "$uc" ] && [ "$uc" = "$(tr '\0' ' ' 2>/dev/null < "/proc/$$/cmdline")" ]
+}
+
 supervise() {
 	trap '' HUP INT
 	trap 'echo "oqvr-client: TERM" > "$D/stop"' TERM
-	rm -f "$D/stop" "$D/signalled"
+	sup_is "$$"
+	# A stop asked for since `start` began: the client is not started at all.
+	if [ -e "$D/stop" ]; then
+		why=
+		read -r why 2>/dev/null < "$D/stop"
+		echo "stopped ${why:-no reason} (not started)" > "$D/state"
+		note "not started: stop requested (${why:-no reason})"
+		: > "$D/ran"
+		rm -f "$D/pid" "$D/stop" "$D/sup"
+		return
+	fi
 	# The client is this shell's child (exec: the pid is the client's own); the signal goes to that pid.
 	sh -c "exec $CMD" >> "$LOGDIR/client.log" 2>&1 < /dev/null &
 	cpid=$!
+	# No limit: it ends when the child runs its program or ends.
+	while unborn "$cpid"; do sleep 0.1; done
 	echo "$cpid" > "$D/pid"
 	echo "running $cpid" > "$D/state"
+	: > "$D/ran"
 	note "started pid $cpid: $CMD"
 	sent=
 	why=
@@ -115,7 +207,8 @@ supervise() {
 			note "SIGTERM to pid $cpid (${why:-no reason})"
 		fi
 		alive_own "$cpid" || break
-		sz=$(wc -c < "$LOGDIR/client.log" 2>/dev/null)
+		if [ -n "$sent" ]; then sleep 0.2; continue; fi
+		sz=$(wc -c 2>/dev/null < "$LOGDIR/client.log")
 		if [ "${sz:-0}" -gt "$CLIENT_LOG_MAX" ] 2>/dev/null; then
 			mv -f "$LOGDIR/client.log.1" "$LOGDIR/client.log.2" 2>/dev/null
 			cp -f "$LOGDIR/client.log" "$LOGDIR/client.log.1" 2>/dev/null
@@ -131,8 +224,18 @@ supervise() {
 	else
 		echo "exited $rc" > "$D/state"
 		note "pid $cpid exited by itself (rc $rc); not restarted"
+		# The lobby's own reason (its last refusal or fault line) with the exit, kept across the return in pmsg
+		why=$(grep -E '^lobby: (refused|FAULT): ' "$LOGDIR/client.log" 2>/dev/null | tail -n 1 | cut -c 1-160)
+		pmsg_put "client: exited by itself (rc $rc)${why:+: $why}"
 	fi
 	rm -f "$D/pid" "$D/stop" "$D/sup"
+}
+
+# The saved command and the CPUs it may use: a later start without COMMAND (a wake) gives it the same ones, whoever
+# asks for it.
+save_cmd() {
+	echo "$1" > "$D/cmd" || return 1
+	sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' /proc/self/status > "$D/cpus" 2>/dev/null
 }
 
 case ${1:-} in
@@ -150,32 +253,118 @@ start)
 	fi
 	if [ $# -gt 0 ]; then
 		CMD=$*
-		echo "$CMD" > "$D/cmd"
+		save_cmd "$CMD"
 	else
 		CMD=
 		read -r CMD 2>/dev/null < "$D/cmd"
 		[ -n "$CMD" ] || { echo "oqvr-client: no command given and none saved" >&2; exit 1; }
 	fi
-	# The supervisor is its own process (a new sh), so it keeps none of the caller's descriptors open.
-	sh "$0" __supervise < /dev/null > /dev/null 2>&1 &
-	echo "$!" > "$D/sup"
+	cpus=
+	read -r cpus 2>/dev/null < "$D/cpus"
+	case $cpus in ''|*[!0-9,-]*) cpus= ;; esac
+	# The supervisor is its own process (a new sh), so it keeps none of the caller's descriptors open. Under systemd it
+	# gets a scope of its own: the client then belongs to no caller's unit (the power key's, the menus', an SSH
+	# session's), whose end or restart would end it too. No scope: it runs in the caller's unit rather than not at all.
+	# From here on `sup` names a live process (this one, the subshell, then the supervisor), so a stop finds the start
+	# under way and leaves its request. An older request goes before that, never after.
+	rm -f "$D/ran" "$D/stop" "$D/signalled"
+	sup_is "$$"
+	(
+		# The subshell's own pid ($$ is its parent's)
+		read -r me _ < /proc/self/stat && sup_is "$me"
+		if [ -d "$R/run/systemd/system" ]; then
+			systemd-run -q --scope --collect ${cpus:+taskset -c "$cpus"} sh "$0" __supervise
+			rc=$?
+			[ -e "$D/ran" ] && exit 0
+			# Ended by a SIGTERM before the supervisor could trap it: a stop as well. The supervisor below finds the
+			# request, records it and starts nothing.
+			[ "$rc" = 143 ] && [ ! -e "$D/stop" ] && echo "oqvr-client: TERM" > "$D/stop"
+		fi
+		${cpus:+taskset -c "$cpus"} sh "$0" __supervise
+	) < /dev/null > /dev/null 2>&1 &
+	sub=$!
+	i=0
+	while [ $i -lt $((START_WAIT * 10)) ] && [ ! -e "$D/ran" ] && alive_own "$sub"; do sleep 0.1; i=$((i + 1)); done
+	if [ -e "$D/ran" ]; then
+		st=
+		read -r st 2>/dev/null < "$D/state"
+		case $st in *" (not started)") ;; *) exit 0 ;; esac
+		why=$st
+	elif alive_own "$sub"; then
+		why="the supervisor is not up after $START_WAIT s"
+	else
+		why="the supervisor ended before it started the client"
+	fi
+	note "start failed: $why"
+	echo "oqvr-client: not started: $why" >&2
+	exit 1
+	;;
+next)
+	shift
+	[ $# -gt 0 ] || { echo "oqvr-client: next: no command given" >&2; exit 2; }
+	save_cmd "$*" || exit 1
+	note "the next start: $*"
 	exit 0
 	;;
 stop)
 	shift
+	wt=$STOP_WAIT
+	case ${1:-} in
+	--no-wait) wt=0; shift ;;
+	--wait)
+		wt=${2:-}
+		case $wt in
+		[0-9] | [1-9][0-9] | 1[01][0-9] | 120) ;;
+		*) echo "oqvr-client: --wait SECONDS must be 0..120" >&2; exit 2 ;;
+		esac
+		shift 2
+		;;
+	esac
 	why=${*:-no reason given}
+	had=
 	if sup_alive; then
 		echo "$why" > "$D/stop"
 		note "stop requested: $why"
+		had=1
 	fi
 	by_name
+	[ -n "$BYNAME" ] && had=1
 	for p in $BYNAME; do
 		if ! grep -qx "$p" "$D/signalled" 2>/dev/null; then
 			note "SIGTERM to display client pid $p (not supervised): $why"
 			term "$p" 0
 		fi
 	done
-	exit 0
+	[ "$wt" = 0 ] && exit 0
+	[ -n "$had" ] || { echo "oqvr-client: no client runs"; exit 0; }
+	# Wait for the supervisor (it ends after recording the client's end) and the display clients by name.
+	i=0
+	while :; do
+		sa=
+		sup_alive && sa=1
+		by_name
+		[ -z "$sa" ] && [ -z "$BYNAME" ] && break
+		[ $i -ge $((wt * 10)) ] && break
+		sleep 0.1
+		i=$((i + 1))
+	done
+	sec=$((i / 10)).$((i % 10))
+	if [ -z "$sa" ] && [ -z "$BYNAME" ]; then
+		st=
+		read -r st 2>/dev/null < "$D/state"
+		echo "oqvr-client: ended within ${sec} s: ${st:-none}"
+		exit 0
+	fi
+	left=
+	if [ -n "$sa" ]; then
+		sp=
+		read -r sp 2>/dev/null < "$D/pid"
+		left="supervised pid ${sp:-?}"
+	fi
+	[ -n "$BYNAME" ] && left="${left:+$left, }display clients $BYNAME"
+	note "stop: still running after $wt s: $left (no SIGKILL sent)"
+	echo "oqvr-client: still running after $wt s: $left (no SIGKILL sent)" >&2
+	exit 1
 	;;
 status)
 	st=
@@ -188,6 +377,44 @@ status)
 	[ -n "$BYNAME" ] && echo "unsupervised: $BYNAME"
 	exit 0
 	;;
+idle | resume)
+	want=idle
+	[ "$1" = resume ] && want=awake
+	secs=${2:-50}
+	case $secs in [1-9] | [1-9][0-9] | 1[01][0-9] | 120) ;; *) echo "oqvr-client: SECONDS must be 1..120" >&2; exit 2 ;; esac
+	sp=
+	read -r sp 2>/dev/null < "$D/pid"
+	if ! sup_alive || ! alive_own "$sp"; then
+		echo "oqvr-client: no supervised client runs" >&2
+		exit 3
+	fi
+	ip= s0= ist=
+	read -r ip s0 ist 2>/dev/null < "$D/idle"
+	if [ "$ip" != "$sp" ] || [ -z "$s0" ]; then
+		echo "oqvr-client: the supervised client (pid $sp) has no idle mode" >&2
+		exit 3
+	fi
+	echo "$want" > "$D/idle-want"
+	note "$1 requested (pid $sp)"
+	kill -USR2 "$sp" 2>/dev/null
+	i=0
+	while [ $i -lt $((secs * 10)) ]; do
+		sleep 0.1
+		i=$((i + 1))
+		p1= s1= st=
+		read -r p1 s1 st 2>/dev/null < "$D/idle"
+		if [ "$p1" = "$sp" ] && [ -n "$s1" ] && [ "$s1" != "$s0" ]; then
+			note "$1: $st"
+			[ "$st" = "$want" ] && exit 0
+			echo "oqvr-client: $1: $st" >&2
+			exit 1
+		fi
+		alive_own "$sp" || { note "$1: the client ended"; echo "oqvr-client: $1: the client ended" >&2; exit 1; }
+	done
+	note "$1: no answer within $secs s"
+	echo "oqvr-client: $1: no answer within $secs s" >&2
+	exit 1
+	;;
 alive)
 	sp=
 	read -r sp 2>/dev/null < "$D/pid"
@@ -196,8 +423,28 @@ alive)
 	[ -n "$BYNAME" ] && exit 0
 	exit 1
 	;;
+starting)
+	sup_alive || exit 1
+	sp=
+	read -r sp 2>/dev/null < "$D/pid"
+	alive_own "$sp" && exit 1
+	exit 0
+	;;
+busy)
+	if ! sup_idle; then
+		sup_alive && alive_own "$sp" && exit 0
+		sp=
+	fi
+	idler=$sp
+	by_name
+	# An idle client keeps its runtime, which has one of the names
+	for p in $BYNAME; do
+		[ -n "$idler" ] && started_by "$p" "$idler" || exit 0
+	done
+	exit 1
+	;;
 *)
-	echo "usage: oqvr-client start [COMMAND...] | stop [REASON] | status | alive" >&2
+	echo "usage: oqvr-client start [COMMAND...] | next COMMAND... | stop [--no-wait | --wait SECONDS] [REASON] | status | alive | starting | busy | idle [SECONDS] | resume [SECONDS]" >&2
 	exit 2
 	;;
 esac

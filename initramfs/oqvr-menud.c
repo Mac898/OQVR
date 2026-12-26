@@ -14,11 +14,14 @@
  *
  *   ping                          ok oqvr-menud 1
  *   help                          the verb list
- *   status                        monitor STATE-LINE | client LINE | vol LINE | volume LINE | bt mode MODE |
- *                                 wifi KEY=VALUE..., then ok. volume: the read-write volume as the kernel's userdata
- *                                 handoff reports it and whether it is mounted, or "none (...)"; bt mode: off,
- *                                 query-only (hci_uart's query_only: the chip's version read, then powered off) or
- *                                 full (hci0 there without it); reads only
+ *   status                        monitor STATE-LINE | client LINE | vol LINE | sound LINE (as sound) | volume LINE |
+ *                                 bt mode MODE | steamlink ready|running (none: no such line) |
+ *                                 programs ready (only while WayVR runs) |
+ *                                 wifi KEY=VALUE... | update LINE (as update), then ok. volume:
+ *                                 the read-write volume as the kernel's userdata handoff reports it and whether it is
+ *                                 mounted, or "none (...)"; bt mode: off, starting, full (up: the actions work),
+ *                                 stopping, or query-only (hci_uart's query_only: the chip's version read, then
+ *                                 powered off); reads only
  *   warn                          the monitor's state line (/tmp/oqvr/monitor/state), or "monitor none"
  *   watch                         ok, then "state LINE" whenever the monitor's state line changes (checked each
  *                                 second) and "menu open|closed" whenever the system menu opens or closes; the
@@ -29,12 +32,35 @@
  *                                 its focus while the menu is open and gets it back when the menu closes
  *   vol get|up|down [OUT]         oqvr-vol of the client bundle, as is (its ceilings and floor are the only ones)
  *   vol set DB [OUT]              DB 0 or a negative whole number, OUT headphone|speaker
- *   app list                      the fixed app table: lobby
- *   app launch NAME               oqvr-client start with NAME's fixed command
- *   app stop                      oqvr-client stop menu
+ *   sound                         sound out OUT mic MIC: the user's sound settings (/tmp/oqvr/user audio and mic,
+ *                                 each file's first word; missing or another word: the lobby's defaults, speaker
+ *                                 and on); reads only
+ *   sound out speaker|headphone|bluetooth|off   (bluetooth: Bluetooth headphones while connected, else the speaker)
+ *   sound mic on|off              the user's audio or mic setting, written in RAM (/tmp/oqvr/user, which the lobby
+ *                                 reads at its start): it takes effect at the next start of the lobby, whose start
+ *                                 script sets the mixer for it as for the app's own settings. Nothing here touches
+ *                                 the mixer
+ *   app list                      the fixed app table: lobby, and steamlink and programs where they can run
+ *   app launch lobby              oqvr-client start with the lobby's fixed command; while SteamVR's service has the
+ *                                 display, the unit that ends it and brings the lobby back (oqvr-lobby-back.service)
+ *   app launch steamlink          Steam Link with the user's PC address (oqvr-steamlink.service), if `oqvr-steamvr
+ *                                 stream check` says it could start, else its reason. Neither is waited for; both
+ *                                 close the system menu, whose runtime ends
+ *   app launch programs           WayVR opened on its list of programs (oqvr-wayvr-show.service, which sends WayVR two
+ *                                 fixed messages as WayVR's own user), only while WayVR runs; closes the system menu
+ *   app stop                      oqvr-client stop --no-wait menu (requests are answered one at a time: the
+ *                                 client's end is not waited for here; app status shows it)
  *   app status                    oqvr-client status
+ *   update                        update LINE: the release check's last state line (oqvr-update-check), or "update
+ *                                 none"; a request or a check with no answer in time reads as "failed ...
+ *                                 why=no-answer"; reads only
+ *   update check                  a release check request (/tmp/oqvr/update-request; its path unit starts the check
+ *                                 as an unprivileged user), only if the check is installed. Nothing here touches the
+ *                                 network
  *   sleep                         a sleep request to the power key's sleep daemon (its state dir: request), only
- *                                 while it runs and reports awake; the daemon runs its own sleep hook
+ *                                 while it runs and reports awake; the daemon runs its own sleep hook. The system
+ *                                 menu closes with it (pushed to watchers), so the headset does not wake with the
+ *                                 application paused behind a menu nobody opened
  *   return                        the init's return request (/tmp/oqvr/boot-return), as the power key's 3-6 s hold
  *   wifi status                   wpa_supplicant's STATUS (a few keys); reads only
  *   wifi list                     its last SCAN_RESULTS: "net BSSID FREQ SIGNAL FLAGS SSIDHEX"; reads only
@@ -45,30 +71,46 @@
  *   wifi connect SSIDHEX [PSKHEX] a new network: SSID (1-32 bytes, hex), passphrase (8-63 printable characters,
  *                                 hex; none: an open network); selected, then the lease once associated
  *                                                                                            (--wifi only)
- *   bt list                       the devices bluetoothd knows (bluetoothctl devices, devices Paired, devices
- *                                 Connected): "dev ADDR connected|paired|seen NAME"; full mode only; reads only
- *   bt scan                       discovery for BT_SCAN_S seconds (bluetoothctl --timeout N scan on)   (--bt only)
- *   bt pair ADDR                  bluetoothctl --agent NoInputNoOutput pair ADDR, then trust ADDR      (--bt only)
- *   bt connect|disconnect ADDR    bluetoothctl connect|disconnect ADDR                                 (--bt only)
+ *   bt on|off                     oqvr-bt.service restarted or stopped without waiting for it (status shows bt
+ *                                 mode), and that remembered (oqvr-bt set) for the next launch too, with the user's
+ *                                 bluetooth setting of this boot set to `last` (/tmp/oqvr/user). Off stops it first; an
+ *                                 "err" then says that only the remembering failed                       (--bt only)
+ *   bt list                       the devices bluetoothd knows (bluetoothctl devices Connected, devices Paired,
+ *                                 devices): "dev ADDR connected|paired|seen NAME", in that order, the seen ones with a
+ *                                 name of their own first, then by the last scan's signal, strongest first; "more N"
+ *                                 for N seen ones beyond BT_DEVS_MAX; full mode only; reads only
+ *   bt scan                       discovery for BT_SCAN_S seconds (bluetoothctl --timeout N scan on), near its end
+ *                                 each seen device's signal (bluetoothctl info ADDR)                 (--bt only)
+ *   bt pair ADDR                  bluetoothctl pairable on (without it the device keeps no key, and bluetoothd refuses
+ *                                 its input), --agent NoInputNoOutput pair ADDR, pairable off whatever came of it;
+ *                                 ok only if `info ADDR` then says Bonded: yes; trust ADDR, one try of connect ADDR
+ *                                 in the time left (ok whether it connects or not); "ok audio" if the device plays
+ *                                 sound (from info ADDR). A keyboard (by info's Icon) pairs with --agent DisplayOnly:
+ *                                 status then has "bt code DIGITS", which the user types on it          (--bt only)
+ *   bt connect|disconnect ADDR    bluetoothctl connect|disconnect ADDR; connect's ok as pair's          (--bt only)
  *   bt forget ADDR                bluetoothctl remove ADDR                                             (--bt only)
  *
  * The Wi-Fi changes (scan, connect and the lease after them) are off unless --wifi is given. The lease is the
- * bring-up's own: udhcpc in the image's root with its wlan-lease script (which moves the SSH server's address and
- * the wlan0 filter's subnet with the lease).
+ * bring-up's own: its udhcpc, which keeps running, gives up the old lease and asks anew (SIGUSR2, then SIGUSR1), and
+ * the bring-up moves the SSH server and the wlan0 filter along. Only without one, udhcpc is run once from here.
  *
  * Forget removes one network block (its SSID, passphrase and settings) from the running wpa_supplicant's memory, in
- * the image's root in RAM; if it was the current network, wpa_supplicant disconnects from it. That is the only copy
- * on the Linux side: the bring-up deleted the credential file once wpa_supplicant had read it, and nothing here ever
- * asks wpa_supplicant to save its configuration. The app's copy on Android is untouched, so the network is back at
- * the next start. Without --wifi nothing follows (no other network is selected, no lease is taken: the wlan0
+ * the image's root in RAM; if it was the current network, wpa_supplicant disconnects from it. The bring-up's
+ * credential file (RAM, root's alone) stays as it is, and nothing here ever asks wpa_supplicant to save its
+ * configuration. The app's copy on Android is untouched. So the network is back at the next start, or if
+ * wpa_supplicant ends and the bring-up starts it again. Without --wifi nothing follows (no other network is selected, no lease is taken: the wlan0
  * address, the SSH server and the filter stay as they are); with --wifi the other networks are enabled again and the
  * lease follows the next association, as after a connect.
  *
  * Bluetooth: the actions (scan, pair, connect, disconnect, forget) are off unless --bt is given, and need full mode.
  * They run the image's bluetoothctl (BlueZ's command line client of bluetoothd) in the image's root with a fixed
  * argv; the address is checked as AA:BB:CC:DD:EE:FF first. Forget removes the device and its keys from bluetoothd,
- * which keeps them in its state directory in the image's root, in RAM: gone at the return to Android anyway.
- * Pairing has no passkey entry here: only devices that pair without one (most headphones) can pair.
+ * which keeps them on the read-write volume if there is one, else in RAM.
+ * Pairing: most devices need no code. A keyboard gets one to type, shown by the menu from the status line "bt code"
+ * while the pairing waits for it; it is in memory only, and never logged. Nothing can be typed here, so a device that
+ * wants a PIN from the headset (from before Bluetooth 2.1) can not pair.
+ * An action that fails is answered with the reason in words (bt_why). While Bluetooth is off because it failed, the
+ * status has a line "bt why TEXT" after "bt mode off": the bring-up's own reason.
  *
  * The passphrase: it is only ever in the request line and in the one command to wpa_supplicant's control socket;
  * both buffers are wiped right after use. It is never logged (a connect is logged as its SSID only), never echoed,
@@ -79,17 +121,35 @@
  *   /tmp/oqvr/monitor/state             read: the init's monitor's state line
  *   /tmp/oqvr/sleep/state, request      read: the sleep daemon's state; written: the sleep request
  *   /tmp/oqvr/boot-return               written: the return request
+ *   /tmp/oqvr/user/audio, mic, bluetooth   read and written (a new file renamed over the old one, 0600; never the
+ *                                       directory, which the bring-up made)
+ *   /run/oqvr-update/state              read: the release check's state line (a regular file only, never followed
+ *                                       as a link, without blocking: the check's unprivileged user owns it)
+ *   /tmp/oqvr/update-request            written: the release check request; its time read
+ *   /usr/bin/oqvr-update-check          looked for (not run here)
  *   /sys/kernel/quest2_handoff/status   read: its volume line
  *   /proc/self/mounts                   read: where the volume's device is mounted
- *   /bin/oqvr-client, /bin/chroot       run
- *   /stage2/opt/oqvr/wv/bin/oqvr-vol    run
- *   /stage2/opt/oqvr/lobby              the lobby's start command (given to oqvr-client)
- *   /sys/module/hci_uart/parameters/query_only, /sys/class/bluetooth/hci0   read: the Bluetooth mode
- *   /stage2/run/wpa_supplicant/wlan0    wpa_supplicant's control socket
- *   bluetoothctl in /stage2             run through /bin/chroot
+ *   /usr/bin/oqvr-client                run
+ *   /usr/bin/oqvr-steamvr               run (stream check)
+ *   /tmp/oqvr/addon                     looked for: the launch carried a SteamVR image
+ *   /tmp/oqvr/client/cmd                read: whether SteamVR's service is the client
+ *   /run/oqvr-steamvr.stay              removed when the user asks for the lobby
+ *   /opt/oqvr/wv/bin/oqvr-vol           run
+ *   /opt/oqvr/lobby                     the lobby's start command (given to oqvr-client)
+ *   /sys/module/hci_uart/parameters/query_only, /sys/class/bluetooth/hci0, /run/oqvr-bt/up   read: the Bluetooth
+ *                                       mode
+ *   /run/oqvr-bt/keys                   read: whether pairings are kept on the volume ("bt keys" in the status)
+ *   /tmp/oqvr/boot-bringup/bt.status, bt.why   read: why Bluetooth is off (bt.why: its start ended before the driver
+ *                                       was loaded)
+ *   /run/wpa_supplicant/wlan0           wpa_supplicant's control socket
+ *   /run/udhcpc.wlan0.pid               the bring-up's udhcpc, signalled for a new lease
+ *   /sbin/udhcpc, /usr/bin/bluetoothctl, /usr/local/sbin/oqvr-bt, /usr/bin/systemctl run
  * Programs run with PATH=/usr/sbin:/usr/bin:/sbin:/bin, at most RUN_MAX_S seconds (the lease LEASE_MAX_S, the
- * Bluetooth actions BT_MAX_S), then SIGTERM to their process group and SIGKILL 2 s later; at most OUT_MAX bytes of
- * their output are kept. Requests are answered one at a time: a Bluetooth action holds the others up while it runs.
+ * Bluetooth actions BT_MAX_S for all their steps together), then SIGTERM to their process group and SIGKILL 2 s
+ * later; at most OUT_MAX bytes of their output are kept (a device list BT_OUT_MAX). Requests are answered one at a
+ * time, but for the bt verbs: each runs in a child of this program, which answers it, while the others go on. One
+ * connection's requests stay in order. One of scan, pair, connect, disconnect and forget runs at a time; another one
+ * meanwhile is answered "err busy".
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -100,6 +160,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -112,18 +173,40 @@
 #define STATE_FILE "/tmp/oqvr/monitor/state"
 #define SLEEP_DIR "/tmp/oqvr/sleep"
 #define RETURN_FILE "/tmp/oqvr/boot-return"
+#define USER_DIR "/tmp/oqvr/user"
 #define HANDOFF_STATUS "/sys/kernel/quest2_handoff/status"
 #define MOUNTS "/proc/self/mounts"
 #define VOL_DEV "/dev/mapper/qkx-vol"
-#define CLIENT_BIN "/bin/oqvr-client"
-#define CHROOT_BIN "/bin/chroot"
-#define S2 "/stage2"
-#define VOL_BIN S2 "/opt/oqvr/wv/bin/oqvr-vol"
-#define LOBBY_CMD S2 "/opt/oqvr/lobby"
-#define WPA_CTRL S2 "/run/wpa_supplicant/wlan0"
+#define CLIENT_BIN "/usr/bin/oqvr-client"
+#define UDHCPC_BIN "/sbin/udhcpc"
+#define UDHCPC_PID "/run/udhcpc.wlan0.pid"
+#define BTCTL_BIN "/usr/bin/bluetoothctl"
+#define OQVR_BT_BIN "/usr/local/sbin/oqvr-bt"
+#define SYSTEMCTL_BIN "/usr/bin/systemctl"
+#define BT_UNIT "oqvr-bt.service"
+#define VOL_BIN "/opt/oqvr/wv/bin/oqvr-vol"
+#define LOBBY_CMD "/opt/oqvr/lobby"
+#define STEAMVR_BIN "/usr/bin/oqvr-steamvr"
+#define STEAMVR_ADDON "/tmp/oqvr/addon"
+#define STEAMVR_STAY "/run/oqvr-steamvr.stay"
+#define STEAMVR_SERVICE "oqvr-steamvr service"
+#define CLIENT_CMD "/tmp/oqvr/client/cmd"
+#define LOBBY_BACK_UNIT "oqvr-lobby-back.service"
+#define STEAMLINK_UNIT "oqvr-steamlink.service"
+#define WAYVR_CGROUP "/sys/fs/cgroup/oqvr.slice/oqvr-apps.slice/oqvr-wayvr.service/cgroup.events"
+#define PROGRAMS_UNIT "oqvr-wayvr-show.service"
+#define WPA_CTRL "/run/wpa_supplicant/wlan0"
 #define LEASE_SCRIPT "/usr/local/share/udhcpc/wlan-lease.script"
 #define BT_QUERY_ONLY "/sys/module/hci_uart/parameters/query_only"
 #define BT_HCI "/sys/class/bluetooth/hci0"
+#define BT_UP "/run/oqvr-bt/up"
+#define BT_KEYS "/run/oqvr-bt/keys" /* where the pairings are: volume, ram or ram-unwritable */
+#define BT_STATUS "/tmp/oqvr/boot-bringup/bt.status"
+#define BT_WHY "/tmp/oqvr/boot-bringup/bt.why" /* a start that ended before the driver was loaded */
+#define UPDATE_STATE "/run/oqvr-update/state"
+#define UPDATE_REQUEST "/tmp/oqvr/update-request"
+#define UPDATE_BIN "/usr/bin/oqvr-update-check"
+#define UPDATE_WAIT_S 35 /* the check's unit allows 30 s, then 2 s to stop */
 
 #define LINE_MAX_B 1024
 #define CLIENTS_MAX 8
@@ -134,17 +217,36 @@
 #define ASSOC_WAIT_S 60
 #define LOG_MAX 262144
 #define ADDED_MAX 16
-#define BT_MAX_S 30
+/* The panel waits 60 s for an action's answer: each, with the 2 s its programs may take to end, stays below that. */
+#define BT_MAX_S 20
+#define BT_PAIR_S 14
+#define BT_KEYS_S 35 /* a keyboard: the user reads the code and types it; Bluetooth itself waits 30 s */
+#define BT_LIST_S 4
+#define BT_STEP_S 2 /* one question or switch around a pairing */
 #define BT_SCAN_S 8
-#define BT_DEVS_MAX 16
+#define BT_AUDIO_SINK "(0000110b-" /* the service of whatever plays A2DP sound */
+#define BT_INFO_S 3 /* the last seconds of a scan: each device's signal asked for */
+#define BT_DEVS_MAX 48
+#define BT_OUT_MAX 32768
 
 static char *ENV[] = { "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", NULL, NULL };
 
 struct client {
 	int fd;
 	int watch;
+	pid_t child;            /* answers this client's bt request; nothing more is read from it until it ends */
 	size_t len;
 	char buf[LINE_MAX_B];
+};
+
+/* What a Bluetooth child tells the daemon and the others: the signal of the devices the last scan saw, in dBm */
+struct signals {
+	int n;
+	struct {
+		char addr[18];
+		int dbm;
+	} dev[BT_DEVS_MAX];
+	char code[7]; /* what to type on the keyboard being paired, "" if nothing */
 };
 
 static struct {
@@ -152,10 +254,13 @@ static struct {
 	char sock[512];
 	const char *log_path;
 	int log_fd;
+	int lfd;
 	int wifi;
 	int bt;
 	long seconds;
 	struct client cl[CLIENTS_MAX];
+	pid_t bt_child;          /* the child that runs a Bluetooth action (0: none) */
+	struct signals *sig;     /* shared with the children: a scan writes it, a list reads it */
 	char state[512];         /* the last monitor state line sent to watchers */
 	int menu_open;           /* the system menu's state (the menu verb) */
 	int added[ADDED_MAX];    /* networks this program added */
@@ -167,6 +272,7 @@ static struct {
 static volatile sig_atomic_t g_stop;
 
 static void on_signal(int sig) { (void)sig; g_stop = 1; }
+static void on_child(int sig) { (void)sig; } /* ends the wait in poll() */
 
 static void wipe(void *p, size_t n) { explicit_bzero(p, n); }
 
@@ -331,8 +437,9 @@ static void reply_lines(struct client *c, const char *prefix, char *text)
 /* --- programs ---------------------------------------------------------------------------------------------- */
 
 /* Run argv[0] (a path under the root) with argv, a fixed environment and no stdin; its output (stdout and
- * stderr, at most OUT_MAX - 1 bytes) in out. The exit status, or -1 if it did not run or ran too long. */
-static int run(char *const argv[], char *out, size_t outsz, int max_s)
+ * stderr, at most outsz - 1 bytes) in out, given to seen (if there is one) whenever there is more of it. The exit
+ * status, or -1 if it did not run or ran too long. */
+static int run_seen(char *const argv[], char *out, size_t outsz, int max_s, void (*seen)(const char *out))
 {
 	int p[2];
 	pid_t pid;
@@ -392,6 +499,9 @@ static int run(char *const argv[], char *out, size_t outsz, int max_s)
 			size_t k = (size_t)n < outsz - 1 - got ? (size_t)n : outsz - 1 - got;
 			memcpy(out + got, b, k);
 			got += k;
+			out[got] = 0;
+			if (seen)
+				seen(out);
 		}
 	}
 	close(p[0]);
@@ -403,6 +513,11 @@ static int run(char *const argv[], char *out, size_t outsz, int max_s)
 		return -1;
 	}
 	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int run(char *const argv[], char *out, size_t outsz, int max_s)
+{
+	return run_seen(argv, out, outsz, max_s, NULL);
 }
 
 /* --- wpa_supplicant's control socket ------------------------------------------------------------------------- */
@@ -518,12 +633,46 @@ static int network_saved(int id)
 
 /* --- the lease ---------------------------------------------------------------------------------------------- */
 
+/* The pid of the udhcpc that the bring-up keeps running, 0 if there is none. */
+static pid_t dhcp_pid(void)
+{
+	char p[512], comm[32] = "";
+	int pid = 0;
+	FILE *f;
+
+	path(p, sizeof(p), UDHCPC_PID);
+	f = fopen(p, "re");
+	if (!f)
+		return 0;
+	if (fscanf(f, "%d", &pid) != 1)
+		pid = 0;
+	fclose(f);
+	if (pid <= 1)
+		return 0;
+	snprintf(p, sizeof(p), "/proc/%d/comm", pid);
+	f = fopen(p, "re");
+	if (!f)
+		return 0;
+	if (!fgets(comm, sizeof(comm), f))
+		comm[0] = 0;
+	fclose(f);
+	return strcmp(comm, "udhcpc\n") ? 0 : pid;
+}
+
 static void lease(void)
 {
-	char ch[512], s2[512], out[OUT_MAX];
-	path(ch, sizeof(ch), CHROOT_BIN);
-	path(s2, sizeof(s2), S2);
-	char *argv[] = { ch, s2, "udhcpc", "-i", "wlan0", "-n", "-q", "-t", "5", "-T", "3", "-s", LEASE_SCRIPT, NULL };
+	char bin[512], out[OUT_MAX];
+	pid_t pid = dhcp_pid();
+
+	if (pid && kill(pid, SIGUSR2) == 0) {
+		/* The two apart: pending together they would arrive in the other order. */
+		struct timespec ts = { 0, 500 * 1000 * 1000 };
+		nanosleep(&ts, NULL);
+		say("lease: udhcpc %d asks anew (%s)", (int)pid, kill(pid, SIGUSR1) == 0 ? "ok" : strerror(errno));
+		return;
+	}
+	path(bin, sizeof(bin), UDHCPC_BIN);
+	char *argv[] = { bin, "-i", "wlan0", "-n", "-q", "-t", "5", "-T", "3", "-s", LEASE_SCRIPT, NULL };
 	int rc = run(argv, out, sizeof(out), LEASE_MAX_S);
 	say("lease: udhcpc rc %d", rc);
 }
@@ -563,6 +712,88 @@ static int read_line(const char *rel, char *out, size_t n)
 	return out[0] ? 0 : -1;
 }
 
+/* The first line of a file another user owns: a regular file only (no link followed, no FIFO waited on), at most
+ * n - 1 bytes, anything but printable ASCII as '?'. */
+static int read_foreign_line(const char *rel, char *out, size_t n)
+{
+	char p[512];
+	struct stat st;
+	ssize_t r;
+	int fd;
+	path(p, sizeof(p), rel);
+	out[0] = 0;
+	fd = open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+		close(fd);
+		return -1;
+	}
+	r = read(fd, out, n - 1);
+	close(fd);
+	if (r <= 0)
+		return -1;
+	out[r] = 0;
+	out[strcspn(out, "\n")] = 0;
+	for (char *q = out; *q; q++)
+		if ((unsigned char)*q < 0x20 || (unsigned char)*q > 0x7e)
+			*q = '?';
+	return out[0] ? 0 : -1;
+}
+
+/* The state line; or, for a check that never wrote its answer (no state after a request, or still "checking"), what
+ * its age says: under way, then failed. */
+static void update_line(struct client *c)
+{
+	char l[400], p[512], run[25] = "unknown";
+	long long now = time(NULL), since = 0;
+	struct stat st;
+	if (read_foreign_line(UPDATE_STATE, l, sizeof(l)) == 0) {
+		if (sscanf(l, "checking running=%24s since=%18lld", run, &since) != 2 || since < 0 ||
+		    now - since <= UPDATE_WAIT_S) {
+			reply(c, "update %s", l);
+			return;
+		}
+	} else {
+		path(p, sizeof(p), UPDATE_REQUEST);
+		if (lstat(p, &st) < 0) {
+			reply(c, "update none");
+			return;
+		}
+		since = st.st_mtime;
+		if (now - since <= UPDATE_WAIT_S) {
+			reply(c, "update checking running=%s since=%lld", run, since);
+			return;
+		}
+	}
+	reply(c, "update failed running=%s checked=%lld why=no-answer", run, since);
+}
+
+static int v_update(struct client *c, char **w, int nw)
+{
+	char p[512];
+	int fd;
+	if (nw == 1) {
+		update_line(c);
+		return reply(c, "ok");
+	}
+	if (nw != 2 || strcmp(w[1], "check"))
+		return reply(c, "err usage: update | update check");
+	path(p, sizeof(p), UPDATE_BIN);
+	if (access(p, X_OK) < 0)
+		return reply(c, "err the release check is not installed");
+	path(p, sizeof(p), UPDATE_REQUEST);
+	fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+	if (fd < 0 || write(fd, "check\n", 6) != 6) {
+		if (fd >= 0)
+			close(fd);
+		return reply(c, "err request: %s", strerror(errno));
+	}
+	close(fd);
+	say("release check requested");
+	return reply(c, "ok update check requested");
+}
+
 static int v_vol(struct client *c, char **w, int nw)
 {
 	char bin[512], out[OUT_MAX];
@@ -590,10 +821,10 @@ static int v_vol(struct client *c, char **w, int nw)
 	return rc == 0 ? reply(c, "ok") : reply(c, "err oqvr-vol rc %d", rc);
 }
 
-static int client_cmd(struct client *c, const char *verb, const char *arg)
+static int client_cmd(struct client *c, const char *verb, const char *arg, const char *arg2)
 {
 	char bin[512], out[OUT_MAX];
-	char *argv[4] = { bin, (char *)verb, (char *)arg, NULL };
+	char *argv[5] = { bin, (char *)verb, (char *)arg, (char *)arg2, NULL };
 	int rc;
 	path(bin, sizeof(bin), CLIENT_BIN);
 	rc = run(argv, out, sizeof(out), RUN_MAX_S);
@@ -601,22 +832,105 @@ static int client_cmd(struct client *c, const char *verb, const char *arg)
 	return rc == 0 ? reply(c, "ok") : reply(c, "err oqvr-client rc %d", rc);
 }
 
+static void menu_push(int force_fd);
+
+/* The menu closed from here: whatever runs next would start behind it. */
+static void menu_close(const char *why)
+{
+	if (!g.menu_open)
+		return;
+	g.menu_open = 0;
+	say("system menu closed (%s)", why);
+	menu_push(-1);
+}
+
+/* Steam Link: running while SteamVR's service is the client (with or without a stream), ready where the image has the
+ * launcher and the launch a SteamVR image, else NULL. */
+static const char *steamlink_state(void)
+{
+	char l[512], p[512];
+	if (read_line(CLIENT_CMD, l, sizeof(l)) == 0 && strstr(l, STEAMVR_SERVICE))
+		return "running";
+	path(p, sizeof(p), STEAMVR_BIN);
+	return access(p, X_OK) == 0 && read_line(STEAMVR_ADDON, l, sizeof(l)) == 0 && l[0] ? "ready" : NULL;
+}
+
+/* Asks for a unit's start and closes the menu. */
+static int unit_start(struct client *c, char *unit, const char *what)
+{
+	char bin[512], out[OUT_MAX];
+	char *argv[] = { bin, "--no-block", "start", unit, NULL };
+	path(bin, sizeof(bin), SYSTEMCTL_BIN);
+	int rc = run(argv, out, sizeof(out), RUN_MAX_S);
+	if (rc)
+		return reply(c, "err systemctl rc %d", rc);
+	menu_close(what);
+	return reply(c, "ok %s starting", what);
+}
+
+static int steamlink_start(struct client *c)
+{
+	char bin[512], out[OUT_MAX];
+	char *argv[] = { bin, "stream", "check", NULL };
+	const char *st = steamlink_state(), *why, *l;
+	if (!st)
+		return reply(c, "err this launch has no SteamVR image");
+	if (!strcmp(st, "running"))
+		return reply(c, "err it runs already");
+	path(bin, sizeof(bin), STEAMVR_BIN);
+	if (run(argv, out, sizeof(out), RUN_MAX_S)) {
+		/* its last line, without the program's name */
+		size_t n = strlen(out);
+		while (n && out[n - 1] == '\n')
+			out[--n] = 0;
+		l = strrchr(out, '\n');
+		l = l ? l + 1 : out;
+		why = strstr(l, "oqvr-steamvr: ") == l ? l + 14 : l;
+		return reply(c, "err %.200s", why[0] ? why : "it cannot start");
+	}
+	return unit_start(c, STEAMLINK_UNIT, "steamlink");
+}
+
+/* 1 while WayVR's unit has a process. */
+static int programs_ready(void)
+{
+	char l[64];
+	return read_line(WAYVR_CGROUP, l, sizeof(l)) == 0 && !strcmp(l, "populated 1");
+}
+
 static int v_app(struct client *c, char **w, int nw)
 {
 	char lobby[512];
+	const char *st;
 	if (nw == 2 && !strcmp(w[1], "list")) {
 		reply(c, "app lobby");
+		if (steamlink_state())
+			reply(c, "app steamlink");
+		if (programs_ready())
+			reply(c, "app programs");
 		return reply(c, "ok");
 	}
 	if (nw == 2 && !strcmp(w[1], "status"))
-		return client_cmd(c, "status", NULL);
+		return client_cmd(c, "status", NULL, NULL);
 	if (nw == 2 && !strcmp(w[1], "stop"))
-		return client_cmd(c, "stop", "menu");
+		return client_cmd(c, "stop", "--no-wait", "menu");
 	if (nw == 3 && !strcmp(w[1], "launch")) {
+		if (!strcmp(w[2], "steamlink"))
+			return steamlink_start(c);
+		if (!strcmp(w[2], "programs"))
+			return programs_ready() ? unit_start(c, PROGRAMS_UNIT, "programs") :
+						  reply(c, "err WayVR does not run");
 		if (strcmp(w[2], "lobby"))
 			return reply(c, "err no app %s", w[2]);
+		st = steamlink_state();
+		if (st && !strcmp(st, "running")) {
+			char p[512];
+			path(p, sizeof(p), STEAMVR_STAY);
+			unlink(p);
+			return unit_start(c, LOBBY_BACK_UNIT, "lobby");
+		}
 		path(lobby, sizeof(lobby), LOBBY_CMD);
-		return client_cmd(c, "start", lobby);
+		return client_cmd(c, "start", lobby, NULL);
 	}
 	return reply(c, "err usage: app list|status|stop|launch NAME");
 }
@@ -638,25 +952,107 @@ static int v_sleep(struct client *c)
 	}
 	close(fd);
 	say("sleep requested");
+	menu_close("sleep");
 	return reply(c, "ok sleep requested");
 }
 
 static int v_return(struct client *c)
 {
-	char p[512];
-	int fd;
+	char p[512], tmp[512];
+	int fd, done = 0;
+	/* The return starts on the file's existence, so its line is written under another name first and linked into
+	 * place (never over an earlier request); if that fails, the file alone is still the request. */
 	path(p, sizeof(p), RETURN_FILE);
-	fd = open(p, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
-	if (fd < 0 && errno != EEXIST)
-		return reply(c, "err return request: %s", strerror(errno));
+	path(tmp, sizeof(tmp), RETURN_FILE ".menud");
+	unlink(tmp);
+	fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
 	if (fd >= 0) {
-		if (write(fd, "menu\n", 5) != 5) {
-			/* the file's existence is the request */
-		}
+		done = write(fd, "menu\n", 5) == 5;
+		close(fd);
+		done = done && (link(tmp, p) == 0 || errno == EEXIST);
+		unlink(tmp);
+	}
+	if (!done) {
+		fd = open(p, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
+		if (fd < 0)
+			return reply(c, "err return request: %s", strerror(errno));
 		close(fd);
 	}
 	say("return to Android requested");
 	return reply(c, "ok return requested");
+}
+
+/* The user's sound settings, as the lobby reads them: a file's first word if it is one of the values, else the
+ * default (the first value). */
+static const char *const AUDIO_VALUES[] = { "speaker", "headphone", "bluetooth", "off", NULL };
+static const char *const MIC_VALUES[] = { "on", "off", NULL };
+
+static const char *setting(const char *name, const char *const *values)
+{
+	char rel[64], l[64];
+	snprintf(rel, sizeof(rel), USER_DIR "/%s", name);
+	if (read_line(rel, l, sizeof(l)) == 0) {
+		l[strcspn(l, " \t")] = 0;
+		for (int i = 0; values[i]; i++)
+			if (!strcmp(l, values[i]))
+				return values[i];
+	}
+	return values[0];
+}
+
+static int set_setting(const char *name, const char *value)
+{
+	char dir[512], p[528], tmp[536];
+	struct stat st;
+	int fd, ok;
+	size_t n = strlen(value);
+	path(dir, sizeof(dir), USER_DIR);
+	if (lstat(dir, &st) < 0)
+		return -1;
+	if (!S_ISDIR(st.st_mode)) {
+		errno = ENOTDIR;
+		return -1;
+	}
+	snprintf(p, sizeof(p), "%s/%s", dir, name);
+	snprintf(tmp, sizeof(tmp), "%s.new", p);
+	unlink(tmp);
+	fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+	if (fd < 0)
+		return -1;
+	ok = write(fd, value, n) == (ssize_t)n && write(fd, "\n", 1) == 1;
+	ok = close(fd) == 0 && ok;
+	if (!ok || rename(tmp, p) < 0) {
+		unlink(tmp);
+		return -1;
+	}
+	return 0;
+}
+
+static int one_of(const char *s, const char *const *values)
+{
+	for (int i = 0; values[i]; i++)
+		if (!strcmp(s, values[i]))
+			return 1;
+	return 0;
+}
+
+static int v_sound(struct client *c, char **w, int nw)
+{
+	const char *name;
+	if (nw == 1) {
+		reply(c, "sound out %s mic %s", setting("audio", AUDIO_VALUES), setting("mic", MIC_VALUES));
+		return reply(c, "ok");
+	}
+	if (nw == 3 && !strcmp(w[1], "out") && one_of(w[2], AUDIO_VALUES))
+		name = "audio";
+	else if (nw == 3 && !strcmp(w[1], "mic") && one_of(w[2], MIC_VALUES))
+		name = "mic";
+	else
+		return reply(c, "err usage: sound | sound out speaker|headphone|bluetooth|off | sound mic on|off");
+	if (set_setting(name, w[2]) < 0)
+		return reply(c, "err the user's settings (" USER_DIR "): %s", strerror(errno));
+	say("sound setting %s %s", w[1], w[2]);
+	return reply(c, "ok sound %s %s from the next start", w[1], w[2]);
 }
 
 static const char *const WPA_KEYS[] = { "wpa_state=", "ssid=", "id=", "ip_address=", "key_mgmt=", "freq=", NULL };
@@ -764,7 +1160,8 @@ static int v_wifi(struct client *c, char **w, int nw)
 			return reply(c, "err add_network refused");
 		}
 		id = atoi(a);
-		say("wifi connect: network %d, ssid %s, %s", id, ssid, nw == 4 ? "with a passphrase" : "open");
+		/* never the name: the reports hide only the networks they know */
+		say("wifi connect: network %d, %s", id, nw == 4 ? "with a passphrase" : "open");
 		snprintf(cmd, sizeof(cmd), "SET_NETWORK %d ssid %s", id, ssid);
 		int bad = wpa_ok(cmd);
 		if (!bad && nw == 4) {
@@ -872,13 +1269,17 @@ static void volume_status(struct client *c)
 
 /* --- Bluetooth ------------------------------------------------------------------------------------------------ */
 
-/* off, query-only or full, from sysfs: reads only */
+/* oqvr-bt's own state, with the controller there: "full" means that the actions work. Reads only */
 static const char *bt_mode(void)
 {
 	char p[512], l[16];
 	struct stat st;
 	if (read_line(BT_QUERY_ONLY, l, sizeof(l)) == 0 && l[0] == 'Y')
 		return "query-only";
+	if (read_line(BT_UP, l, sizeof(l)) < 0)
+		return "off";
+	if (strcmp(l, "up"))
+		return !strcmp(l, "stopping") ? "stopping" : "starting";
 	path(p, sizeof(p), BT_HCI);
 	return lstat(p, &st) == 0 ? "full" : "off";
 }
@@ -900,12 +1301,13 @@ struct btdev {
 	char addr[18];
 	char name[49];
 	int paired, connected;
+	int dbm, order; /* for the sorting */
 };
 
 /* The "Device ADDR NAME" lines of bluetoothctl's TEXT (a line may start with terminal control sequences; event lines
- * such as "[CHG] Device ..." are not device lines) merged into devs (n so far, at most BT_DEVS_MAX); with which 1
- * they are paired, 2 connected. The new count. */
-static int bt_devices(char *text, struct btdev *devs, int n, int which)
+ * such as "[CHG] Device ..." are not device lines) merged into devs (n so far, at most BT_DEVS_MAX; *more counts the
+ * ones beyond that); with which 1 they are paired, 2 connected. The new count. */
+static int bt_devices(char *text, struct btdev *devs, int n, int which, int *more)
 {
 	char *save = NULL, *l;
 	for (l = strtok_r(text, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
@@ -924,8 +1326,10 @@ static int bt_devices(char *text, struct btdev *devs, int n, int which)
 		for (k = 0; k < n && strcmp(devs[k].addr, addr); k++)
 			;
 		if (k == n) {
-			if (n == BT_DEVS_MAX)
+			if (n == BT_DEVS_MAX) {
+				++*more;
 				continue;
+			}
 			memset(&devs[n], 0, sizeof(devs[n]));
 			memcpy(devs[n].addr, addr, sizeof(addr));
 			const char *s = l + 7 + 17;
@@ -944,66 +1348,400 @@ static int bt_devices(char *text, struct btdev *devs, int n, int which)
 	return n;
 }
 
-/* bluetoothctl with up to four arguments (the first NULL ends them) in the image's root; as run() */
+/* bluetoothctl names a device without a name by its address */
+static int bt_named(const struct btdev *d)
+{
+	int i;
+	for (i = 0; i < 17; i++)
+		if (d->name[i] != (i % 3 == 2 ? '-' : d->addr[i]))
+			return d->name[0] != 0;
+	return d->name[17] != 0;
+}
+
+/* Connected, paired, seen with a name, seen without; then by signal; then as bluetoothctl had them */
+static int bt_cmp(const void *a, const void *b)
+{
+	const struct btdev *x = a, *y = b;
+	int cx = x->connected ? 0 : x->paired ? 1 : bt_named(x) ? 2 : 3;
+	int cy = y->connected ? 0 : y->paired ? 1 : bt_named(y) ? 2 : 3;
+	if (cx != cy)
+		return cx - cy;
+	return x->dbm != y->dbm ? y->dbm - x->dbm : x->order - y->order;
+}
+
+/* The RSSI of `bluetoothctl info` ("RSSI: 0xffffffc4 (-60)", or the number alone), 0 if there is none */
+static int bt_rssi(const char *text)
+{
+	const char *s = strstr(text, "RSSI: "), *e;
+	int v;
+	if (!s)
+		return 0;
+	e = s + strcspn(s, "\r\n");
+	while (e > s && *e != '-')
+		e--;
+	v = atoi(e);
+	return v < 0 && v >= -127 ? v : 0;
+}
+
+/* bluetoothctl with up to four arguments (the first NULL ends them); as run() */
 static int btctl(char *out, size_t n, int max_s, const char *a1, const char *a2, const char *a3, const char *a4)
 {
-	char ch[512], s2[512];
-	path(ch, sizeof(ch), CHROOT_BIN);
-	path(s2, sizeof(s2), S2);
-	char *argv[] = { ch, s2, "bluetoothctl", (char *)a1, (char *)a2, (char *)a3, (char *)a4, NULL };
+	char bin[512];
+	path(bin, sizeof(bin), BTCTL_BIN);
+	char *argv[] = { bin, (char *)a1, (char *)a2, (char *)a3, (char *)a4, NULL };
 	return run(argv, out, n, max_s);
 }
 
+/* Why bluetoothctl failed, from what it printed (rc and max_s as run() had them), in words for the menu. */
+static const char *bt_why(const char *out, int rc, int max_s, char *buf, size_t n)
+{
+	static const char *const why[][2] = {
+		{ "Request PIN code", "this device wants a PIN typed on the headset, which is not possible" },
+		{ "Request passkey", "this device wants a code typed on the headset, which is not possible" },
+		{ " not available", "the device is not in reach any more, scan again" },
+		{ "ConnectionAttemptFailed", "the device does not answer (is it on and near?)" },
+		{ "page-timeout", "the device does not answer (is it on and near?)" },
+		{ "AuthenticationTimeout", "the device did not finish the pairing" },
+		{ "AuthenticationRejected", "the device refused the pairing" },
+		{ "AuthenticationCanceled", "the device ended the pairing" },
+		{ "AuthenticationFailed", "the pairing failed (is the device in pairing mode?)" },
+		{ "key-missing", "the device forgot this headset: forget it here and pair again" },
+		{ "profile-unavailable", "the device has nothing this headset can use now" },
+		{ "connection-refused", "the device refused the connection" },
+		{ "by-remote", "the device ended the connection" },
+		{ "NotReady", "Bluetooth is not on" },
+		{ "not-powered", "Bluetooth is not on" },
+		{ "InProgress", "busy, try again in a moment" },
+		{ "connection-busy", "busy, try again in a moment" },
+	};
+	const char *s;
+	size_t k;
+
+	for (k = 0; k < sizeof(why) / sizeof(why[0]); k++)
+		if (strstr(out, why[k][0]))
+			return why[k][1];
+	if (rc < 0 && strstr(out, "Waiting to connect to bluetoothd"))
+		return "the Bluetooth service does not answer";
+	if (rc < 0)
+		snprintf(buf, n, "no answer in %d s", max_s);
+	else if ((s = strstr(out, "Failed to ")))
+		snprintf(buf, n, "%.*s", (int)strcspn(s, "\r\n\033"), s);
+	else
+		snprintf(buf, n, "bluetoothctl rc %d", rc);
+	return buf;
+}
+
+static long now_s(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec;
+}
+
+/* bt list */
+static int bt_list(struct client *c)
+{
+	/* The ones the user has something to do with first: they are never the ones beyond the limit */
+	static const char *const which[3] = { "Connected", "Paired", NULL };
+	static const int mark[3] = { 2, 1, 0 };
+	static char out[BT_OUT_MAX];
+	struct btdev devs[BT_DEVS_MAX];
+	char buf[96];
+	int n = 0, more = 0, k, m;
+
+	for (k = 0; k < 3; k++) {
+		int rc = btctl(out, sizeof(out), BT_LIST_S, "devices", which[k], NULL, NULL);
+		if (rc != 0)
+			return reply(c, "err %s", bt_why(out, rc, BT_LIST_S, buf, sizeof(buf)));
+		n = bt_devices(out, devs, n, mark[k], &more);
+	}
+	for (k = 0; k < n; k++) {
+		devs[k].order = k;
+		devs[k].dbm = -128;
+		for (m = 0; m < g.sig->n && m < BT_DEVS_MAX; m++)
+			if (!strcmp(g.sig->dev[m].addr, devs[k].addr))
+				devs[k].dbm = g.sig->dev[m].dbm;
+	}
+	qsort(devs, (size_t)n, sizeof(devs[0]), bt_cmp);
+	for (k = 0; k < n; k++)
+		reply(c, "dev %s %s %s", devs[k].addr,
+		      devs[k].connected ? "connected" : devs[k].paired ? "paired" : "seen",
+		      devs[k].name[0] ? devs[k].name : "-");
+	if (more)
+		reply(c, "more %d", more);
+	return reply(c, "ok");
+}
+
+/* bt scan; as run(). bluetoothd tells a device's signal only while it scans, so it is asked for near the end, from a
+ * child of its own. */
+static int bt_scan(char *out, size_t n)
+{
+	static char list[BT_OUT_MAX];
+	struct btdev devs[BT_DEVS_MAX];
+	struct signals sig = { 0 };
+	char secs[8], info[OUT_MAX];
+	int rc, nd, more = 0, k, status;
+	long end = now_s() + BT_SCAN_S;
+	pid_t pid = fork();
+
+	if (pid == 0) {
+		sleep(BT_SCAN_S - BT_INFO_S);
+		if (btctl(list, sizeof(list), BT_LIST_S, "devices", NULL, NULL, NULL) != 0)
+			_exit(1);
+		nd = bt_devices(list, devs, 0, 0, &more);
+		for (k = 0; k < nd && now_s() < end; k++) {
+			if (btctl(info, sizeof(info), 1, "info", devs[k].addr, NULL, NULL) != 0 || !bt_rssi(info))
+				continue;
+			memcpy(sig.dev[sig.n].addr, devs[k].addr, sizeof(sig.dev[0].addr));
+			sig.dev[sig.n++].dbm = bt_rssi(info);
+		}
+		*g.sig = sig;
+		_exit(0);
+	}
+	snprintf(secs, sizeof(secs), "%d", BT_SCAN_S);
+	rc = btctl(out, n, BT_SCAN_S + 5, "--timeout", secs, "scan", "on");
+	while (pid > 0 && waitpid(pid, &status, 0) < 0 && errno == EINTR)
+		;
+	return rc;
+}
+
+/* oqvr-bt set VALUE; 0, or -1 with the reason in why */
+static int bt_remember(char *value, char *why, size_t n)
+{
+	char bin[512], out[OUT_MAX];
+	path(bin, sizeof(bin), OQVR_BT_BIN);
+	char *a[] = { bin, "set", value, NULL };
+	int rc = run(a, out, sizeof(out), RUN_MAX_S);
+	const char *s = strstr(out, "OQVR_BT_FAIL ");
+	if (rc == 0)
+		return 0;
+	if (s)
+		snprintf(why, n, "%.*s", (int)strcspn(s + 13, "\r\n"), s + 13);
+	else
+		snprintf(why, n, "it could not be remembered (rc %d)", rc);
+	return -1;
+}
+
+static int bt_power(struct client *c, char *value)
+{
+	int on = !strcmp(value, "on"), kept, rc;
+	char bin[512], out[OUT_MAX], why[200] = "";
+	path(bin, sizeof(bin), SYSTEMCTL_BIN);
+	char *ua[] = { bin, "--no-block", on ? "restart" : "stop", BT_UNIT, NULL };
+
+	if (!on) {
+		/* Off first: whatever else fails, the radio is what the user asked about */
+		rc = run(ua, out, sizeof(out), RUN_MAX_S);
+		say("bt off: rc %d", rc);
+		if (rc != 0)
+			return reply(c, "err systemctl rc %d", rc);
+	}
+	kept = bt_remember(value, why, sizeof(why)) == 0;
+	if (!kept)
+		say("bt %s: %s", value, why);
+	/* `last` starts it only if it is remembered as on */
+	if (set_setting("bluetooth", on && !kept ? "on" : "last") < 0) {
+		if (on)
+			return reply(c, "err the setting could not be written: %s", strerror(errno));
+		return reply(c, "err it goes off, but the setting could not be written: %s", strerror(errno));
+	}
+	if (!on)
+		return kept ? reply(c, "ok stopping") : reply(c, "err it goes off, but %s", why);
+	rc = run(ua, out, sizeof(out), RUN_MAX_S);
+	say("bt on: rc %d", rc);
+	if (rc != 0)
+		return reply(c, "err systemctl rc %d", rc);
+	return kept ? reply(c, "ok starting") : reply(c, "ok starting, for now only: %s", why);
+}
+
+/* What a bt request is: 0 not one, 1 reads or the switch (any time), 2 an action (one at a time) */
+static int bt_kind(char **w, int nw)
+{
+	char addr[18];
+	if (nw == 2 && (!strcmp(w[1], "list") || !strcmp(w[1], "on") || !strcmp(w[1], "off")))
+		return 1;
+	if (nw == 2 && !strcmp(w[1], "scan"))
+		return 2;
+	return nw == 3 && (!strcmp(w[1], "pair") || !strcmp(w[1], "connect") || !strcmp(w[1], "disconnect") ||
+			   !strcmp(w[1], "forget")) && bdaddr(w[2], addr) == 0 ? 2 : 0;
+}
+
+/*
+ * Whether devices may bond with the headset. Only while a pairing from the menu runs: v_bt switches it off after one,
+ * the daemon after a child that something ended and at its own start and end, and bluetoothd by itself a minute later
+ * (PairableTimeout in its main.conf) if nothing here runs any more.
+ */
+static int bt_pairable(const char *value)
+{
+	char out[512];
+	int rc = btctl(out, sizeof(out), BT_STEP_S, "pairable", value, NULL, NULL);
+	if (rc != 0)
+		say("bt pairable %s: rc %d", value, rc);
+	return rc;
+}
+
+/* The code in bluetoothctl's last whole "Passkey: 123456" line, whose digits have colours between them (the ones typed
+ * so far look different); 0, or -1 without one */
+static int bt_code(const char *out, char code[7])
+{
+	const char *s = NULL, *t = out;
+	int n = 0;
+	while ((t = strstr(t, "Passkey: ")) != NULL) {
+		t += 9;
+		if (strchr(t, '\n'))
+			s = t;
+	}
+	for (; s && *s && *s != '\r' && *s != '\n'; s++) {
+		if (*s == 27) {
+			s += strcspn(s, "m\r\n");
+			if (*s != 'm')
+				break;
+		} else if (*s < '0' || *s > '9' || n == 6) {
+			return -1;
+		} else {
+			code[n++] = *s;
+		}
+	}
+	code[n == 6 ? 6 : 0] = 0;
+	return n == 6 ? 0 : -1;
+}
+
+static void bt_code_seen(const char *out)
+{
+	char code[7];
+	if (bt_code(out, code) == 0)
+		memcpy(g.sig->code, code, sizeof(code));
+}
+
+/* The pairing itself; as run(). A keyboard gets a code to type; only a keyboard, since with this agent bluetoothd may
+ * ask about any other device a question nobody can answer here. */
+static int bt_pair(char *out, size_t n, int max_s, const char *addr, int keyboard)
+{
+	char bin[512];
+	path(bin, sizeof(bin), BTCTL_BIN);
+	char *argv[] = { bin, "--agent", keyboard ? "DisplayOnly" : "NoInputNoOutput", "pair", (char *)addr, NULL };
+	int rc = run_seen(argv, out, n, max_s, keyboard ? bt_code_seen : NULL);
+	explicit_bzero(g.sig->code, sizeof(g.sig->code));
+	return rc;
+}
+
+/* One bt request (bt_kind says it is one), in a child of its own */
 static int v_bt(struct client *c, char **w, int nw)
 {
-	static const char *const which[3] = { NULL, "Paired", "Connected" };
-	const char *mode = bt_mode(), *verb = nw == 3 ? w[1] : "";
-	char out[OUT_MAX], addr[18], secs[8];
-	struct btdev devs[BT_DEVS_MAX];
-	int rc = 0, n = 0, k;
+	const char *mode = bt_mode(), *verb = w[1];
+	char out[OUT_MAX], addr[18] = "", buf[96];
+	int rc = 0, max_s = BT_MAX_S, audio = 0;
+	long end = now_s() + max_s;
 
-	if (nw == 2 && !strcmp(w[1], "list")) {
-		if (strcmp(mode, "full"))
-			return reply(c, "err Bluetooth is %s, not in full mode", mode);
-		for (k = 0; k < 3; k++) {
-			rc = btctl(out, sizeof(out), RUN_MAX_S, "devices", which[k], NULL, NULL);
-			if (rc != 0)
-				return reply(c, "err bluetoothctl rc %d", rc);
-			n = bt_devices(out, devs, n, k);
-		}
-		for (k = 0; k < n; k++)
-			reply(c, "dev %s %s %s", devs[k].addr,
-			      devs[k].connected ? "connected" : devs[k].paired ? "paired" : "seen",
-			      devs[k].name[0] ? devs[k].name : "-");
-		return reply(c, "ok");
-	}
-	int scan = nw == 2 && !strcmp(w[1], "scan");
-	if (!scan && !(nw == 3 && (!strcmp(verb, "pair") || !strcmp(verb, "connect") || !strcmp(verb, "disconnect") ||
-				   !strcmp(verb, "forget")) && bdaddr(w[2], addr) == 0))
-		return reply(c, "err usage: bt list|scan|pair ADDR|connect ADDR|disconnect ADDR|forget ADDR");
-	if (!g.bt)
+	if (strcmp(verb, "list") && !g.bt)
 		return reply(c, "err the Bluetooth actions are off (--bt)");
+	if (!strcmp(verb, "on") || !strcmp(verb, "off"))
+		return bt_power(c, w[1]);
 	if (strcmp(mode, "full"))
 		return reply(c, "err Bluetooth is %s, not in full mode", mode);
-	if (scan) {
-		snprintf(secs, sizeof(secs), "%d", BT_SCAN_S);
-		rc = btctl(out, sizeof(out), BT_SCAN_S + 5, "--timeout", secs, "scan", "on");
-		say("bt scan: rc %d", rc);
-	} else {
-		if (!strcmp(verb, "pair")) {
-			rc = btctl(out, sizeof(out), BT_MAX_S, "--agent", "NoInputNoOutput", "pair", addr);
-			if (rc == 0)
-				rc = btctl(out, sizeof(out), RUN_MAX_S, "trust", addr, NULL, NULL);
-		} else if (!strcmp(verb, "connect")) {
-			rc = btctl(out, sizeof(out), BT_MAX_S, "connect", addr, NULL, NULL);
-		} else if (!strcmp(verb, "disconnect")) {
-			rc = btctl(out, sizeof(out), BT_MAX_S, "disconnect", addr, NULL, NULL);
-		} else {
-			rc = btctl(out, sizeof(out), RUN_MAX_S, "remove", addr, NULL, NULL);
+	if (!strcmp(verb, "list"))
+		return bt_list(c);
+	if (nw == 3)
+		bdaddr(w[2], addr);
+	if (!strcmp(verb, "scan")) {
+		max_s = BT_SCAN_S + 5;
+		rc = bt_scan(out, sizeof(out));
+	} else if (!strcmp(verb, "pair")) {
+		int keyboard = btctl(out, sizeof(out), BT_STEP_S, "info", addr, NULL, NULL) == 0 &&
+			       strstr(out, "Icon: input-keyboard");
+		if (bt_pairable("on") != 0) {
+			bt_pairable("off");
+			return reply(c, "err Bluetooth can not be made ready for a pairing, try again");
 		}
-		say("bt %s %s: rc %d", verb, addr, rc);
+		max_s = keyboard ? BT_KEYS_S : BT_PAIR_S;
+		end += max_s - BT_PAIR_S;
+		rc = bt_pair(out, sizeof(out), max_s, addr, keyboard);
+		if (rc > 0 && strstr(out, "AlreadyExists"))
+			rc = 0;
+		bt_pairable("off");
+		if (rc == 0 && (btctl(out, sizeof(out), BT_STEP_S, "info", addr, NULL, NULL) != 0 || !strstr(out, "Bonded: yes"))) {
+			say("bt pair: paired, not bonded");
+			return reply(c, "err the device kept no key: forget it here and pair again");
+		}
+		if (rc == 0) {
+			audio = strstr(out, BT_AUDIO_SINK) != NULL;
+			/* trusted: it may connect by itself later (headphones switched on again) */
+			max_s = BT_STEP_S;
+			rc = btctl(out, sizeof(out), max_s, "trust", addr, NULL, NULL);
+		}
+		/* Some devices connect after a pairing by themselves, others wait for it. Not needed for an ok:
+		 * the list shows it, and Connect tries again. */
+		int left = (int)(end - now_s());
+		if (rc == 0 && left > 0) {
+			int crc = btctl(out, sizeof(out), left, "connect", addr, NULL, NULL);
+			if (crc != 0)
+				say("bt pair: paired, not connected: %s", bt_why(out, crc, left, buf, sizeof(buf)));
+		}
+	} else if (!strcmp(verb, "forget")) {
+		max_s = RUN_MAX_S;
+		rc = btctl(out, sizeof(out), max_s, "remove", addr, NULL, NULL);
+	} else {
+		rc = btctl(out, sizeof(out), max_s, verb, addr, NULL, NULL);
 	}
-	return rc == 0 ? reply(c, "ok") : reply(c, "err bluetoothctl rc %d", rc);
+	/* Without the address: the log is kept, and the address is somebody's device */
+	say("bt %s: rc %d", verb, rc);
+	if (rc == 0) {
+		/* Headphones play only with the sound setting for them: the menu says so. Some tell their services
+		 * only once connected */
+		if (!audio && (!strcmp(verb, "pair") || !strcmp(verb, "connect")) && now_s() < end)
+			audio = btctl(out, sizeof(out), BT_STEP_S, "info", addr, NULL, NULL) == 0 && strstr(out, BT_AUDIO_SINK);
+		return reply(c, audio ? "ok audio" : "ok");
+	}
+	const char *why = bt_why(out, rc, max_s, buf, sizeof(buf));
+	say("bt %s: %s", verb, why);
+	return reply(c, "err %s", why);
+}
+
+/* A bt request handed to a child, which answers it on the client's connection */
+static int bt_start(struct client *c, char **w, int nw)
+{
+	int kind = bt_kind(w, nw), k;
+	pid_t pid;
+
+	if (!kind)
+		return reply(c, "err usage: bt on|off|list|scan|pair ADDR|connect ADDR|disconnect ADDR|forget ADDR");
+	if (kind == 2 && g.bt_child)
+		return reply(c, "err busy with another device or a scan, try again in a moment");
+	pid = fork();
+	if (pid < 0)
+		return reply(c, "err no process: %s", strerror(errno));
+	if (pid == 0) {
+		/* Not the others' connections: they would stay open while this runs */
+		for (k = 0; k < CLIENTS_MAX; k++)
+			if (&g.cl[k] != c && g.cl[k].fd >= 0)
+				close(g.cl[k].fd);
+		close(g.lfd);
+		v_bt(c, w, nw);
+		_exit(0);
+	}
+	c->child = pid;
+	if (kind == 2)
+		g.bt_child = pid;
+	return 0;
+}
+
+/* The mode, a keyboard's code, where the pairings are kept, and why it is off if it failed. */
+static void bt_status(struct client *c)
+{
+	const char *mode = bt_mode();
+	char l[512];
+
+	reply(c, "bt mode %s", mode);
+	if (g.bt_child && g.sig->code[0])
+		reply(c, "bt code %.6s", g.sig->code);
+	if (!strcmp(mode, "full") && read_line(BT_KEYS, l, sizeof(l)) == 0 && l[0])
+		reply(c, "bt keys %.20s", l);
+	if (strcmp(mode, "off"))
+		return;
+	if (read_line(BT_STATUS, l, sizeof(l)) == 0 && !strncmp(l, "FAIL ", 5))
+		reply(c, "bt why %.180s", l + 5);
+	else if (read_line(BT_WHY, l, sizeof(l)) == 0 && l[0])
+		reply(c, "bt why %.180s", l);
 }
 
 static void v_status(struct client *c)
@@ -1020,9 +1758,16 @@ static void v_status(struct client *c)
 	run(va, out, sizeof(out), RUN_MAX_S);
 	out[strcspn(out, "\n")] = 0;
 	reply(c, "vol %s", out[0] ? out : "?");
+	reply(c, "sound out %s mic %s", setting("audio", AUDIO_VALUES), setting("mic", MIC_VALUES));
 	volume_status(c);
-	reply(c, "bt mode %s", bt_mode());
+	bt_status(c);
+	const char *sl = steamlink_state();
+	if (sl)
+		reply(c, "steamlink %s", sl);
+	if (programs_ready())
+		reply(c, "programs ready");
 	wifi_status(c);
+	update_line(c);
 	reply(c, "ok");
 }
 
@@ -1102,7 +1847,7 @@ static int handle(struct client *c, char *line)
 	if (!strcmp(w[0], "ping") && nw == 1)
 		reply(c, "ok oqvr-menud 1");
 	else if (!strcmp(w[0], "help") && nw == 1) {
-		reply(c, "verbs ping help status warn watch menu vol app sleep return wifi bt");
+		reply(c, "verbs ping help status warn watch menu vol sound app sleep return wifi bt update");
 		reply(c, "ok");
 	} else if (!strcmp(w[0], "status") && nw == 1)
 		v_status(c);
@@ -1119,6 +1864,8 @@ static int handle(struct client *c, char *line)
 		v_menu(c, w, nw);
 	else if (!strcmp(w[0], "vol"))
 		v_vol(c, w, nw);
+	else if (!strcmp(w[0], "sound"))
+		v_sound(c, w, nw);
 	else if (!strcmp(w[0], "app"))
 		v_app(c, w, nw);
 	else if (!strcmp(w[0], "sleep") && nw == 1)
@@ -1128,10 +1875,41 @@ static int handle(struct client *c, char *line)
 	else if (!strcmp(w[0], "wifi"))
 		v_wifi(c, w, nw);
 	else if (!strcmp(w[0], "bt"))
-		v_bt(c, w, nw);
+		bt_start(c, w, nw);
+	else if (!strcmp(w[0], "update"))
+		v_update(c, w, nw);
 	else
 		reply(c, "err unknown request");
 	return 0;
+}
+
+/* The whole lines received so far, up to one that a child answers */
+static void take_lines(struct client *c)
+{
+	while (!c->child) {
+		char *nl = memchr(c->buf, '\n', c->len);
+		if (!nl)
+			break;
+		*nl = 0;
+		size_t used = (size_t)(nl - c->buf) + 1;
+		if (nl > c->buf && nl[-1] == '\r')
+			nl[-1] = 0;
+		handle(c, c->buf);
+		if (c->fd < 0)
+			break;
+		memmove(c->buf, c->buf + used, c->len - used);
+		wipe(c->buf + c->len - used, used);
+		c->len -= used;
+	}
+	if (c->fd >= 0 && !c->child && c->len == sizeof(c->buf)) {
+		reply(c, "err line too long");
+		close(c->fd);
+		c->fd = -1;
+	}
+	if (c->fd < 0) {
+		wipe(c->buf, sizeof(c->buf));
+		c->len = 0;
+	}
 }
 
 static void on_readable(struct client *c)
@@ -1147,32 +1925,38 @@ static void on_readable(struct client *c)
 		return;
 	}
 	c->len += (size_t)n;
-	for (;;) {
-		char *nl = memchr(c->buf, '\n', c->len);
-		if (!nl)
-			break;
-		*nl = 0;
-		size_t used = (size_t)(nl - c->buf) + 1;
-		if (nl > c->buf && nl[-1] == '\r')
-			nl[-1] = 0;
-		handle(c, c->buf);
-		if (c->fd < 0)
-			break;
-		memmove(c->buf, c->buf + used, c->len - used);
-		wipe(c->buf + c->len - used, used);
-		c->len -= used;
-	}
-	if (c->fd >= 0 && c->len == sizeof(c->buf)) {
-		reply(c, "err line too long");
-		close(c->fd);
-		c->fd = -1;
-	}
-	if (c->fd < 0) {
-		wipe(c->buf, sizeof(c->buf));
-		c->len = 0;
-	}
+	take_lines(c);
 }
 
+/* Pairing off again where no child did it: one was ended, or this daemon starts (after a crash) or ends */
+static void bt_left(int always)
+{
+	if (g.bt && !strcmp(bt_mode(), "full") && (always || g.bt_child))
+		bt_pairable("off");
+}
+
+/* The children that ended, and what their clients sent meanwhile */
+static void reap(void)
+{
+	int k, status;
+	for (k = 0; k < CLIENTS_MAX; k++) {
+		struct client *c = &g.cl[k];
+		if (!c->child || waitpid(c->child, &status, WNOHANG) != c->child)
+			continue;
+		if (g.bt_child == c->child) {
+			g.bt_child = 0;
+			explicit_bzero(g.sig->code, sizeof(g.sig->code));
+		}
+		c->child = 0;
+		/* The child has answered, unless something ended it */
+		if (!WIFEXITED(status)) {
+			reply(c, "err the request was ended");
+			bt_left(1);
+		}
+		if (c->fd >= 0)
+			take_lines(c);
+	}
+}
 /* --- setup -------------------------------------------------------------------------------------------------- */
 
 static int mkdirs(const char *p, mode_t mode)
@@ -1244,6 +2028,7 @@ static void on_accept(int lfd)
 	}
 	g.cl[k].fd = fd;
 	g.cl[k].watch = 0;
+	g.cl[k].child = 0;
 	g.cl[k].len = 0;
 }
 
@@ -1269,26 +2054,33 @@ static int selftest(void)
 	T(!strcmp(s, "none"));
 	volume_line("state done\nvolumes 2\n", s, sizeof(s));
 	T(!s[0]);
-	mount_point("/dev/root / ext4 rw 0 0\n" VOL_DEV " /stage2/vol ext4 rw 0 0\n", VOL_DEV, s, sizeof(s));
-	T(!strcmp(s, "/stage2/vol"));
+	mount_point("/dev/root / ext4 rw 0 0\n" VOL_DEV " /vol ext4 rw 0 0\n", VOL_DEV, s, sizeof(s));
+	T(!strcmp(s, "/vol"));
 	mount_point(VOL_DEV "c /x ext4 rw 0 0\n", VOL_DEV, s, sizeof(s));
 	T(!s[0]);
 	{
 		char a[18], l[160];
 		const char *fl;
 		struct btdev d[BT_DEVS_MAX];
-		int n;
+		int n, more = 0;
 		T(bdaddr("aa:BB:0c:dd:ee:ff", a) == 0 && !strcmp(a, "AA:BB:0C:DD:EE:FF"));
 		T(bdaddr("AA:BB:CC:DD:EE:F", a) < 0 && bdaddr("AA:BB:CC:DD:EE:FF0", a) < 0 && bdaddr("AA-BB-CC-DD-EE-FF", a) < 0);
 		T(bdaddr("AA:BB:CC:DD:EE:FG", a) < 0 && bdaddr("AA:BB:CC:DD:EE:FF x", a) == 0);
 		snprintf(l, sizeof(l), "Device AA:BB:CC:DD:EE:01 Head phones\n[CHG] Device AA:BB:CC:DD:EE:02 RSSI: -60\n"
 			 "\r\x1b[KDevice aa:bb:cc:dd:ee:03 \x01x\nDevice AA:BB:CC:DD:EE:0 short\n");
-		n = bt_devices(l, d, 0, 0);
+		n = bt_devices(l, d, 0, 0, &more);
 		T(n == 2 && !strcmp(d[0].name, "Head phones") && !strcmp(d[1].addr, "AA:BB:CC:DD:EE:03") &&
 		  !strcmp(d[1].name, "?x") && !d[0].paired);
 		snprintf(l, sizeof(l), "Device AA:BB:CC:DD:EE:03 x\nDevice AA:BB:CC:DD:EE:04 New\n");
-		n = bt_devices(l, d, n, 2);
+		n = bt_devices(l, d, n, 2, &more);
 		T(n == 3 && d[1].connected && !d[0].connected && d[2].connected && !strcmp(d[2].name, "New"));
+		T(bt_rssi("\tName: x\n\tRSSI: 0xffffffc4 (-60)\n\tTxPower: 0x4 (4)\n") == -60 && bt_rssi("RSSI: -71\r\n") == -71 &&
+		  !bt_rssi("RSSI: 0x0 (0)") && !bt_rssi("Name: a-b"));
+		char code[7];
+		T(bt_code("[agent] Passkey: \033[1;30m\033[1;37m000042\n\033[0m", code) == 0 && !strcmp(code, "000042"));
+		T(bt_code("Passkey: 111111\nPasskey: \033[1;30m12\033[1;37m3456\n", code) == 0 && !strcmp(code, "123456"));
+		T(bt_code("Passkey: 111111\nPasskey: 12", code) == 0 && !strcmp(code, "111111"));
+		T(bt_code("Passkey: 1234", code) < 0 && bt_code("Passkey: 12345x\n", code) < 0 && bt_code("", code) < 0);
 		snprintf(l, sizeof(l), "network id / ssid / bssid / flags");
 		T(saved_line(l, s, sizeof(s), &fl) < 0);
 		snprintf(l, sizeof(l), "3\thome\\x20net\tany\t[CURRENT]");
@@ -1358,9 +2150,16 @@ int main(int argc, char **argv)
 	sigaction(SIGINT, &sa, NULL);
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGHUP, SIG_IGN);
+	sa.sa_handler = on_child;
+	sigaction(SIGCHLD, &sa, NULL);
+	g.sig = mmap(NULL, sizeof(*g.sig), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (g.sig == MAP_FAILED)
+		return say("no memory"), 1;
+	bt_left(1);
 	lfd = listen_sock();
 	if (lfd < 0)
 		return 1;
+	g.lfd = lfd;
 	say("listening on %s; Wi-Fi changes %s, Bluetooth actions %s", g.sock, g.wifi ? "on" : "off", g.bt ? "on" : "off");
 	while (!g_stop) {
 		struct pollfd pf[CLIENTS_MAX + 1];
@@ -1369,6 +2168,7 @@ int main(int argc, char **argv)
 
 		if (g.seconds && now - t_start >= g.seconds)
 			break;
+		reap();
 		if (now != last_tick) {
 			last_tick = now;
 			watch_tick(-1);
@@ -1378,7 +2178,7 @@ int main(int argc, char **argv)
 		pf[n].events = POLLIN;
 		idx[n++] = -1;
 		for (k = 0; k < CLIENTS_MAX; k++)
-			if (g.cl[k].fd >= 0) {
+			if (g.cl[k].fd >= 0 && !g.cl[k].child) {
 				pf[n].fd = g.cl[k].fd;
 				pf[n].events = POLLIN;
 				idx[n++] = k;
@@ -1400,6 +2200,7 @@ int main(int argc, char **argv)
 			close(g.cl[k].fd);
 	close(lfd);
 	unlink(g.sock);
+	bt_left(0);
 	say("exit");
 	return 0;
 }

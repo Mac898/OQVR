@@ -9,12 +9,18 @@
 #   oqvr-ctrlcal status   this boot's reads and the number of blobs (read only)
 #
 # The read is oqvr-ctrllink's calibration read and nothing else: `oqvr-ctrllink --seconds 1 --cal-read --cal-out
-# /tmp/oqvr/ctrlcal` (the MCU's mode read, beacon start, the controllers' device list and information registers, the
-# calibration register 0x2b of each reporting controller in 32-byte relay reads, beacon stop). Nothing is written to a
-# controller and nothing to storage: the blobs (<id>.bin, mode 600) and the log /tmp/oqvr/ctrllinkcal.log (the blobs'
-# shape and CRC only, never their contents) are in RAM.
-# Which oqvr-ctrllink: /tmp/oqvr/oqvr-ctrllink (fetched by a host), else the root image's /stage2/opt/oqvr/bin/oqvr-ctrllink.
-# When /etc/oqvr/bringup.plan has a line `pin oqvr-ctrllink HEX`, the binary's sha256 must equal it.
+# /tmp/oqvr/ctrlcal` (the MCU firmware's git commit, the MCU's mode read, beacon start in the form of
+# /tmp/oqvr/beacon_form and the mode read after it, the controllers' device list and information registers, the
+# calibration register 0x2b of each reporting controller in 32-byte relay reads, beacon stop and the mode read after
+# it). Nothing is written to a controller and nothing to storage: the blobs (<id>.bin, mode 600) and the log
+# /tmp/oqvr/ctrllinkcal.log (the blobs' shape and CRC only, never their contents) are in RAM.
+# Every result line after a read ends with what the report needs to judge the link: `(beacon FORM: mode N after start,
+# M after stop; mcu git SHA)`. A mode other than 2 after the start is a mismatch: the result is FAIL with the beacon
+# line, never a retry with the other form (the form comes from the launch's Quest OS release).
+# Which oqvr-ctrllink: /tmp/oqvr/oqvr-ctrllink (fetched by a host), else the root image's /opt/oqvr/bin/oqvr-ctrllink.
+# With a client running this read never happens: the client's runtime (Monado's quest2 driver, OQVR_CTRL_CAL_READ)
+# reads a controller's calibration over its own link when that controller reports, into the same directory, and
+# takes the same lock before it opens the MCU device, so a read in progress here ends before the runtime starts.
 #
 # Bounds (a failed or slow read never holds a client up for long, and never repeats by itself):
 #   - one read at a time (a lock in /tmp/oqvr); a second caller waits at most LOCK_WAIT s for the first, then uses
@@ -47,7 +53,6 @@ STATE=$T/ctrlcal.state
 LOCK=$T/ctrlcal.lock
 LOG=$T/ctrllinkcal.log
 MCU=$R/dev/syncboss0
-PLAN=$R/etc/oqvr/bringup.plan
 
 blobs() { n=0; for f in "$D"/*.bin; do [ -f "$f" ] && n=$((n + 1)); done; echo $n; }
 reads() { grep -c '^read ' "$STATE" 2>/dev/null || echo 0; }
@@ -98,15 +103,10 @@ if fuser "$MCU" > /dev/null 2>&1; then
 	say SKIP "the MCU device is in use by another program (a client running?): no read"
 fi
 P=
-for c in "$T/oqvr-ctrllink" "$R/stage2/opt/oqvr/bin/oqvr-ctrllink"; do
+for c in "$T/oqvr-ctrllink" "$R/opt/oqvr/bin/oqvr-ctrllink"; do
 	[ -x "$c" ] && { P=$c; break; }
 done
 [ -n "$P" ] || say SKIP "no oqvr-ctrllink (/tmp/oqvr/oqvr-ctrllink or the image's /opt/oqvr/bin/oqvr-ctrllink)"
-want=$(awk '$1 == "pin" && $2 == "oqvr-ctrllink" { print $3; exit }' "$PLAN" 2>/dev/null)
-if [ -n "$want" ]; then
-	got=$(sha256sum "$P" 2>/dev/null)
-	[ "${got%% *}" = "$want" ] || say FAIL "$P is not the plan's oqvr-ctrllink (sha256 differs): no read"
-fi
 
 ( umask 077 && mkdir -p "$D" ) || say FAIL "cannot make $D"
 record started
@@ -135,17 +135,28 @@ rc=$?
 sed -i '$d' "$STATE"
 nb=$(blobs)
 seen=$(sed -n 's/.* \([0-9]*\) controller(s) reporting$/\1/p' "$LOG" | tail -n 1)
+# The beacon's mode after the start and the stop, and the MCU firmware's git commit (oqvr-ctrllink's lines).
+bform=$(sed -n 's/^oqvr-ctrllink [0-9.]* beacon form \([a-z]*\) .*/\1/p' "$LOG" | tail -n 1)
+bstart=$(sed -n 's/^oqvr-ctrllink [0-9.]* beacon [a-z]*: mode \([^ ]*\) after start.*/\1/p' "$LOG" | tail -n 1)
+bstop=$(sed -n 's/^oqvr-ctrllink [0-9.]* beacon [a-z]*: mode \([^ ]*\) after stop.*/\1/p' "$LOG" | tail -n 1)
+mgit=$(sed -n 's/^oqvr-ctrllink [0-9.]* mcu firmware git \([0-9a-f]\{12\}\)$/\1/p' "$LOG" | tail -n 1)
+mism=
+grep -q '^oqvr-ctrllink [0-9.]* beacon [a-z]*: mode .* after start, expected .*(mismatch)$' "$LOG" && mism=1
+note="(beacon ${bform:-?}: mode ${bstart:-?} after start, ${bstop:-?} after stop${mism:+, MISMATCH}; mcu git ${mgit:-unknown})"
 if [ -n "$late" ]; then
 	record timeout "oqvr-ctrllink ran past ${READ_MAX}s (stopped; rc=$rc)"
-	say FAIL "the read ran past ${READ_MAX}s and was stopped; $nb blob(s)"
+	say FAIL "the read ran past ${READ_MAX}s and was stopped; $nb blob(s) $note"
 elif [ "$nb" -gt 0 ]; then
 	record ok "$nb blob(s) from ${seen:-?} controller(s), oqvr-ctrllink rc=$rc"
-	say ok "$nb blob(s) from ${seen:-?} controller(s) reporting (oqvr-ctrllink rc=$rc)"
+	say ok "$nb blob(s) from ${seen:-?} controller(s) reporting (oqvr-ctrllink rc=$rc) $note"
+elif [ -n "$mism" ]; then
+	record fail "the beacon did not start in the ${bform:-?} form (mode ${bstart:-?} after start), oqvr-ctrllink rc=$rc"
+	say FAIL "the beacon did not start: mode ${bstart:-?} after the ${bform:-?} start, expected 2 $note"
 elif [ "${seen:-}" = 0 ]; then
 	record nocontroller "no controller reporting (asleep?), oqvr-ctrllink rc=$rc"
-	say none "no controller reporting: wake the controllers (press a button); the next client start reads again"
+	say none "no controller reporting: wake the controllers (press a button); a client's runtime reads it itself when one reports $note"
 else
 	why=$(grep -E 'refused|no reply|write failed|stopped at|open ' "$LOG" | tail -n 1 | cut -c1-120)
 	record fail "oqvr-ctrllink rc=$rc, ${seen:-no} controller(s) reporting${why:+: $why}"
-	say FAIL "no blob (oqvr-ctrllink rc=$rc, ${seen:-no} controller(s) reporting)${why:+: $why}"
+	say FAIL "no blob (oqvr-ctrllink rc=$rc, ${seen:-no} controller(s) reporting)${why:+: $why} $note"
 fi

@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""plan_repin.py: the bring-up plan for your own kernel build: same modules, order, parameters and checks, new pins.
+"""plan_repin.py: the bring-up plan for one build: bringup.plan pinned to a modules tarball.
 
-    initramfs/plan_repin.py bringup.plan modules.tar.gz OUT [--pin NAME=VALUE ...] [--start menud]
+    initramfs/plan_repin.py bringup.plan modules.tar.gz OUT
 
-A kernel built from the series gets its own release string (the git hash of the applied series), so its modules
-differ from the release's by their vermagic, and so does every sha256 in bringup.plan. This writes the plan with the
-`release` line and each `mod` line's `sha256:` taken from the modules tarball (kernel/build.sh's tree packed as
-`lib/modules/<release>/...`). Nothing else changes; a module the plan names but the tarball lacks is an error.
---pin replaces a `pin NAME` line's value (for example oqvr-ssh-sums or oqvr-ctrllink, when your bundles differ).
---start menud adds the line `start menud` after the pins (once): oqvr-bringup then starts the menus' backend
-(an initramfs built with build.py --menud).
-The kernel command line names the release too (apk/cmdline.txt, firmware_class.path): change it to match.
+bringup.plan holds no value a build makes: it lists the modules in load order with their parameters and
+preconditions, the gates and the pins that are not hashes. This writes the plan stage 1 reads, with
+  - `release REL`: the one kernel release of the modules tarball (kernel/build.sh's tree packed as
+    `lib/modules/<release>/...`);
+  - `sha256:HEX` after each `mod` line's path: that .ko's sha256 in the tarball (a module the plan names but the
+    tarball lacks is an error).
+The release line goes before the plan's first line that is not a comment. Use the modules tarball of the kernel you
+boot; a plan that already carries a release or a module sha256 is refused (those values come from the build, never
+from a file).
+The kernel command line's firmware_class.path names the release too: apk/boot.py fills it in from the kernel it packages.
 """
 import argparse
 import hashlib
@@ -20,51 +22,61 @@ import sys
 import tarfile
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("plan")
-    ap.add_argument("modules")
-    ap.add_argument("out")
-    ap.add_argument("--pin", action="append", default=[], metavar="NAME=VALUE")
-    ap.add_argument("--start", action="append", default=[], choices=["menud"])
-    a = ap.parse_args()
-    pins = dict(p.split("=", 1) for p in a.pin)
+class Bad(Exception):
+    pass
 
+
+def module_hashes(path):
+    """(release, {path under lib/modules/<release>/: sha256}) of a modules tarball holding one release."""
     kos, rels = {}, set()
-    with tarfile.open(a.modules, "r:*") as t:
+    with tarfile.open(path, "r:*") as t:
         for m in t:
             g = re.match(r"^(?:\./)?lib/modules/([^/]+)/(.+\.ko)$", m.name)
             if g and m.isreg():
                 rels.add(g.group(1))
                 kos[g.group(2)] = hashlib.sha256(t.extractfile(m).read()).hexdigest()
     if len(rels) != 1:
-        sys.exit(f"plan_repin: {a.modules} holds {len(rels)} module releases, not one")
-    rel = rels.pop()
+        raise Bad(f"{path} holds {len(rels)} module releases, not one")
+    return rels.pop(), kos
 
-    out, seen = [], set()
-    for line in open(a.plan).read().splitlines():
+
+def repin(text, rel, kos):
+    """The plan text pinned to release rel and the module hashes kos."""
+    out, head = [], None
+    for line in text.splitlines():
         w = line.split()
         if w[:1] == ["release"]:
-            line = f"release {rel}"
-        elif w[:1] == ["pin"] and len(w) == 3 and w[1] in pins:
-            line = f"pin {w[1]} {pins[w[1]]}"
-            seen.add(w[1])
-        elif w[:1] == ["mod"]:
+            raise Bad(f"the plan carries a build's value ({line[:60]}); use the generated plan, which has none")
+        if w[:1] == ["mod"]:
+            if len(w) < 4 or any(x.startswith("sha256:") for x in w):
+                raise Bad(f"mod line {' '.join(w[:3])}: not GROUP LABEL PATH [ARGS], or it carries a sha256")
             if w[3] not in kos:
-                sys.exit(f"plan_repin: {a.modules} has no {w[3]}")
-            line = " ".join(f"sha256:{kos[w[3]]}" if x.startswith("sha256:") else x for x in w)
-        if w[:2] == ["start", "menud"] and "menud" in a.start:
-            continue                                # added once below
+                raise Bad(f"the modules tarball has no {w[3]}")
+            line = " ".join(w[:4] + [f"sha256:{kos[w[3]]}"] + w[4:])
+        if head is None and w and not w[0].startswith("#"):
+            head = len(out)
         out.append(line)
-    if "menud" in a.start:
-        last_pin = max((i for i, l in enumerate(out) if l.startswith(("release ", "pin "))), default=len(out) - 1)
-        out.insert(last_pin + 1, "start menud")
-    missing = sorted(set(pins) - seen)
-    if missing:
-        sys.exit(f"plan_repin: the plan has no pin {missing}")
+    if head is None:
+        raise Bad("the plan is empty")
+    out.insert(head, f"release {rel}")
+    return "\n".join(out) + "\n"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("plan")
+    ap.add_argument("modules")
+    ap.add_argument("out")
+    a = ap.parse_args()
+    try:
+        rel, kos = module_hashes(a.modules)
+        text = repin(open(a.plan).read(), rel, kos)
+    except Bad as e:
+        sys.exit(f"plan_repin: {e}")
     with open(a.out, "w") as f:
-        f.write("\n".join(out) + "\n")
-    print(f"plan_repin: release {rel}, {sum(1 for l in out if l.startswith('mod '))} module lines -> {a.out}")
+        f.write(text)
+    n = sum(1 for l in text.splitlines() if l.startswith("mod "))
+    print(f"plan_repin: release {rel}, {n} module lines -> {a.out}")
 
 
 if __name__ == "__main__":
