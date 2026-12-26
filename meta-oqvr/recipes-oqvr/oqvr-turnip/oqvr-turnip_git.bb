@@ -1,25 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 SUMMARY = "Mesa's Turnip Vulkan driver for the Adreno 650 (msm) and the turnip bundle"
-DESCRIPTION = "Turnip only, from the Mesa commit and with the Meson options of userspace/turnip/build.sh. Deploys \
-turnip.tar.xz in that script's layout (the driver, the glibc, libdrm and zlib it runs on, an ICD manifest) and \
-stages Mesa's Vulkan and DRM uapi headers for tools built against the same driver. Mesa's noop msm shim (a fake \
-Adreno 650 for tests under qemu-user; it executes nothing) is deployed next to the bundle, not in it."
-HOMEPAGE = "https://mesa3d.org"
-# The recipe's output is the bundle: Mesa, and the glibc, libdrm and zlib it carries.
-LICENSE = "MIT & LGPL-2.1-or-later & Zlib"
-LIC_FILES_CHKSUM = "file://docs/license.rst;md5=ffe678546d4337b732cfd12262e6af11"
-
-SRC_URI = "git://gitlab.freedesktop.org/mesa/mesa.git;protocol=https;branch=main"
-SRCREV = "bffd91947efc1932da99aca69fc540d6d4201b0c"
-PV = "26.3.0~devel+git"
-
-DEPENDS = "libdrm zlib glslang-native bison-native flex-native \
-           python3-mako-native python3-pyyaml-native python3-packaging-native"
+DESCRIPTION = "Turnip only, from the Mesa commit SRCREV. Deploys turnip.tar.xz (the driver, the glibc, libdrm and \
+zlib it runs on, an ICD manifest) and stages Mesa's Vulkan and DRM uapi headers for tools built against the same \
+driver. Mesa's noop msm shim (a fake Adreno 650 for tests under qemu-user; it executes nothing) is deployed next to \
+the bundle, not in it."
+require oqvr-turnip-src.inc
 
 inherit meson pkgconfig python3native oqvr-bundle oqvr-deploy
 
-# userspace/turnip/build.sh's options: a release build (-O3) of Turnip alone (msm), no Gallium, GL, LLVM, WSI
-# platforms or on-disk shader cache; zlib is required by freedreno; drm-shim builds the test shim.
+# A release build (-O3) of Turnip alone (msm), no Gallium, GL, LLVM, WSI platforms or on-disk shader cache; zlib is
+# required by freedreno; drm-shim builds the test shim.
 MESON_BUILDTYPE = "release"
 FULL_OPTIMIZATION = "-O3 ${DEBUG_LEVELFLAG}"
 EXTRA_OEMESON = "-Db_ndebug=true \
@@ -32,9 +22,6 @@ EXTRA_OEMESON = "-Db_ndebug=true \
     -Dtu-build-id=${SRCREV}"
 # libstdc++ and libgcc linked in statically: the driver needs only glibc, libdrm and zlib.
 LDFLAGS:append = " -static-libstdc++ -static-libgcc"
-# The driver's info string names the commit (git-bffd91947e); Mesa's Python generators iterate sets and dicts.
-export MESA_GIT_SHA1_OVERRIDE = "${SRCREV}"
-export PYTHONHASHSEED = "0"
 
 OQVR_BUNDLE_LIBS = "ld-linux-aarch64.so.1 libc.so.6 libm.so.6 libdrm.so.2 libz.so.1"
 
@@ -65,6 +52,7 @@ do_compile() {
 		echo "turnip bundle: Mesa Turnip (freedreno Vulkan, msm only), aarch64 glibc"
 		echo "mesa_commit ${SRCREV}"
 		echo "mesa_version $(cat ${S}/VERSION)"
+		echo "mesa_patches $(cd ${UNPACKDIR} && ls *.patch | LC_ALL=C sort | tr '\n' ' ')"
 		echo "build meta-oqvr (${DISTRO} ${DISTRO_VERSION}, ${TARGET_SYS})"
 		echo "gcc $(${CC} -dumpversion); glibc $glibc; libdrm $(pkg-config --modversion libdrm);" \
 			"zlib $(pkg-config --modversion zlib); glslang $(glslangValidator --version | sed -n 's/^Glslang Version: //p')"
@@ -75,16 +63,24 @@ do_compile() {
 	oqvr_bundle_tar ${B}/bundle turnip ${B}/turnip.tar.xz
 }
 
-# Mesa's headers for tools built against this driver (vulkan/, vk_video/, drm-uapi/), in the sysroot only.
+# The driver as a package: the root image's one copy, at the path the WiVRn bundle's manifest names, on that bundle's
+# libdrm and zlib. Mesa's headers for tools built against this driver (vulkan/, vk_video/, drm-uapi/): in the sysroot
+# only.
 do_install() {
+	install -D -m 0755 ${B}/bundle/turnip/lib/libvulkan_freedreno.so ${D}/opt/oqvr/wv/lib/libvulkan_freedreno.so
 	install -d ${D}${includedir}/oqvr-turnip
 	cp -R --no-preserve=ownership ${S}/include/vulkan ${S}/include/vk_video ${S}/include/drm-uapi \
 		${D}${includedir}/oqvr-turnip/
 }
 
-# Nothing for the image: the bundle carries the driver.
 PACKAGES = "${PN} ${PN}-dev"
-ALLOW_EMPTY:${PN} = "1"
+FILES:${PN} = "/opt/oqvr/wv/lib/libvulkan_freedreno.so"
+RDEPENDS:${PN} = "glibc oqvr-base-api-1"
+# Stripped where the bundle is made, so the package has the bundle's bytes; no library for others to link.
+INSANE_SKIP:${PN} = "file-rdeps already-stripped dev-so libdir"
+EXCLUDE_FROM_SHLIBS = "1"
+INHIBIT_PACKAGE_STRIP = "1"
+INHIBIT_PACKAGE_DEBUG_SPLIT = "1"
 FILES:${PN}-dev = "${includedir}/oqvr-turnip"
 
 OQVR_DEPLOY_FILES = "turnip.tar.xz src/freedreno/drm-shim/libfreedreno_noop_drm_shim.so"

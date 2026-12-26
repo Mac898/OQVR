@@ -1,38 +1,16 @@
 # turnip
 
-Mesa's Turnip Vulkan driver for the Adreno 650, built from a pinned Mesa commit for aarch64 glibc. The bundle
-carries its own glibc, libdrm and zlib, so it runs on the BusyBox initramfs without a glibc root filesystem.
-[monado](../monado/README.md) takes its Turnip from here.
+Mesa's Turnip Vulkan driver for the Adreno 650, built by the recipe `oqvr-turnip` at a pinned Mesa commit, with a few
+patches that were submitted to Mesa for the NV12 and P010 images 10-bit video needs. It has no window system support, no
+OpenGL and no shader cache on disk. The games image has a second build with Wayland and X11 (`oqvr-turnip-wsi`).
 
-```
-userspace/turnip/build.sh    # -> userspace/turnip/out/turnip.tar.xz, out/bundle/turnip/
-```
+The bundle `turnip.tar.xz` has the driver, its libraries and the Vulkan manifest. [monado](../monado/README.md) and
+[wivrn](../wivrn/README.md) carry the same driver. To run a Vulkan program with it on the headset:
 
-Needs `podman` and `git`, and network access to snapshot.debian.org and, unless `MESA_SRC` names a checkout that has
-the commit, to gitlab.freedesktop.org. The build runs in `debian:trixie` pinned by digest, as an x86_64 cross build
-([shared switches](../README.md#building)).
-
-- Mesa `bffd91947efc1932da99aca69fc540d6d4201b0c` (26.3.0-devel), unpatched, exported with `git archive`.
-- Turnip only: `-Dvulkan-drivers=freedreno -Dfreedreno-kmds=msm`, no Gallium, GL, LLVM, WSI platforms or on-disk
-  shader cache. libstdc++ and libgcc are linked in statically.
-- Reproducible, with a fixed `PYTHONHASHSEED` on top of the shared settings: Mesa's Python generators iterate sets
-  and dicts.
-
-Bundle:
-
-```
-turnip/lib/libvulkan_freedreno.so
-turnip/lib/ld-linux-aarch64.so.1 libc.so.6 libm.so.6 libdrm.so.2 libz.so.1
-turnip/share/turnip_icd.json      Vulkan ICD manifest; library_path is relative to it
-turnip/BUILD-INFO.txt SHA256SUMS
-```
-
-On the headset, from the directory holding `turnip/`:
-
-```
-sha256sum -c turnip/SHA256SUMS
+```sh
 VK_DRIVER_FILES=$PWD/turnip/share/turnip_icd.json \
 	turnip/lib/ld-linux-aarch64.so.1 --library-path turnip/lib:<app libs> <vulkan app>
 ```
 
-The application brings the Vulkan loader (`libvulkan.so.1`).
+The application brings the Vulkan loader (`libvulkan.so.1`). The GPU needs the headset's own firmware
+([docs/hardware/gpu.md](../../docs/hardware/gpu.md)).

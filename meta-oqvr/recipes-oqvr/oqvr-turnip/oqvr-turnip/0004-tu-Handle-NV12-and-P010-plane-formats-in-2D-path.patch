@@ -1,0 +1,362 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Valentine Burley <valentine.burley@collabora.com>
+Date: Fri, 6 Nov 2026 10:01:10 +0100
+Subject: [PATCH 4/6] tu: Handle NV12 and P010 plane formats in 2D path
+
+Similar to commit 407c63f251f0 ("freedreno/a6xx: add YUV/NV12 support to
+the A2D 2D blitter").
+
+Set A6XX_RB_A2D_BLT_CNTL_IS_SRC_YUV/LINEAR_YUV fields for NV12 and P010
+plane formats. This allows copies of NV12 and P010 planes to use the 2D
+blitter rather than falling back to the 3D path.
+
+Signed-off-by: Valentine Burley <valentine.burley@collabora.com>
+(cherry picked from commit d711312743406e479775588bea2754998efdf0e9)
+
+Backport to bffd9194: the C-style sample count casts of that tree are kept, and the Y8 r3d fallback in tu_copy_image_to_image is dropped as a whole (it has no MSAA float16 condition there).
+
+Upstream-Status: Submitted [https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45721]
+---
+ src/freedreno/vulkan/tu_clear_blit.cc | 97 +++++++++++++++++----------
+ 1 file changed, 62 insertions(+), 35 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index 4f3a3d58..2481f952 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -184,7 +184,7 @@ format_to_ifmt(enum pipe_format format)
+       return R2D_FLOAT32;
+    if (format == PIPE_FORMAT_S8_UINT)
+       return R2D_INT8;
+-   if (format == PIPE_FORMAT_A8_UNORM)
++   if (format == PIPE_FORMAT_A8_UNORM || format == PIPE_FORMAT_Y8_UNORM)
+       return R2D_UNORM8;
+    if (format == PIPE_FORMAT_R9G9B9E5_FLOAT)
+       return R2D_FLOAT16;
+@@ -428,6 +428,9 @@ r2d_clear_value(struct tu_cmd_buffer *cmd,
+ {
+    uint32_t clear_value[4] = {};
+ 
++   if (format == PIPE_FORMAT_Y8_UNORM)
++      format = PIPE_FORMAT_R8_UNORM;
++
+    switch (format) {
+    case PIPE_FORMAT_Z24_UNORM_S8_UINT:
+    case PIPE_FORMAT_Z24X8_UNORM:
+@@ -667,6 +670,19 @@ r2d_dst_buffer(struct tu_cs *cs, enum pipe_format format, uint64_t va, uint32_t
+                    A6XX_RB_A2D_DEST_BUFFER_PITCH(pitch));
+ }
+ 
++static bool
++r2d_format_is_yuv(enum a6xx_format fmt)
++{
++   switch (fmt) {
++   case FMT6_NV12_Y:
++   case FMT6_P010_Y:
++   case FMT6_P010_UV:
++      return true;
++   default:
++      return false;
++   }
++}
++
+ template <chip CHIP>
+ static void
+ r2d_setup_common(struct tu_cmd_buffer *cmd,
+@@ -677,6 +693,7 @@ r2d_setup_common(struct tu_cmd_buffer *cmd,
+                  unsigned blit_param,
+                  bool clear,
+                  bool ubwc,
++                 bool dst_tiled,
+                  bool scissor)
+ {
+    if (!cmd->state.pass && cmd->device->dbg_renderpass_stomp_cs) {
+@@ -687,6 +704,14 @@ r2d_setup_common(struct tu_cmd_buffer *cmd,
+    fixup_dst_format(src_format, &dst_format, &fmt);
+    enum a6xx_2d_ifmt ifmt = format_to_ifmt(dst_format);
+ 
++   /* Like the destination, RB and GRAS have to use FMT6_NV12_Y for the Y
++    * plane of NV12 whenever it's tiled, even if it isn't compressed
++    * (e.g. on a702, which doesn't support UBWC yet).
++    */
++   enum a6xx_format blt_fmt =
++      dst_format == PIPE_FORMAT_Y8_UNORM && dst_tiled ? FMT6_NV12_Y : fmt;
++   bool is_yuv = r2d_format_is_yuv(blt_fmt);
++
+    enum a6xx_a2d_pixel_op pixel_op = PIXEL_OP_DISABLED;
+    enum adreno_rb_blend_factor color_src_factor = FACTOR_ZERO;
+    enum adreno_rb_blend_factor color_dst_factor = FACTOR_ZERO;
+@@ -720,21 +745,25 @@ r2d_setup_common(struct tu_cmd_buffer *cmd,
+    tu_cs_emit_regs(cs, A6XX_RB_A2D_BLT_CNTL(
+       .rotate = (enum a6xx_rotation) blit_param,
+       .solid_color = clear,
+-      .color_format = fmt,
++      .color_format = blt_fmt,
+       .scissor = scissor,
+-      .is_src_yuv = fmt == FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8 && !clear,
++      .is_src_yuv = (fmt == FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8 && !clear) ||
++                    is_yuv,
+       .mask = 0xf,
+       .ifmt = util_format_is_srgb(dst_format) ? R2D_UNORM8_SRGB : ifmt,
++      .linear_yuv = is_yuv,
+    ));
+ 
+    tu_cs_emit_regs(cs, GRAS_A2D_BLT_CNTL(CHIP,
+       .rotate = (enum a6xx_rotation) blit_param,
+       .solid_color = clear,
+-      .color_format = fmt,
++      .color_format = blt_fmt,
+       .scissor = scissor,
+-      .is_src_yuv = fmt == FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8 && !clear,
++      .is_src_yuv = (fmt == FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8 && !clear) ||
++                    is_yuv,
+       .mask = 0xf,
+       .ifmt = util_format_is_srgb(dst_format) ? R2D_UNORM8_SRGB : ifmt,
++      .linear_yuv = is_yuv,
+    ));
+ 
+    if (CHIP > A6XX) {
+@@ -771,6 +800,7 @@ r2d_setup(struct tu_cmd_buffer *cmd,
+           unsigned blit_param,
+           bool clear,
+           bool ubwc,
++          bool dst_tiled,
+           VkSampleCountFlagBits src_samples,
+           VkSampleCountFlagBits dst_samples)
+ {
+@@ -780,7 +810,7 @@ r2d_setup(struct tu_cmd_buffer *cmd,
+       tu_emit_cache_flush_ccu<CHIP>(cmd, cs, TU_CMD_CCU_SYSMEM);
+    }
+ 
+-   r2d_setup_common<CHIP>(cmd, cs, src_format, dst_format, aspect_mask, blit_param, clear, ubwc, false);
++   r2d_setup_common<CHIP>(cmd, cs, src_format, dst_format, aspect_mask, blit_param, clear, ubwc, dst_tiled, false);
+ }
+ 
+ static void
+@@ -1879,6 +1909,7 @@ r3d_setup(struct tu_cmd_buffer *cmd,
+           unsigned blit_param,
+           bool clear,
+           bool ubwc,
++          bool dst_tiled,
+           VkSampleCountFlagBits src_samples,
+           VkSampleCountFlagBits dst_samples)
+ {
+@@ -2086,6 +2117,7 @@ struct blit_ops {
+                  unsigned blit_param, /* CmdBlitImage: rotation in 2D path and z scaling in 3D path */
+                  bool clear,
+                  bool ubwc,
++                 bool dst_tiled, /* only matters for formats like Y8 whose HW format depends on tiling */
+                  VkSampleCountFlagBits src_samples,
+                  VkSampleCountFlagBits dst_samples);
+    void (*run)(struct tu_cmd_buffer *cmd, struct tu_cs *cs);
+@@ -2451,7 +2483,7 @@ tu6_clear_lrz(struct tu_cmd_buffer *cmd,
+    const unsigned lrz_buffers = CHIP >= A7XX ? 2 : 1;
+    for (unsigned i = 0; i < lrz_buffers; i++) {
+       ops->setup(cmd, cs, PIPE_FORMAT_Z16_UNORM, PIPE_FORMAT_Z16_UNORM,
+-                 VK_IMAGE_ASPECT_DEPTH_BIT, 0, true, false,
++                 VK_IMAGE_ASPECT_DEPTH_BIT, 0, true, false, false,
+                  VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT);
+       ops->clear_value(cmd, cs, PIPE_FORMAT_Z16_UNORM, value);
+       ops->dst_buffer(cs, PIPE_FORMAT_Z16_UNORM,
+@@ -2543,7 +2575,7 @@ tu6_clear_lrz_partial(struct tu_cmd_buffer *cmd,
+ 
+          if (!any) {
+             ops->setup(cmd, cs, PIPE_FORMAT_Z16_UNORM, PIPE_FORMAT_Z16_UNORM,
+-                       VK_IMAGE_ASPECT_DEPTH_BIT, 0, true, false,
++                       VK_IMAGE_ASPECT_DEPTH_BIT, 0, true, false, false,
+                        VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT);
+             ops->clear_value(cmd, cs, PIPE_FORMAT_Z16_UNORM, value);
+             any = true;
+@@ -2587,7 +2619,7 @@ tu6_dirty_lrz_fc(struct tu_cmd_buffer *cmd,
+    using LRZFC = fd_lrzfc_layout<CHIP>;
+    uint64_t lrz_fc_iova = image->iova + image->lrz_layout.lrz_fc_offset;
+    ops->setup(cmd, cs, PIPE_FORMAT_R32_UINT, PIPE_FORMAT_R32_UINT,
+-              VK_IMAGE_ASPECT_COLOR_BIT, 0, true, false,
++              VK_IMAGE_ASPECT_COLOR_BIT, 0, true, false, false,
+               VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT);
+    ops->clear_value(cmd, cs, PIPE_FORMAT_R32_UINT, &clear);
+    ops->dst_buffer(cs, PIPE_FORMAT_R32_UINT,
+@@ -2757,6 +2789,7 @@ tu6_blit_image(struct tu_cmd_buffer *cmd,
+ 
+    ops->setup(cmd, cs, src_format, dst_format, info->dstSubresource.aspectMask,
+               blit_param, false, dst_image->layout[0].ubwc,
++              dst_image->layout[0].tile_mode,
+               (VkSampleCountFlagBits) src_image->layout[0].nr_samples,
+               (VkSampleCountFlagBits) dst_image->layout[0].nr_samples);
+ 
+@@ -2913,14 +2946,8 @@ tu_copy_buffer_to_image(struct tu_cmd_buffer *cmd,
+       src_format = PIPE_FORMAT_S8_UINT;
+    }
+ 
+-   /* note: could use "R8_UNORM" when no UBWC */
+    bool has_unaligned = CHIP >= A7XX; /* If unaligned buffer copies are supported. */
+    unsigned blit_param = 0;
+-   if (src_format == PIPE_FORMAT_Y8_UNORM) {
+-      ops = &r3d_ops<CHIP>;
+-      blit_param = R3D_COPY;
+-      has_unaligned = false;
+-   }
+ 
+    VkOffset3D offset = info->imageOffset;
+    VkExtent3D extent = info->imageExtent;
+@@ -2946,6 +2973,7 @@ tu_copy_buffer_to_image(struct tu_cmd_buffer *cmd,
+ 
+    ops->setup(cmd, cs, src_format, dst_format,
+               info->imageSubresource.aspectMask, blit_param, false, dst_image->layout[0].ubwc,
++              dst_image->layout[0].tile_mode,
+               (VkSampleCountFlagBits) dst_image->layout[0].nr_samples,
+               (VkSampleCountFlagBits) dst_image->layout[0].nr_samples);
+ 
+@@ -3150,12 +3178,7 @@ tu_copy_image_to_buffer(struct tu_cmd_buffer *cmd,
+       dst_format = PIPE_FORMAT_S8_UINT;
+    }
+ 
+-   /* note: could use "R8_UNORM" when no UBWC */
+    unsigned blit_param = 0;
+-   if (dst_format == PIPE_FORMAT_Y8_UNORM) {
+-      ops = &r3d_ops<CHIP>;
+-      blit_param = R3D_COPY;
+-   }
+ 
+    VkOffset3D offset = info->imageOffset;
+    VkExtent3D extent = info->imageExtent;
+@@ -3183,7 +3206,7 @@ tu_copy_image_to_buffer(struct tu_cmd_buffer *cmd,
+                                        vk_buffer_address(&dst_buffer->vk, info->bufferOffset),
+                                        layer_size * layers, unaligned_store);
+ 
+-   ops->setup(cmd, cs, src_format, dst_format, VK_IMAGE_ASPECT_COLOR_BIT, blit_param, false, false,
++   ops->setup(cmd, cs, src_format, dst_format, VK_IMAGE_ASPECT_COLOR_BIT, blit_param, false, false, false,
+               VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT);
+ 
+    struct fdl6_view src;
+@@ -3427,13 +3450,7 @@ tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
+    enum pipe_format dst_format = copy_format(dst_image->vk.format, info->dstSubresource.aspectMask);
+    enum pipe_format src_format = copy_format(src_image->vk.format, info->srcSubresource.aspectMask);
+ 
+-   /* note: could use "R8_UNORM" when no UBWC */
+    unsigned blit_param = 0;
+-   if (dst_format == PIPE_FORMAT_Y8_UNORM ||
+-       src_format == PIPE_FORMAT_Y8_UNORM) {
+-      ops = &r3d_ops<CHIP>;
+-      blit_param = R3D_COPY;
+-   }
+ 
+    bool use_staging_blit = false;
+ 
+@@ -3541,7 +3558,7 @@ tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
+       };
+       fdl6_view_init<CHIP>(&staging, &staging_layout_ptr, &copy_to_args, false);
+ 
+-      ops->setup(cmd, cs, src_format, src_format, VK_IMAGE_ASPECT_COLOR_BIT, blit_param, false, false,
++      ops->setup(cmd, cs, src_format, src_format, VK_IMAGE_ASPECT_COLOR_BIT, blit_param, false, false, false,
+                  (VkSampleCountFlagBits) dst_image->layout[0].nr_samples,
+                  (VkSampleCountFlagBits) dst_image->layout[0].nr_samples);
+       coords(ops, cmd, cs, staging_offset, src_offset, extent);
+@@ -3581,6 +3598,7 @@ tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
+ 
+       ops->setup(cmd, cs, dst_format, dst_format, info->dstSubresource.aspectMask,
+                  blit_param, false, dst_image->layout[0].ubwc,
++                 dst_image->layout[0].tile_mode,
+                  (VkSampleCountFlagBits) dst_image->layout[0].nr_samples,
+                  (VkSampleCountFlagBits) dst_image->layout[0].nr_samples);
+       coords(ops, cmd, cs, dst_offset, staging_offset, extent);
+@@ -3596,6 +3614,7 @@ tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
+ 
+       ops->setup(cmd, cs, src_format, dst_format, info->dstSubresource.aspectMask,
+                  blit_param, false, dst_image->layout[0].ubwc,
++                 dst_image->layout[0].tile_mode,
+                  (VkSampleCountFlagBits) dst_image->layout[0].nr_samples,
+                  (VkSampleCountFlagBits) dst_image->layout[0].nr_samples);
+       coords(ops, cmd, cs, dst_offset, src_offset, extent);
+@@ -3862,7 +3881,7 @@ copy_buffer(struct tu_cmd_buffer *cmd,
+ 
+    handle_buffer_unaligned_store<CHIP>(cmd, dst_va, size, unaligned_store);
+ 
+-   ops->setup(cmd, cs, format, format, VK_IMAGE_ASPECT_COLOR_BIT, 0, false, false,
++   ops->setup(cmd, cs, format, format, VK_IMAGE_ASPECT_COLOR_BIT, 0, false, false, false,
+               VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT);
+ 
+    while (blocks) {
+@@ -3989,7 +4008,7 @@ tu_cmd_fill_buffer(VkCommandBuffer commandBuffer,
+    handle_buffer_unaligned_store<CHIP>(cmd, dstAddr, fillSize, &unaligned_store);
+ 
+    ops->setup(cmd, cs, PIPE_FORMAT_R32_UINT, PIPE_FORMAT_R32_UINT,
+-              VK_IMAGE_ASPECT_COLOR_BIT, 0, true, false,
++              VK_IMAGE_ASPECT_COLOR_BIT, 0, true, false, false,
+               VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT);
+ 
+    VkClearValue clear_val = {};
+@@ -4084,7 +4103,8 @@ tu_CmdResolveImage2(VkCommandBuffer commandBuffer,
+       shader_resolve ? &r3d_ops<CHIP> : &r2d_ops<CHIP>;
+ 
+    ops->setup(cmd, cs, src_format, dst_format,
+-              VK_IMAGE_ASPECT_COLOR_BIT, 0, false, dst_image->layout[0].ubwc, 
++              VK_IMAGE_ASPECT_COLOR_BIT, 0, false, dst_image->layout[0].ubwc,
++              dst_image->layout[0].tile_mode,
+               shader_resolve ? src_samples : VK_SAMPLE_COUNT_1_BIT,
+               VK_SAMPLE_COUNT_1_BIT);
+ 
+@@ -4159,8 +4179,9 @@ resolve_sysmem(struct tu_cmd_buffer *cmd,
+ 
+    ops->setup(cmd, cs, src_format, dst_format,
+               VK_IMAGE_ASPECT_COLOR_BIT, 0, false, dst_fdl_view->ubwc_enabled,
+-              (VkSampleCountFlagBits)src->image->layout[0].nr_samples,
+-              (VkSampleCountFlagBits)dst->image->layout[0].nr_samples);
++              dst->image->layout[0].tile_mode,
++              (VkSampleCountFlagBits) src->image->layout[0].nr_samples,
++              (VkSampleCountFlagBits) dst->image->layout[0].nr_samples);
+ 
+    if (!per_layer_rect)
+       ops->coords(cmd, cs, rect->offset, rect->offset, rect->extent);
+@@ -4301,6 +4322,7 @@ clear_image_cp_blit(struct tu_cmd_buffer *cmd,
+    }
+ 
+    ops->setup(cmd, cs, format, format, aspect_mask, 0, true, image->layout[0].ubwc,
++              image->layout[0].tile_mode,
+               (VkSampleCountFlagBits) image->layout[0].nr_samples,
+               (VkSampleCountFlagBits) image->layout[0].nr_samples);
+    if (e5b9g9r9_as_u32)
+@@ -5321,6 +5343,7 @@ clear_sysmem_attachment(struct tu_cmd_buffer *cmd,
+    const struct fdl6_view *fdl_view = tu_image_view_fdl_view(iview, separate_stencil);
+ 
+    ops->setup(cmd, cs, format, format, clear_mask, 0, true, fdl_view->ubwc_enabled,
++              iview->image->layout[0].tile_mode,
+               cmd->state.pass->attachments[a].samples,
+               cmd->state.pass->attachments[a].samples);
+    if (!cmd->state.per_layer_render_area) {
+@@ -5779,7 +5802,8 @@ load_3d_blit(struct tu_cmd_buffer *cmd,
+    enum pipe_format format = fdl_view->format;
+    r3d_setup<CHIP>(cmd, cs, format, format, VK_IMAGE_ASPECT_COLOR_BIT,
+                    R3D_DST_GMEM, false, fdl_view->ubwc_enabled,
+-                   (VkSampleCountFlagBits)iview->image->layout[0].nr_samples,
++                   iview->image->layout[0].tile_mode,
++                   (VkSampleCountFlagBits) iview->image->layout[0].nr_samples,
+                    att->samples);
+ 
+    if (!cmd->state.pass->has_fdm) {
+@@ -5952,6 +5976,7 @@ store_cp_blit(struct tu_cmd_buffer *cmd,
+    r2d_setup_common<CHIP>(cmd, cs, src_format, dst_format,
+                           VK_IMAGE_ASPECT_COLOR_BIT, 0, false,
+                           dst_fdl_view->ubwc_enabled,
++                          dst_iview->image->layout[0].tile_mode,
+                           true);
+    r2d_dst<CHIP>(cs, dst_fdl_view, layer, src_format);
+ 
+@@ -6057,7 +6082,8 @@ store_3d_blit(struct tu_cmd_buffer *cmd,
+    }
+ 
+    r3d_setup<CHIP>(cmd, cs, src_format, dst_format, VK_IMAGE_ASPECT_COLOR_BIT,
+-                   0, false, dst_fdl_view->ubwc_enabled, dst_samples, dst_samples);
++                   0, false, dst_fdl_view->ubwc_enabled,
++                   dst_iview->image->layout[0].tile_mode, dst_samples, dst_samples);
+ 
+    r3d_coords(cmd, cs, render_area->offset, render_area->offset, render_area->extent);
+ 
+@@ -6544,6 +6570,7 @@ blit_subsampled_apron(struct tu_cmd_buffer *cmd,
+    r3d_setup<CHIP>(cmd, cs, format, format, VK_IMAGE_ASPECT_COLOR_BIT,
+                    R3D_USE_MULTI_BLIT | R3D_OUTSIDE_PASS | R3D_OVERLAPPING,
+                    false, fdl_view->ubwc_enabled,
++                   iview->image->layout[0].tile_mode,
+                    VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT);
+ 
+    for (unsigned i = 0; i < count; i++) {
