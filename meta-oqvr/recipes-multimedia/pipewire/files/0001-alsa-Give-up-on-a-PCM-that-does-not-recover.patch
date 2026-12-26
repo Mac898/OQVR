@@ -1,0 +1,164 @@
+From: mac <xmachd@gmail.com>
+Date: Sat, 26 Dec 2026 21:40:00 +1100
+Subject: [PATCH] alsa: Give up on a PCM that does not recover
+
+With api.alsa.disable-tsched the data loop polls the PCM's own fds. A PCM
+that cannot be prepared again keeps them at POLLERR, and alsa_recover()
+took no notice of the failure: the loop tried again at once, for ever, with
+several lines in the log each time.
+
+Stop after five failures in a row: one line in the log, the fds out of the
+loop and the PCM left alone until the node is started again. Buffers that
+still come are handed straight back, as another node can drive the graph.
+With timer scheduling, where the timer paces the tries, nothing changes.
+
+Upstream-Status: Pending
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+diff --git a/spa/plugins/alsa/alsa-pcm.c b/spa/plugins/alsa/alsa-pcm.c
+index 6a6095d..236c28a 100644
+--- a/spa/plugins/alsa/alsa-pcm.c
++++ b/spa/plugins/alsa/alsa-pcm.c
+@@ -2790,6 +2790,23 @@ static inline int do_start(struct state *state)
+ 
+ static inline int check_position_config(struct state *state, bool starting);
+ static void update_sources(struct state *state, bool active);
++static void remove_sources(struct state *state);
++
++#define RECOVER_TRIES	5
++
++/* A timer paces the tries. Without one, the PCM's fds are ready again at once
++ * for as long as it is not running: give up after a few in a row. */
++static int alsa_recover_failed(struct state *state, int res)
++{
++	if (++state->recover_failed >= RECOVER_TRIES) {
++		spa_log_error(state->log, "%s: no recovery in %d tries: %s. "
++				"Off until the node is started again",
++				state->name, RECOVER_TRIES, snd_strerror(res));
++		state->alsa_failed = true;
++		remove_sources(state);
++	}
++	return res;
++}
+ 
+ static int alsa_recover(struct state *state)
+ {
+@@ -2797,6 +2814,9 @@ static int alsa_recover(struct state *state)
+ 	snd_pcm_status_t *status;
+ 	struct state *driver, *follower;
+ 
++	if (SPA_UNLIKELY(state->alsa_failed))
++		return -EIO;
++
+ 	snd_pcm_status_alloca(&status);
+ 	if (SPA_UNLIKELY((res = snd_pcm_status(state->hndl, status)) < 0)) {
+ 		spa_log_error(state->log, "%s: snd_pcm_status error: %s",
+@@ -2859,12 +2879,15 @@ recover:
+ 			check_position_config(follower, false);
+ 		}
+ 	}
+-	do_prepare(driver);
++	if ((res = do_prepare(driver)) < 0 && driver->disable_tsched)
++		return alsa_recover_failed(driver, res);
+ 	spa_list_for_each(follower, &driver->rt.followers, rt.driver_link) {
+ 		if (follower != driver && follower->linked)
+ 			do_prepare(follower);
+ 	}
+-	do_start(driver);
++	if ((res = do_start(driver)) < 0 && driver->disable_tsched)
++		return alsa_recover_failed(driver, res);
++	driver->recover_failed = 0;
+ 	spa_list_for_each(follower, &driver->rt.followers, rt.driver_link) {
+ 		if (follower != driver && follower->linked)
+ 			do_start(follower);
+@@ -3181,6 +3204,9 @@ static int alsa_write_sync(struct state *state, uint64_t current_time)
+ 	snd_pcm_uframes_t avail, delay, target;
+ 	bool following = state->following;
+ 
++	if (SPA_UNLIKELY(state->alsa_failed))
++		return -EIO;
++
+ 	if (SPA_UNLIKELY((res = check_position_config(state, false)) < 0))
+ 		return res;
+ 
+@@ -3350,6 +3376,19 @@ again:
+ 
+ int spa_alsa_write(struct state *state)
+ {
++	if (SPA_UNLIKELY(state->alsa_failed)) {
++		/* keep the buffers going round: another node can drive the graph */
++		while (!spa_list_is_empty(&state->ready)) {
++			struct buffer *b = spa_list_first(&state->ready, struct buffer, link);
++
++			spa_list_remove(&b->link);
++			SPA_FLAG_SET(b->flags, BUFFER_FLAG_OUT);
++			state->io->buffer_id = b->id;
++			spa_node_call_reuse_buffer(&state->callbacks, 0, b->id);
++		}
++		return 0;
++	}
++
+ 	if (state->following && state->rt.driver == NULL) {
+ 		uint64_t current_time = state->position->clock.nsec;
+ 		alsa_write_sync(state, current_time);
+@@ -3445,6 +3484,9 @@ static int alsa_read_sync(struct state *state, uint64_t current_time)
+ 	snd_pcm_uframes_t avail, delay, target, max_read;
+ 	bool following = state->following;
+ 
++	if (SPA_UNLIKELY(state->alsa_failed))
++		return -EIO;
++
+ 	if (SPA_UNLIKELY(!state->alsa_started))
+ 		return 0;
+ 
+@@ -3568,6 +3610,9 @@ static int alsa_read_frames(struct state *state)
+ 
+ int spa_alsa_read(struct state *state)
+ {
++	if (SPA_UNLIKELY(state->alsa_failed))
++		return 0;
++
+ 	if (state->following && state->rt.driver == NULL) {
+ 		uint64_t current_time = state->position->clock.nsec;
+ 		alsa_read_sync(state, current_time);
+@@ -3680,6 +3725,8 @@ static inline int alsa_do_wakeup_work(struct state *state, uint64_t current_time
+ 	/* we can get -EAGAIN when we need to wait some more */
+ 	if (SPA_UNLIKELY(res == -EAGAIN))
+ 		return res;
++	if (SPA_UNLIKELY(state->alsa_failed))
++		return -EIO;
+ 
+ 	spa_list_for_each(follower, &state->rt.followers, rt.driver_link) {
+ 		if (follower == state)
+@@ -3832,7 +3879,7 @@ static int do_state_sync(struct spa_loop *loop, bool async, uint32_t seq,
+ 		if (state->following) {
+ 			remove_sources(state);
+ 			set_timeout(state, 0);
+-		} else {
++		} else if (!state->alsa_failed) {
+ 			add_sources(state);
+ 			if (!state->disable_tsched)
+ 				set_timeout(state, state->next_time);
+@@ -3893,6 +3940,8 @@ int spa_alsa_start(struct state *state)
+ 	else if (!state->opened)
+ 		return -EIO;
+ 
++	state->alsa_failed = false;
++	state->recover_failed = 0;
+ 	spa_alsa_prepare(state);
+ 
+ 	if (!state->disable_tsched) {
+diff --git a/spa/plugins/alsa/alsa-pcm.h b/spa/plugins/alsa/alsa-pcm.h
+index c6b4234..8c288c5 100644
+--- a/spa/plugins/alsa/alsa-pcm.h
++++ b/spa/plugins/alsa/alsa-pcm.h
+@@ -215,6 +215,8 @@ struct state {
+ 	struct spa_fraction driver_rate;
+ 	uint32_t driver_duration;
+ 
++	uint32_t recover_failed;
++	unsigned int alsa_failed:1;
+ 	unsigned int alsa_started:1;
+ 	unsigned int alsa_sync:1;
+ 	unsigned int alsa_sync_warning:1;

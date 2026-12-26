@@ -2,117 +2,435 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # oqvr-bt: the Bluetooth userspace of the root image, on a controller the kernel has already set up.
 #
-#   oqvr-bt up [ADDR]   the unit address (if given), then the system D-Bus, bluetoothd, PipeWire and WirePlumber
-#   oqvr-bt down        stops them and powers the controller off (the HCI driver stays loaded)
-#   oqvr-bt status      one line: the controller, its address, which daemons run
+#   oqvr-bt want on|last  before the driver loads: whether Bluetooth starts on this boot. on: yes. last: as it was last
+#                         under Linux, off if that is not known. Neither after TRIES_MAX starts in a row that never
+#                         ended (a hang or a crash): then off is remembered
+#   oqvr-bt check         waits for the controller, then one line: does it wait for its address; starts nothing,
+#                         changes nothing
+#   oqvr-bt up            the controller's address, then bluetoothd and the sound server (oqvr-sound); on is remembered
+#   oqvr-bt watch         after up, until Bluetooth stops (oqvr-bt-watch.service): restarts a bluetoothd that does not
+#                         answer; connects the devices again that a restart cut off; turns Bluetooth off, with the
+#                         reason, if bluetoothd keeps ending or the controller stays off
+#   oqvr-bt down          stops bluetoothd and powers the controller off (the HCI driver stays loaded); what is
+#                         remembered stays
+#   oqvr-bt set on|off    only remembers that for the next `want last`
+#   oqvr-bt status        one line: the controller, its address, whether bluetoothd runs, what is remembered and where
 #
 # The kernel's HCI UART driver powers the Bluetooth core up and downloads its RAM patch and configuration when it
-# loads; this program only runs once hci0 exists and its setup has finished. It never loads a module, never names a
-# firmware file and never sends a vendor command itself: the unit address goes through the kernel's management
+# loads, and again at every later power-up; this program only runs once hci0 exists. It never loads a module, never
+# names a firmware file and never sends a vendor command itself: the address goes through the kernel's management
 # interface (btmgmt public-addr), whose driver sends the one address command the HCI filter passes.
 #
-# ADDR is the headset's own public address (XX:XX:XX:XX:XX:XX). It is set only while the controller is powered off,
-# and it is volatile: the controller forgets it at every power-down. Without ADDR, a controller that reports the
-# public address as a missing option (its configuration file holds no address) stays unconfigured: up fails.
+# The address is Linux's own, not the headset's: a peer keeps one link key per address, so with the headset's own a
+# pairing here would break the same device's pairing with Android. It is made once, at random, of the locally
+# administered kind (bit 1 of its first byte set, bit 0 clear: 46 random bits). No assigned address has that bit, so it
+# is neither the headset's own nor its configuration file's default. A peer sees a second, unknown headset. It is kept
+# beside the pairings and only means something with them. The controller forgets it at every power-down; the kernel
+# sends it again. A controller that does not wait for an address (it would use its own) is refused, not started.
 #
-# PipeWire here handles Bluetooth audio only: the image has no ALSA, V4L2 or libcamera plugin for it, and
-# WirePlumber's audio and video monitors are off (/etc/wireplumber/wireplumber.conf.d/50-oqvr-bluetooth.conf), so
-# the headset's sound card stays the client's and the cameras are never opened. Its sockets and state are in RAM
-# (/run/oqvr-pw); bluetoothd's pairings are in /run/bluetooth (/var/lib/bluetooth points there): both are gone at the
-# next boot.
+# The store: the address, what `last` means (on or off), the count of unfinished starts, and bluetoothd's pairings
+# (its /var/lib/bluetooth is the image's link to /run/bluetooth). With the app's read-write volume on /var/lib it is on
+# that, in /var/lib/oqvr/bluetooth (root only), and /run/bluetooth links there; without it /run/bluetooth is a RAM
+# directory, so every boot has a new address and no pairing outlives one. Nothing of Android's own pairings is read or
+# changed. Which of the two it is, is decided once per start (/run/oqvr-bt/keys) and never changes under a running
+# bluetoothd: a volume that is full later makes `set` fail, with the reason.
 #
-# Output: OQVR_BT_UP addr=ADDR powered=yes pipewire=PID | OQVR_BT_FAIL WHY | OQVR_BT_DOWN | OQVR_BT_STATUS ...
+# bluetoothd and the sound server are units of their own (oqvr-bluetoothd.service, oqvr-sound.service), started and
+# stopped from here; systemd starts bluetoothd again when it ends, a few times in a row at most.
+# The system D-Bus is systemd's: needed, never started or stopped. /run/oqvr-bt/up says starting, up or stopping while
+# there is something to stop; /run/oqvr-bt/fault is why the watch turned Bluetooth off (oqvr-bringup reports it).
+#
+# A controller that fails is restarted by the kernel driver, which gives up after a few times in a row and leaves it
+# off. A restart ends every connection, and bluetoothd makes none again by itself; gamepads and the like come back on
+# their own, headphones may not, so the watch connects the devices that were connected.
+#
+# Output: OQVR_BT_WANT on|off WHY | OQVR_BT_CHECK address=missing|set | OQVR_BT_UP address=kept|new powered=yes
+# sound=yes|no remembered=yes|no keys=KEYS | OQVR_BT_FAIL WHY | OQVR_BT_DOWN | OQVR_BT_SET on|off keys=KEYS |
+# OQVR_BT_FAULT WHY | OQVR_BT_STATUS ... KEYS: volume, ram, or ram-unwritable (a volume that takes no write).
+# Only status prints the address.
+# Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) every path is under it, except
+# /proc/uptime.
 set -u
 HCI=hci0
-POWER_WAIT=10
-PW_RUN=/run/oqvr-pw
-LOG=/tmp/oqvr/log
-BTD=/usr/lib/bluetooth/bluetoothd
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+INDEX_WAIT=15
+POWER_WAIT=20
+POWER_RETRY_WAIT=60
+CTL_WAIT=5
+TRIES_MAX=2
+# The watch: seconds between two looks; looks in a row that find the controller off before that counts (a restart by
+# the driver takes up to 40 s when the controller answers only the last of its four tries); looks in a row without an
+# answer from bluetoothd (5 s each) before it is restarted.
+WATCH_EVERY=10
+OFF_LOOKS=6
+MUTE_LOOKS=3
+R=
+if [ -n "${OQVR_TEST_ROOT:-}" ]; then
+	[ -f "$OQVR_TEST_ROOT/OQVR_TEST_ROOT" ] || { echo "oqvr-bt: OQVR_TEST_ROOT has no marker file" >&2; exit 2; }
+	R=$OQVR_TEST_ROOT
+	INDEX_WAIT=2 POWER_WAIT=2 POWER_RETRY_WAIT=6 WATCH_EVERY=1 OFF_LOOKS=3 CTL_WAIT=1
+fi
+PIDS=$R/run/oqvr-bt
+KEYS=$R/run/bluetooth
+VOL_KEYS=$R/var/lib/oqvr/bluetooth
+DBUS=$R/run/dbus/system_bus_socket
+LOG=$R/tmp/oqvr/log
+BTD=oqvr-bluetoothd.service
+RANDOM_DEV=/dev/random
+[ -n "$R" ] || export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 fail() { echo "OQVR_BT_FAIL $*"; exit 1; }
+# Seconds since the boot, for time limits that hold whatever the calls inside take.
+now() { read -r u _ < /proc/uptime; echo "${u%%.*}"; }
 
+# 0 if $1 is an address of the kind made here: XX:XX:XX:XX:XX:XX, locally administered, one device's (not a group's),
+# and its lower half not one of the 64 values reserved for inquiries (9E:8B:00 to 9E:8B:3F).
 addr_ok() {
-	echo "$1" | grep -Eqx '([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}' || return 1
-	case $1 in 00:00:00:00:00:00|[Ff][Ff]:[Ff][Ff]:[Ff][Ff]:[Ff][Ff]:[Ff][Ff]:[Ff][Ff]) return 1 ;; esac
+	echo "$1" | grep -Eqx '[0-9A-F][26AE](:[0-9A-F]{2}){5}' || return 1
+	case $1 in *:9E:8B:[0-3]?) return 1 ;; esac
 }
 
-# The controller's address and power state from bluetoothd (empty without it): CTL_ADDR, CTL_POWERED.
+# One line of the store's file $1, or nothing.
+kept() { k=; read -r k 2>/dev/null < "$KEYS/$1"; echo "$k"; }
+# $2 into the store's file $1: whole or not at all, and on the storage before this returns.
+keep() {
+	( umask 077 && echo "$2" > "$KEYS/$1.new" ) 2>/dev/null && sync "$KEYS/$1.new" 2>/dev/null &&
+		mv "$KEYS/$1.new" "$KEYS/$1" 2>/dev/null && sync "$KEYS" 2>/dev/null
+}
+
+# ADDR: the kept address, else a new one, kept. ADDR_IS: kept or new. The random device waits until the kernel's
+# generator is ready, so two headsets, or two boots, never start from the same state.
+unit_addr() {
+	ADDR=$(kept oqvr-address) ADDR_IS=kept
+	addr_ok "$ADDR" && return 0
+	ADDR_IS=new
+	i=0
+	while [ $i -lt 5 ]; do
+		i=$((i + 1))
+		# Not od: the image's has no options for the length and the format
+		b=$(timeout 20 hexdump -v -n 6 -e '6/1 "%u " "\n"' "$RANDOM_DEV" 2>&1)
+		rc=$?
+		ADDR=$(echo "$b" | awk 'NF == 6 && !/[^0-9 ]/ {
+			b = $1 - $1 % 4 + 2; printf "%02X:%02X:%02X:%02X:%02X:%02X\n", b, $2, $3, $4, $5, $6 }')
+		addr_ok "$ADDR" || continue
+		keep oqvr-address "$ADDR" || fail "the address could not be kept"
+		return 0
+	done
+	# The tool's own error, or how many bytes came (never the bytes)
+	fail "no random address (hexdump ${RANDOM_DEV}: status $rc, $(echo "$b" |
+		awk 'NR == 1 { print (/[^0-9 ]/ ? substr($0, 1, 120) : NF " of 6 bytes") }'))"
+}
+
+# The controller's address and power state from bluetoothd: CTL_ADDR, CTL_POWERED. 1 if it does not answer.
 ctl_show() {
-	o=$(timeout 5 bluetoothctl show 2>/dev/null)
+	o=$(timeout $CTL_WAIT bluetoothctl show 2>/dev/null < /dev/null)
 	CTL_ADDR=$(echo "$o" | sed -n 's/^Controller \([0-9A-F:]\{17\}\).*/\1/p' | head -n 1)
 	CTL_POWERED=$(echo "$o" | sed -n 's/^[[:space:]]*Powered: //p' | head -n 1)
+	[ -n "$CTL_ADDR" ] || case $o in *"No default controller"*) ;; *) return 1 ;; esac
+}
+# The addresses of the devices that are connected now, never printed; 1 if bluetoothd does not answer.
+connected() {
+	o=$(timeout $CTL_WAIT bluetoothctl devices Connected 2>/dev/null < /dev/null) || return 1
+	echo "$o" | sed -n 's/.*Device \([0-9A-F:]\{17\}\) .*/\1/p'
 }
 
-running() { pidof "$1" > /dev/null 2>&1; }
+# btmgmt with a time limit. Its main loop cannot wait on /dev/null (epoll refuses it), and then it never sends its
+# command and never ends: it gets a pipe that is at its end.
+mgmt() {
+	t=$1
+	shift
+	: | timeout "$t" btmgmt -i "$HCI" "$@"
+}
 
-up() {
-	addr=${1:-}
-	[ -z "$addr" ] || addr_ok "$addr" || fail "not a unit address: $(printf '%s' "$addr" | cut -c 1-20)"
-	[ -e "/sys/class/bluetooth/$HCI" ] || fail "no $HCI"
-	running bluetoothd && fail "bluetoothd already runs"
-	mkdir -p "$LOG"
-	if [ -n "$addr" ]; then
-		# writes: the controller's public address (volatile; btmgmt -> the driver's one address command)
-		timeout 10 btmgmt -i "$HCI" power off > /dev/null 2>&1
-		o=$(timeout 10 btmgmt -i "$HCI" public-addr "$addr" 2>&1) ||
-			fail "public-addr: $(echo "$o" | tail -n 1 | cut -c 1-80)"
-	elif timeout 10 btmgmt -i "$HCI" config 2>/dev/null | grep -qi 'missing options:.*public-address'; then
-		fail "the controller has no address and none was given"
-	fi
-	# bluetoothd keeps its pairings in /var/lib/bluetooth, a link to this RAM directory
-	mkdir -p -m 0700 /run/bluetooth /run/dbus
-	if ! running dbus-daemon; then
-		dbus-daemon --system --fork > /dev/null 2>&1 || fail "the system D-Bus did not start"
-	fi
-	# writes: bluetoothd powers the controller on (AutoEnable) and drives it through the management interface
-	setsid "$BTD" -n > "$LOG/bluetoothd.log" 2>&1 < /dev/null &
-	i=0
-	CTL_POWERED=
-	while [ $i -lt $POWER_WAIT ]; do
+# bluetoothd's unit: active, activating (also while systemd is about to start it again), failed, ...
+btd_get() { timeout 5 systemctl show -P "$1" $BTD 2>/dev/null < /dev/null; }
+running() { [ "$(btd_get ActiveState)" = active ]; }
+# Device addresses left out: what the programs said ends up in the stage lines.
+no_addr() { sed -E 's/([0-9A-Fa-f]{2}[:_]){5}[0-9A-Fa-f]{2}/(address)/g'; }
+last_line() { tail -n 1 "$LOG/$1.log" 2>/dev/null | no_addr | cut -c 1-80; }
+# The driver's last line about a controller that failed, as it is in the kernel log.
+driver_line() { dmesg 2>/dev/null | grep -E "$HCI: controller (failed|crashed)" | tail -n 1; }
+
+# The management interface lists a controller only after its setup: MISSING is its line of missing options.
+index_wait() {
+	[ -e "$R/sys/class/bluetooth/$HCI" ] || fail "no $HCI"
+	end=$(($(now) + INDEX_WAIT))
+	while :; do
+		MISSING=$(mgmt 5 config 2>/dev/null | grep -i 'missing options:') && return 0
+		[ "$(now)" -lt $end ] || fail "the management interface does not list $HCI after ${INDEX_WAIT}s"
 		sleep 1
-		i=$((i + 1))
-		running bluetoothd || fail "bluetoothd ended: $(tail -n 1 "$LOG/bluetoothd.log" | cut -c 1-80)"
+	done
+}
+needs_addr() { echo "$MISSING" | grep -qi 'public-address'; }
+# The address of a controller that waits for none, before it is powered.
+info_addr() {
+	mgmt 5 info 2>/dev/null |
+		sed -n 's/.*addr \([0-9A-Fa-f:]\{17\}\).*/\1/p' | head -n 1 | tr a-f A-F
+}
+
+# Where the store is. The volume counts only when /var/lib is the volume's own filesystem (the device number of
+# /run/oqvr-vol) and takes a write.
+keys_dir() {
+	KEYS_AT=ram
+	if awk -v v="${OQVR_TEST_ROOT:-}" '$5 == v "/run/oqvr-vol" { a = $3 } $5 == v "/var/lib" { b = $3 }
+		END { exit !(a != "" && a == b) }' "$R/proc/self/mountinfo" 2>/dev/null; then
+		KEYS_AT=ram-unwritable
+		if mkdir -p "$VOL_KEYS" 2>/dev/null && chmod 0700 "$VOL_KEYS" 2>/dev/null &&
+			( echo probe > "$VOL_KEYS/.oqvr" ) 2>/dev/null && sync "$VOL_KEYS/.oqvr" 2>/dev/null; then
+			# An empty RAM directory of an earlier start gives way; one with pairings stays for this boot.
+			[ -L "$KEYS" ] || rmdir "$KEYS" 2>/dev/null
+			KEYS_AT=ram
+			if [ -L "$KEYS" ] || [ ! -e "$KEYS" ]; then
+				ln -sfn "$VOL_KEYS" "$KEYS" && KEYS_AT=volume
+			fi
+		fi
+		rm -f "$VOL_KEYS/.oqvr" 2>/dev/null
+	fi
+	if [ $KEYS_AT != volume ]; then
+		[ ! -L "$KEYS" ] || rm -f "$KEYS"
+		mkdir -p -m 0700 "$KEYS" || fail "no directory for the pairings"
+	fi
+	mkdir -p -m 0700 "$PIDS" && echo $KEYS_AT > "$PIDS/keys"
+}
+# The store in use, else the choice.
+keys_in_use() {
+	KEYS_AT=
+	read -r KEYS_AT 2>/dev/null < "$PIDS/keys"
+	[ -n "$KEYS_AT" ] && [ -d "$KEYS/" ] || keys_dir
+}
+
+want() {
+	keys_dir
+	rm -f "$PIDS/fault"
+	t=$(kept oqvr-tries)
+	case $t in [1-9]) ;; *) t=0 ;; esac
+	if [ "$1" = last ]; then
+		l=$(kept oqvr-state)
+		if [ "$l" != on ]; then
+			if [ "$l" = off ]; then w="off when Linux last ran"
+			elif [ $KEYS_AT = ram-unwritable ]; then
+				# Nor could a start that never ends be counted there.
+				w="the volume takes no write, so what was remembered is not used"
+			elif [ $KEYS_AT = ram ]; then w="no volume, so nothing is remembered from the last boot"
+			else w="never turned on"; fi
+			echo "OQVR_BT_WANT off $w"
+			return 0
+		fi
+	fi
+	if [ "$t" -ge $TRIES_MAX ]; then
+		keep oqvr-state off
+		rm -f "$KEYS/oqvr-tries"
+		echo "OQVR_BT_WANT off the last $t starts never ended; turn it on again to retry"
+		return 0
+	fi
+	keep oqvr-tries $((t + 1))
+	# From here on `down` has something to do (the return to Android looks for this file).
+	echo starting > "$PIDS/up"
+	if [ "$1" = last ]; then w="on when Linux last ran"; else w="asked for"; fi
+	echo "OQVR_BT_WANT on $w"
+}
+
+check() {
+	index_wait
+	if needs_addr; then w=missing; else w=set; fi
+	echo "OQVR_BT_CHECK address=$w"
+}
+
+# bluetoothd started and the controller on; 1: not, POWER_WHY says why.
+# The last line of a try that failed and that the driver repeats, as the kernel log has it now. RETRIED: the one before
+# the power-up.
+BT_BAD='QCA Failed to (download|request file)|Retry BT power ON|hci0: command (0x[0-9a-f]+ )?tx timeout|hci0: Opcode 0x[0-9a-f]+ failed: -110|hci0: controller (failed|crashed)'
+retried() { dmesg 2>/dev/null | grep -E "$BT_BAD" | tail -n 1; }
+RETRIED=
+power_up() {
+	# What it said last is kept.
+	mkdir -p "$LOG"
+	[ ! -s "$LOG/bluetoothd.log" ] || mv -f "$LOG/bluetoothd.log" "$LOG/bluetoothd.log.1"
+	# Its limit on starts is for one that keeps ending, not for Bluetooth turned on again.
+	timeout 5 systemctl reset-failed $BTD > /dev/null 2>&1 < /dev/null
+	# writes: bluetoothd powers the controller on (AutoEnable) and drives it through the management interface
+	timeout 25 systemctl start $BTD > /dev/null 2>&1 < /dev/null ||
+		{ POWER_WHY="bluetoothd did not start: $(last_line bluetoothd)"; return 1; }
+	w=$POWER_WAIT
+	t0=$(now)
+	CTL_POWERED=
+	while :; do
+		if [ $(($(now) - t0)) -ge $w ]; then
+			# The driver is still trying by itself: its time, as at the first setup (oqvr-bringup)
+			[ $w = $POWER_WAIT ] && [ "$(retried)" != "$RETRIED" ] || break
+			w=$POWER_RETRY_WAIT
+		fi
 		ctl_show
 		[ "$CTL_POWERED" = yes ] && break
+		case $(btd_get ActiveState) in active|activating) ;; *)
+			POWER_WHY="bluetoothd ended: $(last_line bluetoothd)"; return 1 ;; esac
+		sleep 1
 	done
-	[ "$CTL_POWERED" = yes ] || fail "the controller is not powered after ${POWER_WAIT}s"
-	[ -z "$addr" ] || [ "$(echo "$addr" | tr a-f A-F)" = "$CTL_ADDR" ] || fail "the controller reports $CTL_ADDR, not $addr"
-	mkdir -p -m 0700 "$PW_RUN"
-	export XDG_RUNTIME_DIR=$PW_RUN XDG_STATE_HOME=$PW_RUN/state DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
-	setsid pipewire > "$LOG/pipewire.log" 2>&1 < /dev/null &
-	setsid wireplumber > "$LOG/wireplumber.log" 2>&1 < /dev/null &
-	sleep 1
-	running pipewire || fail "pipewire ended: $(tail -n 1 "$LOG/pipewire.log" | cut -c 1-80)"
-	running wireplumber || fail "wireplumber ended: $(tail -n 1 "$LOG/wireplumber.log" | cut -c 1-80)"
-	echo "OQVR_BT_UP addr=$CTL_ADDR powered=yes pipewire=$(pidof pipewire)"
+	if [ "$CTL_POWERED" != yes ]; then
+		POWER_WHY="the controller is not powered after ${w}s"
+		grep -qx 1 "$R/sys/class/bluetooth/$HCI"/rfkill*/soft 2>/dev/null && POWER_WHY="$POWER_WHY: rfkill blocks it"
+		return 1
+	fi
+	[ "$ADDR" = "$CTL_ADDR" ] || { POWER_WHY="the controller does not report the address it was given"; return 1; }
+}
+
+up() {
+	running && fail "bluetoothd already runs"
+	[ -e "$DBUS" ] || fail "no system D-Bus"
+	# `want` has chosen the store for this start.
+	if [ -e "$PIDS/up" ]; then keys_in_use; else keys_dir; fi
+	echo starting > "$PIDS/up"
+	index_wait
+	unit_addr
+	RETRIED=$(retried)
+	if needs_addr; then
+		# writes: the controller's public address (volatile; btmgmt -> the driver's one address command); the kernel
+		# then powers the core up again with it
+		o=$(mgmt 10 public-addr "$ADDR" 2>&1) ||
+			fail "public-addr: $(echo "$o" | tail -n 1 | no_addr | cut -c 1-80)"
+	elif [ "$(info_addr)" != "$ADDR" ]; then
+		# Not set by an earlier start of this boot: the controller's own, or the default every headset shares.
+		fail "the controller has another address and does not wait for one: not started with it"
+	fi
+	power_up || fail "$POWER_WHY"
+	echo up > "$PIDS/up"
+	rm -f "$KEYS/oqvr-tries"
+	mem=yes
+	keep oqvr-state on || mem=no
+	# Headphones connect only while a sound server offers the audio profile. Without one the other devices still work.
+	snd=yes
+	# Its limit on starts is for a server that keeps failing, not for Bluetooth turned on again.
+	timeout 5 systemctl reset-failed oqvr-sound.service > /dev/null 2>&1 < /dev/null
+	timeout 15 systemctl start oqvr-sound.service > /dev/null 2>&1 < /dev/null || snd=no
+	# Without waiting: its unit starts after the one this runs in.
+	timeout 5 systemctl --no-block start oqvr-bt-watch.service > /dev/null 2>&1 < /dev/null ||
+		echo "oqvr-bt: no watch: a bluetoothd that hangs or a controller that stays off is not noticed" >&2
+	echo "OQVR_BT_UP address=$ADDR_IS powered=yes sound=$snd remembered=$mem keys=$KEYS_AT"
+}
+
+is_up() { u=; read -r u 2>/dev/null < "$PIDS/up"; [ "$u" = up ]; }
+# Bluetooth off for a reason, once: the unit's stop runs `down` and unloads the driver, and oqvr-bringup says why.
+fault() {
+	is_up || exit 0
+	echo "$*" > "$PIDS/fault"
+	echo "OQVR_BT_FAULT $*"
+	timeout 10 systemctl --no-block stop oqvr-bt.service > /dev/null 2>&1 < /dev/null
+	exit 0
+}
+# What the driver said, if it said something since the watch began: how often it restarted the controller, its limit.
+driver_why() { [ "$DRV" = "$DRV_FIRST" ] || echo ": $(echo "$DRV" | sed 's/^\[[^]]*\] *//; s/^Bluetooth: //' | cut -c 1-100)"; }
+# The devices a restart cut off ($1, addresses) connected again: only those the user allowed to connect by themselves.
+reconnect() {
+	have=$(connected)
+	for a in $1; do
+		case $have in *"$a"*) continue ;; esac
+		timeout $CTL_WAIT bluetoothctl info "$a" 2>/dev/null < /dev/null | grep -q 'Trusted: yes' || continue
+		is_up || return 0
+		if timeout 10 bluetoothctl connect "$a" > /dev/null 2>&1 < /dev/null; then w=yes; else w=no; fi
+		echo "oqvr-bt: a device that was connected before the restart: connected again: $w"
+	done
+}
+watch() {
+	DRV_FIRST=$(driver_line)
+	DRV=$DRV_FIRST
+	pid=$(btd_get MainPID)
+	conn=$(connected)
+	off=0 mute=0 again=0
+	# The daemon's sandbox cannot bound its log itself.
+	command -v oqvr-logcap > /dev/null 2>&1 && oqvr-logcap $$ "$LOG/bluetoothd.log" > /dev/null 2>&1 < /dev/null &
+	while is_up; do
+		[ -e "$R/sys/class/bluetooth/$HCI" ] || fault "$HCI is gone"
+		d=$(driver_line)
+		if [ "$d" != "$DRV" ]; then
+			DRV=$d again=2
+			case $d in *"it stays off"*) fault "the controller is broken$(driver_why)" ;; esac
+		fi
+		st=$(btd_get ActiveState)
+		# A stop ends bluetoothd too: it says so before.
+		is_up || return 0
+		case $st in
+		failed|inactive)
+			fault "bluetoothd ended and does not stay up: $(last_line bluetoothd)" ;;
+		active)
+			p=$(btd_get MainPID)
+			[ "$p" = "$pid" ] || { echo "oqvr-bt: bluetoothd was started again"; pid=$p again=2 mute=0; }
+			if ! ctl_show; then
+				mute=$((mute + 1))
+				if [ $mute -ge $MUTE_LOOKS ]; then
+					is_up || return 0
+					echo "oqvr-bt: no answer from bluetoothd ($mute looks, limit $MUTE_LOOKS): restarting it"
+					mute=0
+					timeout 30 systemctl restart $BTD > /dev/null 2>&1 < /dev/null ||
+						fault "bluetoothd does not answer, and it could not be restarted"
+					# Stopped meanwhile: `down` may have missed the new one.
+					is_up || { timeout 5 systemctl stop $BTD > /dev/null 2>&1 < /dev/null; return 0; }
+				fi
+			elif [ "$CTL_POWERED" = yes ]; then
+				mute=0 off=0
+				if [ $again -gt 0 ]; then
+					# Two looks: the first can come before the controller goes down.
+					again=$((again - 1))
+					reconnect "$conn"
+				else
+					# Not what a restart that has just begun left over.
+					c=$(connected) && [ "$(driver_line)" = "$DRV" ] && conn=$c
+				fi
+			else
+				mute=0 off=$((off + 1))
+				[ $off -lt $OFF_LOOKS ] ||
+					fault "the controller went off and stayed off ($off looks, limit $OFF_LOOKS)$(driver_why)"
+			fi ;;
+		esac
+		sleep $WATCH_EVERY &
+		wait $!
+	done
 }
 
 down() {
-	for p in wireplumber pipewire; do
-		killall "$p" > /dev/null 2>&1
-	done
-	if running bluetoothd; then
-		# writes: the controller powered off before bluetoothd ends
-		timeout 5 bluetoothctl power off > /dev/null 2>&1
-		killall bluetoothd > /dev/null 2>&1
-	fi
-	[ -e "/sys/class/bluetooth/$HCI" ] && timeout 10 btmgmt -i "$HCI" power off > /dev/null 2>&1
-	killall dbus-daemon > /dev/null 2>&1
+	# Before anything ends: the watch must not start it again.
+	[ ! -e "$PIDS/up" ] || echo stopping > "$PIDS/up"
+	# writes: the controller powered off (its links closed, the pre-shutdown command, BT_EN low) while bluetoothd still
+	# runs, then bluetoothd ended, which writes out what it keeps
+	running && timeout 3 bluetoothctl power off > /dev/null 2>&1 < /dev/null
+	# The unit ends it for good after 3 s.
+	timeout 5 systemctl stop $BTD > /dev/null 2>&1 < /dev/null
+	[ -e "$R/sys/class/bluetooth/$HCI" ] && mgmt 5 power off > /dev/null 2>&1
+	# This start ended, well or not.
+	rm -f "$PIDS/up" "$KEYS/oqvr-tries"
+	# The sound server, unless a program was told to play through it.
+	oqvr-sound needed > /dev/null 2>&1 < /dev/null ||
+		timeout 3 systemctl --no-block stop oqvr-sound.service > /dev/null 2>&1 < /dev/null
 	echo OQVR_BT_DOWN
+}
+
+set_state() {
+	keys_in_use
+	if ! keep oqvr-state "$1"; then
+		case $KEYS_AT in volume) w="the volume takes no write (is it full?)" ;; *) w="$KEYS takes no write" ;; esac
+		fail "$1 could not be remembered: $w"
+	fi
+	[ $KEYS_AT != ram-unwritable ] || fail "$1 is remembered for this boot only: the volume takes no write"
+	rm -f "$KEYS/oqvr-tries"
+	echo "OQVR_BT_SET $1 keys=$KEYS_AT"
 }
 
 status() {
 	ctl_show
-	d=
-	for p in dbus-daemon bluetoothd pipewire wireplumber; do running "$p" && d="$d,$p"; done
-	echo "OQVR_BT_STATUS hci=$([ -e "/sys/class/bluetooth/$HCI" ] && echo $HCI || echo none) addr=${CTL_ADDR:-?}" \
-		"powered=${CTL_POWERED:-?} running=${d#,}"
+	k= d=none
+	read -r k 2>/dev/null < "$PIDS/keys"
+	running && d=bluetoothd
+	l=$(kept oqvr-state)
+	echo "OQVR_BT_STATUS hci=$([ -e "$R/sys/class/bluetooth/$HCI" ] && echo $HCI || echo none) addr=${CTL_ADDR:-?}" \
+		"powered=${CTL_POWERED:-?} running=$d last=${l:-none} keys=${k:-none}"
 }
 
+usage() { echo "usage: oqvr-bt want on|last | check | up | watch | down | set on|off | status" >&2; exit 2; }
 case ${1:-} in
-up) up "${2:-}" ;;
+want) case ${2:-} in on|last) want "$2" ;; *) usage ;; esac ;;
+check) check ;;
+up) up ;;
+watch) watch ;;
 down) down ;;
+set) case ${2:-} in on|off) set_state "$2" ;; *) usage ;; esac ;;
 status) status ;;
-*) echo "usage: oqvr-bt up [ADDR] | down | status" >&2; exit 2 ;;
+*) usage ;;
 esac

@@ -1,0 +1,246 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# oqvr-sound: the sound server for Bluetooth headphones (PipeWire with WirePlumber) and which way a program's sound
+# goes.
+#
+#   oqvr-sound route      one line, reads only: does a program started now play through the server or straight to the
+#                         headset's sound card
+#   oqvr-sound use        route; when it is the server, also has it running with the card as its fallback
+#   oqvr-sound needed     exit 0 if the server has something to do on this boot (oqvr-sound.service's condition)
+#   oqvr-sound run        the server, until it is stopped or one of its two programs ends (oqvr-sound.service)
+#   oqvr-sound status     one line: does it run, with the card or not, the output in use
+#
+# The way out is the user's sound setting (/tmp/oqvr/user/audio). Any setting but `bluetooth` is `direct`: the program
+# opens the card itself and nothing here takes part. `bluetooth` is `server` while Bluetooth is on or about to start on
+# this boot, else `direct` on the speaker. A program that was told `server` keeps a working server with the card even if
+# Bluetooth then fails.
+#
+# The server's outputs: every connected pair of headphones, and, only with the setting `bluetooth`, the headset's card
+# (its speaker) below them. So with the setting on, sound is on the headphones while they are connected and on the
+# speaker while they are not, and moves by itself when they come or go. Without the setting the server never opens the
+# card, and serves only programs that ask for it. The card is closed again after 5 s without sound.
+#
+# The card's sound goes through the speaker's limiters and tuning (oqvr-speaker), inside the card's own node: every
+# program's sound for the speaker passes them, the headphones' does not, and no volume above 100 % follows. Without that
+# library, or if PipeWire does not load it, the server runs without the card: headphones only.
+#
+# It never has real-time priority, opens no microphone and no camera, and keeps its state in RAM. Its sockets are in
+# /run/oqvr-pw: pipewire-0 for root and the group audio, pulse/native for programs that speak PulseAudio.
+#
+# Output: OQVR_SOUND server WHY | OQVR_SOUND direct WHY | OQVR_SOUND_STATUS ...
+# Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) every path is under it.
+set -u
+R=
+SOCK_WAIT=10
+CARD_WAIT=10
+if [ -n "${OQVR_TEST_ROOT:-}" ]; then
+	[ -f "$OQVR_TEST_ROOT/OQVR_TEST_ROOT" ] || { echo "oqvr-sound: OQVR_TEST_ROOT has no marker file" >&2; exit 2; }
+	R=$OQVR_TEST_ROOT
+	SOCK_WAIT=2
+	CARD_WAIT=1
+fi
+[ -n "$R" ] || export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+RUN=$R/run/oqvr-pw
+CONF=$RUN/server.conf
+WITH_CARD=$RUN/card
+USED=$RUN/used
+BT=$R/run/oqvr-bt/up
+USERCFG=$R/tmp/oqvr/user
+ST=$R/tmp/oqvr/boot-bringup
+LOG=$R/tmp/oqvr/log
+CARD=Quest2
+TUNE=$R/usr/local/sbin/oqvr-speaker
+UNIT=oqvr-sound.service
+
+first() { v=; read -r v _ 2>/dev/null < "$1"; echo "$v"; }
+# Bluetooth is up or starting; or its stage has not run yet and will start it (oqvr-bt want's rule).
+bt_on() {
+	[ ! -e "$BT" ] || return 0
+	for f in bluetooth bt; do case $(first "$ST/$f.status") in SKIP|FAIL) return 1 ;; esac; done
+	case $(first "$USERCFG/bluetooth") in
+	on) return 0 ;;
+	last) [ "$(first "$R/var/lib/oqvr/bluetooth/oqvr-state")" = on ] || [ "$(first "$R/run/bluetooth/oqvr-state")" = on ] ;;
+	*) return 1 ;;
+	esac
+}
+card_up() { grep -q "\[$CARD *\]" "$R/proc/asound/cards" 2>/dev/null; }
+
+# What puts the speaker's limiters into the card's node, or nothing without them.
+tune() { [ ! -x "$TUNE" ] || "$TUNE" graph; }
+
+# ROUTE server or direct, WHY.
+route() {
+	ROUTE=direct
+	if [ "$(first "$USERCFG/audio")" != bluetooth ]; then WHY="the sound setting is not bluetooth"
+	elif ! bt_on; then WHY="Bluetooth is off"
+	elif [ -z "$(tune)" ]; then ROUTE=server WHY="headphones only: no limiters for the speaker in this image"
+	else ROUTE=server WHY="headphones, else the speaker"; fi
+}
+say_route() {
+	if [ $ROUTE = server ]; then echo "OQVR_SOUND server $WHY"; else echo "OQVR_SOUND direct $WHY"; fi
+}
+
+use() {
+	route
+	if [ $ROUTE = direct ]; then rm -f "$USED"; say_route; return 0; fi
+	mkdir -p "$RUN" && : > "$USED"
+	# Before the audio group is loaded, oqvr-sound.service itself starts the server right after it.
+	if [ -e "$ST/audio.status" ] && { [ ! -e "$WITH_CARD" ] || ! systemctl -q is-active $UNIT; }; then
+		# writes: the server started again, with the card
+		timeout 30 systemctl restart $UNIT > /dev/null 2>&1 < /dev/null ||
+			{ rm -f "$USED"; ROUTE=direct WHY="the sound server did not start"; }
+	fi
+	say_route
+}
+
+conf() {
+	# As the streaming client opens the card itself: its period interrupts, 10 ms, four of them.
+	card=
+	[ -z "$1" ] || card="    { factory = adapter
+      args = { factory.name = api.alsa.pcm.sink node.name = oqvr-card node.description = \"Headset speaker\"
+               media.class = Audio/Sink api.alsa.path = \"hw:$CARD,0\" api.alsa.disable-tsched = true
+               api.alsa.period-size = 480 api.alsa.period-num = 4
+               audio.format = S16LE audio.rate = 48000 audio.channels = 2 audio.position = [ FL FR ]
+               channelmix.max-volume = 1.0 $(tune)
+               priority.driver = 100 priority.session = 100 }
+      flags = [ nofail ] }"
+	cat <<EOC
+context.properties = {
+    core.daemon = true
+    core.name = pipewire-0
+    mem.allow-mlock = false
+    default.clock.rate = 48000
+    default.clock.quantum = 480
+}
+context.spa-libs = {
+    audio.convert.* = audioconvert/libspa-audioconvert
+    api.alsa.* = alsa/libspa-alsa
+    api.bluez5.* = bluez5/libspa-bluez5
+    support.* = support/libspa-support
+}
+context.modules = [
+    { name = libpipewire-module-protocol-native
+      args = { sockets = [ { name = pipewire-0 group = audio mode = 0660 }
+                           { name = pipewire-0-manager mode = 0600 } ] } }
+    { name = libpipewire-module-access
+      args = { access.socket = { pipewire-0 = unrestricted pipewire-0-manager = unrestricted } } }
+    { name = libpipewire-module-metadata }
+    { name = libpipewire-module-spa-device-factory }
+    { name = libpipewire-module-spa-node-factory }
+    { name = libpipewire-module-client-node }
+    { name = libpipewire-module-client-device }
+    { name = libpipewire-module-adapter }
+    { name = libpipewire-module-link-factory }
+    { name = libpipewire-module-session-manager }
+    { name = libpipewire-module-protocol-pulse
+      args = { server.address = [ "unix:$RUN/pulse/native" ] pulse.allow-module-loading = false } }
+]
+context.objects = [
+$card
+]
+EOC
+}
+
+# The server with the card (C not empty) or without: pw, its process, up with both sockets, or 1.
+#   serve C
+serve() {
+	conf "$1" > "$CONF" || return 1
+	rm -f "$RUN/pipewire-0" "$RUN/pulse/native"
+	: > "$LOG/pipewire.log"
+	pipewire -c "$CONF" >> "$LOG/pipewire.log" 2>&1 < /dev/null &
+	pw=$!
+	i=0
+	while { [ ! -S "$RUN/pipewire-0" ] || [ ! -S "$RUN/pulse/native" ]; } && kill -0 $pw 2>/dev/null && [ $i -lt $((SOCK_WAIT * 5)) ]; do
+		sleep 0.2
+		i=$((i + 1))
+	done
+	[ -S "$RUN/pipewire-0" ] && [ -S "$RUN/pulse/native" ] && return 0
+	echo "oqvr-sound: no socket after ${SOCK_WAIT}s"
+	kill $pw 2>/dev/null
+	return 1
+}
+# The limiters are in the server's card node: it makes the node after its sockets.
+limited() {
+	i=0
+	while ! "$TUNE" loaded $pw; do
+		[ $i -lt 25 ] || return 1
+		sleep 0.2
+		i=$((i + 1))
+	done
+}
+
+run() {
+	mkdir -p "$LOG" "$RUN/pulse"
+	# The group may pass through; what it may open is the sockets' own modes.
+	[ -n "$R" ] || { chown root:audio "$RUN" && chmod 0750 "$RUN" && chmod 0755 "$RUN/pulse"; }
+	rm -f "$WITH_CARD"
+	route
+	c=
+	if [ $ROUTE = server ] || [ -e "$USED" ]; then
+		i=0
+		while ! card_up && [ $i -lt $CARD_WAIT ]; do sleep 1; i=$((i + 1)); done
+		if ! card_up; then echo "oqvr-sound: no card $CARD: headphones only"
+		elif [ -z "$(tune)" ]; then echo "oqvr-sound: no limiters for the speaker (oqvr-speaker): headphones only"
+		else c=1; fi
+	fi
+	export PIPEWIRE_RUNTIME_DIR="$RUN" XDG_RUNTIME_DIR="$RUN" XDG_STATE_HOME="$RUN/state" \
+		DBUS_SYSTEM_BUS_ADDRESS="unix:path=$R/run/dbus/system_bus_socket"
+	pw= wp= lc=
+	command -v oqvr-logcap > /dev/null 2>&1 && {
+		oqvr-logcap $$ "$LOG/pipewire.log" "$LOG/wireplumber.log" > /dev/null 2>&1 < /dev/null &
+		lc=$!
+	}
+	trap 'kill $lc $wp $pw 2>/dev/null; wait; rm -f "$WITH_CARD"; exit 0' TERM INT
+	serve "$c" || exit 1
+	if [ -n "$c" ] && ! limited; then
+		echo "oqvr-sound: PipeWire did not load the speaker's limiters (oqvr-speaker): headphones only"
+		c=
+		cp "$LOG/pipewire.log" "$LOG/pipewire-limiters.log"
+		kill $pw 2>/dev/null
+		wait $pw
+		serve "" || exit 1
+	fi
+	# The server makes this one for its own user only. Who gets to it: the group audio (the directory above), and the
+	# games, whose sandbox has its directory and nothing else of the server.
+	chmod 0666 "$RUN/pulse/native"
+	: > "$LOG/wireplumber.log"
+	wireplumber >> "$LOG/wireplumber.log" 2>&1 < /dev/null &
+	wp=$!
+	[ -z "$c" ] || : > "$WITH_CARD"
+	echo "oqvr-sound: up, outputs: headphones$([ -z "$c" ] || echo ", else the card")"
+	# A restart takes the audio profile away from headphones already connected: connect it again.
+	(
+		sleep 2
+		timeout 5 bluetoothctl devices Connected 2>/dev/null < /dev/null |
+			sed -n 's/.*Device \([0-9A-F:]\{17\}\) .*/\1/p' | while read -r a; do
+				timeout 10 bluetoothctl connect "$a" > /dev/null 2>&1 < /dev/null
+			done
+	) &
+	while kill -0 $pw 2>/dev/null && kill -0 $wp 2>/dev/null; do
+		sleep 1 &
+		wait $!
+	done
+	echo "oqvr-sound: $(kill -0 $pw 2>/dev/null && echo wireplumber || echo pipewire) ended"
+	kill $wp $pw 2>/dev/null
+	rm -f "$WITH_CARD"
+	exit 1
+}
+
+status() {
+	r=no o=none
+	if [ -S "$RUN/pipewire-0" ] && systemctl -q is-active $UNIT; then
+		r=yes
+		o=$(PIPEWIRE_RUNTIME_DIR=$RUN timeout 5 wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null < /dev/null |
+			sed -n 's/.*node\.name = "\(.*\)"/\1/p' | head -n 1 | sed 's/^bluez_output.*/headphones/')
+	fi
+	echo "OQVR_SOUND_STATUS running=$r card=$([ -e "$WITH_CARD" ] && echo yes || echo no) output=${o:-none}"
+}
+
+case ${1:-} in
+route) route; say_route ;;
+use) use ;;
+needed) route; [ $ROUTE = server ] || [ -e "$USED" ] || [ -e "$BT" ] ;;
+run) run ;;
+status) status ;;
+*) echo "usage: oqvr-sound route | use | needed | run | status" >&2; exit 2 ;;
+esac
