@@ -2,9 +2,9 @@
 
 Released 7 December 2026.
 
-The first public beta. It is for developers: it needs a rooted Android on the headset and a PC that runs a WiVRn
-server. Read [safety.md](../safety.md) first. Installing, the app's settings and day-to-day use are in the
-[user guide](../user-guide.md).
+The first public beta, for developers. It needs a rooted Android on the headset and a PC that runs a WiVRn server. Read
+[safety.md](../safety.md) first. The [user guide](../user-guide.md) covers installing, the app's settings and day-to-day
+use.
 
 ## What is in it
 
@@ -17,7 +17,7 @@ server. Read [safety.md](../safety.md) first. Installing, the app's settings and
   the PC in the lobby's list from its first start. "Connect automatically" (on by default) connects to it at the
   start, after a wake from sleep and when a stream ends. The lobby keeps its server list when the client restarts.
 - The power key puts the headset to sleep and wakes it. A hold of 3 to 6 s, never longer, returns to Android
-  ([initramfs.md](../initramfs.md)).
+  ([initramfs/](../../initramfs/README.md)).
 - OpenXR through Monado: 6DoF head tracking from the tracking cameras and the IMU, recentre, floor height and a
   boundary, at 120 Hz.
 - Streaming from a PC with WiVRn: HEVC decoded in hardware at 120 fps, audio and microphone.
@@ -28,10 +28,10 @@ server. Read [safety.md](../safety.md) first. Installing, the app's settings and
   never runs past what the application asked for.
 - The compositor runs off the prime core without a fixed frequency floor (utilisation clamp 0-1024). Head tracking's
   threads share CPUs 4-5, leaving CPU 6 to the compositor. CPU 7 stays free for applications
-  ([the core plan](../developer-guide.md#the-core-plan-and-cpu-switches)).
+  ([the core plan](../developer-guide.md#which-cpu-does-what)).
 - The WiVRn server patches: the server keeps its session while the headset sleeps, makes the headset's speaker the
   PC's default output while it is connected, and plans display times with less wait for a decoder with a long tail
-  ([building.md](../building.md#9-the-pc-server)).
+  ([building.md](../building.md#5-the-pc-server)).
 - Reports remove IPv6 addresses as well as IPv4 ones, except the USB link's.
 - The hardware in the [support table](../../README.md#status).
 
@@ -42,17 +42,17 @@ server. Read [safety.md](../safety.md) first. Installing, the app's settings and
 - Supported range: Quest OS v76 through v2.10, with one loader and helper pair per Android kernel group. The loader
   checks the kernel before it changes anything and refuses one it does not fit. Every build in the range other than
   the tested one is unverified: the app warns and still lets you launch. v74 and older are unsupported.
-- Magisk root already on the headset, developer mode and USB debugging, `adb` on the PC.
+- A working `su` (root) on the headset for the Android boot you launch from, developer mode and USB debugging,
+  `adb` on the PC.
 - A WPA2-personal Wi-Fi network (not WPA3, open or enterprise), and controllers paired in Android beforehand.
 - A PC running a WiVRn server built with this release's patches.
 - Battery at least 40 % and at most 42 C at launch.
 
 ## Install and upgrade
 
-`apk/install.sh open-quest-vr.apk` installs the app. Run again over an install signed with the same key, it upgrades
-it. `--replace` first uninstalls an app signed with another key. The full steps, the first launch and uninstalling are
-in the [user guide](../user-guide.md). The loader is in [loader/](../../loader/README.md), from
-[quest-kexec](https://github.com/Mac898/quest-kexec).
+`apk/install.sh open-quest-vr.apk` installs the app. Run again over an install signed with the same key, it upgrades it.
+`--replace` first uninstalls an app signed with another key. The [user guide](../user-guide.md) has the full steps. The
+loader is in [loader/](../../loader/README.md), from [quest-kexec](https://github.com/Mac898/quest-kexec).
 
 The release APK is on the [GitHub release](https://github.com/Mac898/OQVR/releases/tag/v0.5.0) page. Its signing
 certificate's sha256 is `84ec458169aadca424399243358f8142628ee662db3f658fd580acf1a727b7a4`
@@ -61,11 +61,10 @@ file.
 
 ## Safety
 
-Read [safety.md](../safety.md), the hazard list, before the first launch. In short: Linux runs from RAM, and nothing
-is written to the headset's storage, its MCU or radio firmware, or the charger and gauge settings. The way back to
-Android is a 3 to 6 s hold of the power key, never longer. The USB debug shell is off by default. When on, it is a
-root shell with no password on the USB cable's network link. Heat or a low battery ends a session
-([user guide](../user-guide.md#battery-and-heat)).
+Read [safety.md](../safety.md), the hazard list, before the first launch. Linux runs from RAM. Nothing is written to the
+headset's storage, its MCU or radio firmware, or the charger and gauge settings. The way back to Android is a 3 to 6 s
+hold of the power key, never longer. The USB debug shell is off by default. When on, it is a root shell with no password
+on the USB cable's network link. Heat or a low battery ends a session ([user guide](../user-guide.md#battery-and-heat)).
 
 ## Measured
 
@@ -100,4 +99,4 @@ root shell with no password on the USB cable's network link. Heat or a low batte
 ## Reporting problems
 
 Report problems on the FreeXR Discord with the app's report ("Download report") and the Quest OS build string. On a
-build other than the tested one, the build string and the report show whether it works.
+build other than the tested one, they show whether it works.

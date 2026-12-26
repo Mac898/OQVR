@@ -1,48 +1,54 @@
-# Roadmap: beta0.6 to beta1.0
+# Roadmap
 
-A plan, not a promise: the order and content change as work lands. Each release is a developer beta until 1.0.
-What a release ships is in its own notes in this folder ([beta0.5](beta0.5.md)).
+Each release is a developer beta until 1.0. There are no dates, and the plan changes as work lands. The latest release is
+[beta0.6](beta0.6.md); what works today is in the [README](../../README.md#status).
 
-## beta0.6: build system and more streaming options
+## beta0.6
 
-- Yocto as the build system. It builds what the kexec path loads: the kernel, the initramfs and the read-only root
-  image the app carries. There is no flashable image.
-- More ways to stream: ALVR and Steam Link beside WiVRn.
-- Floor height found automatically (beta0.5 sets it by touching the floor with a controller).
-- Further work on controller tracking in very fast play and with a controller held low (most losses in beta0.5
-  happen more than about 30 degrees below eye level).
+Released. The [release notes](beta0.6.md) say which of these have run on a headset.
 
-## beta0.7: Bluetooth and menus in the headset
+- The build system moved to Yocto.
+- Steam Link beside WiVRn, and SteamVR on the headset itself (experimental).
+- SteamVR imported from Valve's download, without a PC.
+- A Programs menu for installed applications.
+- Bluetooth headphones, gamepads and keyboards, paired from the menu.
+- The system menu, and warnings inside the headset.
+- A simple boundary, and a view of the room through the tracking cameras (off by default).
+- Sleep when the headset is taken off.
+- An optional read-write volume of 10 GiB.
 
-- The Bluetooth stack on the QCA6390 (its firmware is loaded into RAM at each power-up, and nothing is flashed).
-- Menus inside the headset for Wi-Fi, volume and pairing.
-- Status and warnings shown in the headset (battery, heat, connection), not only in logs.
+## beta0.7
 
-## beta0.8: offloads, power and charging
+- Packages: parts of the system update on their own.
+- The volume becomes standard, with a 40 GiB size.
+- Steam's games in the Programs menu.
+- Better controller tracking in fast play and with a controller held low.
 
-- Hardware offloads: display composition by the display engine's planes, so the GPU skips a full-screen pass,
-  and work moved to the DSPs where it saves power.
-- Lower power: a deeper sleep than the current display-off sleep, cluster idle, and memory bandwidth votes sized
-  to what 120 Hz needs.
-- Charging above the current 0.5 A keepalive, raised step by step.
+## beta0.8
+
+- Charging above 0.5 A.
+- Deep sleep that lasts for days, and lower power use.
+- Motion smoothing for applications below the display's rate.
+- More work moved to the display hardware and the DSPs.
 - Pairing new controllers.
 
-## beta0.9: hands and the world around you
+## beta0.9
 
 - Hand tracking.
-- A boundary drawn and kept by the headset.
-- Passthrough from the tracking cameras.
-- Later, with the hands work: finger tracking on a held controller.
+- A boundary the user draws.
+- Passthrough on by default.
+- The floor height found automatically.
 
-## beta1.0: polish
+## beta1.0
 
-- An install and update path for people who are not developers.
+- Installing and updating for people who are not developers. The app stays one signed package without network access,
+  and the user chooses when to update.
 - Fixes and polish across the stack.
 
 ## Also open
 
-- Several layers composited cheaply.
-- H.264 decode without picture artefacts (HEVC is the default and clean).
-- IPv6.
-- Other headsets: Quest Pro should be an easy port, and Quest 3 / 3S need a kexec loader. Contributions are welcome
-  (see the [README](../../README.md#hardware)).
+- New frames per second in SteamVR.
+- Steam Link: the stream's colours under an overlay of the headset's SteamVR, and reconnecting without a restart on the PC.
+- H.264 without picture artefacts.
+- Streaming over IPv6.
+- Other headsets ([README](../../README.md#hardware)).

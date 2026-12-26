@@ -1,217 +1,283 @@
 # User guide
 
-Read [safety.md](safety.md) first. The [release notes](release/beta0.5.md) list what the release contains, the
-signing certificate, what was tested and the known limits.
+Read [safety.md](safety.md) first. The [release notes](release/beta0.6.md) list what the release contains, what was tested
+and the known limits.
 
 ## What you need
 
-- A Quest 2 with Magisk root already installed. This project does not cover how to get root.
-- Developer mode and USB debugging on the headset. Developer mode needs a developer organisation on a Meta account
-  (created on Meta's developer site) and the toggle in the Meta phone app, under the headset's developer mode
-  settings. Then connect the headset to the PC by USB and accept the "Allow USB debugging" prompt in the headset,
-  with "always allow" ticked for that PC. Meta's own documentation describes both steps.
-- A Quest OS build in the supported range, v76 through v2.10. Only one build is tested. The others in the range are
-  unverified, and the app warns before it launches. v74 and older are unsupported. The tested build is in the
-  [release notes](release/beta0.5.md#supported-quest-os-and-requirements).
-- A WPA2-personal Wi-Fi network. WPA3, open and enterprise networks do not work.
-- Controllers paired in Android beforehand. Linux has no Bluetooth.
-- A PC with a WiVRn server built with this project's patches ([building.md](building.md#9-the-pc-server)).
-- Battery at least 40 % and at most 42 C. The launch refuses otherwise.
-- `adb` on the PC. To check the APK's signer, also `apksigner` (the Debian and Ubuntu package of that name).
+- A Quest 2 with working root (`su`) for the Android boot you launch from. This project does not provide or recommend a
+  way to get root.
+- Developer mode and USB debugging, as Meta's developer documentation describes, and `adb` on the PC.
+- Quest OS v76 to v2.10. Only one build is tested ([which one](release/beta0.6.md#supported-quest-os-and-requirements));
+  the app warns on the others. v74 and older are unsupported.
+- A Wi-Fi network with a WPA2 passphrase. WPA3, open and enterprise networks do not work.
+- Touch controllers paired in Android. Linux cannot pair new ones.
+- A PC with a WiVRn v26.11 server. A stock one should do (not run yet); one with this project's patches
+  [is better](building.md#5-the-pc-server). Version 26.9 and older refuse the headset.
 
 ## Install the app
 
-`apk/install.sh open-quest-vr.apk` installs the app and checks that the headset has exactly that file
-([apk/README.md](../apk/README.md#installing)). `--replace` first uninstalls an app signed with another key and deletes
-its settings. The release APK's signing certificate is in the [release notes](release/beta0.5.md#install-and-upgrade).
+1. Run `apk/install.sh open-quest-vr.apk`. It installs the app and checks the installed file. Add `--replace` if an app
+   signed with another key is installed. The release's signing certificate is in the
+   [release notes](release/beta0.6.md#install-and-upgrade); `apksigner` checks it.
+2. In the headset's library, open "Unknown sources" and start open-quest-vr.
+3. Allow it in your root tool's prompt.
 
-The app, open-quest-vr, is under "Unknown sources" in the headset's library, where apps that do not come from the
-store are listed. Open it and grant root in Magisk's prompt. The app has no network permission.
+The app has no network permission.
 
 ## The app's settings
 
-The app has five tabs over a live status area. Without root, a "Root needed" panel with an "Ask Magisk for root"
-button covers every tab except Reports. "Not now" hides it until the app's next start.
+The settings survive removing and reinstalling the app. Without root, a "Root needed" panel covers every tab except
+Reports.
 
 ### Launch
 
-- **Launch** asks for a confirmation, then starts Linux.
-- **Ask Magisk for root** asks again.
-- **Remove staged files** deletes the launch's files in `/data/local/tmp`. The app also does this by itself after a
-  launch.
-- **Turn Android Wi-Fi off before the launch** and **back on after the return**: both on by default. Linux makes its
-  own Wi-Fi connection during the session.
-
-The status area also shows the Quest OS version check: tested, unverified, unsupported or not known yet.
+**Launch** asks for a confirmation and starts Linux. **Self-check** shows PASS, WARNING or FAIL for everything a launch
+needs; a FAIL says what to do. **Remove staged files** deletes a launch's leftovers, which the app also does by itself. Two
+options turn Android's Wi-Fi off before the launch and on again after the return. Both are on.
 
 ### Linux
 
-- **Start the lobby after Linux boots**: on by default.
-- **Controllers in the lobby**: on by default. They give orientation and buttons, to point at a server and type the
-  PIN.
-- **6DoF tracking in the lobby**: on by default. It tracks head position, and with the controllers on, controller
-  position from their LEDs. It needs this headset's calibration (the firmware option below). Without it the lobby
-  tracks orientation only.
-- **Sound**: Speaker (default, at a low level), Headphones or Off.
-- **Microphone**: on by default. It is offered to the PC while the PC uses a microphone.
-- **Controller vibration**: on by default. The streamed application's vibration reaches the controllers.
-- **Proximity sleep**: on by default. The picture goes black while the headset is off your face.
-- **Give Linux the read-write volume**: off by default. See [The read-write volume](#the-read-write-volume).
-- **Give Linux this headset's own firmware and calibration**: on by default. The app copies them from Android into its
-  own storage at each launch. Linux needs them for the GPU, Wi-Fi, video and audio. Nothing is sent anywhere.
-- **USB debug shell on Linux**: off by default. On, it gives a root shell with no password on the USB cable's network
-  link (`10.42.0.2`). Turn it on only for development.
-- **Root password**: Linux's root accounts are locked, so this is the password SSH accepts. A typed password has 8
-  to 64 printable ASCII characters. An empty field gives 12 random digits, shown once in a dialog with a Copy button.
-  Screenshots and casting do not capture the dialog, and Copy clears the clipboard after 60 s. The app keeps only a
-  hash. The launch refuses to start without a password.
-- **Optics file**: by default Linux makes it from this headset's display calibration at each launch. "Load optics
-  file" takes your own calibration file instead, and "Use the headset's own" drops it.
+| Setting | Default | Meaning |
+|---|---|---|
+| Start the lobby after boot | on | |
+| Controllers in the lobby | on | to point at a server and type the PIN |
+| 6DoF tracking | on | head and controller positions, not only their direction |
+| Sound | Speaker | Speaker, Headphones, Bluetooth or Off. Bluetooth plays on the speaker while no headphones are connected |
+| Microphone | on | the PC gets it only while it uses a microphone |
+| Controller vibration | on | |
+| Proximity sleep | on | the picture goes black while the headset is off your face |
+| Sleep when taken off | on | [below](#sleep-and-wake). Needs the option above |
+| Bluetooth in Linux | as last time | off until you turn it on once ([below](#bluetooth)). Needs the read-write volume to remember |
+| Give Linux the read-write volume | off | [below](#the-read-write-volume) |
+| Give Linux this headset's firmware and calibration | on | Linux needs them for the GPU, Wi-Fi, video, sound and tracking. They stay on the headset |
+| USB debug shell | off | **a root shell without a password** on the USB cable. For development only |
+| Root password | none | needed for a launch; SSH accepts it. Leave the field empty to get 12 random digits, shown once. The app keeps only a hash |
+| Optics file | made at launch | from the headset's own display calibration, or load your own file |
 
-The Linux tab also has the read-write volume's own section.
+**Get SteamVR** has [its own steps](#get-steamvr). **Delete storage** removes everything the app keeps outside its own data: the read-write volume, the add-on image and the
+settings. It names each item first.
 
 ### Network
 
-- **Wi-Fi network for Linux**: a network name and a WPA2 passphrase, typed, or picked from the networks Android has
-  saved. The app keeps only the derived key. Networks that require PMF join too. Android keeps some saved passphrases
-  encrypted where the app cannot read them: type those. With no network set, Linux powers no radio.
-- **SSH key**: "Load public key" takes an `ssh-ed25519` public key file. Without a key Linux starts no SSH server,
-  and the front LED stays green instead of turning white. "Remove SSH keys" drops the keys and the headset's host
-  key. The status area shows the host key's fingerprint and the line for the PC's `known_hosts`.
-- **Extra subnets**: up to four private subnets that may also reach SSH, for a PC on another subnet of the same network.
-  They only widen who may connect: a login still needs the key or the root password.
+- **Wi-Fi network for Linux**: typed, or picked from the networks Android has saved. Without one, Linux leaves Wi-Fi off.
+- **Country**: two letters, for the local Wi-Fi rules. Empty takes Android's.
+- **SSH key**: loads an `ssh-ed25519` public key file. Without a key there is no SSH server. The status area shows the
+  line for the PC's `known_hosts`.
+- **Extra subnets**: up to four private subnets that may also reach SSH.
 
 ### Streaming
 
-- **PC address**: the PC's IPv4 address or host name, with an optional port (default 9757). The lobby lists this PC
-  from its first start, also when the PC is on another subnet.
-- **Connect automatically**: on by default. The lobby connects to the PC address by itself at its start, after a wake
-  from sleep and when a stream ends.
-
-- **Forget pairing**: the app makes a pairing key once and gives it to Linux at every launch, so a PC that paired
-  once knows the headset afterwards. This button makes a new key, and the PC asks for a PIN again.
+| Setting | Default | Meaning |
+|---|---|---|
+| PC address | none | address or name, with an optional port (9757). Needed for a PC on another subnet |
+| Connect automatically | on | connects at the start, after a wake and when a stream ends |
+| Rendered size | 100 % | 120 % and 140 % flicker less in the centre, but the PC renders 1.4 or 2 times the pixels |
+| Low-delay sound | off | about 20 ms sooner; not for Bluetooth |
+| Lower the bitrate when video decoding falls behind | off | useful only above the default 130 Mbit/s. With an AMD or Intel graphics card it needs the patched server |
+| Wi-Fi power saving | off while streaming | on, data from the PC can wait up to 0.3 seconds |
+| Forget pairing | | makes a new pairing key; the PC asks for a PIN again |
 
 ### Reports
 
-"Make a report", "Download report" (copies the newest to `/sdcard/Android/data/org.openquestvr.userspace/files/`),
-"Delete reports", and the firmware and calibration scan. Two options, both on by default: make a report after the
-return, and do the clean-up and report when Android starts. Reports have IP addresses (IPv4 and IPv6, except the USB
-link's), network names and secrets removed ([apk/README.md](../apk/README.md#the-report)).
+A report collects the logs of the last session, without network addresses, names and secrets. By default the app makes one
+after each return. **Download report** copies the newest to `/sdcard/Android/data/org.openquestvr.userspace/files/`, from
+where `adb pull` gets it. Send it with a problem report, together with the Quest OS build.
 
 ## The read-write volume
 
-The volume is the one place Linux may write: a file of fixed size in Android's storage that the app makes and owns.
-The Linux tab's "Read-write volume" section creates it (1 to 32 GiB, default 12), checks it and deletes it. A create
-asks for a confirmation, is refused below 25 % battery, and is refused when Android's storage would keep less than the
-larger of 4 GiB and a tenth of its size free. With "Give Linux the read-write volume" on, the launch checks the volume
-and hands it to the kernel, and the app checks it again after the return. A failed check leaves only the volume out of
-the launch. The kernel side is in [hardware/storage.md](hardware/storage.md#the-read-write-volume), the Linux tool
-in [rootfs.md](rootfs.md). This path is untested on a headset.
+The volume is the one place where Linux may write: a 10 GiB file in Android's storage that the app makes and owns. It
+keeps Bluetooth pairings, some settings, games and logs across sessions. **Keep nothing on it that you cannot lose.**
+
+**Back up first.** Linux writes to this file on Android's storage itself. A fault could damage Android's data and at worst
+need a factory reset. It has only been tested on the Quest OS kernel `4.19.325-cip124-st8`
+([what was tested](hardware/storage.md#what-was-tested)). On the other supported kernels the code was compared with that
+one. On any other kernel the launch leaves the volume out.
+
+Create, check and delete it on the Linux tab. Creating needs 25 % battery and leaves at least 4 GiB, and a tenth of
+Android's storage, free. Then turn on "Give Linux the read-write volume".
+
+After a crash Linux repairs the volume by itself. If it cannot, or a check fails, it runs without the volume, and the app
+says so after the return. Delete and Create then make an empty one.
+
+## Get SteamVR
+
+Steam Link and SteamVR need Valve's own files, which this project may not include. You download them from Valve on the
+headset, and the app imports them. No PC is needed. (not yet run on a headset)
+
+1. On the Linux tab, under "Get SteamVR", press **Valve's download page**. Read the licence there and download the Steam
+   Frame image, about 4 GB.
+2. Back in the app, press **Import the download** and pick the file, usually in Downloads. Leave the app open: it takes
+   several minutes. **Cancel** changes nothing.
+3. The app then offers to delete the download. Linux gets SteamVR at the next launch.
+
+The import needs 1 GB of free storage beside the download, and SteamVR then takes about 200 MB. If the app says the file is
+damaged or not complete, download it again. If it expected something else, Valve's image has changed; the SteamVR already
+installed stays.
 
 ## Launching
 
-Press Launch and confirm. The front LED goes through red, green and white ([led-diag-code.md](led-diag-code.md),
-[initramfs.md](initramfs.md)). The lobby appears on the display once the LED has left red. A launch that fails at the
-jump restarts the headset into Android.
+Press Launch and confirm. **The launch refuses** with a reason and the measured value when something does not fit: battery
+below 40 % or above 42 C (or below 10 % or 3.5 V on the pack's own gauge), no root password, Android still starting, no
+root, a headset that is not a Quest 2, or no loader for the Quest OS build. If the jump fails, the headset restarts into
+Android.
+
+The front LED shows the progress. The lobby appears once it has left red.
 
 | LED | Meaning |
 |---|---|
-| blue heartbeat | the kernel is alive |
-| red solid | the init is running and waits for the USB controller |
-| green solid | the USB gadget is bound; green heartbeat once a PC has configured it |
-| white solid | Linux is up: the SSH server runs, and the USB shell too if you turned it on |
-
-White needs an SSH server, so without a loaded SSH key the LED stays green. The lobby does not depend on it.
+| blue, pulsing | the kernel is alive |
+| red | the first programs run; USB is not up yet |
+| green | USB is up; pulsing once a PC is connected |
+| white | Linux is up with its SSH server. Without an SSH key it stays green |
+| red, blinking fast | a reset follows within about 30 s |
+| red, blinking slowly | a reset is wanted, but there is no watchdog |
+| white and coloured flashes in a pattern | USB did not come up: a [diagnostic code](led-diag-code.md) |
 
 ## The lobby and pairing
 
-The lobby lists the WiVRn servers it finds over mDNS, and the PC given in the app's PC address setting. With
-"Connect automatically" on, it connects to that PC by itself. Otherwise point at a server with a controller. The
-lobby keeps its list across client restarts.
+The lobby lists the WiVRn servers in the same subnet and the PC from the app's settings. Point at one with a controller to
+connect.
 
-1. On the PC, run `wivrnctl pair`. It prints a six-digit PIN and opens pairing for 2 minutes.
-2. In the lobby, pick the server and type the PIN on the keypad.
+1. On the PC, run `wivrnctl pair`. It prints a six-digit PIN, valid for 2 minutes.
+2. In the lobby, pick the server and type the PIN.
 
-Later boots connect without a PIN. `-d MINUTES` on `wivrnctl pair` keeps pairing open longer. After pairing, the
-server's log shows the connection and `wivrnctl list-paired` lists the headset. "Forget pairing" in the app makes a
-new key, and `wivrnctl unpair` drops the old entry. The key is never shown or logged, and the app's report redacts
-it. On a network you trust, `wivrn-server --no-encrypt` needs no PIN.
+Later sessions need no PIN. Pairing shows the headset to the PC, not the PC to the headset: a paired headset accepts any
+machine that answers at the PC's address, so stream only on a network you trust. `wivrnctl unpair` removes a headset from
+the PC. `wivrn-server --no-encrypt` needs no PIN at all; use it only on a network you trust.
 
-mDNS discovery works on one subnet only. For a PC on another subnet, allow the headset's subnet in the PC's firewall
-and do one of these:
-
-- enter the PC in the app's PC address setting
-- add it in the lobby by its IPv4 address (port 9757)
-- connect from a shell on the headset with `/tmp/oqvr/wv/bin/oqvr-wv-run connect HOST`
-  ([userspace/wivrn/README.md](../userspace/wivrn/README.md)).
+For a PC on another subnet, enter its address in the app and allow the headset's subnet in the PC's firewall.
 
 ## Streaming
 
-Open these on the PC's firewall:
+Open port 9757 (TCP and UDP) and UDP 5353 in the PC's firewall. The headset has IPv4 only.
 
-- 9757 TCP and UDP, the stream
-- UDP 5353, mDNS discovery
+Use HEVC, the default. H.264 shows picture artefacts; you get it if the server's `config.json` asks for it or the PC's
+encoder has no HEVC.
 
-The headset has IPv4 only. HEVC is the default and decodes cleanly. H.264 shows picture artefacts. A server without
-a codec in its `config.json` takes HEVC on hardware that encodes it. A config that sets `h264`, or an encoder without
-HEVC (such as `x264`), gives H.264. For a client started from a shell, `OQVR_WV_CODEC=h264` for
-[userspace/wivrn/oqvr-wv-run](../userspace/wivrn/oqvr-wv-run) asks for H.264.
+For Steam and BSManager games, set the launch option `XR_RUNTIME_JSON=/path/to/openxr_wivrn.json %command%` with the path
+`<install prefix>/share/openxr/1/openxr_wivrn.json` of your server build.
 
-**Steam and BSManager games.** A game finds the WiVRn server through the OpenXR runtime file. Set the game's launch
-option to `XR_RUNTIME_JSON=/path/to/openxr_wivrn.json %command%`, where the path is the `openxr_wivrn.json` of your
-server build: `<install prefix>/share/openxr/1/openxr_wivrn.json`.
+When the PC stops answering, the lobby says so after a second, and the stream goes on when the PC is back. After 30 seconds
+the lobby gives it up. With "Connect automatically" on, it then tries the PC every 5 seconds.
+
+## Steam Link
+
+With [SteamVR imported](#get-steamvr), the system menu has **Steam Link**. It streams from SteamVR on the PC in the app's PC
+address setting, which must be an IPv4 address here, for up to an hour. **End, lobby** ends it. The lobby comes back
+after every stream and says why it ended; after a stop for heat, or a sleep, press the power key for it. SteamVR on the PC
+needs [some settings](../userspace/steamlink/README.md#steam-link) once; one of them leaves the stream unencrypted.
+**Experimental.**
+
+- Restart SteamVR on the PC before you connect again. A reconnect to a running SteamVR gave a poor stream.
+- The PC sees Quest 2 Touch controllers. The left menu button opens the PC's dashboard; the right Meta button opens the
+  headset's own [menu](#the-system-menu).
+- While an overlay of the headset's own SteamVR is shown, the stream's colours are wrong (magenta and green). The PC's own
+  menu is not affected.
+
+## Programs
+
+**Programs** in the system menu lists the installed applications. One with windows opens beside the lobby. A VR application
+takes the lobby's place; when it ends, or you press **End, lobby**, the lobby comes back. Steam Link and SteamVR are in the
+list once SteamVR is imported. SteamVR starts with an empty home. A program that can't start now says why. The menu has no
+Programs button while WayVR is off. So far applications are installed [from a shell](../rootfs/README.md#applications); that has not run on a headset yet.
+
+## The system menu
+
+A short press of the right Meta button opens the menu over any application and pauses it; holding the button recentres the
+view. The menu shows the battery, Wi-Fi and the lens position. It sets volume, sound output, microphone, Bluetooth and the
+boundary, and has Sleep, Return to Android and [Updates](#updates). It has been used over the lobby; the boundary page has
+not run on a headset. Changing Wi-Fi networks from the menu is turned off.
+
+**The boundary** is a circle of 1 m around the centre of the play space. A wall appears when your head or a controller
+comes within 0.5 m of it. **Do not rely on it for your safety**: it knows nothing of the room, draws nothing without a
+tracked position, and has not been tested on a headset.
+
+## Bluetooth
+
+For headphones, gamepads, keyboards and mice. **Experimental**: headphones have been paired this way and
+played sound, and one gamepad (a DualSense) was paired and vibrated. It has not been tried in an application. Keyboards and mice
+have not run on a headset.
+
+1. In the app, before you start Linux, set "Bluetooth in Linux" to on. For headphones, also set Sound to "Bluetooth".
+2. Put the device in pairing mode, then press Scan and Pair on that page. A keyboard shows a code in the menu; type it on the
+   keyboard. A device that wants a PIN entered on the headset cannot be paired.
+
+Sound can also be changed in the system menu, but the change applies only when the lobby starts again, for example after Steam
+Link. If a device does not pair, choose Forget for it in the menu and pair it again.
+
+Gamepads work in OpenXR applications and games on the headset. During a WiVRn stream, gamepads, keyboards and mice go to the
+PC ([what the PC needs](../userspace/wivrn/README.md#keyboards-mice-and-gamepads)). For Steam Link, pair the gamepad with the
+PC. Linux keeps its pairings apart from Android's, and without the read-write volume they end with the session.
 
 ## Sleep and wake
 
-A short press of the power key puts the headset to sleep: the client stops and the display goes dark. A second short
-press wakes it. The server keeps its session through the sleep and the headset rejoins it. With "Connect
-automatically" on, the lobby connects to the PC again by itself.
+A short press of the power key puts the headset to sleep: the stream stops and the display goes dark. The next press wakes
+it and the headset rejoins the PC. A stock WiVRn server ends a session in which no application runs, and the headset then
+starts a new one.
+
+With "Sleep when taken off" on, the headset also falls asleep after 30 s off your face and wakes when you put it on.
+Something lying close to the sensor between the lenses counts as a face.
+
+A game from the games launcher is paused meanwhile and goes on when you put the headset on. SteamVR, Steam Link and installed
+applications cannot be paused and run on in the dark. After 5 minutes off your face **all of them are closed without
+saving**, unless Steam is downloading. The power key's sleep closes them at once. Press the key before you pack the
+headset: then only the key wakes it.
+
+## Updates
+
+The menu's **Updates** page says whether a newer release is out. It asks only when you press **Check now**, and sends one
+request to github.com, which sees your IP address ([details](../userspace/oqvr-update/README.md)). If it says that the
+clock is not set, try again a minute later.
+
+To update, download the new APK from the [releases page](https://github.com/Mac898/OQVR/releases) on the PC and
+[install it](#install-the-app).
 
 ## Return to Android
 
-Hold the power key for 3 to 6 s. From 3 s the LED blinks green fast and the display blinks once: release then.
-Android starts again, and the app cleans up and writes a report. Never hold longer. At about 12 s the headset does a
-cold reset, and the report says "no log from the last session (cold reset)".
+Hold the power key for 3 to 6 s and let go when the LED blinks green fast and the display blinks once. The menu's
+Return to Android does the same. **Don't hold longer**: at about 12 s the headset resets hard and the session's log is
+lost.
 
 ## Battery and heat
 
-- Charging with Linux running is capped at 0.5 A, which can be less than the headset draws. The battery can drain
-  with the cable in. Charging stops above 52 C and resumes at 50 C.
-- At 53 C battery temperature the init logs a warning. At 58 C it stops the stream or lobby.
-- A CPU, GPU or on-die zone at 90 C (a board sensor at 75 C) stops the client. The 85 C level is only logged.
-- The headset restarts into Android on its own when the battery is below 25 % or above 59 C on three reads in a row,
-  and when a hot zone stays hot after the stream stopped. The full rules are in
-  [initramfs.md](initramfs.md#the-monitor).
-- Streaming with head tracking on is the hottest case. The release notes give
-  [measured temperatures](release/beta0.5.md#measured).
+Linux charges slowly, at up to 0.5 A to about 4.10 V. The headset can use more than that, so **the battery can drain with
+the cable in**, and always does above 4.10 V. Charge in Android.
 
-## Troubleshooting and recovery
+| Reading | What happens |
+|---|---|
+| battery above 45 C, or below 10 C | charging pauses; it resumes at 43 C, or 12 C |
+| battery at 53 C | a warning |
+| a fast CPU core at 90 C, or the GPU at 95 C, over 5 s | its clock goes down, so frames may drop. At 95 C a warning is logged |
+| battery at 58 C, or a part of the chip at 110 C (a board sensor at 75 C) | the stream, lobby, game or SteamVR stops, and stays off until you start it again |
+| battery above 59 C, below 10 %, or below 3.5 V, three readings in a row | the headset returns to Android |
+| a part of the chip at 115 C, or one that stays hot after the stream stopped | the headset returns to Android |
 
-| Situation | What it looks like | What to do |
-|---|---|---|
-| Back to Android | Linux is running | Hold the power key for 3 to 6 s ([Return to Android](#return-to-android)). A short press is the sleep key and wakes it again. |
-| Held too long | The key held alone resets the headset at about 12 s: a cold reset. RAM is lost, Android starts as after a power cycle, and the app's report says "no log from the last session (cold reset)". | Hold for 3 to 6 s next time. |
-| No answer, red blinking | Red fast blink: a reset is armed and happens within about 30 s. Red slow blink: a reset is wanted but there is no watchdog; a repeating pattern of white and coloured flashes is the USB diagnostic code. | Wait for the reset, or hold the power key for the long reset. |
-| Android does not come back | The display stays dark after a return or reset | Hold the power key for about 12 s to reset, then start it normally. Charge the battery if it was low. Linux writes no storage but the app's volume file. |
-| Heat | At 58 C battery temperature the stream or lobby stops. If a zone stays hot, or the battery passes 59 C, the headset restarts into Android on its own. | Let it cool. The retained log in the report names the reason. |
-| Low battery | Below 25 % on three reads in a row the headset restarts into Android. | Charge in Android. Linux charges at 0.5 A at most. |
-| After the return | Android is back | The app cleans up and, with the option on, writes a report. "Download report" copies the newest one to `/sdcard/Android/data/org.openquestvr.userspace/files/` for `adb pull` or a file manager. |
+The lower clocks and the stops at 110 and 115 C are new and have not been reached on a headset.
+Linux does not measure how warm the outside gets. Take the headset off if it feels hot.
 
-Other cases:
+"The battery is not charging" in the headset means that charging is off until the next start of Linux. "Charging is
+paused" gives the reason and ends by itself. Streaming with head tracking is the hottest use
+([measured](release/beta0.6.md#measured)).
 
-- The LED stays green: no SSH key was loaded. The lobby does not need it.
-- The lobby does not list the server: the firewall ports above are closed, or the PC and headset are on different
-  subnets ([The lobby and pairing](#the-lobby-and-pairing)).
-- A launch that refuses names its reason in the status area: battery, temperature, Android still starting, no root,
-  no root password.
-- For a problem report, "Download report" copies the newest report. Give the Quest OS build string with it.
+## Troubleshooting
+
+| Problem | What to do |
+|---|---|
+| The LED stays green | nothing is wrong: no SSH key was loaded |
+| The LED blinks red | wait for the reset |
+| The LED flashes white and colours in a pattern | see [the blink code](led-diag-code.md) |
+| The display stays dark after a return or reset | hold the power key for about 12 s, then start the headset normally. Charge it if the battery was low |
+| The headset went back to Android by itself | heat or a low battery; the report names the reason |
+| Steam Link streams poorly after a reconnect | restart SteamVR on the PC, then connect again |
+| The lobby does not list the PC | check the [firewall](#streaming-1), or enter the PC's address in the app |
 
 ## Uninstall
 
-1. In the app, press "Remove staged files". It removes the root-owned launch files in `/data/local/tmp`, which `adb`
-   cannot.
-2. `adb uninstall org.openquestvr.userspace`. Android deletes the app, its settings (password hash, Wi-Fi key, SSH
-   host key, the copy of this headset's firmware and calibration, reports) and its folder under
-   `/sdcard/Android/data/`.
+1. Press "Remove staged files" in the app.
+2. Press "Delete storage" to leave nothing behind. Otherwise the volume, the add-on image and the settings stay for the
+   next install.
+3. Run `adb uninstall org.openquestvr.userspace`.
 
-The app leaves nothing else. Magisk keeps the grant in its own list. Remove it there if you want.
+Remove the app from your root tool's list if you want. To go back to an older release, uninstall and install the older one;
+releases that do not know the kept settings start with their defaults.

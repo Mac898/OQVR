@@ -1,131 +1,60 @@
-# Booting the kernel and returning to Android
+# Booting Linux and returning to Android
 
-The Quest 2's bootloader is locked. This project boots mainline Linux from a running, rooted Android with
-**quest-kexec**, a kernel module that loads a new kernel and jumps into it without a reboot. The loader the app uses
-is in [loader/](../loader/README.md) (GPL-2.0), from upstream <https://github.com/YusufOzmen01/quest-kexec> through
-the fork <https://github.com/Mac898/quest-kexec>. How the headset is rooted is out of scope for this repository.
+The Quest 2's bootloader is locked. Linux therefore starts from a running, rooted Android: a kernel module, the
+[loader](../loader/README.md), puts a new kernel into memory and jumps into it without a reset. The app does this at each
+launch ([apk/](../apk/README.md)); the scripts in [kexec/](../kexec/README.md) do it from a PC with a kernel of your own.
+Rooting is out of scope for this repository.
 
-## What you need
+This page is for people who work on the kernel, the loader or the return. The image after the jump is described in
+[initramfs/](../initramfs/README.md) and [rootfs/](../rootfs/README.md).
 
-1. A Quest 2 in rooted Android with adb working (`adb shell id` reports `uid=0`).
-2. The three boot inputs, built by this repository ([building.md](building.md)):
-   - `Image`: the mainline 6.18 arm64 kernel image, with text offset 0 (a normal upstream arm64 image). The loader's
-     staging window limits kernel plus BSS to 48 MiB.
-   - The device tree blob for `sm8250-oculus-hollywood`, at most 2 MiB.
-   - The initramfs, a gzip newc cpio of at most 2 MiB ([initramfs.md](initramfs.md)).
-3. A way to stage and jump. The app does it at each launch ([apk/README.md](../apk/README.md)). By hand, use the
-   fork's capture, prepare and run steps over a USB cable from a Linux host.
+## What the kernel finds
 
-## What the kernel expects from the loader
+- **Entry**: the arm64 boot protocol, on CPU 0 with the MMU off, at EL1, so there is no KVM. Other CPUs start through
+  PSCI. The kernel with its BSS may take 48 MiB, the device tree 2 MiB and the initramfs 2 MiB.
+- **Nothing was reset.** The secure monitor, power controller, SMMU and remote processors carry on as Android left them.
+  So the device tree leaves many blocks off, the command line keeps clocks, power domains and regulators on, and the
+  SMMU runs in an [inherit mode](hardware/smmu.md).
+- **Reserved memory.** The loader adds reservations to the device tree for memory the secure side still owns. They must
+  stay in the tree any later kernel gets.
+- **Download mode.** Mainline's secure-monitor driver would set the next reset to a full memory dump. Patch `0006` skips
+  that write.
+- **Watchdog.** With `watchdog.open_timeout=90`, a kernel that never reaches the init is reset into Android after about
+  90 s.
+- **Log.** The kernel keeps its console and a crash dump in a part of RAM that survives a warm reset and that Android
+  neither shows nor overwrites. The app reads it after the return ([logs](developer-guide.md#logs-on-the-headset)).
 
-- **Entry state.** The kernel is entered at EL1 (not EL2: no KVM), MMU off, on CPU 0 only, with the DTB address in
-  `x0`, as in the arm64 boot protocol. Secondary CPUs come up through PSCI (`enable-method = "psci"`, method `smc`).
-- **Warm handoff.** The firmware side (secure monitor, RPMh, the SMMU, remote processors) was not reset, and the
-  kernel inherits it. This is why the device tree leaves many blocks disabled, why the command line keeps the clocks,
-  power domains and regulators that Android left on (the `*_ignore_unused` parameters), and why the apps SMMU runs in
-  an inherit mode ([hardware/smmu.md](hardware/smmu.md)).
-- **Power-domain votes.** The RPMh power domains still carry Android's votes, which the remote processors and DDR
-  depend on. The kernel leaves the domains it never voted for as they are
-  ([hardware/power-thermal.md](hardware/power-thermal.md) section 2).
-- **Secure monitor.** When it probes, the mainline SCM driver writes a download-mode setting. Without a
-  `qcom,dload-mode` property its fallback value selects a full memory dump on the next reset. Our patch
-  (`kernel/patches/0006-*`) skips that write unless the DT carries `qcom,dload-mode`. This DTS does not, so the setting
-  stays as Android left it. The patch also asks whether the wait-queue service exists before using it, builds the
-  QTEE probe only with `QCOMTEE`, and logs the remaining boot calls in one line. The SCM driver is built in.
-  `driver_async_probe=qcom_scm` moves its probe to a worker thread, so a hang there is caught and logged.
-- **Reserved memory.** The loader adds no-map reservations to the DTB for memory the secure side still owns. The
-  kernel must honour them, so they have to stay in the DTB it is given.
-- **Watchdog.** The kernel keeps the SoC watchdog node enabled and the driver built in, and the init takes the
-  watchdog over as its first act. With `watchdog.open_timeout=90` on the command line, a kernel that never reaches
-  init is reset about 90 s after entry, so a stalled boot returns to Android instead of hanging.
-- **Log retention.** The kernel writes its console to a ramoops region in RAM. A warm reset keeps it, so Android can
-  read it afterwards (see [Returning to Android](#returning-to-android)).
-
-### Command line
-
-The loader passes the command line for the first jump. `tools/dev kexec-self --cmdline` builds it for
-Linux-to-Linux reloads. It covers the init (`rdinit=`), the `*_ignore_unused` options, console and log-buffer
-settings, `panic=10` (a warm restart together with the warm-reset driver's `oqvr_boot_on_panic`), the watchdog
-open-timeout, and `driver_async_probe=` for the two probes that talk to firmware, so a hang there is caught by the
-stall detector and leaves a log. The full line and the module parameters are in
-[kernel/README.md](../kernel/README.md).
-
-The init reads three parameters of its own ([initramfs.md](initramfs.md)):
+The command line is [apk/cmdline.txt](../apk/cmdline.txt). The init reads these parameters of its own:
 
 | Parameter | Effect |
 |---|---|
-| `oqvr_boot_deadman=SECONDS` | A host drives the boot and the host dead-man is on. Without it the headset runs on its own. |
-| `oqvr_boot_console=login` | The telnet shell asks for root's password instead of opening a shell. Any value means a login. |
-| `oqvr_sleep_mode=on[,...]` | The power key's soft sleep, when the headset runs on its own. |
+| `oqvr_boot_deadman=SECONDS` | a PC drives the boot: without its heartbeat the headset resets |
+| `oqvr_boot_console=login` | the USB shell asks for root's password |
+| `oqvr_sleep_mode=on` | the power key's sleep; `on,deep` adds short system suspends |
 
-## After the jump
+## The USB link
 
-- The init creates a USB gadget: USB Ethernet (ECM), `1d6b:0105`, with fixed MAC addresses (host
-  `02:51:4b:58:00:01`, device `02:51:4b:58:00:02`). Your system names the host interface (often
-  `enx02514b580001`), and the name stays the same across boots.
-- The headset is `10.42.0.2` and the host is `10.42.0.1` (the headset runs a DHCP server with a single lease).
-- The shell is telnet: `telnet 10.42.0.2 23` gives a root shell with no password and no authentication. A launch
-  from the Android app starts it only if the app's "USB debug shell on Linux" option is on. Other boots always start
-  it. It listens on the USB link address only. Anyone who can reach that link can run any command as root, so the
-  interface must not be bridged or routed to a network ([safety.md](safety.md)).
-- A healthy boot logs `oqvr-init:` lines: `reached`, `bound <udc>`, `ready: telnet 10.42.0.2`
-  ([initramfs.md](initramfs.md#log-lines)). The front LED shows the stage ([led-diag-code.md](led-diag-code.md)).
-- **No USB host.** With no UDC after 60 s the init plays a blink code. On a host-driven boot it then resets the
-  headset. A headset running on its own carries on without the USB shell. A UDC that no host configures is logged
-  after 120 s and the init keeps running: the headset can be reached over Wi-Fi and SSH
-  ([userspace.md](userspace.md)), and a host plugged in later still gets the telnet shell if it is on.
-- The host dead-man, the battery and heat monitor and the other ways the init returns to Android on its own are in
-  [initramfs.md](initramfs.md).
+The headset is a USB network adapter (`1d6b:0105`, host MAC `02:51:4b:58:00:01`) with the address `10.42.0.2`, and gives
+the PC `10.42.0.1`. `telnet 10.42.0.2` is **a root shell without a password**
+([safety](safety.md#the-usb-shell-is-root-without-a-password)). A launch from the app starts it only if "USB debug shell"
+is on; other boots always do. It answers the PC's address 10.42.0.1 only.
+
+A healthy boot logs `oqvr-init: ready: telnet 10.42.0.2`. If no USB controller appears within 60 s, the front LED blinks
+a [code](led-diag-code.md).
 
 ## Returning to Android
 
-Everything is in RAM and nothing is written to the headset's storage, except into the app's volume file when it is
-in use. A return to Android is a reset, after which the headset boots Android again. When the volume was made
-read-write this boot, the init first unmounts it, flushes the device's cache and removes its mapper devices
-([hardware/storage.md](hardware/storage.md#the-read-write-volume)).
+The return is a warm reset: RAM keeps the log, and Android boots as after any restart. These ask for it: holding the
+power key, the system menu, the battery and heat monitor, `tools/dev return-android`, and `oqvr-ssh return`. The first one
+wins and leaves its reason where the app can show it. Before the reset, Linux ends Bluetooth and games, and unmounts and
+closes the [read-write volume](hardware/storage.md#the-read-write-volume).
 
-**The warm-reset driver.** `drivers/misc/quest2-warm-reset.c` (`kernel/patches/0015-*`) provides
-`/proc/oqvr_boot_warm_reset`. Reading it gives `armed` (the driver verified its preconditions) or `refused`. Writing
-`r` performs a reset that keeps RAM contents, in this order:
-
-1. Flush the console, disable interrupts and stop the other CPUs, so no CPU is mid-transaction on the PMIC bus.
-2. Arm a short watchdog bite as a backstop (2 s by default, parameter `oqvr_boot_bite_ms`).
-3. Set the PMIC reset type to warm. These are volatile control registers of the primary PMIC's power-on block, written
-   in the sequence the downstream driver uses. Nothing non-volatile or in SDAM is written.
-4. Drop `PS_HOLD`.
-
-The same driver can handle panics (`oqvr_boot_on_panic=1`). It also has a boot-stall detector
-(`quest2_warm_reset.oqvr_boot_stall_secs=N`, 20-75 s): if the boot has not reached init by then, it prints the stall
-site and panics, which warm-resets with `oqvr_boot_on_panic=1`, so the log survives. After the return, read
-`/sys/fs/pstore/console-ramoops-0` from Android.
-
-The driver reads the PMIC power-on registers through a minimal path that does not enable the PM8150 child drivers. It
-writes only volatile PMIC control registers, never non-volatile memory, charger or gauge registers. It sets no
-reboot-mode reason (bootloader, EDL, recovery) and makes no secure-monitor download-mode or debug-image call.
-
-**How the init uses it.** A return is requested by the file `/tmp/oqvr/boot-return` (made by a hold of the power key
-in its return window, the menu, the bring-up's storage check, the lobby's fault rule, `tools/dev return-android` or
-`oqvr-ssh return`; its first line says who asked and why), or by the monitor. The reason goes to the pstore pmsg zone
-as `return: ...`, where the app reads it after the return.
-The init writes a marker line to the kernel log, syncs and writes `r` to the proc file. Only the first request goes
-on; a second one waits. If the headset is still up 10 s later, the init falls back to the plain watchdog reset, a
-cold reset about 30 s later that loses RAM.
-
-**`reboot` and `poweroff`.** The standard path (`reboot`, then PSCI `SYSTEM_RESET2` warm) does not return on this
-platform. The call never comes back, and the shutdown sequence has already stopped the watchdog, so the headset stays
-dark until a long press of the power button. The initramfs therefore ships no `reboot` or `poweroff` applets, and the
-return never goes through them. A plain watchdog bite always works but is a cold reset. A long press of the power
-button also works (about 40 s to Android).
-
-## Linux to Linux (no Android round trip)
-
-The initramfs carries a static `kexec`. Once the first Linux boot is up, `tools/dev kexec-self` loads a new kernel
-and initramfs with `kexec -s -l` on the running device tree, so the loader's reservations stay. Its `exec` arms the
-watchdog (30 s bite) right before `kexec -e`, so a kernel that fails is reset. One Android-to-Linux jump then serves
-any number of kernel reloads. A self-kexec takes about 18 s.
-
-## Risks from the shell
-
-`reboot`, `poweroff`, `halt` and sysrq-`b` do not return to Android on this platform. The warm-reset driver does.
-Reading secure or arbitrary IOMMU-mapped memory (`/dev/mem`, `phys_to_virt` on such addresses) can reset the device.
-See [safety.md](safety.md).
+- `drivers/misc/quest2-warm-reset.c` (patch `0015`) does the reset. It sets the PMIC's reset type to warm and drops
+  `PS_HOLD`, with a watchdog bite as a backstop. It writes only volatile registers and never a reboot reason.
+- If the return program fails, the kernel panics, which also ends in a warm reset
+  (`quest2_warm_reset.oqvr_boot_on_panic=1`). A stalled boot does the same (`oqvr_boot_stall_secs`).
+- The driver turns a power-off by the kernel into the same reset. The thermal core asks for one when a critical trip (115 C)
+  finds no return program, or when the headset is still up 60 s later. This way out does not close the volume; its journal
+  is replayed at the next open.
+- **Never use `reboot`, `halt` or sysrq-`b`.** They do not return on this headset: it stays dark until a long press of the
+  power button, about 40 s. The initramfs leaves `reboot`, `halt` and `poweroff` out.

@@ -1,43 +1,47 @@
 # userspace/
 
-Programs and build recipes for the headset. How they run together on the headset is in
-[docs/userspace.md](../docs/userspace.md).
+The VR programs that run on the headset: patches on upstream projects, this project's own tools and their start
+scripts. `meta-oqvr` builds each with a recipe of its own ([docs/building.md](../docs/building.md)), and the root image
+carries them under `/opt/oqvr`.
 
-| Directory | What it builds |
-|---|---|
-| [turnip/](turnip/README.md) | Mesa's Turnip Vulkan driver for the Adreno 650, with the glibc it runs on |
-| [monado/](monado/README.md) | Monado with the Quest 2 driver and panel target, the oqvr-xrtest client and the optics file generator, bundled with Turnip |
-| [slam/](slam/README.md) | The SLAM add-on for 6DoF head tracking: Basalt's VIT library and the SLAM-enabled Monado runtime; the `oqvr-tcal` calibration check |
-| [wivrn/](wivrn/README.md) | The WiVRn streaming client as a native Linux OpenXR application, bundled with Monado; the `lobby` start program |
-| [oqvr-cam/](oqvr-cam/README.md) | Capture tool for the four tracking cameras |
-| [oqvr-ctrllink/](oqvr-ctrllink/README.md) | Touch controller tool: reports, the controllers' calibration read, LED timing |
-| [oqvr-gpu/](oqvr-gpu/README.md) | First-open and command-submission test for the GPU |
-| [oqvr-vdec/](oqvr-vdec/README.md) | V4L2 decoder test for the video core, and a bundle of test streams |
-| [ssh/](ssh/README.md) | Root SSH over Wi-Fi behind a `wlan0` ingress filter |
+| Directory | What it holds | State |
+|---|---|---|
+| [turnip/](turnip/README.md) | the Vulkan driver for the Adreno 650 (Mesa) | works |
+| [monado/](monado/README.md) | the OpenXR runtime with the Quest 2 driver, the panel output, the system menu and the SteamVR driver | works with limits |
+| [slam/](slam/README.md) | 6DoF head tracking (Basalt) and the calibration check | works |
+| [wivrn/](wivrn/README.md) | the WiVRn streaming client and the lobby | works with limits |
+| [wayvr/](wayvr/README.md) | the overlay with a watch, a keyboard and windows | experimental |
+| [steamlink/](steamlink/README.md) | the user's own SteamVR on the headset, and Steam Link | experimental |
+| [games/](games/README.md) | Beat Saber on the headset through Proton | never run |
+| [hands/](hands/README.md) | the user's own download of the hand-tracking models | never run |
+| [sound/](sound/README.md) | the speaker's limiters and tuning | works; tuned by ear |
+| [ssh/](ssh/README.md) | SSH over Wi-Fi and the network filter | works |
+| [netguard/](netguard/README.md) | keeps Steam, games and SteamVR from the USB root shell | works |
+| [oqvr-update/](oqvr-update/README.md) | the menu's check for a newer release | works |
+| [oqvr-cam/](oqvr-cam/README.md) | tracking camera tool | works |
+| [oqvr-ctrllink/](oqvr-ctrllink/README.md) | Touch controller tool | works |
+| [oqvr-gpu/](oqvr-gpu/README.md), [oqvr-vdec/](oqvr-vdec/README.md) | test tools for the GPU and the video decoder | works |
 
-## Building
+## How they run together
 
-Each recipe is a `build.sh` that writes into `out/` beside it. `OUT` sets another directory. Nothing needs root.
+Two processes hold the VR stack:
 
-The bundles (Turnip, Monado, SLAM, WiVRn) cross-build for aarch64 in one `debian:trixie` image pinned by digest,
-under rootless `podman`. Build `turnip/` first, then `monado/`, then `wivrn/`. Monado copies the Turnip bundle and
-WiVRn the Monado bundle, each after checking it against its `SHA256SUMS`. For 6DoF head tracking, build `slam/`
-before `monado/` and pass its runtime with `RUNTIME` ([slam/](slam/README.md)). The switches they share:
+- **`monado-service`** reads the sensors, tracks the head and the controllers, and is the only program that drives the
+  panel. Every VR application is a client of it, so several can run at once: a game, WayVR over it, SteamVR through its
+  driver.
+- **`wivrn-client`** is the lobby and the stream, and the service's first client.
 
-- `DEBIAN_SNAPSHOT`: the Debian archive time the packages come from, `YYYYMMDDTHHMMSSZ` on snapshot.debian.org.
-  The default is the pinned image's time. `live` uses the current mirrors.
-- `APT_CACHE=DIR`: one `.deb` cache shared between builds. Run the builds one at a time when they share it.
-- `IMAGE` replaces the build image. `BUILD_JOBS` sets the parallel jobs (default `nproc`).
+At boot `/opt/oqvr/lobby` ([wivrn/lobby](wivrn/lobby)) puts the user's settings and calibration in place and runs
+`oqvr-wv-run`, which starts the service, then the client, then WayVR.
 
-The builds are reproducible: a fixed `SOURCE_DATE_EPOCH`, source paths mapped, and a sorted tarball with fixed owner
-and mtime. Each bundle's `BUILD-INFO.txt` records the snapshot and the package versions used.
+To run your own OpenXR application instead, start the service alone and point the application at it:
 
-The small tools (`oqvr-cam`, `oqvr-gpu`, `oqvr-vdec`) are static aarch64 binaries built with the host's
-`aarch64-linux-gnu-gcc` (`CROSS` sets another prefix). They need `KSRC`, a Linux 6.18 source tree for the uapi
-headers; the tree `kernel/build.sh` uses works. `oqvr-ctrllink` and `ssh` build in their own pinned containers.
+```sh
+oqvr-client start /opt/oqvr/lobby service
+export XR_RUNTIME_JSON=/opt/oqvr/monado-svc/share/openxr_monado.json XDG_RUNTIME_DIR=/tmp/oqvr/wv-cache
+your-application
+oqvr-client stop
+```
 
-## Getting a build onto the headset
-
-The bundles carry their own glibc and the tools are static, so all of it runs from `/tmp` on the BusyBox initramfs.
-Serve an output directory over the USB link with `tools/serve-usb.py --dir <out dir>`, fetch it on the headset with
-`wget` from `http://10.42.0.1:8000/`, and check it with `sha256sum -c` against its `SHA256SUMS` before use.
+Only one runtime can drive the panel; a second one is refused. Starting through `oqvr-client` lets the heat limits and
+the power key stop the service like any other client.

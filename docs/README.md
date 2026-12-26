@@ -1,29 +1,23 @@
 # Documentation
 
-Read [safety.md](safety.md) first. What works is in the support table of the [top-level README](../README.md#status).
+Read [safety.md](safety.md) first. Each component's own page is in its folder ([layout](../README.md#layout)).
 
-| Page | What it covers |
+| Page | For |
 |---|---|
-| [user-guide.md](user-guide.md) | Using the beta: requirements, the app's settings, the lobby, streaming from a PC, sleep, return to Android, recovery |
-| [developer-guide.md](developer-guide.md) | How the system fits together, working on the hardware, SSH, logs, the core plan, contributing, testing |
-| [building.md](building.md) | Building everything in order: kernel, userspace bundles, root image, initramfs, loader, APK, PC server |
-| [release/beta0.5.md](release/beta0.5.md) | Release notes of beta v0.5: what it contains, supported Quest OS, install, known limits |
-| [release/roadmap.md](release/roadmap.md) | The plan for beta0.6 to beta1.0 |
-| [safety.md](safety.md) | Risky areas: storage, MCU and radio firmware, charger and gauge, regulators and panel power, secure memory, Wi-Fi power, the root shells |
-| [booting.md](booting.md) | Booting with quest-kexec (inputs, what the kernel expects of the loader), the apps SMMU inherit mode, the USB Ethernet link and its optional telnet shell, the monitor, returning to Android |
-| [initramfs.md](initramfs.md) | The initramfs: contents, what the init does, the dead-man, the monitor and its rules, logs, the client supervisor, state files, log lines |
-| [rootfs.md](rootfs.md) | The stage-2 Alpine rootfs: contents, how it is entered on the headset |
-| [userspace.md](userspace.md) | Turnip, Monado, the SLAM add-on, WiVRn, the camera and GPU tools, SSH over Wi-Fi |
-| [led-diag-code.md](led-diag-code.md) | The front LED stages and the init's blink code for boots with no USB device controller (decoder: `tools/led_code.py`) |
-| [hardware/](hardware/README.md) | Hardware reference, one page per topic |
+| [user-guide.md](user-guide.md) | using the app, the lobby and streaming |
+| [safety.md](safety.md) | what can damage the headset, and who can reach it |
+| [building.md](building.md) | building everything, from the kernel to the app and the PC server |
+| [developer-guide.md](developer-guide.md) | how the system fits together, logs, contributing |
+| [booting.md](booting.md) | the jump into Linux, the USB link and the return to Android |
+| [led-diag-code.md](led-diag-code.md) | reading the LED when a boot brings up no USB |
+| [hardware/](hardware/README.md) | hardware reference, one page per topic |
+| [release/roadmap.md](release/roadmap.md) | what is planned |
+| [release/beta0.6.md](release/beta0.6.md), [beta0.5](release/beta0.5.md) | release notes |
 
 ## Conventions
 
-- Hardware facts are labelled *confirmed* (seen on the device or in the device tree it booted with), *observed*
-  (measured with this project's stack), *strong* (read from source) or *inferred* (reasoning). An inferred fact
-  is never presented as confirmed.
-- Downstream references of the form `oculus-linux-kernel: <path>` point into the public downstream kernel,
-  <https://github.com/facebookincubator/oculus-linux-kernel>. The project's own device tree is
-  `arch/arm64/boot/dts/qcom/sm8250-oculus-hollywood.dts`, shipped as a kernel patch.
-- The kexec loader is in [loader/](../loader/README.md) (GPL-2.0), from <https://github.com/Mac898/quest-kexec>, a
-  fork of <https://github.com/YusufOzmen01/quest-kexec>.
+- Hardware facts are labelled *confirmed* (seen on the device or in the device tree it booted with), *observed* (measured
+  with this project's stack), *strong* (read from source) or *inferred* (reasoning).
+- "Downstream" is Meta's public kernel, <https://github.com/facebookincubator/oculus-linux-kernel>, and
+  `oculus-linux-kernel: <path>` is a file in it.
+- The project's device tree is `arch/arm64/boot/dts/qcom/sm8250-oculus-hollywood.dts`, shipped as a kernel patch.
