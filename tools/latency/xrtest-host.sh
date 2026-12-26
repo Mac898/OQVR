@@ -4,7 +4,7 @@
 #
 #   xrtest-host.sh build             compile userspace/monado/xrtest/oqvr-xrtest.c for x86_64 in the pinned Debian
 #                                    container (rootless podman: gcc, glslang, Vulkan headers); the OpenXR headers
-#                                    come from Monado at the commit userspace/monado/build.sh pins
+#                                    come from Monado at the commit meta-oqvr's oqvr-monado pins
 #   xrtest-host.sh run [ARGS...]     run it against the WiVRn server: ARGS go to oqvr-xrtest (default --seconds 60;
 #                                    --timecode FILE: the strip and the frame log for oqvr_lat.py)
 #
@@ -19,14 +19,15 @@
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 XRT=$HERE/../../userspace/monado/xrtest
+RECIPE=$HERE/../../meta-oqvr/recipes-oqvr/oqvr-monado/oqvr-monado_git.bb
 OUT=${OUT:-$HERE/out}
 MONADO_SRC=${MONADO_SRC:-$OUT/monado}
 MONADO_URL=https://gitlab.freedesktop.org/monado/monado.git
 IMAGE=${IMAGE:-docker.io/library/debian@sha256:e2914ec98e08b24b4cee3cefcb9f90dfb5519f8d215a2ccf0c9a49b10b6e43de}
 
 build() {
-	commit=$(sed -n 's/^MONADO_COMMIT=//p' "$HERE/../../userspace/monado/build.sh")
-	[ -n "$commit" ] || { echo "xrtest-host: no MONADO_COMMIT in userspace/monado/build.sh" >&2; exit 1; }
+	commit=$(sed -n 's/^SRCREV = "\([0-9a-f]*\)"$/\1/p' "$RECIPE")
+	[ -n "$commit" ] || { echo "xrtest-host: no SRCREV in $RECIPE" >&2; exit 1; }
 	mkdir -p "$OUT/inc"
 	if ! git -C "$MONADO_SRC" cat-file -e "$commit^{commit}" 2>/dev/null; then
 		git init -q "$MONADO_SRC"

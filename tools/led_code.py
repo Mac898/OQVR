@@ -74,7 +74,7 @@ TABLE = [
     (24, "c263000.thermal-sensor", "/soc@0/thermal-sensor@c263000"),
     (25, "c265000.thermal-sensor", "/soc@0/thermal-sensor@c265000"),
     (26, "17c10000.watchdog", "/soc@0/watchdog@17c10000"),
-    (27, "9ba40000.ramoops", "/reserved-memory/ramoops@9ba40000"),
+    (27, "9ba04000.ramoops", "/reserved-memory/ramoops@9ba04000"),
     (28, "psci", "/psci"),
 ]
 CATEGORIES = {
