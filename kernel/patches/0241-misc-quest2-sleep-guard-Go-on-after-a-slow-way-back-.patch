@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 26 Dec 2026 07:05:30 +1100
+Subject: [PATCH 241/241] misc: quest2-sleep-guard: Go on after a slow way back from a
+ suspend
+
+A suspend that was over more than 8 s after its alarm refused every
+further one until reboot. A headset left alone then stays awake and runs
+its battery down much sooner.
+
+What the limit is there for: during a suspend nothing reads the battery or
+a temperature, the fan is off, and past 20 s the SoC watchdog is stopped.
+Only the alarm bounds that time. But the time was taken at the end of the
+resume, so an alarm that did its job looked like a failed one when the
+drivers took long to come back.
+
+Tell the two apart by the time of the first step back:
+
+ - It is more than 8 s after the alarm: the alarm didn't wake the system,
+   and something else happened to. That is a fault, and it still refuses
+   every further suspend until reboot.
+ - It is in time, and only the rest of the resume was slow: a normal
+   condition. Suspends go on, but the count of alarms in time starts
+   again, so they are at most 20 s, with the watchdog running, until 50 in
+   a row were in time.
+
+The slow part itself is bounded by the watchdog, which runs again from the
+early resume on, and each suspend still needs a new request and a good
+reading of the battery gauge.
+
+The status counts the late ones, and the first of a row is logged.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/quest2-sleep-guard-test.c |  5 ++++
+ drivers/misc/quest2-sleep-guard.c      | 32 ++++++++++++++++++--------
+ drivers/misc/quest2-sleep-guard.h      | 20 +++++++++++++---
+ 3 files changed, 45 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/misc/quest2-sleep-guard-test.c b/drivers/misc/quest2-sleep-guard-test.c
+index 75742f483..c0d4cdd57 100644
+--- a/drivers/misc/quest2-sleep-guard-test.c
++++ b/drivers/misc/quest2-sleep-guard-test.c
+@@ -138,6 +138,11 @@ static void q2sg_test_wake(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, q2sg_wake(28001, 20), Q2SG_WAKE_LATE);
+ 	/* An alarm that never came, and the power key a day later */
+ 	KUNIT_EXPECT_EQ(test, q2sg_wake(86400000, 120), Q2SG_WAKE_LATE);
++	KUNIT_EXPECT_TRUE(test, q2sg_alarm_missed(86400000 - 120000));
++	KUNIT_EXPECT_TRUE(test, q2sg_alarm_missed(Q2SG_LATE_MS + 1));
++	/* Woken by the alarm, or before it, whatever the resume takes then */
++	KUNIT_EXPECT_FALSE(test, q2sg_alarm_missed(500));
++	KUNIT_EXPECT_FALSE(test, q2sg_alarm_missed(-15000));
+ 	/* A late one is seen before the watchdog's 30 s are over */
+ 	KUNIT_EXPECT_LT(test, Q2SG_MAX_S * 1000 + Q2SG_LATE_MS, 30000);
+ }
+diff --git a/drivers/misc/quest2-sleep-guard.c b/drivers/misc/quest2-sleep-guard.c
+index ff425851f..5f07f60e2 100644
+--- a/drivers/misc/quest2-sleep-guard.c
++++ b/drivers/misc/quest2-sleep-guard.c
+@@ -35,8 +35,12 @@
+  * With enable_long, and after 50 alarms in a row that came in time, a suspend
+  * may last up to 120 s. The watchdog is stopped for one it can't cover.
+  *
+- * An alarm that comes late, or not at all, refuses every further suspend
+- * until reboot. So does a suspend during which the monotonic clock went on.
++ * Nothing reads the battery or a temperature during a suspend, so its length is
++ * what the guard protects. An alarm that didn't wake the system (something else
++ * did, later) refuses every further suspend until reboot. So does a suspend
++ * during which the monotonic clock went on. If the alarm did wake it, but the
++ * way back took long, suspends go on, up to 20 s and with the watchdog running
++ * until 50 in a row were in time again.
+  *
+  * Suspend-to-idle stops the timekeeping only if every CPU has an idle state
+  * for it that isn't disabled. If one had none, the monotonic clock would go
+@@ -106,6 +110,7 @@ static struct q2sg {
+ 	unsigned int suspends;
+ 	unsigned int refusals;
+ 	unsigned int early;
++	unsigned int late;
+ 	s64 slept_ms;		/* in all */
+ 	s64 last_ms;
+ 	s64 last_mono_ms;	/* of it, what the monotonic clock counted */
+@@ -301,10 +306,13 @@ static void q2sg_post(void)
+ 	q2sg.slept_ms += slept;
+ 	switch (q2sg_wake(slept, q2sg.seconds)) {
+ 	case Q2SG_WAKE_LATE:
+-		q2sg.failed = true;
++		/* Whether the alarm woke it was seen on the first step back */
++		if (!q2sg.failed && (q2sg.in_time || !q2sg.late))
++			pr_warn("quest2-sleep-guard: back only after %lld ms with the alarm at %u s: at most %u s until %u in a row are in time\n",
++				slept, q2sg.seconds, Q2SG_MAX_S,
++				Q2SG_LONG_PROOF);
++		q2sg.late++;
+ 		q2sg.in_time = 0;
+-		pr_err("quest2-sleep-guard: back after %lld ms with the alarm at %u s: no more suspends until reboot\n",
+-		       slept, q2sg.seconds);
+ 		break;
+ 	case Q2SG_WAKE_ALARM:
+ 		q2sg.in_time++;
+@@ -392,11 +400,17 @@ static int q2sg_suspend_noirq(struct device *dev)
+ 
+ static int q2sg_resume_noirq(struct device *dev)
+ {
+-	s64 slept = q2sg_boot_ms() - q2sg.entry_ms;
++	s64 now = q2sg_boot_ms();
++	s64 slept = now - q2sg.entry_ms;
+ 
+ 	if (!q2sg.active || !q2sg.entered)
+ 		return 0;
+ 
++	if (q2sg_alarm_missed(now - q2sg.alarm_ms)) {
++		q2sg.failed = true;
++		dev_err(dev, "awake only %lld ms after the wake alarm: no more suspends until reboot\n",
++			now - q2sg.alarm_ms);
++	}
+ 	q2sg.last_mono_ms = ktime_to_ms(ktime_get()) - q2sg.entry_mono_ms;
+ 	if (q2sg_clock_ran(slept, q2sg.last_mono_ms)) {
+ 		q2sg.failed = true;
+@@ -520,12 +534,12 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr,
+ 	len = sysfs_emit(buf,
+ 			 "enabled %d\nenabled_long %d\nalarm_tested %d\nalarm_failed %d\n"
+ 			 "max_s %u\nsuspends %u\nin_time_in_a_row %u\nearly %u\n"
+-			 "refusals %u\nslept_ms %lld\nlast_ms %lld\n"
++			 "late %u\nrefusals %u\nslept_ms %lld\nlast_ms %lld\n"
+ 			 "last_monotonic_ms %lld\nlast_refusal %s\n",
+ 			 q2sg.enabled, q2sg.long_ok, q2sg.proven, q2sg.failed,
+ 			 q2sg_max_s(q2sg.long_ok, q2sg.in_time), q2sg.suspends,
+-			 q2sg.in_time, q2sg.early, q2sg.refusals, q2sg.slept_ms,
+-			 q2sg.last_ms, q2sg.last_mono_ms,
++			 q2sg.in_time, q2sg.early, q2sg.late, q2sg.refusals,
++			 q2sg.slept_ms, q2sg.last_ms, q2sg.last_mono_ms,
+ 			 q2sg.last_refusal ?: "none");
+ 	mutex_unlock(&q2sg.lock);
+ 	return len;
+diff --git a/drivers/misc/quest2-sleep-guard.h b/drivers/misc/quest2-sleep-guard.h
+index 958d2cb5e..4870677b0 100644
+--- a/drivers/misc/quest2-sleep-guard.h
++++ b/drivers/misc/quest2-sleep-guard.h
+@@ -42,7 +42,11 @@
+  */
+ #define Q2SG_AHEAD_MS		3000
+ 
+-/* Back this much after the alarm: something else woke us, the alarm didn't */
++/*
++ * The first step back this much after the alarm: something else woke us, the
++ * alarm didn't. The whole way back this much after it: the alarm did, but the
++ * resume was slow.
++ */
+ #define Q2SG_LATE_MS		8000
+ 
+ /* Alarms in a row that woke the headset in time before a long suspend */
+@@ -63,7 +67,7 @@ struct q2sg_input {
+ 	bool long_ok;		/* the second switch: past the watchdog */
+ 	bool ready;		/* the RTC is there and can wake the system */
+ 	bool alarm_proven;	/* an alarm has fired since boot, while awake */
+-	bool alarm_failed;	/* an alarm came late, or the clock went on */
++	bool alarm_failed;	/* an alarm didn't wake it, or the clock went on */
+ 	unsigned int in_time;	/* alarms in a row that have */
+ 	bool requested;
+ 	s64 request_age_ms;
+@@ -134,9 +138,19 @@ static inline const char *q2sg_alarm_refusal(bool s2idle, s64 ahead_ms,
+ 	return NULL;
+ }
+ 
++/*
++ * On the first step back, @past_ms after the time of the alarm. That late, the
++ * suspend ended only because something else happened to end it.
++ */
++static inline bool q2sg_alarm_missed(s64 past_ms)
++{
++	return past_ms > Q2SG_LATE_MS;
++}
++
+ /*
+  * After a suspend that reached the end: how long after the request's time it
+- * was over. Early (a key, a cable) says nothing about the alarm.
++ * was over. Early (a key, a cable) says nothing about the alarm. Late is no
++ * fault by itself: q2sg_alarm_missed() has told whether the alarm woke it.
+  */
+ enum q2sg_wake {
+ 	Q2SG_WAKE_EARLY,
+-- 
+2.53.0
+

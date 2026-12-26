@@ -1,0 +1,837 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 19 Dec 2026 16:42:53 +1100
+Subject: [PATCH 122/123] misc: quest2-syncboss: Pulse the time sync GPIO for
+ newer MCU firmware
+
+The record headers carry the offset from the MCU clock to
+CLOCK_MONOTONIC, worked out by pairing the host's timestamp of each
+panel TE edge with the MCU's display frame packet (type 0x55) for the
+same edge. Newer MCU firmware sends display frame packets only in answer
+to a pulse on a GPIO from the host, as the vendor's timesync client
+drives it: high for about 1 us every 33 ms, timestamped at the rising
+edge. Without the pulses the offset stays invalid there.
+
+Add the pulses as a second time source. The module parameter
+oqvr_beacon_form tells the driver which firmware the headset runs:
+"legacy" or "enable" (the newer firmware, named after its beacon
+form), set once on the command line or in sysfs. Only with "enable"
+and the DT's timesync-gpios does a stream use the pulses: the GPIO is
+requested output low at stream start, pulsed from a hard hrtimer, and
+left low, an input and released at stream stop, before the MCU is shut
+down. Unset or "legacy", the GPIO is never requested or driven, and the
+TE line stays the source as before. A stream never uses both.
+
+The pulses use the same pairing and acceptance as the TE edges, plus
+the vendor client's rule that a display frame only answers the last
+pulse not answered yet; the error limit stays 3 s. Each stream logs its
+source, and at stop the pulse, frame and refused-pair counts. A new
+read-only attribute time_offset gives the same for the running or last
+stream.
+
+KUnit tests cover the parameter's parsing and set-once rule, the gate,
+and the pulse pairing: answers, unanswered frames, missed pulses,
+refused pairs and the error status, and the TE limit kept as it was.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/Kconfig                 |   4 +
+ drivers/misc/quest2-syncboss-proto.h | 101 +++++++++++-
+ drivers/misc/quest2-syncboss-test.c  | 227 +++++++++++++++++++++++++++
+ drivers/misc/quest2-syncboss.c       | 212 ++++++++++++++++++++++++-
+ 4 files changed, 534 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 3503f6589..25d91159e 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -670,6 +670,10 @@ config QUEST2_SYNCBOSS
+ 
+ 	  With the panel TE line as the "nsync" interrupt (input only), the
+ 	  record headers carry the MCU clock's offset to CLOCK_MONOTONIC.
++	  Newer MCU firmware reports its time only in answer to pulses on the
++	  "timesync" GPIO. The driver pulses it only when userspace sets the
++	  module parameter oqvr_beacon_form to "enable"; unset or "legacy",
++	  the GPIO is never requested or driven.
+ 
+ config QUEST2_SYNCBOSS_KUNIT_TEST
+ 	bool "KUnit tests for the Quest 2 syncboss link checks" if !KUNIT_ALL_TESTS
+diff --git a/drivers/misc/quest2-syncboss-proto.h b/drivers/misc/quest2-syncboss-proto.h
+index 7a443dbb6..d03c97296 100644
+--- a/drivers/misc/quest2-syncboss-proto.h
++++ b/drivers/misc/quest2-syncboss-proto.h
+@@ -971,12 +971,74 @@ static inline int sb_next_packet(const u8 *frame, size_t off)
+  * in a row the status goes to SB_OFFSET_ERROR until a pair is accepted again.
+  * Offset and status go into every record header. IMU (0x50) and camera packet
+  * timestamps use the same MCU time base.
++ *
++ * Newer MCU firmware sends display frame packets only in answer to a pulse
++ * from the host, on a GPIO to the MCU, as with the vendor's timesync client:
++ * every SB_TS_PERIOD_MS the host drives the GPIO high for about
++ * SB_TS_PULSE_US and timestamps the rising edge (sb_nsync_pulse()). The
++ * pairing and its acceptance are the same as for TE edges, with the vendor's
++ * one extra rule: a display frame only counts as the answer to the last pulse,
++ * and one that answers no pulse is dropped (sb_nsync_pulse_answer()). The
++ * error limit is SB_TS_MAX_ERRORS, the same 3 s. The driver uses one source
++ * per stream, never both.
+  */
+ #define SB_PKT_DISPLAY_FRAME	0x55
+ #define SB_DISPLAY_FRAME_LEN	12
+ #define SB_NSYNC_MAX_ERR_US	30
+ #define SB_NSYNC_MAX_ERRORS	270	/* 3 s at the 90 Hz nominal rate */
+ #define SB_NSYNC_HIST		3
++#define SB_TS_PERIOD_MS		33	/* vendor timesync client default */
++#define SB_TS_PULSE_US		1	/* vendor: udelay(1) between high and low */
++#define SB_TS_MAX_ERRORS	90	/* 3 s at one pulse per 33 ms */
++
++/*
++ * Which MCU firmware the headset runs, as userspace knows it from the OS
++ * release: older firmware ("legacy", the one-byte beacon form, display frames
++ * from the TE edges) or newer firmware ("enable", the two-byte beacon form,
++ * display frames only in answer to pulses). Unset counts as older firmware.
++ * It can be set once; setting the same value again is allowed.
++ */
++enum {
++	SB_FORM_UNSET = 0,
++	SB_FORM_LEGACY,
++	SB_FORM_ENABLE,
++};
++
++/* "legacy" or "enable" (one trailing newline allowed) -> SB_FORM_*, else -EINVAL */
++static inline int sb_form_parse(const char *s)
++{
++	if (sysfs_streq(s, "legacy"))
++		return SB_FORM_LEGACY;
++	if (sysfs_streq(s, "enable"))
++		return SB_FORM_ENABLE;
++	return -EINVAL;
++}
++
++static inline const char *sb_form_name(int form)
++{
++	return form == SB_FORM_ENABLE ? "enable" :
++	       form == SB_FORM_LEGACY ? "legacy" : "unset";
++}
++
++/* Set *@form to @val (SB_FORM_LEGACY or _ENABLE) once: -EBUSY for a change */
++static inline int sb_form_set_once(int *form, int val)
++{
++	if (val != SB_FORM_LEGACY && val != SB_FORM_ENABLE)
++		return -EINVAL;
++	if (*form != SB_FORM_UNSET && *form != val)
++		return -EBUSY;
++	*form = val;
++	return 0;
++}
++
++/*
++ * Pulse the GPIO only for newer firmware, and only if the DT names the GPIO.
++ * Anything else, unset included, leaves the GPIO alone.
++ */
++static inline bool sb_ts_wanted(int form, bool has_gpio)
++{
++	return form == SB_FORM_ENABLE && has_gpio;
++}
+ 
+ enum {
+ 	SB_OFFSET_INVALID = 0,	/* no pair accepted since the stream started */
+@@ -989,6 +1051,10 @@ struct sb_nsync {
+ 	s64 mcu_us[SB_NSYNC_HIST];
+ 	unsigned int index;
+ 	unsigned int errors;		/* pairs not accepted in a row */
++	unsigned int max_errors;	/* 0 = SB_NSYNC_MAX_ERRORS */
++	bool pulsed;			/* pulse source: last pulse not answered yet */
++	u64 refused;			/* pairs with both intervals, not accepted */
++	s64 last_err_us;		/* interval error of the last refused pair */
+ 	s64 offset_us;
+ 	u8 status;
+ };
+@@ -1004,6 +1070,19 @@ static inline void sb_nsync_edge(struct sb_nsync *n, s64 host_us)
+ 	n->host_us[n->index] = host_us;
+ }
+ 
++/* Use the pulse source's error limit for this stream (after sb_nsync_reset()) */
++static inline void sb_nsync_use_pulses(struct sb_nsync *n)
++{
++	n->max_errors = SB_TS_MAX_ERRORS;
++}
++
++/* Host time of a pulse's rising edge. A later pulse before the answer replaces it. */
++static inline void sb_nsync_pulse(struct sb_nsync *n, s64 host_us)
++{
++	n->host_us[n->index] = host_us;
++	n->pulsed = true;
++}
++
+ /* If @pkt (@plen bytes) is a display frame packet, store its MCU time */
+ static inline bool sb_display_frame(const u8 *pkt, size_t plen, s64 *mcu_us)
+ {
+@@ -1025,6 +1104,7 @@ static inline u8 sb_nsync_mcu(struct sb_nsync *n, s64 mcu_us)
+ 	unsigned int pprev = (here + SB_NSYNC_HIST - 2) % SB_NSYNC_HIST;
+ 	s64 h0 = n->host_us[here], h1 = n->host_us[prev], h2 = n->host_us[pprev];
+ 	s64 m1 = n->mcu_us[prev], m2 = n->mcu_us[pprev];
++	unsigned int max = n->max_errors ? n->max_errors : SB_NSYNC_MAX_ERRORS;
+ 	bool ok = false;
+ 
+ 	n->mcu_us[here] = mcu_us;
+@@ -1040,14 +1120,17 @@ static inline u8 sb_nsync_mcu(struct sb_nsync *n, s64 mcu_us)
+ 			ok = perr > 0 &&
+ 			     abs(perr + err) <= 2 * SB_NSYNC_MAX_ERR_US;
+ 		}
++		if (!ok) {
++			n->refused++;
++			n->last_err_us = err;
++		}
+ 	}
+ 
+ 	if (ok) {
+ 		n->offset_us = h0 - mcu_us;
+ 		n->status = SB_OFFSET_VALID;
+ 		n->errors = 0;
+-	} else if (n->errors < SB_NSYNC_MAX_ERRORS &&
+-		   ++n->errors == SB_NSYNC_MAX_ERRORS) {
++	} else if (n->errors < max && ++n->errors == max) {
+ 		n->status = SB_OFFSET_ERROR;
+ 	}
+ 
+@@ -1055,6 +1138,20 @@ static inline u8 sb_nsync_mcu(struct sb_nsync *n, s64 mcu_us)
+ 	return n->status;
+ }
+ 
++/*
++ * Pulse source: pair the MCU time of a display frame with the last pulse if
++ * that one is not answered yet (sb_nsync_mcu()). A frame that answers no
++ * pulse changes nothing and returns false.
++ */
++static inline bool sb_nsync_pulse_answer(struct sb_nsync *n, s64 mcu_us)
++{
++	if (!n->pulsed)
++		return false;
++	n->pulsed = false;
++	sb_nsync_mcu(n, mcu_us);
++	return true;
++}
++
+ /*
+  * Build the userspace record for one packet: the 12-byte v2 header (version 2,
+  * length 12, from_driver 0, @status, @offset_us), then the packet. @rec must
+diff --git a/drivers/misc/quest2-syncboss-test.c b/drivers/misc/quest2-syncboss-test.c
+index 020bd3023..5456e2ba2 100644
+--- a/drivers/misc/quest2-syncboss-test.c
++++ b/drivers/misc/quest2-syncboss-test.c
+@@ -6,6 +6,8 @@
+ 
+ #include <kunit/test.h>
+ #include <linux/array_size.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
+ 
+ #include "quest2-syncboss-proto.h"
+ 
+@@ -118,6 +120,221 @@ static void sb_test_driver_only(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, check(stop, sizeof(stop)), SB_CMD_NONE);
+ }
+ 
++/* oqvr_beacon_form: "legacy" or "enable", one trailing newline */
++static void sb_test_form_parse(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, sb_form_parse("legacy"), SB_FORM_LEGACY);
++	KUNIT_EXPECT_EQ(test, sb_form_parse("enable"), SB_FORM_ENABLE);
++	KUNIT_EXPECT_EQ(test, sb_form_parse("enable\n"), SB_FORM_ENABLE);
++	KUNIT_EXPECT_EQ(test, sb_form_parse("legacy\n"), SB_FORM_LEGACY);
++
++	KUNIT_EXPECT_EQ(test, sb_form_parse("unset"), -EINVAL);
++	KUNIT_EXPECT_EQ(test, sb_form_parse(""), -EINVAL);
++	KUNIT_EXPECT_EQ(test, sb_form_parse("Enable"), -EINVAL);
++	KUNIT_EXPECT_EQ(test, sb_form_parse("enabled"), -EINVAL);
++	KUNIT_EXPECT_EQ(test, sb_form_parse("enable\n\n"), -EINVAL);
++	KUNIT_EXPECT_EQ(test, sb_form_parse("1"), -EINVAL);
++}
++
++/* Set once: the same value again is fine, a change is refused */
++static void sb_test_form_set_once(struct kunit *test)
++{
++	int form = SB_FORM_UNSET;
++
++	KUNIT_EXPECT_EQ(test, sb_form_set_once(&form, SB_FORM_UNSET), -EINVAL);
++	KUNIT_EXPECT_EQ(test, form, SB_FORM_UNSET);
++	KUNIT_EXPECT_EQ(test, sb_form_set_once(&form, SB_FORM_LEGACY), 0);
++	KUNIT_EXPECT_EQ(test, sb_form_set_once(&form, SB_FORM_LEGACY), 0);
++	KUNIT_EXPECT_EQ(test, sb_form_set_once(&form, SB_FORM_ENABLE), -EBUSY);
++	KUNIT_EXPECT_EQ(test, form, SB_FORM_LEGACY);
++
++	form = SB_FORM_UNSET;
++	KUNIT_EXPECT_EQ(test, sb_form_set_once(&form, SB_FORM_ENABLE), 0);
++	KUNIT_EXPECT_EQ(test, sb_form_set_once(&form, SB_FORM_LEGACY), -EBUSY);
++	KUNIT_EXPECT_EQ(test, form, SB_FORM_ENABLE);
++	KUNIT_EXPECT_EQ(test, sb_form_set_once(&form, 3), -EINVAL);
++	KUNIT_EXPECT_EQ(test, form, SB_FORM_ENABLE);
++}
++
++/* The gate fails closed: pulses only with "enable" and the GPIO in the DT */
++static void sb_test_pulse_gate(struct kunit *test)
++{
++	KUNIT_EXPECT_FALSE(test, sb_ts_wanted(SB_FORM_UNSET, true));
++	KUNIT_EXPECT_FALSE(test, sb_ts_wanted(SB_FORM_LEGACY, true));
++	KUNIT_EXPECT_FALSE(test, sb_ts_wanted(SB_FORM_ENABLE, false));
++	KUNIT_EXPECT_FALSE(test, sb_ts_wanted(SB_FORM_UNSET, false));
++	KUNIT_EXPECT_FALSE(test, sb_ts_wanted(-EINVAL, true));
++	KUNIT_EXPECT_FALSE(test, sb_ts_wanted(3, true));
++	KUNIT_EXPECT_TRUE(test, sb_ts_wanted(SB_FORM_ENABLE, true));
++	KUNIT_EXPECT_STREQ(test, sb_form_name(SB_FORM_UNSET), "unset");
++	KUNIT_EXPECT_STREQ(test, sb_form_name(SB_FORM_LEGACY), "legacy");
++	KUNIT_EXPECT_STREQ(test, sb_form_name(SB_FORM_ENABLE), "enable");
++}
++
++/* Host and MCU clocks: the MCU's runs 2 s behind, so the offset is 2 s */
++#define T0_US		5000000LL
++#define MCU_BEHIND_US	2000000LL
++#define PERIOD_US	(SB_TS_PERIOD_MS * 1000LL)
++
++static void pulse_and_answer(struct sb_nsync *n, s64 host_us, s64 err_us)
++{
++	sb_nsync_pulse(n, host_us);
++	sb_nsync_pulse_answer(n, host_us - MCU_BEHIND_US + err_us);
++}
++
++/* The first answer has no interval to check, the second one gives the offset */
++static void sb_test_pulse_pairing(struct kunit *test)
++{
++	struct sb_nsync n;
++
++	sb_nsync_reset(&n);
++	sb_nsync_use_pulses(&n);
++	KUNIT_EXPECT_EQ(test, n.status, SB_OFFSET_INVALID);
++	pulse_and_answer(&n, T0_US, 0);
++	KUNIT_EXPECT_EQ(test, n.status, SB_OFFSET_INVALID);
++	pulse_and_answer(&n, T0_US + PERIOD_US, 5);
++	KUNIT_EXPECT_EQ(test, n.status, SB_OFFSET_VALID);
++	KUNIT_EXPECT_EQ(test, n.offset_us, MCU_BEHIND_US - 5);
++	pulse_and_answer(&n, T0_US + 2 * PERIOD_US, 5 - SB_NSYNC_MAX_ERR_US);
++	KUNIT_EXPECT_EQ(test, n.status, SB_OFFSET_VALID);
++	KUNIT_EXPECT_EQ(test, n.offset_us, MCU_BEHIND_US + SB_NSYNC_MAX_ERR_US - 5);
++	KUNIT_EXPECT_EQ(test, n.refused, 0);
++	KUNIT_EXPECT_EQ(test, n.errors, 0);
++}
++
++/* A frame that answers no pulse changes nothing */
++static void sb_test_pulse_unanswered(struct kunit *test)
++{
++	struct sb_nsync n, before;
++
++	sb_nsync_reset(&n);
++	sb_nsync_use_pulses(&n);
++	KUNIT_EXPECT_FALSE(test, sb_nsync_pulse_answer(&n, T0_US));
++	KUNIT_EXPECT_EQ(test, n.index, 0);
++
++	pulse_and_answer(&n, T0_US, 0);
++	pulse_and_answer(&n, T0_US + PERIOD_US, 0);
++	before = n;
++	KUNIT_EXPECT_FALSE(test, sb_nsync_pulse_answer(&n, T0_US + PERIOD_US));
++	KUNIT_EXPECT_EQ(test, memcmp(&n, &before, sizeof(n)), 0);
++
++	sb_nsync_pulse(&n, T0_US + 2 * PERIOD_US);
++	KUNIT_EXPECT_TRUE(test, sb_nsync_pulse_answer(&n, T0_US + 2 * PERIOD_US - MCU_BEHIND_US));
++	KUNIT_EXPECT_FALSE(test, sb_nsync_pulse_answer(&n, T0_US + 2 * PERIOD_US - MCU_BEHIND_US));
++	KUNIT_EXPECT_EQ(test, n.status, SB_OFFSET_VALID);
++}
++
++/* A pulse the MCU missed: the next pulse replaces it and pairs as usual */
++static void sb_test_pulse_missed(struct kunit *test)
++{
++	struct sb_nsync n;
++
++	sb_nsync_reset(&n);
++	sb_nsync_use_pulses(&n);
++	pulse_and_answer(&n, T0_US, 0);
++	pulse_and_answer(&n, T0_US + PERIOD_US, 0);
++	sb_nsync_pulse(&n, T0_US + 2 * PERIOD_US);		/* no answer */
++	pulse_and_answer(&n, T0_US + 3 * PERIOD_US, 10);
++	KUNIT_EXPECT_EQ(test, n.status, SB_OFFSET_VALID);
++	KUNIT_EXPECT_EQ(test, n.offset_us, MCU_BEHIND_US - 10);
++	KUNIT_EXPECT_EQ(test, n.refused, 0);
++}
++
++/*
++ * Pairs off by more than SB_NSYNC_MAX_ERR_US are refused and counted; after
++ * SB_TS_MAX_ERRORS in a row the status is SB_OFFSET_ERROR, and the next
++ * accepted pair makes it valid again.
++ */
++static void sb_test_pulse_errors(struct kunit *test)
++{
++	struct sb_nsync n;
++	s64 t = T0_US;
++	int i;
++
++	sb_nsync_reset(&n);
++	sb_nsync_use_pulses(&n);
++	pulse_and_answer(&n, t, 0);
++	t += PERIOD_US;
++	pulse_and_answer(&n, t, 0);
++	KUNIT_EXPECT_EQ(test, n.status, SB_OFFSET_VALID);
++
++	/* every MCU time 100 us later than the last: refused, offset kept */
++	for (i = 1; i < SB_TS_MAX_ERRORS; i++) {
++		t += PERIOD_US;
++		pulse_and_answer(&n, t, 100 * i);
++	}
++	KUNIT_EXPECT_EQ(test, n.status, SB_OFFSET_VALID);
++	KUNIT_EXPECT_EQ(test, n.offset_us, MCU_BEHIND_US);
++	KUNIT_EXPECT_EQ(test, n.refused, SB_TS_MAX_ERRORS - 1);
++	KUNIT_EXPECT_EQ(test, n.last_err_us, -100);
++	t += PERIOD_US;
++	pulse_and_answer(&n, t, 100 * i);
++	KUNIT_EXPECT_EQ(test, n.status, SB_OFFSET_ERROR);
++	KUNIT_EXPECT_EQ(test, n.refused, SB_TS_MAX_ERRORS);
++
++	/* back in step: valid again with the new offset */
++	t += PERIOD_US;
++	pulse_and_answer(&n, t, 100 * i);
++	KUNIT_EXPECT_EQ(test, n.status, SB_OFFSET_VALID);
++	KUNIT_EXPECT_EQ(test, n.offset_us, MCU_BEHIND_US - 100 * i);
++	KUNIT_EXPECT_EQ(test, n.errors, 0);
++}
++
++/* Off by SB_NSYNC_MAX_ERR_US is accepted, one more is refused */
++static void sb_test_pulse_limit(struct kunit *test)
++{
++	struct sb_nsync n;
++
++	sb_nsync_reset(&n);
++	sb_nsync_use_pulses(&n);
++	pulse_and_answer(&n, T0_US, 0);
++	pulse_and_answer(&n, T0_US + PERIOD_US, SB_NSYNC_MAX_ERR_US);
++	KUNIT_EXPECT_EQ(test, n.status, SB_OFFSET_VALID);
++	KUNIT_EXPECT_EQ(test, n.refused, 0);
++	pulse_and_answer(&n, T0_US + 2 * PERIOD_US, 2 * SB_NSYNC_MAX_ERR_US + 1);
++	KUNIT_EXPECT_EQ(test, n.refused, 1);
++	KUNIT_EXPECT_EQ(test, n.last_err_us, -(SB_NSYNC_MAX_ERR_US + 1));
++	KUNIT_EXPECT_EQ(test, n.offset_us, MCU_BEHIND_US - SB_NSYNC_MAX_ERR_US);
++}
++
++/* The TE source keeps its own limit, SB_NSYNC_MAX_ERRORS */
++static void sb_test_te_limit(struct kunit *test)
++{
++	struct sb_nsync n;
++	s64 t = T0_US;
++	int i;
++
++	sb_nsync_reset(&n);
++	for (i = 0; i < SB_NSYNC_MAX_ERRORS - 1; i++) {
++		sb_nsync_edge(&n, t);
++		sb_nsync_mcu(&n, t - MCU_BEHIND_US + 100 * i);
++		t += 11111;
++	}
++	KUNIT_EXPECT_EQ(test, n.status, SB_OFFSET_INVALID);
++	KUNIT_EXPECT_EQ(test, n.errors, SB_NSYNC_MAX_ERRORS - 1);
++	sb_nsync_edge(&n, t);
++	sb_nsync_mcu(&n, t - MCU_BEHIND_US + 100 * i);
++	KUNIT_EXPECT_EQ(test, n.status, SB_OFFSET_ERROR);
++	/* without the pulse source a frame needs no pulse */
++	KUNIT_EXPECT_FALSE(test, n.pulsed);
++}
++
++/* The 0x55 packet: le64 MCU time, le32 count */
++static void sb_test_display_frame(struct kunit *test)
++{
++	u8 pkt[SB_PKT_HDR_LEN + SB_DISPLAY_FRAME_LEN] = {
++		SB_PKT_DISPLAY_FRAME, 0x00, SB_DISPLAY_FRAME_LEN,
++	};
++	s64 t = 0;
++
++	put_unaligned_le64(0x0000001234567890ULL, pkt + SB_PKT_HDR_LEN);
++	KUNIT_EXPECT_TRUE(test, sb_display_frame(pkt, sizeof(pkt), &t));
++	KUNIT_EXPECT_EQ(test, t, 0x0000001234567890LL);
++	KUNIT_EXPECT_FALSE(test, sb_display_frame(pkt, sizeof(pkt) - 1, &t));
++	pkt[0] = 0x56;
++	KUNIT_EXPECT_FALSE(test, sb_display_frame(pkt, sizeof(pkt), &t));
++}
++
+ static struct kunit_case sb_test_cases[] = {
+ 	KUNIT_CASE(sb_test_beacon_one_byte),
+ 	KUNIT_CASE(sb_test_beacon_two_bytes),
+@@ -126,6 +343,16 @@ static struct kunit_case sb_test_cases[] = {
+ 	KUNIT_CASE(sb_test_wl_reads),
+ 	KUNIT_CASE(sb_test_user_kinds),
+ 	KUNIT_CASE(sb_test_driver_only),
++	KUNIT_CASE(sb_test_form_parse),
++	KUNIT_CASE(sb_test_form_set_once),
++	KUNIT_CASE(sb_test_pulse_gate),
++	KUNIT_CASE(sb_test_pulse_pairing),
++	KUNIT_CASE(sb_test_pulse_unanswered),
++	KUNIT_CASE(sb_test_pulse_missed),
++	KUNIT_CASE(sb_test_pulse_errors),
++	KUNIT_CASE(sb_test_pulse_limit),
++	KUNIT_CASE(sb_test_te_limit),
++	KUNIT_CASE(sb_test_display_frame),
+ 	{}
+ };
+ 
+diff --git a/drivers/misc/quest2-syncboss.c b/drivers/misc/quest2-syncboss.c
+index 369d30ca0..aa8492b8d 100644
+--- a/drivers/misc/quest2-syncboss.c
++++ b/drivers/misc/quest2-syncboss.c
+@@ -34,24 +34,32 @@
+  *
+  * If the DT has an "nsync" interrupt (the panel TE line, input only), every
+  * record header carries the offset from the MCU clock to CLOCK_MONOTONIC, as in
+- * the vendor driver (struct sb_nsync).
++ * the vendor driver (struct sb_nsync). Newer MCU firmware only reports its
++ * time in answer to pulses on the DT's "timesync" GPIO, as with the vendor's
++ * timesync client. The driver pulses that GPIO only when userspace has set
++ * oqvr_beacon_form=enable (newer firmware); otherwise it never requests or
++ * drives the GPIO. Each stream uses one source: the pulses, or the TE line.
++ * The time offset state is in the device's time_offset attribute.
+  */
+ 
+ #include <linux/atomic.h>
+ #include <linux/delay.h>
+ #include <linux/fs.h>
+ #include <linux/gpio/consumer.h>
++#include <linux/hrtimer.h>
+ #include <linux/interrupt.h>
+ #include <linux/kfifo.h>
+ #include <linux/kthread.h>
+ #include <linux/ktime.h>
+ #include <linux/miscdevice.h>
+ #include <linux/module.h>
++#include <linux/moduleparam.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/mutex.h>
+ #include <linux/of_irq.h>
+ #include <linux/poll.h>
+ #include <linux/pm_runtime.h>
++#include <linux/property.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/sched.h>
+ #include <linux/slab.h>
+@@ -98,6 +106,36 @@ module_param_named(oqvr_ctrl_haptics, controller_haptics, bool, 0444);
+ MODULE_PARM_DESC(oqvr_ctrl_haptics,
+ 		 "Allow the controller haptic amplitude write, with the drive cap (default 0)");
+ 
++/*
++ * The MCU firmware generation, from the OS release (SB_FORM_*): "legacy" or
++ * "enable", set once on the command line or in sysfs, read at each stream
++ * start. Only "enable" lets the driver pulse the timesync GPIO.
++ */
++static int beacon_form = SB_FORM_UNSET;
++
++static int sb_form_param_set(const char *val, const struct kernel_param *kp)
++{
++	int form = sb_form_parse(val);
++
++	if (form < 0)
++		return form;
++	return sb_form_set_once(kp->arg, form);
++}
++
++static int sb_form_param_get(char *buf, const struct kernel_param *kp)
++{
++	return scnprintf(buf, PAGE_SIZE, "%s\n",
++			 sb_form_name(READ_ONCE(*(int *)kp->arg)));
++}
++
++static const struct kernel_param_ops sb_form_param_ops = {
++	.set = sb_form_param_set,
++	.get = sb_form_param_get,
++};
++module_param_cb(oqvr_beacon_form, &sb_form_param_ops, &beacon_form, 0644);
++MODULE_PARM_DESC(oqvr_beacon_form,
++		 "MCU firmware: legacy or enable (newer, needs time sync pulses); set once, default unset = legacy");
++
+ static const char * const sb_supply_names[] = {
+ 	"vdd",	/* pm8150 S4 1.8 V */
+ 	"imu",	/* pm8150l L7 3.0 V */
+@@ -167,13 +205,21 @@ struct sb_dev {
+ 
+ 	/* panel TE edges (nsync), optional; 0 = no interrupt */
+ 	int nsync_irq;
+-	spinlock_t nsync_lock;		/* host edge times and index of nsync */
++	bool nsync_on;			/* TE is this stream's source */
++	spinlock_t nsync_lock;		/* nsync, the st.ts_* and st.nsync_* counts */
+ 	struct sb_nsync nsync;		/* offset and status: thread only */
+ 	unsigned long nsync_window_end;	/* storm guard, ISR only */
+ 	unsigned int nsync_window_count;
+ 	atomic_t nsync_storm;
+ 	bool nsync_storm_seen;		/* thread only */
+ 
++	/* timesync pulses to the MCU, optional (newer firmware only) */
++	bool ts_avail;			/* the DT names the GPIO */
++	bool ts_on;			/* pulses are this stream's source */
++	const char *time_src;		/* this or the last stream's source */
++	struct gpio_desc *ts_gpio;	/* requested only while ts_on */
++	struct hrtimer ts_timer;
++
+ 	spinlock_t readers_lock;	/* protects readers */
+ 	struct list_head readers;
+ 	wait_queue_head_t read_wq;
+@@ -186,6 +232,7 @@ struct sb_dev {
+ 		u64 cmds_sent;
+ 		u64 haptic_sent, haptic_capped, haptic_stops;
+ 		u64 nsync_edges, nsync_frames;
++		u64 ts_pulses, ts_unanswered;	/* frames that answer no pulse */
+ 	} st;
+ 
+ 	struct sb_misc m_main, m_stream, m_control;
+@@ -286,13 +333,91 @@ static irqreturn_t sb_nsync_isr(int irq, void *data)
+ 	return IRQ_HANDLED;
+ }
+ 
++/*
++ * A timesync pulse: drive the GPIO high for SB_TS_PULSE_US, timestamping the
++ * rising edge as close to the write as the vendor client does.
++ */
++static enum hrtimer_restart sb_ts_timer_fn(struct hrtimer *t)
++{
++	struct sb_dev *sb = container_of(t, struct sb_dev, ts_timer);
++	unsigned long flags;
++
++	spin_lock_irqsave(&sb->nsync_lock, flags);
++	gpiod_set_value(sb->ts_gpio, 1);
++	sb_nsync_pulse(&sb->nsync, ktime_to_us(ktime_get()));
++	sb->st.ts_pulses++;
++	spin_unlock_irqrestore(&sb->nsync_lock, flags);
++	udelay(SB_TS_PULSE_US);
++	gpiod_set_value(sb->ts_gpio, 0);
++
++	hrtimer_forward_now(t, ms_to_ktime(SB_TS_PERIOD_MS));
++	return HRTIMER_RESTART;
++}
++
++/*
++ * At stream start, with the MCU up: start the pulses if the firmware takes
++ * them. The GPIO is requested here, output low, and released at stream stop.
++ * Returns true if the pulses are this stream's source.
++ */
++static bool sb_ts_start(struct sb_dev *sb)
++{
++	int form = READ_ONCE(beacon_form);
++	struct gpio_desc *g;
++
++	if (!sb_ts_wanted(form, sb->ts_avail))
++		return false;
++
++	g = gpiod_get(sb->dev, "timesync", GPIOD_OUT_LOW);
++	if (IS_ERR(g)) {
++		dev_err(sb->dev, "timesync gpio: %ld, no time sync pulses\n",
++			PTR_ERR(g));
++		return false;
++	}
++	if (gpiod_cansleep(g)) {
++		dev_err(sb->dev, "timesync gpio can sleep, no time sync pulses\n");
++		gpiod_direction_input(g);
++		gpiod_put(g);
++		return false;
++	}
++	sb->ts_gpio = g;
++	sb_nsync_use_pulses(&sb->nsync);
++	WRITE_ONCE(sb->ts_on, true);
++	hrtimer_start(&sb->ts_timer, ms_to_ktime(SB_TS_PERIOD_MS),
++		      HRTIMER_MODE_REL_HARD);
++	return true;
++}
++
++/* Stop the pulses and leave the GPIO low, as an input, released */
++static void sb_ts_stop(struct sb_dev *sb)
++{
++	if (!sb->ts_on)
++		return;
++	hrtimer_cancel(&sb->ts_timer);
++	gpiod_set_value(sb->ts_gpio, 0);
++	gpiod_direction_input(sb->ts_gpio);
++	gpiod_put(sb->ts_gpio);
++	sb->ts_gpio = NULL;
++	WRITE_ONCE(sb->ts_on, false);
++}
++
+ /* Update the time offset from a display frame packet (thread) */
+ static void sb_nsync_update(struct sb_dev *sb, const u8 *pkt, size_t plen)
+ {
+ 	unsigned long flags;
+ 	s64 mcu_us;
+ 
+-	if (!sb->nsync_irq || !sb_display_frame(pkt, plen, &mcu_us))
++	if (!sb_display_frame(pkt, plen, &mcu_us))
++		return;
++
++	if (READ_ONCE(sb->ts_on)) {
++		spin_lock_irqsave(&sb->nsync_lock, flags);
++		sb->st.nsync_frames++;
++		if (!sb_nsync_pulse_answer(&sb->nsync, mcu_us))
++			sb->st.ts_unanswered++;
++		spin_unlock_irqrestore(&sb->nsync_lock, flags);
++		return;
++	}
++	if (!sb->nsync_on)
+ 		return;
+ 
+ 	if (atomic_read(&sb->nsync_storm)) {
+@@ -644,12 +769,19 @@ static int sb_stream_start(struct sb_dev *sb)
+ 	sb->irq_window_count = 0;
+ 	sb->stream_failed = false;
+ 	memset(&sb->st, 0, sizeof(sb->st));
++	spin_lock_irq(&sb->nsync_lock);
+ 	sb_nsync_reset(&sb->nsync);
++	spin_unlock_irq(&sb->nsync_lock);
+ 	atomic_set(&sb->nsync_storm, 0);
+ 	sb->nsync_storm_seen = false;
+ 	sb->nsync_window_end = jiffies;
+ 	sb->nsync_window_count = 0;
+ 
++	/* One time source: the pulses if the firmware takes them, else TE */
++	sb->nsync_on = !sb_ts_start(sb) && sb->nsync_irq;
++	WRITE_ONCE(sb->time_src, sb->ts_on ? "pulses" :
++				 sb->nsync_on ? "te" : "none");
++
+ 	t = kthread_create(sb_thread, sb, "syncboss:spi_thread");
+ 	if (IS_ERR(t)) {
+ 		ret = PTR_ERR(t);
+@@ -660,13 +792,16 @@ static int sb_stream_start(struct sb_dev *sb)
+ 	wake_up_process(t);
+ 
+ 	enable_irq(sb->irq);
+-	if (sb->nsync_irq)
++	if (sb->nsync_on)
+ 		enable_irq(sb->nsync_irq);
+ 	sb->streaming = true;
+-	dev_info(sb->dev, "streaming started\n");
++	dev_info(sb->dev, "streaming started, time offset source %s (oqvr_beacon_form=%s)\n",
++		 sb->time_src, sb_form_name(READ_ONCE(beacon_form)));
+ 	return 0;
+ 
+ err_unlock:
++	sb_ts_stop(sb);
++	sb->nsync_on = false;
+ 	spi_bus_unlock(ctlr);
+ 	pm_runtime_put_autosuspend(ctlr->dev.parent);
+ err_off:
+@@ -756,19 +891,23 @@ static void sb_cameras_stop(struct sb_dev *sb)
+ static void sb_stream_stop(struct sb_dev *sb)
+ {
+ 	struct spi_controller *ctlr = sb->spi->controller;
++	bool ts_was_on;
+ 
+ 	/* No new userspace commands from here on */
+ 	spin_lock(&sb->cmd_lock);
+ 	sb->stopping = true;
+ 	spin_unlock(&sb->cmd_lock);
+ 
++	/* Pulses end while the MCU still runs, as the vendor client's do */
++	ts_was_on = sb->ts_on;
++	sb_ts_stop(sb);
+ 	sb_cameras_stop(sb);
+ 	sb_mcu_shutdown(sb);
+ 
+ 	disable_irq(sb->irq);
+ 	if (atomic_read(&sb->irq_storm))
+ 		enable_irq(sb->irq);	/* undo only the ISR's own disable */
+-	if (sb->nsync_irq) {
++	if (sb->nsync_on) {
+ 		disable_irq(sb->nsync_irq);
+ 		if (atomic_read(&sb->nsync_storm))
+ 			enable_irq(sb->nsync_irq);
+@@ -795,11 +934,18 @@ static void sb_stream_stop(struct sb_dev *sb)
+ 		dev_info(sb->dev, "haptics: %llu writes sent, %llu refused by the drive cap, %llu stops queued by the driver\n",
+ 			 sb->st.haptic_sent, sb->st.haptic_capped,
+ 			 sb->st.haptic_stops);
+-	if (sb->nsync_irq)
++	if (sb->nsync_on)
+ 		dev_info(sb->dev, "nsync: %llu TE edges, %llu display frames, time offset status %u (%lld us)%s\n",
+ 			 sb->st.nsync_edges, sb->st.nsync_frames,
+ 			 sb->nsync.status, sb->nsync.offset_us,
+ 			 atomic_read(&sb->nsync_storm) ? " (IRQ storm)" : "");
++	if (ts_was_on)
++		dev_info(sb->dev, "timesync: %llu pulses, %llu display frames (%llu answering no pulse), %llu pairs refused (last error %lld us), time offset status %u (%lld us)\n",
++			 sb->st.ts_pulses, sb->st.nsync_frames,
++			 sb->st.ts_unanswered, sb->nsync.refused,
++			 sb->nsync.last_err_us, sb->nsync.status,
++			 sb->nsync.offset_us);
++	sb->nsync_on = false;
+ }
+ 
+ static struct sb_dev *sb_from_file(struct file *f)
+@@ -1101,6 +1247,44 @@ static const struct file_operations sb_reader_fops = {
+ 	.poll		= sb_reader_poll,
+ };
+ 
++/*
++ * Time offset state of the running or the last stream, one line: the source
++ * (pulses, te or none), oqvr_beacon_form, the record header's status and
++ * offset, and the counts behind them.
++ */
++static ssize_t time_offset_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct sb_dev *sb = dev_get_drvdata(dev);
++	u64 edges, pulses, frames, unanswered, refused;
++	s64 offset, last_err;
++	unsigned long flags;
++	u8 status;
++
++	spin_lock_irqsave(&sb->nsync_lock, flags);
++	status = sb->nsync.status;
++	offset = sb->nsync.offset_us;
++	refused = sb->nsync.refused;
++	last_err = sb->nsync.last_err_us;
++	edges = sb->st.nsync_edges;
++	pulses = sb->st.ts_pulses;
++	frames = sb->st.nsync_frames;
++	unanswered = sb->st.ts_unanswered;
++	spin_unlock_irqrestore(&sb->nsync_lock, flags);
++
++	return sysfs_emit(buf, "source %s form %s status %u offset_us %lld te_edges %llu pulses %llu frames %llu unanswered %llu refused %llu last_err_us %lld\n",
++			  READ_ONCE(sb->time_src) ?: "none",
++			  sb_form_name(READ_ONCE(beacon_form)), status, offset,
++			  edges, pulses, frames, unanswered, refused, last_err);
++}
++static DEVICE_ATTR_RO(time_offset);
++
++static struct attribute *sb_attrs[] = {
++	&dev_attr_time_offset.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(sb);
++
+ static void sb_free_bufs(void *data)
+ {
+ 	struct sb_dev *sb = data;
+@@ -1141,6 +1325,8 @@ static int sb_probe(struct spi_device *spi)
+ 	spin_lock_init(&sb->readers_lock);
+ 	INIT_LIST_HEAD(&sb->readers);
+ 	spin_lock_init(&sb->nsync_lock);
++	hrtimer_setup(&sb->ts_timer, sb_ts_timer_fn, CLOCK_MONOTONIC,
++		      HRTIMER_MODE_REL_HARD);
+ 
+ 	/* Hold the MCU in reset from the start */
+ 	sb->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+@@ -1207,9 +1393,18 @@ static int sb_probe(struct spi_device *spi)
+ 		if (ret)
+ 			return dev_err_probe(dev, ret, "request nsync irq\n");
+ 	} else {
+-		dev_info(dev, "no nsync interrupt: records carry no time offset\n");
++		dev_info(dev, "no nsync interrupt\n");
+ 	}
+ 
++	/*
++	 * Optional: the timesync GPIO to the MCU, for newer firmware. Only its
++	 * presence is checked here; it is requested and driven only while
++	 * streaming with oqvr_beacon_form=enable.
++	 */
++	sb->ts_avail = device_property_present(dev, "timesync-gpios");
++	if (!sb->nsync_irq && !sb->ts_avail)
++		dev_info(dev, "no nsync interrupt or timesync gpio: records carry no time offset\n");
++
+ 	/* Report which path the controller will take for one frame */
+ 	dma = spi->controller->can_dma &&
+ 	      spi->controller->can_dma(spi->controller, spi, &sb->xfer);
+@@ -1284,6 +1479,7 @@ static struct spi_driver sb_driver = {
+ 		.name = "quest2-syncboss",
+ 		.of_match_table = sb_of_match,
+ 		.suppress_bind_attrs = true,
++		.dev_groups = sb_groups,
+ 	},
+ 	.id_table = sb_spi_ids,
+ 	.probe = sb_probe,
+-- 
+2.53.0
+

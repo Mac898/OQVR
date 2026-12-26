@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 19:18:17 +1100
+Subject: [PATCH 155/188] Bluetooth: hci_qca: Make the controller's memory dump
+ optional
+
+On a command timeout or a hardware error the driver sends the controller
+1096 bytes that crash it, waits up to 8 seconds for a dump of its memory
+and gives that to user space as a device core dump, link keys included.
+Only then is the controller restarted.
+
+Add BT_HCIUART_QCA_DUMP, on by default. Without it a controller that the
+driver can power off is restarted at once: the crash bytes are never sent,
+no dump is made, and one that the controller sends by itself is dropped.
+
+A crash in the setup is left to the setup's own retry. When that gives up,
+clear the restart's flag: no restart follows, and a system suspend would
+wait 11 seconds for one and then fail.
+
+Also check an event's length before looking for the dump's mark in it.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/bluetooth/Kconfig   | 16 ++++++++
+ drivers/bluetooth/hci_qca.c | 75 +++++++++++++++++++++++++++++++++++--
+ 2 files changed, 88 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/bluetooth/Kconfig b/drivers/bluetooth/Kconfig
+index 334ee3c6a..0ed0d91de 100644
+--- a/drivers/bluetooth/Kconfig
++++ b/drivers/bluetooth/Kconfig
+@@ -266,6 +266,22 @@ config BT_HCIUART_QCA
+ 
+ 	  Say Y here to compile support for QCA protocol.
+ 
++config BT_HCIUART_QCA_DUMP
++	bool "Collect a memory dump from a failed Qualcomm controller"
++	depends on BT_HCIUART_QCA
++	default y
++	help
++	  When the controller reports an error or stops answering, the driver
++	  makes it dump its memory (a run of bytes that crashes it), waits up
++	  to 8 seconds for the dump, passes it to user space as a device core
++	  dump and then restarts the controller.
++
++	  Say N to only restart a controller that the driver can power off.
++	  It is back sooner, and no copy of its memory, which holds the keys
++	  of the current connections, is made.
++
++	  If unsure, say Y.
++
+ config BT_HCIUART_AG6XX
+ 	bool "Intel AG6XX protocol support"
+ 	depends on BT_HCIUART
+diff --git a/drivers/bluetooth/hci_qca.c b/drivers/bluetooth/hci_qca.c
+index d7e957ad8..4ca826c7b 100644
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -257,6 +257,8 @@ static void qca_power_shutdown(struct hci_uart *hu);
+ static int qca_power_off(struct hci_dev *hdev);
+ static void qca_controller_memdump(struct work_struct *work);
+ static void qca_dmp_hdr(struct hci_dev *hdev, struct sk_buff *skb);
++static bool qca_dump_wanted(struct hci_dev *hdev);
++static void qca_restart(struct hci_dev *hdev);
+ 
+ static enum qca_btsoc_type qca_soc_type(struct hci_uart *hu)
+ {
+@@ -1434,14 +1436,37 @@ static int qca_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
+ 
+ 		return 0;
+ 	}
++
++	/* A restart is on its way: what the controller still sends would only
++	 * ask for another one.
++	 */
++	if (!qca_dump_wanted(hdev) &&
++	    test_bit(QCA_SSR_TRIGGERED, &qca->flags)) {
++		kfree_skb(skb);
++		return 0;
++	}
++
+ 	/* We receive chip memory dump as an event packet, With a dedicated
+ 	 * handler followed by a hardware error event. When this event is
+ 	 * received we store dump into a file before closing hci. This
+ 	 * dump will help in triaging the issues.
+ 	 */
+-	if ((skb->data[0] == HCI_VENDOR_PKT) &&
+-	    (get_unaligned_be16(skb->data + 2) == QCA_SSR_DUMP_HANDLE))
+-		return qca_controller_memdump_event(hdev, skb);
++	if (skb->len >= 4 && skb->data[0] == HCI_VENDOR_PKT &&
++	    get_unaligned_be16(skb->data + 2) == QCA_SSR_DUMP_HANDLE) {
++		if (qca_dump_wanted(hdev))
++			return qca_controller_memdump_event(hdev, skb);
++
++		kfree_skb(skb);
++		bt_dev_err(hdev, "controller crashed");
++		/* The setup restarts the controller itself: it stops sending
++		 * here, times out and retries.
++		 */
++		if (test_bit(QCA_SETUP_ACTIVE, &qca->flags))
++			set_bit(QCA_SSR_TRIGGERED, &qca->flags);
++		else
++			qca_restart(hdev);
++		return 0;
++	}
+ 
+ 	return hci_recv_frame(hdev, skb);
+ }
+@@ -1803,6 +1828,32 @@ static int qca_send_crashbuffer(struct hci_uart *hu)
+ 	return 0;
+ }
+ 
++/* Whether a failed controller has to crash and dump its memory before it is
++ * restarted. One that cannot be powered off always has to: the crash is what
++ * restarts it.
++ */
++static bool qca_dump_wanted(struct hci_dev *hdev)
++{
++	return IS_ENABLED(CONFIG_BT_HCIUART_QCA_DUMP) ||
++	       !hci_test_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
++}
++
++/* Restart a failed controller without a dump: the core closes and opens the
++ * device, which is a power cycle. The state set here makes the power-off send
++ * no command first.
++ */
++static void qca_restart(struct hci_dev *hdev)
++{
++	struct hci_uart *hu = hci_get_drvdata(hdev);
++	struct qca_data *qca = hu->priv;
++
++	if (test_and_set_bit(QCA_SSR_TRIGGERED, &qca->flags))
++		return;
++
++	qca->memdump_state = QCA_MEMDUMP_TIMEOUT;
++	hci_reset_dev(hdev);
++}
++
+ static void qca_wait_for_dump_collection(struct hci_dev *hdev)
+ {
+ 	struct hci_uart *hu = hci_get_drvdata(hdev);
+@@ -1819,6 +1870,15 @@ static void qca_hw_error(struct hci_dev *hdev, u8 code)
+ 	struct hci_uart *hu = hci_get_drvdata(hdev);
+ 	struct qca_data *qca = hu->priv;
+ 
++	if (!qca_dump_wanted(hdev)) {
++		/* The core restarts the device next, see qca_restart() */
++		set_bit(QCA_SSR_TRIGGERED, &qca->flags);
++		qca->memdump_state = QCA_MEMDUMP_TIMEOUT;
++		bt_dev_err(hdev, "controller failed (0x%2.2x), restarting it",
++			   code);
++		return;
++	}
++
+ 	set_bit(QCA_SSR_TRIGGERED, &qca->flags);
+ 	set_bit(QCA_HW_ERROR_EVENT, &qca->flags);
+ 	bt_dev_info(hdev, "mem_dump_status: %d", qca->memdump_state);
+@@ -1901,6 +1961,11 @@ static void qca_reset(struct hci_dev *hdev)
+ 	struct hci_uart *hu = hci_get_drvdata(hdev);
+ 	struct qca_data *qca = hu->priv;
+ 
++	if (!qca_dump_wanted(hdev)) {
++		qca_restart(hdev);
++		return;
++	}
++
+ 	set_bit(QCA_SSR_TRIGGERED, &qca->flags);
+ 	if (qca->memdump_state == QCA_MEMDUMP_IDLE) {
+ 		set_bit(QCA_MEMDUMP_COLLECTION, &qca->flags);
+@@ -2420,6 +2485,10 @@ static int qca_setup(struct hci_uart *hu)
+ 	ret = __qca_setup(hu);
+ 	clear_bit(QCA_SETUP_ACTIVE, &qca->flags);
+ 
++	/* Off, with no restart to come: a system suspend must not wait for one */
++	if (ret)
++		clear_bit(QCA_SSR_TRIGGERED, &qca->flags);
++
+ 	return ret;
+ }
+ 
+-- 
+2.53.0
+

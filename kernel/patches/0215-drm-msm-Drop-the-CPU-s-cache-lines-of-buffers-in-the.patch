@@ -1,0 +1,230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Fri, 25 Dec 2026 15:15:03 +1100
+Subject: [PATCH 215/217] drm/msm: Drop the CPU's cache lines of buffers in the
+ system cache
+
+With oqvr_gpu_llc=1 the GPU read zeroes from buffers that had been
+written: the first start of the CP never moved the read pointer, and
+after a recovery the first word of each new command buffer was "opcode
+0x00000000".
+
+New pages are zeroed through the cached linear map. The DMA API then
+only cleans them on arm64, so the CPU caches keep clean lines full of
+zeroes, while the CPU writes the buffer through a write-combined mapping.
+IOMMU_SYS_CACHE_NWA mappings are outer cacheable and outer shareable, so
+the interconnect may answer the GPU's reads from those lines, which fits
+what was seen. Non-cacheable mappings, used otherwise, don't snoop.
+
+The vendor driver cleans and invalidates each page it zeroes for a user
+buffer. Do the same with the pages of a write-combined buffer, and map
+only such buffers with IOMMU_SYS_CACHE_NWA. Imported and CPU-cached
+buffers stay non-cacheable for the GPU: what the CPU caches hold of them
+isn't ours to drop.
+
+Nothing changes with the parameter off.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/gpu/drm/msm/adreno/a6xx_gpu.c |  8 +++++--
+ drivers/gpu/drm/msm/msm_drv.h         |  6 +++++
+ drivers/gpu/drm/msm/msm_gem.c         | 33 ++++++++++++++++++++++++---
+ drivers/gpu/drm/msm/msm_gem.h         |  6 +++++
+ drivers/gpu/drm/msm/msm_iommu.c       | 10 ++++----
+ drivers/gpu/drm/msm/msm_mmu.h         |  4 ++--
+ 6 files changed, 55 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+index 2f0c7492a..8a2cc92d9 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+@@ -2704,8 +2704,12 @@ a6xx_create_vm(struct msm_gpu *gpu, struct platform_device *pdev)
+ 	 * accesses, the page tables decide what may use the system cache.
+ 	 */
+ 	if (!IS_ERR_OR_NULL(a6xx_gpu->llc_slice) && a6xx_gpu->have_mmu500 &&
+-	    !adreno_is_a7xx(adreno_gpu))
+-		to_msm_vm(vm)->mmu->nc_prot = IOMMU_SYS_CACHE_NWA;
++	    !adreno_is_a7xx(adreno_gpu)) {
++		struct msm_drm_private *priv = gpu->dev->dev_private;
++
++		to_msm_vm(vm)->mmu->sys_cache = true;
++		priv->sys_cache = true;
++	}
+ 
+ 	return vm;
+ }
+diff --git a/drivers/gpu/drm/msm/msm_drv.h b/drivers/gpu/drm/msm/msm_drv.h
+index 521f5221d..91aabd48f 100644
+--- a/drivers/gpu/drm/msm/msm_drv.h
++++ b/drivers/gpu/drm/msm/msm_drv.h
+@@ -87,6 +87,12 @@ struct msm_drm_private {
+ 	bool is_a2xx;
+ 	bool has_cached_coherent;
+ 
++	/**
++	 * sys_cache: the GPU may use the system cache for our write-combined
++	 * buffers, see msm_gem_prot()
++	 */
++	bool sys_cache;
++
+ 	struct msm_rd_state *rd;       /* debugfs to dump all submits */
+ 	struct msm_rd_state *hangrd;   /* debugfs to dump hanging submits */
+ 	struct msm_perf_state *perf;
+diff --git a/drivers/gpu/drm/msm/msm_gem.c b/drivers/gpu/drm/msm/msm_gem.c
+index 039e7cbac..7e25a0ecd 100644
+--- a/drivers/gpu/drm/msm/msm_gem.c
++++ b/drivers/gpu/drm/msm/msm_gem.c
+@@ -141,6 +141,20 @@ static void sync_for_cpu(struct msm_gem_object *msm_obj)
+ 	dma_unmap_sgtable(dev, msm_obj->sgt, DMA_BIDIRECTIONAL, 0);
+ }
+ 
++/*
++ * sync_for_device() cleans the CPU caches but leaves the zeroes of the new
++ * pages in them. That's fine for a GPU mapping that is non-cacheable. A mapping
++ * for the system cache is outer cacheable and outer shareable, so an access may
++ * hit in the CPU caches and return those zeroes instead of what was written
++ * through a write-combined mapping since. So drop the (clean) lines too.
++ */
++static void drop_cpu_lines(struct msm_gem_object *msm_obj)
++{
++	struct device *dev = msm_obj->base.dev->dev;
++
++	dma_sync_sgtable_for_cpu(dev, msm_obj->sgt, DMA_BIDIRECTIONAL);
++}
++
+ static void update_lru_active(struct drm_gem_object *obj)
+ {
+ 	struct msm_drm_private *priv = obj->dev->dev_private;
+@@ -191,6 +205,7 @@ static struct page **get_pages(struct drm_gem_object *obj)
+ 	msm_gem_assert_locked(obj);
+ 
+ 	if (!msm_obj->pages) {
++		struct msm_drm_private *priv = obj->dev->dev_private;
+ 		struct drm_device *dev = obj->dev;
+ 		struct page **p;
+ 		size_t npages = obj->size >> PAGE_SHIFT;
+@@ -219,9 +234,16 @@ static struct page **get_pages(struct drm_gem_object *obj)
+ 		/* For non-cached buffers, ensure the new pages are clean
+ 		 * because display controller, GPU, etc. are not coherent:
+ 		 */
+-		if (msm_obj->flags & MSM_BO_WC)
++		msm_obj->sys_cache = false;
++		if (msm_obj->flags & MSM_BO_WC) {
+ 			sync_for_device(msm_obj);
+ 
++			if (priv->sys_cache) {
++				drop_cpu_lines(msm_obj);
++				msm_obj->sys_cache = true;
++			}
++		}
++
+ 		update_lru(obj);
+ 	}
+ 
+@@ -481,6 +503,10 @@ static struct drm_gpuva *get_vma_locked(struct drm_gem_object *obj,
+ 	return vma;
+ }
+ 
++/*
++ * Call with the pages allocated. Imported buffers never get
++ * IOMMU_SYS_CACHE_NWA: we don't know what the CPU caches hold of them.
++ */
+ int msm_gem_prot(struct drm_gem_object *obj)
+ {
+ 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
+@@ -494,6 +520,8 @@ int msm_gem_prot(struct drm_gem_object *obj)
+ 
+ 	if (msm_obj->flags & MSM_BO_CACHED_COHERENT)
+ 		prot |= IOMMU_CACHE;
++	else if (msm_obj->sys_cache)
++		prot |= IOMMU_SYS_CACHE_NWA;
+ 
+ 	return prot;
+ }
+@@ -502,7 +530,6 @@ int msm_gem_pin_vma_locked(struct drm_gem_object *obj, struct drm_gpuva *vma)
+ {
+ 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
+ 	struct page **pages;
+-	int prot = msm_gem_prot(obj);
+ 
+ 	msm_gem_assert_locked(obj);
+ 
+@@ -510,7 +537,7 @@ int msm_gem_pin_vma_locked(struct drm_gem_object *obj, struct drm_gpuva *vma)
+ 	if (IS_ERR(pages))
+ 		return PTR_ERR(pages);
+ 
+-	return msm_gem_vma_map(vma, prot, msm_obj->sgt);
++	return msm_gem_vma_map(vma, msm_gem_prot(obj), msm_obj->sgt);
+ }
+ 
+ void msm_gem_unpin_locked(struct drm_gem_object *obj)
+diff --git a/drivers/gpu/drm/msm/msm_gem.h b/drivers/gpu/drm/msm/msm_gem.h
+index b9695e240..71d289712 100644
+--- a/drivers/gpu/drm/msm/msm_gem.h
++++ b/drivers/gpu/drm/msm/msm_gem.h
+@@ -222,6 +222,12 @@ struct msm_gem_object {
+ 	struct sg_table *sgt;
+ 	void *vaddr;
+ 
++	/**
++	 * sys_cache: write-combined, and no CPU cache held a line of the pages
++	 * when they were allocated. Valid while there are pages.
++	 */
++	bool sys_cache;
++
+ 	char name[32]; /* Identifier to print for the debugfs files */
+ 
+ 	/* userspace metadata backchannel */
+diff --git a/drivers/gpu/drm/msm/msm_iommu.c b/drivers/gpu/drm/msm/msm_iommu.c
+index 7617314a4..1fd2ff457 100644
+--- a/drivers/gpu/drm/msm/msm_iommu.c
++++ b/drivers/gpu/drm/msm/msm_iommu.c
+@@ -174,8 +174,8 @@ static int msm_iommu_pagetable_map(struct msm_mmu *mmu, u64 iova,
+ 	if (!sgt)
+ 		return msm_iommu_pagetable_map_prr(mmu, iova, len, prot);
+ 
+-	if (!(prot & IOMMU_CACHE))
+-		prot |= mmu->nc_prot;
++	if (!mmu->sys_cache)
++		prot &= ~IOMMU_SYS_CACHE_NWA;
+ 
+ 	for_each_sgtable_sg(sgt, sg, i) {
+ 		size_t size = sg->length;
+@@ -530,7 +530,7 @@ struct msm_mmu *msm_iommu_pagetable_create(struct msm_mmu *parent, bool kernel_m
+ 
+ 	msm_mmu_init(&pagetable->base, parent->dev, &pagetable_funcs,
+ 		MSM_MMU_IOMMU_PAGETABLE);
+-	pagetable->base.nc_prot = parent->nc_prot;
++	pagetable->base.sys_cache = parent->sys_cache;
+ 
+ 	/* Clone the TTBR1 cfg as starting point for TTBR0 cfg: */
+ 	ttbr0_cfg = *ttbr1_cfg;
+@@ -685,8 +685,8 @@ static int msm_iommu_map(struct msm_mmu *mmu, uint64_t iova,
+ 
+ 	WARN_ON(off != 0);
+ 
+-	if (!(prot & IOMMU_CACHE))
+-		prot |= mmu->nc_prot;
++	if (!mmu->sys_cache)
++		prot &= ~IOMMU_SYS_CACHE_NWA;
+ 
+ 	/* The arm-smmu driver expects the addresses to be sign extended */
+ 	if (iova & BIT_ULL(48))
+diff --git a/drivers/gpu/drm/msm/msm_mmu.h b/drivers/gpu/drm/msm/msm_mmu.h
+index 3c83b1498..4e8f9d14d 100644
+--- a/drivers/gpu/drm/msm/msm_mmu.h
++++ b/drivers/gpu/drm/msm/msm_mmu.h
+@@ -57,8 +57,8 @@ struct msm_mmu {
+ 	void *arg;
+ 	enum msm_mmu_type type;
+ 
+-	/** @nc_prot: IOMMU_* flags added to every mapping without IOMMU_CACHE */
+-	int nc_prot;
++	/** @sys_cache: honour IOMMU_SYS_CACHE_NWA, otherwise it is dropped */
++	bool sys_cache;
+ 
+ 	/**
+ 	 * @prealloc: pre-allocated pages for pgtable
+-- 
+2.53.0
+

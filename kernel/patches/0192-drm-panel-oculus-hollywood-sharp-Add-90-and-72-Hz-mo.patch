@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 23:23:40 +1100
+Subject: [PATCH 192/196] drm/panel: oculus-hollywood-sharp: Add 90 and 72 Hz
+ modes
+
+The vendor kernel runs this panel between 60 and 120 Hz by stretching the
+vertical front porch of the 120 Hz timing, with the same pixel clock. Offer
+90 and 72 Hz the same way, with the porches it computes. 120 Hz stays the
+preferred mode, so nothing changes until a mode is asked for.
+
+A mode change is a full modeset here: the panel is switched off and on
+again, with the sequences and delays it has at every power-up.
+
+The backlight strobe is given to the panel in lines of the frame. Compute it
+for the mode in use, as the vendor kernel does after each change of rate, so
+that the lit share of the frame stays the same. In a mode that is not one of
+the panel's the backlight now stays off.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ .../drm/panel/panel-oculus-hollywood-sharp.c  | 120 +++++++++++++++---
+ 1 file changed, 103 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/gpu/drm/panel/panel-oculus-hollywood-sharp.c b/drivers/gpu/drm/panel/panel-oculus-hollywood-sharp.c
+index acd919ede..1ae5705d3 100644
+--- a/drivers/gpu/drm/panel/panel-oculus-hollywood-sharp.c
++++ b/drivers/gpu/drm/panel/panel-oculus-hollywood-sharp.c
+@@ -29,10 +29,11 @@
+ 
+ #include <drm/display/drm_dsc.h>
+ #include <drm/display/drm_dsc_helper.h>
++#include <drm/drm_connector.h>
++#include <drm/drm_crtc.h>
+ #include <drm/drm_mipi_dsi.h>
+ #include <drm/drm_modes.h>
+ #include <drm/drm_panel.h>
+-#include <drm/drm_probe_helper.h>
+ 
+ #include <video/mipi_display.h>
+ 
+@@ -133,18 +134,41 @@ hollywood_rc_range_params[DSC_NUM_BUF_RANGES] = {
+ 	{ 5, 13, -12 }, { 7, 13, -12 }, { 12, 15, -12 },
+ };
+ 
+-/* Per link 960x3664, hfp 56, hbp 44, hsync 12, vfp 14, vbp 7, vsync 1, 120 Hz */
+-static const struct drm_display_mode hollywood_mode = {
+-	.clock = (1920 + 112 + 24 + 88) * (3664 + 14 + 1 + 7) * 120 / 1000,
+-	.hdisplay = 1920,
+-	.hsync_start = 1920 + 112,
+-	.hsync_end = 1920 + 112 + 24,
+-	.htotal = 1920 + 112 + 24 + 88,
+-	.vdisplay = 3664,
+-	.vsync_start = 3664 + 14,
+-	.vsync_end = 3664 + 14 + 1,
+-	.vtotal = 3664 + 14 + 1 + 7,
+-	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
++/*
++ * Per link 960x3664, hfp 56, hbp 44, hsync 12, vfp 14, vbp 7, vsync 1 at 120 Hz.
++ *
++ * The lower rates are the 120 Hz timing with a longer vertical front porch and
++ * everything else, the pixel clock included, unchanged. That is how the vendor
++ * kernel changes the rate of this panel ("dfps_immediate_porch_mode_vfp", 60 to
++ * 120 Hz), and the porches are the ones it computes:
++ *
++ *	vfp = 14 + 3686 * (120 - rate) / rate, rounded down
++ */
++#define HOLLYWOOD_HTOTAL	(1920 + 112 + 24 + 88)
++#define HOLLYWOOD_VFP_120HZ	14
++#define HOLLYWOOD_VFP_90HZ	1242
++#define HOLLYWOOD_VFP_72HZ	2471
++#define HOLLYWOOD_VTOTAL(_vfp)	(3664 + (_vfp) + 1 + 7)
++
++#define HOLLYWOOD_MODE(_vfp, _type)					\
++	{								\
++		.clock = HOLLYWOOD_HTOTAL *				\
++			 HOLLYWOOD_VTOTAL(HOLLYWOOD_VFP_120HZ) * 120 / 1000, \
++		.hdisplay = 1920,					\
++		.hsync_start = 1920 + 112,				\
++		.hsync_end = 1920 + 112 + 24,				\
++		.htotal = HOLLYWOOD_HTOTAL,				\
++		.vdisplay = 3664,					\
++		.vsync_start = 3664 + (_vfp),				\
++		.vsync_end = 3664 + (_vfp) + 1,				\
++		.vtotal = HOLLYWOOD_VTOTAL(_vfp),			\
++		.type = DRM_MODE_TYPE_DRIVER | (_type),			\
++	}
++
++static const struct drm_display_mode hollywood_modes[] = {
++	HOLLYWOOD_MODE(HOLLYWOOD_VFP_120HZ, DRM_MODE_TYPE_PREFERRED),
++	HOLLYWOOD_MODE(HOLLYWOOD_VFP_90HZ, 0),
++	HOLLYWOOD_MODE(HOLLYWOOD_VFP_72HZ, 0),
+ };
+ 
+ struct hollywood_panel {
+@@ -161,9 +185,16 @@ struct hollywood_panel {
+ 
+ 	struct drm_dsc_config dsc;
+ 
+-	/* Serialises panel commands. @enabled: the panel takes commands. */
++	/* The connector the modes were given to */
++	struct drm_connector *connector;
++
++	/*
++	 * Serialises panel commands. @enabled: the panel takes commands. @mode:
++	 * the one of hollywood_modes it was enabled in, NULL if it is another.
++	 */
+ 	struct mutex lock;
+ 	bool enabled;
++	const struct drm_display_mode *mode;
+ };
+ 
+ static inline struct hollywood_panel *to_hollywood(struct drm_panel *panel)
+@@ -265,12 +296,22 @@ static void hollywood_bl_payload(const struct drm_display_mode *mode,
+ 	put_unaligned_be16(lit, &payload[10]);
+ }
+ 
++/*
++ * The strobe is given in lines of the frame, so it depends on the mode. Its
++ * lines are not known to be right for a timing that is not ours: stay dark.
++ */
+ static int hollywood_send_bl(struct hollywood_panel *ctx, u16 level)
+ {
++	const struct drm_display_mode *mode = ctx->mode;
+ 	u8 buf[1 + HOLLYWOOD_BL_PAYLOAD_LEN];
+ 
++	if (!mode) {
++		mode = &hollywood_modes[0];
++		level = 0;
++	}
++
+ 	buf[0] = HOLLYWOOD_DCS_BLU_ADJUST;
+-	hollywood_bl_payload(&hollywood_mode, level, &buf[1]);
++	hollywood_bl_payload(mode, level, &buf[1]);
+ 
+ 	return hollywood_send(ctx, MIPI_DSI_DCS_LONG_WRITE, buf, sizeof(buf),
+ 			      false);
+@@ -364,9 +405,36 @@ static int hollywood_prepare(struct drm_panel *panel)
+ 	return ret;
+ }
+ 
++/*
++ * The one of our modes the display is being enabled in. Only for the enable
++ * callback: the commit that calls it owns the connector's and the CRTC's state.
++ */
++static const struct drm_display_mode *
++hollywood_find_mode(struct hollywood_panel *ctx)
++{
++	const struct drm_connector_state *conn_state;
++	const struct drm_display_mode *mode;
++	int i;
++
++	conn_state = ctx->connector ? ctx->connector->state : NULL;
++	if (!conn_state || !conn_state->crtc)
++		return NULL;
++
++	mode = &conn_state->crtc->state->adjusted_mode;
++	for (i = 0; i < ARRAY_SIZE(hollywood_modes); i++)
++		if (drm_mode_match(mode, &hollywood_modes[i],
++				   DRM_MODE_MATCH_TIMINGS |
++				   DRM_MODE_MATCH_CLOCK))
++			return &hollywood_modes[i];
++
++	return NULL;
++}
++
+ /*
+  * On commands and PPS, sent once the DSI host is up and before video starts.
+- * The backlight core sends the level right after.
++ * They are the same at every rate, as in the vendor kernel. Their strobe values
++ * are those of 120 Hz, but the backlight core sends the level for the mode in
++ * use right after, still before video.
+  */
+ static int hollywood_enable(struct drm_panel *panel)
+ {
+@@ -376,6 +444,10 @@ static int hollywood_enable(struct drm_panel *panel)
+ 
+ 	mutex_lock(&ctx->lock);
+ 
++	ctx->mode = hollywood_find_mode(ctx);
++	if (!ctx->mode)
++		dev_err(panel->dev, "not a mode of this panel, backlight stays off\n");
++
+ 	ret = hollywood_send_cmds(ctx, hollywood_on_cmds,
+ 				  ARRAY_SIZE(hollywood_on_cmds), true);
+ 	if (ret)
+@@ -425,7 +497,21 @@ static int hollywood_unprepare(struct drm_panel *panel)
+ static int hollywood_get_modes(struct drm_panel *panel,
+ 			       struct drm_connector *connector)
+ {
+-	return drm_connector_helper_get_modes_fixed(connector, &hollywood_mode);
++	struct hollywood_panel *ctx = to_hollywood(panel);
++	struct drm_display_mode *mode;
++	int i;
++
++	ctx->connector = connector;
++
++	for (i = 0; i < ARRAY_SIZE(hollywood_modes); i++) {
++		mode = drm_mode_duplicate(connector->dev, &hollywood_modes[i]);
++		if (!mode)
++			break;
++		drm_mode_set_name(mode);
++		drm_mode_probed_add(connector, mode);
++	}
++
++	return i;
+ }
+ 
+ static const struct drm_panel_funcs hollywood_panel_funcs = {
+-- 
+2.53.0
+

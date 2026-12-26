@@ -1,0 +1,358 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 19 Dec 2026 16:42:35 +1100
+Subject: [PATCH 120/123] misc: quest2-syncboss: Allow the newer beacon form
+ and the build record read
+
+Newer syncboss MCU firmware changed the beacon command: 0x85 now takes
+two bytes, {enable, single-tx-slot flag}, so beacon start is 85 [01 00]
+and stop is 85 [00 00]. 0x86 is not a command there, and the one-byte
+85 [00] that starts the beacon on older firmware stops it. On older
+firmware the first byte of either form is the single-tx-slot flag.
+
+Allow exactly the two new packets next to the old ones. Userspace sends
+the form of the firmware the headset runs, so the driver doesn't pick
+one.
+
+Also allow the read of the MCU firmware build record, GET_DATA item
+0x40 with no other data, so userspace can log which firmware runs.
+
+Add KUnit tests for the command check: both beacon forms and their
+refused variants, the build record read, the other link reads, and the
+driver's own packets.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/Kconfig                 |  24 ++++-
+ drivers/misc/Makefile                |   1 +
+ drivers/misc/quest2-syncboss-proto.h |  49 ++++++++--
+ drivers/misc/quest2-syncboss-test.c  | 137 +++++++++++++++++++++++++++
+ drivers/misc/quest2-syncboss.c       |   6 +-
+ 5 files changed, 203 insertions(+), 14 deletions(-)
+ create mode 100644 drivers/misc/quest2-syncboss-test.c
+
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 1b43fb13a..3503f6589 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -655,11 +655,13 @@ config QUEST2_SYNCBOSS
+ 	  Userspace can only send a fixed set of commands, each checked for
+ 	  its exact length and values: IMU start and stop, tracking camera
+ 	  init, start and stop, bounded camera exposure, gain, frame rate and
+-	  slot schedule, and on the controller link the mode and device list
+-	  reads, beacon start and stop, info register and calibration reads,
+-	  the data-ready write and a bounded LED config. On last close or
+-	  shutdown the driver stops any started cameras and sends SHUTDOWN.
+-	  There is no MCU firmware programming path.
++	  slot schedule, on the controller link the mode and device list
++	  reads, beacon start and stop (in the older and the newer MCU
++	  firmware's form), info register and calibration reads, the
++	  data-ready write and a bounded LED config, and the MCU firmware
++	  build record read. On last close or shutdown the driver stops any
++	  started cameras and sends SHUTDOWN. There is no MCU firmware
++	  programming path.
+ 
+ 	  The controller haptic amplitude write is refused unless the module
+ 	  parameter oqvr_ctrl_haptics is set. With it set, each write also
+@@ -669,6 +671,18 @@ config QUEST2_SYNCBOSS
+ 	  With the panel TE line as the "nsync" interrupt (input only), the
+ 	  record headers carry the MCU clock's offset to CLOCK_MONOTONIC.
+ 
++config QUEST2_SYNCBOSS_KUNIT_TEST
++	bool "KUnit tests for the Quest 2 syncboss link checks" if !KUNIT_ALL_TESTS
++	depends on QUEST2_SYNCBOSS && KUNIT=y
++	default KUNIT_ALL_TESTS
++	help
++	  Builds KUnit tests of the syncboss driver's checks that need no
++	  hardware: which command packets userspace may send to the MCU, and
++	  how the MCU clock offset is worked out from edge times and the
++	  MCU's display frame packets.
++
++	  If unsure, say N.
++
+ config QUEST2_WARM_RESET
+ 	bool "Oculus Quest 2 warm reset back to Android (PON WARM + PS_HOLD)"
+ 	depends on ARM64 && OF && PROC_FS && SPMI && MFD_SPMI_PMIC
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index 97a9388d9..bf7aa7e3c 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -76,6 +76,7 @@ obj-y				+= keba/
+ obj-y				+= amd-sbi/
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
+ obj-$(CONFIG_QUEST2_SYNCBOSS)	+= quest2-syncboss.o
++obj-$(CONFIG_QUEST2_SYNCBOSS_KUNIT_TEST) += quest2-syncboss-test.o
+ obj-$(CONFIG_QUEST2_WARM_RESET)	+= quest2-warm-reset.o
+ obj-$(CONFIG_QUEST2_CHARGER_STATUS)	+= quest2-charger-status.o
+ obj-$(CONFIG_QUEST2_HANDOFF)	+= quest2-handoff.o
+diff --git a/drivers/misc/quest2-syncboss-proto.h b/drivers/misc/quest2-syncboss-proto.h
+index edb7f1823..7a443dbb6 100644
+--- a/drivers/misc/quest2-syncboss-proto.h
++++ b/drivers/misc/quest2-syncboss-proto.h
+@@ -65,12 +65,15 @@ enum sb_cmd_kind {
+ 	SB_CMD_NICE_COMMIT,	/* 03 seq 01 64 */
+ 	SB_CMD_WL_LED_CONFIG,	/* 03 seq 21 8f <relay header, reg 28> <12 bytes> */
+ 	SB_CMD_WL_HAPTIC,	/* 03 seq 16 8f <relay header, reg 97> <amplitude> */
++	SB_CMD_WL_BEACON_ON,	/* 85 seq 02 01 00 */
++	SB_CMD_WL_BEACON_OFF,	/* 85 seq 02 00 00 */
++	SB_CMD_MCU_BUILD_INFO,	/* 02 seq 01 40 */
+ 	/* driver-internal only */
+ 	SB_CMD_SHUTDOWN,
+ 	SB_CMD_DRV_CAM_STOP,
+ };
+ 
+-#define SB_CMD_USER_LAST	SB_CMD_WL_HAPTIC
++#define SB_CMD_USER_LAST	SB_CMD_MCU_BUILD_INFO
+ 
+ /* Packet types (byte 0 of a packet) */
+ #define SB_PKT_GET_DATA		0x02	/* data[0] selects the item; reply type = item */
+@@ -82,7 +85,7 @@ enum sb_cmd_kind {
+ #define SB_PKT_IMU_ENABLE	0x6e
+ #define SB_PKT_IMU_DISABLE	0x6f
+ #define SB_PKT_STATUS		0x7d	/* MCU reply: le32 status, echoes seq */
+-#define SB_PKT_WL_BEACON_START	0x85	/* u8 single-tx-slot flag; 0 = default */
++#define SB_PKT_WL_BEACON_START	0x85	/* see SB_WL_BEACON_* below */
+ #define SB_PKT_WL_BEACON_STOP	0x86
+ #define SB_PKT_PROX_ENABLE	0xcb	/* no data */
+ #define SB_PKT_PROX_DISABLE	0xcc	/* no data */
+@@ -106,8 +109,8 @@ enum sb_cmd_kind {
+  * starts and stops beacon mode, in which paired controllers connect and stream
+  * (unsolicited type 0x8f packets, seq 0). Allowed: the wireless mode read
+  * (GET_DATA item 0xd2, reply 0 idle, 1 device management, 2 beacon), the
+- * connected-device list (GET_DATA 0x7e), beacon start with the default argument
+- * 0, beacon stop, and through the register relay (item 0x8f) the info registers
++ * connected-device list (GET_DATA 0x7e), beacon start and stop in either of
++ * the two forms below, and through the register relay (item 0x8f) the info registers
+  * in sb_wl_read_regs[], the data-ready write (register 0x09 = 0) that follows
+  * them, chunked calibration reads (register 0x2b), the LED config write
+  * (register 0x28) and the haptic amplitude write (register 0x97).
+@@ -121,6 +124,27 @@ enum sb_cmd_kind {
+  */
+ #define SB_GD_WL_MODE		0xd2
+ #define SB_GD_WL_DEVICES	0x7e
++
++/*
++ * Beacon start and stop come in two forms, depending on the MCU firmware:
++ * - older firmware: start is 0x85 with one byte, the single-tx-slot flag
++ *   (only the default 0 is allowed), stop is 0x86 with no data;
++ * - newer firmware: 0x85 with two bytes {enable, single-tx-slot flag}, so
++ *   start is 85 [01 00] and stop 85 [00 00]; 0x86 is not a command there.
++ * Older firmware reads the first byte of either form as the single-tx-slot
++ * flag, and newer firmware reads the one-byte 85 [00] as a stop, so each form
++ * only works on its own firmware. Userspace sends the form of the firmware it
++ * runs on; the driver allows exactly these four packets.
++ */
++#define SB_WL_BEACON_ARG_LEN	1
++#define SB_WL_BEACON_SET_LEN	2
++
++/*
++ * MCU firmware build record: GET_DATA item 0x40 with no other data. The MCU
++ * answers with a fixed record from its flash (type 0x40, same sequence id).
++ * Read only.
++ */
++#define SB_GD_MCU_BUILD_INFO	0x40
+ #define SB_WL_RELAY		0x8f
+ #define SB_WL_RELAY_HDR_LEN	20
+ #define SB_WL_RELAY_TIMEOUT	0x960
+@@ -439,8 +463,11 @@ static inline bool sb_wl_led_ok(const u8 *p)
+  * - any other SET_DATA item: seq 1..253, an item of @items with its exact
+  *   length (none in sb_set_data_items[] today, so it is refused);
+  * - wireless mode read: GET_DATA (0x02), seq 1..253, len 1, item 0xd2;
+- * - beacon start (0x85): seq 1..253, len 1, argument 0;
+- * - beacon stop (0x86): seq 1..253, len 0;
++ * - MCU firmware build record read: GET_DATA, seq 1..253, len 1, item 0x40;
++ * - beacon start, older firmware (0x85): seq 1..253, len 1, argument 0;
++ * - beacon stop, older firmware (0x86): seq 1..253, len 0;
++ * - beacon start and stop, newer firmware (0x85): seq 1..253, len 2,
++ *   exactly {1, 0} (start) or {0, 0} (stop);
+  * - connected devices: GET_DATA, seq 1..253, len 1, item 0x7e;
+  * - controller register read: GET_DATA, seq 1..253, item 0x8f, a relay
+  *   header (sb_wl_relay_hdr_ok) for a register of sb_wl_read_regs[], no data;
+@@ -493,6 +520,8 @@ static inline int __sb_cmd_check(const u8 *buf, size_t len, u32 *cam_mask,
+ 			return SB_CMD_WL_GET_MODE;
+ 		if (len == SB_PKT_HDR_LEN + 1 && buf[3] == SB_GD_WL_DEVICES)
+ 			return SB_CMD_WL_DEVICES;
++		if (len == SB_PKT_HDR_LEN + 1 && buf[3] == SB_GD_MCU_BUILD_INFO)
++			return SB_CMD_MCU_BUILD_INFO;
+ 		if (len == SB_PKT_HDR_LEN + 1 + SB_WL_RELAY_HDR_LEN &&
+ 		    buf[3] == SB_WL_RELAY &&
+ 		    sb_wl_relay_hdr_ok(buf + 4, &reg) && sb_wl_read_reg_ok(reg))
+@@ -505,8 +534,14 @@ static inline int __sb_cmd_check(const u8 *buf, size_t len, u32 *cam_mask,
+ 			return SB_CMD_WL_CAL_READ;
+ 		return SB_CMD_NONE;
+ 	case SB_PKT_WL_BEACON_START:
+-		if (len == SB_PKT_HDR_LEN + 1 && buf[3] == 0)
++		if (len == SB_PKT_HDR_LEN + SB_WL_BEACON_ARG_LEN && buf[3] == 0)
+ 			return SB_CMD_WL_BEACON_START;
++		if (len == SB_PKT_HDR_LEN + SB_WL_BEACON_SET_LEN && buf[4] == 0) {
++			if (buf[3] == 1)
++				return SB_CMD_WL_BEACON_ON;
++			if (buf[3] == 0)
++				return SB_CMD_WL_BEACON_OFF;
++		}
+ 		return SB_CMD_NONE;
+ 	case SB_PKT_WL_BEACON_STOP:
+ 		if (len == SB_PKT_HDR_LEN)
+diff --git a/drivers/misc/quest2-syncboss-test.c b/drivers/misc/quest2-syncboss-test.c
+new file mode 100644
+index 000000000..020bd3023
+--- /dev/null
++++ b/drivers/misc/quest2-syncboss-test.c
+@@ -0,0 +1,137 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * KUnit tests for the syncboss link checks that need no hardware
++ * (quest2-syncboss-proto.h).
++ */
++
++#include <kunit/test.h>
++#include <linux/array_size.h>
++
++#include "quest2-syncboss-proto.h"
++
++static int check(const u8 *buf, size_t len)
++{
++	u32 mask;
++
++	return sb_cmd_check(buf, len, &mask);
++}
++
++#define CHECK(...) ({							\
++	static const u8 __pkt[] = { __VA_ARGS__ };			\
++	check(__pkt, sizeof(__pkt));					\
++})
++
++/* Older firmware: 85 [00] starts, 0x86 stops */
++static void sb_test_beacon_one_byte(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, CHECK(0x85, 0x01, 0x01, 0x00), SB_CMD_WL_BEACON_START);
++	KUNIT_EXPECT_EQ(test, CHECK(0x85, 0xfd, 0x01, 0x00), SB_CMD_WL_BEACON_START);
++	KUNIT_EXPECT_EQ(test, CHECK(0x86, 0x01, 0x00), SB_CMD_WL_BEACON_STOP);
++
++	/* only the default single-tx-slot flag */
++	KUNIT_EXPECT_EQ(test, CHECK(0x85, 0x01, 0x01, 0x01), SB_CMD_NONE);
++	KUNIT_EXPECT_EQ(test, CHECK(0x85, 0x01, 0x01, 0xff), SB_CMD_NONE);
++	/* stop has no data */
++	KUNIT_EXPECT_EQ(test, CHECK(0x86, 0x01, 0x01, 0x00), SB_CMD_NONE);
++}
++
++/* Newer firmware: 85 [01 00] starts, 85 [00 00] stops */
++static void sb_test_beacon_two_bytes(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, CHECK(0x85, 0x01, 0x02, 0x01, 0x00), SB_CMD_WL_BEACON_ON);
++	KUNIT_EXPECT_EQ(test, CHECK(0x85, 0xfd, 0x02, 0x01, 0x00), SB_CMD_WL_BEACON_ON);
++	KUNIT_EXPECT_EQ(test, CHECK(0x85, 0x01, 0x02, 0x00, 0x00), SB_CMD_WL_BEACON_OFF);
++
++	/* the single-tx-slot flag stays 0, enable is 0 or 1 */
++	KUNIT_EXPECT_EQ(test, CHECK(0x85, 0x01, 0x02, 0x01, 0x01), SB_CMD_NONE);
++	KUNIT_EXPECT_EQ(test, CHECK(0x85, 0x01, 0x02, 0x00, 0x01), SB_CMD_NONE);
++	KUNIT_EXPECT_EQ(test, CHECK(0x85, 0x01, 0x02, 0x02, 0x00), SB_CMD_NONE);
++	KUNIT_EXPECT_EQ(test, CHECK(0x85, 0x01, 0x02, 0xff, 0x00), SB_CMD_NONE);
++	/* no other length */
++	KUNIT_EXPECT_EQ(test, CHECK(0x85, 0x01, 0x00), SB_CMD_NONE);
++	KUNIT_EXPECT_EQ(test, CHECK(0x85, 0x01, 0x03, 0x01, 0x00, 0x00), SB_CMD_NONE);
++	/* 0x86 never takes the two-byte form */
++	KUNIT_EXPECT_EQ(test, CHECK(0x86, 0x01, 0x02, 0x00, 0x00), SB_CMD_NONE);
++}
++
++/* The len byte must match the buffer, and the sequence id is 1..253 */
++static void sb_test_beacon_framing(struct kunit *test)
++{
++	static const u8 on[] = { 0x85, 0x01, 0x02, 0x01, 0x00 };
++	u8 buf[8];
++
++	KUNIT_EXPECT_EQ(test, check(on, sizeof(on) - 1), SB_CMD_NONE);
++	memset(buf, 0, sizeof(buf));
++	memcpy(buf, on, sizeof(on));
++	KUNIT_EXPECT_EQ(test, check(buf, sizeof(on) + 1), SB_CMD_NONE);
++
++	KUNIT_EXPECT_EQ(test, CHECK(0x85, 0x00, 0x02, 0x01, 0x00), SB_CMD_NONE);
++	KUNIT_EXPECT_EQ(test, CHECK(0x85, 0xfe, 0x02, 0x01, 0x00), SB_CMD_NONE);
++	KUNIT_EXPECT_EQ(test, CHECK(0x85, 0xff, 0x02, 0x00, 0x00), SB_CMD_NONE);
++	KUNIT_EXPECT_EQ(test, CHECK(0x85, 0x00, 0x01, 0x00), SB_CMD_NONE);
++}
++
++/* GET_DATA 0x40, the MCU firmware build record: the item byte and nothing else */
++static void sb_test_build_info(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, CHECK(0x02, 0x01, 0x01, 0x40), SB_CMD_MCU_BUILD_INFO);
++	KUNIT_EXPECT_EQ(test, CHECK(0x02, 0xfd, 0x01, 0x40), SB_CMD_MCU_BUILD_INFO);
++
++	KUNIT_EXPECT_EQ(test, CHECK(0x02, 0x00, 0x01, 0x40), SB_CMD_NONE);
++	KUNIT_EXPECT_EQ(test, CHECK(0x02, 0xfe, 0x01, 0x40), SB_CMD_NONE);
++	KUNIT_EXPECT_EQ(test, CHECK(0x02, 0x01, 0x02, 0x40, 0x00), SB_CMD_NONE);
++	KUNIT_EXPECT_EQ(test, CHECK(0x02, 0x01, 0x00), SB_CMD_NONE);
++	/* a SET_DATA of the same item is not a read */
++	KUNIT_EXPECT_EQ(test, CHECK(0x03, 0x01, 0x01, 0x40), SB_CMD_NONE);
++	KUNIT_EXPECT_EQ(test, CHECK(0x03, 0x01, 0x02, 0x40, 0x00), SB_CMD_NONE);
++}
++
++/* The other controller link reads are unchanged */
++static void sb_test_wl_reads(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, CHECK(0x02, 0x01, 0x01, 0xd2), SB_CMD_WL_GET_MODE);
++	KUNIT_EXPECT_EQ(test, CHECK(0x02, 0x01, 0x01, 0x7e), SB_CMD_WL_DEVICES);
++	KUNIT_EXPECT_EQ(test, CHECK(0x02, 0x01, 0x01, 0x41), SB_CMD_NONE);
++	KUNIT_EXPECT_EQ(test, CHECK(0x02, 0x01, 0x01, 0x3f), SB_CMD_NONE);
++}
++
++/*
++ * Every userspace kind is at most SB_CMD_USER_LAST: the transport thread only
++ * sends a queued command of such a kind if it still passes the check.
++ */
++static void sb_test_user_kinds(struct kunit *test)
++{
++	KUNIT_EXPECT_LE(test, SB_CMD_WL_BEACON_ON, SB_CMD_USER_LAST);
++	KUNIT_EXPECT_LE(test, SB_CMD_WL_BEACON_OFF, SB_CMD_USER_LAST);
++	KUNIT_EXPECT_LE(test, SB_CMD_MCU_BUILD_INFO, SB_CMD_USER_LAST);
++	KUNIT_EXPECT_GT(test, SB_CMD_SHUTDOWN, SB_CMD_USER_LAST);
++	KUNIT_EXPECT_GT(test, SB_CMD_DRV_CAM_STOP, SB_CMD_USER_LAST);
++}
++
++/* The driver's own packets never pass as a userspace write */
++static void sb_test_driver_only(struct kunit *test)
++{
++	u8 stop[SB_CAM_CMD_LEN];
++
++	KUNIT_EXPECT_EQ(test, check(sb_shutdown_pkt, sizeof(sb_shutdown_pkt)), SB_CMD_NONE);
++	sb_build_cam_stop(stop, SB_CAM_MASK_ALL);
++	KUNIT_EXPECT_EQ(test, check(stop, sizeof(stop)), SB_CMD_NONE);
++}
++
++static struct kunit_case sb_test_cases[] = {
++	KUNIT_CASE(sb_test_beacon_one_byte),
++	KUNIT_CASE(sb_test_beacon_two_bytes),
++	KUNIT_CASE(sb_test_beacon_framing),
++	KUNIT_CASE(sb_test_build_info),
++	KUNIT_CASE(sb_test_wl_reads),
++	KUNIT_CASE(sb_test_user_kinds),
++	KUNIT_CASE(sb_test_driver_only),
++	{}
++};
++
++static struct kunit_suite sb_test_suite = {
++	.name = "quest2-syncboss",
++	.test_cases = sb_test_cases,
++};
++
++kunit_test_suite(sb_test_suite);
+diff --git a/drivers/misc/quest2-syncboss.c b/drivers/misc/quest2-syncboss.c
+index 619fddf9d..369d30ca0 100644
+--- a/drivers/misc/quest2-syncboss.c
++++ b/drivers/misc/quest2-syncboss.c
+@@ -20,8 +20,10 @@
+  *   config for started cameras, the camera frame rate (60 to 30 fps) and a
+  *   bounded camera slot schedule with its commit;
+  * - on the controller link: the mode and device list reads, beacon start and
+- *   stop, info register and calibration blob reads, the data-ready write and a
+- *   bounded LED config write;
++ *   stop in the older and the newer firmware's form, info register and
++ *   calibration blob reads, the data-ready write and a bounded LED config
++ *   write;
++ * - the MCU firmware build record read;
+  * - the controller haptic amplitude write, only with oqvr_ctrl_haptics=1 and
+  *   under a per-controller drive time cap;
+  * - for the proximity sensor: config version, calibration thresholds, enable
+-- 
+2.53.0
+

@@ -1,0 +1,377 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 23 Dec 2026 23:19:19 +1100
+Subject: [PATCH 134/149] misc: quest2-charger-status: Optionally charge at
+ 1.80 A between 12 and 45 degC
+
+With the new oculus,charging-current-1800ma DT property, and only then,
+the keepalive sets FAST_CHARGE_CURRENT_CFG to 0x0e (0.70 A) at probe and
+then, every 30 s while charging, to 0x24 (1.80 A) while the pack gauge
+reads 12.0..45.0 degC and to 0x0e at 10.0..12.0 degC. Below 10.0 and
+above 45.0 degC the guard pauses charging as before.
+
+1.80 A is the battery profile's 1.82 A (0.5 C) at the 50 mA step, the
+value Android itself leaves in the register. The profile uses it at
+10.1..45.0 degC on the pack thermistor and 0.72 A at 5..10 and
+45.1..55 degC. The gauge reads about 1.5 degC above the thermistor:
+that makes its 45.0 degC upper end earlier than the profile's, but its
+10.0 degC lower end later, so the full current starts at 12.0 degC (the
+profile's cold hysteresis point) and 10.0..12.0 degC gets the reduced
+current. The current never exceeds the profile's for a gauge reading
+0..1.9 degC above the thermistor.
+
+Each change is read back at once; a failed write or read, or another
+value, halts the keepalive (charging disabled, no further writes, no
+watchdog pet), as does a difference in the read-back of every period.
+The oculus,charging-current-700ma and -1800ma properties together
+select the default 0.5 A. No device tree sets either property. The
+header comment no longer says the gauge offset adds margin at the cool
+end.
+
+Sources: battery profile
+4284132_Goertek_Hollywood_25k_3710mAh_Jan13th2020.dtsi:6 (1.82 A, 0.5 C),
+:7-14 (jeita-fcc-ranges), :62-65 (step charging 1.82 A at any voltage),
+:70-71 (soft JEITA 10/45 degC, hysteresis 12/43 degC); qpnp-smb5.c:111-117
+and smb5-reg.h:73 (FAST_CHARGE_CURRENT_CFG, 50 mA per step); recorded
+handover dumps with FAST_CHARGE_CURRENT_CFG 0x24.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/Kconfig                     |   3 +-
+ drivers/misc/quest2-charger-guard-test.c | 105 ++++++++++++++++++++++-
+ drivers/misc/quest2-charger-guard.h      |  48 ++++++++++-
+ drivers/misc/quest2-charger-status.c     |  66 ++++++++++++--
+ 4 files changed, 210 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 225d07f8e..05bb9eb7d 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -713,7 +713,8 @@ config QUEST2_CHARGER_STATUS
+ 	  With the oculus,charging-keepalive device-tree property it also
+ 	  feeds the charger watchdog every 30 seconds, caps the fast-charge
+ 	  current at 0.5 A (0.70 A with the oculus,charging-current-700ma
+-	  property), lowers the float voltage to 4.10 V (never raises
++	  property; 1.80 A at 12..45 degrees Celsius and 0.70 A below with
++	  oculus,charging-current-1800ma), lowers the float voltage to 4.10 V (never raises
+ 	  it), reads that configuration back every 30 seconds, and stops
+ 	  charging when the battery temperature leaves 10..45 degrees
+ 	  Celsius, the charger chip reports itself too hot, the battery
+diff --git a/drivers/misc/quest2-charger-guard-test.c b/drivers/misc/quest2-charger-guard-test.c
+index ce6ada800..197b6e007 100644
+--- a/drivers/misc/quest2-charger-guard-test.c
++++ b/drivers/misc/quest2-charger-guard-test.c
+@@ -298,9 +298,17 @@ static void q2chg_test_fcc_700ma(struct kunit *test)
+ {
+ 	struct q2chg_snapshot s;
+ 
+-	/* No property: 0.5 A; the 700 mA step: 0.70 A */
+-	KUNIT_EXPECT_EQ(test, q2chg_fcc_target(Q2CHG_FCC_STEP_500MA), 0x0a);
+-	KUNIT_EXPECT_EQ(test, q2chg_fcc_target(Q2CHG_FCC_STEP_700MA), 0x0e);
++	int temp;
++
++	/* No property: 0.5 A; the 700 mA step: 0.70 A, at any temperature */
++	KUNIT_EXPECT_EQ(test, q2chg_fcc_initial(Q2CHG_FCC_STEP_500MA), 0x0a);
++	KUNIT_EXPECT_EQ(test, q2chg_fcc_initial(Q2CHG_FCC_STEP_700MA), 0x0e);
++	for (temp = -400; temp <= 800; temp++) {
++		KUNIT_EXPECT_EQ(test, q2chg_fcc_target(Q2CHG_FCC_STEP_500MA,
++						       temp), 0x0a);
++		KUNIT_EXPECT_EQ(test, q2chg_fcc_target(Q2CHG_FCC_STEP_700MA,
++						       temp), 0x0e);
++	}
+ 	KUNIT_EXPECT_EQ(test, q2chg_cur_ma(Q2CHG_FCC_700MA), 700);
+ 	/* Below the profile's lowest current, 0.72 A */
+ 	KUNIT_EXPECT_LE(test, q2chg_cur_ma(Q2CHG_FCC_700MA), 720);
+@@ -319,6 +327,95 @@ static void q2chg_test_fcc_700ma(struct kunit *test)
+ 	KUNIT_EXPECT_NOT_NULL(test, readback(&s, Q2CHG_FCC_700MA));
+ }
+ 
++/*
++ * The battery profile's fast-charge current (mA) at a pack thermistor
++ * temperature (0.1 degC): jeita-fcc-ranges of the 25 kOhm profile; 0 where
++ * the profile has no range.
++ */
++static int profile_fcc_ma(int ntc)
++{
++	if (ntc >= 50 && ntc <= 100)
++		return 720;
++	if (ntc >= 101 && ntc <= 450)
++		return 1820;
++	if (ntc >= 451 && ntc <= 550)
++		return 720;
++	return 0;
++}
++
++static void q2chg_test_fcc_1800ma(struct kunit *test)
++{
++	struct q2chg_snapshot s;
++	int temp, offset;
++	u8 fcc;
++
++	/* 0.70 A before the first gauge sample */
++	KUNIT_EXPECT_EQ(test, q2chg_fcc_initial(Q2CHG_FCC_STEP_1800MA), 0x0e);
++	KUNIT_EXPECT_EQ(test, q2chg_cur_ma(Q2CHG_FCC_1800MA), 1800);
++
++	/* 1.80 A at 12.0..45.0 degC on the gauge, else 0.70 A */
++	KUNIT_EXPECT_EQ(test, q2chg_fcc_target(Q2CHG_FCC_STEP_1800MA, 119),
++			0x0e);
++	KUNIT_EXPECT_EQ(test, q2chg_fcc_target(Q2CHG_FCC_STEP_1800MA, 120),
++			0x24);
++	KUNIT_EXPECT_EQ(test, q2chg_fcc_target(Q2CHG_FCC_STEP_1800MA, 450),
++			0x24);
++	KUNIT_EXPECT_EQ(test, q2chg_fcc_target(Q2CHG_FCC_STEP_1800MA, 451),
++			0x0e);
++	KUNIT_EXPECT_EQ(test, q2chg_fcc_target(Q2CHG_FCC_STEP_1800MA,
++					       Q2CHG_TEMP_MIN), 0x0e);
++	/* The full current ends where the guard pauses */
++	KUNIT_EXPECT_EQ(test, Q2CHG_FCC_FULL_TEMP_MAX, Q2CHG_TEMP_MAX);
++
++	/*
++	 * Wherever the guard lets charging run (10.0..45.0 degC on the
++	 * gauge), never above the profile's current at the thermistor, for
++	 * a gauge reading 0..1.9 degC above it (measured: 1.3..1.5 degC).
++	 */
++	for (temp = Q2CHG_TEMP_MIN; temp <= Q2CHG_TEMP_MAX; temp++) {
++		fcc = q2chg_fcc_target(Q2CHG_FCC_STEP_1800MA, temp);
++		for (offset = 0; offset <= 19; offset++)
++			KUNIT_EXPECT_LE(test, q2chg_cur_ma(fcc),
++					profile_fcc_ma(temp - offset));
++		fcc = q2chg_fcc_target(Q2CHG_FCC_STEP_700MA, temp);
++		KUNIT_EXPECT_LE(test, q2chg_cur_ma(fcc),
++				profile_fcc_ma(temp - 19));
++	}
++	/* Never above 1.80 A at any temperature */
++	for (temp = -400; temp <= 800; temp++)
++		KUNIT_EXPECT_LE(test, q2chg_fcc_target(Q2CHG_FCC_STEP_1800MA,
++						       temp), Q2CHG_FCC_1800MA);
++
++	/* Read back against the current set; Android's 0x24 is it */
++	snap(test, dump_not_worn, &s);
++	s.fv = Q2CHG_FV_CAP;
++	KUNIT_EXPECT_NULL(test, readback(&s, Q2CHG_FCC_1800MA));
++	KUNIT_EXPECT_NOT_NULL(test, readback(&s, Q2CHG_FCC_700MA));
++	s.fcc = Q2CHG_FCC_700MA;
++	KUNIT_EXPECT_NOT_NULL(test, readback(&s, Q2CHG_FCC_1800MA));
++	s.fcc = 0x25;
++	KUNIT_EXPECT_NOT_NULL(test, readback(&s, Q2CHG_FCC_1800MA));
++}
++
++static void q2chg_test_fcc_step_select(struct kunit *test)
++{
++	const char *why;
++
++	KUNIT_EXPECT_EQ(test, q2chg_fcc_step_select(false, false, &why),
++			Q2CHG_FCC_STEP_500MA);
++	KUNIT_EXPECT_NULL(test, why);
++	KUNIT_EXPECT_EQ(test, q2chg_fcc_step_select(true, false, &why),
++			Q2CHG_FCC_STEP_700MA);
++	KUNIT_EXPECT_NULL(test, why);
++	KUNIT_EXPECT_EQ(test, q2chg_fcc_step_select(false, true, &why),
++			Q2CHG_FCC_STEP_1800MA);
++	KUNIT_EXPECT_NULL(test, why);
++	/* Both: a contradiction, the default 0.5 A */
++	KUNIT_EXPECT_EQ(test, q2chg_fcc_step_select(true, true, &why),
++			Q2CHG_FCC_STEP_500MA);
++	KUNIT_EXPECT_NOT_NULL(test, why);
++}
++
+ static void q2chg_test_bite(struct kunit *test)
+ {
+ 	struct q2chg_snapshot s;
+@@ -554,6 +651,8 @@ static struct kunit_case q2chg_test_cases[] = {
+ 	KUNIT_CASE(q2chg_test_float_target),
+ 	KUNIT_CASE(q2chg_test_readback),
+ 	KUNIT_CASE(q2chg_test_fcc_700ma),
++	KUNIT_CASE(q2chg_test_fcc_1800ma),
++	KUNIT_CASE(q2chg_test_fcc_step_select),
+ 	KUNIT_CASE(q2chg_test_bite),
+ 	KUNIT_CASE(q2chg_test_guard_stops),
+ 	KUNIT_CASE(q2chg_test_guard_temperature),
+diff --git a/drivers/misc/quest2-charger-guard.h b/drivers/misc/quest2-charger-guard.h
+index 31d7055db..50e7c4eb0 100644
+--- a/drivers/misc/quest2-charger-guard.h
++++ b/drivers/misc/quest2-charger-guard.h
+@@ -84,15 +84,50 @@
+  */
+ #define Q2CHG_FCC_700MA		0x0e	/* 0.70 A */
+ 
++/*
++ * The fast-charge current with the oculus,charging-current-1800ma DT
++ * property: 1.80 A, the profile's 1.82 A (0.5 C, used at 10..45 degC on the
++ * pack thermistor) as Android itself leaves it in the register, but only
++ * while the pack gauge reads 12.0..45.0 degC; at 10.0..12.0 degC it is
++ * 0.70 A as above. The gauge reads about 1.5 degC above the thermistor, so
++ * its 45.0 degC is below the profile's 45 degC and its 12.0 degC (the
++ * profile's cold hysteresis point) is above the profile's 10 degC. At
++ * probe, before the first gauge sample, it is 0.70 A.
++ */
++#define Q2CHG_FCC_1800MA	0x24	/* 1.80 A */
++#define Q2CHG_FCC_FULL_TEMP_MIN	120	/* 0.1 degC on the gauge */
++#define Q2CHG_FCC_FULL_TEMP_MAX	450
++
+ enum q2chg_fcc_step {
+ 	Q2CHG_FCC_STEP_500MA,	/* the default: no property */
+ 	Q2CHG_FCC_STEP_700MA,	/* oculus,charging-current-700ma */
++	Q2CHG_FCC_STEP_1800MA,	/* oculus,charging-current-1800ma */
+ };
+ 
+-/* The fast-charge current of a step */
+-static inline u8 q2chg_fcc_target(enum q2chg_fcc_step step)
++/*
++ * The step the DT properties select. Both properties at once are a
++ * contradiction: the default 0.5 A, and *why says so.
++ */
++static inline enum q2chg_fcc_step
++q2chg_fcc_step_select(bool step_700ma, bool step_1800ma, const char **why)
++{
++	*why = NULL;
++	if (step_700ma && step_1800ma) {
++		*why = "both fast-charge current steps set";
++		return Q2CHG_FCC_STEP_500MA;
++	}
++	if (step_1800ma)
++		return Q2CHG_FCC_STEP_1800MA;
++	if (step_700ma)
++		return Q2CHG_FCC_STEP_700MA;
++	return Q2CHG_FCC_STEP_500MA;
++}
++
++/* The fast-charge current of a step before any gauge sample (at probe) */
++static inline u8 q2chg_fcc_initial(enum q2chg_fcc_step step)
+ {
+ 	switch (step) {
++	case Q2CHG_FCC_STEP_1800MA:
+ 	case Q2CHG_FCC_STEP_700MA:
+ 		return Q2CHG_FCC_700MA;
+ 	case Q2CHG_FCC_STEP_500MA:
+@@ -101,6 +136,15 @@ static inline u8 q2chg_fcc_target(enum q2chg_fcc_step step)
+ 	}
+ }
+ 
++/* The fast-charge current of a step at a gauge temperature (0.1 degC) */
++static inline u8 q2chg_fcc_target(enum q2chg_fcc_step step, int temp)
++{
++	if (step == Q2CHG_FCC_STEP_1800MA &&
++	    temp >= Q2CHG_FCC_FULL_TEMP_MIN && temp <= Q2CHG_FCC_FULL_TEMP_MAX)
++		return Q2CHG_FCC_1800MA;
++	return q2chg_fcc_initial(step);
++}
++
+ /*
+  * Settings the keepalive does not write and requires as Android's charger
+  * driver leaves them: the JEITA thresholds of the battery profile (soft
+diff --git a/drivers/misc/quest2-charger-status.c b/drivers/misc/quest2-charger-status.c
+index edb2c2fbe..cf40d0d9d 100644
+--- a/drivers/misc/quest2-charger-status.c
++++ b/drivers/misc/quest2-charger-status.c
+@@ -37,7 +37,12 @@
+  *   FAST_CHARGE_CURRENT_CFG (0x1061) := 0x0a once at probe (0.5 A at
+  *       50 mA per step, under a third of the profile's 1.82 A), or 0x0e
+  *       (0.70 A, the profile's reduced current of 0.72 A rounded down to
+- *       the step) with the "oculus,charging-current-700ma" DT property;
++ *       the step) with the "oculus,charging-current-700ma" DT property.
++ *       With "oculus,charging-current-1800ma" instead it is 0x0e at probe
++ *       and then, every 30 s while charging, 0x24 (1.80 A, the profile's
++ *       1.82 A as Android leaves it) while the battery gauge reads
++ *       12.0..45.0 degC and 0x0e at 10.0..12.0 degC, read back right after
++ *       each change. Both properties at once select 0x0a;
+  *   FLOAT_VOLTAGE_CFG (0x1070) := 0x32 (4.10 V) once at probe if it reads
+  *       above that, never upwards. 4.10 V is the lowest float voltage the
+  *       battery profile uses at or below 45 degC for any pack state, and the
+@@ -71,7 +76,9 @@
+  * and its hysteresis, where the stock charger already lowers its float
+  * voltage and current; the lower limits are its soft cool point and cold
+  * hysteresis; the gauge reads about 1.5 degC above the pack thermistor the
+- * stock charger uses, which adds margin), the last watchdog pet worked and
++ * stock charger uses, which adds margin at the warm end and takes some
++ * away at the cool end, where the current is at most the profile's 0.72 A
++ * of 5..10 degC), the last watchdog pet worked and
+  * charging was enabled at probe. If the enable write fails, the stop becomes
+  * sticky.
+  *
+@@ -447,6 +454,38 @@ static int q2chg_source_icl(struct q2chg_keepalive *ka,
+ 	return 0;
+ }
+ 
++/*
++ * Change the fast-charge current and read it back at once. A failed write
++ * or read, or another value, halts the keepalive.
++ */
++static void q2chg_set_fcc(struct q2chg_keepalive *ka, u8 fcc)
++{
++	char t[16];
++	u8 val = 0;
++	int ret;
++
++	if (fcc == ka->fcc_set)
++		return;
++
++	ret = q2chg_write(ka->sdev, Q2CHG_FCC_CFG, fcc);
++	if (!ret)
++		ret = q2chg_read(ka->sdev, Q2CHG_FCC_CFG, &val);
++	if (!ret && val != fcc) {
++		dev_err(ka->dev, "fast-charge current reads 0x%02x after writing 0x%02x\n",
++			val, fcc);
++		ret = -EIO;
++	}
++	if (ret) {
++		q2chg_halt(ka, "fast-charge current change failed", NULL, ret);
++		return;
++	}
++
++	dev_info(ka->dev, "fast-charge current %d -> %d mA at %s degC\n",
++		 q2chg_cur_ma(ka->fcc_set), q2chg_cur_ma(fcc),
++		 q2chg_temp_str(ka->temp, t, sizeof(t)));
++	ka->fcc_set = fcc;
++}
++
+ /*
+  * NULL if charging may resume, else why not. The charger configuration was
+  * read back earlier in the same period.
+@@ -576,6 +615,15 @@ static void q2chg_work(struct work_struct *work)
+ 		      ka->icl_limited ? "charger chip too hot" : "charger chip not hot", &s);
+ 	if (ka->halted)
+ 		return;
++	/*
++	 * The fast-charge current for this sample's temperature. Charging
++	 * means the gauge read in this period (a failed read stops it).
++	 */
++	if (ka->state == Q2CHG_CHARGING) {
++		q2chg_set_fcc(ka, q2chg_fcc_target(ka->fcc_step, ka->temp));
++		if (ka->halted)
++			return;
++	}
+ 
+ 	ret = q2chg_write(ka->sdev, Q2CHG_WD_PET, BIT(0));
+ 	if (ret) {
+@@ -703,6 +751,7 @@ static int q2chg_keepalive_start(struct spmi_device *sdev)
+ 	struct q2chg_keepalive *ka;
+ 	struct q2chg_snapshot hs;
+ 	enum q2chg_handover handover;
++	bool step_700ma, step_1800ma;
+ 	const char *why;
+ 	int ret;
+ 
+@@ -757,10 +806,15 @@ static int q2chg_keepalive_start(struct spmi_device *sdev)
+ 	 * Cap the fast-charge current: 0.5 A, or the step a DT property
+ 	 * selects. Input current, JEITA and timers keep Android's values.
+ 	 */
+-	ka->fcc_step = Q2CHG_FCC_STEP_500MA;
+-	if (device_property_read_bool(dev, "oculus,charging-current-700ma"))
+-		ka->fcc_step = Q2CHG_FCC_STEP_700MA;
+-	ka->fcc_set = q2chg_fcc_target(ka->fcc_step);
++	step_700ma = device_property_read_bool(dev,
++					       "oculus,charging-current-700ma");
++	step_1800ma = device_property_read_bool(dev,
++						"oculus,charging-current-1800ma");
++	ka->fcc_step = q2chg_fcc_step_select(step_700ma, step_1800ma, &why);
++	if (why)
++		dev_err(dev, "%s; fast-charge current %d mA\n", why,
++			q2chg_cur_ma(Q2CHG_FCC_KEEPALIVE));
++	ka->fcc_set = q2chg_fcc_initial(ka->fcc_step);
+ 	ret = q2chg_write(sdev, Q2CHG_FCC_CFG, ka->fcc_set);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret,
+-- 
+2.53.0
+

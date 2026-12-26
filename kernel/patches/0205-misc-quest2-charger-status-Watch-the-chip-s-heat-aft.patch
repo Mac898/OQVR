@@ -1,0 +1,317 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Fri, 25 Dec 2026 14:54:34 +1100
+Subject: [PATCH 205/217] misc: quest2-charger-status: Watch the chip's heat
+ after a stop too
+
+After a stop until reboot nothing read the charger chip's temperature any
+more, although the chip goes on carrying the headset's own load, no thermal
+zone covers it and the hardware's thermal regulation is off on this board.
+Look at it every 30 s, and lower the input current limit to 500 mA while it is
+too hot, as during charging. The watchdog stays unfed.
+
+If the PMIC's identification can't be read at probe, the driver gave up with
+charging on as the previous kernel left it. Send the charging disable and stop
+like after any other failure at the start, also if the enable register
+can't be read first: only its bit 0 is defined, and the rest reads 0. A
+PMIC that reads as another chip gets no write, as before.
+
+Source: vendor kernel, smb5-lib.c:7561-7576 (500 mA on DIE_TEMP_RST_BIT),
+smb5-reg.h:478-482, 61-62.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/quest2-charger-status.c | 176 +++++++++++++++++++++------
+ 1 file changed, 139 insertions(+), 37 deletions(-)
+
+diff --git a/drivers/misc/quest2-charger-status.c b/drivers/misc/quest2-charger-status.c
+index ec2806960..6c88195c6 100644
+--- a/drivers/misc/quest2-charger-status.c
++++ b/drivers/misc/quest2-charger-status.c
+@@ -86,7 +86,13 @@
+  * where it should be. If any value differs, it disables charging, takes back a
+  * raised float voltage and stops all other writes including the pet, so the
+  * watchdog bite disables charging too if that write didn't take; this lasts
+- * until reboot. A disable that didn't take is tried again every 30 s.
++ * until reboot. A disable that didn't take is tried again every 30 s. The
++ * chip's heat is still looked at every 30 s, and the input current limit goes
++ * down to 500 mA and back for it as below, since the headset's own load goes on.
++ *
++ * If the PMIC's identification can't be read at probe, the driver sends the
++ * charging disable too and stays stopped like that; it writes nothing more once
++ * the identification reads as another chip's.
+  *
+  * A register read that fails is tried three times at once. If the charger
+  * still can't be read, charging is disabled and the watchdog not fed in that
+@@ -383,6 +389,7 @@ struct q2chg_keepalive {
+ 	bool icl_limited;	/* input limit lowered for a hot chip */
+ 	unsigned int icl_cool;
+ 	u8 icl;			/* handover input current limit */
++	bool icl_known;		/* it has been read */
+ 	u8 icl_set;		/* the input current limit in place */
+ 	bool icl_written;	/* the keepalive has written it */
+ 	bool icl_follow;	/* input limit by source */
+@@ -395,6 +402,7 @@ struct q2chg_keepalive {
+ 	bool held;		/* handed over disabled, not enabled since */
+ 	bool halted;		/* a fault: no more writes but the disable, no pets */
+ 	bool off_pending;	/* the last disable didn't take: to be repeated */
++	bool unidentified;	/* the PMIC's identification can't be read */
+ 	unsigned int read_fails;	/* periods in a row that couldn't read the charger */
+ 	u64 read_fail_ms;	/* the last one counted */
+ 	u64 start_ms;
+@@ -453,13 +461,18 @@ static int q2chg_masked_write(struct spmi_device *sdev, u16 addr, u8 mask,
+ 	return q2chg_write(sdev, addr, (old & ~mask) | (val & mask));
+ }
+ 
+-/* Disable charging and read that back */
++/*
++ * Disable charging and read that back. Also if the register can't be read
++ * before: the vendor driver has no other bit in it, and they read 0.
++ */
+ static int q2chg_charging_off(struct spmi_device *sdev)
+ {
+ 	u8 en = 0;
+ 	int ret;
+ 
+-	ret = q2chg_masked_write(sdev, Q2CHG_CHG_EN_CMD, BIT(0), 0);
++	if (q2chg_read(sdev, Q2CHG_CHG_EN_CMD, &en))
++		en = 0;
++	ret = q2chg_write(sdev, Q2CHG_CHG_EN_CMD, en & ~BIT(0));
+ 	if (!ret)
+ 		ret = q2chg_read(sdev, Q2CHG_CHG_EN_CMD, &en);
+ 	if (!ret && (en & BIT(0)))
+@@ -610,9 +623,10 @@ static void q2chg_halt(struct q2chg_keepalive *ka, const char *why,
+ 	WRITE_ONCE(ka->stop_reason, why);
+ 	ka->state = Q2CHG_STOPPED;
+ 	ret = q2chg_disable(ka);
+-	/* Nothing watches the chip from here on: take back a raised limit */
+-	if (ka->icl_set > ka->icl)
+-		q2chg_write(ka->sdev, Q2CHG_USBIN_ICL_CFG, ka->icl);
++	/* Nothing watches the source from here on: take back a raised limit */
++	if (ka->icl_set > ka->icl &&
++	    !q2chg_write(ka->sdev, Q2CHG_USBIN_ICL_CFG, ka->icl))
++		ka->icl_set = ka->icl;
+ 	if (s)
+ 		dev_err(ka->dev,
+ 			"charging stopped: %s: fast-charge 0x%02x (want 0x%02x), float 0x%02x (want 0x%02x), watchdog 0x%02x/0x%02x (want 0x%02x/0x%02x), JEITA %*ph (want %*ph), safety timer 0x%02x (want 0x%02x) (charging-disable write %d); watchdog no longer fed, until reboot\n",
+@@ -625,9 +639,7 @@ static void q2chg_halt(struct q2chg_keepalive *ka, const char *why,
+ 		dev_err(ka->dev,
+ 			"charging stopped: %s (%d) (charging-disable write %d); watchdog no longer fed, until reboot\n",
+ 			why, err, ret);
+-	if (ret)
+-		schedule_delayed_work(&ka->work,
+-				      msecs_to_jiffies(Q2CHG_PET_INTERVAL));
++	schedule_delayed_work(&ka->work, msecs_to_jiffies(Q2CHG_PET_INTERVAL));
+ 
+ 	/* Also the handover's, before the first write or if that failed */
+ 	if (!ka->flt.up && ka->fv_target <= Q2CHG_FV_CAP)
+@@ -641,6 +653,61 @@ static void q2chg_halt(struct q2chg_keepalive *ka, const char *why,
+ 		q2chg_fv_mv(Q2CHG_FV_CAP), fv_ret);
+ }
+ 
++/*
++ * The input current limit for a hot chip, without the rest of a pass: down to
++ * 500 mA, and back to the previous kernel's after two samples that are not hot.
++ * It goes by the limit that the register has now, and never raises one that
++ * the keepalive did not lower. Whatever fails is the next period's to repeat.
++ */
++static void q2chg_watch_heat(struct q2chg_keepalive *ka)
++{
++	struct q2chg_snapshot s = {};
++	bool hot, limited;
++	u8 icl, want, val = 0;
++	int ret;
++
++	if (q2chg_read(ka->sdev, Q2CHG_USBIN_INT_RT_STS, &s.usbin_rt) ||
++	    q2chg_read(ka->sdev, Q2CHG_DIE_TEMP_STATUS, &s.die_temp))
++		return;
++	ka->die_temp = s.die_temp;
++	hot = q2chg_chip_hot(&s);
++	if (!hot && (!ka->icl_limited || ka->samples.early))
++		return;
++	if (q2chg_read(ka->sdev, Q2CHG_USBIN_ICL_CFG, &icl))
++		return;
++	if (!ka->icl_known) {
++		/* This is what it goes back to, so two reads have to agree */
++		if (q2chg_read(ka->sdev, Q2CHG_USBIN_ICL_CFG, &val) || val != icl)
++			return;
++		ka->icl = icl;
++		ka->icl_set = icl;
++		ka->icl_known = true;
++	}
++
++	limited = q2chg_icl_limited(ka->icl_limited, &ka->icl_cool, hot);
++	want = q2chg_icl_target(ka->icl, limited);
++	if (limited ? icl <= want : icl != ka->icl_set || icl == want) {
++		ka->icl_limited = limited;
++		return;
++	}
++
++	ka->icl_written = true;
++	ret = q2chg_write(ka->sdev, Q2CHG_USBIN_ICL_CFG, want);
++	if (!ret)
++		ret = q2chg_read(ka->sdev, Q2CHG_USBIN_ICL_CFG, &val);
++	if (!ret && val != want)
++		ret = -EIO;
++	dev_err(ka->dev,
++		"input current limit %d -> %d mA: charger chip %s (die temperature status 0x%02x, reset 0x%02x, shutdown 0x%02x), charging stopped (write %d)\n",
++		q2chg_cur_ma(icl), q2chg_cur_ma(want),
++		limited ? "too hot" : "not hot", s.die_temp, Q2CHG_DIE_TEMP_RST,
++		Q2CHG_DIE_TEMP_SHDN, ret);
++	if (ret)
++		return;
++	ka->icl_set = want;
++	ka->icl_limited = limited;
++}
++
+ /*
+  * This period can't read the charger: charging off, and the watchdog not fed,
+  * since nothing shows what it would keep going. The next period that can read
+@@ -1159,6 +1226,48 @@ static void q2chg_end_sleep_off(struct q2chg_keepalive *ka)
+ 		q2chg_stop_charging(ka, "charging-enable write failed", true);
+ }
+ 
++/* 0 if the PMIC's identification could be read; @other: it isn't the PM8150B */
++static int q2chg_identify(struct spmi_device *sdev, bool *other)
++{
++	u8 type, subtype;
++	int ret;
++
++	*other = false;
++	ret = q2chg_read(sdev, Q2CHG_REVID_TYPE, &type);
++	if (!ret)
++		ret = q2chg_read(sdev, Q2CHG_REVID_SUBTYPE, &subtype);
++	if (ret)
++		return ret;
++
++	if (type != Q2CHG_PMIC_TYPE || subtype != Q2CHG_PM8150B_SUBTYPE) {
++		dev_err(&sdev->dev, "not a PM8150B (type 0x%02x subtype 0x%02x)\n",
++			type, subtype);
++		*other = true;
++	}
++	return 0;
++}
++
++/*
++ * A period after a halt: a disable that didn't take, and the chip's heat. The
++ * watchdog is not fed.
++ */
++static void q2chg_halted_pass(struct q2chg_keepalive *ka)
++{
++	bool other;
++
++	if (ka->unidentified) {
++		ka->unidentified = q2chg_identify(ka->sdev, &other);
++		if (other)
++			return;
++	}
++	if (ka->off_pending && !q2chg_disable(ka))
++		dev_err(ka->dev, "charging disabled now, until reboot\n");
++	q2chg_sample(&ka->samples, ktime_get_boottime() / NSEC_PER_MSEC);
++	if (!ka->unidentified)
++		q2chg_watch_heat(ka);
++	schedule_delayed_work(&ka->work, msecs_to_jiffies(Q2CHG_PET_INTERVAL));
++}
++
+ static void q2chg_work(struct work_struct *work)
+ {
+ 	struct q2chg_keepalive *ka =
+@@ -1174,13 +1283,7 @@ static void q2chg_work(struct work_struct *work)
+ 	if (READ_ONCE(ka->sleeping))
+ 		return;
+ 	if (ka->halted) {
+-		if (!ka->off_pending)
+-			return;
+-		if (!q2chg_disable(ka))
+-			dev_err(ka->dev, "charging disabled now, until reboot\n");
+-		else
+-			schedule_delayed_work(&ka->work,
+-					      msecs_to_jiffies(Q2CHG_PET_INTERVAL));
++		q2chg_halted_pass(ka);
+ 		return;
+ 	}
+ 
+@@ -1577,7 +1680,8 @@ static void q2chg_keepalive_stop(void *data)
+ 		power_supply_put(ka->batt);
+ }
+ 
+-static int q2chg_keepalive_start(struct spmi_device *sdev)
++/* @id_err: why the PMIC's identification can't be read, or 0 */
++static int q2chg_keepalive_start(struct spmi_device *sdev, int id_err)
+ {
+ 	struct device *dev = &sdev->dev;
+ 	struct q2chg_keepalive *ka;
+@@ -1613,6 +1717,11 @@ static int q2chg_keepalive_start(struct spmi_device *sdev)
+ 	 * Each way out from here that leaves the keepalive off is a halt: charging
+ 	 * is on as the previous kernel left it, and must not stay so.
+ 	 */
++	if (id_err) {
++		ka->unidentified = true;
++		q2chg_halt(ka, "charger chip can't be identified", NULL, id_err);
++		return 0;
++	}
+ 	ret = q2chg_read_snapshot(sdev, &hs);
+ 	if (ret) {
+ 		q2chg_halt(ka, "charger handover read failed", NULL, ret);
+@@ -1623,6 +1732,9 @@ static int q2chg_keepalive_start(struct spmi_device *sdev)
+ 
+ 	ka->fv = hs.fv;
+ 	ka->fv_target = hs.fv;
++	ka->icl = hs.icl_cfg;
++	ka->icl_set = hs.icl_cfg;
++	ka->icl_known = true;
+ 	handover = q2chg_handover_check(&hs, &why);
+ 	if (handover == Q2CHG_HANDOVER_REFUSED) {
+ 		dev_err(dev,
+@@ -1641,8 +1753,6 @@ static int q2chg_keepalive_start(struct spmi_device *sdev)
+ 	 */
+ 	ka->handover = handover;
+ 	ka->wd_cfg = hs.wd_cfg;
+-	ka->icl = hs.icl_cfg;
+-	ka->icl_set = hs.icl_cfg;
+ 	ka->icl_follow = device_property_read_bool(dev, "oculus,input-limit-from-source");
+ 	ka->held = !(hs.en & BIT(0));
+ 
+@@ -1733,29 +1843,21 @@ static int q2chg_keepalive_start(struct spmi_device *sdev)
+ 
+ static int q2chg_probe(struct spmi_device *sdev)
+ {
+-	u8 type, subtype;
++	bool keepalive, other;
+ 	int ret;
+ 
+-	ret = q2chg_read(sdev, Q2CHG_REVID_TYPE, &type);
+-	if (ret)
+-		return dev_err_probe(&sdev->dev, ret, "REVID type read\n");
+-
+-	ret = q2chg_read(sdev, Q2CHG_REVID_SUBTYPE, &subtype);
+-	if (ret)
+-		return dev_err_probe(&sdev->dev, ret, "REVID subtype read\n");
+-
+-	if (type != Q2CHG_PMIC_TYPE || subtype != Q2CHG_PM8150B_SUBTYPE) {
+-		dev_err(&sdev->dev, "not a PM8150B (type 0x%02x subtype 0x%02x)\n",
+-			type, subtype);
++	keepalive = device_property_read_bool(&sdev->dev,
++					      "oculus,charging-keepalive");
++	ret = q2chg_identify(sdev, &other);
++	if (other)
+ 		return -ENODEV;
+-	}
+-
+-	q2chg_log(sdev);
++	if (ret && !keepalive)
++		return dev_err_probe(&sdev->dev, ret, "REVID read\n");
+ 
+-	if (device_property_read_bool(&sdev->dev, "oculus,charging-keepalive"))
+-		return q2chg_keepalive_start(sdev);
++	if (!ret)
++		q2chg_log(sdev);
+ 
+-	return 0;
++	return keepalive ? q2chg_keepalive_start(sdev, ret) : 0;
+ }
+ 
+ static const struct of_device_id q2chg_of_match[] = {
+-- 
+2.53.0
+

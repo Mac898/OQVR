@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 19:18:32 +1100
+Subject: [PATCH 156/188] Bluetooth: hci_qca: Restart a stalled controller with
+ a clean port
+
+A controller that stops taking data (CTS held off) leaves a half-sent
+packet in hu->tx_skb and data in the port. The retry then
+
+- waits up to 30 s in the port's close for that data to go out,
+- sends the rest of the old packet to the freshly powered controller, ahead
+  of the first command,
+- can wait for ever in qca_set_baudrate(), if the request stays queued.
+
+A packet half received when the controller stops stays as well. The new
+controller's first bytes complete it, so the answers of every try of the
+setup are lost.
+
+And if the power-on or serdev_device_open() fails, the port stays closed
+while HCI_UART_PROTO_READY says it is open: the retry, or the core's
+cleanup, then closes or flushes a tty that is already released.
+
+Close the port in one place, which drops what was queued for the controller
+before its restart and what was half received from it, and keep
+HCI_UART_PROTO_READY true to the port's state. Bound the wait for the baud
+rate request.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/bluetooth/hci_qca.c    | 80 ++++++++++++++++++++++++++--------
+ drivers/bluetooth/hci_serdev.c |  8 ++--
+ 2 files changed, 67 insertions(+), 21 deletions(-)
+
+diff --git a/drivers/bluetooth/hci_qca.c b/drivers/bluetooth/hci_qca.c
+index 4ca826c7b..c0e487b44 100644
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -1568,6 +1568,7 @@ static int qca_set_baudrate(struct hci_dev *hdev, uint8_t baudrate)
+ {
+ 	struct hci_uart *hu = hci_get_drvdata(hdev);
+ 	struct qca_data *qca = hu->priv;
++	unsigned long timeout;
+ 	struct sk_buff *skb;
+ 	u8 cmd[] = { 0x01, 0x48, 0xFC, 0x01, 0x00 };
+ 
+@@ -1589,10 +1590,17 @@ static int qca_set_baudrate(struct hci_dev *hdev, uint8_t baudrate)
+ 	skb_queue_tail(&qca->txq, skb);
+ 	hci_uart_tx_wakeup(hu);
+ 
+-	/* Wait for the baudrate change request to be sent */
+-
+-	while (!skb_queue_empty(&qca->txq))
++	/* Wait for the baudrate change request to be sent. It stays queued if
++	 * the controller has stopped taking data.
++	 */
++	timeout = jiffies + HCI_CMD_TIMEOUT;
++	while (!skb_queue_empty(&qca->txq)) {
++		if (time_after(jiffies, timeout)) {
++			bt_dev_err(hdev, "baudrate change request not sent");
++			return -ETIMEDOUT;
++		}
+ 		usleep_range(100, 200);
++	}
+ 
+ 	if (hu->serdev)
+ 		serdev_device_wait_until_sent(hu->serdev,
+@@ -2010,6 +2018,48 @@ static bool qca_wakeup(struct hci_dev *hdev)
+ 	return wakeup;
+ }
+ 
++/* HCI_UART_PROTO_READY says that the port is open; hci_serdev.c relies on it
++ * as well. A port must not be closed twice.
++ */
++static int qca_port_open(struct hci_uart *hu)
++{
++	int ret;
++
++	ret = serdev_device_open(hu->serdev);
++	if (ret) {
++		bt_dev_err(hu->hdev, "failed to open port");
++		return ret;
++	}
++
++	set_bit(HCI_UART_PROTO_READY, &hu->flags);
++
++	return 0;
++}
++
++/* Everything still queued was meant for the controller before its restart. A
++ * controller that has stopped taking data can also leave a half-sent packet
++ * behind, and closing a port with data in it waits up to 30 seconds. A packet
++ * half received before the restart must not take its other half from what the
++ * controller sends after it.
++ */
++static void qca_port_close(struct hci_uart *hu)
++{
++	struct qca_data *qca = hu->priv;
++
++	if (test_and_clear_bit(HCI_UART_PROTO_READY, &hu->flags)) {
++		flush_work(&hu->write_work);
++		kfree_skb(hu->tx_skb);
++		hu->tx_skb = NULL;
++
++		serdev_device_write_flush(hu->serdev);
++		serdev_device_close(hu->serdev);
++	}
++
++	/* Nothing is received any more */
++	kfree_skb(qca->rx_skb);
++	qca->rx_skb = NULL;
++}
++
+ static int qca_port_reopen(struct hci_uart *hu)
+ {
+ 	int ret;
+@@ -2019,12 +2069,10 @@ static int qca_port_reopen(struct hci_uart *hu)
+ 	 * Without this, we will have RTS and CTS synchronization
+ 	 * issues.
+ 	 */
+-	serdev_device_close(hu->serdev);
+-	ret = serdev_device_open(hu->serdev);
+-	if (ret) {
+-		bt_dev_err(hu->hdev, "failed to open port");
++	qca_port_close(hu);
++	ret = qca_port_open(hu);
++	if (ret)
+ 		return ret;
+-	}
+ 
+ 	hci_uart_set_flow_control(hu, false);
+ 
+@@ -2044,16 +2092,14 @@ static int qca_regulator_init(struct hci_uart *hu)
+ 	qcadev = serdev_device_get_drvdata(hu->serdev);
+ 
+ 	if (!qcadev->bt_power->vregs_on) {
+-		serdev_device_close(hu->serdev);
++		qca_port_close(hu);
+ 		ret = qca_regulator_enable(qcadev);
+ 		if (ret)
+ 			return ret;
+ 
+-		ret = serdev_device_open(hu->serdev);
+-		if (ret) {
+-			bt_dev_err(hu->hdev, "failed to open port");
++		ret = qca_port_open(hu);
++		if (ret)
+ 			return ret;
+-		}
+ 	}
+ 
+ 	switch (soc_type) {
+@@ -2447,12 +2493,10 @@ static int __qca_setup(struct hci_uart *hu)
+ 		if (retries < MAX_INIT_RETRIES) {
+ 			bt_dev_warn(hdev, "Retry BT power ON:%d", retries);
+ 			if (hu->serdev) {
+-				serdev_device_close(hu->serdev);
+-				ret = serdev_device_open(hu->serdev);
+-				if (ret) {
+-					bt_dev_err(hdev, "failed to open port");
++				qca_port_close(hu);
++				ret = qca_port_open(hu);
++				if (ret)
+ 					return ret;
+-				}
+ 			}
+ 			retries++;
+ 			goto retry;
+diff --git a/drivers/bluetooth/hci_serdev.c b/drivers/bluetooth/hci_serdev.c
+index d2eaf2f12..ac368c508 100644
+--- a/drivers/bluetooth/hci_serdev.c
++++ b/drivers/bluetooth/hci_serdev.c
+@@ -101,11 +101,13 @@ static int hci_uart_flush(struct hci_dev *hdev)
+ 		kfree_skb(hu->tx_skb); hu->tx_skb = NULL;
+ 	}
+ 
++	/* The port is closed if a setup failed to open it again. */
++	if (!test_bit(HCI_UART_PROTO_READY, &hu->flags))
++		return 0;
++
+ 	/* Flush any pending characters in the driver and discipline. */
+ 	serdev_device_write_flush(hu->serdev);
+-
+-	if (test_bit(HCI_UART_PROTO_READY, &hu->flags))
+-		hu->proto->flush(hu);
++	hu->proto->flush(hu);
+ 
+ 	return 0;
+ }
+-- 
+2.53.0
+

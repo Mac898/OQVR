@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 16:56:21 +1100
+Subject: [PATCH 146/149] misc: quest2-charger-status: Lower the float voltage
+ on an early sensor event
+
+For two minutes from probe a 4.40 V float voltage may stay without a worn
+state, since no client can have enabled the proximity sensor yet. An MCU
+restart, dropped data or a covered report without fresh IMU samples in that
+time left the state unknown, which was still allowed, so the float voltage
+stayed up to two minutes on a headset that may have been put on.
+
+Such an event shows that the sensor was in use. End the wait with it: no
+reading then counts as a lost one, and the pass that the event starts lowers
+the float voltage.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/quest2-charger-guard-test.c | 21 ++++++++++++++++++
+ drivers/misc/quest2-charger-guard.h      | 28 +++++++++++++++++++-----
+ drivers/misc/quest2-charger-status.c     | 10 ++++-----
+ 3 files changed, 47 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/misc/quest2-charger-guard-test.c b/drivers/misc/quest2-charger-guard-test.c
+index d6ef50207..b5eb58701 100644
+--- a/drivers/misc/quest2-charger-guard-test.c
++++ b/drivers/misc/quest2-charger-guard-test.c
+@@ -930,6 +930,26 @@ static void q2chg_test_float_hold(struct kunit *test)
+ 	KUNIT_EXPECT_TRUE(test, float_run(&r, 600000));
+ }
+ 
++/* An event from the sensor lowers it at the next look, also soon after probe */
++static void q2chg_test_float_event(struct kunit *test)
++{
++	static const enum quest2_worn worn[] = {
++		QUEST2_WORN_UNKNOWN, QUEST2_WORN_YES, QUEST2_WORN_NO,
++	};
++	struct float_run r;
++	int i, event;
++
++	for (i = 0; i < ARRAY_SIZE(worn); i++) {
++		for (event = 0; event < 2; event++) {
++			float_run_init(&r);
++			r.worn = q2chg_float_worn(&r.f, worn[i], event);
++			KUNIT_EXPECT_EQ(test, float_run(&r, 30000),
++					!event && worn[i] != QUEST2_WORN_YES);
++			KUNIT_EXPECT_NULL(test, r.f.fault);
++		}
++	}
++}
++
+ /* Faults last until reboot, whether it was up or down */
+ static void q2chg_test_float_faults(struct kunit *test)
+ {
+@@ -986,6 +1006,7 @@ static struct kunit_case q2chg_test_cases[] = {
+ 	KUNIT_CASE(q2chg_test_float_follow),
+ 	KUNIT_CASE(q2chg_test_float_return),
+ 	KUNIT_CASE(q2chg_test_float_hold),
++	KUNIT_CASE(q2chg_test_float_event),
+ 	KUNIT_CASE(q2chg_test_float_faults),
+ 	KUNIT_CASE(q2chg_test_full),
+ 	{}
+diff --git a/drivers/misc/quest2-charger-guard.h b/drivers/misc/quest2-charger-guard.h
+index 7661295e1..3a215a480 100644
+--- a/drivers/misc/quest2-charger-guard.h
++++ b/drivers/misc/quest2-charger-guard.h
+@@ -605,15 +605,15 @@ static inline enum q2chg_res q2chg_res_next(enum q2chg_res tripped,
+ 
+ /*
+  * NULL if 4.40 V may stay, else why not. cycles < 0: could not be read.
+- * @seen_off: it has read as not worn before. @up_ms: time since probe.
++ * @seen: the sensor has been in use before. @up_ms: time since probe.
+  */
+ static inline const char *q2chg_float_blocker(enum q2chg_res res, int cycles,
+ 					      enum quest2_worn worn,
+-					      bool seen_off, u64 up_ms)
++					      bool seen, u64 up_ms)
+ {
+ 	if (worn == QUEST2_WORN_YES)
+ 		return "headset worn";
+-	if (worn != QUEST2_WORN_NO && seen_off)
++	if (worn != QUEST2_WORN_NO && seen)
+ 		return "proximity reading lost";
+ 	if (worn != QUEST2_WORN_NO && up_ms > Q2CHG_WORN_WAIT_MS)
+ 		return "no proximity reading";
+@@ -653,7 +653,7 @@ static inline const char *q2chg_float_fault(enum q2chg_res res, int cycles,
+ 
+ struct q2chg_float {
+ 	bool up;		/* the handover's 4.40 V is in place */
+-	bool seen_off;		/* the headset has read as not worn */
++	bool seen;		/* not worn has been read, or the sensor had an event */
+ 	bool holding;		/* everything allows it, since hold_ms */
+ 	u64 hold_ms;
+ 	u64 look_ms;		/* the last look */
+@@ -662,6 +662,22 @@ struct q2chg_float {
+ 	const char *why;	/* why it is at 4.10 V */
+ };
+ 
++/*
++ * The worn state for a look at the caps. @event: since the last look the sensor
++ * was covered, however briefly, its MCU restarted or a report may have been
++ * lost. Then "not worn" doesn't count yet, and the wait for a first reading is
++ * over: there was a sensor to read, so no reading is a lost one.
++ */
++static inline enum quest2_worn q2chg_float_worn(struct q2chg_float *f,
++						enum quest2_worn worn,
++						bool event)
++{
++	if (!event)
++		return worn;
++	f->seen = true;
++	return worn == QUEST2_WORN_NO ? QUEST2_WORN_UNKNOWN : worn;
++}
++
+ /*
+  * One look at the caps: whether the float voltage should be the handover's
+  * (true) or 4.10 V. The caller sets f->up once it has changed it.
+@@ -675,11 +691,11 @@ static inline bool q2chg_float_next(struct q2chg_float *f, enum q2chg_res res,
+ 				    bool mcu_restarts, bool may_raise,
+ 				    u64 now_ms)
+ {
+-	const char *why = q2chg_float_blocker(res, cycles, worn, f->seen_off,
++	const char *why = q2chg_float_blocker(res, cycles, worn, f->seen,
+ 					      now_ms - f->start_ms);
+ 
+ 	if (worn == QUEST2_WORN_NO)
+-		f->seen_off = true;
++		f->seen = true;
+ 	if (now_ms - f->look_ms > Q2CHG_FLOAT_GAP_MS)
+ 		f->holding = false;
+ 	f->look_ms = now_ms;
+diff --git a/drivers/misc/quest2-charger-status.c b/drivers/misc/quest2-charger-status.c
+index 29f0ea25c..e25a4893f 100644
+--- a/drivers/misc/quest2-charger-status.c
++++ b/drivers/misc/quest2-charger-status.c
+@@ -123,8 +123,9 @@
+  * reading counts as worn: the client or its stream has ended, the MCU has
+  * restarted, data from it was dropped since the last report, which may have
+  * been a newer one, or the sensor is off. Only the first reading may take two
+- * minutes from probe. The first period that misses any of these lowers the float
+- * voltage to 4.10 V and reads it back. The battery temperature limits are the
++ * minutes from probe, unless one of those events comes first. The first
++ * period that misses any of these lowers the float voltage to 4.10 V and reads
++ * it back. The battery temperature limits are the
+  * keepalive's own, stricter than the vendor driver's. The vendor driver's cap
+  * by pack age is the one in the handover, not updated.
+  *
+@@ -852,10 +853,7 @@ static void q2chg_update_float(struct q2chg_keepalive *ka, bool may_raise,
+ 		return;
+ 
+ 	event = xchg(&ka->worn_event, false);
+-	worn = q2chg_worn(ka);
+-	/* Covered since the last pass, however briefly */
+-	if (event && worn == QUEST2_WORN_NO)
+-		worn = QUEST2_WORN_UNKNOWN;
++	worn = q2chg_float_worn(&ka->flt, q2chg_worn(ka), event);
+ 
+ 	up = q2chg_float_next(&ka->flt, ka->res, q2chg_read_cycles(ka), worn,
+ 			      READ_ONCE(ka->mcu_restarts), may_raise, now_ms);
+-- 
+2.53.0
+

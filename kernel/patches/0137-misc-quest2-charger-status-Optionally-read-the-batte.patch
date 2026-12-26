@@ -1,0 +1,454 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 16:11:47 +1100
+Subject: [PATCH 137/149] misc: quest2-charger-status: Optionally read the
+ battery pack's resistor
+
+The vendor charger driver measures a resistor in the battery pack every
+30 s and lowers the float voltage from 4.40 V when it leaves its normal
+range, for good. Nothing on Linux reads it: the slave that holds the
+PM8150B's ADC is bound to this driver, so the ADC never gets a device.
+
+With an enabled "pack-resistor" child node, whose io-channels names the
+ADC input, give the ADC's own driver a register map that can write only
+the six registers of a conversion request, create its device, and read
+the input every 30 s. Convert the code with the vendor driver's formula,
+sort it into the battery profile's ranges and report both in
+charger_keepalive. A result out of range is kept until reboot, as the
+vendor driver does. Charging doesn't depend on it yet.
+
+The node must be a child without a compatible: a phandle from the PMIC
+node itself to its own child would be a dependency cycle.
+
+Without the node nothing changes. No device tree enables it.
+
+Sources: battery profile
+4284132_Goertek_Hollywood_25k_3710mAh_Jan13th2020.dtsi:39-49 (ranges);
+hollywood-adc.dtsi:95-101,297-311 (input 0x4f, ratiometric, 200 us);
+qcom-vadc-common.c:1009-1030 (code to ohm); smb5-lib.c:8188-8198 (30 s),
+:8696-8730 (ranges, kept once out of range); recorded reading 125628 ohm.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/Kconfig                     |  21 ++--
+ drivers/misc/quest2-charger-guard-test.c |  47 +++++++
+ drivers/misc/quest2-charger-guard.h      |  57 +++++++++
+ drivers/misc/quest2-charger-status.c     | 152 ++++++++++++++++++++++-
+ 4 files changed, 268 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 05bb9eb7d..f6596ab71 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -702,7 +702,8 @@ config QUEST2_WARM_RESET
+ 
+ config QUEST2_CHARGER_STATUS
+ 	tristate "Oculus Quest 2 PM8150B charger status reader"
+-	depends on SPMI && OF && POWER_SUPPLY
++	depends on SPMI && OF && POWER_SUPPLY && IIO
++	select REGMAP_SPMI
+ 	help
+ 	  Reads a fixed list of PM8150B charger status and configuration
+ 	  registers on the Oculus Quest 2 ("hollywood") and reports them in
+@@ -712,9 +713,7 @@ config QUEST2_CHARGER_STATUS
+ 
+ 	  With the oculus,charging-keepalive device-tree property it also
+ 	  feeds the charger watchdog every 30 seconds, caps the fast-charge
+-	  current at 0.5 A (0.70 A with the oculus,charging-current-700ma
+-	  property; 1.80 A at 12..45 degrees Celsius and 0.70 A below with
+-	  oculus,charging-current-1800ma), lowers the float voltage to 4.10 V (never raises
++	  current at 0.5 A, lowers the float voltage to 4.10 V (never raises
+ 	  it), reads that configuration back every 30 seconds, and stops
+ 	  charging when the battery temperature leaves 10..45 degrees
+ 	  Celsius, the charger chip reports itself too hot, the battery
+@@ -724,13 +723,21 @@ config QUEST2_CHARGER_STATUS
+ 	  not hot for two samples in a row; the other stops last until
+ 	  reboot, and a failed read-back also stops the watchdog feed. It
+ 	  also lowers the input current limit to 500 mA while the chip is
+-	  hot, and with oculus,input-limit-from-source sets it to what the
+-	  source plugged in offers (at most 3 A). It only does this when the
+-	  previous kernel's float voltage
++	  hot. It only does this when the previous kernel's float voltage
+ 	  (4.40 V, or 4.10 V while the headset is worn), watchdog, JEITA and
+ 	  safety timer configuration are still in place; otherwise it stays
+ 	  a reader.
+ 
++	  More device-tree properties, none of them set by default:
++	  oculus,charging-current-700ma charges at 0.70 A and
++	  oculus,charging-current-1800ma at 1.80 A at 12..45 degrees Celsius
++	  and 0.70 A below, both once the battery is below the float
++	  voltage; oculus,input-limit-from-source sets the input current
++	  limit to what the source plugged in offers (at most 3 A). An
++	  enabled pack-resistor child node has it read the resistor in the
++	  battery pack every 30 seconds through the PM8150B's ADC
++	  (QCOM_SPMI_ADC5).
++
+ 	  If unsure, say N.
+ 
+ config QUEST2_CHARGER_GUARD_KUNIT_TEST
+diff --git a/drivers/misc/quest2-charger-guard-test.c b/drivers/misc/quest2-charger-guard-test.c
+index 4fd4d8475..247783a32 100644
+--- a/drivers/misc/quest2-charger-guard-test.c
++++ b/drivers/misc/quest2-charger-guard-test.c
+@@ -671,6 +671,52 @@ static void q2chg_test_icl_source(struct kunit *test)
+ 			}
+ }
+ 
++static void q2chg_test_pack_resistor(struct kunit *test)
++{
++	int code, ohm, last = 0;
++
++	/* The reading recorded under Android, 125628 ohm, is one of its codes */
++	KUNIT_EXPECT_EQ(test, q2chg_res_ohm(16090), 125628);
++	KUNIT_EXPECT_EQ(test, q2chg_res_class(125628), Q2CHG_RES_OK);
++
++	/* Half the reference is the pull-up's own value */
++	KUNIT_EXPECT_EQ(test, q2chg_res_ohm(0x70e4 / 2), 100000);
++
++	/* The profile's ranges and their ends */
++	KUNIT_EXPECT_EQ(test, q2chg_res_class(0), Q2CHG_RES_CRIT);
++	KUNIT_EXPECT_EQ(test, q2chg_res_class(58999), Q2CHG_RES_CRIT);
++	KUNIT_EXPECT_EQ(test, q2chg_res_class(59000), Q2CHG_RES_WARN);
++	KUNIT_EXPECT_EQ(test, q2chg_res_class(118999), Q2CHG_RES_WARN);
++	KUNIT_EXPECT_EQ(test, q2chg_res_class(119000), Q2CHG_RES_OK);
++	KUNIT_EXPECT_EQ(test, q2chg_res_class(199999), Q2CHG_RES_OK);
++	KUNIT_EXPECT_EQ(test, q2chg_res_class(200000), Q2CHG_RES_MISSING);
++	KUNIT_EXPECT_EQ(test, q2chg_res_class(249999), Q2CHG_RES_MISSING);
++	KUNIT_EXPECT_EQ(test, q2chg_res_class(250000), Q2CHG_RES_UNKNOWN);
++	KUNIT_EXPECT_EQ(test, q2chg_res_class(-1), Q2CHG_RES_UNKNOWN);
++
++	/* Every code: no division by zero, never falling, ends out of range */
++	for (code = 0; code <= 0xffff; code++) {
++		ohm = q2chg_res_ohm(code);
++		KUNIT_EXPECT_LE(test, last, ohm);
++		last = ohm;
++	}
++	KUNIT_EXPECT_EQ(test, q2chg_res_class(q2chg_res_ohm(0)), Q2CHG_RES_CRIT);
++	KUNIT_EXPECT_EQ(test, q2chg_res_class(q2chg_res_ohm(0xffff)),
++			Q2CHG_RES_UNKNOWN);
++
++	/* Out of range stays so; a failed read is no good reading either */
++	KUNIT_EXPECT_EQ(test, q2chg_res_next(Q2CHG_RES_WARN, Q2CHG_RES_OK),
++			Q2CHG_RES_WARN);
++	KUNIT_EXPECT_EQ(test, q2chg_res_next(Q2CHG_RES_WARN, Q2CHG_RES_UNREAD),
++			Q2CHG_RES_WARN);
++	KUNIT_EXPECT_EQ(test, q2chg_res_next(Q2CHG_RES_WARN, Q2CHG_RES_CRIT),
++			Q2CHG_RES_CRIT);
++	KUNIT_EXPECT_EQ(test, q2chg_res_next(Q2CHG_RES_UNREAD, Q2CHG_RES_OK),
++			Q2CHG_RES_OK);
++	KUNIT_EXPECT_EQ(test, q2chg_res_next(Q2CHG_RES_OK, Q2CHG_RES_UNREAD),
++			Q2CHG_RES_UNREAD);
++}
++
+ static struct kunit_case q2chg_test_cases[] = {
+ 	KUNIT_CASE(q2chg_test_snapshot_map),
+ 	KUNIT_CASE(q2chg_test_handover_not_worn),
+@@ -689,6 +735,7 @@ static struct kunit_case q2chg_test_cases[] = {
+ 	KUNIT_CASE(q2chg_test_chip_hot),
+ 	KUNIT_CASE(q2chg_test_icl_chip_hot),
+ 	KUNIT_CASE(q2chg_test_icl_source),
++	KUNIT_CASE(q2chg_test_pack_resistor),
+ 	{}
+ };
+ 
+diff --git a/drivers/misc/quest2-charger-guard.h b/drivers/misc/quest2-charger-guard.h
+index 4074f9feb..444b8cd35 100644
+--- a/drivers/misc/quest2-charger-guard.h
++++ b/drivers/misc/quest2-charger-guard.h
+@@ -497,4 +497,61 @@ static inline bool q2chg_bitten(const struct q2chg_snapshot *s)
+ 	       (s->en & 1) && !(s->pause & 1);
+ }
+ 
++/*
++ * The pack resistor: a resistor in the battery pack on the PM8150B ADC's
++ * AMUX_THM3 input, measured against the ADC's 100 kOhm pull-up. The vendor
++ * driver reads it every 30 s and lowers the float voltage when it leaves
++ * its normal range. Ranges in ohm, each from the lower end up to but not
++ * including the upper one, from the battery profile.
++ */
++#define Q2CHG_RES_ADC_FULL_SCALE	0x70e4	/* the ADC code of the reference */
++#define Q2CHG_RES_OK_MIN		119000
++#define Q2CHG_RES_OK_MAX		200000
++#define Q2CHG_RES_WARN_MIN		59000	/* up to the normal range */
++#define Q2CHG_RES_MISSING_MAX		250000	/* from the normal range */
++
++enum q2chg_res {
++	Q2CHG_RES_UNREAD,	/* no reading yet, or the last one failed */
++	Q2CHG_RES_OK,
++	Q2CHG_RES_WARN,
++	Q2CHG_RES_CRIT,
++	Q2CHG_RES_MISSING,
++	Q2CHG_RES_UNKNOWN,
++};
++
++/* The resistance for an ADC code, with the vendor driver's rounding */
++static inline int q2chg_res_ohm(int code)
++{
++	int ratio;	/* reference to measured voltage, minus 1, in 1/1000 */
++
++	if (code <= 0)
++		return 0;
++	ratio = Q2CHG_RES_ADC_FULL_SCALE * 1000 / code - 1000;
++	if (ratio <= 0)
++		ratio = 1;	/* at the reference: nothing connected */
++	return 100000000 / ratio;
++}
++
++static inline enum q2chg_res q2chg_res_class(int ohm)
++{
++	if (ohm < 0 || ohm >= Q2CHG_RES_MISSING_MAX)
++		return Q2CHG_RES_UNKNOWN;
++	if (ohm >= Q2CHG_RES_OK_MAX)
++		return Q2CHG_RES_MISSING;
++	if (ohm >= Q2CHG_RES_OK_MIN)
++		return Q2CHG_RES_OK;
++	if (ohm >= Q2CHG_RES_WARN_MIN)
++		return Q2CHG_RES_WARN;
++	return Q2CHG_RES_CRIT;
++}
++
++/* As in the vendor driver, a reading out of range is not undone by a good one */
++static inline enum q2chg_res q2chg_res_next(enum q2chg_res tripped,
++					    enum q2chg_res now)
++{
++	if (tripped > Q2CHG_RES_OK && now <= Q2CHG_RES_OK)
++		return tripped;
++	return now;
++}
++
+ #endif /* QUEST2_CHARGER_GUARD_H */
+diff --git a/drivers/misc/quest2-charger-status.c b/drivers/misc/quest2-charger-status.c
+index fefed340e..eba8620d3 100644
+--- a/drivers/misc/quest2-charger-status.c
++++ b/drivers/misc/quest2-charger-status.c
+@@ -103,6 +103,13 @@
+  * state reads "disabled" while the enable command reads 1 and the pause
+  * command 0. A bite is logged and counted; the keepalive keeps petting.
+  *
++ * With an enabled "pack-resistor" child node the keepalive also reads the
++ * resistor in the battery pack every 30 s and reports it. The vendor driver
++ * does so to lower the float voltage of a pack whose resistor is out of
++ * range. The ADC is the PM8150B's own (0x3100), run by its IIO driver on a
++ * register map that lets it write only the six registers that set up and
++ * start a conversion (0x3142..0x3147). No other child device may be enabled.
++ *
+  * Nothing else is touched: no other input, JEITA or safety timer setting,
+  * no interrupt (the bark stays masked from the previous kernel's shutdown),
+  * no fuel-gauge or persistent register. If the driver stops petting, the
+@@ -121,12 +128,15 @@
+ 
+ #include <linux/delay.h>
+ #include <linux/device.h>
++#include <linux/iio/consumer.h>
+ #include <linux/kernel.h>
+ #include <linux/ktime.h>
+ #include <linux/module.h>
+ #include <linux/mod_devicetable.h>
++#include <linux/of_platform.h>
+ #include <linux/power_supply.h>
+ #include <linux/property.h>
++#include <linux/regmap.h>
+ #include <linux/slab.h>
+ #include <linux/spmi.h>
+ #include <linux/sysfs.h>
+@@ -243,6 +253,15 @@ static void q2chg_log_handover(struct device *dev,
+ #define Q2CHG_REASON_CHIP	"charger chip too hot"
+ #define Q2CHG_REASON_OV		"battery over-voltage"
+ 
++static const char * const q2chg_res_names[] = {
++	[Q2CHG_RES_UNREAD] = "unread",
++	[Q2CHG_RES_OK] = "ok",
++	[Q2CHG_RES_WARN] = "warning",
++	[Q2CHG_RES_CRIT] = "critical",
++	[Q2CHG_RES_MISSING] = "missing",
++	[Q2CHG_RES_UNKNOWN] = "unknown",
++};
++
+ struct q2chg_keepalive {
+ 	struct device *dev;
+ 	struct spmi_device *sdev;
+@@ -270,6 +289,11 @@ struct q2chg_keepalive {
+ 	bool halted;		/* read-back failed: no more writes, no pets */
+ 	bool bitten;		/* the last read-back showed a watchdog bite */
+ 	unsigned int bites;
++	struct fwnode_handle *res_node;	/* pack resistor, if it is read */
++	struct iio_channel *res_chan;
++	enum q2chg_res res;
++	int res_ohm;
++	unsigned int res_fails;
+ 	enum q2chg_handover handover;
+ 	enum q2chg_fcc_step fcc_step;
+ 	bool fcc_armed;		/* the battery has read below the float voltage */
+@@ -514,6 +538,120 @@ static void q2chg_set_fcc(struct q2chg_keepalive *ka, u8 fcc)
+ 	ka->fcc_set = fcc;
+ }
+ 
++/*
++ * The registers the ADC driver uses: its version, the conversion status, the
++ * request and the result. Only the request can be written.
++ */
++static const struct regmap_range q2chg_adc_wr_ranges[] = {
++	regmap_reg_range(0x3142, 0x3147),
++};
++
++static const struct regmap_range q2chg_adc_rd_ranges[] = {
++	regmap_reg_range(0x3100, 0x3101),
++	regmap_reg_range(0x3108, 0x3108),
++	regmap_reg_range(0x3142, 0x3147),
++	regmap_reg_range(0x3150, 0x3151),
++};
++
++static const struct regmap_access_table q2chg_adc_wr_table = {
++	.yes_ranges = q2chg_adc_wr_ranges,
++	.n_yes_ranges = ARRAY_SIZE(q2chg_adc_wr_ranges),
++};
++
++static const struct regmap_access_table q2chg_adc_rd_table = {
++	.yes_ranges = q2chg_adc_rd_ranges,
++	.n_yes_ranges = ARRAY_SIZE(q2chg_adc_rd_ranges),
++};
++
++static const struct regmap_config q2chg_adc_regmap = {
++	.reg_bits = 16,
++	.val_bits = 8,
++	.max_register = 0x3151,
++	.wr_table = &q2chg_adc_wr_table,
++	.rd_table = &q2chg_adc_rd_table,
++};
++
++static void q2chg_put_node(void *data)
++{
++	fwnode_handle_put(data);
++}
++
++/* Create the ADC device if the device tree asks for the pack resistor */
++static void q2chg_res_init(struct q2chg_keepalive *ka)
++{
++	struct fwnode_handle *node;
++	struct regmap *map;
++	int ret;
++
++	node = device_get_named_child_node(ka->dev, "pack-resistor");
++	if (!node)
++		return;
++	ret = devm_add_action_or_reset(ka->dev, q2chg_put_node, node);
++	if (ret)
++		return;
++
++	map = devm_regmap_init_spmi_ext(ka->sdev, &q2chg_adc_regmap);
++	ret = PTR_ERR_OR_ZERO(map);
++	if (!ret)
++		ret = devm_of_platform_populate(ka->dev);
++	/* Then no reading will succeed, which counts as out of range */
++	if (ret)
++		dev_err(ka->dev, "pack resistor: no ADC (%d)\n", ret);
++	ka->res_node = node;
++}
++
++static int q2chg_read_res(struct q2chg_keepalive *ka, int *code)
++{
++	struct iio_channel *chan;
++	int ret;
++
++	if (!ka->res_chan) {
++		chan = fwnode_iio_channel_get_by_name(ka->res_node, NULL);
++		if (IS_ERR(chan))
++			return PTR_ERR(chan);
++		ka->res_chan = chan;
++	}
++
++	ret = iio_read_channel_raw(ka->res_chan, code);
++	if (ret < 0)
++		ret = iio_read_channel_raw(ka->res_chan, code);
++	return ret < 0 ? ret : 0;
++}
++
++/* One reading per period; a change of the result is logged */
++static void q2chg_update_res(struct q2chg_keepalive *ka)
++{
++	enum q2chg_res res = Q2CHG_RES_UNREAD;
++	int ret, code = 0;
++
++	if (!ka->res_node)
++		return;
++
++	ret = q2chg_read_res(ka, &code);
++	if (ret) {
++		if (!ka->res_fails++)
++			dev_err(ka->dev, "pack resistor read failed (%d)\n",
++				ret);
++	} else {
++		ka->res_fails = 0;
++		ka->res_ohm = q2chg_res_ohm(code);
++		res = q2chg_res_class(ka->res_ohm);
++	}
++
++	res = q2chg_res_next(ka->res, res);
++	if (res != ka->res && res != Q2CHG_RES_UNREAD) {
++		if (res == Q2CHG_RES_OK)
++			dev_info(ka->dev, "pack resistor %d ohm: %s\n",
++				 ka->res_ohm, q2chg_res_names[res]);
++		else
++			dev_err(ka->dev,
++				"pack resistor %d ohm: %s (normal %d..%d)\n",
++				ka->res_ohm, q2chg_res_names[res],
++				Q2CHG_RES_OK_MIN, Q2CHG_RES_OK_MAX);
++	}
++	ka->res = res;
++}
++
+ /*
+  * NULL if charging may resume, else why not. The charger configuration was
+  * read back earlier in the same period.
+@@ -604,6 +742,8 @@ static void q2chg_work(struct work_struct *work)
+ 	}
+ 	ka->bitten = bitten;
+ 
++	q2chg_update_res(ka);
++
+ 	/* Read even when stopped, so the status stays current */
+ 	gauge_ok = !q2chg_read_batt(ka, &temp, &voltage_uv);
+ 	if (gauge_ok) {
+@@ -734,7 +874,9 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 			  "resume_0.1C %d..%d\nhandover %s\nfloat_mV %d\n"
+ 			  "float_set_mV %d\nfast_charge_set_mA %d\nfast_charge_armed %s\nhalted %s\nbitten %s\nbites %u\n"
+ 			  "die_temp_status 0x%02x\nchip_stops %u\n"
+-			  "input_limit_mA %d\ninput_limit_set_mA %d\n",
++			  "input_limit_mA %d\ninput_limit_set_mA %d\n"
++			  "pack_resistor %s\npack_resistor_ohm %d\n"
++			  "pack_resistor_fails %u\n",
+ 			  ka->halted ? "stopped" :
+ 			  ka->pet_fails < Q2CHG_PET_FAIL_MAX ? "yes" : "failing",
+ 			  ka->state != Q2CHG_CHARGING ? ka->stop_reason : "none",
+@@ -748,7 +890,9 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 			  ka->fcc_armed ? "yes" : "no",
+ 			  ka->halted ? "yes" : "no", ka->bitten ? "yes" : "no",
+ 			  ka->bites, ka->die_temp, ka->chip_stops,
+-			  q2chg_cur_ma(ka->icl), q2chg_cur_ma(ka->icl_set));
++			  q2chg_cur_ma(ka->icl), q2chg_cur_ma(ka->icl_set),
++			  ka->res_node ? q2chg_res_names[ka->res] : "off",
++			  ka->res_ohm, ka->res_fails);
+ }
+ static DEVICE_ATTR_ADMIN_RO(charger_keepalive);
+ 
+@@ -783,6 +927,8 @@ static void q2chg_keepalive_stop(void *data)
+ 	struct q2chg_keepalive *ka = data;
+ 
+ 	cancel_delayed_work_sync(&ka->work);
++	if (ka->res_chan)
++		iio_channel_release(ka->res_chan);
+ 	if (ka->batt)
+ 		power_supply_put(ka->batt);
+ }
+@@ -837,6 +983,8 @@ static int q2chg_keepalive_start(struct spmi_device *sdev)
+ 		return 0;
+ 	}
+ 
++	q2chg_res_init(ka);
++
+ 	INIT_DELAYED_WORK(&ka->work, q2chg_work);
+ 	dev_set_drvdata(dev, ka);
+ 
+-- 
+2.53.0
+

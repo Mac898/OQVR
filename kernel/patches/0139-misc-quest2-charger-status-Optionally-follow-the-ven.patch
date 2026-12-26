@@ -1,0 +1,411 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 16:14:05 +1100
+Subject: [PATCH 139/149] misc: quest2-charger-status: Optionally follow the
+ vendor's float voltage
+
+Android charges to 4.40 V with the headset off the head and to 4.10 V
+while it is worn. The keepalive always lowers the float voltage to
+4.10 V, and a pack handed over above that then supplies the headset with
+the cable in.
+
+With the new oculus,float-voltage-follow-stock DT property, leave a
+4.40 V handover in place while the vendor driver's own caps allow it:
+the pack resistor in its normal range, at most 500 charge cycles, and the
+headset not worn. User space reports the last one through the root-only
+headset_worn attribute; two minutes without a report count as worn. A
+missing reading counts against 4.40 V too. The first period that fails
+any of them writes 4.10 V, reads it back and keeps it until reboot, so
+the driver still never raises the float voltage. A failed change halts
+the keepalive with charging disabled. The value in place is read back
+every period as before.
+
+The remaining caps: the guard pauses charging above 45.0 degC on the
+gauge, where the vendor driver goes on at 4.20 V. The cap by pack age
+comes from the gauge's lifetime data, which takes writes to the gauge to
+read, so it is the one contained in the handover.
+
+The raised charging currents apply only at 4.10 V or less.
+
+Without the property nothing changes, and no device tree sets it. It has
+no effect without the pack-resistor node.
+
+Sources: battery profile
+4284132_Goertek_Hollywood_25k_3710mAh_Jan13th2020.dtsi:15-22 (float
+voltage by temperature, not worn and worn), :29-31 (charge cycles),
+:39-49 (pack resistor), :51-57 (pack age); step-chg-jeita.c:942-1034 (the
+lowest one applies); smb5-lib.c:8188-8198 (30 s); qpnp-smb5.c:118-124 and
+smb5-reg.h:89 (FLOAT_VOLTAGE_CFG).
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/Kconfig                     |   5 +-
+ drivers/misc/quest2-charger-guard-test.c |  54 +++++++++
+ drivers/misc/quest2-charger-guard.h      |  41 ++++++-
+ drivers/misc/quest2-charger-status.c     | 136 ++++++++++++++++++++++-
+ 4 files changed, 227 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index f6596ab71..1b2813fb4 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -736,7 +736,10 @@ config QUEST2_CHARGER_STATUS
+ 	  limit to what the source plugged in offers (at most 3 A). An
+ 	  enabled pack-resistor child node has it read the resistor in the
+ 	  battery pack every 30 seconds through the PM8150B's ADC
+-	  (QCOM_SPMI_ADC5).
++	  (QCOM_SPMI_ADC5). With it, oculus,float-voltage-follow-stock keeps
++	  a 4.40 V float voltage handed over by the previous kernel while
++	  that resistor and the battery's cycle count are in range and user
++	  space keeps reporting in headset_worn that the headset is not worn.
+ 
+ 	  If unsure, say N.
+ 
+diff --git a/drivers/misc/quest2-charger-guard-test.c b/drivers/misc/quest2-charger-guard-test.c
+index 247783a32..43523fbe5 100644
+--- a/drivers/misc/quest2-charger-guard-test.c
++++ b/drivers/misc/quest2-charger-guard-test.c
+@@ -424,6 +424,12 @@ static void q2chg_test_fcc_armed(struct kunit *test)
+ 						    Q2CHG_FV_NOT_WORN));
+ 	snap(test, dump_not_worn, &s);
+ 	KUNIT_EXPECT_FALSE(test, q2chg_over_voltage(&s, 4391000, Q2CHG_FV_CAP));
++
++	/* No higher step with the float voltage above 4.10 V */
++	KUNIT_EXPECT_FALSE(test, q2chg_fcc_armed(Q2CHG_FCC_STEP_1800MA, false,
++						 3900000, Q2CHG_FV_NOT_WORN));
++	KUNIT_EXPECT_FALSE(test, q2chg_fcc_armed(Q2CHG_FCC_STEP_1800MA, true,
++						 3900000, Q2CHG_FV_NOT_WORN));
+ }
+ 
+ static void q2chg_test_fcc_step_select(struct kunit *test)
+@@ -717,6 +723,53 @@ static void q2chg_test_pack_resistor(struct kunit *test)
+ 			Q2CHG_RES_UNREAD);
+ }
+ 
++static void q2chg_test_float_follow(struct kunit *test)
++{
++	struct q2chg_snapshot s;
++	int res, ntc;
++
++	/* Every cap allows it */
++	KUNIT_EXPECT_NULL(test, q2chg_float_blocker(Q2CHG_RES_OK, 24, false, 0));
++	KUNIT_EXPECT_NULL(test, q2chg_float_blocker(Q2CHG_RES_OK, 500, false,
++						    120000));
++
++	/* Any one of them is enough to lower it */
++	for (res = Q2CHG_RES_UNREAD; res <= Q2CHG_RES_UNKNOWN; res++) {
++		if (res == Q2CHG_RES_OK)
++			continue;
++		KUNIT_EXPECT_NOT_NULL(test, q2chg_float_blocker(res, 24, false, 0));
++	}
++	KUNIT_EXPECT_NOT_NULL(test, q2chg_float_blocker(Q2CHG_RES_OK, 501,
++							false, 0));
++	KUNIT_EXPECT_NOT_NULL(test, q2chg_float_blocker(Q2CHG_RES_OK, -5,
++							false, 0));
++	KUNIT_EXPECT_NOT_NULL(test, q2chg_float_blocker(Q2CHG_RES_OK, 24,
++							true, 0));
++	KUNIT_EXPECT_NOT_NULL(test, q2chg_float_blocker(Q2CHG_RES_OK, 24,
++							false, 120001));
++
++	/*
++	 * The gauge reads at or above the thermistor: where the guard lets
++	 * charging run, the profile's float voltage is 4.40 V (up to 45.0
++	 * degC on the thermistor)
++	 */
++	for (ntc = Q2CHG_TEMP_MIN - 19; ntc <= Q2CHG_TEMP_MAX; ntc++)
++		KUNIT_EXPECT_TRUE(test, ntc >= 50 && ntc <= 450);
++
++	/* The period's read-back with a kept handover: 4.40 V and only that */
++	snap(test, dump_keepalive, &s);
++	KUNIT_EXPECT_NULL(test, q2chg_readback_mismatch(&s, Q2CHG_FCC_KEEPALIVE,
++							Q2CHG_FV_NOT_WORN, 0x42));
++	s.fv = 0x51;
++	KUNIT_EXPECT_NOT_NULL(test, q2chg_readback_mismatch(&s, Q2CHG_FCC_KEEPALIVE,
++							    Q2CHG_FV_NOT_WORN,
++							    0x42));
++	s.fv = Q2CHG_FV_CAP;
++	KUNIT_EXPECT_NOT_NULL(test, q2chg_readback_mismatch(&s, Q2CHG_FCC_KEEPALIVE,
++							    Q2CHG_FV_NOT_WORN,
++							    0x42));
++}
++
+ static struct kunit_case q2chg_test_cases[] = {
+ 	KUNIT_CASE(q2chg_test_snapshot_map),
+ 	KUNIT_CASE(q2chg_test_handover_not_worn),
+@@ -736,6 +789,7 @@ static struct kunit_case q2chg_test_cases[] = {
+ 	KUNIT_CASE(q2chg_test_icl_chip_hot),
+ 	KUNIT_CASE(q2chg_test_icl_source),
+ 	KUNIT_CASE(q2chg_test_pack_resistor),
++	KUNIT_CASE(q2chg_test_float_follow),
+ 	{}
+ };
+ 
+diff --git a/drivers/misc/quest2-charger-guard.h b/drivers/misc/quest2-charger-guard.h
+index 444b8cd35..2e7648bb7 100644
+--- a/drivers/misc/quest2-charger-guard.h
++++ b/drivers/misc/quest2-charger-guard.h
+@@ -277,12 +277,12 @@ static inline u8 q2chg_fv_target(u8 handover_fv)
+  * A raised fast-charge step (0.70 or 1.80 A) starts from a pack below the
+  * float voltage. A pack handed over above it stays at 0.5 A until it has been
+  * seen below, so that an over-voltage afterwards means the charger, not
+- * the handover.
++ * the handover. It also stays at 0.5 A with a float voltage above 4.10 V.
+  */
+ static inline bool q2chg_fcc_armed(enum q2chg_fcc_step step, bool armed,
+ 				   int voltage_uv, u8 fv)
+ {
+-	return step != Q2CHG_FCC_STEP_500MA &&
++	return step != Q2CHG_FCC_STEP_500MA && fv <= Q2CHG_FV_CAP &&
+ 	       (armed || voltage_uv < q2chg_fv_mv(fv) * 1000);
+ }
+ 
+@@ -554,4 +554,41 @@ static inline enum q2chg_res q2chg_res_next(enum q2chg_res tripped,
+ 	return now;
+ }
+ 
++/*
++ * With the oculus,float-voltage-follow-stock DT property the keepalive
++ * leaves a 4.40 V handover in place while everything that caps the vendor
++ * driver's float voltage allows it, and otherwise lowers it to 4.10 V, for
++ * good. The caps, from the battery profile:
++ *
++ *   temperature: 4.40 V up to 45 degC on the pack thermistor. Not checked
++ *     here: outside 10..45 degC on the gauge the guard pauses charging;
++ *   pack resistor: 4.40 V in the normal range only;
++ *   charge cycles: 4.40 V up to 500;
++ *   pack age: from the gauge's lifetime data, which takes gauge writes to
++ *     read. The handover's 4.40 V includes the previous kernel's reading;
++ *   worn: 4.10 V while the headset is worn. User space must say every two
++ *     minutes that it is not.
++ */
++#define Q2CHG_FLOAT_CYCLES_MAX	500
++#define Q2CHG_NOT_WORN_MAX_MS	120000
++
++/* NULL if 4.40 V may stay, else why not. cycles < 0: could not be read */
++static inline const char *q2chg_float_blocker(enum q2chg_res res, int cycles,
++					      bool worn, u64 not_worn_age_ms)
++{
++	if (worn)
++		return "headset worn";
++	if (not_worn_age_ms > Q2CHG_NOT_WORN_MAX_MS)
++		return "no recent report that the headset is not worn";
++	if (res == Q2CHG_RES_UNREAD)
++		return "no pack resistor reading";
++	if (res != Q2CHG_RES_OK)
++		return "pack resistor out of range";
++	if (cycles < 0)
++		return "no charge cycle count";
++	if (cycles > Q2CHG_FLOAT_CYCLES_MAX)
++		return "too many charge cycles";
++	return NULL;
++}
++
+ #endif /* QUEST2_CHARGER_GUARD_H */
+diff --git a/drivers/misc/quest2-charger-status.c b/drivers/misc/quest2-charger-status.c
+index eba8620d3..b10354e95 100644
+--- a/drivers/misc/quest2-charger-status.c
++++ b/drivers/misc/quest2-charger-status.c
+@@ -47,7 +47,9 @@
+  *   FLOAT_VOLTAGE_CFG (0x1070) := 0x32 (4.10 V) once at probe if it reads
+  *       above that, never upwards. 4.10 V is the lowest float voltage the
+  *       battery profile uses at or below 45 degC for any pack state, and the
+- *       one Android uses while the headset is worn;
++ *       one Android uses while the headset is worn. With the
++ *       "oculus,float-voltage-follow-stock" DT property a 4.40 V handover
++ *       stays until one of the vendor driver's caps applies (below);
+  *   USBIN_CURRENT_LIMIT_CFG (0x1370) := 0x0a (500 mA) while the charger
+  *       chip is too hot (below), if it reads above that, and back to the
+  *       previous kernel's value once it is not, never above it. With the
+@@ -110,6 +112,17 @@
+  * register map that lets it write only the six registers that set up and
+  * start a conversion (0x3142..0x3147). No other child device may be enabled.
+  *
++ * With "oculus,float-voltage-follow-stock" a 4.40 V handover is kept only
++ * while the pack resistor reads in its normal range, the gauge counts at most
++ * 500 charge cycles (the profile's limit for 4.40 V) and the headset is not
++ * worn. User space reports the last one by writing 0 (not worn) or 1 (worn)
++ * to the root-only "headset_worn" attribute; two minutes without a 0, counted
++ * from probe at first, count as worn. The first period that misses any of
++ * these lowers the float voltage to 4.10 V and reads it back, and it stays
++ * there until reboot, so the driver never raises it. The battery temperature
++ * limits are the keepalive's own, stricter than the vendor driver's. The
++ * vendor driver's cap by pack age is the one in the handover, not updated.
++ *
+  * Nothing else is touched: no other input, JEITA or safety timer setting,
+  * no interrupt (the bark stays masked from the previous kernel's shutdown),
+  * no fuel-gauge or persistent register. If the driver stops petting, the
+@@ -295,6 +308,11 @@ struct q2chg_keepalive {
+ 	int res_ohm;
+ 	unsigned int res_fails;
+ 	enum q2chg_handover handover;
++	bool follow;		/* the float voltage follows the vendor's caps */
++	bool fv_kept;		/* a 4.40 V handover is still in place */
++	const char *fv_why;	/* why it was lowered */
++	bool worn;		/* reported by user space, for good */
++	u64 not_worn_ms;	/* the last report that it is not */
+ 	enum q2chg_fcc_step fcc_step;
+ 	bool fcc_armed;		/* the battery has read below the float voltage */
+ 	bool fcc_ov;		/* paused for a battery over-voltage */
+@@ -652,6 +670,58 @@ static void q2chg_update_res(struct q2chg_keepalive *ka)
+ 	ka->res = res;
+ }
+ 
++/* The gauge's charge cycle count, < 0 if it can't be read */
++static int q2chg_read_cycles(struct q2chg_keepalive *ka)
++{
++	union power_supply_propval pval;
++	int ret;
++
++	ret = power_supply_get_property(ka->batt, POWER_SUPPLY_PROP_CYCLE_COUNT,
++					&pval);
++	return ret ?: pval.intval;
++}
++
++/*
++ * Lower a kept 4.40 V float voltage once a cap applies, and read it back at
++ * once. A failed write or read, or another value, halts the keepalive.
++ */
++static void q2chg_update_float(struct q2chg_keepalive *ka, u64 now_ms)
++{
++	u64 not_worn_ms = READ_ONCE(ka->not_worn_ms);
++	const char *why;
++	u8 val = 0;
++	int ret;
++
++	if (!ka->fv_kept)
++		return;
++
++	/* A report may come in after now_ms was taken */
++	why = q2chg_float_blocker(ka->res, q2chg_read_cycles(ka),
++				  READ_ONCE(ka->worn),
++				  now_ms > not_worn_ms ? now_ms - not_worn_ms : 0);
++	if (!why)
++		return;
++
++	ka->fv_kept = false;
++	ka->fv_why = why;
++	ret = q2chg_write(ka->sdev, Q2CHG_FV_CFG, Q2CHG_FV_CAP);
++	if (!ret)
++		ret = q2chg_read(ka->sdev, Q2CHG_FV_CFG, &val);
++	if (!ret && val != Q2CHG_FV_CAP) {
++		dev_err(ka->dev, "float voltage reads 0x%02x after writing 0x%02x\n",
++			val, Q2CHG_FV_CAP);
++		ret = -EIO;
++	}
++	if (ret) {
++		q2chg_halt(ka, "float voltage change failed", NULL, ret);
++		return;
++	}
++
++	dev_info(ka->dev, "float voltage %d -> %d mV until reboot: %s\n",
++		 q2chg_fv_mv(ka->fv_target), q2chg_fv_mv(Q2CHG_FV_CAP), why);
++	ka->fv_target = Q2CHG_FV_CAP;
++}
++
+ /*
+  * NULL if charging may resume, else why not. The charger configuration was
+  * read back earlier in the same period.
+@@ -751,6 +821,10 @@ static void q2chg_work(struct work_struct *work)
+ 		ka->voltage_uv = voltage_uv;
+ 	}
+ 
++	q2chg_update_float(ka, now_ms);
++	if (ka->halted)
++		return;
++
+ 	over = gauge_ok && ka->fcc_armed &&
+ 	       q2chg_over_voltage(&s, voltage_uv, ka->fv_target);
+ 	if (ka->state == Q2CHG_CHARGING && over)
+@@ -876,7 +950,7 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 			  "die_temp_status 0x%02x\nchip_stops %u\n"
+ 			  "input_limit_mA %d\ninput_limit_set_mA %d\n"
+ 			  "pack_resistor %s\npack_resistor_ohm %d\n"
+-			  "pack_resistor_fails %u\n",
++			  "pack_resistor_fails %u\nfloat_follow %s\n",
+ 			  ka->halted ? "stopped" :
+ 			  ka->pet_fails < Q2CHG_PET_FAIL_MAX ? "yes" : "failing",
+ 			  ka->state != Q2CHG_CHARGING ? ka->stop_reason : "none",
+@@ -892,16 +966,61 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 			  ka->bites, ka->die_temp, ka->chip_stops,
+ 			  q2chg_cur_ma(ka->icl), q2chg_cur_ma(ka->icl_set),
+ 			  ka->res_node ? q2chg_res_names[ka->res] : "off",
+-			  ka->res_ohm, ka->res_fails);
++			  ka->res_ohm, ka->res_fails,
++			  !ka->follow ? "off" : ka->fv_kept ? "kept" :
++			  ka->fv_why ?: "handed over at 4.10 V");
+ }
+ static DEVICE_ATTR_ADMIN_RO(charger_keepalive);
+ 
++/*
++ * 0: the headset is not worn, to be repeated within two minutes; 1: it is,
++ * which lowers a kept float voltage at once and until reboot.
++ */
++static ssize_t headset_worn_store(struct device *dev,
++				  struct device_attribute *attr,
++				  const char *buf, size_t count)
++{
++	struct q2chg_keepalive *ka = dev_get_drvdata(dev);
++	bool worn;
++	int ret;
++
++	ret = kstrtobool(buf, &worn);
++	if (ret)
++		return ret;
++
++	if (!worn) {
++		WRITE_ONCE(ka->not_worn_ms, ktime_get_boottime() / NSEC_PER_MSEC);
++	} else if (!READ_ONCE(ka->worn)) {
++		WRITE_ONCE(ka->worn, true);
++		mod_delayed_work(system_percpu_wq, &ka->work, 0);
++	}
++	return count;
++}
++static DEVICE_ATTR(headset_worn, 0200, NULL, headset_worn_store);
++
+ static struct attribute *q2chg_attrs[] = {
+ 	&dev_attr_charger_regs.attr,
+ 	&dev_attr_charger_keepalive.attr,
++	&dev_attr_headset_worn.attr,
+ 	NULL
+ };
+-ATTRIBUTE_GROUPS(q2chg);
++
++/* headset_worn only where it has an effect */
++static umode_t q2chg_attr_visible(struct kobject *kobj, struct attribute *attr,
++				  int n)
++{
++	struct q2chg_keepalive *ka = dev_get_drvdata(kobj_to_dev(kobj));
++
++	if (attr == &dev_attr_headset_worn.attr && !(ka && ka->follow))
++		return 0;
++	return attr->mode;
++}
++
++static const struct attribute_group q2chg_group = {
++	.attrs = q2chg_attrs,
++	.is_visible = q2chg_attr_visible,
++};
++__ATTRIBUTE_GROUPS(q2chg);
+ 
+ static void q2chg_log(struct spmi_device *sdev)
+ {
+@@ -1013,9 +1132,14 @@ static int q2chg_keepalive_start(struct spmi_device *sdev)
+ 
+ 	/*
+ 	 * Lower the float voltage to its ceiling, never raise it. The first
+-	 * period below reads both values back.
++	 * period below reads both values back. A handover that may stay is
++	 * judged there too.
+ 	 */
+-	ka->fv_target = q2chg_fv_target(hs.fv);
++	ka->follow = device_property_read_bool(dev,
++					       "oculus,float-voltage-follow-stock");
++	ka->fv_kept = ka->follow && handover == Q2CHG_HANDOVER_NOT_WORN;
++	ka->not_worn_ms = ktime_get_boottime() / NSEC_PER_MSEC;
++	ka->fv_target = ka->fv_kept ? hs.fv : q2chg_fv_target(hs.fv);
+ 	if (ka->fv_target != hs.fv) {
+ 		ret = q2chg_write(sdev, Q2CHG_FV_CFG, ka->fv_target);
+ 		if (ret) {
+-- 
+2.53.0
+

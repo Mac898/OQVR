@@ -1,0 +1,345 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 20:08:10 +1100
+Subject: [PATCH 171/188] misc: quest2-charger-status: Turn charging off for a
+ suspend
+
+The keepalive checks the battery's temperature and voltage every 30 s
+and pauses or stops charging. A system suspend freezes that, so a cable
+plugged in meanwhile would charge with nothing watching.
+
+Add a pair of calls for the driver that allows suspends. Before one:
+stop the periodic work, fail if an input is plugged in, clear the
+charging-enable bit the temperature pause clears too, read it back and
+pet the charger's watchdog. After it: run the full pass at once, which
+turns charging on again only if it was on and no check is against it.
+
+Also show in charger_keepalive whether an input is plugged in.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/quest2-charger-guard-test.c |  16 ++++
+ drivers/misc/quest2-charger-guard.h      |  10 +++
+ drivers/misc/quest2-charger-status.c     | 106 ++++++++++++++++++++++-
+ include/linux/quest2-sleep.h             |  49 +++++++++++
+ 4 files changed, 177 insertions(+), 4 deletions(-)
+ create mode 100644 include/linux/quest2-sleep.h
+
+diff --git a/drivers/misc/quest2-charger-guard-test.c b/drivers/misc/quest2-charger-guard-test.c
+index 9964800ac..acb3112d9 100644
+--- a/drivers/misc/quest2-charger-guard-test.c
++++ b/drivers/misc/quest2-charger-guard-test.c
+@@ -810,6 +810,21 @@ static void q2chg_test_full(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, q2chg_full(&s));
+ }
+ 
++/* A suspend only with nothing plugged in, by either of the two readings */
++static void q2chg_test_sleep_input(struct kunit *test)
++{
++	struct q2chg_snapshot s;
++
++	snap(test, dump_unplugged, &s);
++	KUNIT_EXPECT_TRUE(test, q2chg_sleep_input_ok(&s));
++	s.usbin_rt |= Q2CHG_USBIN_PLUGIN;
++	KUNIT_EXPECT_FALSE(test, q2chg_sleep_input_ok(&s));
++	snap(test, dump_keepalive, &s);
++	KUNIT_EXPECT_FALSE(test, q2chg_sleep_input_ok(&s));
++	s.usbin_rt = 0;
++	KUNIT_EXPECT_FALSE(test, q2chg_sleep_input_ok(&s));
++}
++
+ /* A 4.40 V handover at 0 ms, lowered while worn, and the caller's part */
+ struct float_run {
+ 	struct q2chg_float f;
+@@ -1083,6 +1098,7 @@ static struct kunit_case q2chg_test_cases[] = {
+ 	KUNIT_CASE(q2chg_test_float_event),
+ 	KUNIT_CASE(q2chg_test_float_faults),
+ 	KUNIT_CASE(q2chg_test_full),
++	KUNIT_CASE(q2chg_test_sleep_input),
+ 	{}
+ };
+ 
+diff --git a/drivers/misc/quest2-charger-guard.h b/drivers/misc/quest2-charger-guard.h
+index 63c37d97a..3d01556ea 100644
+--- a/drivers/misc/quest2-charger-guard.h
++++ b/drivers/misc/quest2-charger-guard.h
+@@ -222,6 +222,16 @@ static const struct q2chg_snapshot_reg q2chg_snapshot_regs[] = {
+ 
+ #undef Q2CHG_SNAP
+ 
++/*
++ * Nothing plugged in, by both the input's real-time status and the Type-C
++ * detection: only then may the system suspend, with the keepalive frozen.
++ */
++static inline bool q2chg_sleep_input_ok(const struct q2chg_snapshot *s)
++{
++	return !(s->usbin_rt & Q2CHG_USBIN_PLUGIN) &&
++	       !(s->typec & Q2CHG_TYPEC_SNK_MASK);
++}
++
+ static inline int q2chg_fv_mv(u8 fv)
+ {
+ 	return (Q2CHG_FV_MIN_UV + fv * Q2CHG_FV_STEP_UV) / 1000;
+diff --git a/drivers/misc/quest2-charger-status.c b/drivers/misc/quest2-charger-status.c
+index 27ea248c5..131687927 100644
+--- a/drivers/misc/quest2-charger-status.c
++++ b/drivers/misc/quest2-charger-status.c
+@@ -160,6 +160,12 @@
+  * another reason (no worn handover, a battery below 4.0 V or a pause command)
+  * stays so.
+  *
++ * For a system suspend, which the sleep guard only lets through with nothing
++ * plugged in, charging is turned off (bit 0 := 0) and read back, so that a
++ * cable plugged in meanwhile charges nothing while the checks above are
++ * frozen. The first pass after it, which runs at once, turns charging on again
++ * (bit 0 := 1) if it was on before and none of the checks is against it.
++ *
+  * Nothing else is touched: no other input, JEITA or safety timer setting,
+  * no interrupt (the bark stays masked from the previous kernel's shutdown),
+  * no fuel-gauge or persistent register. If the driver stops petting, the
+@@ -184,10 +190,12 @@
+ #include <linux/ktime.h>
+ #include <linux/module.h>
+ #include <linux/mod_devicetable.h>
++#include <linux/mutex.h>
+ #include <linux/notifier.h>
+ #include <linux/of_platform.h>
+ #include <linux/power_supply.h>
+ #include <linux/property.h>
++#include <linux/quest2-sleep.h>
+ #include <linux/regmap.h>
+ #include <linux/slab.h>
+ #include <linux/spmi.h>
+@@ -343,6 +351,8 @@ struct q2chg_keepalive {
+ 	bool worn_disable;	/* it wasn't, but only because of a worn headset */
+ 	bool halted;		/* read-back failed: no more writes, no pets */
+ 	bool bitten;		/* the last read-back showed a watchdog bite */
++	bool sleeping;		/* a system suspend: the periodic work is held */
++	bool sleep_off;		/* charging was on and is off for a suspend */
+ 	unsigned int bites;
+ 	struct fwnode_handle *res_node;	/* pack resistor, if it is read */
+ 	struct iio_channel *res_chan;
+@@ -963,6 +973,17 @@ static void q2chg_resume_charging(struct q2chg_keepalive *ka)
+ 		 Q2CHG_RESUME_SAMPLES, ret, ka->resumes);
+ }
+ 
++/* The checks after a suspend found nothing against charging */
++static void q2chg_end_sleep_off(struct q2chg_keepalive *ka)
++{
++	int ret;
++
++	ka->sleep_off = false;
++	ret = q2chg_masked_write(ka->sdev, Q2CHG_CHG_EN_CMD, BIT(0), BIT(0));
++	if (ret)
++		q2chg_stop_charging(ka, "charging-enable write failed", true);
++}
++
+ static void q2chg_work(struct work_struct *work)
+ {
+ 	struct q2chg_keepalive *ka =
+@@ -975,7 +996,7 @@ static void q2chg_work(struct work_struct *work)
+ 	u64 now_ms;
+ 	u8 icl;
+ 
+-	if (ka->halted)
++	if (ka->halted || READ_ONCE(ka->sleeping))
+ 		return;
+ 
+ 	/* The read-back: the charger must still read as the keepalive set it */
+@@ -1073,6 +1094,18 @@ static void q2chg_work(struct work_struct *work)
+ 	if (ka->halted)
+ 		return;
+ 
++	/*
++	 * Off for a suspend: on again after a clean pass. After a pause that is
++	 * up to q2chg_resume_charging(), after a stop it stays off.
++	 */
++	if (ka->sleep_off && ka->state != Q2CHG_CHARGING)
++		ka->sleep_off = false;
++	if (ka->sleep_off) {
++		q2chg_end_sleep_off(ka);
++		if (ka->halted)
++			return;
++	}
++
+ 	/* Also while paused or stopped: the chip still carries the load */
+ 	ka->icl_limited = q2chg_icl_limited(ka->icl_limited, &ka->icl_cool,
+ 					    q2chg_chip_hot(&s));
+@@ -1110,6 +1143,60 @@ static void q2chg_work(struct work_struct *work)
+ 	schedule_delayed_work(&ka->work, msecs_to_jiffies(Q2CHG_PET_INTERVAL));
+ }
+ 
++/* The one charger, for the sleep guard */
++static DEFINE_MUTEX(q2chg_sleep_lock);
++static struct q2chg_keepalive *q2chg_sleep_ka;
++
++int quest2_charger_sleep_begin(void)
++{
++	struct q2chg_keepalive *ka;
++	struct q2chg_snapshot s;
++	u8 en = 0;
++	int ret;
++
++	mutex_lock(&q2chg_sleep_lock);
++	ka = q2chg_sleep_ka;
++	if (!ka) {
++		ret = -ENODEV;
++		goto out;
++	}
++
++	WRITE_ONCE(ka->sleeping, true);
++	cancel_delayed_work_sync(&ka->work);
++
++	ret = q2chg_read_snapshot(ka->sdev, &s);
++	if (!ret && !q2chg_sleep_input_ok(&s))
++		ret = -EBUSY;
++	if (!ret && (s.en & BIT(0))) {
++		ka->sleep_off = !ka->halted;
++		ret = q2chg_masked_write(ka->sdev, Q2CHG_CHG_EN_CMD, BIT(0), 0);
++	}
++	if (!ret)
++		ret = q2chg_read(ka->sdev, Q2CHG_CHG_EN_CMD, &en);
++	if (!ret && (en & BIT(0)))
++		ret = -EIO;
++	/* A full watchdog period from here, whenever the last pass was */
++	if (!ret && !ka->halted)
++		ret = q2chg_write(ka->sdev, Q2CHG_WD_PET, BIT(0));
++	if (ret) {
++		WRITE_ONCE(ka->sleeping, false);
++		mod_delayed_work(system_percpu_wq, &ka->work, 0);
++	}
++out:
++	mutex_unlock(&q2chg_sleep_lock);
++	return ret;
++}
++
++void quest2_charger_sleep_end(void)
++{
++	mutex_lock(&q2chg_sleep_lock);
++	if (q2chg_sleep_ka && q2chg_sleep_ka->sleeping) {
++		WRITE_ONCE(q2chg_sleep_ka->sleeping, false);
++		mod_delayed_work(system_percpu_wq, &q2chg_sleep_ka->work, 0);
++	}
++	mutex_unlock(&q2chg_sleep_lock);
++}
++
+ /* One line per register: "0x1006 0x03 BATTERY_CHARGER_STATUS_1" or "... err=-19 ..." */
+ static ssize_t charger_regs_show(struct device *dev,
+ 				 struct device_attribute *attr, char *buf)
+@@ -1150,7 +1237,8 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 		[QUEST2_WORN_NO] = "not-worn",
+ 	};
+ 	struct q2chg_keepalive *ka = dev_get_drvdata(dev);
+-	u8 state = 0;
++	u8 state = 0, rt = 0;
++	int ret;
+ 
+ 	if (!ka)
+ 		return sysfs_emit(buf, "mode read-only\n");
+@@ -1162,6 +1250,7 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 	 * "charge_state" is the charger's own (0x1006 bits 2:0).
+ 	 */
+ 	q2chg_read(ka->sdev, 0x1006, &state);
++	ret = q2chg_read(ka->sdev, Q2CHG_USBIN_INT_RT_STS, &rt);
+ 	return sysfs_emit(buf,
+ 			  "mode keepalive\npetting %s\nstop_reason %s\n"
+ 			  "last_pet_ms %llu\npet_fails %u\n"
+@@ -1173,7 +1262,8 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 			  "input_limit_mA %d\ninput_limit_set_mA %d\n"
+ 			  "pack_resistor %s\npack_resistor_ohm %d\n"
+ 			  "pack_resistor_fails %u\nfloat_follow %s\n"
+-			  "float_raises %u\nfloat_off_head_mV %d\nheadset %s\n",
++			  "float_raises %u\nfloat_off_head_mV %d\nheadset %s\n"
++			  "input %s\n",
+ 			  ka->halted ? "stopped" :
+ 			  ka->pet_fails < Q2CHG_PET_FAIL_MAX ? "yes" : "failing",
+ 			  ka->state != Q2CHG_CHARGING ? ka->stop_reason : "none",
+@@ -1195,7 +1285,8 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 			  ka->fv_raises ? "returned" : "kept",
+ 			  ka->fv_raises,
+ 			  ka->follow ? q2chg_fv_mv(ka->fv_off_head) : 0,
+-			  ka->worn_nb_on ? worn[q2chg_worn(ka)] : "off");
++			  ka->worn_nb_on ? worn[q2chg_worn(ka)] : "off",
++			  ret ? "unknown" : rt & Q2CHG_USBIN_PLUGIN ? "yes" : "no");
+ }
+ static DEVICE_ATTR_ADMIN_RO(charger_keepalive);
+ 
+@@ -1230,6 +1321,9 @@ static void q2chg_keepalive_stop(void *data)
+ {
+ 	struct q2chg_keepalive *ka = data;
+ 
++	mutex_lock(&q2chg_sleep_lock);
++	q2chg_sleep_ka = NULL;
++	mutex_unlock(&q2chg_sleep_lock);
+ 	if (IS_REACHABLE(CONFIG_QUEST2_SYNCBOSS) && ka->worn_nb_on)
+ 		quest2_syncboss_worn_unregister(&ka->worn_nb);
+ 	cancel_delayed_work_sync(&ka->work);
+@@ -1373,6 +1467,10 @@ static int q2chg_keepalive_start(struct spmi_device *sdev)
+ 			WRITE_ONCE(ka->worn_nb_on, true);
+ 	}
+ 
++	mutex_lock(&q2chg_sleep_lock);
++	q2chg_sleep_ka = ka;
++	mutex_unlock(&q2chg_sleep_lock);
++
+ 	return 0;
+ }
+ 
+diff --git a/include/linux/quest2-sleep.h b/include/linux/quest2-sleep.h
+new file mode 100644
+index 000000000..eb59e3409
+--- /dev/null
++++ b/include/linux/quest2-sleep.h
+@@ -0,0 +1,49 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * What the drivers of the Oculus Quest 2 ("hollywood") tell each other around
++ * a system suspend. See drivers/misc/quest2-sleep-guard.c.
++ */
++#ifndef _LINUX_QUEST2_SLEEP_H
++#define _LINUX_QUEST2_SLEEP_H
++
++#include <linux/errno.h>
++#include <linux/kconfig.h>
++#include <linux/types.h>
++
++enum quest2_sleep_wdt {
++	QUEST2_SLEEP_WDT_STOP,	/* stop it, as without the guard */
++	QUEST2_SLEEP_WDT_KEEP,	/* ping it and leave it running */
++	QUEST2_SLEEP_WDT_REFUSE, /* it can't cover this suspend: abort */
++};
++
++#if IS_ENABLED(CONFIG_QUEST2_SLEEP_GUARD)
++/*
++ * For the SoC watchdog's suspend and resume callbacks: what to do with a
++ * watchdog of @timeout_s that is @running.
++ */
++enum quest2_sleep_wdt quest2_sleep_watchdog(unsigned int timeout_s,
++					    bool running);
++#else
++static inline enum quest2_sleep_wdt
++quest2_sleep_watchdog(unsigned int timeout_s, bool running)
++{
++	return QUEST2_SLEEP_WDT_STOP;
++}
++#endif
++
++/*
++ * Turn charging off for a suspend. Fails, with nothing changed for good, when
++ * an input is plugged in, no charging keepalive runs or the charger doesn't
++ * read back as off. After a success, and only then,
++ * quest2_charger_sleep_end() has to follow: it runs the keepalive's checks
++ * at once, which turn charging on again if nothing is against it.
++ */
++#if IS_ENABLED(CONFIG_QUEST2_CHARGER_STATUS)
++int quest2_charger_sleep_begin(void);
++void quest2_charger_sleep_end(void);
++#else
++static inline int quest2_charger_sleep_begin(void) { return -ENODEV; }
++static inline void quest2_charger_sleep_end(void) { }
++#endif
++
++#endif /* _LINUX_QUEST2_SLEEP_H */
+-- 
+2.53.0
+

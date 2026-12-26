@@ -1,105 +1,76 @@
-# Kernel
+# kernel/
 
-Mainline Linux for the Oculus Quest 2 (codename "hollywood", Qualcomm XR2 / SM8250), as a patch series on top of
-Linux v6.18.55 (linux-stable). What works is in the support table of the [top-level README](../README.md#status).
-
-The [quest-kexec boot loader](https://github.com/Mac898/quest-kexec) starts the kernel from the running Android
-system. The kernel relies on the state Android, the secure firmware and the remote processors leave behind, and
-leaves most of that hardware alone.
-
-## Layout
+Mainline Linux v6.18.55 for the Quest 2 (codename "hollywood", Snapdragon XR2 / SM8250), as a patch series. The
+[kexec loader](../loader/README.md) starts it from the running Android system, so it takes over hardware that Android,
+the secure firmware and the remote processors have already set up, and leaves most of that alone. What works is in the
+[top-level README](../README.md#status); how the hardware behaves is in the
+[hardware reference](../docs/hardware/README.md).
 
 | Path | Contents |
 |---|---|
-| `patches/` | The main series (106 patches), `git format-patch` output, applied in the order of `patches/series`. |
-| `patches-debug/` | Diagnostic series (9 patches) on top of the main one, in the order of `patches-debug/series`. |
-| `build.sh` | Applies the series to v6.18.55, configures and builds `Image`, the DTB and the modules. |
-| `modules-allow.txt` | The release's modules in load order with their sha256, for `tools/dev mod-load`. |
+| `patches/` | the series: 245 patches, in the order of `patches/series` |
+| [PATCHES.md](PATCHES.md) | one line per patch |
+| `patches-debug/` | 9 diagnostic patches on top: extra log lines and register reads |
+| `patches-release/` | the tail for a kernel without diagnostics: 2 patches, and 2 of the diagnostic ones |
+| `config-required.txt`, `check-config.sh` | the options without which the headset can be damaged or its storage written. Both builds stop when one is missing |
+| `build.sh` | builds the kernel alone |
 
-What each patch does is in [PATCHES.md](PATCHES.md).
+**The tested kernel, also the one in the beta images, is `patches/` with `patches-debug/`.** The kernel with
+`patches-release/` has not run on a headset.
 
-The kernel tested on the device, and the one in the beta images, is `patches/` plus `patches-debug/`. The main
-series alone has not run on the device. It lacks only what debug patches 03, 05, 07, 08 and 09 do by default:
-register reads, a read-only sysfs file and log lines in the display, GPU, camera and video drivers. Among them is a
-25 ms register read loop that debug patch 03 runs on a workqueue at the first frame.
+## What the patches do
+
+[PATCHES.md](PATCHES.md) lists every patch, and each one's message explains it. By area:
+
+- **Living with Android's leftovers.** The SMMU, power domains, PMIC interrupts, remote processors and secure firmware
+  keep their state instead of being reset.
+- **The board**: device tree, bindings and the `quest2*.config` fragments.
+- **Display**: the panel, its DSC and dual DSI link, 120, 90 and 72 Hz.
+- **GPU**: preemption, bus scaling, the firmware Android left behind; off by default, the system cache, current limit,
+  adaptive clock and power collapse between frames.
+- **Sensor hub, cameras and the lens slider.**
+- **Storage**: a UFS driver that can only read, and the write allowlist for the app's volume.
+- **Battery and charging**: a capped charger driver with its limits.
+- **Heat**: the vendor kernel's clock limits and critical temperature.
+- **Wi-Fi and Bluetooth**: clean power cycling, and a filter on the vendor commands Bluetooth may send.
+- **Video decoder, audio codecs, fan sensor, suspend.**
+- **The warm return to Android.**
 
 ## Building
 
-```sh
-# clone linux-stable v6.18.55 (shallow), apply, build into ./out
-./build.sh --fetch ~/src/linux-quest2 --out out
-
-# or use an existing linux-stable checkout that has the v6.18.55 tag
-./build.sh --src ~/src/linux-stable --out out --jobs 16
-```
-
-Exactly one source is needed: `--src DIR` (a clean checkout with the tag), `--fetch DIR` (shallow clone) or
-`--tarball DIR` (the release tarball from kernel.org). Options:
-
-| Option | Effect |
-|---|---|
-| `--debug` | Also apply `patches-debug/` and add `quest2-diag.config`. This builds the tested kernel, the one in the beta images, and its `.config` is the tested configuration. |
-| `--out DIR` | Output directory (default `./out`): `Image`, the DTB, `config`, `System.map`, `modules/`. |
-| `--obj DIR` | Build tree (default `OUT/build`). |
-| `--config FILE` | Start from a complete `.config` with `olddefconfig` instead of defconfig and the fragments, to rebuild a kernel whose `.config` was kept. |
-| `--jobs N` | Parallel make jobs (default `nproc`). |
-| `--branch NAME` | Branch to create in the source tree (default `quest2-6.18.55`, or `quest2-6.18.55-debug`). |
-| `--no-apply` | Build the tree as checked out. It must already carry the series. |
-
-Bluetooth is not in the default build. `quest2-bt.config` (patch 100) adds it on top of the other fragments.
-
-Without `--debug` the `.config` differs from the tested one only in the options of `quest2-diag.config` and those
-that follow from them.
-
-The cross compiler defaults to `aarch64-linux-gnu-`. Set `CROSS_COMPILE` for another prefix, or `LLVM=1` to build
-with clang. For a reproducible build, also set fixed `KBUILD_BUILD_TIMESTAMP`, `KBUILD_BUILD_VERSION`,
-`KBUILD_BUILD_USER` and `KBUILD_BUILD_HOST` values of your own. Give the timestamp in a form `date -d` parses (for
-example with a numeric zone, `+1100`), or the built-in initramfs gets the wall-clock time.
-
-By hand:
+The release kernel comes from the Yocto build ([docs/building.md](../docs/building.md)). `build.sh` builds the kernel
+alone, for work on it:
 
 ```sh
-git checkout -b quest2 v6.18.55
-git am /path/to/kernel/patches/*.patch
-make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build \
-     defconfig quest2.config quest2-iter.config quest2-gpu.config quest2-smmu.config \
-     quest2-audio.config
-make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build \
-     Image qcom/sm8250-oculus-hollywood.dtb modules
+kernel/build.sh --fetch ~/src/linux-quest2 --debug --out out         # clones linux-stable v6.18.55 first
+kernel/build.sh --src ~/src/linux-stable --debug --out out --jobs 16  # a clean checkout that has the tag
 ```
 
-## Command line
+- `--debug` takes the diagnostic series: the tested kernel. Without it you get the release tail. In the Yocto build the switch
+  is `OQVR_KERNEL_DEBUG` (default `"1"`, the diagnostic series), set in a layer of your own.
+- `--no-apply` builds the tree as it is, once it carries the series.
+- `--config FILE` starts from a complete `.config` instead of the fragments.
+- `CROSS_COMPILE` sets another compiler prefix than `aarch64-linux-gnu-`, and `LLVM=1` builds with clang.
 
-The release's command line is [`apk/cmdline.txt`](../apk/cmdline.txt):
-
-```
-rdinit=/init clk_ignore_unused pd_ignore_unused regulator_ignore_unused printk.devkmsg=on panic=10
-log_buf_len=4M msm.separate_gpu_kms=1 watchdog.open_timeout=90 quest2_syncboss.oqvr_hmd_identity_dma=1
-quest2_warm_reset.oqvr_boot_on_panic=1 quest2_warm_reset.oqvr_boot_stall_secs=60
-driver_async_probe=qcom_scm,arm-smmu consoleblank=0 deferred_probe_timeout=600
-sysctl.kernel.sched_util_clamp_min_rt_default=0 firmware_class.path=/lib/modules/<release>/firmware
-oqvr_sleep_mode=on quest2_syncboss.oqvr_ctrl_haptics=1
-```
-
-`oqvr_sleep_mode` is read by the init, not the kernel ([docs/initramfs.md](../docs/initramfs.md)). The loader adds
-the initramfs location and its own reservations.
+Its result is `Image`, the device tree blob and the modules. The configuration is arm64's `defconfig` with the series'
+`quest2*.config` fragments. `git am kernel/patches/*.patch` on v6.18.55 gives a tree to work in.
 
 ## Module parameters
 
-| Parameter | Set to | Why |
-|---|---|---|
-| `msm oqvr_disp_defer_video_en` | `1` | Turns the DSI video engine on at the display interface start, after the panel's on commands, as the vendor driver does. Off by default. |
-| `msm separate_gpu_kms` | `1` | The GPU is its own DRM device, so the display binds without it. |
-| `msm enable_preemption`, `oqvr_gpu_preempt_level` | `1`, `0` | GPU preemption on the A650 with four rings, switching at ringbuffer level. Off by default (one ring). |
-| `panel-oculus-hollywood-sharp oqvr_panel_initial_level` | `800`-`1200` | Backlight level at probe. `0` (default) leaves it dark. |
-| `panel-oculus-hollywood-sharp oqvr_panel_read_power_mode` | unset | `1` logs the panel's DCS power mode once after the on commands. |
-| `quest2_syncboss.oqvr_hmd_identity_dma` | `1` | syncboss0 refuses to open if frames would use SE DMA and this is not set. |
-| `quest2_syncboss.oqvr_ctrl_haptics` | `1` | Allows the controller haptic write, under a drive time cap per controller. Off by default. |
-| `quest2_warm_reset.oqvr_boot_on_panic`, `oqvr_boot_stall_secs` | `1`, `60` | Warm reset back to Android on panic. Panic if boot stalls. |
-| `hci_qca query_only` | unset | `1` makes the QCA6390 setup read the SoC version and power it down again, with no download. Needs `quest2-bt.config`. |
+The release's command line is [apk/cmdline.txt](../apk/cmdline.txt), and the parameters of its modules are in
+[initramfs/bringup.plan](../initramfs/bringup.plan). The project's own parameters start with `oqvr_`; `modinfo` describes
+them. The ones that matter when you boot your own kernel:
 
-The GPU uses the `oculus,zap-preloaded` device tree property. The older `oqvr_gpu_zap_preloaded` parameter of
-patch 10 is not needed.
+| Parameter | Release | Why |
+|---|---|---|
+| `clk_ignore_unused`, `pd_ignore_unused`, `regulator_ignore_unused` | set | keeps on what Android left on |
+| `msm.separate_gpu_kms` | 1 | display and GPU are separate devices |
+| `msm.oqvr_disp_defer_video_en` | 1 | video starts only after the panel's on commands |
+| `msm.enable_preemption`, `msm.oqvr_gpu_preempt_level` | 1, 1 | the compositor can interrupt an application on the GPU |
+| `quest2_syncboss.oqvr_hmd_identity_dma` | 1 | the sensor hub's device refuses to open without it |
+| `quest2_syncboss.oqvr_ctrl_haptics` | 1 | controller vibration, with a cap on the drive time |
+| `quest2_warm_reset.oqvr_boot_on_panic` | 1 | a kernel panic returns to Android and keeps the log |
+| `btqca.fw_sha256` | the headset's own files | Bluetooth firmware is sent only if its sha256 is listed |
 
 ## Licence
 

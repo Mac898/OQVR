@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0
 #
 # Build the Oculus Quest 2 (hollywood) mainline kernel: apply the patch series
-# in kernel/patches/ (and optionally kernel/patches-debug/) to Linux v6.18.55
+# in kernel/patches/ and a tail (kernel/patches-release/, or patches-debug/) to Linux v6.18.55
 # with git am, configure it with the quest2 config fragments and build Image,
 # the hollywood DTB and the modules.
 #
@@ -42,7 +42,8 @@ Options:
                   instead of defconfig plus the quest2 fragments; use it to
                   rebuild a kernel whose tested .config is kept as a file.
   --jobs N        parallel make jobs (default: nproc).
-  --debug         also apply kernel/patches-debug/ and add quest2-diag.config.
+  --debug         apply kernel/patches-debug/ with quest2-diag.config instead of
+                  kernel/patches-release/ with quest2-release.config.
                   This is the kernel tested on the device and built into the
                   beta images; its .config is the tested configuration.
   --branch NAME   branch to create in the source tree
@@ -89,6 +90,9 @@ if [ -n "$CONFIG" ]; then
 	[ -f "$CONFIG" ] || die "--config $CONFIG: no such file"
 	CONFIG=$(cd "$(dirname "$CONFIG")" && pwd)/$(basename "$CONFIG")
 fi
+
+TAIL=patches-release TAIL_CONFIG=quest2-release.config
+[ "$DEBUG" -eq 1 ] && TAIL=patches-debug TAIL_CONFIG=quest2-diag.config
 
 if [ -z "$BRANCH" ]; then
 	BRANCH=quest2-$BASE_VERSION
@@ -156,24 +160,18 @@ if [ "$APPLY" -eq 1 ]; then
 	git -C "$SRC" checkout -q -b "$BRANCH" "$BASE_TAG"
 	echo ">> applying kernel/patches"
 	apply_series "$HERE/patches"
-	if [ "$DEBUG" -eq 1 ]; then
-		echo ">> applying kernel/patches-debug"
-		apply_series "$HERE/patches-debug"
-	fi
+	echo ">> applying kernel/$TAIL"
+	apply_series "$HERE/$TAIL"
 fi
 
 [ -f "$SRC/arch/arm64/configs/quest2.config" ] ||
 	die "$SRC does not carry the quest2 series (arch/arm64/configs/quest2.config missing)"
-if [ "$DEBUG" -eq 1 ]; then
-	[ -f "$SRC/arch/arm64/configs/quest2-diag.config" ] ||
-		die "--debug, but $SRC does not carry kernel/patches-debug"
-fi
+[ -f "$SRC/arch/arm64/configs/$TAIL_CONFIG" ] ||
+	die "$SRC does not carry kernel/$TAIL (arch/arm64/configs/$TAIL_CONFIG missing)"
 
 # --- configure and build -----------------------------------------------------
 
-FRAGMENTS="quest2.config"
-[ "$DEBUG" -eq 1 ] && FRAGMENTS="$FRAGMENTS quest2-diag.config"
-FRAGMENTS="$FRAGMENTS quest2-iter.config quest2-gpu.config quest2-smmu.config quest2-audio.config"
+FRAGMENTS="quest2.config $TAIL_CONFIG quest2-iter.config quest2-gpu.config quest2-smmu.config quest2-audio.config quest2-bt.config"
 
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
@@ -198,6 +196,7 @@ else
 	# shellcheck disable=SC2086 # FRAGMENTS is a list of make targets
 	make "${MAKEARGS[@]}" defconfig $FRAGMENTS
 fi
+sh "$HERE/check-config.sh" "${TAIL#patches-}" "$OBJ/.config"
 
 echo ">> building Image, $DTB and modules"
 make "${MAKEARGS[@]}" Image "$DTB" modules

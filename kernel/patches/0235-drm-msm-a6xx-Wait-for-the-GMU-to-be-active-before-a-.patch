@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Fri, 25 Dec 2026 23:47:04 +1100
+Subject: [PATCH 235/235] drm/msm/a6xx: Wait for the GMU to be active before a
+ preemption on A650
+
+With inter-frame power collapse, GX may be off when a preemption starts.
+The first write to a context switch register wakes it, but the write can
+succeed before the GMU firmware has finished the wake-up. The vendor
+driver then waits for the GMU to report the active state, so that the CP
+doesn't interrupt the GMU during the wake-up. Do the same.
+
+From the vendor driver, drivers/gpu/msm:
+ - place: after the first 32-bit write to a context switch register, with
+   the keepalive already set (adreno_a6xx_preempt.c:407-430)
+ - register: GPU_GMU_CX_GMU_RPMH_POWER_STATE, 0x1f8ec (a6xx_reg.h:1037),
+   compared as a whole, no mask (adreno_a6xx_gmu.c:1722-1726)
+ - value: GPU_HW_ACTIVE, 0 (kgsl_gmu_core.h:80)
+ - time: 100 retries 5 us apart, 500 us (adreno_a6xx_gmu.c:1725-1728)
+ - on a timeout, or if the write itself fails: an error message, no
+   preemption, the keepalive cleared and a GPU reset
+   (adreno_a6xx_gmu.c:1736-1740, adreno_a6xx_preempt.c:492-505)
+
+The first register is another one here: this driver starts with the SMMU
+info, the vendor driver with the privileged restore address. Both are in
+the fenced range. The low word is written once more after the wait, as
+part of the 64-bit write that was there before.
+
+For the reset, use the faulted preemption state like the other failures
+here do. It blocks further preemptions until the reset is done, and makes
+the recovery worker do it even if no submit is stuck.
+
+Only for A6xx with inter-frame power collapse on. Nothing changes without
+it, or on A7xx.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/gpu/drm/msm/adreno/a6xx_preempt.c | 38 +++++++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_preempt.c b/drivers/gpu/drm/msm/adreno/a6xx_preempt.c
+index d112ba14d..f6e891940 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_preempt.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_preempt.c
+@@ -155,6 +155,35 @@ static void a6xx_preempt_keepalive_vote(struct msm_gpu *gpu, bool on)
+ 			on ? BIT(1) : 0);
+ }
+ 
++/*
++ * A fenced write wakes GX from a power collapse, but it can succeed before the
++ * GMU firmware has finished the wake-up, and the CP must not interrupt the GMU
++ * until then. So wake GX with the first context switch register, which is
++ * written again afterwards, and wait for the GMU to report the active state.
++ */
++static int a6xx_preempt_wake_gx(struct a6xx_gpu *a6xx_gpu, u64 smmu_info_iova)
++{
++	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
++	u32 val;
++	int ret;
++
++	ret = a6xx_fenced_write(a6xx_gpu, REG_A6XX_CP_CONTEXT_SWITCH_SMMU_INFO,
++				lower_32_bits(smmu_info_iova), BIT(1), false);
++	if (ret)
++		return ret;
++
++	/* This can run in the interrupt handler */
++	ret = gmu_poll_timeout_atomic(gmu,
++				      REG_A6XX_GPU_GMU_CX_GMU_RPMH_POWER_STATE,
++				      val, val == GMU_IDLE_STATE_ACTIVE, 5, 500);
++	if (ret)
++		dev_err(gmu->dev,
++			"GMU is not active before a preemption, state 0x%x\n",
++			val);
++
++	return ret;
++}
++
+ void a6xx_preempt_irq(struct msm_gpu *gpu)
+ {
+ 	uint32_t status;
+@@ -353,6 +382,15 @@ void a6xx_preempt_trigger(struct msm_gpu *gpu)
+ 	/* Set the keepalive bit to keep the GPU ON until preemption is complete */
+ 	a6xx_preempt_keepalive_vote(gpu, true);
+ 
++	if (a6xx_has_ifpc(a6xx_gpu) && !adreno_is_a7xx(adreno_gpu) &&
++	    a6xx_preempt_wake_gx(a6xx_gpu, smmu_info_iova)) {
++		/* Nothing was triggered. The state makes the worker do a reset */
++		set_preempt_state(a6xx_gpu, PREEMPT_FAULTED);
++		a6xx_preempt_keepalive_vote(gpu, false);
++		kthread_queue_work(gpu->worker, &gpu->recover_work);
++		return;
++	}
++
+ 	a6xx_fenced_write(a6xx_gpu,
+ 		REG_A6XX_CP_CONTEXT_SWITCH_SMMU_INFO, smmu_info_iova,
+ 		BIT(1), true);
+-- 
+2.53.0
+

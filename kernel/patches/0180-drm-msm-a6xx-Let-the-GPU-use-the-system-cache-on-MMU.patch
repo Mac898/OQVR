@@ -1,0 +1,218 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 20:14:29 +1100
+Subject: [PATCH 180/188] drm/msm/a6xx: Let the GPU use the system cache on
+ MMU-500 targets
+
+a6xx_llc_activate() activates the GPU's system cache slices and programs
+their IDs, but with an MMU-500 the page tables decide what is allocated
+in the cache, and msm maps write-combined buffers, which is nearly all
+of what the GPU draws and samples, as non-cacheable.
+
+Map them with IOMMU_SYS_CACHE_NWA when the GPU has its slice, as the
+vendor driver does for A650. The cache sits in front of the memory for
+every master, so the CPU and the display see the same data as before.
+
+Add an oqvr_gpu_llc module parameter, off by default: no slice is taken
+and the mappings stay as they are.
+
+Log whether the GPU got the slices: the switch does nothing without the
+LLCC driver.
+
+Activate the A6xx slices in hw_init() and not at resume: the slice ID
+register is on the GPU's own rail, so the vendor driver writes it only
+after the core start with the GMU keeping the GPU on. Log the value that
+is read back once.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/gpu/drm/msm/adreno/a6xx_gpu.c      | 46 ++++++++++++++++++++--
+ drivers/gpu/drm/msm/adreno/adreno_device.c |  4 ++
+ drivers/gpu/drm/msm/adreno/adreno_gpu.h    |  1 +
+ drivers/gpu/drm/msm/msm_iommu.c            |  7 ++++
+ drivers/gpu/drm/msm/msm_mmu.h              |  3 ++
+ 5 files changed, 58 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+index 6f50d3cb0..2f0c7492a 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+@@ -1405,6 +1405,8 @@ static int a6xx_zap_shader_init(struct msm_gpu *gpu)
+ 			   A6XX_CP_APRIV_CNTL_CDREAD | \
+ 			   A6XX_CP_APRIV_CNTL_CDWRITE)
+ 
++static void a6xx_llc_activate(struct a6xx_gpu *a6xx_gpu);
++
+ static int hw_init(struct msm_gpu *gpu)
+ {
+ 	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
+@@ -1436,6 +1438,13 @@ static int hw_init(struct msm_gpu *gpu)
+ 		gpu_read(gpu, REG_A6XX_RBBM_GBIF_HALT);
+ 	}
+ 
++	/*
++	 * The slice ID register is on the GPU's own rail, so not before the
++	 * GMU keeps that on.
++	 */
++	if (!adreno_has_gmu_wrapper(adreno_gpu) && !adreno_is_a7xx(adreno_gpu))
++		a6xx_llc_activate(a6xx_gpu);
++
+ 	gpu_write(gpu, REG_A6XX_RBBM_SECVID_TSB_CNTL, 0);
+ 
+ 	if (adreno_is_a619_holi(adreno_gpu))
+@@ -2260,6 +2269,8 @@ static void a6xx_llc_activate(struct a6xx_gpu *a6xx_gpu)
+ 	}
+ 
+ 	gpu_rmw(gpu, REG_A6XX_GBIF_SCACHE_CNTL1, GENMASK(24, 0), cntl1_regval);
++	dev_info_once(&gpu->pdev->dev, "system cache: GBIF_SCACHE_CNTL1 0x%08x\n",
++		      gpu_read(gpu, REG_A6XX_GBIF_SCACHE_CNTL1));
+ }
+ 
+ static void a7xx_llc_activate(struct a6xx_gpu *a6xx_gpu)
+@@ -2319,6 +2330,13 @@ static void a6xx_llc_slices_init(struct platform_device *pdev,
+ 		of_device_is_compatible(phandle, "arm,mmu-500"));
+ 	of_node_put(phandle);
+ 
++	if (!is_a7xx && a6xx_gpu->have_mmu500 && !msm_gpu_llc) {
++		a6xx_gpu->llc_slice = ERR_PTR(-ENODEV);
++		a6xx_gpu->htw_llc_slice = ERR_PTR(-ENODEV);
++		a6xx_gpu->llc_mmio = ERR_PTR(-EINVAL);
++		return;
++	}
++
+ 	if (is_a7xx || !a6xx_gpu->have_mmu500)
+ 		a6xx_gpu->llc_mmio = msm_ioremap(pdev, "cx_mem");
+ 	else
+@@ -2329,6 +2347,11 @@ static void a6xx_llc_slices_init(struct platform_device *pdev,
+ 
+ 	if (IS_ERR_OR_NULL(a6xx_gpu->llc_slice) && IS_ERR_OR_NULL(a6xx_gpu->htw_llc_slice))
+ 		a6xx_gpu->llc_mmio = ERR_PTR(-EINVAL);
++
++	if (!is_a7xx && a6xx_gpu->have_mmu500)
++		dev_info(&pdev->dev, "system cache slices: GPU %d, page tables %d\n",
++			 PTR_ERR_OR_ZERO(a6xx_gpu->llc_slice),
++			 PTR_ERR_OR_ZERO(a6xx_gpu->htw_llc_slice));
+ }
+ 
+ static int a7xx_cx_mem_init(struct a6xx_gpu *a6xx_gpu)
+@@ -2458,7 +2481,9 @@ static int a6xx_gmu_pm_resume(struct msm_gpu *gpu)
+ 
+ 	msm_devfreq_resume(gpu);
+ 
+-	adreno_is_a7xx(adreno_gpu) ? a7xx_llc_activate(a6xx_gpu) : a6xx_llc_activate(a6xx_gpu);
++	/* A6xx: in hw_init() */
++	if (adreno_is_a7xx(adreno_gpu))
++		a7xx_llc_activate(a6xx_gpu);
+ 
+ 	return ret;
+ }
+@@ -2657,6 +2682,7 @@ a6xx_create_vm(struct msm_gpu *gpu, struct platform_device *pdev)
+ {
+ 	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
+ 	struct a6xx_gpu *a6xx_gpu = to_a6xx_gpu(adreno_gpu);
++	struct drm_gpuvm *vm;
+ 	unsigned long quirks = 0;
+ 
+ 	/*
+@@ -2665,9 +2691,23 @@ a6xx_create_vm(struct msm_gpu *gpu, struct platform_device *pdev)
+ 	 */
+ 	if (!IS_ERR_OR_NULL(a6xx_gpu->htw_llc_slice) &&
+ 	    !device_iommu_capable(&pdev->dev, IOMMU_CAP_CACHE_COHERENCY))
+-		quirks |= IO_PGTABLE_QUIRK_ARM_OUTER_WBWA;
++		quirks |= a6xx_gpu->have_mmu500 && !adreno_is_a7xx(adreno_gpu) ?
++			IO_PGTABLE_QUIRK_ARM_OUTER_WB_NSH :
++			IO_PGTABLE_QUIRK_ARM_OUTER_WBWA;
++
++	vm = adreno_iommu_create_vm(gpu, pdev, quirks);
++	if (IS_ERR(vm))
++		return vm;
++
++	/*
++	 * With an MMU-500 the GPU can't override the attributes of its
++	 * accesses, the page tables decide what may use the system cache.
++	 */
++	if (!IS_ERR_OR_NULL(a6xx_gpu->llc_slice) && a6xx_gpu->have_mmu500 &&
++	    !adreno_is_a7xx(adreno_gpu))
++		to_msm_vm(vm)->mmu->nc_prot = IOMMU_SYS_CACHE_NWA;
+ 
+-	return adreno_iommu_create_vm(gpu, pdev, quirks);
++	return vm;
+ }
+ 
+ static struct drm_gpuvm *
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_device.c b/drivers/gpu/drm/msm/adreno/adreno_device.c
+index 0545624da..a968159fe 100644
+--- a/drivers/gpu/drm/msm/adreno/adreno_device.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_device.c
+@@ -24,6 +24,10 @@ int msm_preempt_level = -1;
+ MODULE_PARM_DESC(oqvr_gpu_preempt_level, "Preemption level when preemption is enabled (0=ringbuffer level: no switch inside an IB, 1=draw/bin level, -1=driver default (default))");
+ module_param_named(oqvr_gpu_preempt_level, msm_preempt_level, int, 0400);
+ 
++bool msm_gpu_llc;
++MODULE_PARM_DESC(oqvr_gpu_llc, "Use the GPU's slices of the system cache (A6xx with an MMU-500; 0=off (default), 1=on)");
++module_param_named(oqvr_gpu_llc, msm_gpu_llc, bool, 0400);
++
+ bool disable_acd;
+ MODULE_PARM_DESC(disable_acd, "Forcefully disable GPU ACD");
+ module_param_unsafe(disable_acd, bool, 0400);
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_gpu.h b/drivers/gpu/drm/msm/adreno/adreno_gpu.h
+index 390fa6720..9c23fd3a2 100644
+--- a/drivers/gpu/drm/msm/adreno/adreno_gpu.h
++++ b/drivers/gpu/drm/msm/adreno/adreno_gpu.h
+@@ -20,6 +20,7 @@
+ #include "adreno_pm4.xml.h"
+ 
+ extern bool snapshot_debugbus;
++extern bool msm_gpu_llc;
+ 
+ enum {
+ 	ADRENO_FW_PM4 = 0,
+diff --git a/drivers/gpu/drm/msm/msm_iommu.c b/drivers/gpu/drm/msm/msm_iommu.c
+index 82a172f21..7617314a4 100644
+--- a/drivers/gpu/drm/msm/msm_iommu.c
++++ b/drivers/gpu/drm/msm/msm_iommu.c
+@@ -174,6 +174,9 @@ static int msm_iommu_pagetable_map(struct msm_mmu *mmu, u64 iova,
+ 	if (!sgt)
+ 		return msm_iommu_pagetable_map_prr(mmu, iova, len, prot);
+ 
++	if (!(prot & IOMMU_CACHE))
++		prot |= mmu->nc_prot;
++
+ 	for_each_sgtable_sg(sgt, sg, i) {
+ 		size_t size = sg->length;
+ 		phys_addr_t phys = sg_phys(sg);
+@@ -527,6 +530,7 @@ struct msm_mmu *msm_iommu_pagetable_create(struct msm_mmu *parent, bool kernel_m
+ 
+ 	msm_mmu_init(&pagetable->base, parent->dev, &pagetable_funcs,
+ 		MSM_MMU_IOMMU_PAGETABLE);
++	pagetable->base.nc_prot = parent->nc_prot;
+ 
+ 	/* Clone the TTBR1 cfg as starting point for TTBR0 cfg: */
+ 	ttbr0_cfg = *ttbr1_cfg;
+@@ -681,6 +685,9 @@ static int msm_iommu_map(struct msm_mmu *mmu, uint64_t iova,
+ 
+ 	WARN_ON(off != 0);
+ 
++	if (!(prot & IOMMU_CACHE))
++		prot |= mmu->nc_prot;
++
+ 	/* The arm-smmu driver expects the addresses to be sign extended */
+ 	if (iova & BIT_ULL(48))
+ 		iova |= GENMASK_ULL(63, 49);
+diff --git a/drivers/gpu/drm/msm/msm_mmu.h b/drivers/gpu/drm/msm/msm_mmu.h
+index 8915662fb..3c83b1498 100644
+--- a/drivers/gpu/drm/msm/msm_mmu.h
++++ b/drivers/gpu/drm/msm/msm_mmu.h
+@@ -57,6 +57,9 @@ struct msm_mmu {
+ 	void *arg;
+ 	enum msm_mmu_type type;
+ 
++	/** @nc_prot: IOMMU_* flags added to every mapping without IOMMU_CACHE */
++	int nc_prot;
++
+ 	/**
+ 	 * @prealloc: pre-allocated pages for pgtable
+ 	 *
+-- 
+2.53.0
+

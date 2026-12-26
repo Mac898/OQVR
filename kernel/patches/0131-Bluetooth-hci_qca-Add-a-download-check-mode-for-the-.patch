@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 13:47:05 +1100
+Subject: [PATCH 131/188] Bluetooth: hci_qca: Add a download check mode for the
+ QCA6390
+
+For bring-up on a new board, the step after query_only: with
+download_check=1 (off by default), setup reads the SoC version, downloads
+the patch and NVM files as the normal setup does, power-cycles the SoC
+and reads the version again. The download goes to RAM, so both reads must
+agree. It then powers the SoC down and fails setup, so the device never
+comes up. There is no retry and no fallback to the ROM firmware.
+
+While the mode is on, the driver passes only the HCI commands that the
+download itself needs.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/bluetooth/hci_qca.c | 87 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 87 insertions(+)
+
+diff --git a/drivers/bluetooth/hci_qca.c b/drivers/bluetooth/hci_qca.c
+index 544d092e0..8e383e5bd 100644
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -76,6 +76,11 @@ module_param(query_only, bool, 0444);
+ MODULE_PARM_DESC(query_only,
+ 		 "QCA6390 debug: power on, read the SoC version at the initial speed, power off; no download, no other command, no retry");
+ 
++static bool download_check;
++module_param(download_check, bool, 0444);
++MODULE_PARM_DESC(download_check,
++		 "QCA6390 debug: download the patch and NVM files once, power-cycle, check that the SoC is back in its ROM state, power off; no retry (query_only wins)");
++
+ enum qca_flags {
+ 	QCA_IBS_DISABLED,
+ 	QCA_DROP_VENDOR_EVENT,
+@@ -968,6 +973,14 @@ static bool qca_cmd_allowed(struct qca_data *qca, const struct sk_buff *skb,
+ 		       hdr->plen == EDL_PATCH_CMD_LEN &&
+ 		       param[0] == EDL_PATCH_VER_REQ_CMD;
+ 
++	/* Download check mode: only what the download itself sends; the rules
++	 * below still apply to the vendor commands among them.
++	 */
++	if (download_check && *opcode != EDL_PATCH_CMD_OPCODE &&
++	    *opcode != QCA_DISABLE_LOGGING && *opcode != HCI_OP_RESET &&
++	    *opcode != HCI_OP_READ_BD_ADDR)
++		return false;
++
+ 	if (hci_opcode_ogf(*opcode) != 0x3f)
+ 		return true;
+ 
+@@ -2068,6 +2081,77 @@ static int qca_query_version(struct hci_uart *hu,
+ 	return -ENODEV;
+ }
+ 
++/* Download check mode: do the normal download once, then power-cycle the SoC
++ * and read its version again. The patch and NVM go to RAM, so the SoC must
++ * report what it did before the download. Setup always fails, without a retry
++ * and without the fallback to the ROM firmware, so the device never comes up.
++ */
++static int qca_check_download(struct hci_uart *hu,
++			      enum qca_btsoc_type soc_type)
++{
++	struct hci_dev *hdev = hu->hdev;
++	struct qca_btsoc_version before, loaded, after;
++	unsigned int speed = qca_get_speed(hu, QCA_OPER_SPEED);
++	int ret;
++
++	if (soc_type != QCA_QCA6390) {
++		bt_dev_err(hdev, "download check: SoC type %d not supported",
++			   soc_type);
++		return -ENODEV;
++	}
++
++	ret = qca_power_on(hdev);
++	if (ret)
++		goto out;
++
++	qca_set_speed(hu, QCA_INIT_SPEED);
++	ret = qca_read_soc_version(hdev, &before, soc_type);
++	if (ret)
++		goto out;
++
++	ret = qca_set_speed(hu, QCA_OPER_SPEED);
++	if (ret)
++		goto out;
++
++	ret = qca_uart_setup(hdev, qca_get_baudrate_value(speed), soc_type,
++			     before, qca_get_firmware_name(hu),
++			     qca_get_rampatch_name(hu));
++	if (ret)
++		goto out;
++
++	/* Informative: shows whether the version read reflects the patch */
++	if (qca_read_soc_version(hdev, &loaded, soc_type))
++		bt_dev_warn(hdev, "download check: no version after the download");
++	else
++		bt_dev_info(hdev, "download check: patch version 0x%04x before, 0x%04x after the download",
++			    le16_to_cpu(before.patch_ver),
++			    le16_to_cpu(loaded.patch_ver));
++
++	qca_power_shutdown(hu);
++	ret = qca_power_on(hdev);
++	if (ret)
++		goto out;
++
++	qca_set_speed(hu, QCA_INIT_SPEED);
++	ret = qca_read_soc_version(hdev, &after, soc_type);
++	if (ret)
++		goto out;
++
++	if (memcmp(&before, &after, sizeof(before))) {
++		bt_dev_err(hdev, "download check: version changed across the power cycle, patch 0x%04x to 0x%04x",
++			   le16_to_cpu(before.patch_ver),
++			   le16_to_cpu(after.patch_ver));
++		ret = -EUCLEAN;
++	}
++
++out:
++	qca_power_shutdown(hu);
++	bt_dev_info(hdev, "download check: %s (%d), powered off",
++		    ret ? "failed" : "done", ret);
++
++	return -ENODEV;
++}
++
+ static int __qca_setup(struct hci_uart *hu)
+ {
+ 	struct hci_dev *hdev = hu->hdev;
+@@ -2133,6 +2217,9 @@ static int __qca_setup(struct hci_uart *hu)
+ 	if (query_only)
+ 		return qca_query_version(hu, soc_type);
+ 
++	if (download_check)
++		return qca_check_download(hu, soc_type);
++
+ retry:
+ 	ret = qca_power_on(hdev);
+ 	if (ret)
+-- 
+2.53.0
+

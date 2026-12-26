@@ -1,0 +1,346 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 13:52:18 +1100
+Subject: [PATCH 132/149] misc: quest2-charger-status: Optionally set the input
+ limit from the source
+
+The input current limit stays at whatever the last source under Android got
+(1.0, 1.5 or 3.0 A in the recorded handovers): on a 3 A source the headset
+may draw only 1.5 A, and on a 1.5 A one it may ask for 3.0 A. Choosing it is
+the vendor driver's job, in software.
+
+With the oculus,input-limit-from-source device-tree property, set
+USBIN_CURRENT_LIMIT_CFG (0x1370) every 30 s: 3.0 A (0x3c) or 1.5 A (0x1e)
+as the source's Type-C resistor says, 1.5 A for a BC1.2 charging port, else
+the lower of 1.5 A and the previous kernel's value; that also while nothing
+is plugged in. No device tree sets the property.
+
+Go above the previous kernel's value only after the input was seen
+unplugged (until then a source may still supply the voltage agreed with
+that kernel, where the resistor does not state the current), not on a
+legacy cable, not on a fast-charge source and only with the adaptive input
+limit on. The 500 mA of a hot charger chip still wins. A halt takes back a
+raised limit, since nothing watches the chip after it.
+
+Sources: smb5-lib.c:39-42 and :6160-6174 (resistor unless legacy),
+:6192-6200 (1.5 A for CDP and DCP), :4577-4595, smb5-lib.h:100-104 (the
+currents), smb5-lib.c:4048-4061 and smb5-reg.h:340-349 (resistor status),
+:371-372 (legacy cable), :202-221 (BC1.2), :303-307 with qpnp-
+smb5.c:2940-2955 (adaptive limit options 0x94), hollywood.dtsi:102 (3.0 A
+board limit).
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/Kconfig                     |  4 +-
+ drivers/misc/quest2-charger-guard-test.c | 57 ++++++++++++++++++++
+ drivers/misc/quest2-charger-guard.h      | 69 ++++++++++++++++++++++--
+ drivers/misc/quest2-charger-status.c     | 58 +++++++++++++++++---
+ 4 files changed, 177 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 7b2c8891d..f30a1df84 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -722,7 +722,9 @@ config QUEST2_CHARGER_STATUS
+ 	  not hot for two samples in a row; the other stops last until
+ 	  reboot, and a failed read-back also stops the watchdog feed. It
+ 	  also lowers the input current limit to 500 mA while the chip is
+-	  hot. It only does this when the previous kernel's float voltage
++	  hot, and with oculus,input-limit-from-source sets it to what the
++	  source plugged in offers (at most 3 A). It only does this when the
++	  previous kernel's float voltage
+ 	  (4.40 V, or 4.10 V while the headset is worn), watchdog, JEITA and
+ 	  safety timer configuration are still in place; otherwise it stays
+ 	  a reader.
+diff --git a/drivers/misc/quest2-charger-guard-test.c b/drivers/misc/quest2-charger-guard-test.c
+index cdbbd2540..85ed82560 100644
+--- a/drivers/misc/quest2-charger-guard-test.c
++++ b/drivers/misc/quest2-charger-guard-test.c
+@@ -458,6 +458,62 @@ static void q2chg_test_icl_chip_hot(struct kunit *test)
+ 	}
+ }
+ 
++static void q2chg_test_icl_source(struct kunit *test)
++{
++	/* The options the vendor driver's init sets */
++	struct q2chg_input in = { .aicl_options = 0x94 };
++	struct q2chg_snapshot s;
++	unsigned int typec, apsd, h;
++
++	/* A data port, not replugged: the handover's value, whatever it is */
++	snap(test, dump_not_worn, &s);
++	KUNIT_EXPECT_EQ(test, q2chg_icl_source(&s, &in, 0x1e, false), 0x1e);
++	KUNIT_EXPECT_EQ(test, q2chg_icl_source(&s, &in, 0x3c, false), 0x3c);
++	/* Nothing above it before a replug, whatever the source shows */
++	s.typec = Q2CHG_TYPEC_RP_3P0;
++	KUNIT_EXPECT_EQ(test, q2chg_icl_source(&s, &in, 0x14, false), 0x14);
++
++	/* Replugged: by the resistor, else by the BC1.2 result */
++	KUNIT_EXPECT_EQ(test, q2chg_icl_source(&s, &in, 0x1e, true), 0x3c);
++	s.typec = Q2CHG_TYPEC_RP_1P5;
++	KUNIT_EXPECT_EQ(test, q2chg_icl_source(&s, &in, 0x3c, true), 0x1e);
++	s.typec = 0x08;
++	KUNIT_EXPECT_EQ(test, q2chg_icl_source(&s, &in, 0x3c, true), 0x1e);
++	KUNIT_EXPECT_EQ(test, q2chg_icl_source(&s, &in, 0x14, true), 0x14);
++	s.apsd = Q2CHG_APSD_DCP;
++	KUNIT_EXPECT_EQ(test, q2chg_icl_source(&s, &in, 0x14, true), 0x1e);
++
++	/* No raise: legacy cable, fast-charge source, no adaptive limit */
++	s.apsd = 0x01;
++	s.typec = Q2CHG_TYPEC_RP_3P0;
++	in.legacy = Q2CHG_LEGACY_CABLE_BIT;
++	KUNIT_EXPECT_EQ(test, q2chg_icl_source(&s, &in, 0x14, true), 0x14);
++	in.legacy = 0;
++	in.apsd_status = Q2CHG_APSD_QC;
++	KUNIT_EXPECT_EQ(test, q2chg_icl_source(&s, &in, 0x14, true), 0x14);
++	in.apsd_status = 0;
++	in.aicl_options = 0x90;
++	KUNIT_EXPECT_EQ(test, q2chg_icl_source(&s, &in, 0x14, true), 0x14);
++	in.aicl_options = 0x94;
++
++	/* Unplugged: at most 1.5 A for whatever comes next */
++	snap(test, dump_unplugged, &s);
++	KUNIT_EXPECT_EQ(test, q2chg_icl_source(&s, &in, 0x3c, true), 0x1e);
++	KUNIT_EXPECT_EQ(test, q2chg_icl_source(&s, &in, 0x14, true), 0x14);
++
++	/* 3.0 A only for that one resistor value, nothing above it ever */
++	snap(test, dump_not_worn, &s);
++	for (typec = 0; typec <= 0xff; typec++)
++		for (apsd = 0; apsd <= 0xff; apsd++)
++			for (h = 0x14; h <= 0x3c; h += 0x14) {
++				s.typec = typec;
++				s.apsd = apsd;
++				KUNIT_EXPECT_LE(test,
++						q2chg_icl_source(&s, &in, h, true),
++						(typec & 0x7f) == 0x02 ? 0x3c : 0x1e);
++			}
++}
++
+ static struct kunit_case q2chg_test_cases[] = {
+ 	KUNIT_CASE(q2chg_test_snapshot_map),
+ 	KUNIT_CASE(q2chg_test_handover_not_worn),
+@@ -471,6 +527,7 @@ static struct kunit_case q2chg_test_cases[] = {
+ 	KUNIT_CASE(q2chg_test_guard_temperature),
+ 	KUNIT_CASE(q2chg_test_chip_hot),
+ 	KUNIT_CASE(q2chg_test_icl_chip_hot),
++	KUNIT_CASE(q2chg_test_icl_source),
+ 	{}
+ };
+ 
+diff --git a/drivers/misc/quest2-charger-guard.h b/drivers/misc/quest2-charger-guard.h
+index 8bd1f63eb..f39195f18 100644
+--- a/drivers/misc/quest2-charger-guard.h
++++ b/drivers/misc/quest2-charger-guard.h
+@@ -37,7 +37,19 @@
+ #define Q2CHG_USBIN_INT_RT_STS	0x1310	/* bit 4: input plugged in (real time) */
+ #define Q2CHG_USBIN_PLUGIN	0x10
+ #define Q2CHG_USBIN_ICL_CFG	0x1370	/* 50 mA per step */
+-#define Q2CHG_TYPEC_SNK_STATUS	0x1506
++#define Q2CHG_APSD_STATUS	0x1307
++#define Q2CHG_APSD_QC		0x02	/* a fast-charge (raised voltage) source */
++#define Q2CHG_APSD_CDP		0x04	/* in 0x1308, with the next two */
++#define Q2CHG_APSD_DCP		0x08
++#define Q2CHG_APSD_OCP		0x02
++#define Q2CHG_AICL_OPTIONS	0x1380
++#define Q2CHG_AICL_REQUIRED	0x94	/* suspend on collapse, rerun, enable */
++#define Q2CHG_TYPEC_SNK_STATUS	0x1506	/* bits 6:0: what the source offers */
++#define Q2CHG_TYPEC_SNK_MASK	0x7f
++#define Q2CHG_TYPEC_RP_3P0	0x02
++#define Q2CHG_TYPEC_RP_1P5	0x04
++#define Q2CHG_LEGACY_CABLE	0x150d
++#define Q2CHG_LEGACY_CABLE_BIT	0x02
+ /* MISC 0x1600 */
+ #define Q2CHG_DIE_TEMP_STATUS	0x1607	/* charger die temperature comparators */
+ #define Q2CHG_DIE_TEMP_SHDN	0x08	/* above the shutdown threshold */
+@@ -226,11 +238,60 @@ static inline bool q2chg_icl_limited(bool limited, unsigned int *cool,
+ 	return false;
+ }
+ 
+-static inline u8 q2chg_icl_target(u8 handover_icl, bool limited)
++/*
++ * The input current limit by source, with the oculus,input-limit-from-source
++ * DT property. The vendor driver sets it from the resistor a Type-C source
++ * shows (3.0 or 1.5 A, unless the cable is a legacy one) or, without one,
++ * from the BC1.2 result (1.5 A for a charging port), in software; without
++ * that driver the limit stays at what the last source under Android got.
++ */
++#define Q2CHG_ICL_3000MA	0x3c	/* also the board's input limit */
++#define Q2CHG_ICL_1500MA	0x1e
++
++struct q2chg_input {
++	u8 apsd_status;
++	u8 aicl_options;
++	u8 legacy;
++};
++
++/*
++ * The limit for the source plugged in now. Above the handover's value only
++ * after the input was seen unplugged since (replugged): before that the
++ * source may still supply a voltage above 5 V agreed with the previous
++ * kernel, where the resistor does not state the current. Never above it
++ * either for a fast-charge source, or without the hardware's adaptive input
++ * limit, which backs off when a source can't deliver.
++ */
++static inline u8 q2chg_icl_source(const struct q2chg_snapshot *s,
++				  const struct q2chg_input *in,
++				  u8 handover_icl, bool replugged)
++{
++	u8 low = min_t(u8, handover_icl, Q2CHG_ICL_1500MA);
++
++	if (!(s->usbin_rt & Q2CHG_USBIN_PLUGIN))
++		return low;	/* for whatever is plugged in next */
++	if (!replugged)
++		return handover_icl;
++	if ((in->aicl_options & Q2CHG_AICL_REQUIRED) != Q2CHG_AICL_REQUIRED ||
++	    (in->apsd_status & Q2CHG_APSD_QC))
++		return low;
++	if (!(in->legacy & Q2CHG_LEGACY_CABLE_BIT)) {
++		if ((s->typec & Q2CHG_TYPEC_SNK_MASK) == Q2CHG_TYPEC_RP_3P0)
++			return Q2CHG_ICL_3000MA;
++		if ((s->typec & Q2CHG_TYPEC_SNK_MASK) == Q2CHG_TYPEC_RP_1P5)
++			return Q2CHG_ICL_1500MA;
++	}
++	if (s->apsd == Q2CHG_APSD_DCP || s->apsd == Q2CHG_APSD_OCP ||
++	    s->apsd == Q2CHG_APSD_CDP)
++		return Q2CHG_ICL_1500MA;
++	return low;
++}
++
++static inline u8 q2chg_icl_target(u8 icl, bool limited)
+ {
+ 	if (limited)
+-		return min_t(u8, handover_icl, Q2CHG_ICL_CHIP_HOT);
+-	return handover_icl;
++		return min_t(u8, icl, Q2CHG_ICL_CHIP_HOT);
++	return icl;
+ }
+ 
+ /*
+diff --git a/drivers/misc/quest2-charger-status.c b/drivers/misc/quest2-charger-status.c
+index 20095729a..f3b269cfc 100644
+--- a/drivers/misc/quest2-charger-status.c
++++ b/drivers/misc/quest2-charger-status.c
+@@ -42,7 +42,11 @@
+  *       one Android uses while the headset is worn;
+  *   USBIN_CURRENT_LIMIT_CFG (0x1370) := 0x0a (500 mA) while the charger
+  *       chip is too hot (below), if it reads above that, and back to the
+- *       previous kernel's value once it is not, never above it;
++ *       previous kernel's value once it is not, never above it. With the
++ *       "oculus,input-limit-from-source" DT property it also follows the
++ *       source every 30 s: at most 1.5 A with nothing plugged in and, for
++ *       a source plugged in since, 3.0 or 1.5 A as its Type-C resistor
++ *       says, or 1.5 A for a BC1.2 charging port;
+  *   BARK_BITE_WDOG_PET (0x1643) := 0x01 every 30 s (the same pet the
+  *       charger's own bark interrupt handler does);
+  *   CHARGING_ENABLE_CMD (0x1042) bit 0 := 0 when the software guard trips
+@@ -238,6 +242,8 @@ struct q2chg_keepalive {
+ 	u8 icl;			/* handover input current limit */
+ 	u8 icl_set;		/* the input current limit in place */
+ 	bool icl_written;	/* the keepalive has written it */
++	bool icl_follow;	/* input limit by source */
++	bool replugged;		/* the input was seen unplugged */
+ 	unsigned int resumes;
+ 	unsigned int pet_fails;
+ 	u64 last_pet_ms;
+@@ -359,6 +365,9 @@ static void q2chg_halt(struct q2chg_keepalive *ka, const char *why,
+ 	ka->state = Q2CHG_STOPPED;
+ 	ka->stop_reason = why;
+ 	ret = q2chg_masked_write(ka->sdev, Q2CHG_CHG_EN_CMD, BIT(0), 0);
++	/* Nothing watches the chip from here on: take back a raised limit */
++	if (ka->icl_set > ka->icl)
++		q2chg_write(ka->sdev, Q2CHG_USBIN_ICL_CFG, ka->icl);
+ 	if (s)
+ 		dev_err(ka->dev,
+ 			"charging stopped: %s: fast-charge 0x%02x (want 0x%02x), float 0x%02x (want 0x%02x), watchdog 0x%02x/0x%02x (want 0x%02x/0x%02x), JEITA %*ph (want %*ph), safety timer 0x%02x (want 0x%02x) (charging-disable write %d); watchdog no longer fed, until reboot\n",
+@@ -377,7 +386,8 @@ static void q2chg_halt(struct q2chg_keepalive *ka, const char *why,
+  * Change the input current limit and read it back at once. A failed write or
+  * read, or another value, halts the keepalive.
+  */
+-static void q2chg_set_icl(struct q2chg_keepalive *ka, u8 icl, const char *why)
++static void q2chg_set_icl(struct q2chg_keepalive *ka, u8 icl, const char *why,
++			  const struct q2chg_snapshot *s)
+ {
+ 	u8 val = 0;
+ 	int ret;
+@@ -395,15 +405,44 @@ static void q2chg_set_icl(struct q2chg_keepalive *ka, u8 icl, const char *why)
+ 		ret = -EIO;
+ 	}
+ 	if (ret) {
++		/* It may have taken: let the halt take back a raise */
++		ka->icl_set = max(ka->icl_set, icl);
+ 		q2chg_halt(ka, "input current limit change failed", NULL, ret);
+ 		return;
+ 	}
+ 
+-	dev_info(ka->dev, "input current limit %d -> %d mA: %s (die temperature status 0x%02x)\n",
+-		 q2chg_cur_ma(ka->icl_set), q2chg_cur_ma(icl), why, ka->die_temp);
++	dev_info(ka->dev, "input current limit %d -> %d mA: %s (die temperature status 0x%02x), source: APSD 0x%02x, Type-C 0x%02x\n",
++		 q2chg_cur_ma(ka->icl_set), q2chg_cur_ma(icl), why, ka->die_temp,
++		 s->apsd, s->typec);
+ 	ka->icl_set = icl;
+ }
+ 
++/* The limit for the source plugged in now; the handover's without the property */
++static int q2chg_source_icl(struct q2chg_keepalive *ka,
++			    const struct q2chg_snapshot *s, u8 *icl)
++{
++	struct q2chg_input in;
++	int ret;
++
++	*icl = ka->icl;
++	if (!ka->icl_follow)
++		return 0;
++
++	if (!(s->usbin_rt & Q2CHG_USBIN_PLUGIN))
++		ka->replugged = true;
++
++	ret = q2chg_read(ka->sdev, Q2CHG_APSD_STATUS, &in.apsd_status);
++	if (!ret)
++		ret = q2chg_read(ka->sdev, Q2CHG_AICL_OPTIONS, &in.aicl_options);
++	if (!ret)
++		ret = q2chg_read(ka->sdev, Q2CHG_LEGACY_CABLE, &in.legacy);
++	if (ret)
++		return ret;
++
++	*icl = q2chg_icl_source(s, &in, ka->icl, ka->replugged);
++	return 0;
++}
++
+ /*
+  * NULL if charging may resume, else why not. The charger configuration was
+  * read back earlier in the same period.
+@@ -451,6 +490,7 @@ static void q2chg_work(struct work_struct *work)
+ 	const char *why;
+ 	bool gauge_ok, bitten;
+ 	u64 now_ms;
++	u8 icl;
+ 
+ 	if (ka->halted)
+ 		return;
+@@ -522,8 +562,13 @@ static void q2chg_work(struct work_struct *work)
+ 	/* Also while paused or stopped: the chip still carries the load */
+ 	ka->icl_limited = q2chg_icl_limited(ka->icl_limited, &ka->icl_cool,
+ 					    q2chg_chip_hot(&s));
+-	q2chg_set_icl(ka, q2chg_icl_target(ka->icl, ka->icl_limited),
+-		      ka->icl_limited ? "charger chip too hot" : "charger chip not hot");
++	ret = q2chg_source_icl(ka, &s, &icl);
++	if (ret) {
++		q2chg_halt(ka, "input source read failed", NULL, ret);
++		return;
++	}
++	q2chg_set_icl(ka, q2chg_icl_target(icl, ka->icl_limited),
++		      ka->icl_limited ? "charger chip too hot" : "charger chip not hot", &s);
+ 	if (ka->halted)
+ 		return;
+ 
+@@ -686,6 +731,7 @@ static int q2chg_keepalive_start(struct spmi_device *sdev)
+ 	ka->wd_cfg = hs.wd_cfg;
+ 	ka->icl = hs.icl_cfg;
+ 	ka->icl_set = hs.icl_cfg;
++	ka->icl_follow = device_property_read_bool(dev, "oculus,input-limit-from-source");
+ 	ka->enabled_at_probe = hs.en & BIT(0);
+ 	ka->batt = power_supply_get_by_name(Q2CHG_BATT_PSY);
+ 	if (!ka->batt) {
+-- 
+2.53.0
+

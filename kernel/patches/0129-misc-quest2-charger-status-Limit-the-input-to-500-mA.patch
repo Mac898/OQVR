@@ -1,0 +1,310 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 13:52:17 +1100
+Subject: [PATCH 129/129] misc: quest2-charger-status: Limit the input to 500
+ mA while the charger chip is hot
+
+Pausing charging takes the battery current off a hot charger chip but not
+the headset's own load, which also goes through it. The vendor driver's cut
+is on the input: 500 mA while the die temperature is above the reset
+threshold.
+
+Write USBIN_CURRENT_LIMIT_CFG (0x1370) := 0x0a (500 mA) while the chip
+reads hot, only if it is above that, and put the previous kernel's value
+back after two samples in a row with the chip not hot. Never go above that
+value. Read each change back at once and, from the first write on, every
+period; another value halts the keepalive. The battery supplies whatever
+the input no longer does.
+
+The input limit mode stays as the previous kernel left it. On a source
+detected as a USB data port the hardware uses its 500/900 mA level instead
+(900 mA recorded with this register at 1.0, 1.5 and 3.0 A), so there the
+limit may have no effect; the charger carries the least there.
+
+Sources: smb5-lib.c:7561-7576 (500 mA on the reset bit);
+smb5-reg.h:301 (0x1370); qpnp-smb5.c "usb input current limit" (0..5 A,
+50 mA steps); a recorded dump with a non-data source has 0x1108 = 0x1370 =
+0x1e, so the register is the limit in force there.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/Kconfig                     |  9 +--
+ drivers/misc/quest2-charger-guard-test.c | 26 +++++++++
+ drivers/misc/quest2-charger-guard.h      | 33 ++++++++++-
+ drivers/misc/quest2-charger-status.c     | 70 ++++++++++++++++++++++--
+ 4 files changed, 128 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 87c25ca14..7b2c8891d 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -721,10 +721,11 @@ config QUEST2_CHARGER_STATUS
+ 	  the battery is back within 12..43 degrees Celsius and the chip is
+ 	  not hot for two samples in a row; the other stops last until
+ 	  reboot, and a failed read-back also stops the watchdog feed. It
+-	  only does this when the previous kernel's float voltage (4.40 V,
+-	  or 4.10 V while the headset is worn), watchdog, JEITA and safety
+-	  timer configuration are still in place; otherwise it stays a
+-	  reader.
++	  also lowers the input current limit to 500 mA while the chip is
++	  hot. It only does this when the previous kernel's float voltage
++	  (4.40 V, or 4.10 V while the headset is worn), watchdog, JEITA and
++	  safety timer configuration are still in place; otherwise it stays
++	  a reader.
+ 
+ 	  If unsure, say N.
+ 
+diff --git a/drivers/misc/quest2-charger-guard-test.c b/drivers/misc/quest2-charger-guard-test.c
+index 92c0b2e53..cdbbd2540 100644
+--- a/drivers/misc/quest2-charger-guard-test.c
++++ b/drivers/misc/quest2-charger-guard-test.c
+@@ -433,6 +433,31 @@ static void q2chg_test_chip_hot(struct kunit *test)
+ 					  4000000, false, true), Q2CHG_RESUME);
+ }
+ 
++static void q2chg_test_icl_chip_hot(struct kunit *test)
++{
++	unsigned int cool = 0, icl;
++
++	/* Untouched while the chip was never hot */
++	KUNIT_EXPECT_FALSE(test, q2chg_icl_limited(false, &cool, false));
++	KUNIT_EXPECT_EQ(test, cool, 0);
++	/* Limited at once, released after two samples in a row */
++	KUNIT_EXPECT_TRUE(test, q2chg_icl_limited(false, &cool, true));
++	KUNIT_EXPECT_TRUE(test, q2chg_icl_limited(true, &cool, false));
++	KUNIT_EXPECT_TRUE(test, q2chg_icl_limited(true, &cool, true));
++	KUNIT_EXPECT_TRUE(test, q2chg_icl_limited(true, &cool, false));
++	KUNIT_EXPECT_FALSE(test, q2chg_icl_limited(true, &cool, false));
++	KUNIT_EXPECT_EQ(test, cool, 0);
++
++	/* 500 mA at most while limited, never above the handover's value */
++	KUNIT_EXPECT_EQ(test, q2chg_cur_ma(Q2CHG_ICL_CHIP_HOT), 500);
++	for (icl = 0; icl <= 0xff; icl++) {
++		KUNIT_EXPECT_EQ(test, q2chg_icl_target(icl, false), icl);
++		KUNIT_EXPECT_LE(test, q2chg_icl_target(icl, true), icl);
++		KUNIT_EXPECT_LE(test, q2chg_icl_target(icl, true),
++				Q2CHG_ICL_CHIP_HOT);
++	}
++}
++
+ static struct kunit_case q2chg_test_cases[] = {
+ 	KUNIT_CASE(q2chg_test_snapshot_map),
+ 	KUNIT_CASE(q2chg_test_handover_not_worn),
+@@ -445,6 +470,7 @@ static struct kunit_case q2chg_test_cases[] = {
+ 	KUNIT_CASE(q2chg_test_guard_stops),
+ 	KUNIT_CASE(q2chg_test_guard_temperature),
+ 	KUNIT_CASE(q2chg_test_chip_hot),
++	KUNIT_CASE(q2chg_test_icl_chip_hot),
+ 	{}
+ };
+ 
+diff --git a/drivers/misc/quest2-charger-guard.h b/drivers/misc/quest2-charger-guard.h
+index 5f29ff92e..8bd1f63eb 100644
+--- a/drivers/misc/quest2-charger-guard.h
++++ b/drivers/misc/quest2-charger-guard.h
+@@ -188,6 +188,8 @@ static inline u8 q2chg_fv_target(u8 handover_fv)
+ 	return min_t(u8, handover_fv, Q2CHG_FV_CAP);
+ }
+ 
++#define Q2CHG_RESUME_SAMPLES	2	/* consecutive samples in range */
++
+ /*
+  * The charger chip is too hot: with an input plugged in, its die temperature
+  * reads above the reset or the shutdown threshold. The vendor driver cuts
+@@ -201,6 +203,36 @@ static inline bool q2chg_chip_hot(const struct q2chg_snapshot *s)
+ 	       (s->die_temp & (Q2CHG_DIE_TEMP_RST | Q2CHG_DIE_TEMP_SHDN));
+ }
+ 
++/*
++ * The input current limit while the charger chip is hot: 500 mA, the vendor
++ * driver's vote for the same die temperature bit, and never more than the
++ * previous kernel left. It stays until the chip reads not hot on two samples
++ * in a row; *cool counts them.
++ */
++#define Q2CHG_ICL_CHIP_HOT	0x0a	/* 500 mA */
++
++static inline bool q2chg_icl_limited(bool limited, unsigned int *cool,
++				     bool chip_hot)
++{
++	if (chip_hot) {
++		*cool = 0;
++		return true;
++	}
++	if (!limited)
++		return false;
++	if (++*cool < Q2CHG_RESUME_SAMPLES)
++		return true;
++	*cool = 0;
++	return false;
++}
++
++static inline u8 q2chg_icl_target(u8 handover_icl, bool limited)
++{
++	if (limited)
++		return min_t(u8, handover_icl, Q2CHG_ICL_CHIP_HOT);
++	return handover_icl;
++}
++
+ /*
+  * The software guard on the battery gauge (0.1 degC, uV). A temperature
+  * stop pauses charging; it resumes after two samples in a row within the
+@@ -210,7 +242,6 @@ static inline bool q2chg_chip_hot(const struct q2chg_snapshot *s)
+ #define Q2CHG_TEMP_MAX		450	/* stock soft JEITA warm point */
+ #define Q2CHG_TEMP_RESUME_MIN	120	/* stock soft JEITA cold hysteresis */
+ #define Q2CHG_TEMP_RESUME_MAX	430	/* stock soft JEITA warm hysteresis */
+-#define Q2CHG_RESUME_SAMPLES	2	/* consecutive samples in range */
+ #define Q2CHG_VBAT_MAX_UV	4400000	/* the profile's float voltage */
+ 
+ enum q2chg_state {
+diff --git a/drivers/misc/quest2-charger-status.c b/drivers/misc/quest2-charger-status.c
+index cbe4ddbdd..20095729a 100644
+--- a/drivers/misc/quest2-charger-status.c
++++ b/drivers/misc/quest2-charger-status.c
+@@ -32,7 +32,7 @@
+  * commands, JEITA status, safety timer and watchdog setup); the float voltage
+  * tells which charge profile Android left behind.
+  *
+- * It writes exactly four registers, all volatile charger state:
++ * It writes exactly five registers, all volatile charger state:
+  *
+  *   FAST_CHARGE_CURRENT_CFG (0x1061) := 0x0a once at probe (0.5 A at
+  *       50 mA per step, under a third of the profile's 1.82 A);
+@@ -40,6 +40,9 @@
+  *       above that, never upwards. 4.10 V is the lowest float voltage the
+  *       battery profile uses at or below 45 degC for any pack state, and the
+  *       one Android uses while the headset is worn;
++ *   USBIN_CURRENT_LIMIT_CFG (0x1370) := 0x0a (500 mA) while the charger
++ *       chip is too hot (below), if it reads above that, and back to the
++ *       previous kernel's value once it is not, never above it;
+  *   BARK_BITE_WDOG_PET (0x1643) := 0x01 every 30 s (the same pet the
+  *       charger's own bark interrupt handler does);
+  *   CHARGING_ENABLE_CMD (0x1042) bit 0 := 0 when the software guard trips
+@@ -71,13 +74,16 @@
+  * (DIE_TEMP_STATUS, 0x1607, bits 2 and 3): the vendor driver cuts the
+  * charger's input on that reset bit, and nothing else reacts to a hot chip
+  * once that driver is gone. It resumes like a battery temperature stop,
+- * after two samples in a row with both bits clear.
++ * after two samples in a row with both bits clear. The input current limit
++ * goes down to the vendor driver's 500 mA for as long, since the chip also
++ * carries the headset's own load. On a USB data port the hardware applies
++ * its own 500/900 mA level, which this limit may not lower further.
+  *
+  * It also reports a watchdog bite: with an input plugged in, the charger
+  * state reads "disabled" while the enable command reads 1 and the pause
+  * command 0. A bite is logged and counted; the keepalive keeps petting.
+  *
+- * Nothing else is touched: no input current, JEITA or safety timer setting,
++ * Nothing else is touched: no other input, JEITA or safety timer setting,
+  * no interrupt (the bark stays masked from the previous kernel's shutdown),
+  * no fuel-gauge or persistent register. If the driver stops petting, the
+  * watchdog bite disables charging just as on a plain mainline boot, so the
+@@ -227,6 +233,11 @@ struct q2chg_keepalive {
+ 	unsigned int temp_stops;	/* battery temperature */
+ 	unsigned int chip_stops;	/* charger chip temperature */
+ 	u8 die_temp;		/* last DIE_TEMP_STATUS */
++	bool icl_limited;	/* input limit lowered for a hot chip */
++	unsigned int icl_cool;
++	u8 icl;			/* handover input current limit */
++	u8 icl_set;		/* the input current limit in place */
++	bool icl_written;	/* the keepalive has written it */
+ 	unsigned int resumes;
+ 	unsigned int pet_fails;
+ 	u64 last_pet_ms;
+@@ -362,6 +373,37 @@ static void q2chg_halt(struct q2chg_keepalive *ka, const char *why,
+ 			why, err, ret);
+ }
+ 
++/*
++ * Change the input current limit and read it back at once. A failed write or
++ * read, or another value, halts the keepalive.
++ */
++static void q2chg_set_icl(struct q2chg_keepalive *ka, u8 icl, const char *why)
++{
++	u8 val = 0;
++	int ret;
++
++	if (icl == ka->icl_set)
++		return;
++
++	ka->icl_written = true;
++	ret = q2chg_write(ka->sdev, Q2CHG_USBIN_ICL_CFG, icl);
++	if (!ret)
++		ret = q2chg_read(ka->sdev, Q2CHG_USBIN_ICL_CFG, &val);
++	if (!ret && val != icl) {
++		dev_err(ka->dev, "input current limit reads 0x%02x after writing 0x%02x\n",
++			val, icl);
++		ret = -EIO;
++	}
++	if (ret) {
++		q2chg_halt(ka, "input current limit change failed", NULL, ret);
++		return;
++	}
++
++	dev_info(ka->dev, "input current limit %d -> %d mA: %s (die temperature status 0x%02x)\n",
++		 q2chg_cur_ma(ka->icl_set), q2chg_cur_ma(icl), why, ka->die_temp);
++	ka->icl_set = icl;
++}
++
+ /*
+  * NULL if charging may resume, else why not. The charger configuration was
+  * read back earlier in the same period.
+@@ -424,6 +466,12 @@ static void q2chg_work(struct work_struct *work)
+ 		q2chg_halt(ka, why, &s, 0);
+ 		return;
+ 	}
++	if (ka->icl_written && s.icl_cfg != ka->icl_set) {
++		dev_err(ka->dev, "input current limit 0x%02x (want 0x%02x)\n",
++			s.icl_cfg, ka->icl_set);
++		q2chg_halt(ka, "input current limit changed", &s, 0);
++		return;
++	}
+ 
+ 	ka->die_temp = s.die_temp;
+ 	bitten = q2chg_bitten(&s);
+@@ -471,6 +519,14 @@ static void q2chg_work(struct work_struct *work)
+ 		break;
+ 	}
+ 
++	/* Also while paused or stopped: the chip still carries the load */
++	ka->icl_limited = q2chg_icl_limited(ka->icl_limited, &ka->icl_cool,
++					    q2chg_chip_hot(&s));
++	q2chg_set_icl(ka, q2chg_icl_target(ka->icl, ka->icl_limited),
++		      ka->icl_limited ? "charger chip too hot" : "charger chip not hot");
++	if (ka->halted)
++		return;
++
+ 	ret = q2chg_write(ka->sdev, Q2CHG_WD_PET, BIT(0));
+ 	if (ret) {
+ 		if (++ka->pet_fails >= Q2CHG_PET_FAIL_MAX)
+@@ -538,7 +594,8 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 			  "state %s\ntemp_stops %u\nresumes %u\n"
+ 			  "resume_0.1C %d..%d\nhandover %s\nfloat_mV %d\n"
+ 			  "float_set_mV %d\nhalted %s\nbitten %s\nbites %u\n"
+-			  "die_temp_status 0x%02x\nchip_stops %u\n",
++			  "die_temp_status 0x%02x\nchip_stops %u\n"
++			  "input_limit_mA %d\ninput_limit_set_mA %d\n",
+ 			  ka->halted ? "stopped" :
+ 			  ka->pet_fails < Q2CHG_PET_FAIL_MAX ? "yes" : "failing",
+ 			  ka->state != Q2CHG_CHARGING ? ka->stop_reason : "none",
+@@ -549,7 +606,8 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 			  ka->handover == Q2CHG_HANDOVER_WORN ? "worn" : "not-worn",
+ 			  q2chg_fv_mv(ka->fv), q2chg_fv_mv(ka->fv_target),
+ 			  ka->halted ? "yes" : "no", ka->bitten ? "yes" : "no",
+-			  ka->bites, ka->die_temp, ka->chip_stops);
++			  ka->bites, ka->die_temp, ka->chip_stops,
++			  q2chg_cur_ma(ka->icl), q2chg_cur_ma(ka->icl_set));
+ }
+ static DEVICE_ATTR_ADMIN_RO(charger_keepalive);
+ 
+@@ -626,6 +684,8 @@ static int q2chg_keepalive_start(struct spmi_device *sdev)
+ 	ka->handover = handover;
+ 	ka->fv = hs.fv;
+ 	ka->wd_cfg = hs.wd_cfg;
++	ka->icl = hs.icl_cfg;
++	ka->icl_set = hs.icl_cfg;
+ 	ka->enabled_at_probe = hs.en & BIT(0);
+ 	ka->batt = power_supply_get_by_name(Q2CHG_BATT_PSY);
+ 	if (!ka->batt) {
+-- 
+2.53.0
+

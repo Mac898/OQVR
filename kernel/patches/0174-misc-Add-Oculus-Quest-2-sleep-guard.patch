@@ -1,0 +1,1044 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 20:08:12 +1100
+Subject: [PATCH 174/190] misc: Add Oculus Quest 2 sleep guard
+
+The headset's battery and temperature limits are watched by a userspace
+monitor and by the charging keepalive, and a system suspend freezes
+both. With CONFIG_SUSPEND any write to /sys/power/state would do that
+for as long as nobody presses the power key.
+
+Refuse every suspend from a PM notifier registered before any device
+exists. Once enabled at run time, let through one suspend-to-idle per
+request, of at most 20 s, with the RTC alarm set and read back, charging
+off, nothing plugged in, the SoC watchdog running and the battery well
+within its limits. A late alarm, or a monotonic clock that went on,
+refuses all further ones until reboot. A second switch allows 120 s
+after 50 alarms in a row.
+
+The decisions are in a header of their own, with KUnit tests.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/Kconfig                   |  30 ++
+ drivers/misc/Makefile                  |   2 +
+ drivers/misc/quest2-sleep-guard-test.c | 173 +++++++
+ drivers/misc/quest2-sleep-guard.c      | 602 +++++++++++++++++++++++++
+ drivers/misc/quest2-sleep-guard.h      | 164 +++++++
+ 5 files changed, 971 insertions(+)
+ create mode 100644 drivers/misc/quest2-sleep-guard-test.c
+ create mode 100644 drivers/misc/quest2-sleep-guard.c
+ create mode 100644 drivers/misc/quest2-sleep-guard.h
+
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index aeb0e1308..08e8eb3ce 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -778,6 +778,36 @@ config QUEST2_HANDOFF
+ 
+ 	  If unsure, say N.
+ 
++config QUEST2_SLEEP_GUARD
++	bool "Oculus Quest 2 sleep guard"
++	depends on ARM64 && OF && SUSPEND && CPU_IDLE && RTC_CLASS=y
++	depends on POWER_SUPPLY=y && QUEST2_CHARGER_STATUS=y
++	help
++	  Refuses every system suspend on the Oculus Quest 2 ("hollywood")
++	  that was not asked for through it. It is off after boot, and then
++	  it refuses all of them.
++
++	  Once enabled it lets the system into suspend-to-idle for at most
++	  20 seconds at a time, with a wake alarm set and read back,
++	  charging off, nothing plugged in and the battery well within its
++	  limits, so that the userspace monitor and the charging keepalive
++	  get to run in between. The SoC watchdog stays on meanwhile. A
++	  second switch allows up to 120 seconds once 50 alarms in a row
++	  have come in time.
++
++	  If unsure, say N.
++
++config QUEST2_SLEEP_GUARD_KUNIT_TEST
++	bool "KUnit tests for the Oculus Quest 2 sleep guard" if !KUNIT_ALL_TESTS
++	depends on QUEST2_SLEEP_GUARD && KUNIT=y
++	default KUNIT_ALL_TESTS
++	help
++	  Builds KUnit tests of the sleep guard's decisions: when a suspend
++	  may start, how long it may last and which wakeups count as the
++	  alarm's. The tests touch no hardware.
++
++	  If unsure, say N.
++
+ config QUEST2_BUILTIN_HELPERS
+ 	bool "Oculus Quest 2 framework helper libraries at their framework's level"
+ 	depends on ARCH_QCOM || COMPILE_TEST
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index 92e8d4c21..236280cfe 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -80,4 +80,6 @@ obj-$(CONFIG_QUEST2_SYNCBOSS_KUNIT_TEST) += quest2-syncboss-test.o
+ obj-$(CONFIG_QUEST2_WARM_RESET)	+= quest2-warm-reset.o
+ obj-$(CONFIG_QUEST2_CHARGER_STATUS)	+= quest2-charger-status.o
+ obj-$(CONFIG_QUEST2_CHARGER_GUARD_KUNIT_TEST)	+= quest2-charger-guard-test.o
++obj-$(CONFIG_QUEST2_SLEEP_GUARD)	+= quest2-sleep-guard.o
++obj-$(CONFIG_QUEST2_SLEEP_GUARD_KUNIT_TEST)	+= quest2-sleep-guard-test.o
+ obj-$(CONFIG_QUEST2_HANDOFF)	+= quest2-handoff.o
+diff --git a/drivers/misc/quest2-sleep-guard-test.c b/drivers/misc/quest2-sleep-guard-test.c
+new file mode 100644
+index 000000000..2aa2d61e9
+--- /dev/null
++++ b/drivers/misc/quest2-sleep-guard-test.c
+@@ -0,0 +1,173 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * KUnit tests for the Quest 2 sleep guard's decisions.
++ */
++
++#include <kunit/test.h>
++#include <linux/array_size.h>
++#include <linux/string.h>
++
++#include "quest2-sleep-guard.h"
++
++/* A suspend the guard lets through */
++static const struct q2sg_input good = {
++	.enabled = true,
++	.ready = true,
++	.alarm_proven = true,
++	.requested = true,
++	.request_age_ms = 100,
++	.seconds = 20,
++	.cpus_ready = true,
++	.gauge_ok = true,
++	.temp = 300,
++	.voltage_uv = 3900000,
++	.capacity = 60,
++};
++
++static void q2sg_test_good(struct kunit *test)
++{
++	KUNIT_EXPECT_NULL(test, q2sg_refusal(&good));
++}
++
++/* Nothing set, as after boot, and each single condition missing */
++static void q2sg_test_each_refuses(struct kunit *test)
++{
++	struct q2sg_input in = {};
++
++	KUNIT_EXPECT_NOT_NULL(test, q2sg_refusal(&in));
++
++#define Q2SG_REFUSES(field, value) do {				\
++	in = good;						\
++	in.field = (value);					\
++	KUNIT_EXPECT_NOT_NULL(test, q2sg_refusal(&in));		\
++} while (0)
++	Q2SG_REFUSES(enabled, false);
++	Q2SG_REFUSES(ready, false);
++	Q2SG_REFUSES(alarm_proven, false);
++	Q2SG_REFUSES(alarm_failed, true);
++	Q2SG_REFUSES(requested, false);
++	Q2SG_REFUSES(request_age_ms, -1);
++	Q2SG_REFUSES(request_age_ms, Q2SG_REQUEST_MS + 1);
++	Q2SG_REFUSES(seconds, 0);
++	Q2SG_REFUSES(seconds, Q2SG_MIN_S - 1);
++	Q2SG_REFUSES(seconds, Q2SG_MAX_S + 1);
++	Q2SG_REFUSES(seconds, ~0U);
++	Q2SG_REFUSES(cpus_ready, false);
++	Q2SG_REFUSES(gauge_ok, false);
++	Q2SG_REFUSES(temp, 451);
++	Q2SG_REFUSES(voltage_uv, 3599999);
++	Q2SG_REFUSES(voltage_uv, 0);
++	Q2SG_REFUSES(capacity, 11);
++	Q2SG_REFUSES(capacity, -1);
++#undef Q2SG_REFUSES
++}
++
++/* The monitor's stops: 3.50 V, 10 % and 58 degC, always inside the guard's */
++static void q2sg_test_inside_the_stops(struct kunit *test)
++{
++	KUNIT_EXPECT_GE(test, Q2SG_VBAT_MIN_UV, 3500000 + 100000);
++	KUNIT_EXPECT_GE(test, Q2SG_CAPACITY_MIN, 10 + 2);
++	KUNIT_EXPECT_LE(test, Q2SG_TEMP_MAX, 580 - 100);
++}
++
++static void q2sg_test_length(struct kunit *test)
++{
++	struct q2sg_input in = good;
++
++	/* Neither the switch nor the alarms alone allow a long one */
++	KUNIT_EXPECT_EQ(test, q2sg_max_s(false, 0), Q2SG_MAX_S);
++	KUNIT_EXPECT_EQ(test, q2sg_max_s(true, 0), Q2SG_MAX_S);
++	KUNIT_EXPECT_EQ(test, q2sg_max_s(true, Q2SG_LONG_PROOF - 1),
++			Q2SG_MAX_S);
++	KUNIT_EXPECT_EQ(test, q2sg_max_s(false, 100000), Q2SG_MAX_S);
++	KUNIT_EXPECT_EQ(test, q2sg_max_s(true, Q2SG_LONG_PROOF),
++			Q2SG_MAX_LONG_S);
++
++	in.long_ok = true;
++	in.in_time = Q2SG_LONG_PROOF;
++	in.seconds = Q2SG_MAX_LONG_S;
++	KUNIT_EXPECT_NULL(test, q2sg_refusal(&in));
++	in.seconds++;
++	KUNIT_EXPECT_NOT_NULL(test, q2sg_refusal(&in));
++	/* Below the charger watchdog's 128 s bark */
++	KUNIT_EXPECT_LT(test, Q2SG_MAX_LONG_S, 128);
++}
++
++/* Every suspend without the second switch is one the 30 s watchdog covers */
++static void q2sg_test_watchdog(struct kunit *test)
++{
++	unsigned int s;
++
++	for (s = Q2SG_MIN_S; s <= Q2SG_MAX_S; s++) {
++		KUNIT_EXPECT_TRUE(test, q2sg_wdt_covers(30, true, s));
++		KUNIT_EXPECT_FALSE(test, q2sg_wdt_covers(30, false, s));
++	}
++	KUNIT_EXPECT_FALSE(test, q2sg_wdt_covers(20, true, Q2SG_MAX_S));
++	KUNIT_EXPECT_FALSE(test, q2sg_wdt_covers(30, true, Q2SG_MAX_LONG_S));
++}
++
++static void q2sg_test_alarm(struct kunit *test)
++{
++	KUNIT_EXPECT_NULL(test, q2sg_alarm_refusal(true, 15000, true, true, 0));
++	KUNIT_EXPECT_NULL(test, q2sg_alarm_refusal(true, Q2SG_AHEAD_MS, true,
++						   true, 0));
++	/* Not suspend-to-idle */
++	KUNIT_EXPECT_NOT_NULL(test, q2sg_alarm_refusal(false, 15000, true,
++						       true, 0));
++	/* About to fire, or fired before the interrupts were armed */
++	KUNIT_EXPECT_NOT_NULL(test, q2sg_alarm_refusal(true, Q2SG_AHEAD_MS - 1,
++						       true, true, 0));
++	KUNIT_EXPECT_NOT_NULL(test, q2sg_alarm_refusal(true, -1, true, true,
++						       0));
++	/* Not read, off, or somebody else's */
++	KUNIT_EXPECT_NOT_NULL(test, q2sg_alarm_refusal(true, 15000, false,
++						       true, 0));
++	KUNIT_EXPECT_NOT_NULL(test, q2sg_alarm_refusal(true, 15000, true,
++						       false, 0));
++	KUNIT_EXPECT_NOT_NULL(test, q2sg_alarm_refusal(true, 15000, true,
++						       true, 3600));
++	KUNIT_EXPECT_NOT_NULL(test, q2sg_alarm_refusal(true, 15000, true,
++						       true, -1));
++}
++
++static void q2sg_test_wake(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, q2sg_wake(4000, 20), Q2SG_WAKE_EARLY);
++	KUNIT_EXPECT_EQ(test, q2sg_wake(19000, 20), Q2SG_WAKE_ALARM);
++	KUNIT_EXPECT_EQ(test, q2sg_wake(22500, 20), Q2SG_WAKE_ALARM);
++	KUNIT_EXPECT_EQ(test, q2sg_wake(28001, 20), Q2SG_WAKE_LATE);
++	/* An alarm that never came, and the power key a day later */
++	KUNIT_EXPECT_EQ(test, q2sg_wake(86400000, 120), Q2SG_WAKE_LATE);
++	/* A late one is seen before the watchdog's 30 s are over */
++	KUNIT_EXPECT_LT(test, Q2SG_MAX_S * 1000 + Q2SG_LATE_MS, 30000);
++}
++
++static void q2sg_test_clock(struct kunit *test)
++{
++	KUNIT_EXPECT_FALSE(test, q2sg_clock_ran(20000, 5));
++	KUNIT_EXPECT_FALSE(test, q2sg_clock_ran(100, 100));
++	KUNIT_EXPECT_TRUE(test, q2sg_clock_ran(Q2SG_AHEAD_MS, Q2SG_AHEAD_MS));
++	KUNIT_EXPECT_TRUE(test, q2sg_clock_ran(20000, 20000));
++}
++
++static struct kunit_case q2sg_test_cases[] = {
++	KUNIT_CASE(q2sg_test_good),
++	KUNIT_CASE(q2sg_test_each_refuses),
++	KUNIT_CASE(q2sg_test_inside_the_stops),
++	KUNIT_CASE(q2sg_test_length),
++	KUNIT_CASE(q2sg_test_watchdog),
++	KUNIT_CASE(q2sg_test_alarm),
++	KUNIT_CASE(q2sg_test_wake),
++	KUNIT_CASE(q2sg_test_clock),
++	{}
++};
++
++static struct kunit_suite q2sg_test_suite = {
++	.name = "quest2-sleep-guard",
++	.test_cases = q2sg_test_cases,
++};
++
++kunit_test_suite(q2sg_test_suite);
++
++MODULE_DESCRIPTION("KUnit tests for the Oculus Quest 2 sleep guard");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/misc/quest2-sleep-guard.c b/drivers/misc/quest2-sleep-guard.c
+new file mode 100644
+index 000000000..3960b462b
+--- /dev/null
++++ b/drivers/misc/quest2-sleep-guard.c
+@@ -0,0 +1,602 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Oculus Quest 2 ("hollywood") sleep guard: lets the system suspend only with
++ * a wake alarm set, charging off and the battery well within its limits.
++ *
++ * On this device a userspace monitor stops the session when the battery runs
++ * low or anything gets too hot, and the charging keepalive pauses charging by
++ * temperature. A suspend freezes both. So every suspend is refused unless it
++ * was asked for here, and then it is a short one:
++ *
++ *   enable     0600, 0 after boot. While 0 every suspend is refused.
++ *   enable_long 0600, 0 after boot. See below.
++ *   test       0200, 1: sets the wake alarm 3 s ahead and waits for it. Until
++ *              that has worked once since boot every suspend is refused.
++ *   request    0200, SECONDS: one suspend of at most that long, which has to
++ *              start within 5 s (writing "freeze" to /sys/power/state). The
++ *              monitor writes it after a pass that found nothing wrong, so
++ *              there is a full pass between any two suspends.
++ *   status     0400, one "name value" per line.
++ *
++ * For each suspend the guard reads the battery gauge, has the charger driver
++ * turn charging off (which it refuses with an input plugged in), and sets the
++ * PMIC's RTC alarm, the one the vendor kernel wakes with. Once the interrupts
++ * are armed for wakeup it checks that the alarm is still ahead and reads it
++ * back from the RTC. Only suspend-to-idle is let through.
++ *
++ * The SoC watchdog is left running and is pinged on the way in and out, as
++ * the vendor kernel does on this board (qcom,wakeup-enable). It resets the
++ * device after 30 s, so a suspend is at most 20 s: if the alarm doesn't come
++ * or a driver hangs, the reset takes the headset back to Android.
++ *
++ * With enable_long, and after 50 alarms in a row that came in time, a suspend
++ * may last up to 120 s. The watchdog is stopped for one it can't cover.
++ *
++ * An alarm that comes late, or not at all, refuses every further suspend
++ * until reboot. So does a suspend during which the monotonic clock went on.
++ *
++ * Suspend-to-idle stops the timekeeping only if every CPU has an idle state
++ * for it that isn't disabled. If one had none, the monotonic clock would go
++ * on and userspace watchdogs would expire while their services are frozen.
++ * The prime CPU's state is disabled by default, for the running system only,
++ * like in the vendor kernel. The guard allows the CPUs' states for the time of
++ * the suspend and puts them back afterwards.
++ */
++
++#include <linux/completion.h>
++#include <linux/cpu.h>
++#include <linux/cpuidle.h>
++#include <linux/device.h>
++#include <linux/ktime.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm_wakeup.h>
++#include <linux/power_supply.h>
++#include <linux/quest2-sleep.h>
++#include <linux/rtc.h>
++#include <linux/suspend.h>
++#include <linux/sysfs.h>
++
++#include "quest2-sleep-guard.h"
++
++#define Q2SG_BATT_PSY		"bq27z561-0"
++#define Q2SG_RTC		"rtc0"
++#define Q2SG_TEST_S		3
++#define Q2SG_TEST_WAIT_MS	8000
++
++static struct q2sg {
++	struct mutex lock;	/* everything below */
++	struct device *dev;	/* NULL until probed: no suspend */
++	struct rtc_device *rtc;
++	struct power_supply *batt;
++	struct rtc_timer alarm;
++	struct completion fired;
++
++	bool enabled;
++	bool long_ok;
++	bool proven;
++	bool failed;
++	unsigned int in_time;
++
++	bool requested;
++	s64 request_ms;
++	unsigned int request_s;
++
++	/* The suspend in progress */
++	bool active;
++	bool entered;		/* the last look let it through */
++	bool keep_wdt;
++	unsigned int seconds;
++	s64 start_ms;
++	s64 entry_ms;		/* both clocks at the last look */
++	s64 entry_mono_ms;
++	s64 alarm_ms;		/* boottime */
++	time64_t alarm_rtc;
++	u64 idle_was_off[NR_CPUS];	/* the states the guard allowed */
++
++	/* For status */
++	unsigned int suspends;
++	unsigned int refusals;
++	unsigned int early;
++	s64 slept_ms;		/* in all */
++	s64 last_ms;
++	s64 last_mono_ms;	/* of it, what the monotonic clock counted */
++	const char *last_refusal;
++} q2sg = {
++	.lock = __MUTEX_INITIALIZER(q2sg.lock),
++};
++
++static s64 q2sg_boot_ms(void)
++{
++	return ktime_to_ms(ktime_get_boottime());
++}
++
++static void q2sg_alarm_fired(struct rtc_device *rtc)
++{
++	complete(&q2sg.fired);
++}
++
++/* Set the alarm @seconds from now */
++static int q2sg_set_alarm(unsigned int seconds)
++{
++	struct rtc_time tm;
++	s64 now_ms;
++	int ret;
++
++	reinit_completion(&q2sg.fired);
++	now_ms = q2sg_boot_ms();
++	ret = rtc_read_time(q2sg.rtc, &tm);
++	if (ret)
++		return ret;
++	q2sg.alarm_rtc = rtc_tm_to_time64(&tm) + seconds;
++	q2sg.alarm_ms = now_ms + seconds * MSEC_PER_SEC;
++	return rtc_timer_start(q2sg.rtc, &q2sg.alarm,
++			       ktime_set(q2sg.alarm_rtc, 0), 0);
++}
++
++/*
++ * Allow the idle states for suspend-to-idle that are only disabled for the
++ * running system. False if a CPU has none.
++ */
++static bool q2sg_idle_allow(void)
++{
++	unsigned int cpu;
++	bool all = true;
++	int i;
++
++	for_each_online_cpu(cpu) {
++		struct cpuidle_device *dev = per_cpu(cpuidle_devices, cpu);
++		struct cpuidle_driver *drv = cpuidle_get_cpu_driver(dev);
++		bool have = false;
++
++		q2sg.idle_was_off[cpu] = 0;
++		if (!dev || !drv || !dev->enabled) {
++			all = false;
++			continue;
++		}
++		for (i = 1; i < drv->state_count; i++) {
++			unsigned long long *off = &dev->states_usage[i].disable;
++
++			if (!drv->states[i].enter_s2idle ||
++			    (*off & CPUIDLE_STATE_DISABLED_BY_DRIVER))
++				continue;
++			if (*off & CPUIDLE_STATE_DISABLED_BY_USER) {
++				*off &= ~CPUIDLE_STATE_DISABLED_BY_USER;
++				q2sg.idle_was_off[cpu] |= BIT_ULL(i);
++			}
++			have = true;
++		}
++		all &= have;
++	}
++	return all;
++}
++
++static void q2sg_idle_restore(void)
++{
++	unsigned int cpu;
++	int i;
++
++	for_each_possible_cpu(cpu) {
++		struct cpuidle_device *dev = per_cpu(cpuidle_devices, cpu);
++
++		for (i = 1; dev && i < CPUIDLE_STATE_MAX; i++)
++			if (q2sg.idle_was_off[cpu] & BIT_ULL(i))
++				dev->states_usage[i].disable |=
++					CPUIDLE_STATE_DISABLED_BY_USER;
++		q2sg.idle_was_off[cpu] = 0;
++	}
++}
++
++static bool q2sg_read_batt(struct q2sg_input *in)
++{
++	union power_supply_propval val;
++
++	if (power_supply_get_property(q2sg.batt, POWER_SUPPLY_PROP_TEMP, &val))
++		return false;
++	in->temp = val.intval;
++	if (power_supply_get_property(q2sg.batt, POWER_SUPPLY_PROP_VOLTAGE_NOW,
++				      &val))
++		return false;
++	in->voltage_uv = val.intval;
++	if (power_supply_get_property(q2sg.batt, POWER_SUPPLY_PROP_CAPACITY,
++				      &val))
++		return false;
++	in->capacity = val.intval;
++	return true;
++}
++
++static void q2sg_refused(const char *why)
++{
++	q2sg.refusals++;
++	q2sg.last_refusal = why;
++	pr_warn("quest2-sleep-guard: suspend refused: %s\n", why);
++}
++
++static int q2sg_prepare(void)
++{
++	struct q2sg_input in = {};
++	const char *why;
++	int ret;
++
++	in.enabled = q2sg.enabled;
++	in.long_ok = q2sg.long_ok;
++	in.ready = q2sg.dev;
++	in.alarm_proven = q2sg.proven;
++	in.alarm_failed = q2sg.failed;
++	in.in_time = q2sg.in_time;
++	in.requested = q2sg.requested;
++	in.request_age_ms = q2sg_boot_ms() - q2sg.request_ms;
++	in.seconds = q2sg.request_s;
++	/* A request is for one attempt, whatever comes of it */
++	q2sg.requested = false;
++
++	/* Touch the CPUs' states and the gauge only for a wanted suspend */
++	if (in.enabled && in.ready) {
++		in.cpus_ready = q2sg_idle_allow();
++		in.gauge_ok = q2sg_read_batt(&in);
++	}
++	why = q2sg_refusal(&in);
++	if (why) {
++		q2sg_refused(why);
++		goto err_idle;
++	}
++
++	ret = quest2_charger_sleep_begin();
++	if (ret) {
++		q2sg_refused(ret == -EBUSY ? "an input is plugged in" :
++			     ret == -ENODEV ? "no charging keepalive runs" :
++			     "the charger can't be turned off");
++		goto err_idle;
++	}
++
++	ret = q2sg_set_alarm(in.seconds);
++	if (ret) {
++		q2sg_refused("the wake alarm can't be set");
++		goto err_charger;
++	}
++
++	q2sg.seconds = in.seconds;
++	q2sg.start_ms = q2sg_boot_ms();
++	q2sg.entered = false;
++	WRITE_ONCE(q2sg.keep_wdt, in.seconds <= Q2SG_MAX_S);
++	WRITE_ONCE(q2sg.active, true);
++	return 0;
++
++err_charger:
++	quest2_charger_sleep_end();
++err_idle:
++	q2sg_idle_restore();
++	return -EBUSY;
++}
++
++static void q2sg_post(void)
++{
++	s64 slept;
++
++	if (!q2sg.active)
++		return;
++	WRITE_ONCE(q2sg.active, false);
++
++	slept = q2sg_boot_ms() - q2sg.start_ms;
++	rtc_timer_cancel(q2sg.rtc, &q2sg.alarm);
++	q2sg_idle_restore();
++	quest2_charger_sleep_end();
++
++	if (!q2sg.entered)
++		return;
++
++	q2sg.suspends++;
++	q2sg.last_ms = slept;
++	q2sg.slept_ms += slept;
++	switch (q2sg_wake(slept, q2sg.seconds)) {
++	case Q2SG_WAKE_LATE:
++		q2sg.failed = true;
++		q2sg.in_time = 0;
++		pr_err("quest2-sleep-guard: back after %lld ms with the alarm at %u s: no more suspends until reboot\n",
++		       slept, q2sg.seconds);
++		break;
++	case Q2SG_WAKE_ALARM:
++		q2sg.in_time++;
++		break;
++	case Q2SG_WAKE_EARLY:
++		q2sg.early++;
++		break;
++	}
++}
++
++static int q2sg_pm_notify(struct notifier_block *nb, unsigned long event,
++			  void *data)
++{
++	int ret = 0;
++
++	mutex_lock(&q2sg.lock);
++	switch (event) {
++	case PM_SUSPEND_PREPARE:
++		ret = q2sg_prepare();
++		break;
++	case PM_POST_SUSPEND:
++		q2sg_post();
++		break;
++	case PM_HIBERNATION_PREPARE:
++	case PM_RESTORE_PREPARE:
++		ret = -EPERM;
++		break;
++	}
++	mutex_unlock(&q2sg.lock);
++	return notifier_from_errno(ret);
++}
++
++/*
++ * Registered before any device exists, and last in the chain: what refuses a
++ * suspend must not depend on a probe, and the alarm should be set late.
++ */
++static struct notifier_block q2sg_pm_nb = {
++	.notifier_call = q2sg_pm_notify,
++	.priority = INT_MIN,
++};
++
++/* The watchdog's late suspend and early resume; userspace is frozen */
++enum quest2_sleep_wdt quest2_sleep_watchdog(unsigned int timeout_s,
++					    bool running)
++{
++	if (!READ_ONCE(q2sg.active) || !READ_ONCE(q2sg.keep_wdt))
++		return QUEST2_SLEEP_WDT_STOP;
++	if (!q2sg_wdt_covers(timeout_s, running, q2sg.seconds))
++		return QUEST2_SLEEP_WDT_REFUSE;
++	return QUEST2_SLEEP_WDT_KEEP;
++}
++
++/* The interrupts are armed for wakeup from here on */
++static int q2sg_suspend_noirq(struct device *dev)
++{
++	struct rtc_wkalrm alrm = {};
++	struct rtc_device *rtc = q2sg.rtc;
++	const char *why;
++	s64 diff = 0;
++	bool read = false;
++
++	/* A suspend the notifier didn't see can't get here; if so, stop it */
++	if (!q2sg.active)
++		return -EBUSY;
++
++	if (mutex_trylock(&rtc->ops_lock)) {
++		read = !rtc->ops->read_alarm(rtc->dev.parent, &alrm);
++		mutex_unlock(&rtc->ops_lock);
++	}
++	if (read)
++		diff = rtc_tm_to_time64(&alrm.time) - q2sg.alarm_rtc;
++
++	why = q2sg_alarm_refusal(pm_suspend_target_state == PM_SUSPEND_TO_IDLE,
++				 q2sg.alarm_ms - q2sg_boot_ms(), read,
++				 alrm.enabled, diff);
++	if (why) {
++		q2sg_refused(why);
++		return -EBUSY;
++	}
++	q2sg.entry_ms = q2sg_boot_ms();
++	q2sg.entry_mono_ms = ktime_to_ms(ktime_get());
++	q2sg.entered = true;
++	return 0;
++}
++
++static int q2sg_resume_noirq(struct device *dev)
++{
++	s64 slept = q2sg_boot_ms() - q2sg.entry_ms;
++
++	if (!q2sg.active || !q2sg.entered)
++		return 0;
++
++	q2sg.last_mono_ms = ktime_to_ms(ktime_get()) - q2sg.entry_mono_ms;
++	if (q2sg_clock_ran(slept, q2sg.last_mono_ms)) {
++		q2sg.failed = true;
++		dev_err(dev, "the monotonic clock counted %lld ms of a %lld ms suspend: no more suspends until reboot\n",
++			q2sg.last_mono_ms, slept);
++	}
++	return 0;
++}
++
++static const struct dev_pm_ops q2sg_pm_ops = {
++	NOIRQ_SYSTEM_SLEEP_PM_OPS(q2sg_suspend_noirq, q2sg_resume_noirq)
++};
++
++static ssize_t enable_show(struct device *dev, struct device_attribute *attr,
++			   char *buf)
++{
++	return sysfs_emit(buf, "%d\n", READ_ONCE(q2sg.enabled));
++}
++
++static ssize_t enable_store(struct device *dev, struct device_attribute *attr,
++			    const char *buf, size_t count)
++{
++	bool on;
++	int ret = kstrtobool(buf, &on);
++
++	if (ret)
++		return ret;
++	mutex_lock(&q2sg.lock);
++	q2sg.enabled = on;
++	mutex_unlock(&q2sg.lock);
++	return count;
++}
++static DEVICE_ATTR_ADMIN_RW(enable);
++
++static ssize_t enable_long_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%d\n", READ_ONCE(q2sg.long_ok));
++}
++
++static ssize_t enable_long_store(struct device *dev,
++				 struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	bool on;
++	int ret = kstrtobool(buf, &on);
++
++	if (ret)
++		return ret;
++	mutex_lock(&q2sg.lock);
++	q2sg.long_ok = on;
++	mutex_unlock(&q2sg.lock);
++	return count;
++}
++static DEVICE_ATTR_ADMIN_RW(enable_long);
++
++static ssize_t test_store(struct device *dev, struct device_attribute *attr,
++			  const char *buf, size_t count)
++{
++	s64 start, took;
++	bool on;
++	int ret;
++
++	ret = kstrtobool(buf, &on);
++	if (ret)
++		return ret;
++	if (!on)
++		return -EINVAL;
++
++	mutex_lock(&q2sg.lock);
++	q2sg.proven = false;
++	start = q2sg_boot_ms();
++	ret = q2sg_set_alarm(Q2SG_TEST_S);
++	if (!ret && !wait_for_completion_timeout(&q2sg.fired,
++				msecs_to_jiffies(Q2SG_TEST_WAIT_MS)))
++		ret = -ETIMEDOUT;
++	took = q2sg_boot_ms() - start;
++	rtc_timer_cancel(q2sg.rtc, &q2sg.alarm);
++	/* Too early for our alarm: whatever that was, it proves nothing */
++	if (!ret && q2sg_wake(took, Q2SG_TEST_S) == Q2SG_WAKE_EARLY)
++		ret = -EIO;
++	q2sg.proven = !ret;
++	mutex_unlock(&q2sg.lock);
++
++	dev_info(dev, "wake alarm test: %s after %lld ms (%d)\n",
++		 ret ? "failed" : "fired", took, ret);
++	return ret ?: count;
++}
++static DEVICE_ATTR_WO(test);
++
++static ssize_t request_store(struct device *dev, struct device_attribute *attr,
++			     const char *buf, size_t count)
++{
++	unsigned int seconds;
++	int ret = kstrtouint(buf, 10, &seconds);
++
++	if (ret)
++		return ret;
++	mutex_lock(&q2sg.lock);
++	if (!q2sg.enabled) {
++		ret = -EPERM;
++	} else if (seconds < Q2SG_MIN_S ||
++		   seconds > q2sg_max_s(q2sg.long_ok, q2sg.in_time)) {
++		ret = -ERANGE;
++	} else {
++		q2sg.requested = true;
++		q2sg.request_s = seconds;
++		q2sg.request_ms = q2sg_boot_ms();
++	}
++	mutex_unlock(&q2sg.lock);
++	return ret ?: count;
++}
++static DEVICE_ATTR_WO(request);
++
++static ssize_t status_show(struct device *dev, struct device_attribute *attr,
++			   char *buf)
++{
++	ssize_t len;
++
++	mutex_lock(&q2sg.lock);
++	len = sysfs_emit(buf,
++			 "enabled %d\nenabled_long %d\nalarm_tested %d\nalarm_failed %d\n"
++			 "max_s %u\nsuspends %u\nin_time_in_a_row %u\nearly %u\n"
++			 "refusals %u\nslept_ms %lld\nlast_ms %lld\n"
++			 "last_monotonic_ms %lld\nlast_refusal %s\n",
++			 q2sg.enabled, q2sg.long_ok, q2sg.proven, q2sg.failed,
++			 q2sg_max_s(q2sg.long_ok, q2sg.in_time), q2sg.suspends,
++			 q2sg.in_time, q2sg.early, q2sg.refusals, q2sg.slept_ms,
++			 q2sg.last_ms, q2sg.last_mono_ms,
++			 q2sg.last_refusal ?: "none");
++	mutex_unlock(&q2sg.lock);
++	return len;
++}
++static DEVICE_ATTR_ADMIN_RO(status);
++
++static struct attribute *q2sg_attrs[] = {
++	&dev_attr_enable.attr,
++	&dev_attr_enable_long.attr,
++	&dev_attr_test.attr,
++	&dev_attr_request.attr,
++	&dev_attr_status.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(q2sg);
++
++static int q2sg_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *np;
++	struct power_supply *batt;
++	struct rtc_device *rtc;
++	bool match;
++
++	rtc = rtc_class_open(Q2SG_RTC);
++	if (!rtc)
++		return dev_err_probe(dev, -EPROBE_DEFER, "waiting for %s\n",
++				     Q2SG_RTC);
++
++	np = of_parse_phandle(dev->of_node, "oculus,wake-rtc", 0);
++	match = np && rtc->dev.parent->of_node == np;
++	of_node_put(np);
++	if (!match || !device_may_wakeup(rtc->dev.parent) ||
++	    !rtc->ops->read_alarm) {
++		rtc_class_close(rtc);
++		return dev_err_probe(dev, -ENODEV,
++				     "%s can't wake the system\n", Q2SG_RTC);
++	}
++
++	batt = power_supply_get_by_name(Q2SG_BATT_PSY);
++	if (!batt) {
++		rtc_class_close(rtc);
++		return dev_err_probe(dev, -EPROBE_DEFER,
++				     "waiting for the battery gauge %s\n",
++				     Q2SG_BATT_PSY);
++	}
++
++	mutex_lock(&q2sg.lock);
++	init_completion(&q2sg.fired);
++	rtc_timer_init(&q2sg.alarm, q2sg_alarm_fired, rtc);
++	q2sg.rtc = rtc;
++	q2sg.batt = batt;
++	q2sg.dev = dev;
++	mutex_unlock(&q2sg.lock);
++	return 0;
++}
++
++static const struct of_device_id q2sg_of_match[] = {
++	{ .compatible = "oculus,hollywood-sleep-guard" },
++	{ }
++};
++
++/* Built in and never unbound */
++static struct platform_driver q2sg_driver = {
++	.probe = q2sg_probe,
++	.driver = {
++		.name = "quest2-sleep-guard",
++		.of_match_table = q2sg_of_match,
++		.pm = pm_sleep_ptr(&q2sg_pm_ops),
++		.dev_groups = q2sg_groups,
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(q2sg_driver);
++
++static int __init q2sg_early_init(void)
++{
++	if (!of_machine_is_compatible("oculus,hollywood"))
++		return 0;
++	return register_pm_notifier(&q2sg_pm_nb);
++}
++core_initcall(q2sg_early_init);
+diff --git a/drivers/misc/quest2-sleep-guard.h b/drivers/misc/quest2-sleep-guard.h
+new file mode 100644
+index 000000000..085c9a46f
+--- /dev/null
++++ b/drivers/misc/quest2-sleep-guard.h
+@@ -0,0 +1,164 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Oculus Quest 2 sleep guard: the decisions of quest2-sleep-guard.c, without
++ * hardware access, so that they can be checked on their own.
++ */
++#ifndef QUEST2_SLEEP_GUARD_H
++#define QUEST2_SLEEP_GUARD_H
++
++#include <linux/minmax.h>
++#include <linux/stddef.h>
++#include <linux/types.h>
++
++/*
++ * The longest suspend. While the SoC watchdog keeps running (30 s here) the
++ * wake alarm has to come well before it bites. Without the watchdog it is
++ * 120 s, below the 128 s after which the charger's own watchdog barks.
++ */
++#define Q2SG_MIN_S		5
++#define Q2SG_MAX_S		20
++#define Q2SG_MAX_LONG_S		120
++/* The watchdog's timeout has to be at least this much above the suspend */
++#define Q2SG_WDT_MARGIN_S	8
++
++/* A request is good for one suspend that starts within this time */
++#define Q2SG_REQUEST_MS		5000
++
++/*
++ * The alarm must be at least this far ahead when the interrupts are armed for
++ * wakeup: the RTC counts whole seconds, so an alarm may come up to a second
++ * early, and one that has already fired would wake nothing.
++ */
++#define Q2SG_AHEAD_MS		3000
++
++/* Back this much after the alarm: something else woke us, the alarm didn't */
++#define Q2SG_LATE_MS		8000
++
++/* Alarms in a row that woke the headset in time before a long suspend */
++#define Q2SG_LONG_PROOF		50
++
++/*
++ * The battery gauge's limits to suspend at all. The monitor's own stops are
++ * 3.50 V, 10 % and 58 degC; the longest suspend at the current of a headset
++ * that is only idle (0.3 A) takes 10 mAh, 0.3 % of the pack. 45 degC is where
++ * the charging keepalive stops charging.
++ */
++#define Q2SG_VBAT_MIN_UV	3600000
++#define Q2SG_CAPACITY_MIN	12
++#define Q2SG_TEMP_MAX		450	/* 0.1 degC */
++
++struct q2sg_input {
++	bool enabled;		/* the switch, off by default */
++	bool long_ok;		/* the second switch: past the watchdog */
++	bool ready;		/* the RTC is there and can wake the system */
++	bool alarm_proven;	/* an alarm has fired since boot, while awake */
++	bool alarm_failed;	/* an alarm came late, or the clock went on */
++	unsigned int in_time;	/* alarms in a row that have */
++	bool requested;
++	s64 request_age_ms;
++	unsigned int seconds;
++	bool cpus_ready;	/* each CPU has a state for suspend-to-idle */
++	bool gauge_ok;
++	int temp;		/* 0.1 degC */
++	int voltage_uv;
++	int capacity;		/* percent */
++};
++
++static inline unsigned int q2sg_max_s(bool long_ok, unsigned int in_time)
++{
++	return long_ok && in_time >= Q2SG_LONG_PROOF ? Q2SG_MAX_LONG_S :
++						       Q2SG_MAX_S;
++}
++
++/* NULL if the suspend may go on, else why not */
++static inline const char *q2sg_refusal(const struct q2sg_input *in)
++{
++	if (!in->enabled)
++		return "not enabled";
++	if (!in->ready)
++		return "no wake alarm";
++	if (in->alarm_failed)
++		return "an earlier suspend went wrong, until reboot";
++	if (!in->alarm_proven)
++		return "the wake alarm has not been tested since boot";
++	if (!in->requested)
++		return "not requested through the guard";
++	if (in->request_age_ms < 0 || in->request_age_ms > Q2SG_REQUEST_MS)
++		return "the request is too old";
++	if (in->seconds < Q2SG_MIN_S ||
++	    in->seconds > q2sg_max_s(in->long_ok, in->in_time))
++		return "the requested time is out of range";
++	if (!in->cpus_ready)
++		return "a CPU has no idle state for suspend-to-idle";
++	if (!in->gauge_ok)
++		return "the battery gauge can't be read";
++	if (in->temp > Q2SG_TEMP_MAX)
++		return "the battery is too warm";
++	if (in->voltage_uv < Q2SG_VBAT_MIN_UV)
++		return "the battery voltage is too low";
++	if (in->capacity < Q2SG_CAPACITY_MIN)
++		return "the battery charge is too low";
++	return NULL;
++}
++
++/*
++ * The last look, with the interrupts armed for wakeup: this is
++ * suspend-to-idle (the vendor kernel never asks the firmware for a system
++ * suspend), the alarm is still to come and the RTC holds it.
++ */
++static inline const char *q2sg_alarm_refusal(bool s2idle, s64 ahead_ms,
++					     bool hw_read, bool hw_enabled,
++					     s64 hw_diff_s)
++{
++	if (!s2idle)
++		return "not suspend-to-idle";
++	if (ahead_ms < Q2SG_AHEAD_MS)
++		return "the wake alarm is too close";
++	if (!hw_read)
++		return "the wake alarm can't be read back";
++	if (!hw_enabled)
++		return "the wake alarm reads as off";
++	if (hw_diff_s)
++		return "the RTC holds another wake alarm";
++	return NULL;
++}
++
++/*
++ * After a suspend that reached the end: how long after the request's time it
++ * was over. Early (a key, a cable) says nothing about the alarm.
++ */
++enum q2sg_wake {
++	Q2SG_WAKE_EARLY,
++	Q2SG_WAKE_ALARM,
++	Q2SG_WAKE_LATE,
++};
++
++static inline enum q2sg_wake q2sg_wake(s64 slept_ms, unsigned int seconds)
++{
++	s64 want = (s64)seconds * 1000;
++
++	if (slept_ms > want + Q2SG_LATE_MS)
++		return Q2SG_WAKE_LATE;
++	if (slept_ms >= want - 1500)
++		return Q2SG_WAKE_ALARM;
++	return Q2SG_WAKE_EARLY;
++}
++
++/*
++ * Whether the monotonic clock went on between the last look and the first
++ * step back, @slept_ms apart. It has to stand still but for the wakeups that
++ * end nothing: userspace watchdogs (30 s and up) go by it.
++ */
++static inline bool q2sg_clock_ran(s64 slept_ms, s64 mono_ms)
++{
++	return mono_ms > 1000 + slept_ms / 2;
++}
++
++/* Whether a watchdog covers a suspend of this length */
++static inline bool q2sg_wdt_covers(unsigned int timeout_s, bool running,
++				   unsigned int seconds)
++{
++	return running && timeout_s >= seconds + Q2SG_WDT_MARGIN_S;
++}
++
++#endif /* QUEST2_SLEEP_GUARD_H */
+-- 
+2.53.0
+

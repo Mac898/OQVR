@@ -1,0 +1,449 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Fri, 25 Dec 2026 15:30:17 +1100
+Subject: [PATCH 213/217] misc: quest2-charger-status: Set the charger's own
+ limits at probe
+
+The keepalive refused to run unless the watchdog, JEITA and safety timer
+settings read as Android usually leaves them. Android narrows the soft JEITA
+thresholds while the pack is warm or cold, so that a launch then left
+charging off until reboot. Write the settings the driver wants instead, where
+they read anything else, and refuse only if they don't read back.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/quest2-charger-guard-test.c |  77 ++---------------
+ drivers/misc/quest2-charger-guard.h      |  40 +++------
+ drivers/misc/quest2-charger-status.c     | 101 ++++++++++++++++-------
+ 3 files changed, 90 insertions(+), 128 deletions(-)
+
+diff --git a/drivers/misc/quest2-charger-guard-test.c b/drivers/misc/quest2-charger-guard-test.c
+index 6947a3837..8baf71c70 100644
+--- a/drivers/misc/quest2-charger-guard-test.c
++++ b/drivers/misc/quest2-charger-guard-test.c
+@@ -156,12 +156,10 @@ static void q2chg_test_snapshot_map(struct kunit *test)
+ static void q2chg_test_handover_not_worn(struct kunit *test)
+ {
+ 	struct q2chg_snapshot s;
+-	const char *why;
+ 
+ 	snap(test, dump_not_worn, &s);
+-	KUNIT_EXPECT_EQ(test, q2chg_handover_check(&s, &why),
++	KUNIT_EXPECT_EQ(test, q2chg_handover_kind(&s),
+ 			Q2CHG_HANDOVER_NOT_WORN);
+-	KUNIT_EXPECT_NULL(test, why);
+ }
+ 
+ /* An aged pack: the profile's 4.35 to 4.31 V, kept as the ceiling, never raised */
+@@ -169,16 +167,14 @@ static void q2chg_test_handover_aged(struct kunit *test)
+ {
+ 	static const u8 aged[] = { 0x4b, 0x4a, 0x48, 0x47 };
+ 	struct q2chg_snapshot s;
+-	const char *why;
+ 	unsigned int i;
+ 	u32 age;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(aged); i++) {
+ 		snap(test, dump_not_worn, &s);
+ 		s.fv = aged[i];
+-		KUNIT_EXPECT_EQ(test, q2chg_handover_check(&s, &why),
++		KUNIT_EXPECT_EQ(test, q2chg_handover_kind(&s),
+ 				Q2CHG_HANDOVER_NOT_WORN);
+-		KUNIT_EXPECT_NULL(test, why);
+ 		for (age = 0; age < 8; age++)
+ 			KUNIT_EXPECT_EQ(test, q2chg_fv_off_head(Q2CHG_HANDOVER_NOT_WORN,
+ 								s.fv, age), aged[i]);
+@@ -188,16 +184,14 @@ static void q2chg_test_handover_aged(struct kunit *test)
+ static void q2chg_test_handover_worn(struct kunit *test)
+ {
+ 	struct q2chg_snapshot s;
+-	const char *why;
+ 
+ 	snap(test, dump_worn, &s);
+-	KUNIT_EXPECT_EQ(test, q2chg_handover_check(&s, &why),
++	KUNIT_EXPECT_EQ(test, q2chg_handover_kind(&s),
+ 			Q2CHG_HANDOVER_WORN);
+-	KUNIT_EXPECT_NULL(test, why);
+ 
+ 	/* Charging disabled by Android: accepted */
+ 	snap(test, dump_worn_full, &s);
+-	KUNIT_EXPECT_EQ(test, q2chg_handover_check(&s, &why),
++	KUNIT_EXPECT_EQ(test, q2chg_handover_kind(&s),
+ 			Q2CHG_HANDOVER_WORN);
+ 	KUNIT_EXPECT_EQ(test, s.en & 1, 0);
+ }
+@@ -206,7 +200,6 @@ static void q2chg_test_handover_worn(struct kunit *test)
+ static void q2chg_test_handover_other(struct kunit *test)
+ {
+ 	struct q2chg_snapshot s;
+-	const char *why;
+ 	static const u8 other_fv[] = {
+ 		0x00, 0x1e, 0x28, 0x31, 0x33, 0x3c, 0x46, 0x49, 0x4c, 0x4f, 0x51, 0xff,
+ 	};
+@@ -215,19 +208,14 @@ static void q2chg_test_handover_other(struct kunit *test)
+ 	for (i = 0; i < ARRAY_SIZE(other_fv); i++) {
+ 		snap(test, dump_not_worn, &s);
+ 		s.fv = other_fv[i];
+-		KUNIT_EXPECT_EQ(test, q2chg_handover_check(&s, &why),
++		KUNIT_EXPECT_EQ(test, q2chg_handover_kind(&s),
+ 				Q2CHG_HANDOVER_OTHER);
+-		KUNIT_EXPECT_NULL(test, why);
+ 		/* Off the head: by the pack's age only, never the handover's */
+ 		KUNIT_EXPECT_EQ(test, q2chg_fv_off_head(Q2CHG_HANDOVER_OTHER, s.fv,
+ 							Q2CHG_AGE_UNKNOWN),
+ 				Q2CHG_FV_AGE_MIN);
+ 		KUNIT_EXPECT_EQ(test, q2chg_fv_off_head(Q2CHG_HANDOVER_OTHER, s.fv,
+ 							0), Q2CHG_FV_NOT_WORN);
+-		/* The hardware's limits still count */
+-		s.timer = 0x03;
+-		KUNIT_EXPECT_EQ(test, q2chg_handover_check(&s, &why),
+-				Q2CHG_HANDOVER_REFUSED);
+ 	}
+ }
+ 
+@@ -245,49 +233,6 @@ static void q2chg_test_float_temp(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, q2chg_float_temp(true, 429));
+ }
+ 
+-static void q2chg_test_handover_refused(struct kunit *test)
+-{
+-	struct q2chg_snapshot s;
+-	const char *why;
+-
+-	/* A watchdog without the bite, or another timing */
+-	snap(test, dump_worn, &s);
+-	s.wd_snb = 0x7f;
+-	KUNIT_EXPECT_EQ(test, q2chg_handover_check(&s, &why),
+-			Q2CHG_HANDOVER_REFUSED);
+-	KUNIT_EXPECT_NOT_NULL(test, why);
+-	s.wd_snb = 0x00;
+-	KUNIT_EXPECT_EQ(test, q2chg_handover_check(&s, &why),
+-			Q2CHG_HANDOVER_REFUSED);
+-
+-	/* A watchdog that an input doesn't start */
+-	snap(test, dump_worn, &s);
+-	s.wd_cfg = 0x40;
+-	KUNIT_EXPECT_EQ(test, q2chg_handover_check(&s, &why),
+-			Q2CHG_HANDOVER_REFUSED);
+-	KUNIT_EXPECT_NOT_NULL(test, why);
+-}
+-
+-static void q2chg_test_handover_refused_config(struct kunit *test)
+-{
+-	struct q2chg_snapshot s;
+-	const char *why;
+-
+-	/* JEITA thresholds other than the profile's: one byte is enough */
+-	snap(test, dump_not_worn, &s);
+-	s.jeita[4] = 0x10;
+-	KUNIT_EXPECT_EQ(test, q2chg_handover_check(&s, &why),
+-			Q2CHG_HANDOVER_REFUSED);
+-	KUNIT_EXPECT_NOT_NULL(test, why);
+-
+-	/* A safety timer other than 768 min */
+-	snap(test, dump_worn, &s);
+-	s.timer = 0x03;
+-	KUNIT_EXPECT_EQ(test, q2chg_handover_check(&s, &why),
+-			Q2CHG_HANDOVER_REFUSED);
+-	KUNIT_EXPECT_NOT_NULL(test, why);
+-}
+-
+ /* The read-back against the keepalive's 4.10 V and the recorded 0x1651 */
+ static const char *readback(const struct q2chg_snapshot *s, u8 fcc)
+ {
+@@ -492,7 +437,6 @@ static void q2chg_test_fcc_step_select(struct kunit *test)
+ static void q2chg_test_bite(struct kunit *test)
+ {
+ 	struct q2chg_snapshot s;
+-	const char *why;
+ 
+ 	/* Fast charge 60 s after the handover, then bitten at 180 s */
+ 	snap(test, dump_unpetted_t60, &s);
+@@ -514,7 +458,7 @@ static void q2chg_test_bite(struct kunit *test)
+ 
+ 	/* A bite changes no configuration: the handover is still accepted */
+ 	snap(test, dump_bitten_t180, &s);
+-	KUNIT_EXPECT_EQ(test, q2chg_handover_check(&s, &why),
++	KUNIT_EXPECT_EQ(test, q2chg_handover_kind(&s),
+ 			Q2CHG_HANDOVER_NOT_WORN);
+ }
+ 
+@@ -1103,21 +1047,20 @@ static void q2chg_test_float_off_head(struct kunit *test)
+ 				      0x01000000 };
+ 	struct q2chg_snapshot s;
+ 	struct float_run r;
+-	const char *why;
+ 	int i;
+ 
+ 	snap(test, dump_not_worn, &s);
+-	KUNIT_EXPECT_EQ(test, q2chg_fv_off_head(q2chg_handover_check(&s, &why),
++	KUNIT_EXPECT_EQ(test, q2chg_fv_off_head(q2chg_handover_kind(&s),
+ 						s.fv, Q2CHG_AGE_UNKNOWN), 0x50);
+ 	snap(test, dump_worn, &s);
+ 	for (i = 0; i < ARRAY_SIZE(age_mv); i++)
+ 		KUNIT_EXPECT_EQ(test, q2chg_fv_mv(q2chg_fv_off_head(
+-				q2chg_handover_check(&s, &why), s.fv, i)), age_mv[i]);
++				q2chg_handover_kind(&s), s.fv, i)), age_mv[i]);
+ 	/* no state, "unknown", not worked out yet (-1), nonsense */
+ 	for (i = 0; i < ARRAY_SIZE(no_age); i++)
+ 		KUNIT_EXPECT_EQ(test, q2chg_fv_mv(q2chg_fv_off_head(
+ 				Q2CHG_HANDOVER_WORN, Q2CHG_FV_WORN, no_age[i])), 4310);
+-	KUNIT_EXPECT_EQ(test, q2chg_fv_off_head(Q2CHG_HANDOVER_REFUSED, 0xff, 0),
++	KUNIT_EXPECT_EQ(test, q2chg_fv_off_head(Q2CHG_HANDOVER_NONE, 0xff, 0),
+ 			Q2CHG_FV_CAP);
+ 
+ 	/* A worn handover starts at 4.10 V and takes the whole hold time */
+@@ -1201,8 +1144,6 @@ static struct kunit_case q2chg_test_cases[] = {
+ 	KUNIT_CASE(q2chg_test_handover_worn),
+ 	KUNIT_CASE(q2chg_test_handover_other),
+ 	KUNIT_CASE(q2chg_test_float_temp),
+-	KUNIT_CASE(q2chg_test_handover_refused),
+-	KUNIT_CASE(q2chg_test_handover_refused_config),
+ 	KUNIT_CASE(q2chg_test_readback),
+ 	KUNIT_CASE(q2chg_test_fcc_700ma),
+ 	KUNIT_CASE(q2chg_test_fcc_1800ma),
+diff --git a/drivers/misc/quest2-charger-guard.h b/drivers/misc/quest2-charger-guard.h
+index a9e5d1683..5c3a9c85e 100644
+--- a/drivers/misc/quest2-charger-guard.h
++++ b/drivers/misc/quest2-charger-guard.h
+@@ -64,6 +64,8 @@
+ #define Q2CHG_WD_PET		0x1643	/* bit 0: restart the watchdog */
+ #define Q2CHG_WD_CFG		0x1651	/* watchdog enable/bite behaviour */
+ #define Q2CHG_WD_ON_PLUGIN	0x02	/* it starts when an input is plugged in */
++#define Q2CHG_WD_CFG_MASK	0xc2	/* the bits the vendor driver sets up ... */
++#define Q2CHG_WD_CFG_SET	0x42	/* ... to this: that and the bark's interrupt */
+ #define Q2CHG_WD_CFG_SNB	0x1653	/* snarl/bark/bite configuration */
+ 
+ #define Q2CHG_FV_MIN_UV		3600000
+@@ -175,10 +177,11 @@ static inline u8 q2chg_fcc_target(enum q2chg_fcc_step step, int temp)
+ }
+ 
+ /*
+- * Settings the keepalive does not write and requires as Android's charger
+- * driver leaves them: the JEITA thresholds of the battery profile (soft
+- * 45/10 degC, hard 52/0 degC on the pack thermistor) and the 768 min
+- * fast-charge safety timer.
++ * The hardware's own limits, which the keepalive sets as Android's charger
++ * driver does: the JEITA thresholds of the battery profile (soft 45/10 degC,
++ * hard 54.5/0 degC on the pack thermistor) and the 768 min fast-charge safety
++ * timer. While the pack is warm or cold Android has the soft ones at
++ * 43/12 degC.
+  */
+ static const u8 q2chg_jeita_thr_stock[Q2CHG_JEITA_THR_LEN] = {
+ 	0x20, 0xb8, 0x4c, 0xcc, 0x18, 0x82, 0x58, 0xcd,
+@@ -278,41 +281,22 @@ static inline int q2chg_cur_ma(u8 val)
+ }
+ 
+ enum q2chg_handover {
+-	Q2CHG_HANDOVER_REFUSED,
++	Q2CHG_HANDOVER_NONE,		/* not looked at: a failure before */
+ 	Q2CHG_HANDOVER_NOT_WORN,	/* 4.40 V, or less for an aged pack */
+ 	Q2CHG_HANDOVER_WORN,		/* float voltage 4.10 V */
+ 	Q2CHG_HANDOVER_OTHER,		/* any other: hot, cold, suspect pack, ... */
+ };
+ 
+ /*
+- * Whether the keepalive may run on the charger state the previous kernel
+- * handed over: with the hardware's own limits in place, which it doesn't set
+- * itself. On a refusal *why says which check failed; the caller logs it with the
+- * values read. The float voltage is no reason to refuse, since the keepalive
+- * sets it.
++ * What the float voltage says about the state the previous kernel handed over.
++ * It is no reason to refuse, and neither is any other setting: the keepalive
++ * sets its own.
+  */
+ static inline enum q2chg_handover
+-q2chg_handover_check(const struct q2chg_snapshot *s, const char **why)
++q2chg_handover_kind(const struct q2chg_snapshot *s)
+ {
+ 	unsigned int i;
+ 
+-	*why = NULL;
+-	if (s->wd_snb != Q2CHG_WD_CFG_ANDROID) {
+-		*why = "watchdog config is not Android's";
+-		return Q2CHG_HANDOVER_REFUSED;
+-	}
+-	if (!(s->wd_cfg & Q2CHG_WD_ON_PLUGIN)) {
+-		*why = "watchdog does not start with an input";
+-		return Q2CHG_HANDOVER_REFUSED;
+-	}
+-	if (memcmp(s->jeita, q2chg_jeita_thr_stock, Q2CHG_JEITA_THR_LEN)) {
+-		*why = "JEITA thresholds are not the battery profile's";
+-		return Q2CHG_HANDOVER_REFUSED;
+-	}
+-	if (s->timer != Q2CHG_SAFETY_TIMER_STOCK) {
+-		*why = "fast-charge safety timer is not 768 min";
+-		return Q2CHG_HANDOVER_REFUSED;
+-	}
+ 	if (s->fv == Q2CHG_FV_WORN)
+ 		return Q2CHG_HANDOVER_WORN;
+ 	for (i = 0; i < sizeof(q2chg_fv_by_age); i++)
+diff --git a/drivers/misc/quest2-charger-status.c b/drivers/misc/quest2-charger-status.c
+index f2728c34b..b52c1f584 100644
+--- a/drivers/misc/quest2-charger-status.c
++++ b/drivers/misc/quest2-charger-status.c
+@@ -14,19 +14,23 @@
+  * previous kernel set up.
+  *
+  * With the property it also feeds the charger watchdog, caps the fast-charge
+- * current and sets the float voltage, but only while Android's watchdog,
+- * JEITA and safety timer settings are in place:
++ * current and sets the float voltage. First, whatever the previous kernel left,
++ * it sets up the hardware's own limits as the vendor driver does. Each of these
++ * is written once, only if it reads anything else, and read back at once:
+  *
+- *   SNARL_BARK_BITE_WD_CFG (0x1653) must read 0xff (bark 128 s, bite 8 s
+- *   later, the bite disables charging), the JEITA thresholds
+- *   (0x1094..0x109b) the battery profile's (soft 45/10 degC, hard 52/0 degC)
+- *   and FAST_CHARGE_SAFETY_TIMER_CFG (0x10a2) 0x02 (768 min). WD_CFG (0x1651)
+- *   bit 1 must be set, which starts the watchdog when an input is plugged in.
+- *   Otherwise the driver logs the values it found and disables charging, as
+- *   below for a failed read-back: without those settings the hardware may not
+- *   end the charging that the previous kernel left on. It does the same if
+- *   the handover can't be read, a first write fails or there is no battery
+- *   gauge.
++ *   SNARL_BARK_BITE_WD_CFG (0x1653) := 0xff (bark 128 s, bite 8 s later, the
++ *       bite disables charging);
++ *   WD_CFG (0x1651) bits 7, 6 and 1 := 0, 1 and 1: the watchdog starts when
++ *       an input is plugged in;
++ *   FAST_CHARGE_SAFETY_TIMER_CFG (0x10a2) := 0x02 (768 min);
++ *   the JEITA thresholds (0x1094..0x109b) := the battery profile's (soft
++ *       45/10 degC, hard 54.5/0 degC). The vendor driver moves the soft ones to
++ *       43/12 degC while the pack is warm or cold.
++ *
++ * If a write fails or doesn't read back, the driver logs the values and disables
++ * charging, as below for a failed read-back: without those settings the hardware
++ * may not end the charging that the previous kernel left on. It does the same
++ * if the handover can't be read or there is no battery gauge.
+  *
+  * Android's float voltage, FLOAT_VOLTAGE_CFG (0x1070, 3.6 V + n * 10 mV), is 0x50
+  * (4.40 V, charge profile 0, the headset not worn), 0x4b, 0x4a, 0x48 or 0x47
+@@ -40,7 +44,7 @@
+  * commands, JEITA status, safety timer and watchdog setup); the float voltage
+  * tells which charge profile Android left behind.
+  *
+- * It writes exactly five registers, all volatile charger state:
++ * Besides those it writes exactly five registers, all volatile charger state:
+  *
+  *   FAST_CHARGE_CURRENT_CFG (0x1061) := 0x0a at probe (0.5 A at 50 mA per
+  *       step, under a third of the profile's 1.82 A). A DT property selects
+@@ -81,7 +85,7 @@
+  *       handover with charging disabled it writes 1 once (below).
+  *
+  * Every 30 s, before anything else, it reads the charger back: the
+- * fast-charge current it set, its float voltage, the watchdog setup seen at probe, the
++ * fast-charge current it set, its float voltage, the watchdog setup, the
+  * JEITA thresholds and the safety timer, and that charging is still disabled
+  * where it should be. If any value differs, it disables charging, takes back a
+  * raised float voltage and stops all other writes including the pet, so the
+@@ -215,7 +219,7 @@
+  * a stop until reboot, also at probe, the same goes for a suspend: nothing
+  * plugged in, and charging off as read back. It then stays off.
+  *
+- * Nothing else is touched: no other input, JEITA or safety timer setting,
++ * Nothing else is touched: no other input or JEITA setting,
+  * no interrupt (the bark stays masked from the previous kernel's shutdown),
+  * no fuel-gauge or persistent register. If the driver stops petting, the
+  * watchdog bite disables charging just as on a plain mainline boot, so the
+@@ -490,7 +494,7 @@ struct q2chg_keepalive {
+ };
+ 
+ static const char * const q2chg_handover_names[] = {
+-	[Q2CHG_HANDOVER_REFUSED] = "refused",
++	[Q2CHG_HANDOVER_NONE] = "none",
+ 	[Q2CHG_HANDOVER_NOT_WORN] = "not-worn",
+ 	[Q2CHG_HANDOVER_WORN] = "worn",
+ 	[Q2CHG_HANDOVER_OTHER] = "unknown",
+@@ -1862,6 +1866,48 @@ static void q2chg_keepalive_stop(void *data)
+ 		power_supply_put(ka->batt);
+ }
+ 
++/* One of the hardware's own limits, unless it reads so already */
++static int q2chg_set_limit(struct q2chg_keepalive *ka, u16 addr, u8 was, u8 val)
++{
++	int err, ret;
++	u8 got;
++
++	if (was == val)
++		return 0;
++	ret = q2chg_write_checked(ka->sdev, addr, 0xff, val, &got);
++	if (!ret) {
++		dev_info(ka->dev, "0x%04x: 0x%02x -> 0x%02x\n", addr, was, val);
++		return 0;
++	}
++	/* If the bus refused the write, nothing was read back */
++	got = 0;
++	err = q2chg_read(ka->sdev, addr, &got);
++	dev_err(ka->dev,
++		"0x%04x: handed over 0x%02x, setting it didn't take (%d): now reads 0x%02x (want 0x%02x; read %d)\n",
++		addr, was, ret, got, val, err);
++	return ret;
++}
++
++/* All of them, the watchdog first: it is what ends charging if the rest fails */
++static int q2chg_set_limits(struct q2chg_keepalive *ka,
++			    const struct q2chg_snapshot *hs)
++{
++	unsigned int i;
++	int ret;
++
++	ret = q2chg_set_limit(ka, Q2CHG_WD_CFG_SNB, hs->wd_snb,
++			      Q2CHG_WD_CFG_ANDROID);
++	if (!ret)
++		ret = q2chg_set_limit(ka, Q2CHG_WD_CFG, hs->wd_cfg, ka->wd_cfg);
++	if (!ret)
++		ret = q2chg_set_limit(ka, Q2CHG_SAFETY_TIMER_CFG, hs->timer,
++				      Q2CHG_SAFETY_TIMER_STOCK);
++	for (i = 0; !ret && i < Q2CHG_JEITA_THR_LEN; i++)
++		ret = q2chg_set_limit(ka, Q2CHG_JEITA_THR + i, hs->jeita[i],
++				      q2chg_jeita_thr_stock[i]);
++	return ret;
++}
++
+ /* @id_err: why the PMIC's identification can't be read, or 0 */
+ static int q2chg_keepalive_start(struct spmi_device *sdev, int id_err)
+ {
+@@ -1918,24 +1964,16 @@ static int q2chg_keepalive_start(struct spmi_device *sdev, int id_err)
+ 	ka->icl = hs.icl_cfg;
+ 	ka->icl_set = hs.icl_cfg;
+ 	ka->icl_known = true;
+-	handover = q2chg_handover_check(&hs, &why);
+-	if (handover == Q2CHG_HANDOVER_REFUSED) {
+-		dev_err(dev,
+-			"%s: float 0x%02x (%d mV), watchdog 0x%02x/0x%02x (want bit 1 set/0x%02x), JEITA %*ph (want %*ph), safety timer 0x%02x (want 0x%02x); keepalive off\n",
+-			why, hs.fv, q2chg_fv_mv(hs.fv), hs.wd_cfg, hs.wd_snb,
+-			Q2CHG_WD_CFG_ANDROID, Q2CHG_JEITA_THR_LEN, hs.jeita,
+-			Q2CHG_JEITA_THR_LEN, q2chg_jeita_thr_stock, hs.timer,
+-			Q2CHG_SAFETY_TIMER_STOCK);
+-		q2chg_halt(ka, why, NULL, -EINVAL);
++	handover = q2chg_handover_kind(&hs);
++	ka->wd_cfg = (hs.wd_cfg & ~Q2CHG_WD_CFG_MASK) | Q2CHG_WD_CFG_SET;
++	ret = q2chg_set_limits(ka, &hs);
++	if (ret) {
++		q2chg_halt(ka, "charger limits write failed", NULL, ret);
+ 		return 0;
+ 	}
+ 
+-	/*
+-	 * Recorded for the later checks: the handover float voltage, the
+-	 * watchdog setup and whether charging was enabled.
+-	 */
++	/* For the later checks */
+ 	ka->handover = handover;
+-	ka->wd_cfg = hs.wd_cfg;
+ 	ka->icl_follow = device_property_read_bool(dev, "oculus,input-limit-from-source");
+ 	ka->held = !(hs.en & BIT(0));
+ 
+@@ -1943,8 +1981,7 @@ static int q2chg_keepalive_start(struct spmi_device *sdev, int id_err)
+ 
+ 	/*
+ 	 * Cap the fast-charge current at 0.5 A; the periodic work sets the
+-	 * step a DT property selects. Input current, JEITA and timers keep
+-	 * Android's values.
++	 * step a DT property selects. The input current keeps Android's value.
+ 	 */
+ 	step_700ma = device_property_read_bool(dev,
+ 					       "oculus,charging-current-700ma");
+-- 
+2.53.0
+

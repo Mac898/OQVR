@@ -1,0 +1,252 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 23 Dec 2026 21:06:10 +1100
+Subject: [PATCH 124/124] drm/msm/dpu: Check the CRTC's bandwidth with the
+ planes being committed
+
+The CRTC's atomic check sums each plane's fetch bandwidth and clock to
+check the bandwidth limit and to compute the bus and core clock votes
+the commit then applies. Both sums walk the planes of the CRTC's
+current state and read plane_fetch_bw and plane_clk, which only the
+plane's atomic update sets. The limit is then compared with the sum
+over the current state of every enabled CRTC, the CRTC being checked
+included. The check therefore judges the state on screen, not the one
+being checked: a TEST_ONLY commit that adds a plane is never refused
+for bandwidth, the first frame with a new or larger plane is fetched
+under the previous frame's vote, and once a state over the limit is on
+screen every later commit on that CRTC is refused, including the one
+that would remove the extra plane.
+
+Compute a plane's fetch bandwidth and clock in its atomic check, after
+the pipe rectangles are known, and sum the planes of the new CRTC state
+in the CRTC's check. A plane that is not visible counts nothing. Compare
+the limit with that sum for the CRTC being checked, counted as enabled
+so that the first commit at enable is checked too, plus the current
+sums of the other enabled CRTCs. The bus vote aggregates after the
+state swap and still reads every CRTC's committed state.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c | 66 +++++++++++--------
+ drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c     | 39 +++++++----
+ 2 files changed, 65 insertions(+), 40 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
+index 6524531bd..7c966bbfa 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
+@@ -12,6 +12,8 @@
+ #include <linux/clk.h>
+ #include <linux/bitmap.h>
+ 
++#include <drm/drm_atomic_helper.h>
++
+ #include "dpu_kms.h"
+ #include "dpu_trace.h"
+ #include "dpu_crtc.h"
+@@ -54,24 +56,19 @@ u64 dpu_core_perf_adjusted_mode_clk(u64 mode_clk_rate,
+ /**
+  * _dpu_core_perf_calc_bw() - to calculate BW per crtc
+  * @perf_cfg: performance configuration
+- * @crtc: pointer to a crtc
+- * Return: returns aggregated BW for all planes in crtc.
++ * @state: pointer to the new crtc state being checked
++ * Return: returns aggregated BW for all planes in the new crtc state.
+  */
+ static u64 _dpu_core_perf_calc_bw(const struct dpu_perf_cfg *perf_cfg,
+-		struct drm_crtc *crtc)
++		struct drm_crtc_state *state)
+ {
+ 	struct drm_plane *plane;
+-	struct dpu_plane_state *pstate;
++	const struct drm_plane_state *plane_state;
+ 	u64 crtc_plane_bw = 0;
+ 	u32 bw_factor;
+ 
+-	drm_atomic_crtc_for_each_plane(plane, crtc) {
+-		pstate = to_dpu_plane_state(plane->state);
+-		if (!pstate)
+-			continue;
+-
+-		crtc_plane_bw += pstate->plane_fetch_bw;
+-	}
++	drm_atomic_crtc_state_for_each_plane_state(plane, plane_state, state)
++		crtc_plane_bw += to_dpu_plane_state(plane_state)->plane_fetch_bw;
+ 
+ 	bw_factor = perf_cfg->bw_inefficiency_factor;
+ 	if (bw_factor) {
+@@ -85,15 +82,14 @@ static u64 _dpu_core_perf_calc_bw(const struct dpu_perf_cfg *perf_cfg,
+ /**
+  * _dpu_core_perf_calc_clk() - to calculate clock per crtc
+  * @perf_cfg: performance configuration
+- * @crtc: pointer to a crtc
+- * @state: pointer to a crtc state
+- * Return: returns max clk for all planes in crtc.
++ * @state: pointer to the new crtc state being checked
++ * Return: returns max clk for all planes in the new crtc state.
+  */
+ static u64 _dpu_core_perf_calc_clk(const struct dpu_perf_cfg *perf_cfg,
+-		struct drm_crtc *crtc, struct drm_crtc_state *state)
++		struct drm_crtc_state *state)
+ {
+ 	struct drm_plane *plane;
+-	struct dpu_plane_state *pstate;
++	const struct drm_plane_state *plane_state;
+ 	struct drm_display_mode *mode;
+ 	u64 mode_clk;
+ 
+@@ -101,13 +97,9 @@ static u64 _dpu_core_perf_calc_clk(const struct dpu_perf_cfg *perf_cfg,
+ 
+ 	mode_clk = (u64)mode->vtotal * mode->hdisplay * drm_mode_vrefresh(mode);
+ 
+-	drm_atomic_crtc_for_each_plane(plane, crtc) {
+-		pstate = to_dpu_plane_state(plane->state);
+-		if (!pstate)
+-			continue;
+-
+-		mode_clk = max(pstate->plane_clk, mode_clk);
+-	}
++	drm_atomic_crtc_state_for_each_plane_state(plane, plane_state, state)
++		mode_clk = max(to_dpu_plane_state(plane_state)->plane_clk,
++			       mode_clk);
+ 
+ 	return dpu_core_perf_adjusted_mode_clk(mode_clk, perf_cfg);
+ }
+@@ -131,9 +123,9 @@ static void _dpu_core_perf_calc_crtc(const struct dpu_core_perf *core_perf,
+ 		return;
+ 	}
+ 
+-	perf->bw_ctl = _dpu_core_perf_calc_bw(perf_cfg, crtc);
++	perf->bw_ctl = _dpu_core_perf_calc_bw(perf_cfg, state);
+ 	perf->max_per_pipe_ib = perf_cfg->min_dram_ib;
+-	perf->core_clk_rate = _dpu_core_perf_calc_clk(perf_cfg, crtc, state);
++	perf->core_clk_rate = _dpu_core_perf_calc_clk(perf_cfg, state);
+ 	DRM_DEBUG_ATOMIC(
+ 		"crtc=%d clk_rate=%llu core_ib=%u core_ab=%u\n",
+ 			crtc->base.id, perf->core_clk_rate,
+@@ -143,15 +135,29 @@ static void _dpu_core_perf_calc_crtc(const struct dpu_core_perf *core_perf,
+ 
+ static void dpu_core_perf_aggregate(struct drm_device *ddev,
+ 				    enum dpu_crtc_client_type curr_client_type,
++				    struct drm_crtc_state *checked,
+ 				    struct dpu_core_perf_params *perf)
+ {
+ 	struct dpu_crtc_state *dpu_cstate;
+ 	struct drm_crtc *tmp_crtc;
+ 
+ 	drm_for_each_crtc(tmp_crtc, ddev) {
+-		if (tmp_crtc->enabled &&
++		struct drm_crtc_state *tmp_state = tmp_crtc->state;
++		bool enabled = tmp_crtc->enabled;
++
++		/*
++		 * The CRTC being checked counts with the state being checked,
++		 * not the one on screen; its check runs only when that state
++		 * is enabled and active.
++		 */
++		if (checked && checked->crtc == tmp_crtc) {
++			tmp_state = checked;
++			enabled = true;
++		}
++
++		if (enabled &&
+ 		    curr_client_type == dpu_crtc_get_client_type(tmp_crtc)) {
+-			dpu_cstate = to_dpu_crtc_state(tmp_crtc->state);
++			dpu_cstate = to_dpu_crtc_state(tmp_state);
+ 
+ 			perf->max_per_pipe_ib = max(perf->max_per_pipe_ib,
+ 						    dpu_cstate->new_perf.max_per_pipe_ib);
+@@ -195,7 +201,8 @@ int dpu_core_perf_crtc_check(struct drm_crtc *crtc,
+ 	/* obtain new values */
+ 	_dpu_core_perf_calc_crtc(&kms->perf, crtc, state, &dpu_cstate->new_perf);
+ 
+-	dpu_core_perf_aggregate(crtc->dev, dpu_crtc_get_client_type(crtc), &perf);
++	dpu_core_perf_aggregate(crtc->dev, dpu_crtc_get_client_type(crtc),
++				state, &perf);
+ 
+ 	/* convert bandwidth to kb */
+ 	bw = DIV_ROUND_UP_ULL(perf.bw_ctl, 1000);
+@@ -235,7 +242,8 @@ static int _dpu_core_perf_crtc_update_bus(struct dpu_kms *kms,
+ 		avg_bw = kms->perf.fix_core_ab_vote;
+ 		peak_bw = kms->perf.fix_core_ib_vote;
+ 	} else {
+-		dpu_core_perf_aggregate(crtc->dev, dpu_crtc_get_client_type(crtc), &perf);
++		dpu_core_perf_aggregate(crtc->dev, dpu_crtc_get_client_type(crtc),
++					NULL, &perf);
+ 
+ 		avg_bw = div_u64(perf.bw_ctl, 1000); /*Bps_to_icc*/
+ 		peak_bw = perf.max_per_pipe_ib;
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+index 905524cee..0722b50af 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+@@ -825,6 +825,7 @@ static int dpu_plane_atomic_check_nosspp(struct drm_plane *plane,
+ 	struct dpu_sw_pipe_cfg *pipe_cfg = &pstate->pipe_cfg;
+ 	struct dpu_sw_pipe_cfg *r_pipe_cfg = &pstate->r_pipe_cfg;
+ 	struct drm_rect fb_rect = { 0 };
++	const struct msm_format *fmt;
+ 	uint32_t max_linewidth;
+ 
+ 	min_scale = FRAC_16_16(1, MAX_UPSCALE_RATIO);
+@@ -838,6 +839,11 @@ static int dpu_plane_atomic_check_nosspp(struct drm_plane *plane,
+ 		DPU_DEBUG_PLANE(pdpu, "Check plane state failed (%d)\n", ret);
+ 		return ret;
+ 	}
++
++	/* An invisible plane fetches nothing; the CRTC's check sums these */
++	pstate->plane_fetch_bw = 0;
++	pstate->plane_clk = 0;
++
+ 	if (!new_plane_state->visible)
+ 		return 0;
+ 
+@@ -907,6 +913,28 @@ static int dpu_plane_atomic_check_nosspp(struct drm_plane *plane,
+ 
+ 	pstate->needs_qos_remap = drm_atomic_crtc_needs_modeset(crtc_state);
+ 
++	/*
++	 * Account the new state's fetch here, before the CRTC's check, so that
++	 * the bandwidth limit and the bus and clock votes see the planes of
++	 * the state being checked rather than those of the state on screen.
++	 */
++	fmt = msm_framebuffer_format(new_plane_state->fb);
++	pstate->plane_fetch_bw = _dpu_plane_calc_bw(pdpu->catalog, fmt,
++						    &crtc_state->adjusted_mode,
++						    pipe_cfg);
++	pstate->plane_clk = _dpu_plane_calc_clk(&crtc_state->adjusted_mode,
++						pipe_cfg);
++	if (drm_rect_width(&r_pipe_cfg->src_rect) != 0) {
++		pstate->plane_fetch_bw +=
++			_dpu_plane_calc_bw(pdpu->catalog, fmt,
++					   &crtc_state->adjusted_mode,
++					   r_pipe_cfg);
++		pstate->plane_clk =
++			max(pstate->plane_clk,
++			    _dpu_plane_calc_clk(&crtc_state->adjusted_mode,
++						r_pipe_cfg));
++	}
++
+ 	return 0;
+ }
+ 
+@@ -1475,17 +1503,6 @@ static void dpu_plane_sspp_atomic_update(struct drm_plane *plane,
+ 
+ 	if (pstate->needs_qos_remap)
+ 		pstate->needs_qos_remap = false;
+-
+-	pstate->plane_fetch_bw = _dpu_plane_calc_bw(pdpu->catalog, fmt,
+-						    &crtc->mode, pipe_cfg);
+-
+-	pstate->plane_clk = _dpu_plane_calc_clk(&crtc->mode, pipe_cfg);
+-
+-	if (r_pipe->sspp) {
+-		pstate->plane_fetch_bw += _dpu_plane_calc_bw(pdpu->catalog, fmt, &crtc->mode, r_pipe_cfg);
+-
+-		pstate->plane_clk = max(pstate->plane_clk, _dpu_plane_calc_clk(&crtc->mode, r_pipe_cfg));
+-	}
+ }
+ 
+ static void _dpu_plane_atomic_disable(struct drm_plane *plane)
+-- 
+2.53.0
+

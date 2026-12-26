@@ -1,0 +1,1671 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Fri, 25 Dec 2026 00:43:27 +1100
+Subject: [PATCH 190/190] misc: quest2-charger-status: Recover from normal
+ conditions, check more faults
+
+The vendor driver may hand over with charging disabled, as it does for a
+worn headset with the battery above 4.1 V. It was enabled again only with
+oculus,float-voltage-follow-stock, only when the voltage suggested that
+reason, and only once the headset had been off the head for five minutes.
+Don't guess the reason: enable it once in the first period that finds none
+of this driver's own limits against it and the battery below the float
+voltage in force. That is 4.10 V for a worn headset, with the property too;
+going above it still takes the five minutes. Until then charger_keepalive
+says that charging waits.
+
+One failed read of the battery gauge, or one sample above 4.40 V, stopped
+charging until reboot. Pause at once instead and resume after two good
+samples. Three such samples in a row, a minute, still stop it for good, and
+so does a voltage above the limit for the third time within ten minutes of
+a resume.
+
+Accept the handover of an aged pack that is not worn, at the battery
+profile's 4.35, 4.34, 4.32 or 4.31 V, and never go above it.
+
+Don't refuse a handover for a float voltage other than those either: set
+it to 4.10 V like the others and read that back. If that fails, at probe or
+later, charging stays off, and the halt tries once more to lower the float
+voltage. The watchdog, JEITA and safety timer checks still refuse.
+
+While the pack is cold or warm, keep a raised float voltage at or below
+4.30 V, as the vendor driver does: from 11.5 degC on the gauge until above
+13.5, and from 44.5 until below 43.
+
+Read every disable back, and halt when charging is enabled where it should
+not be. A halt also takes back a raised float voltage.
+
+Source: vendor kernel, step-chg-jeita.c:617-700, 1036-1060, 1299-1302 and
+the battery profile's qcom,chg-disable-ranges-1 (a worn headset's charging
+is disabled above 4.101 V and enabled again at 4.0 V, or by the profile for
+a headset that is not worn), qcom,fct-ranges (float voltage by pack age),
+qcom,jeita-soft-fv-uv (4.30 V), qcom,jeita-soft-thresholds (10 and 45 degC)
+and qcom,jeita-soft-hys-thresholds (12 and 43 degC), applied in
+smb5-lib.c:5192-5235. Those are on the pack thermistor; the gauge has been
+measured to read 1.3 to 1.5 degC above it. 44.5 is the vendor's 43 on the
+gauge, and 43 is taken as it is: both ends are earlier than the vendor's.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/quest2-charger-guard-test.c | 268 +++++++++------
+ drivers/misc/quest2-charger-guard.h      | 240 ++++++++-----
+ drivers/misc/quest2-charger-status.c     | 408 +++++++++++++++--------
+ 3 files changed, 599 insertions(+), 317 deletions(-)
+
+diff --git a/drivers/misc/quest2-charger-guard-test.c b/drivers/misc/quest2-charger-guard-test.c
+index acb3112d9..edaef8327 100644
+--- a/drivers/misc/quest2-charger-guard-test.c
++++ b/drivers/misc/quest2-charger-guard-test.c
+@@ -164,6 +164,27 @@ static void q2chg_test_handover_not_worn(struct kunit *test)
+ 	KUNIT_EXPECT_NULL(test, why);
+ }
+ 
++/* An aged pack: the profile's 4.35 to 4.31 V, kept as the ceiling, never raised */
++static void q2chg_test_handover_aged(struct kunit *test)
++{
++	static const u8 aged[] = { 0x4b, 0x4a, 0x48, 0x47 };
++	struct q2chg_snapshot s;
++	const char *why;
++	unsigned int i;
++	u32 age;
++
++	for (i = 0; i < ARRAY_SIZE(aged); i++) {
++		snap(test, dump_not_worn, &s);
++		s.fv = aged[i];
++		KUNIT_EXPECT_EQ(test, q2chg_handover_check(&s, &why),
++				Q2CHG_HANDOVER_NOT_WORN);
++		KUNIT_EXPECT_NULL(test, why);
++		for (age = 0; age < 8; age++)
++			KUNIT_EXPECT_EQ(test, q2chg_fv_off_head(Q2CHG_HANDOVER_NOT_WORN,
++								s.fv, age), aged[i]);
++	}
++}
++
+ static void q2chg_test_handover_worn(struct kunit *test)
+ {
+ 	struct q2chg_snapshot s;
+@@ -181,23 +202,53 @@ static void q2chg_test_handover_worn(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, s.en & 1, 0);
+ }
+ 
+-static void q2chg_test_handover_refused(struct kunit *test)
++/* Any other float voltage is replaced, not refused */
++static void q2chg_test_handover_other(struct kunit *test)
+ {
+ 	struct q2chg_snapshot s;
+ 	const char *why;
+ 	static const u8 other_fv[] = {
+-		0x00, 0x1e, 0x28, 0x31, 0x33, 0x3c, 0x47, 0x4b, 0x4f, 0x51, 0xff,
++		0x00, 0x1e, 0x28, 0x31, 0x33, 0x3c, 0x46, 0x49, 0x4c, 0x4f, 0x51, 0xff,
+ 	};
+ 	unsigned int i;
+ 
+-	/* Every other float voltage, including an aged pack's 4.31-4.35 V */
+ 	for (i = 0; i < ARRAY_SIZE(other_fv); i++) {
+ 		snap(test, dump_not_worn, &s);
+ 		s.fv = other_fv[i];
++		KUNIT_EXPECT_EQ(test, q2chg_handover_check(&s, &why),
++				Q2CHG_HANDOVER_OTHER);
++		KUNIT_EXPECT_NULL(test, why);
++		/* Off the head: by the pack's age only, never the handover's */
++		KUNIT_EXPECT_EQ(test, q2chg_fv_off_head(Q2CHG_HANDOVER_OTHER, s.fv,
++							Q2CHG_AGE_UNKNOWN),
++				Q2CHG_FV_AGE_MIN);
++		KUNIT_EXPECT_EQ(test, q2chg_fv_off_head(Q2CHG_HANDOVER_OTHER, s.fv,
++							0), Q2CHG_FV_NOT_WORN);
++		/* The hardware's limits still count */
++		s.timer = 0x03;
+ 		KUNIT_EXPECT_EQ(test, q2chg_handover_check(&s, &why),
+ 				Q2CHG_HANDOVER_REFUSED);
+-		KUNIT_EXPECT_NOT_NULL(test, why);
+ 	}
++}
++
++/* The ceiling for a cold or warm pack: on at the outer, off past the inner values */
++static void q2chg_test_float_temp(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, q2chg_fv_mv(Q2CHG_FV_COLD_WARM), 4300);
++	KUNIT_EXPECT_FALSE(test, q2chg_float_temp(false, 116));
++	KUNIT_EXPECT_TRUE(test, q2chg_float_temp(false, 115));
++	KUNIT_EXPECT_TRUE(test, q2chg_float_temp(true, 135));
++	KUNIT_EXPECT_FALSE(test, q2chg_float_temp(true, 136));
++	KUNIT_EXPECT_FALSE(test, q2chg_float_temp(false, 444));
++	KUNIT_EXPECT_TRUE(test, q2chg_float_temp(false, 445));
++	KUNIT_EXPECT_TRUE(test, q2chg_float_temp(true, 430));
++	KUNIT_EXPECT_FALSE(test, q2chg_float_temp(true, 429));
++}
++
++static void q2chg_test_handover_refused(struct kunit *test)
++{
++	struct q2chg_snapshot s;
++	const char *why;
+ 
+ 	/* A watchdog without the bite, or another timing */
+ 	snap(test, dump_worn, &s);
+@@ -230,26 +281,6 @@ static void q2chg_test_handover_refused_config(struct kunit *test)
+ 	KUNIT_EXPECT_NOT_NULL(test, why);
+ }
+ 
+-static void q2chg_test_float_target(struct kunit *test)
+-{
+-	struct q2chg_snapshot s;
+-	unsigned int fv;
+-
+-	/* Not worn: lowered from 4.40 V to 4.10 V; worn: left at 4.10 V */
+-	snap(test, dump_not_worn, &s);
+-	KUNIT_EXPECT_EQ(test, q2chg_fv_target(s.fv), 0x32);
+-	KUNIT_EXPECT_EQ(test, q2chg_fv_mv(q2chg_fv_target(s.fv)), 4100);
+-	snap(test, dump_worn, &s);
+-	KUNIT_EXPECT_EQ(test, q2chg_fv_target(s.fv), s.fv);
+-
+-	/* Never above the handover's, never above 4.10 V */
+-	for (fv = 0; fv <= 0xff; fv++) {
+-		KUNIT_EXPECT_LE(test, q2chg_fv_target(fv), fv);
+-		KUNIT_EXPECT_LE(test, q2chg_fv_target(fv), Q2CHG_FV_CAP);
+-	}
+-	KUNIT_EXPECT_EQ(test, q2chg_fv_target(0x1e), 0x1e);
+-}
+-
+ /* The read-back against the keepalive's 4.10 V and the recorded 0x1651 */
+ static const char *readback(const struct q2chg_snapshot *s, u8 fcc)
+ {
+@@ -480,30 +511,99 @@ static void q2chg_test_bite(struct kunit *test)
+ 			Q2CHG_HANDOVER_NOT_WORN);
+ }
+ 
++/* One sample with the gauge not readable (kind 0) or above the limit (1) */
++static enum q2chg_action bad_sample(enum q2chg_state state,
++				    struct q2chg_samples *n, int kind)
++{
++	return q2chg_guard(state, n, kind, 300, kind ? Q2CHG_VBAT_MAX_UV + 1 : 4000000,
++			   false, true);
++}
++
+ static void q2chg_test_guard_stops(struct kunit *test)
+ {
+-	unsigned int cool = 0;
++	struct q2chg_samples n = { 0 };
++	int kind;
+ 
+-	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_CHARGING, &cool, true, 300,
++	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_CHARGING, &n, true, 300,
+ 					  4100000, false, true), Q2CHG_KEEP);
+-	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_CHARGING, &cool, false, 300,
+-					  4100000, false, true), Q2CHG_STOP_GAUGE);
+-	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_CHARGING, &cool, true, 300,
+-					  Q2CHG_VBAT_MAX_UV + 1, false, true),
+-			Q2CHG_STOP_VOLTAGE);
+-	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_CHARGING, &cool, true, 300,
++	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_CHARGING, &n, true, 300,
+ 					  Q2CHG_VBAT_MAX_UV, false, true), Q2CHG_KEEP);
+-	/* A paused guard still takes the sticky stops */
+-	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_PAUSED, &cool, true, 300,
+-					  Q2CHG_VBAT_MAX_UV + 1, false, true),
+-			Q2CHG_STOP_VOLTAGE);
+-	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_STOPPED, &cool, false, 900,
++	KUNIT_EXPECT_EQ(test, n.bad, 0);
++
++	/* Each kind: paused at once, stopped on the third in a row */
++	for (kind = 0; kind < 2; kind++) {
++		memset(&n, 0, sizeof(n));
++		KUNIT_EXPECT_EQ(test, bad_sample(Q2CHG_CHARGING, &n, kind),
++				kind ? Q2CHG_PAUSE_VOLTAGE : Q2CHG_PAUSE_GAUGE);
++		KUNIT_EXPECT_EQ(test, bad_sample(Q2CHG_PAUSED, &n, kind), Q2CHG_KEEP);
++		KUNIT_EXPECT_EQ(test, bad_sample(Q2CHG_PAUSED, &n, kind),
++				kind ? Q2CHG_STOP_VOLTAGE : Q2CHG_STOP_GAUGE);
++	}
++	/* The two add up, and either one takes over another pause */
++	memset(&n, 0, sizeof(n));
++	n.cool = 1;
++	KUNIT_EXPECT_EQ(test, bad_sample(Q2CHG_PAUSED, &n, 0), Q2CHG_PAUSE_GAUGE);
++	KUNIT_EXPECT_EQ(test, n.cool, 0);
++	KUNIT_EXPECT_EQ(test, bad_sample(Q2CHG_PAUSED, &n, 1), Q2CHG_KEEP);
++	KUNIT_EXPECT_EQ(test, bad_sample(Q2CHG_PAUSED, &n, 0), Q2CHG_STOP_GAUGE);
++	/* A good one in between starts over; two of them resume */
++	memset(&n, 0, sizeof(n));
++	bad_sample(Q2CHG_CHARGING, &n, 1);
++	bad_sample(Q2CHG_PAUSED, &n, 1);
++	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_PAUSED, &n, true, 300, 4400000,
++					  false, true), Q2CHG_KEEP);
++	KUNIT_EXPECT_EQ(test, bad_sample(Q2CHG_PAUSED, &n, 1), Q2CHG_PAUSE_VOLTAGE);
++	KUNIT_EXPECT_EQ(test, bad_sample(Q2CHG_PAUSED, &n, 1), Q2CHG_KEEP);
++	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_PAUSED, &n, true, 300, 4400000,
++					  false, true), Q2CHG_KEEP);
++	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_PAUSED, &n, true, 300, 4400000,
++					  false, true), Q2CHG_RESUME);
++
++	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_STOPPED, &n, false, 900,
+ 					  5000000, false, false), Q2CHG_KEEP);
+ }
+ 
++/* A pass soon after another: acted on, but neither count moves */
++static void q2chg_test_guard_early(struct kunit *test)
++{
++	struct q2chg_samples n = { 0 };
++	int i;
++
++	q2chg_sample(&n, 1000);
++	KUNIT_EXPECT_FALSE(test, n.early);
++	q2chg_sample(&n, 1000 + Q2CHG_SAMPLE_GAP_MS - 1);
++	KUNIT_EXPECT_TRUE(test, n.early);
++	KUNIT_EXPECT_EQ(test, bad_sample(Q2CHG_CHARGING, &n, 0), Q2CHG_PAUSE_GAUGE);
++	for (i = 0; i < 10; i++)
++		KUNIT_EXPECT_EQ(test, bad_sample(Q2CHG_PAUSED, &n, 0), Q2CHG_KEEP);
++	for (i = 0; i < 10; i++)
++		KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_PAUSED, &n, true, 300,
++						  4000000, false, true), Q2CHG_KEEP);
++	/* The gap is from the last one that counted: a stream of them can't starve it */
++	q2chg_sample(&n, 1000 + Q2CHG_SAMPLE_GAP_MS);
++	KUNIT_EXPECT_FALSE(test, n.early);
++	/* The period's samples always count */
++	q2chg_sample(&n, 1000 + Q2CHG_SAMPLE_GAP_MS + 30000);
++	KUNIT_EXPECT_FALSE(test, n.early);
++}
++
++/* Over the limit again soon after each resume: a stop at the third time */
++static void q2chg_test_ov_repeats(struct kunit *test)
++{
++	unsigned int n = 0;
++
++	KUNIT_EXPECT_FALSE(test, q2chg_ov_repeats(&n, 0, 1000));
++	KUNIT_EXPECT_FALSE(test, q2chg_ov_repeats(&n, 100000, 130000));
++	KUNIT_EXPECT_TRUE(test, q2chg_ov_repeats(&n, 200000, 230000));
++	/* Longer in range than that in between: from one again */
++	KUNIT_EXPECT_FALSE(test, q2chg_ov_repeats(&n, 300000,
++						  300000 + Q2CHG_OV_REPEAT_MS));
++	KUNIT_EXPECT_EQ(test, n, 1);
++}
++
+ static void q2chg_test_guard_temperature(struct kunit *test)
+ {
+-	unsigned int cool = 0;
++	struct q2chg_samples n = { 0 };
+ 
+ 	/* Pause above 45.0 degC, resume at or below 43.0 degC */
+ 	KUNIT_EXPECT_EQ(test, Q2CHG_TEMP_MAX, 450);
+@@ -511,41 +611,41 @@ static void q2chg_test_guard_temperature(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, Q2CHG_TEMP_MIN, 100);
+ 	KUNIT_EXPECT_EQ(test, Q2CHG_TEMP_RESUME_MIN, 120);
+ 
+-	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_CHARGING, &cool, true,
++	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_CHARGING, &n, true,
+ 					  Q2CHG_TEMP_MAX, 4000000, false, true),
+ 			Q2CHG_KEEP);
+-	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_CHARGING, &cool, true,
++	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_CHARGING, &n, true,
+ 					  Q2CHG_TEMP_MAX + 1, 4000000, false, true),
+ 			Q2CHG_PAUSE_TEMP);
+-	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_CHARGING, &cool, true,
++	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_CHARGING, &n, true,
+ 					  Q2CHG_TEMP_MIN - 1, 4000000, false, true),
+ 			Q2CHG_PAUSE_TEMP);
+ 
+ 	/* Resume: two samples in a row in range, with a working pet */
+-	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_PAUSED, &cool, true,
++	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_PAUSED, &n, true,
+ 					  Q2CHG_TEMP_RESUME_MAX, 4000000, false, true),
+ 			Q2CHG_KEEP);
+-	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_PAUSED, &cool, true,
++	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_PAUSED, &n, true,
+ 					  Q2CHG_TEMP_RESUME_MAX + 1, 4000000,
+ 					  false, true), Q2CHG_KEEP);
+-	KUNIT_EXPECT_EQ(test, cool, 0);
+-	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_PAUSED, &cool, true, 300,
++	KUNIT_EXPECT_EQ(test, n.cool, 0);
++	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_PAUSED, &n, true, 300,
+ 					  4000000, false, true), Q2CHG_KEEP);
+-	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_PAUSED, &cool, true, 300,
++	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_PAUSED, &n, true, 300,
+ 					  4000000, false, false), Q2CHG_KEEP);
+-	KUNIT_EXPECT_EQ(test, cool, 0);
+-	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_PAUSED, &cool, true, 300,
++	KUNIT_EXPECT_EQ(test, n.cool, 0);
++	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_PAUSED, &n, true, 300,
+ 					  4000000, false, true), Q2CHG_KEEP);
+-	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_PAUSED, &cool, true,
++	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_PAUSED, &n, true,
+ 					  Q2CHG_TEMP_RESUME_MIN, 4000000, false, true),
+ 			Q2CHG_RESUME);
+-	KUNIT_EXPECT_EQ(test, cool, 0);
++	KUNIT_EXPECT_EQ(test, n.cool, 0);
+ }
+ 
+ static void q2chg_test_chip_hot(struct kunit *test)
+ {
+ 	struct q2chg_snapshot s;
+-	unsigned int cool = 1;
++	struct q2chg_samples n = { .cool = 1 };
+ 
+ 	/* Every recorded state reads not hot, cable in or out */
+ 	snap(test, dump_not_worn, &s);
+@@ -568,31 +668,32 @@ static void q2chg_test_chip_hot(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, q2chg_chip_hot(&s));
+ 
+ 	/* A hot chip pauses at once; sticky stops and the battery win */
+-	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_CHARGING, &cool, true, 300,
++	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_CHARGING, &n, true, 300,
+ 					  4000000, true, true),
+ 			Q2CHG_PAUSE_CHIP);
+-	KUNIT_EXPECT_EQ(test, cool, 0);
+-	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_CHARGING, &cool, false, 300,
++	KUNIT_EXPECT_EQ(test, n.cool, 0);
++	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_CHARGING, &n, false, 300,
+ 					  4000000, true, true),
+-			Q2CHG_STOP_GAUGE);
+-	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_CHARGING, &cool, true, 300,
++			Q2CHG_PAUSE_GAUGE);
++	n.bad = 0;
++	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_CHARGING, &n, true, 300,
+ 					  Q2CHG_VBAT_MAX_UV + 1, true, true),
+-			Q2CHG_STOP_VOLTAGE);
+-	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_CHARGING, &cool, true,
++			Q2CHG_PAUSE_VOLTAGE);
++	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_CHARGING, &n, true,
+ 					  Q2CHG_TEMP_MAX + 1, 4000000, true,
+ 					  true), Q2CHG_PAUSE_TEMP);
+-	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_STOPPED, &cool, true, 300,
++	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_STOPPED, &n, true, 300,
+ 					  4000000, true, true), Q2CHG_KEEP);
+ 
+ 	/* It resumes after two samples in a row with the chip not hot */
+-	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_PAUSED, &cool, true, 300,
++	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_PAUSED, &n, true, 300,
+ 					  4000000, false, true), Q2CHG_KEEP);
+-	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_PAUSED, &cool, true, 300,
++	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_PAUSED, &n, true, 300,
+ 					  4000000, true, true), Q2CHG_KEEP);
+-	KUNIT_EXPECT_EQ(test, cool, 0);
+-	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_PAUSED, &cool, true, 300,
++	KUNIT_EXPECT_EQ(test, n.cool, 0);
++	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_PAUSED, &n, true, 300,
+ 					  4000000, false, true), Q2CHG_KEEP);
+-	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_PAUSED, &cool, true, 300,
++	KUNIT_EXPECT_EQ(test, q2chg_guard(Q2CHG_PAUSED, &n, true, 300,
+ 					  4000000, false, true), Q2CHG_RESUME);
+ }
+ 
+@@ -961,16 +1062,16 @@ static void q2chg_test_float_off_head(struct kunit *test)
+ 
+ 	snap(test, dump_not_worn, &s);
+ 	KUNIT_EXPECT_EQ(test, q2chg_fv_off_head(q2chg_handover_check(&s, &why),
+-						Q2CHG_AGE_UNKNOWN), s.fv);
++						s.fv, Q2CHG_AGE_UNKNOWN), 0x50);
+ 	snap(test, dump_worn, &s);
+ 	for (i = 0; i < ARRAY_SIZE(age_mv); i++)
+ 		KUNIT_EXPECT_EQ(test, q2chg_fv_mv(q2chg_fv_off_head(
+-				q2chg_handover_check(&s, &why), i)), age_mv[i]);
++				q2chg_handover_check(&s, &why), s.fv, i)), age_mv[i]);
+ 	/* no state, "unknown", not worked out yet (-1), nonsense */
+ 	for (i = 0; i < ARRAY_SIZE(no_age); i++)
+ 		KUNIT_EXPECT_EQ(test, q2chg_fv_mv(q2chg_fv_off_head(
+-				Q2CHG_HANDOVER_WORN, no_age[i])), 4310);
+-	KUNIT_EXPECT_EQ(test, q2chg_fv_off_head(Q2CHG_HANDOVER_REFUSED, 0),
++				Q2CHG_HANDOVER_WORN, Q2CHG_FV_WORN, no_age[i])), 4310);
++	KUNIT_EXPECT_EQ(test, q2chg_fv_off_head(Q2CHG_HANDOVER_REFUSED, 0xff, 0),
+ 			Q2CHG_FV_CAP);
+ 
+ 	/* A worn handover starts at 4.10 V and takes the whole hold time */
+@@ -993,30 +1094,6 @@ static void q2chg_test_float_off_head(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, float_run(&r, 86400000));
+ }
+ 
+-/* Charging handed over disabled: only the worn rule's is this driver's to undo */
+-static void q2chg_test_worn_disable(struct kunit *test)
+-{
+-	struct q2chg_snapshot s;
+-
+-	snap(test, dump_worn_full, &s);
+-	KUNIT_EXPECT_TRUE(test, q2chg_worn_disable(&s, Q2CHG_HANDOVER_WORN, true,
+-						   4391000));
+-	KUNIT_EXPECT_TRUE(test, q2chg_worn_disable(&s, Q2CHG_HANDOVER_WORN, true,
+-						   4000000));
+-	KUNIT_EXPECT_FALSE(test, q2chg_worn_disable(&s, Q2CHG_HANDOVER_WORN,
+-						    true, 3999000));
+-	KUNIT_EXPECT_FALSE(test, q2chg_worn_disable(&s, Q2CHG_HANDOVER_WORN,
+-						    false, 4391000));
+-	KUNIT_EXPECT_FALSE(test, q2chg_worn_disable(&s, Q2CHG_HANDOVER_NOT_WORN,
+-						    true, 4391000));
+-	s.pause = 1;
+-	KUNIT_EXPECT_FALSE(test, q2chg_worn_disable(&s, Q2CHG_HANDOVER_WORN,
+-						    true, 4391000));
+-	snap(test, dump_worn, &s);
+-	KUNIT_EXPECT_FALSE(test, q2chg_worn_disable(&s, Q2CHG_HANDOVER_WORN,
+-						    true, 4391000));
+-}
+-
+ /* An event from the sensor lowers it at the next look, also soon after probe */
+ static void q2chg_test_float_event(struct kunit *test)
+ {
+@@ -1074,10 +1151,12 @@ static void q2chg_test_float_faults(struct kunit *test)
+ static struct kunit_case q2chg_test_cases[] = {
+ 	KUNIT_CASE(q2chg_test_snapshot_map),
+ 	KUNIT_CASE(q2chg_test_handover_not_worn),
++	KUNIT_CASE(q2chg_test_handover_aged),
+ 	KUNIT_CASE(q2chg_test_handover_worn),
++	KUNIT_CASE(q2chg_test_handover_other),
++	KUNIT_CASE(q2chg_test_float_temp),
+ 	KUNIT_CASE(q2chg_test_handover_refused),
+ 	KUNIT_CASE(q2chg_test_handover_refused_config),
+-	KUNIT_CASE(q2chg_test_float_target),
+ 	KUNIT_CASE(q2chg_test_readback),
+ 	KUNIT_CASE(q2chg_test_fcc_700ma),
+ 	KUNIT_CASE(q2chg_test_fcc_1800ma),
+@@ -1085,6 +1164,8 @@ static struct kunit_case q2chg_test_cases[] = {
+ 	KUNIT_CASE(q2chg_test_fcc_armed),
+ 	KUNIT_CASE(q2chg_test_bite),
+ 	KUNIT_CASE(q2chg_test_guard_stops),
++	KUNIT_CASE(q2chg_test_guard_early),
++	KUNIT_CASE(q2chg_test_ov_repeats),
+ 	KUNIT_CASE(q2chg_test_guard_temperature),
+ 	KUNIT_CASE(q2chg_test_chip_hot),
+ 	KUNIT_CASE(q2chg_test_icl_chip_hot),
+@@ -1094,7 +1175,6 @@ static struct kunit_case q2chg_test_cases[] = {
+ 	KUNIT_CASE(q2chg_test_float_return),
+ 	KUNIT_CASE(q2chg_test_float_hold),
+ 	KUNIT_CASE(q2chg_test_float_off_head),
+-	KUNIT_CASE(q2chg_test_worn_disable),
+ 	KUNIT_CASE(q2chg_test_float_event),
+ 	KUNIT_CASE(q2chg_test_float_faults),
+ 	KUNIT_CASE(q2chg_test_full),
+diff --git a/drivers/misc/quest2-charger-guard.h b/drivers/misc/quest2-charger-guard.h
+index 3d01556ea..73cb26186 100644
+--- a/drivers/misc/quest2-charger-guard.h
++++ b/drivers/misc/quest2-charger-guard.h
+@@ -73,13 +73,36 @@
+  * The float voltages Android hands over: 4.40 V with charge profile 0 (the
+  * headset not worn), 4.10 V with charge profile 1, which Android selects
+  * while the headset is worn (a 4.10 V float voltage is also what it votes
+- * for a critical pack-resistor reading).
++ * for a critical pack-resistor reading). An aged pack that is not worn is
++ * handed over at the profile's float voltage for its age, below.
+  */
+ #define Q2CHG_FV_NOT_WORN	0x50	/* 4.40 V */
+ #define Q2CHG_FV_WORN		0x32	/* 4.10 V */
++#define Q2CHG_FV_AGE_MIN	0x47	/* 4.31 V: the oldest pack's */
++
++/*
++ * The profile's float voltages by the pack age state that the vendor's gauge
++ * driver works out: normal, three warnings, critical. It also has a state 5,
++ * "unknown", and starts at -1. Those don't lower its float voltage, but they
++ * don't say that the pack is a new one either.
++ */
++static const u8 q2chg_fv_by_age[] = {
++	Q2CHG_FV_NOT_WORN,
++	0x4b,			/* 4.35 V */
++	0x4a,			/* 4.34 V */
++	0x48,			/* 4.32 V */
++	Q2CHG_FV_AGE_MIN,
++};
++
++#define Q2CHG_AGE_UNKNOWN	0xff
++
+ #define Q2CHG_WD_CFG_ANDROID	0xff	/* bark 128 s, bite 8 s, bite stops charging */
+ #define Q2CHG_FCC_KEEPALIVE	0x0a	/* 0.5 A */
+-#define Q2CHG_FV_CAP		0x32	/* 4.10 V: the keepalive's float voltage ceiling */
++/*
++ * 4.10 V: the keepalive's float voltage, the lowest that the battery profile uses
++ * at or below 45 degC for any pack state
++ */
++#define Q2CHG_FV_CAP		0x32
+ 
+ /*
+  * The fast-charge current with the oculus,charging-current-700ma DT
+@@ -244,18 +267,23 @@ static inline int q2chg_cur_ma(u8 val)
+ 
+ enum q2chg_handover {
+ 	Q2CHG_HANDOVER_REFUSED,
+-	Q2CHG_HANDOVER_NOT_WORN,	/* float voltage 4.40 V */
++	Q2CHG_HANDOVER_NOT_WORN,	/* 4.40 V, or less for an aged pack */
+ 	Q2CHG_HANDOVER_WORN,		/* float voltage 4.10 V */
++	Q2CHG_HANDOVER_OTHER,		/* any other: hot, cold, suspect pack, ... */
+ };
+ 
+ /*
+  * Whether the keepalive may run on the charger state the previous kernel
+- * handed over. On a refusal *why says which check failed; the caller logs it
+- * with the values read.
++ * handed over: with the hardware's own limits in place, which it doesn't set
++ * itself. On a refusal *why says which check failed; the caller logs it with the
++ * values read. The float voltage is no reason to refuse, since the keepalive
++ * sets it.
+  */
+ static inline enum q2chg_handover
+ q2chg_handover_check(const struct q2chg_snapshot *s, const char **why)
+ {
++	unsigned int i;
++
+ 	*why = NULL;
+ 	if (s->wd_snb != Q2CHG_WD_CFG_ANDROID) {
+ 		*why = "watchdog config is not Android's";
+@@ -269,22 +297,12 @@ q2chg_handover_check(const struct q2chg_snapshot *s, const char **why)
+ 		*why = "fast-charge safety timer is not 768 min";
+ 		return Q2CHG_HANDOVER_REFUSED;
+ 	}
+-	if (s->fv == Q2CHG_FV_NOT_WORN)
+-		return Q2CHG_HANDOVER_NOT_WORN;
+ 	if (s->fv == Q2CHG_FV_WORN)
+ 		return Q2CHG_HANDOVER_WORN;
+-	*why = "float voltage is neither 4.40 V nor 4.10 V";
+-	return Q2CHG_HANDOVER_REFUSED;
+-}
+-
+-/*
+- * The float voltage the keepalive sets: never above the handover's, and at
+- * most 4.10 V, the lowest float voltage the battery profile uses at or
+- * below 45 degC for any pack state.
+- */
+-static inline u8 q2chg_fv_target(u8 handover_fv)
+-{
+-	return min_t(u8, handover_fv, Q2CHG_FV_CAP);
++	for (i = 0; i < sizeof(q2chg_fv_by_age); i++)
++		if (s->fv == q2chg_fv_by_age[i])
++			return Q2CHG_HANDOVER_NOT_WORN;
++	return Q2CHG_HANDOVER_OTHER;
+ }
+ 
+ /*
+@@ -409,9 +427,11 @@ static inline u8 q2chg_icl_target(u8 icl, bool limited)
+ }
+ 
+ /*
+- * The software guard on the battery gauge (0.1 degC, uV). A temperature
+- * stop pauses charging; it resumes after two samples in a row within the
+- * resume range. A voltage or gauge stop sticks until reboot.
++ * The software guard on the battery gauge (0.1 degC, uV). Any sample that is
++ * out of range, or can't be read, pauses charging at once; it resumes after two
++ * samples in a row within the resume range. A battery voltage above the limit
++ * or a gauge that can't be read stops charging until reboot once
++ * Q2CHG_BAD_SAMPLES samples in a row show it.
+  */
+ #define Q2CHG_TEMP_MIN		100	/* stock soft JEITA cool point */
+ #define Q2CHG_TEMP_MAX		450	/* stock soft JEITA warm point */
+@@ -419,9 +439,28 @@ static inline u8 q2chg_icl_target(u8 icl, bool limited)
+ #define Q2CHG_TEMP_RESUME_MAX	430	/* stock soft JEITA warm hysteresis */
+ #define Q2CHG_VBAT_MAX_UV	4400000	/* the profile's float voltage */
+ 
++/*
++ * Three samples, a minute from the first to the last at the 30 s period: a
++ * single failed bus transfer or a single high reading is over by the next
++ * sample, a dead gauge or a real over-voltage is not. Charging is off meanwhile,
++ * so the wait costs nothing. A pass that something else than the period starts
++ * may come right after another; it is acted on, but only samples at least
++ * Q2CHG_SAMPLE_GAP_MS apart are counted. The gauge driver repeats a failed read
++ * from its cache for 5 s.
++ */
++#define Q2CHG_BAD_SAMPLES	3
++#define Q2CHG_SAMPLE_GAP_MS	20000
++
++/*
++ * Over the limit again within this time of a resume, on the third pause like
++ * that: the charger drives the battery there each time, which is a fault too.
++ */
++#define Q2CHG_OV_REPEAT_MS	600000
++#define Q2CHG_OV_REPEATS	3
++
+ enum q2chg_state {
+ 	Q2CHG_CHARGING,		/* the guard has not tripped, or charging resumed */
+-	Q2CHG_PAUSED,		/* battery or chip temperature stop, may resume */
++	Q2CHG_PAUSED,		/* a stop that may resume */
+ 	Q2CHG_STOPPED,		/* sticky until reboot */
+ };
+ 
+@@ -429,37 +468,65 @@ enum q2chg_action {
+ 	Q2CHG_KEEP,
+ 	Q2CHG_STOP_GAUGE,
+ 	Q2CHG_STOP_VOLTAGE,
++	Q2CHG_PAUSE_GAUGE,
++	Q2CHG_PAUSE_VOLTAGE,
+ 	Q2CHG_PAUSE_TEMP,
+ 	Q2CHG_PAUSE_CHIP,
+ 	Q2CHG_RESUME,
+ };
+ 
++struct q2chg_samples {
++	unsigned int cool;	/* in a row in the resume range, while paused */
++	unsigned int bad;	/* in a row above the voltage limit or unreadable */
++	bool early;		/* this one follows the last too closely to count */
++	u64 last_ms;		/* the last one that counted, 0: none yet */
++};
++
++/* A new sample at @now_ms: whether it counts */
++static inline void q2chg_sample(struct q2chg_samples *n, u64 now_ms)
++{
++	n->early = n->last_ms && now_ms - n->last_ms < Q2CHG_SAMPLE_GAP_MS;
++	if (!n->early)
++		n->last_ms = now_ms;
++}
++
+ /*
+  * The guard's decision for one sample. A voltage or gauge stop wins over a
+  * temperature stop. A hot charger chip pauses charging like a battery
+- * temperature stop. While paused, *cool counts the samples in a row with the
++ * temperature stop. While paused, n->cool counts the samples in a row with the
+  * battery in the resume range and the chip not hot; any other sample, or a
+  * failed last pet, restarts the count.
+  */
+ static inline enum q2chg_action q2chg_guard(enum q2chg_state state,
+-					    unsigned int *cool, bool gauge_ok,
+-					    int temp, int voltage_uv,
+-					    bool chip_hot, bool pet_ok)
++					    struct q2chg_samples *n,
++					    bool gauge_ok, int temp,
++					    int voltage_uv, bool chip_hot,
++					    bool pet_ok)
+ {
++	bool first = !n->bad;
++
+ 	if (state == Q2CHG_STOPPED)
+ 		return Q2CHG_KEEP;
+-	if (!gauge_ok)
+-		return Q2CHG_STOP_GAUGE;
+-	if (voltage_uv > Q2CHG_VBAT_MAX_UV)
+-		return Q2CHG_STOP_VOLTAGE;
++	if (!gauge_ok || voltage_uv > Q2CHG_VBAT_MAX_UV) {
++		n->cool = 0;
++		if (first || !n->early)
++			n->bad++;
++		if (n->bad >= Q2CHG_BAD_SAMPLES)
++			return gauge_ok ? Q2CHG_STOP_VOLTAGE : Q2CHG_STOP_GAUGE;
++		/* Also when already paused: the pause is now for this */
++		if (first || state == Q2CHG_CHARGING)
++			return gauge_ok ? Q2CHG_PAUSE_VOLTAGE : Q2CHG_PAUSE_GAUGE;
++		return Q2CHG_KEEP;
++	}
++	n->bad = 0;
+ 
+ 	if (state == Q2CHG_CHARGING) {
+ 		if (temp < Q2CHG_TEMP_MIN || temp > Q2CHG_TEMP_MAX) {
+-			*cool = 0;
++			n->cool = 0;
+ 			return Q2CHG_PAUSE_TEMP;
+ 		}
+ 		if (chip_hot) {
+-			*cool = 0;
++			n->cool = 0;
+ 			return Q2CHG_PAUSE_CHIP;
+ 		}
+ 		return Q2CHG_KEEP;
+@@ -467,15 +534,30 @@ static inline enum q2chg_action q2chg_guard(enum q2chg_state state,
+ 
+ 	if (temp < Q2CHG_TEMP_RESUME_MIN || temp > Q2CHG_TEMP_RESUME_MAX ||
+ 	    chip_hot || !pet_ok) {
+-		*cool = 0;
++		n->cool = 0;
+ 		return Q2CHG_KEEP;
+ 	}
+-	if (++*cool < Q2CHG_RESUME_SAMPLES)
++	if (n->early || ++n->cool < Q2CHG_RESUME_SAMPLES)
+ 		return Q2CHG_KEEP;
+-	*cool = 0;
++	n->cool = 0;
+ 	return Q2CHG_RESUME;
+ }
+ 
++/*
++ * A battery voltage above the limit while charging, @now_ms, with the last
++ * resume at @resume_ms (0: none): whether it came back often enough to stop for
++ * good. *repeats counts.
++ */
++static inline bool q2chg_ov_repeats(unsigned int *repeats, u64 resume_ms,
++				    u64 now_ms)
++{
++	if (resume_ms && now_ms - resume_ms < Q2CHG_OV_REPEAT_MS)
++		++*repeats;
++	else
++		*repeats = 1;
++	return *repeats >= Q2CHG_OV_REPEATS;
++}
++
+ /*
+  * The read-back of every period and before a resume: NULL if the charger
+  * still reads as the keepalive set it (its fast-charge current, its float
+@@ -586,18 +668,19 @@ static inline enum q2chg_res q2chg_res_next(enum q2chg_res tripped,
+  * With the oculus,float-voltage-follow-stock DT property the float voltage is
+  * the vendor driver's for a headset that is not worn (q2chg_fv_off_head())
+  * while everything that caps that one allows it, and otherwise 4.10 V. A
+- * 4.40 V handover stays in place; after a 4.10 V one, or once lowered, it takes
++ * handover above 4.10 V stays in place; after a 4.10 V one, or once lowered, it takes
+  * everything to allow it for Q2CHG_FLOAT_HOLD_MS. The caps, from the battery
+  * profile:
+  *
+- *   temperature: 4.40 V up to 45 degC on the pack thermistor. Not checked
+- *     here: outside 10..45 degC on the gauge the guard pauses charging;
++ *   temperature: 4.30 V for a cold or warm pack (q2chg_float_temp()), which
++ *     doesn't end the raise. Outside 10..45 degC on the gauge the guard pauses
++ *     charging;
+  *   pack resistor: 4.40 V in the normal range only;
+  *   charge cycles: 4.40 V up to 500;
+  *   pack age: 4.40 V, or 4.35 to 4.31 V for a pack that has spent long at a
+  *     high charge, from the gauge's lifetime data. Reading that takes gauge
+- *     writes, so it is not read here. It may come from the previous kernel
+- *     (q2chg_fv_off_head());
++ *     writes, so it is not read here. It is in a handover above 4.10 V, or
++ *     may come from the previous kernel (q2chg_fv_off_head());
+  *   worn: 4.10 V while the headset is worn, or as soon as that is unknown.
+  *     The proximity sensor only runs once a client uses the tracking MCU, so
+  *     the first reading may take Q2CHG_WORN_WAIT_MS from probe (a choice of
+@@ -616,39 +699,25 @@ static inline enum q2chg_res q2chg_res_next(enum q2chg_res tripped,
+ #define Q2CHG_FLOAT_HOLD_MS	300000
+ #define Q2CHG_FLOAT_GAP_MS	60000	/* two periods: looks further apart don't add up */
+ 
+-#define Q2CHG_FV_AGE_MIN	0x47	/* 4.31 V: the oldest pack's */
+-
+-/*
+- * The profile's float voltages by the pack age state that the vendor's gauge
+- * driver works out: normal, three warnings, critical. It also has a state 5,
+- * "unknown", and starts at -1. Those don't lower its float voltage, but they
+- * don't say that the pack is a new one either.
+- */
+-static const u8 q2chg_fv_by_age[] = {
+-	0x50,			/* 4.40 V */
+-	0x4b,			/* 4.35 V */
+-	0x4a,			/* 4.34 V */
+-	0x48,			/* 4.32 V */
+-	Q2CHG_FV_AGE_MIN,
+-};
+-
+-#define Q2CHG_AGE_UNKNOWN	0xff
+-
+ /*
+  * The vendor driver's float voltage for a headset that is not worn, with the
+- * caps above at their normal values. The register handed over holds the lowest
+- * of all caps. Handed over at 4.40 V, none was lower, pack age included. At
+- * 4.10 V the headset was worn, which hides the others: the float voltage for
++ * caps above at their normal values. The register handed over (@fv) holds the
++ * lowest of all caps, pack age included, so what was handed over for a headset
++ * that was not worn is it, and nothing goes above that. At 4.10 V the
++ * headset was worn, which hides the others, and any other value (the profile
++ * has 4.30, 4.20, 4.00 and 3.90 V for a cold, hot, old or suspect pack) is for
++ * this driver's own readings to judge: the float voltage for
+  * the pack age state (@age) if the previous kernel's is known, else the lowest
+  * that the profile has for any age, since a higher one could be too much for an
+  * aged pack.
+  */
+-static inline u8 q2chg_fv_off_head(enum q2chg_handover handover, u32 age)
++static inline u8 q2chg_fv_off_head(enum q2chg_handover handover, u8 fv, u32 age)
+ {
+ 	switch (handover) {
+ 	case Q2CHG_HANDOVER_NOT_WORN:
+-		return Q2CHG_FV_NOT_WORN;
++		return fv;
+ 	case Q2CHG_HANDOVER_WORN:
++	case Q2CHG_HANDOVER_OTHER:
+ 		return age < sizeof(q2chg_fv_by_age) ? q2chg_fv_by_age[age] :
+ 						       Q2CHG_FV_AGE_MIN;
+ 	default:
+@@ -656,6 +725,31 @@ static inline u8 q2chg_fv_off_head(enum q2chg_handover handover, u32 age)
+ 	}
+ }
+ 
++/*
++ * The ceiling for a raised float voltage while the pack is cold or warm: the
++ * profile's qcom,jeita-soft-fv-uv. The vendor driver sets it from 10 degC down
++ * until above 12 degC and from 45 degC up until below 43 degC, on the pack
++ * thermistor. The gauge reads about 1.5 degC above that: 11.5 and 13.5 degC.
++ * At the warm end it starts at 44.5 degC, the gauge's reading for the vendor
++ * driver's 43, and lasts until the gauge itself is below 43.0, since the guard
++ * pauses charging above 45.0 already. So it starts earlier than the vendor
++ * driver's while warming and ends later while cooling: stricter at both ends.
++ */
++#define Q2CHG_FV_COLD_WARM	0x46	/* 4.30 V */
++#define Q2CHG_FLOAT_COLD	115	/* 0.1 degC on the gauge */
++#define Q2CHG_FLOAT_COLD_END	135
++#define Q2CHG_FLOAT_WARM	445
++#define Q2CHG_FLOAT_WARM_END	430
++
++/* Whether that ceiling applies at @temp, with it in force before (@on) or not */
++static inline bool q2chg_float_temp(bool on, int temp)
++{
++	if (on)
++		return temp <= Q2CHG_FLOAT_COLD_END ||
++		       temp >= Q2CHG_FLOAT_WARM_END;
++	return temp <= Q2CHG_FLOAT_COLD || temp >= Q2CHG_FLOAT_WARM;
++}
++
+ /*
+  * NULL if the float voltage may stay above 4.10 V, else why not. cycles < 0: could not be read.
+  * @seen: the sensor has been in use before. @up_ms: time since probe.
+@@ -704,24 +798,6 @@ static inline const char *q2chg_float_fault(enum q2chg_res res, int cycles,
+ 	return NULL;
+ }
+ 
+-/*
+- * While the headset is worn the vendor driver also disables charging, once
+- * the battery is above 4.1 V and until it is below 4.0 V, and enables it again
+- * when the headset comes off. Whether that explains the disabled charging of a
+- * worn handover: with a lower battery or a pause command it was something else,
+- * which is not this driver's to undo.
+- */
+-#define Q2CHG_WORN_DISABLE_MIN_UV	4000000
+-
+-static inline bool q2chg_worn_disable(const struct q2chg_snapshot *s,
+-				      enum q2chg_handover handover,
+-				      bool gauge_ok, int voltage_uv)
+-{
+-	return handover == Q2CHG_HANDOVER_WORN && !(s->en & 1) &&
+-	       !(s->pause & 1) && gauge_ok &&
+-	       voltage_uv >= Q2CHG_WORN_DISABLE_MIN_UV;
+-}
+-
+ struct q2chg_float {
+ 	bool up;		/* above 4.10 V: q2chg_fv_off_head() is in place */
+ 	bool seen;		/* not worn has been read, or the sensor had an event */
+diff --git a/drivers/misc/quest2-charger-status.c b/drivers/misc/quest2-charger-status.c
+index 131687927..d67a2c087 100644
+--- a/drivers/misc/quest2-charger-status.c
++++ b/drivers/misc/quest2-charger-status.c
+@@ -14,19 +14,22 @@
+  * previous kernel set up.
+  *
+  * With the property it also feeds the charger watchdog, caps the fast-charge
+- * current and lowers the float voltage, but only while Android's watchdog,
+- * JEITA and safety timer settings are in place and its float voltage is one
+- * of the two it hands over:
++ * current and sets the float voltage, but only while Android's watchdog,
++ * JEITA and safety timer settings are in place:
+  *
+- *   FLOAT_VOLTAGE_CFG (0x1070) must read 0x50 (4.40 V, charge profile 0,
+- *   the headset not worn) or 0x32 (4.10 V, charge profile 1, which Android
+- *   selects while the headset is worn; 3.6 V + n * 10 mV),
+- *   SNARL_BARK_BITE_WD_CFG (0x1653) 0xff (bark 128 s, bite 8 s later, the
+- *   bite disables charging), the JEITA thresholds (0x1094..0x109b) the
+- *   battery profile's (soft 45/10 degC, hard 52/0 degC) and
+- *   FAST_CHARGE_SAFETY_TIMER_CFG (0x10a2) 0x02 (768 min). Otherwise the
++ *   SNARL_BARK_BITE_WD_CFG (0x1653) must read 0xff (bark 128 s, bite 8 s
++ *   later, the bite disables charging), the JEITA thresholds
++ *   (0x1094..0x109b) the battery profile's (soft 45/10 degC, hard 52/0 degC)
++ *   and FAST_CHARGE_SAFETY_TIMER_CFG (0x10a2) 0x02 (768 min). Otherwise the
+  *   driver stays a reader and logs the values it found.
+  *
++ * Android's float voltage, FLOAT_VOLTAGE_CFG (0x1070, 3.6 V + n * 10 mV), is 0x50
++ * (4.40 V, charge profile 0, the headset not worn), 0x4b, 0x4a, 0x48 or 0x47
++ * (4.35, 4.34, 4.32 or 4.31 V, the same for an aged pack) or 0x32 (4.10 V,
++ * charge profile 1, which Android selects while the headset is worn). The
++ * profile has lower ones for a cold, hot or suspect pack. Whatever it is, this
++ * driver sets its own by its own readings.
++ *
+  * At probe it logs the handover state decoded (float voltage, fast-charge
+  * current, input current limit, AICL result, charger state, enable and pause
+  * commands, JEITA status, safety timer and watchdog setup); the float voltage
+@@ -45,14 +48,15 @@
+  *       battery gauge reads 12.0..45.0 degC and 0x0e at 10.0..12.0 degC.
+  *       Both properties at once select 0x0a;
+  *   FLOAT_VOLTAGE_CFG (0x1070) := 0x32 (4.10 V) once at probe if it reads
+- *       above that, never upwards. 4.10 V is the lowest float voltage the
++ *       anything else, read back at once; if that fails, charging is
++ *       disabled until reboot. 4.10 V is the lowest float voltage the
+  *       battery profile uses at or below 45 degC for any pack state, and the
+  *       one Android uses while the headset is worn. With the
+- *       "oculus,float-voltage-follow-stock" DT property a 4.40 V handover
+- *       stays until one of the vendor driver's caps applies, and once none
++ *       "oculus,float-voltage-follow-stock" DT property one of Android's values above
++ *       that stays until one of the vendor driver's caps applies, and once none
+  *       has for a while the vendor driver's float voltage for a headset that
+- *       is not worn is written: 0x50, or 0x47..0x50 (4.31..4.40 V) after a
+- *       4.10 V handover (below);
++ *       is not worn is written: the handover's, or 0x47..0x50 (4.31..4.40
++ *       V) after a 4.10 V one (below);
+  *   USBIN_CURRENT_LIMIT_CFG (0x1370) := 0x0a (500 mA) while the charger
+  *       chip is too hot (below), if it reads above that, and back to the
+  *       previous kernel's value once it is not, never above it. With the
+@@ -65,18 +69,19 @@
+  *   CHARGING_ENABLE_CMD (0x1042) bit 0 := 0 when the software guard trips
+  *       (battery temperature outside 10..45 degC, battery voltage above
+  *       4.40 V, the battery gauge can't be read, or the read-back below
+- *       fails, or the charger chip itself is too hot), and bit 0 := 1 to
+- *       resume after a temperature stop (the value the vendor driver writes
+- *       to enable charging). A raise of the float voltage with the battery
+- *       full at the lower one writes 0 and, 50 ms later, 1. The first raise
+- *       after a launch with the headset worn may write 1 (below).
++ *       fails, or the charger chip itself is too hot), read back each time,
++ *       and bit 0 := 1 to resume after a pause (the value the vendor driver
++ *       writes to enable charging). A raise of the float voltage with the
++ *       battery full at the lower one writes 0 and, 50 ms later, 1. After a
++ *       handover with charging disabled it writes 1 once (below).
+  *
+  * Every 30 s, before anything else, it reads the charger back: the
+  * fast-charge current it set, its float voltage, the watchdog setup seen at probe, the
+- * JEITA thresholds and the safety timer. If a read fails or any value
+- * differs, it disables charging and stops all writes including the pet, so
+- * the watchdog bite disables charging too if that write didn't take; this
+- * lasts until reboot.
++ * JEITA thresholds and the safety timer, and that charging is still disabled
++ * where it should be. If a read fails or any value differs, it disables
++ * charging, takes back a raised float voltage and stops all writes including
++ * the pet, so the watchdog bite disables charging too if that write didn't
++ * take; this lasts until reboot.
+  *
+  * With a higher step in force, a battery over-voltage as the vendor driver
+  * judges it (BATTERY_CHARGER_STATUS_2, 0x1007, bit 1 set and the battery
+@@ -84,17 +89,19 @@
+  * like a temperature stop, at 0.5 A until the battery reads below the float
+  * voltage again.
+  *
+- * A voltage or gauge stop sticks until reboot. A temperature stop pauses
+- * charging: it resumes once the battery reads 12.0..43.0 degC on two samples
++ * Any of the guard's stops pauses charging at once. A battery voltage above
++ * 4.40 V or a gauge that can't be read becomes a stop until reboot when three
++ * samples in a row show it, a minute after the first, and so does a voltage that
++ * is back above the limit within ten minutes of a resume for the third time.
++ * Otherwise charging resumes once the battery reads 12.0..43.0 degC on two samples
+  * in a row (45 degC and 43 degC are the stock charger's soft JEITA warm point
+  * and its hysteresis, where the stock charger already lowers its float
+  * voltage and current; the lower limits are its soft cool point and cold
+  * hysteresis; the gauge reads about 1.5 degC above the pack thermistor the
+  * stock charger uses, which adds margin at the warm end and takes some
+  * away at the cool end, where the current is at most the profile's 0.72 A
+- * of 5..10 degC), the last watchdog pet worked and
+- * charging was enabled at probe. If the enable write fails, the stop becomes
+- * sticky.
++ * of 5..10 degC), the voltage is within its limit and the last watchdog pet
++ * worked. If the enable write fails, the stop becomes sticky.
+  *
+  * Charging also pauses while an input is plugged in and the charger chip's
+  * die temperature reads above its reset or shutdown threshold
+@@ -117,7 +124,7 @@
+  * register map that lets it write only the six registers that set up and
+  * start a conversion (0x3142..0x3147). No other child device may be enabled.
+  *
+- * With "oculus,float-voltage-follow-stock" a 4.40 V handover is kept only
++ * With "oculus,float-voltage-follow-stock" a handover above 4.10 V is kept only
+  * while the pack resistor reads in its normal range, the gauge counts at most
+  * 500 charge cycles (the profile's limit for 4.40 V) and the headset is not
+  * worn. The last one comes from the proximity sensor through the syncboss
+@@ -136,14 +143,19 @@
+  * charging without a stop or pause have lasted for five minutes. It goes to
+  * what the vendor driver would use then. That one also depends on the pack's
+  * age, which this driver doesn't read, since that takes gauge writes. After a
+- * 4.40 V handover it is 4.40 V: none of the vendor driver's caps was lower
+- * then, the one by age included. After a 4.10 V handover, a launch with the
++ * handover above 4.10 V it is the handover's: none of the vendor driver's caps was
++ * lower then, the one by age included. After a 4.10 V handover, a launch with the
+  * headset worn, it is the profile's float voltage for the age state in the
+  * "oculus,pack-age-state" DT property, 4.40 to 4.31 V for 0 to 4. That is for
+  * the boot loader to add, from what the vendor's gauge driver reports just
+  * before (fct_state); it does not belong in a device tree source. Without it,
+  * or with any other value, it is 4.31 V, for the oldest packs.
+  *
++ * While the pack is cold or warm a raised float voltage is at most 4.30 V, as with
++ * the vendor driver: from 11.5 degC down until above 13.5 degC, and from 44.5
++ * degC up until below 43 degC, on the gauge. It changes at once both ways and
++ * is read back each time.
++ *
+  * The fast-charge current goes back to 0.5 A before a raise. The float voltage
+  * is read back at once; if the write or the read fails or another value reads
+  * back, it is lowered to 4.10 V. After that, and after a pack resistor out of
+@@ -151,14 +163,14 @@
+  * minutes, it stays there until reboot. A charge that had finished at 4.10 V
+  * is started again by toggling the enable, as the vendor driver does.
+  *
+- * While the headset is worn the vendor driver also disables charging with the
+- * battery above 4.1 V, so a launch may find it disabled. With the property it
+- * is enabled once, as that driver does when the headset comes off: after the
+- * float voltage has been raised and with the battery below it. Above it no
++ * Charging may be handed over disabled: the vendor driver does that for a worn
++ * headset with the battery above 4.1 V, among other reasons. Why doesn't
++ * matter here, since the limits above are this driver's own. It is enabled
++ * once, in the first period that finds nothing against it and the battery
++ * below the float voltage in force, 4.10 V for a worn headset. Above that no
+  * charge would go in, but the battery would carry the headset's load, which
+- * the input does while charging is disabled. Charging found disabled for
+- * another reason (no worn handover, a battery below 4.0 V or a pause command)
+- * stays so.
++ * the input does while charging is disabled. The pause command (0x1043), which
++ * the vendor driver never writes, is not touched.
+  *
+  * For a system suspend, which the sleep guard only lets through with nothing
+  * plugged in, charging is turned off (bit 0 := 0) and read back, so that a
+@@ -314,6 +326,8 @@ static void q2chg_log_handover(struct device *dev,
+ #define Q2CHG_REASON_TEMP	"battery temperature out of range"
+ #define Q2CHG_REASON_CHIP	"charger chip too hot"
+ #define Q2CHG_REASON_OV		"battery over-voltage"
++#define Q2CHG_REASON_GAUGE	"battery gauge read failed"
++#define Q2CHG_REASON_VBAT	"battery voltage above 4.40 V"
+ 
+ static const char * const q2chg_res_names[] = {
+ 	[Q2CHG_RES_UNREAD] = "unread",
+@@ -331,8 +345,12 @@ struct q2chg_keepalive {
+ 	struct power_supply *batt;
+ 	enum q2chg_state state;
+ 	const char *stop_reason;
+-	unsigned int cool_samples;
++	struct q2chg_samples samples;
+ 	unsigned int temp_stops;	/* battery temperature */
++	unsigned int gauge_stops;	/* the gauge can't be read */
++	unsigned int voltage_stops;	/* battery voltage above the limit */
++	unsigned int ov_repeats;	/* those soon after a resume */
++	u64 resume_ms;			/* the last resume */
+ 	unsigned int chip_stops;	/* charger chip temperature */
+ 	u8 die_temp;		/* last DIE_TEMP_STATUS */
+ 	bool icl_limited;	/* input limit lowered for a hot chip */
+@@ -347,8 +365,7 @@ struct q2chg_keepalive {
+ 	u64 last_pet_ms;
+ 	int temp;
+ 	int voltage_uv;
+-	bool enabled_at_probe;
+-	bool worn_disable;	/* it wasn't, but only because of a worn headset */
++	bool held;		/* handed over disabled, not enabled since */
+ 	bool halted;		/* read-back failed: no more writes, no pets */
+ 	bool bitten;		/* the last read-back showed a watchdog bite */
+ 	bool sleeping;		/* a system suspend: the periodic work is held */
+@@ -363,6 +380,7 @@ struct q2chg_keepalive {
+ 	bool follow;		/* the float voltage follows the vendor's caps */
+ 	u32 pack_age;		/* the vendor driver's state, if handed over */
+ 	u8 fv_off_head;		/* theirs for a headset that is not worn */
++	bool cold_warm;		/* the pack is: a lower ceiling for that */
+ 	struct q2chg_float flt;
+ 	unsigned int fv_raises;
+ 	struct notifier_block worn_nb;
+@@ -379,6 +397,12 @@ struct q2chg_keepalive {
+ 	u8 wd_cfg;
+ };
+ 
++static const char * const q2chg_handover_names[] = {
++	[Q2CHG_HANDOVER_NOT_WORN] = "not-worn",
++	[Q2CHG_HANDOVER_WORN] = "worn",
++	[Q2CHG_HANDOVER_OTHER] = "unknown",
++};
++
+ static int q2chg_write(struct spmi_device *sdev, u16 addr, u8 val)
+ {
+ 	return spmi_ext_register_writel(sdev, addr, &val, 1);
+@@ -397,6 +421,26 @@ static int q2chg_masked_write(struct spmi_device *sdev, u16 addr, u8 mask,
+ 	return q2chg_write(sdev, addr, (old & ~mask) | (val & mask));
+ }
+ 
++/* Disable charging and read that back */
++static int q2chg_disable(struct q2chg_keepalive *ka)
++{
++	u8 en = 0;
++	int ret;
++
++	ret = q2chg_masked_write(ka->sdev, Q2CHG_CHG_EN_CMD, BIT(0), 0);
++	if (!ret)
++		ret = q2chg_read(ka->sdev, Q2CHG_CHG_EN_CMD, &en);
++	if (!ret && (en & BIT(0)))
++		ret = -EIO;
++	return ret;
++}
++
++/* Whether the keepalive has charging enabled, or left it enabled */
++static bool q2chg_enabled(const struct q2chg_keepalive *ka)
++{
++	return ka->state == Q2CHG_CHARGING && !ka->held && !ka->sleep_off;
++}
++
+ /* Read the guard inputs. < 0 if the battery gauge can't be read. */
+ static int q2chg_read_batt(struct q2chg_keepalive *ka, int *temp,
+ 			   int *voltage_uv)
+@@ -429,6 +473,7 @@ static const char *q2chg_temp_str(int temp, char *buf, size_t len)
+ 
+ static void q2chg_halt(struct q2chg_keepalive *ka, const char *why,
+ 		       const struct q2chg_snapshot *s, int err);
++static int q2chg_write_float(struct q2chg_keepalive *ka, u8 fv);
+ 
+ static void q2chg_stop_charging(struct q2chg_keepalive *ka, const char *why,
+ 				bool sticky)
+@@ -436,10 +481,10 @@ static void q2chg_stop_charging(struct q2chg_keepalive *ka, const char *why,
+ 	char t[16];
+ 	int ret;
+ 
++	WRITE_ONCE(ka->stop_reason, why);
+ 	ka->state = sticky ? Q2CHG_STOPPED : Q2CHG_PAUSED;
+-	ka->stop_reason = why;
+-	ka->cool_samples = 0;
+-	ret = q2chg_masked_write(ka->sdev, Q2CHG_CHG_EN_CMD, BIT(0), 0);
++	ka->samples.cool = 0;
++	ret = q2chg_disable(ka);
+ 	if (sticky)
+ 		dev_err(ka->dev,
+ 			"charging stopped: %s at %s degC, %d uV (charging-disable write %d); until reboot\n",
+@@ -447,9 +492,10 @@ static void q2chg_stop_charging(struct q2chg_keepalive *ka, const char *why,
+ 			ka->voltage_uv, ret);
+ 	else
+ 		dev_err(ka->dev,
+-			"charging stopped: %s at %s degC (limits %d..%d in 0.1 degC), %d uV (charging-disable write %d); resumes at %d..%d\n",
++			"charging stopped: %s at %s degC (limits %d..%d in 0.1 degC), %d uV (limit %d) (charging-disable write %d); resumes after %u samples at %d..%d and up to that voltage\n",
+ 			why, q2chg_temp_str(ka->temp, t, sizeof(t)),
+-			Q2CHG_TEMP_MIN, Q2CHG_TEMP_MAX, ka->voltage_uv, ret,
++			Q2CHG_TEMP_MIN, Q2CHG_TEMP_MAX, ka->voltage_uv,
++			Q2CHG_VBAT_MAX_UV, ret, Q2CHG_RESUME_SAMPLES,
+ 			Q2CHG_TEMP_RESUME_MIN, Q2CHG_TEMP_RESUME_MAX);
+ 	/*
+ 	 * Keep petting: a fed watchdog can't change state on its own. Unless
+@@ -465,11 +511,11 @@ static void q2chg_pause_chip(struct q2chg_keepalive *ka)
+ 	char t[16];
+ 	int ret;
+ 
++	WRITE_ONCE(ka->stop_reason, Q2CHG_REASON_CHIP);
+ 	ka->state = Q2CHG_PAUSED;
+-	ka->stop_reason = Q2CHG_REASON_CHIP;
+-	ka->cool_samples = 0;
++	ka->samples.cool = 0;
+ 	ka->chip_stops++;
+-	ret = q2chg_masked_write(ka->sdev, Q2CHG_CHG_EN_CMD, BIT(0), 0);
++	ret = q2chg_disable(ka);
+ 	dev_err(ka->dev,
+ 		"charging stopped: %s: die temperature status 0x%02x (reset 0x%02x, shutdown 0x%02x), battery %s degC, %d uV (charging-disable write %d); resumes after %u samples with both clear\n",
+ 		Q2CHG_REASON_CHIP, ka->die_temp, Q2CHG_DIE_TEMP_RST,
+@@ -485,11 +531,11 @@ static void q2chg_pause_over_voltage(struct q2chg_keepalive *ka,
+ {
+ 	int ret;
+ 
++	WRITE_ONCE(ka->stop_reason, Q2CHG_REASON_OV);
+ 	ka->state = Q2CHG_PAUSED;
+-	ka->stop_reason = Q2CHG_REASON_OV;
+-	ka->cool_samples = 0;
++	ka->samples.cool = 0;
+ 	ka->fcc_ov = true;
+-	ret = q2chg_masked_write(ka->sdev, Q2CHG_CHG_EN_CMD, BIT(0), 0);
++	ret = q2chg_disable(ka);
+ 	dev_err(ka->dev,
+ 		"charging stopped: %s: %d uV with the float voltage at %d mV (charger status 0x%02x, charging-disable write %d); resumes at %d mA after %u samples without it\n",
+ 		Q2CHG_REASON_OV, ka->voltage_uv, q2chg_fv_mv(ka->fv_target),
+@@ -502,17 +548,19 @@ static void q2chg_pause_over_voltage(struct q2chg_keepalive *ka,
+ /*
+  * The charger no longer reads as the keepalive set it, or can't be read:
+  * disable charging, then stop all writes including the watchdog pet, so the
+- * bite disables charging too if the disable write didn't take.
++ * bite disables charging too if the disable write didn't take. A raised float
++ * voltage goes back to 4.10 V too: from here on neither the headset being put on
++ * nor anything else would lower it.
+  */
+ static void q2chg_halt(struct q2chg_keepalive *ka, const char *why,
+ 		       const struct q2chg_snapshot *s, int err)
+ {
+-	int ret;
++	int ret, fv_ret;
+ 
+ 	ka->halted = true;
++	WRITE_ONCE(ka->stop_reason, why);
+ 	ka->state = Q2CHG_STOPPED;
+-	ka->stop_reason = why;
+-	ret = q2chg_masked_write(ka->sdev, Q2CHG_CHG_EN_CMD, BIT(0), 0);
++	ret = q2chg_disable(ka);
+ 	/* Nothing watches the chip from here on: take back a raised limit */
+ 	if (ka->icl_set > ka->icl)
+ 		q2chg_write(ka->sdev, Q2CHG_USBIN_ICL_CFG, ka->icl);
+@@ -528,6 +576,17 @@ static void q2chg_halt(struct q2chg_keepalive *ka, const char *why,
+ 		dev_err(ka->dev,
+ 			"charging stopped: %s (%d) (charging-disable write %d); watchdog no longer fed, until reboot\n",
+ 			why, err, ret);
++
++	/* Also after a first write at probe that failed: then it is the handover's */
++	if (!ka->flt.up && ka->fv_target == Q2CHG_FV_CAP)
++		return;
++	WRITE_ONCE(ka->flt.why, "charging stopped");
++	WRITE_ONCE(ka->flt.up, false);
++	fv_ret = q2chg_write_float(ka, Q2CHG_FV_CAP);
++	if (!fv_ret)
++		ka->fv_target = Q2CHG_FV_CAP;
++	dev_err(ka->dev, "float voltage back to %d mV after the stop: %d\n",
++		q2chg_fv_mv(Q2CHG_FV_CAP), fv_ret);
+ }
+ 
+ /*
+@@ -803,12 +862,13 @@ static void q2chg_lower_float(struct q2chg_keepalive *ka)
+ {
+ 	int ret;
+ 
+-	WRITE_ONCE(ka->flt.up, false);
++	/* Still "up" for the halt, which tries once more */
+ 	ret = q2chg_write_float(ka, Q2CHG_FV_CAP);
+ 	if (ret) {
+ 		q2chg_halt(ka, "float voltage change failed", NULL, ret);
+ 		return;
+ 	}
++	WRITE_ONCE(ka->flt.up, false);
+ 
+ 	dev_info(ka->dev, "float voltage %d -> %d mV%s: %s\n",
+ 		 q2chg_fv_mv(ka->fv_target), q2chg_fv_mv(Q2CHG_FV_CAP),
+@@ -842,12 +902,57 @@ static void q2chg_restart_charge(struct q2chg_keepalive *ka)
+ 		 s.status1 & Q2CHG_STATE_MASK);
+ }
+ 
++/* The raised float voltage: off the head, at the pack's temperature */
++static u8 q2chg_fv_up(const struct q2chg_keepalive *ka)
++{
++	return ka->cold_warm ? min_t(u8, ka->fv_off_head, Q2CHG_FV_COLD_WARM) :
++			       ka->fv_off_head;
++}
++
++/* A raise that failed: back to 4.10 V for good */
++static void q2chg_raise_failed(struct q2chg_keepalive *ka, u8 fv, int err)
++{
++	dev_err(ka->dev, "float voltage raise to %d mV failed (%d)\n",
++		q2chg_fv_mv(fv), err);
++	ka->flt.fault = "float voltage raise failed";
++	ka->flt.why = ka->flt.fault;
++	q2chg_lower_float(ka);
++}
++
++/* A raised float voltage follows the pack's temperature */
++static void q2chg_adjust_float(struct q2chg_keepalive *ka)
++{
++	u8 fv = q2chg_fv_up(ka), old = ka->fv_target;
++	char t[16];
++	int ret;
++
++	if (fv == old)
++		return;
++
++	ret = q2chg_write_float(ka, fv);
++	if (ret && fv < old) {
++		q2chg_halt(ka, "float voltage change failed", NULL, ret);
++		return;
++	}
++	if (ret) {
++		q2chg_raise_failed(ka, fv, ret);
++		return;
++	}
++	ka->fv_target = fv;
++	dev_info(ka->dev, "float voltage %d -> %d mV: battery at %s degC\n",
++		 q2chg_fv_mv(old), q2chg_fv_mv(fv),
++		 q2chg_temp_str(ka->temp, t, sizeof(t)));
++	if (fv > old)
++		q2chg_restart_charge(ka);
++}
++
+ /*
+  * Up to the float voltage for a headset that is not worn. If that fails, back
+  * to 4.10 V for good.
+  */
+ static void q2chg_raise_float(struct q2chg_keepalive *ka)
+ {
++	u8 fv = q2chg_fv_up(ka);
+ 	int ret;
+ 
+ 	/* A raised fast-charge current is for a 4.10 V float voltage only */
+@@ -866,21 +971,17 @@ static void q2chg_raise_float(struct q2chg_keepalive *ka)
+ 		return;
+ 	}
+ 
+-	ret = q2chg_write_float(ka, ka->fv_off_head);
++	ret = q2chg_write_float(ka, fv);
+ 	if (ret) {
+-		dev_err(ka->dev, "float voltage raise to %d mV failed (%d)\n",
+-			q2chg_fv_mv(ka->fv_off_head), ret);
+-		ka->flt.fault = "float voltage raise failed";
+-		ka->flt.why = ka->flt.fault;
+-		q2chg_lower_float(ka);
++		q2chg_raise_failed(ka, fv, ret);
+ 		return;
+ 	}
+ 
+ 	ka->fv_raises++;
+ 	dev_info(ka->dev, "float voltage %d -> %d mV: headset not worn for %u s, raise %u\n",
+-		 q2chg_fv_mv(ka->fv_target), q2chg_fv_mv(ka->fv_off_head),
++		 q2chg_fv_mv(ka->fv_target), q2chg_fv_mv(fv),
+ 		 Q2CHG_FLOAT_HOLD_MS / 1000, ka->fv_raises);
+-	ka->fv_target = ka->fv_off_head;
++	ka->fv_target = fv;
+ 	q2chg_restart_charge(ka);
+ }
+ 
+@@ -899,19 +1000,19 @@ static void q2chg_update_float(struct q2chg_keepalive *ka, bool may_raise,
+ 
+ 	up = q2chg_float_next(&ka->flt, ka->res, q2chg_read_cycles(ka), worn,
+ 			      READ_ONCE(ka->mcu_restarts), may_raise, now_ms);
+-	if (up == ka->flt.up)
+-		return;
+-	if (up)
++	if (up && ka->flt.up)
++		q2chg_adjust_float(ka);
++	else if (up)
+ 		q2chg_raise_float(ka);
+-	else
++	else if (ka->flt.up)
+ 		q2chg_lower_float(ka);
+ }
+ 
+ /*
+- * Enable the charging that the vendor driver had disabled for a worn headset.
+- * The caller has found nothing against charging, and the float voltage up.
++ * Enable the charging that was handed over disabled. The caller has found
++ * nothing against charging, and the battery below the float voltage.
+  */
+-static void q2chg_end_worn_disable(struct q2chg_keepalive *ka)
++static void q2chg_end_hold(struct q2chg_keepalive *ka)
+ {
+ 	int ret;
+ 
+@@ -920,36 +1021,21 @@ static void q2chg_end_worn_disable(struct q2chg_keepalive *ka)
+ 		q2chg_stop_charging(ka, "charging-enable write failed", true);
+ 		return;
+ 	}
+-	ka->worn_disable = false;
+-	ka->enabled_at_probe = true;
+-	dev_info(ka->dev, "charging enabled at %d uV: it was handed over disabled, as for a worn headset\n",
+-		 ka->voltage_uv);
++	ka->held = false;
++	dev_info(ka->dev, "charging enabled at %d uV, below the float voltage of %d mV: it was handed over disabled\n",
++		 ka->voltage_uv, q2chg_fv_mv(ka->fv_target));
+ }
+ 
+ /*
+- * NULL if charging may resume, else why not. The charger configuration was
+- * read back earlier in the same period.
++ * The charger configuration was read back earlier in the same period. Charging
++ * that was handed over disabled is q2chg_end_hold()'s to enable.
+  */
+-static const char *q2chg_resume_blocker(struct q2chg_keepalive *ka)
+-{
+-	if (!ka->enabled_at_probe && !ka->worn_disable)
+-		return "charging was disabled at probe";
+-	return NULL;
+-}
+-
+ static void q2chg_resume_charging(struct q2chg_keepalive *ka)
+ {
+-	const char *blocker;
+ 	char t[16];
+ 	int ret;
+ 
+-	blocker = q2chg_resume_blocker(ka);
+-	if (blocker) {
+-		q2chg_stop_charging(ka, blocker, true);
+-		return;
+-	}
+-
+-	ret = ka->worn_disable ? 0 :
++	ret = ka->held ? 0 :
+ 	      q2chg_masked_write(ka->sdev, Q2CHG_CHG_EN_CMD, BIT(0), BIT(0));
+ 	if (ret) {
+ 		q2chg_stop_charging(ka, "charging-enable write failed", true);
+@@ -957,13 +1043,14 @@ static void q2chg_resume_charging(struct q2chg_keepalive *ka)
+ 	}
+ 
+ 	ka->state = Q2CHG_CHARGING;
+-	ka->stop_reason = NULL;
++	WRITE_ONCE(ka->stop_reason, NULL);
+ 	ka->resumes++;
++	ka->resume_ms = ktime_get_boottime() / NSEC_PER_MSEC;
+ 	if (ka->fcc_ov)
+ 		ka->fcc_armed = false;
+ 	ka->fcc_ov = false;
+-	if (ka->worn_disable) {
+-		dev_info(ka->dev, "back in range, resume %u: charging stays disabled as handed over\n",
++	if (ka->held) {
++		dev_info(ka->dev, "back in range, resume %u: charging comes on below the float voltage\n",
+ 			 ka->resumes);
+ 		return;
+ 	}
+@@ -991,8 +1078,8 @@ static void q2chg_work(struct work_struct *work)
+ 	struct q2chg_snapshot s;
+ 	int temp, voltage_uv, ret, gauge_err;
+ 	const char *why;
+-	bool gauge_ok, bitten, over, may_raise;
+-	unsigned int cool = 0;
++	bool gauge_ok, bitten, over, may_raise, charging, hot;
++	struct q2chg_samples look;
+ 	u64 now_ms;
+ 	u8 icl;
+ 
+@@ -1011,6 +1098,12 @@ static void q2chg_work(struct work_struct *work)
+ 		q2chg_halt(ka, why, &s, 0);
+ 		return;
+ 	}
++	/* Off, but the charger says on: it charges with nobody watching over it */
++	if ((s.en & BIT(0)) && !q2chg_enabled(ka)) {
++		dev_err(ka->dev, "charging enable 0x%02x (want it off)\n", s.en);
++		q2chg_halt(ka, "charging enable changed", &s, 0);
++		return;
++	}
+ 	if (ka->icl_written && s.icl_cfg != ka->icl_set) {
+ 		dev_err(ka->dev, "input current limit 0x%02x (want 0x%02x)\n",
+ 			s.icl_cfg, ka->icl_set);
+@@ -1042,41 +1135,57 @@ static void q2chg_work(struct work_struct *work)
+ 	if (gauge_ok) {
+ 		ka->temp = temp;
+ 		ka->voltage_uv = voltage_uv;
++		ka->cold_warm = q2chg_float_temp(ka->cold_warm, temp);
+ 	}
++	hot = q2chg_chip_hot(&s);
++	q2chg_sample(&ka->samples, now_ms);
++	look = ka->samples;
+ 
+ 	over = gauge_ok && ka->fcc_armed &&
+ 	       q2chg_over_voltage(&s, voltage_uv, ka->fv_target);
+ 
+ 	/* Charging, and the guard below has nothing against it */
+-	may_raise = ka->state == Q2CHG_CHARGING &&
+-		    (ka->enabled_at_probe || ka->worn_disable) &&
+-		    !bitten && !ka->pet_fails &&
+-		    q2chg_guard(ka->state, &cool, gauge_ok, ka->temp,
+-				ka->voltage_uv, q2chg_chip_hot(&s) || over,
+-				true) == Q2CHG_KEEP;
++	may_raise = ka->state == Q2CHG_CHARGING && !bitten && !ka->pet_fails &&
++		    q2chg_guard(ka->state, &look, gauge_ok, ka->temp,
++				ka->voltage_uv, hot || over, true) == Q2CHG_KEEP;
+ 	q2chg_update_float(ka, may_raise, now_ms);
+ 	if (ka->halted)
+ 		return;
+-	if (ka->worn_disable && ka->flt.up && may_raise &&
++	if (ka->held && may_raise &&
+ 	    ka->voltage_uv < q2chg_fv_mv(ka->fv_target) * 1000)
+-		q2chg_end_worn_disable(ka);
++		q2chg_end_hold(ka);
+ 
++	charging = ka->state == Q2CHG_CHARGING;
+ 	if (ka->state == Q2CHG_CHARGING && over)
+ 		q2chg_pause_over_voltage(ka, &s);
+ 	else if (ka->state == Q2CHG_CHARGING && gauge_ok)
+ 		ka->fcc_armed = q2chg_fcc_armed(ka->fcc_step, ka->fcc_armed,
+ 						voltage_uv, ka->fv_target);
+ 
+-	switch (q2chg_guard(ka->state, &ka->cool_samples, gauge_ok, ka->temp,
+-			    ka->voltage_uv, q2chg_chip_hot(&s) || over,
++	switch (q2chg_guard(ka->state, &ka->samples, gauge_ok, ka->temp,
++			    ka->voltage_uv, hot || over,
+ 			    !ka->pet_fails && ka->last_pet_ms)) {
+ 	case Q2CHG_STOP_GAUGE:
++		dev_err(ka->dev, "battery gauge %s can't be read (%d) on %u samples; its last reading follows\n",
++			Q2CHG_BATT_PSY, gauge_err, Q2CHG_BAD_SAMPLES);
++		q2chg_stop_charging(ka, Q2CHG_REASON_GAUGE, true);
++		break;
++	case Q2CHG_STOP_VOLTAGE:
++		q2chg_stop_charging(ka, Q2CHG_REASON_VBAT, true);
++		break;
++	case Q2CHG_PAUSE_GAUGE:
++		ka->gauge_stops++;
+ 		dev_err(ka->dev, "battery gauge %s can't be read (%d); its last reading follows\n",
+ 			Q2CHG_BATT_PSY, gauge_err);
+-		q2chg_stop_charging(ka, "battery gauge read failed", true);
++		q2chg_stop_charging(ka, Q2CHG_REASON_GAUGE, false);
+ 		break;
+-	case Q2CHG_STOP_VOLTAGE:
+-		q2chg_stop_charging(ka, "battery voltage above 4.40 V", true);
++	case Q2CHG_PAUSE_VOLTAGE:
++		ka->voltage_stops++;
++		if (charging && q2chg_ov_repeats(&ka->ov_repeats, ka->resume_ms, now_ms))
++			q2chg_stop_charging(ka, Q2CHG_REASON_VBAT " after each resume",
++					    true);
++		else
++			q2chg_stop_charging(ka, Q2CHG_REASON_VBAT, false);
+ 		break;
+ 	case Q2CHG_PAUSE_TEMP:
+ 		ka->temp_stops++;
+@@ -1107,8 +1216,9 @@ static void q2chg_work(struct work_struct *work)
+ 	}
+ 
+ 	/* Also while paused or stopped: the chip still carries the load */
+-	ka->icl_limited = q2chg_icl_limited(ka->icl_limited, &ka->icl_cool,
+-					    q2chg_chip_hot(&s));
++	if (hot || !ka->samples.early)
++		ka->icl_limited = q2chg_icl_limited(ka->icl_limited,
++						    &ka->icl_cool, hot);
+ 	ret = q2chg_source_icl(ka, &s, &icl);
+ 	if (ret) {
+ 		q2chg_halt(ka, "input source read failed", NULL, ret);
+@@ -1120,7 +1230,7 @@ static void q2chg_work(struct work_struct *work)
+ 		return;
+ 	/*
+ 	 * The fast-charge current for this sample's temperature. Charging
+-	 * means the gauge read in this period (a failed read stops it).
++	 * means the gauge read in this period (a failed read pauses it).
+ 	 */
+ 	if (ka->state == Q2CHG_CHARGING) {
+ 		q2chg_set_fcc(ka, ka->fcc_armed ?
+@@ -1237,6 +1347,7 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 		[QUEST2_WORN_NO] = "not-worn",
+ 	};
+ 	struct q2chg_keepalive *ka = dev_get_drvdata(dev);
++	const char *guard, *reason;
+ 	u8 state = 0, rt = 0;
+ 	int ret;
+ 
+@@ -1244,11 +1355,21 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 		return sysfs_emit(buf, "mode read-only\n");
+ 
+ 	/*
+-	 * "state" is the guard's: charging (no stop, or resumed), paused (a
+-	 * battery or chip temperature stop that may resume) or stopped (until
+-	 * reboot).
++	 * "state" is the guard's: charging (no stop, or resumed), paused (may
++	 * resume) or stopped (until reboot). Without a stop, but with charging
++	 * handed over disabled and not enabled since: held-at-handover (it will
++	 * be, once the battery reads below the float voltage).
+ 	 * "charge_state" is the charger's own (0x1006 bits 2:0).
+ 	 */
++	guard = states[ka->state];
++	reason = "none";
++	if (ka->state != Q2CHG_CHARGING) {
++		/* A resume in between clears it */
++		reason = READ_ONCE(ka->stop_reason) ?: reason;
++	} else if (ka->held) {
++		guard = "held-at-handover";
++		reason = "handed over disabled, on below the float voltage";
++	}
+ 	q2chg_read(ka->sdev, 0x1006, &state);
+ 	ret = q2chg_read(ka->sdev, Q2CHG_USBIN_INT_RT_STS, &rt);
+ 	return sysfs_emit(buf,
+@@ -1263,15 +1384,15 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 			  "pack_resistor %s\npack_resistor_ohm %d\n"
+ 			  "pack_resistor_fails %u\nfloat_follow %s\n"
+ 			  "float_raises %u\nfloat_off_head_mV %d\nheadset %s\n"
+-			  "input %s\n",
++			  "input %s\ngauge_stops %u\nvoltage_stops %u\n",
+ 			  ka->halted ? "stopped" :
+ 			  ka->pet_fails < Q2CHG_PET_FAIL_MAX ? "yes" : "failing",
+-			  ka->state != Q2CHG_CHARGING ? ka->stop_reason : "none",
++			  reason,
+ 			  ka->last_pet_ms, ka->pet_fails, ka->temp,
+-			  ka->voltage_uv, state & 0x7, states[ka->state],
++			  ka->voltage_uv, state & 0x7, guard,
+ 			  ka->temp_stops, ka->resumes, Q2CHG_TEMP_RESUME_MIN,
+ 			  Q2CHG_TEMP_RESUME_MAX,
+-			  ka->handover == Q2CHG_HANDOVER_WORN ? "worn" : "not-worn",
++			  q2chg_handover_names[ka->handover],
+ 			  q2chg_fv_mv(ka->fv), q2chg_fv_mv(ka->fv_target),
+ 			  q2chg_cur_ma(ka->fcc_set),
+ 			  ka->fcc_armed ? "yes" : "no",
+@@ -1282,11 +1403,13 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 			  ka->res_ohm, ka->res_fails,
+ 			  !ka->follow ? "off" :
+ 			  !ka->flt.up ? ka->flt.why :
++			  ka->fv_target < ka->fv_off_head ? "battery cold or warm" :
+ 			  ka->fv_raises ? "returned" : "kept",
+ 			  ka->fv_raises,
+ 			  ka->follow ? q2chg_fv_mv(ka->fv_off_head) : 0,
+ 			  ka->worn_nb_on ? worn[q2chg_worn(ka)] : "off",
+-			  ret ? "unknown" : rt & Q2CHG_USBIN_PLUGIN ? "yes" : "no");
++			  ret ? "unknown" : rt & Q2CHG_USBIN_PLUGIN ? "yes" : "no",
++			  ka->gauge_stops, ka->voltage_stops);
+ }
+ static DEVICE_ATTR_ADMIN_RO(charger_keepalive);
+ 
+@@ -1352,9 +1475,11 @@ static int q2chg_keepalive_start(struct spmi_device *sdev)
+ 	handover = q2chg_handover_check(&hs, &why);
+ 	if (handover == Q2CHG_HANDOVER_REFUSED) {
+ 		dev_err(dev,
+-			"%s: float 0x%02x (%d mV; want 0x%02x or 0x%02x), watchdog 0x%02x (want 0x%02x); keepalive off\n",
+-			why, hs.fv, q2chg_fv_mv(hs.fv), Q2CHG_FV_NOT_WORN,
+-			Q2CHG_FV_WORN, hs.wd_snb, Q2CHG_WD_CFG_ANDROID);
++			"%s: float 0x%02x (%d mV), watchdog 0x%02x (want 0x%02x), JEITA %*ph (want %*ph), safety timer 0x%02x (want 0x%02x); keepalive off\n",
++			why, hs.fv, q2chg_fv_mv(hs.fv), hs.wd_snb,
++			Q2CHG_WD_CFG_ANDROID, Q2CHG_JEITA_THR_LEN, hs.jeita,
++			Q2CHG_JEITA_THR_LEN, q2chg_jeita_thr_stock, hs.timer,
++			Q2CHG_SAFETY_TIMER_STOCK);
+ 		return 0;
+ 	}
+ 
+@@ -1366,7 +1491,7 @@ static int q2chg_keepalive_start(struct spmi_device *sdev)
+ 	ka->sdev = sdev;
+ 	ka->state = Q2CHG_CHARGING;
+ 	/*
+-	 * Recorded for the resume checks: the handover float voltage, the
++	 * Recorded for the later checks: the handover float voltage, the
+ 	 * watchdog setup and whether charging was enabled.
+ 	 */
+ 	ka->handover = handover;
+@@ -1375,7 +1500,7 @@ static int q2chg_keepalive_start(struct spmi_device *sdev)
+ 	ka->icl = hs.icl_cfg;
+ 	ka->icl_set = hs.icl_cfg;
+ 	ka->icl_follow = device_property_read_bool(dev, "oculus,input-limit-from-source");
+-	ka->enabled_at_probe = hs.en & BIT(0);
++	ka->held = !(hs.en & BIT(0));
+ 	ka->batt = power_supply_get_by_name(Q2CHG_BATT_PSY);
+ 	if (!ka->batt) {
+ 		dev_err(dev, "battery gauge %s not found (registered at probe); keepalive off\n",
+@@ -1412,15 +1537,16 @@ static int q2chg_keepalive_start(struct spmi_device *sdev)
+ 				     "fast-charge current write; keepalive off\n");
+ 
+ 	/*
+-	 * Lower the float voltage to its ceiling. The first period below reads
+-	 * both values back. A handover that may stay is judged there too.
++	 * Set the float voltage, whatever it is, unless one of Android's may
++	 * stay, which the first period below judges. The target is the
++	 * handover's until the write is confirmed, so that a halt tries again.
+ 	 */
+ 	ka->follow = device_property_read_bool(dev,
+ 					       "oculus,float-voltage-follow-stock");
+ 	if (device_property_read_u32(dev, "oculus,pack-age-state",
+ 				     &ka->pack_age))
+ 		ka->pack_age = Q2CHG_AGE_UNKNOWN;
+-	ka->fv_off_head = q2chg_fv_off_head(handover, ka->pack_age);
++	ka->fv_off_head = q2chg_fv_off_head(handover, hs.fv, ka->pack_age);
+ 	if (ka->follow)
+ 		dev_info(dev, "float voltage off the head %d mV (pack age %s)\n",
+ 			 q2chg_fv_mv(ka->fv_off_head),
+@@ -1428,28 +1554,28 @@ static int q2chg_keepalive_start(struct spmi_device *sdev)
+ 			 ka->pack_age < ARRAY_SIZE(q2chg_fv_by_age) ?
+ 			 "from the previous kernel" : "unknown");
+ 	ka->flt.up = ka->follow && handover == Q2CHG_HANDOVER_NOT_WORN;
+-	ka->flt.why = "handed over at 4.10 V";
+-	if (ka->follow) {
+-		ret = q2chg_read_batt(ka, &ka->temp, &ka->voltage_uv);
+-		ka->worn_disable = q2chg_worn_disable(&hs, handover, !ret,
+-						      ka->voltage_uv);
+-	}
++	ka->flt.why = handover == Q2CHG_HANDOVER_OTHER ?
++		      "handed over at another voltage" :
++		      "handed over at 4.10 V";
+ 	ka->flt.start_ms = ktime_get_boottime() / NSEC_PER_MSEC;
+-	ka->fv_target = ka->flt.up ? hs.fv : q2chg_fv_target(hs.fv);
+-	if (ka->fv_target != hs.fv) {
+-		ret = q2chg_write(sdev, Q2CHG_FV_CFG, ka->fv_target);
++	ka->fv_target = hs.fv;
++	if (!ka->flt.up && hs.fv != Q2CHG_FV_CAP) {
++		ret = q2chg_write_float(ka, Q2CHG_FV_CAP);
+ 		if (ret) {
+ 			q2chg_halt(ka, "float voltage write failed", NULL, ret);
+ 			return 0;
+ 		}
++		ka->fv_target = Q2CHG_FV_CAP;
+ 	}
+ 
+ 	dev_info(dev,
+ 		 "charging keepalive on: %s handover (float %d mV), float voltage %d mV, fast-charge current %d mA, watchdog fed every %lu s\n",
+-		 handover == Q2CHG_HANDOVER_WORN ? "worn" : "not-worn",
++		 q2chg_handover_names[handover],
+ 		 q2chg_fv_mv(ka->fv), q2chg_fv_mv(ka->fv_target),
+ 		 q2chg_cur_ma(ka->fcc_set),
+ 		 Q2CHG_PET_INTERVAL / MSEC_PER_SEC);
++	if (ka->held)
++		dev_info(dev, "charging was handed over disabled: comes on once the battery reads below the float voltage\n");
+ 
+ 	q2chg_work(&ka->work.work);
+ 
+-- 
+2.53.0
+

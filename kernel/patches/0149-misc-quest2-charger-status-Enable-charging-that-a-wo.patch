@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 16:58:09 +1100
+Subject: [PATCH 149/149] misc: quest2-charger-status: Enable charging that a
+ worn headset had disabled
+
+While the headset is worn the vendor driver does not only lower the float
+voltage: above 4.1 V it also disables charging (CHARGING_ENABLE_CMD, 0x1042,
+bit 0 := 0), and enables it when the headset comes off. After a launch in
+that state nothing enabled it again, and the float voltage stayed at 4.10 V
+too, since it is not raised while charging is off.
+
+With the follow-stock property, let the float voltage rise in that case, and
+then write bit 0 := 1 once. This needs everything that a raise needs, at the
+same look, and the battery below the raised float voltage. Above it the
+charger would add nothing, but the battery would carry the headset's load,
+which the input does while charging is disabled.
+
+The register does not say who disabled charging. Only take the worn rule as
+the reason if the handover's float voltage is the worn one, the battery is
+at or above the 4.0 V where that rule ends and there is no pause command.
+Otherwise charging stays disabled until reboot, as before. The vendor
+driver's other lasting reason, its highest thermal level, can't be told apart;
+the battery and chip temperature limits here apply either way.
+
+Sources: the battery profile's qcom,chg-disable-ranges-1, step-chg-jeita.c:
+617-700 (the 0.1 V hysteresis), 1036-1060 (the vote) and 1301-1302,
+smb5-lib.c:1712-1729 (the write), 2566-2589 (the thermal level).
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/quest2-charger-guard-test.c | 27 +++++++++++-
+ drivers/misc/quest2-charger-guard.h      | 18 ++++++++
+ drivers/misc/quest2-charger-status.c     | 53 ++++++++++++++++++++++--
+ 3 files changed, 93 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/misc/quest2-charger-guard-test.c b/drivers/misc/quest2-charger-guard-test.c
+index 8d5fa95bf..9964800ac 100644
+--- a/drivers/misc/quest2-charger-guard-test.c
++++ b/drivers/misc/quest2-charger-guard-test.c
+@@ -174,7 +174,7 @@ static void q2chg_test_handover_worn(struct kunit *test)
+ 			Q2CHG_HANDOVER_WORN);
+ 	KUNIT_EXPECT_NULL(test, why);
+ 
+-	/* Charging disabled by Android: accepted, but never resumed */
++	/* Charging disabled by Android: accepted */
+ 	snap(test, dump_worn_full, &s);
+ 	KUNIT_EXPECT_EQ(test, q2chg_handover_check(&s, &why),
+ 			Q2CHG_HANDOVER_WORN);
+@@ -978,6 +978,30 @@ static void q2chg_test_float_off_head(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, float_run(&r, 86400000));
+ }
+ 
++/* Charging handed over disabled: only the worn rule's is this driver's to undo */
++static void q2chg_test_worn_disable(struct kunit *test)
++{
++	struct q2chg_snapshot s;
++
++	snap(test, dump_worn_full, &s);
++	KUNIT_EXPECT_TRUE(test, q2chg_worn_disable(&s, Q2CHG_HANDOVER_WORN, true,
++						   4391000));
++	KUNIT_EXPECT_TRUE(test, q2chg_worn_disable(&s, Q2CHG_HANDOVER_WORN, true,
++						   4000000));
++	KUNIT_EXPECT_FALSE(test, q2chg_worn_disable(&s, Q2CHG_HANDOVER_WORN,
++						    true, 3999000));
++	KUNIT_EXPECT_FALSE(test, q2chg_worn_disable(&s, Q2CHG_HANDOVER_WORN,
++						    false, 4391000));
++	KUNIT_EXPECT_FALSE(test, q2chg_worn_disable(&s, Q2CHG_HANDOVER_NOT_WORN,
++						    true, 4391000));
++	s.pause = 1;
++	KUNIT_EXPECT_FALSE(test, q2chg_worn_disable(&s, Q2CHG_HANDOVER_WORN,
++						    true, 4391000));
++	snap(test, dump_worn, &s);
++	KUNIT_EXPECT_FALSE(test, q2chg_worn_disable(&s, Q2CHG_HANDOVER_WORN,
++						    true, 4391000));
++}
++
+ /* An event from the sensor lowers it at the next look, also soon after probe */
+ static void q2chg_test_float_event(struct kunit *test)
+ {
+@@ -1055,6 +1079,7 @@ static struct kunit_case q2chg_test_cases[] = {
+ 	KUNIT_CASE(q2chg_test_float_return),
+ 	KUNIT_CASE(q2chg_test_float_hold),
+ 	KUNIT_CASE(q2chg_test_float_off_head),
++	KUNIT_CASE(q2chg_test_worn_disable),
+ 	KUNIT_CASE(q2chg_test_float_event),
+ 	KUNIT_CASE(q2chg_test_float_faults),
+ 	KUNIT_CASE(q2chg_test_full),
+diff --git a/drivers/misc/quest2-charger-guard.h b/drivers/misc/quest2-charger-guard.h
+index eef774fd9..63c37d97a 100644
+--- a/drivers/misc/quest2-charger-guard.h
++++ b/drivers/misc/quest2-charger-guard.h
+@@ -694,6 +694,24 @@ static inline const char *q2chg_float_fault(enum q2chg_res res, int cycles,
+ 	return NULL;
+ }
+ 
++/*
++ * While the headset is worn the vendor driver also disables charging, once
++ * the battery is above 4.1 V and until it is below 4.0 V, and enables it again
++ * when the headset comes off. Whether that explains the disabled charging of a
++ * worn handover: with a lower battery or a pause command it was something else,
++ * which is not this driver's to undo.
++ */
++#define Q2CHG_WORN_DISABLE_MIN_UV	4000000
++
++static inline bool q2chg_worn_disable(const struct q2chg_snapshot *s,
++				      enum q2chg_handover handover,
++				      bool gauge_ok, int voltage_uv)
++{
++	return handover == Q2CHG_HANDOVER_WORN && !(s->en & 1) &&
++	       !(s->pause & 1) && gauge_ok &&
++	       voltage_uv >= Q2CHG_WORN_DISABLE_MIN_UV;
++}
++
+ struct q2chg_float {
+ 	bool up;		/* above 4.10 V: q2chg_fv_off_head() is in place */
+ 	bool seen;		/* not worn has been read, or the sensor had an event */
+diff --git a/drivers/misc/quest2-charger-status.c b/drivers/misc/quest2-charger-status.c
+index 57b1efc1b..0978e73d1 100644
+--- a/drivers/misc/quest2-charger-status.c
++++ b/drivers/misc/quest2-charger-status.c
+@@ -68,7 +68,8 @@
+  *       fails, or the charger chip itself is too hot), and bit 0 := 1 to
+  *       resume after a temperature stop (the value the vendor driver writes
+  *       to enable charging). A raise of the float voltage with the battery
+- *       full at the lower one writes 0 and, 50 ms later, 1.
++ *       full at the lower one writes 0 and, 50 ms later, 1. The first raise
++ *       after a launch with the headset worn may write 1 (below).
+  *
+  * Every 30 s, before anything else, it reads the charger back: the
+  * fast-charge current it set, its float voltage, the watchdog setup seen at probe, the
+@@ -150,6 +151,15 @@
+  * minutes, it stays there until reboot. A charge that had finished at 4.10 V
+  * is started again by toggling the enable, as the vendor driver does.
+  *
++ * While the headset is worn the vendor driver also disables charging with the
++ * battery above 4.1 V, so a launch may find it disabled. With the property it
++ * is enabled once, as that driver does when the headset comes off: after the
++ * float voltage has been raised and with the battery below it. Above it no
++ * charge would go in, but the battery would carry the headset's load, which
++ * the input does while charging is disabled. Charging found disabled for
++ * another reason (no worn handover, a battery below 4.0 V or a pause command)
++ * stays so.
++ *
+  * Nothing else is touched: no other input, JEITA or safety timer setting,
+  * no interrupt (the bark stays masked from the previous kernel's shutdown),
+  * no fuel-gauge or persistent register. If the driver stops petting, the
+@@ -330,6 +340,7 @@ struct q2chg_keepalive {
+ 	int temp;
+ 	int voltage_uv;
+ 	bool enabled_at_probe;
++	bool worn_disable;	/* it wasn't, but only because of a worn headset */
+ 	bool halted;		/* read-back failed: no more writes, no pets */
+ 	bool bitten;		/* the last read-back showed a watchdog bite */
+ 	unsigned int bites;
+@@ -876,13 +887,32 @@ static void q2chg_update_float(struct q2chg_keepalive *ka, bool may_raise,
+ 		q2chg_lower_float(ka);
+ }
+ 
++/*
++ * Enable the charging that the vendor driver had disabled for a worn headset.
++ * The caller has found nothing against charging, and the float voltage up.
++ */
++static void q2chg_end_worn_disable(struct q2chg_keepalive *ka)
++{
++	int ret;
++
++	ret = q2chg_masked_write(ka->sdev, Q2CHG_CHG_EN_CMD, BIT(0), BIT(0));
++	if (ret) {
++		q2chg_stop_charging(ka, "charging-enable write failed", true);
++		return;
++	}
++	ka->worn_disable = false;
++	ka->enabled_at_probe = true;
++	dev_info(ka->dev, "charging enabled at %d uV: it was handed over disabled, as for a worn headset\n",
++		 ka->voltage_uv);
++}
++
+ /*
+  * NULL if charging may resume, else why not. The charger configuration was
+  * read back earlier in the same period.
+  */
+ static const char *q2chg_resume_blocker(struct q2chg_keepalive *ka)
+ {
+-	if (!ka->enabled_at_probe)
++	if (!ka->enabled_at_probe && !ka->worn_disable)
+ 		return "charging was disabled at probe";
+ 	return NULL;
+ }
+@@ -899,7 +929,8 @@ static void q2chg_resume_charging(struct q2chg_keepalive *ka)
+ 		return;
+ 	}
+ 
+-	ret = q2chg_masked_write(ka->sdev, Q2CHG_CHG_EN_CMD, BIT(0), BIT(0));
++	ret = ka->worn_disable ? 0 :
++	      q2chg_masked_write(ka->sdev, Q2CHG_CHG_EN_CMD, BIT(0), BIT(0));
+ 	if (ret) {
+ 		q2chg_stop_charging(ka, "charging-enable write failed", true);
+ 		return;
+@@ -911,6 +942,11 @@ static void q2chg_resume_charging(struct q2chg_keepalive *ka)
+ 	if (ka->fcc_ov)
+ 		ka->fcc_armed = false;
+ 	ka->fcc_ov = false;
++	if (ka->worn_disable) {
++		dev_info(ka->dev, "back in range, resume %u: charging stays disabled as handed over\n",
++			 ka->resumes);
++		return;
++	}
+ 	dev_info(ka->dev,
+ 		 "charging resumed: battery at %s degC and charger chip (0x%02x) back in range on %u samples (charging-enable write %d, resume %u)\n",
+ 		 q2chg_temp_str(ka->temp, t, sizeof(t)), ka->die_temp,
+@@ -980,7 +1016,8 @@ static void q2chg_work(struct work_struct *work)
+ 	       q2chg_over_voltage(&s, voltage_uv, ka->fv_target);
+ 
+ 	/* Charging, and the guard below has nothing against it */
+-	may_raise = ka->state == Q2CHG_CHARGING && ka->enabled_at_probe &&
++	may_raise = ka->state == Q2CHG_CHARGING &&
++		    (ka->enabled_at_probe || ka->worn_disable) &&
+ 		    !bitten && !ka->pet_fails &&
+ 		    q2chg_guard(ka->state, &cool, gauge_ok, ka->temp,
+ 				ka->voltage_uv, q2chg_chip_hot(&s) || over,
+@@ -988,6 +1025,9 @@ static void q2chg_work(struct work_struct *work)
+ 	q2chg_update_float(ka, may_raise, now_ms);
+ 	if (ka->halted)
+ 		return;
++	if (ka->worn_disable && ka->flt.up && may_raise &&
++	    ka->voltage_uv < q2chg_fv_mv(ka->fv_target) * 1000)
++		q2chg_end_worn_disable(ka);
+ 
+ 	if (ka->state == Q2CHG_CHARGING && over)
+ 		q2chg_pause_over_voltage(ka, &s);
+@@ -1280,6 +1320,11 @@ static int q2chg_keepalive_start(struct spmi_device *sdev)
+ 			 "from the previous kernel" : "unknown");
+ 	ka->flt.up = ka->follow && handover == Q2CHG_HANDOVER_NOT_WORN;
+ 	ka->flt.why = "handed over at 4.10 V";
++	if (ka->follow) {
++		ret = q2chg_read_batt(ka, &ka->temp, &ka->voltage_uv);
++		ka->worn_disable = q2chg_worn_disable(&hs, handover, !ret,
++						      ka->voltage_uv);
++	}
+ 	ka->flt.start_ms = ktime_get_boottime() / NSEC_PER_MSEC;
+ 	ka->fv_target = ka->flt.up ? hs.fv : q2chg_fv_target(hs.fv);
+ 	if (ka->fv_target != hs.fv) {
+-- 
+2.53.0
+

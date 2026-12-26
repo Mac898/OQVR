@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Fri, 25 Dec 2026 14:25:16 +1100
+Subject: [PATCH 202/217] misc: quest2-charger-status: Don't wait for the
+ battery gauge for ever
+
+Probe deferred until the battery gauge exists. With a gauge that never comes,
+charging went on as the previous kernel had left it, until the watchdog bite.
+
+Cap the current and the float voltage at once and wait five seconds for the
+gauge, then treat it as one that can't be read: charging off, on again after
+two good samples, off until reboot after three bad ones.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/quest2-charger-status.c | 50 +++++++++++++++-------------
+ 1 file changed, 27 insertions(+), 23 deletions(-)
+
+diff --git a/drivers/misc/quest2-charger-status.c b/drivers/misc/quest2-charger-status.c
+index e298ae81c..18f1e3994 100644
+--- a/drivers/misc/quest2-charger-status.c
++++ b/drivers/misc/quest2-charger-status.c
+@@ -25,7 +25,8 @@
+  *   Otherwise the driver logs the values it found and disables charging, as
+  *   below for a failed read-back: without those settings the hardware may not
+  *   end the charging that the previous kernel left on. It does the same if
+- *   the handover can't be read or a first write fails.
++ *   the handover can't be read, a first write fails or there is no battery
++ *   gauge.
+  *
+  * Android's float voltage, FLOAT_VOLTAGE_CFG (0x1070, 3.6 V + n * 10 mV), is 0x50
+  * (4.40 V, charge profile 0, the headset not worn), 0x4b, 0x4a, 0x48 or 0x47
+@@ -189,9 +190,12 @@
+  * watchdog bite disables charging just as on a plain mainline boot, so the
+  * hardware watchdog stays the backstop.
+  *
+- * Built in, the keepalive must not start before the battery gauge exists, since
+- * its guard reads it. Probe defers until the gauge is registered and reads or
+- * writes nothing but the PMIC ID meanwhile.
++ * Built in, the driver may probe before the battery gauge does. It sets the
++ * current and the float voltage then, and looks for the gauge again every 200 ms.
++ * After five seconds without one (a choice of this driver) its guard takes over,
++ * for which a missing gauge is one that can't be read. Probe can't defer
++ * instead: with a gauge that never comes, charging would go on as the previous
++ * kernel left it.
+  *
+  * Every listed register is a plain status or config register, and reading it
+  * clears or acks nothing. Interrupt status is only read through the real-time
+@@ -327,6 +331,8 @@ static void q2chg_log_handover(struct device *dev,
+ #define Q2CHG_BATT_PSY		"bq27z561-0"
+ #define Q2CHG_PET_FAIL_MAX	3
+ #define Q2CHG_RESTART_MS	50	/* charging off for a restart, as the vendor's */
++#define Q2CHG_GAUGE_WAIT_MS	5000	/* for the gauge to probe */
++#define Q2CHG_GAUGE_POLL_MS	200
+ 
+ #define Q2CHG_REASON_TEMP	"battery temperature out of range"
+ #define Q2CHG_REASON_CHIP	"charger chip too hot"
+@@ -373,6 +379,7 @@ struct q2chg_keepalive {
+ 	bool held;		/* handed over disabled, not enabled since */
+ 	bool halted;		/* a fault: no more writes but the disable, no pets */
+ 	bool off_pending;	/* the last disable didn't take: to be repeated */
++	u64 start_ms;
+ 	bool bitten;		/* the last read-back showed a watchdog bite */
+ 	bool sleeping;		/* a system suspend: the periodic work is held */
+ 	bool sleep_off;		/* charging was on and is off for a suspend */
+@@ -463,6 +470,9 @@ static int q2chg_read_batt(struct q2chg_keepalive *ka, int *temp,
+ 	union power_supply_propval pval;
+ 	int ret;
+ 
++	if (!ka->batt)
++		return -ENODEV;
++
+ 	ret = power_supply_get_property(ka->batt, POWER_SUPPLY_PROP_TEMP,
+ 					&pval);
+ 	if (ret)
+@@ -821,6 +831,8 @@ static int q2chg_read_cycles(struct q2chg_keepalive *ka)
+ 	union power_supply_propval pval;
+ 	int ret;
+ 
++	if (!ka->batt)
++		return -ENODEV;
+ 	ret = power_supply_get_property(ka->batt, POWER_SUPPLY_PROP_CYCLE_COUNT,
+ 					&pval);
+ 	return ret ?: pval.intval;
+@@ -1115,6 +1127,15 @@ static void q2chg_work(struct work_struct *work)
+ 		return;
+ 	}
+ 
++	now_ms = ktime_get_boottime() / NSEC_PER_MSEC;
++	if (!ka->batt)
++		ka->batt = power_supply_get_by_name(Q2CHG_BATT_PSY);
++	if (!ka->batt && now_ms - ka->start_ms < Q2CHG_GAUGE_WAIT_MS) {
++		schedule_delayed_work(&ka->work,
++				      msecs_to_jiffies(Q2CHG_GAUGE_POLL_MS));
++		return;
++	}
++
+ 	/* The read-back: the charger must still read as the keepalive set it */
+ 	ret = q2chg_read_snapshot(ka->sdev, &s);
+ 	if (ret) {
+@@ -1142,7 +1163,6 @@ static void q2chg_work(struct work_struct *work)
+ 
+ 	ka->die_temp = s.die_temp;
+ 	bitten = q2chg_bitten(&s);
+-	now_ms = ktime_get_boottime() / NSEC_PER_MSEC;
+ 	if (bitten && !ka->bitten) {
+ 		ka->bites++;
+ 		dev_warn(ka->dev,
+@@ -1512,6 +1532,7 @@ static int q2chg_keepalive_start(struct spmi_device *sdev)
+ 	ka->sdev = sdev;
+ 	ka->state = Q2CHG_CHARGING;
+ 	ka->fv_target = Q2CHG_FV_CAP;
++	ka->start_ms = ktime_get_boottime() / NSEC_PER_MSEC;
+ 	INIT_DELAYED_WORK(&ka->work, q2chg_work);
+ 	dev_set_drvdata(dev, ka);
+ 
+@@ -1558,11 +1579,6 @@ static int q2chg_keepalive_start(struct spmi_device *sdev)
+ 	ka->icl_set = hs.icl_cfg;
+ 	ka->icl_follow = device_property_read_bool(dev, "oculus,input-limit-from-source");
+ 	ka->held = !(hs.en & BIT(0));
+-	ka->batt = power_supply_get_by_name(Q2CHG_BATT_PSY);
+-	if (!ka->batt) {
+-		q2chg_halt(ka, "battery gauge gone since probe", NULL, -ENODEV);
+-		return 0;
+-	}
+ 
+ 	q2chg_res_init(ka);
+ 
+@@ -1651,8 +1667,6 @@ static int q2chg_keepalive_start(struct spmi_device *sdev)
+ 
+ static int q2chg_probe(struct spmi_device *sdev)
+ {
+-	struct power_supply *batt;
+-	bool keepalive;
+ 	u8 type, subtype;
+ 	int ret;
+ 
+@@ -1670,19 +1684,9 @@ static int q2chg_probe(struct spmi_device *sdev)
+ 		return -ENODEV;
+ 	}
+ 
+-	keepalive = device_property_read_bool(&sdev->dev, "oculus,charging-keepalive");
+-	if (keepalive) {
+-		batt = power_supply_get_by_name(Q2CHG_BATT_PSY);
+-		if (!batt)
+-			return dev_err_probe(&sdev->dev, -EPROBE_DEFER,
+-					     "waiting for the battery gauge %s\n",
+-					     Q2CHG_BATT_PSY);
+-		power_supply_put(batt);
+-	}
+-
+ 	q2chg_log(sdev);
+ 
+-	if (keepalive)
++	if (device_property_read_bool(&sdev->dev, "oculus,charging-keepalive"))
+ 		return q2chg_keepalive_start(sdev);
+ 
+ 	return 0;
+-- 
+2.53.0
+

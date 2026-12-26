@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 23:14:39 +1100
+Subject: [PATCH 183/188] iommu/arm-smmu-qcom: Restore the clients' ACTLR after
+ a reset
+
+The prefetch settings from the client match table are written to ACTLR
+once, when a domain's context bank is set up. arm_smmu_device_reset()
+runs again at every runtime and system resume, and arm_mmu500_reset()
+then clears CPRE in every bank (ARM_SMMU_MMU_500_CPRE_ERRATA, default y).
+Nothing sets it again, so the setting is gone after the first suspend. If
+the power domain collapsed, the prefetch depth can be lost as well.
+
+Keep the value in the domain's configuration and write it back at the end
+of the reset, for the banks in use that have one. The errata workaround
+still applies to all other banks. Keep the PRR bit in the same place, so
+that restoring does not drop it.
+
+On SM8250 this affects the GPU and the GMU, stream IDs 0x0/0x401 and
+0x5/0x400. The vendor kernel also runs both with deep prefetch and CPRE
+(qcom,actlr in msm-arm-smmu-kona.dtsi, 0x32b). The value here stays the
+0x303 of the existing table.
+
+An SMMU in inherit mode is never reset and does not change.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c | 40 +++++++++++++++++-----
+ drivers/iommu/arm/arm-smmu/arm-smmu.h      |  1 +
+ 2 files changed, 33 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+index de0fb40eb..ce29ce072 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+@@ -169,6 +169,7 @@ static void qcom_adreno_smmu_set_prr_bit(const void *cookie, bool set)
+ 	reg &= ~GFX_ACTLR_PRR;
+ 	if (set)
+ 		reg |= FIELD_PREP(GFX_ACTLR_PRR, 1);
++	cfg->actlr = reg;
+ 	arm_smmu_cb_write(smmu, cfg->cbndx, ARM_SMMU_CB_ACTLR, reg);
+ 	pm_runtime_put_autosuspend(smmu->dev);
+ }
+@@ -309,9 +310,10 @@ static bool qcom_adreno_can_do_ttbr1(struct arm_smmu_device *smmu)
+ 	return true;
+ }
+ 
+-static void qcom_smmu_set_actlr_dev(struct device *dev, struct arm_smmu_device *smmu, int cbndx,
++static void qcom_smmu_set_actlr_dev(struct device *dev, struct arm_smmu_domain *smmu_domain,
+ 		const struct of_device_id *client_match)
+ {
++	struct arm_smmu_cfg *cfg = &smmu_domain->cfg;
+ 	const struct of_device_id *match =
+ 			of_match_device(client_match, dev);
+ 
+@@ -320,7 +322,8 @@ static void qcom_smmu_set_actlr_dev(struct device *dev, struct arm_smmu_device *
+ 		return;
+ 	}
+ 
+-	arm_smmu_cb_write(smmu, cbndx, ARM_SMMU_CB_ACTLR, (unsigned long)match->data);
++	cfg->actlr = (unsigned long)match->data;
++	arm_smmu_cb_write(smmu_domain->smmu, cfg->cbndx, ARM_SMMU_CB_ACTLR, cfg->actlr);
+ }
+ 
+ static int qcom_adreno_smmu_init_context(struct arm_smmu_domain *smmu_domain,
+@@ -330,7 +333,6 @@ static int qcom_adreno_smmu_init_context(struct arm_smmu_domain *smmu_domain,
+ 	struct arm_smmu_device *smmu = smmu_domain->smmu;
+ 	struct qcom_smmu *qsmmu = to_qcom_smmu(smmu);
+ 	const struct of_device_id *client_match;
+-	int cbndx = smmu_domain->cfg.cbndx;
+ 	struct adreno_smmu_priv *priv;
+ 
+ 	smmu_domain->cfg.flush_walk_prefer_tlbiasid = true;
+@@ -338,7 +340,7 @@ static int qcom_adreno_smmu_init_context(struct arm_smmu_domain *smmu_domain,
+ 	client_match = qsmmu->data->client_match;
+ 
+ 	if (client_match)
+-		qcom_smmu_set_actlr_dev(dev, smmu, cbndx, client_match);
++		qcom_smmu_set_actlr_dev(dev, smmu_domain, client_match);
+ 
+ 	/* Only enable split pagetables for the GPU device (SID 0) */
+ 	if (!qcom_adreno_smmu_is_gpu_device(dev))
+@@ -408,14 +410,13 @@ static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
+ 	struct arm_smmu_device *smmu = smmu_domain->smmu;
+ 	struct qcom_smmu *qsmmu = to_qcom_smmu(smmu);
+ 	const struct of_device_id *client_match;
+-	int cbndx = smmu_domain->cfg.cbndx;
+ 
+ 	smmu_domain->cfg.flush_walk_prefer_tlbiasid = true;
+ 
+ 	client_match = qsmmu->data->client_match;
+ 
+ 	if (client_match)
+-		qcom_smmu_set_actlr_dev(dev, smmu, cbndx, client_match);
++		qcom_smmu_set_actlr_dev(dev, smmu_domain, client_match);
+ 
+ 	return 0;
+ }
+@@ -568,6 +569,29 @@ static int qcom_smmu_def_domain_type(struct device *dev)
+ 	return match ? IOMMU_DOMAIN_IDENTITY : 0;
+ }
+ 
++static int qcom_smmu500_reset(struct arm_smmu_device *smmu)
++{
++	int ret, i;
++
++	ret = arm_mmu500_reset(smmu);
++	if (ret)
++		return ret;
++
++	/*
++	 * This also runs at every resume. arm_mmu500_reset() has cleared CPRE
++	 * in all context banks, and a power collapse may have lost the rest
++	 * of ACTLR, so write back what the clients' domains asked for.
++	 */
++	for (i = 0; i < smmu->num_context_banks; i++) {
++		struct arm_smmu_cfg *cfg = smmu->cbs[i].cfg;
++
++		if (cfg && cfg->actlr)
++			arm_smmu_cb_write(smmu, i, ARM_SMMU_CB_ACTLR, cfg->actlr);
++	}
++
++	return 0;
++}
++
+ static int qcom_sdm845_smmu500_reset(struct arm_smmu_device *smmu)
+ {
+ 	int ret;
+@@ -599,7 +623,7 @@ static const struct arm_smmu_impl qcom_smmu_500_impl = {
+ 	.init_context = qcom_smmu_init_context,
+ 	.cfg_probe = qcom_smmu_cfg_probe,
+ 	.def_domain_type = qcom_smmu_def_domain_type,
+-	.reset = arm_mmu500_reset,
++	.reset = qcom_smmu500_reset,
+ 	.write_s2cr = qcom_smmu_write_s2cr,
+ 	.tlb_sync = qcom_smmu_tlb_sync,
+ #ifdef CONFIG_ARM_SMMU_QCOM_DEBUG
+@@ -634,7 +658,7 @@ static const struct arm_smmu_impl qcom_adreno_smmu_v2_impl = {
+ static const struct arm_smmu_impl qcom_adreno_smmu_500_impl = {
+ 	.init_context = qcom_adreno_smmu_init_context,
+ 	.def_domain_type = qcom_smmu_def_domain_type,
+-	.reset = arm_mmu500_reset,
++	.reset = qcom_smmu500_reset,
+ 	.alloc_context_bank = qcom_adreno_smmu_alloc_context_bank,
+ 	.write_sctlr = qcom_adreno_smmu_write_sctlr,
+ 	.tlb_sync = qcom_smmu_tlb_sync,
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu.h b/drivers/iommu/arm/arm-smmu/arm-smmu.h
+index 9d637bee9..69554f5d4 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu.h
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu.h
+@@ -387,6 +387,7 @@ struct arm_smmu_cfg {
+ 	enum arm_smmu_cbar_type		cbar;
+ 	enum arm_smmu_context_fmt	fmt;
+ 	bool				flush_walk_prefer_tlbiasid;
++	u32				actlr;	/* 0: not set */
+ };
+ #define ARM_SMMU_INVALID_IRPTNDX	0xff
+ 
+-- 
+2.53.0
+

@@ -1,0 +1,395 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Fri, 25 Dec 2026 20:53:17 +1100
+Subject: [PATCH] drm/msm/a6xx: Add the GMU's limits management on A650
+
+The vendor kernel lets the GMU throttle the GPU at its highest levels to
+limit its current. This driver never turned that on.
+
+Do what the vendor driver does: before starting the GMU's core firmware,
+send the LM feature with the mask of the levels that may be throttled,
+then the fused slope of the current sensor. Once GX is up, select the
+counters of throttled cycles and set bit 0 of GMU_AO_SPARE_CNTL. Clear
+the register after the RSC is off. The levels per speed bin are those of
+the vendor device tree; its bin 3 doesn't use the feature.
+
+It is off by default, msm.oqvr_gpu_lm=1 turns it on. Without a known
+speed bin or the fused slope it stays off. When it is on, the sysfs file
+lm_throttled_cycles of the GPU has the three counters' totals.
+
+Unlike the vendor driver, don't take the throttled cycles out of the
+busy time that devfreq gets.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ .../boot/dts/qcom/sm8250-oculus-hollywood.dts |  11 +-
+ drivers/gpu/drm/msm/adreno/a6xx_gmu.c         | 138 ++++++++++++++++++
+ drivers/gpu/drm/msm/adreno/a6xx_gmu.h         |  10 ++
+ drivers/gpu/drm/msm/adreno/a6xx_gpu.c         |   5 +
+ drivers/gpu/drm/msm/adreno/a6xx_hfi.c         |  33 +++++
+ drivers/gpu/drm/msm/adreno/a6xx_hfi.h         |   9 ++
+ drivers/gpu/drm/msm/adreno/adreno_device.c    |   4 +
+ drivers/gpu/drm/msm/adreno/adreno_gpu.h       |   1 +
+ 8 files changed, 209 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-oculus-hollywood.dts b/arch/arm64/boot/dts/qcom/sm8250-oculus-hollywood.dts
+index 752f9c78a..4c0263b8d 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-oculus-hollywood.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-oculus-hollywood.dts
+@@ -1435,11 +1435,15 @@ &venus {
+ };
+ 
+ /*
+- * For the GPU speed bin. With a single reg region the nvmem device is
+- * read-only. PRNG and the TCSR syscon aren't needed.
++ * For the GPU speed bin and current sensor slope. With a single reg region the
++ * nvmem device is read-only. PRNG and the TCSR syscon aren't needed.
+  */
+ &qfprom {
+ 	status = "okay";
++
++	gpu_isense_slope: gpu-isense-slope@5c8 {
++		reg = <0x5c8 0x4>;
++	};
+ };
+ 
+ &rng {
+@@ -1575,6 +1579,9 @@ &gpu {
+ 	interconnects = <&gem_noc MASTER_GRAPHICS_3D 0 &mc_virt SLAVE_EBI_CH0 0>;
+ 	interconnect-names = "gfx-mem";
+ 
++	nvmem-cells = <&gpu_speed_bin>, <&gpu_isense_slope>;
++	nvmem-cell-names = "speed_bin", "isense_slope";
++
+ 	status = "okay";
+ 
+ 	zap-shader {
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+index 4b0f26d5c..02469b10a 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+@@ -4,6 +4,7 @@
+ #include <linux/bitfield.h>
+ #include <linux/clk.h>
+ #include <linux/interconnect.h>
++#include <linux/nvmem-consumer.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_domain.h>
+@@ -591,6 +592,9 @@ static void a6xx_rpmh_stop(struct a6xx_gmu *gmu)
+ 
+ 	gmu_write(gmu, REG_A6XX_GMU_RSCC_CONTROL_REQ, 0);
+ 
++	if (!ret && gmu->lm_enabled)
++		gmu_write(gmu, REG_A6XX_GMU_AO_SPARE_CNTL, 0);
++
+ 	set_bit(GMU_STATUS_PDC_SLEEP, &gmu->status);
+ }
+ 
+@@ -1720,6 +1724,138 @@ static int a6xx_gmu_pwrlevels_probe(struct a6xx_gmu *gmu)
+ 	return a6xx_gmu_rpmh_votes_init(gmu);
+ }
+ 
++static const u32 a6xx_gmu_lm_counters[] = {
++	REG_A6XX_GMU_CX_GMU_POWER_COUNTER_XOCLK_1_L,
++	REG_A6XX_GMU_CX_GMU_POWER_COUNTER_XOCLK_2_L,
++	REG_A6XX_GMU_CX_GMU_POWER_COUNTER_XOCLK_3_L,
++};
++
++/* Start throttling, and select the counters of throttled cycles */
++void a6xx_gmu_start_lm(struct a6xx_gmu *gmu)
++{
++	int i;
++
++	if (!gmu->lm_enabled)
++		return;
++
++	/* Counter 0 counts the busy cycles, leave it alone */
++	gmu_rmw(gmu, REG_A6XX_GMU_CX_GMU_POWER_COUNTER_SELECT_0, 0xffffff00,
++		(0x10 << 8) | (0x16 << 16) | (0x0f << 24));
++
++	for (i = 0; i < ARRAY_SIZE(a6xx_gmu_lm_counters); i++)
++		gmu->lm_last[i] = gmu_read(gmu, a6xx_gmu_lm_counters[i]);
++
++	gmu_write(gmu, REG_A6XX_GMU_AO_SPARE_CNTL, 1);
++}
++
++/* Add up the throttled cycles. The GMU must be powered. */
++void a6xx_gmu_count_lm(struct a6xx_gmu *gmu)
++{
++	int i;
++
++	if (!gmu->lm_enabled)
++		return;
++
++	for (i = 0; i < ARRAY_SIZE(a6xx_gmu_lm_counters); i++) {
++		u32 val = gmu_read(gmu, a6xx_gmu_lm_counters[i]);
++
++		gmu->lm_cycles[i] += (u32)(val - gmu->lm_last[i]);
++		gmu->lm_last[i] = val;
++	}
++}
++
++/* Totals as of the last devfreq sample, this doesn't touch the hardware */
++static ssize_t lm_throttled_cycles_show(struct device *dev,
++					struct device_attribute *attr, char *buf)
++{
++	struct msm_gpu *gpu = dev_to_gpu(dev);
++	struct a6xx_gmu *gmu;
++
++	if (!gpu)
++		return -ENODEV;
++
++	gmu = &to_a6xx_gpu(to_adreno_gpu(gpu))->gmu;
++
++	return sysfs_emit(buf, "%llu %llu %llu\n", gmu->lm_cycles[0],
++			  gmu->lm_cycles[1], gmu->lm_cycles[2]);
++}
++static DEVICE_ATTR_RO(lm_throttled_cycles);
++
++static struct attribute *a6xx_gmu_lm_attrs[] = {
++	&dev_attr_lm_throttled_cycles.attr,
++	NULL
++};
++
++static const struct attribute_group a6xx_gmu_lm_group = {
++	.attrs = a6xx_gmu_lm_attrs,
++};
++
++/*
++ * The GMU can throttle the GPU at its highest levels to limit its current. It
++ * needs the slope of the current sensor, which is fused. Any missing input
++ * leaves the feature off, as it is by default.
++ */
++static void a6xx_gmu_lm_probe(struct a6xx_gmu *gmu)
++{
++	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
++	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
++	struct device *dev = &adreno_gpu->base.pdev->dev;
++	int ret, top = gmu->nr_gpu_freqs - 2;
++	u32 bin, levels;
++
++	if (!msm_gpu_lm)
++		return;
++
++	if (!adreno_is_a650(adreno_gpu)) {
++		dev_warn(dev, "limits management: not supported on this GPU\n");
++		return;
++	}
++
++	ret = nvmem_cell_read_variable_le_u32(dev, "speed_bin", &bin);
++	if (ret) {
++		dev_warn(dev, "limits management: no speed bin (%d)\n", ret);
++		return;
++	}
++
++	/* How many levels below the highest one may be throttled too */
++	switch (bin) {
++	case 0:
++		levels = 0;
++		break;
++	case 1:
++	case 2:
++		levels = 1;
++		break;
++	default:
++		dev_warn(dev, "limits management: not used on speed bin %u\n", bin);
++		return;
++	}
++
++	if (top < (int)levels) {
++		dev_warn(dev, "limits management: only %d GPU levels\n", top + 1);
++		return;
++	}
++
++	ret = nvmem_cell_read_u32(dev, "isense_slope", &gmu->lm_slope);
++	if (ret) {
++		dev_warn(dev, "limits management: no sensor slope (%d)\n", ret);
++		return;
++	}
++
++	ret = devm_device_add_group(dev, &a6xx_gmu_lm_group);
++	if (ret) {
++		dev_warn(dev, "limits management: no sysfs file (%d)\n", ret);
++		return;
++	}
++
++	/* The same mask as the vendor driver sends for the same level table */
++	gmu->lm_throttle_mask = GENMASK(top, top - levels);
++	gmu->lm_enabled = true;
++
++	dev_info(dev, "limits management: speed bin %u, level mask %#x, slope %#x\n",
++		 bin, gmu->lm_throttle_mask, gmu->lm_slope);
++}
++
+ static int a6xx_gmu_acd_probe(struct a6xx_gmu *gmu)
+ {
+ 	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
+@@ -2187,6 +2323,8 @@ int a6xx_gmu_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
+ 	if (ret)
+ 		goto detach_gxpd;
+ 
++	a6xx_gmu_lm_probe(gmu);
++
+ 	/* Set up the HFI queues */
+ 	a6xx_hfi_init(gmu);
+ 
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gmu.h b/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
+index 55b1c78da..1e5e29c71 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
+@@ -109,6 +109,13 @@ struct a6xx_gmu {
+ 
+ 	unsigned long freq;
+ 
++	/* Limits management */
++	bool lm_enabled;
++	u32 lm_throttle_mask;
++	u32 lm_slope;
++	u32 lm_last[3];
++	u64 lm_cycles[3];
++
+ 	struct a6xx_hfi_queue queues[2];
+ 
+ 	bool initialized;
+@@ -230,6 +237,9 @@ void a6xx_hfi_stop(struct a6xx_gmu *gmu);
+ int a6xx_hfi_send_prep_slumber(struct a6xx_gmu *gmu);
+ int a6xx_hfi_set_freq(struct a6xx_gmu *gmu, u32 perf_index, u32 bw_index);
+ 
++void a6xx_gmu_start_lm(struct a6xx_gmu *gmu);
++void a6xx_gmu_count_lm(struct a6xx_gmu *gmu);
++
+ bool a6xx_gmu_gx_is_on(struct a6xx_gmu *gmu);
+ bool a6xx_gmu_sptprac_is_on(struct a6xx_gmu *gmu);
+ void a6xx_sptprac_disable(struct a6xx_gmu *gmu);
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+index 7b107cda5..d45798b45 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+@@ -1615,6 +1615,9 @@ static int hw_init(struct msm_gpu *gpu)
+ 	/* Protect registers from the CP */
+ 	a6xx_set_cp_protect(gpu);
+ 
++	/* Needs GX and the HFI, both are up by now */
++	a6xx_gmu_start_lm(gmu);
++
+ 	if (adreno_is_a660_family(adreno_gpu)) {
+ 		if (adreno_is_a690(adreno_gpu))
+ 			gpu_write(gpu, REG_A6XX_CP_CHICKEN_DBG, 0x00028801);
+@@ -2690,6 +2693,8 @@ static u64 a6xx_gpu_busy(struct msm_gpu *gpu, unsigned long *out_sample_rate)
+ 			REG_A6XX_GMU_CX_GMU_POWER_COUNTER_XOCLK_0_L,
+ 			REG_A6XX_GMU_CX_GMU_POWER_COUNTER_XOCLK_0_H);
+ 
++	a6xx_gmu_count_lm(&a6xx_gpu->gmu);
++
+ 	return busy_cycles;
+ }
+ 
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_hfi.c b/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
+index 199cf1eff..01177a022 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
+@@ -22,6 +22,7 @@ static const char * const a6xx_hfi_msg_id[] = {
+ 	HFI_MSG_ID(HFI_H2F_MSG_TEST),
+ 	HFI_MSG_ID(HFI_H2F_MSG_START),
+ 	HFI_MSG_ID(HFI_H2F_FEATURE_CTRL),
++	HFI_MSG_ID(HFI_H2F_MSG_SET_VALUE),
+ 	HFI_MSG_ID(HFI_H2F_MSG_CORE_FW_START),
+ 	HFI_MSG_ID(HFI_H2F_MSG_GX_BW_PERF_VOTE),
+ 	HFI_MSG_ID(HFI_H2F_MSG_PREPARE_SLUMBER),
+@@ -837,6 +838,34 @@ static int a6xx_hfi_enable_acd(struct a6xx_gmu *gmu)
+ 	return 0;
+ }
+ 
++#define HFI_FEATURE_LM 7
++#define HFI_VALUE_LM_CS0 115
++
++/* Limits management: which GPU levels may be throttled, then the sensor slope */
++static int a6xx_hfi_enable_lm(struct a6xx_gmu *gmu)
++{
++	struct a6xx_hfi_msg_set_value msg = {
++		.type = HFI_VALUE_LM_CS0,
++		.subtype = 0,
++		.data = gmu->lm_slope,
++	};
++	int ret;
++
++	if (!gmu->lm_enabled)
++		return 0;
++
++	ret = a6xx_hfi_feature_ctrl_msg(gmu, HFI_FEATURE_LM, 1,
++					gmu->lm_throttle_mask);
++	if (!ret)
++		ret = a6xx_hfi_send_msg(gmu, HFI_H2F_MSG_SET_VALUE, &msg,
++					sizeof(msg), NULL, 0);
++	if (ret)
++		DRM_DEV_ERROR(gmu->dev,
++			      "Unable to enable limits management (%d)\n", ret);
++
++	return ret;
++}
++
+ static int a6xx_hfi_send_test(struct a6xx_gmu *gmu)
+ {
+ 	struct a6xx_hfi_msg_test msg = { 0 };
+@@ -938,6 +967,10 @@ int a6xx_hfi_start(struct a6xx_gmu *gmu, int boot_state)
+ 	if (ret)
+ 		return ret;
+ 
++	ret = a6xx_hfi_enable_lm(gmu);
++	if (ret)
++		return ret;
++
+ 	ret = a6xx_hfi_enable_ifpc(gmu);
+ 	if (ret)
+ 		return ret;
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_hfi.h b/drivers/gpu/drm/msm/adreno/a6xx_hfi.h
+index 653ef720e..455729ef1 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_hfi.h
++++ b/drivers/gpu/drm/msm/adreno/a6xx_hfi.h
+@@ -178,6 +178,15 @@ struct a6xx_hfi_msg_feature_ctrl {
+ 	u32 data;
+ };
+ 
++#define HFI_H2F_MSG_SET_VALUE 13
++
++struct a6xx_hfi_msg_set_value {
++	u32 header;
++	u32 type;
++	u32 subtype;
++	u32 data;
++};
++
+ #define HFI_H2F_MSG_CORE_FW_START 14
+ 
+ struct a6xx_hfi_msg_core_fw_start {
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_device.c b/drivers/gpu/drm/msm/adreno/adreno_device.c
+index a968159fe..0dff7574e 100644
+--- a/drivers/gpu/drm/msm/adreno/adreno_device.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_device.c
+@@ -28,6 +28,10 @@ bool msm_gpu_llc;
+ MODULE_PARM_DESC(oqvr_gpu_llc, "Use the GPU's slices of the system cache (A6xx with an MMU-500; 0=off (default), 1=on)");
+ module_param_named(oqvr_gpu_llc, msm_gpu_llc, bool, 0400);
+ 
++bool msm_gpu_lm;
++MODULE_PARM_DESC(oqvr_gpu_lm, "Let the GMU limit the GPU's current (A650 with a known speed bin; 0=off (default), 1=on)");
++module_param_named(oqvr_gpu_lm, msm_gpu_lm, bool, 0400);
++
+ bool disable_acd;
+ MODULE_PARM_DESC(disable_acd, "Forcefully disable GPU ACD");
+ module_param_unsafe(disable_acd, bool, 0400);
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_gpu.h b/drivers/gpu/drm/msm/adreno/adreno_gpu.h
+index 9c23fd3a2..e9e70f1ba 100644
+--- a/drivers/gpu/drm/msm/adreno/adreno_gpu.h
++++ b/drivers/gpu/drm/msm/adreno/adreno_gpu.h
+@@ -21,6 +21,7 @@
+ 
+ extern bool snapshot_debugbus;
+ extern bool msm_gpu_llc;
++extern bool msm_gpu_lm;
+ 
+ enum {
+ 	ADRENO_FW_PM4 = 0,
+-- 
+2.53.0
+

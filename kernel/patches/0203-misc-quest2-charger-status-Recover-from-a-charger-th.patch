@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Fri, 25 Dec 2026 14:25:16 +1100
+Subject: [PATCH 203/217] misc: quest2-charger-status: Recover from a charger
+ that can't be read
+
+One failed register read stopped charging until reboot. The driver makes
+about 75,000 of them a day.
+
+Try a failed read three times at once. If the charger still can't be read,
+disable charging and don't feed the watchdog in that period, and resume
+after two good samples, like after a failed read of the battery gauge. The
+third such period in a row, a minute after the first, still stops charging
+until reboot, and so does any value that differs.
+
+A disable that fails in such a period is repeated in the next. The watchdog
+is not fed meanwhile, so it still ends charging within 136 s of the last pet.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/quest2-charger-status.c | 77 +++++++++++++++++++++++++---
+ 1 file changed, 69 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/misc/quest2-charger-status.c b/drivers/misc/quest2-charger-status.c
+index 18f1e3994..70a2d1833 100644
+--- a/drivers/misc/quest2-charger-status.c
++++ b/drivers/misc/quest2-charger-status.c
+@@ -83,11 +83,15 @@
+  * Every 30 s, before anything else, it reads the charger back: the
+  * fast-charge current it set, its float voltage, the watchdog setup seen at probe, the
+  * JEITA thresholds and the safety timer, and that charging is still disabled
+- * where it should be. If a read fails or any value differs, it disables
+- * charging, takes back a raised float voltage and stops all other writes
+- * including the pet, so the watchdog bite disables charging too if that write
+- * didn't take; this lasts until reboot. A disable that didn't take is tried
+- * again every 30 s.
++ * where it should be. If any value differs, it disables charging, takes back a
++ * raised float voltage and stops all other writes including the pet, so the
++ * watchdog bite disables charging too if that write didn't take; this lasts
++ * until reboot. A disable that didn't take is tried again every 30 s.
++ *
++ * A register read that fails is tried three times at once. If the charger
++ * still can't be read, charging is disabled and the watchdog not fed in that
++ * period; charging resumes like after a temperature stop. The third such
++ * period in a row, a minute after the first, counts as a value that differs.
+  *
+  * With a higher step in force, a battery over-voltage as the vendor driver
+  * judges it (BATTERY_CHARGER_STATUS_2, 0x1007, bit 1 set and the battery
+@@ -290,9 +294,20 @@ static const struct q2chg_reg q2chg_regs[] = {
+ 	{ 0x16a1, "DIE_REG_H_THRESHOLD_LSB" },
+ };
+ 
++/* A single failed bus transfer is not a fault of the charger */
++#define Q2CHG_READ_TRIES	3
++
+ static int q2chg_read(struct spmi_device *sdev, u16 addr, u8 *val)
+ {
+-	return spmi_ext_register_readl(sdev, addr, val, 1);
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < Q2CHG_READ_TRIES; i++) {
++		ret = spmi_ext_register_readl(sdev, addr, val, 1);
++		if (!ret)
++			break;
++	}
++	return ret;
+ }
+ 
+ /* All registers of struct q2chg_snapshot in one pass; the first error */
+@@ -338,6 +353,7 @@ static void q2chg_log_handover(struct device *dev,
+ #define Q2CHG_REASON_CHIP	"charger chip too hot"
+ #define Q2CHG_REASON_OV		"battery over-voltage"
+ #define Q2CHG_REASON_GAUGE	"battery gauge read failed"
++#define Q2CHG_REASON_READ	"charger read failed"
+ #define Q2CHG_REASON_VBAT	"battery voltage above 4.40 V"
+ 
+ static const char * const q2chg_res_names[] = {
+@@ -379,6 +395,8 @@ struct q2chg_keepalive {
+ 	bool held;		/* handed over disabled, not enabled since */
+ 	bool halted;		/* a fault: no more writes but the disable, no pets */
+ 	bool off_pending;	/* the last disable didn't take: to be repeated */
++	unsigned int read_fails;	/* periods in a row that couldn't read the charger */
++	u64 read_fail_ms;	/* the last one counted */
+ 	u64 start_ms;
+ 	bool bitten;		/* the last read-back showed a watchdog bite */
+ 	bool sleeping;		/* a system suspend: the periodic work is held */
+@@ -618,6 +636,40 @@ static void q2chg_halt(struct q2chg_keepalive *ka, const char *why,
+ 		q2chg_fv_mv(Q2CHG_FV_CAP), fv_ret);
+ }
+ 
++/*
++ * This period can't read the charger: charging off, and the watchdog not fed,
++ * since nothing shows what it would keep going. The next period that can read
++ * it repeats a disable that didn't take; the third in a row that can't halts.
++ */
++static void q2chg_read_failed(struct q2chg_keepalive *ka, int err)
++{
++	u64 now_ms = ktime_get_boottime() / NSEC_PER_MSEC;
++	int ret;
++
++	/* As for the gauge, only samples some time apart count */
++	if (!ka->read_fails || now_ms - ka->read_fail_ms >= Q2CHG_SAMPLE_GAP_MS) {
++		ka->read_fails++;
++		ka->read_fail_ms = now_ms;
++	}
++	if (ka->read_fails >= Q2CHG_BAD_SAMPLES) {
++		q2chg_halt(ka, "charger read-back failed", NULL, err);
++		return;
++	}
++
++	if (ka->state == Q2CHG_CHARGING) {
++		WRITE_ONCE(ka->stop_reason, Q2CHG_REASON_READ);
++		ka->state = Q2CHG_PAUSED;
++	}
++	ka->sleep_off = false;
++	ka->samples.cool = 0;
++	ret = q2chg_disable(ka);
++	dev_err(ka->dev,
++		"charging stopped: %s (%d), period %u of %u in a row (charging-disable write %d); watchdog not fed, resumes after %u good samples\n",
++		Q2CHG_REASON_READ, err, ka->read_fails, Q2CHG_BAD_SAMPLES, ret,
++		Q2CHG_RESUME_SAMPLES);
++	schedule_delayed_work(&ka->work, msecs_to_jiffies(Q2CHG_PET_INTERVAL));
++}
++
+ /*
+  * Change the input current limit and read it back at once. A failed write or
+  * read, or another value, halts the keepalive.
+@@ -1139,7 +1191,7 @@ static void q2chg_work(struct work_struct *work)
+ 	/* The read-back: the charger must still read as the keepalive set it */
+ 	ret = q2chg_read_snapshot(ka->sdev, &s);
+ 	if (ret) {
+-		q2chg_halt(ka, "charger read-back failed", NULL, ret);
++		q2chg_read_failed(ka, ret);
+ 		return;
+ 	}
+ 	why = q2chg_readback_mismatch(&s, ka->fcc_set, ka->fv_target,
+@@ -1148,6 +1200,14 @@ static void q2chg_work(struct work_struct *work)
+ 		q2chg_halt(ka, why, &s, 0);
+ 		return;
+ 	}
++	if (ka->off_pending) {
++		ret = q2chg_disable(ka);
++		if (ret) {
++			q2chg_halt(ka, "charging-disable write failed", NULL, ret);
++			return;
++		}
++		s.en &= ~BIT(0);
++	}
+ 	/* Off, but the charger says on: it charges with nobody watching over it */
+ 	if ((s.en & BIT(0)) && !q2chg_enabled(ka)) {
+ 		dev_err(ka->dev, "charging enable 0x%02x (want it off)\n", s.en);
+@@ -1270,9 +1330,10 @@ static void q2chg_work(struct work_struct *work)
+ 						    &ka->icl_cool, hot);
+ 	ret = q2chg_source_icl(ka, &s, &icl);
+ 	if (ret) {
+-		q2chg_halt(ka, "input source read failed", NULL, ret);
++		q2chg_read_failed(ka, ret);
+ 		return;
+ 	}
++	ka->read_fails = 0;
+ 	q2chg_set_icl(ka, q2chg_icl_target(icl, ka->icl_limited),
+ 		      ka->icl_limited ? "charger chip too hot" : "charger chip not hot", &s);
+ 	if (ka->halted)
+-- 
+2.53.0
+

@@ -1,0 +1,304 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 26 Dec 2026 07:04:40 +1100
+Subject: [PATCH 240/241] PCI: qcom: Retry the core after a link park or a suspend,
+ then go on without
+
+A link park and a suspend without a link both switch the core off and run
+qcom_pcie_host_init() again. If that failed there was no second try:
+
+ - after a link park the port's interrupts stayed off, its config space
+   stayed locked, so that a reader in userspace hung, and every suspend was
+   refused until reboot;
+ - in a resume the PCI core went on to restore the Root Port's config space
+   while the core had no clocks, where an access faults.
+
+Try up to three more times, after 0.5, 1 and 1.5 s. The count and the
+delays are those of the vendor's WLAN driver for this chip when the link
+doesn't resume (downstream cnss2 pci.c, cnss_set_pci_link():
+LINK_TRAINING_RETRY_MAX_TIMES 3, LINK_TRAINING_RETRY_DELAY_MS 500 times the
+number of the retry). Each try is the whole host init: the same supplies,
+clocks, resets and PHY sequence in the same order as at boot, and it undoes
+its own steps when it fails. The 3 s fit in a resume: the watchdog has at
+least 8 s left after the longest suspend that it covers.
+
+From the first failed try until the core is up, config accesses fail in
+software. If no try works, PCIe stays off until reboot, with one line in
+the log, and nothing accesses the core any more: the config ops of its
+buses and its DBI accessors, which the MSI receiver's mask and unmask use,
+are replaced by ones without hardware access, and its devices are marked
+as disconnected. Then the config space is unlocked and the interrupts are
+enabled again, and the system can suspend and resume without PCIe, so the
+check that refused it goes.
+
+The Root Port isn't removed. That would free its IOMMU domain while the
+stream IDs still map to it, on an SMMU that was taken over live, and it
+would unregister the power control device whose unbind the link park is
+called from, which waits for that unbind.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/pci/controller/dwc/pcie-qcom.c | 167 +++++++++++++++++++------
+ 1 file changed, 130 insertions(+), 37 deletions(-)
+
+diff --git a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
+index cf969a269..bfdb6bf78 100644
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -184,6 +184,14 @@
+ #define FLUSH_TIMEOUT_US			1000
+ #define QCOM_PCIE_PARK_MAX_IRQS			4
+ 
++/*
++ * More tries to start the core after a failed one, and the delay before the
++ * first of them. The second waits twice as long, the third three times: 3 s in
++ * all, as in the vendor's WLAN driver when the link does not resume.
++ */
++#define QCOM_PCIE_RESTART_RETRIES		3
++#define QCOM_PCIE_RESTART_DELAY_MS		500
++
+ #define QCOM_PCIE_CRC8_POLYNOMIAL		(BIT(2) | BIT(1) | BIT(0))
+ 
+ #define QCOM_PCIE_LINK_SPEED_TO_BW(speed) \
+@@ -301,7 +309,7 @@ struct qcom_pcie {
+ 	bool suspended;
+ 	bool use_pm_opp;
+ 	bool link_parked;
+-	bool link_park_failed;
++	bool core_dead;
+ 	int park_irq[QCOM_PCIE_PARK_MAX_IRQS];
+ 	int park_nirq;
+ };
+@@ -1369,6 +1377,112 @@ static void qcom_pcie_host_deinit(struct dw_pcie_rp *pp)
+ 	pcie->cfg->ops->deinit(pcie);
+ }
+ 
++/* No config space is mapped: reads fail and writes are dropped */
++static void __iomem *qcom_pcie_dead_map_bus(struct pci_bus *bus,
++					    unsigned int devfn, int where)
++{
++	return NULL;
++}
++
++static struct pci_ops qcom_pcie_dead_pci_ops = {
++	.map_bus = qcom_pcie_dead_map_bus,
++	.read = pci_generic_config_read,
++	.write = pci_generic_config_write,
++};
++
++/* 0 also is "no interrupt pending" for the MSI receiver's handler */
++static u32 qcom_pcie_dead_read_dbi(struct dw_pcie *pci, void __iomem *base,
++				   u32 reg, size_t size)
++{
++	return 0;
++}
++
++static void qcom_pcie_dead_write_dbi(struct dw_pcie *pci, void __iomem *base,
++				     u32 reg, size_t size, u32 val)
++{
++}
++
++static bool qcom_pcie_dead_link_up(struct dw_pcie *pci)
++{
++	return false;
++}
++
++static const struct dw_pcie_ops qcom_pcie_dead_dw_ops = {
++	.read_dbi = qcom_pcie_dead_read_dbi,
++	.write_dbi = qcom_pcie_dead_write_dbi,
++	.link_up = qcom_pcie_dead_link_up,
++};
++
++static void qcom_pcie_set_child_ops(struct pci_bus *bus, struct pci_ops *ops)
++{
++	struct pci_bus *child;
++
++	list_for_each_entry(child, &bus->children, node) {
++		pci_bus_set_ops(child, ops);
++		qcom_pcie_set_child_ops(child, ops);
++	}
++}
++
++static int qcom_pcie_dev_dead(struct pci_dev *dev, void *unused)
++{
++	pci_dev_set_disconnected(dev, NULL);
++	/* The PCI core then leaves its power state alone in a suspend */
++	dev->current_state = PCI_D3cold;
++
++	return 0;
++}
++
++/*
++ * Start the core again after qcom_pcie_host_deinit(). While it is down it has
++ * no clocks, where any access to it faults, so config accesses fail in
++ * software from the first failed try on.
++ *
++ * If no try works the core stays off until reboot. Nothing accesses it any
++ * more then, so the caller can release its locks and interrupts, and the
++ * system can suspend. The Root Port stays registered as a disconnected device:
++ * its removal would free the IOMMU domain that its stream IDs still map to,
++ * and would unregister the power control device that a link park is called
++ * from.
++ */
++static int qcom_pcie_host_restart(struct qcom_pcie *pcie)
++{
++	struct dw_pcie_rp *pp = &pcie->pci->pp;
++	struct pci_host_bridge *bridge = pp->bridge;
++	struct device *dev = pcie->pci->dev;
++	int ret, retry;
++
++	ret = qcom_pcie_host_init(pp);
++	if (!ret)
++		return 0;
++
++	pci_bus_set_ops(bridge->bus, &qcom_pcie_dead_pci_ops);
++	qcom_pcie_set_child_ops(bridge->bus, &qcom_pcie_dead_pci_ops);
++
++	for (retry = 1; ret && retry <= QCOM_PCIE_RESTART_RETRIES; retry++) {
++		msleep(QCOM_PCIE_RESTART_DELAY_MS * retry);
++		ret = qcom_pcie_host_init(pp);
++	}
++
++	if (ret) {
++		pcie->core_dead = true;
++		pcie->pci->ops = &qcom_pcie_dead_dw_ops;
++		/* For a bus that a later rescan may add */
++		bridge->ops = &qcom_pcie_dead_pci_ops;
++		bridge->child_ops = &qcom_pcie_dead_pci_ops;
++		pci_walk_bus(bridge->bus, qcom_pcie_dev_dead, NULL);
++		dev_err(dev, "core did not start in %d tries (%d): PCIe is off until reboot\n",
++			retry, ret);
++		return ret;
++	}
++
++	pci_bus_set_ops(bridge->bus, bridge->ops);
++	qcom_pcie_set_child_ops(bridge->bus,
++				bridge->child_ops ?: bridge->ops);
++	dev_warn(dev, "core started at try %d\n", retry);
++
++	return 0;
++}
++
+ static struct pci_dev *qcom_pcie_root_port(struct pci_host_bridge *bridge)
+ {
+ 	struct pci_dev *dev;
+@@ -1460,7 +1574,7 @@ static void qcom_pcie_link_park(struct pci_host_bridge *bridge)
+ 	u16 cmd;
+ 	u32 val;
+ 
+-	if (pcie->link_parked || pcie->link_park_failed)
++	if (pcie->link_parked || pcie->core_dead)
+ 		return;
+ 
+ 	rp = qcom_pcie_root_port(bridge);
+@@ -1544,17 +1658,9 @@ static void qcom_pcie_link_park(struct pci_host_bridge *bridge)
+ 
+ 	pcie->link_parked = true;
+ 	qcom_pcie_host_deinit(pp);
+-	ret = qcom_pcie_host_init(pp);
+-	if (ret) {
+-		/*
+-		 * The core is left unclocked, where a DBI access would fault.
+-		 * Keep the interrupts disabled and userspace config accesses
+-		 * blocked.
+-		 */
++	if (qcom_pcie_host_restart(pcie)) {
+ 		pcie->link_parked = false;
+-		pcie->link_park_failed = true;
+-		dev_err(dev, "link park: host init failed: %d\n", ret);
+-		return;
++		goto unlock;
+ 	}
+ 
+ 	ret = dw_pcie_setup_rc(pp);
+@@ -1564,6 +1670,7 @@ static void qcom_pcie_link_park(struct pci_host_bridge *bridge)
+ 	pci_restore_state(rp);
+ 	pci_save_state(rp);
+ 
++unlock:
+ 	if (rp->subordinate)
+ 		list_for_each_entry(child, &rp->subordinate->devices, bus_list)
+ 			pci_cfg_access_unlock(child);
+@@ -1572,7 +1679,8 @@ static void qcom_pcie_link_park(struct pci_host_bridge *bridge)
+ 	for (i = 0; i < pcie->park_nirq; i++)
+ 		enable_irq(pcie->park_irq[i]);
+ 
+-	dev_info(dev, "link parked (L2/L3 Ready: %s)\n", l23);
++	if (pcie->link_parked)
++		dev_info(dev, "link parked (L2/L3 Ready: %s)\n", l23);
+ }
+ 
+ /* Called once the device has power again, before the bus is rescanned */
+@@ -2196,23 +2304,6 @@ static int qcom_pcie_probe(struct platform_device *pdev)
+ 	return ret;
+ }
+ 
+-/*
+- * A failed link park leaves the core without clocks, where the PCI core's
+- * config accesses on the way into a suspend would fault. This runs before all
+- * of them.
+- */
+-static int qcom_pcie_pm_prepare(struct device *dev)
+-{
+-	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+-
+-	if (pcie && pcie->link_park_failed) {
+-		dev_err(dev, "no suspend: the link park failed\n");
+-		return -EBUSY;
+-	}
+-
+-	return 0;
+-}
+-
+ static int qcom_pcie_suspend_noirq(struct device *dev)
+ {
+ 	struct qcom_pcie *pcie;
+@@ -2251,7 +2342,7 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
+ 	 * powerdown state. This will affect the lifetime of the storage devices
+ 	 * like NVMe.
+ 	 */
+-	if (!dw_pcie_link_up(pcie->pci)) {
++	if (!pcie->core_dead && !dw_pcie_link_up(pcie->pci)) {
+ 		qcom_pcie_host_deinit(&pcie->pci->pp);
+ 		pcie->suspended = true;
+ 	}
+@@ -2291,12 +2382,14 @@ static int qcom_pcie_resume_noirq(struct device *dev)
+ 	}
+ 
+ 	if (pcie->suspended) {
+-		ret = qcom_pcie_host_init(&pcie->pci->pp);
+-		if (ret)
+-			return ret;
+-
+ 		pcie->suspended = false;
+ 
++		/* Without PCIe the rest of the system still resumes */
++		if (qcom_pcie_host_restart(pcie)) {
++			pcie->link_parked = false;
++			return 0;
++		}
++
+ 		/* The init reset the core: set it up as probe and park do */
+ 		ret = dw_pcie_setup_rc(&pcie->pci->pp);
+ 		if (ret)
+@@ -2307,7 +2400,8 @@ static int qcom_pcie_resume_noirq(struct device *dev)
+ 			dw_pcie_start_link(pcie->pci);
+ 	}
+ 
+-	qcom_pcie_icc_opp_update(pcie);
++	if (!pcie->core_dead)
++		qcom_pcie_icc_opp_update(pcie);
+ 
+ 	return 0;
+ }
+@@ -2356,7 +2450,6 @@ DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1000, qcom_fixup_class);
+ DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1001, qcom_fixup_class);
+ 
+ static const struct dev_pm_ops qcom_pcie_pm_ops = {
+-	.prepare = pm_sleep_ptr(qcom_pcie_pm_prepare),
+ 	NOIRQ_SYSTEM_SLEEP_PM_OPS(qcom_pcie_suspend_noirq, qcom_pcie_resume_noirq)
+ };
+ 
+-- 
+2.53.0
+

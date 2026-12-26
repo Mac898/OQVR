@@ -1,0 +1,202 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 19:59:12 +1100
+Subject: [PATCH 182/188] drm/msm: Add an option to map large GEM objects in 2M
+ blocks
+
+The GPU's page tables can use 2M blocks where a buffer's memory is
+contiguous. Two things prevent it: GEM objects come from the kernel's
+internal tmpfs mount, which uses 4K pages, and Mesa asks for VM_BIND
+address spaces, which are limited to 4K pages.
+
+Add oqvr_gpu_2m_pages, off by default. It gives the driver a tmpfs mount of
+its own with huge=within_size, as i915 and v3d have, for objects of 2M and
+more, and refuses MSM_PARAM_EN_VM_BIND. Mesa then leaves the mapping to the
+kernel, without sparse binding.
+
+An object never gets more memory than its size. When there is no free 2M
+page the allocation falls back to smaller ones at once, without
+compaction, with the default "defrag" setting. Other users of shared
+memory and tmpfs are not affected.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/gpu/drm/msm/adreno/adreno_gpu.c |  5 ++
+ drivers/gpu/drm/msm/msm_drv.c           |  4 ++
+ drivers/gpu/drm/msm/msm_drv.h           |  5 ++
+ drivers/gpu/drm/msm/msm_gem.c           | 63 ++++++++++++++++++++++++-
+ drivers/gpu/drm/msm/msm_gem.h           |  2 +
+ 5 files changed, 78 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_gpu.c b/drivers/gpu/drm/msm/adreno/adreno_gpu.c
+index 3f1a381d7..2e07233e3 100644
+--- a/drivers/gpu/drm/msm/adreno/adreno_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_gpu.c
+@@ -477,6 +477,7 @@ int adreno_set_param(struct msm_gpu *gpu, struct msm_context *ctx,
+ 		     uint32_t param, uint64_t value, uint32_t len)
+ {
+ 	struct drm_device *drm = gpu->dev;
++	struct msm_drm_private *priv = drm->dev_private;
+ 
+ 	switch (param) {
+ 	case MSM_PARAM_COMM:
+@@ -521,6 +522,10 @@ int adreno_set_param(struct msm_gpu *gpu, struct msm_context *ctx,
+ 			return UERR(EPERM, drm, "invalid permissions");
+ 		return msm_context_set_sysprof(ctx, gpu, value);
+ 	case MSM_PARAM_EN_VM_BIND:
++		/* VM_BIND address spaces are limited to 4K pages */
++		if (value && priv->gemfs)
++			return UERR(EINVAL, drm, "no VM_BIND with 2M pages");
++
+ 		/* We can only support VM_BIND with per-process pgtables: */
+ 		if (ctx->vm == gpu->vm)
+ 			return UERR(EINVAL, drm, "requires per-process pgtables");
+diff --git a/drivers/gpu/drm/msm/msm_drv.c b/drivers/gpu/drm/msm/msm_drv.c
+index 61229b1ff..ca18603e4 100644
+--- a/drivers/gpu/drm/msm/msm_drv.c
++++ b/drivers/gpu/drm/msm/msm_drv.c
+@@ -86,6 +86,7 @@ static int msm_drm_uninit(struct device *dev, const struct component_ops *gpu_op
+ 	}
+ 
+ 	msm_gem_shrinker_cleanup(ddev);
++	msm_gemfs_fini(ddev);
+ 
+ 	msm_perf_debugfs_cleanup(priv);
+ 	msm_rd_debugfs_cleanup(priv);
+@@ -152,6 +153,8 @@ static int msm_drm_init(struct device *dev, const struct drm_driver *drv,
+ 
+ 	dma_set_max_seg_size(dev, UINT_MAX);
+ 
++	msm_gemfs_init(ddev);
++
+ 	/* Bind all our sub-components: */
+ 	if (gpu_ops)
+ 		ret = gpu_ops->bind(dev, dev, NULL);
+@@ -189,6 +192,7 @@ static int msm_drm_init(struct device *dev, const struct drm_driver *drv,
+ 	return ret;
+ 
+ err_put_dev:
++	msm_gemfs_fini(ddev);
+ 	drm_dev_put(ddev);
+ 
+ 	return ret;
+diff --git a/drivers/gpu/drm/msm/msm_drv.h b/drivers/gpu/drm/msm/msm_drv.h
+index 2818f6df1..8032c427f 100644
+--- a/drivers/gpu/drm/msm/msm_drv.h
++++ b/drivers/gpu/drm/msm/msm_drv.h
+@@ -91,6 +91,11 @@ struct msm_drm_private {
+ 	struct msm_rd_state *hangrd;   /* debugfs to dump hanging submits */
+ 	struct msm_perf_state *perf;
+ 
++	/**
++	 * gemfs: tmpfs mount for GEM objects that may use huge pages, or NULL
++	 */
++	struct vfsmount *gemfs;
++
+ 	/**
+ 	 * total_mem: Total/global amount of memory backing GEM objects.
+ 	 */
+diff --git a/drivers/gpu/drm/msm/msm_gem.c b/drivers/gpu/drm/msm/msm_gem.c
+index 8636a7f03..039e7cbac 100644
+--- a/drivers/gpu/drm/msm/msm_gem.c
++++ b/drivers/gpu/drm/msm/msm_gem.c
+@@ -7,6 +7,8 @@
+ #include <linux/dma-map-ops.h>
+ #include <linux/vmalloc.h>
+ #include <linux/spinlock.h>
++#include <linux/fs_context.h>
++#include <linux/mount.h>
+ #include <linux/shmem_fs.h>
+ #include <linux/dma-buf.h>
+ 
+@@ -1256,6 +1258,64 @@ static int msm_gem_new_impl(struct drm_device *dev, uint32_t flags,
+ 	return 0;
+ }
+ 
++static bool gpu_2m_pages;
++MODULE_PARM_DESC(oqvr_gpu_2m_pages, "Map GEM objects of 2M and more in 2M blocks where memory allows, without VM_BIND (0=off (default), 1=on)");
++module_param_named(oqvr_gpu_2m_pages, gpu_2m_pages, bool, 0400);
++
++/*
++ * A tmpfs mount of our own, so that only GEM objects get huge pages: the
++ * shmem_enabled setting would also change memfd and shared memory. Without the
++ * mount the objects come from the usual one.
++ */
++void msm_gemfs_init(struct drm_device *dev)
++{
++	struct msm_drm_private *priv = dev->dev_private;
++	struct file_system_type *type;
++	struct fs_context *fc;
++	struct vfsmount *mnt;
++	int ret;
++
++	if (!gpu_2m_pages || !IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE))
++		return;
++
++	type = get_fs_type("tmpfs");
++	if (!type)
++		return;
++
++	fc = fs_context_for_mount(type, SB_KERNMOUNT);
++	if (IS_ERR(fc)) {
++		ret = PTR_ERR(fc);
++		goto err;
++	}
++
++	ret = vfs_parse_fs_string(fc, "source", "tmpfs");
++	if (!ret)
++		ret = vfs_parse_fs_string(fc, "huge", "within_size");
++	if (!ret) {
++		mnt = fc_mount_longterm(fc);
++		ret = PTR_ERR_OR_ZERO(mnt);
++	}
++	put_fs_context(fc);
++	if (ret)
++		goto err;
++
++	priv->gemfs = mnt;
++	drm_info(dev, "huge pages for GEM objects of 2M and more, no VM_BIND\n");
++	return;
++
++err:
++	drm_warn(dev, "no huge pages for GEM objects: %d\n", ret);
++}
++
++void msm_gemfs_fini(struct drm_device *dev)
++{
++	struct msm_drm_private *priv = dev->dev_private;
++
++	if (priv->gemfs)
++		kern_unmount(priv->gemfs);
++	priv->gemfs = NULL;
++}
++
+ struct drm_gem_object *msm_gem_new(struct drm_device *dev, size_t size, uint32_t flags)
+ {
+ 	struct msm_drm_private *priv = dev->dev_private;
+@@ -1277,7 +1337,8 @@ struct drm_gem_object *msm_gem_new(struct drm_device *dev, size_t size, uint32_t
+ 
+ 	msm_obj = to_msm_bo(obj);
+ 
+-	ret = drm_gem_object_init(dev, obj, size);
++	ret = drm_gem_object_init_with_mnt(dev, obj, size,
++					   size >= SZ_2M ? priv->gemfs : NULL);
+ 	if (ret)
+ 		goto fail;
+ 	/*
+diff --git a/drivers/gpu/drm/msm/msm_gem.h b/drivers/gpu/drm/msm/msm_gem.h
+index 1bf228d0f..b9695e240 100644
+--- a/drivers/gpu/drm/msm/msm_gem.h
++++ b/drivers/gpu/drm/msm/msm_gem.h
+@@ -301,6 +301,8 @@ int msm_gem_cpu_prep(struct drm_gem_object *obj, uint32_t op, ktime_t *timeout);
+ int msm_gem_cpu_fini(struct drm_gem_object *obj);
+ int msm_gem_new_handle(struct drm_device *dev, struct drm_file *file,
+ 		size_t size, uint32_t flags, uint32_t *handle, char *name);
++void msm_gemfs_init(struct drm_device *dev);
++void msm_gemfs_fini(struct drm_device *dev);
+ struct drm_gem_object *msm_gem_new(struct drm_device *dev,
+ 		size_t size, uint32_t flags);
+ void *msm_gem_kernel_new(struct drm_device *dev, size_t size, uint32_t flags,
+-- 
+2.53.0
+

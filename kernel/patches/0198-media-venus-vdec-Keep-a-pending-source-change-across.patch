@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Fri, 25 Dec 2026 13:14:00 +1100
+Subject: [PATCH 198/200] media: venus: vdec: Keep a pending source change
+ across an OUTPUT flush
+
+A client may flush the OUTPUT queue (STREAMOFF, STREAMON) while it sets
+up the CAPTURE queue after a source change. Once the CAPTURE buffers are
+allocated the state is STOPPED, and vdec_stop_output() turns that into
+SEEK. vdec_event_change() has set next_buf_last, so vdec_start_output()
+goes on to DRC as if CAPTURE had been streaming when the source changed:
+
+ - the first CAPTURE buffer is returned at once, empty and marked as the
+   last one, and the next DQBUF fails with EPIPE;
+ - vdec_start_capture() does nothing in this state: the firmware is never
+   configured for the new size nor told to continue, and the session
+   decodes nothing.
+
+Stay in STOPPED instead, so that STREAMON on CAPTURE does what it does
+without a flush. If CAPTURE is started between the two OUTPUT calls it
+returns early because OUTPUT is not streaming; do its work from the
+OUTPUT STREAMON then.
+
+A flush while CAPTURE is streaming, after a drain, or after a CAPTURE
+STREAMOFF without a source change still takes the SEEK path.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/media/platform/qcom/venus/vdec.c | 39 ++++++++++++++++++++++++
+ 1 file changed, 39 insertions(+)
+
+diff --git a/drivers/media/platform/qcom/venus/vdec.c b/drivers/media/platform/qcom/venus/vdec.c
+index ef5fdd5cf..6219f9a2f 100644
+--- a/drivers/media/platform/qcom/venus/vdec.c
++++ b/drivers/media/platform/qcom/venus/vdec.c
+@@ -1211,8 +1211,19 @@ static void vdec_skip_leading_bufs(struct venus_inst *inst)
+ 	}
+ }
+ 
++/*
++ * The CAPTURE buffers are allocated for a source change, and STREAMON on that
++ * queue has yet to configure the firmware for it and let it continue.
++ */
++static bool vdec_capture_start_pending(struct venus_inst *inst)
++{
++	return inst->codec_state == VENUS_DEC_STATE_STOPPED &&
++	       inst->reconfig && !inst->streamon_cap;
++}
++
+ static int vdec_start_output(struct venus_inst *inst)
+ {
++	struct vb2_queue *dst_vq;
+ 	int ret;
+ 
+ 	if (inst->codec_state == VENUS_DEC_STATE_SEEK) {
+@@ -1245,6 +1256,21 @@ static int vdec_start_output(struct venus_inst *inst)
+ 		goto done;
+ 	}
+ 
++	if (vdec_capture_start_pending(inst)) {
++		ret = venus_helper_process_initial_out_bufs(inst);
++		if (ret)
++			return ret;
++
++		inst->streamon_out = 1;
++
++		/* STREAMON on CAPTURE does nothing while OUTPUT is stopped */
++		dst_vq = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
++		if (vb2_start_streaming_called(dst_vq))
++			ret = vdec_start_capture(inst);
++
++		return ret;
++	}
++
+ 	if (inst->codec_state != VENUS_DEC_STATE_DEINIT)
+ 		return -EINVAL;
+ 
+@@ -1370,6 +1396,19 @@ static int vdec_stop_output(struct venus_inst *inst)
+ {
+ 	int ret = 0;
+ 
++	/*
++	 * Not a seek: no picture has been decoded for this source change and
++	 * CAPTURE is not streaming, so there is no last buffer to mark. Keep
++	 * the state for STREAMON on CAPTURE. The lock is dropped for the same
++	 * reason as below.
++	 */
++	if (vdec_capture_start_pending(inst)) {
++		mutex_unlock(&inst->lock);
++		ret = hfi_session_flush(inst, HFI_FLUSH_ALL, true);
++		mutex_lock(&inst->lock);
++		return ret;
++	}
++
+ 	switch (inst->codec_state) {
+ 	case VENUS_DEC_STATE_DECODING:
+ 	case VENUS_DEC_STATE_DRAIN:
+-- 
+2.53.0
+

@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Fri, 25 Dec 2026 19:02:47 +1100
+Subject: [PATCH 220/220] misc: quest2-handoff: Read the volume's canaries 64
+ at a time
+
+The consumer read the canaries of the read-write volume one by one, two
+for every 2 MiB. On the headset a read took 0.2 ms in one boot and
+0.63 ms in the next, with the same 10 GiB volume: 2.0 and 6.5 s, so up
+to 26 s for 40 GiB. Readers of the status file wait for the check, and
+the hung task check panics when a task is blocked for 30 s.
+
+Keep 64 reads in flight. Every canary is still read and checked, with
+the same comparison, before anything is writable; a batch is checked
+only after its last read has ended, and the first bad canary in order
+gives the error and the group.
+
+Log the time of the whole check and of the slowest batch.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/quest2-handoff-vol.h |   7 ++
+ drivers/misc/quest2-handoff.c     | 130 ++++++++++++++++++++++--------
+ 2 files changed, 104 insertions(+), 33 deletions(-)
+
+diff --git a/drivers/misc/quest2-handoff-vol.h b/drivers/misc/quest2-handoff-vol.h
+index 5bf9e6f3a..3979e49e6 100644
+--- a/drivers/misc/quest2-handoff-vol.h
++++ b/drivers/misc/quest2-handoff-vol.h
+@@ -27,6 +27,13 @@
+ #define QH_VOL_BLOCK		4096U
+ #define QH_VOL_TRAILER_SIZE	32
+ 
++/* The file block of canary @i: two a group, its first and its last block. */
++static inline u64 qh_vol_canary_block(u32 i)
++{
++	return (u64)(i / 2) * QH_VOL_GROUP_BLOCKS +
++		(i % 2 ? QH_VOL_GROUP_BLOCKS - 1 : 0);
++}
++
+ /* The volume trailer after the volume's extents. */
+ struct qh_vol_trailer {
+ 	u8 nonce[16];
+diff --git a/drivers/misc/quest2-handoff.c b/drivers/misc/quest2-handoff.c
+index d15c05681..39c448dae 100644
+--- a/drivers/misc/quest2-handoff.c
++++ b/drivers/misc/quest2-handoff.c
+@@ -62,6 +62,9 @@
+ #include <ufs/ufshcd-write-allowlist.h>
+ 
+ #include <linux/bio.h>
++#include <linux/blkdev.h>
++#include <linux/completion.h>
++#include <linux/ktime.h>
+ #include <linux/sort.h>
+ 
+ #include "quest2-handoff-dm.h"
+@@ -97,6 +100,8 @@
+ #define QH_MF_F_RW		BIT(0)	/* the read-write volume, always last */
+ #define QH_EXT_SIZE		12
+ 
++#define QH_CANARY_BATCH		64U	/* canary reads in flight together */
++
+ #define QH_POLL_MS		1000
+ #define QH_WAIT_S		600
+ 
+@@ -531,55 +536,110 @@ static int qh_make_crypt(struct qh_file *f, unsigned int idx, dev_t ct)
+ 	return 0;
+ }
+ 
+-/* Read 4 KiB block @blk of @bdev into @page */
+-static int qh_read_block(struct block_device *bdev, u64 blk, struct page *page)
++/* One canary read in flight */
++struct qh_canary_io {
++	struct bio bio;
++	struct bio_vec bv;
++	struct completion done;
++	struct page *page;
++};
++
++static void qh_canary_end_io(struct bio *bio)
+ {
+-	struct bio *bio;
+-	int ret;
++	complete(bio->bi_private);
++}
++
++/*
++ * Read canaries @first to @first + @n - 1 of the volume @f together, wait for
++ * all of them, then check each one. 0, or the first error in canary order,
++ * with *@bad its group.
++ */
++static int qh_vol_check_batch(struct qh_file *f, struct block_device *bdev,
++			      struct qh_canary_io *io, u32 first, u32 n,
++			      u32 *bad)
++{
++	struct blk_plug plug;
++	u32 i;
++	int ret = 0;
++
++	blk_start_plug(&plug);
++	for (i = 0; i < n; i++) {
++		struct bio *bio = &io[i].bio;
++
++		init_completion(&io[i].done);
++		bio_init(bio, bdev, &io[i].bv, 1, REQ_OP_READ);
++		bio->bi_iter.bi_sector = qh_vol_canary_block(first + i) *
++					 QH_SECT_PER_BLOCK;
++		bio->bi_private = &io[i].done;
++		bio->bi_end_io = qh_canary_end_io;
++		__bio_add_page(bio, io[i].page, QH_VOL_BLOCK, 0);
++		submit_bio(bio);
++	}
++	blk_finish_plug(&plug);
++
++	/* No return before the last read has ended: they use @io's pages */
++	for (i = 0; i < n; i++)
++		wait_for_completion_io(&io[i].done);
++
++	for (i = 0; i < n; i++) {
++		u32 c = first + i;
+ 
+-	bio = bio_alloc(bdev, 1, REQ_OP_READ, GFP_KERNEL);
+-	bio->bi_iter.bi_sector = blk * QH_SECT_PER_BLOCK;
+-	__bio_add_page(bio, page, QH_VOL_BLOCK, 0);
+-	ret = submit_bio_wait(bio);
+-	bio_put(bio);
++		if (!ret) {
++			ret = blk_status_to_errno(io[i].bio.bi_status);
++			if (!ret && !qh_vol_canary_ok(page_address(io[i].page),
++						      c % 2, c / 2,
++						      f->vt.n_groups,
++						      f->vt.nonce))
++				ret = -EBADMSG;
++			if (ret)
++				*bad = c / 2;
++		}
++		bio_uninit(&io[i].bio);
++	}
+ 	return ret;
+ }
+ 
+ /*
+  * Every canary of the volume @f, read through the read-only crypt device
+- * @dev. 0, or an error with *@bad the group that failed.
++ * @dev, QH_CANARY_BATCH at a time: one at a time, a large volume could keep
++ * the status file's readers blocked until the hung task check panics. 0, or
++ * an error with *@bad the group that failed. *@slowest is the longest batch.
+  */
+-static int qh_vol_check_canaries(struct qh_file *f, dev_t dev, u32 *bad)
++static int qh_vol_check_canaries(struct qh_file *f, dev_t dev, u32 *bad,
++				 s64 *slowest)
+ {
++	u32 n = f->vt.n_groups * 2, i;
++	struct qh_canary_io *io;
+ 	struct file *bf;
+-	struct page *page;
+-	u32 g, which;
+ 	int ret = 0;
+ 
+ 	bf = bdev_file_open_by_dev(dev, BLK_OPEN_READ, NULL, NULL);
+ 	if (IS_ERR(bf))
+ 		return PTR_ERR(bf);
+-	page = alloc_page(GFP_KERNEL);
+-	if (!page) {
+-		fput(bf);
+-		return -ENOMEM;
++	io = kvcalloc(QH_CANARY_BATCH, sizeof(*io), GFP_KERNEL);
++	if (!io) {
++		ret = -ENOMEM;
++		goto out;
+ 	}
+-	for (g = 0; g < f->vt.n_groups && !ret; g++) {
+-		for (which = 0; which < 2 && !ret; which++) {
+-			u64 blk = (u64)g * QH_VOL_GROUP_BLOCKS +
+-				  (which ? QH_VOL_GROUP_BLOCKS - 1 : 0);
+-
+-			ret = qh_read_block(file_bdev(bf), blk, page);
+-			if (!ret && !qh_vol_canary_ok(page_address(page), which,
+-						      g, f->vt.n_groups,
+-						      f->vt.nonce))
+-				ret = -EBADMSG;
+-			if (ret)
+-				*bad = g;
++	for (i = 0; i < QH_CANARY_BATCH; i++) {
++		io[i].page = alloc_page(GFP_KERNEL);
++		if (!io[i].page) {
++			ret = -ENOMEM;
++			goto out;
+ 		}
++	}
++	for (i = 0; i < n && !ret; i += QH_CANARY_BATCH) {
++		ktime_t t = ktime_get();
++
++		ret = qh_vol_check_batch(f, file_bdev(bf), io, i,
++					 min(n - i, QH_CANARY_BATCH), bad);
++		*slowest = max(*slowest, ktime_ms_delta(ktime_get(), t));
+ 		cond_resched();
+ 	}
+-	__free_page(page);
++out:
++	for (i = 0; io && i < QH_CANARY_BATCH && io[i].page; i++)
++		__free_page(io[i].page);
++	kvfree(io);
+ 	fput(bf);
+ 	return ret;
+ }
+@@ -682,6 +742,8 @@ static void qh_vol_setup(struct qh_file *f, dev_t part)
+ 	const char *step = "linear table";
+ 	bool ro, published;
+ 	dev_t ct, c;
++	s64 slowest = 0;
++	ktime_t start;
+ 	u32 bad = 0;
+ 	int ret;
+ 
+@@ -701,14 +763,16 @@ static void qh_vol_setup(struct qh_file *f, dev_t part)
+ 				 ret);
+ 		goto out;
+ 	}
+-	ret = qh_vol_check_canaries(f, c, &bad);
++	start = ktime_get();
++	ret = qh_vol_check_canaries(f, c, &bad, &slowest);
+ 	if (ret) {
+ 		qh_vol_set_state("refused: canary check failed at group %u (%d)",
+ 				 bad, ret);
+ 		goto out;
+ 	}
+-	pr_info("quest2-handoff: volume: %u groups, every canary matches\n",
+-		f->vt.n_groups);
++	pr_info("quest2-handoff: volume: %u groups, every canary matches (%lld ms, slowest %u reads %lld ms)\n",
++		f->vt.n_groups, ktime_ms_delta(ktime_get(), start),
++		QH_CANARY_BATCH, slowest);
+ 
+ 	/* The read-write linear table must be the checked one */
+ 	ret = qh_make_linear_dev(f, NULL, part, false, NULL, &lin_rw, lin_ro);
+-- 
+2.53.0
+

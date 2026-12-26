@@ -1,0 +1,651 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 16:30:37 +1100
+Subject: [PATCH 140/149] misc: quest2-syncboss: Tell other drivers whether the
+ headset is worn
+
+The proximity sensor is on the syncboss MCU, and its reports (type 0xcf,
+one byte, not 0 = covered) already pass through this driver on their way
+to userspace. Follow them and offer the result to other drivers:
+quest2_syncboss_worn() gives worn, not worn or unknown, and a notifier
+is called on every report that the sensor is covered.
+
+This only listens. The driver sends the MCU nothing for it, no command is
+added, and nothing is decoded until another driver registers. The MCU
+reports the sensor only after a client has sent the config version, the
+calibration and the enable, once after the enable and then on each
+change. A report is therefore trusted only while both settings were
+answered with status 0 and the enable was sent in the same stream, the
+IMU samples keep arriving (the last one within 1 s), and the MCU has not
+restarted (its clock in the samples going back, or a wakeup reason
+packet, which a restart within a stream sends too). Anything else is
+unknown. Uncovered counts as not worn after 10 s; covered counts at once.
+The thresholds and their hysteresis are the MCU's, from the calibration
+the client sent.
+
+The two times are this driver's own choice. KUnit tests cover the
+decoding with recorded report, wakeup reason and IMU time bytes.
+
+Sources: the vendor driver's syncboss_powerstate.c:21-29 (message types),
+:118-178 (config version, calibration, enable), :431-438 (reports, not 0
+= covered; wakeup reason).
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/quest2-syncboss-proto.h | 142 ++++++++++++++++
+ drivers/misc/quest2-syncboss-test.c  | 238 +++++++++++++++++++++++++++
+ drivers/misc/quest2-syncboss.c       |  88 ++++++++++
+ drivers/misc/quest2-worn.h           |  30 ++++
+ 4 files changed, 498 insertions(+)
+ create mode 100644 drivers/misc/quest2-worn.h
+
+diff --git a/drivers/misc/quest2-syncboss-proto.h b/drivers/misc/quest2-syncboss-proto.h
+index d03c97296..288dea511 100644
+--- a/drivers/misc/quest2-syncboss-proto.h
++++ b/drivers/misc/quest2-syncboss-proto.h
+@@ -16,6 +16,8 @@
+ #include <linux/types.h>
+ #include <linux/unaligned.h>
+ 
++#include "quest2-worn.h"
++
+ #define SB_TRANS_LEN		248		/* bytes per SPI transaction */
+ #define SB_FRAME_HDR_LEN	5		/* u32 magic + u8 checksum */
+ #define SB_PKT_HDR_LEN		3		/* u8 type, u8 seq, u8 len */
+@@ -90,6 +92,8 @@ enum sb_cmd_kind {
+ #define SB_PKT_PROX_ENABLE	0xcb	/* no data */
+ #define SB_PKT_PROX_DISABLE	0xcc	/* no data */
+ #define SB_PKT_PROXSTATE	0xcf	/* MCU -> host: u8, not 0 = covered */
++#define SB_PKT_IMU_SAMPLE	0x50	/* MCU -> host: le64 time, then the sample */
++#define SB_PKT_WAKEUP_REASON	0xf4	/* MCU -> host: once after each MCU start */
+ 
+ /*
+  * Proximity sensor (on the MCU). On open, the vendor's powerstate client sends
+@@ -896,6 +900,144 @@ static inline bool sb_status_reply(const u8 *pkt, size_t plen, u8 seq,
+ 	return true;
+ }
+ 
++/*
++ * Whether the headset is worn, from the proximity sensor.
++ *
++ * The MCU reports the sensor only once a client has sent the config version,
++ * the calibration and the enable, and then once after the enable and on each
++ * change, never periodically. The thresholds and their hysteresis are the
++ * MCU's, from the client's calibration. An old report is therefore good for
++ * as long as the MCU has kept running with that setup, which is what this
++ * keeps track of:
++ *
++ * - both settings were answered with status 0 and the enable was sent, all in
++ *   this stream. Sending any of them again, or the disable, starts over;
++ * - IMU samples (about 1000 per second) are still arriving, the last one at
++ *   most SB_WORN_STALE_MS ago, both now and when the report came;
++ * - the MCU has not restarted, which loses the setup: no wakeup reason
++ *   packet, and the MCU time in the IMU samples has not gone back.
++ *
++ * Covered counts as worn at once, as in the vendor driver, and in any case.
++ * Uncovered counts as not worn once it has lasted SB_WORN_OFF_MS. Everything
++ * else is unknown. Both times are choices of this driver, not vendor values.
++ */
++#define SB_WORN_STALE_MS	1000
++#define SB_WORN_OFF_MS		10000
++#define SB_IMU_TIME_MASK	(~0xfULL)	/* us; bits 3:0 are the IMU id */
++
++struct sb_worn {
++	u8 ver_seq, cal_seq;		/* 0 = not sent */
++	bool ver_ok, cal_ok;		/* answered with status 0 */
++	bool enabled;
++	bool reported;			/* a report since the enable */
++	bool covered;
++	u64 since_ms;			/* first report of the current state */
++	bool imu;			/* imu_ms and imu_us are set */
++	u64 imu_ms;			/* host time of the last IMU sample */
++	u64 imu_us;			/* and its MCU time */
++};
++
++static inline void sb_worn_reset(struct sb_worn *w)
++{
++	memset(w, 0, sizeof(*w));
++}
++
++/*
++ * A command of kind @kind (@pkt) went to the MCU, or was given up
++ * (@sent false) and may or may not have reached it
++ */
++static inline void sb_worn_cmd(struct sb_worn *w, int kind, const u8 *pkt,
++			       bool sent)
++{
++	switch (kind) {
++	case SB_CMD_PROX_CFG_VER:
++		w->ver_seq = sent ? pkt[1] : 0;
++		w->ver_ok = false;
++		break;
++	case SB_CMD_PROX_CAL:
++		w->cal_seq = sent ? pkt[1] : 0;
++		w->cal_ok = false;
++		break;
++	case SB_CMD_PROX_ENABLE:
++	case SB_CMD_PROX_DISABLE:
++		break;
++	default:
++		return;
++	}
++	w->enabled = kind == SB_CMD_PROX_ENABLE && sent && w->ver_ok &&
++		     w->cal_ok;
++	w->reported = false;
++}
++
++static inline bool sb_worn_imu_fresh(const struct sb_worn *w, u64 now_ms)
++{
++	return w->imu && now_ms - w->imu_ms <= SB_WORN_STALE_MS;
++}
++
++/*
++ * A packet from the MCU (@plen bytes, as from sb_next_packet()). Returns true
++ * if it reports the sensor covered.
++ */
++static inline bool sb_worn_packet(struct sb_worn *w, const u8 *pkt,
++				  size_t plen, u64 now_ms)
++{
++	const u8 *data = pkt + SB_PKT_HDR_LEN;
++	size_t len = plen - SB_PKT_HDR_LEN;
++	u32 status;
++	u64 us;
++
++	switch (pkt[0]) {
++	case SB_PKT_IMU_SAMPLE:
++		if (len < sizeof(us))
++			break;
++		us = get_unaligned_le64(data) & SB_IMU_TIME_MASK;
++		if (w->imu && us < w->imu_us)
++			sb_worn_reset(w);
++		w->imu = true;
++		w->imu_us = us;
++		w->imu_ms = now_ms;
++		break;
++	case SB_PKT_WAKEUP_REASON:
++		sb_worn_reset(w);
++		break;
++	case SB_PKT_STATUS:
++		if (w->ver_seq && sb_status_reply(pkt, plen, w->ver_seq, &status))
++			w->ver_ok = !status;
++		if (w->cal_seq && sb_status_reply(pkt, plen, w->cal_seq, &status))
++			w->cal_ok = !status;
++		break;
++	case SB_PKT_PROXSTATE:
++		if (len && data[0]) {
++			w->reported = true;
++			w->covered = true;
++			w->since_ms = now_ms;
++			return true;
++		}
++		if (len != 1 || !w->enabled || !sb_worn_imu_fresh(w, now_ms)) {
++			w->reported = false;
++			break;
++		}
++		if (!w->reported || w->covered)
++			w->since_ms = now_ms;
++		w->reported = true;
++		w->covered = false;
++		break;
++	}
++	return false;
++}
++
++static inline enum quest2_worn sb_worn_state(const struct sb_worn *w,
++					     u64 now_ms)
++{
++	if (!w->reported || !sb_worn_imu_fresh(w, now_ms))
++		return QUEST2_WORN_UNKNOWN;
++	if (w->covered)
++		return QUEST2_WORN_YES;
++	if (!w->enabled || now_ms - w->since_ms < SB_WORN_OFF_MS)
++		return QUEST2_WORN_UNKNOWN;
++	return QUEST2_WORN_NO;
++}
++
+ /* Byte that makes all @len bytes sum to 0 mod 256 */
+ static inline u8 sb_checksum(const u8 *buf, size_t len)
+ {
+diff --git a/drivers/misc/quest2-syncboss-test.c b/drivers/misc/quest2-syncboss-test.c
+index 5456e2ba2..c33f83d8f 100644
+--- a/drivers/misc/quest2-syncboss-test.c
++++ b/drivers/misc/quest2-syncboss-test.c
+@@ -335,6 +335,239 @@ static void sb_test_display_frame(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, sb_display_frame(pkt, sizeof(pkt), &t));
+ }
+ 
++/* The proximity sensor's setup as a client sends it */
++static const u8 prox_ver[] = { 0x03, 0xb1, 0x02, 0xd4, 0x01 };
++static const u8 prox_cal[] = { 0x03, 0xb2, 0x07, 0xcd, 100, 0, 50, 0, 10, 0 };
++static const u8 prox_enable[] = { 0xcb, 0xb3, 0x00 };
++static const u8 prox_disable[] = { 0xcc, 0xb4, 0x00 };
++/*
++ * Recorded packets: uncovered, covered, the wakeup reason at a stream's start
++ * and after the MCU restarted within a stream
++ */
++static const u8 prox_off[] = { 0xcf, 0x00, 0x01, 0x00 };
++static const u8 prox_on[] = { 0xcf, 0x00, 0x01, 0x01 };
++static const u8 mcu_wakeup[] = { 0xf4, 0x00, 0x01, 0x15 };
++static const u8 mcu_restart[] = { 0xf4, 0x00, 0x01, 0x16 };
++
++static void worn_sent(struct kunit *test, struct sb_worn *w, const u8 *pkt,
++		      size_t len, bool sent)
++{
++	int kind = check(pkt, len);
++
++	KUNIT_EXPECT_NE(test, kind, SB_CMD_NONE);
++	sb_worn_cmd(w, kind, pkt, sent);
++}
++
++#define SENT(w, pkt) worn_sent(test, w, pkt, sizeof(pkt), true)
++#define RX(w, pkt, now) sb_worn_packet(w, pkt, sizeof(pkt), now)
++
++static void worn_status(struct sb_worn *w, u8 seq, u8 status, u64 now)
++{
++	const u8 pkt[] = { SB_PKT_STATUS, seq, 0x04, status, 0, 0, 0 };
++
++	RX(w, pkt, now);
++}
++
++/* IMU samples with a time of @us and the IMU id in the low bits */
++static void worn_imu(struct sb_worn *w, u64 us, u64 now)
++{
++	u8 pkt[SB_PKT_HDR_LEN + 36] = { SB_PKT_IMU_SAMPLE, 0x00, 36 };
++
++	put_unaligned_le64(us, pkt + SB_PKT_HDR_LEN);
++	RX(w, pkt, now);
++}
++
++/* A stream with the sensor set up and enabled, at 1000 ms */
++static void worn_setup(struct kunit *test, struct sb_worn *w)
++{
++	sb_worn_reset(w);
++	RX(w, mcu_wakeup, 100);
++	worn_imu(w, 0xe1e1, 900);	/* recorded: a stream's first two */
++	worn_imu(w, 0xe5d6, 901);
++	SENT(w, prox_ver);
++	worn_status(w, 0xb1, 0, 902);
++	SENT(w, prox_cal);
++	worn_status(w, 0xb2, 0, 903);
++	SENT(w, prox_enable);
++	worn_imu(w, 200000, 1000);
++}
++
++/* Bring the IMU samples up to @now */
++static void worn_run(struct sb_worn *w, u64 now)
++{
++	worn_imu(w, now * 1000, now);
++}
++
++#define WORN(w, now, want) KUNIT_EXPECT_EQ(test, sb_worn_state(w, now), want)
++
++static void sb_test_worn_reports(struct kunit *test)
++{
++	struct sb_worn w;
++	u64 t;
++
++	worn_setup(test, &w);
++	WORN(&w, 1000, QUEST2_WORN_UNKNOWN);	/* no report yet */
++
++	/* uncovered has to last */
++	KUNIT_EXPECT_FALSE(test, RX(&w, prox_off, 1300));
++	WORN(&w, 1300, QUEST2_WORN_UNKNOWN);
++	worn_run(&w, 1300 + SB_WORN_OFF_MS);
++	WORN(&w, 1299 + SB_WORN_OFF_MS, QUEST2_WORN_UNKNOWN);
++	WORN(&w, 1300 + SB_WORN_OFF_MS, QUEST2_WORN_NO);
++
++	/* one report is enough for as long as the MCU keeps running */
++	for (t = 12000; t <= 600000; t += 500)
++		worn_run(&w, t);
++	WORN(&w, 600000, QUEST2_WORN_NO);
++
++	/* covered counts at once; uncovered starts over */
++	KUNIT_EXPECT_TRUE(test, RX(&w, prox_on, 600100));
++	WORN(&w, 600100, QUEST2_WORN_YES);
++	RX(&w, prox_off, 600200);
++	worn_run(&w, 605000);
++	WORN(&w, 605000, QUEST2_WORN_UNKNOWN);
++	/* a repeated report doesn't */
++	RX(&w, prox_off, 605000);
++	worn_run(&w, 610200);
++	WORN(&w, 610200, QUEST2_WORN_NO);
++}
++
++/* Without the whole setup, answered, "uncovered" says nothing */
++static void sb_test_worn_setup(struct kunit *test)
++{
++	struct sb_worn w;
++	int skip;
++
++	for (skip = 0; skip < 6; skip++) {
++		sb_worn_reset(&w);
++		if (skip != 5)
++			worn_imu(&w, 100000, 900);
++		if (skip != 0)
++			SENT(&w, prox_ver);
++		worn_status(&w, 0xb1, skip == 1, 901);
++		if (skip != 2)
++			SENT(&w, prox_cal);
++		if (skip != 3)
++			worn_status(&w, 0xb2, 0, 902);
++		if (skip != 4)
++			SENT(&w, prox_enable);
++		RX(&w, prox_off, 1000);
++		worn_run(&w, 20000);
++		WORN(&w, 20000, QUEST2_WORN_UNKNOWN);
++		/* covered always counts */
++		KUNIT_EXPECT_TRUE(test, RX(&w, prox_on, 20000));
++		WORN(&w, 20000, QUEST2_WORN_YES);
++	}
++}
++
++/* Set up again, disabled, or a command that may not have arrived */
++static void sb_test_worn_setup_changes(struct kunit *test)
++{
++	static const struct { const u8 *pkt; size_t len; } cmds[] = {
++		{ prox_ver, sizeof(prox_ver) },
++		{ prox_cal, sizeof(prox_cal) },
++		{ prox_enable, sizeof(prox_enable) },
++		{ prox_disable, sizeof(prox_disable) },
++	};
++	static const u8 imu_on[] = { 0x6e, 0x01, 0x01, 0x00 };
++	struct sb_worn w;
++	int i, sent;
++
++	for (i = 0; i < ARRAY_SIZE(cmds); i++) {
++		for (sent = 0; sent < 2; sent++) {
++			worn_setup(test, &w);
++			RX(&w, prox_off, 1300);
++			worn_run(&w, 20000);
++			WORN(&w, 20000, QUEST2_WORN_NO);
++			worn_sent(test, &w, cmds[i].pkt, cmds[i].len, sent);
++			WORN(&w, 20000, QUEST2_WORN_UNKNOWN);
++			worn_run(&w, 60000);
++			WORN(&w, 60000, QUEST2_WORN_UNKNOWN);
++			/* a new report helps only after a new enable */
++			RX(&w, prox_off, 60000);
++			worn_run(&w, 80000);
++			WORN(&w, 80000, i == 2 && sent ? QUEST2_WORN_NO :
++							 QUEST2_WORN_UNKNOWN);
++		}
++	}
++
++	/* other commands change nothing */
++	worn_setup(test, &w);
++	RX(&w, prox_off, 1300);
++	worn_run(&w, 20000);
++	SENT(&w, imu_on);
++	WORN(&w, 20000, QUEST2_WORN_NO);
++}
++
++static void sb_test_worn_stale(struct kunit *test)
++{
++	struct sb_worn w;
++
++	/* the IMU stops */
++	worn_setup(test, &w);
++	RX(&w, prox_off, 1300);
++	worn_run(&w, 20000);
++	WORN(&w, 20000 + SB_WORN_STALE_MS, QUEST2_WORN_NO);
++	WORN(&w, 20001 + SB_WORN_STALE_MS, QUEST2_WORN_UNKNOWN);
++	RX(&w, prox_on, 30000);
++	WORN(&w, 30000, QUEST2_WORN_UNKNOWN);
++
++	/* the MCU restarts: its time starts over, or it says so */
++	worn_setup(test, &w);
++	RX(&w, prox_off, 1300);
++	worn_run(&w, 20000);
++	worn_imu(&w, 57825, 20200);
++	WORN(&w, 20200, QUEST2_WORN_UNKNOWN);
++	RX(&w, prox_off, 20300);
++	worn_imu(&w, 20000000, 40000);
++	WORN(&w, 40000, QUEST2_WORN_UNKNOWN);
++
++	worn_setup(test, &w);
++	RX(&w, prox_off, 1300);
++	RX(&w, mcu_restart, 19000);
++	worn_run(&w, 20000);
++	WORN(&w, 20000, QUEST2_WORN_UNKNOWN);
++
++	/* the IMU id in the time's low bits is not a step back */
++	worn_setup(test, &w);
++	RX(&w, prox_off, 1300);
++	worn_imu(&w, 0x1312d0f, 20000);
++	worn_imu(&w, 0x1312d00, 20000);
++	WORN(&w, 20000, QUEST2_WORN_NO);
++}
++
++static void sb_test_worn_malformed(struct kunit *test)
++{
++	static const u8 empty[] = { 0xcf, 0x00, 0x00 };
++	static const u8 longer[] = { 0xcf, 0x00, 0x02, 0x00, 0x00 };
++	static const u8 other[] = { 0xcf, 0x00, 0x01, 0x80 };
++	static const u8 imu_short[] = { 0x50, 0x00, 0x01, 0x00 };
++	struct sb_worn w;
++
++	worn_setup(test, &w);
++	RX(&w, prox_off, 1300);
++	worn_run(&w, 20000);
++	KUNIT_EXPECT_FALSE(test, RX(&w, empty, 20000));
++	WORN(&w, 20000, QUEST2_WORN_UNKNOWN);
++
++	worn_setup(test, &w);
++	RX(&w, prox_off, 1300);
++	worn_run(&w, 20000);
++	KUNIT_EXPECT_FALSE(test, RX(&w, longer, 20000));
++	WORN(&w, 20000, QUEST2_WORN_UNKNOWN);
++
++	/* any value but 0 is covered */
++	KUNIT_EXPECT_TRUE(test, RX(&w, other, 20000));
++	WORN(&w, 20000, QUEST2_WORN_YES);
++
++	/* too short for a time: doesn't count as a sample */
++	worn_setup(test, &w);
++	RX(&w, prox_off, 1300);
++	worn_run(&w, 20000);
++	RX(&w, imu_short, 22000);
++	WORN(&w, 22000, QUEST2_WORN_UNKNOWN);
++}
++
+ static struct kunit_case sb_test_cases[] = {
+ 	KUNIT_CASE(sb_test_beacon_one_byte),
+ 	KUNIT_CASE(sb_test_beacon_two_bytes),
+@@ -353,6 +586,11 @@ static struct kunit_case sb_test_cases[] = {
+ 	KUNIT_CASE(sb_test_pulse_limit),
+ 	KUNIT_CASE(sb_test_te_limit),
+ 	KUNIT_CASE(sb_test_display_frame),
++	KUNIT_CASE(sb_test_worn_reports),
++	KUNIT_CASE(sb_test_worn_setup),
++	KUNIT_CASE(sb_test_worn_setup_changes),
++	KUNIT_CASE(sb_test_worn_stale),
++	KUNIT_CASE(sb_test_worn_malformed),
+ 	{}
+ };
+ 
+diff --git a/drivers/misc/quest2-syncboss.c b/drivers/misc/quest2-syncboss.c
+index aa8492b8d..6b4acbe4b 100644
+--- a/drivers/misc/quest2-syncboss.c
++++ b/drivers/misc/quest2-syncboss.c
+@@ -40,6 +40,10 @@
+  * oqvr_beacon_form=enable (newer firmware); otherwise it never requests or
+  * drives the GPIO. Each stream uses one source: the pulses, or the TE line.
+  * The time offset state is in the device's time_offset attribute.
++ *
++ * Another driver can ask whether the headset is worn (quest2-worn.h). While
++ * one does, this driver also follows the proximity sensor's setup and reports
++ * as they pass by (struct sb_worn). It sends nothing for that.
+  */
+ 
+ #include <linux/atomic.h>
+@@ -56,6 +60,7 @@
+ #include <linux/moduleparam.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/mutex.h>
++#include <linux/notifier.h>
+ #include <linux/of_irq.h>
+ #include <linux/poll.h>
+ #include <linux/pm_runtime.h>
+@@ -238,6 +243,84 @@ struct sb_dev {
+ 	struct sb_misc m_main, m_stream, m_control;
+ };
+ 
++/* Whether the headset is worn. There is one MCU, so one state. */
++static DEFINE_SPINLOCK(sb_worn_lock);	/* protects sb_worn, sb_worn_users */
++static struct sb_worn sb_worn;
++static unsigned int sb_worn_users;
++static ATOMIC_NOTIFIER_HEAD(sb_worn_chain);
++
++static u64 sb_worn_now(void)
++{
++	return ktime_to_ms(ktime_get_boottime());
++}
++
++int quest2_syncboss_worn_register(struct notifier_block *nb)
++{
++	int ret = atomic_notifier_chain_register(&sb_worn_chain, nb);
++
++	if (ret)
++		return ret;
++	spin_lock(&sb_worn_lock);
++	if (!sb_worn_users)
++		sb_worn_reset(&sb_worn);
++	WRITE_ONCE(sb_worn_users, sb_worn_users + 1);
++	spin_unlock(&sb_worn_lock);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(quest2_syncboss_worn_register);
++
++void quest2_syncboss_worn_unregister(struct notifier_block *nb)
++{
++	if (atomic_notifier_chain_unregister(&sb_worn_chain, nb))
++		return;
++	spin_lock(&sb_worn_lock);
++	WRITE_ONCE(sb_worn_users, sb_worn_users - 1);
++	spin_unlock(&sb_worn_lock);
++}
++EXPORT_SYMBOL_GPL(quest2_syncboss_worn_unregister);
++
++enum quest2_worn quest2_syncboss_worn(void)
++{
++	enum quest2_worn state = QUEST2_WORN_UNKNOWN;
++
++	spin_lock(&sb_worn_lock);
++	if (sb_worn_users)
++		state = sb_worn_state(&sb_worn, sb_worn_now());
++	spin_unlock(&sb_worn_lock);
++	return state;
++}
++EXPORT_SYMBOL_GPL(quest2_syncboss_worn);
++
++/* The MCU starts or stops: forget the sensor */
++static void sb_worn_forget(void)
++{
++	spin_lock(&sb_worn_lock);
++	sb_worn_reset(&sb_worn);
++	spin_unlock(&sb_worn_lock);
++}
++
++static void sb_worn_note_cmd(int kind, const u8 *pkt, bool sent)
++{
++	if (!READ_ONCE(sb_worn_users))
++		return;
++	spin_lock(&sb_worn_lock);
++	sb_worn_cmd(&sb_worn, kind, pkt, sent);
++	spin_unlock(&sb_worn_lock);
++}
++
++static void sb_worn_note_packet(const u8 *pkt, size_t plen)
++{
++	bool covered;
++
++	if (!READ_ONCE(sb_worn_users))
++		return;
++	spin_lock(&sb_worn_lock);
++	covered = sb_worn_packet(&sb_worn, pkt, plen, sb_worn_now());
++	spin_unlock(&sb_worn_lock);
++	if (covered)
++		atomic_notifier_call_chain(&sb_worn_chain, QUEST2_WORN_YES, NULL);
++}
++
+ static bool sb_mcu_awake(struct sb_dev *sb)
+ {
+ 	/* High = awake. "Asleep" needs a stable low. */
+@@ -476,6 +559,7 @@ static void sb_process_rx(struct sb_dev *sb)
+ 			atomic_set(&sb->drv_reply, 1);
+ 		}
+ 		sb_nsync_update(sb, sb->rx_buf + off, plen);
++		sb_worn_note_packet(sb->rx_buf + off, plen);
+ 		sb_deliver(sb, sb->rx_buf + off, plen);
+ 		off += plen;
+ 	}
+@@ -570,6 +654,7 @@ static void sb_cmd_sent(struct sb_dev *sb, int kind, const u8 *pkt, size_t len,
+ 		started &= ~mask;
+ 	WRITE_ONCE(sb->cam_started, started);
+ 	sb_nice_gate_update(&sb->nice, kind, true);
++	sb_worn_note_cmd(kind, pkt, true);
+ 
+ 	if (kind == SB_CMD_WL_HAPTIC) {
+ 		/* frequent while a vibration plays: counted, logged rate-limited */
+@@ -686,6 +771,7 @@ static int sb_thread(void *data)
+ 					WRITE_ONCE(sb->cam_started,
+ 						   sb->cam_started | mask);
+ 				sb_nice_gate_update(&sb->nice, cmd, false);
++				sb_worn_note_cmd(cmd, pkt, false);
+ 				cmd_attempts = 0;
+ 			}
+ 			continue;
+@@ -763,6 +849,7 @@ static int sb_stream_start(struct sb_dev *sb)
+ 	spin_unlock(&sb->cmd_lock);
+ 	sb->cam_started = 0;
+ 	sb_nice_gate_reset(&sb->nice);
++	sb_worn_forget();
+ 	atomic_set(&sb->drv_reply, 0);
+ 	atomic_set(&sb->irq_storm, 0);
+ 	sb->irq_window_end = jiffies;
+@@ -915,6 +1002,7 @@ static void sb_stream_stop(struct sb_dev *sb)
+ 
+ 	kthread_stop(sb->thread);
+ 	sb->thread = NULL;
++	sb_worn_forget();
+ 	sb_cmd_drop_all(sb);
+ 
+ 	spi_bus_unlock(ctlr);
+diff --git a/drivers/misc/quest2-worn.h b/drivers/misc/quest2-worn.h
+new file mode 100644
+index 000000000..87639fc8c
+--- /dev/null
++++ b/drivers/misc/quest2-worn.h
+@@ -0,0 +1,30 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Whether the Oculus Quest 2 is worn, from the proximity sensor on the
++ * syncboss MCU. The syncboss driver only listens for it: it sends the MCU
++ * nothing for this, so there is an answer only while a client streams with
++ * the sensor configured and enabled.
++ */
++#ifndef QUEST2_WORN_H
++#define QUEST2_WORN_H
++
++struct notifier_block;
++
++enum quest2_worn {
++	QUEST2_WORN_UNKNOWN = 0,	/* no reading, or not one to rely on */
++	QUEST2_WORN_YES,
++	QUEST2_WORN_NO,
++};
++
++/* The state now. Always unknown while nothing is registered below. */
++enum quest2_worn quest2_syncboss_worn(void);
++
++/*
++ * Follow the sensor from the next stream or sensor setup on. @nb is called
++ * with QUEST2_WORN_YES on every report that the sensor is covered, from the
++ * syncboss thread, and must not sleep.
++ */
++int quest2_syncboss_worn_register(struct notifier_block *nb);
++void quest2_syncboss_worn_unregister(struct notifier_block *nb);
++
++#endif /* QUEST2_WORN_H */
+-- 
+2.53.0
+

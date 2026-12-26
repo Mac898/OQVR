@@ -1,0 +1,368 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 16:10:16 +1100
+Subject: [PATCH 135/149] misc: quest2-charger-status: Raise the charging
+ current only from below the float voltage
+
+A pack handed over full sits above the keepalive's 4.10 V float voltage.
+The charger's over-voltage status bit is then set although nothing is
+wrong, so with a raised charging current that bit can't tell a charger
+that ignores its float voltage from an ordinary handover.
+
+With either charging-current property, stay at 0.5 A until the battery
+has read below the float voltage, and only then set the step the property
+selects. From then on treat an over-voltage as the vendor driver does,
+status bit 1 set and the battery at least 40 mV above the float voltage,
+and pause charging. It resumes after two samples without it, at 0.5 A
+until the battery reads below the float voltage again.
+
+Without a property nothing changes except one more register read per
+period.
+
+Sources: smb5-lib.c:2363-2377 (BAT_OV judged against float + 40 mV);
+smb5-reg.h:42-44 (BATTERY_CHARGER_STATUS_2 bit 1).
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/quest2-charger-guard-test.c | 38 ++++++++++--
+ drivers/misc/quest2-charger-guard.h      | 40 +++++++++++--
+ drivers/misc/quest2-charger-status.c     | 75 +++++++++++++++++++-----
+ 3 files changed, 128 insertions(+), 25 deletions(-)
+
+diff --git a/drivers/misc/quest2-charger-guard-test.c b/drivers/misc/quest2-charger-guard-test.c
+index 197b6e007..4fd4d8475 100644
+--- a/drivers/misc/quest2-charger-guard-test.c
++++ b/drivers/misc/quest2-charger-guard-test.c
+@@ -301,8 +301,8 @@ static void q2chg_test_fcc_700ma(struct kunit *test)
+ 	int temp;
+ 
+ 	/* No property: 0.5 A; the 700 mA step: 0.70 A, at any temperature */
+-	KUNIT_EXPECT_EQ(test, q2chg_fcc_initial(Q2CHG_FCC_STEP_500MA), 0x0a);
+-	KUNIT_EXPECT_EQ(test, q2chg_fcc_initial(Q2CHG_FCC_STEP_700MA), 0x0e);
++	KUNIT_EXPECT_EQ(test, q2chg_fcc_reduced(Q2CHG_FCC_STEP_500MA), 0x0a);
++	KUNIT_EXPECT_EQ(test, q2chg_fcc_reduced(Q2CHG_FCC_STEP_700MA), 0x0e);
+ 	for (temp = -400; temp <= 800; temp++) {
+ 		KUNIT_EXPECT_EQ(test, q2chg_fcc_target(Q2CHG_FCC_STEP_500MA,
+ 						       temp), 0x0a);
+@@ -349,8 +349,6 @@ static void q2chg_test_fcc_1800ma(struct kunit *test)
+ 	int temp, offset;
+ 	u8 fcc;
+ 
+-	/* 0.70 A before the first gauge sample */
+-	KUNIT_EXPECT_EQ(test, q2chg_fcc_initial(Q2CHG_FCC_STEP_1800MA), 0x0e);
+ 	KUNIT_EXPECT_EQ(test, q2chg_cur_ma(Q2CHG_FCC_1800MA), 1800);
+ 
+ 	/* 1.80 A at 12.0..45.0 degC on the gauge, else 0.70 A */
+@@ -397,6 +395,37 @@ static void q2chg_test_fcc_1800ma(struct kunit *test)
+ 	KUNIT_EXPECT_NOT_NULL(test, readback(&s, Q2CHG_FCC_1800MA));
+ }
+ 
++static void q2chg_test_fcc_armed(struct kunit *test)
++{
++	struct q2chg_snapshot s;
++
++	/* Never without a property, whatever the voltage */
++	KUNIT_EXPECT_FALSE(test, q2chg_fcc_armed(Q2CHG_FCC_STEP_500MA, false,
++						 3700000, Q2CHG_FV_CAP));
++	/* Handed over full: not until the pack reads below 4.10 V */
++	KUNIT_EXPECT_FALSE(test, q2chg_fcc_armed(Q2CHG_FCC_STEP_1800MA, false,
++						 4391000, Q2CHG_FV_CAP));
++	KUNIT_EXPECT_FALSE(test, q2chg_fcc_armed(Q2CHG_FCC_STEP_1800MA, false,
++						 4100000, Q2CHG_FV_CAP));
++	KUNIT_EXPECT_TRUE(test, q2chg_fcc_armed(Q2CHG_FCC_STEP_1800MA, false,
++						4099000, Q2CHG_FV_CAP));
++	KUNIT_EXPECT_TRUE(test, q2chg_fcc_armed(Q2CHG_FCC_STEP_700MA, false,
++						4099000, Q2CHG_FV_CAP));
++	/* It stays so */
++	KUNIT_EXPECT_TRUE(test, q2chg_fcc_armed(Q2CHG_FCC_STEP_1800MA, true,
++						4110000, Q2CHG_FV_CAP));
++
++	/* Over-voltage: the bit and 40 mV above the float, not one alone */
++	snap(test, dump_keepalive, &s);
++	KUNIT_EXPECT_EQ(test, s.status2, 0x2a);
++	KUNIT_EXPECT_FALSE(test, q2chg_over_voltage(&s, 4139999, Q2CHG_FV_CAP));
++	KUNIT_EXPECT_TRUE(test, q2chg_over_voltage(&s, 4140000, Q2CHG_FV_CAP));
++	KUNIT_EXPECT_FALSE(test, q2chg_over_voltage(&s, 4391000,
++						    Q2CHG_FV_NOT_WORN));
++	snap(test, dump_not_worn, &s);
++	KUNIT_EXPECT_FALSE(test, q2chg_over_voltage(&s, 4391000, Q2CHG_FV_CAP));
++}
++
+ static void q2chg_test_fcc_step_select(struct kunit *test)
+ {
+ 	const char *why;
+@@ -653,6 +682,7 @@ static struct kunit_case q2chg_test_cases[] = {
+ 	KUNIT_CASE(q2chg_test_fcc_700ma),
+ 	KUNIT_CASE(q2chg_test_fcc_1800ma),
+ 	KUNIT_CASE(q2chg_test_fcc_step_select),
++	KUNIT_CASE(q2chg_test_fcc_armed),
+ 	KUNIT_CASE(q2chg_test_bite),
+ 	KUNIT_CASE(q2chg_test_guard_stops),
+ 	KUNIT_CASE(q2chg_test_guard_temperature),
+diff --git a/drivers/misc/quest2-charger-guard.h b/drivers/misc/quest2-charger-guard.h
+index 50e7c4eb0..4074f9feb 100644
+--- a/drivers/misc/quest2-charger-guard.h
++++ b/drivers/misc/quest2-charger-guard.h
+@@ -21,6 +21,8 @@
+ #define Q2CHG_STATUS_1		0x1006	/* bits 2:0: charger state */
+ #define Q2CHG_STATE_MASK	0x07
+ #define Q2CHG_STATE_DISABLE	7	/* charging disabled */
++#define Q2CHG_STATUS_2		0x1007
++#define Q2CHG_BAT_OV		0x02	/* battery above the float voltage */
+ #define Q2CHG_STATUS_7		0x100d	/* bits 5:2: JEITA soft/hard hot/cold */
+ #define Q2CHG_CHG_EN_CMD	0x1042	/* bit 0: charging enable */
+ #define Q2CHG_CHG_PAUSE_CMD	0x1043	/* bit 0: charging pause */
+@@ -91,8 +93,7 @@
+  * while the pack gauge reads 12.0..45.0 degC; at 10.0..12.0 degC it is
+  * 0.70 A as above. The gauge reads about 1.5 degC above the thermistor, so
+  * its 45.0 degC is below the profile's 45 degC and its 12.0 degC (the
+- * profile's cold hysteresis point) is above the profile's 10 degC. At
+- * probe, before the first gauge sample, it is 0.70 A.
++ * profile's cold hysteresis point) is above the profile's 10 degC.
+  */
+ #define Q2CHG_FCC_1800MA	0x24	/* 1.80 A */
+ #define Q2CHG_FCC_FULL_TEMP_MIN	120	/* 0.1 degC on the gauge */
+@@ -123,8 +124,8 @@ q2chg_fcc_step_select(bool step_700ma, bool step_1800ma, const char **why)
+ 	return Q2CHG_FCC_STEP_500MA;
+ }
+ 
+-/* The fast-charge current of a step before any gauge sample (at probe) */
+-static inline u8 q2chg_fcc_initial(enum q2chg_fcc_step step)
++/* The fast-charge current of a step outside the full current's range */
++static inline u8 q2chg_fcc_reduced(enum q2chg_fcc_step step)
+ {
+ 	switch (step) {
+ 	case Q2CHG_FCC_STEP_1800MA:
+@@ -142,7 +143,7 @@ static inline u8 q2chg_fcc_target(enum q2chg_fcc_step step, int temp)
+ 	if (step == Q2CHG_FCC_STEP_1800MA &&
+ 	    temp >= Q2CHG_FCC_FULL_TEMP_MIN && temp <= Q2CHG_FCC_FULL_TEMP_MAX)
+ 		return Q2CHG_FCC_1800MA;
+-	return q2chg_fcc_initial(step);
++	return q2chg_fcc_reduced(step);
+ }
+ 
+ /*
+@@ -160,6 +161,7 @@ static const u8 q2chg_jeita_thr_stock[Q2CHG_JEITA_THR_LEN] = {
+ /* The charger registers the keepalive decides on, as read in one pass */
+ struct q2chg_snapshot {
+ 	u8 status1;
++	u8 status2;
+ 	u8 status7;
+ 	u8 en;
+ 	u8 pause;
+@@ -187,6 +189,7 @@ struct q2chg_snapshot_reg {
+ #define Q2CHG_SNAP(a, f) { a, offsetof(struct q2chg_snapshot, f) }
+ static const struct q2chg_snapshot_reg q2chg_snapshot_regs[] = {
+ 	Q2CHG_SNAP(Q2CHG_STATUS_1, status1),
++	Q2CHG_SNAP(Q2CHG_STATUS_2, status2),
+ 	Q2CHG_SNAP(Q2CHG_STATUS_7, status7),
+ 	Q2CHG_SNAP(Q2CHG_CHG_EN_CMD, en),
+ 	Q2CHG_SNAP(Q2CHG_CHG_PAUSE_CMD, pause),
+@@ -270,6 +273,33 @@ static inline u8 q2chg_fv_target(u8 handover_fv)
+ 	return min_t(u8, handover_fv, Q2CHG_FV_CAP);
+ }
+ 
++/*
++ * A raised fast-charge step (0.70 or 1.80 A) starts from a pack below the
++ * float voltage. A pack handed over above it stays at 0.5 A until it has been
++ * seen below, so that an over-voltage afterwards means the charger, not
++ * the handover.
++ */
++static inline bool q2chg_fcc_armed(enum q2chg_fcc_step step, bool armed,
++				   int voltage_uv, u8 fv)
++{
++	return step != Q2CHG_FCC_STEP_500MA &&
++	       (armed || voltage_uv < q2chg_fv_mv(fv) * 1000);
++}
++
++/*
++ * Battery over-voltage as the vendor driver judges it: the charger's status
++ * bit alone is also set with an ordinary full pack, so the battery voltage
++ * must read 40 mV or more above the float voltage too.
++ */
++#define Q2CHG_BAT_OV_MARGIN_UV	40000
++
++static inline bool q2chg_over_voltage(const struct q2chg_snapshot *s,
++				      int voltage_uv, u8 fv)
++{
++	return (s->status2 & Q2CHG_BAT_OV) &&
++	       voltage_uv >= q2chg_fv_mv(fv) * 1000 + Q2CHG_BAT_OV_MARGIN_UV;
++}
++
+ #define Q2CHG_RESUME_SAMPLES	2	/* consecutive samples in range */
+ 
+ /*
+diff --git a/drivers/misc/quest2-charger-status.c b/drivers/misc/quest2-charger-status.c
+index cf40d0d9d..fefed340e 100644
+--- a/drivers/misc/quest2-charger-status.c
++++ b/drivers/misc/quest2-charger-status.c
+@@ -34,15 +34,16 @@
+  *
+  * It writes exactly five registers, all volatile charger state:
+  *
+- *   FAST_CHARGE_CURRENT_CFG (0x1061) := 0x0a once at probe (0.5 A at
+- *       50 mA per step, under a third of the profile's 1.82 A), or 0x0e
+- *       (0.70 A, the profile's reduced current of 0.72 A rounded down to
+- *       the step) with the "oculus,charging-current-700ma" DT property.
+- *       With "oculus,charging-current-1800ma" instead it is 0x0e at probe
+- *       and then, every 30 s while charging, 0x24 (1.80 A, the profile's
+- *       1.82 A as Android leaves it) while the battery gauge reads
+- *       12.0..45.0 degC and 0x0e at 10.0..12.0 degC, read back right after
+- *       each change. Both properties at once select 0x0a;
++ *   FAST_CHARGE_CURRENT_CFG (0x1061) := 0x0a at probe (0.5 A at 50 mA per
++ *       step, under a third of the profile's 1.82 A). A DT property selects
++ *       a higher step, set once the battery has read below the float
++ *       voltage and read back right after each change:
++ *       "oculus,charging-current-700ma" 0x0e (0.70 A, the profile's reduced
++ *       current of 0.72 A rounded down to the step);
++ *       "oculus,charging-current-1800ma", every 30 s while charging, 0x24
++ *       (1.80 A, the profile's 1.82 A as Android leaves it) while the
++ *       battery gauge reads 12.0..45.0 degC and 0x0e at 10.0..12.0 degC.
++ *       Both properties at once select 0x0a;
+  *   FLOAT_VOLTAGE_CFG (0x1070) := 0x32 (4.10 V) once at probe if it reads
+  *       above that, never upwards. 4.10 V is the lowest float voltage the
+  *       battery profile uses at or below 45 degC for any pack state, and the
+@@ -70,6 +71,12 @@
+  * the watchdog bite disables charging too if that write didn't take; this
+  * lasts until reboot.
+  *
++ * With a higher step in force, a battery over-voltage as the vendor driver
++ * judges it (BATTERY_CHARGER_STATUS_2, 0x1007, bit 1 set and the battery
++ * 40 mV or more above the float voltage) also pauses charging; it resumes
++ * like a temperature stop, at 0.5 A until the battery reads below the float
++ * voltage again.
++ *
+  * A voltage or gauge stop sticks until reboot. A temperature stop pauses
+  * charging: it resumes once the battery reads 12.0..43.0 degC on two samples
+  * in a row (45 degC and 43 degC are the stock charger's soft JEITA warm point
+@@ -234,6 +241,7 @@ static void q2chg_log_handover(struct device *dev,
+ 
+ #define Q2CHG_REASON_TEMP	"battery temperature out of range"
+ #define Q2CHG_REASON_CHIP	"charger chip too hot"
++#define Q2CHG_REASON_OV		"battery over-voltage"
+ 
+ struct q2chg_keepalive {
+ 	struct device *dev;
+@@ -264,6 +272,8 @@ struct q2chg_keepalive {
+ 	unsigned int bites;
+ 	enum q2chg_handover handover;
+ 	enum q2chg_fcc_step fcc_step;
++	bool fcc_armed;		/* the battery has read below the float voltage */
++	bool fcc_ov;		/* paused for a battery over-voltage */
+ 	u8 fcc_set;		/* the fast-charge current the keepalive set */
+ 	u8 fv;			/* handover float voltage */
+ 	u8 fv_target;		/* the float voltage the keepalive set */
+@@ -362,6 +372,24 @@ static void q2chg_pause_chip(struct q2chg_keepalive *ka)
+ 		ka->voltage_uv, ret, Q2CHG_RESUME_SAMPLES);
+ }
+ 
++/* A battery over-voltage with a raised fast-charge step: pause charging */
++static void q2chg_pause_over_voltage(struct q2chg_keepalive *ka,
++				     const struct q2chg_snapshot *s)
++{
++	int ret;
++
++	ka->state = Q2CHG_PAUSED;
++	ka->stop_reason = Q2CHG_REASON_OV;
++	ka->cool_samples = 0;
++	ka->fcc_ov = true;
++	ret = q2chg_masked_write(ka->sdev, Q2CHG_CHG_EN_CMD, BIT(0), 0);
++	dev_err(ka->dev,
++		"charging stopped: %s: %d uV with the float voltage at %d mV (charger status 0x%02x, charging-disable write %d); resumes at %d mA after %u samples without it\n",
++		Q2CHG_REASON_OV, ka->voltage_uv, q2chg_fv_mv(ka->fv_target),
++		s->status2, ret, q2chg_cur_ma(Q2CHG_FCC_KEEPALIVE),
++		Q2CHG_RESUME_SAMPLES);
++}
++
+ /*
+  * The charger no longer reads as the keepalive set it, or can't be read:
+  * disable charging, then stop all writes including the watchdog pet, so the
+@@ -518,6 +546,9 @@ static void q2chg_resume_charging(struct q2chg_keepalive *ka)
+ 	ka->state = Q2CHG_CHARGING;
+ 	ka->stop_reason = NULL;
+ 	ka->resumes++;
++	if (ka->fcc_ov)
++		ka->fcc_armed = false;
++	ka->fcc_ov = false;
+ 	dev_info(ka->dev,
+ 		 "charging resumed: battery at %s degC and charger chip (0x%02x) back in range on %u samples (charging-enable write %d, resume %u)\n",
+ 		 q2chg_temp_str(ka->temp, t, sizeof(t)), ka->die_temp,
+@@ -531,7 +562,7 @@ static void q2chg_work(struct work_struct *work)
+ 	struct q2chg_snapshot s;
+ 	int temp, voltage_uv, ret;
+ 	const char *why;
+-	bool gauge_ok, bitten;
++	bool gauge_ok, bitten, over;
+ 	u64 now_ms;
+ 	u8 icl;
+ 
+@@ -580,8 +611,16 @@ static void q2chg_work(struct work_struct *work)
+ 		ka->voltage_uv = voltage_uv;
+ 	}
+ 
++	over = gauge_ok && ka->fcc_armed &&
++	       q2chg_over_voltage(&s, voltage_uv, ka->fv_target);
++	if (ka->state == Q2CHG_CHARGING && over)
++		q2chg_pause_over_voltage(ka, &s);
++	else if (ka->state == Q2CHG_CHARGING && gauge_ok)
++		ka->fcc_armed = q2chg_fcc_armed(ka->fcc_step, ka->fcc_armed,
++						voltage_uv, ka->fv_target);
++
+ 	switch (q2chg_guard(ka->state, &ka->cool_samples, gauge_ok, ka->temp,
+-			    ka->voltage_uv, q2chg_chip_hot(&s),
++			    ka->voltage_uv, q2chg_chip_hot(&s) || over,
+ 			    !ka->pet_fails && ka->last_pet_ms)) {
+ 	case Q2CHG_STOP_GAUGE:
+ 		q2chg_stop_charging(ka, "battery gauge read failed", true);
+@@ -620,7 +659,9 @@ static void q2chg_work(struct work_struct *work)
+ 	 * means the gauge read in this period (a failed read stops it).
+ 	 */
+ 	if (ka->state == Q2CHG_CHARGING) {
+-		q2chg_set_fcc(ka, q2chg_fcc_target(ka->fcc_step, ka->temp));
++		q2chg_set_fcc(ka, ka->fcc_armed ?
++			      q2chg_fcc_target(ka->fcc_step, ka->temp) :
++			      Q2CHG_FCC_KEEPALIVE);
+ 		if (ka->halted)
+ 			return;
+ 	}
+@@ -691,7 +732,7 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 			  "temp_0.1C %d\nvoltage_uV %d\ncharge_state %u\n"
+ 			  "state %s\ntemp_stops %u\nresumes %u\n"
+ 			  "resume_0.1C %d..%d\nhandover %s\nfloat_mV %d\n"
+-			  "float_set_mV %d\nfast_charge_set_mA %d\nhalted %s\nbitten %s\nbites %u\n"
++			  "float_set_mV %d\nfast_charge_set_mA %d\nfast_charge_armed %s\nhalted %s\nbitten %s\nbites %u\n"
+ 			  "die_temp_status 0x%02x\nchip_stops %u\n"
+ 			  "input_limit_mA %d\ninput_limit_set_mA %d\n",
+ 			  ka->halted ? "stopped" :
+@@ -704,6 +745,7 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 			  ka->handover == Q2CHG_HANDOVER_WORN ? "worn" : "not-worn",
+ 			  q2chg_fv_mv(ka->fv), q2chg_fv_mv(ka->fv_target),
+ 			  q2chg_cur_ma(ka->fcc_set),
++			  ka->fcc_armed ? "yes" : "no",
+ 			  ka->halted ? "yes" : "no", ka->bitten ? "yes" : "no",
+ 			  ka->bites, ka->die_temp, ka->chip_stops,
+ 			  q2chg_cur_ma(ka->icl), q2chg_cur_ma(ka->icl_set));
+@@ -803,8 +845,9 @@ static int q2chg_keepalive_start(struct spmi_device *sdev)
+ 		return ret;
+ 
+ 	/*
+-	 * Cap the fast-charge current: 0.5 A, or the step a DT property
+-	 * selects. Input current, JEITA and timers keep Android's values.
++	 * Cap the fast-charge current at 0.5 A; the periodic work sets the
++	 * step a DT property selects. Input current, JEITA and timers keep
++	 * Android's values.
+ 	 */
+ 	step_700ma = device_property_read_bool(dev,
+ 					       "oculus,charging-current-700ma");
+@@ -814,7 +857,7 @@ static int q2chg_keepalive_start(struct spmi_device *sdev)
+ 	if (why)
+ 		dev_err(dev, "%s; fast-charge current %d mA\n", why,
+ 			q2chg_cur_ma(Q2CHG_FCC_KEEPALIVE));
+-	ka->fcc_set = q2chg_fcc_initial(ka->fcc_step);
++	ka->fcc_set = Q2CHG_FCC_KEEPALIVE;
+ 	ret = q2chg_write(sdev, Q2CHG_FCC_CFG, ka->fcc_set);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret,
+-- 
+2.53.0
+

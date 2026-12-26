@@ -1,0 +1,307 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 16:56:20 +1100
+Subject: [PATCH 145/149] misc: quest2-syncboss: Treat dropped data as a lost
+ proximity report
+
+The MCU reports the proximity sensor only when it changes. A frame dropped
+for a bad magic or checksum or an SPI error, or the rest of one after a
+packet that runs past its end, may have held the report that the sensor is
+covered. Nothing noticed: the IMU samples go on, and the headset kept
+reading as not worn for as long as it was worn, with a 4.40 V float voltage
+in the charger driver.
+
+Once the sensor is enabled, make the state unknown after any dropped data
+until the next report. The MCU sends one on the next change or after a new
+enable, never by itself, so without either the state stays unknown until the
+stream ends. A busy MCU sends no data and is read again, which drops nothing.
+
+Tell the charger driver too, so that it lowers a 4.40 V float voltage at
+once. This is an event of its own: unlike the MCU's restarts, repeated drops
+don't keep the float voltage down until reboot.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/quest2-charger-status.c | 16 +++----
+ drivers/misc/quest2-syncboss-proto.h | 22 ++++++++--
+ drivers/misc/quest2-syncboss-test.c  | 62 ++++++++++++++++++++++++++++
+ drivers/misc/quest2-syncboss.c       | 35 +++++++++++++---
+ drivers/misc/quest2-worn.h           | 11 +++--
+ 5 files changed, 128 insertions(+), 18 deletions(-)
+
+diff --git a/drivers/misc/quest2-charger-status.c b/drivers/misc/quest2-charger-status.c
+index 99fd7c8bf..29f0ea25c 100644
+--- a/drivers/misc/quest2-charger-status.c
++++ b/drivers/misc/quest2-charger-status.c
+@@ -121,8 +121,9 @@
+  * driver, which only listens: the sensor reports while a client has it
+  * enabled. A report that it is covered lowers the float voltage at once. No
+  * reading counts as worn: the client or its stream has ended, the MCU has
+- * restarted or the sensor is off. Only the first reading may take two minutes
+- * from probe. The first period that misses any of these lowers the float
++ * restarted, data from it was dropped since the last report, which may have
++ * been a newer one, or the sensor is off. Only the first reading may take two
++ * minutes from probe. The first period that misses any of these lowers the float
+  * voltage to 4.10 V and reads it back. The battery temperature limits are the
+  * keepalive's own, stricter than the vendor driver's. The vendor driver's cap
+  * by pack age is the one in the handover, not updated.
+@@ -333,7 +334,7 @@ struct q2chg_keepalive {
+ 	unsigned int fv_raises;
+ 	struct notifier_block worn_nb;
+ 	bool worn_nb_on;
+-	bool worn_event;	/* covered, or the MCU restarted, since the last pass */
++	bool worn_event;	/* any event from the sensor since the last pass */
+ 	bool mcu_restarts;	/* the MCU keeps restarting, for good */
+ 	u64 mcu_restart_ms;	/* the notifier's own */
+ 	enum q2chg_fcc_step fcc_step;
+@@ -712,16 +713,17 @@ static enum quest2_worn q2chg_worn(struct q2chg_keepalive *ka)
+ }
+ 
+ /*
+- * The proximity sensor is covered, or its MCU restarted: look at a 4.40 V float
+- * voltage now. At 4.10 V the next period is soon enough.
++ * The proximity sensor is covered, its MCU restarted or a report may have been
++ * lost: look at a 4.40 V float voltage now. At 4.10 V the next period is soon
++ * enough.
+  */
+-static int q2chg_worn_event(struct notifier_block *nb, unsigned long state,
++static int q2chg_worn_event(struct notifier_block *nb, unsigned long event,
+ 			    void *data)
+ {
+ 	struct q2chg_keepalive *ka =
+ 		container_of(nb, struct q2chg_keepalive, worn_nb);
+ 
+-	if (state == QUEST2_WORN_UNKNOWN) {
++	if (event == QUEST2_WORN_EV_RESTART) {
+ 		u64 now_ms = ktime_get_boottime() / NSEC_PER_MSEC;
+ 
+ 		if (q2chg_mcu_restarts(ka->mcu_restart_ms, now_ms))
+diff --git a/drivers/misc/quest2-syncboss-proto.h b/drivers/misc/quest2-syncboss-proto.h
+index 355c9ba19..c7d1d63da 100644
+--- a/drivers/misc/quest2-syncboss-proto.h
++++ b/drivers/misc/quest2-syncboss-proto.h
+@@ -915,14 +915,17 @@ static inline bool sb_status_reply(const u8 *pkt, size_t plen, u8 seq,
+  * - IMU samples (about 1000 per second) are still arriving, the last one at
+  *   most SB_WORN_STALE_MS ago, both now and when the report came;
+  * - the MCU has not restarted, which loses the setup: no wakeup reason
+- *   packet, and the MCU time in the IMU samples has not gone back.
++ *   packet, and the MCU time in the IMU samples has not gone back;
++ * - nothing the MCU sent since the report was dropped (sb_worn_lost()). What
++ *   was dropped may have been the report that the sensor is covered, which
++ *   the MCU does not repeat.
+  *
+  * Covered counts as worn at once, as in the vendor driver, and in any case.
+  * Uncovered counts as not worn once it has lasted SB_WORN_OFF_MS. Everything
+  * else is unknown. Both times are choices of this driver, not vendor values.
+  *
+- * A restart of the MCU within a stream, which no command asks for, is also
+- * reported as an event of its own.
++ * A restart of the MCU within a stream, which no command asks for, and dropped
++ * data are also reported as events of their own.
+  */
+ #define SB_WORN_STALE_MS	1000
+ #define SB_WORN_OFF_MS		10000
+@@ -947,6 +950,7 @@ enum sb_worn_event {
+ 	SB_WORN_NONE = 0,
+ 	SB_WORN_COVERED,
+ 	SB_WORN_RESTART,
++	SB_WORN_LOST,
+ };
+ 
+ static inline void sb_worn_reset(struct sb_worn *w)
+@@ -1049,6 +1053,18 @@ sb_worn_packet(struct sb_worn *w, const u8 *pkt, size_t plen, u64 now_ms)
+ 	return event;
+ }
+ 
++/*
++ * Data from the MCU was dropped. With the sensor enabled that may have been a
++ * report, so the state is unknown until the next one, which the MCU sends on
++ * the next change or after a new enable. The setup stays valid: had the MCU
++ * restarted, its time in the next IMU sample would show it.
++ */
++static inline enum sb_worn_event sb_worn_lost(struct sb_worn *w)
++{
++	w->reported = false;
++	return w->enabled ? SB_WORN_LOST : SB_WORN_NONE;
++}
++
+ static inline enum quest2_worn sb_worn_state(const struct sb_worn *w,
+ 					     u64 now_ms)
+ {
+diff --git a/drivers/misc/quest2-syncboss-test.c b/drivers/misc/quest2-syncboss-test.c
+index e522a9f88..da1919e73 100644
+--- a/drivers/misc/quest2-syncboss-test.c
++++ b/drivers/misc/quest2-syncboss-test.c
+@@ -567,6 +567,67 @@ static void sb_test_worn_restart(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, RX(&w, prox_on, 50001), SB_WORN_COVERED);
+ }
+ 
++/*
++ * A dropped frame, or the rest of one, may have held the report "covered",
++ * which the MCU doesn't repeat
++ */
++static void sb_test_worn_lost(struct kunit *test)
++{
++	static u8 frame[SB_TRANS_LEN];
++	struct sb_worn w;
++
++	/* the recorded report in a frame: good, and with one bit flipped */
++	put_unaligned_le32(SB_RX_MAGIC, frame);
++	memcpy(frame + SB_FRAME_HDR_LEN, prox_on, sizeof(prox_on));
++	frame[4] = sb_checksum(frame, SB_TRANS_LEN);
++	KUNIT_EXPECT_EQ(test, sb_check_rx_frame(frame), 0);
++	KUNIT_EXPECT_EQ(test, sb_next_packet(frame, SB_FRAME_HDR_LEN),
++			(int)sizeof(prox_on));
++	frame[SB_FRAME_HDR_LEN + 3] ^= 0x10;
++	KUNIT_EXPECT_EQ(test, sb_check_rx_frame(frame), -EBADMSG);
++
++	worn_setup(test, &w);
++	RX(&w, prox_off, 1300);
++	worn_run(&w, 20000);
++	WORN(&w, 20000, QUEST2_WORN_NO);
++	KUNIT_EXPECT_EQ(test, sb_worn_lost(&w), SB_WORN_LOST);
++	WORN(&w, 20000, QUEST2_WORN_UNKNOWN);
++
++	/* time and IMU samples alone don't bring it back */
++	worn_run(&w, 3600000);
++	WORN(&w, 3600000, QUEST2_WORN_UNKNOWN);
++
++	/* the next report does, and has to last again */
++	RX(&w, prox_off, 3600000);
++	worn_run(&w, 3600000 + SB_WORN_OFF_MS);
++	WORN(&w, 3599999 + SB_WORN_OFF_MS, QUEST2_WORN_UNKNOWN);
++	WORN(&w, 3600000 + SB_WORN_OFF_MS, QUEST2_WORN_NO);
++
++	/* so does a new enable, but only through its report */
++	sb_worn_lost(&w);
++	SENT(&w, prox_enable);
++	worn_run(&w, 3700000);
++	WORN(&w, 3700000, QUEST2_WORN_UNKNOWN);
++	KUNIT_EXPECT_EQ(test, RX(&w, prox_on, 3700100), SB_WORN_COVERED);
++	WORN(&w, 3700100, QUEST2_WORN_YES);
++	KUNIT_EXPECT_EQ(test, sb_worn_lost(&w), SB_WORN_LOST);
++	WORN(&w, 3700100, QUEST2_WORN_UNKNOWN);
++
++	/* a restart hidden by the drop shows in the next IMU sample */
++	worn_setup(test, &w);
++	RX(&w, prox_off, 1300);
++	worn_run(&w, 20000);
++	sb_worn_lost(&w);
++	KUNIT_EXPECT_EQ(test, worn_imu(&w, 57825, 20200), SB_WORN_RESTART);
++	RX(&w, prox_off, 20300);
++	worn_imu(&w, 20000000, 40000);
++	WORN(&w, 40000, QUEST2_WORN_UNKNOWN);
++
++	/* before the sensor is enabled there is nothing to lose */
++	sb_worn_reset(&w);
++	KUNIT_EXPECT_EQ(test, sb_worn_lost(&w), SB_WORN_NONE);
++}
++
+ static void sb_test_worn_malformed(struct kunit *test)
+ {
+ 	static const u8 empty[] = { 0xcf, 0x00, 0x00 };
+@@ -622,6 +683,7 @@ static struct kunit_case sb_test_cases[] = {
+ 	KUNIT_CASE(sb_test_worn_setup_changes),
+ 	KUNIT_CASE(sb_test_worn_stale),
+ 	KUNIT_CASE(sb_test_worn_restart),
++	KUNIT_CASE(sb_test_worn_lost),
+ 	KUNIT_CASE(sb_test_worn_malformed),
+ 	{}
+ };
+diff --git a/drivers/misc/quest2-syncboss.c b/drivers/misc/quest2-syncboss.c
+index f327815df..32f72a354 100644
+--- a/drivers/misc/quest2-syncboss.c
++++ b/drivers/misc/quest2-syncboss.c
+@@ -308,6 +308,18 @@ static void sb_worn_note_cmd(int kind, const u8 *pkt, bool sent)
+ 	spin_unlock(&sb_worn_lock);
+ }
+ 
++static void sb_worn_notify(enum sb_worn_event event)
++{
++	static const u8 events[] = {
++		[SB_WORN_COVERED] = QUEST2_WORN_EV_COVERED,
++		[SB_WORN_RESTART] = QUEST2_WORN_EV_RESTART,
++		[SB_WORN_LOST] = QUEST2_WORN_EV_LOST,
++	};
++
++	if (event != SB_WORN_NONE)
++		atomic_notifier_call_chain(&sb_worn_chain, events[event], NULL);
++}
++
+ static void sb_worn_note_packet(const u8 *pkt, size_t plen)
+ {
+ 	enum sb_worn_event event;
+@@ -317,11 +329,20 @@ static void sb_worn_note_packet(const u8 *pkt, size_t plen)
+ 	spin_lock(&sb_worn_lock);
+ 	event = sb_worn_packet(&sb_worn, pkt, plen, sb_worn_now());
+ 	spin_unlock(&sb_worn_lock);
+-	if (event != SB_WORN_NONE)
+-		atomic_notifier_call_chain(&sb_worn_chain,
+-					   event == SB_WORN_COVERED ?
+-					   QUEST2_WORN_YES : QUEST2_WORN_UNKNOWN,
+-					   NULL);
++	sb_worn_notify(event);
++}
++
++/* A frame, or the rest of one, was dropped */
++static void sb_worn_note_lost(void)
++{
++	enum sb_worn_event event;
++
++	if (!READ_ONCE(sb_worn_users))
++		return;
++	spin_lock(&sb_worn_lock);
++	event = sb_worn_lost(&sb_worn);
++	spin_unlock(&sb_worn_lock);
++	sb_worn_notify(event);
+ }
+ 
+ static bool sb_mcu_awake(struct sb_dev *sb)
+@@ -569,6 +590,7 @@ static void sb_process_rx(struct sb_dev *sb)
+ 	if (plen == -EOVERFLOW) {
+ 		sb->st.overflow++;
+ 		dev_err_ratelimited(sb->dev, "data packet overflow\n");
++		sb_worn_note_lost();
+ 	}
+ }
+ 
+@@ -754,6 +776,9 @@ static int sb_thread(void *data)
+ 		}
+ 
+ 		if (ret) {
++			/* A busy MCU sent no data: it is read again */
++			if (ret != -EAGAIN)
++				sb_worn_note_lost();
+ 			if (++consec_err > SB_MAX_CONSEC_ERRORS) {
+ 				dev_err(sb->dev, "%u consecutive failed transactions, stopping stream\n",
+ 					consec_err);
+diff --git a/drivers/misc/quest2-worn.h b/drivers/misc/quest2-worn.h
+index e652009bf..8de64a270 100644
+--- a/drivers/misc/quest2-worn.h
++++ b/drivers/misc/quest2-worn.h
+@@ -16,14 +16,19 @@ enum quest2_worn {
+ 	QUEST2_WORN_NO,
+ };
+ 
++enum quest2_worn_event {
++	QUEST2_WORN_EV_COVERED = 1,	/* the sensor reports covered */
++	QUEST2_WORN_EV_RESTART,		/* the MCU restarted by itself */
++	QUEST2_WORN_EV_LOST,		/* a report may have been lost */
++};
++
+ /* The state now. Always unknown while nothing is registered below. */
+ enum quest2_worn quest2_syncboss_worn(void);
+ 
+ /*
+  * Follow the sensor from the next stream or sensor setup on. @nb is called
+- * with QUEST2_WORN_YES on every report that the sensor is covered, and with
+- * QUEST2_WORN_UNKNOWN each time the MCU restarts by itself within a stream. The
+- * calls come from the syncboss thread and must not sleep.
++ * with one of the events above. The calls come from the syncboss thread and
++ * must not sleep.
+  */
+ int quest2_syncboss_worn_register(struct notifier_block *nb);
+ void quest2_syncboss_worn_unregister(struct notifier_block *nb);
+-- 
+2.53.0
+

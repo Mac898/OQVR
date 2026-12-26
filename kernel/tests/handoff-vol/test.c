@@ -130,6 +130,17 @@ static void disjoint(void)
 	expect("disjoint: range at the top of the 32-bit space", qh_ranges_disjoint(r, 2), 1);
 }
 
+/* The consumer reads exactly the blocks the app writes canaries to, in the app's order */
+static void canary_blocks(void)
+{
+	u32 groups = (90ull << 30) / VOL_GROUP_BYTES, bad = 0;
+
+	for (u32 i = 0; i < groups * 2; i++)
+		bad += qh_vol_canary_block(i) !=
+		       (i / 2 * VOL_GROUP_BYTES + (i % 2 ? VOL_GROUP_BYTES - VOL_BLOCK : 0)) / VOL_BLOCK;
+	expect("canary blocks: the first and last of every group", bad, 0);
+}
+
 static void write_ranges(void)
 {
 	u64 start[8], len[8];
@@ -157,12 +168,47 @@ static void write_ranges(void)
 	expect("write ranges: too many groups for the array gives 0", qh_vol_write_ranges(ext, 2, start, len, 2), 0);
 }
 
+/* The largest volume the loader maps, in the most extents one file may have */
+static void largest(void)
+{
+	u32 groups = (90ull << 30) / VOL_GROUP_BYTES, per = groups / VOL_MAX_EXTENTS + 1, left = groups, n = 0, at = 0;
+	struct qh_vol_trailer t = { .group_blocks = 512, .n_groups = groups };
+	u64 *start = calloc(groups, sizeof(*start)), *len = calloc(groups, sizeof(*len));
+	u64 *r = calloc(VOL_MAX_EXTENTS, sizeof(*r)), sum = 0;
+	u8 *ext = calloc(VOL_MAX_EXTENTS, 12);
+
+	if (!start || !len || !r || !ext)
+		exit(2);
+	for (; left; n++) {
+		/* as many groups an extent as leaves one for each of the others; a free group between two */
+		u32 g = left - (VOL_MAX_EXTENTS - n - 1) < per ? left - (VOL_MAX_EXTENTS - n - 1) : per;
+
+		put_ext(ext + n * 12, (groups - left) * 512, at, g * 512);
+		r[n] = (u64)at << 32 | g * 512;
+		at += (g + 1) * 512;
+		left -= g;
+	}
+	expect("largest: in the most extents", n, VOL_MAX_EXTENTS);
+	expect("largest: layout passes", qh_vol_layout_ok(ext, n, groups * 512, &t), 1);
+	expect("largest: disjoint", qh_ranges_disjoint(r, n), 1);
+	expect("largest: a write range per group", qh_vol_write_ranges(ext, n, start, len, groups), groups);
+	for (u32 i = 0; i < groups; i++)
+		sum += len[i];
+	expect("largest: every block but the canaries", sum == (u64)groups * 510, 1);
+	free(start);
+	free(len);
+	free(r);
+	free(ext);
+}
+
 int main(void)
 {
 	canaries();
 	layout();
 	disjoint();
+	canary_blocks();
 	write_ranges();
+	largest();
 	printf("%s (%d failed)\n", fails ? "FAIL" : "PASS", fails);
 	return !!fails;
 }

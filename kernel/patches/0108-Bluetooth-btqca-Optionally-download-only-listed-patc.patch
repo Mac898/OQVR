@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 9 Dec 2026 22:58:55 +1100
+Subject: [PATCH 108/188] Bluetooth: btqca: Optionally download only listed
+ patch and NVM files
+
+The setup of a Qualcomm controller downloads whatever patch and NVM
+files the firmware loader finds into the controller's RAM. On a board
+where the files must be exactly the ones the vendor ships (the NVM file
+carries board-specific RF settings), a wrong or replaced file should not
+reach the controller.
+
+Add BT_QCA_FW_PIN. With it, btqca hashes each patch and NVM file and
+downloads it only if its SHA-256 digest is listed in the new fw_sha256
+module parameter; otherwise the setup fails with -EACCES and nothing of
+that file is sent. A file that cannot be read fails the setup as well:
+the fallback to the ROM firmware would bring the controller up with the
+wrong radio settings and no error. Without the option nothing changes.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/bluetooth/Kconfig | 15 +++++++++
+ drivers/bluetooth/btqca.c | 68 +++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 80 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/bluetooth/Kconfig b/drivers/bluetooth/Kconfig
+index 7df69ccb6..334ee3c6a 100644
+--- a/drivers/bluetooth/Kconfig
++++ b/drivers/bluetooth/Kconfig
+@@ -19,6 +19,21 @@ config BT_QCA
+ 	tristate
+ 	select FW_LOADER
+ 
++config BT_QCA_FW_PIN
++	bool "Download only listed Qualcomm Bluetooth patch and NVM files"
++	depends on BT_QCA
++	select CRYPTO_LIB_SHA256
++	help
++	  The Qualcomm Bluetooth setup downloads a patch and an NVM
++	  configuration file into the controller's RAM at every power-up.
++	  Say Y to download a file only if its SHA-256 digest is listed in
++	  the btqca module's fw_sha256 parameter (comma-separated, hex).
++	  Without the parameter nothing is downloaded. A file that is not
++	  listed or cannot be read fails the setup: there is no fallback to
++	  the firmware in ROM.
++
++	  If unsure, say N.
++
+ config BT_MTK
+ 	tristate
+ 	select FW_LOADER
+diff --git a/drivers/bluetooth/btqca.c b/drivers/bluetooth/btqca.c
+index bdbb5801b..790679ef7 100644
+--- a/drivers/bluetooth/btqca.c
++++ b/drivers/bluetooth/btqca.c
+@@ -6,7 +6,10 @@
+  */
+ #include <linux/module.h>
+ #include <linux/firmware.h>
++#include <linux/hex.h>
++#include <linux/string.h>
+ #include <linux/vmalloc.h>
++#include <crypto/sha2.h>
+ 
+ #include <net/bluetooth/bluetooth.h>
+ #include <net/bluetooth/hci_core.h>
+@@ -567,6 +570,60 @@ static int qca_inject_cmd_complete_event(struct hci_dev *hdev)
+ 	return hci_recv_frame(hdev, skb);
+ }
+ 
++static char *fw_sha256;
++module_param(fw_sha256, charp, 0444);
++MODULE_PARM_DESC(fw_sha256,
++		 "With BT_QCA_FW_PIN: comma-separated SHA-256 digests (hex) of the only patch and NVM files that may be downloaded");
++
++/* With BT_QCA_FW_PIN, a patch or NVM file is downloaded only if its SHA-256
++ * digest is one of those listed in the fw_sha256 parameter. Without the
++ * parameter no file is downloaded at all.
++ */
++static bool qca_fw_listed(struct hci_dev *hdev, const struct firmware *fw,
++			  const char *name)
++{
++	u8 digest[SHA256_DIGEST_SIZE], want[SHA256_DIGEST_SIZE];
++	const char *p = fw_sha256;
++
++	if (!IS_ENABLED(CONFIG_BT_QCA_FW_PIN))
++		return true;
++
++	sha256(fw->data, fw->size, digest);
++
++	while (p && *p) {
++		size_t len = strcspn(p, ",");
++
++		if (len == 2 * SHA256_DIGEST_SIZE &&
++		    !hex2bin(want, p, SHA256_DIGEST_SIZE) &&
++		    !memcmp(want, digest, SHA256_DIGEST_SIZE))
++			return true;
++
++		p += len;
++		if (*p == ',')
++			p++;
++	}
++
++	bt_dev_err(hdev, "QCA %s (sha256 %*phN) is not listed, not downloaded",
++		   name, SHA256_DIGEST_SIZE, digest);
++	return false;
++}
++
++/* With BT_QCA_FW_PIN a missing file is an error like an unlisted one: -ENOENT
++ * would make the driver go on with the firmware and settings in ROM.
++ */
++static int qca_request_firmware(struct hci_dev *hdev,
++				const struct firmware **fw, const char *name)
++{
++	int ret = request_firmware(fw, name, &hdev->dev);
++
++	if (ret && IS_ENABLED(CONFIG_BT_QCA_FW_PIN)) {
++		bt_dev_err(hdev, "QCA %s cannot be read (%d)", name, ret);
++		return -EACCES;
++	}
++
++	return ret;
++}
++
+ static int qca_download_firmware(struct hci_dev *hdev,
+ 				 struct qca_fw_config *config,
+ 				 enum qca_btsoc_type soc_type,
+@@ -579,7 +636,7 @@ static int qca_download_firmware(struct hci_dev *hdev,
+ 
+ 	bt_dev_info(hdev, "QCA Downloading %s", config->fwname);
+ 
+-	ret = request_firmware(&fw, config->fwname, &hdev->dev);
++	ret = qca_request_firmware(hdev, &fw, config->fwname);
+ 	if (ret) {
+ 		/* For WCN6750, if mbn file is not present then check for
+ 		 * tlv file.
+@@ -591,7 +648,7 @@ static int qca_download_firmware(struct hci_dev *hdev,
+ 			snprintf(config->fwname, sizeof(config->fwname),
+ 				 "qca/msbtfw%02x.tlv", rom_ver);
+ 			bt_dev_info(hdev, "QCA Downloading %s", config->fwname);
+-			ret = request_firmware(&fw, config->fwname, &hdev->dev);
++			ret = qca_request_firmware(hdev, &fw, config->fwname);
+ 			if (ret) {
+ 				bt_dev_err(hdev, "QCA Failed to request file: %s (%d)",
+ 					   config->fwname, ret);
+@@ -604,7 +661,7 @@ static int qca_download_firmware(struct hci_dev *hdev,
+ 		else if (config->type == TLV_TYPE_NVM &&
+ 			 qca_get_alt_nvm_file(config->fwname, sizeof(config->fwname))) {
+ 			bt_dev_info(hdev, "QCA Downloading %s", config->fwname);
+-			ret = request_firmware(&fw, config->fwname, &hdev->dev);
++			ret = qca_request_firmware(hdev, &fw, config->fwname);
+ 			if (ret) {
+ 				bt_dev_err(hdev, "QCA Failed to request file: %s (%d)",
+ 					   config->fwname, ret);
+@@ -617,6 +674,11 @@ static int qca_download_firmware(struct hci_dev *hdev,
+ 		}
+ 	}
+ 
++	if (!qca_fw_listed(hdev, fw, config->fwname)) {
++		release_firmware(fw);
++		return -EACCES;
++	}
++
+ 	size = fw->size;
+ 	data = vmalloc(fw->size);
+ 	if (!data) {
+-- 
+2.53.0
+

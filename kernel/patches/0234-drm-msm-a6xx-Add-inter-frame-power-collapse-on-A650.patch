@@ -1,0 +1,326 @@
+From 9670be6d2e03d8143e93fc2c6df746e96a6c1316 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Fri, 25 Dec 2026 21:41:36 +1100
+Subject: [PATCH 234/234] drm/msm/a6xx: Add inter-frame power collapse on A650
+
+With inter-frame power collapse (IFPC) the GMU turns the GPU's GX power
+domain off about 300 us after the last work, and on again when the CPU
+writes to a fenced register. Without it GX stays on until the GPU is
+suspended 66 ms after the last submit, so it never goes off between the
+frames of a running application.
+
+The driver has IFPC for some A7xx GPUs, and the idle settings and the
+list of registers to restore for A650. Add what the vendor driver does
+beyond that on A650:
+ - fence the CP's context switch registers. The range used so far doesn't
+   cover them, which only matters once GX can be off during a preemption
+ - mark in the ring where a submit's commands start and end, so that
+   there is no collapse inside them
+ - count the collapses
+
+Don't send the GMU the message A7xx uses, the vendor driver doesn't
+either.
+
+It needs preemption, whose setup hands the CP the list of registers. It
+is off by default, msm.oqvr_gpu_ifpc=1 turns it on. The sysfs file
+ifpc_count of the GPU then has the number of collapses.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/gpu/drm/msm/adreno/a6xx_gmu.c      | 87 ++++++++++++++++++++++
+ drivers/gpu/drm/msm/adreno/a6xx_gmu.h      |  7 ++
+ drivers/gpu/drm/msm/adreno/a6xx_gpu.c      | 15 +++-
+ drivers/gpu/drm/msm/adreno/a6xx_gpu.h      |  6 ++
+ drivers/gpu/drm/msm/adreno/a6xx_hfi.c      |  6 ++
+ drivers/gpu/drm/msm/adreno/a6xx_preempt.c  |  4 +
+ drivers/gpu/drm/msm/adreno/adreno_device.c |  4 +
+ drivers/gpu/drm/msm/adreno/adreno_gpu.h    |  1 +
+ 8 files changed, 129 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+index 17aefd571..55f7e4d6f 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+@@ -902,6 +902,10 @@ static int a6xx_gmu_fw_start(struct a6xx_gmu *gmu, unsigned int state)
+ 	if (adreno_is_a7xx(adreno_gpu)) {
+ 		fence_range_upper = 0x32;
+ 		fence_range_lower = 0x8a0;
++	} else if (gmu->idle_level == GMU_IDLE_STATE_IFPC) {
++		/* The CP's context switch registers, written while GX may be off */
++		fence_range_upper = 0x28;
++		fence_range_lower = 0x8a0;
+ 	} else {
+ 		fence_range_upper = 0xa;
+ 		fence_range_lower = 0xa0;
+@@ -1287,6 +1291,11 @@ int a6xx_gmu_stop(struct a6xx_gpu *a6xx_gpu)
+ 	if (!pm_runtime_active(gmu->dev))
+ 		return 0;
+ 
++	/* The counter may not keep its value while the GMU is off */
++	if (!gmu->hung)
++		a6xx_gmu_count_ifpc(gmu);
++	gmu->ifpc_counting = false;
++
+ 	/*
+ 	 * Force the GMU off if we detected a hang, otherwise try to shut it
+ 	 * down gracefully
+@@ -1790,6 +1799,83 @@ static const struct attribute_group a6xx_gmu_lm_group = {
+ 	.attrs = a6xx_gmu_lm_attrs,
+ };
+ 
++/* Count the power collapses: countable 4 on counter 4 */
++void a6xx_gmu_start_ifpc_count(struct a6xx_gmu *gmu)
++{
++	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
++
++	if (!a6xx_has_ifpc(a6xx_gpu) || adreno_is_a7xx(&a6xx_gpu->base))
++		return;
++
++	gmu_rmw(gmu, REG_A6XX_GMU_CX_GMU_POWER_COUNTER_SELECT_1, 0xff, 0x4);
++	gmu->ifpc_last = gmu_read(gmu, REG_A6XX_GMU_CX_GMU_POWER_COUNTER_XOCLK_4_L);
++	gmu->ifpc_counting = true;
++}
++
++/* Add up the power collapses. The GMU must be powered. */
++void a6xx_gmu_count_ifpc(struct a6xx_gmu *gmu)
++{
++	u32 val;
++
++	if (!gmu->ifpc_counting)
++		return;
++
++	val = gmu_read(gmu, REG_A6XX_GMU_CX_GMU_POWER_COUNTER_XOCLK_4_L);
++	gmu->ifpc_count += (u32)(val - gmu->ifpc_last);
++	gmu->ifpc_last = val;
++}
++
++/* Total as of the last devfreq sample, this doesn't touch the hardware */
++static ssize_t ifpc_count_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct msm_gpu *gpu = dev_to_gpu(dev);
++
++	if (!gpu)
++		return -ENODEV;
++
++	return sysfs_emit(buf, "%llu\n",
++			  to_a6xx_gpu(to_adreno_gpu(gpu))->gmu.ifpc_count);
++}
++static DEVICE_ATTR_RO(ifpc_count);
++
++static struct attribute *a6xx_gmu_ifpc_attrs[] = {
++	&dev_attr_ifpc_count.attr,
++	NULL
++};
++
++static const struct attribute_group a6xx_gmu_ifpc_group = {
++	.attrs = a6xx_gmu_ifpc_attrs,
++};
++
++/*
++ * A650: let the GMU collapse GX between frames. The CP then restores its
++ * registers from the power-up list, which only the preemption setup gives it.
++ */
++static void a650_gmu_ifpc_probe(struct a6xx_gmu *gmu)
++{
++	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
++	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
++	struct msm_gpu *gpu = &adreno_gpu->base;
++	struct device *dev = &gpu->pdev->dev;
++
++	if (!msm_gpu_ifpc || !adreno_is_a650(adreno_gpu))
++		return;
++
++	if (gpu->nr_rings <= 1 || !adreno_gpu->info->a6xx->ifpc_reglist) {
++		dev_warn(dev, "inter-frame power collapse: needs preemption\n");
++		return;
++	}
++
++	if (devm_device_add_group(dev, &a6xx_gmu_ifpc_group)) {
++		dev_warn(dev, "inter-frame power collapse: no sysfs file\n");
++		return;
++	}
++
++	gmu->idle_level = GMU_IDLE_STATE_IFPC;
++	dev_info(dev, "inter-frame power collapse: on\n");
++}
++
+ /*
+  * The GMU can throttle the GPU at its highest levels to limit its current. It
+  * needs the slope of the current sensor, which is fused. Any missing input
+@@ -2386,6 +2472,7 @@ int a6xx_gmu_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
+ 		goto detach_gxpd;
+ 
+ 	a6xx_gmu_lm_probe(gmu);
++	a650_gmu_ifpc_probe(gmu);
+ 
+ 	/* Set up the HFI queues */
+ 	a6xx_hfi_init(gmu);
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gmu.h b/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
+index 1e5e29c71..c44ab7276 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
+@@ -116,6 +116,11 @@ struct a6xx_gmu {
+ 	u32 lm_last[3];
+ 	u64 lm_cycles[3];
+ 
++	/* Number of inter-frame power collapses */
++	bool ifpc_counting;
++	u32 ifpc_last;
++	u64 ifpc_count;
++
+ 	struct a6xx_hfi_queue queues[2];
+ 
+ 	bool initialized;
+@@ -239,6 +244,8 @@ int a6xx_hfi_set_freq(struct a6xx_gmu *gmu, u32 perf_index, u32 bw_index);
+ 
+ void a6xx_gmu_start_lm(struct a6xx_gmu *gmu);
+ void a6xx_gmu_count_lm(struct a6xx_gmu *gmu);
++void a6xx_gmu_start_ifpc_count(struct a6xx_gmu *gmu);
++void a6xx_gmu_count_ifpc(struct a6xx_gmu *gmu);
+ 
+ bool a6xx_gmu_gx_is_on(struct a6xx_gmu *gmu);
+ bool a6xx_gmu_sptprac_is_on(struct a6xx_gmu *gmu);
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+index d45798b45..630b14aa8 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+@@ -356,6 +356,11 @@ static void a6xx_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
+ 	OUT_PKT7(ring, CP_EVENT_WRITE, 1);
+ 	OUT_RING(ring, CP_EVENT_WRITE_0_EVENT(PC_CCU_INVALIDATE_COLOR));
+ 
++	if (a6xx_has_ifpc(a6xx_gpu)) {
++		OUT_PKT7(ring, CP_SET_MARKER, 1);
++		OUT_RING(ring, 0x101); /* IFPC disable */
++	}
++
+ 	if (gpu->nr_rings > 1 &&
+ 	    (submit->queue->flags & MSM_SUBMITQUEUE_ALLOW_PREEMPT)) {
+ 		OUT_PKT7(ring, CP_SET_MARKER, 1);
+@@ -420,6 +425,11 @@ static void a6xx_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
+ 	OUT_RING(ring, upper_32_bits(rbmemptr(ring, fence)));
+ 	OUT_RING(ring, submit->seqno);
+ 
++	if (a6xx_has_ifpc(a6xx_gpu)) {
++		OUT_PKT7(ring, CP_SET_MARKER, 1);
++		OUT_RING(ring, 0x100); /* IFPC enable */
++	}
++
+ 	/* If preemption is enabled */
+ 	if (gpu->nr_rings > 1) {
+ 		/*
+@@ -1617,6 +1627,7 @@ static int hw_init(struct msm_gpu *gpu)
+ 
+ 	/* Needs GX and the HFI, both are up by now */
+ 	a6xx_gmu_start_lm(gmu);
++	a6xx_gmu_start_ifpc_count(gmu);
+ 
+ 	if (adreno_is_a660_family(adreno_gpu)) {
+ 		if (adreno_is_a690(adreno_gpu))
+@@ -2694,6 +2705,7 @@ static u64 a6xx_gpu_busy(struct msm_gpu *gpu, unsigned long *out_sample_rate)
+ 			REG_A6XX_GMU_CX_GMU_POWER_COUNTER_XOCLK_0_H);
+ 
+ 	a6xx_gmu_count_lm(&a6xx_gpu->gmu);
++	a6xx_gmu_count_ifpc(&a6xx_gpu->gmu);
+ 
+ 	return busy_cycles;
+ }
+@@ -2780,6 +2792,7 @@ static uint32_t a6xx_get_rptr(struct msm_gpu *gpu, struct msm_ringbuffer *ring)
+ 
+ static bool a6xx_progress(struct msm_gpu *gpu, struct msm_ringbuffer *ring)
+ {
++	struct a6xx_gpu *a6xx_gpu = to_a6xx_gpu(to_adreno_gpu(gpu));
+ 	struct msm_cp_state cp_state;
+ 	bool progress;
+ 
+@@ -2789,7 +2802,7 @@ static bool a6xx_progress(struct msm_gpu *gpu, struct msm_ringbuffer *ring)
+ 	 * Lets trust the hang detection in HW and lie to the caller that
+ 	 * there was progress.
+ 	 */
+-	if (to_adreno_gpu(gpu)->info->quirks & ADRENO_QUIRK_IFPC)
++	if (a6xx_has_ifpc(a6xx_gpu))
+ 		return true;
+ 
+ 	cp_state = (struct msm_cp_state) {
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gpu.h b/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
+index 9bc52f4ca..e1fb6534c 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
+@@ -112,6 +112,12 @@ struct a6xx_gpu {
+ 
+ #define to_a6xx_gpu(x) container_of(x, struct a6xx_gpu, base)
+ 
++/* Does the GMU collapse GX on its own while the GPU is powered? */
++static inline bool a6xx_has_ifpc(struct a6xx_gpu *a6xx_gpu)
++{
++	return a6xx_gpu->gmu.idle_level == GMU_IDLE_STATE_IFPC;
++}
++
+ /*
+  * In order to do lockless preemption we use a simple state machine to progress
+  * through the process.
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_hfi.c b/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
+index 565d11714..7d9e9ab2d 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
+@@ -805,9 +805,15 @@ static int a6xx_hfi_feature_ctrl_msg(struct a6xx_gmu *gmu, u32 feature, u32 enab
+ 
+ static int a6xx_hfi_enable_ifpc(struct a6xx_gmu *gmu)
+ {
++	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
++
+ 	if (gmu->idle_level != GMU_IDLE_STATE_IFPC)
+ 		return 0;
+ 
++	/* On A6xx the GMU's registers turn it on, there is no message */
++	if (!adreno_is_a7xx(&a6xx_gpu->base))
++		return 0;
++
+ 	return a6xx_hfi_feature_ctrl_msg(gmu, HFI_FEATURE_IFPC, 1, IFPC_LONG_HYST);
+ }
+ 
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_preempt.c b/drivers/gpu/drm/msm/adreno/a6xx_preempt.c
+index 17c50a29c..d112ba14d 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_preempt.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_preempt.c
+@@ -558,6 +558,10 @@ void a6xx_preempt_init(struct msm_gpu *gpu)
+ 	a6xx_preempt_fini(gpu);
+ 	gpu->nr_rings = 1;
+ 
++	/* On A6xx, only the preemption setup has the register restore list */
++	if (!adreno_is_a7xx(adreno_gpu))
++		a6xx_gpu->gmu.idle_level = GMU_IDLE_STATE_ACTIVE;
++
+ 	DRM_DEV_ERROR(&gpu->pdev->dev,
+ 				  "preemption init failed, disabling preemption\n");
+ 
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_device.c b/drivers/gpu/drm/msm/adreno/adreno_device.c
+index 8fdf10692..906ff7398 100644
+--- a/drivers/gpu/drm/msm/adreno/adreno_device.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_device.c
+@@ -36,6 +36,10 @@ bool msm_gpu_acd;
+ MODULE_PARM_DESC(oqvr_gpu_acd, "Use adaptive clock distribution against voltage droop on A650, if the previous OS left the AOP set up for it (0=off (default), 1=on)");
+ module_param_named(oqvr_gpu_acd, msm_gpu_acd, bool, 0400);
+ 
++bool msm_gpu_ifpc;
++MODULE_PARM_DESC(oqvr_gpu_ifpc, "Let the GMU collapse the GPU's power between frames (A650 with preemption; 0=off (default), 1=on)");
++module_param_named(oqvr_gpu_ifpc, msm_gpu_ifpc, bool, 0400);
++
+ bool disable_acd;
+ MODULE_PARM_DESC(disable_acd, "Forcefully disable GPU ACD");
+ module_param_unsafe(disable_acd, bool, 0400);
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_gpu.h b/drivers/gpu/drm/msm/adreno/adreno_gpu.h
+index 46616f7e9..0eccbb150 100644
+--- a/drivers/gpu/drm/msm/adreno/adreno_gpu.h
++++ b/drivers/gpu/drm/msm/adreno/adreno_gpu.h
+@@ -23,6 +23,7 @@ extern bool snapshot_debugbus;
+ extern bool msm_gpu_llc;
+ extern bool msm_gpu_lm;
+ extern bool msm_gpu_acd;
++extern bool msm_gpu_ifpc;
+ 
+ enum {
+ 	ADRENO_FW_PM4 = 0,
+-- 
+2.53.0
+

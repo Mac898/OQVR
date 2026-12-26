@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 19:20:12 +1100
+Subject: [PATCH 161/188] Bluetooth: hci_qca: Bound the restarts of a failing
+ controller
+
+Each command timeout or hardware error restarts the controller, with no
+limit: a broken one is power-cycled and given its patch and configuration
+again for as long as Bluetooth is on. That heats the board and drains the
+battery, on supply rails that Wi-Fi shares.
+
+Count the restarts. After more than 3 in 10 minutes the next setup fails
+with the count and the limit in the log, and the controller stays off until
+the 10 minutes are over or the driver is loaded again. A failure now and
+then still recovers. An error event during the setup is left to the setup's
+own three retries, so it cannot start another round of them.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/bluetooth/hci_qca.c | 70 ++++++++++++++++++++++++++++++-------
+ 1 file changed, 57 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/bluetooth/hci_qca.c b/drivers/bluetooth/hci_qca.c
+index f613b3b59..40310ba1e 100644
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -75,6 +75,15 @@
+ #define QCA_OP_CREATE_NEW_UNIT_KEY	0x0c0b
+ #define QCA_OP_WRITE_STORED_LINK_KEY	0x0c11
+ 
++/* A controller that fails more often than this within the window stays off
++ * until the window ends or the driver is loaded again. Each restart is a power
++ * cycle and two downloads on rails that Wi-Fi shares: without a bound, a
++ * broken controller would go on like that, and heat the board, for as long as
++ * Bluetooth is on.
++ */
++#define QCA_RESTARTS_MAX		3
++#define QCA_RESTART_WINDOW_SEC		600
++
+ /* HCI status "Unknown HCI Command" */
+ #define QCA_STATUS_UNKNOWN_CMD		0x01
+ 
+@@ -184,6 +193,8 @@ struct qca_data {
+ 	wait_queue_head_t suspend_wait_q;
+ 	enum qca_memdump_states memdump_state;
+ 	struct mutex hci_memdump_lock;
++	unsigned int restarts;		/* failures in this window */
++	unsigned long restart_since;	/* its start, in jiffies */
+ 
+ 	u16 fw_version;
+ 	u16 controller_id;
+@@ -1415,6 +1426,7 @@ static int qca_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
+ {
+ 	struct hci_uart *hu = hci_get_drvdata(hdev);
+ 	struct qca_data *qca = hu->priv;
++	bool dump;
+ 
+ 	if (test_bit(QCA_DROP_VENDOR_EVENT, &qca->flags)) {
+ 		struct hci_event_hdr *hdr = (void *)skb->data;
+@@ -1451,20 +1463,25 @@ static int qca_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
+ 	 * received we store dump into a file before closing hci. This
+ 	 * dump will help in triaging the issues.
+ 	 */
+-	if (skb->len >= 4 && skb->data[0] == HCI_VENDOR_PKT &&
+-	    get_unaligned_be16(skb->data + 2) == QCA_SSR_DUMP_HANDLE) {
+-		if (qca_dump_wanted(hdev))
++	dump = skb->len >= 4 && skb->data[0] == HCI_VENDOR_PKT &&
++	       get_unaligned_be16(skb->data + 2) == QCA_SSR_DUMP_HANDLE;
++	if (qca_dump_wanted(hdev)) {
++		if (dump)
+ 			return qca_controller_memdump_event(hdev, skb);
+-
+-		kfree_skb(skb);
+-		bt_dev_err(hdev, "controller crashed");
+-		/* The setup restarts the controller itself: it stops sending
+-		 * here, times out and retries.
++	} else if (test_bit(QCA_SETUP_ACTIVE, &qca->flags)) {
++		/* The setup restarts the controller itself: it sends nothing
++		 * more, times out and retries.
+ 		 */
+-		if (test_bit(QCA_SETUP_ACTIVE, &qca->flags))
++		if (dump || skb->data[0] == HCI_EV_HARDWARE_ERROR) {
++			bt_dev_err(hdev, "controller crashed in its setup");
+ 			set_bit(QCA_SSR_TRIGGERED, &qca->flags);
+-		else
+-			qca_restart(hdev);
++			kfree_skb(skb);
++			return 0;
++		}
++	} else if (dump) {
++		bt_dev_err(hdev, "controller crashed");
++		kfree_skb(skb);
++		qca_restart(hdev);
+ 		return 0;
+ 	}
+ 
+@@ -1862,6 +1879,23 @@ static void qca_restart(struct hci_dev *hdev)
+ 	hci_reset_dev(hdev);
+ }
+ 
++static bool qca_restart_window_open(struct qca_data *qca)
++{
++	return qca->restarts &&
++	       time_before(jiffies, qca->restart_since +
++				    QCA_RESTART_WINDOW_SEC * HZ);
++}
++
++/* Every restart goes through qca_hw_error(), which counts it here */
++static void qca_count_restart(struct qca_data *qca)
++{
++	if (!qca_restart_window_open(qca)) {
++		qca->restart_since = jiffies;
++		qca->restarts = 0;
++	}
++	qca->restarts++;
++}
++
+ static void qca_wait_for_dump_collection(struct hci_dev *hdev)
+ {
+ 	struct hci_uart *hu = hci_get_drvdata(hdev);
+@@ -1878,12 +1912,14 @@ static void qca_hw_error(struct hci_dev *hdev, u8 code)
+ 	struct hci_uart *hu = hci_get_drvdata(hdev);
+ 	struct qca_data *qca = hu->priv;
+ 
++	qca_count_restart(qca);
++
+ 	if (!qca_dump_wanted(hdev)) {
+ 		/* The core restarts the device next, see qca_restart() */
+ 		set_bit(QCA_SSR_TRIGGERED, &qca->flags);
+ 		qca->memdump_state = QCA_MEMDUMP_TIMEOUT;
+-		bt_dev_err(hdev, "controller failed (0x%2.2x), restarting it",
+-			   code);
++		bt_dev_err(hdev, "controller failed (0x%2.2x), restart %u",
++			   code, qca->restarts);
+ 		return;
+ 	}
+ 
+@@ -2342,6 +2378,14 @@ static int __qca_setup(struct hci_uart *hu)
+ 	if (ret)
+ 		return ret;
+ 
++	if (qca->restarts > QCA_RESTARTS_MAX && qca_restart_window_open(qca)) {
++		bt_dev_err(hdev, "controller failed %u times in %u s (limit %u in %u s): it stays off",
++			   qca->restarts,
++			   jiffies_to_msecs(jiffies - qca->restart_since) / 1000,
++			   QCA_RESTARTS_MAX, QCA_RESTART_WINDOW_SEC);
++		return -EIO;
++	}
++
+ 	clear_bit(QCA_ROM_FW, &qca->flags);
+ 	/* Patch downloading has to be done without IBS mode */
+ 	set_bit(QCA_IBS_DISABLED, &qca->flags);
+-- 
+2.53.0
+

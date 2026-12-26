@@ -1,0 +1,886 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 23:53:56 +1100
+Subject: [PATCH 195/196] drm/msm: Change the vertical front porch without a
+ modeset
+
+A mode that differs from the current one only in the vertical front porch
+is another refresh rate at the same clocks. msm did a full modeset for it:
+panel off, power cycle and on commands, most of a second of black.
+
+Do what the vendor driver does for "dfps_immediate_porch_mode_vfp"
+instead. The DSI timing registers are double-buffered while
+TIMING_DB_MODE is set and take the new vertical total at the next frame
+start after a timing flush. The interface timing and fetch start registers
+follow the CTL flush of the same commit. The panel is told before.
+
+Both must change at the same frame start, so they are written together
+with the CTL flush under the encoder's lock, at a line that leaves time
+before the next frame's fetch.
+
+atomic_check finds such a mode after the core's modeset checks and before
+the planes and CRTCs are checked, and clears mode_changed. Userspace
+therefore does not need ALLOW_MODESET, and a TEST_ONLY commit without it
+tells whether the change is possible. Anything else is a modeset as
+before: another difference, a display that is off, command mode, a DSI
+host other than 6G v2.4, or a panel without can_change_rate().
+
+While the change is on its way the vblank timestamps use the vertical
+total being scanned out, not the committed mode's.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c      |  89 ++++++++++-
+ drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h      |   5 +
+ drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c   | 150 +++++++++++++++++-
+ drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h   |  11 ++
+ .../gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h  |   1 +
+ .../drm/msm/disp/dpu1/dpu_encoder_phys_vid.c  |  75 ++++++---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c       |  19 +++
+ drivers/gpu/drm/msm/dsi/dsi.h                 |   5 +
+ drivers/gpu/drm/msm/dsi/dsi_host.c            |  44 +++++
+ drivers/gpu/drm/msm/dsi/dsi_manager.c         |  67 ++++++++
+ drivers/gpu/drm/msm/msm_atomic.c              |  49 +++++-
+ drivers/gpu/drm/msm/msm_drv.h                 |  27 ++++
+ drivers/gpu/drm/msm/msm_kms.h                 |  11 ++
+ 13 files changed, 526 insertions(+), 27 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+index 418548d91..22d88af70 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+@@ -296,8 +296,12 @@ static bool dpu_crtc_get_scanout_position(struct drm_crtc *crtc,
+ 	vactive_start = vsw + vbp + 1;
+ 	vactive_end = vactive_start + mode->crtc_vdisplay;
+ 
+-	/* last scan line before VSYNC */
+-	vfp_end = mode->crtc_vtotal;
++	/*
++	 * Last scan line before VSYNC. Not from @mode, which is already the new
++	 * one while the front porch change to it is being committed. @mode is
++	 * right for all that comes before the front porch.
++	 */
++	vfp_end = dpu_encoder_get_scan_vtotal(encoder);
+ 
+ 	if (stime)
+ 		*stime = ktime_get();
+@@ -751,9 +755,90 @@ void dpu_crtc_frame_event_cb(struct drm_crtc *crtc, u32 event)
+  */
+ void dpu_crtc_complete_commit(struct drm_crtc *crtc)
+ {
++	struct drm_encoder *encoder;
++
+ 	trace_dpu_crtc_complete_commit(DRMID(crtc));
+ 	dpu_core_perf_crtc_update(crtc, 0);
+ 	_dpu_crtc_complete_flip(crtc);
++
++	drm_for_each_encoder_mask(encoder, crtc->dev, crtc->state->encoder_mask)
++		dpu_encoder_finish_porch(encoder);
++}
++
++/* @to is @from with another vertical front porch and nothing else changed */
++static bool dpu_crtc_only_porch_differs(const struct drm_display_mode *from,
++					const struct drm_display_mode *to)
++{
++	return from->vtotal != to->vtotal &&
++	       from->clock == to->clock &&
++	       from->flags == to->flags &&
++	       from->hdisplay == to->hdisplay &&
++	       from->hsync_start == to->hsync_start &&
++	       from->hsync_end == to->hsync_end &&
++	       from->htotal == to->htotal &&
++	       from->hskew == to->hskew &&
++	       from->vdisplay == to->vdisplay &&
++	       from->vscan == to->vscan &&
++	       from->vsync_end - from->vsync_start ==
++			to->vsync_end - to->vsync_start &&
++	       from->vtotal - from->vsync_end == to->vtotal - to->vsync_end;
++}
++
++/**
++ * dpu_crtc_check_porch_change - check if a new mode needs no modeset
++ * @old_crtc_state: the previous CRTC state
++ * @new_crtc_state: the new CRTC state, with a new mode and nothing else that
++ *		    needs a modeset
++ *
++ * True for a video mode display that is on, whose new mode has another vertical
++ * front porch only, if its DSI host and panel can take that while they run.
++ */
++bool dpu_crtc_check_porch_change(const struct drm_crtc_state *old_crtc_state,
++				 const struct drm_crtc_state *new_crtc_state)
++{
++	struct drm_crtc *crtc = new_crtc_state->crtc;
++	const struct drm_display_mode *from = &old_crtc_state->adjusted_mode;
++	const struct drm_display_mode *to = &new_crtc_state->adjusted_mode;
++	struct drm_encoder *encoder;
++
++	if (!new_crtc_state->enable ||
++	    !drm_atomic_crtc_effectively_active(old_crtc_state) ||
++	    !drm_atomic_crtc_effectively_active(new_crtc_state) ||
++	    old_crtc_state->encoder_mask != new_crtc_state->encoder_mask ||
++	    hweight32(new_crtc_state->encoder_mask) != 1 ||
++	    !dpu_crtc_only_porch_differs(from, to))
++		return false;
++
++	drm_for_each_encoder_mask(encoder, crtc->dev, new_crtc_state->encoder_mask)
++		if (!dpu_encoder_can_change_porch(encoder, from, to))
++			return false;
++
++	return true;
++}
++
++/**
++ * dpu_crtc_prepare_commit - before the planes of a commit are written
++ * @crtc: Pointer to drm crtc object
++ * @state: the commit
++ *
++ * A new mode without a modeset is a front porch change that
++ * dpu_crtc_check_porch_change() let through.
++ */
++void dpu_crtc_prepare_commit(struct drm_crtc *crtc, struct drm_atomic_state *state)
++{
++	struct drm_crtc_state *old_crtc_state, *new_crtc_state;
++	struct drm_encoder *encoder;
++
++	old_crtc_state = drm_atomic_get_old_crtc_state(state, crtc);
++	new_crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
++
++	if (!new_crtc_state->active ||
++	    drm_atomic_crtc_needs_modeset(new_crtc_state) ||
++	    old_crtc_state->adjusted_mode.vtotal == new_crtc_state->adjusted_mode.vtotal)
++		return;
++
++	drm_for_each_encoder_mask(encoder, crtc->dev, new_crtc_state->encoder_mask)
++		dpu_encoder_prepare_porch(encoder, &new_crtc_state->adjusted_mode);
+ }
+ 
+ static int _dpu_crtc_check_and_setup_lm_bounds(struct drm_crtc *crtc,
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h
+index 94392b9b9..69336b4e5 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h
+@@ -239,6 +239,11 @@ static inline int dpu_crtc_frame_pending(struct drm_crtc *crtc)
+ 	return crtc ? atomic_read(&to_dpu_crtc(crtc)->frame_pending) : -EINVAL;
+ }
+ 
++bool dpu_crtc_check_porch_change(const struct drm_crtc_state *old_crtc_state,
++				 const struct drm_crtc_state *new_crtc_state);
++
++void dpu_crtc_prepare_commit(struct drm_crtc *crtc, struct drm_atomic_state *state);
++
+ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
+ 				struct drm_crtc_state *new_crtc_state);
+ 
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index ece8b62f3..9712344ea 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -9,6 +9,7 @@
+ 
+ #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
+ #include <linux/debugfs.h>
++#include <linux/delay.h>
+ #include <linux/kthread.h>
+ #include <linux/seq_file.h>
+ 
+@@ -169,6 +170,9 @@ enum dpu_enc_rc_states {
+  * @idle_timeout:		idle timeout duration in milliseconds
+  * @wide_bus_en:		wide bus is enabled on this interface
+  * @dsc:			drm_dsc_config pointer, for DSC-enabled encoders
++ * @new_porch:			the next kickoff changes the vertical front porch
++ * @porch_written:		it did, and the frame with it has not been waited for
++ * @scan_vtotal:		vertical total the interface runs with
+  */
+ struct dpu_encoder_virt {
+ 	struct drm_encoder base;
+@@ -214,6 +218,10 @@ struct dpu_encoder_virt {
+ 
+ 	/* DSC configuration */
+ 	struct drm_dsc_config *dsc;
++
++	bool new_porch;
++	bool porch_written;
++	int scan_vtotal;
+ };
+ 
+ #define to_dpu_encoder_virt(x) container_of(x, struct dpu_encoder_virt, base)
+@@ -1346,6 +1354,10 @@ static void dpu_encoder_virt_atomic_enable(struct drm_encoder *drm_enc,
+ 
+ 	cur_mode = &dpu_enc->base.crtc->state->adjusted_mode;
+ 
++	dpu_enc->new_porch = false;
++	dpu_enc->porch_written = false;
++	WRITE_ONCE(dpu_enc->scan_vtotal, cur_mode->vtotal);
++
+ 	dpu_enc->wide_bus_en = dpu_encoder_is_widebus_enabled(drm_enc);
+ 
+ 	trace_dpu_enc_enable(DRMID(drm_enc), cur_mode->hdisplay,
+@@ -1775,6 +1787,131 @@ static void dpu_encoder_helper_hw_reset(struct dpu_encoder_phys *phys_enc)
+  *	a time.
+  * @dpu_enc: Pointer to virtual encoder structure
+  */
++static struct msm_dsi *dpu_encoder_get_dsi(struct drm_encoder *drm_enc)
++{
++	struct msm_drm_private *priv = drm_enc->dev->dev_private;
++
++	return priv->kms->dsi[to_dpu_encoder_virt(drm_enc)->disp_info.h_tile_instance[0]];
++}
++
++/**
++ * dpu_encoder_can_change_porch - whether a running display can change its porch
++ * @drm_enc: Pointer to drm encoder structure
++ * @from: The mode it runs
++ * @to: The new mode, @from with another vertical front porch
++ */
++bool dpu_encoder_can_change_porch(struct drm_encoder *drm_enc,
++				  const struct drm_display_mode *from,
++				  const struct drm_display_mode *to)
++{
++	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
++
++	if (dpu_enc->disp_info.intf_type != INTF_DSI ||
++	    dpu_enc->disp_info.is_cmd_mode ||
++	    !dpu_enc->enabled || !dpu_enc->cur_master)
++		return false;
++
++	return msm_dsi_can_change_porch(dpu_encoder_get_dsi(drm_enc), from, to);
++}
++
++/**
++ * dpu_encoder_prepare_porch - have the next kickoff change the front porch
++ * @drm_enc: Pointer to drm encoder structure
++ * @mode: The new mode, checked with dpu_encoder_can_change_porch()
++ *
++ * Tells the panel, so it can take more than a frame.
++ */
++void dpu_encoder_prepare_porch(struct drm_encoder *drm_enc,
++			       const struct drm_display_mode *mode)
++{
++	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
++	int i;
++
++	msm_dsi_prepare_porch(dpu_encoder_get_dsi(drm_enc), mode);
++
++	for (i = 0; i < dpu_enc->num_phys_encs; i++)
++		drm_mode_copy(&dpu_enc->phys_encs[i]->cached_mode, mode);
++
++	dpu_enc->new_porch = true;
++}
++
++/**
++ * dpu_encoder_finish_porch - after the flush of a kickoff that changed the porch
++ * @drm_enc: Pointer to drm encoder structure
++ */
++void dpu_encoder_finish_porch(struct drm_encoder *drm_enc)
++{
++	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
++
++	if (!dpu_enc->porch_written)
++		return;
++
++	/*
++	 * The flush is done when the fetch for the new frame starts, up to
++	 * prog_fetch_lines_worst_case lines before the frame does, which is
++	 * when the DSI takes its new timing. Same delay as the vendor driver.
++	 */
++	usleep_range(2000, 2010);
++	msm_dsi_finish_porch(dpu_encoder_get_dsi(drm_enc));
++
++	dpu_enc->porch_written = false;
++	WRITE_ONCE(dpu_enc->scan_vtotal, dpu_enc->cur_master->cached_mode.vtotal);
++}
++
++/**
++ * dpu_encoder_get_scan_vtotal - vertical total of the frame being scanned out
++ * @drm_enc: Pointer to drm encoder structure
++ *
++ * Differs from the committed mode's while a new front porch is on its way. For
++ * use after the active lines; exact only there.
++ */
++int dpu_encoder_get_scan_vtotal(struct drm_encoder *drm_enc)
++{
++	return READ_ONCE(to_dpu_encoder_virt(drm_enc)->scan_vtotal);
++}
++
++/*
++ * The DSI hosts and the interfaces must take a new porch at the same frame
++ * start. So write all of it, up to the CTL flush, in one go, away from the end
++ * of the frame: take the encoder's lock at a line that leaves time for it.
++ */
++#define DPU_ENC_PORCH_WRITE_US	100
++#define DPU_ENC_PORCH_TRIES	5
++
++static unsigned long
++_dpu_encoder_lock_for_porch(struct dpu_encoder_virt *dpu_enc)
++{
++	struct dpu_encoder_phys *master = dpu_enc->cur_master;
++	const struct drm_display_mode *mode = &master->cached_mode;
++	/* These two are the same before and after */
++	int line_ns = div_u64(mode->htotal * 1000000ULL, mode->clock);
++	int first = mode->vtotal - mode->vsync_start + 1;
++	int vtotal = dpu_enc->scan_vtotal;
++	int last = vtotal - master->hw_intf->cap->prog_fetch_lines_worst_case -
++		   DPU_ENC_PORCH_WRITE_US * 1000 / line_ns;
++	unsigned long lock_flags;
++	int tries, line, wait_us;
++
++	for (tries = 0; ; tries++) {
++		spin_lock_irqsave(&dpu_enc->enc_spinlock, lock_flags);
++		line = master->ops.get_line_count(master);
++		if ((line >= first && line <= last) || tries == DPU_ENC_PORCH_TRIES)
++			break;
++		spin_unlock_irqrestore(&dpu_enc->enc_spinlock, lock_flags);
++
++		wait_us = (max(vtotal - line, 0) + first) * line_ns / 1000;
++		if (line < first)
++			wait_us = first * line_ns / 1000;
++		usleep_range(wait_us + 20, wait_us + 200);
++	}
++
++	if (tries == DPU_ENC_PORCH_TRIES)
++		DPU_ERROR_ENC(dpu_enc, "porch written at line %d of %d\n",
++			      line, vtotal);
++
++	return lock_flags;
++}
++
+ static void _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc)
+ {
+ 	struct dpu_hw_ctl *ctl;
+@@ -1784,7 +1921,18 @@ static void _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc)
+ 	pending_flush = 0x0;
+ 
+ 	/* update pending counts and trigger kickoff ctl flush atomically */
+-	spin_lock_irqsave(&dpu_enc->enc_spinlock, lock_flags);
++	if (dpu_enc->new_porch) {
++		lock_flags = _dpu_encoder_lock_for_porch(dpu_enc);
++
++		msm_dsi_write_porch(dpu_encoder_get_dsi(&dpu_enc->base));
++		for (i = 0; i < dpu_enc->num_phys_encs; i++)
++			dpu_enc->phys_encs[i]->ops.write_porch(dpu_enc->phys_encs[i]);
++
++		dpu_enc->new_porch = false;
++		dpu_enc->porch_written = true;
++	} else {
++		spin_lock_irqsave(&dpu_enc->enc_spinlock, lock_flags);
++	}
+ 
+ 	/* don't perform flush/start operations for slave encoders */
+ 	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h
+index ca1ca2e51..9dc31b530 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h
+@@ -50,6 +50,17 @@ void dpu_encoder_trigger_kickoff_pending(struct drm_encoder *encoder);
+ 
+ void dpu_encoder_kickoff(struct drm_encoder *encoder);
+ 
++bool dpu_encoder_can_change_porch(struct drm_encoder *drm_enc,
++				  const struct drm_display_mode *from,
++				  const struct drm_display_mode *to);
++
++void dpu_encoder_prepare_porch(struct drm_encoder *drm_enc,
++			       const struct drm_display_mode *mode);
++
++void dpu_encoder_finish_porch(struct drm_encoder *drm_enc);
++
++int dpu_encoder_get_scan_vtotal(struct drm_encoder *drm_enc);
++
+ int dpu_encoder_vsync_time(struct drm_encoder *drm_enc, ktime_t *wakeup_time);
+ 
+ int dpu_encoder_wait_for_commit_done(struct drm_encoder *drm_encoder);
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
+index 61b22d949..59a39deff 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
+@@ -99,6 +99,7 @@ struct dpu_encoder_phys_ops {
+ 			struct drm_crtc_state *crtc_state,
+ 			struct drm_connector_state *conn_state);
+ 	void (*enable)(struct dpu_encoder_phys *encoder);
++	void (*write_porch)(struct dpu_encoder_phys *encoder);
+ 	void (*disable)(struct dpu_encoder_phys *encoder);
+ 	int (*control_vblank_irq)(struct dpu_encoder_phys *enc, bool enable);
+ 	int (*wait_for_commit_done)(struct dpu_encoder_phys *phys_enc);
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+index 8d18c1698..061d3f159 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+@@ -139,6 +139,33 @@ static void drm_mode_to_intf_timing_params(
+ 	}
+ }
+ 
++/* The interface's timing for the cached mode, which spans both halves of a split */
++static void dpu_encoder_phys_vid_get_timing(
++		struct dpu_encoder_phys *phys_enc, u32 fmt_fourcc,
++		struct dpu_hw_intf_timing_params *timing)
++{
++	struct drm_display_mode mode;
++
++	drm_mode_init(&mode, &phys_enc->cached_mode);
++
++	if (phys_enc->split_role != ENC_ROLE_SOLO || fmt_fourcc == DRM_FORMAT_YUV420) {
++		mode.hdisplay >>= 1;
++		mode.htotal >>= 1;
++		mode.hsync_start >>= 1;
++		mode.hsync_end >>= 1;
++		mode.hskew >>= 1;
++
++		DPU_DEBUG_VIDENC(phys_enc,
++			"split_role %d, halve horizontal %d %d %d %d %d\n",
++			phys_enc->split_role,
++			mode.hdisplay, mode.htotal,
++			mode.hsync_start, mode.hsync_end,
++			mode.hskew);
++	}
++
++	drm_mode_to_intf_timing_params(phys_enc, &mode, timing);
++}
++
+ static u32 get_horizontal_total(const struct dpu_hw_intf_timing_params *timing)
+ {
+ 	u32 active = timing->xres;
+@@ -219,6 +246,8 @@ static u32 programmable_fetch_get_num_lines(
+  *	HW layer requires VSYNC counter of first pixel of tgt VFP line.
+  *
+  * @timing: Pointer to the intf timing information for the requested mode
++ *
++ * Called with the encoder's spinlock held.
+  */
+ static void programmable_fetch_config(struct dpu_encoder_phys *phys_enc,
+ 				      const struct dpu_hw_intf_timing_params *timing)
+@@ -228,7 +257,6 @@ static void programmable_fetch_config(struct dpu_encoder_phys *phys_enc,
+ 	u32 horiz_total = 0;
+ 	u32 vert_total = 0;
+ 	u32 vfp_fetch_start_vsync_counter = 0;
+-	unsigned long lock_flags;
+ 
+ 	if (WARN_ON_ONCE(!phys_enc->hw_intf->ops.setup_prg_fetch))
+ 		return;
+@@ -257,23 +285,18 @@ static void programmable_fetch_config(struct dpu_encoder_phys *phys_enc,
+ 		"vfp_fetch_lines %u vfp_fetch_start_vsync_counter %u\n",
+ 		vfp_fetch_lines, vfp_fetch_start_vsync_counter);
+ 
+-	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+ 	phys_enc->hw_intf->ops.setup_prg_fetch(phys_enc->hw_intf, &f);
+-	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
+ }
+ 
+ static void dpu_encoder_phys_vid_setup_timing_engine(
+ 		struct dpu_encoder_phys *phys_enc)
+ {
+-	struct drm_display_mode mode;
+ 	struct dpu_hw_intf_timing_params timing_params = { 0 };
+ 	const struct msm_format *fmt = NULL;
+ 	u32 fmt_fourcc;
+ 	unsigned long lock_flags;
+ 	struct dpu_hw_intf_cfg intf_cfg = { 0 };
+ 
+-	drm_mode_init(&mode, &phys_enc->cached_mode);
+-
+ 	if (!phys_enc->hw_ctl->ops.setup_intf_cfg) {
+ 		DPU_ERROR("invalid encoder %d\n", phys_enc != NULL);
+ 		return;
+@@ -285,26 +308,11 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
+ 	}
+ 
+ 	DPU_DEBUG_VIDENC(phys_enc, "enabling mode:\n");
+-	drm_mode_debug_printmodeline(&mode);
++	drm_mode_debug_printmodeline(&phys_enc->cached_mode);
+ 
+ 	fmt_fourcc = dpu_encoder_get_drm_fmt(phys_enc);
+ 
+-	if (phys_enc->split_role != ENC_ROLE_SOLO || fmt_fourcc == DRM_FORMAT_YUV420) {
+-		mode.hdisplay >>= 1;
+-		mode.htotal >>= 1;
+-		mode.hsync_start >>= 1;
+-		mode.hsync_end >>= 1;
+-		mode.hskew >>= 1;
+-
+-		DPU_DEBUG_VIDENC(phys_enc,
+-			"split_role %d, halve horizontal %d %d %d %d %d\n",
+-			phys_enc->split_role,
+-			mode.hdisplay, mode.htotal,
+-			mode.hsync_start, mode.hsync_end,
+-			mode.hskew);
+-	}
+-
+-	drm_mode_to_intf_timing_params(phys_enc, &mode, &timing_params);
++	dpu_encoder_phys_vid_get_timing(phys_enc, fmt_fourcc, &timing_params);
+ 
+ 	fmt = mdp_get_format(&phys_enc->dpu_kms->base, fmt_fourcc, 0);
+ 	DPU_DEBUG_VIDENC(phys_enc, "fmt_fourcc 0x%X\n", fmt_fourcc);
+@@ -335,9 +343,29 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
+ 	if (phys_enc->hw_pp->merge_3d)
+ 		phys_enc->hw_pp->merge_3d->ops.setup_3d_mode(phys_enc->hw_pp->merge_3d, intf_cfg.mode_3d);
+ 
++	programmable_fetch_config(phys_enc, &timing_params);
++
+ 	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
++}
+ 
++/*
++ * Give the running interface the cached mode's vertical front porch. The timing
++ * and fetch start registers take effect with the CTL flush that follows. The
++ * other values written with them are the ones in use. Called with the encoder's
++ * spinlock held, for the slave too: both interfaces take their own timing.
++ */
++static void dpu_encoder_phys_vid_write_porch(struct dpu_encoder_phys *phys_enc)
++{
++	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
++	struct dpu_hw_intf_timing_params timing_params = { 0 };
++	u32 fmt_fourcc = dpu_encoder_get_drm_fmt(phys_enc);
++
++	dpu_encoder_phys_vid_get_timing(phys_enc, fmt_fourcc, &timing_params);
++	phys_enc->hw_intf->ops.setup_timing_gen(phys_enc->hw_intf, &timing_params,
++			mdp_get_format(&phys_enc->dpu_kms->base, fmt_fourcc, 0));
+ 	programmable_fetch_config(phys_enc, &timing_params);
++
++	ctl->ops.update_pending_flush_intf(ctl, phys_enc->hw_intf->idx);
+ }
+ 
+ static void dpu_encoder_phys_vid_vblank_irq(void *arg)
+@@ -779,6 +807,7 @@ static void dpu_encoder_phys_vid_init_ops(struct dpu_encoder_phys_ops *ops)
+ 	ops->is_master = dpu_encoder_phys_vid_is_master;
+ 	ops->atomic_mode_set = dpu_encoder_phys_vid_atomic_mode_set;
+ 	ops->enable = dpu_encoder_phys_vid_enable;
++	ops->write_porch = dpu_encoder_phys_vid_write_porch;
+ 	ops->disable = dpu_encoder_phys_vid_disable;
+ 	ops->control_vblank_irq = dpu_encoder_phys_vid_control_vblank_irq;
+ 	ops->wait_for_commit_done = dpu_encoder_phys_vid_wait_for_commit_done;
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+index bc1a01647..6a917908c 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+@@ -460,6 +460,23 @@ static int dpu_kms_check_mode_changed(struct msm_kms *kms, struct drm_atomic_sta
+ 	return 0;
+ }
+ 
++static bool dpu_kms_check_porch_change(struct msm_kms *kms,
++				       const struct drm_crtc_state *old_crtc_state,
++				       const struct drm_crtc_state *new_crtc_state)
++{
++	return dpu_crtc_check_porch_change(old_crtc_state, new_crtc_state);
++}
++
++static void dpu_kms_prepare_commit(struct msm_kms *kms, struct drm_atomic_state *state)
++{
++	struct drm_crtc_state *crtc_state;
++	struct drm_crtc *crtc;
++	int i;
++
++	for_each_new_crtc_in_state(state, crtc, crtc_state, i)
++		dpu_crtc_prepare_commit(crtc, state);
++}
++
+ static void dpu_kms_flush_commit(struct msm_kms *kms, unsigned crtc_mask)
+ {
+ 	struct dpu_kms *dpu_kms = to_dpu_kms(kms);
+@@ -1079,6 +1096,8 @@ static const struct msm_kms_funcs kms_funcs = {
+ 	.enable_commit   = dpu_kms_enable_commit,
+ 	.disable_commit  = dpu_kms_disable_commit,
+ 	.check_mode_changed = dpu_kms_check_mode_changed,
++	.check_porch_change = dpu_kms_check_porch_change,
++	.prepare_commit  = dpu_kms_prepare_commit,
+ 	.flush_commit    = dpu_kms_flush_commit,
+ 	.wait_flush      = dpu_kms_wait_flush,
+ 	.complete_commit = dpu_kms_complete_commit,
+diff --git a/drivers/gpu/drm/msm/dsi/dsi.h b/drivers/gpu/drm/msm/dsi/dsi.h
+index f094aad1a..b70b6fe9f 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi.h
++++ b/drivers/gpu/drm/msm/dsi/dsi.h
+@@ -79,6 +79,11 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
+ int msm_dsi_host_power_off(struct mipi_dsi_host *host);
+ int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
+ 				  const struct drm_display_mode *mode);
++void msm_dsi_host_change_mode(struct mipi_dsi_host *host,
++			      const struct drm_display_mode *mode);
++bool msm_dsi_host_can_change_porch(struct mipi_dsi_host *host);
++void msm_dsi_host_write_porch(struct mipi_dsi_host *host);
++void msm_dsi_host_finish_porch(struct mipi_dsi_host *host);
+ enum drm_mode_status msm_dsi_host_check_dsc(struct mipi_dsi_host *host,
+ 					    const struct drm_display_mode *mode);
+ unsigned long msm_dsi_host_get_mode_flags(struct mipi_dsi_host *host);
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+index c04310ead..b73059940 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -2823,6 +2823,50 @@ unsigned long msm_dsi_host_get_mode_flags(struct mipi_dsi_host *host)
+ 	return to_msm_dsi_host(host)->mode_flags;
+ }
+ 
++/* A host that has a mode gets another one; unlike the above this cannot fail */
++void msm_dsi_host_change_mode(struct mipi_dsi_host *host,
++			      const struct drm_display_mode *mode)
++{
++	drm_mode_copy(to_msm_dsi_host(host)->mode, mode);
++}
++
++/*
++ * A new vertical front porch while video runs, as the vendor driver does it:
++ * with TIMING_DB_MODE set the timing registers are double-buffered, and after a
++ * timing flush the controller takes the new values at its next frame start.
++ */
++bool msm_dsi_host_can_change_porch(struct mipi_dsi_host *host)
++{
++	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
++
++	return (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) &&
++	       dsi_has_timing_db(msm_host);
++}
++
++/*
++ * Write the total of the mode given to msm_dsi_host_set_display_mode(). Only the
++ * vertical total depends on the front porch. Must run in the frame before the
++ * display interface changes to the same mode. Does not sleep.
++ */
++void msm_dsi_host_write_porch(struct mipi_dsi_host *host)
++{
++	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
++	u32 total = dsi_read(msm_host, REG_DSI_TOTAL);
++
++	total &= ~DSI_TOTAL_V_TOTAL__MASK;
++	total |= DSI_TOTAL_V_TOTAL(msm_host->mode->vtotal - 1);
++
++	dsi_write(msm_host, REG_DSI_TIMING_DB_MODE, DSI_TIMING_DB_MODE_EN);
++	dsi_write(msm_host, REG_DSI_TOTAL, total);
++	dsi_write(msm_host, REG_DSI_TIMING_FLUSH, DSI_TIMING_FLUSH_FLUSH);
++}
++
++/* The new timing is in use: back to registers that take effect as written */
++void msm_dsi_host_finish_porch(struct mipi_dsi_host *host)
++{
++	dsi_write(to_msm_dsi_host(host), REG_DSI_TIMING_DB_MODE, 0);
++}
++
+ void msm_dsi_host_snapshot(struct msm_disp_state *disp_state, struct mipi_dsi_host *host)
+ {
+ 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_manager.c b/drivers/gpu/drm/msm/dsi/dsi_manager.c
+index ca400924d..cbf2174f9 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_manager.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_manager.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "drm/drm_bridge_connector.h"
++#include "drm/drm_panel.h"
+ 
+ #include "msm_kms.h"
+ #include "dsi.h"
+@@ -433,6 +434,72 @@ static enum drm_mode_status dsi_mgr_bridge_mode_valid(struct drm_bridge *bridge,
+ 	return msm_dsi_host_check_dsc(host, mode);
+ }
+ 
++/*
++ * Whether the vertical front porch can change from @from to @to, which differ in
++ * nothing else, while the panel and the link stay on. @msm_dsi: the master link.
++ */
++bool msm_dsi_can_change_porch(struct msm_dsi *msm_dsi,
++			      const struct drm_display_mode *from,
++			      const struct drm_display_mode *to)
++{
++	struct drm_panel *panel = drm_panel_bridge_get_panel(msm_dsi->next_bridge);
++	struct msm_dsi *other_dsi = dsi_mgr_get_other_dsi(msm_dsi->id);
++
++	if (!panel || !panel->funcs->can_change_rate)
++		return false;
++
++	if (!msm_dsi_host_can_change_porch(msm_dsi->host))
++		return false;
++
++	if (IS_BONDED_DSI() &&
++	    (!other_dsi || !msm_dsi_host_can_change_porch(other_dsi->host)))
++		return false;
++
++	return panel->funcs->can_change_rate(panel, from, to);
++}
++
++/*
++ * Tell the panel and keep the mode for msm_dsi_write_porch() and for the next
++ * power-on. Sends panel commands, so it can take more than a frame.
++ */
++void msm_dsi_prepare_porch(struct msm_dsi *msm_dsi,
++			   const struct drm_display_mode *mode)
++{
++	struct drm_panel *panel = drm_panel_bridge_get_panel(msm_dsi->next_bridge);
++	struct msm_dsi *other_dsi = dsi_mgr_get_other_dsi(msm_dsi->id);
++	int ret;
++
++	msm_dsi_host_change_mode(msm_dsi->host, mode);
++	if (IS_BONDED_DSI() && other_dsi)
++		msm_dsi_host_change_mode(other_dsi->host, mode);
++
++	/* Past the check, so the timing changes even if the panel was not told */
++	ret = panel->funcs->change_rate(panel, mode);
++	if (ret)
++		dev_err(&msm_dsi->pdev->dev, "panel rate change failed: %d\n", ret);
++}
++
++/* The clock master first, as the vendor driver does. Does not sleep. */
++void msm_dsi_write_porch(struct msm_dsi *msm_dsi)
++{
++	if (IS_BONDED_DSI()) {
++		msm_dsi_host_write_porch(dsi_mgr_get_dsi(DSI_CLOCK_MASTER)->host);
++		msm_dsi_host_write_porch(dsi_mgr_get_dsi(DSI_CLOCK_SLAVE)->host);
++	} else {
++		msm_dsi_host_write_porch(msm_dsi->host);
++	}
++}
++
++void msm_dsi_finish_porch(struct msm_dsi *msm_dsi)
++{
++	if (IS_BONDED_DSI()) {
++		msm_dsi_host_finish_porch(dsi_mgr_get_dsi(DSI_CLOCK_MASTER)->host);
++		msm_dsi_host_finish_porch(dsi_mgr_get_dsi(DSI_CLOCK_SLAVE)->host);
++	} else {
++		msm_dsi_host_finish_porch(msm_dsi->host);
++	}
++}
++
+ static int dsi_mgr_bridge_attach(struct drm_bridge *bridge,
+ 				 struct drm_encoder *encoder,
+ 				 enum drm_bridge_attach_flags flags)
+diff --git a/drivers/gpu/drm/msm/msm_atomic.c b/drivers/gpu/drm/msm/msm_atomic.c
+index 87a91148a..117d0526e 100644
+--- a/drivers/gpu/drm/msm/msm_atomic.c
++++ b/drivers/gpu/drm/msm/msm_atomic.c
+@@ -5,6 +5,8 @@
+  */
+ 
+ #include <drm/drm_atomic_uapi.h>
++#include <drm/drm_blend.h>
++#include <drm/drm_self_refresh_helper.h>
+ #include <drm/drm_vblank.h>
+ 
+ #include "msm_atomic_trace.h"
+@@ -187,6 +189,7 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_state *state)
+ 	struct msm_kms *kms = priv->kms;
+ 	struct drm_crtc_state *old_crtc_state, *new_crtc_state;
+ 	struct drm_crtc *crtc;
++	unsigned int modeset_mask = 0;
+ 	int i, ret = 0;
+ 
+ 	/*
+@@ -207,7 +210,51 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_state *state)
+ 	if (ret)
+ 		return ret;
+ 
+-	return drm_atomic_helper_check(dev, state);
++	/* The CRTCs that need a modeset for something other than a new mode */
++	for_each_new_crtc_in_state(state, crtc, new_crtc_state, i)
++		if (drm_atomic_crtc_needs_modeset(new_crtc_state))
++			modeset_mask |= drm_crtc_mask(crtc);
++
++	/*
++	 * This is drm_atomic_helper_check() with one step more: a new mode that
++	 * the display can change to while it runs does not count as a modeset.
++	 * It has to be known before the planes and CRTCs are checked, because
++	 * they get new hardware blocks for a modeset.
++	 */
++	ret = drm_atomic_helper_check_modeset(dev, state);
++	if (ret)
++		return ret;
++
++	if (kms && kms->funcs && kms->funcs->check_porch_change) {
++		for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state,
++					      new_crtc_state, i) {
++			if (!new_crtc_state->mode_changed ||
++			    new_crtc_state->active_changed ||
++			    new_crtc_state->connectors_changed ||
++			    (modeset_mask & drm_crtc_mask(crtc)))
++				continue;
++			if (kms->funcs->check_porch_change(kms, old_crtc_state,
++							   new_crtc_state))
++				new_crtc_state->mode_changed = false;
++		}
++	}
++
++	if (dev->mode_config.normalize_zpos) {
++		ret = drm_atomic_normalize_zpos(dev, state);
++		if (ret)
++			return ret;
++	}
++
++	ret = drm_atomic_helper_check_planes(dev, state);
++	if (ret)
++		return ret;
++
++	if (state->legacy_cursor_update)
++		state->async_update = !drm_atomic_helper_async_check(dev, state);
++
++	drm_self_refresh_helper_alter_state(state);
++
++	return 0;
+ }
+ 
+ void msm_atomic_commit_tail(struct drm_atomic_state *state)
+diff --git a/drivers/gpu/drm/msm/msm_drv.h b/drivers/gpu/drm/msm/msm_drv.h
+index 8032c427f..521f5221d 100644
+--- a/drivers/gpu/drm/msm/msm_drv.h
++++ b/drivers/gpu/drm/msm/msm_drv.h
+@@ -350,6 +350,13 @@ struct drm_dsc_config *msm_dsi_get_dsc_config(struct msm_dsi *msm_dsi);
+ const char *msm_dsi_get_te_source(struct msm_dsi *msm_dsi);
+ void msm_dsi_q2_video_start(struct msm_dsi *msm_dsi);
+ int msm_dsi_get_device_module(struct msm_dsi *msm_dsi, struct module **owner);
++bool msm_dsi_can_change_porch(struct msm_dsi *msm_dsi,
++			      const struct drm_display_mode *from,
++			      const struct drm_display_mode *to);
++void msm_dsi_prepare_porch(struct msm_dsi *msm_dsi,
++			   const struct drm_display_mode *mode);
++void msm_dsi_write_porch(struct msm_dsi *msm_dsi);
++void msm_dsi_finish_porch(struct msm_dsi *msm_dsi);
+ #else
+ static inline void __init msm_dsi_register(void)
+ {
+@@ -394,6 +401,26 @@ static inline int msm_dsi_get_device_module(struct msm_dsi *msm_dsi,
+ 	return 0;
+ }
+ 
++static inline bool msm_dsi_can_change_porch(struct msm_dsi *msm_dsi,
++					    const struct drm_display_mode *from,
++					    const struct drm_display_mode *to)
++{
++	return false;
++}
++
++static inline void msm_dsi_prepare_porch(struct msm_dsi *msm_dsi,
++					 const struct drm_display_mode *mode)
++{
++}
++
++static inline void msm_dsi_write_porch(struct msm_dsi *msm_dsi)
++{
++}
++
++static inline void msm_dsi_finish_porch(struct msm_dsi *msm_dsi)
++{
++}
++
+ static inline struct drm_dsc_config *msm_dsi_get_dsc_config(struct msm_dsi *msm_dsi)
+ {
+ 	return NULL;
+diff --git a/drivers/gpu/drm/msm/msm_kms.h b/drivers/gpu/drm/msm/msm_kms.h
+index 8a7be7b85..aef43c6ef 100644
+--- a/drivers/gpu/drm/msm/msm_kms.h
++++ b/drivers/gpu/drm/msm/msm_kms.h
+@@ -68,6 +68,17 @@ struct msm_kms_funcs {
+ 	 */
+ 	int (*check_mode_changed)(struct msm_kms *kms, struct drm_atomic_state *state);
+ 
++	/**
++	 * @check_porch_change:
++	 *
++	 * Called for a CRTC that needs a modeset for its new mode and nothing
++	 * else. Returns true if the display can change to that mode without
++	 * one, while it runs. Optional.
++	 */
++	bool (*check_porch_change)(struct msm_kms *kms,
++				   const struct drm_crtc_state *old_crtc_state,
++				   const struct drm_crtc_state *new_crtc_state);
++
+ 	/**
+ 	 * Prepare for atomic commit.  This is called after any previous
+ 	 * (async or otherwise) commit has completed.
+-- 
+2.53.0
+

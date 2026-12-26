@@ -1,0 +1,506 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Fri, 25 Dec 2026 14:54:34 +1100
+Subject: [PATCH 208/217] misc: quest2-charger-status: Try three times before
+ stopping charging
+
+One wrong reading or one failed write stopped charging until reboot. Read a
+value that differs again, and repeat a write that fails or doesn't read back,
+up to three times at once. What still fails stops charging as before. Take the
+handover's settings from two reads that agree. The enable is now read back
+like the other writes.
+
+A disable that fails for a suspend only refuses the suspend.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/quest2-charger-guard-test.c |  18 ++
+ drivers/misc/quest2-charger-guard.h      |  11 ++
+ drivers/misc/quest2-charger-status.c     | 221 ++++++++++++++---------
+ 3 files changed, 169 insertions(+), 81 deletions(-)
+
+diff --git a/drivers/misc/quest2-charger-guard-test.c b/drivers/misc/quest2-charger-guard-test.c
+index 9acc38440..6947a3837 100644
+--- a/drivers/misc/quest2-charger-guard-test.c
++++ b/drivers/misc/quest2-charger-guard-test.c
+@@ -540,6 +540,23 @@ static void q2chg_test_feed_late(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, q2chg_feed_late(true, true, &charging));
+ }
+ 
++/* Two reads of the handover: a wrong setting shows, a changed reading doesn't */
++static void q2chg_test_same_settings(struct kunit *test)
++{
++	struct q2chg_snapshot a, b;
++
++	snap(test, dump_unpetted_t60, &a);
++	b = a;
++	b.status1 ^= 0x07;
++	b.aicl_icl ^= 0x01;
++	KUNIT_EXPECT_TRUE(test, q2chg_same_settings(&a, &b));
++	b.wd_cfg ^= 0x01;
++	KUNIT_EXPECT_FALSE(test, q2chg_same_settings(&a, &b));
++	b = a;
++	b.jeita[7] ^= 0x01;
++	KUNIT_EXPECT_FALSE(test, q2chg_same_settings(&a, &b));
++}
++
+ /* One sample with the gauge not readable (kind 0) or above the limit (1) */
+ static enum q2chg_action bad_sample(enum q2chg_state state,
+ 				    struct q2chg_samples *n, int kind)
+@@ -1192,6 +1209,7 @@ static struct kunit_case q2chg_test_cases[] = {
+ 	KUNIT_CASE(q2chg_test_fcc_step_select),
+ 	KUNIT_CASE(q2chg_test_fcc_armed),
+ 	KUNIT_CASE(q2chg_test_bite),
++	KUNIT_CASE(q2chg_test_same_settings),
+ 	KUNIT_CASE(q2chg_test_feed_late),
+ 	KUNIT_CASE(q2chg_test_guard_stops),
+ 	KUNIT_CASE(q2chg_test_guard_early),
+diff --git a/drivers/misc/quest2-charger-guard.h b/drivers/misc/quest2-charger-guard.h
+index b9b3e07ae..a9e5d1683 100644
+--- a/drivers/misc/quest2-charger-guard.h
++++ b/drivers/misc/quest2-charger-guard.h
+@@ -256,6 +256,17 @@ static inline bool q2chg_sleep_input_ok(const struct q2chg_snapshot *s)
+ 	       !(s->typec & Q2CHG_TYPEC_SNK_MASK);
+ }
+ 
++/* Whether two reads of the handover agree on every setting taken from it */
++static inline bool q2chg_same_settings(const struct q2chg_snapshot *a,
++				       const struct q2chg_snapshot *b)
++{
++	return a->en == b->en && a->pause == b->pause && a->fcc == b->fcc &&
++	       a->fv == b->fv && a->jeita_en == b->jeita_en &&
++	       !memcmp(a->jeita, b->jeita, Q2CHG_JEITA_THR_LEN) &&
++	       a->timer == b->timer && a->icl_cfg == b->icl_cfg &&
++	       a->wd_cfg == b->wd_cfg && a->wd_snb == b->wd_snb;
++}
++
+ static inline int q2chg_fv_mv(u8 fv)
+ {
+ 	return (Q2CHG_FV_MIN_UV + fv * Q2CHG_FV_STEP_UV) / 1000;
+diff --git a/drivers/misc/quest2-charger-status.c b/drivers/misc/quest2-charger-status.c
+index f401a5c81..4610ed08a 100644
+--- a/drivers/misc/quest2-charger-status.c
++++ b/drivers/misc/quest2-charger-status.c
+@@ -94,6 +94,11 @@
+  * charging disable too and stays stopped like that; it writes nothing more once
+  * the identification reads as another chip's.
+  *
++ * Before any of that stops charging, it is tried three times at once: a value
++ * that differs is read again, and a write that fails or doesn't read back is
++ * repeated. The handover's settings count once two reads agree. If a suspend's
++ * disable fails, only the suspend is refused.
++ *
+  * A register read that fails is tried three times at once. If the charger
+  * still can't be read, charging is disabled and the watchdog not fed, for as
+  * long as that lasts; the disable is repeated until it reads back, and the
+@@ -313,15 +318,15 @@ static const struct q2chg_reg q2chg_regs[] = {
+ 	{ 0x16a1, "DIE_REG_H_THRESHOLD_LSB" },
+ };
+ 
+-/* A single failed bus transfer is not a fault of the charger */
+-#define Q2CHG_READ_TRIES	3
++/* A single failed or garbled bus transfer is not a fault of the charger */
++#define Q2CHG_TRIES	3
+ 
+ static int q2chg_read(struct spmi_device *sdev, u16 addr, u8 *val)
+ {
+ 	unsigned int i;
+ 	int ret;
+ 
+-	for (i = 0; i < Q2CHG_READ_TRIES; i++) {
++	for (i = 0; i < Q2CHG_TRIES; i++) {
+ 		ret = spmi_ext_register_readl(sdev, addr, val, 1);
+ 		if (!ret)
+ 			break;
+@@ -345,6 +350,30 @@ static int q2chg_read_snapshot(struct spmi_device *sdev,
+ 	return 0;
+ }
+ 
++/* The handover, once two of at most three reads of its settings agree */
++static int q2chg_read_handover(struct spmi_device *sdev,
++			       struct q2chg_snapshot *hs)
++{
++	struct q2chg_snapshot s[Q2CHG_TRIES];
++	unsigned int i, j;
++	int ret;
++
++	for (i = 0; i < Q2CHG_TRIES; i++) {
++		ret = q2chg_read_snapshot(sdev, &s[i]);
++		if (ret)
++			return ret;
++		for (j = 0; j < i; j++) {
++			if (q2chg_same_settings(&s[i], &s[j])) {
++				*hs = s[i];
++				return 0;
++			}
++		}
++	}
++	dev_err(&sdev->dev, "no two of %u reads of the charger's settings agree\n",
++		Q2CHG_TRIES);
++	return -EIO;
++}
++
+ /* The handover state, decoded: what the keepalive starts from */
+ static void q2chg_log_handover(struct device *dev,
+ 			       const struct q2chg_snapshot *s)
+@@ -459,22 +488,39 @@ static const char * const q2chg_handover_names[] = {
+ 	[Q2CHG_HANDOVER_OTHER] = "unknown",
+ };
+ 
++/* Without a read-back: the watchdog's pet has none */
+ static int q2chg_write(struct spmi_device *sdev, u16 addr, u8 val)
+ {
+-	return spmi_ext_register_writel(sdev, addr, &val, 1);
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < Q2CHG_TRIES; i++) {
++		ret = spmi_ext_register_writel(sdev, addr, &val, 1);
++		if (!ret)
++			break;
++	}
++	return ret;
+ }
+ 
+-/* Read-modify-write of one bit, like the vendor driver's masked write */
+-static int q2chg_masked_write(struct spmi_device *sdev, u16 addr, u8 mask,
+-			      u8 val)
++/*
++ * Write a setting and read it back, up to three times at once. @got: the last
++ * value read, @val before any.
++ */
++static int q2chg_write_checked(struct spmi_device *sdev, u16 addr, u8 mask,
++			       u8 val, u8 *got)
+ {
+-	u8 old;
++	unsigned int i;
+ 	int ret;
+ 
+-	ret = q2chg_read(sdev, addr, &old);
+-	if (ret)
+-		return ret;
+-	return q2chg_write(sdev, addr, (old & ~mask) | (val & mask));
++	*got = val;
++	for (i = 0; i < Q2CHG_TRIES; i++) {
++		ret = spmi_ext_register_writel(sdev, addr, &val, 1);
++		if (!ret)
++			ret = spmi_ext_register_readl(sdev, addr, got, 1);
++		if (!ret && !((*got ^ val) & mask))
++			return 0;
++	}
++	return ret ?: -EIO;
+ }
+ 
+ /*
+@@ -484,16 +530,24 @@ static int q2chg_masked_write(struct spmi_device *sdev, u16 addr, u8 mask,
+ static int q2chg_charging_off(struct spmi_device *sdev)
+ {
+ 	u8 en = 0;
+-	int ret;
+ 
+ 	if (q2chg_read(sdev, Q2CHG_CHG_EN_CMD, &en))
+ 		en = 0;
+-	ret = q2chg_write(sdev, Q2CHG_CHG_EN_CMD, en & ~BIT(0));
+-	if (!ret)
+-		ret = q2chg_read(sdev, Q2CHG_CHG_EN_CMD, &en);
+-	if (!ret && (en & BIT(0)))
+-		ret = -EIO;
+-	return ret;
++	return q2chg_write_checked(sdev, Q2CHG_CHG_EN_CMD, BIT(0),
++				   en & ~BIT(0), &en);
++}
++
++/* Enable charging and read that back */
++static int q2chg_charging_on(struct spmi_device *sdev)
++{
++	u8 en;
++	int ret;
++
++	ret = q2chg_read(sdev, Q2CHG_CHG_EN_CMD, &en);
++	if (ret)
++		return ret;
++	return q2chg_write_checked(sdev, Q2CHG_CHG_EN_CMD, BIT(0),
++				   en | BIT(0), &en);
+ }
+ 
+ static int q2chg_disable(struct q2chg_keepalive *ka)
+@@ -699,7 +753,7 @@ static void q2chg_watch_heat(struct q2chg_keepalive *ka)
+ {
+ 	struct q2chg_snapshot s = {};
+ 	bool hot, limited;
+-	u8 icl, want, val = 0;
++	u8 icl, want, val;
+ 	int ret;
+ 
+ 	if (q2chg_read(ka->sdev, Q2CHG_USBIN_INT_RT_STS, &s.usbin_rt) ||
+@@ -729,11 +783,8 @@ static void q2chg_watch_heat(struct q2chg_keepalive *ka)
+ 
+ 	ka->icl_written = true;
+ 	ka->icl_try = want;
+-	ret = q2chg_write(ka->sdev, Q2CHG_USBIN_ICL_CFG, want);
+-	if (!ret)
+-		ret = q2chg_read(ka->sdev, Q2CHG_USBIN_ICL_CFG, &val);
+-	if (!ret && val != want)
+-		ret = -EIO;
++	ret = q2chg_write_checked(ka->sdev, Q2CHG_USBIN_ICL_CFG, 0xff, want,
++				  &val);
+ 	dev_err(ka->dev,
+ 		"input current limit %d -> %d mA: charger chip %s (die temperature status 0x%02x, reset 0x%02x, shutdown 0x%02x), charging stopped (write %d)\n",
+ 		q2chg_cur_ma(icl), q2chg_cur_ma(want),
+@@ -792,15 +843,11 @@ static void q2chg_set_icl(struct q2chg_keepalive *ka, u8 icl, const char *why,
+ 		return;
+ 
+ 	ka->icl_written = true;
+-	ret = q2chg_write(ka->sdev, Q2CHG_USBIN_ICL_CFG, icl);
+-	if (!ret)
+-		ret = q2chg_read(ka->sdev, Q2CHG_USBIN_ICL_CFG, &val);
+-	if (!ret && val != icl) {
++	ret = q2chg_write_checked(ka->sdev, Q2CHG_USBIN_ICL_CFG, 0xff, icl,
++				  &val);
++	if (ret) {
+ 		dev_err(ka->dev, "input current limit reads 0x%02x after writing 0x%02x\n",
+ 			val, icl);
+-		ret = -EIO;
+-	}
+-	if (ret) {
+ 		/* It may have taken: let the halt take back a raise */
+ 		ka->icl_set = max(ka->icl_set, icl);
+ 		q2chg_halt(ka, "input current limit change failed", NULL, ret);
+@@ -852,15 +899,10 @@ static void q2chg_set_fcc(struct q2chg_keepalive *ka, u8 fcc)
+ 	if (fcc == ka->fcc_set)
+ 		return;
+ 
+-	ret = q2chg_write(ka->sdev, Q2CHG_FCC_CFG, fcc);
+-	if (!ret)
+-		ret = q2chg_read(ka->sdev, Q2CHG_FCC_CFG, &val);
+-	if (!ret && val != fcc) {
++	ret = q2chg_write_checked(ka->sdev, Q2CHG_FCC_CFG, 0xff, fcc, &val);
++	if (ret) {
+ 		dev_err(ka->dev, "fast-charge current reads 0x%02x after writing 0x%02x\n",
+ 			val, fcc);
+-		ret = -EIO;
+-	}
+-	if (ret) {
+ 		q2chg_halt(ka, "fast-charge current change failed", NULL, ret);
+ 		return;
+ 	}
+@@ -1037,14 +1079,10 @@ static int q2chg_write_float(struct q2chg_keepalive *ka, u8 fv)
+ 	u8 val = 0;
+ 	int ret;
+ 
+-	ret = q2chg_write(ka->sdev, Q2CHG_FV_CFG, fv);
+-	if (!ret)
+-		ret = q2chg_read(ka->sdev, Q2CHG_FV_CFG, &val);
+-	if (!ret && val != fv) {
++	ret = q2chg_write_checked(ka->sdev, Q2CHG_FV_CFG, 0xff, fv, &val);
++	if (ret)
+ 		dev_err(ka->dev, "float voltage reads 0x%02x after writing 0x%02x\n",
+ 			val, fv);
+-		ret = -EIO;
+-	}
+ 	return ret;
+ }
+ 
+@@ -1080,11 +1118,10 @@ static void q2chg_restart_charge(struct q2chg_keepalive *ka)
+ 	if (ret || !q2chg_full(&s))
+ 		return;		/* a failed read is the next period's to judge */
+ 
+-	ret = q2chg_masked_write(ka->sdev, Q2CHG_CHG_EN_CMD, BIT(0), 0);
++	ret = q2chg_charging_off(ka->sdev);
+ 	msleep(Q2CHG_RESTART_MS);
+ 	if (!ret)
+-		ret = q2chg_masked_write(ka->sdev, Q2CHG_CHG_EN_CMD, BIT(0),
+-					 BIT(0));
++		ret = q2chg_charging_on(ka->sdev);
+ 	if (ret) {
+ 		q2chg_stop_charging(ka, "charge restart failed", true);
+ 		return;
+@@ -1207,7 +1244,7 @@ static void q2chg_end_hold(struct q2chg_keepalive *ka)
+ {
+ 	int ret;
+ 
+-	ret = q2chg_masked_write(ka->sdev, Q2CHG_CHG_EN_CMD, BIT(0), BIT(0));
++	ret = q2chg_charging_on(ka->sdev);
+ 	if (ret) {
+ 		q2chg_stop_charging(ka, "charging-enable write failed", true);
+ 		return;
+@@ -1226,8 +1263,7 @@ static void q2chg_resume_charging(struct q2chg_keepalive *ka)
+ 	char t[16];
+ 	int ret;
+ 
+-	ret = ka->held ? 0 :
+-	      q2chg_masked_write(ka->sdev, Q2CHG_CHG_EN_CMD, BIT(0), BIT(0));
++	ret = ka->held ? 0 : q2chg_charging_on(ka->sdev);
+ 	if (ret) {
+ 		q2chg_stop_charging(ka, "charging-enable write failed", true);
+ 		return;
+@@ -1257,7 +1293,7 @@ static void q2chg_enable_again(struct q2chg_keepalive *ka, u8 en)
+ 	char t[16];
+ 	int ret;
+ 
+-	ret = q2chg_masked_write(ka->sdev, Q2CHG_CHG_EN_CMD, BIT(0), BIT(0));
++	ret = q2chg_charging_on(ka->sdev);
+ 	dev_warn(ka->dev,
+ 		 "charging enable 0x%02x (want it on), battery %s degC, %d uV: enabled again (%d)\n",
+ 		 en, q2chg_temp_str(ka->temp, t, sizeof(t)), ka->voltage_uv,
+@@ -1272,29 +1308,60 @@ static void q2chg_end_sleep_off(struct q2chg_keepalive *ka)
+ 	int ret;
+ 
+ 	ka->sleep_off = false;
+-	ret = q2chg_masked_write(ka->sdev, Q2CHG_CHG_EN_CMD, BIT(0), BIT(0));
++	ret = q2chg_charging_on(ka->sdev);
+ 	if (ret)
+ 		q2chg_stop_charging(ka, "charging-enable write failed", true);
+ }
+ 
++/*
++ * What reads other than the keepalive set it, or NULL. @s: the last of up to
++ * three reads, the first that finds nothing. < 0: a read failed.
++ */
++static int q2chg_read_back(struct q2chg_keepalive *ka, struct q2chg_snapshot *s,
++			   const char **why)
++{
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < Q2CHG_TRIES; i++) {
++		ret = q2chg_read_snapshot(ka->sdev, s);
++		if (ret)
++			return ret;
++		*why = q2chg_readback_mismatch(s, ka->fcc_set, ka->fv_target,
++					       ka->wd_cfg);
++		/* Off, but the charger says on: nobody watches over it */
++		if (!*why && (s->en & BIT(0)) && !q2chg_enabled(ka) &&
++		    !ka->off_pending)
++			*why = "charging enable changed";
++		if (!*why && ka->icl_written && s->icl_cfg != ka->icl_set &&
++		    (!ka->icl_try || s->icl_cfg != ka->icl_try))
++			*why = "input current limit changed";
++		if (!*why)
++			break;
++	}
++	return 0;
++}
++
+ /* 0 if the PMIC's identification could be read; @other: it isn't the PM8150B */
+ static int q2chg_identify(struct spmi_device *sdev, bool *other)
+ {
+ 	u8 type, subtype;
++	unsigned int i;
+ 	int ret;
+ 
+ 	*other = false;
+-	ret = q2chg_read(sdev, Q2CHG_REVID_TYPE, &type);
+-	if (!ret)
+-		ret = q2chg_read(sdev, Q2CHG_REVID_SUBTYPE, &subtype);
+-	if (ret)
+-		return ret;
+-
+-	if (type != Q2CHG_PMIC_TYPE || subtype != Q2CHG_PM8150B_SUBTYPE) {
+-		dev_err(&sdev->dev, "not a PM8150B (type 0x%02x subtype 0x%02x)\n",
+-			type, subtype);
+-		*other = true;
++	for (i = 0; i < Q2CHG_TRIES; i++) {
++		ret = q2chg_read(sdev, Q2CHG_REVID_TYPE, &type);
++		if (!ret)
++			ret = q2chg_read(sdev, Q2CHG_REVID_SUBTYPE, &subtype);
++		if (ret)
++			return ret;
++		if (type == Q2CHG_PMIC_TYPE && subtype == Q2CHG_PM8150B_SUBTYPE)
++			return 0;
+ 	}
++	dev_err(&sdev->dev, "not a PM8150B (type 0x%02x subtype 0x%02x)\n",
++		type, subtype);
++	*other = true;
+ 	return 0;
+ }
+ 
+@@ -1348,7 +1415,7 @@ static void q2chg_work(struct work_struct *work)
+ 	}
+ 
+ 	/* The read-back: the charger must still read as the keepalive set it */
+-	ret = q2chg_read_snapshot(ka->sdev, &s);
++	ret = q2chg_read_back(ka, &s, &why);
+ 	if (!ret)
+ 		ret = q2chg_source_icl(ka, &s, &icl);
+ 	if (ret) {
+@@ -1363,9 +1430,10 @@ static void q2chg_work(struct work_struct *work)
+ 	if (ka->icl_try && s.icl_cfg == ka->icl_try)
+ 		ka->icl_set = ka->icl_try;
+ 	ka->icl_try = 0;
+-	why = q2chg_readback_mismatch(&s, ka->fcc_set, ka->fv_target,
+-				      ka->wd_cfg);
+ 	if (why) {
++		dev_err(ka->dev, "on %u reads: charging enable 0x%02x (want it %s), input current limit 0x%02x (want 0x%02x)\n",
++			Q2CHG_TRIES, s.en, q2chg_enabled(ka) ? "on" : "off",
++			s.icl_cfg, ka->icl_set);
+ 		q2chg_halt(ka, why, &s, 0);
+ 		return;
+ 	}
+@@ -1377,19 +1445,7 @@ static void q2chg_work(struct work_struct *work)
+ 		}
+ 		s.en &= ~BIT(0);
+ 	}
+-	/* Off, but the charger says on: it charges with nobody watching over it */
+-	if ((s.en & BIT(0)) && !q2chg_enabled(ka)) {
+-		dev_err(ka->dev, "charging enable 0x%02x (want it off)\n", s.en);
+-		q2chg_halt(ka, "charging enable changed", &s, 0);
+-		return;
+-	}
+ 	lost = !(s.en & BIT(0)) && q2chg_enabled(ka);
+-	if (ka->icl_written && s.icl_cfg != ka->icl_set) {
+-		dev_err(ka->dev, "input current limit 0x%02x (want 0x%02x)\n",
+-			s.icl_cfg, ka->icl_set);
+-		q2chg_halt(ka, "input current limit changed", &s, 0);
+-		return;
+-	}
+ 
+ 	ka->die_temp = s.die_temp;
+ 	bitten = q2chg_bitten(&s);
+@@ -1566,7 +1622,7 @@ int quest2_charger_sleep_begin(void)
+ 		ret = -EBUSY;
+ 	if (!ret && (s.en & BIT(0))) {
+ 		ka->sleep_off = !ka->halted;
+-		ret = q2chg_masked_write(ka->sdev, Q2CHG_CHG_EN_CMD, BIT(0), 0);
++		ret = q2chg_charging_off(ka->sdev);
+ 	}
+ 	if (!ret)
+ 		ret = q2chg_read(ka->sdev, Q2CHG_CHG_EN_CMD, &en);
+@@ -1579,6 +1635,8 @@ int quest2_charger_sleep_begin(void)
+ 			ka->last_pet_ms = ktime_get_boottime() / NSEC_PER_MSEC;
+ 	}
+ 	if (ret) {
++		/* The next pass finds charging on or off, and either is fine */
++		ka->sleep_off = false;
+ 		WRITE_ONCE(ka->sleeping, false);
+ 		mod_delayed_work(system_percpu_wq, &ka->work, 0);
+ 	}
+@@ -1762,6 +1820,7 @@ static int q2chg_keepalive_start(struct spmi_device *sdev, int id_err)
+ 	enum q2chg_handover handover;
+ 	bool step_700ma, step_1800ma;
+ 	const char *why;
++	u8 got;
+ 	int ret;
+ 
+ 	ka = devm_kzalloc(dev, sizeof(*ka), GFP_KERNEL);
+@@ -1795,7 +1854,7 @@ static int q2chg_keepalive_start(struct spmi_device *sdev, int id_err)
+ 		q2chg_halt(ka, "charger chip can't be identified", NULL, id_err);
+ 		return 0;
+ 	}
+-	ret = q2chg_read_snapshot(sdev, &hs);
++	ret = q2chg_read_handover(sdev, &hs);
+ 	if (ret) {
+ 		q2chg_halt(ka, "charger handover read failed", NULL, ret);
+ 		return 0;
+@@ -1845,7 +1904,7 @@ static int q2chg_keepalive_start(struct spmi_device *sdev, int id_err)
+ 		dev_err(dev, "%s; fast-charge current %d mA\n", why,
+ 			q2chg_cur_ma(Q2CHG_FCC_KEEPALIVE));
+ 	ka->fcc_set = Q2CHG_FCC_KEEPALIVE;
+-	ret = q2chg_write(sdev, Q2CHG_FCC_CFG, ka->fcc_set);
++	ret = q2chg_write_checked(sdev, Q2CHG_FCC_CFG, 0xff, ka->fcc_set, &got);
+ 	if (ret) {
+ 		q2chg_halt(ka, "fast-charge current write failed", NULL, ret);
+ 		return 0;
+-- 
+2.53.0
+

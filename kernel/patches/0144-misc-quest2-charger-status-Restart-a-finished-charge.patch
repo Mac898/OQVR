@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 16:44:12 +1100
+Subject: [PATCH 144/149] misc: quest2-charger-status: Restart a finished
+ charge at the raised float voltage
+
+A charge that finished at 4.10 V leaves the charger in its "terminate" state
+(BATTERY_CHARGER_STATUS_1, 0x1006, bits 2:0 = 5), or "inhibit" (0). The
+vendor driver does not rely on a raised float voltage alone to leave it: it
+toggles the charging enable, with 50 ms in between.
+
+Do the same after the float voltage has returned to the handover's: 0x1042
+bit 0 := 0, then := 1. Only with an input plugged in, the charger in one of
+those two states and charging enabled, so that nothing is turned on that was
+off. If either write fails, charging stops until reboot, as with a failed
+resume.
+
+This starts a new charge with a new run of the 768 min safety timer. It
+can't happen more often than the float voltage returns, and only after the
+charge before has finished.
+
+Sources: the vendor driver's battery.c:1239-1264 (the check after a raise),
+qpnp-smb5.c:2075-2084 (the toggle), smb5-lib.c's battery status (terminate
+and inhibit are "full").
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/quest2-charger-guard-test.c | 26 ++++++++++++++++++
+ drivers/misc/quest2-charger-guard.h      | 16 +++++++++++
+ drivers/misc/quest2-charger-status.c     | 35 ++++++++++++++++++++++--
+ 3 files changed, 75 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/misc/quest2-charger-guard-test.c b/drivers/misc/quest2-charger-guard-test.c
+index 3214c28d8..d6ef50207 100644
+--- a/drivers/misc/quest2-charger-guard-test.c
++++ b/drivers/misc/quest2-charger-guard-test.c
+@@ -785,6 +785,31 @@ static void q2chg_test_float_follow(struct kunit *test)
+ 							    0x42));
+ }
+ 
++/* Full at the lower float voltage: only then a raise restarts the charge */
++static void q2chg_test_full(struct kunit *test)
++{
++	struct q2chg_snapshot s;
++	int state;
++
++	snap(test, dump_keepalive, &s);
++	s.usbin_rt = Q2CHG_USBIN_PLUGIN;
++	s.pause = 0;
++	for (state = 0; state < 8; state++) {
++		s.status1 = 0x40 | state;	/* upper bits as recorded */
++		s.en = 1;
++		KUNIT_EXPECT_EQ(test, q2chg_full(&s), state == 0 || state == 5);
++		s.en = 0;
++		KUNIT_EXPECT_FALSE(test, q2chg_full(&s));
++	}
++	s.status1 = 0x45;
++	s.en = 1;
++	s.pause = 1;
++	KUNIT_EXPECT_FALSE(test, q2chg_full(&s));
++	s.pause = 0;
++	s.usbin_rt = 0;
++	KUNIT_EXPECT_FALSE(test, q2chg_full(&s));
++}
++
+ /* A 4.40 V handover at 0 ms, lowered while worn, and the caller's part */
+ struct float_run {
+ 	struct q2chg_float f;
+@@ -962,6 +987,7 @@ static struct kunit_case q2chg_test_cases[] = {
+ 	KUNIT_CASE(q2chg_test_float_return),
+ 	KUNIT_CASE(q2chg_test_float_hold),
+ 	KUNIT_CASE(q2chg_test_float_faults),
++	KUNIT_CASE(q2chg_test_full),
+ 	{}
+ };
+ 
+diff --git a/drivers/misc/quest2-charger-guard.h b/drivers/misc/quest2-charger-guard.h
+index db2b3b243..7661295e1 100644
+--- a/drivers/misc/quest2-charger-guard.h
++++ b/drivers/misc/quest2-charger-guard.h
+@@ -22,6 +22,8 @@
+ /* CHGR 0x1000 */
+ #define Q2CHG_STATUS_1		0x1006	/* bits 2:0: charger state */
+ #define Q2CHG_STATE_MASK	0x07
++#define Q2CHG_STATE_INHIBIT	0	/* full: not started */
++#define Q2CHG_STATE_TERMINATE	5	/* full: finished */
+ #define Q2CHG_STATE_DISABLE	7	/* charging disabled */
+ #define Q2CHG_STATUS_2		0x1007
+ #define Q2CHG_BAT_OV		0x02	/* battery above the float voltage */
+@@ -499,6 +501,20 @@ static inline bool q2chg_bitten(const struct q2chg_snapshot *s)
+ 	       (s->en & 1) && !(s->pause & 1);
+ }
+ 
++/*
++ * After a raise of the float voltage: the charger considers the battery full
++ * at the lower one, with charging enabled and an input to charge from. The
++ * vendor driver then toggles the enable to start a new charge.
++ */
++static inline bool q2chg_full(const struct q2chg_snapshot *s)
++{
++	u8 state = s->status1 & Q2CHG_STATE_MASK;
++
++	return (s->usbin_rt & Q2CHG_USBIN_PLUGIN) && (s->en & 1) &&
++	       !(s->pause & 1) &&
++	       (state == Q2CHG_STATE_INHIBIT || state == Q2CHG_STATE_TERMINATE);
++}
++
+ /*
+  * The pack resistor: a resistor in the battery pack on the PM8150B ADC's
+  * AMUX_THM3 input, measured against the ADC's 100 kOhm pull-up. The vendor
+diff --git a/drivers/misc/quest2-charger-status.c b/drivers/misc/quest2-charger-status.c
+index 1719b6f3a..99fd7c8bf 100644
+--- a/drivers/misc/quest2-charger-status.c
++++ b/drivers/misc/quest2-charger-status.c
+@@ -65,7 +65,8 @@
+  *       4.40 V, the battery gauge can't be read, or the read-back below
+  *       fails, or the charger chip itself is too hot), and bit 0 := 1 to
+  *       resume after a temperature stop (the value the vendor driver writes
+- *       to enable charging).
++ *       to enable charging). A raise of the float voltage with the battery
++ *       full at the lower one writes 0 and, 50 ms later, 1.
+  *
+  * Every 30 s, before anything else, it reads the charger back: the
+  * fast-charge current it set, its float voltage, the watchdog setup seen at probe, the
+@@ -133,7 +134,9 @@
+  * 0.5 A first. The float voltage is read back at once; if the write or the
+  * read fails or another value reads back, it is lowered to 4.10 V. After that,
+  * and after a pack resistor out of range, too many charge cycles or an MCU
+- * that restarts twice within five minutes, it stays there until reboot.
++ * that restarts twice within five minutes, it stays there until reboot. A
++ * charge that had finished at 4.10 V is started again by toggling the enable,
++ * as the vendor driver does.
+  *
+  * Nothing else is touched: no other input, JEITA or safety timer setting,
+  * no interrupt (the bark stays masked from the previous kernel's shutdown),
+@@ -276,6 +279,7 @@ static void q2chg_log_handover(struct device *dev,
+ #define Q2CHG_PET_INTERVAL	(30 * MSEC_PER_SEC)
+ #define Q2CHG_BATT_PSY		"bq27z561-0"
+ #define Q2CHG_PET_FAIL_MAX	3
++#define Q2CHG_RESTART_MS	50	/* charging off for a restart, as the vendor's */
+ 
+ #define Q2CHG_REASON_TEMP	"battery temperature out of range"
+ #define Q2CHG_REASON_CHIP	"charger chip too hot"
+@@ -767,6 +771,32 @@ static void q2chg_lower_float(struct q2chg_keepalive *ka)
+ 	ka->fv_target = Q2CHG_FV_CAP;
+ }
+ 
++/*
++ * Start a new charge if the last one finished at the lower float voltage. The
++ * enable was on (q2chg_full()), so this turns nothing on that was off.
++ */
++static void q2chg_restart_charge(struct q2chg_keepalive *ka)
++{
++	struct q2chg_snapshot s;
++	int ret;
++
++	ret = q2chg_read_snapshot(ka->sdev, &s);
++	if (ret || !q2chg_full(&s))
++		return;		/* a failed read is the next period's to judge */
++
++	ret = q2chg_masked_write(ka->sdev, Q2CHG_CHG_EN_CMD, BIT(0), 0);
++	msleep(Q2CHG_RESTART_MS);
++	if (!ret)
++		ret = q2chg_masked_write(ka->sdev, Q2CHG_CHG_EN_CMD, BIT(0),
++					 BIT(0));
++	if (ret) {
++		q2chg_stop_charging(ka, "charge restart failed", true);
++		return;
++	}
++	dev_info(ka->dev, "charge restarted (charger state was %u)\n",
++		 s.status1 & Q2CHG_STATE_MASK);
++}
++
+ /*
+  * Up to the handover's float voltage, which q2chg_handover_check() found to be
+  * 4.40 V. If that fails, back to 4.10 V for good.
+@@ -806,6 +836,7 @@ static void q2chg_raise_float(struct q2chg_keepalive *ka)
+ 		 q2chg_fv_mv(ka->fv_target), q2chg_fv_mv(ka->fv),
+ 		 Q2CHG_FLOAT_HOLD_MS / 1000, ka->fv_raises);
+ 	ka->fv_target = ka->fv;
++	q2chg_restart_charge(ka);
+ }
+ 
+ /* Lower the float voltage once a cap applies, raise it once none has for long */
+-- 
+2.53.0
+
