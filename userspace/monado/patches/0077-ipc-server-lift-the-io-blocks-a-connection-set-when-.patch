@@ -1,0 +1,171 @@
+From 3d64a365c6bfdbf71f1a9f66183f8fcb9398c970 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 16 Dec 2026 20:56:41 +1100
+Subject: [PATCH] ipc/server: lift the io blocks a connection set when it
+ disconnects
+
+An overlay such as WayVR blocks the other clients' inputs through
+libmonado while one of its panels is held. If it dies mid-drag, nothing
+cleared those blocks: the other clients kept zeroed inputs until they
+restarted. Blocks set with set_client_io_blocks now record the connection
+that set them and end with it; a toggle (monado-ctl) stays until toggled
+back, as before.
+---
+ src/xrt/ipc/server/ipc_server.h               | 24 +++++++++++--
+ src/xrt/ipc/server/ipc_server_handler.c       |  2 +-
+ .../ipc/server/ipc_server_per_client_thread.c |  4 +++
+ src/xrt/ipc/server/ipc_server_process.c       | 36 +++++++++++++++++--
+ 4 files changed, 60 insertions(+), 6 deletions(-)
+
+diff --git a/src/xrt/ipc/server/ipc_server.h b/src/xrt/ipc/server/ipc_server.h
+index 84f55c7e..bbf5e123 100644
+--- a/src/xrt/ipc/server/ipc_server.h
++++ b/src/xrt/ipc/server/ipc_server.h
+@@ -209,6 +209,12 @@ struct ipc_client_state
+ 
+ 	struct ipc_app_state client_state;
+ 
++	/*!
++	 * The id of the connection that set this client's io blocks with @ref ipc_server_set_client_io_blocks, 0 for
++	 * none (or a toggle since): those blocks end with that connection.
++	 */
++	uint32_t io_blocks_set_by;
++
+ 
+ 	uint64_t plane_detection_size;
+ 	uint64_t plane_detection_count;
+@@ -528,12 +534,26 @@ xrt_result_t
+ ipc_server_toggle_io_client(struct ipc_server *s, uint32_t client_id);
+ 
+ /*!
+- * Block certain types of IO for this client.
++ * Block certain types of IO for this client, on behalf of the connection @p setter_id: the blocks are lifted when
++ * that connection ends (an overlay that blocks the other clients while it is used and then dies must not leave
++ * them blocked). A toggle (@ref ipc_server_toggle_io_client) stays until toggled back.
+  *
+  * @ingroup ipc_server
+  */
+ xrt_result_t
+-ipc_server_set_client_io_blocks(struct ipc_server *s, uint32_t client_id, const struct ipc_client_io_blocks *blocks);
++ipc_server_set_client_io_blocks(struct ipc_server *s,
++                                uint32_t setter_id,
++                                uint32_t client_id,
++                                const struct ipc_client_io_blocks *blocks);
++
++/*!
++ * Lift the io blocks the connection @p setter_id set on other clients; called with the global state lock held,
++ * as that connection ends.
++ *
++ * @ingroup ipc_server
++ */
++void
++ipc_server_release_io_blocks_locked(struct ipc_server *s, uint32_t setter_id);
+ 
+ /*!
+  * Get the session running state for this client.
+diff --git a/src/xrt/ipc/server/ipc_server_handler.c b/src/xrt/ipc/server/ipc_server_handler.c
+index 043f4b90..fa50776d 100644
+--- a/src/xrt/ipc/server/ipc_server_handler.c
++++ b/src/xrt/ipc/server/ipc_server_handler.c
+@@ -1578,7 +1578,7 @@ ipc_handle_system_set_client_io_blocks(volatile struct ipc_client_state *_ics,
+ 	          blocks->block_inputs ? "true" : "false",        //
+ 	          blocks->block_outputs ? "true" : "false");
+ 
+-	return ipc_server_set_client_io_blocks(s, client_id, blocks);
++	return ipc_server_set_client_io_blocks(s, _ics->client_state.id, client_id, blocks);
+ }
+ 
+ xrt_result_t
+diff --git a/src/xrt/ipc/server/ipc_server_per_client_thread.c b/src/xrt/ipc/server/ipc_server_per_client_thread.c
+index 87d05b13..ab7bd740 100644
+--- a/src/xrt/ipc/server/ipc_server_per_client_thread.c
++++ b/src/xrt/ipc/server/ipc_server_per_client_thread.c
+@@ -107,9 +107,13 @@ common_shutdown(volatile struct ipc_client_state *ics)
+ 	ipc_shmem_destroy((xrt_shmem_handle_t *)&ics->ism_handle, (void **)&ics->server->isms[ics->server_thread_index],
+ 	                  sizeof(struct ipc_shared_memory));
+ 
++	// The io blocks this connection set on other clients end with it.
++	ipc_server_release_io_blocks_locked(ics->server, ics->client_state.id);
++
+ 	ics->server->threads[ics->server_thread_index].state = IPC_THREAD_STOPPING;
+ 	ics->server_thread_index = -1;
+ 	memset((void *)&ics->client_state, 0, sizeof(struct ipc_app_state));
++	ics->io_blocks_set_by = 0;
+ 
+ 	// Decrement the connected client counter
+ 	ics->server->global_state.connected_client_count--;
+diff --git a/src/xrt/ipc/server/ipc_server_process.c b/src/xrt/ipc/server/ipc_server_process.c
+index a61d5279..04ca24fa 100644
+--- a/src/xrt/ipc/server/ipc_server_process.c
++++ b/src/xrt/ipc/server/ipc_server_process.c
+@@ -690,12 +690,16 @@ toggle_io_client_locked(struct ipc_server *s, uint32_t client_id)
+ 	volatile struct ipc_client_io_blocks *iob = &ics->client_state.io_blocks;
+ 	bool io_active = iob->block_poses && iob->block_hand_tracking && iob->block_inputs && iob->block_outputs;
+ 	iob->block_poses = iob->block_hand_tracking = iob->block_inputs = iob->block_outputs = !io_active;
++	ics->io_blocks_set_by = 0; // the toggle's state stays until toggled back
+ 
+ 	return XRT_SUCCESS;
+ }
+ 
+ static xrt_result_t
+-set_client_io_blocks_locked(struct ipc_server *s, uint32_t client_id, const struct ipc_client_io_blocks *blocks)
++set_client_io_blocks_locked(struct ipc_server *s,
++                            uint32_t setter_id,
++                            uint32_t client_id,
++                            const struct ipc_client_io_blocks *blocks)
+ {
+ 	volatile struct ipc_client_state *ics = find_client_locked(s, client_id);
+ 	if (ics == NULL) {
+@@ -704,10 +708,33 @@ set_client_io_blocks_locked(struct ipc_server *s, uint32_t client_id, const stru
+ 
+ 	volatile struct ipc_client_io_blocks *iob = &ics->client_state.io_blocks;
+ 	*iob = *blocks;
++	ics->io_blocks_set_by = setter_id;
+ 
+ 	return XRT_SUCCESS;
+ }
+ 
++void
++ipc_server_release_io_blocks_locked(struct ipc_server *s, uint32_t setter_id)
++{
++	if (setter_id == 0) {
++		return;
++	}
++	for (uint32_t i = 0; i < IPC_MAX_CLIENTS; i++) {
++		volatile struct ipc_client_state *ics = &s->threads[i].ics;
++		if (ics->io_blocks_set_by != setter_id) {
++			continue;
++		}
++		volatile struct ipc_client_io_blocks *iob = &ics->client_state.io_blocks;
++		bool any = iob->block_poses || iob->block_hand_tracking || iob->block_inputs || iob->block_outputs;
++		iob->block_poses = iob->block_hand_tracking = iob->block_inputs = iob->block_outputs = false;
++		ics->io_blocks_set_by = 0;
++		if (any) {
++			IPC_INFO(s, "Client %u's io blocks lifted: client %u that set them disconnected.",
++			         ics->client_state.id, setter_id);
++		}
++	}
++}
++
+ static xrt_result_t
+ get_client_session_running_state_locked(struct ipc_server *s,
+                                         uint32_t client_id,
+@@ -914,10 +941,13 @@ ipc_server_toggle_io_client(struct ipc_server *s, uint32_t client_id)
+ }
+ 
+ xrt_result_t
+-ipc_server_set_client_io_blocks(struct ipc_server *s, uint32_t client_id, const struct ipc_client_io_blocks *blocks)
++ipc_server_set_client_io_blocks(struct ipc_server *s,
++                                uint32_t setter_id,
++                                uint32_t client_id,
++                                const struct ipc_client_io_blocks *blocks)
+ {
+ 	os_mutex_lock(&s->global_state.lock);
+-	xrt_result_t xret = set_client_io_blocks_locked(s, client_id, blocks);
++	xrt_result_t xret = set_client_io_blocks_locked(s, setter_id, client_id, blocks);
+ 	os_mutex_unlock(&s->global_state.lock);
+ 
+ 	return xret;
+-- 
+2.53.0
+

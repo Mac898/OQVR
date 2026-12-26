@@ -1,0 +1,685 @@
+From 8484b20275b9e0f656f1b46a94a95a7ded2ff4bd Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 19:08:21 +1100
+Subject: [PATCH] st/steamvr_drv: Touch controllers may be offered as Steam
+ Frame controllers
+
+OVRD_FRAME_CONTROLLER=1 (off by default; IPC driver only) gives the Touch
+controllers the controller type frame_controller, an input profile of their
+own and only the components they have an input for: X and Y on the lower and
+right direction buttons, the left menu button as system, trigger and grip
+clicks from their values. The first use of each component is logged.
+
+The driver stops its pose thread before the objects it uses go.
+---
+ .../state_trackers/steamvr_drv/CMakeLists.txt |   3 +-
+ .../steamvr_drv/ovrd_driver.cpp               | 129 ++++++++++++++++--
+ .../steamvr_drv/ovrd_frame_controller.hpp     | 104 ++++++++++++++
+ src/xrt/targets/steamvr_drv/CMakeLists.txt    |   2 +
+ .../touch_as_frame_controller_profile.json    |  88 ++++++++++++
+ ...h_as_frame_controller_profile.json.license |   2 +
+ tests/CMakeLists.txt                          |   9 ++
+ tests/tests_steamvr_frame_controller.cpp      |  91 ++++++++++++
+ 8 files changed, 418 insertions(+), 10 deletions(-)
+ create mode 100644 src/xrt/state_trackers/steamvr_drv/ovrd_frame_controller.hpp
+ create mode 100644 src/xrt/targets/steamvr_drv/resources_ipc/input/touch_as_frame_controller_profile.json
+ create mode 100644 src/xrt/targets/steamvr_drv/resources_ipc/input/touch_as_frame_controller_profile.json.license
+ create mode 100644 tests/tests_steamvr_frame_controller.cpp
+
+diff --git a/src/xrt/state_trackers/steamvr_drv/CMakeLists.txt b/src/xrt/state_trackers/steamvr_drv/CMakeLists.txt
+index 135e2eb0..3d4db3c4 100644
+--- a/src/xrt/state_trackers/steamvr_drv/CMakeLists.txt
++++ b/src/xrt/state_trackers/steamvr_drv/CMakeLists.txt
+@@ -6,7 +6,8 @@ add_subdirectory(steamvr_bindings)
+ 
+ add_library(
+ 	st_ovrd STATIC ovrd_direct_mode.cpp ovrd_direct_mode.hpp ovrd_display_link.cpp ovrd_display_link.hpp
+-	ovrd_display_proto.h ovrd_distortion.hpp ovrd_display_image.hpp ovrd_display_fake.h ovrd_driver.cpp ovrd_interface.h
++	ovrd_display_proto.h ovrd_distortion.hpp ovrd_display_image.hpp ovrd_display_fake.h ovrd_driver.cpp
++	ovrd_frame_controller.hpp ovrd_interface.h
+ 	ovrd_shared_image.hpp
+ 	)
+ 
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp b/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
+index 15df3c03..b8192523 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
+@@ -28,6 +28,7 @@
+ #include "ovrd_display_link.hpp"
+ #include "ovrd_distortion.hpp"
+ #include "ovrd_scanout.hpp"
++#include "ovrd_frame_controller.hpp"
+ #include "openvr_driver.h"
+ 
+ extern "C" {
+@@ -86,6 +87,9 @@ DEBUG_GET_ONCE_BOOL_OPTION(ovrd_direct_mode, "OVRD_DIRECT_MODE", false)
+ //! SteamVR's compositor renders the panel itself, where Monado lends its buffers (ovrd_display_proto.h).
+ DEBUG_GET_ONCE_BOOL_OPTION(ovrd_display_scanout, OVRD_DISPLAY_SCANOUT_ENV, false)
+ 
++//! Touch controllers offered as Steam Frame controllers (IPC driver only, which has the input profile).
++DEBUG_GET_ONCE_BOOL_OPTION(ovrd_frame_controller, OVRD_FRAME_CONTROLLER_ENV, false)
++
+ //! SteamVR universe of every device: not 0 (invalid) or 1 (reserved for Oculus).
+ static constexpr uint64_t kUniverseId = 2;
+ 
+@@ -117,6 +121,16 @@ struct SteamVRDriverControlInput : SteamVRDriverControl
+ 	enum xrt_input_name monado_input_name;
+ 
+ 	struct MonadoInputComponent component;
++
++	//! A boolean component made from a value (@ref ovrd_frame_click), and its state.
++	bool click_from_value;
++	bool pressed;
++
++	//! Log the component's first use.
++	bool log_first_use;
++
++	//! That the device has no such input was said.
++	bool missing_said;
+ };
+ 
+ struct SteamVRDriverControlOutput : SteamVRDriverControl
+@@ -408,6 +422,10 @@ public:
+ 
+ 		m_emulate_index_controller = debug_get_bool_option_emulate_index_controller();
+ 
++		m_frame_controller = g_direct_mode && !m_emulate_index_controller &&
++		                     xdev->name == XRT_DEVICE_TOUCH_CONTROLLER &&
++		                     debug_get_bool_option_ovrd_frame_controller();
++
+ 		if (m_emulate_index_controller) {
+ 			ovrd_log("Emulating Index Controller\n");
+ 		} else {
+@@ -475,7 +493,7 @@ public:
+ 	{
+ 		enum xrt_input_type monado_input_type = XRT_GET_INPUT_TYPE(monado_input_name);
+ 
+-		SteamVRDriverControlInput in;
++		SteamVRDriverControlInput in = {};
+ 
+ 		in.monado_input_type = monado_input_type;
+ 		in.steamvr_control_path = steamvr_control_path;
+@@ -531,6 +549,37 @@ public:
+ 		ovrd_log("Added output %s\n", steamvr_control_path);
+ 	}
+ 
++	//! The components of a Steam Frame controller this Touch controller has inputs for.
++	void
++	AddFrameControls()
++	{
++		size_t count = 0;
++		const struct ovrd_frame_input *inputs = ovrd_frame_inputs(m_hand, &count);
++
++		for (size_t i = 0; i < count; i++) {
++			const struct ovrd_frame_input &fi = inputs[i];
++
++			if (fi.part == OVRD_FRAME_CLICK) {
++				SteamVRDriverControlInput in = {};
++				in.steamvr_control_path = fi.path;
++				in.monado_input_type = XRT_GET_INPUT_TYPE(fi.input);
++				in.monado_input_name = fi.input;
++				in.click_from_value = true;
++				vr::VRDriverInput()->CreateBooleanComponent(m_ulPropertyContainer, fi.path,
++				                                            &in.control_handle);
++				m_input_controls.push_back(in);
++				ovrd_log("Added input %s\n", fi.path);
++			} else {
++				struct MonadoInputComponent part = {fi.part != OVRD_FRAME_AS_IS, fi.part == OVRD_FRAME_X,
++				                                    fi.part == OVRD_FRAME_Y};
++				AddControl(fi.path, fi.input, &part);
++			}
++			m_input_controls.back().log_first_use = true;
++		}
++
++		AddOutputControl(XRT_OUTPUT_NAME_TOUCH_HAPTIC, "/output/haptic");
++	}
++
+ 	void
+ 	AddSkeletonControl(const char *steamvr_skeleton_name,
+ 	                   const char *steamvr_control_path,
+@@ -538,7 +587,7 @@ public:
+ 	{
+ 		enum xrt_input_type monado_input_type = XRT_GET_INPUT_TYPE(monado_input_name);
+ 
+-		SteamVRDriverControlInput in;
++		SteamVRDriverControlInput in = {};
+ 
+ 		in.monado_input_type = monado_input_type;
+ 		in.steamvr_control_path = steamvr_control_path;
+@@ -857,6 +906,10 @@ public:
+ 			} else if (m_hand == XRT_HAND_RIGHT) {
+ 				m_render_model = "{indexcontroller}valve_controller_knu_1_0_right";
+ 			}
++		} else if (m_frame_controller) {
++			m_input_profile = std::string("{monado_ipc}/input/" OVRD_FRAME_CONTROLLER_PROFILE);
++			m_controller_type = OVRD_FRAME_CONTROLLER_TYPE;
++			ovrd_log("Touch controller offered as controller type %s\n", m_controller_type);
+ 		} else {
+ 
+ 			struct profile_template *p = get_profile_template(m_xdev->name);
+@@ -882,6 +935,8 @@ public:
+ 		m_input_controls.clear();
+ 		if (m_emulate_index_controller) {
+ 			AddEmulatedIndexControls();
++		} else if (m_frame_controller) {
++			AddFrameControls();
+ 		} else {
+ 			AddMonadoControls();
+ 		}
+@@ -992,13 +1047,25 @@ public:
+ 		return m_pose;
+ 	}
+ 
++	//! One line the first time a component with log_first_use is in use.
++	void
++	LogFirstUse(struct SteamVRDriverControlInput &in, bool used)
++	{
++		if (!in.log_first_use || !used) {
++			return;
++		}
++		in.log_first_use = false;
++		ovrd_log("%s controller: first use of %s\n", m_hand == XRT_HAND_LEFT ? "Left" : "Right",
++		         in.steamvr_control_path);
++	}
++
+ 	void
+ 	RunFrame()
+ 	{
+ 		m_xdev->update_inputs(m_xdev);
+ 
+ 
+-		for (const auto &in : m_input_controls) {
++		for (auto &in : m_input_controls) {
+ 
+ 			// ovrd_log("Update %d: %s\n", i,
+ 			// m_controls[i].steamvr_control_path);
+@@ -1014,15 +1081,26 @@ public:
+ 			}
+ 
+ 			if (input == NULL) {
+-				ovrd_log("Input for %s not found!\n", in.steamvr_control_path);
++				if (!in.missing_said) {
++					in.missing_said = true;
++					ovrd_log("Input for %s not found!\n", in.steamvr_control_path);
++				}
+ 				continue;
+ 			}
+ 
+ 			vr::VRInputComponentHandle_t handle = in.control_handle;
+ 
++			if (in.click_from_value) {
++				in.pressed = ovrd_frame_click(input->value.vec1.x, in.pressed);
++				vr::VRDriverInput()->UpdateBooleanComponent(handle, in.pressed, 0);
++				LogFirstUse(in, in.pressed);
++				continue;
++			}
++
+ 			if (in.monado_input_type == XRT_INPUT_TYPE_BOOLEAN) {
+ 				bool state = input->value.boolean;
+ 				vr::VRDriverInput()->UpdateBooleanComponent(handle, state, 0);
++				LogFirstUse(in, state);
+ 				// ovrd_log("Update %s: %d\n",
+ 				// m_controls[i].steamvr_control_path, state);
+ 				// U_LOG_D("Update %s: %d",
+@@ -1043,6 +1121,7 @@ public:
+ 				}
+ 
+ 				vr::VRDriverInput()->UpdateScalarComponent(handle, value, 0);
++				LogFirstUse(in, fabsf(value) > 0.5f);
+ 				// ovrd_log("Update %s: %f\n",
+ 				// m_controls[i].steamvr_control_path,
+ 				// state->x);
+@@ -1140,6 +1219,9 @@ public:
+ 
+ 	bool m_emulate_index_controller = false;
+ 
++	//! Offered as a Steam Frame controller, see ovrd_frame_controller.hpp.
++	bool m_frame_controller = false;
++
+ 	std::vector<struct SteamVRDriverControlInput> m_input_controls;
+ 	struct SteamVRDriverControlInput m_skeletal_input_control;
+ 
+@@ -1242,7 +1324,7 @@ public:
+ 		ovrd_log("IPD: %f\n", m_flIPD);
+ 	};
+ 	// clang-format off
+-	virtual ~CDeviceDriver_Monado() {};
++	virtual ~CDeviceDriver_Monado() { StopPoses(); };
+ 
+ 	// ITrackedDeviceServerDriver
+ 	virtual vr::EVRInitError Activate(vr::TrackedDeviceIndex_t unObjectId);
+@@ -1252,6 +1334,9 @@ public:
+ 	virtual void DebugRequest(const char *pchRequest, char *pchResponseBuffer, uint32_t unResponseBufferSize);
+ 	virtual vr::DriverPose_t GetPose();
+ 
++	//! End the pose thread, which reads the display link; again does nothing.
++	void StopPoses();
++
+ 	//! Driver direct mode: SteamVR hands its frames to this component.
+ 	void SetDirectMode(OvrdDirectMode *direct) { m_direct = direct; }
+ 	//! The display layer: SteamVR's compositor presents to a display it makes up.
+@@ -1522,11 +1607,21 @@ CDeviceDriver_Monado::Activate(vr::TrackedDeviceIndex_t unObjectId)
+ void
+ CDeviceDriver_Monado::Deactivate()
+ {
+-	m_poseUpdating = false;
+-	m_poseUpdateThread->join();
++	StopPoses();
+ 	ovrd_log("Deactivate\n");
+ }
+ 
++void
++CDeviceDriver_Monado::StopPoses()
++{
++	m_poseUpdating = false;
++	if (m_poseUpdateThread != NULL) {
++		m_poseUpdateThread->join();
++		delete m_poseUpdateThread;
++		m_poseUpdateThread = NULL;
++	}
++}
++
+ void
+ CDeviceDriver_Monado::EnterStandby()
+ {
+@@ -1899,6 +1994,7 @@ private:
+ 
+ 	OvrdDirectMode *m_direct = NULL;
+ 	OvrdDisplayLink *m_link = NULL;
++	bool m_quit_asked = false;
+ 	CDeviceDriver_Monado *m_MonadoDeviceDriver = NULL;
+ 	CDeviceDriver_Monado_Controller *m_left = NULL;
+ 	CDeviceDriver_Monado_Controller *m_right = NULL;
+@@ -2081,9 +2177,12 @@ CServerDriver_Monado::Init(vr::IVRDriverContext *pDriverContext)
+ void
+ CServerDriver_Monado::Cleanup()
+ {
++	// The headset's pose thread reads the display link and the link's thread publishes the headset's poses: the pose
++	// thread ends first, then the link (its destructor joins its thread), and only then the headset goes.
+ 	if (m_MonadoDeviceDriver != NULL) {
+-		delete m_MonadoDeviceDriver;
+-		m_MonadoDeviceDriver = NULL;
++		m_MonadoDeviceDriver->StopPoses();
++		m_MonadoDeviceDriver->SetDisplayLink(NULL);
++		m_MonadoDeviceDriver->SetDirectMode(NULL);
+ 	}
+ 
+ 	// The session and its swapchains go before the system compositor.
+@@ -2095,6 +2194,10 @@ CServerDriver_Monado::Cleanup()
+ 		delete m_link;
+ 		m_link = NULL;
+ 	}
++	if (m_MonadoDeviceDriver != NULL) {
++		delete m_MonadoDeviceDriver;
++		m_MonadoDeviceDriver = NULL;
++	}
+ 	xrt_syscomp_destroy(&m_xsysc);
+ 
+ 	xrt_space_overseer_destroy(&m_xso);
+@@ -2176,6 +2279,14 @@ CServerDriver_Monado::RunFrame()
+ 	}
+ 	if (m_link) {
+ 		m_link->poll_events();
++		if (m_link->session_lost() && !m_quit_asked) {
++			// The session does not come back, and with it neither do the poses: SteamVR has to start again.
++			m_quit_asked = true;
++			ovrd_log("Monado's session is lost: asking SteamVR to quit\n");
++			vr::VREvent_Data_t data = {};
++			vr::VRServerDriverHost()->VendorSpecificEvent(vr::k_unTrackedDeviceIndex_Hmd,
++			                                              vr::VREvent_DriverRequestedQuit, data, 0.0);
++		}
+ 	}
+ 
+ 	// https://github.com/ValveSoftware/openvr/issues/719#issuecomment-358038640
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_frame_controller.hpp b/src/xrt/state_trackers/steamvr_drv/ovrd_frame_controller.hpp
+new file mode 100644
+index 00000000..412de560
+--- /dev/null
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_frame_controller.hpp
+@@ -0,0 +1,104 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Touch controllers offered to SteamVR as a pair of Steam Frame controllers.
++ *
++ * With @ref OVRD_FRAME_CONTROLLER_ENV set the driver gives its Touch controllers the controller type
++ * "frame_controller" and the components of the table below instead of their own, each fed by one Touch input. The left
++ * hand has X and Y on the lower and right direction buttons, the places A and B have on the right hand. The left menu
++ * button is the system button. Touch has no switch behind its trigger and grip: their click comes from the value. The
++ * bumpers, the left up and left direction buttons, view, the right X, Y and menu buttons have no Touch counterpart and
++ * are not offered.
++ *
++ * @ingroup st_ovrd
++ */
++
++#pragma once
++
++#include "xrt/xrt_defines.h"
++
++#include <cstddef>
++
++
++//! Environment variable: 1 offers Touch controllers as Steam Frame controllers.
++#define OVRD_FRAME_CONTROLLER_ENV "OVRD_FRAME_CONTROLLER"
++
++//! The controller type in the input profile.
++#define OVRD_FRAME_CONTROLLER_TYPE "frame_controller"
++
++//! The input profile, in the driver's resources/input.
++#define OVRD_FRAME_CONTROLLER_PROFILE "touch_as_frame_controller_profile.json"
++
++//! How a component gets its value from the Touch input.
++enum ovrd_frame_part
++{
++	OVRD_FRAME_AS_IS, //!< The input's own value.
++	OVRD_FRAME_X,     //!< A stick's x.
++	OVRD_FRAME_Y,     //!< A stick's y.
++	OVRD_FRAME_CLICK, //!< Pressed or not, from a value (@ref ovrd_frame_click).
++};
++
++struct ovrd_frame_input
++{
++	const char *path;
++	enum xrt_input_name input;
++	enum ovrd_frame_part part;
++};
++
++// clang-format off
++static const struct ovrd_frame_input ovrd_frame_inputs_left[] = {
++    {"/input/dpad_down/click",   XRT_INPUT_TOUCH_X_CLICK,          OVRD_FRAME_AS_IS},
++    {"/input/dpad_down/touch",   XRT_INPUT_TOUCH_X_TOUCH,          OVRD_FRAME_AS_IS},
++    {"/input/dpad_right/click",  XRT_INPUT_TOUCH_Y_CLICK,          OVRD_FRAME_AS_IS},
++    {"/input/dpad_right/touch",  XRT_INPUT_TOUCH_Y_TOUCH,          OVRD_FRAME_AS_IS},
++    {"/input/system/click",      XRT_INPUT_TOUCH_MENU_CLICK,       OVRD_FRAME_AS_IS},
++    {"/input/trigger/value",     XRT_INPUT_TOUCH_TRIGGER_VALUE,    OVRD_FRAME_AS_IS},
++    {"/input/trigger/click",     XRT_INPUT_TOUCH_TRIGGER_VALUE,    OVRD_FRAME_CLICK},
++    {"/input/trigger/touch",     XRT_INPUT_TOUCH_TRIGGER_TOUCH,    OVRD_FRAME_AS_IS},
++    {"/input/grip/value",        XRT_INPUT_TOUCH_SQUEEZE_VALUE,    OVRD_FRAME_AS_IS},
++    {"/input/grip/click",        XRT_INPUT_TOUCH_SQUEEZE_VALUE,    OVRD_FRAME_CLICK},
++    {"/input/thumbstick/x",      XRT_INPUT_TOUCH_THUMBSTICK,       OVRD_FRAME_X},
++    {"/input/thumbstick/y",      XRT_INPUT_TOUCH_THUMBSTICK,       OVRD_FRAME_Y},
++    {"/input/thumbstick/click",  XRT_INPUT_TOUCH_THUMBSTICK_CLICK, OVRD_FRAME_AS_IS},
++    {"/input/thumbstick/touch",  XRT_INPUT_TOUCH_THUMBSTICK_TOUCH, OVRD_FRAME_AS_IS},
++    {"/input/thumbrest/touch",   XRT_INPUT_TOUCH_THUMBREST_TOUCH,  OVRD_FRAME_AS_IS},
++};
++
++static const struct ovrd_frame_input ovrd_frame_inputs_right[] = {
++    {"/input/a/click",           XRT_INPUT_TOUCH_A_CLICK,          OVRD_FRAME_AS_IS},
++    {"/input/a/touch",           XRT_INPUT_TOUCH_A_TOUCH,          OVRD_FRAME_AS_IS},
++    {"/input/b/click",           XRT_INPUT_TOUCH_B_CLICK,          OVRD_FRAME_AS_IS},
++    {"/input/b/touch",           XRT_INPUT_TOUCH_B_TOUCH,          OVRD_FRAME_AS_IS},
++    {"/input/system/click",      XRT_INPUT_TOUCH_SYSTEM_CLICK,     OVRD_FRAME_AS_IS},
++    {"/input/trigger/value",     XRT_INPUT_TOUCH_TRIGGER_VALUE,    OVRD_FRAME_AS_IS},
++    {"/input/trigger/click",     XRT_INPUT_TOUCH_TRIGGER_VALUE,    OVRD_FRAME_CLICK},
++    {"/input/trigger/touch",     XRT_INPUT_TOUCH_TRIGGER_TOUCH,    OVRD_FRAME_AS_IS},
++    {"/input/grip/value",        XRT_INPUT_TOUCH_SQUEEZE_VALUE,    OVRD_FRAME_AS_IS},
++    {"/input/grip/click",        XRT_INPUT_TOUCH_SQUEEZE_VALUE,    OVRD_FRAME_CLICK},
++    {"/input/thumbstick/x",      XRT_INPUT_TOUCH_THUMBSTICK,       OVRD_FRAME_X},
++    {"/input/thumbstick/y",      XRT_INPUT_TOUCH_THUMBSTICK,       OVRD_FRAME_Y},
++    {"/input/thumbstick/click",  XRT_INPUT_TOUCH_THUMBSTICK_CLICK, OVRD_FRAME_AS_IS},
++    {"/input/thumbstick/touch",  XRT_INPUT_TOUCH_THUMBSTICK_TOUCH, OVRD_FRAME_AS_IS},
++    {"/input/thumbrest/touch",   XRT_INPUT_TOUCH_THUMBREST_TOUCH,  OVRD_FRAME_AS_IS},
++};
++// clang-format on
++
++//! The components of @p hand and their number.
++static inline const struct ovrd_frame_input *
++ovrd_frame_inputs(enum xrt_hand hand, size_t *out_count)
++{
++	if (hand == XRT_HAND_LEFT) {
++		*out_count = sizeof(ovrd_frame_inputs_left) / sizeof(ovrd_frame_inputs_left[0]);
++		return ovrd_frame_inputs_left;
++	}
++	*out_count = sizeof(ovrd_frame_inputs_right) / sizeof(ovrd_frame_inputs_right[0]);
++	return ovrd_frame_inputs_right;
++}
++
++//! A click from a trigger's or grip's value (0..1): pressed from 0.7, released below 0.6, between them as it was.
++static inline bool
++ovrd_frame_click(float value, bool was_pressed)
++{
++	return value >= (was_pressed ? 0.6f : 0.7f);
++}
+diff --git a/src/xrt/targets/steamvr_drv/CMakeLists.txt b/src/xrt/targets/steamvr_drv/CMakeLists.txt
+index b750b816..c6e93427 100644
+--- a/src/xrt/targets/steamvr_drv/CMakeLists.txt
++++ b/src/xrt/targets/steamvr_drv/CMakeLists.txt
+@@ -94,6 +94,8 @@ if(XRT_FEATURE_IPC_CLIENT AND LINUX)
+ 		driver_ipc.vrdrivermanifest "${IPC_DRIVER_DIR}/driver.vrdrivermanifest" COPYONLY
+ 		)
+ 	file(COPY resources DESTINATION ${IPC_DRIVER_DIR})
++	# An input profile that is not generated: Touch controllers offered as Steam Frame controllers.
++	file(COPY resources_ipc/input DESTINATION ${IPC_DRIVER_DIR}/resources)
+ 	# Resource paths and the settings section carry the driver name.
+ 	foreach(_res driver.vrresources settings/default.vrsettings)
+ 		file(READ "${IPC_DRIVER_DIR}/resources/${_res}" _content)
+diff --git a/src/xrt/targets/steamvr_drv/resources_ipc/input/touch_as_frame_controller_profile.json b/src/xrt/targets/steamvr_drv/resources_ipc/input/touch_as_frame_controller_profile.json
+new file mode 100644
+index 00000000..34405f22
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/resources_ipc/input/touch_as_frame_controller_profile.json
+@@ -0,0 +1,88 @@
++{
++	"json_id": "input_profile",
++	"controller_type": "frame_controller",
++	"device_class": "TrackedDeviceClass_Controller",
++	"resource_root": "monado_ipc",
++	"driver_name": "monado_ipc",
++	"input_bindingui_mode": "controller_handed",
++	"should_show_binding_errors": true,
++	"input_source": {
++		"/input/system": {
++			"type": "button",
++			"order": 1,
++			"binding_image_point": [0, 0],
++			"click": true,
++			"touch": false
++		},
++		"/input/trigger": {
++			"type": "trigger",
++			"order": 2,
++			"binding_image_point": [0, 0],
++			"click": true,
++			"touch": true,
++			"value": true
++		},
++		"/input/grip": {
++			"type": "trigger",
++			"order": 3,
++			"binding_image_point": [0, 0],
++			"click": true,
++			"touch": false,
++			"value": true
++		},
++		"/input/thumbstick": {
++			"type": "joystick",
++			"order": 4,
++			"binding_image_point": [0, 0],
++			"click": true,
++			"touch": true
++		},
++		"/input/a": {
++			"type": "button",
++			"order": 5,
++			"binding_image_point": [0, 0],
++			"click": true,
++			"touch": true,
++			"side": "right"
++		},
++		"/input/b": {
++			"type": "button",
++			"order": 6,
++			"binding_image_point": [0, 0],
++			"click": true,
++			"touch": true,
++			"side": "right"
++		},
++		"/input/dpad_down": {
++			"type": "button",
++			"order": 7,
++			"binding_image_point": [0, 0],
++			"click": true,
++			"touch": true,
++			"side": "left"
++		},
++		"/input/dpad_right": {
++			"type": "button",
++			"order": 8,
++			"binding_image_point": [0, 0],
++			"click": true,
++			"touch": true,
++			"side": "left"
++		},
++		"/input/thumbrest": {
++			"type": "button",
++			"order": 9,
++			"binding_image_point": [0, 0],
++			"click": false,
++			"touch": true
++		},
++		"/pose/raw": {
++			"type": "pose",
++			"binding_image_point": [0, 0]
++		},
++		"/output/haptic": {
++			"type": "vibration",
++			"binding_image_point": [0, 0]
++		}
++	}
++}
+diff --git a/src/xrt/targets/steamvr_drv/resources_ipc/input/touch_as_frame_controller_profile.json.license b/src/xrt/targets/steamvr_drv/resources_ipc/input/touch_as_frame_controller_profile.json.license
+new file mode 100644
+index 00000000..28c2c40c
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/resources_ipc/input/touch_as_frame_controller_profile.json.license
+@@ -0,0 +1,2 @@
++Copyright 2026, mac.
++SPDX-License-Identifier: BSL-1.0
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index cae8eca7..9ece8604 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -47,6 +47,7 @@ if(XRT_HAVE_VULKAN)
+ 		tests_steamvr_shared_image
+ 		tests_steamvr_display
+ 		tests_steamvr_projection
++		tests_steamvr_frame_controller
+ 		tests_comp_display_images
+ 		)
+ endif()
+@@ -155,6 +156,14 @@ if(XRT_HAVE_VULKAN)
+ 	target_include_directories(
+ 		tests_steamvr_projection PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/steamvr_drv
+ 		)
++	target_link_libraries(tests_steamvr_frame_controller PRIVATE xrt-interfaces xrt-external-cjson)
++	target_include_directories(
++		tests_steamvr_frame_controller PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/steamvr_drv
++		)
++	target_compile_definitions(
++		tests_steamvr_frame_controller
++		PRIVATE PROFILE_DIR="${PROJECT_SOURCE_DIR}/src/xrt/targets/steamvr_drv/resources_ipc/input/"
++		)
+ endif()
+ 
+ if(XRT_FEATURE_OPENXR)
+diff --git a/tests/tests_steamvr_frame_controller.cpp b/tests/tests_steamvr_frame_controller.cpp
+new file mode 100644
+index 00000000..0b968857
+--- /dev/null
++++ b/tests/tests_steamvr_frame_controller.cpp
+@@ -0,0 +1,91 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief The SteamVR driver's Touch controllers offered as Steam Frame controllers: the components and their profile.
++ */
++
++#include "ovrd_frame_controller.hpp"
++
++#include "cjson/cJSON.h"
++
++#include "catch_amalgamated.hpp"
++
++#include <fstream>
++#include <set>
++#include <sstream>
++#include <string>
++
++
++TEST_CASE("every component is one the input profile has for that hand")
++{
++	std::ifstream f(PROFILE_DIR OVRD_FRAME_CONTROLLER_PROFILE);
++	std::stringstream text;
++	text << f.rdbuf();
++	cJSON *profile = cJSON_Parse(text.str().c_str());
++	REQUIRE(profile != nullptr);
++	CHECK(std::string(cJSON_GetStringValue(cJSON_GetObjectItem(profile, "controller_type"))) ==
++	      OVRD_FRAME_CONTROLLER_TYPE);
++	cJSON *sources = cJSON_GetObjectItem(profile, "input_source");
++	REQUIRE(sources != nullptr);
++	CHECK(cJSON_GetObjectItem(sources, "/output/haptic") != nullptr);
++
++	for (enum xrt_hand hand : {XRT_HAND_LEFT, XRT_HAND_RIGHT}) {
++		size_t count = 0;
++		const struct ovrd_frame_input *inputs = ovrd_frame_inputs(hand, &count);
++		std::set<std::string> seen;
++		for (size_t i = 0; i < count; i++) {
++			const std::string path = inputs[i].path;
++			const size_t cut = path.rfind('/');
++			const std::string part = path.substr(cut + 1);
++			INFO(path);
++			CHECK(seen.insert(path).second);
++
++			cJSON *source = cJSON_GetObjectItemCaseSensitive(sources, path.substr(0, cut).c_str());
++			REQUIRE(source != nullptr);
++			if (part == "x" || part == "y") {
++				CHECK(std::string(cJSON_GetStringValue(cJSON_GetObjectItem(source, "type"))) == "joystick");
++			} else {
++				CHECK(cJSON_IsTrue(cJSON_GetObjectItem(source, part.c_str())));
++			}
++			const char *side = cJSON_GetStringValue(cJSON_GetObjectItem(source, "side"));
++			CHECK((side == nullptr || std::string(side) == (hand == XRT_HAND_LEFT ? "left" : "right")));
++		}
++	}
++	cJSON_Delete(profile);
++}
++
++TEST_CASE("each component takes a Touch input of the right type")
++{
++	for (enum xrt_hand hand : {XRT_HAND_LEFT, XRT_HAND_RIGHT}) {
++		size_t count = 0;
++		const struct ovrd_frame_input *inputs = ovrd_frame_inputs(hand, &count);
++		for (size_t i = 0; i < count; i++) {
++			const enum xrt_input_type type = XRT_GET_INPUT_TYPE(inputs[i].input);
++			const std::string path = inputs[i].path;
++			const std::string part = path.substr(path.rfind('/') + 1);
++			INFO(path);
++			switch (inputs[i].part) {
++			case OVRD_FRAME_X:
++			case OVRD_FRAME_Y: CHECK(type == XRT_INPUT_TYPE_VEC2_MINUS_ONE_TO_ONE); break;
++			case OVRD_FRAME_CLICK:
++				CHECK(type == XRT_INPUT_TYPE_VEC1_ZERO_TO_ONE);
++				CHECK(part == "click");
++				break;
++			case OVRD_FRAME_AS_IS:
++				CHECK(type == (part == "value" ? XRT_INPUT_TYPE_VEC1_ZERO_TO_ONE : XRT_INPUT_TYPE_BOOLEAN));
++				break;
++			}
++		}
++	}
++}
++
++TEST_CASE("a click from a value does not flicker at its threshold")
++{
++	CHECK_FALSE(ovrd_frame_click(0.65f, false));
++	CHECK(ovrd_frame_click(0.72f, false));
++	CHECK(ovrd_frame_click(0.65f, true));
++	CHECK_FALSE(ovrd_frame_click(0.5f, true));
++	CHECK(ovrd_frame_click(1.0f, false));
++	CHECK_FALSE(ovrd_frame_click(0.0f, true));
++}
+-- 
+2.53.0
+

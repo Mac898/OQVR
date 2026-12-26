@@ -1,0 +1,1505 @@
+From 7857fe7d48040a9ff2a98975b6f5d248a3a009bc Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 15:13:36 +1100
+Subject: [PATCH] st/steamvr_drv: SteamVR's compositor may render the panel
+ itself
+
+OVRD_DISPLAY_SCANOUT=1 offers SteamVR the panel as its display: its size,
+each eye where the panel has it, and the lenses' distortion with the panel's
+rotation. The display layer gives the compositor Monado's compressed
+display buffers as its swapchain and Monado flips them: one pass over the
+panel instead of two. Monado does not reproject such a frame. Without
+buffers to lend the driver says so and works as before. Default off.
+
+Also here: a lost session makes the driver ask SteamVR to quit, a failed
+acquire is tried again, and a slow compositor cannot stop the link.
+---
+ .../steamvr_drv/ovrd_display_fake.h           |  11 +-
+ .../steamvr_drv/ovrd_display_link.cpp         | 203 +++++++++-
+ .../steamvr_drv/ovrd_display_link.hpp         |  75 +++-
+ .../steamvr_drv/ovrd_display_proto.h          |  55 ++-
+ .../steamvr_drv/ovrd_driver.cpp               |  46 ++-
+ .../steamvr_drv/ovrd_scanout.hpp              |  71 ++++
+ .../display_layer/vk_layer_steamvr_display.c  | 364 ++++++++++++++++--
+ tests/tests_steamvr_display.cpp               |  71 ++++
+ 8 files changed, 826 insertions(+), 70 deletions(-)
+ create mode 100644 src/xrt/state_trackers/steamvr_drv/ovrd_scanout.hpp
+
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_fake.h b/src/xrt/state_trackers/steamvr_drv/ovrd_display_fake.h
+index df786c22..25b0e15c 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_fake.h
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_fake.h
+@@ -110,7 +110,7 @@ ovrd_fake_surface_capabilities(const struct ovrd_display_mode *m)
+ 	c.supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+ 	c.currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+ 	c.supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+-	c.supportedUsageFlags = OVRD_DISPLAY_USAGE_MASK;
++	c.supportedUsageFlags = m->scanout != 0 ? OVRD_DISPLAY_SCANOUT_USAGE_MASK : OVRD_DISPLAY_USAGE_MASK;
+ 	return c;
+ }
+ 
+@@ -121,6 +121,13 @@ static const VkSurfaceFormatKHR ovrd_fake_surface_formats[] = {
+ };
+ #define OVRD_FAKE_SURFACE_FORMAT_COUNT ((uint32_t)(sizeof(ovrd_fake_surface_formats) / sizeof(ovrd_fake_surface_formats[0])))
+ 
++//! How many of them the display takes: the scan-out buffers have the first one's format only.
++static inline uint32_t
++ovrd_fake_surface_format_count(const struct ovrd_display_mode *m)
++{
++	return m->scanout != 0 ? 1u : OVRD_FAKE_SURFACE_FORMAT_COUNT;
++}
++
+ /*!
+  * The swapchain's image count: what the compositor asks for, at least
+  * OVRD_DISPLAY_MIN_IMAGES (one shown, one rendered, one on its way), at most
+@@ -138,7 +145,7 @@ static inline bool
+ ovrd_fake_swapchain_fits(const VkSwapchainCreateInfoKHR *ci, const struct ovrd_display_mode *m)
+ {
+ 	bool format_ok = false;
+-	for (uint32_t i = 0; i < OVRD_FAKE_SURFACE_FORMAT_COUNT; i++) {
++	for (uint32_t i = 0; i < ovrd_fake_surface_format_count(m); i++) {
+ 		format_ok = format_ok || ovrd_fake_surface_formats[i].format == ci->imageFormat;
+ 	}
+ 	return format_ok && ci->imageExtent.width == m->width && ci->imageExtent.height == m->height &&
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
+index d01650b2..678aebb5 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
+@@ -79,6 +79,7 @@ OvrdDisplayLink::~OvrdDisplayLink()
+ 		unlink(m_path);
+ 	}
+ 	log_summary(true);
++	xrt_swapchain_reference(&m_xsc, nullptr);
+ 
+ 	std::lock_guard<std::mutex> lock(m_session_mutex);
+ 	if (m_xcn != nullptr && m_session_running) {
+@@ -139,6 +140,10 @@ OvrdDisplayLink::init(const struct ovrd_display_mode &mode,
+ 		ovrd_log("display link: Monado paces the session at the app rate %.3f Hz\n", got);
+ 	}
+ 
++	if (m_scanout_mode.width != 0 && create_scanout()) {
++		m_mode = m_scanout_mode;
++	}
++
+ 	if (!ovrd_display_socket_path(m_path, sizeof(m_path))) {
+ 		ovrd_log("display link: no socket path (%s or XDG_RUNTIME_DIR)\n", OVRD_DISPLAY_SOCKET_ENV);
+ 		return false;
+@@ -168,6 +173,76 @@ OvrdDisplayLink::init(const struct ovrd_display_mode &mode,
+ 	return true;
+ }
+ 
++bool
++OvrdDisplayLink::create_scanout()
++{
++	struct xrt_swapchain_create_info info = {};
++	info.create = XRT_SWAPCHAIN_CREATE_DISPLAY_IMAGES;
++	info.bits = XRT_SWAPCHAIN_USAGE_COLOR;
++	info.format = OVRD_DISPLAY_SCANOUT_FORMAT;
++	info.sample_count = 1;
++	info.width = m_scanout_mode.width;
++	info.height = m_scanout_mode.height;
++	info.face_count = 1;
++	info.array_size = 1;
++	info.mip_count = 1;
++
++	xrt_result_t xret = xrt_comp_create_swapchain(&m_xcn->base, &info, &m_xsc);
++	if (xret != XRT_SUCCESS || m_xsc == nullptr) {
++		ovrd_log("display link: scan-out: Monado lends no display buffers (%d): it distorts, as without %s\n",
++		         xret, OVRD_DISPLAY_SCANOUT_ENV);
++		m_xsc = nullptr;
++		return false;
++	}
++	if (m_xsc->image_count < OVRD_DISPLAY_MIN_IMAGES || m_xsc->image_count > OVRD_DISPLAY_MAX_IMAGES) {
++		ovrd_log("display link: scan-out: %u display buffers do not fit: Monado distorts\n",
++		         m_xsc->image_count);
++		xrt_swapchain_reference(&m_xsc, nullptr);
++		return false;
++	}
++	ovrd_log("display link: scan-out: %u display buffers %ux%u: SteamVR distorts, Monado shows its images as they "
++	         "are\n",
++	         m_xsc->image_count, info.width, info.height);
++	return true;
++}
++
++bool
++OvrdDisplayLink::send_scanout_images()
++{
++	const struct xrt_swapchain_native *xscn = (const struct xrt_swapchain_native *)m_xsc;
++	const uint32_t count = m_xsc->image_count;
++
++	struct ovrd_display_msg r = {};
++	r.type = OVRD_DISPLAY_MSG_IMAGES_RESULT;
++	r.version = OVRD_DISPLAY_PROTO_VERSION;
++	r.u.images_result.ok = 1;
++	r.u.images_result.xret = (int32_t)XRT_SUCCESS;
++	r.u.images_result.count = count;
++	r.u.images_result.row_pitch = ovrd_display_scanout_pitch(m_mode.width);
++	r.u.images_result.size = xscn->images[0].size;
++
++	int fds[OVRD_DISPLAY_MAX_IMAGES];
++	for (uint32_t i = 0; i < count; i++) {
++		fds[i] = xscn->images[i].handle;
++	}
++	union {
++		char buf[CMSG_SPACE(sizeof(int) * OVRD_DISPLAY_MAX_IMAGES)];
++		struct cmsghdr align;
++	} control = {};
++	struct iovec iov = {&r, sizeof(r)};
++	struct msghdr mh = {};
++	mh.msg_iov = &iov;
++	mh.msg_iovlen = 1;
++	mh.msg_control = control.buf;
++	mh.msg_controllen = CMSG_SPACE(sizeof(int) * count);
++	struct cmsghdr *c = CMSG_FIRSTHDR(&mh);
++	c->cmsg_level = SOL_SOCKET;
++	c->cmsg_type = SCM_RIGHTS;
++	c->cmsg_len = CMSG_LEN(sizeof(int) * count);
++	memcpy(CMSG_DATA(c), fds, sizeof(int) * count);
++	return m_client_fd >= 0 && sendmsg(m_client_fd, &mh, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)sizeof(r);
++}
++
+ void
+ OvrdDisplayLink::poll_events()
+ {
+@@ -178,7 +253,11 @@ OvrdDisplayLink::poll_events()
+ 	union xrt_session_event xse;
+ 	while (true) {
+ 		xse = {};
+-		if (xrt_session_poll_events(m_xs, &xse) != XRT_SUCCESS || xse.type == XRT_SESSION_EVENT_NONE) {
++		const xrt_result_t xret = xrt_session_poll_events(m_xs, &xse);
++		if (xret == XRT_ERROR_IPC_FAILURE) {
++			m_session_lost = true; // Monado's service is gone
++		}
++		if (xret != XRT_SUCCESS || xse.type == XRT_SESSION_EVENT_NONE) {
+ 			break;
+ 		}
+ 		switch (xse.type) {
+@@ -186,7 +265,7 @@ OvrdDisplayLink::poll_events()
+ 			ovrd_log("display link: session visible %d focused %d\n", xse.state.visible, xse.state.focused);
+ 			break;
+ 		case XRT_SESSION_EVENT_LOSS_PENDING:
+-		case XRT_SESSION_EVENT_LOST: ovrd_log("display link: Monado session lost (%d)\n", xse.type); break;
++		case XRT_SESSION_EVENT_LOST: m_session_lost = true; break; // the thread says so and ends the frames
+ 		default: break;
+ 		}
+ 	}
+@@ -230,7 +309,8 @@ OvrdDisplayLink::log_summary(bool force)
+ 	if (!force && now - m_summary.since_ns < kSummaryPeriodNs) {
+ 		return;
+ 	}
+-	if (m_summary.vsyncs != 0 || m_summary.presents != 0) {
++	const bool any = m_summary.vsyncs != 0 || m_summary.presents != 0;
++	if (any && (u_stats_log_due(&m_summary_log, now, false) || force)) {
+ 		ovrd_log("display link: in %.1f s: %u vsyncs, %u presents, %u committed, %u frames discarded (no present "
+ 		         "in time), %u presents late, %u without their vsync's pose, longest wait for a free image %.3f ms\n",
+ 		         (double)(now - m_summary.since_ns) / 1e9, m_summary.vsyncs, m_summary.presents,
+@@ -258,8 +338,12 @@ OvrdDisplayLink::send(const struct ovrd_display_msg &msg, bool may_drop)
+ 	if (m_client_fd < 0) {
+ 		return false;
+ 	}
+-	// A vsync the compositor has not read in time is dropped rather than stopping the frames.
+-	ssize_t n = ::send(m_client_fd, &msg, sizeof(msg), MSG_NOSIGNAL | (may_drop ? MSG_DONTWAIT : 0));
++	// Never waiting: a vsync the compositor has not read in time is dropped rather than stopping the frames, and a
++	// compositor that leaves no room for anything else has stopped.
++	ssize_t n = ::send(m_client_fd, &msg, sizeof(msg), MSG_NOSIGNAL | MSG_DONTWAIT);
++	if (n != (ssize_t)sizeof(msg) && !may_drop) {
++		m_client_stuck = true;
++	}
+ 	return n == (ssize_t)sizeof(msg);
+ }
+ 
+@@ -268,8 +352,21 @@ OvrdDisplayLink::run()
+ {
+ 	pthread_setname_np(pthread_self(), "ovrd-display");
+ 	while (m_running) {
+-		if (m_xsc != nullptr && !m_frame_begun) {
++		if (m_session_lost) {
++			end_session("it said so");
++			break;
++		}
++		if (m_client_stuck) {
++			drop_client("it does not read its messages");
++		}
++		if (images_active()) {
++			grant_next(); // nothing to do unless an acquire failed before
++		}
++		if (images_active() && !m_frame_begun) {
+ 			begin_frame();
++			if (m_session_lost) {
++				continue;
++			}
+ 		}
+ 
+ 		struct pollfd pfd[2] = {};
+@@ -366,6 +463,42 @@ OvrdDisplayLink::run()
+ 	m_frames_running = false;
+ }
+ 
++void
++OvrdDisplayLink::end_session(const char *why)
++{
++	if (m_session_ended) {
++		return;
++	}
++	m_session_ended = true;
++	m_session_lost = true;
++	ovrd_log("display link: Monado's session is lost (%s): no more frames\n", why);
++	m_frames_running = false;
++	if (m_client_fd >= 0) {
++		drop_client("Monado's session is lost");
++	}
++	if (m_listen_fd >= 0) {
++		close(m_listen_fd);
++		m_listen_fd = -1;
++		unlink(m_path);
++	}
++}
++
++void
++OvrdDisplayLink::frame_failed(const char *what, int xret)
++{
++	const int64_t now = os_monotonic_get_ns();
++	if (m_frames_failing_ns == 0) {
++		m_frames_failing_ns = now;
++		ovrd_log("display link: %s failed (%d)\n", what, xret);
++	}
++	if (xret == XRT_ERROR_IPC_FAILURE || now - m_frames_failing_ns >= kFramesFailingNs) {
++		char why[80];
++		snprintf(why, sizeof(why), "%s failed (%d) for %.1f s", what, xret,
++		         (double)(now - m_frames_failing_ns) / 1e9);
++		end_session(why);
++	}
++}
++
+ void
+ OvrdDisplayLink::accept_client()
+ {
+@@ -377,6 +510,7 @@ OvrdDisplayLink::accept_client()
+ 		drop_client("a new compositor connected");
+ 	}
+ 	m_client_fd = fd;
++	m_client_stuck = false;
+ 	m_client_pid = 0;
+ 	m_connections++;
+ 	m_frames = 0;
+@@ -388,6 +522,7 @@ void
+ OvrdDisplayLink::drop_client(const char *why)
+ {
+ 	destroy_images();
++	m_client_stuck = false;
+ 	if (m_client_fd >= 0) {
+ 		close(m_client_fd);
+ 		m_client_fd = -1;
+@@ -451,6 +586,30 @@ OvrdDisplayLink::import_images(const struct ovrd_display_images &d, const int *f
+ 	r.type = OVRD_DISPLAY_MSG_IMAGES_RESULT;
+ 	r.version = OVRD_DISPLAY_PROTO_VERSION;
+ 
++	if (m_mode.scanout != 0) {
++		for (uint32_t i = 0; i < fd_count; i++) {
++			close(fds[i]);
++		}
++		if (d.width != m_mode.width || d.height != m_mode.height ||
++		    d.format != (uint32_t)OVRD_DISPLAY_SCANOUT_FORMAT ||
++		    (d.usage | OVRD_DISPLAY_SCANOUT_USAGE_MASK) != OVRD_DISPLAY_SCANOUT_USAGE_MASK) {
++			ovrd_log("display link: refusing images: %ux%u format %u usage 0x%x are not the panel's\n",
++			         d.width, d.height, d.format, d.usage);
++			r.u.images_result.xret = (int32_t)XRT_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
++			send(r);
++			return;
++		}
++		if (!send_scanout_images()) {
++			ovrd_log("display link: the panel's images were not sent: %s\n", strerror(errno));
++			return;
++		}
++		m_images = d;
++		m_images.count = m_xsc->image_count;
++		ovrd_log("display link: the panel's %u images given to the compositor\n", m_images.count);
++		grant_next();
++		return;
++	}
++
+ 	struct xrt_swapchain_create_info info = {};
+ 	bool ok = d.count >= OVRD_DISPLAY_MIN_IMAGES && d.count <= OVRD_DISPLAY_MAX_IMAGES && fd_count == d.count &&
+ 	          d.width == m_mode.width && d.height == m_mode.height && ovrd_display_import_info(d, &info);
+@@ -519,7 +678,9 @@ OvrdDisplayLink::destroy_images()
+ 		if (m_acquired >= 0) {
+ 			xrt_swapchain_release_image(m_xsc, (uint32_t)m_acquired);
+ 		}
+-		xrt_swapchain_reference(&m_xsc, nullptr);
++		if (m_mode.scanout == 0) {
++			xrt_swapchain_reference(&m_xsc, nullptr);
++		}
+ 	}
+ 	m_granted = -1;
+ 	m_acquired = -1;
+@@ -531,13 +692,16 @@ OvrdDisplayLink::destroy_images()
+ void
+ OvrdDisplayLink::grant_next()
+ {
+-	if (m_acquired >= 0 || m_granted >= 0) {
++	if (m_acquired >= 0 || m_granted >= 0 || m_xsc == nullptr) {
+ 		return;
+ 	}
+ 	uint32_t index = 0;
+ 	xrt_result_t xret = xrt_swapchain_acquire_image(m_xsc, &index);
+ 	if (xret != XRT_SUCCESS || index >= m_images.count) {
+-		ovrd_log("display link: acquire failed (%d, index %u)\n", xret, index);
++		if (!m_image_failing) {
++			m_image_failing = true;
++			ovrd_log("display link: acquire failed (%d, index %u): tried again with every frame\n", xret, index);
++		}
+ 		return;
+ 	}
+ 	m_acquired = (int32_t)index;
+@@ -554,7 +718,16 @@ OvrdDisplayLink::try_grant()
+ 		return;
+ 	}
+ 	if (xret != XRT_SUCCESS) {
+-		ovrd_log("display link: wait_image failed (%d)\n", xret);
++		// Not granted: Monado may still read it. Looked at again like one that is not free yet.
++		if (!m_image_failing) {
++			m_image_failing = true;
++			ovrd_log("display link: wait_image failed (%d): tried again\n", xret);
++		}
++		return;
++	}
++	if (m_image_failing) {
++		m_image_failing = false;
++		ovrd_log("display link: images again\n");
+ 	}
+ 	uint32_t index = (uint32_t)m_acquired;
+ 	m_granted = m_acquired;
+@@ -578,15 +751,16 @@ OvrdDisplayLink::begin_frame()
+ 	int64_t wait_start_ns = os_monotonic_get_ns();
+ 	xrt_result_t xret = xrt_comp_wait_frame(&m_xcn->base, &m_frame_id, &m_display_time_ns, &m_period_ns);
+ 	if (xret != XRT_SUCCESS) {
+-		ovrd_log("display link: wait_frame failed (%d)\n", xret);
++		frame_failed("wait_frame", xret);
+ 		os_nanosleep(m_mode.period_ns > 0 ? m_mode.period_ns : 10000000);
+ 		return;
+ 	}
+ 	xret = xrt_comp_begin_frame(&m_xcn->base, m_frame_id);
+ 	if (xret != XRT_SUCCESS) {
+-		ovrd_log("display link: begin_frame failed (%d)\n", xret);
++		frame_failed("begin_frame", xret);
+ 		return;
+ 	}
++	m_frames_failing_ns = 0;
+ 	m_frame_begun = true;
+ 	m_frames_running = true;
+ 	m_begun_ns = os_monotonic_get_ns();
+@@ -661,7 +835,7 @@ OvrdDisplayLink::present(const struct ovrd_display_present &p, int fence_fd)
+ 	r.u.presented.present_id = p.present_id;
+ 	r.u.presented.image = p.image;
+ 
+-	if (m_xsc == nullptr || m_granted < 0 || p.image != (uint32_t)m_granted) {
++	if (!images_active() || m_granted < 0 || p.image != (uint32_t)m_granted) {
+ 		ovrd_log("display link: present of image %u, granted %d: dropped\n", p.image, m_granted);
+ 		send(r);
+ 		return;
+@@ -670,6 +844,9 @@ OvrdDisplayLink::present(const struct ovrd_display_present &p, int fence_fd)
+ 		// Its frame was discarded: it goes into the next one.
+ 		m_summary.late++;
+ 		begin_frame();
++		if (m_session_lost) {
++			return; // the images went with it
++		}
+ 	}
+ 
+ 	// Monado reads only released images.
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp
+index 6f27b7a6..2db019bf 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp
+@@ -23,6 +23,7 @@ extern "C" {
+ #include "xrt/xrt_device.h"
+ #include "xrt/xrt_session.h"
+ #include "xrt/xrt_system.h"
++#include "util/u_stats_log.h"
+ }
+ 
+ /*!
+@@ -50,17 +51,29 @@ public:
+ 		e.pose = pose;
+ 	}
+ 
+-	//! The pose of vsync @p seq; else the newest older one (false if none).
++	/*!
++	 * The pose of vsync @p seq. Without one false, and the nearest there is: the newest older one, else the oldest
++	 * kept, else no movement; never an orientation of zeros.
++	 */
+ 	bool
+ 	get(uint64_t seq, struct xrt_pose *out) const
+ 	{
+ 		const Entry *best = nullptr;
++		const Entry *oldest = nullptr;
+ 		for (const Entry &e : m_entries) {
+ 			if (e.seq != 0 && e.seq <= seq && (best == nullptr || e.seq > best->seq)) {
+ 				best = &e;
+ 			}
++			if (e.seq != 0 && (oldest == nullptr || e.seq < oldest->seq)) {
++				oldest = &e;
++			}
+ 		}
+ 		if (best == nullptr) {
++			best = oldest;
++		}
++		if (best == nullptr) {
++			*out = {};
++			out->orientation.w = 1.f;
+ 			return false;
+ 		}
+ 		*out = best->pose;
+@@ -142,6 +155,24 @@ public:
+ 		m_app_rate_hz = hz > 0.f ? hz : 0.f;
+ 	}
+ 
++	/*!
++	 * Before init: have SteamVR's compositor render the panel itself, on the
++	 * display @p mode (ovrd_scanout_mode_for), if Monado lends its scan-out
++	 * buffers; otherwise init offers its own mode as without this.
++	 */
++	void
++	set_scanout(const struct ovrd_display_mode &mode)
++	{
++		m_scanout_mode = mode;
++	}
++
++	//! After init: the display offered; its scanout says whether SteamVR has to distort.
++	const struct ovrd_display_mode &
++	mode() const
++	{
++		return m_mode;
++	}
++
+ 	/*!
+ 	 * Creates and begins the session, listens on the socket and starts the
+ 	 * thread. @p mode is the display offered, @p eye_to_head and @p fovs the
+@@ -157,6 +188,13 @@ public:
+ 	void
+ 	poll_events();
+ 
++	//! Monado's session is gone (it said so, or its frame calls keep failing): final, no more frames.
++	bool
++	session_lost() const
++	{
++		return m_session_lost.load();
++	}
++
+ 	//! Monado's STAGE bounds, false if it has none.
+ 	bool
+ 	stage_bounds(struct xrt_vec2 *out_size);
+@@ -176,6 +214,8 @@ private:
+ 	static constexpr uint64_t kVsyncsLogged = 32;
+ 	//! How often an acquired image is looked at until Monado no longer reads it.
+ 	static constexpr int64_t kGrantPollNs = 500000;
++	//! How long Monado's frame calls may keep failing before its session counts as lost.
++	static constexpr int64_t kFramesFailingNs = 1000000000;
+ 
+ 	void
+ 	run();
+@@ -195,6 +235,12 @@ private:
+ 	try_grant();
+ 	void
+ 	begin_frame();
++	//! A frame call failed: said at the first of a row, the session given up when they go on.
++	void
++	frame_failed(const char *what, int xret);
++	//! The session is gone: no frames, no client, nobody listens.
++	void
++	end_session(const char *why);
+ 	//! A present; @p fence_fd its sync file (-1 none), taken by Monado's commit or closed.
+ 	void
+ 	present(const struct ovrd_display_present &p, int fence_fd);
+@@ -202,6 +248,18 @@ private:
+ 	discard_frame();
+ 	bool
+ 	send(const struct ovrd_display_msg &msg, bool may_drop = false);
++	//! IMAGES_RESULT with the scan-out buffers attached.
++	bool
++	send_scanout_images();
++	//! The scan-out buffers as a swapchain, for as long as the driver runs.
++	bool
++	create_scanout();
++	//! The compositor has a swapchain: frames run.
++	bool
++	images_active() const
++	{
++		return m_images.count != 0;
++	}
+ 	bool
+ 	logging();
+ 	bool
+@@ -215,10 +273,12 @@ private:
+ 	struct xrt_session *m_xs = nullptr;
+ 	struct xrt_compositor_native *m_xcn = nullptr;
+ 	bool m_session_running = false;
+-	//! Session calls from RunFrame and the thread.
++	//! For the session calls of the server's threads against the teardown.
+ 	std::mutex m_session_mutex;
+ 
+ 	struct ovrd_display_mode m_mode = {};
++	//! The panel as a display (set_scanout), 0x0: not asked for.
++	struct ovrd_display_mode m_scanout_mode = {};
+ 	struct xrt_pose m_eye_to_head[2] = {};
+ 	struct xrt_fov m_fovs[2] = {};
+ 	ovrd_publish_pose_fn m_publish_pose;
+@@ -232,7 +292,17 @@ private:
+ 	std::thread m_thread;
+ 	std::atomic<bool> m_running{false};
+ 	std::atomic<bool> m_frames_running{false};
++	//! Set by poll_events or the thread, acted on by the thread.
++	std::atomic<bool> m_session_lost{false};
++	bool m_session_ended = false;
++	//! A message did not fit the client's socket: it reads nothing any more, and is dropped by run().
++	bool m_client_stuck = false;
++	//! Since when the frame calls have been failing (0: they work).
++	int64_t m_frames_failing_ns = 0;
++	//! The last acquire or wait of an image failed (said once).
++	bool m_image_failing = false;
+ 
++	//! The compositor's images; with scanout the panel's, from init to the end.
+ 	struct xrt_swapchain *m_xsc = nullptr;
+ 	struct ovrd_display_images m_images = {};
+ 	int32_t m_granted = -1;
+@@ -269,4 +339,5 @@ private:
+ 		OvrdTimeStat pose_publish;
+ 	} m_summary = {};
+ 	int64_t m_last_vsync_ns = 0;
++	struct u_stats_log m_summary_log = {};
+ };
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h b/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h
+index ab8681b7..9652769d 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h
+@@ -19,6 +19,11 @@
+  * XDG_RUNTIME_DIR), one ovrd_display_msg per packet. The image memory
+  * (opaque fds, one per image, in image order) travels with the IMAGES message.
+  *
++ * With OVRD_DISPLAY_SCANOUT_ENV the display is the panel itself
++ * (ovrd_display_mode::scanout): the images are Monado's scan-out buffers, so
++ * the memory goes the other way, with IMAGES_RESULT, and the compositor's
++ * distortion is the only one (ovrd_scanout.hpp).
++ *
+  * Header only, C, no Monado types: the layer is built without Monado.
+  *
+  * @ingroup st_ovrd
+@@ -38,7 +43,7 @@
+ extern "C" {
+ #endif
+ 
+-#define OVRD_DISPLAY_PROTO_VERSION 1u
++#define OVRD_DISPLAY_PROTO_VERSION 2u
+ 
+ //! Environment: the socket's path, set alike for vrserver and the compositor.
+ #define OVRD_DISPLAY_SOCKET_ENV "OVRD_DISPLAY_SOCKET"
+@@ -49,6 +54,14 @@ extern "C" {
+  * at that rate and shows its newest frame on every refresh of the display.
+  */
+ #define OVRD_DISPLAY_HZ_ENV "OVRD_DISPLAY_HZ"
++/*!
++ * Environment of vrserver, "1": SteamVR's compositor renders the panel's own
++ * scan-out buffers, distorted and rotated, and Monado shows them as they are:
++ * no second pass over the panel, and no reprojection by Monado. Needs a service
++ * that has such buffers to lend (its OQVR_KMS_CLIENT_IMAGES); without them the
++ * driver says so and works as if this was not set.
++ */
++#define OVRD_DISPLAY_SCANOUT_ENV "OVRD_DISPLAY_SCANOUT"
+ //! The socket's name in XDG_RUNTIME_DIR when OVRD_DISPLAY_SOCKET_ENV is not set.
+ #define OVRD_DISPLAY_SOCKET_NAME "monado-steamvr-display"
+ //! The layer's name, as in its manifest.
+@@ -66,15 +79,31 @@ extern "C" {
+ 	(VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |              \
+ 	 VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+ 
++/*!
++ * The usages of the panel's scan-out buffers: compressed (UBWC), which this GPU
++ * cannot write as storage images. The surface does not offer storage; asked for
++ * all the same, it is left out: rendering reaches the image, a compute pass
++ * writing it would not.
++ */
++#define OVRD_DISPLAY_SCANOUT_USAGE_MASK                                                                                \
++	(VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |              \
++	 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
++//! The scan-out buffers' format, the only one the surface offers then.
++#define OVRD_DISPLAY_SCANOUT_FORMAT VK_FORMAT_B8G8R8A8_UNORM
++//! Their DRM format modifier: DRM_FORMAT_MOD_QCOM_COMPRESSED (drm_fourcc.h).
++#define OVRD_DISPLAY_SCANOUT_MODIFIER ((UINT64_C(0x05) << 56) | 1)
++
+ enum ovrd_display_msg_type
+ {
+ 	//! layer -> driver: protocol version and the compositor's pid.
+ 	OVRD_DISPLAY_MSG_HELLO = 1,
+ 	//! driver -> layer: the display (answer to HELLO).
+ 	OVRD_DISPLAY_MSG_MODE = 2,
+-	//! layer -> driver: a new swapchain's images; their fds are attached.
++	//! layer -> driver: a new swapchain's images; their fds are attached
++	//! (scanout: none, the driver has the images).
+ 	OVRD_DISPLAY_MSG_IMAGES = 3,
+-	//! driver -> layer: whether Monado imported them.
++	//! driver -> layer: whether Monado imported them (scanout: the images,
++	//! their fds attached).
+ 	OVRD_DISPLAY_MSG_IMAGES_RESULT = 4,
+ 	//! driver -> layer: Monado began a frame: the display's vblank.
+ 	OVRD_DISPLAY_MSG_VSYNC = 5,
+@@ -96,11 +125,12 @@ struct ovrd_display_hello
+ 
+ struct ovrd_display_mode
+ {
+-	//! The whole display: both eyes side by side.
++	//! The whole display: both eyes side by side (scanout: as the panel has them).
+ 	uint32_t width, height;
+ 	//! Refresh in millihertz, as VkDisplayModeParametersKHR has it.
+ 	uint32_t refresh_mhz;
+-	uint32_t _pad;
++	//! 1: the display is the panel, its images are Monado's scan-out buffers.
++	uint32_t scanout;
+ 	int64_t period_ns;
+ };
+ 
+@@ -126,6 +156,11 @@ struct ovrd_display_images_result
+ {
+ 	uint32_t ok;
+ 	int32_t xret;
++	//! With scanout and ok, the images: how many (= the fds attached), the
++	//! bytes from one row to the next and the memory size of each.
++	uint32_t count;
++	uint32_t row_pitch;
++	uint64_t size;
+ };
+ 
+ struct ovrd_display_vsync
+@@ -255,6 +290,16 @@ ovrd_display_rate_choose(const float *rates_hz, uint32_t count, float asked_hz)
+ 	return 0.f;
+ }
+ 
++/*!
++ * Bytes from one row to the next of a compressed scan-out buffer @p width wide
++ * with 4 bytes per pixel: to 256 bytes, as the display and the GPU lay it out.
++ */
++static inline uint32_t
++ovrd_display_scanout_pitch(uint32_t width)
++{
++	return (width * 4u + 255u) / 256u * 256u;
++}
++
+ //! The sRGB format of the same memory layout as @p format, or @p format itself if it is one or has none.
+ static inline VkFormat
+ ovrd_display_srgb_format(VkFormat format)
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp b/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
+index 8d7fc8c1..371c667d 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
+@@ -25,6 +25,7 @@
+ #include "ovrd_projection.hpp"
+ #include "ovrd_direct_mode.hpp"
+ #include "ovrd_display_link.hpp"
++#include "ovrd_scanout.hpp"
+ #include "openvr_driver.h"
+ 
+ extern "C" {
+@@ -80,6 +81,9 @@ static bool g_direct_mode = false;
+ //! Driver direct mode instead of the display layer.
+ DEBUG_GET_ONCE_BOOL_OPTION(ovrd_direct_mode, "OVRD_DIRECT_MODE", false)
+ 
++//! SteamVR's compositor renders the panel itself, where Monado lends its buffers (ovrd_display_proto.h).
++DEBUG_GET_ONCE_BOOL_OPTION(ovrd_display_scanout, OVRD_DISPLAY_SCANOUT_ENV, false)
++
+ //! SteamVR universe of every device: not 0 (invalid) or 1 (reserved for Oculus).
+ static constexpr uint64_t kUniverseId = 2;
+ 
+@@ -1248,6 +1252,8 @@ public:
+ 	const struct xrt_fov *GetFovs() const { return m_fovs; }
+ 	//! The display offered to SteamVR's compositor: both views side by side at Monado's refresh.
+ 	struct ovrd_display_mode GetDisplayMode() const;
++	//! The panel itself as the display, false if the views do not fill it.
++	bool GetScanoutMode(struct ovrd_display_mode *out_mode) const;
+ 	//! The app rate Monado is to pace the display link at, 0 for the display's own rate.
+ 	float GetAppRate() const { return m_flDisplayFrequency > 0.f && m_flDisplayFrequency < m_flPanelFrequency ? m_flDisplayFrequency : 0.f; }
+ 	//! Back to the display's own rate (only the display link can ask Monado for an app rate).
+@@ -1295,6 +1301,8 @@ private:
+ 
+ 	//! Monado shows SteamVR's frames (direct mode or the display layer), so it distorts.
+ 	bool MonadoPresents() const { return m_direct != NULL || m_link != NULL; }
++	//! ... as it gets them: SteamVR renders the panel, so SteamVR distorts.
++	bool SteamVRScansOut() const { return m_link != NULL && m_link->mode().scanout != 0; }
+ 	vr::DriverPose_t PoseAt(int64_t at_ns);
+ 
+ 	// clang-format on
+@@ -1600,6 +1608,17 @@ CDeviceDriver_Monado::GetDisplayMode() const
+ 	return ovrd_display_mode_for(w, h, m_flDisplayFrequency);
+ }
+ 
++bool
++CDeviceDriver_Monado::GetScanoutMode(struct ovrd_display_mode *out_mode) const
++{
++	struct ovrd_scanout_viewport v[2];
++	for (uint32_t i = 0; i < 2; i++) {
++		const auto &p = m_xdev->hmd->views[i].viewport;
++		v[i] = {p.x_pixels, p.y_pixels, p.w_pixels, p.h_pixels};
++	}
++	return ovrd_scanout_mode_for(v, m_flDisplayFrequency, out_mode);
++}
++
+ void
+ CDeviceDriver_Monado::GetWindowBounds(int32_t *pnX, int32_t *pnY, uint32_t *pnWidth, uint32_t *pnHeight)
+ {
+@@ -1609,7 +1628,7 @@ CDeviceDriver_Monado::GetWindowBounds(int32_t *pnX, int32_t *pnY, uint32_t *pnWi
+ 
+ 	if (m_link != NULL) {
+ 		// The size the compositor looks for among the displays: the layer's.
+-		struct ovrd_display_mode mode = GetDisplayMode();
++		const struct ovrd_display_mode mode = m_link->mode();
+ 		*pnX = 0;
+ 		*pnWidth = mode.width;
+ 		*pnHeight = mode.height;
+@@ -1663,7 +1682,7 @@ void
+ CDeviceDriver_Monado::GetEyeOutputViewport(
+     vr::EVREye eEye, uint32_t *pnX, uint32_t *pnY, uint32_t *pnWidth, uint32_t *pnHeight)
+ {
+-	if (m_link != NULL) {
++	if (m_link != NULL && !SteamVRScansOut()) {
+ 		// Side by side on the layer's display; the display link shows each half as one view.
+ 		struct ovrd_display_mode mode = GetDisplayMode();
+ 		*pnWidth = mode.width / 2;
+@@ -1703,7 +1722,7 @@ CDeviceDriver_Monado::ComputeDistortion(vr::EVREye eEye, float fU, float fV)
+ 	 * UVs range from 0 to 1 with 0,0 in the upper left corner of the
+ 	 * source render target. The 0,0 to 1,1 range covers a single eye. */
+ 
+-	if (MonadoPresents()) {
++	if (MonadoPresents() && !SteamVRScansOut()) {
+ 		// Monado distorts; SteamVR must hand over undistorted views.
+ 		vr::DistortionCoordinates_t identity;
+ 		identity.rfRed[0] = identity.rfGreen[0] = identity.rfBlue[0] = fU;
+@@ -1711,15 +1730,9 @@ CDeviceDriver_Monado::ComputeDistortion(vr::EVREye eEye, float fU, float fV)
+ 		return identity;
+ 	}
+ 
+-	struct xrt_vec2 *rot = m_xdev->hmd->views[eEye].rot.vecs;
+-
+-	// multiply 2x2 rotation matrix with fU, fV scaled to [-1, 1]
+-	float U = rot[0].x * (fU * 2 - 1) + rot[0].y * (fV * 2 - 1);
+-	float V = rot[1].x * (fU * 2 - 1) + rot[1].y * (fV * 2 - 1);
+-
+-	// scale U, V back to [0, 1]
+-	U = (U + 1) / 2;
+-	V = (V + 1) / 2;
++	const struct xrt_vec2 view_uv = ovrd_scanout_view_uv(&m_xdev->hmd->views[eEye].rot, fU, fV);
++	const float U = view_uv.x;
++	const float V = view_uv.y;
+ 
+ 	struct xrt_uv_triplet d;
+ 
+@@ -1889,6 +1902,15 @@ CServerDriver_Monado::Init(vr::IVRDriverContext *pDriverContext)
+ 		m_link = new OvrdDisplayLink(m_xsys, m_xsysc, m_xhmd);
+ 		auto publish = [hmd](int64_t t, struct xrt_pose *out) { return hmd->PublishPoseAt(t, out); };
+ 		m_link->set_app_rate(hmd->GetAppRate());
++		if (debug_get_bool_option_ovrd_display_scanout()) {
++			struct ovrd_display_mode panel = {};
++			if (hmd->GetScanoutMode(&panel)) {
++				m_link->set_scanout(panel);
++			} else {
++				ovrd_log("%s: the views do not fill the panel: Monado distorts\n",
++				         OVRD_DISPLAY_SCANOUT_ENV);
++			}
++		}
+ 		if (!m_link->init(hmd->GetDisplayMode(), hmd->GetEyeToHead(), hmd->GetFovs(), publish)) {
+ 			ovrd_log("Failed to start the display link\n");
+ 			delete m_link;
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_scanout.hpp b/src/xrt/state_trackers/steamvr_drv/ovrd_scanout.hpp
+new file mode 100644
+index 00000000..910a5a9c
+--- /dev/null
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_scanout.hpp
+@@ -0,0 +1,71 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  What SteamVR is told when its compositor renders the panel itself: the
++ *         panel's own size as the display, each eye where the panel has it, and
++ *         the headset's distortion with the panel's rotation in it.
++ *
++ * SteamVR draws a mesh over each eye's output viewport and asks the driver, for
++ * points of it, where in the eye's image the picture comes from
++ * (IVRDisplayComponent::GetWindowBounds, GetEyeOutputViewport and
++ * ComputeDistortion in openvr_driver.h). Monado's renderer draws the same mesh
++ * the other way round: it asks at points of the unrotated view and puts each at
++ * rot * (2 * uv - 1) of the viewport (mesh.vert).
++ *
++ * @ingroup st_ovrd
++ */
++
++#pragma once
++
++#include "ovrd_display_proto.h"
++
++#include "xrt/xrt_defines.h"
++
++//! One eye's part of the panel, in its pixels from the upper left.
++struct ovrd_scanout_viewport
++{
++	uint32_t x, y, w, h;
++};
++
++/*!
++ * The display that is the whole panel: the size the two eyes' viewports fill
++ * without a gap or an overlap, both the same size, at @p refresh_hz. False if
++ * they do not (the panel cannot be handed over).
++ */
++static inline bool
++ovrd_scanout_mode_for(const struct ovrd_scanout_viewport v[2], float refresh_hz, struct ovrd_display_mode *out_mode)
++{
++	if (v[0].w == 0 || v[0].h == 0 || v[0].w != v[1].w || v[0].h != v[1].h) {
++		return false;
++	}
++	const uint32_t w = v[0].w, h = v[0].h;
++	const bool stacked = v[0].x == 0 && v[1].x == 0 && v[0].y + v[1].y == h && (v[0].y == 0 || v[1].y == 0);
++	const bool beside = v[0].y == 0 && v[1].y == 0 && v[0].x + v[1].x == w && (v[0].x == 0 || v[1].x == 0);
++	if (!stacked && !beside) {
++		return false;
++	}
++	// ovrd_display_mode_for gives the refresh; the size is the panel's.
++	struct ovrd_display_mode m = ovrd_display_mode_for(w, h, refresh_hz);
++	m.width = stacked ? w : w * 2;
++	m.height = stacked ? h * 2 : h;
++	m.scanout = 1;
++	*out_mode = m;
++	return true;
++}
++
++/*!
++ * The point of the unrotated view shown at (@p u, @p v) of its viewport on the
++ * panel, all 0 to 1 from the upper left: the inverse of the rotation (or
++ * mirroring) @p rot, which is its transpose.
++ */
++static inline struct xrt_vec2
++ovrd_scanout_view_uv(const struct xrt_matrix_2x2 *rot, float u, float v)
++{
++	const float x = u * 2.f - 1.f;
++	const float y = v * 2.f - 1.f;
++	struct xrt_vec2 r;
++	r.x = (rot->vecs[0].x * x + rot->vecs[0].y * y + 1.f) / 2.f;
++	r.y = (rot->vecs[1].x * x + rot->vecs[1].y * y + 1.f) / 2.f;
++	return r;
++}
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c b/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
+index 6e1625f7..db7cea18 100644
+--- a/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
++++ b/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
+@@ -541,6 +541,9 @@ struct link
+ 
+ 	bool have_images_result;
+ 	struct ovrd_display_images_result images_result;
++	//! The panel's images that came with it (scan-out), until the swapchain takes them.
++	int image_fds[OVRD_DISPLAY_MAX_IMAGES];
++	uint32_t image_fd_count;
+ 
+ 	//! The compositor's waits since the last summary (under the mutex).
+ 	struct
+@@ -961,6 +964,51 @@ link_summary(char *out, size_t size)
+ 	g_link.stats.since_ns = now;
+ }
+ 
++//! A message from the driver and the fds it brought (at most OVRD_DISPLAY_MAX_IMAGES): recv's result.
++static ssize_t
++link_recv(struct ovrd_display_msg *msg, int *fds, uint32_t *fd_count)
++{
++	union {
++		char buf[CMSG_SPACE(sizeof(int) * OVRD_DISPLAY_MAX_IMAGES)];
++		struct cmsghdr align;
++	} control;
++	struct iovec iov = {msg, sizeof(*msg)};
++	struct msghdr mh = {0};
++	mh.msg_iov = &iov;
++	mh.msg_iovlen = 1;
++	mh.msg_control = control.buf;
++	mh.msg_controllen = sizeof(control.buf);
++	*fd_count = 0;
++	ssize_t n = recvmsg(g_link.fd, &mh, MSG_CMSG_CLOEXEC);
++	if (n < 0) {
++		return n;
++	}
++	for (struct cmsghdr *c = CMSG_FIRSTHDR(&mh); c != NULL; c = CMSG_NXTHDR(&mh, c)) {
++		if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) {
++			continue;
++		}
++		uint32_t k = (uint32_t)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
++		for (uint32_t i = 0; i < k; i++) {
++			int fd;
++			memcpy(&fd, CMSG_DATA(c) + i * sizeof(int), sizeof(int));
++			if (*fd_count < OVRD_DISPLAY_MAX_IMAGES) {
++				fds[(*fd_count)++] = fd;
++			} else {
++				close(fd);
++			}
++		}
++	}
++	return n;
++}
++
++static void
++close_all(const int *fds, uint32_t count)
++{
++	for (uint32_t i = 0; i < count; i++) {
++		close(fds[i]);
++	}
++}
++
+ static void *
+ link_reader(void *arg)
+ {
+@@ -970,7 +1018,9 @@ link_reader(void *arg)
+ 	sched_snap_now(&last);
+ 	while (true) {
+ 		struct ovrd_display_msg msg;
+-		ssize_t n = recv(g_link.fd, &msg, sizeof(msg), 0);
++		int fds[OVRD_DISPLAY_MAX_IMAGES];
++		uint32_t fd_count = 0;
++		ssize_t n = link_recv(&msg, fds, &fd_count);
+ 		int64_t got_ns = now_ns();
+ 		// How long this thread was runnable but not running since its last message (mostly: before this one).
+ 		struct sched_snap snap;
+@@ -982,6 +1032,7 @@ link_reader(void *arg)
+ 			if (n < 0 && errno == EINTR) {
+ 				continue;
+ 			}
++			close_all(fds, fd_count);
+ 			link_lock();
+ 			g_link.dead = true;
+ 			pthread_cond_broadcast(&g_link.cond);
+@@ -1043,11 +1094,17 @@ link_reader(void *arg)
+ 			break;
+ 		}
+ 		case OVRD_DISPLAY_MSG_IMAGES_RESULT:
++			// Images nobody took (the swapchain gave up waiting) go.
++			close_all(g_link.image_fds, g_link.image_fd_count);
++			memcpy(g_link.image_fds, fds, sizeof(fds[0]) * fd_count);
++			g_link.image_fd_count = fd_count;
++			fd_count = 0;
+ 			g_link.images_result = msg.u.images_result;
+ 			g_link.have_images_result = true;
+ 			break;
+ 		default: break;
+ 		}
++		close_all(fds, fd_count);
+ 		pthread_cond_broadcast(&g_link.cond);
+ 		char trace[8192];
+ 		trace[0] = '\0';
+@@ -1166,6 +1223,8 @@ struct instance
+ 	PFN_vkDestroyInstance DestroyInstance;
+ 	PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties;
+ 	PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties;
++	PFN_vkGetPhysicalDeviceImageFormatProperties2 GetPhysicalDeviceImageFormatProperties2;
++	PFN_vkGetPhysicalDeviceFormatProperties2 GetPhysicalDeviceFormatProperties2;
+ 	PFN_vkDestroySurfaceKHR DestroySurfaceKHR;
+ 	PFN_vkGetPhysicalDeviceSurfaceSupportKHR GetPhysicalDeviceSurfaceSupportKHR;
+ 	PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR GetPhysicalDeviceSurfaceCapabilitiesKHR;
+@@ -1195,6 +1254,8 @@ struct device
+ 	PFN_vkGetDeviceProcAddr gdpa;
+ 	PFN_vkSetDeviceLoaderData set_loader_data;
+ 	bool has_fence_fd;
++	//! The extensions the panel's compressed buffers need are on.
++	bool has_modifiers;
+ 
+ 	struct
+ 	{
+@@ -1218,6 +1279,7 @@ struct device
+ 	X(FreeMemory)                                                                                                  \
+ 	X(BindImageMemory)                                                                                             \
+ 	X(GetMemoryFdKHR)                                                                                              \
++	X(GetMemoryFdPropertiesKHR)                                                                                    \
+ 	X(ImportSemaphoreFdKHR)                                                                                        \
+ 	X(GetSemaphoreFdKHR)                                                                                           \
+ 	X(CreateSemaphore)                                                                                             \
+@@ -1587,6 +1649,197 @@ swapchain_free(struct swapchain *sc)
+ 	free(sc);
+ }
+ 
++/*!
++ * The swapchain's images to the driver (@p fds: their memory, none with
++ * scan-out) and its answer; with scan-out the panel's images in @p out_fds,
++ * the caller's to close.
++ */
++static bool
++images_exchange(struct swapchain *sc,
++                const int *fds,
++                uint32_t fd_count,
++                struct ovrd_display_images_result *out_result,
++                int *out_fds,
++                uint32_t *out_fd_count)
++{
++	link_lock();
++	g_link.have_images_result = false;
++	g_link.granted = -1;
++	struct ovrd_display_msg m = {.type = OVRD_DISPLAY_MSG_IMAGES, .version = OVRD_DISPLAY_PROTO_VERSION};
++	m.u.images = sc->images_info;
++	bool sent = link_send(&m, fds, fd_count);
++	struct timespec ts;
++	deadline_ts(10000000000ull, &ts);
++	while (sent && !g_link.have_images_result && !g_link.dead) {
++		if (pthread_cond_timedwait(&g_link.cond, &g_link.mutex, &ts) == ETIMEDOUT) {
++			break;
++		}
++	}
++	bool ok = sent && g_link.have_images_result && g_link.images_result.ok != 0;
++	*out_result = g_link.images_result;
++	*out_fd_count = g_link.image_fd_count;
++	memcpy(out_fds, g_link.image_fds, sizeof(out_fds[0]) * g_link.image_fd_count);
++	g_link.image_fd_count = 0;
++	link_unlock();
++	if (!ok) {
++		lprintf("the driver did not take the display's images (%s, result %d)", sent ? "sent" : "not sent",
++		        out_result->xret);
++		close_all(out_fds, *out_fd_count);
++		*out_fd_count = 0;
++	}
++	return ok;
++}
++
++//! The images are gone: the driver stops its frames.
++static void
++images_gone(void)
++{
++	struct ovrd_display_msg m = {.type = OVRD_DISPLAY_MSG_IMAGES_GONE, .version = OVRD_DISPLAY_PROTO_VERSION};
++	link_send(&m, NULL, 0);
++}
++
++/*!
++ * Whether the GPU renders to and imports compressed buffers of the panel's
++ * kind, with @p base's usage, flags and view formats.
++ */
++static bool
++scanout_supported(struct device *d, const VkImageCreateInfo *base)
++{
++	if (!d->has_modifiers || d->GetMemoryFdPropertiesKHR == NULL ||
++	    d->inst->GetPhysicalDeviceImageFormatProperties2 == NULL ||
++	    d->inst->GetPhysicalDeviceFormatProperties2 == NULL) {
++		lprintf("scan-out: the device lacks dma-buf import or DRM format modifiers");
++		return false;
++	}
++	// The format's list of modifiers first: a driver may answer the image query for one it does not have.
++	VkDrmFormatModifierPropertiesEXT mods[64];
++	VkDrmFormatModifierPropertiesListEXT list = {
++	    .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
++	    .drmFormatModifierCount = ARRAY_LEN(mods),
++	    .pDrmFormatModifierProperties = mods,
++	};
++	VkFormatProperties2 fp = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = &list};
++	d->inst->GetPhysicalDeviceFormatProperties2(d->physical, base->format, &fp);
++	bool listed = false;
++	for (uint32_t i = 0; i < list.drmFormatModifierCount; i++) {
++		listed = listed ||
++		         (mods[i].drmFormatModifier == OVRD_DISPLAY_SCANOUT_MODIFIER &&
++		          mods[i].drmFormatModifierPlaneCount == 1 &&
++		          (mods[i].drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0);
++	}
++	if (!listed) {
++		lprintf("scan-out: the GPU has no compressed format %d to render to (of %u modifiers)", base->format,
++		        list.drmFormatModifierCount);
++		return false;
++	}
++	VkPhysicalDeviceExternalImageFormatInfo ext = {
++	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
++	    .pNext = ((const VkExternalMemoryImageCreateInfo *)base->pNext)->pNext, // the view formats
++	    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++	};
++	VkPhysicalDeviceImageDrmFormatModifierInfoEXT mod = {
++	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
++	    .pNext = &ext,
++	    .drmFormatModifier = OVRD_DISPLAY_SCANOUT_MODIFIER,
++	    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++	};
++	VkPhysicalDeviceImageFormatInfo2 info = {
++	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
++	    .pNext = &mod,
++	    .format = base->format,
++	    .type = VK_IMAGE_TYPE_2D,
++	    .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
++	    .usage = base->usage,
++	    .flags = base->flags,
++	};
++	VkExternalImageFormatProperties ep = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
++	VkImageFormatProperties2 p = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, .pNext = &ep};
++	VkResult r = d->inst->GetPhysicalDeviceImageFormatProperties2(d->physical, &info, &p);
++	bool ok = r == VK_SUCCESS && p.imageFormatProperties.maxExtent.width >= base->extent.width &&
++	          p.imageFormatProperties.maxExtent.height >= base->extent.height &&
++	          (ep.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) != 0;
++	if (!ok) {
++		lprintf("scan-out: the GPU does not take the panel's compressed buffers as format %d usage 0x%x (%d)",
++		        base->format, base->usage, r);
++	}
++	return ok;
++}
++
++/*!
++ * Image @p i on the panel's scan-out buffer @p fd (taken in every case):
++ * compressed, its layout given (one plane, the metadata first).
++ */
++static VkResult
++scanout_image(struct swapchain *sc,
++              uint32_t i,
++              const VkImageCreateInfo *base,
++              const struct ovrd_display_images_result *res,
++              int fd)
++{
++	struct device *d = sc->dev;
++	VkSubresourceLayout plane = {.offset = 0, .rowPitch = res->row_pitch};
++	VkImageDrmFormatModifierExplicitCreateInfoEXT mex = {
++	    .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
++	    .pNext = ((const VkExternalMemoryImageCreateInfo *)base->pNext)->pNext, // the view formats
++	    .drmFormatModifier = OVRD_DISPLAY_SCANOUT_MODIFIER,
++	    .drmFormatModifierPlaneCount = 1,
++	    .pPlaneLayouts = &plane,
++	};
++	VkExternalMemoryImageCreateInfo ext = {
++	    .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++	    .pNext = &mex,
++	    .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++	};
++	VkImageCreateInfo ici = *base;
++	ici.pNext = &ext;
++	ici.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
++
++	VkResult r = d->CreateImage(d->handle, &ici, NULL, &sc->images[i]);
++	if (r != VK_SUCCESS) {
++		lprintf("scan-out image %u: vkCreateImage: %d", i, r);
++		sc->images[i] = VK_NULL_HANDLE;
++		close(fd);
++		return r;
++	}
++	VkMemoryRequirements req;
++	d->GetImageMemoryRequirements(d->handle, sc->images[i], &req);
++	VkMemoryFdPropertiesKHR fp = {.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
++	r = d->GetMemoryFdPropertiesKHR(d->handle, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fp);
++	const uint32_t bits = req.memoryTypeBits & fp.memoryTypeBits;
++	if (r != VK_SUCCESS || bits == 0 || req.size > res->size) {
++		// The GPU would write past the display's buffer: never bound.
++		lprintf("scan-out image %u: needs %llu bytes of the buffer's %llu, memory types 0x%x (%d)", i,
++		        (unsigned long long)req.size, (unsigned long long)res->size, bits, r);
++		close(fd);
++		return VK_ERROR_INITIALIZATION_FAILED;
++	}
++	VkMemoryDedicatedAllocateInfo dedicated = {
++	    .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++	    .image = sc->images[i],
++	};
++	VkImportMemoryFdInfoKHR import = {
++	    .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
++	    .pNext = &dedicated,
++	    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++	    .fd = fd,
++	};
++	VkMemoryAllocateInfo mai = {
++	    .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++	    .pNext = &import,
++	    .allocationSize = req.size,
++	    .memoryTypeIndex = find_memory_type(d, bits),
++	};
++	r = d->AllocateMemory(d->handle, &mai, NULL, &sc->memory[i]);
++	if (r != VK_SUCCESS) {
++		lprintf("scan-out image %u: the import failed (%d)", i, r);
++		sc->memory[i] = VK_NULL_HANDLE;
++		close(fd);
++		return r;
++	}
++	// The fd is the memory object's now.
++	return d->BindImageMemory(d->handle, sc->images[i], sc->memory[i], 0);
++}
++
+ static VkResult
+ swapchain_create(struct device *d, const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR *out)
+ {
+@@ -1626,6 +1879,15 @@ swapchain_create(struct device *d, const VkSwapchainCreateInfoKHR *ci, VkSwapcha
+ 		return VK_ERROR_INITIALIZATION_FAILED;
+ 	}
+ 	sc->images_info.count = sc->count;
++	const bool scanout = mode.scanout != 0;
++	if (scanout) {
++		// Said once, aloud: a compute pass that writes the final image would not reach it.
++		if ((ci->imageUsage & VK_IMAGE_USAGE_STORAGE_BIT) != 0) {
++			lprintf("scan-out: the compositor asks for storage images, which the display did not offer: "
++			        "left out (a black or old picture means it writes them by compute)");
++		}
++		sc->images_info.usage &= OVRD_DISPLAY_SCANOUT_USAGE_MASK;
++	}
+ 
+ 	VkFormat view_formats[OVRD_DISPLAY_MAX_VIEW_FORMATS];
+ 	for (uint32_t i = 0; i < sc->images_info.view_format_count; i++) {
+@@ -1660,7 +1922,32 @@ swapchain_create(struct device *d, const VkSwapchainCreateInfoKHR *ci, VkSwapcha
+ 	int fds[OVRD_DISPLAY_MAX_IMAGES];
+ 	uint32_t fd_count = 0;
+ 	VkResult r = VK_SUCCESS;
+-	for (uint32_t i = 0; i < sc->count && r == VK_SUCCESS; i++) {
++	struct ovrd_display_images_result result = {0};
++	if (scanout) {
++		if (!scanout_supported(d, &ici) || !images_exchange(sc, NULL, 0, &result, fds, &fd_count)) {
++			swapchain_free(sc);
++			return VK_ERROR_INITIALIZATION_FAILED;
++		}
++		if (fd_count != result.count || fd_count < 2) {
++			lprintf("scan-out: %u images came for %u", fd_count, result.count);
++			close_all(fds, fd_count);
++			images_gone();
++			swapchain_free(sc);
++			return VK_ERROR_INITIALIZATION_FAILED;
++		}
++		sc->count = fd_count;
++		sc->images_info.count = fd_count;
++		for (uint32_t i = 0; i < fd_count; i++) {
++			if (r != VK_SUCCESS) {
++				close(fds[i]);
++				continue;
++			}
++			sc->images_info.sizes[i] = result.size;
++			r = scanout_image(sc, i, &ici, &result, fds[i]);
++		}
++		fd_count = 0;
++	}
++	for (uint32_t i = 0; i < sc->count && r == VK_SUCCESS && !scanout; i++) {
+ 		r = d->CreateImage(d->handle, &ici, NULL, &sc->images[i]);
+ 		if (r != VK_SUCCESS) {
+ 			break;
+@@ -1698,11 +1985,11 @@ swapchain_create(struct device *d, const VkSwapchainCreateInfoKHR *ci, VkSwapcha
+ 			}
+ 		}
+ 		sc->images_info.sizes[i] = req.size;
++	}
++	for (uint32_t i = 0; i < sc->count && r == VK_SUCCESS; i++) {
+ 		VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+ 		                         .flags = VK_FENCE_CREATE_SIGNALED_BIT};
+-		if (r == VK_SUCCESS) {
+-			r = d->CreateFence(d->handle, &fci, NULL, &sc->done[i]);
+-		}
++		r = d->CreateFence(d->handle, &fci, NULL, &sc->done[i]);
+ 	}
+ 	// A sync file per present, so that the driver commits at once and Monado waits for the GPU.
+ 	sc->sync_files = r == VK_SUCCESS && d->GetSemaphoreFdKHR != NULL && d->CreateSemaphore != NULL &&
+@@ -1720,38 +2007,25 @@ swapchain_create(struct device *d, const VkSwapchainCreateInfoKHR *ci, VkSwapcha
+ 	}
+ 	if (r != VK_SUCCESS) {
+ 		lprintf("creating the display's images failed (%d)", r);
+-		for (uint32_t i = 0; i < fd_count; i++) {
+-			close(fds[i]);
++		close_all(fds, fd_count);
++		if (scanout) {
++			images_gone();
+ 		}
+ 		swapchain_free(sc);
+ 		return r;
+ 	}
+ 
+-	link_lock();
+-	g_link.have_images_result = false;
+-	g_link.granted = -1;
+-	struct ovrd_display_msg m = {.type = OVRD_DISPLAY_MSG_IMAGES, .version = OVRD_DISPLAY_PROTO_VERSION};
+-	m.u.images = sc->images_info;
+-	bool sent = link_send(&m, fds, fd_count);
+-	struct timespec ts;
+-	deadline_ts(10000000000ull, &ts);
+-	while (sent && !g_link.have_images_result && !g_link.dead) {
+-		if (pthread_cond_timedwait(&g_link.cond, &g_link.mutex, &ts) == ETIMEDOUT) {
+-			break;
++	if (!scanout) {
++		int back[OVRD_DISPLAY_MAX_IMAGES];
++		uint32_t back_count = 0;
++		bool ok = images_exchange(sc, fds, fd_count, &result, back, &back_count);
++		close_all(fds, fd_count);
++		close_all(back, back_count);
++		if (!ok) {
++			swapchain_free(sc);
++			return VK_ERROR_INITIALIZATION_FAILED;
+ 		}
+ 	}
+-	bool ok = sent && g_link.have_images_result && g_link.images_result.ok != 0;
+-	int32_t xret = g_link.images_result.xret;
+-	link_unlock();
+-	for (uint32_t i = 0; i < fd_count; i++) {
+-		close(fds[i]);
+-	}
+-	if (!ok) {
+-		lprintf("the driver did not take the display's images (%s, result %d)", sent ? "sent" : "not sent",
+-		        xret);
+-		swapchain_free(sc);
+-		return VK_ERROR_INITIALIZATION_FAILED;
+-	}
+ 
+ 	if (pthread_create(&sc->worker, NULL, swapchain_worker, sc) != 0) {
+ 		swapchain_free(sc);
+@@ -1773,10 +2047,11 @@ swapchain_create(struct device *d, const VkSwapchainCreateInfoKHR *ci, VkSwapcha
+ 		return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 	}
+ 
+-	lprintf("swapchain: %u images %ux%u format %d usage 0x%x (asked %u, usage 0x%x), %u view formats, given to "
+-	        "the driver; presents %s",
++	lprintf("swapchain: %u images %ux%u format %d usage 0x%x (asked %u, usage 0x%x), %u view formats, %s; "
++	        "presents %s",
+ 	        sc->count, mode.width, mode.height, ci->imageFormat, sc->images_info.usage, ci->minImageCount,
+ 	        ci->imageUsage, sc->images_info.view_format_count,
++	        scanout ? "the panel's own scan-out buffers" : "given to the driver",
+ 	        sc->sync_files ? "go at once with a sync file of the rendering"
+ 	                       : "go once the rendering is done (no exportable sync files)");
+ 	*out = (VkSwapchainKHR)(uintptr_t)sc;
+@@ -1800,8 +2075,7 @@ swapchain_destroy(struct swapchain *sc)
+ 	}
+ 	link_unlock();
+ 
+-	struct ovrd_display_msg m = {.type = OVRD_DISPLAY_MSG_IMAGES_GONE, .version = OVRD_DISPLAY_PROTO_VERSION};
+-	link_send(&m, NULL, 0);
++	images_gone();
+ 	lprintf("swapchain destroyed after %" PRIu64 " frames", sc->frames);
+ 	swapchain_free(sc);
+ }
+@@ -2413,7 +2687,11 @@ layer_GetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice pd,
+ 	if (!is_our_surface(surface)) {
+ 		return INST(pd)->GetPhysicalDeviceSurfaceFormatsKHR(pd, surface, count, formats);
+ 	}
+-	OVRD_FAKE_ARRAY(count, formats, OVRD_FAKE_SURFACE_FORMAT_COUNT, formats[i] = ovrd_fake_surface_formats[i]);
++	struct ovrd_display_mode m;
++	if (!link_ensure(&m)) {
++		return VK_ERROR_SURFACE_LOST_KHR;
++	}
++	OVRD_FAKE_ARRAY(count, formats, ovrd_fake_surface_format_count(&m), formats[i] = ovrd_fake_surface_formats[i]);
+ }
+ 
+ static VKAPI_ATTR VkResult VKAPI_CALL
+@@ -2425,7 +2703,11 @@ layer_GetPhysicalDeviceSurfaceFormats2KHR(VkPhysicalDevice pd,
+ 	if (!is_our_surface(info->surface)) {
+ 		return INST(pd)->GetPhysicalDeviceSurfaceFormats2KHR(pd, info, count, formats);
+ 	}
+-	OVRD_FAKE_ARRAY(count, formats, OVRD_FAKE_SURFACE_FORMAT_COUNT,
++	struct ovrd_display_mode m;
++	if (!link_ensure(&m)) {
++		return VK_ERROR_SURFACE_LOST_KHR;
++	}
++	OVRD_FAKE_ARRAY(count, formats, ovrd_fake_surface_format_count(&m),
+ 	                formats[i].surfaceFormat = ovrd_fake_surface_formats[i]);
+ }
+ 
+@@ -3331,6 +3613,9 @@ static const char *const k_device_extensions_added[] = {
+     VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+     VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
+     VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME,
++    // The panel's scan-out buffers.
++    VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
++    VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+ };
+ 
+ static VKAPI_ATTR VkResult VKAPI_CALL
+@@ -3361,6 +3646,8 @@ layer_CreateInstance(const VkInstanceCreateInfo *ci, const VkAllocationCallbacks
+ 	I(DestroyInstance)
+ 	I(EnumerateDeviceExtensionProperties)
+ 	I(GetPhysicalDeviceMemoryProperties)
++	I(GetPhysicalDeviceImageFormatProperties2)
++	I(GetPhysicalDeviceFormatProperties2)
+ 	I(DestroySurfaceKHR)
+ 	I(GetPhysicalDeviceSurfaceSupportKHR)
+ 	I(GetPhysicalDeviceSurfaceCapabilitiesKHR)
+@@ -3533,6 +3820,11 @@ layer_CreateDevice(VkPhysicalDevice pd,
+ 	d->inst = inst;
+ 	d->gdpa = gdpa;
+ 	d->has_fence_fd = has_fence_fd;
++	d->has_modifiers =
++	    has_extension(ci2.ppEnabledExtensionNames, ci2.enabledExtensionCount,
++	                  VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) &&
++	    has_extension(ci2.ppEnabledExtensionNames, ci2.enabledExtensionCount,
++	                  VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+ 	d->set_loader_data = data_cb != NULL ? data_cb->u.pfnSetDeviceLoaderData : NULL;
+ #define X(name) d->name = (PFN_vk##name)gdpa(*out, "vk" #name);
+ 	DEVICE_FUNCS(X)
+diff --git a/tests/tests_steamvr_display.cpp b/tests/tests_steamvr_display.cpp
+index b00a95a5..af2b16b3 100644
+--- a/tests/tests_steamvr_display.cpp
++++ b/tests/tests_steamvr_display.cpp
+@@ -9,6 +9,7 @@
+ #include "ovrd_display_fake.h"
+ #include "ovrd_display_image.hpp"
+ #include "ovrd_display_link.hpp"
++#include "ovrd_scanout.hpp"
+ 
+ #include "catch_amalgamated.hpp"
+ 
+@@ -222,6 +223,19 @@ TEST_CASE("each frame shows the pose the compositor rendered for")
+ 	gaps.put(5, q);
+ 	CHECK_FALSE(gaps.get(7, &p));
+ 	CHECK(p.position.x == 5.f);
++
++	// A present from before the first vsync, or from a vsync no longer kept: the oldest one.
++	p = {};
++	CHECK_FALSE(gaps.get(0, &p));
++	CHECK(p.position.x == 5.f);
++	CHECK_FALSE(ring.get(3, &p));
++	CHECK(p.position.x == 25.f);
++
++	// None published at all: an orientation all the same.
++	OvrdPoseRing empty;
++	p = {};
++	CHECK_FALSE(empty.get(0, &p));
++	CHECK(p.orientation.w == 1.f);
+ }
+ 
+ TEST_CASE("the frames keep the display's rate whether the compositor presents or not")
+@@ -243,3 +257,60 @@ TEST_CASE("the frames keep the display's rate whether the compositor presents or
+ 	CHECK(s.mean() == Catch::Approx(8.5));
+ 	CHECK(s.max_ms == 9.0);
+ }
++
++TEST_CASE("scan-out: the display is the panel")
++{
++	// The headset's: the right eye in the upper half, the left in the lower, 1920x1832 each.
++	const struct ovrd_scanout_viewport stacked[2] = {{0, 1832, 1920, 1832}, {0, 0, 1920, 1832}};
++	struct ovrd_display_mode m = {};
++	REQUIRE(ovrd_scanout_mode_for(stacked, 120.f, &m));
++	CHECK(m.width == 1920);
++	CHECK(m.height == 3664);
++	CHECK(m.refresh_mhz == 120000);
++	CHECK(m.scanout == 1);
++
++	const struct ovrd_scanout_viewport beside[2] = {{0, 0, 1000, 900}, {1000, 0, 1000, 900}};
++	REQUIRE(ovrd_scanout_mode_for(beside, 90.f, &m));
++	CHECK(m.width == 2000);
++	CHECK(m.height == 900);
++
++	// No screen data, different sizes, a gap, an overlap: no.
++	const struct ovrd_scanout_viewport none[2] = {};
++	const struct ovrd_scanout_viewport sizes[2] = {{0, 0, 1920, 1832}, {0, 1832, 1920, 1000}};
++	const struct ovrd_scanout_viewport gap[2] = {{0, 0, 1920, 1832}, {0, 1900, 1920, 1832}};
++	const struct ovrd_scanout_viewport same[2] = {{0, 0, 1920, 1832}, {0, 0, 1920, 1832}};
++	CHECK_FALSE(ovrd_scanout_mode_for(none, 120.f, &m));
++	CHECK_FALSE(ovrd_scanout_mode_for(sizes, 120.f, &m));
++	CHECK_FALSE(ovrd_scanout_mode_for(gap, 120.f, &m));
++	CHECK_FALSE(ovrd_scanout_mode_for(same, 120.f, &m));
++
++	// The surface: the buffers' one format, no storage; the images' rows as the display lays them out.
++	REQUIRE(ovrd_scanout_mode_for(stacked, 120.f, &m));
++	CHECK((ovrd_fake_surface_capabilities(&m).supportedUsageFlags & VK_IMAGE_USAGE_STORAGE_BIT) == 0);
++	CHECK(ovrd_fake_surface_format_count(&m) == 1);
++	CHECK(ovrd_fake_surface_formats[0].format == OVRD_DISPLAY_SCANOUT_FORMAT);
++	CHECK(ovrd_display_scanout_pitch(1920) == 7680);
++	CHECK(ovrd_display_scanout_pitch(1000) == 4096);
++}
++
++TEST_CASE("scan-out: a point of the panel is the view's point the mesh puts there")
++{
++	const struct xrt_matrix_2x2 rots[] = {
++	    {{{1.f, 0.f, 0.f, 1.f}}},  // upright
++	    {{{0.f, 1.f, -1.f, 0.f}}}, // a quarter turn
++	    {{{0.f, -1.f, 1.f, 0.f}}}, // the other way
++	    {{{0.f, 1.f, 1.f, 0.f}}},  // mirrored and turned
++	};
++	const float points[][2] = {{0.f, 0.f}, {1.f, 0.f}, {0.25f, 0.75f}, {0.5f, 0.5f}, {0.1f, 0.6f}};
++	for (const struct xrt_matrix_2x2 &rot : rots) {
++		for (const float *p : points) {
++			// mesh.vert: mat2(vecs[0], vecs[1]) * position, columns first.
++			const float x = p[0] * 2.f - 1.f, y = p[1] * 2.f - 1.f;
++			const float sx = rot.vecs[0].x * x + rot.vecs[1].x * y;
++			const float sy = rot.vecs[0].y * x + rot.vecs[1].y * y;
++			const struct xrt_vec2 back = ovrd_scanout_view_uv(&rot, (sx + 1.f) / 2.f, (sy + 1.f) / 2.f);
++			CHECK(back.x == Catch::Approx(p[0]).margin(1e-6));
++			CHECK(back.y == Catch::Approx(p[1]).margin(1e-6));
++		}
++	}
++}
+-- 
+2.53.0
+

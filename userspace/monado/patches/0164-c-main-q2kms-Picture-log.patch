@@ -1,0 +1,642 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 26 Dec 2026 21:45:59 +1100
+Subject: [PATCH] c/main q2kms: Picture log
+
+---
+ src/xrt/compositor/main/CMakeLists.txt        |   2 +-
+ .../compositor/main/comp_q2kms_picture_log.c  | 386 ++++++++++++++++++
+ .../compositor/main/comp_q2kms_picture_log.h  |  76 ++++
+ src/xrt/compositor/main/comp_window_q2kms.c   |  74 +++-
+ 4 files changed, 535 insertions(+), 3 deletions(-)
+ create mode 100644 src/xrt/compositor/main/comp_q2kms_picture_log.c
+ create mode 100644 src/xrt/compositor/main/comp_q2kms_picture_log.h
+
+diff --git a/src/xrt/compositor/main/CMakeLists.txt b/src/xrt/compositor/main/CMakeLists.txt
+index d9b84dc7..b800223d 100644
+--- a/src/xrt/compositor/main/CMakeLists.txt
++++ b/src/xrt/compositor/main/CMakeLists.txt
+@@ -46,7 +46,7 @@ target_link_libraries(
+ if(XRT_HAVE_LINUX AND NOT ANDROID)
+ 	target_sources(
+ 		comp_main PRIVATE comp_window_q2kms.c comp_q2kms_drm.c comp_q2kms_drm.h comp_q2kms_pace.c
+-		comp_q2kms_pace.h comp_q2kms_trace.c comp_q2kms_trace.h comp_q2kms_ubwc.h
++		comp_q2kms_pace.h comp_q2kms_picture_log.c comp_q2kms_picture_log.h comp_q2kms_trace.c comp_q2kms_trace.h comp_q2kms_ubwc.h
+ 		)
+ endif()
+ if(XRT_HAVE_XCB)
+diff --git a/src/xrt/compositor/main/comp_q2kms_picture_log.c b/src/xrt/compositor/main/comp_q2kms_picture_log.c
+new file mode 100644
+index 00000000..a5435d9a
+--- /dev/null
++++ b/src/xrt/compositor/main/comp_q2kms_picture_log.c
+@@ -0,0 +1,386 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  A log of what the display's buffers held when they were shown.
++ * @ingroup comp_main
++ */
++
++#include "comp_q2kms_picture_log.h"
++
++#include "os/os_time.h"
++#include "util/u_misc.h"
++#include "vk/vk_cmd.h"
++
++#include <errno.h>
++#include <stdio.h>
++#include <string.h>
++
++#define SLOTS 4
++#define GRID_H (4 * Q2KMS_PLOG_H) // two buffers, two eyes, one under the other
++#define SAY(...)                                                                                                       \
++	do {                                                                                                           \
++		printf("oqvr-kms: picture log: " __VA_ARGS__);                                                         \
++		fflush(stdout);                                                                                        \
++	} while (0)
++
++struct slot
++{
++	VkCommandBuffer cmd;
++	VkFence fence;
++	VkImage img;
++	VkDeviceMemory img_mem;
++	VkBuffer buf;
++	VkDeviceMemory buf_mem;
++	const uint8_t *map;
++	bool busy, vblank_known;
++	struct q2kms_plog_record rec;
++};
++
++struct q2kms_plog
++{
++	struct vk_bundle *vk;
++	uint32_t width, height;
++	VkCommandPool pool;
++	struct slot slots[SLOTS];
++	int next, oldest;
++	struct slot *last; //!< the flip before this one, its vblank not yet known
++	FILE *f;
++	int64_t after_ns, length_ns, first_call_ns, start_ns;
++	uint64_t records;
++	uint32_t skipped;
++	bool done;
++};
++
++static bool
++make_slot(struct q2kms_plog *p, struct slot *s, VkFormat format)
++{
++	struct vk_bundle *vk = p->vk;
++	VkCommandBufferAllocateInfo cai = {
++	    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
++	    .commandPool = p->pool,
++	    .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
++	    .commandBufferCount = 1,
++	};
++	VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
++	VkExtent2D ext = {Q2KMS_PLOG_W, GRID_H};
++	VkBufferCreateInfo bci = {
++	    .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++	    .size = Q2KMS_PLOG_W * GRID_H * 4,
++	    .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++	    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++	};
++	if (vk->vkAllocateCommandBuffers(vk->device, &cai, &s->cmd) != VK_SUCCESS ||
++	    vk->vkCreateFence(vk->device, &fci, NULL, &s->fence) != VK_SUCCESS ||
++	    vk_create_image_simple(vk, ext, format, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
++	                           &s->img_mem, &s->img) != VK_SUCCESS ||
++	    vk->vkCreateBuffer(vk->device, &bci, NULL, &s->buf) != VK_SUCCESS) {
++		return false;
++	}
++	VkMemoryRequirements req;
++	vk->vkGetBufferMemoryRequirements(vk->device, s->buf, &req);
++	uint32_t type = 0;
++	if (!vk_get_memory_type(vk, req.memoryTypeBits,
++	                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &type)) {
++		return false;
++	}
++	VkMemoryAllocateInfo mai = {
++	    .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++	    .allocationSize = req.size,
++	    .memoryTypeIndex = type,
++	};
++	void *map = NULL;
++	if (vk->vkAllocateMemory(vk->device, &mai, NULL, &s->buf_mem) != VK_SUCCESS ||
++	    vk->vkBindBufferMemory(vk->device, s->buf, s->buf_mem, 0) != VK_SUCCESS ||
++	    vk->vkMapMemory(vk->device, s->buf_mem, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS) {
++		return false;
++	}
++	s->map = map;
++	return true;
++}
++
++struct q2kms_plog *
++q2kms_plog_create(struct vk_bundle *vk,
++                  VkFormat format,
++                  uint32_t width,
++                  uint32_t height,
++                  uint32_t period_ns,
++                  const char *path,
++                  int seconds,
++                  int after_s)
++{
++	if (strncmp(path, "/tmp/", 5) != 0 || strstr(path, "..") != NULL || seconds < 1 || seconds > Q2KMS_PLOG_MAX_S ||
++	    after_s < 0) {
++		SAY("off: a file under /tmp/, 1 to %d seconds and a start of 0 or later are taken (%s, %d, %d)\n",
++		    Q2KMS_PLOG_MAX_S, path, seconds, after_s);
++		return NULL;
++	}
++	struct q2kms_plog *p = U_TYPED_CALLOC(struct q2kms_plog);
++	p->vk = vk;
++	p->width = width;
++	p->height = height;
++	p->after_ns = after_s * (int64_t)U_TIME_1S_IN_NS;
++	p->length_ns = seconds * (int64_t)U_TIME_1S_IN_NS;
++
++	VkCommandPoolCreateInfo pci = {
++	    .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
++	    .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
++	    .queueFamilyIndex = vk->main_queue->family_index,
++	};
++	bool ok = vk->vkCreateCommandPool(vk->device, &pci, NULL, &p->pool) == VK_SUCCESS;
++	for (int i = 0; i < SLOTS && ok; i++) {
++		ok = make_slot(p, &p->slots[i], format);
++	}
++	if (!ok) {
++		SAY("off: the GPU's side could not be made\n");
++		q2kms_plog_destroy(&p);
++		return NULL;
++	}
++	p->f = fopen(path, "wb");
++	const struct q2kms_plog_file head = {
++	    .magic = "Q2PLOG1",
++	    .w = Q2KMS_PLOG_W,
++	    .h = Q2KMS_PLOG_H,
++	    .record_size = sizeof(struct q2kms_plog_record) + Q2KMS_PLOG_BYTES,
++	    .period_ns = period_ns,
++	};
++	if (p->f == NULL || fwrite(&head, sizeof(head), 1, p->f) != 1) {
++		SAY("off: %s: %s\n", path, strerror(errno));
++		q2kms_plog_destroy(&p);
++		return NULL;
++	}
++	SAY("on: %dx%d points of each eye per refresh to %s, for %d s, %d s after the first picture. Each refresh costs a "
++	    "small GPU job\n",
++	    Q2KMS_PLOG_W, Q2KMS_PLOG_H, path, seconds, after_s);
++	return p;
++}
++
++static void
++finish(struct q2kms_plog *p, const char *why)
++{
++	if (p->done) {
++		return;
++	}
++	p->done = true;
++	if (p->f != NULL) {
++		bool ok = fclose(p->f) == 0;
++		p->f = NULL;
++		SAY("%s: %llu refreshes written, %u left out%s\n", why, (unsigned long long)p->records, p->skipped,
++		    ok ? "" : ", the file's end was not written");
++	}
++}
++
++//! Writes the slots the GPU is done with, in order.
++static void
++harvest(struct q2kms_plog *p, uint64_t timeout_ns)
++{
++	struct vk_bundle *vk = p->vk;
++	for (int n = 0; n < SLOTS && !p->done; n++) {
++		struct slot *s = &p->slots[p->oldest];
++		if (!s->busy || !s->vblank_known ||
++		    vk->vkWaitForFences(vk->device, 1, &s->fence, VK_TRUE, timeout_ns) != VK_SUCCESS) {
++			return;
++		}
++		s->busy = false;
++		p->oldest = (p->oldest + 1) % SLOTS;
++		uint8_t points[Q2KMS_PLOG_BYTES];
++		for (size_t i = 0; i < sizeof(points); i++) {
++			points[i] = s->map[i * 4 + 1]; // green: the second byte of RGBA and BGRA alike
++		}
++		if (fwrite(&s->rec, sizeof(s->rec), 1, p->f) != 1 || fwrite(points, sizeof(points), 1, p->f) != 1) {
++			finish(p, "the file took no more");
++			return;
++		}
++		p->records++;
++	}
++}
++
++static VkImageMemoryBarrier
++barrier(VkImage image, VkAccessFlags src, VkAccessFlags dst, VkImageLayout from, VkImageLayout to)
++{
++	return (VkImageMemoryBarrier){
++	    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++	    .srcAccessMask = src,
++	    .dstAccessMask = dst,
++	    .oldLayout = from,
++	    .newLayout = to,
++	    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++	    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++	    .image = image,
++	    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
++	};
++}
++
++static bool
++record(struct q2kms_plog *p, struct slot *s, const VkImage src[2])
++{
++	struct vk_bundle *vk = p->vk;
++	const VkImageLayout dst_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++	VkCommandBufferBeginInfo bi = {
++	    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++	    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
++	};
++	if (vk->vkBeginCommandBuffer(s->cmd, &bi) != VK_SUCCESS) {
++		return false;
++	}
++	VkImageMemoryBarrier b[3];
++	uint32_t nb = 0;
++	b[nb++] = barrier(s->img, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, dst_layout);
++	for (int k = 0; k < 2; k++) {
++		if (src[k] == VK_NULL_HANDLE) {
++			continue;
++		}
++		// Written by another process, or by this one's renderer: whatever is in memory by now is read.
++		b[nb] = barrier(src[k], 0, VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
++		b[nb].srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
++		b[nb].dstQueueFamilyIndex = vk->main_queue->family_index;
++		nb++;
++	}
++	vk->vkCmdPipelineBarrier(s->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0,
++	                         NULL, nb, b);
++	VkClearColorValue black = {0};
++	VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++	vk->vkCmdClearColorImage(s->cmd, s->img, dst_layout, &black, 1, &all);
++	VkMemoryBarrier cleared = {
++	    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++	    .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++	    .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++	};
++	vk->vkCmdPipelineBarrier(s->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &cleared, 0,
++	                         NULL, 0, NULL);
++	// The middle half of each eye, both ways; one eye is above the other on the panel.
++	const int32_t eye_h = (int32_t)p->height / 2;
++	const int32_t x0 = (int32_t)p->width / 4;
++	const int32_t x1 = x0 + (int32_t)p->width / 2;
++	for (int k = 0; k < 2; k++) {
++		if (src[k] == VK_NULL_HANDLE) {
++			continue;
++		}
++		VkImageBlit blits[2];
++		for (int eye = 0; eye < 2; eye++) {
++			const int32_t y0 = eye * eye_h + eye_h / 4;
++			const int32_t d0 = (k * 2 + eye) * Q2KMS_PLOG_H;
++			blits[eye] = (VkImageBlit){
++			    .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
++			    .srcOffsets = {{x0, y0, 0}, {x1, y0 + eye_h / 2, 1}},
++			    .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
++			    .dstOffsets = {{0, d0, 0}, {Q2KMS_PLOG_W, d0 + Q2KMS_PLOG_H, 1}},
++			};
++		}
++		vk->vkCmdBlitImage(s->cmd, src[k], VK_IMAGE_LAYOUT_GENERAL, s->img, dst_layout, 2, blits,
++		                   VK_FILTER_NEAREST);
++	}
++	VkImageMemoryBarrier to_src = barrier(s->img, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, dst_layout,
++	                                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
++	vk->vkCmdPipelineBarrier(s->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0,
++	                         NULL, 1, &to_src);
++	VkBufferImageCopy cp = {
++	    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
++	    .imageExtent = {Q2KMS_PLOG_W, GRID_H, 1},
++	};
++	vk->vkCmdCopyImageToBuffer(s->cmd, s->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->buf, 1, &cp);
++	VkMemoryBarrier host = {
++	    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++	    .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++	    .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
++	};
++	vk->vkCmdPipelineBarrier(s->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, NULL, 0,
++	                         NULL);
++	return vk->vkEndCommandBuffer(s->cmd) == VK_SUCCESS;
++}
++
++void
++q2kms_plog_shown(struct q2kms_plog *p,
++                 VkImage now,
++                 int now_index,
++                 VkImage before,
++                 int before_index,
++                 bool overlay,
++                 uint64_t last_vblank)
++{
++	if (p == NULL || p->done) {
++		return;
++	}
++	const int64_t at_ns = os_monotonic_get_ns();
++	if (p->last != NULL) {
++		p->last->rec.vblank = last_vblank;
++		p->last->vblank_known = true;
++		p->last = NULL;
++	}
++	harvest(p, 0);
++	if (p->done) {
++		return;
++	}
++	if (p->first_call_ns == 0) {
++		p->first_call_ns = at_ns;
++	}
++	if (at_ns - p->first_call_ns < p->after_ns) {
++		return;
++	}
++	if (p->start_ns == 0) {
++		p->start_ns = at_ns;
++	}
++	if (at_ns - p->start_ns > p->length_ns) {
++		harvest(p, 100 * U_TIME_1MS_IN_NS);
++		finish(p, "its time is over");
++		return;
++	}
++	struct slot *s = &p->slots[p->next];
++	if (s->busy) {
++		p->skipped++;
++		return;
++	}
++	struct vk_bundle *vk = p->vk;
++	const VkImage src[2] = {now, before};
++	s->rec = (struct q2kms_plog_record){
++	    .at_ns = at_ns,
++	    .shown = now != VK_NULL_HANDLE ? now_index : -1,
++	    .before = before != VK_NULL_HANDLE ? before_index : -1,
++	    .overlay = overlay ? 1 : 0,
++	    .skipped = p->skipped,
++	};
++	VkSubmitInfo si = {
++	    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++	    .commandBufferCount = 1,
++	    .pCommandBuffers = &s->cmd,
++	};
++	if (!record(p, s, src) || vk->vkResetFences(vk->device, 1, &s->fence) != VK_SUCCESS ||
++	    vk_cmd_submit_locked(vk, vk->main_queue, 1, &si, s->fence) != VK_SUCCESS) {
++		finish(p, "the GPU did not take a job");
++		return;
++	}
++	s->busy = true;
++	s->vblank_known = false;
++	p->last = s;
++	p->next = (p->next + 1) % SLOTS;
++}
++
++void
++q2kms_plog_destroy(struct q2kms_plog **p_ptr)
++{
++	struct q2kms_plog *p = *p_ptr;
++	if (p == NULL) {
++		return;
++	}
++	*p_ptr = NULL;
++	if (p->f != NULL) {
++		if (p->last != NULL) {
++			p->last->vblank_known = true;
++		}
++		harvest(p, 0);
++		finish(p, "the display's end");
++	}
++	struct vk_bundle *vk = p->vk;
++	for (int i = 0; i < SLOTS; i++) {
++		struct slot *s = &p->slots[i];
++		vk->vkDestroyFence(vk->device, s->fence, NULL);
++		vk->vkDestroyImage(vk->device, s->img, NULL);
++		vk->vkFreeMemory(vk->device, s->img_mem, NULL);
++		vk->vkDestroyBuffer(vk->device, s->buf, NULL);
++		vk->vkFreeMemory(vk->device, s->buf_mem, NULL);
++	}
++	if (p->pool != VK_NULL_HANDLE) {
++		vk->vkDestroyCommandPool(vk->device, p->pool, NULL);
++	}
++	free(p);
++}
+diff --git a/src/xrt/compositor/main/comp_q2kms_picture_log.h b/src/xrt/compositor/main/comp_q2kms_picture_log.h
+new file mode 100644
+index 00000000..56fde85b
+--- /dev/null
++++ b/src/xrt/compositor/main/comp_q2kms_picture_log.h
+@@ -0,0 +1,76 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  A log of what the display's buffers held when they were shown: a coarse grid of points per refresh.
++ *
++ * For a measurement with a test pattern that has a counter in it. At each flip the GPU reads a grid of points around
++ * the middle of each eye from two buffers: the one about to be shown, and the one still on the display. The second
++ * says whether a buffer was drawn into while it was shown. No wait: the points are fetched a few refreshes later.
++ *
++ * The file is a header and then records of one size, all little endian (struct q2kms_plog_file, q2kms_plog_record,
++ * then 2 buffers x 2 eyes x Q2KMS_PLOG_H rows x Q2KMS_PLOG_W columns, one byte each: the green of the point).
++ *
++ * @ingroup comp_main
++ */
++#pragma once
++
++#include "vk/vk_helpers.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define Q2KMS_PLOG_W 40
++#define Q2KMS_PLOG_H 38
++#define Q2KMS_PLOG_BYTES (2 * 2 * Q2KMS_PLOG_H * Q2KMS_PLOG_W)
++#define Q2KMS_PLOG_MAX_S 120
++
++struct q2kms_plog_file
++{
++	char magic[8]; //!< "Q2PLOG1"
++	uint32_t w, h, record_size, period_ns;
++};
++
++struct q2kms_plog_record
++{
++	int64_t at_ns;        //!< CLOCK_MONOTONIC when the buffer was handed to the display
++	uint64_t vblank;      //!< the vblank it came on the display with, 0 not known
++	int32_t shown, before; //!< the buffer now, the one on the display until then (-1 none): points are 0 without one
++	uint32_t overlay;     //!< another plane was shown over it
++	uint32_t skipped;     //!< refreshes left out of the log so far, the GPU being behind
++};
++
++struct q2kms_plog;
++
++/*!
++ * Null, with the reason logged, if it cannot be had. @p seconds are counted from the first buffer logged, which is
++ * the first one @p after_s seconds after the first call of @ref q2kms_plog_shown.
++ */
++struct q2kms_plog *
++q2kms_plog_create(struct vk_bundle *vk,
++                  VkFormat format,
++                  uint32_t width,
++                  uint32_t height,
++                  uint32_t period_ns,
++                  const char *path,
++                  int seconds,
++                  int after_s);
++
++//! Before a flip. @p last_vblank is the vblank of the flip before. An image is VK_NULL_HANDLE if it cannot be read.
++void
++q2kms_plog_shown(struct q2kms_plog *p,
++                 VkImage now,
++                 int now_index,
++                 VkImage before,
++                 int before_index,
++                 bool overlay,
++                 uint64_t last_vblank);
++
++//! The device must be idle.
++void
++q2kms_plog_destroy(struct q2kms_plog **p_ptr);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/compositor/main/comp_window_q2kms.c b/src/xrt/compositor/main/comp_window_q2kms.c
+index ba5a02db..125b4748 100644
+--- a/src/xrt/compositor/main/comp_window_q2kms.c
++++ b/src/xrt/compositor/main/comp_window_q2kms.c
+@@ -81,6 +81,10 @@
+  *                            priority writes the file. An image a client rendered itself (OQVR_KMS_CLIENT_IMAGES) is
+  *                            copied from the display's buffer in the same way, without another layer shown over it.
+  *                            Each picture also gives a line with the mean colour of the middle of each eye
++ *   OQVR_KMS_PICTURE_LOG=PATH  a grid of points out of the image shown at each refresh, and out of the one before it,
++ *                            into a file under /tmp/ (6 KB each), for a test pattern with a counter in it:
++ *                            comp_q2kms_picture_log.h. OQVR_KMS_PICTURE_LOG_S=N seconds (default 60, at most 120),
++ *                            from OQVR_KMS_PICTURE_LOG_AFTER_S=N (default 0) after the first image
+  *   OQVR_KMS_NO_CLEAR=1         the render pass does not clear the target first (the distortion mesh writes
+  *                            every pixel; a frame without layers is cleared by a draw instead)
+  *   OQVR_KMS_PANEL_RATES=1      offer the panel's own slower refresh rates (90 and 72 Hz, if the kernel has them) to
+@@ -147,6 +151,7 @@
+ #include "main/comp_window.h"
+ #include "main/comp_q2kms_drm.h"
+ #include "main/comp_q2kms_pace.h"
++#include "main/comp_q2kms_picture_log.h"
+ #include "main/comp_q2kms_trace.h"
+ #include "main/comp_q2kms_ubwc.h"
+ 
+@@ -186,6 +191,10 @@ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_planes_probe, "OQVR_KMS_PLANES_PROBE", false)
+ DEBUG_GET_ONCE_OPTION(q2kms_panel_view, "OQVR_KMS_PANEL_VIEW", NULL)
+ DEBUG_GET_ONCE_NUM_OPTION(q2kms_panel_view_div, "OQVR_KMS_PANEL_VIEW_DIV", 8)
+ DEBUG_GET_ONCE_NUM_OPTION(q2kms_panel_view_ms, "OQVR_KMS_PANEL_VIEW_MS", 1000)
++//! What the buffers held as they were shown, for a test pattern (comp_q2kms_picture_log.h). Only with OQVR_KMS_UBWC.
++DEBUG_GET_ONCE_OPTION(q2kms_picture_log, "OQVR_KMS_PICTURE_LOG", NULL)
++DEBUG_GET_ONCE_NUM_OPTION(q2kms_picture_log_s, "OQVR_KMS_PICTURE_LOG_S", 60)
++DEBUG_GET_ONCE_NUM_OPTION(q2kms_picture_log_after_s, "OQVR_KMS_PICTURE_LOG_AFTER_S", 0)
+ DEBUG_GET_ONCE_OPTION(q2kms_trace_dump, "OQVR_KMS_TRACE_DUMP", NULL)
+ DEBUG_GET_ONCE_OPTION(q2kms_flip_log, "OQVR_KMS_FLIP_LOG", NULL)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_pace_fit, "OQVR_KMS_PACE_FIT", false)
+@@ -316,6 +325,11 @@ struct q2kms_target
+ 		bool pending_client;
+ 	} pv;
+ 
++	//! The picture log (OQVR_KMS_PICTURE_LOG), else NULL, and this process's own view of the client's buffers for it.
++	struct q2kms_plog *plog;
++	VkImage client_image[Q2KMS_NUM_CLIENT_FB];
++	VkDeviceMemory client_image_mem[Q2KMS_NUM_CLIENT_FB];
++
+ 	VkCommandPool pool;
+ 	VkCommandBuffer cmd;
+ 	VkFence fence;
+@@ -735,6 +749,13 @@ free_vulkan(struct q2kms_target *t)
+ 
+ 	vk->vkDeviceWaitIdle(vk->device);
+ 	pv_destroy(t);
++	q2kms_plog_destroy(&t->plog);
++	for (int i = 0; i < Q2KMS_NUM_CLIENT_FB; i++) {
++		vk->vkDestroyImage(vk->device, t->client_image[i], NULL);
++		vk->vkFreeMemory(vk->device, t->client_image_mem[i], NULL);
++		t->client_image[i] = VK_NULL_HANDLE;
++		t->client_image_mem[i] = VK_NULL_HANDLE;
++	}
+ 	if (t->fence != VK_NULL_HANDLE) {
+ 		vk->vkDestroyFence(vk->device, t->fence, NULL);
+ 		t->fence = VK_NULL_HANDLE;
+@@ -1563,6 +1584,52 @@ pv_destroy(struct q2kms_target *t)
+ 	}
+ }
+ 
++static void
++picture_log_setup(struct q2kms_target *t)
++{
++	const char *path = debug_get_option_q2kms_picture_log();
++	if (path == NULL || path[0] == '\0') {
++		return;
++	}
++	if (!t->ubwc) {
++		SAY("picture log: off: only with the compressed buffers (OQVR_KMS_UBWC)\n");
++		return;
++	}
++	for (int i = 0; t->client_images && i < Q2KMS_NUM_CLIENT_FB; i++) {
++		int fd = -1;
++		if (q2kms_export(&t->kms, Q2KMS_NUM_FB + i, &fd) != Q2KMS_OK ||
++		    !import_scanout(t, Q2KMS_NUM_FB + i, fd, VK_IMAGE_USAGE_TRANSFER_SRC_BIT, &t->client_image[i],
++		                    &t->client_image_mem[i])) {
++			SAY("picture log: off: buffer %d of the client's could not be read\n", i);
++			return;
++		}
++	}
++	t->plog = q2kms_plog_create(&t->base.c->base.vk, t->format, Q2KMS_MODE_W, Q2KMS_MODE_H,
++	                            (uint32_t)Q2_PANEL_PERIOD_NS, path, (int)debug_get_num_option_q2kms_picture_log_s(),
++	                            (int)debug_get_num_option_q2kms_picture_log_after_s());
++}
++
++static VkImage
++picture_log_image(const struct q2kms_target *t, int i)
++{
++	if (i >= 0 && i < Q2KMS_NUM_FB) {
++		return t->images[i].handle;
++	}
++	return i >= Q2KMS_NUM_FB && i < Q2KMS_NUM_FB_ALL ? t->client_image[i - Q2KMS_NUM_FB] : VK_NULL_HANDLE;
++}
++
++static void
++picture_log(struct q2kms_target *t, int i, bool overlay)
++{
++	// The room is on a plane or in a picture of its own; no log at all while it is shown.
++	if (t->plog == NULL || t->idle || u_passthrough_is_shown()) {
++		return;
++	}
++	const int before = t->kms.taken_over ? t->kms.shown : -1;
++	q2kms_plog_shown(t->plog, picture_log_image(t, i), i, picture_log_image(t, before), before, overlay,
++	                 t->kms.have_vbl ? t->kms.vbl_seq : 0);
++}
++
+ static void
+ drop_images(struct q2kms_target *t)
+ {
+@@ -1639,8 +1706,9 @@ target_create_images(struct comp_target *ct,
+ 	VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+ 
+ 	t->kms.map_rw = t->align || t->panel_marks;
+-	// The panel view blits from the target images: they need transfer-source usage on every path.
+-	const bool pv_wanted = debug_get_option_q2kms_panel_view() != NULL;
++	// The panel view and the picture log blit from the target images: they need transfer-source usage on every path.
++	const bool pv_wanted =
++	    debug_get_option_q2kms_panel_view() != NULL || debug_get_option_q2kms_picture_log() != NULL;
+ 	VkImageUsageFlags rusage = create_info->image_usage | (pv_wanted ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
+ 
+ 	// UBWC: the display's buffers at the compressed size, its TEST_ONLY check, then the GPU's import; any step
+@@ -1794,6 +1862,7 @@ target_create_images(struct comp_target *ct,
+ 	}
+ 
+ 	pv_setup(t);
++	picture_log_setup(t);
+ 	if (t->ubwc) {
+ 		SAY("sample lines: off (the compressed buffers have no CPU mapping)\n");
+ 	}
+@@ -2569,6 +2638,7 @@ show_buffer(struct q2kms_target *t, int i, const struct frame_times *ft)
+ 	const double fence_ms = ft->fence_ms;
+ 	const double copy_gpu_ms = ft->copy_gpu_ms;
+ 
++	picture_log(t, i, ft->over_area != NULL);
+ 	int64_t t1 = os_monotonic_get_ns();
+ 	double ready_ms = t->cur_woke_ns != 0 ? (double)(t1 - t->cur_woke_ns) / 1e6 : 0.0;
+ 	double wake_late_ms = (t->cur_woke_ns != 0 && t->cur_wake_plan_ns != 0)

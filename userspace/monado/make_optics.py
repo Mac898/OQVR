@@ -10,7 +10,6 @@ the three IPD detents and, if present, the Offset_Left/Offset_Right lens offset.
 readings at the three detents; without them the driver uses the middle detent.
 """
 import argparse
-import hashlib
 import json
 import os
 import sys
@@ -25,13 +24,14 @@ def fail(msg):
 
 def num(v, what):
     if not isinstance(v, (int, float)) or isinstance(v, bool):
-        fail(f"{what} is not a number")
+        fail(f"{what} is not a number ({'missing' if v is None else type(v).__name__})")
     return float(v)
 
 
 def nums(v, n, what):
     if not isinstance(v, list) or len(v) != n:
-        fail(f"{what} is not {n} numbers")
+        got = f"{len(v)} items" if isinstance(v, list) else ("missing" if v is None else type(v).__name__)
+        fail(f"{what} is not {n} numbers ({got})")
     return [num(x, what) for x in v]
 
 
@@ -91,7 +91,7 @@ def main():
         except ValueError:
             fail("--ipd-codes is not three numbers")
         if len(codes) != 3 or not codes[0] < codes[1] < codes[2]:
-            fail("--ipd-codes must be three ascending numbers")
+            fail(f"--ipd-codes must be three ascending numbers (got {','.join(f'{c:g}' for c in codes)})")
     try:
         with open(a.profile) as f:
             profile = json.load(f)
@@ -103,7 +103,7 @@ def main():
     body = (json.dumps(build(profile, offs, codes), indent=2, sort_keys=True) + "\n").encode()
     with open(a.out, "wb") as f:
         f.write(body)
-    print(f"{a.out}: {len(body)} bytes, sha256 {hashlib.sha256(body).hexdigest()}")
+    print(f"{a.out}: {len(body)} bytes")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,233 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 26 Dec 2026 23:58:00 +1100
+Subject: [PATCH] st/steamvr_drv: display events signal at the vsync's place on
+ the grid
+
+SteamVR's compositor takes the moment it wakes on a display event for the time
+of the vsync, and tells applications from it when their frames light up. The
+driver sends a vsync when its thread woke, up to 3 ms late, and a stream's PC
+plans its pictures by those times. OVRD_DISPLAY_EVENT_DELAY held an event back
+from the moment the layer got the vsync, the lateness included.
+
+The delay now counts from the vsync's place on the grid: one sent late by less
+is on time. The driver works it out and sends it with the vsync, and the head
+pose it gives is for that time. The default stays 0, signalled at once.
+---
+ .../steamvr_drv/ovrd_display_link.cpp         |  5 ++-
+ .../steamvr_drv/ovrd_display_link.hpp         | 24 +++++++++++
+ .../steamvr_drv/ovrd_display_proto.h          |  4 +-
+ .../display_layer/vk_layer_steamvr_display.c  | 28 +++----------
+ tests/tests_steamvr_display.cpp               | 42 +++++++++++++++++++
+ 5 files changed, 79 insertions(+), 24 deletions(-)
+
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
+index 4e536ef8..2f1f62c8 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
+@@ -849,7 +849,9 @@ OvrdDisplayLink::begin_frame()
+ 	const uint64_t seq = m_seq;
+ 	m_vsync_times[seq % OvrdPoseRing::kSize] = {seq, vsync_ns, m_display_time_ns};
+ 	struct xrt_pose head = {};
+-	if (m_publish_pose && m_publish_pose(vsync_ns, m_period_ns, m_display_time_ns, &head)) {
++	// For the compositor the vsync is when its event signals: that is what it looks ahead from.
++	const int64_t event_ns = ovrd_vsync_event_ns(tick.grid_ns, vsync_ns, m_event_delay_ns);
++	if (m_publish_pose && m_publish_pose(event_ns, m_period_ns, m_display_time_ns, &head)) {
+ 		m_poses.put(seq, head);
+ 	}
+ 	m_summary.pose_publish.add((double)((int64_t)os_monotonic_get_ns() - vsync_ns) / 1e6);
+@@ -861,6 +863,7 @@ OvrdDisplayLink::begin_frame()
+ 	v.u.vsync.display_time_ns = m_display_time_ns;
+ 	v.u.vsync.period_ns = m_period_ns;
+ 	v.u.vsync.now_ns = vsync_ns;
++	v.u.vsync.event_ns = event_ns;
+ 	if (!send(v, true)) {
+ 		m_summary.vsyncs_unsent++;
+ 	}
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp
+index affcaed6..77bb5488 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp
+@@ -15,6 +15,7 @@
+ 
+ #include <atomic>
+ #include <cstdint>
++#include <cstdlib>
+ #include <functional>
+ #include <mutex>
+ #include <thread>
+@@ -180,6 +181,28 @@ private:
+ 	int64_t m_lead_ns = 0;
+ };
+ 
++/*!
++ * When a vsync's display events signal. SteamVR's compositor takes the moment
++ * it wakes on one for the time of the vsync, and tells applications from it
++ * when their frames light up; a stream's PC repeats that a few frames later,
++ * so a late wake here is an error there twice. With a delay the events come
++ * that long after the vsync's place on the grid, not after the message, and a
++ * vsync sent late by less than the delay is on time.
++ */
++static inline int64_t
++ovrd_vsync_event_ns(int64_t grid_ns, int64_t sent_ns, int64_t delay_ns)
++{
++	return delay_ns > 0 && grid_ns + delay_ns > sent_ns ? grid_ns + delay_ns : sent_ns;
++}
++
++//! That delay from the value of OVRD_DISPLAY_EVENT_DELAY: microseconds, 0 to 2000, NULL for 0.
++static inline int64_t
++ovrd_vsync_event_delay_ns(const char *value)
++{
++	const long us = value != nullptr ? strtol(value, nullptr, 10) : 0;
++	return (us < 0 ? 0 : us > 2000 ? 2000 : us) * (int64_t)1000;
++}
++
+ //! Count, mean and maximum of a time in milliseconds, for the link's summary.
+ struct OvrdTimeStat
+ {
+@@ -382,6 +405,7 @@ private:
+ 	std::atomic<float> m_eye_separation{0.f};
+ 	struct xrt_fov m_fovs[2] = {};
+ 	ovrd_publish_pose_fn m_publish_pose;
++	const int64_t m_event_delay_ns = ovrd_vsync_event_delay_ns(getenv("OVRD_DISPLAY_EVENT_DELAY"));
+ 	//! The app rate init asks Monado to pace this session at (0: the display's own rate).
+ 	float m_app_rate_hz = 0.f;
+ 
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h b/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h
+index c3fb82b6..45d83047 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h
+@@ -43,7 +43,7 @@
+ extern "C" {
+ #endif
+ 
+-#define OVRD_DISPLAY_PROTO_VERSION 2u
++#define OVRD_DISPLAY_PROTO_VERSION 3u
+ 
+ //! Environment: the socket's path, set alike for vrserver and the compositor.
+ #define OVRD_DISPLAY_SOCKET_ENV "OVRD_DISPLAY_SOCKET"
+@@ -190,6 +190,8 @@ struct ovrd_display_vsync
+ 	int64_t period_ns;
+ 	//! When the driver sent this (CLOCK_MONOTONIC).
+ 	int64_t now_ns;
++	//! When its display events signal (CLOCK_MONOTONIC); now_ns or earlier: at once.
++	int64_t event_ns;
+ };
+ 
+ struct ovrd_display_grant
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c b/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
+index d68edfba..87c03473 100644
+--- a/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
++++ b/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
+@@ -491,6 +491,8 @@ struct vsync_rec
+ {
+ 	uint64_t seq;
+ 	int64_t driver_ns, prev_driver_ns, got_ns, event_ns, acquire_ns, present_ns;
++	//! When its display events signal, by the driver.
++	int64_t due_ns;
+ 	uint32_t presents;
+ 	uint64_t present_n, rendered_from, shows_n;
+ };
+@@ -1065,6 +1067,7 @@ link_reader(void *arg)
+ 				    .driver_ns = msg.u.vsync.now_ns,
+ 				    .prev_driver_ns = prev != NULL ? prev->driver_ns : 0,
+ 				    .got_ns = got_ns,
++				    .due_ns = msg.u.vsync.event_ns,
+ 				};
+ 			}
+ 			break;
+@@ -1450,25 +1453,7 @@ is_event_fence(VkFence f)
+ 	return ovrd_fake_is_event((uint64_t)(uintptr_t)f);
+ }
+ 
+-/*!
+- * How long after a vsync has moved the counter its display events signal (ns;
+- * OVRD_DISPLAY_EVENT_DELAY in us, 0 to 2000, default 0). An application of
+- * the two extensions waits for the event and reads the counter: with a delay
+- * the counter has settled before anything that follows the event looks at it.
+- */
+-static int64_t
+-event_delay_ns(void)
+-{
+-	static int64_t v = -1;
+-	if (v < 0) {
+-		const char *e = getenv("OVRD_DISPLAY_EVENT_DELAY");
+-		int us = e != NULL ? atoi(e) : 0;
+-		v = (int64_t)(us < 0 ? 0 : (us > 2000 ? 2000 : us)) * 1000;
+-	}
+-	return v;
+-}
+-
+-//! When the fence signals: 0 now, else the time its vsync's delay ends; INT64_MAX before its vsync. With the lock.
++//! When the fence signals: 0 now, else its vsync's event_ns; INT64_MAX before that vsync's message. With the lock.
+ static int64_t
+ event_fence_due(VkFence e)
+ {
+@@ -1481,12 +1466,11 @@ event_fence_due(VkFence e)
+ 	if (ahead > 0) {
+ 		return INT64_MAX;
+ 	}
+-	const int64_t delay = event_delay_ns();
+-	if (delay == 0 || ahead < 0) {
++	if (ahead < 0) {
+ 		return 0;
+ 	}
+ 	const struct vsync_rec *v = vsync_rec_of(g_link.seq);
+-	return v != NULL && now_ns() < v->got_ns + delay ? v->got_ns + delay : 0;
++	return v != NULL && now_ns() < v->due_ns ? v->due_ns : 0;
+ }
+ 
+ static bool
+diff --git a/tests/tests_steamvr_display.cpp b/tests/tests_steamvr_display.cpp
+index 3284b0ba..1c70de5e 100644
+--- a/tests/tests_steamvr_display.cpp
++++ b/tests/tests_steamvr_display.cpp
+@@ -380,6 +380,48 @@ TEST_CASE("the vsyncs are an even grid that counts the display's refreshes")
+ 	CHECK(t.send_ns == 1000 * ms + 1000 * app);
+ }
+ 
++TEST_CASE("a delay from the grid takes the wakes' lateness out of the display events")
++{
++	const int64_t ms = 1000000, period = 8333333;
++	CHECK(ovrd_vsync_event_delay_ns(nullptr) == 0);
++	CHECK(ovrd_vsync_event_delay_ns("1000") == ms);
++	CHECK(ovrd_vsync_event_delay_ns("90000") == 2 * ms);
++	CHECK(ovrd_vsync_event_ns(10 * ms, 12 * ms, 0) == 12 * ms);   // off: when it was sent
++	CHECK(ovrd_vsync_event_ns(10 * ms, 12 * ms, ms) == 12 * ms);  // later than the delay: at once
++	CHECK(ovrd_vsync_event_ns(10 * ms, 10 * ms, ms) == 11 * ms);
++
++	/*
++	 * Wakes as on the headset: a third of them late, by up to 1 ms, one in 40 by up to 3 ms. The PC plans a picture
++	 * by the light it was told 4 frames before; the two apart by over a tenth of a refresh is a "mispredicted" one.
++	 */
++	double off[2] = {};
++	for (int with = 0; with < 2; with++) {
++		OvrdVsyncClock clock;
++		uint32_t random = 1;
++		const auto rnd = [&random](uint32_t n) {
++			random = random * 1664525u + 1013904223u;
++			return (int64_t)((random >> 8) % n);
++		};
++		std::vector<int64_t> error;
++		for (int i = 0; i < 20000; i++) {
++			const int64_t due = 1000 * ms + i * period;
++			const int64_t late = rnd(40) == 0 ? rnd(3000) * 1000 : (rnd(3) == 0 ? rnd(1000) * 1000 : rnd(100) * 1000);
++			const auto t = clock.next(due + 20 * ms, period, due + late);
++			const int64_t event = ovrd_vsync_event_ns(t.grid_ns, t.send_ns, with * ms);
++			CHECK(event >= t.send_ns);
++			CHECK(event <= t.send_ns + ms + period / 4);
++			error.push_back(event - due);
++		}
++		for (size_t i = 1000; i < error.size(); i++) {
++			const int64_t d = error[i] - error[i - 4];
++			off[with] += d > period / 10 || d < -period / 10 ? 100.0 / (double)(error.size() - 1000) : 0.0;
++		}
++	}
++	CAPTURE(off[0], off[1]);
++	CHECK(off[0] > 2.0);
++	CHECK(off[1] < off[0] / 2);
++}
++
+ TEST_CASE("the vsyncs stay with the wakes at an app rate below the display's")
+ {
+ 	/*

@@ -2,8 +2,8 @@
 /*
  * oqvr-xrtest: the smallest OpenXR test client for the Quest 2 panel.
  *
- * Loads Monado's OpenXR runtime (built in-process: the compositor runs inside this process) directly
- * through xrNegotiateLoaderRuntimeInterface, without an OpenXR loader, and draws a world-locked sky grid
+ * Loads Monado's OpenXR runtime (the service's IPC client runtime: oqvr-xrtest-run starts the service first)
+ * directly through xrNegotiateLoaderRuntimeInterface, without an OpenXR loader, and draws a world-locked sky grid
  * with a yellow ring around world forward into one projection layer (XR_KHR_vulkan_enable2) for --seconds
  * or, with --seconds 0, until SIGTERM, SIGINT, SIGHUP or SIGQUIT. Then it ends the session and destroys
  * everything, which makes the runtime put the console back on the panel.
@@ -37,9 +37,15 @@
  *                               so the reader can find the strip. OQVR_XRTEST_TC_SCALE (0.2..1),
  *                               OQVR_XRTEST_TC_UP_DEG and OQVR_XRTEST_TC_RIGHT_DEG (-20..20) shrink and move the
  *                               strip for a camera that cannot sit at the eye point.
+ *   oqvr-xrtest --overlay ...   an overlay session (XR_EXTX_overlay, placement 1) beside another application's
+ *                               session, for a runtime that runs as a service (OQVR_XRTEST_RUNTIME = its IPC
+ *                               client runtime): no projection layer, only one quad, 0.6 m wide, 1.5 m ahead of
+ *                               the first frame's view (world-locked), showing the left eye's sky grid; the main
+ *                               session's visibility changes are logged. Not with --align, --depth or --timecode.
+ *                               An in-process runtime grants the session but never shows it (no main session)
  *   oqvr-xrtest --version
  *
- * Environment: OQVR_XRTEST_RUNTIME (the runtime library, default <exe>/../lib/libopenxr_monado.so),
+ * Environment: OQVR_XRTEST_RUNTIME (the runtime library, default <exe>/../svc/lib/libopenxr_monado.so),
  * OQVR_XRTEST_VULKAN (the Vulkan loader, default libvulkan.so.1). The runtime reads its own (OQVR_HMD_ENABLE,
  * OQVR_KMS_ENABLE, OQVR_OPTICS_FILE, ...); bin/oqvr-xrtest-run sets them.
  *
@@ -76,7 +82,7 @@
 #include "oqvr_timecode.h"
 
 #define Q2XR_NAME "oqvr-xrtest"
-#define Q2XR_VERSION "6"
+#define Q2XR_VERSION "7"
 
 #define SECONDS_DEFAULT 30
 #define SECONDS_MIN 5
@@ -353,6 +359,9 @@ struct app {
 	int tc_have_t0, tc_locate_now;
 	uint32_t tc_frame;
 	PFN_xrConvertTimeToTimespecTimeKHR tc_conv;
+	/* --overlay: an overlay session with one quad (the left eye's picture) at quad_pose */
+	int overlay, have_quad;
+	XrPosef quad_pose;
 };
 
 #define XRFN(a, name) PFN_##name name = NULL; xr_get(a, #name, (PFN_xrVoidFunction *)&name)
@@ -403,7 +412,7 @@ static int load_runtime(struct app *a, const char *argv0)
 			return EXIT_REFUSED;
 		}
 		exe[n] = 0;
-		snprintf(path, sizeof(path), "%s/../lib/libopenxr_monado.so", dirname(exe));
+		snprintf(path, sizeof(path), "%s/../svc/lib/libopenxr_monado.so", dirname(exe));
 		rt = path;
 	}
 	a->vk_lib = dlopen(vkl ? vkl : "libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -476,7 +485,7 @@ static int load_vk_device(struct app *a)
 
 static int create_instance(struct app *a)
 {
-	const char *exts[2] = { XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME };
+	const char *exts[3] = { XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME };
 	XrInstanceCreateInfo ci = { .type = XR_TYPE_INSTANCE_CREATE_INFO };
 	XrInstanceProperties ip = { .type = XR_TYPE_INSTANCE_PROPERTIES };
 	XrSystemGetInfo sgi = { .type = XR_TYPE_SYSTEM_GET_INFO, .formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY };
@@ -491,9 +500,9 @@ static int create_instance(struct app *a)
 	ci.enabledExtensionNames = exts;
 
 	/* --timecode: predictedDisplayTime as CLOCK_MONOTONIC in the frame log, when the runtime can convert it */
-	int timespec_ext = 0;
+	int timespec_ext = 0, overlay_ext = 0;
 	PFN_xrEnumerateInstanceExtensionProperties xrEnumerateInstanceExtensionProperties = NULL;
-	if (a->tc_f && a->gipa(XR_NULL_HANDLE, "xrEnumerateInstanceExtensionProperties",
+	if ((a->tc_f || a->overlay) && a->gipa(XR_NULL_HANDLE, "xrEnumerateInstanceExtensionProperties",
 			       (PFN_xrVoidFunction *)&xrEnumerateInstanceExtensionProperties) == XR_SUCCESS &&
 	    xrEnumerateInstanceExtensionProperties) {
 		XrExtensionProperties props[128];
@@ -501,13 +510,24 @@ static int create_instance(struct app *a)
 
 		for (int i = 0; i < 128; i++)
 			props[i] = (XrExtensionProperties){ .type = XR_TYPE_EXTENSION_PROPERTIES };
-		if (xrEnumerateInstanceExtensionProperties(NULL, 128, &cnt, props) == XR_SUCCESS)
-			for (uint32_t i = 0; i < cnt && i < 128; i++)
+		if (xrEnumerateInstanceExtensionProperties(NULL, 128, &cnt, props) == XR_SUCCESS) {
+			for (uint32_t i = 0; i < cnt && i < 128; i++) {
 				if (!strcmp(props[i].extensionName, XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME))
-					timespec_ext = 1;
+					timespec_ext = a->tc_f != NULL;
+				else if (!strcmp(props[i].extensionName, XR_EXTX_OVERLAY_EXTENSION_NAME))
+					overlay_ext = 1;
+			}
+		}
 	}
 	if (timespec_ext)
 		exts[ci.enabledExtensionCount++] = XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME;
+	if (a->overlay) {
+		if (!overlay_ext) {
+			SAY("refused: the runtime has no %s (--overlay)\n", XR_EXTX_OVERLAY_EXTENSION_NAME);
+			return EXIT_REFUSED;
+		}
+		exts[ci.enabledExtensionCount++] = XR_EXTX_OVERLAY_EXTENSION_NAME;
+	}
 
 	PFN_xrCreateInstance xrCreateInstance = NULL;
 	if (a->gipa(XR_NULL_HANDLE, "xrCreateInstance", (PFN_xrVoidFunction *)&xrCreateInstance) != XR_SUCCESS)
@@ -789,6 +809,10 @@ static int create_session(struct app *a)
 		.instance = a->vki, .physicalDevice = a->pd, .device = a->dev,
 		.queueFamilyIndex = a->qfam, .queueIndex = 0,
 	};
+	/* --overlay: above the main session's layers (placement 1) */
+	XrSessionCreateInfoOverlayEXTX ov = {
+		.type = XR_TYPE_SESSION_CREATE_INFO_OVERLAY_EXTX, .sessionLayersPlacement = 1,
+	};
 	XrSessionCreateInfo sci = { .type = XR_TYPE_SESSION_CREATE_INFO, .next = &gb, .systemId = a->sys };
 	XrReferenceSpaceCreateInfo rsci = {
 		.type = XR_TYPE_REFERENCE_SPACE_CREATE_INFO,
@@ -806,6 +830,8 @@ static int create_session(struct app *a)
 
 	if (!xrCreateSession || !xrCreateReferenceSpace || !xrCreateSwapchain || !xrEnumerateSwapchainImages)
 		return EXIT_REFUSED;
+	if (a->overlay)
+		gb.next = &ov;
 	r = xrCreateSession(a->inst, &sci, &a->sess);
 	if (r != XR_SUCCESS) {
 		xr_fail("xrCreateSession", r);
@@ -1141,6 +1167,7 @@ static int frame(struct app *a, double t)
 	XrViewState vs = { .type = XR_TYPE_VIEW_STATE };
 	XrCompositionLayerProjectionView pv[2];
 	XrCompositionLayerProjection layer = { .type = XR_TYPE_COMPOSITION_LAYER_PROJECTION };
+	XrCompositionLayerQuad quad = { .type = XR_TYPE_COMPOSITION_LAYER_QUAD };
 	const XrCompositionLayerBaseHeader *layers[1] = { (const XrCompositionLayerBaseHeader *)&layer };
 	XrFrameEndInfo fei = { .type = XR_TYPE_FRAME_END_INFO, .environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE };
 	XrResult r;
@@ -1234,6 +1261,39 @@ static int frame(struct app *a, double t)
 			}
 			a->tc_locate_now = tn - a->tc_t0 < a->tc_locate_s;
 		}
+		if (a->overlay) {
+			/* One quad with the left eye's picture, world-locked 1.5 m ahead of the first frame's view. */
+			if (!a->have_quad) {
+				const XrQuaternionf *q = &views[0].pose.orientation;
+				float fx = -2 * (q->x * q->z + q->y * q->w), fy = -2 * (q->y * q->z - q->x * q->w);
+				float fz = -(1 - 2 * (q->x * q->x + q->y * q->y));
+
+				a->quad_pose.orientation = *q;
+				a->quad_pose.position.x = 0.5f * (views[0].pose.position.x + views[1].pose.position.x) + 1.5f * fx;
+				a->quad_pose.position.y = 0.5f * (views[0].pose.position.y + views[1].pose.position.y) + 1.5f * fy;
+				a->quad_pose.position.z = 0.5f * (views[0].pose.position.z + views[1].pose.position.z) + 1.5f * fz;
+				a->have_quad = 1;
+				SAY("overlay: quad 0.6 m wide at x=%+.3f y=%+.3f z=%+.3f\n", a->quad_pose.position.x,
+				    a->quad_pose.position.y, a->quad_pose.position.z);
+			}
+			rc = render_view(a, 0, &drawn[0], t);
+			if (!rc)
+				rc = finish_view(a, 0);
+			if (rc)
+				return rc;
+			quad = (XrCompositionLayerQuad){
+				.type = XR_TYPE_COMPOSITION_LAYER_QUAD, .space = a->space,
+				.eyeVisibility = XR_EYE_VISIBILITY_BOTH, .pose = a->quad_pose,
+				.subImage = { .swapchain = a->v[0].sc,
+					      .imageRect = { { 0, 0 }, { (int32_t)a->v[0].w, (int32_t)a->v[0].h } } },
+				.size = { 0.6f, 0.6f * (float)a->v[0].h / (float)a->v[0].w },
+			};
+			layers[0] = (const XrCompositionLayerBaseHeader *)&quad;
+			fei.layerCount = 1;
+			fei.layers = layers;
+			drew = 1;
+			goto end;
+		}
 		for (int e = 0; e < 2; e++) {
 			rc = render_view(a, e, &drawn[e], t);
 			if (rc)
@@ -1260,6 +1320,7 @@ static int frame(struct app *a, double t)
 		fei.layers = layers;
 		drew = 1;
 	}
+end:
 	r = xrEndFrame(a->sess, &fei);
 	if (r != XR_SUCCESS)
 		return xr_fail("xrEndFrame", r);
@@ -1317,6 +1378,11 @@ static int poll_events(struct app *a)
 		if (ev.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
 			SAY("error: instance loss pending\n");
 			return EXIT_RUN;
+		}
+		if (ev.type == XR_TYPE_EVENT_DATA_MAIN_SESSION_VISIBILITY_CHANGED_EXTX) {
+			SAY("overlay: main session %s\n",
+			    ((XrEventDataMainSessionVisibilityChangedEXTX *)&ev)->visible ? "visible" : "not visible");
+			continue;
 		}
 		if (ev.type != XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED)
 			continue;
@@ -1473,7 +1539,7 @@ static void teardown(struct app *a)
 
 static void usage(void)
 {
-	fprintf(stderr, "usage: %s [--align | --depth ipd|dx|dy|dv] [--timecode FILE [--timecode-locate S]] "
+	fprintf(stderr, "usage: %s [--align | --depth ipd|dx|dy|dv | --overlay] [--timecode FILE [--timecode-locate S]] "
 		"[--seconds 0|%d..%d] | --info | --version\n",
 		Q2XR_NAME, SECONDS_MIN, SECONDS_MAX);
 }
@@ -1481,7 +1547,7 @@ static void usage(void)
 int main(int argc, char **argv)
 {
 	struct app a;
-	int seconds = SECONDS_DEFAULT, info = 0, align = 0, depth = -1, pinned = 0, rc;
+	int seconds = SECONDS_DEFAULT, info = 0, align = 0, depth = -1, pinned = 0, overlay = 0, rc;
 	double pin = 0, tc_locate = 3.0;
 	const char *tc_path = NULL;
 
@@ -1494,6 +1560,8 @@ int main(int argc, char **argv)
 			info = 1;
 		} else if (!strcmp(argv[i], "--align")) {
 			align = 1;
+		} else if (!strcmp(argv[i], "--overlay")) {
+			overlay = 1;
 		} else if (!strcmp(argv[i], "--depth") && i + 1 < argc) {
 			i++;
 			for (int k = 0; k < NSWEEPS; k++)
@@ -1538,7 +1606,8 @@ int main(int argc, char **argv)
 			return EXIT_USAGE;
 		}
 	}
-	if ((align && depth >= 0) || (pinned && depth < 0) || (seconds == 0 && (align || depth >= 0))) {
+	if ((align && depth >= 0) || (pinned && depth < 0) || (seconds == 0 && (align || depth >= 0)) ||
+	    (overlay && (align || depth >= 0 || tc_path))) {
 		usage();
 		printf("exit: 1 (usage)\n");
 		return EXIT_USAGE;
@@ -1549,11 +1618,12 @@ int main(int argc, char **argv)
 	 * watchdog and the signal end it). */
 	if (info || seconds > 0)
 		alarm(info ? INFO_ALARM_S : (unsigned)(seconds + ALARM_GRACE_S));
-	printf("%s %s mode=%s seconds=%d align=%d depth=%s\n", Q2XR_NAME, Q2XR_VERSION, info ? "info" : "run",
-	       info ? 0 : seconds, align, depth >= 0 ? SWEEPS[depth].name : "off");
+	printf("%s %s mode=%s seconds=%d align=%d depth=%s%s\n", Q2XR_NAME, Q2XR_VERSION, info ? "info" : "run",
+	       info ? 0 : seconds, align, depth >= 0 ? SWEEPS[depth].name : "off", overlay ? " overlay=1" : "");
 
 	memset(&a, 0, sizeof(a));
 	a.align = align;
+	a.overlay = overlay;
 	a.depth = depth;
 	a.seconds = seconds;
 	a.depth_pinned = pinned;

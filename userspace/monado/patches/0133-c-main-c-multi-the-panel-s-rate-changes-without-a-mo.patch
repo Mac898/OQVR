@@ -1,0 +1,891 @@
+From 45e5c66dc6424efd6e311bc3b4bf520a843c5c3a Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Fri, 25 Dec 2026 00:09:10 +1100
+Subject: [PATCH] c/main, c/multi: the panel's rate changes without a modeset
+ and follows the applications
+
+A kernel that can change the panel's refresh rate at a frame boundary says so
+when it is asked without ALLOW_MODESET. The q2kms target now tries that first;
+the modeset, dark for most of a second, is left for a client that asked for a
+rate a kernel cannot give it otherwise.
+
+With OQVR_KMS_PANEL_FOLLOW=1 (off by default) the panel then follows the rate
+the visible applications can hold: 120, 90 or 72 Hz. The app pacer judges an
+application against the panel's fastest rate, so it also climbs back. A slower
+rate has to be needed for 2 s and 5 s after the last change, a faster one for
+0.5 s. A rate a client asks for itself goes first, and the first change the
+kernel refuses ends the following.
+
+All clients are told of a change, the frame interval follows the panel also when
+a session ends, and a client's request ends with it, whoever else has one.
+---
+ src/xrt/auxiliary/util/CMakeLists.txt         |   2 +
+ src/xrt/auxiliary/util/u_pacing.h             |  46 ++++++++
+ src/xrt/auxiliary/util/u_pacing_app.c         |  25 +++-
+ src/xrt/auxiliary/util/u_panel_rate.c         | 108 ++++++++++++++++++
+ src/xrt/auxiliary/util/u_panel_rate.h         |  80 +++++++++++++
+ src/xrt/compositor/main/comp_compositor.c     |  10 +-
+ src/xrt/compositor/main/comp_q2kms_drm.c      |  22 +++-
+ src/xrt/compositor/main/comp_q2kms_drm.h      |   9 +-
+ src/xrt/compositor/main/comp_window_q2kms.c   | 108 ++++++++++++++----
+ .../compositor/multi/comp_multi_compositor.c  |  46 +++++---
+ src/xrt/compositor/multi/comp_multi_private.h |  12 +-
+ src/xrt/compositor/multi/comp_multi_system.c  |  62 ++++++++++
+ 12 files changed, 481 insertions(+), 49 deletions(-)
+ create mode 100644 src/xrt/auxiliary/util/u_panel_rate.c
+ create mode 100644 src/xrt/auxiliary/util/u_panel_rate.h
+
+diff --git a/src/xrt/auxiliary/util/CMakeLists.txt b/src/xrt/auxiliary/util/CMakeLists.txt
+index e4a48706..95620b94 100644
+--- a/src/xrt/auxiliary/util/CMakeLists.txt
++++ b/src/xrt/auxiliary/util/CMakeLists.txt
+@@ -103,6 +103,8 @@ add_library(
+ 	u_pacing_compositor_fake.c
+ 	u_panel_marks.c
+ 	u_panel_marks.h
++	u_panel_rate.c
++	u_panel_rate.h
+ 	u_panel_strobe.c
+ 	u_panel_strobe.h
+ 	u_pose_probe.c
+diff --git a/src/xrt/auxiliary/util/u_pacing.h b/src/xrt/auxiliary/util/u_pacing.h
+index 9fe32bd6..045f37ec 100644
+--- a/src/xrt/auxiliary/util/u_pacing.h
++++ b/src/xrt/auxiliary/util/u_pacing.h
+@@ -503,6 +503,19 @@ struct u_pacing_app
+ 
+ 	//! Optional: the app frame rate set with @ref set_app_rate, 0 if none. NULL if not supported.
+ 	float (*get_app_rate)(struct u_pacing_app *upa);
++
++	/*!
++	 * For a display that follows the apps' rates: judge the rate the app can hold against this period, the
++	 * display's fastest, and not against the one the display runs at now, or an app that got faster would never
++	 * be offered the faster rate again. 0 (default): against the display's current period. May be NULL.
++	 */
++	void (*set_fastest_period)(struct u_pacing_app *upa, int64_t period_ns);
++
++	/*!
++	 * The rate the app needs from the display: the slower rate it was stepped to or asked for, 0 = the display's
++	 * fastest. May be NULL.
++	 */
++	float (*get_needed_rate)(struct u_pacing_app *upa);
+ };
+ 
+ /*!
+@@ -682,6 +695,39 @@ u_pa_get_app_rate(struct u_pacing_app *upa)
+ 	return upa->get_app_rate(upa);
+ }
+ 
++/*!
++ * @copydoc u_pacing_app::set_fastest_period
++ *
++ * Helper for calling through the function pointer.
++ *
++ * @public @memberof u_pacing_app
++ * @ingroup aux_pacing
++ */
++static inline void
++u_pa_set_fastest_period(struct u_pacing_app *upa, int64_t period_ns)
++{
++	if (upa != NULL && upa->set_fastest_period != NULL) {
++		upa->set_fastest_period(upa, period_ns);
++	}
++}
++
++/*!
++ * @copydoc u_pacing_app::get_needed_rate
++ *
++ * Helper for calling through the function pointer: 0 if the pacer does not support it.
++ *
++ * @public @memberof u_pacing_app
++ * @ingroup aux_pacing
++ */
++static inline float
++u_pa_get_needed_rate(struct u_pacing_app *upa)
++{
++	if (upa == NULL || upa->get_needed_rate == NULL) {
++		return 0.0f;
++	}
++	return upa->get_needed_rate(upa);
++}
++
+ 
+ /*
+  *
+diff --git a/src/xrt/auxiliary/util/u_pacing_app.c b/src/xrt/auxiliary/util/u_pacing_app.c
+index a2365288..77b591d1 100644
+--- a/src/xrt/auxiliary/util/u_pacing_app.c
++++ b/src/xrt/auxiliary/util/u_pacing_app.c
+@@ -236,6 +236,9 @@ struct pacing_app
+ 		int64_t up_after_ns;
+ 	} step; //!< Which rate the app can hold.
+ 
++	//! The display's fastest period, when the display follows the apps (set_fastest_period), else 0.
++	int64_t fastest_period_ns;
++
+ 	//! Phase mode (OQVR_PACE_APP_PHASE): submit right after the compositor's submit.
+ 	bool phase;
+ };
+@@ -715,7 +718,7 @@ pa_predict(struct u_pacing_app *upa,
+ 		display_period_ns = U_TIME_1MS_IN_NS * 16; // Sure
+ 	}
+ 
+-	update_step(pa, now_ns, display_period_ns);
++	update_step(pa, now_ns, pa->fastest_period_ns > 0 ? pa->fastest_period_ns : display_period_ns);
+ 	int64_t app_period_ns = calc_app_period(pa, display_period_ns);
+ 
+ 	int64_t predict_ns = predict_display_time(pa, now_ns, display_period_ns, app_period_ns);
+@@ -991,6 +994,24 @@ pa_get_app_rate(struct u_pacing_app *upa)
+ 	return pacing_app(upa)->app_rate_hz;
+ }
+ 
++static void
++pa_set_fastest_period(struct u_pacing_app *upa, int64_t period_ns)
++{
++	pacing_app(upa)->fastest_period_ns = period_ns;
++}
++
++static float
++pa_get_needed_rate(struct u_pacing_app *upa)
++{
++	struct pacing_app *pa = pacing_app(upa);
++	float step_hz = pa->step.index > 0 ? app_rate_steps_hz[pa->step.index - 1] : 0.0f;
++
++	if (step_hz <= 0.0f || (pa->app_rate_hz > 0.0f && pa->app_rate_hz < step_hz)) {
++		return pa->app_rate_hz;
++	}
++	return step_hz;
++}
++
+ static void
+ pa_destroy(struct u_pacing_app *upa)
+ {
+@@ -1014,6 +1035,8 @@ pa_create(int64_t session_id, struct u_pacing_app **out_upa)
+ 	pa->base.destroy = pa_destroy;
+ 	pa->base.set_app_rate = pa_set_app_rate;
+ 	pa->base.get_app_rate = pa_get_app_rate;
++	pa->base.set_fastest_period = pa_set_fastest_period;
++	pa->base.get_needed_rate = pa_get_needed_rate;
+ 	pa->session_id = session_id;
+ 	pa->phase = debug_get_bool_option_app_phase();
+ 	pa->app.cpu_time_ns = U_TIME_1MS_IN_NS * 2;
+diff --git a/src/xrt/auxiliary/util/u_panel_rate.c b/src/xrt/auxiliary/util/u_panel_rate.c
+new file mode 100644
+index 00000000..abf4ae16
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_panel_rate.c
+@@ -0,0 +1,108 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  A panel whose refresh rate follows the applications, see u_panel_rate.h.
++ * @ingroup aux_util
++ */
++
++#include "u_panel_rate.h"
++
++#include <stdatomic.h>
++
++static float g_rates_hz[U_PANEL_RATES_MAX];
++static _Atomic uint32_t g_count;
++static _Atomic float g_wanted_hz;
++static _Atomic int64_t g_period_ns;
++
++void
++u_panel_rate_set_offered(const float *rates_hz, uint32_t count)
++{
++	if (count < 2 || count > U_PANEL_RATES_MAX) {
++		count = 0;
++	}
++	atomic_store(&g_count, 0);
++	for (uint32_t i = 0; i < count; i++) {
++		g_rates_hz[i] = rates_hz[i];
++	}
++	atomic_store(&g_wanted_hz, 0.0f);
++	atomic_store(&g_count, count);
++}
++
++uint32_t
++u_panel_rate_get_offered(float out_rates_hz[U_PANEL_RATES_MAX])
++{
++	uint32_t count = atomic_load(&g_count);
++	for (uint32_t i = 0; i < count; i++) {
++		out_rates_hz[i] = g_rates_hz[i];
++	}
++	return count;
++}
++
++void
++u_panel_rate_set_wanted(float hz)
++{
++	atomic_store(&g_wanted_hz, hz);
++}
++
++float
++u_panel_rate_get_wanted(void)
++{
++	return atomic_load(&g_wanted_hz);
++}
++
++void
++u_panel_rate_set_period(int64_t period_ns)
++{
++	atomic_store(&g_period_ns, period_ns);
++}
++
++int64_t
++u_panel_rate_get_period(void)
++{
++	return atomic_load(&g_period_ns);
++}
++
++float
++u_panel_rate_policy_update(
++    struct u_panel_rate_policy *p, const float *rates_hz, uint32_t count, float needed_hz, int64_t now_ns)
++{
++	if (count == 0) {
++		return 0.0f;
++	}
++	if (p->rate_hz <= 0.0f) {
++		p->rate_hz = rates_hz[0];
++	}
++
++	float want_hz = rates_hz[0];
++	for (uint32_t i = 1; i < count && needed_hz > 0.0f; i++) {
++		// The rates are 119.99 and the like, the needs are round.
++		if (rates_hz[i] > needed_hz - 0.5f && rates_hz[i] < want_hz) {
++			want_hz = rates_hz[i];
++		}
++	}
++
++	if (want_hz == p->rate_hz) {
++		p->next_hz = 0.0f;
++		return p->rate_hz;
++	}
++	if (want_hz != p->next_hz) {
++		p->next_hz = want_hz;
++		p->next_since_ns = now_ns;
++	}
++
++	const int64_t needed_for_ns = now_ns - p->next_since_ns;
++	if (want_hz > p->rate_hz) {
++		if (needed_for_ns < U_PANEL_RATE_FASTER_AFTER_NS) {
++			return p->rate_hz;
++		}
++	} else if (needed_for_ns < U_PANEL_RATE_SLOWER_AFTER_NS ||
++	           (p->changed_ns != 0 && now_ns - p->changed_ns < U_PANEL_RATE_HOLD_NS)) {
++		return p->rate_hz;
++	}
++
++	p->rate_hz = want_hz;
++	p->next_hz = 0.0f;
++	p->changed_ns = now_ns;
++	return p->rate_hz;
++}
+diff --git a/src/xrt/auxiliary/util/u_panel_rate.h b/src/xrt/auxiliary/util/u_panel_rate.h
+new file mode 100644
+index 00000000..3b03414c
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_panel_rate.h
+@@ -0,0 +1,80 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  A panel whose refresh rate follows the applications: between the compositor target and the multi compositor.
++ *
++ * The target knows which of the panel's rates it can change to without a dark display and which one is on; the multi
++ * compositor knows which rate the applications need. Nothing is offered, and nothing follows, unless the target says so.
++ *
++ * @ingroup aux_util
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define U_PANEL_RATES_MAX 4
++
++/*!
++ * Target: the rates to follow with, fastest first; fewer than two: do not follow (the default).
++ */
++void
++u_panel_rate_set_offered(const float *rates_hz, uint32_t count);
++
++//! The rates to follow with, fastest first; 0 when the panel does not follow.
++uint32_t
++u_panel_rate_get_offered(float out_rates_hz[U_PANEL_RATES_MAX]);
++
++//! Multi compositor: the rate the applications need, one of the offered ones; 0: the fastest.
++void
++u_panel_rate_set_wanted(float hz);
++
++float
++u_panel_rate_get_wanted(void);
++
++//! Target: the frame period in use since a rate change; 0: the rate was never changed.
++void
++u_panel_rate_set_period(int64_t period_ns);
++
++int64_t
++u_panel_rate_get_period(void);
++
++/*!
++ * When the panel follows. A slower rate has to be needed for a while and not soon after another change; a faster one
++ * is given much sooner. So a passing need changes nothing, and the panel does not go to and fro.
++ */
++struct u_panel_rate_policy
++{
++	//! The rate decided on, 0 = none yet.
++	float rate_hz;
++	//! Another rate that is needed now, and since when; 0 = none.
++	float next_hz;
++	int64_t next_since_ns;
++	//! When rate_hz last changed, 0 = never.
++	int64_t changed_ns;
++};
++
++//! How long a slower rate has to be needed.
++#define U_PANEL_RATE_SLOWER_AFTER_NS (2 * (int64_t)1000000000)
++//! How long a faster rate has to be needed.
++#define U_PANEL_RATE_FASTER_AFTER_NS ((int64_t)500000000)
++//! The least time between a change and one to a slower rate.
++#define U_PANEL_RATE_HOLD_NS (5 * (int64_t)1000000000)
++
++/*!
++ * The rate the panel should have now: the slowest of @p rates_hz (fastest first) that is not below @p needed_hz,
++ * once it was needed for long enough. @p needed_hz of 0 or below: the fastest.
++ */
++float
++u_panel_rate_policy_update(
++    struct u_panel_rate_policy *p, const float *rates_hz, uint32_t count, float needed_hz, int64_t now_ns);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/compositor/main/comp_compositor.c b/src/xrt/compositor/main/comp_compositor.c
+index 81eb91b4..d0a4673b 100644
+--- a/src/xrt/compositor/main/comp_compositor.c
++++ b/src/xrt/compositor/main/comp_compositor.c
+@@ -59,6 +59,7 @@
+ #include "util/u_debug.h"
+ #include "util/u_logging.h"
+ #include "util/u_pacing.h"
++#include "util/u_panel_rate.h"
+ #include "util/u_handles.h"
+ #include "util/u_trace_marker.h"
+ #include "util/u_pretty_print.h"
+@@ -263,6 +264,13 @@ compositor_predict_frame(struct xrt_compositor *xc,
+ 		}
+ 	}
+ 
++	// The panel's rate changed, also without a request here: it follows the applications or a session ended.
++	int64_t panel_period_ns = u_panel_rate_get_period();
++	if (panel_period_ns > 0 && panel_period_ns != c->frame_interval_ns) {
++		c->frame_interval_ns = panel_period_ns;
++		c->xdev_compositor_mode.frame_interval_ns = panel_period_ns;
++	}
++
+ 	int64_t wake_up_time_ns = 0;
+ 	int64_t present_slop_ns = 0;
+ 	int64_t desired_present_time_ns = 0;
+@@ -894,7 +902,7 @@ compositor_request_display_refresh_rate(struct xrt_compositor *xc, float display
+ 	if (c->target && c->target->request_refresh_rate) {
+ 		xrt_result_t result = comp_target_request_refresh_rate(c->target, display_refresh_rate_hz);
+ 		// Assume refresh rate change is immediate
+-		if (result == XRT_SUCCESS) {
++		if (result == XRT_SUCCESS && display_refresh_rate_hz > 0.0f) {
+ 			c->frame_interval_ns = U_TIME_1S_IN_NS / display_refresh_rate_hz;
+ 			c->xdev_compositor_mode.frame_interval_ns = c->frame_interval_ns;
+ 		}
+diff --git a/src/xrt/compositor/main/comp_q2kms_drm.c b/src/xrt/compositor/main/comp_q2kms_drm.c
+index ddf698b3..dbce0d16 100644
+--- a/src/xrt/compositor/main/comp_q2kms_drm.c
++++ b/src/xrt/compositor/main/comp_q2kms_drm.c
+@@ -2082,7 +2082,7 @@ q2kms_test_rates(struct q2kms *k)
+ }
+ 
+ enum q2kms_rc
+-q2kms_set_rate(struct q2kms *k, int rate, int i)
++q2kms_set_rate(struct q2kms *k, int rate, int i, bool allow_modeset)
+ {
+ 	if (!k->taken_over || k->restored) {
+ 		return Q2KMS_RUN;
+@@ -2103,6 +2103,26 @@ q2kms_set_rate(struct q2kms *k, int rate, int i)
+ 	}
+ 	struct q2kms_areq r;
+ 	int rc = build_rate(k, &r, rate, k->fb[i].fb_id);
++	// Without ALLOW_MODESET the kernel takes it only if the panel stays on.
++	if (rc == 0 && areq_commit(k, &r, DRM_MODE_ATOMIC_TEST_ONLY) == 0) {
++		int64_t t0 = mono_ns();
++		rc = commit_plane(k, &r, "rate");
++		SAY("rate: %u Hz (vtotal %u) committed without a modeset rc=%d in %.1f ms\n", k->rates[rate].vrefresh,
++		    k->rates[rate].vtotal, rc, (double)(mono_ns() - t0) / 1e6);
++		if (rc != 0) {
++			return Q2KMS_REFUSED;
++		}
++		k->rate = rate;
++		now_shown(k, i);
++		if (k->ov.on) {
++			overlay_change(k, false, i, 0, NULL);
++		}
++		return Q2KMS_OK;
++	}
++	if (rc == 0 && !allow_modeset) {
++		SAY("rate: %u Hz only with a modeset: not changed\n", k->rates[rate].vrefresh);
++		return Q2KMS_REFUSED;
++	}
+ 	if (rc == 0) {
+ 		rc = areq_commit(k, &r, DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET);
+ 	}
+diff --git a/src/xrt/compositor/main/comp_q2kms_drm.h b/src/xrt/compositor/main/comp_q2kms_drm.h
+index 8ed94105..38087450 100644
+--- a/src/xrt/compositor/main/comp_q2kms_drm.h
++++ b/src/xrt/compositor/main/comp_q2kms_drm.h
+@@ -14,7 +14,7 @@
+  *  - two dumb buffers (display-allocated, linear XRGB8888) with framebuffers, exported as dma-bufs; or, when
+  *    asked (ubwc), the same buffers allocated at the UBWC size with UBWC-compressed XRGB8888 framebuffers
+  *    (DRM_FORMAT_MOD_QCOM_COMPRESSED), checked with a TEST_ONLY plane commit before anything is shown;
+- *  - only when asked (q2kms_set_rate), a modeset to one of the panel's own slower modes: the preferred mode with
++ *  - only when asked (q2kms_set_rate), a change without a modeset where the kernel can, else a modeset, to one of the panel's own slower modes: the preferred mode with
+  *    nothing but a longer vertical front porch. The kernel switches the panel off and on for it. The restore goes
+  *    back to the preferred mode;
+  *  - SET_MASTER, a TEST_ONLY then a real plane-only commit that swaps one of them in (no modeset, no
+@@ -224,11 +224,12 @@ void
+ q2kms_test_rates(struct q2kms *k);
+ 
+ /*!
+- * Switch to rate @p rate, showing buffer @p i. A modeset: the panel is dark for most of a second and the call blocks.
+- * Q2KMS_REFUSED: the kernel did not take it and the rate is what it was.
++ * Switch to rate @p rate, showing buffer @p i. At a frame boundary with the panel on when the kernel can (asked with
++ * TEST_ONLY and no ALLOW_MODESET). Otherwise, and only with @p allow_modeset, a modeset: the panel is dark for most of a
++ * second and the call blocks. Q2KMS_REFUSED: neither was possible and the rate is what it was.
+  */
+ enum q2kms_rc
+-q2kms_set_rate(struct q2kms *k, int rate, int i);
++q2kms_set_rate(struct q2kms *k, int rate, int i, bool allow_modeset);
+ 
+ /*!
+  * Initialise (no system calls). @p sys NULL = the real system calls.
+diff --git a/src/xrt/compositor/main/comp_window_q2kms.c b/src/xrt/compositor/main/comp_window_q2kms.c
+index ba7c8f5f..92d97d49 100644
+--- a/src/xrt/compositor/main/comp_window_q2kms.c
++++ b/src/xrt/compositor/main/comp_window_q2kms.c
+@@ -75,8 +75,12 @@
+  *                            every pixel; a frame without layers is cleared by a draw instead)
+  *   OQVR_KMS_PANEL_RATES=1      offer the panel's own slower refresh rates (90 and 72 Hz, if the kernel has them) to
+  *                            clients next to 120 Hz, in place of the app rates of the same value. A client that asks
+- *                            for one gets the panel switched: dark for most of a second, at the next frame. 120 Hz
+- *                            comes back with the client's end, the session's end and the restore (default 0)
++ *                            for one gets the panel switched at the next frame: at once if the kernel can, else dark
++ *                            for most of a second. 120 Hz comes back with the client's end, the session's end and the
++ *                            restore (default 0)
++ *   OQVR_KMS_PANEL_FOLLOW=1     with OQVR_KMS_PANEL_RATES: the panel also follows the rate the visible applications can
++ *                            hold (u_pacing_app.c: 90, then 72 Hz), unless a client asked for a rate itself. Only
++ *                            changes that need no modeset; the first one refused ends it (default 0)
+  *   OQVR_KMS_PACE_FIT=1         each frame aims at the first vblank its measured time can make and wakes up that
+  *                            time plus the margin before it, or at once (comp_q2kms_pace.h `fit`); default 0
+  *   OQVR_KMS_MARGIN_MIN_MS=0.5..4  the least margin between "ready" and the vblank (default 2.5). On time, the
+@@ -118,6 +122,7 @@
+ #include "util/u_stats_log.h"
+ #include "util/u_misc.h"
+ #include "util/u_panel_marks.h"
++#include "util/u_panel_rate.h"
+ #include "util/u_panel_strobe.h"
+ #include "util/u_pose_probe.h"
+ #include "util/u_rt_sched.h"
+@@ -158,6 +163,7 @@ DEBUG_GET_ONCE_FLOAT_OPTION(q2kms_display_offset_ms, "OQVR_KMS_DISPLAY_OFFSET_MS
+ DEBUG_GET_ONCE_BOOL_OPTION(q2_align, "OQVR_KMS_ALIGN", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_no_clear, "OQVR_KMS_NO_CLEAR", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_panel_rates, "OQVR_KMS_PANEL_RATES", false)
++DEBUG_GET_ONCE_BOOL_OPTION(q2kms_panel_follow, "OQVR_KMS_PANEL_FOLLOW", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_ubwc, "OQVR_KMS_UBWC", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_client_images, "OQVR_KMS_CLIENT_IMAGES", false)
+ //! 0: no second plane; other layers over a client's image are left out (to compare with and without).
+@@ -204,9 +210,10 @@ struct q2kms_target
+ 	struct q2kms_trace trace;
+ 	int64_t frame_interval_ns;
+ 	int divisor;
+-	//! OQVR_KMS_PANEL_RATES: the rate asked for (an index of q2kms::rates; any thread), and the display offset at 120 Hz.
++	//! OQVR_KMS_PANEL_RATES: the rate a client asked for (an index of q2kms::rates, -1 none; any thread), and the display offset at 120 Hz.
+ 	bool panel_rates;
+-	_Atomic int wanted_rate;
++	bool panel_follow; //!< OQVR_KMS_PANEL_FOLLOW, until a change is refused
++	_Atomic int asked_rate;
+ 	int shown_rate; //!< the rate the pacer is set for
+ 	int64_t base_offset_ns;
+ 	bool align;
+@@ -1323,6 +1330,25 @@ target_present_over_display_image(struct comp_target *ct,
+ static void
+ target_overlay_area(struct comp_target *ct, VkRect2D *area);
+ 
++static float
++rate_hz(const struct q2kms_target *t, int rate)
++{
++	return rate > 0 ? (float)t->kms.rates[rate].vrefresh / (float)t->divisor
++	                : (float)(1e9 / (double)(t->divisor * Q2_PANEL_PERIOD_NS));
++}
++
++//! Tell the multi compositor which rates the panel can follow it with, or none.
++static void
++offer_follow(struct q2kms_target *t)
++{
++	float rates[Q2KMS_NUM_RATES];
++	uint32_t n = 0;
++	for (int j = 0; t->panel_follow && j < t->kms.num_rates; j++) {
++		rates[n++] = rate_hz(t, j);
++	}
++	u_panel_rate_set_offered(rates, n);
++}
++
+ static void
+ target_create_images(struct comp_target *ct,
+                      const struct comp_target_create_images_info *create_info,
+@@ -1436,6 +1462,7 @@ target_create_images(struct comp_target *ct,
+ 	}
+ 	if (t->panel_rates) {
+ 		q2kms_test_rates(&t->kms);
++		offer_follow(t);
+ 	}
+ 	if (debug_get_bool_option_q2kms_planes_probe()) {
+ 		q2kms_plane_probe(&t->kms);
+@@ -2035,27 +2062,56 @@ rate_changed(struct q2kms_target *t, int rate)
+ 	t->frame_interval_ns = t->divisor * period;
+ 	q2kms_pace_set_period(&t->pace, period, offset, os_monotonic_get_ns());
+ 	u_panel_strobe_set_gap(gap);
++	u_panel_rate_set_period(t->frame_interval_ns);
+ 	SAY("rate: the panel runs at %.2f Hz, display offset %.2f ms\n", 1e9 / (double)period, (double)offset / 1e6);
+ }
+ 
++//! The rate the panel should have: the one a client asked for, else the one the applications need, else the fastest.
++static int
++wanted_rate(struct q2kms_target *t)
++{
++	int asked = atomic_load(&t->asked_rate);
++	if (asked >= 0) {
++		return asked;
++	}
++	float need_hz = t->panel_follow ? u_panel_rate_get_wanted() : 0.0f;
++	for (int j = 1; need_hz > 0.0f && j < t->kms.num_rates; j++) {
++		if (fabsf(rate_hz(t, j) - need_hz) < 0.5f) {
++			return j;
++		}
++	}
++	return 0;
++}
++
+ /*!
+- * The rate asked for, if it is not the one in use: a modeset that shows buffer @p i. Called with kms_mu held. True if
+- * the buffer is on the display; false: nothing changed, flip as usual.
++ * The rate wanted, if it is not the one in use, with buffer @p i on the display. A modeset if it has to be and a client
++ * asked. Called with kms_mu held. True if the buffer is on the display; false: nothing changed, flip as usual.
+  */
+ static bool
+ switch_rate(struct q2kms_target *t, int i)
+ {
+-	int rate = atomic_load(&t->wanted_rate);
+-	if (!t->panel_rates || rate == t->kms.rate) {
++	if (!t->panel_rates) {
+ 		return false;
+ 	}
+-	if (q2kms_set_rate(&t->kms, rate, i) != Q2KMS_OK) {
+-		// Unless another one was asked for in the meantime.
+-		atomic_compare_exchange_strong(&t->wanted_rate, &rate, t->kms.rate);
++	int asked = atomic_load(&t->asked_rate);
++	int rate = wanted_rate(t);
++	if (rate == t->kms.rate) {
+ 		return false;
+ 	}
+-	rate_changed(t, rate);
+-	return true;
++	if (q2kms_set_rate(&t->kms, rate, i, asked >= 0 || !t->panel_follow) == Q2KMS_OK) {
++		rate_changed(t, rate);
++		return true;
++	}
++	if (asked < 0 && t->panel_follow) {
++		// Back to the fastest rate with the next frame, then with a modeset if there is no other way.
++		SAY("rate: the panel no longer follows the applications\n");
++		t->panel_follow = false;
++		offer_follow(t);
++	} else {
++		// Unless another one was asked for in the meantime.
++		atomic_compare_exchange_strong(&t->asked_rate, &asked, t->kms.rate);
++	}
++	return false;
+ }
+ 
+ static xrt_result_t
+@@ -2065,9 +2121,9 @@ target_get_refresh_rates(struct comp_target *ct, uint32_t *out_count, float *out
+ 	uint32_t n = 0;
+ 	// Ascending, as the app rates: the last one is the display's fastest.
+ 	for (int j = t->panel_rates ? t->kms.num_rates - 1 : 0; j > 0; j--) {
+-		out_rates_hz[n++] = (float)t->kms.rates[j].vrefresh / (float)t->divisor;
++		out_rates_hz[n++] = rate_hz(t, j);
+ 	}
+-	out_rates_hz[n++] = (float)(1e9 / (double)(t->divisor * Q2_PANEL_PERIOD_NS));
++	out_rates_hz[n++] = rate_hz(t, 0);
+ 	*out_count = n;
+ 	return XRT_SUCCESS;
+ }
+@@ -2076,23 +2132,25 @@ static xrt_result_t
+ target_get_current_refresh_rate(struct comp_target *ct, float *out_rate_hz)
+ {
+ 	struct q2kms_target *t = q2kms_target(ct);
+-	int rate = atomic_load(&t->wanted_rate);
+-	*out_rate_hz = rate > 0 ? (float)t->kms.rates[rate].vrefresh / (float)t->divisor
+-	                        : (float)(1e9 / (double)(t->divisor * Q2_PANEL_PERIOD_NS));
++	*out_rate_hz = rate_hz(t, wanted_rate(t));
+ 	return XRT_SUCCESS;
+ }
+ 
+-//! Any thread; the compositor thread switches at its next present.
++//! Any thread; the compositor thread switches at its next present. 0: the client no longer asks for a rate.
+ static xrt_result_t
+-target_request_refresh_rate(struct comp_target *ct, float rate_hz)
++target_request_refresh_rate(struct comp_target *ct, float hz)
+ {
+ 	struct q2kms_target *t = q2kms_target(ct);
++	if (hz <= 0.0f) {
++		atomic_store(&t->asked_rate, -1);
++		return XRT_SUCCESS;
++	}
+ 	float rates[Q2KMS_NUM_RATES];
+ 	uint32_t n = 0;
+ 	target_get_refresh_rates(ct, &n, rates);
+ 	for (uint32_t j = 0; j < n; j++) {
+-		if (fabsf(rates[j] - rate_hz) < 0.5f) {
+-			atomic_store(&t->wanted_rate, (int)(n - 1 - j));
++		if (fabsf(rates[j] - hz) < 0.5f) {
++			atomic_store(&t->asked_rate, (int)(n - 1 - j));
+ 			return XRT_SUCCESS;
+ 		}
+ 	}
+@@ -2669,6 +2727,8 @@ target_destroy(struct comp_target *ct)
+ 		return;
+ 	}
+ 	stop_watchdog(t);
++	u_panel_rate_set_offered(NULL, 0);
++	u_panel_rate_set_period(0);
+ 
+ 	// The totals also when an idle has given the display back since (q2kms_restore then does nothing).
+ 	if (t->kms.taken_over || t->presents > 0) {
+@@ -2740,7 +2800,7 @@ comp_target_q2kms_session(struct comp_target *ct, bool running)
+ 	struct q2kms_target *t = q2kms_target(ct);
+ 	atomic_store(&t->in_session, running ? 1 : 0);
+ 	if (!running) {
+-		atomic_store(&t->wanted_rate, 0);
++		atomic_store(&t->asked_rate, -1);
+ 	}
+ 	if (running) {
+ 		// A new session: the liveness clock starts now, not at the last present of the one before.
+@@ -2792,6 +2852,8 @@ target_create(struct comp_compositor *c)
+ 	t->base.c = c;
+ 	t->base.wait_for_present_supported = false;
+ 	t->panel_rates = debug_get_bool_option_q2kms_panel_rates();
++	t->panel_follow = t->panel_rates && debug_get_bool_option_q2kms_panel_follow();
++	atomic_store(&t->asked_rate, -1);
+ 	if (t->panel_rates) {
+ 		t->base.get_refresh_rates = target_get_refresh_rates;
+ 		t->base.get_current_refresh_rate = target_get_current_refresh_rate;
+diff --git a/src/xrt/compositor/multi/comp_multi_compositor.c b/src/xrt/compositor/multi/comp_multi_compositor.c
+index 5eea86e5..3d9b5053 100644
+--- a/src/xrt/compositor/multi/comp_multi_compositor.c
++++ b/src/xrt/compositor/multi/comp_multi_compositor.c
+@@ -959,42 +959,54 @@ app_rate_request(struct multi_compositor *mc, struct xrt_compositor *xc, float h
+ 
+ /*!
+  * A display that can change its rate: the request changes the display for every client (all are paced by its vblanks),
+- * and the client leaves its app rate. False if the display does not take it or already runs at it.
++ * and the client leaves its app rate. It holds until this client asks for another rate or ends; meanwhile the display
++ * does not follow the clients' pacing. False if the display does not take it.
+  */
+ static bool
+ display_rate_request(struct multi_compositor *mc, struct xrt_compositor *xc, float hz)
+ {
+-	struct xrt_compositor *native = &mc->msc->xcn->base;
++	struct multi_system_compositor *msc = mc->msc;
++	struct xrt_compositor *native = &msc->xcn->base;
+ 	float from = 0.0f, to = 0.0f;
+-	if (xrt_comp_get_display_refresh_rate(native, &from) != XRT_SUCCESS || fabsf(from - hz) < 0.5f ||
++	if (!(hz > 0.0f) || xrt_comp_get_display_refresh_rate(native, &from) != XRT_SUCCESS ||
+ 	    xrt_comp_request_display_refresh_rate(native, hz) != XRT_SUCCESS ||
+ 	    xrt_comp_get_display_refresh_rate(native, &to) != XRT_SUCCESS || fabsf(to - hz) >= 0.5f) {
+ 		return false;
+ 	}
+-	if (mc->display_rate_before_hz <= 0.0f) {
+-		mc->display_rate_before_hz = from;
+-	}
+-	mc->display_rate_asked_hz = to;
+ 
+-	os_mutex_lock(&mc->msc->list_and_timing_lock);
++	os_mutex_lock(&msc->list_and_timing_lock);
++	float app_hz = u_pa_get_app_rate(mc->upa);
++	mc->display_rate_asked_hz = to;
+ 	u_pa_set_app_rate(mc->upa, 0.0f);
+-	os_mutex_unlock(&mc->msc->list_and_timing_lock);
++	os_mutex_unlock(&msc->list_and_timing_lock);
+ 
+-	xrt_syscomp_notify_display_refresh_changed(&mc->msc->base, xc, from, to);
++	from = app_hz > 0.0f ? app_hz : from;
++	if (fabsf(from - to) >= 0.5f) {
++		xrt_syscomp_notify_display_refresh_changed(&msc->base, xc, from, to);
++	}
+ 	return true;
+ }
+ 
+-//! The client goes away: the display's rate as it was, unless another client changed it since.
++//! The client goes away: the fastest rate another one asked for, or none.
+ static void
+ display_rate_give_back(struct multi_compositor *mc)
+ {
+-	struct xrt_compositor *native = &mc->msc->xcn->base;
+-	float now = 0.0f;
+-	if (mc->display_rate_before_hz <= 0.0f || xrt_comp_get_display_refresh_rate(native, &now) != XRT_SUCCESS ||
+-	    fabsf(now - mc->display_rate_asked_hz) >= 0.5f) {
+-		return;
++	struct multi_system_compositor *msc = mc->msc;
++	float hz = 0.0f;
++
++	os_mutex_lock(&msc->list_and_timing_lock);
++	bool asked = mc->display_rate_asked_hz > 0.0f;
++	mc->display_rate_asked_hz = 0.0f;
++	for (size_t i = 0; i < ARRAY_SIZE(msc->clients); i++) {
++		if (msc->clients[i] != NULL) {
++			hz = fmaxf(hz, msc->clients[i]->display_rate_asked_hz);
++		}
++	}
++	os_mutex_unlock(&msc->list_and_timing_lock);
++
++	if (asked) {
++		xrt_comp_request_display_refresh_rate(&msc->xcn->base, hz);
+ 	}
+-	xrt_comp_request_display_refresh_rate(native, mc->display_rate_before_hz);
+ }
+ 
+ static xrt_result_t
+diff --git a/src/xrt/compositor/multi/comp_multi_private.h b/src/xrt/compositor/multi/comp_multi_private.h
+index dc62cdc1..1c7c4843 100644
+--- a/src/xrt/compositor/multi/comp_multi_private.h
++++ b/src/xrt/compositor/multi/comp_multi_private.h
+@@ -19,6 +19,7 @@
+ 
+ #include "util/u_change_log.h"
+ #include "util/u_pacing.h"
++#include "util/u_panel_rate.h"
+ 
+ #include "comp_multi_interface.h"
+ 
+@@ -201,8 +202,8 @@ struct multi_compositor
+ 
+ 	float current_refresh_rate_hz;
+ 
+-	//! The display's rate before this client had it changed, and the one it asked for; 0 = it did not.
+-	float display_rate_before_hz, display_rate_asked_hz;
++	//! The rate this client asked the display for, 0 = none (under list_and_timing_lock).
++	float display_rate_asked_hz;
+ };
+ 
+ /*!
+@@ -415,6 +416,13 @@ struct multi_system_compositor
+ 	 */
+ 	bool system_menu_frames;
+ 
++	//! The panel following the clients' rates (u_panel_rate.h; main loop thread), and the rate they were last told.
++	struct
++	{
++		struct u_panel_rate_policy policy;
++		float told_hz;
++	} panel_rate;
++
+ 	//! Chroma key parameters in HSV space
+ 	struct xrt_layer_chroma_key_data chroma_key;
+ };
+diff --git a/src/xrt/compositor/multi/comp_multi_system.c b/src/xrt/compositor/multi/comp_multi_system.c
+index 05767b13..2179acf2 100644
+--- a/src/xrt/compositor/multi/comp_multi_system.c
++++ b/src/xrt/compositor/multi/comp_multi_system.c
+@@ -649,6 +649,65 @@ update_presence(struct multi_system_compositor *msc)
+ 	        absent ? "not visible, no client layers composited" : "shown as asked again");
+ }
+ 
++/*!
++ * Once per frame on the main loop thread: the rate the visible applications need from a panel that follows them
++ * (u_panel_rate.h; overlays do not count), and tell the clients when the panel's rate changed.
++ */
++static void
++update_panel_rate(struct multi_system_compositor *msc, int64_t now_ns)
++{
++	float rates_hz[U_PANEL_RATES_MAX];
++	uint32_t count = u_panel_rate_get_offered(rates_hz);
++	int64_t period_ns = u_panel_rate_get_period();
++	if (count == 0 && period_ns == 0 && msc->panel_rate.told_hz > 0.0f) {
++		return; // The panel neither follows nor ever changed its rate.
++	}
++
++	// Not under the lock: the native compositor may take its own.
++	float hz = 0.0f;
++	xrt_comp_get_display_refresh_rate(&msc->xcn->base, &hz);
++	const float told_hz = msc->panel_rate.told_hz;
++	const bool changed = told_hz > 0.0f && fabsf(hz - told_hz) >= 0.5f;
++	msc->panel_rate.told_hz = hz;
++
++	const int64_t fastest_ns = count > 0 ? (int64_t)((double)U_TIME_1S_IN_NS / (double)rates_hz[0]) : 0;
++	float needed_hz = 0.0f;
++	bool asked = false;
++
++	os_mutex_lock(&msc->list_and_timing_lock);
++	for (size_t k = 0; k < ARRAY_SIZE(msc->clients); k++) {
++		struct multi_compositor *mc = msc->clients[k];
++		if (mc == NULL) {
++			continue;
++		}
++		u_pa_set_fastest_period(mc->upa, fastest_ns);
++		asked = asked || mc->display_rate_asked_hz > 0.0f;
++
++		if (count > 0 && mc->state.session_active && mc->state.visible && !mc->xsi.is_overlay) {
++			float need = u_pa_get_needed_rate(mc->upa);
++			needed_hz = fmaxf(needed_hz, need > 0.0f ? need : rates_hz[0]);
++		}
++
++		// One that asked for this rate was told then, one with an app rate keeps that.
++		if (changed && u_pa_get_app_rate(mc->upa) <= 0.0f && fabsf(mc->display_rate_asked_hz - hz) >= 0.5f) {
++			union xrt_session_event xse = XRT_STRUCT_INIT;
++			xse.type = XRT_SESSION_EVENT_DISPLAY_REFRESH_RATE_CHANGE;
++			xse.display.from_display_refresh_rate_hz = told_hz;
++			xse.display.to_display_refresh_rate_hz = hz;
++			if (multi_compositor_push_event(mc, &xse) != XRT_SUCCESS) {
++				U_LOG_W("A client could not be told of the display's new rate.");
++			}
++		}
++	}
++	os_mutex_unlock(&msc->list_and_timing_lock);
++
++	if (count > 0) {
++		// While a client asks for a rate itself the target ignores this.
++		u_panel_rate_set_wanted(u_panel_rate_policy_update(&msc->panel_rate.policy, rates_hz, count,
++		                                                   asked ? 0.0f : needed_hz, now_ns));
++	}
++}
++
+ //! Once per frame on the main loop thread: follow the runtime's system menu (u_system_menu.h).
+ static void
+ update_system_menu(struct multi_system_compositor *msc)
+@@ -737,6 +796,9 @@ multi_main_loop(struct multi_system_compositor *msc)
+ 		// The system menu open: no application is focused.
+ 		update_system_menu(msc);
+ 
++		// A panel that follows the applications' rates.
++		update_panel_rate(msc, now_ns);
++
+ 		// The system compositor's own layers: input and placement for this frame.
+ 		struct comp_multi_system_layers *sl = __atomic_load_n(&msc->system_layers, __ATOMIC_ACQUIRE);
+ 		if (sl != NULL) {
+-- 
+2.53.0
+

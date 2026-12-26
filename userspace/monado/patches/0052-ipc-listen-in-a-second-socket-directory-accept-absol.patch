@@ -1,0 +1,261 @@
+From 4e2a12f1550e40a7e576859d1d1a92e1d57270ee Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 9 Dec 2026 23:05:55 +1100
+Subject: [PATCH] ipc: listen in a second socket directory, accept absolute
+ client paths
+
+IPC_EXTRA_SOCKET_DIR=<absolute dir> makes the service also listen on
+<dir>/<socket filename>, for clients that cannot see the runtime dir, such
+as drivers inside Steam's container runtime, which shares the home
+directory but not XDG_RUNTIME_DIR. The last path component is created
+(0700) if missing; a socket file nobody listens on is replaced; the file is
+removed on exit. Unset: one socket, as before.
+
+On Linux a client socket_filename that starts with '/' is used as it is
+instead of being looked up in the runtime dir.
+
+A second directory that cannot be used is said once; the service goes on
+without it.
+---
+ src/xrt/ipc/client/ipc_client_connection.c    |   9 +-
+ src/xrt/ipc/client/ipc_client_interface.h     |   5 +-
+ src/xrt/ipc/server/ipc_server.h               |   6 +
+ .../ipc/server/ipc_server_mainloop_linux.c    | 124 +++++++++++++++++-
+ 4 files changed, 138 insertions(+), 6 deletions(-)
+
+diff --git a/src/xrt/ipc/client/ipc_client_connection.c b/src/xrt/ipc/client/ipc_client_connection.c
+index 6f3ee2a8..be3be630 100644
+--- a/src/xrt/ipc/client/ipc_client_connection.c
++++ b/src/xrt/ipc/client/ipc_client_connection.c
+@@ -248,8 +248,13 @@ ipc_client_socket_connect(struct ipc_connection *ipc_c, const struct ipc_client_
+ 
+ 	char sock_file[PATH_MAX];
+ 
+-	ssize_t size = u_file_get_path_in_runtime_dir(icci->socket_filename, sock_file, PATH_MAX);
+-	if (size == -1) {
++	ssize_t size;
++	if (icci->socket_filename[0] == '/') {
++		size = snprintf(sock_file, PATH_MAX, "%s", icci->socket_filename);
++	} else {
++		size = u_file_get_path_in_runtime_dir(icci->socket_filename, sock_file, PATH_MAX);
++	}
++	if (size < 0) {
+ 		IPC_ERROR(ipc_c, "Could not get socket file name");
+ 		return false;
+ 	}
+diff --git a/src/xrt/ipc/client/ipc_client_interface.h b/src/xrt/ipc/client/ipc_client_interface.h
+index 0f17c922..4a4aa8a2 100644
+--- a/src/xrt/ipc/client/ipc_client_interface.h
++++ b/src/xrt/ipc/client/ipc_client_interface.h
+@@ -28,7 +28,10 @@ struct xrt_instance_info;
+  */
+ struct ipc_client_connection_info
+ {
+-	//! Socket filename (named pipe name on Windows) in the runtime dir, required except on Android.
++	/*!
++	 * Socket filename (named pipe name on Windows) in the runtime dir, required except on Android.
++	 * On Linux an absolute path is used as it is.
++	 */
+ 	const char *socket_filename;
+ 
+ 	//! Windows only: service executable to launch if no service is running, NULL disables launching.
+diff --git a/src/xrt/ipc/server/ipc_server.h b/src/xrt/ipc/server/ipc_server.h
+index 9252cb8b..84f55c7e 100644
+--- a/src/xrt/ipc/server/ipc_server.h
++++ b/src/xrt/ipc/server/ipc_server.h
+@@ -334,6 +334,12 @@ struct ipc_server_mainloop
+ 	//! The socket filename we bound to, if any.
+ 	char *socket_filename;
+ 
++	//! Second socket, in IPC_EXTRA_SOCKET_DIR, -1 (or 0 before init) if none.
++	int extra_listen_socket;
++
++	//! The path of the second socket, if bound.
++	char *extra_socket_filename;
++
+ 	/*! @} */
+ 
+ #define XRT_IPC_GOT_IMPL
+diff --git a/src/xrt/ipc/server/ipc_server_mainloop_linux.c b/src/xrt/ipc/server/ipc_server_mainloop_linux.c
+index c836a1ca..ecb47d80 100644
+--- a/src/xrt/ipc/server/ipc_server_mainloop_linux.c
++++ b/src/xrt/ipc/server/ipc_server_mainloop_linux.c
+@@ -50,6 +50,14 @@
+ #endif
+ 
+ 
++/*
++ * A directory in which the service also listens, for clients that cannot see
++ * the runtime dir, such as SteamVR drivers inside Steam's container runtime,
++ * which shares the home directory but not the runtime dir.
++ */
++DEBUG_GET_ONCE_OPTION(extra_socket_dir, "IPC_EXTRA_SOCKET_DIR", NULL)
++
++
+ /*
+  *
+  * Static functions.
+@@ -180,6 +188,88 @@ init_listen_socket(struct ipc_server_mainloop *ml, const char *socket_filename)
+ 	return fd;
+ }
+ 
++/*!
++ * Is a service listening on @p addr? A refused connection means the file is
++ * left over from a service that did not exit cleanly.
++ */
++static bool
++socket_has_listener(const struct sockaddr_un *addr)
++{
++	int fd = socket(PF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++	if (fd < 0) {
++		return true; // Can't tell, assume it is in use.
++	}
++	int ret = connect(fd, (const struct sockaddr *)addr, sizeof(*addr));
++	int err = errno;
++	close(fd);
++
++	return ret == 0 || err != ECONNREFUSED;
++}
++
++static int
++init_extra_listen_socket(struct ipc_server_mainloop *ml, const char *socket_filename)
++{
++	ml->extra_listen_socket = -1;
++	ml->extra_socket_filename = NULL;
++
++	const char *dir = debug_get_option_extra_socket_dir();
++	if (dir == NULL || dir[0] == '\0') {
++		return 0;
++	}
++	if (dir[0] != '/') {
++		U_LOG_E("IPC_EXTRA_SOCKET_DIR must be an absolute path: '%s'", dir);
++		return -1;
++	}
++
++	// Only the last component is created, private to this user.
++	if (mkdir(dir, 0700) < 0 && errno != EEXIST) {
++		U_LOG_E("Could not create '%s': %s", dir, strerror(errno));
++		return -1;
++	}
++
++	struct sockaddr_un addr = XRT_STRUCT_INIT;
++	addr.sun_family = AF_UNIX;
++	const int dst_size = (int)ARRAY_SIZE(addr.sun_path);
++	int size = snprintf(addr.sun_path, dst_size, "%s/%s", dir, socket_filename);
++	if (size < 0 || size >= dst_size) {
++		U_LOG_E("Extra IPC path too long (%i >= %i)", size, dst_size);
++		return -1;
++	}
++
++	int fd = socket(PF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++	if (fd < 0) {
++		U_LOG_E("Message Socket Create Error!");
++		return -1;
++	}
++
++	int ret = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
++	if (ret < 0 && errno == EADDRINUSE && !socket_has_listener(&addr)) {
++		U_LOG_W("Removing stale socket file %s", addr.sun_path);
++		if (unlink(addr.sun_path) == 0) {
++			ret = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
++		}
++	}
++	if (ret < 0) {
++		U_LOG_E("Could not bind socket to path %s: %s", addr.sun_path, strerror(errno));
++		close(fd);
++		return -1;
++	}
++
++	ret = listen(fd, IPC_MAX_CLIENTS);
++	if (ret < 0) {
++		U_LOG_E("Could not listen on %s: %s", addr.sun_path, strerror(errno));
++		unlink(addr.sun_path);
++		close(fd);
++		return -1;
++	}
++
++	ml->extra_listen_socket = fd;
++	ml->extra_socket_filename = strdup(addr.sun_path);
++	U_LOG_I("Also listening on %s.", addr.sun_path);
++
++	return 0;
++}
++
+ static volatile sig_atomic_t got_shutdown_signal = 0;
+ 
+ static void
+@@ -234,13 +324,23 @@ init_epoll(struct ipc_server_mainloop *ml, bool no_stdin)
+ 		return ret;
+ 	}
+ 
++	if (ml->extra_listen_socket > 0) {
++		ev.events = EPOLLIN;
++		ev.data.fd = ml->extra_listen_socket;
++		ret = epoll_ctl(ml->epoll_fd, EPOLL_CTL_ADD, ml->extra_listen_socket, &ev);
++		if (ret < 0) {
++			U_LOG_E("epoll_ctl(extra_listen_socket) failed '%i'", ret);
++			return ret;
++		}
++	}
++
+ 	return 0;
+ }
+ 
+ static void
+-handle_listen(struct ipc_server *vs, struct ipc_server_mainloop *ml)
++handle_listen(struct ipc_server *vs, int listen_socket)
+ {
+-	int ret = accept(ml->listen_socket, NULL, NULL);
++	int ret = accept(listen_socket, NULL, NULL);
+ 	if (ret < 0) {
+ 		U_LOG_E("accept '%i'", ret);
+ 		ipc_server_handle_failure(vs);
+@@ -293,7 +393,9 @@ ipc_server_mainloop_poll(struct ipc_server *vs, struct ipc_server_mainloop *ml)
+ 
+ 		// Somebody new at the door.
+ 		if (events[i].data.fd == ml->listen_socket) {
+-			handle_listen(vs, ml);
++			handle_listen(vs, ml->listen_socket);
++		} else if (ml->extra_listen_socket > 0 && events[i].data.fd == ml->extra_listen_socket) {
++			handle_listen(vs, ml->extra_listen_socket);
+ 		}
+ 	}
+ }
+@@ -303,12 +405,19 @@ ipc_server_mainloop_init(struct ipc_server_mainloop *ml, const char *socket_file
+ {
+ 	IPC_TRACE_MARKER();
+ 
++	ml->extra_listen_socket = -1;
++	ml->extra_socket_filename = NULL;
++
+ 	int ret = init_listen_socket(ml, socket_filename);
+ 	if (ret < 0) {
+ 		ipc_server_mainloop_deinit(ml);
+ 		return ret;
+ 	}
+ 
++	if (init_extra_listen_socket(ml, socket_filename) < 0) {
++		U_LOG_W("Going on without the extra socket.");
++	}
++
+ 	install_signal_handlers();
+ 
+ 	ret = init_epoll(ml, no_stdin);
+@@ -338,5 +447,14 @@ ipc_server_mainloop_deinit(struct ipc_server_mainloop *ml)
+ 			ml->socket_filename = NULL;
+ 		}
+ 	}
++	if (ml->extra_listen_socket > 0) {
++		close(ml->extra_listen_socket);
++		ml->extra_listen_socket = -1;
++		if (ml->extra_socket_filename != NULL) {
++			unlink(ml->extra_socket_filename);
++			free(ml->extra_socket_filename);
++			ml->extra_socket_filename = NULL;
++		}
++	}
+ 	//! @todo close epoll_fd?
+ }
+-- 
+2.53.0
+

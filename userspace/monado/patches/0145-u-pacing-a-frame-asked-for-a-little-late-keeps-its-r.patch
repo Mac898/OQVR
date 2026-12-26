@@ -1,0 +1,309 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 26 Dec 2026 05:42:21 +1100
+Subject: [PATCH] u/pacing: a frame asked for a little late keeps its refresh
+
+An app that asked for its next frame a fraction of a millisecond after that
+frame should have started got the refresh after it: a whole 8.3 ms lost at
+120 Hz.
+
+SteamVR's compositor under the driver's display layer meets this often: when
+its present comes late, the driver takes it, or gives the frame up, shortly
+before the next wake-up is due and asks then. The late frame raises the
+estimated frame time, so that wake-up moves earlier, and the refresh was lost.
+The wake-ups then stayed ahead of the vsyncs for a while, and one loss brought
+on the next.
+
+The frame now starts at once for the refresh right after the last one while
+the app is late by less than a third of a refresh. Frames that are on time get
+the same times as before.
+---
+ src/xrt/auxiliary/util/u_pacing_app.c |  22 ++++
+ tests/tests_pacing.cpp                |  40 +++++++
+ tests/tests_steamvr_display.cpp       | 166 ++++++++++++++++++++++++++
+ 3 files changed, 228 insertions(+)
+
+diff --git a/src/xrt/auxiliary/util/u_pacing_app.c b/src/xrt/auxiliary/util/u_pacing_app.c
+index 77b591d..b935fea 100644
+--- a/src/xrt/auxiliary/util/u_pacing_app.c
++++ b/src/xrt/auxiliary/util/u_pacing_app.c
+@@ -107,6 +107,12 @@ static const float app_rate_steps_hz[] = {90.0f, 72.0f};
+ //! A faster rate that was held for this long did not fail.
+ #define STEP_UP_HELD_NS (5 * (int64_t)U_TIME_1S_IN_NS)
+ 
++/*!
++ * An app keeps its next refresh while it is late for it by less than this part of a refresh. At 120 Hz that is 2.8 ms:
++ * an app that gives its frame up shortly before the next wake-up, while that moves earlier, is up to 2.6 ms late.
++ */
++#define LATE_START_DIVISOR (3)
++
+ enum u_pa_state
+ {
+ 	U_PA_READY,
+@@ -566,6 +572,18 @@ predict_display_time(struct pacing_app *pa, int64_t now_ns, int64_t display_peri
+ 		val += app_period_ns;
+ 	}
+ 
++	/*
++	 * An app that asks for its next frame a little after that frame's wake-up time starts it at once. The margin
++	 * covers most of the lateness, and a frame that is late all the same is shown one refresh later: no worse than
++	 * moving it, which costs the app a whole refresh for sure. Only for the refresh right after the last one
++	 * returned; past that one is lost anyway, and the new one gets its full time.
++	 */
++	int64_t next_ns = last_return_predicted_display(pa) + app_period_ns;
++	if (!pa->phase && val < next_ns + app_period_ns / 2 &&
++	    now_ns - (val - app_and_compositor_time_ns) < display_period_ns / LATE_START_DIVISOR) {
++		return val;
++	}
++
+ 	// Have to have enough time to perform app work.
+ 	while ((val - app_and_compositor_time_ns) <= now_ns) {
+ 		val += display_period_ns;
+@@ -747,6 +765,10 @@ pa_predict(struct u_pacing_app *upa,
+ 		wake_up_time_ns = even_wake_up_time_ns(pa, now_ns, display_period_ns);
+ 	} else {
+ 		wake_up_time_ns = predict_ns - total_app_and_compositor_time_ns(pa);
++		// An app that is late starts at once, see predict_display_time.
++		if (wake_up_time_ns < now_ns) {
++			wake_up_time_ns = now_ns;
++		}
+ 	}
+ 
+ 	// When the client's GPU work should have completed.
+diff --git a/tests/tests_pacing.cpp b/tests/tests_pacing.cpp
+index 8a8dc29..22c944c 100644
+--- a/tests/tests_pacing.cpp
++++ b/tests/tests_pacing.cpp
+@@ -859,3 +859,43 @@ TEST_CASE("u_pacing_app wakes an app evenly below the display rate")
+ 	CHECK(min_ns / 1e6 == Catch::Approx(1000.0 / rate).margin(0.1));
+ 	CHECK(max_ns / 1e6 == Catch::Approx(1000.0 / rate).margin(0.1));
+ }
++
++TEST_CASE("u_pacing_app: an app a little late keeps its refresh")
++{
++	u_pacing_app_factory *upaf = nullptr;
++	u_pacing_app *upa = nullptr;
++	REQUIRE(XRT_SUCCESS == u_pa_factory_create(&upaf));
++	u_paf_create(upaf, &upa);
++	REQUIRE(upa != nullptr);
++
++	const int64_t period = display_period_120_ns;
++	const int64_t extra = unanoseconds(5ms).count();
++	int64_t now = period * 120;
++	int64_t id = 0, wake = 0, display = 0, app_period = 0;
++
++	u_pa_info(upa, now + period, period, extra);
++	u_pa_predict(upa, now, &id, &wake, &display, &app_period);
++	const int64_t lead = display - wake; // What the pacer wants for a frame, 2 ms of it margin.
++
++	// The next frame, asked for this long after the time it should have started.
++	const auto [late, refreshes] = GENERATE(table<unanoseconds, int>({
++	    {-1ms, 1},
++	    {100us, 1},
++	    {2700us, 1},
++	    {2900us, 2},
++	    {9ms, 3},
++	}));
++	CAPTURE(late.count());
++
++	const int64_t first = display;
++	now = first + period - lead + late.count();
++	u_pa_info(upa, first, period, extra);
++	u_pa_predict(upa, now, &id, &wake, &display, &app_period);
++
++	CHECK(display == first + refreshes * period);
++	// At once for the refresh it still makes, else with its full time.
++	CHECK(wake == std::max(now, display - lead));
++
++	u_pa_destroy(&upa);
++	u_paf_destroy(&upaf);
++}
+diff --git a/tests/tests_steamvr_display.cpp b/tests/tests_steamvr_display.cpp
+index a33ca6e..fcbca4b 100644
+--- a/tests/tests_steamvr_display.cpp
++++ b/tests/tests_steamvr_display.cpp
+@@ -12,8 +12,13 @@
+ #include "ovrd_distortion.hpp"
+ #include "ovrd_scanout.hpp"
+ 
++#include <util/u_pacing.h>
++
+ #include "catch_amalgamated.hpp"
+ 
++#include <algorithm>
++#include <deque>
++#include <utility>
+ #include <vector>
+ 
+ 
+@@ -388,6 +393,167 @@ TEST_CASE("the vsyncs stay with the wakes at an app rate below the display's")
+ 	}
+ }
+ 
++namespace {
++
++//! SteamVR's compositor, and what disturbs the frames, each once per this many frames on average (0: never).
++struct Disturbances
++{
++	int present_us;   //!< When the compositor presents, from the vsync.
++	int late_present; //!< It presents 7.8 to 10.8 ms after the vsync.
++	int slow_gpu;     //!< Its rendering takes 5 to 7.5 ms, not 3.9.
++	int held;         //!< The driver's thread runs 4 ms late before it asks for the next frame.
++};
++
++struct LateFramesResult
++{
++	double skipped;            //!< Refreshes a minute no frame was begun for.
++	int again;                 //!< Of those in all, the ones at most three frames after another.
++	double present_to_display; //!< Mean, ms.
++};
++
++/*!
++ * The driver's frame loop (OvrdDisplayLink::run) on Monado's app pacer at 120 Hz, in simulated time: ask for a frame,
++ * wake, send the vsync, take the present or give the frame up at its deadline, ask again. SteamVR's compositor starts
++ * at a vsync, has one image at a time that is not taken yet, and leaves out a vsync it is still busy at. The times are
++ * those the driver's and the layer's summaries show on the headset.
++ */
++LateFramesResult
++run_late_frames(const Disturbances &d, double minutes)
++{
++	constexpr int64_t us = 1000, ms = 1000 * us, period = 8333333;
++
++	u_pacing_app_factory *upaf = nullptr;
++	u_pacing_app *upa = nullptr;
++	REQUIRE(u_pa_factory_create(&upaf) == XRT_SUCCESS);
++	u_paf_create(upaf, &upa);
++	REQUIRE(upa != nullptr);
++
++	uint32_t random = 1;
++	const auto between = [&random](int64_t from, int64_t to) {
++		random = random * 1664525u + 1013904223u;
++		return from + (int64_t)((double)(random >> 8) / 16777216.0 * (double)(to - from));
++	};
++	const auto once_in = [&between](int n) { return n > 0 && between(0, n) == 0; };
++
++	OvrdVsyncClock clock;
++	const int64_t start = 1000 * ms, end = start + (int64_t)(minutes * 60e9);
++	int64_t now = start, last_display = 0, skipped = 0, commits = 0;
++	int again = 0, since = 100;
++	double present_to_display = 0.0;
++
++	// Monado's compositor wakes this long before each display time.
++	const auto lead = [](int64_t refresh) { return 8200 * us + refresh * 7919 % 200 * us; };
++
++	// Frames whose rendering is not done yet.
++	std::deque<std::pair<int64_t, int64_t>> rendering;
++	const auto gpu_done_until = [&](int64_t t) {
++		while (!rendering.empty() && rendering.front().second <= t) {
++			u_pa_mark_gpu_done(upa, rendering.front().first, rendering.front().second);
++			rendering.pop_front();
++		}
++	};
++
++	// SteamVR's compositor: the vsyncs it has not used, the present that is not taken yet.
++	std::deque<int64_t> vsyncs;
++	bool presented = false;
++	int64_t present_ns = 0, present_done_ns = 0, granted_ns = 0;
++	const auto next_present = [&]() {
++		while (!vsyncs.empty() && vsyncs.front() < present_ns) {
++			vsyncs.pop_front();
++		}
++		if (presented || vsyncs.empty()) {
++			return;
++		}
++		const int64_t work =
++		    once_in(d.late_present) ? between(7800 * us, 10800 * us) : between((d.present_us - 150) * us, (d.present_us + 150) * us);
++		present_ns = std::max(vsyncs.front() + work, granted_ns + 800 * us);
++		present_done_ns =
++		    present_ns + (once_in(d.slow_gpu) ? between(5 * ms, 7500 * us) : between(3600 * us, 4200 * us));
++		vsyncs.pop_front();
++		presented = true;
++	};
++
++	while (now < end) {
++		if (once_in(d.held)) {
++			now += 4 * ms;
++		}
++
++		// The last refresh Monado's compositor woke for.
++		int64_t refresh = now / period + 3;
++		while (refresh * period - lead(refresh) > now) {
++			refresh--;
++		}
++		gpu_done_until(now);
++		u_pa_info(upa, refresh * period, period, lead(refresh));
++
++		int64_t id = 0, wake = 0, display = 0, frame_period = 0;
++		u_pa_predict(upa, now, &id, &wake, &display, &frame_period);
++		CHECK(wake >= now);
++		CHECK(display > last_display);
++		const int64_t lost = last_display != 0 ? (display - last_display + period / 2) / period - 1 : 0;
++		again += lost > 0 && since <= 3 ? 1 : 0;
++		since = lost > 0 ? 1 : since + 1;
++		skipped += lost;
++		last_display = display;
++
++		now = wake + between(20 * us, 120 * us);
++		gpu_done_until(now);
++		u_pa_mark_point(upa, id, U_TIMING_POINT_WAKE_UP, now);
++		u_pa_mark_point(upa, id, U_TIMING_POINT_BEGIN, now);
++
++		const OvrdVsyncClock::Tick tick = clock.next(display, frame_period, now);
++		now = tick.send_ns;
++		vsyncs.push_back(now);
++		next_present();
++
++		const int64_t deadline = std::max(now, ovrd_display_frame_deadline(tick.grid_ns, frame_period));
++		if (presented && present_ns <= deadline) {
++			now = std::max(now, present_ns) + 50 * us;
++			gpu_done_until(now);
++			u_pa_mark_delivered(upa, id, now, display);
++			int64_t done = std::max(now, present_done_ns) + 50 * us;
++			done = rendering.empty() ? done : std::max(done, rendering.back().second);
++			rendering.emplace_back(id, done);
++			present_to_display += (double)(display - present_ns) / 1e6;
++			commits++;
++			presented = false;
++			granted_ns = now;
++			next_present();
++			now += 100 * us;
++		} else {
++			now = deadline + between(20 * us, 120 * us);
++			gpu_done_until(now);
++			u_pa_mark_discarded(upa, id, now);
++		}
++	}
++
++	u_pa_destroy(&upa);
++	u_paf_destroy(&upaf);
++
++	return {(double)skipped / minutes, again, present_to_display / (double)commits};
++}
++
++} // namespace
++
++TEST_CASE("a present that is late now and then costs no refresh")
++{
++	const auto [d, most] = GENERATE(table<Disturbances, double>({
++	    {{4900, 0, 0, 0}, 0.0},       // on time
++	    {{4900, 300, 200, 0}, 0.5},   // now and then
++	    {{4900, 50, 200, 0}, 3.0},    // often
++	    {{4900, 300, 200, 100}, 3.0}, // and the thread held up
++	    {{5500, 100, 200, 0}, 10.0},  // a slower compositor: one loss brought on the next
++	}));
++	CAPTURE(d.present_us, d.late_present, d.slow_gpu, d.held);
++
++	const LateFramesResult r = run_late_frames(d, 5.0);
++	CAPTURE(r.skipped, r.again, r.present_to_display);
++	CHECK(r.skipped <= most);
++	CHECK(r.again == 0);
++	// Not bought with latency: the rendering, the pacer's 2 ms and the compositor's lead.
++	CHECK(r.present_to_display < 14.6);
++}
++
+ TEST_CASE("scan-out: the display is the panel")
+ {
+ 	// The headset's: the right eye in the upper half, the left in the lower, 1920x1832 each.
+-- 
+2.53.0
+

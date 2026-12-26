@@ -1,0 +1,271 @@
+From 16c4ef8561a734fcb18f8abc5bf05d921ba79b48 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 16 Dec 2026 19:13:21 +1100
+Subject: [PATCH] render, c/util: render passes of at most four draws on the
+ layer mesh path
+
+OQVR_COMP_PASS_DRAWS_MAX=N (default 4, 0 = no limit): a layer mesh pass,
+per view or for the whole target, holds at most N draws; the draws after
+them go on in passes that load what the earlier ones drew, after a barrier
+for their colour writes (render_gfx_continue_target_area, a load render
+pass compatible with the target's). Turnip renders a pass with fewer than
+five draws straight to memory and hands larger ones to its autotuner,
+which can take them to tiled rendering, where binning runs every draw's
+distortion mesh vertex shader again while the draws only blend over the
+target once each. With the limit no layer count reaches the autotuner: a
+continuing pass rendered to memory costs a barrier, its load is free.
+---
+ src/xrt/auxiliary/render/render_gfx.c       | 67 ++++++++++++++++++++-
+ src/xrt/auxiliary/render/render_interface.h | 16 +++++
+ src/xrt/compositor/util/comp_render_gfx.c   | 60 +++++++++++++++++-
+ 3 files changed, 141 insertions(+), 2 deletions(-)
+
+diff --git a/src/xrt/auxiliary/render/render_gfx.c b/src/xrt/auxiliary/render/render_gfx.c
+index 5a068338..725c2999 100644
+--- a/src/xrt/auxiliary/render/render_gfx.c
++++ b/src/xrt/auxiliary/render/render_gfx.c
+@@ -52,6 +52,7 @@ XRT_CHECK_RESULT static VkResult
+ create_implicit_render_pass(struct vk_bundle *vk,
+                             VkFormat format,
+                             VkAttachmentLoadOp load_op,
++                            VkImageLayout initial_layout,
+                             VkImageLayout final_layout,
+                             VkRenderPass *out_render_pass)
+ {
+@@ -65,7 +66,7 @@ create_implicit_render_pass(struct vk_bundle *vk,
+ 	        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+ 	        .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+ 	        .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+-	        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++	        .initialLayout = initial_layout,
+ 	        .finalLayout = final_layout,
+ 	        .flags = 0,
+ 	    },
+@@ -824,11 +825,23 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
+ 	    vk,                            //
+ 	    format,                        // target_format
+ 	    load_op,                       //
++	    VK_IMAGE_LAYOUT_UNDEFINED,     // initial_layout
+ 	    final_layout,                  //
+ 	    &rgrp->render_pass);           // out_render_pass
+ 	VK_CHK_WITH_RET(ret, "create_implicit_render_pass", false);
+ 	VK_NAME_RENDER_PASS(vk, rgrp->render_pass, "render_gfx_render_pass render pass");
+ 
++	// The same, compatible, continuing what an earlier pass of this frame left in the target.
++	ret = create_implicit_render_pass( //
++	    vk,                            //
++	    format,                        // target_format
++	    VK_ATTACHMENT_LOAD_OP_LOAD,    // load_op
++	    final_layout,                  // initial_layout
++	    final_layout,                  //
++	    &rgrp->render_pass_load);      // out_render_pass
++	VK_CHK_WITH_RET(ret, "create_implicit_render_pass", false);
++	VK_NAME_RENDER_PASS(vk, rgrp->render_pass_load, "render_gfx_render_pass render pass load");
++
+ 	struct mesh_params simple_params = {
+ 	    .do_timewarp = false,
+ 	};
+@@ -1018,6 +1031,7 @@ render_gfx_render_pass_fini(struct render_gfx_render_pass *rgrp)
+ 	struct vk_bundle *vk = rgrp->r->vk;
+ 
+ 	D(RenderPass, rgrp->render_pass);
++	D(RenderPass, rgrp->render_pass_load);
+ 	D(Pipeline, rgrp->mesh.pipeline);
+ 	D(Pipeline, rgrp->mesh.pipeline_timewarp);
+ 	D(Pipeline, rgrp->mesh.pipeline_layers);
+@@ -1246,6 +1260,57 @@ render_gfx_begin_target_area(struct render_gfx *render,
+ 	return true;
+ }
+ 
++bool
++render_gfx_continue_target_area(struct render_gfx *render,
++                                 struct render_gfx_target_resources *rtr,
++                                 const VkRect2D *area)
++{
++	struct vk_bundle *vk = vk_from_render(render);
++
++	assert(render->rtr == NULL);
++	assert(area != NULL);
++	assert(area->offset.x >= rtr->render_area.offset.x && area->offset.y >= rtr->render_area.offset.y);
++	assert(area->offset.x + (int64_t)area->extent.width <=
++	       rtr->render_area.offset.x + (int64_t)rtr->render_area.extent.width);
++	assert(area->offset.y + (int64_t)area->extent.height <=
++	       rtr->render_area.offset.y + (int64_t)rtr->render_area.extent.height);
++
++	/*
++	 * The earlier pass's colour writes, made visible to this one's load and blending. The render passes'
++	 * own dependency stays the first pass's (compatible passes have identical dependencies).
++	 */
++	VkMemoryBarrier barrier = {
++	    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++	    .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
++	    .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
++	};
++	vk->vkCmdPipelineBarrier(                              //
++	    render->r->cmd,                                    //
++	    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,     // srcStageMask
++	    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,     // dstStageMask
++	    0,                                                 // dependencyFlags
++	    1,                                                 // memoryBarrierCount
++	    &barrier,                                          // pMemoryBarriers
++	    0,                                                 // bufferMemoryBarrierCount
++	    NULL,                                              // pBufferMemoryBarriers
++	    0,                                                 // imageMemoryBarrierCount
++	    NULL);                                             // pImageMemoryBarriers
++
++	render->rtr = rtr;
++	render->area = *area;
++
++	VkClearColorValue unused = {0};
++	begin_render_pass(               //
++	    vk,                          //
++	    render->r->cmd,              //
++	    rtr->rgrp->render_pass_load, //
++	    rtr->framebuffer,            //
++	    area,                        //
++	    &unused);                    //
++
++	return true;
++}
++
+ void
+ render_gfx_end_target(struct render_gfx *render)
+ {
+diff --git a/src/xrt/auxiliary/render/render_interface.h b/src/xrt/auxiliary/render/render_interface.h
+index 7b2b286f..029a8446 100644
+--- a/src/xrt/auxiliary/render/render_interface.h
++++ b/src/xrt/auxiliary/render/render_interface.h
+@@ -890,6 +890,9 @@ struct render_gfx_render_pass
+ 	//! Render pass used for rendering.
+ 	VkRenderPass render_pass;
+ 
++	//! The same with the target's contents loaded, for a pass that continues an earlier one in the frame.
++	VkRenderPass render_pass_load;
++
+ 	struct
+ 	{
+ 		//! Pipeline layout used for mesh, without timewarp.
+@@ -1367,6 +1370,19 @@ render_gfx_begin_target_area(struct render_gfx *render,
+                              const VkClearColorValue *color,
+                              const VkRect2D *area);
+ 
++/*!
++ * As @ref render_gfx_begin_target_area, continuing what earlier passes of this command buffer drew into the target:
++ * the area is loaded, not cleared (a barrier first makes their colour writes visible). For splitting one target's
++ * draws into several passes.
++ *
++ * @pre an earlier pass on @p rtr in this command buffer, ended
++ * @public @memberof render_gfx
++ */
++bool
++render_gfx_continue_target_area(struct render_gfx *render,
++                                struct render_gfx_target_resources *rtr,
++                                const VkRect2D *area);
++
+ /*!
+  * @pre successful @ref render_gfx_begin_target call
+  * @public @memberof render_gfx
+diff --git a/src/xrt/compositor/util/comp_render_gfx.c b/src/xrt/compositor/util/comp_render_gfx.c
+index 3fa3ca93..cf1dedb4 100644
+--- a/src/xrt/compositor/util/comp_render_gfx.c
++++ b/src/xrt/compositor/util/comp_render_gfx.c
+@@ -1034,6 +1034,54 @@ DEBUG_GET_ONCE_BOOL_OPTION(layer_times, "OQVR_COMP_LAYER_TIMES", false)
+  */
+ DEBUG_GET_ONCE_BOOL_OPTION(pass_per_view, "OQVR_COMP_PASS_PER_VIEW", false)
+ 
++/*!
++ * OQVR_COMP_PASS_DRAWS_MAX=N: a render pass of the layer mesh path holds at most N draws (default 4; 0: no limit);
++ * the draws after them go on in passes that load what the earlier ones drew. Turnip renders a pass with fewer than
++ * five draws directly to memory and hands larger ones to its autotuner, which can take them to tiled rendering:
++ * there every draw's vertex shader (the distortion mesh, per vertex and colour channel) runs again for binning,
++ * for a target these draws mostly blend over once each. A pass that continues costs a barrier when rendered
++ * directly (its load is free: the target is in memory), so the layer count no longer decides the render mode.
++ */
++DEBUG_GET_ONCE_NUM_OPTION(pass_draws_max, "OQVR_COMP_PASS_DRAWS_MAX", 4)
++
++//! Where a layer mesh pass is split: the draws in the pass begun last, the limit, the area a continuation covers.
++struct crg_pass_split
++{
++	struct render_gfx_target_resources *rtr;
++	const VkRect2D *area;
++	uint32_t max;
++	uint32_t in_pass;
++};
++
++static void
++crg_pass_split_init(struct crg_pass_split *ps, struct render_gfx_target_resources *rtr, const VkRect2D *area)
++{
++	int64_t max = debug_get_num_option_pass_draws_max();
++	ps->rtr = rtr;
++	ps->area = area;
++	ps->max = max > 0 && max < UINT32_MAX ? (uint32_t)max : UINT32_MAX;
++	ps->in_pass = 0;
++}
++
++//! Before a draw: a new pass, continuing the target, once the pass begun last holds its limit.
++static void
++crg_pass_split_draw(struct render_gfx *render, struct crg_pass_split *ps)
++{
++	if (ps->in_pass >= ps->max) {
++		static bool logged = false;
++		if (!logged) {
++			U_LOG_I("Layer mesh path: render passes of at most %u draws (OQVR_COMP_PASS_DRAWS_MAX), the "
++			        "rest in passes that continue the target.",
++			        ps->max);
++			logged = true;
++		}
++		render_gfx_end_target(render);
++		render_gfx_continue_target_area(render, ps->rtr, ps->area);
++		ps->in_pass = 0;
++	}
++	ps->in_pass++;
++}
++
+ //! Largest neighbourhood a vertex looks at in the mask, in tiles each way; a vertex that needs more is drawn.
+ #define CRG_MASK_RADIUS_MAX 8
+ 
+@@ -1397,7 +1445,7 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 			render->r->layer_timestamp_passes = d->target.view_count;
+ 		}
+ 
+-		// One pass per view, each with that view's draws in layer order.
++		// One pass per view (or more, OQVR_COMP_PASS_DRAWS_MAX), each with that view's draws in layer order.
+ 		for (uint32_t i = 0; i < d->target.view_count; i++) {
+ 			render_gfx_begin_target_area(  //
+ 			    render,                    //
+@@ -1409,8 +1457,13 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 				render_gfx_clear_color_attachment(render, &background_color_active);
+ 			}
+ 
++			struct crg_pass_split split;
++			crg_pass_split_init(&split, d->target.gfx.rtr, &areas[i]);
++
+ 			for (uint32_t k = 0; k < layer_count; k++) {
+ 				if (draw[i][k]) {
++					crg_pass_split_draw(render, &split);
++
+ 					render_gfx_begin_view(                 //
+ 					    render,                            //
+ 					    i,                                 // view_index
+@@ -1442,6 +1495,9 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 		render_gfx_clear_color_attachment(render, &background_color_active);
+ 	}
+ 
++	struct crg_pass_split split;
++	crg_pass_split_init(&split, d->target.gfx.rtr, &d->target.gfx.rtr->render_area);
++
+ 	// Layer by layer over both views: a first projection layer's two draws fill the target, the others blend.
+ 	for (uint32_t k = 0; k < layer_count; k++) {
+ 		for (uint32_t i = 0; i < d->target.view_count; i++) {
+@@ -1449,6 +1505,8 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 				continue;
+ 			}
+ 
++			crg_pass_split_draw(render, &split);
++
+ 			render_gfx_begin_view(                 //
+ 			    render,                            //
+ 			    i,                                 // view_index
+-- 
+2.53.0
+

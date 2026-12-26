@@ -1,0 +1,1600 @@
+From 0e026d179d1e7bd3f83723626c86c64dc282e6f6 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 26 Dec 2026 06:58:43 +1100
+Subject: [PATCH] c/main: an old picture of the room does not stay on the
+ display
+
+The view of the room stayed on the display when nothing came after it. If
+the last frame of a session, the one without the view, was not submitted,
+it stayed for good, with no reason in the log, as nobody watches a display
+without a session. If the GPU took no work, it stayed until the watchdog
+ended the service, up to 5 s.
+
+Now a frame with the view may be on the display for 10 refreshes after its
+drawing began, 83 ms at 120 Hz: more than an application that fills the GPU
+needs between two of them, less than a step. The Quest 2 target's watchdog
+looks once a refresh, session or not, and then puts a black buffer in its
+place. That is made before the view is offered, a linear one filled by the
+CPU, and shown by one plane-only commit that waits for no GPU work and turns
+the overlay plane off. If the display refuses it, the console comes back
+and the service ends. A frame that is as old when it is ready is not shown
+at all: the client's image alone, if it is under it, else black. No black
+buffer, no view.
+
+Afterwards the view comes back by itself once the pictures have been steady
+for half a second: a stall is no fault. A frame without the view that does
+not reach the display is one: the black buffer goes up at once, and the
+view is given up until the service starts again. Every removal says why in
+the log, once.
+
+The tests of the view no longer depend on the speed of the PC: what they
+wait for has a long limit, and the fade is held against the time the frames
+were drawn for.
+---
+ src/xrt/auxiliary/util/u_passthrough.c      |  22 +-
+ src/xrt/auxiliary/util/u_passthrough.h      |  16 ++
+ src/xrt/compositor/main/comp_passthrough.c  |  24 +-
+ src/xrt/compositor/main/comp_q2kms_drm.c    |  88 ++++++--
+ src/xrt/compositor/main/comp_q2kms_drm.h    |  22 +-
+ src/xrt/compositor/main/comp_renderer.c     |  26 +++
+ src/xrt/compositor/main/comp_renderer.h     |  20 ++
+ src/xrt/compositor/main/comp_target.h       |   9 +
+ src/xrt/compositor/main/comp_window_q2kms.c | 132 +++++++++--
+ tests/CMakeLists.txt                        |  21 ++
+ tests/q2kms_view.c                          |  39 ++++
+ tests/q2kms_view.h                          |  29 +++
+ tests/tests_comp_main_passthrough.cpp       | 231 ++++++++++++++------
+ tests/tests_comp_main_passthrough_stall.cpp | 213 ++++++++++++++++++
+ tests/tests_passthrough.cpp                 |  14 ++
+ 15 files changed, 802 insertions(+), 104 deletions(-)
+ create mode 100644 tests/q2kms_view.c
+ create mode 100644 tests/q2kms_view.h
+ create mode 100644 tests/tests_comp_main_passthrough_stall.cpp
+
+diff --git a/src/xrt/auxiliary/util/u_passthrough.c b/src/xrt/auxiliary/util/u_passthrough.c
+index 3b3ff5b6..e259f8a3 100644
+--- a/src/xrt/auxiliary/util/u_passthrough.c
++++ b/src/xrt/auxiliary/util/u_passthrough.c
+@@ -50,7 +50,7 @@ static struct
+ 	size_t stride; //!< 0: no sheets
+ 
+ 	int64_t wanted_until_ns; //!< the lease's end, 0 none (atomic)
+-	bool stopped, shown, offered, asked, missing; //!< atomic
++	bool stopped, shown, offered, asked, missing, withdrawn; //!< atomic
+ 	const char *failure; //!< why it was given up, NULL: it was not (atomic)
+ 	int writing; //!< the sheet being written or wiped, -1 none
+ 	int newest;
+@@ -379,6 +379,26 @@ u_passthrough_forget_failure(void)
+ 	__atomic_store_n(&g_pt.failure, NULL, __ATOMIC_RELEASE);
+ }
+ 
++void
++u_passthrough_withdraw(const char *why)
++{
++	if (!__atomic_exchange_n(&g_pt.withdrawn, true, __ATOMIC_ACQ_REL)) {
++		U_LOG_W("Passthrough: taken off the display: %s.", why);
++	}
++}
++
++bool
++u_passthrough_is_withdrawn(void)
++{
++	return __atomic_load_n(&g_pt.withdrawn, __ATOMIC_ACQUIRE);
++}
++
++bool
++u_passthrough_end_withdrawn(void)
++{
++	return __atomic_exchange_n(&g_pt.withdrawn, false, __ATOMIC_ACQ_REL);
++}
++
+ void
+ u_passthrough_set_offered(bool offered)
+ {
+diff --git a/src/xrt/auxiliary/util/u_passthrough.h b/src/xrt/auxiliary/util/u_passthrough.h
+index c4ed267b..96b304ca 100644
+--- a/src/xrt/auxiliary/util/u_passthrough.h
++++ b/src/xrt/auxiliary/util/u_passthrough.h
+@@ -195,6 +195,22 @@ u_passthrough_failure(void);
+ void
+ u_passthrough_forget_failure(void);
+ 
++/*!
++ * The display took the view off by itself, for @p why, a string that stays: what it showed was too old to be taken for
++ * the room, or the frame after it did not come. Any thread. Logged once for each time. That passes: the compositor asks
++ * with u_passthrough_end_withdrawn at the start of its next frame, and lets the view come back once all is steady.
++ */
++void
++u_passthrough_withdraw(const char *why);
++
++//! Whether it was taken off since the compositor last asked: a frame drawn with it before that is not to be shown.
++bool
++u_passthrough_is_withdrawn(void);
++
++//! The compositor: the same, and it knows now.
++bool
++u_passthrough_end_withdrawn(void);
++
+ //! The compositor: whether it can show the view at all.
+ void
+ u_passthrough_set_offered(bool offered);
+diff --git a/src/xrt/compositor/main/comp_passthrough.c b/src/xrt/compositor/main/comp_passthrough.c
+index a2840f92..bd734cb6 100644
+--- a/src/xrt/compositor/main/comp_passthrough.c
++++ b/src/xrt/compositor/main/comp_passthrough.c
+@@ -362,6 +362,8 @@ passthrough_frame(struct comp_multi_system_layers *sl, int64_t display_time_ns)
+ 	// The last frame before nobody looks has nothing of the room in it: it stays on the panel. And whoever looks next
+ 	// starts afresh: where the head was then says nothing about a position that is not known yet.
+ 	const bool nobody = !worn || sl->ending || failed;
++	// The display took it off because the frames did not come: that is a gap like one in the pictures.
++	const bool withdrawn = u_passthrough_end_withdrawn();
+ 	if (nobody || paused) {
+ 		p->edge = (struct u_passthrough_edge){0};
+ 	}
+@@ -400,7 +402,7 @@ passthrough_frame(struct comp_multi_system_layers *sl, int64_t display_time_ns)
+ 	}
+ 
+ 	const char *not_drawn = why_not(p->c);
+-	const bool taken = u_passthrough_wanted() && take_pictures(p);
++	const bool taken = u_passthrough_wanted() && take_pictures(p) && !withdrawn;
+ 	const bool have = u_passthrough_steady(&p->supply, taken, display_time_ns);
+ 	if (!u_passthrough_wanted()) {
+ 		// Given back, or the cameras stopped: what was taken is wiped, there is nothing to fade out with.
+@@ -408,7 +410,7 @@ passthrough_frame(struct comp_multi_system_layers *sl, int64_t display_time_ns)
+ 		p->supply = (struct u_passthrough_supply){0};
+ 		pt->floor_known = false;
+ 	}
+-	if (nobody || not_drawn != NULL || p->seq == 0) {
++	if (nobody || not_drawn != NULL || p->seq == 0 || withdrawn) {
+ 		p->shown = 0.0f;
+ 	} else {
+ 		p->shown = u_passthrough_step(p->shown, have ? visible : 0.0f, dt_s);
+@@ -417,7 +419,8 @@ passthrough_frame(struct comp_multi_system_layers *sl, int64_t display_time_ns)
+ 		p->was_alone = false;
+ 		u_passthrough_set_shown(false); // the layers are not even asked for
+ 	}
+-	log_change(p, wanted, not_drawn, from_middle, s.radius_m, display_time_ns);
++	const char *not_yet = taken && !have ? "after a gap it waits until all is steady" : NULL;
++	log_change(p, wanted, not_drawn != NULL ? not_drawn : not_yet, from_middle, s.radius_m, display_time_ns);
+ 
+ 	if (p->over != NULL) {
+ 		p->over->ending = sl->ending;
+@@ -484,6 +487,13 @@ passthrough_committed(struct comp_multi_system_layers *sl)
+ 		p->over->committed(p->over);
+ 	}
+ 
++	// This frame has none of the room, but it did not reach the display: a picture nobody renews would stay there, and
++	// after the last frame for good.
++	if (!u_passthrough_is_shown() && comp_renderer_is_room_on_display(p->c->r)) {
++		const char *why = "the frame after it did not reach the display";
++		u_passthrough_fail(why);
++		comp_renderer_take_room_off(p->c->r, why);
++	}
+ 	// What the panel showed of the room is in the target's images until they are drawn again, which may be never.
+ 	if (!u_passthrough_is_shown()) {
+ 		comp_renderer_forget_room(p->c->r, false);
+@@ -510,6 +520,7 @@ passthrough_destroy(struct comp_multi_system_layers *sl)
+ 	u_passthrough_set_shown(false);
+ 	u_passthrough_end();
+ 	if (p->c->r != NULL) {
++		comp_renderer_take_room_off(p->c->r, "the service ends");
+ 		comp_renderer_forget_room(p->c->r, true); // also a last frame that is still on the panel
+ 	}
+ 	sheets_fini(p);
+@@ -534,7 +545,14 @@ comp_passthrough_create(struct comp_compositor *c, struct comp_multi_system_laye
+ 		return over;
+ 	}
+ 
++	struct comp_target *ct = c->target;
++	if (ct != NULL && ct->make_black != NULL && !ct->make_black(ct)) {
++		U_LOG_W("Passthrough: not here: the display has no black picture to put in its place when the GPU stops.");
++		return over;
++	}
++
+ 	u_passthrough_forget_failure();
++	(void)u_passthrough_end_withdrawn();
+ 	if (!comp_renderer_can_draw_room(c->r)) {
+ 		u_passthrough_fail(NO_PIPELINES);
+ 		return over;
+diff --git a/src/xrt/compositor/main/comp_q2kms_drm.c b/src/xrt/compositor/main/comp_q2kms_drm.c
+index dbce0d16..e76ae1ec 100644
+--- a/src/xrt/compositor/main/comp_q2kms_drm.c
++++ b/src/xrt/compositor/main/comp_q2kms_drm.c
+@@ -483,7 +483,7 @@ q2kms_init(struct q2kms *k, const struct q2kms_sys *sys, bool fake)
+ 	k->fd = -1;
+ 	k->render_fd = -1;
+ 	k->shown = -1;
+-	for (int i = 0; i < Q2KMS_NUM_FB_ALL; i++) {
++	for (int i = 0; i < Q2KMS_NUM_FB_MADE; i++) {
+ 		k->fb[i].memfd = -1;
+ 	}
+ }
+@@ -788,13 +788,13 @@ fake_udmabuf_export(const struct q2kms_fb *f)
+ }
+ 
+ static enum q2kms_rc
+-create_fake_fb(struct q2kms *k, struct q2kms_fb *f, int i)
++create_fake_fb(struct q2kms_fb *f, int i, bool ubwc)
+ {
+ 	char name[32];
+ 	snprintf(name, sizeof(name), "q2kms-fb%d", i);
+ 	f->pitch = Q2KMS_MODE_W * 4;
+ 	f->size = (uint64_t)f->pitch * Q2KMS_MODE_H;
+-	if (k->ubwc) {
++	if (ubwc) {
+ 		// The UBWC size; nothing reads or writes it from the CPU (a test of the set-up only).
+ 		struct q2kms_ubwc_layout l = q2kms_ubwc_layout_rgba8888(Q2KMS_MODE_W, Q2KMS_MODE_H);
+ 		f->pitch = l.pitch;
+@@ -812,7 +812,7 @@ create_fake_fb(struct q2kms *k, struct q2kms_fb *f, int i)
+ 		return Q2KMS_SETUP;
+ 	}
+ 	f->fb_id = 1000 + (uint32_t)i;
+-	if (k->ubwc) {
++	if (ubwc) {
+ 		f->ubwc = true;
+ 		SAY("fb: id=%u %ux%u XRGB8888 UBWC pitch=%u size=%llu (memfd)\n", f->fb_id, Q2KMS_MODE_W, Q2KMS_MODE_H,
+ 		    f->pitch, (unsigned long long)f->size);
+@@ -829,19 +829,19 @@ create_fake_fb(struct q2kms *k, struct q2kms_fb *f, int i)
+ 	return Q2KMS_OK;
+ }
+ 
+-//! Buffers @p first up to @p end, linear or UBWC (q2kms::ubwc).
++//! Buffers @p first up to @p end, linear or UBWC.
+ static enum q2kms_rc
+-create_fb_range(struct q2kms *k, int first, int end)
++create_fb_range(struct q2kms *k, int first, int end, bool ubwc)
+ {
+ 	const struct q2kms_ubwc_layout ul = q2kms_ubwc_layout_rgba8888(Q2KMS_MODE_W, Q2KMS_MODE_H);
+-	if (k->ubwc && k->map_rw) {
++	if (ubwc && k->map_rw) {
+ 		SAY("ubwc: not with CPU-drawn marks (the buffers would be written uncompressed)\n");
+ 		return Q2KMS_SETUP;
+ 	}
+ 	for (int i = first; i < end; i++) {
+ 		struct q2kms_fb *f = &k->fb[i];
+ 		if (k->fake) {
+-			enum q2kms_rc rc = create_fake_fb(k, f, i);
++			enum q2kms_rc rc = create_fake_fb(f, i, ubwc);
+ 			if (rc != Q2KMS_OK) {
+ 				return rc;
+ 			}
+@@ -853,7 +853,7 @@ create_fb_range(struct q2kms *k, int first, int end)
+ 		cd.width = Q2KMS_MODE_W;
+ 		cd.height = Q2KMS_MODE_H;
+ 		cd.bpp = 32;
+-		if (k->ubwc) {
++		if (ubwc) {
+ 			// Enough rows of the linear pitch to hold the metadata plane and the pixel plane: the display reads
+ 			// both from this one buffer and does not check its size against them.
+ 			cd.height = (uint32_t)((ul.total + ul.pitch - 1) / ul.pitch);
+@@ -870,12 +870,12 @@ create_fb_range(struct q2kms *k, int first, int end)
+ 			SAY("error: dumb buffer too small pitch=%u size=%llu\n", cd.pitch, (unsigned long long)cd.size);
+ 			return Q2KMS_SETUP;
+ 		}
+-		if (k->ubwc && (cd.pitch != ul.pitch || cd.size < ul.total)) {
++		if (ubwc && (cd.pitch != ul.pitch || cd.size < ul.total)) {
+ 			SAY("ubwc: dumb buffer pitch=%u size=%llu, the UBWC layout needs pitch %u and %llu bytes\n", cd.pitch,
+ 			    (unsigned long long)cd.size, ul.pitch, (unsigned long long)ul.total);
+ 			return Q2KMS_SETUP;
+ 		}
+-		if (!k->ubwc) {
++		if (!ubwc) {
+ 			struct drm_mode_map_dumb md;
+ 			memset(&md, 0, sizeof(md));
+ 			md.handle = f->handle;
+@@ -884,7 +884,7 @@ create_fb_range(struct q2kms *k, int first, int end)
+ 				SAY("error: map dumb rc=%d\n", rc);
+ 				return Q2KMS_SETUP;
+ 			}
+-			int prot = k->map_rw ? PROT_READ | PROT_WRITE : PROT_READ;
++			int prot = k->map_rw || i == Q2KMS_BLACK_FB ? PROT_READ | PROT_WRITE : PROT_READ;
+ 			void *map = k->sys->mmap(NULL, f->size, prot, MAP_SHARED, k->fd, (off_t)md.offset);
+ 			if (map == MAP_FAILED) {
+ 				SAY("error: mmap rc=%d\n", -errno);
+@@ -900,18 +900,18 @@ create_fb_range(struct q2kms *k, int first, int end)
+ 		fb.pixel_format = DRM_FORMAT_XRGB8888;
+ 		fb.handles[0] = f->handle;
+ 		fb.pitches[0] = f->pitch;
+-		if (k->ubwc) {
++		if (ubwc) {
+ 			fb.flags = DRM_MODE_FB_MODIFIERS;
+ 			fb.modifier[0] = DRM_FORMAT_MOD_QCOM_COMPRESSED;
+ 		}
+ 		rc = xioctl(k, k->fd, DRM_IOCTL_MODE_ADDFB2, &fb);
+ 		if (rc != 0) {
+-			SAY("error: addfb2%s rc=%d\n", k->ubwc ? " (UBWC)" : "", rc);
++			SAY("error: addfb2%s rc=%d\n", ubwc ? " (UBWC)" : "", rc);
+ 			return Q2KMS_SETUP;
+ 		}
+ 		f->fb_id = fb.fb_id;
+-		f->ubwc = k->ubwc;
+-		if (k->ubwc) {
++		f->ubwc = ubwc;
++		if (ubwc) {
+ 			SAY("fb: id=%u %ux%u XRGB8888 UBWC (QCOM_COMPRESSED) pitch=%u meta=%llu pixels at %llu size=%llu of "
+ 			    "%llu\n",
+ 			    f->fb_id, Q2KMS_MODE_W, Q2KMS_MODE_H, f->pitch, (unsigned long long)ul.meta_size,
+@@ -927,7 +927,7 @@ create_fb_range(struct q2kms *k, int first, int end)
+ enum q2kms_rc
+ q2kms_create_fbs(struct q2kms *k)
+ {
+-	return create_fb_range(k, 0, Q2KMS_NUM_FB);
++	return create_fb_range(k, 0, Q2KMS_NUM_FB, k->ubwc);
+ }
+ 
+ static void
+@@ -978,7 +978,7 @@ destroy_fb_range(struct q2kms *k, int first, int end)
+ void
+ q2kms_destroy_fbs(struct q2kms *k)
+ {
+-	destroy_fb_range(k, 0, Q2KMS_NUM_FB_ALL);
++	destroy_fb_range(k, 0, Q2KMS_NUM_FB_MADE);
+ }
+ 
+ static enum q2kms_rc
+@@ -1031,7 +1031,7 @@ q2kms_create_client_fbs(struct q2kms *k, int *out_rc)
+ 	if (!k->ubwc || k->taken_over) {
+ 		return Q2KMS_REFUSED;
+ 	}
+-	enum q2kms_rc rc = create_fb_range(k, Q2KMS_NUM_FB, Q2KMS_NUM_FB_ALL);
++	enum q2kms_rc rc = create_fb_range(k, Q2KMS_NUM_FB, Q2KMS_NUM_FB_ALL, true);
+ 	if (rc == Q2KMS_OK) {
+ 		rc = test_fb_range(k, Q2KMS_NUM_FB, Q2KMS_NUM_FB_ALL, out_rc);
+ 	}
+@@ -1041,6 +1041,28 @@ q2kms_create_client_fbs(struct q2kms *k, int *out_rc)
+ 	return rc;
+ }
+ 
++enum q2kms_rc
++q2kms_create_black(struct q2kms *k, int *out_rc)
++{
++	*out_rc = 0;
++	struct q2kms_fb *f = &k->fb[Q2KMS_BLACK_FB];
++	if (f->fb_id != 0) {
++		return Q2KMS_OK;
++	}
++	enum q2kms_rc rc = create_fb_range(k, Q2KMS_BLACK_FB, Q2KMS_NUM_FB_MADE, false);
++	if (rc == Q2KMS_OK) {
++		memset(f->map, 0, f->size);
++#if defined(__aarch64__)
++		__asm__ volatile("dsb sy" ::: "memory");
++#endif
++		rc = test_fb_range(k, Q2KMS_BLACK_FB, Q2KMS_NUM_FB_MADE, out_rc);
++	}
++	if (rc != Q2KMS_OK) {
++		destroy_fb_range(k, Q2KMS_BLACK_FB, Q2KMS_NUM_FB_MADE);
++	}
++	return rc;
++}
++
+ 
+ /*
+  *
+@@ -2018,6 +2040,34 @@ q2kms_flip(struct q2kms *k, int i)
+ 	return Q2KMS_OK;
+ }
+ 
++enum q2kms_rc
++q2kms_show_black(struct q2kms *k)
++{
++	if (!k->taken_over || k->restored) {
++		return Q2KMS_RUN;
++	}
++	if (k->fb[Q2KMS_BLACK_FB].fb_id == 0) {
++		return Q2KMS_SETUP;
++	}
++	if (!k->fake) {
++		struct q2kms_areq r;
++		build_plane(k, &r, k->fb[Q2KMS_BLACK_FB].fb_id);
++		if (k->ov.on) {
++			build_overlay_off(k, &r);
++		}
++		int rc = commit_tries(k, &r, 0, "black");
++		if (rc != 0) {
++			SAY("black: the commit failed rc=%d\n", rc);
++			return Q2KMS_RUN;
++		}
++	}
++	now_shown(k, Q2KMS_BLACK_FB);
++	if (k->ov.on) {
++		overlay_change(k, false, Q2KMS_BLACK_FB, 0, NULL);
++	}
++	return Q2KMS_OK;
++}
++
+ //! The property blob of a rate's mode, made once; the kernel frees it with the card's file.
+ static int
+ rate_blob(struct q2kms *k, int rate)
+diff --git a/src/xrt/compositor/main/comp_q2kms_drm.h b/src/xrt/compositor/main/comp_q2kms_drm.h
+index 38087450..32679cc0 100644
+--- a/src/xrt/compositor/main/comp_q2kms_drm.h
++++ b/src/xrt/compositor/main/comp_q2kms_drm.h
+@@ -54,6 +54,9 @@ extern "C" {
+ #define Q2KMS_NUM_CLIENT_FB 4
+ //! The target's own buffers first, then the client's: the index every function below takes.
+ #define Q2KMS_NUM_FB_ALL (Q2KMS_NUM_FB + Q2KMS_NUM_CLIENT_FB)
++//! The black buffer (q2kms_create_black): never the GPU's, never exported.
++#define Q2KMS_BLACK_FB Q2KMS_NUM_FB_ALL
++#define Q2KMS_NUM_FB_MADE (Q2KMS_NUM_FB_ALL + 1)
+ 
+ //! Result codes; also the process exit codes when the target has to stop the process.
+ enum q2kms_rc
+@@ -170,7 +173,7 @@ struct q2kms
+ 	uint32_t p_crtc_active, p_crtc_mode, p_conn_crtc;
+ 	uint64_t orig[Q2KMS_PL_N]; //!< the console's plane state
+ 
+-	struct q2kms_fb fb[Q2KMS_NUM_FB_ALL];
++	struct q2kms_fb fb[Q2KMS_NUM_FB_MADE];
+ 
+ 	bool master;
+ 	bool taken_over; //!< a commit that shows our buffer was made
+@@ -178,7 +181,7 @@ struct q2kms
+ 	int shown; //!< index of our buffer on the plane, -1 for the console's
+ 	uint64_t commits;
+ 	//! Per buffer, the commits that showed it and those of them that replaced another buffer (a new picture).
+-	uint64_t flips[Q2KMS_NUM_FB_ALL], flips_new[Q2KMS_NUM_FB_ALL];
++	uint64_t flips[Q2KMS_NUM_FB_MADE], flips_new[Q2KMS_NUM_FB_MADE];
+ 
+ 	struct q2kms_overlay ov;
+ 
+@@ -258,6 +261,21 @@ q2kms_create_fbs(struct q2kms *k);
+ enum q2kms_rc
+ q2kms_create_client_fbs(struct q2kms *k, int *out_rc);
+ 
++/*!
++ * A linear buffer the CPU fills with black, for q2kms_show_black, asked for with a TEST_ONLY plane commit as the others
++ * are; nothing is shown. Before or after the takeover. On an error there is none.
++ */
++enum q2kms_rc
++q2kms_create_black(struct q2kms *k, int *out_rc);
++
++/*!
++ * The black buffer on the target's plane and the overlay off, in one plane-only commit that waits for no GPU work: every
++ * other buffer is replaced, whatever still draws into it. No flip event is asked for, so that the next flip's is its
++ * own; from any thread, but never beside another commit. Q2KMS_SETUP: there is no such buffer.
++ */
++enum q2kms_rc
++q2kms_show_black(struct q2kms *k);
++
+ /*!
+  * A second plane over the target's, for the target's own buffers with alpha while a client's buffer is on the target's
+  * plane: finds an overlay plane that takes compressed ARGB8888, premultiplied alpha and a place above, makes the
+diff --git a/src/xrt/compositor/main/comp_renderer.c b/src/xrt/compositor/main/comp_renderer.c
+index 774d8774..ce144ced 100644
+--- a/src/xrt/compositor/main/comp_renderer.c
++++ b/src/xrt/compositor/main/comp_renderer.c
+@@ -205,6 +205,8 @@ struct comp_renderer
+ 	//! The target's images that hold a frame with the view of the room, by bit, and the one on the display (-1 none).
+ 	uint32_t room_images;
+ 	int32_t displayed_buffer;
++	//! The last frame that reached the display had the view of the room.
++	bool room_on_display;
+ 	//! Those that could not be cleared of it, tried once more at the end.
+ 	uint32_t uncleared_images;
+ 
+@@ -1042,9 +1044,11 @@ renderer_present_swapchain_image(struct comp_renderer *r, uint64_t desired_prese
+ 		COMP_ERROR(r->c, "vk_swapchain_present: %s", vk_str_result(ret));
+ 		if (u_passthrough_is_shown()) {
+ 			u_passthrough_fail("the display did not take a frame with it");
++			r->room_on_display = true; // it may be there all the same
+ 		}
+ 		return false;
+ 	}
++	r->room_on_display = u_passthrough_is_shown();
+ 	return true;
+ }
+ 
+@@ -1612,6 +1616,7 @@ comp_renderer_show_display_image(struct comp_renderer *r, uint32_t index)
+ 		COMP_ERROR(c, "comp_target_present_display_image: %s", vk_str_result(ret));
+ 		return XRT_ERROR_VULKAN;
+ 	}
++	r->room_on_display = false;
+ 	return XRT_SUCCESS;
+ }
+ 
+@@ -1700,6 +1705,27 @@ comp_renderer_forget_room(struct comp_renderer *r, bool all)
+ 	}
+ }
+ 
++bool
++comp_renderer_is_room_on_display(const struct comp_renderer *r)
++{
++	return r->room_on_display;
++}
++
++void
++comp_renderer_take_room_off(struct comp_renderer *r, const char *why)
++{
++	if (!r->room_on_display) {
++		return;
++	}
++	r->room_on_display = false;
++	struct comp_target *ct = r->c->target;
++	if (ct->show_black != NULL && ct->show_black(ct)) {
++		r->displayed_buffer = -1;
++	}
++	u_passthrough_withdraw(why);
++	comp_renderer_forget_room(r, true);
++}
++
+ struct comp_renderer *
+ comp_renderer_create(struct comp_compositor *c, VkExtent2D scratch_extent)
+ {
+diff --git a/src/xrt/compositor/main/comp_renderer.h b/src/xrt/compositor/main/comp_renderer.h
+index e1957daa..2ce89228 100644
+--- a/src/xrt/compositor/main/comp_renderer.h
++++ b/src/xrt/compositor/main/comp_renderer.h
+@@ -103,6 +103,26 @@ comp_renderer_can_draw_room(const struct comp_renderer *r);
+ void
+ comp_renderer_forget_room(struct comp_renderer *r, bool all);
+ 
++/*!
++ * Whether the last frame that reached the display had the view of the room in it.
++ *
++ * @public @memberof comp_renderer
++ * @ingroup comp_main
++ */
++bool
++comp_renderer_is_room_on_display(const struct comp_renderer *r);
++
++/*!
++ * Takes that frame off the display without drawing another: the target's black picture, which needs no GPU
++ * (comp_target::show_black), and then every image that had the room is cleared. A target without that picture has the
++ * image on the display cleared by the GPU. Nothing if the room is not on the display. @p why: u_passthrough_withdraw.
++ *
++ * @public @memberof comp_renderer
++ * @ingroup comp_main
++ */
++void
++comp_renderer_take_room_off(struct comp_renderer *r, const char *why);
++
+ void
+ comp_renderer_add_debug_vars(struct comp_renderer *self);
+ 
+diff --git a/src/xrt/compositor/main/comp_target.h b/src/xrt/compositor/main/comp_target.h
+index 762c1da2..ef2d1e68 100644
+--- a/src/xrt/compositor/main/comp_target.h
++++ b/src/xrt/compositor/main/comp_target.h
+@@ -423,6 +423,15 @@ struct comp_target
+ 	 */
+ 	void (*image_cleared)(struct comp_target *ct, uint32_t index);
+ 
++	/*!
++	 * Optional, both or none: a black picture that the target makes ahead and can show without the GPU, whatever that
++	 * does. @ref make_black is called once, before anything is drawn that must not stay on the display; false: there
++	 * will be none. @ref show_black puts it on the display in place of everything, until the next present; true: it
++	 * is there. From the thread that presents, or when that has ended.
++	 */
++	bool (*make_black)(struct comp_target *ct);
++	bool (*show_black)(struct comp_target *ct);
++
+ 	/*!
+ 	 * Whether the frames planned from now on are drawn by this compositor, or a client's display images, which take
+ 	 * no time between the wake-up and the display.
+diff --git a/src/xrt/compositor/main/comp_window_q2kms.c b/src/xrt/compositor/main/comp_window_q2kms.c
+index cd6cbc5e..49c6e39d 100644
+--- a/src/xrt/compositor/main/comp_window_q2kms.c
++++ b/src/xrt/compositor/main/comp_window_q2kms.c
+@@ -35,6 +35,11 @@
+  * taken over; the "emergency" line says how that went). There is no time limit unless one is asked for. If the process dies (any signal, including SIGKILL), its last close of the card makes the kernel put
+  * the console back (drm_release -> drm_lastclose -> drm_client_dev_restore with fbdev emulation).
+  *
++ * A frame with the view of the room (util/u_passthrough.h) is not on the display for longer than ROOM_REFRESHES after
++ * its drawing began: whoever wears the headset walks by it. If no newer frame has come by then, whatever the GPU or the
++ * compositor thread is waiting for, session or not, the watchdog puts a black buffer in its place, which is made before
++ * the view is offered and needs no GPU. A frame that is as old when it is ready is not shown at all.
++ *
+  * Environment:
+  *   OQVR_KMS_ENABLE=1   select this target
+  *   OQVR_KMS_MAX_SECONDS=N      a time limit from the takeover for tests (default 0 = none; else 5..86400): the
+@@ -193,6 +198,15 @@ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_fence_idle, "OQVR_KMS_FENCE_IDLE", false)
+ #define CLIENT_IMAGES_NAMED 16
+ #define PRESENT_STUCK_NS 3000000000LL
+ #define WATCHDOG_TICK_US 50000
++/*!
++ * How old a frame with the view of the room may get, in refreshes of the panel: 83 ms at 120 Hz, a step of 12 cm at
++ * walking speed. Below it is what an application that fills the GPU does to every frame: a job of 28 ms (36 frames/s)
++ * cannot be interrupted, so a frame is shown 4 refreshes after its drawing began and stays for 4 more. The watchdog
++ * looks once a refresh, and its commit takes effect at the next: 12 in all.
++ */
++#ifndef ROOM_REFRESHES // a test's
++#define ROOM_REFRESHES 10
++#endif
+ 
+ #define SAY(...)                                                                                                       \
+ 	do {                                                                                                           \
+@@ -299,6 +313,8 @@ struct q2kms_target
+ 	_Atomic int64_t last_present_ns;
+ 	_Atomic int session_running;
+ 	int64_t stall_ns;
++	//! When the drawing of the frame on the display began, if that has the view of the room, else 0; how old it may get.
++	_Atomic int64_t room_since_ns, room_max_ns;
+ 	//! Test mode only: the compositor thread stops presenting at this time (0 = never).
+ 	int64_t fake_stall_at_ns;
+ 	_Atomic int dying;
+@@ -447,6 +463,48 @@ fatal(struct q2kms_target *t, int code, const char *why)
+ 	_exit(code);
+ }
+ 
++/*!
++ * The watchdog's end of the process: the display put back without the compositor thread. @p code NULL: the restore's own
++ * result.
++ */
++static void __attribute__((noreturn))
++watchdog_end(struct q2kms_target *t, const char *why, const int *code)
++{
++	const char *what = NULL;
++	int rc = q2kms_emergency_restore(&t->kms, &what);
++	SAY("watchdog: %s\n", why);
++	SAY("emergency %s committed rc=%d\n", what, rc);
++	forget_room_now();
++	const int out = code != NULL ? *code : rc == 0 ? Q2KMS_WATCHDOG : Q2KMS_RESTORE;
++	printf("exit: %d (%s)\n", out, exit_name(out));
++	fflush(stdout);
++	_exit(out);
++}
++
++//! The watchdog, at least once a refresh while the room is on the display: takes it off if it is too old.
++static void
++watch_room(struct q2kms_target *t)
++{
++	const int64_t since = atomic_load(&t->room_since_ns);
++	if (since == 0 || os_monotonic_get_ns() - since <= atomic_load(&t->room_max_ns)) {
++		return;
++	}
++	if (pthread_mutex_trylock(&t->kms_mu) != 0) {
++		return; // the next frame is on its way to the display: looked at again after it
++	}
++	const int64_t age = os_monotonic_get_ns() - atomic_load(&t->room_since_ns);
++	if (atomic_load(&t->room_since_ns) != 0 && age > atomic_load(&t->room_max_ns) && !atomic_load(&t->dying)) {
++		const enum q2kms_rc rc = q2kms_show_black(&t->kms);
++		if (rc != Q2KMS_OK && !atomic_exchange(&t->dying, 1)) {
++			watchdog_end(t, "a frame of the room is too old, and the black buffer was refused", &(int){rc});
++		}
++		atomic_store(&t->room_since_ns, 0);
++		u_passthrough_withdraw("no newer frame came in time");
++		SAY("room: its last frame was %.0f ms old: black\n", (double)age / 1e6);
++	}
++	pthread_mutex_unlock(&t->kms_mu);
++}
++
+ static void *
+ watchdog_thread(void *arg)
+ {
+@@ -459,7 +517,10 @@ watchdog_thread(void *arg)
+ 	SAY("%s\n", msg);
+ 
+ 	while (!atomic_load(&t->watchdog_stop)) {
+-		usleep(WATCHDOG_TICK_US);
++		// Once a refresh while the room is on the display or its pictures are asked for, which comes well before.
++		const bool room = atomic_load(&t->room_since_ns) != 0 || u_passthrough_wanted();
++		usleep(room ? (useconds_t)(atomic_load(&t->room_max_ns) / ROOM_REFRESHES / 1000) : WATCHDOG_TICK_US);
++		watch_room(t);
+ 
+ 		int64_t now = os_monotonic_get_ns();
+ 		int64_t since = atomic_load(&t->present_since_ns);
+@@ -487,17 +548,10 @@ watchdog_thread(void *arg)
+ 		if (atomic_exchange(&t->dying, 1)) {
+ 			return NULL;
+ 		}
+-		const char *what = NULL;
+-		int rc = q2kms_emergency_restore(&t->kms, &what);
+-		SAY("watchdog: %s\n", why);
+-		SAY("emergency %s committed rc=%d\n", what, rc);
+-		forget_room_now();
+-		// A stall has its own status whatever the restore did (the line above says), so the caller can start a new
+-		// session; the time limit keeps the watchdog's.
+-		int code = stalled ? (first ? Q2KMS_STALLED : Q2KMS_STALLED_FIRST) : rc == 0 ? Q2KMS_WATCHDOG : Q2KMS_RESTORE;
+-		printf("exit: %d (%s)\n", code, exit_name(code));
+-		fflush(stdout);
+-		_exit(code);
++		// A stall has its own status whatever the restore did (its line says), so the caller can start a new session;
++		// the time limit keeps the watchdog's.
++		const int code = first ? Q2KMS_STALLED : Q2KMS_STALLED_FIRST;
++		watchdog_end(t, why, stalled ? &code : NULL);
+ 	}
+ 	return NULL;
+ }
+@@ -1758,6 +1812,36 @@ target_image_cleared(struct comp_target *ct, uint32_t index)
+ 	t->released[index] = true;
+ }
+ 
++//! The compositor's thread or the one that made it, which may not be the first to use the display.
++static bool
++target_make_black(struct comp_target *ct)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	int trc = 0;
++	pthread_mutex_lock(&t->kms_mu);
++	const enum q2kms_rc rc = q2kms_create_black(&t->kms, &trc);
++	pthread_mutex_unlock(&t->kms_mu);
++	SAY("black: %s (%s, rc=%d)\n", rc == Q2KMS_OK ? "a buffer for when the view of the room has to go" : "none",
++	    rc == Q2KMS_OK ? "ok" : exit_name(rc), trc);
++	return rc == Q2KMS_OK;
++}
++
++static bool
++target_show_black(struct comp_target *ct)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	pthread_mutex_lock(&t->kms_mu);
++	if (!t->idle && t->kms.taken_over && !t->kms.restored) {
++		const enum q2kms_rc rc = q2kms_show_black(&t->kms);
++		if (rc != Q2KMS_OK) {
++			fatal(t, rc, "the black buffer was refused");
++		}
++	}
++	atomic_store(&t->room_since_ns, 0);
++	pthread_mutex_unlock(&t->kms_mu);
++	return true;
++}
++
+ static void
+ sample_line(struct q2kms_target *t, int i, const char *tag)
+ {
+@@ -2059,6 +2143,7 @@ display_idle(void *user, bool idle, char *why, size_t why_len)
+ 		bool shown = t->kms.taken_over;
+ 		enum q2kms_rc rc = q2kms_release(&t->kms);
+ 		if (rc == Q2KMS_OK) {
++			atomic_store(&t->room_since_ns, 0);
+ 			t->idle = true;
+ 			t->idle_frames = 0;
+ 		}
+@@ -2227,6 +2312,22 @@ struct frame_times
+ static VkResult
+ show_buffer(struct q2kms_target *t, int i, const struct frame_times *ft)
+ {
++	// A frame of the room that took too long, or whose turn is over because the watchdog has been there, is shown
++	// without it: the client's image alone if that is under it, else black.
++	const int64_t room_max_ns = ROOM_REFRESHES * q2kms_period_ns(&t->kms, t->kms.rate);
++	const int64_t drawn_ns = t->cur_woke_ns != 0 ? t->cur_woke_ns : ft->t0;
++	bool room = u_passthrough_is_shown();
++	struct frame_times without;
++	if (room && t->kms.fb[Q2KMS_BLACK_FB].fb_id != 0 &&
++	    (u_passthrough_is_withdrawn() || os_monotonic_get_ns() - drawn_ns > room_max_ns)) {
++		without = *ft;
++		without.over_area = NULL;
++		i = ft->over_area != NULL ? i : Q2KMS_BLACK_FB;
++		ft = &without;
++		room = false;
++		u_passthrough_withdraw("a frame of it was too old when it was ready");
++	}
++
+ 	const int64_t fid = t->pace.frame_id;
+ 	const double fence_ms = ft->fence_ms;
+ 	const double copy_gpu_ms = ft->copy_gpu_ms;
+@@ -2236,7 +2337,7 @@ show_buffer(struct q2kms_target *t, int i, const struct frame_times *ft)
+ 	double wake_late_ms = (t->cur_woke_ns != 0 && t->cur_wake_plan_ns != 0)
+ 	                          ? (double)(t->cur_woke_ns - t->cur_wake_plan_ns) / 1e6
+ 	                          : 0.0;
+-	if (i >= Q2KMS_NUM_FB && ft->over_area == NULL) {
++	if (i >= Q2KMS_NUM_FB && i < Q2KMS_NUM_FB_ALL && ft->over_area == NULL) {
+ 		q2kms_pace_ready_client(&t->pace, t1);
+ 	} else {
+ 		q2kms_pace_ready(&t->pace, t1);
+@@ -2285,6 +2386,8 @@ show_buffer(struct q2kms_target *t, int i, const struct frame_times *ft)
+ 			fatal(t, rc, "flip failed");
+ 		}
+ 	}
++	atomic_store(&t->room_max_ns, room_max_ns);
++	atomic_store(&t->room_since_ns, room ? drawn_ns : 0);
+ 	pthread_mutex_unlock(&t->kms_mu);
+ 	double flip_ms = ms_since(t1);
+ 	q2kms_trace_mark(&t->trace, fid, Q2KMS_TP_FLIP, os_monotonic_get_ns());
+@@ -2898,6 +3001,8 @@ target_create(struct comp_compositor *c)
+ 	t->base.present_display_image = target_present_display_image;
+ 	t->base.plan_drawing = target_plan_drawing;
+ 	t->base.image_cleared = target_image_cleared;
++	t->base.make_black = target_make_black;
++	t->base.show_black = target_show_black;
+ 	t->base.set_title = target_set_title;
+ 	t->base.queue_supports_present = target_queue_supports_present;
+ 	t->base.is_shared_presentable_image = target_is_shared_presentable_image;
+@@ -2917,6 +3022,7 @@ target_create(struct comp_compositor *c)
+ 	t->kms.fake_dump = debug_get_option_q2kms_fake_dump();
+ 	t->acquired = -1;
+ 	atomic_store(&t->session_running, 1);
++	atomic_store(&t->room_max_ns, ROOM_REFRESHES * Q2_PANEL_PERIOD_NS);
+ 	pthread_mutex_init(&t->kms_mu, NULL);
+ 	t->stall_ns = debug_get_num_option_q2kms_stall_ms() * 1000000LL;
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 1877194d..6cc6093c 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -62,6 +62,9 @@ if(XRT_HAVE_VULKAN)
+ 	if(XRT_BUILD_DRIVER_QUEST2)
+ 		list(APPEND tests tests_q2_passthrough)
+ 	endif()
++	if(XRT_BUILD_DRIVER_QUEST2 AND XRT_BUILD_DRIVER_SIMULATED)
++		list(APPEND tests tests_comp_main_passthrough_stall)
++	endif()
+ endif()
+ if(XRT_FEATURE_OPENXR)
+ 	list(APPEND tests tests_input_transform tests_binding_registry)
+@@ -185,6 +188,24 @@ if(XRT_HAVE_VULKAN)
+ 							    ${PROJECT_SOURCE_DIR}/src/xrt/drivers
+ 			)
+ 	endif()
++	if(TARGET tests_comp_main_passthrough_stall)
++		# The display target comes from q2kms_view.c, which includes it, not from the library.
++		target_sources(tests_comp_main_passthrough_stall PRIVATE q2kms_view.c)
++		target_link_libraries(
++			tests_comp_main_passthrough_stall
++			PRIVATE
++				comp_main
++				comp_multi
++				comp_util
++				aux_vk
++				drv_simulated
++				xrt-interfaces
++			)
++		target_include_directories(
++			tests_comp_main_passthrough_stall PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor
++								  ${PROJECT_SOURCE_DIR}/src/xrt/drivers
++			)
++	endif()
+ 	if(TARGET tests_comp_main_display_images)
+ 		target_link_libraries(
+ 			tests_comp_main_display_images PRIVATE comp_main comp_multi comp_util aux_vk drv_simulated
+diff --git a/tests/q2kms_view.c b/tests/q2kms_view.c
+new file mode 100644
+index 00000000..b5d2908a
+--- /dev/null
++++ b/tests/q2kms_view.c
+@@ -0,0 +1,39 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief The Quest 2 display target with a look at what it has on the display (its test mode, no display is used).
++ */
++
++// A software GPU draws a frame in the time the panel shows several.
++#define ROOM_REFRESHES 60
++
++#include "main/comp_window_q2kms.c"
++
++#include "q2kms_view.h"
++
++uint32_t
++q2kms_view_pixel(struct comp_target *ct)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	uint32_t px = 0;
++	pthread_mutex_lock(&t->kms_mu);
++	const int i = t->kms.shown;
++	if (i >= 0 && t->kms.fb[i].map != NULL) {
++		// A quarter down and across: the middle of an eye.
++		const struct q2kms_fb *f = &t->kms.fb[i];
++		memcpy(&px, f->map + (uint64_t)Q2KMS_MODE_H / 4 * f->pitch + Q2KMS_MODE_W / 4 * 4, sizeof(px));
++	}
++	pthread_mutex_unlock(&t->kms_mu);
++	return px & 0xffffff;
++}
++
++bool
++q2kms_view_is_black_buffer(struct comp_target *ct)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	pthread_mutex_lock(&t->kms_mu);
++	const bool black = t->kms.shown == Q2KMS_BLACK_FB;
++	pthread_mutex_unlock(&t->kms_mu);
++	return black;
++}
+diff --git a/tests/q2kms_view.h b/tests/q2kms_view.h
+new file mode 100644
+index 00000000..74aa471f
+--- /dev/null
++++ b/tests/q2kms_view.h
+@@ -0,0 +1,29 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief What the Quest 2 display target has on the display, for tests. See q2kms_view.c.
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct comp_target;
++
++//! The pixel in the middle of an eye, 0xRRGGBB.
++uint32_t
++q2kms_view_pixel(struct comp_target *ct);
++
++//! Whether the black buffer is on the display, not one the GPU draws.
++bool
++q2kms_view_is_black_buffer(struct comp_target *ct);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/tests/tests_comp_main_passthrough.cpp b/tests/tests_comp_main_passthrough.cpp
+index c07a4795..70d5168f 100644
+--- a/tests/tests_comp_main_passthrough.cpp
++++ b/tests/tests_comp_main_passthrough.cpp
+@@ -6,7 +6,11 @@
+  * is on the panel where a wearer would see it; over a client's display image the view comes on the second plane, and the
+  * client's image is neither read nor replaced by a copy; it follows the head's place around the boundary. However it
+  * ends, nothing of the made-up pictures is left in the process or in the target's images. The same when any step of
+- * drawing it fails, and then it does not come back. The target is the debug image one, its pictures read back.
++ * drawing it fails, and then it does not come back; and when the frame after it fails, also the last one of all. The
++ * target is the debug image one, its pictures read back.
++ *
++ * Nothing here depends on how fast this PC draws: what is waited for has a long limit, and the fade is held against the
++ * time each frame was drawn for.
+  */
+ 
+ #include "xrt/xrt_config_os.h"
+@@ -60,6 +64,9 @@ static VkDeviceMemory readback_mem;
+ static uint32_t *readback_map;
+ static std::mutex picture_lock;
+ static std::vector<uint32_t> own_picture, over_picture;
++static std::vector<std::pair<int64_t, int>> fade; //!< of each frame over the client's image: its time and middle alpha
++static std::atomic<int> blacks;     //!< times the target's black picture was shown
++static std::atomic<int> on_display; //!< the target's own image that is, -1 none
+ static VkResult (*debug_present)(struct comp_target *, struct vk_bundle_queue *, uint32_t, uint64_t, int64_t, int64_t);
+ static void (*debug_create_images)(struct comp_target *,
+                                    const struct comp_target_create_images_info *,
+@@ -211,9 +218,24 @@ static VkResult
+ fake_present_client(struct comp_target *, uint32_t)
+ {
+ 	client_only++;
++	on_display = -1;
+ 	return VK_SUCCESS;
+ }
+ 
++static bool
++fake_make_black(struct comp_target *)
++{
++	return true;
++}
++
++static bool
++fake_show_black(struct comp_target *)
++{
++	blacks++;
++	on_display = -1;
++	return true;
++}
++
+ static void
+ fake_create_images(struct comp_target *ct,
+                    const struct comp_target_create_images_info *info,
+@@ -292,6 +314,19 @@ fake_destroy(struct comp_target *ct)
+ 	debug_destroy(ct);
+ }
+ 
++//! The middle one of the picture's alphas: the wall's lines do not count.
++static int
++middle_alpha(const std::vector<uint32_t> &pic)
++{
++	std::vector<uint8_t> a;
++	for (size_t i = 0; i < pic.size(); i += 97) {
++		a.push_back((uint8_t)(pic[i] >> 24));
++	}
++	REQUIRE_FALSE(a.empty());
++	std::nth_element(a.begin(), a.begin() + (long)a.size() / 2, a.end());
++	return a[a.size() / 2];
++}
++
+ static VkResult
+ fake_present_own(struct comp_target *ct,
+                  struct vk_bundle_queue *queue,
+@@ -306,6 +341,7 @@ fake_present_own(struct comp_target *ct,
+ 	if (picture_next.exchange(false)) {
+ 		read_back(ct, index, fault_picture);
+ 	}
++	on_display = (int)index;
+ 	whole++;
+ 	const VkResult ret = debug_present(ct, queue, index, value, desired_ns, slop_ns);
+ 	return fails(Fault::Present, u_passthrough_is_shown()) ? VK_ERROR_DEVICE_LOST : ret;
+@@ -318,6 +354,12 @@ fake_present_over(struct comp_target *ct, struct vk_bundle_queue *queue, uint32_
+ 	if (picture_next.exchange(false)) {
+ 		read_back(ct, own_index, fault_picture);
+ 	}
++	{
++		const int alpha = middle_alpha(over_picture); // only this thread writes it
++		std::lock_guard<std::mutex> l(picture_lock);
++		fade.emplace_back(ct->c->frame.rendering.predicted_display_time_ns, alpha);
++	}
++	on_display = (int)own_index;
+ 	over++;
+ 	const VkResult ret = debug_present(ct, queue, own_index, 0, 0, 0);
+ 	return fails(Fault::Present, u_passthrough_is_shown()) ? VK_ERROR_DEVICE_LOST : ret;
+@@ -331,6 +373,8 @@ static void
+ fake_plan(struct comp_target *, bool)
+ {}
+ 
++static bool has_black = true; //!< the target has a picture to show without the GPU
++
+ static bool
+ fake_create(const struct comp_target_factory *, struct comp_compositor *c, struct comp_target **out_ct)
+ {
+@@ -351,6 +395,10 @@ fake_create(const struct comp_target_factory *, struct comp_compositor *c, struc
+ 	debug_destroy = ct->destroy;
+ 	ct->destroy = fake_destroy;
+ 	ct->image_cleared = fake_cleared;
++	if (has_black) {
++		ct->make_black = fake_make_black;
++		ct->show_black = fake_show_black;
++	}
+ 	return true;
+ }
+ 
+@@ -360,14 +408,26 @@ push_event(struct xrt_session_event_sink *, const union xrt_session_event *)
+ 	return XRT_SUCCESS;
+ }
+ 
++//! True as soon as @p what is; the limit is for something that never comes, not for a slow PC.
++template <typename F>
+ static bool
+-wait_for(std::atomic<int> &what, int n)
++until(F what)
+ {
+-	const int end = what.load() + n;
+-	for (int ms = 0; ms < 5000 && what.load() < end; ms++) {
++	const int64_t end = (int64_t)os_monotonic_get_ns() + 30 * (int64_t)U_TIME_1S_IN_NS;
++	while (!what()) {
++		if ((int64_t)os_monotonic_get_ns() > end) {
++			return false;
++		}
+ 		usleep(1000);
+ 	}
+-	return what.load() >= end;
++	return true;
++}
++
++static bool
++wait_for(std::atomic<int> &what, int n)
++{
++	const int end = what.load() + n;
++	return until([&] { return what.load() >= end; });
+ }
+ 
+ //! The simulated head, moved, lost and taken off by the test.
+@@ -411,19 +471,6 @@ fake_roles(struct xrt_system_devices *, struct xrt_system_roles *out)
+ 	return XRT_SUCCESS;
+ }
+ 
+-//! The middle one of the picture's alphas: the wall's lines do not count.
+-static int
+-middle_alpha(const std::vector<uint32_t> &pic)
+-{
+-	std::vector<uint8_t> a;
+-	for (size_t i = 0; i < pic.size(); i += 97) {
+-		a.push_back((uint8_t)(pic[i] >> 24));
+-	}
+-	REQUIRE_FALSE(a.empty());
+-	std::nth_element(a.begin(), a.begin() + (long)a.size() / 2, a.end());
+-	return a[a.size() / 2];
+-}
+-
+ //! A mark in the room: @p right and @p up degrees from straight ahead, on the surface the room is taken to be.
+ struct Mark
+ {
+@@ -500,6 +547,7 @@ struct Cameras
+ 	u_passthrough_rig rig = make_rig();
+ 	std::atomic<bool> stop{false};
+ 	std::atomic<float> right{0.0f}, up{0.0f};
++	std::atomic<int> sets{0}; //!< pictures given to the compositor
+ 	std::thread thread;
+ 
+ 	void
+@@ -540,6 +588,7 @@ struct Cameras
+ 				if (sheet != nullptr) {
+ 					draw(sheet, stride);
+ 					u_passthrough_write_end((int64_t)os_monotonic_get_ns(), 1.0f);
++					sets++;
+ 				}
+ 				usleep(33000);
+ 			}
+@@ -609,6 +658,7 @@ struct Service
+ 		setenv("XRT_COMPOSITOR_COMPUTE", "0", 1);
+ 		setenv("OQVR_PASSTHROUGH", "auto", 1);
+ 		setenv("OQVR_BOUNDARY_FILE", "off", 1);
++		setenv("OQVR_PASSTHROUGH_LOST_S", "10", 1); // still for 4 s, complete after 10
+ 		struct comp_target_factory ctf = comp_target_factory_debug_image;
+ 		ctf.create_target = fake_create;
+ 
+@@ -714,6 +764,25 @@ struct Service
+ 	}
+ };
+ 
++static bool
++all_dark(const std::vector<uint32_t> &pic, uint32_t mask)
++{
++	return !pic.empty() && std::all_of(pic.begin(), pic.end(), [mask](uint32_t v) { return (v & mask) == 0; });
++}
++
++static bool
++own_images_dark()
++{
++	for (uint32_t i = 0; i < fake_ct->image_count; i++) {
++		std::vector<uint32_t> pic;
++		read_back(fake_ct, i, pic);
++		if (!all_dark(pic, 0xffffff)) {
++			return false;
++		}
++	}
++	return true;
++}
++
+ /*!
+  * Whatever ends the view, nothing of it stays: no picture anywhere, and nothing in the target's images, which are
+  * not drawn again as long as the client's image is on the panel. Lines of one colour are what a cleared one has.
+@@ -722,13 +791,9 @@ static void
+ nothing_left(const char *after)
+ {
+ 	CAPTURE(after);
+-	for (int ms = 0; ms < 3000 && u_passthrough_wanted(); ms++) {
+-		usleep(1000);
+-	}
+-	CHECK_FALSE(u_passthrough_wanted());
+-	usleep(100000); // a few frames
+-	CHECK_FALSE(u_passthrough_is_shown());
+-	CHECK(find_pattern() == 0);
++	CHECK(until([] { return !u_passthrough_wanted() && !u_passthrough_is_shown(); }));
++	CHECK(until([] { return find_pattern() == 0; })); // one sheet a frame
++	CHECK(until([] { return own_images_dark(); }));   // the one that was on the display last: a frame later
+ 	for (uint32_t i = 0; i < fake_ct->image_count; i++) {
+ 		CAPTURE(i);
+ 		std::vector<uint32_t> pic;
+@@ -765,10 +830,7 @@ TEST_CASE("the view of the room through the main compositor", "[.][needgpu]")
+ 	REQUIRE(wait_for(client_only, 10));
+ 	CHECK(over.load() == 0);
+ 	CHECK_FALSE(u_passthrough_is_shown());
+-	for (int ms = 0; ms < 5000 && !u_passthrough_is_missing(); ms++) {
+-		usleep(1000);
+-	}
+-	CHECK(u_passthrough_is_missing()); // and the menu can say so
++	CHECK(until(u_passthrough_is_missing)); // and the menu can say so
+ 
+ 	// The pictures come: the view comes in on the second plane, over the client's image, and then stands alone.
+ 	cams.start();
+@@ -798,8 +860,8 @@ TEST_CASE("the view of the room through the main compositor", "[.][needgpu]")
+ 	for (const Mark &m : {Mark{0, 0}, Mark{12, -20}, Mark{-12, -20}, Mark{8, 12}, Mark{-10, 34}, Mark{10, 34}}) {
+ 		cams.right = m.right;
+ 		cams.up = m.up;
+-		usleep(100000);
+-		REQUIRE(wait_for(whole, 8));
++		REQUIRE(wait_for(cams.sets, 3)); // the first may be half drawn with the last mark
++		REQUIRE(wait_for(whole, 4));
+ 		std::vector<uint32_t> pic;
+ 		{
+ 			std::lock_guard<std::mutex> l(picture_lock);
+@@ -843,11 +905,7 @@ TEST_CASE("the view of the room through the main compositor", "[.][needgpu]")
+ 
+ 	// The headset comes off: that ends it, also for whoever puts it on again.
+ 	head_worn = false;
+-	for (int ms = 0; ms < 5000 && (u_passthrough_is_asked() || u_passthrough_is_shown()); ms++) {
+-		usleep(1000);
+-	}
+-	CHECK_FALSE(u_passthrough_is_asked());
+-	CHECK_FALSE(u_passthrough_is_shown());
++	CHECK(until([] { return !u_passthrough_is_asked() && !u_passthrough_is_shown(); }));
+ 	nothing_left("the headset came off"); // the cameras' pictures are left alone too
+ 	usleep(100000);
+ 	head_worn = true;
+@@ -879,7 +937,7 @@ TEST_CASE("the view of the room through the main compositor", "[.][needgpu]")
+ 	usleep(100000);
+ 	head_x = 0.0f;
+ 	usleep(700000);
+-	REQUIRE(wait_for(over, 20));
++	REQUIRE(wait_for(over, 5));
+ 	CHECK(whole.load() == whole_before);
+ 	CHECK(client_only.load() == client_before);
+ 	{
+@@ -897,23 +955,28 @@ TEST_CASE("the view of the room through the main compositor", "[.][needgpu]")
+ 	// The position is lost inside: the application stays.
+ 	head_tracked = false;
+ 	usleep(700000);
+-	REQUIRE(wait_for(client_only, 20));
++	REQUIRE(wait_for(client_only, 5));
+ 	CHECK_FALSE(u_passthrough_is_shown());
+ 	// For seconds: nobody knows where the wearer is, and the room comes slowly.
+ 	const int client_now = client_only.load();
+-	REQUIRE(wait_for(over, 20));
+-	CHECK(client_only.load() > client_now);
+-	int most = 0, last_alpha = 0, biggest_step = 0;
+-	const int whole_now = whole.load();
+-	for (int ms = 0; ms < 6000 && whole.load() == whole_now; ms += 50) {
+-		usleep(50000);
++	{
+ 		std::lock_guard<std::mutex> l(picture_lock);
+-		last_alpha = most;
+-		most = std::max(most, middle_alpha(over_picture));
+-		biggest_step = std::max(biggest_step, most - last_alpha);
++		fade.clear();
+ 	}
+-	CHECK(most > 200);
+-	CHECK(biggest_step < 40);
++	REQUIRE(wait_for(whole, 1));
++	{
++		// Level at both ends over 6 s: a quarter a second at its steepest, whatever frames there were.
++		std::lock_guard<std::mutex> l(picture_lock);
++		REQUIRE(fade.size() > 2);
++		CHECK(fade.back().second > fade.front().second);
++		int too_quick = 0;
++		for (size_t i = 1; i < fade.size(); i++) {
++			const double s = (double)(fade[i].first - fade[i - 1].first) / (double)U_TIME_1S_IN_NS;
++			too_quick += fade[i].second - fade[i - 1].second > 255.0 * 0.25 * s + 2.0 ? 1 : 0;
++		}
++		CHECK(too_quick == 0);
++	}
++	CHECK(client_only.load() > client_now);
+ 	REQUIRE(wait_for(whole, 10));
+ 	head_tracked = true;
+ 	REQUIRE(wait_for(client_only, 20));
+@@ -938,13 +1001,14 @@ TEST_CASE("the view of the room through the main compositor", "[.][needgpu]")
+ 	REQUIRE(wait_for(whole, 10));
+ 	CHECK(find_pattern() > 0);
+ 	xrt_comp_end_session(xc);
+-	usleep(300000);
+ 	nothing_left("the last session ended");
+ 
+ 	// The service stops under the view.
+ 	REQUIRE(xrt_comp_begin_session(xc, &svc.begin) == XRT_SUCCESS);
+-	u_passthrough_set_asked(true);
++	u_passthrough_set_asked(false); // after a long enough pause the first frame does that
+ 	client_frame();
++	REQUIRE(wait_for(client_only, 5));
++	u_passthrough_set_asked(true);
+ 	REQUIRE(wait_for(whole, 10));
+ 	grey_at_end = 0;
+ 	svc.end();
+@@ -957,12 +1021,6 @@ TEST_CASE("the view of the room through the main compositor", "[.][needgpu]")
+ 	svc.end_head();
+ }
+ 
+-static bool
+-all_dark(const std::vector<uint32_t> &pic, uint32_t mask)
+-{
+-	return !pic.empty() && std::all_of(pic.begin(), pic.end(), [mask](uint32_t v) { return (v & mask) == 0; });
+-}
+-
+ TEST_CASE("a step of drawing the room that fails ends the view for good", "[.][needgpu]")
+ {
+ 	struct Step
+@@ -1031,17 +1089,18 @@ TEST_CASE("a step of drawing the room that fails ends the view for good", "[.][n
+ 		if (step.fault == Fault::Clear) {
+ 			u_passthrough_set_asked(false);
+ 		}
+-		for (int ms = 0; ms < 5000 && u_passthrough_failure() == nullptr; ms++) {
+-			usleep(1000);
+-		}
++		CHECK(until([] { return u_passthrough_failure() != nullptr; }));
+ 		CHECK(fault.load() == Fault::None); // it was met
+-		usleep(100000);
+ 	}
+ 
+ 	REQUIRE(u_passthrough_failure() != nullptr);
+ 	CHECK(std::string(u_passthrough_failure()) == step.why);
+ 	if (step.fault == Fault::Memory || step.fault == Fault::MemorySecondSet) {
+-		// The frame it happened in was shown: with nothing of an earlier one. The wall may be in it.
++		// The frame it happened in is shown a little later: with nothing of an earlier one. The wall may be in it.
++		REQUIRE(until([] {
++			std::lock_guard<std::mutex> l(picture_lock);
++			return !fault_picture.empty();
++		}));
+ 		std::lock_guard<std::mutex> l(picture_lock);
+ 		const bool wall = step.over && step.fault == Fault::Memory;
+ 		CHECK(grey(fault_picture) == 0);
+@@ -1051,9 +1110,9 @@ TEST_CASE("a step of drawing the room that fails ends the view for good", "[.][n
+ 	// The application is back, whoever asks, wherever the head is, and nothing is tried again.
+ 	for (int i = 0; i < 2; i++) {
+ 		CHECK_FALSE(u_passthrough_is_offered());
+-		CHECK_FALSE(u_passthrough_is_shown());
+-		CHECK_FALSE(u_passthrough_wanted());
+-		CHECK((at_start || !u_passthrough_is_asked())); // without the pipelines there is nobody to take it back
++		CHECK(until([] { return !u_passthrough_is_shown() && !u_passthrough_wanted(); }));
++		// Without the pipelines there is nobody to take it back.
++		CHECK((at_start || until([] { return !u_passthrough_is_asked(); })));
+ 		if (step.over) {
+ 			REQUIRE(wait_for(over, 10)); // the wall, over it
+ 			std::lock_guard<std::mutex> l(picture_lock);
+@@ -1062,7 +1121,6 @@ TEST_CASE("a step of drawing the room that fails ends the view for good", "[.][n
+ 			REQUIRE(wait_for(client_only, 10));
+ 		}
+ 		u_passthrough_set_asked(true);
+-		usleep(100000);
+ 	}
+ 	CHECK(room_pipelines.load() == made);
+ 	u_passthrough_set_asked(false);
+@@ -1101,3 +1159,44 @@ TEST_CASE("a step of drawing the room that fails ends the view for good", "[.][n
+ 	u_passthrough_set_rig(nullptr);
+ 	svc.end_head();
+ }
++
++TEST_CASE("the room does not stay on the display when the frame after it fails", "[.][needgpu]")
++{
++	// The last session ends under the view: one frame without it is drawn, and the GPU does not take it. Nothing is
++	// drawn after that, and nobody watches a display without a session.
++	has_black = GENERATE(true, false);
++	CAPTURE(has_black);
++	head_x = 0.0f;
++	head_tracked = head_worn = true;
++	fault = Fault::None;
++	blacks = 0;
++	grey_at_end = 0;
++	Service svc;
++	Cameras cams;
++	cams.start();
++	svc.client_frame();
++	u_passthrough_set_asked(true);
++	REQUIRE(wait_for(whole, 10));
++	{
++		std::lock_guard<std::mutex> l(picture_lock);
++		CHECK(grey(own_picture) > own_picture.size() / 2);
++	}
++	CHECK(blacks.load() == 0);
++
++	fault = Fault::Clear; // the next submit without the view
++	xrt_comp_end_session(svc.xc);
++	REQUIRE(until([] { return fault.load() == Fault::None; }));
++	CHECK(until([] { return u_passthrough_failure() != nullptr; }));
++	nothing_left("the last frame failed");
++	CHECK(blacks.load() == (has_black ? 1 : 0));
++	CHECK((has_black ? on_display.load() == -1 : true));
++	CHECK(std::string(u_passthrough_failure()) == "the frame after it did not reach the display");
++	CHECK_FALSE(u_passthrough_is_offered());
++
++	svc.end();
++	CHECK(grey_at_end == 0);
++	cams.end();
++	has_black = true;
++	u_passthrough_set_rig(nullptr);
++	svc.end_head();
++}
+diff --git a/tests/tests_comp_main_passthrough_stall.cpp b/tests/tests_comp_main_passthrough_stall.cpp
+new file mode 100644
+index 00000000..d2c409d0
+--- /dev/null
++++ b/tests/tests_comp_main_passthrough_stall.cpp
+@@ -0,0 +1,213 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief A GPU that stops while the view of the room is on the display: the whole main compositor with the Quest 2
++ * display target in its test mode, and a GPU whose work does not end until the test lets it. The room has to be off the
++ * display while the GPU still stands, with a session and without one. Only the order of things is checked, not how long
++ * they take: the target's limit is made longer for a software GPU (q2kms_view.c).
++ */
++
++#include "xrt/xrt_config_os.h"
++#include "xrt/xrt_compositor.h"
++#include "xrt/xrt_device.h"
++#include "xrt/xrt_session.h"
++#include "xrt/xrt_system.h"
++
++#include "main/comp_compositor.h"
++#include "main/comp_main_interface.h"
++#include "main/comp_target.h"
++#include "main/comp_window.h"
++
++#include "os/os_time.h"
++#include "util/u_distortion_mesh.h"
++#include "util/u_passthrough.h"
++
++#include "simulated/simulated_interface.h"
++
++#include "passthrough_rig.hpp"
++#include "q2kms_view.h"
++
++#include "catch_amalgamated.hpp"
++
++#include <atomic>
++#include <cstdlib>
++#include <cstring>
++#include <thread>
++
++#include <unistd.h>
++
++static struct comp_target *target;
++static struct vk_bundle real; //!< the driver's functions
++static std::atomic<bool> stands; //!< the GPU
++static std::atomic<int> waiting; //!< for it
++static std::atomic<bool> refuses; //!< it takes no work
++
++//! The target gives a frame 2 s before it ends the process: less than that.
++static constexpr int64_t kStandsNs = 1500 * (int64_t)U_TIME_1MS_IN_NS;
++
++template <typename F>
++static bool
++until(F what, int64_t for_ns = 30 * (int64_t)U_TIME_1S_IN_NS)
++{
++	const int64_t end = (int64_t)os_monotonic_get_ns() + for_ns;
++	while (!what()) {
++		if ((int64_t)os_monotonic_get_ns() > end) {
++			return false;
++		}
++		usleep(1000);
++	}
++	return true;
++}
++
++static void
++wait_while_it_stands()
++{
++	waiting++;
++	while (stands) {
++		usleep(1000);
++	}
++	waiting--;
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++standing_fences(VkDevice dev, uint32_t count, const VkFence *fences, VkBool32 all, uint64_t timeout_ns)
++{
++	wait_while_it_stands();
++	return real.vkWaitForFences(dev, count, fences, all, timeout_ns);
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++standing_idle(VkQueue queue)
++{
++	wait_while_it_stands();
++	return real.vkQueueWaitIdle(queue);
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++refused_submit(VkQueue queue, uint32_t count, const VkSubmitInfo *infos, VkFence fence)
++{
++	return refuses ? VK_ERROR_OUT_OF_DEVICE_MEMORY : real.vkQueueSubmit(queue, count, infos, fence);
++}
++
++static bool
++create_target(const struct comp_target_factory *, struct comp_compositor *c, struct comp_target **out_ct)
++{
++	if (!comp_target_factory_q2kms.create_target(&comp_target_factory_q2kms, c, out_ct)) {
++		return false;
++	}
++	target = *out_ct;
++	return true;
++}
++
++static xrt_result_t
++push_event(struct xrt_session_event_sink *, const union xrt_session_event *)
++{
++	return XRT_SUCCESS;
++}
++
++//! Whether the room is on the display: nothing else here is brighter than black.
++static bool
++room_there()
++{
++	return q2kms_view_pixel(target) != 0;
++}
++
++TEST_CASE("a GPU that stops does not leave the room on the display", "[.][needgpu]")
++{
++	setenv("XRT_COMPOSITOR_COMPUTE", "0", 1);
++	setenv("OQVR_PASSTHROUGH", "auto", 1);
++	setenv("OQVR_BOUNDARY_FILE", "off", 1);
++	setenv("OQVR_KMS_FAKE", "1", 1);
++
++	struct xrt_pose centre = {};
++	centre.orientation.w = 1.f;
++	struct xrt_device *xdev = simulated_hmd_create(SIMULATED_MOVEMENT_STATIONARY, &centre);
++	REQUIRE(xdev != nullptr);
++	u_distortion_mesh_fill_in_compute(xdev);
++	xdev->hmd->screens[0].nominal_frame_interval_ns = U_TIME_1S_IN_NS / 120;
++
++	struct comp_target_factory ctf = comp_target_factory_q2kms;
++	ctf.create_target = create_target;
++	struct xrt_system_compositor *xsysc = nullptr;
++	REQUIRE(comp_main_create_system_compositor(xdev, &ctf, nullptr, &xsysc) == XRT_SUCCESS);
++	struct vk_bundle *vk = &target->c->base.vk;
++	real = *vk;
++	vk->vkWaitForFences = standing_fences;
++	vk->vkQueueWaitIdle = standing_idle;
++	vk->vkQueueSubmit = refused_submit;
++
++	struct xrt_session_event_sink sink = {push_event};
++	struct xrt_session_info xsi = {};
++	struct xrt_compositor_native *xcn = nullptr;
++	REQUIRE(xrt_syscomp_create_native_compositor(xsysc, &xsi, &sink, &xcn) == XRT_SUCCESS);
++	struct xrt_compositor *xc = &xcn->base;
++	struct xrt_begin_session_info begin = {};
++	begin.view_type = XRT_VIEW_TYPE_STEREO;
++
++	// Cameras that see one grey everywhere.
++	const u_passthrough_rig rig = make_rig();
++	u_passthrough_set_rig(&rig);
++	std::atomic<bool> stop{false};
++	std::thread cameras([&] {
++		while (!stop) {
++			size_t stride = 0;
++			uint8_t *sheet = u_passthrough_write_begin(&stride);
++			if (sheet != nullptr) {
++				memset(sheet, 120, stride * U_PASSTHROUGH_SHEET_H);
++				u_passthrough_write_end((int64_t)os_monotonic_get_ns(), 1.0f);
++			}
++			usleep(33000);
++		}
++	});
++
++	auto start = [&] {
++		REQUIRE(xrt_comp_begin_session(xc, &begin) == XRT_SUCCESS);
++		REQUIRE(until([] {
++			u_passthrough_set_asked(true); // again and again: the last session's end takes it back
++			return room_there();
++		}));
++	};
++	start();
++	CHECK(u_passthrough_is_offered());
++
++	// It stops under the view. Everything of the compositor waits for it, and the room goes all the same.
++	stands = true;
++	REQUIRE(until([] { return waiting.load() > 0; }));
++	CHECK(until([] { return !room_there(); }, kStandsNs));
++	CHECK(q2kms_view_is_black_buffer(target));
++	CHECK(waiting.load() > 0);
++	CHECK(u_passthrough_is_withdrawn());
++	// The frame it stood in is ready now, but old: it is not shown. Then the view is back, for this was no error.
++	stands = false;
++	REQUIRE(until([] { return !u_passthrough_is_withdrawn(); }));
++	CHECK_FALSE(room_there());
++	CHECK(until(room_there));
++	CHECK(u_passthrough_failure() == nullptr);
++
++	// It stops in the last frame, the one without the view, when nothing is drawn after it.
++	stands = true;
++	REQUIRE(until([] { return waiting.load() > 0; }));
++	xrt_comp_end_session(xc);
++	CHECK(until([] { return !room_there(); }, kStandsNs));
++	CHECK(waiting.load() > 0);
++	stands = false;
++	CHECK(until([] { return !u_passthrough_is_shown() && !u_passthrough_wanted(); }));
++	CHECK_FALSE(room_there());
++
++	// It takes no work from the last frame on: an error, so the view does not come back.
++	start();
++	refuses = true;
++	xrt_comp_end_session(xc);
++	CHECK(until([] { return !room_there(); }));
++	CHECK(until([] { return u_passthrough_failure() != nullptr; }));
++	CHECK_FALSE(u_passthrough_is_offered());
++	refuses = false;
++
++	xrt_comp_native_destroy(&xcn);
++	xrt_syscomp_destroy(&xsysc);
++	stop = true;
++	cameras.join();
++	u_passthrough_set_rig(nullptr);
++	xrt_device_destroy(&xdev);
++}
+diff --git a/tests/tests_passthrough.cpp b/tests/tests_passthrough.cpp
+index 2bf5c313..5a8ed993 100644
+--- a/tests/tests_passthrough.cpp
++++ b/tests/tests_passthrough.cpp
+@@ -689,3 +689,17 @@ TEST_CASE("passthrough: a compositor that failed gets nothing more, whatever is
+ 	u_passthrough_end();
+ 	u_passthrough_set_offered(false);
+ }
++
++TEST_CASE("passthrough: taken off the display by itself")
++{
++	(void)u_passthrough_end_withdrawn();
++	CHECK_FALSE(u_passthrough_is_withdrawn());
++	u_passthrough_withdraw("a test");
++	u_passthrough_withdraw("a test, again before anybody asked");
++	CHECK(u_passthrough_is_withdrawn());
++	CHECK(u_passthrough_failure() == nullptr); // it passes: no fault
++	// One answer for one time, however often it was said.
++	CHECK(u_passthrough_end_withdrawn());
++	CHECK_FALSE(u_passthrough_end_withdrawn());
++	CHECK_FALSE(u_passthrough_is_withdrawn());
++}
+-- 
+2.53.0
+

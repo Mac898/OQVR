@@ -1,0 +1,909 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 26 Dec 2026 06:13:42 +1100
+Subject: [PATCH] u/frame_log: a log of the vblank each client's frame was
+ shown from
+
+How long a streamed picture takes to the display was worked out from the time
+Monado plans to show it. The kernel's page-flip event says from which vblank a
+frame was scanned out; the pacer used that and dropped it.
+
+With OQVR_KMS_FLIP_LOG set, the q2kms target writes a line per flip with the
+event's vblank and the clients' frames in it. With OVRD_DISPLAY_PRESENT_LOG set,
+the SteamVR driver writes a line per present with its vsync and the frame it went
+into, so the two join on the frame's id. The threads that show and present only
+copy a record into a ring; a thread of its own writes, about 9 kB/s, and keeps the
+newest 4 to 8 MB. Both are off by default.
+
+The vblank is where the scan-out begins, not when the panel lights up.
+---
+ src/xrt/auxiliary/util/CMakeLists.txt         |   2 +
+ src/xrt/auxiliary/util/u_frame_log.c          | 305 ++++++++++++++++++
+ src/xrt/auxiliary/util/u_frame_log.h          | 110 +++++++
+ src/xrt/compositor/main/comp_window_q2kms.c   |  24 ++
+ src/xrt/compositor/multi/comp_multi_system.c  |   3 +
+ .../steamvr_drv/ovrd_display_link.cpp         |  19 ++
+ .../steamvr_drv/ovrd_display_link.hpp         |   1 +
+ tests/CMakeLists.txt                          |   2 +
+ tests/tests_frame_log.cpp                     | 237 ++++++++++++++
+ 9 files changed, 703 insertions(+)
+ create mode 100644 src/xrt/auxiliary/util/u_frame_log.c
+ create mode 100644 src/xrt/auxiliary/util/u_frame_log.h
+ create mode 100644 tests/tests_frame_log.cpp
+
+diff --git a/src/xrt/auxiliary/util/CMakeLists.txt b/src/xrt/auxiliary/util/CMakeLists.txt
+index e21571a..97ddafd 100644
+--- a/src/xrt/auxiliary/util/CMakeLists.txt
++++ b/src/xrt/auxiliary/util/CMakeLists.txt
+@@ -60,6 +60,8 @@ add_library(
+ 	u_format.h
+ 	u_frame.c
+ 	u_frame.h
++	u_frame_log.c
++	u_frame_log.h
+ 	u_frameserver.c
+ 	u_frameserver.h
+ 	u_frameserver_ni.c
+diff --git a/src/xrt/auxiliary/util/u_frame_log.c b/src/xrt/auxiliary/util/u_frame_log.c
+new file mode 100644
+index 0000000..35ce3a4
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_frame_log.c
+@@ -0,0 +1,305 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Log of the frames shown and presented, see u_frame_log.h.
++ * @ingroup aux_util
++ */
++
++#include "u_frame_log.h"
++
++#include "os/os_threading.h"
++#include "os/os_time.h"
++#include "util/u_misc.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <inttypes.h>
++#include <limits.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <time.h>
++#include <unistd.h>
++
++//! Two seconds at 120 Hz; the writer looks four times a second.
++#define RING_SIZE 256
++#define WRITE_PERIOD_NS (250 * (int64_t)U_TIME_1MS_IN_NS)
++//! Longer than any line.
++#define LINE_MAX_BYTES 320
++
++struct record
++{
++	bool is_flip;
++	union {
++		struct u_frame_log_flip flip;
++		struct u_frame_log_present present;
++	};
++};
++
++struct u_frame_log
++{
++	// Between the two threads.
++	struct record ring[RING_SIZE];
++	atomic_uint head, tail;
++	atomic_uint_fast64_t lost;
++
++	// The writer.
++	struct os_thread_helper oth;
++	char thread_name[16];
++	int fd;
++	int64_t max_bytes, bytes;
++	uint64_t lost_written;
++	char path[PATH_MAX - 16], previous[PATH_MAX];
++	char buf[16 * 1024];
++	size_t used;
++};
++
++static _Thread_local struct u_frame_log_shown g_shown;
++
++
++/*
++ *
++ * The writer.
++ *
++ */
++
++static double
++ms_from(int64_t ns, int64_t from_ns)
++{
++	return (double)(ns - from_ns) / 1e6;
++}
++
++static void
++write_buffered(struct u_frame_log *log)
++{
++	for (size_t done = 0; log->fd >= 0 && done < log->used;) {
++		ssize_t n = write(log->fd, log->buf + done, log->used - done);
++		if (n < 0 && errno == EINTR) {
++			continue;
++		}
++		if (n <= 0) {
++			break; // full: these lines are gone
++		}
++		done += (size_t)n;
++	}
++	log->used = 0;
++}
++
++static bool
++open_file(struct u_frame_log *log)
++{
++	log->fd = open(log->path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
++	if (log->fd < 0) {
++		return false;
++	}
++	struct timespec wall;
++	clock_gettime(CLOCK_REALTIME, &wall);
++	const int64_t now_ns = os_monotonic_get_ns();
++	log->used = (size_t)snprintf(log->buf, sizeof(log->buf), "start format=1 t=%.6f unix=%.6f\n", (double)now_ns / 1e9,
++	                             (double)wall.tv_sec + (double)wall.tv_nsec / 1e9);
++	log->bytes = (int64_t)log->used;
++	return true;
++}
++
++static void
++add_line(struct u_frame_log *log, const char *line, int len)
++{
++	if (log->bytes + len > log->max_bytes) {
++		write_buffered(log);
++		if (log->fd >= 0) {
++			close(log->fd);
++		}
++		(void)rename(log->path, log->previous);
++		(void)open_file(log); // failed: tried again at the next line, as bytes stays
++	}
++	if (log->fd < 0) {
++		return;
++	}
++	if (log->used + (size_t)len > sizeof(log->buf)) {
++		write_buffered(log);
++	}
++	memcpy(log->buf + log->used, line, (size_t)len);
++	log->used += (size_t)len;
++	log->bytes += len;
++}
++
++static int
++format_flip(char *line, const struct u_frame_log_flip *f)
++{
++	int len = snprintf(line, LINE_MAX_BYTES, "flip t=%.6f seq=%" PRIu64 " frame=%" PRIi64 " aimed=%.3f shown=",
++	                   (double)f->vblank_ns / 1e9, f->seq, f->frame_id, ms_from(f->aimed_ns, f->vblank_ns));
++	for (uint32_t i = 0; i < f->shown.count; i++) {
++		len += snprintf(line + len, LINE_MAX_BYTES - (size_t)len, "%s%u:%" PRIi64, i > 0 ? "," : "",
++		                f->shown.frames[i].client, f->shown.frames[i].frame_id);
++	}
++	return len + snprintf(line + len, LINE_MAX_BYTES - (size_t)len, "%s\n", f->shown.count == 0 ? "-" : "");
++}
++
++static int
++format_present(char *line, const struct u_frame_log_present *p)
++{
++	return snprintf(line, LINE_MAX_BYTES,
++	                "present t=%.6f vsync=%" PRIu64 " id=%" PRIu64 " frame=%" PRIi64
++	                " received=%.3f committed=%.3f planned=%.3f\n",
++	                (double)p->vsync_ns / 1e9, p->vsync, p->present_id, p->frame_id,
++	                ms_from(p->received_ns, p->vsync_ns), ms_from(p->committed_ns, p->vsync_ns),
++	                ms_from(p->planned_ns, p->vsync_ns));
++}
++
++static void
++drain(struct u_frame_log *log)
++{
++	char line[LINE_MAX_BYTES];
++	unsigned tail = atomic_load_explicit(&log->tail, memory_order_relaxed);
++	const unsigned head = atomic_load_explicit(&log->head, memory_order_acquire);
++	for (; tail != head; tail++) {
++		const struct record *r = &log->ring[tail % RING_SIZE];
++		add_line(log, line, r->is_flip ? format_flip(line, &r->flip) : format_present(line, &r->present));
++		atomic_store_explicit(&log->tail, tail + 1, memory_order_release);
++	}
++	const uint64_t lost = atomic_load_explicit(&log->lost, memory_order_relaxed);
++	if (lost != log->lost_written) {
++		add_line(log, line, snprintf(line, sizeof(line), "lost records=%" PRIu64 "\n", lost - log->lost_written));
++		log->lost_written = lost;
++	}
++	write_buffered(log);
++}
++
++static void *
++run(void *ptr)
++{
++	struct u_frame_log *log = (struct u_frame_log *)ptr;
++	os_thread_name_self(log->thread_name);
++
++	os_thread_helper_lock(&log->oth);
++	while (os_thread_helper_is_running_locked(&log->oth)) {
++		os_thread_helper_unlock(&log->oth);
++		drain(log);
++		os_nanosleep(WRITE_PERIOD_NS);
++		os_thread_helper_lock(&log->oth);
++	}
++	os_thread_helper_unlock(&log->oth);
++
++	drain(log);
++	char line[LINE_MAX_BYTES];
++	add_line(log, line, snprintf(line, sizeof(line), "end t=%.6f\n", (double)os_monotonic_get_ns() / 1e9));
++	write_buffered(log);
++	return NULL;
++}
++
++
++/*
++ *
++ * 'Exported' functions.
++ *
++ */
++
++struct u_frame_log *
++u_frame_log_create(const char *path, const char *thread_name, int64_t max_bytes)
++{
++	struct u_frame_log *log = U_TYPED_CALLOC(struct u_frame_log);
++	if (log == NULL) {
++		return NULL;
++	}
++	const int len = snprintf(log->path, sizeof(log->path), "%s", path);
++	if (len <= 0 || len >= (int)sizeof(log->path)) {
++		free(log);
++		errno = ENAMETOOLONG;
++		return NULL;
++	}
++	snprintf(log->previous, sizeof(log->previous), "%s.previous", log->path);
++	snprintf(log->thread_name, sizeof(log->thread_name), "%s", thread_name);
++	log->max_bytes = max_bytes;
++	if (!open_file(log)) {
++		const int err = errno;
++		free(log);
++		errno = err;
++		return NULL;
++	}
++	if (os_thread_helper_init(&log->oth) != 0) {
++		close(log->fd);
++		free(log);
++		errno = EAGAIN;
++		return NULL;
++	}
++	if (os_thread_helper_start(&log->oth, run, log) != 0) {
++		os_thread_helper_destroy(&log->oth);
++		close(log->fd);
++		free(log);
++		errno = EAGAIN;
++		return NULL;
++	}
++	return log;
++}
++
++void
++u_frame_log_destroy(struct u_frame_log **log_ptr)
++{
++	struct u_frame_log *log = *log_ptr;
++	if (log == NULL) {
++		return;
++	}
++	*log_ptr = NULL;
++	os_thread_helper_destroy(&log->oth);
++	if (log->fd >= 0) {
++		close(log->fd);
++	}
++	free(log);
++}
++
++//! The next free record of the ring, NULL when the writer is that far behind.
++static struct record *
++next_record(struct u_frame_log *log)
++{
++	const unsigned head = atomic_load_explicit(&log->head, memory_order_relaxed);
++	if (head - atomic_load_explicit(&log->tail, memory_order_acquire) >= RING_SIZE) {
++		atomic_fetch_add_explicit(&log->lost, 1, memory_order_relaxed);
++		return NULL;
++	}
++	return &log->ring[head % RING_SIZE];
++}
++
++void
++u_frame_log_add_flip(struct u_frame_log *log, const struct u_frame_log_flip *flip)
++{
++	struct record *r = log != NULL ? next_record(log) : NULL;
++	if (r != NULL) {
++		r->is_flip = true;
++		r->flip = *flip;
++		atomic_fetch_add_explicit(&log->head, 1, memory_order_release);
++	}
++}
++
++void
++u_frame_log_add_present(struct u_frame_log *log, const struct u_frame_log_present *present)
++{
++	struct record *r = log != NULL ? next_record(log) : NULL;
++	if (r != NULL) {
++		r->is_flip = false;
++		r->present = *present;
++		atomic_fetch_add_explicit(&log->head, 1, memory_order_release);
++	}
++}
++
++void
++u_frame_log_shown_begin(void)
++{
++	g_shown.count = 0;
++}
++
++void
++u_frame_log_shown_add(uint32_t client, int64_t frame_id)
++{
++	if (g_shown.count < U_FRAME_LOG_MAX_CLIENTS) {
++		g_shown.frames[g_shown.count].client = client;
++		g_shown.frames[g_shown.count].frame_id = frame_id;
++		g_shown.count++;
++	}
++}
++
++void
++u_frame_log_shown_get(struct u_frame_log_shown *out_shown)
++{
++	*out_shown = g_shown;
++}
+diff --git a/src/xrt/auxiliary/util/u_frame_log.h b/src/xrt/auxiliary/util/u_frame_log.h
+new file mode 100644
+index 0000000..be62e90
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_frame_log.h
+@@ -0,0 +1,110 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  A line in a file for every frame shown and every frame presented, to join one frame across processes.
++ *
++ * Two kinds of record, each a line of a word and then name=value fields. `t` is in seconds of CLOCK_MONOTONIC, the
++ * other times are in ms from it:
++ * - flip, from the compositor target: `t` the vblank from which the display scans the frame out, as the kernel's
++ *   page-flip event has it; `seq` that vblank's number; `frame` the compositor's frame; `aimed` the vblank it was
++ *   planned for; `shown` the clients' frames in it, client:frame with commas between them (`-`: none), where client
++ *   is the client's place in the compositor's list and frame the id the client got from its wait;
++ * - present, from a client: `t` the client's vsync after which the picture was made; `vsync` its number; `id` the
++ *   picture's own; `frame` the client's frame it went into (a flip's `shown`); `received`, `committed`; `planned` when
++ *   the compositor meant to show it.
++ * The vblank is not the light: the panel lights the picture some ms later, which nothing here measures.
++ *
++ * Besides these: `start`, first in each file, with the wall clock, `lost` with the number of records the writer was too
++ * late for, and `end`.
++ *
++ * The thread that adds a record copies it into a ring: no lock, file or system call. A thread of its own writes. At
++ * its size limit the file becomes `<path>.previous`, in place of the one before, so the newest records are kept and
++ * there are at most twice the limit's bytes. The path is meant to be in RAM.
++ *
++ * @ingroup aux_util
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++//! About six minutes at 120 records a second.
++#define U_FRAME_LOG_MAX_BYTES (4 * 1024 * 1024)
++#define U_FRAME_LOG_MAX_CLIENTS 4
++
++//! The clients' frames in one of the compositor's.
++struct u_frame_log_shown
++{
++	uint32_t count;
++	struct
++	{
++		uint32_t client;
++		int64_t frame_id;
++	} frames[U_FRAME_LOG_MAX_CLIENTS];
++};
++
++struct u_frame_log_flip
++{
++	int64_t vblank_ns;
++	uint64_t seq;
++	int64_t frame_id;
++	int64_t aimed_ns;
++	struct u_frame_log_shown shown;
++};
++
++struct u_frame_log_present
++{
++	int64_t vsync_ns;
++	uint64_t vsync;
++	uint64_t present_id;
++	int64_t frame_id;
++	int64_t received_ns;
++	int64_t committed_ns;
++	int64_t planned_ns;
++};
++
++struct u_frame_log;
++
++/*!
++ * Starts a log in a new file @p path with a writer thread named @p thread_name (at most 15 characters). NULL (errno)
++ * if that fails.
++ */
++struct u_frame_log *
++u_frame_log_create(const char *path, const char *thread_name, int64_t max_bytes);
++
++//! Writes what is left and sets @p log_ptr to NULL. Not while a record is being added.
++void
++u_frame_log_destroy(struct u_frame_log **log_ptr);
++
++//! Add a record, from one thread only. Does nothing without a log.
++void
++u_frame_log_add_flip(struct u_frame_log *log, const struct u_frame_log_flip *flip);
++
++void
++u_frame_log_add_present(struct u_frame_log *log, const struct u_frame_log_present *present);
++
++/*
++ * From the part of the compositor that takes the clients' frames to the target that shows them, on the same thread
++ * (thread-local).
++ */
++
++//! A new frame of the compositor: no client's frame in it yet.
++void
++u_frame_log_shown_begin(void);
++
++//! Frame @p frame_id of client @p client is in it; past U_FRAME_LOG_MAX_CLIENTS they are left out.
++void
++u_frame_log_shown_add(uint32_t client, int64_t frame_id);
++
++void
++u_frame_log_shown_get(struct u_frame_log_shown *out_shown);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/compositor/main/comp_window_q2kms.c b/src/xrt/compositor/main/comp_window_q2kms.c
+index cd6cbc5..3f21351 100644
+--- a/src/xrt/compositor/main/comp_window_q2kms.c
++++ b/src/xrt/compositor/main/comp_window_q2kms.c
+@@ -60,6 +60,9 @@
+  *                            The render thread (the application's thread that begins the session and runs its
+  *                            frame loop) is placed when the session begins, only if a list names one
+  *   OQVR_KMS_TRACE_DUMP=path    also write the per-frame timeline as CSV at the end (comp_q2kms_trace.h)
++ *   OQVR_KMS_FLIP_LOG=path      write a line per flip while running: the vblank of its page-flip event and the clients'
++ *                            frames it shows (util/u_frame_log.h; about 9 kB/s at 120 Hz, at most 8 MB in path and
++ *                            path.previous, by a thread of its own; default none). The path is meant to be in RAM
+  *   OQVR_KMS_UBWC=1             render straight into UBWC-compressed display buffers (no copy; see above); not with
+  *                            OQVR_KMS_ALIGN or OQVR_KMS_PANEL_MARKS, which draw into the buffers with the CPU (default 0)
+  *   OQVR_KMS_PLANES_PROBE=1     before the takeover, list the display's planes and ask the display, with TEST_ONLY
+@@ -117,6 +120,7 @@
+ #include "os/os_time.h"
+ 
+ #include "util/u_debug.h"
++#include "util/u_frame_log.h"
+ #include "util/u_handles.h"
+ #include "util/u_idle.h"
+ #include "util/u_stats_log.h"
+@@ -174,6 +178,7 @@ DEBUG_GET_ONCE_OPTION(q2kms_panel_view, "OQVR_KMS_PANEL_VIEW", NULL)
+ DEBUG_GET_ONCE_NUM_OPTION(q2kms_panel_view_div, "OQVR_KMS_PANEL_VIEW_DIV", 8)
+ DEBUG_GET_ONCE_NUM_OPTION(q2kms_panel_view_ms, "OQVR_KMS_PANEL_VIEW_MS", 1000)
+ DEBUG_GET_ONCE_OPTION(q2kms_trace_dump, "OQVR_KMS_TRACE_DUMP", NULL)
++DEBUG_GET_ONCE_OPTION(q2kms_flip_log, "OQVR_KMS_FLIP_LOG", NULL)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_pace_fit, "OQVR_KMS_PACE_FIT", false)
+ DEBUG_GET_ONCE_FLOAT_OPTION(q2kms_margin_min_ms, "OQVR_KMS_MARGIN_MIN_MS", 2.5f)
+ DEBUG_GET_ONCE_NUM_OPTION(q2kms_panel_marks, "OQVR_KMS_PANEL_MARKS", 0)
+@@ -209,6 +214,7 @@ struct q2kms_target
+ 	struct q2kms_pace pace;
+ 	//! Per-frame timeline, printed at the end (large: the target is heap-allocated).
+ 	struct q2kms_trace trace;
++	struct u_frame_log *flip_log; //!< OQVR_KMS_FLIP_LOG, else NULL
+ 	int64_t frame_interval_ns;
+ 	int divisor;
+ 	//! OQVR_KMS_PANEL_RATES: the rate a client asked for (an index of q2kms::rates, -1 none; any thread), and the display offset at 120 Hz.
+@@ -2298,6 +2304,14 @@ show_buffer(struct q2kms_target *t, int i, const struct frame_times *ft)
+ 	if (t->kms.have_vbl) {
+ 		q2kms_trace_mark(&t->trace, fid, Q2KMS_TP_VBLANK, t->kms.vbl_ns);
+ 		q2kms_trace_set_late(&t->trace, fid, late || t->pace.skipped_vblanks != skipped_before);
++		if (t->flip_log != NULL) {
++			struct u_frame_log_flip f = {.vblank_ns = t->kms.vbl_ns,
++			                             .seq = t->kms.vbl_seq,
++			                             .frame_id = fid,
++			                             .aimed_ns = t->pace.cur_desired_ns};
++			u_frame_log_shown_get(&f.shown);
++			u_frame_log_add_flip(t->flip_log, &f);
++		}
+ 	}
+ 
+ 	t->presents++;
+@@ -2779,6 +2793,7 @@ target_destroy(struct comp_target *ct)
+ 		return;
+ 	}
+ 	stop_watchdog(t);
++	u_frame_log_destroy(&t->flip_log);
+ 	u_panel_rate_set_offered(NULL, 0);
+ 	u_panel_rate_set_period(0);
+ 
+@@ -2953,6 +2968,15 @@ target_create(struct comp_compositor *c)
+ 	};
+ 	q2kms_pace_init(&t->pace, &pc, os_monotonic_get_ns());
+ 	q2kms_trace_init(&t->trace);
++	const char *flip_log = debug_get_option_q2kms_flip_log();
++	if (flip_log != NULL && flip_log[0] != '\0') {
++		t->flip_log = u_frame_log_create(flip_log, "q2kms flips", U_FRAME_LOG_MAX_BYTES);
++		if (t->flip_log != NULL) {
++			SAY("flip log: %s\n", flip_log);
++		} else {
++			SAY("flip log: cannot write %s: %s\n", flip_log, strerror(errno));
++		}
++	}
+ 	u_idle_register("display", 30, display_idle, t); // the service's idle mode: last to stop, first to start
+ 
+ 	return &t->base;
+diff --git a/src/xrt/compositor/multi/comp_multi_system.c b/src/xrt/compositor/multi/comp_multi_system.c
+index dc87ae1..f6e1c50 100644
+--- a/src/xrt/compositor/multi/comp_multi_system.c
++++ b/src/xrt/compositor/multi/comp_multi_system.c
+@@ -24,6 +24,7 @@
+ #include "util/u_time.h"
+ #include "util/u_wait.h"
+ #include "util/u_debug.h"
++#include "util/u_frame_log.h"
+ #include "util/u_trace_marker.h"
+ #include "util/u_distortion_mesh.h"
+ #include "util/u_thread_priority.h"
+@@ -302,6 +303,7 @@ transfer_layers_locked(struct multi_system_compositor *msc, int64_t display_time
+ 
+ 	// To mark latching.
+ 	int64_t now_ns = os_monotonic_get_ns();
++	u_frame_log_shown_begin();
+ 
+ 	size_t count = 0;
+ 	for (size_t k = 0; k < ARRAY_SIZE(array); k++) {
+@@ -338,6 +340,7 @@ transfer_layers_locked(struct multi_system_compositor *msc, int64_t display_time
+ 
+ 		// The list_and_timing_lock is held when callign this function.
+ 		multi_compositor_latch_frame_locked(mc, now_ns, system_frame_id);
++		u_frame_log_shown_add((uint32_t)k, mc->delivered.data.frame_id);
+ 
+ 		array[count++] = msc->clients[k];
+ 	}
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
+index 08ac5ea..d2544b7 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
+@@ -57,15 +57,28 @@ extern "C" {
+ #include "math/m_api.h"
+ #include "os/os_time.h"
+ #include "util/u_debug.h"
++#include "util/u_frame_log.h"
+ }
+ 
+ DEBUG_GET_ONCE_BOOL_OPTION(ovrd_display_trace, "OVRD_DISPLAY_TRACE", false)
++//! A file that gets a line per present committed (util/u_frame_log.h).
++DEBUG_GET_ONCE_OPTION(ovrd_display_present_log, "OVRD_DISPLAY_PRESENT_LOG", nullptr)
+ 
+ 
+ OvrdDisplayLink::OvrdDisplayLink(struct xrt_system *xsys, struct xrt_system_compositor *xsysc, struct xrt_device *xhmd)
+     : m_xsys(xsys), m_xsysc(xsysc), m_xhmd(xhmd)
+ {
+ 	ovrd_log_init(vr::VRDriverLog());
++
++	const char *present_log = debug_get_option_ovrd_display_present_log();
++	if (present_log != nullptr && present_log[0] != '\0') {
++		m_present_log = u_frame_log_create(present_log, "ovrd-presents", U_FRAME_LOG_MAX_BYTES);
++		if (m_present_log != nullptr) {
++			ovrd_log("display link: presents are logged in %s\n", present_log);
++		} else {
++			ovrd_log("display link: cannot log presents in %s: %s\n", present_log, strerror(errno));
++		}
++	}
+ }
+ 
+ OvrdDisplayLink::~OvrdDisplayLink()
+@@ -82,6 +95,7 @@ OvrdDisplayLink::~OvrdDisplayLink()
+ 		unlink(m_path);
+ 	}
+ 	log_summary(true);
++	u_frame_log_destroy(&m_present_log);
+ 	xrt_swapchain_reference(&m_xsc, nullptr);
+ 
+ 	std::lock_guard<std::mutex> lock(m_session_mutex);
+@@ -981,6 +995,11 @@ OvrdDisplayLink::present(const struct ovrd_display_present &p, int fence_fd)
+ 		         (double)(m_display_time_ns - commit_ns) / 1e6, phase_ms);
+ 	}
+ 	m_frames++;
++	if (m_present_log != nullptr && committed && vt.seq == p.seq && p.seq != 0) {
++		const struct u_frame_log_present entry = {vt.ns,       p.seq,     p.present_id,     m_frame_id,
++		                                          received_ns, commit_ns, m_display_time_ns};
++		u_frame_log_add_present(m_present_log, &entry);
++	}
+ 
+ 	r.u.presented.committed = committed ? 1 : 0;
+ 	r.u.presented.frame_seq = committed ? m_seq : 0;
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp
+index 14d3d43..c99fdd5 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp
+@@ -413,6 +413,7 @@ private:
+ 	int64_t m_display_time_ns = 0;
+ 	int64_t m_period_ns = 0;
+ 	OvrdVsyncClock m_clock;
++	struct u_frame_log *m_present_log = nullptr;
+ 	//! The begun frame's vsync: its place on the grid.
+ 	int64_t m_grid_ns = 0;
+ 	uint64_t m_seq = 0;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 1877194..f63e434 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -8,6 +8,7 @@ set(tests
+     tests_passthrough
+     tests_cxx_wrappers
+     tests_deque
++    tests_frame_log
+     tests_generic_callbacks
+     tests_glue_device
+     tests_glue_frameserver
+@@ -97,6 +98,7 @@ target_link_libraries(tests_glue_frameserver PRIVATE xrt-interfaces aux_glue)
+ target_link_libraries(tests_glue_traits PRIVATE xrt-interfaces aux_glue)
+ target_link_libraries(tests_history_buf PRIVATE aux_math)
+ target_link_libraries(tests_lowpass_float PRIVATE aux_math)
++target_link_libraries(tests_frame_log PRIVATE aux_util)
+ target_link_libraries(tests_lowpass_integer PRIVATE aux_math)
+ target_link_libraries(tests_quatexpmap PRIVATE xrt-external-tinyceres aux_math)
+ target_link_libraries(tests_rational PRIVATE aux_math)
+diff --git a/tests/tests_frame_log.cpp b/tests/tests_frame_log.cpp
+new file mode 100644
+index 0000000..f7f1055
+--- /dev/null
++++ b/tests/tests_frame_log.cpp
+@@ -0,0 +1,237 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief The log of frames shown and presented: its records, and the join of the two.
++ */
++
++#include "util/u_frame_log.h"
++
++#include "catch_amalgamated.hpp"
++
++#include <chrono>
++#include <cmath>
++#include <cstdlib>
++#include <fstream>
++#include <map>
++#include <sstream>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include <sys/stat.h>
++#include <unistd.h>
++
++namespace {
++
++constexpr int64_t kPeriod = 8333333;
++
++struct Dir
++{
++	std::string path = "/tmp/frame-log-XXXXXX";
++	Dir()
++	{
++		REQUIRE(mkdtemp(path.data()) != nullptr);
++	}
++	~Dir()
++	{
++		for (const char *f : {"/flips", "/flips.previous", "/presents"}) {
++			unlink((path + f).c_str());
++		}
++		rmdir(path.c_str());
++	}
++};
++
++using Fields = std::map<std::string, std::string>;
++
++std::vector<Fields>
++records(const std::string &path, const std::string &word)
++{
++	std::vector<Fields> out;
++	std::ifstream file(path);
++	for (std::string line; std::getline(file, line);) {
++		std::istringstream words(line);
++		std::string w;
++		words >> w;
++		if (w != word) {
++			continue;
++		}
++		out.emplace_back();
++		while (words >> w) {
++			const size_t eq = w.find('=');
++			REQUIRE(eq != std::string::npos);
++			out.back()[w.substr(0, eq)] = w.substr(eq + 1);
++		}
++	}
++	return out;
++}
++
++//! A flip event of vblank @p seq that shows frame @p shown of client 2, over a client 0 that shows its frame 7.
++struct u_frame_log_flip
++flip_event(uint64_t seq, int64_t shown)
++{
++	struct u_frame_log_flip f = {};
++	f.vblank_ns = 100000000000 + (int64_t)seq * kPeriod;
++	f.seq = seq;
++	f.frame_id = (int64_t)seq + 50;
++	f.aimed_ns = f.vblank_ns - 2000;
++	u_frame_log_shown_begin();
++	u_frame_log_shown_add(0, 7);
++	u_frame_log_shown_add(2, shown);
++	u_frame_log_shown_get(&f.shown);
++	return f;
++}
++
++//! The writer empties the ring four times a second.
++void
++let_it_write()
++{
++	std::this_thread::sleep_for(std::chrono::milliseconds(600));
++}
++
++int64_t
++size_of(const std::string &path)
++{
++	struct stat st = {};
++	return stat(path.c_str(), &st) == 0 ? (int64_t)st.st_size : -1;
++}
++
++} // namespace
++
++TEST_CASE("frame log: a present is found on the vblank that showed it")
++{
++	Dir dir;
++	const std::string flips = dir.path + "/flips", presents = dir.path + "/presents";
++	struct u_frame_log *fl = u_frame_log_create(flips.c_str(), "flips", U_FRAME_LOG_MAX_BYTES);
++	struct u_frame_log *pl = u_frame_log_create(presents.c_str(), "presents", U_FRAME_LOG_MAX_BYTES);
++	REQUIRE(fl != nullptr);
++	REQUIRE(pl != nullptr);
++
++	// Each frame is shown two vblanks after its vsync. Frame 40's flip is one late: 39 is shown twice.
++	for (int64_t i = 0; i < 100; i++) {
++		const int64_t vsync_ns = 100000000000 + i * kPeriod - 1000000;
++		const struct u_frame_log_present p = {vsync_ns,           (uint64_t)i,        (uint64_t)i + 1000, i,
++		                                      vsync_ns + 4900000, vsync_ns + 5000000, vsync_ns + 2 * kPeriod};
++		u_frame_log_add_present(pl, &p);
++		const struct u_frame_log_flip f = flip_event(i + 2, i == 40 ? 39 : i);
++		u_frame_log_add_flip(fl, &f);
++	}
++	u_frame_log_destroy(&fl);
++	u_frame_log_destroy(&pl);
++	CHECK(fl == nullptr);
++
++	std::map<std::string, double> first_shown;
++	const auto flip_records = records(flips, "flip");
++	REQUIRE(flip_records.size() == 100);
++	for (const Fields &f : flip_records) {
++		first_shown.emplace(f.at("shown"), std::stod(f.at("t")));
++	}
++	CHECK(flip_records[0].at("seq") == "2");
++	CHECK(flip_records[0].at("frame") == "52");
++	CHECK(std::stod(flip_records[0].at("aimed")) == Catch::Approx(-0.002));
++
++	int never = 0;
++	const auto present_records = records(presents, "present");
++	REQUIRE(present_records.size() == 100);
++	for (const Fields &p : present_records) {
++		const auto it = first_shown.find("0:7,2:" + p.at("frame"));
++		if (it == first_shown.end()) {
++			CHECK(p.at("frame") == "40");
++			never++;
++			continue;
++		}
++		// To the microsecond the kernel gives.
++		CHECK((it->second - std::stod(p.at("t"))) * 1e3 == Catch::Approx(1.0 + 2 * kPeriod / 1e6).margin(0.002));
++		CHECK(std::stod(p.at("received")) == Catch::Approx(4.9));
++		CHECK(std::stod(p.at("committed")) == Catch::Approx(5.0));
++	}
++	CHECK(never == 1);
++	CHECK(records(flips, "start").size() == 1);
++	CHECK(records(flips, "end").size() == 1);
++	CHECK(records(flips, "lost").empty());
++}
++
++TEST_CASE("frame log: no client's frame, and more than fit")
++{
++	Dir dir;
++	const std::string flips = dir.path + "/flips";
++	struct u_frame_log *log = u_frame_log_create(flips.c_str(), "flips", U_FRAME_LOG_MAX_BYTES);
++	REQUIRE(log != nullptr);
++	struct u_frame_log_flip f = flip_event(1, 1);
++	u_frame_log_shown_begin();
++	u_frame_log_shown_get(&f.shown);
++	u_frame_log_add_flip(log, &f);
++	for (uint32_t i = 0; i < 10; i++) {
++		u_frame_log_shown_add(i, INT64_MAX);
++	}
++	u_frame_log_shown_get(&f.shown);
++	u_frame_log_add_flip(log, &f);
++	u_frame_log_destroy(&log);
++
++	const auto r = records(flips, "flip");
++	REQUIRE(r.size() == 2);
++	CHECK(r[0].at("shown") == "-");
++	CHECK(r[1].at("shown") == "0:9223372036854775807,1:9223372036854775807,2:9223372036854775807,3:9223372036854775807");
++}
++
++TEST_CASE("frame log: the newest records are kept within the limit")
++{
++	Dir dir;
++	const std::string flips = dir.path + "/flips";
++	constexpr int64_t limit = 8000;
++	struct u_frame_log *log = u_frame_log_create(flips.c_str(), "flips", limit);
++	REQUIRE(log != nullptr);
++	uint64_t seq = 0;
++	for (int round = 0; round < 3; round++) {
++		for (int i = 0; i < 200; i++) {
++			const struct u_frame_log_flip f = flip_event(++seq, 1);
++			u_frame_log_add_flip(log, &f);
++		}
++		let_it_write();
++	}
++	u_frame_log_destroy(&log);
++
++	CHECK(size_of(flips) <= limit);
++	CHECK(size_of(flips + ".previous") <= limit);
++	CHECK(size_of(flips + ".previous") > limit - 200);
++	auto all = records(flips + ".previous", "flip");
++	for (const Fields &f : records(flips, "flip")) {
++		all.push_back(f);
++	}
++	REQUIRE(!all.empty());
++	CHECK(all.back().at("seq") == std::to_string(seq));
++	for (size_t i = 1; i < all.size(); i++) {
++		CHECK(std::stoull(all[i].at("seq")) == std::stoull(all[i - 1].at("seq")) + 1);
++	}
++	CHECK(records(flips, "start").size() == 1);
++}
++
++TEST_CASE("frame log: records the writer was too late for are counted")
++{
++	Dir dir;
++	const std::string flips = dir.path + "/flips";
++	constexpr uint64_t many = 20000;
++	struct u_frame_log *log = u_frame_log_create(flips.c_str(), "flips", U_FRAME_LOG_MAX_BYTES);
++	REQUIRE(log != nullptr);
++	for (uint64_t i = 0; i < many; i++) {
++		const struct u_frame_log_flip f = flip_event(i, 1);
++		u_frame_log_add_flip(log, &f);
++	}
++	u_frame_log_destroy(&log);
++	uint64_t lost = 0;
++	for (const Fields &f : records(flips, "lost")) {
++		lost += std::stoull(f.at("records"));
++	}
++	CHECK(lost > 0);
++	CHECK(records(flips, "flip").size() + lost == many);
++}
++
++TEST_CASE("frame log: a path that cannot be written")
++{
++	CHECK(u_frame_log_create("/nowhere/flips", "flips", U_FRAME_LOG_MAX_BYTES) == nullptr);
++	// Without a log the records go nowhere.
++	const struct u_frame_log_flip f = flip_event(1, 1);
++	u_frame_log_add_flip(nullptr, &f);
++	struct u_frame_log *none = nullptr;
++	u_frame_log_destroy(&none);
++}
+-- 
+2.53.0
+

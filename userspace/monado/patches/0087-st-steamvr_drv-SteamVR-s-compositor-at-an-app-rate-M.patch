@@ -1,0 +1,267 @@
+From 2021b0cbf664326657b72d478d293c94537d9a89 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 23 Dec 2026 23:26:21 +1100
+Subject: [PATCH] st/steamvr_drv: SteamVR's compositor at an app rate Monado
+ offers
+
+The display's rate is the highest rate the system compositor offers,
+not the first: once Monado offers app rates below the display's
+(OQVR_PACE_APP_RATES) they come first, and the driver took the lowest.
+
+OVRD_DISPLAY_HZ (vrserver's environment) asks for one of the offered
+app rates for SteamVR's compositor: the driver reports it as the HMD's
+display frequency, the display layer offers its mode at that refresh,
+and the display link asks Monado to pace its session at that rate as
+an OpenXR application asks for one (request_display_refresh_rate).
+Monado keeps the display at its own rate and shows the newest frame on
+every refresh. A rate Monado does not offer is refused with the rates
+it offers, and the display's rate is kept; a rate Monado does not take
+fails the display link's start. Without the display layer (driver
+direct mode) the rate does not apply. Unit tested
+(tests_steamvr_display).
+---
+ .../steamvr_drv/ovrd_display_link.cpp         | 17 +++++++++
+ .../steamvr_drv/ovrd_display_link.hpp         | 13 +++++++
+ .../steamvr_drv/ovrd_display_proto.h          | 37 +++++++++++++++++++
+ .../steamvr_drv/ovrd_driver.cpp               | 37 +++++++++++++++++--
+ tests/tests_steamvr_display.cpp               | 27 ++++++++++++++
+ 5 files changed, 128 insertions(+), 3 deletions(-)
+
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
+index 18a0b0bd..d01650b2 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
+@@ -39,6 +39,7 @@
+ 
+ #include <cerrno>
+ #include <cinttypes>
++#include <cmath>
+ #include <cstring>
+ #include <ctime>
+ 
+@@ -122,6 +123,22 @@ OvrdDisplayLink::init(const struct ovrd_display_mode &mode,
+ 	}
+ 	m_session_running = true;
+ 
++	if (m_app_rate_hz > 0.f) {
++		// Monado paces this session at the app rate and shows its newest frame on every refresh. A rate it
++		// does not take would leave the display offered at a rate the frames do not run at: refused.
++		float got = 0.f;
++		xret = xrt_comp_request_display_refresh_rate(&m_xcn->base, m_app_rate_hz);
++		if (xret == XRT_SUCCESS) {
++			xret = xrt_comp_get_display_refresh_rate(&m_xcn->base, &got);
++		}
++		if (xret != XRT_SUCCESS || fabsf(got - m_app_rate_hz) > 0.01f) {
++			ovrd_log("display link: Monado did not take the app rate %.3f Hz (now %.3f Hz, %d)\n",
++			         m_app_rate_hz, got, xret);
++			return false;
++		}
++		ovrd_log("display link: Monado paces the session at the app rate %.3f Hz\n", got);
++	}
++
+ 	if (!ovrd_display_socket_path(m_path, sizeof(m_path))) {
+ 		ovrd_log("display link: no socket path (%s or XDG_RUNTIME_DIR)\n", OVRD_DISPLAY_SOCKET_ENV);
+ 		return false;
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp
+index c852a916..6f27b7a6 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp
+@@ -131,6 +131,17 @@ public:
+ 	OvrdDisplayLink(struct xrt_system *xsys, struct xrt_system_compositor *xsysc, struct xrt_device *xhmd);
+ 	~OvrdDisplayLink();
+ 
++	/*!
++	 * Before init: the app rate (Hz) Monado is to pace this session at, below
++	 * the display's own rate, as an OpenXR application asks for one; 0 (the
++	 * default): the display's rate.
++	 */
++	void
++	set_app_rate(float hz)
++	{
++		m_app_rate_hz = hz > 0.f ? hz : 0.f;
++	}
++
+ 	/*!
+ 	 * Creates and begins the session, listens on the socket and starts the
+ 	 * thread. @p mode is the display offered, @p eye_to_head and @p fovs the
+@@ -211,6 +222,8 @@ private:
+ 	struct xrt_pose m_eye_to_head[2] = {};
+ 	struct xrt_fov m_fovs[2] = {};
+ 	ovrd_publish_pose_fn m_publish_pose;
++	//! The app rate init asks Monado to pace this session at (0: the display's own rate).
++	float m_app_rate_hz = 0.f;
+ 
+ 	char m_path[108] = {};
+ 	int m_listen_fd = -1;
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h b/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h
+index 7bc26853..ab8681b7 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h
+@@ -42,6 +42,13 @@ extern "C" {
+ 
+ //! Environment: the socket's path, set alike for vrserver and the compositor.
+ #define OVRD_DISPLAY_SOCKET_ENV "OVRD_DISPLAY_SOCKET"
++/*!
++ * Environment of vrserver: the rate SteamVR's compositor runs at, in Hz, one
++ * of the rates Monado offers below its display's (its app rates); unset or
++ * empty: the display's own rate. Monado then paces the display link's session
++ * at that rate and shows its newest frame on every refresh of the display.
++ */
++#define OVRD_DISPLAY_HZ_ENV "OVRD_DISPLAY_HZ"
+ //! The socket's name in XDG_RUNTIME_DIR when OVRD_DISPLAY_SOCKET_ENV is not set.
+ #define OVRD_DISPLAY_SOCKET_NAME "monado-steamvr-display"
+ //! The layer's name, as in its manifest.
+@@ -218,6 +225,36 @@ ovrd_display_mode_for(uint32_t view_width, uint32_t view_height, float refresh_h
+ 	return m;
+ }
+ 
++/*!
++ * The rate SteamVR's compositor runs at, from the @p count rates Monado's
++ * system compositor offers (@p rates_hz: its app rates first, ascending, the
++ * display's own rate last and highest) and the rate asked for (@p asked_hz,
++ * OVRD_DISPLAY_HZ_ENV; 0 or below: none). No rate asked: the display's, the
++ * highest offered (not the first, which is the lowest app rate once Monado
++ * offers app rates). A rate asked that Monado offers (within 0.01 Hz): that
++ * rate. Otherwise 0: refused, the caller says so and keeps the display's.
++ */
++static inline float
++ovrd_display_rate_choose(const float *rates_hz, uint32_t count, float asked_hz)
++{
++	float top = 0.f;
++	for (uint32_t i = 0; i < count; i++) {
++		if (rates_hz[i] > top) {
++			top = rates_hz[i];
++		}
++	}
++	if (!(asked_hz > 0.f)) {
++		return top;
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		float d = rates_hz[i] - asked_hz;
++		if (d < 0.01f && d > -0.01f) {
++			return rates_hz[i];
++		}
++	}
++	return 0.f;
++}
++
+ //! The sRGB format of the same memory layout as @p format, or @p format itself if it is one or has none.
+ static inline VkFormat
+ ovrd_display_srgb_format(VkFormat format)
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp b/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
+index 13238d36..d7a017e2 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
+@@ -1167,9 +1167,28 @@ public:
+ 
+ 		if (m_xsysc != NULL) {
+ 			// The IPC client device carries no screen data, the system compositor does.
+-			m_flDisplayFrequency = 0.f;
+-			if (m_xsysc->info.refresh_rate_count > 0) {
+-				m_flDisplayFrequency = m_xsysc->info.refresh_rates_hz[0];
++			// The display's own rate is the highest offered; Monado lists its app rates (lower) first.
++			const struct xrt_system_compositor_info *si = &m_xsysc->info;
++			uint32_t n = si->refresh_rate_count;
++			if (n > XRT_MAX_SUPPORTED_REFRESH_RATES) {
++				n = XRT_MAX_SUPPORTED_REFRESH_RATES;
++			}
++			m_flPanelFrequency = ovrd_display_rate_choose(si->refresh_rates_hz, n, 0.f);
++			m_flDisplayFrequency = m_flPanelFrequency;
++			const char *asked = getenv(OVRD_DISPLAY_HZ_ENV);
++			if (asked != NULL && asked[0] != '\0') {
++				char *end = NULL;
++				float hz = strtof(asked, &end);
++				float chosen = (end != asked && *end == '\0') ? ovrd_display_rate_choose(si->refresh_rates_hz, n, hz) : 0.f;
++				if (chosen > 0.f) {
++					m_flDisplayFrequency = chosen;
++					ovrd_log("display frequency %s=%s: %f of the %u rates Monado offers (display %f)\n",
++					         OVRD_DISPLAY_HZ_ENV, asked, chosen, n, m_flPanelFrequency);
++				} else {
++					ovrd_log("display frequency %s=%s refused: not one of the %u rates Monado offers (start its "
++					         "service with app rates); the display's %f\n",
++					         OVRD_DISPLAY_HZ_ENV, asked, n, m_flPanelFrequency);
++				}
+ 			}
+ 			struct xrt_view_config vc = {};
+ 			if (xrt_syscomp_get_view_config(m_xsysc, XRT_VIEW_TYPE_STEREO, &vc) == XRT_SUCCESS) {
+@@ -1228,6 +1247,10 @@ public:
+ 	const struct xrt_fov *GetFovs() const { return m_fovs; }
+ 	//! The display offered to SteamVR's compositor: both views side by side at Monado's refresh.
+ 	struct ovrd_display_mode GetDisplayMode() const;
++	//! The app rate Monado is to pace the display link at, 0 for the display's own rate.
++	float GetAppRate() const { return m_flDisplayFrequency > 0.f && m_flDisplayFrequency < m_flPanelFrequency ? m_flDisplayFrequency : 0.f; }
++	//! Back to the display's own rate (only the display link can ask Monado for an app rate).
++	void UsePanelRate() { m_flDisplayFrequency = m_flPanelFrequency > 0.f ? m_flPanelFrequency : m_flDisplayFrequency; }
+ 	//! Publish the head pose for a frame shown at @p display_time_ns (see ovrd_publish_pose_fn).
+ 	bool PublishPoseAt(int64_t display_time_ns, struct xrt_pose *out_head);
+ 
+@@ -1258,6 +1281,8 @@ private:
+ 
+ 	float m_flSecondsFromVsyncToPhotons = -1;
+ 	float m_flDisplayFrequency = -1;
++	//! The display's own rate (the highest Monado offers); m_flDisplayFrequency is lower when an app rate was asked.
++	float m_flPanelFrequency = -1;
+ 	float m_flIPD = -1;
+ 
+ 	struct xrt_fov m_fovs[2];
+@@ -1865,6 +1890,7 @@ CServerDriver_Monado::Init(vr::IVRDriverContext *pDriverContext)
+ 		CDeviceDriver_Monado *hmd = m_MonadoDeviceDriver;
+ 		m_link = new OvrdDisplayLink(m_xsys, m_xsysc, m_xhmd);
+ 		auto publish = [hmd](int64_t t, struct xrt_pose *out) { return hmd->PublishPoseAt(t, out); };
++		m_link->set_app_rate(hmd->GetAppRate());
+ 		if (!m_link->init(hmd->GetDisplayMode(), hmd->GetEyeToHead(), hmd->GetFovs(), publish)) {
+ 			ovrd_log("Failed to start the display link\n");
+ 			delete m_link;
+@@ -1897,6 +1923,11 @@ CServerDriver_Monado::Init(vr::IVRDriverContext *pDriverContext)
+ 		}
+ 		m_MonadoDeviceDriver->SetDirectMode(m_direct);
+ 	}
++	if (m_link == NULL && m_MonadoDeviceDriver->GetAppRate() > 0.f) {
++		// Only the display link paces its own Monado session at an app rate.
++		ovrd_log("display frequency: %s applies to the display layer only; the display's rate\n", OVRD_DISPLAY_HZ_ENV);
++		m_MonadoDeviceDriver->UsePanelRate();
++	}
+ 
+ 	//! @todo provide a serial number
+ 	vr::VRServerDriverHost()->TrackedDeviceAdded(m_xhmd->str, vr::TrackedDeviceClass_HMD, m_MonadoDeviceDriver);
+diff --git a/tests/tests_steamvr_display.cpp b/tests/tests_steamvr_display.cpp
+index 4360be6c..656440cc 100644
+--- a/tests/tests_steamvr_display.cpp
++++ b/tests/tests_steamvr_display.cpp
+@@ -70,6 +70,33 @@ TEST_CASE("the display has the driver's size and refresh")
+ 	CHECK(ovrd_display_mode_for(1832, 1920, 0.f).refresh_mhz == 0);
+ }
+ 
++TEST_CASE("the compositor's rate: the display's, or an app rate Monado offers")
++{
++	// The panel alone, and with Monado's app rates listed first (lowest first, the display's last).
++	const float panel[] = {120.f};
++	const float rates[] = {60.f, 72.f, 90.f, 120.f};
++
++	// Nothing asked: the display's rate, also when app rates come first.
++	CHECK(ovrd_display_rate_choose(panel, 1, 0.f) == 120.f);
++	CHECK(ovrd_display_rate_choose(rates, 4, 0.f) == 120.f);
++	CHECK(ovrd_display_rate_choose(rates, 4, -1.f) == 120.f);
++
++	// An offered rate: that rate; the display's own rate asked: the display's.
++	CHECK(ovrd_display_rate_choose(rates, 4, 72.f) == 72.f);
++	CHECK(ovrd_display_rate_choose(rates, 4, 90.f) == 90.f);
++	CHECK(ovrd_display_rate_choose(rates, 4, 120.f) == 120.f);
++
++	// Not offered (no app rates, or a rate not in the list): refused.
++	CHECK(ovrd_display_rate_choose(panel, 1, 72.f) == 0.f);
++	CHECK(ovrd_display_rate_choose(rates, 4, 75.f) == 0.f);
++	CHECK(ovrd_display_rate_choose(rates, 0, 72.f) == 0.f);
++
++	// The mode offered at an app rate: the frame period of that rate.
++	const ovrd_display_mode m = ovrd_display_mode_for(1832, 1920, ovrd_display_rate_choose(rates, 4, 72.f));
++	CHECK(m.refresh_mhz == 72000);
++	CHECK(m.period_ns == 13888889);
++}
++
+ TEST_CASE("the swapchain: enough images, the display's size, the compositor's formats")
+ {
+ 	CHECK(ovrd_fake_image_count(2) == OVRD_DISPLAY_MIN_IMAGES);
+-- 
+2.53.0
+

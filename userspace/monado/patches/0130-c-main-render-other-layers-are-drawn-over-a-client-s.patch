@@ -1,0 +1,3255 @@
+From 98c05caacbecaa327a6474b685f32165f7efe2aa Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Fri, 25 Dec 2026 02:46:54 +1100
+Subject: [PATCH] c/main, render: other layers are drawn over a client's
+ display image
+
+A frame with a client's display image and any other layer (an overlay
+client's, the system menu, a notice) lost the client's picture: the rest
+was drawn on black. The display now takes the client's image itself, as it
+does without other layers, and blends an overlay plane over it. The other
+layers are drawn on nothing (transparent) through the distortion mesh into
+one of the compositor's own buffers, and only where they are. Nothing
+copies the client's image.
+
+Both planes change in one atomic commit without a modeset. The overlay is
+never scaled, and is inside one half of the columns or as wide as the panel:
+the two shapes the first plane has. Without other layers, or with none in
+sight, there is no second plane and nothing is drawn.
+
+If the display refuses the commit, the client's image is shown without the
+other layers in the same frame, the refused values are logged, and the
+display is asked again after a second. OQVR_KMS_OVERLAY=0 leaves the other
+layers out, to compare.
+
+The plane's alpha is one for the three colours, and the display blends the
+values as stored: the layer shaders have a variant for it.
+
+A frame planned for a client's image wakes up too late to draw: the first
+one with another layer still shows the image alone and the next one is
+planned for drawing. The pacer keeps the time of the two kinds of frame
+apart, so a change either way does not plan with the other's.
+
+The log says at every change how the client's image is shown and what is
+drawn over it; "over_client=" counts those frames per second.
+---
+ src/xrt/auxiliary/render/render_gfx.c         |  36 +-
+ src/xrt/auxiliary/render/render_interface.h   |  25 +-
+ src/xrt/auxiliary/render/render_resources.c   |  52 +++
+ .../auxiliary/render/shaders/CMakeLists.txt   |   2 +-
+ .../auxiliary/render/shaders/mesh_layer.frag  |   5 +
+ .../render/shaders/mesh_layer_quad.frag       |   5 +
+ .../render/shaders/overlay_plane.inc.glsl     |  22 +
+ src/xrt/compositor/main/comp_compositor.c     | 142 +++++-
+ src/xrt/compositor/main/comp_compositor.h     |   9 +-
+ src/xrt/compositor/main/comp_display_images.h |  97 ++++-
+ src/xrt/compositor/main/comp_q2kms_drm.c      | 412 ++++++++++++++++--
+ src/xrt/compositor/main/comp_q2kms_drm.h      |  66 ++-
+ src/xrt/compositor/main/comp_q2kms_pace.c     |  41 +-
+ src/xrt/compositor/main/comp_q2kms_pace.h     |  25 +-
+ src/xrt/compositor/main/comp_renderer.c       |  99 ++++-
+ src/xrt/compositor/main/comp_renderer.h       |  11 +
+ src/xrt/compositor/main/comp_target.h         |  75 +++-
+ src/xrt/compositor/main/comp_window_q2kms.c   | 201 +++++++--
+ src/xrt/compositor/util/CMakeLists.txt        |   1 +
+ src/xrt/compositor/util/comp_overlay_area.h   | 147 +++++++
+ src/xrt/compositor/util/comp_render.h         |  35 ++
+ src/xrt/compositor/util/comp_render_gfx.c     | 174 ++++++--
+ tests/CMakeLists.txt                          |   2 +-
+ tests/tests_comp_display_images.cpp           | 163 +++++--
+ tests/tests_comp_main_display_images.cpp      | 250 ++++++++++-
+ 25 files changed, 1880 insertions(+), 217 deletions(-)
+ create mode 100644 src/xrt/auxiliary/render/shaders/overlay_plane.inc.glsl
+ create mode 100644 src/xrt/compositor/util/comp_overlay_area.h
+
+diff --git a/src/xrt/auxiliary/render/render_gfx.c b/src/xrt/auxiliary/render/render_gfx.c
+index ed51761a..beb442d9 100644
+--- a/src/xrt/auxiliary/render/render_gfx.c
++++ b/src/xrt/auxiliary/render/render_gfx.c
+@@ -534,6 +534,9 @@ struct mesh_params
+ 	//! Fragment shader constant 4 (mesh.frag): footprint taps where minified; set in create_mesh_pipeline.
+ 	int32_t footprint_aa;
+ 
++	//! Fragment shader constant 5 (overlay_plane.inc.glsl): 0, or how an overlay plane's target stores colours.
++	int32_t overlay;
++
+ 	//! Per colour channel blending with the second fragment output (the layer mesh path).
+ 	bool dual_source_blend;
+ };
+@@ -681,10 +684,11 @@ create_mesh_pipeline(struct vk_bundle *vk,
+ 	    ENTRY(2, scale_bias),
+ 	    ENTRY(3, opaque),
+ 	    ENTRY(4, footprint_aa),
++	    ENTRY(5, overlay),
+ 	};
+ #undef ENTRY
+ 
+-	// Constant 4 is only in mesh.frag; the other fragment shaders ignore it.
++	// Constants 4 and 5 are not in every fragment shader; the others ignore them.
+ 	struct mesh_params spec = *params;
+ 	spec.footprint_aa = debug_get_num_option_mesh_footprint_aa() != 0 ? 1 : 0;
+ 
+@@ -775,6 +779,11 @@ create_mesh_layer_pipeline(struct render_gfx_render_pass *rgrp, uint32_t flags)
+ 	    .opaque = quad && (flags & RENDER_GFX_MESH_LAYER_BLEND) == 0,
+ 	    .dual_source_blend = quad || (flags & RENDER_GFX_MESH_LAYER_BLEND) != 0,
+ 	};
++	if ((flags & RENDER_GFX_MESH_LAYER_OVERLAY) != 0) {
++		const bool srgb = rgrp->format == VK_FORMAT_B8G8R8A8_SRGB || rgrp->format == VK_FORMAT_R8G8B8A8_SRGB ||
++		                  rgrp->format == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
++		layer_params.overlay = srgb ? 1 : 2;
++	}
+ 	VkShaderModule vert = quad     ? r->shaders->mesh_layer_quad_vert
+ 	                      : masked ? r->shaders->mesh_layer_masked_vert
+ 	                               : r->shaders->mesh_layer_vert;
+@@ -1009,6 +1018,26 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
+ 	return true;
+ }
+ 
++bool
++render_gfx_render_pass_add_overlay(struct render_gfx_render_pass *rgrp)
++{
++	struct vk_bundle *vk = rgrp->r->vk;
++	if (!vk->features.dual_src_blend || !vk->features.shader_clip_distance) {
++		return false;
++	}
++	for (uint32_t kind = 0; kind < RENDER_GFX_MESH_LAYER_MASKED; kind++) {
++		// Over another plane a layer is always blended.
++		const uint32_t flags = kind | RENDER_GFX_MESH_LAYER_OVERLAY;
++		if ((kind & (RENDER_GFX_MESH_LAYER_QUAD | RENDER_GFX_MESH_LAYER_BLEND)) == 0 ||
++		    rgrp->mesh.pipeline_layer[flags] != VK_NULL_HANDLE) {
++			continue;
++		}
++		VkResult ret = create_mesh_layer_pipeline(rgrp, flags);
++		VK_CHK_WITH_RET(ret, "create_mesh_layer_pipeline(overlay)", false);
++	}
++	return true;
++}
++
+ void
+ render_gfx_render_pass_fini(struct render_gfx_render_pass *rgrp)
+ {
+@@ -1516,11 +1545,12 @@ render_gfx_mesh_layer_draw(struct render_gfx *render,
+ 	assert(flags < ARRAY_SIZE(render->rtr->rgrp->mesh.pipeline_layer));
+ 
+ 	bool masked = (flags & RENDER_GFX_MESH_LAYER_MASKED) != 0;
+-	if (masked && render->rtr->rgrp->mesh.pipeline_layer[flags] == VK_NULL_HANDLE) {
++	const bool on_use = (flags & (RENDER_GFX_MESH_LAYER_MASKED | RENDER_GFX_MESH_LAYER_OVERLAY)) != 0;
++	if (on_use && render->rtr->rgrp->mesh.pipeline_layer[flags] == VK_NULL_HANDLE) {
+ 		// Made on first use (the masks' pipeline layout exists once a mask was made).
+ 		VkResult ret = create_mesh_layer_pipeline(render->rtr->rgrp, flags);
+ 		if (ret != VK_SUCCESS) {
+-			VK_ERROR(vk, "Could not make the masked layer pipeline, the layer is not drawn");
++			VK_ERROR(vk, "Could not make the layer pipeline 0x%x, the layer is not drawn", flags);
+ 			return;
+ 		}
+ 	}
+diff --git a/src/xrt/auxiliary/render/render_interface.h b/src/xrt/auxiliary/render/render_interface.h
+index ab1a52fd..d7699203 100644
+--- a/src/xrt/auxiliary/render/render_interface.h
++++ b/src/xrt/auxiliary/render/render_interface.h
+@@ -500,6 +500,14 @@ struct render_resources
+ 		float *vertex_reach_uv;
+ 		float max_reach_uv;
+ 
++		/*!
++		 * Per vertex four floats: its position and its green channel's texture coordinates, and which vertices a
++		 * view uses. NULL if vertex_reach_uv is.
++		 */
++		float *vertex_place;
++		uint32_t view_vertex_first[XRT_MAX_VIEWS];
++		uint32_t view_vertex_end[XRT_MAX_VIEWS];
++
+ 		//! Info UBOs.
+ 		struct render_buffer ubos[XRT_MAX_VIEWS];
+ 	} mesh;
+@@ -898,9 +906,11 @@ struct render_gfx_render_pass
+ 		 * The layer mesh path (always with timewarp), indexed by the
+ 		 * @ref render_gfx_mesh_layer_flags of the layer: 0-7 projection layers, 8-15 quads
+ 		 * (RENDER_GFX_MESH_LAYER_QUAD), 16-23 masked projection layers (RENDER_GFX_MESH_LAYER_MASKED,
+-		 * created on first use). VK_NULL_HANDLE without dual source blending and clip distances.
++		 * created on first use), 32 more for an overlay plane (RENDER_GFX_MESH_LAYER_OVERLAY,
++		 * @ref render_gfx_render_pass_add_overlay). VK_NULL_HANDLE without dual source blending and clip
++		 * distances.
+ 		 */
+-		VkPipeline pipeline_layer[32];
++		VkPipeline pipeline_layer[64];
+ 	} mesh;
+ 
+ 	struct
+@@ -931,6 +941,15 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
+                             VkAttachmentLoadOp load_op,
+                             VkImageLayout final_layout);
+ 
++/*!
++ * Makes the layer mesh path's pipelines for an overlay plane (RENDER_GFX_MESH_LAYER_OVERLAY) ahead of their first use,
++ * so that the first frame with an overlay does not wait for them. One that is missing is made when it is drawn with.
++ *
++ * @public @memberof render_gfx_render_pass
++ */
++bool
++render_gfx_render_pass_add_overlay(struct render_gfx_render_pass *rgrp);
++
+ /*!
+  * Frees all resources held by the render pass, does not free the struct itself.
+  *
+@@ -1121,6 +1140,8 @@ enum render_gfx_mesh_layer_flags
+ 	 * (mesh_layer_masked.vert, @ref render_gfx_mesh_layer_masked_alloc_and_write).
+ 	 */
+ 	RENDER_GFX_MESH_LAYER_MASKED = 16,
++	//! Drawn for a display plane that the display blends over another (overlay_plane.inc.glsl); always blended.
++	RENDER_GFX_MESH_LAYER_OVERLAY = 32,
+ };
+ 
+ /*!
+diff --git a/src/xrt/auxiliary/render/render_resources.c b/src/xrt/auxiliary/render/render_resources.c
+index d0cfba6f..381c02ac 100644
+--- a/src/xrt/auxiliary/render/render_resources.c
++++ b/src/xrt/auxiliary/render/render_resources.c
+@@ -485,6 +485,54 @@ mesh_vertex_reach(const struct xrt_hmd_parts *parts, float *out_max)
+ }
+ 
+ 
++/*!
++ * What the CPU needs of the mesh to find where a layer lands on the target: per vertex its position and its green
++ * channel's texture coordinates, and the vertices of each view. With the reach, or not at all.
++ */
++static void
++mesh_vertex_places(struct render_resources *r, const struct xrt_hmd_parts *parts)
++{
++	const uint32_t count = parts->distortion.mesh.vertex_count;
++	const uint32_t stride = parts->distortion.mesh.stride / sizeof(float);
++	const int *idx = parts->distortion.mesh.indices;
++
++	free(r->mesh.vertex_place);
++	r->mesh.vertex_place = NULL;
++	if (r->mesh.vertex_reach_uv == NULL) {
++		return;
++	}
++	float *place = U_TYPED_ARRAY_CALLOC(float, (size_t)count * 4);
++	if (place == NULL) {
++		return;
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		const float *v = parts->distortion.mesh.vertices + (size_t)i * stride;
++		place[(size_t)i * 4 + 0] = v[0];
++		place[(size_t)i * 4 + 1] = v[1];
++		place[(size_t)i * 4 + 2] = v[4];
++		place[(size_t)i * 4 + 3] = v[5];
++	}
++	for (uint32_t view = 0; view < parts->view_count && view < XRT_MAX_VIEWS; view++) {
++		uint32_t first = 0, end = count;
++		if (parts->distortion.mesh.index_count_total > 0 && idx != NULL) {
++			const int *vi = idx + parts->distortion.mesh.index_offsets[view];
++			first = count;
++			end = 0;
++			for (uint32_t i = 0; i < parts->distortion.mesh.index_counts[view]; i++) {
++				const uint32_t n = (uint32_t)vi[i];
++				if (n < count) {
++					first = n < first ? n : first;
++					end = n + 1 > end ? n + 1 : end;
++				}
++			}
++		}
++		r->mesh.view_vertex_first[view] = first;
++		r->mesh.view_vertex_end[view] = end;
++	}
++	r->mesh.vertex_place = place;
++}
++
++
+ /*
+  *
+  * 'Exported' renderer functions.
+@@ -525,6 +573,7 @@ render_resources_init(struct render_resources *r,
+ 		r->mesh.index_offsets[i] = parts->distortion.mesh.index_offsets[i];
+ 	}
+ 	r->mesh.vertex_reach_uv = mesh_vertex_reach(parts, &r->mesh.max_reach_uv);
++	mesh_vertex_places(r, parts);
+ 	r->compute.src_binding = 0;
+ 	r->compute.distortion_binding = 1;
+ 	r->compute.target_binding = 2;
+@@ -1139,6 +1188,7 @@ render_resources_update_distortion(struct render_resources *r, struct xrt_device
+ 	// What the layer masks need to know about the mesh.
+ 	free(r->mesh.vertex_reach_uv);
+ 	r->mesh.vertex_reach_uv = mesh_vertex_reach(parts, &r->mesh.max_reach_uv);
++	mesh_vertex_places(r, parts);
+ 	if (r->layer_mask.ok && r->mesh.vertex_reach_uv != NULL) {
+ 		VkDeviceSize reach_size = (VkDeviceSize)r->mesh.vertex_count * sizeof(float);
+ 		ret = render_buffer_map_and_write(vk, &r->layer_mask.reach, r->mesh.vertex_reach_uv, reach_size);
+@@ -1166,6 +1216,8 @@ render_resources_fini(struct render_resources *r)
+ 	render_resources_layer_mask_close(r);
+ 	free(r->mesh.vertex_reach_uv);
+ 	r->mesh.vertex_reach_uv = NULL;
++	free(r->mesh.vertex_place);
++	r->mesh.vertex_place = NULL;
+ 	D(Sampler, r->quad_mips.clamp_to_edge);
+ 	D(Sampler, r->quad_mips.clamp_to_border_transparent);
+ 	D(Sampler, r->samplers.clamp_to_border_transparent);
+diff --git a/src/xrt/auxiliary/render/shaders/CMakeLists.txt b/src/xrt/auxiliary/render/shaders/CMakeLists.txt
+index 5151554b..769d6856 100644
+--- a/src/xrt/auxiliary/render/shaders/CMakeLists.txt
++++ b/src/xrt/auxiliary/render/shaders/CMakeLists.txt
+@@ -8,7 +8,7 @@
+ 
+ include(ShaderSpecialization)
+ 
+-set(DEPENDS blit.inc.glsl hsv.inc.glsl layer_defines.inc.glsl mesh_layer.inc.glsl quad_mark.inc.glsl srgb.inc.glsl)
++set(DEPENDS blit.inc.glsl hsv.inc.glsl layer_defines.inc.glsl mesh_layer.inc.glsl overlay_plane.inc.glsl quad_mark.inc.glsl srgb.inc.glsl)
+ 
+ set(SHADERS
+     blit.comp
+diff --git a/src/xrt/auxiliary/render/shaders/mesh_layer.frag b/src/xrt/auxiliary/render/shaders/mesh_layer.frag
+index fcf5afda..821b0780 100644
+--- a/src/xrt/auxiliary/render/shaders/mesh_layer.frag
++++ b/src/xrt/auxiliary/render/shaders/mesh_layer.frag
+@@ -10,6 +10,7 @@
+ #extension GL_GOOGLE_include_directive : require
+ 
+ #include "mesh_layer.inc.glsl"
++#include "overlay_plane.inc.glsl"
+ 
+ // Unpremultiplied alpha: the colour is multiplied here, the blend state is the premultiplied one.
+ layout (constant_id = 1) const bool unpremultiplied = false;
+@@ -43,6 +44,10 @@ void main()
+ 		c *= a;
+ 	}
+ 
++	if (overlay != 0) {
++		to_overlay_plane(c, a);
++	}
++
+ 	out_color = vec4(c, a.g);
+ 	out_factor = vec4(a, a.g);
+ }
+diff --git a/src/xrt/auxiliary/render/shaders/mesh_layer_quad.frag b/src/xrt/auxiliary/render/shaders/mesh_layer_quad.frag
+index 3cf36fb8..769abac5 100644
+--- a/src/xrt/auxiliary/render/shaders/mesh_layer_quad.frag
++++ b/src/xrt/auxiliary/render/shaders/mesh_layer_quad.frag
+@@ -10,6 +10,7 @@
+ #extension GL_GOOGLE_include_directive : require
+ 
+ #include "mesh_layer.inc.glsl"
++#include "overlay_plane.inc.glsl"
+ #include "quad_mark.inc.glsl"
+ 
+ // Unpremultiplied alpha: the colour is multiplied here, the blend state is the premultiplied one.
+@@ -67,6 +68,10 @@ void main()
+ 		quad_mark_over(quad_mark_at(db, e), c.b, a.b);
+ 	}
+ 
++	if (overlay != 0) {
++		to_overlay_plane(c, a);
++	}
++
+ 	out_color = vec4(c, a.g);
+ 	out_factor = vec4(a, a.g);
+ }
+diff --git a/src/xrt/auxiliary/render/shaders/overlay_plane.inc.glsl b/src/xrt/auxiliary/render/shaders/overlay_plane.inc.glsl
+new file mode 100644
+index 00000000..6f2bf0f2
+--- /dev/null
++++ b/src/xrt/auxiliary/render/shaders/overlay_plane.inc.glsl
+@@ -0,0 +1,22 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++//
++// A layer drawn for a display plane that is blended over another one by the display: out = plane + under * (1 - alpha),
++// on the values as they are stored, with one alpha for the three colour channels.
++
++// 0: not for a plane; 1: into an sRGB target; 2: into a target that stores what is written.
++layout (constant_id = 5) const int overlay = 0;
++
++#include "srgb.inc.glsl"
++
++// Premultiplied colour and alpha per channel, as the target's blending wants them, to what a plane needs:
++// - The alpha is the least of the three channels'. The chromatic aberration correction moves each channel's outline,
++//   and where one of them has nothing, its colour would be missing under any larger alpha.
++// - The stored value is the alpha times the stored colour, not the stored value of the alpha times the colour.
++void to_overlay_plane(inout vec3 c, inout vec3 a)
++{
++	float m = min(a.r, min(a.g, a.b));
++	vec3 straight = clamp(c / max(a, vec3(1e-5)), 0.0, 1.0);
++	c = overlay == 1 ? from_srgb_to_linear(from_linear_to_srgb(straight) * m) : straight * m;
++	a = vec3(m);
++}
+diff --git a/src/xrt/compositor/main/comp_compositor.c b/src/xrt/compositor/main/comp_compositor.c
+index 7217503c..0344831d 100644
+--- a/src/xrt/compositor/main/comp_compositor.c
++++ b/src/xrt/compositor/main/comp_compositor.c
+@@ -646,6 +646,116 @@ display_image_hold(struct comp_compositor *c, struct xrt_swapchain *xsc, uint32_
+ 	c->display_image.index = index;
+ }
+ 
++/*!
++ * Frames planned with time for drawing after the last one that had layers over the client's image: an overlay that
++ * comes and goes within that finds its frame planned, and one that is gone costs the client's frames nothing for long.
++ */
++#define DISPLAY_IMAGE_PLAN_FRAMES 30
++
++//! The client's display image in this frame.
++struct display_image_frame
++{
++	//! The image, referenced and in use until the frame is on the display; NULL: the frame shows none.
++	struct xrt_swapchain *xsc;
++	uint32_t index;
++	//! The frame's layers are drawn for a second plane over it. The display takes the image itself either way.
++	bool over;
++};
++
++/*!
++ * Decides how this frame shows the client's display image (comp_display_images.h) and takes the layers that are not
++ * drawn out of the frame. The client's picture is never the one to go: a layer that cannot be drawn over it is left
++ * out instead.
++ */
++static struct display_image_frame
++display_image_frame(struct comp_compositor *c)
++{
++	struct comp_layer_accum *cla = &c->base.layer_accum;
++	struct comp_display_images_pick pick = comp_display_images_pick(cla, is_display_swapchain, is_layer_covering);
++	struct display_image_frame f = {NULL, 0, false};
++	char what[256] = "", left_out[160] = "";
++	bool starts = false;
++
++	if (pick.use == COMP_DISPLAY_IMAGES_UNDER) {
++		// By the graphics path only, and with nothing that wants the views before their distortion.
++		f.over = c->target->present_over_display_image != NULL && !c->settings.use_compute && !c->peek &&
++		         !c->mirroring_to_debug_gui;
++		uint32_t n = 0;
++		for (uint32_t i = 0; i < cla->layer_count; i++) {
++			const struct comp_layer *layer = &cla->layers[i];
++			if (is_layer_scale_bias_zero(&layer->data)) {
++				continue; // nobody can see it
++			}
++			const bool drawn = f.over && n < COMP_RENDER_GFX_MESH_LAYERS_MAX &&
++			                   comp_render_gfx_can_mesh_over(&c->base.vk, layer);
++			char *text = drawn ? what : left_out;
++			const size_t size = drawn ? sizeof(what) : sizeof(left_out);
++			const size_t len = strlen(text);
++			snprintf(text + len, size - len, "%s%s", len > 0 ? ", " : "", comp_layer_type_str(layer->data.type));
++			if (layer->data.type == XRT_LAYER_QUAD) {
++				const size_t at = strlen(text);
++				snprintf(text + at, size - at, " %.2f x %.2f m", (double)layer->data.quad.size.x,
++				         (double)layer->data.quad.size.y);
++			}
++			if (!drawn) {
++				continue;
++			}
++			if (n != i) {
++				cla->layers[n] = cla->layers[i];
++			}
++			n++;
++		}
++		cla->layer_count = n;
++		if (n == 0) {
++			f.over = false;
++		}
++		/*
++		 * A frame planned for a client's image wakes up too late to draw anything: it shows the image without
++		 * the layers, and the next one is planned for drawing. Drawn at once it would miss its refresh.
++		 */
++		starts = f.over && !c->display_image.planned_drawing;
++	}
++
++	// The next frame's plan. Without a client's image the frames are drawn, as ever.
++	if (f.over) {
++		c->display_image.plan_left = DISPLAY_IMAGE_PLAN_FRAMES;
++	} else if (c->display_image.plan_left > 0) {
++		c->display_image.plan_left--;
++	}
++	c->display_image.planned_drawing = pick.xsc == NULL || c->display_image.plan_left > 0;
++	comp_target_plan_drawing(c->target, c->display_image.planned_drawing);
++
++	// The first frame of a change to drawing is not a state of its own.
++	if (!starts && (pick.xsc != NULL || pick.unfit > 0 || c->display_image.log.said[0] != '\0')) {
++		char text[480];
++		snprintf(text, sizeof(text), "%s%s%s%s%s",
++		         pick.xsc == NULL ? "none in the frame"
++		         : f.over         ? "on the display itself, on the overlay plane over it: "
++		                          : "on the display itself",
++		         what, left_out[0] != '\0' ? "; cannot go on an overlay plane, left out: " : "", left_out,
++		         pick.unfit > 0 ? "; a client's layer that is not one whole image: left out" : "");
++		uint32_t before = 0;
++		if (u_change_log_due(&c->display_image.log, text, os_monotonic_get_ns(), &before)) {
++			char more[48] = "";
++			if (before > 0) {
++				snprintf(more, sizeof(more), " (%u changes before this not logged)", before);
++			}
++			COMP_INFO(c, "Display images: %s%s", text, more);
++		}
++	}
++
++	if (starts) {
++		f.over = false;
++		cla->layer_count = 0;
++	}
++	if (pick.xsc != NULL) {
++		xrt_swapchain_reference(&f.xsc, pick.xsc);
++		xrt_swapchain_inc_image_use(f.xsc, pick.index);
++		f.index = pick.index;
++	}
++	return f;
++}
++
+ static XRT_CHECK_RESULT xrt_result_t
+ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sync_handle)
+ {
+@@ -655,14 +765,7 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
+ 
+ 	COMP_SPEW(c, "LAYER_COMMIT at %8.3fms", ts_ms());
+ 
+-	const uint32_t layers_given = c->base.layer_accum.layer_count;
+-	uint32_t display_index = 0;
+-	struct xrt_swapchain *display_xsc =
+-	    comp_display_images_pick(&c->base.layer_accum, is_display_swapchain, &display_index);
+-	if (c->base.layer_accum.layer_count != layers_given && !c->display_image.left_out_logged) {
+-		COMP_INFO(c, "Display images: left out of a frame with other layers (nothing can be drawn over them)");
+-		c->display_image.left_out_logged = true;
+-	}
++	struct display_image_frame di = display_image_frame(c);
+ 
+ 	if (debug_get_bool_option_layer_skip()) {
+ 		uint32_t skipped = skip_hidden_layers(&c->base.layer_accum);
+@@ -677,6 +780,7 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
+ 	 * to the distortion shader, so no need to use the layer renderer.
+ 	 */
+ 	bool fast_path =                              //
++	    !di.over &&                               //
+ 	    !c->peek &&                               //
+ 	    !c->mirroring_to_debug_gui &&             //
+ 	    !c->debug.disable_fast_path &&            //
+@@ -685,13 +789,14 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
+ 
+ 	// Graphics path, more than the fast path can take: one distortion mesh draw per layer.
+ 	c->base.frame_params.mesh_layers =  //
+-	    !fast_path &&                   //
++	    di.over ||                      //
++	    (!fast_path &&                  //
+ 	    !c->peek &&                     //
+ 	    !c->mirroring_to_debug_gui &&   //
+ 	    !c->settings.use_compute &&     //
+ 	    !c->debug.atw_off &&            //
+ 	    debug_get_bool_option_layer_mesh() && //
+-	    comp_render_gfx_can_mesh_layers(&c->base.vk, c->base.layer_accum.layers, c->base.layer_accum.layer_count);
++	    comp_render_gfx_can_mesh_layers(&c->base.vk, c->base.layer_accum.layers, c->base.layer_accum.layer_count));
+ 
+ 	u_graphics_sync_unref(&sync_handle);
+ 
+@@ -701,10 +806,21 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
+ 	uint32_t read_count = image_reads_begin(c, reads, ARRAY_SIZE(reads), hold);
+ 
+ 	// Do the drawing; when it returns the GPU is done with the frame (the target's fence or a wait for idle).
+-	xrt_result_t xret = display_xsc != NULL ? comp_renderer_show_display_image(c->r, display_index) //
+-	                                        : comp_renderer_draw(c->r);
++	xrt_result_t xret;
++	if (di.over) {
++		xret = comp_renderer_draw_over(c->r, di.index);
++	} else if (di.xsc != NULL) {
++		xret = comp_renderer_show_display_image(c->r, di.index);
++	} else {
++		xret = comp_renderer_draw(c->r);
++	}
+ 	if (xret == XRT_SUCCESS) {
+-		display_image_hold(c, display_xsc, display_index);
++		// What the panel shows: the client's image itself, or only the target's own.
++		display_image_hold(c, di.xsc, di.index);
++	}
++	if (di.xsc != NULL) {
++		xrt_swapchain_dec_image_use(di.xsc, di.index);
++		xrt_swapchain_reference(&di.xsc, NULL);
+ 	}
+ 	image_reads_end(c, reads, read_count, hold);
+ 	if (xret != XRT_SUCCESS) {
+diff --git a/src/xrt/compositor/main/comp_compositor.h b/src/xrt/compositor/main/comp_compositor.h
+index 9e545e9e..0955d110 100644
+--- a/src/xrt/compositor/main/comp_compositor.h
++++ b/src/xrt/compositor/main/comp_compositor.h
+@@ -14,6 +14,7 @@
+ #include "xrt/xrt_gfx_vk.h"
+ #include "xrt/xrt_config_build.h"
+ 
++#include "util/u_change_log.h"
+ #include "util/u_stats_log.h"
+ #include "util/u_threading.h"
+ #include "util/u_index_fifo.h"
+@@ -156,8 +157,12 @@ struct comp_compositor
+ 	{
+ 		struct xrt_swapchain *xsc;
+ 		uint32_t index;
+-		//! Logged: a frame whose other layers took the client's display image out.
+-		bool left_out_logged;
++		//! The frame being made was planned with time for drawing.
++		bool planned_drawing;
++		//! Frames still planned so after the last one that had layers over the client's image.
++		uint32_t plan_left;
++		//! How the client's image is shown, said when it changes.
++		struct u_change_log log;
+ 	} display_image;
+ 
+ 	//! On screen window to display the content of the HMD.
+diff --git a/src/xrt/compositor/main/comp_display_images.h b/src/xrt/compositor/main/comp_display_images.h
+index 98600bee..3e493e38 100644
+--- a/src/xrt/compositor/main/comp_display_images.h
++++ b/src/xrt/compositor/main/comp_display_images.h
+@@ -5,8 +5,8 @@
+  * @brief  Which image of a frame's layers goes to the display as it is.
+  *
+  * A client can render the panel's own scan-out buffers (XRT_SWAPCHAIN_CREATE_DISPLAY_IMAGES): its picture is already
+- * distorted, so it can only be shown alone and unchanged. Nothing can be composed with it: a frame that has other
+- * layers too (the system menu) loses the client's layer and shows the others. No Vulkan: also tested on a host.
++ * distorted, so it is shown as it is. Alone, the display takes the image itself; with other layers over it (another
++ * client's, the system menu, a notice) it still does, and they go on a second plane over it. No Vulkan: also tested on a host.
+  *
+  * @ingroup comp_main
+  */
+@@ -35,32 +35,83 @@ comp_layer_reads_display_images(const struct comp_layer *layer, comp_is_display_
+ 	return false;
+ }
+ 
++//! How a frame shows the client's display image.
++enum comp_display_images_use
++{
++	//! No layer reads one, or none that can be shown: an ordinary frame of the layers left.
++	COMP_DISPLAY_IMAGES_NONE = 0,
++	//! It is all of the frame: the display takes the image itself.
++	COMP_DISPLAY_IMAGES_ALONE,
++	//! Layers are over it (another client's, or the compositor's own): they go on a plane over it.
++	COMP_DISPLAY_IMAGES_UNDER,
++};
++
++struct comp_display_images_pick
++{
++	enum comp_display_images_use use;
++	//! The image, unless @ref use is NONE.
++	struct xrt_swapchain *xsc;
++	uint32_t index;
++	//! Layers that read display images and cannot be shown, taken out: views of different images, a colour change.
++	uint32_t unfit;
++};
++
+ /*!
+- * The display image this frame shows as it is: the frame has one layer, a projection layer whose every view is the
+- * same image of one swapchain of display images, with no colour change asked. Then its swapchain and @p out_index.
+- * Otherwise NULL, and every layer that reads display images is taken out of @p cla.
++ * True if @p layer can be shown as it is: a projection layer whose every view is the same image of one swapchain of
++ * display images, with no colour change asked.
+  */
+-static inline struct xrt_swapchain *
+-comp_display_images_pick(struct comp_layer_accum *cla, comp_is_display_swapchain_t is_display, uint32_t *out_index)
++static inline bool
++comp_layer_is_display_image(const struct comp_layer *layer, comp_is_display_swapchain_t is_display)
+ {
+-	if (cla->layer_count == 1 && cla->layers[0].data.type == XRT_LAYER_PROJECTION &&
+-	    (cla->layers[0].data.flags & XRT_LAYER_COMPOSITION_COLOR_BIAS_SCALE) == 0) {
+-		const struct comp_layer *layer = &cla->layers[0];
+-		struct xrt_swapchain *xsc = layer->sc_array[0];
+-		const uint32_t views = layer->data.view_count;
+-		bool ok = xsc != NULL && is_display(xsc) && views > 0 && views <= XRT_MAX_VIEWS;
+-		const uint32_t index = layer->data.proj.v[0].sub.image_index;
+-		for (uint32_t v = 1; ok && v < views; v++) {
+-			ok = layer->sc_array[v] == xsc && layer->data.proj.v[v].sub.image_index == index;
++	if (layer->data.type != XRT_LAYER_PROJECTION ||
++	    (layer->data.flags & XRT_LAYER_COMPOSITION_COLOR_BIAS_SCALE) != 0) {
++		return false;
++	}
++	struct xrt_swapchain *xsc = layer->sc_array[0];
++	const uint32_t views = layer->data.view_count;
++	const uint32_t index = layer->data.proj.v[0].sub.image_index;
++	if (xsc == NULL || !is_display(xsc) || views == 0 || views > XRT_MAX_VIEWS || index >= xsc->image_count) {
++		return false;
++	}
++	for (uint32_t v = 1; v < views; v++) {
++		if (layer->sc_array[v] != xsc || layer->data.proj.v[v].sub.image_index != index) {
++			return false;
+ 		}
+-		if (ok && index < xsc->image_count) {
+-			*out_index = index;
+-			return xsc;
++	}
++	return true;
++}
++
++/*!
++ * The display image this frame shows, and how. It is the whole panel's picture, distorted already, so it is opaque
++ * and never a layer to draw: the layers that read display images are taken out of @p cla, and with one to show the
++ * layers under it too. What stays in @p cla is drawn over it (UNDER) or without it (NONE: one of the layers above,
++ * by @p is_covering, hides it).
++ */
++static inline struct comp_display_images_pick
++comp_display_images_pick(struct comp_layer_accum *cla,
++                         comp_is_display_swapchain_t is_display,
++                         bool (*is_covering)(const struct xrt_layer_data *data))
++{
++	struct comp_display_images_pick pick = {COMP_DISPLAY_IMAGES_NONE, NULL, 0, 0};
++	bool covered = false;
++	uint32_t first = 0; // the first layer to keep
++
++	for (uint32_t i = cla->layer_count; i-- > 0;) {
++		const struct comp_layer *layer = &cla->layers[i];
++		if (!comp_layer_reads_display_images(layer, is_display)) {
++			covered = covered || is_covering(&layer->data);
++		} else if (!comp_layer_is_display_image(layer, is_display)) {
++			pick.unfit++;
++		} else if (!covered) {
++			pick.xsc = layer->sc_array[0];
++			pick.index = layer->data.proj.v[0].sub.image_index;
++			first = i + 1;
++			break;
+ 		}
+ 	}
+ 
+ 	uint32_t n = 0;
+-	for (uint32_t i = 0; i < cla->layer_count; i++) {
++	for (uint32_t i = first; i < cla->layer_count; i++) {
+ 		if (comp_layer_reads_display_images(&cla->layers[i], is_display)) {
+ 			continue;
+ 		}
+@@ -70,7 +121,11 @@ comp_display_images_pick(struct comp_layer_accum *cla, comp_is_display_swapchain
+ 		n++;
+ 	}
+ 	cla->layer_count = n;
+-	return NULL;
++
++	if (pick.xsc != NULL) {
++		pick.use = n == 0 ? COMP_DISPLAY_IMAGES_ALONE : COMP_DISPLAY_IMAGES_UNDER;
++	}
++	return pick;
+ }
+ 
+ #ifdef __cplusplus
+diff --git a/src/xrt/compositor/main/comp_q2kms_drm.c b/src/xrt/compositor/main/comp_q2kms_drm.c
+index 7dce611e..7cb1f9fa 100644
+--- a/src/xrt/compositor/main/comp_q2kms_drm.c
++++ b/src/xrt/compositor/main/comp_q2kms_drm.c
+@@ -119,7 +119,7 @@ ptr64(const void *p)
+ static void
+ areq_add(struct q2kms_areq *r, uint32_t obj, uint32_t prop, uint64_t v)
+ {
+-	if (r->nprop >= 16) {
++	if (r->nprop >= (int)ARRAY_LEN_PP(r->props)) {
+ 		return;
+ 	}
+ 	if (!r->nobj || r->objs[r->nobj - 1] != obj) {
+@@ -167,6 +167,16 @@ build_plane(const struct q2kms *k, struct q2kms_areq *r, uint32_t fb_id)
+ 	areq_add(r, k->plane_id, k->p_plane[Q2KMS_PL_CRTC_H], Q2KMS_MODE_H);
+ }
+ 
++//! The overlay plane off, in a commit that changes the target's plane.
++static void
++build_overlay_off(const struct q2kms *k, struct q2kms_areq *r)
++{
++	if (k->ov.plane_id != 0) {
++		areq_add(r, k->ov.plane_id, k->ov.p[Q2KMS_PL_FB_ID], 0);
++		areq_add(r, k->ov.plane_id, k->ov.p[Q2KMS_PL_CRTC_ID], 0);
++	}
++}
++
+ static void
+ build_restore(const struct q2kms *k, struct q2kms_areq *r)
+ {
+@@ -174,6 +184,10 @@ build_restore(const struct q2kms *k, struct q2kms_areq *r)
+ 	for (int i = Q2KMS_PL_FB_ID; i <= Q2KMS_PL_CRTC_H; i++) {
+ 		areq_add(r, k->plane_id, k->p_plane[i], k->orig[i]);
+ 	}
++	if (k->ov.p_primary_zpos != 0) {
++		areq_add(r, k->plane_id, k->ov.p_primary_zpos, k->ov.orig_primary_zpos);
++	}
++	build_overlay_off(k, r);
+ }
+ 
+ static void
+@@ -185,6 +199,7 @@ build_disable(const struct q2kms *k, struct q2kms_areq *r)
+ 	areq_add(r, k->crtc_id, k->p_crtc_active, 0);
+ 	areq_add(r, k->plane_id, k->p_plane[Q2KMS_PL_FB_ID], 0);
+ 	areq_add(r, k->plane_id, k->p_plane[Q2KMS_PL_CRTC_ID], 0);
++	build_overlay_off(k, r);
+ }
+ 
+ //! Commit with retries on EINTR/EAGAIN/EBUSY.
+@@ -907,6 +922,13 @@ destroy_fb_range(struct q2kms *k, int first, int end)
+ 			f->memfd = -1;
+ 			continue;
+ 		}
++		if (f->argb_fb_id) {
++			uint32_t id = f->argb_fb_id;
++			int rc = xioctl(k, k->fd, DRM_IOCTL_MODE_RMFB, &id);
++			if (rc != 0) {
++				SAY("cleanup: rmfb (ARGB8888) rc=%d\n", rc);
++			}
++		}
+ 		if (f->fb_id) {
+ 			uint32_t id = f->fb_id;
+ 			int rc = xioctl(k, k->fd, DRM_IOCTL_MODE_RMFB, &id);
+@@ -1036,8 +1058,9 @@ static const char *const pp_prop_names[PP_N] = {
+ 
+ struct pp_plane
+ {
+-	uint32_t id, possible_crtcs, nfmt, type;
+-	bool argb, xrgb, ubwc_xrgb, zpos_mutable;
++	uint32_t id, possible_crtcs, crtc_id, nfmt, type;
++	bool argb, xrgb, ubwc_xrgb, ubwc_argb, zpos_mutable;
++	bool rect_props; //!< all of the framebuffer's and the rectangles' properties
+ 	uint64_t zpos_min, zpos_max;
+ 	uint32_t prop[PP_N];
+ 	uint64_t val[PP_N];
+@@ -1135,9 +1158,9 @@ pp_range(struct q2kms *k, uint32_t prop, uint64_t *lo, uint64_t *hi, bool *immut
+ 	return true;
+ }
+ 
+-//! Whether the IN_FORMATS blob lists DRM_FORMAT_MOD_QCOM_COMPRESSED for XRGB8888.
++//! Whether the IN_FORMATS blob lists DRM_FORMAT_MOD_QCOM_COMPRESSED for @p fourcc.
+ static bool
+-pp_ubwc_xrgb(struct q2kms *k, uint64_t blob_id)
++pp_ubwc(struct q2kms *k, uint64_t blob_id, uint32_t fourcc)
+ {
+ 	struct drm_mode_get_blob gb;
+ 	memset(&gb, 0, sizeof(gb));
+@@ -1165,7 +1188,7 @@ pp_ubwc_xrgb(struct q2kms *k, uint64_t blob_id)
+ 				}
+ 				for (uint32_t f = 0; f < 64 && mods[m].offset + f < h->count_formats; f++) {
+ 					if ((mods[m].formats >> f) & 1u) {
+-						found |= fmts[mods[m].offset + f] == DRM_FORMAT_XRGB8888;
++						found |= fmts[mods[m].offset + f] == fourcc;
+ 					}
+ 				}
+ 			}
+@@ -1186,6 +1209,48 @@ pp_type_name(uint32_t t)
+ 	}
+ }
+ 
++//! One plane as the display describes it. False: it cannot be read.
++static bool
++pp_read_plane(struct q2kms *k, uint32_t id, struct pp_plane *p)
++{
++	memset(p, 0, sizeof(*p));
++	p->id = id;
++	uint32_t fmts[128];
++	struct drm_mode_get_plane gp;
++	memset(&gp, 0, sizeof(gp));
++	gp.plane_id = p->id;
++	if (xioctl(k, k->fd, DRM_IOCTL_MODE_GETPLANE, &gp) != 0 || gp.count_format_types > 128) {
++		return false;
++	}
++	uint32_t nf = gp.count_format_types;
++	gp.format_type_ptr = ptr64(fmts);
++	if (xioctl(k, k->fd, DRM_IOCTL_MODE_GETPLANE, &gp) != 0 || gp.count_format_types > nf) {
++		return false;
++	}
++	p->possible_crtcs = gp.possible_crtcs;
++	p->crtc_id = gp.crtc_id;
++	p->nfmt = gp.count_format_types;
++	for (uint32_t j = 0; j < p->nfmt; j++) {
++		p->argb |= fmts[j] == DRM_FORMAT_ARGB8888;
++		p->xrgb |= fmts[j] == DRM_FORMAT_XRGB8888;
++	}
++	// A missing property is reported in the plane's line (alpha=0 ...), not as an error; an overlay without
++	// one of the rectangle's properties or a mutable zpos is not used.
++	obj_props_ex(k, p->id, DRM_MODE_OBJECT_PLANE, pp_prop_names, PP_N, p->prop, p->val, false);
++	p->type = (uint32_t)p->val[PP_TYPE];
++	bool imm = true;
++	if (p->prop[PP_ZPOS] && pp_range(k, p->prop[PP_ZPOS], &p->zpos_min, &p->zpos_max, &imm)) {
++		p->zpos_mutable = !imm && p->zpos_max > p->zpos_min;
++	}
++	p->ubwc_xrgb = pp_ubwc(k, p->val[PP_IN_FORMATS], DRM_FORMAT_XRGB8888);
++	p->ubwc_argb = pp_ubwc(k, p->val[PP_IN_FORMATS], DRM_FORMAT_ARGB8888);
++	p->rect_props = true;
++	for (int j = PP_FB_ID; j <= PP_CRTC_H; j++) {
++		p->rect_props &= p->prop[j] != 0;
++	}
++	return true;
++}
++
+ //! A linear ARGB8888 dumb buffer with a framebuffer, never mapped or shown (TEST_ONLY only).
+ static bool
+ pp_create_fb(struct q2kms *k, uint32_t w, uint32_t h, uint32_t *handle, uint32_t *fb_id)
+@@ -1260,35 +1325,9 @@ q2kms_plane_probe(struct q2kms *k)
+ 	int nov = 0;
+ 	for (uint32_t i = 0; i < n; i++) {
+ 		struct pp_plane *p = &pl[i];
+-		memset(p, 0, sizeof(*p));
+-		p->id = ids[i];
+-		uint32_t fmts[128];
+-		struct drm_mode_get_plane gp;
+-		memset(&gp, 0, sizeof(gp));
+-		gp.plane_id = p->id;
+-		if (xioctl(k, k->fd, DRM_IOCTL_MODE_GETPLANE, &gp) != 0 || gp.count_format_types > 128) {
+-			continue;
+-		}
+-		uint32_t nf = gp.count_format_types;
+-		gp.format_type_ptr = ptr64(fmts);
+-		if (xioctl(k, k->fd, DRM_IOCTL_MODE_GETPLANE, &gp) != 0 || gp.count_format_types > nf) {
++		if (!pp_read_plane(k, ids[i], p)) {
+ 			continue;
+ 		}
+-		p->possible_crtcs = gp.possible_crtcs;
+-		p->nfmt = gp.count_format_types;
+-		for (uint32_t j = 0; j < p->nfmt; j++) {
+-			p->argb |= fmts[j] == DRM_FORMAT_ARGB8888;
+-			p->xrgb |= fmts[j] == DRM_FORMAT_XRGB8888;
+-		}
+-		// A missing property is reported in the plane's line (alpha=0 ...), not as an error; an overlay without
+-		// one of the rectangle's properties or a mutable zpos is not used below.
+-		obj_props_ex(k, p->id, DRM_MODE_OBJECT_PLANE, pp_prop_names, PP_N, p->prop, p->val, false);
+-		p->type = (uint32_t)p->val[PP_TYPE];
+-		bool imm = true;
+-		if (p->prop[PP_ZPOS] && pp_range(k, p->prop[PP_ZPOS], &p->zpos_min, &p->zpos_max, &imm)) {
+-			p->zpos_mutable = !imm && p->zpos_max > p->zpos_min;
+-		}
+-		p->ubwc_xrgb = pp_ubwc_xrgb(k, p->val[PP_IN_FORMATS]);
+ 		bool ours = (p->possible_crtcs & k->crtc_mask) != 0;
+ 		SAY("planes: id=%u %s crtcs=0x%x%s formats=%u argb=%d xrgb_ubwc=%d zpos=%llu (%llu..%llu%s) alpha=%d "
+ 		    "blend=%d rotation=%d in_fence=%d%s\n",
+@@ -1299,14 +1338,9 @@ q2kms_plane_probe(struct q2kms *k)
+ 		    p->id == k->plane_id ? " = the target's plane" : "");
+ 		if (p->id == k->plane_id) {
+ 			primary = p;
+-		} else if (ours && p->type == PP_PLANE_TYPE_OVERLAY && p->argb && p->zpos_mutable && nov < PP_MAX_OVERLAYS) {
+-			bool all = true;
+-			for (int j = PP_FB_ID; j <= PP_CRTC_H; j++) {
+-				all &= p->prop[j] != 0;
+-			}
+-			if (all) {
+-				ov[nov++] = p;
+-			}
++		} else if (ours && p->type == PP_PLANE_TYPE_OVERLAY && p->argb && p->zpos_mutable && nov < PP_MAX_OVERLAYS &&
++		           p->rect_props) {
++			ov[nov++] = p;
+ 		}
+ 	}
+ 	SAY("planes: %u planes, %d overlays usable on CRTC %u\n", n, nov, k->crtc_id);
+@@ -1393,6 +1427,198 @@ q2kms_plane_probe(struct q2kms *k)
+ 	SAY("planes: survey done (TEST_ONLY only, nothing shown)\n");
+ }
+ 
++
++/*
++ *
++ * The overlay plane.
++ *
++ */
++
++//! The value of an enum property's entry called @p name.
++static bool
++enum_value(struct q2kms *k, uint32_t prop, const char *name, uint64_t *out)
++{
++	struct drm_mode_property_enum e[16];
++	struct drm_mode_get_property gp;
++	memset(&gp, 0, sizeof(gp));
++	memset(e, 0, sizeof(e));
++	gp.prop_id = prop;
++	if (prop == 0 || xioctl(k, k->fd, DRM_IOCTL_MODE_GETPROPERTY, &gp) != 0 || gp.count_enum_blobs > 16) {
++		return false;
++	}
++	const uint32_t n = gp.count_enum_blobs;
++	gp.enum_blob_ptr = ptr64(e);
++	gp.count_values = 0;
++	if (xioctl(k, k->fd, DRM_IOCTL_MODE_GETPROPERTY, &gp) != 0 || gp.count_enum_blobs > n) {
++		return false;
++	}
++	for (uint32_t i = 0; i < gp.count_enum_blobs; i++) {
++		if (strncmp(e[i].name, name, sizeof(e[i].name)) == 0) {
++			*out = e[i].value;
++			return true;
++		}
++	}
++	return false;
++}
++
++//! The first overlay plane that has everything; the values it needs in q2kms::ov. False: none.
++static bool
++find_overlay(struct q2kms *k)
++{
++	uint32_t ids[PP_MAX_PLANES];
++	struct drm_mode_get_plane_res pr;
++	memset(&pr, 0, sizeof(pr));
++	pr.plane_id_ptr = ptr64(ids);
++	pr.count_planes = PP_MAX_PLANES;
++	if (xioctl(k, k->fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pr) != 0 || pr.count_planes > PP_MAX_PLANES) {
++		SAY("overlay: the planes cannot be listed\n");
++		return false;
++	}
++	struct q2kms_overlay ov;
++	memset(&ov, 0, sizeof(ov));
++	for (uint32_t i = 0; i < pr.count_planes; i++) {
++		struct pp_plane p;
++		if (!pp_read_plane(k, ids[i], &p)) {
++			continue;
++		}
++		if (p.id == k->plane_id) {
++			if (p.zpos_mutable) {
++				ov.p_primary_zpos = p.prop[PP_ZPOS];
++				ov.orig_primary_zpos = p.val[PP_ZPOS];
++			}
++			continue;
++		}
++		if (ov.plane_id != 0 || p.type != PP_PLANE_TYPE_OVERLAY || (p.possible_crtcs & k->crtc_mask) == 0) {
++			continue;
++		}
++		const bool blend = enum_value(k, p.prop[PP_BLEND], "Pre-multiplied", &ov.premultiplied);
++		if (!p.ubwc_argb || !p.zpos_mutable || !p.rect_props || !blend || p.crtc_id != 0) {
++			SAY("overlay: plane=%u not usable: compressed ARGB8888=%d zpos=%d rectangle=%d premultiplied=%d in use on "
++			    "CRTC %u\n",
++			    p.id, p.ubwc_argb, p.zpos_mutable, p.rect_props, blend, p.crtc_id);
++			continue;
++		}
++		ov.plane_id = p.id;
++		for (int j = 0; j < Q2KMS_PL_N; j++) {
++			ov.p[j] = p.prop[PP_FB_ID + j]; // the same order
++		}
++		ov.p_zpos = p.prop[PP_ZPOS];
++		ov.p_alpha = p.prop[PP_ALPHA];
++		ov.p_blend = p.prop[PP_BLEND];
++	}
++	if (ov.plane_id == 0) {
++		return false;
++	}
++	k->ov = ov;
++	return true;
++}
++
++static void
++build_overlay(const struct q2kms *k, struct q2kms_areq *r, uint32_t fb_id, const struct q2kms_rect *a)
++{
++	const struct q2kms_overlay *ov = &k->ov;
++	// Beside the target's plane's own properties: the commit's objects are consecutive.
++	if (ov->p_primary_zpos != 0) {
++		areq_add(r, k->plane_id, ov->p_primary_zpos, 0);
++	}
++	const uint32_t id = ov->plane_id;
++	areq_add(r, id, ov->p[Q2KMS_PL_FB_ID], fb_id);
++	areq_add(r, id, ov->p[Q2KMS_PL_CRTC_ID], k->crtc_id);
++	areq_add(r, id, ov->p[Q2KMS_PL_SRC_X], (uint64_t)a->x << 16);
++	areq_add(r, id, ov->p[Q2KMS_PL_SRC_Y], (uint64_t)a->y << 16);
++	areq_add(r, id, ov->p[Q2KMS_PL_SRC_W], (uint64_t)a->w << 16);
++	areq_add(r, id, ov->p[Q2KMS_PL_SRC_H], (uint64_t)a->h << 16);
++	areq_add(r, id, ov->p[Q2KMS_PL_CRTC_X], (uint64_t)a->x);
++	areq_add(r, id, ov->p[Q2KMS_PL_CRTC_Y], (uint64_t)a->y);
++	areq_add(r, id, ov->p[Q2KMS_PL_CRTC_W], (uint64_t)a->w);
++	areq_add(r, id, ov->p[Q2KMS_PL_CRTC_H], (uint64_t)a->h);
++	areq_add(r, id, ov->p_zpos, 1);
++	areq_add(r, id, ov->p_blend, ov->premultiplied);
++	if (ov->p_alpha != 0) {
++		areq_add(r, id, ov->p_alpha, 0xffff);
++	}
++}
++
++enum q2kms_rc
++q2kms_create_overlay(struct q2kms *k, int *out_rc)
++{
++	*out_rc = 0;
++	if (!k->ubwc || k->taken_over || k->fb[Q2KMS_NUM_FB].fb_id == 0) {
++		return Q2KMS_REFUSED;
++	}
++	if (k->fake) {
++		k->ov.plane_id = 1;
++		for (int i = 0; i < Q2KMS_NUM_FB; i++) {
++			k->fb[i].argb_fb_id = 2000 + (uint32_t)i;
++		}
++		return Q2KMS_OK;
++	}
++	if (!find_overlay(k)) {
++		SAY("overlay: no plane to use on CRTC %u\n", k->crtc_id);
++		return Q2KMS_REFUSED;
++	}
++	for (int i = 0; i < Q2KMS_NUM_FB; i++) {
++		struct drm_mode_fb_cmd2 fb;
++		memset(&fb, 0, sizeof(fb));
++		fb.width = Q2KMS_MODE_W;
++		fb.height = Q2KMS_MODE_H;
++		fb.pixel_format = DRM_FORMAT_ARGB8888;
++		fb.handles[0] = k->fb[i].handle;
++		fb.pitches[0] = k->fb[i].pitch;
++		fb.flags = DRM_MODE_FB_MODIFIERS;
++		fb.modifier[0] = DRM_FORMAT_MOD_QCOM_COMPRESSED;
++		int rc = xioctl(k, k->fd, DRM_IOCTL_MODE_ADDFB2, &fb);
++		if (rc != 0) {
++			SAY("overlay: addfb2 (ARGB8888 UBWC) of buffer %d rc=%d\n", i, rc);
++			*out_rc = rc;
++			k->ov.plane_id = 0; // the framebuffers made go with their buffers
++			return Q2KMS_SETUP;
++		}
++		k->fb[i].argb_fb_id = fb.fb_id;
++	}
++	// Whatever ends the display's use takes the overlay off too.
++	build_restore(k, &k->restore_req);
++	build_disable(k, &k->disable_req);
++
++	const struct q2kms_rect all = {0, 0, Q2KMS_MODE_W, Q2KMS_MODE_H};
++	const bool was_master = k->master;
++	int rc = was_master ? 0 : xioctl(k, k->fd, DRM_IOCTL_SET_MASTER, NULL);
++	if (rc == 0) {
++		struct q2kms_areq r;
++		build_plane(k, &r, k->fb[Q2KMS_NUM_FB].fb_id);
++		build_overlay(k, &r, k->fb[0].argb_fb_id, &all);
++		rc = areq_commit(k, &r, DRM_MODE_ATOMIC_TEST_ONLY);
++		if (!was_master) {
++			xioctl(k, k->fd, DRM_IOCTL_DROP_MASTER, NULL);
++		}
++	}
++	*out_rc = rc;
++	SAY("overlay: plane=%u fb=%u,%u ARGB8888 UBWC premultiplied zpos=1 over plane=%u: %dx%d over the whole panel: "
++	    "TEST_ONLY rc=%d%s\n",
++	    k->ov.plane_id, k->fb[0].argb_fb_id, k->fb[1].argb_fb_id, k->plane_id, all.w, all.h, rc,
++	    rc != 0 ? " (each frame's own rectangle is still asked for)" : "");
++	return Q2KMS_OK;
++}
++
++void
++q2kms_overlay_area(const struct q2kms *k, struct q2kms_rect *r)
++{
++	// 32 columns and 16 rows: whole compression blocks (16x4 pixels), so no block is drawn in part.
++	int32_t x0 = r->x > 0 ? r->x & ~31 : 0, y0 = r->y > 0 ? r->y & ~15 : 0;
++	int32_t x1 = (r->x + r->w + 31) & ~31, y1 = (r->y + r->h + 15) & ~15;
++	x1 = x1 < Q2KMS_MODE_W ? x1 : Q2KMS_MODE_W;
++	y1 = y1 < Q2KMS_MODE_H ? y1 : Q2KMS_MODE_H;
++
++	// Two mixers, one for each half of the columns. Across the middle only the shape of the target's own plane is
++	// used: the whole width, which the display fetches as two halves, one per mixer.
++	const int32_t mid = Q2KMS_MODE_W / 2;
++	if (x0 < mid && x1 > mid) {
++		x0 = 0;
++		x1 = Q2KMS_MODE_W;
++	}
++	*r = (struct q2kms_rect){x0, y0, x1 - x0, y1 - y0};
++}
++
+ enum q2kms_rc
+ q2kms_export(struct q2kms *k, int i, int *out_fd)
+ {
+@@ -1625,6 +1851,87 @@ q2kms_takeover(struct q2kms *k, int i)
+ 	return Q2KMS_OK;
+ }
+ 
++//! The overlay plane went on or off: said at once, at most 10 times a second.
++static void
++overlay_change(struct q2kms *k, bool on, int i, int o, const struct q2kms_rect *a)
++{
++	struct q2kms_overlay *ov = &k->ov;
++	ov->on = on;
++	const int64_t now = mono_ns();
++	if (ov->said_ns == 0 || now - ov->said_ns >= 1000000000LL) {
++		ov->said_ns = now;
++		ov->said_n = 0;
++	}
++	if (++ov->said_n > 10) {
++		ov->unsaid++;
++		return;
++	}
++	char more[48] = "";
++	if (ov->unsaid > 0) {
++		snprintf(more, sizeof(more), " (%u changes before this not logged)", ov->unsaid);
++		ov->unsaid = 0;
++	}
++	if (on) {
++		SAY("overlay: on: plane=%u fb=%u ARGB8888 UBWC zpos=1 %dx%d+%d+%d over plane=%u fb=%u%s\n", ov->plane_id,
++		    k->fb[o].argb_fb_id, a->w, a->h, a->x, a->y, k->plane_id, k->fb[i].fb_id, more);
++	} else {
++		SAY("overlay: off: plane=%u, plane=%u fb=%u alone%s\n", ov->plane_id, k->plane_id, k->fb[i].fb_id, more);
++	}
++}
++
++enum q2kms_rc
++q2kms_flip_over(struct q2kms *k, int i, int o, const struct q2kms_rect *area, int *out_refused)
++{
++	struct q2kms_overlay *ov = &k->ov;
++	*out_refused = 0;
++	if (!k->taken_over || k->restored) {
++		return Q2KMS_RUN;
++	}
++	const int64_t now = mono_ns();
++	const bool asked = ov->refused_rc == 0 || now - ov->refused_ns >= 1000000000LL;
++	int rc = 0;
++	if (!asked) {
++		rc = ov->refused_rc;
++	} else if (ov->plane_id == 0 || o < 0 || o >= Q2KMS_NUM_FB || k->fb[o].argb_fb_id == 0) {
++		rc = -ENODEV;
++	} else if (k->fake) {
++		if (k->events) {
++			fake_vblank(k);
++		}
++	} else {
++		struct q2kms_areq r;
++		build_plane(k, &r, k->fb[i].fb_id);
++		build_overlay(k, &r, k->fb[o].argb_fb_id, area);
++		// Not commit_plane: a refusal here says nothing about the flip events.
++		rc = commit_tries(k, &r, k->events ? DRM_MODE_PAGE_FLIP_EVENT : 0, "flip with the overlay");
++		if (rc == 0 && k->events) {
++			read_flip_event(k);
++		}
++	}
++	if (rc != 0) {
++		*out_refused = rc;
++		ov->refused++;
++		if (asked) {
++			SAY("overlay: refused: rc=%d (%s): plane=%u fb=%u %dx%d+%d+%d with plane=%u fb=%u %dx%d (%d columns "
++			    "fetched in all): fb=%u is shown without it, asked again in 1 s (%llu frames without it so far)\n",
++			    rc, strerror(-rc), ov->plane_id, o >= 0 && o < Q2KMS_NUM_FB ? k->fb[o].argb_fb_id : 0, area->w,
++			    area->h, area->x, area->y, k->plane_id, k->fb[i].fb_id, Q2KMS_MODE_W, Q2KMS_MODE_H,
++			    Q2KMS_MODE_W + area->w, k->fb[i].fb_id, (unsigned long long)ov->refused);
++			ov->refused_rc = rc;
++			ov->refused_ns = now;
++		}
++		return q2kms_flip(k, i);
++	}
++	ov->refused_rc = 0;
++	ov->shown++;
++	ov->area = *area;
++	now_shown(k, i);
++	if (!ov->on) {
++		overlay_change(k, true, i, o, area);
++	}
++	return Q2KMS_OK;
++}
++
+ enum q2kms_rc
+ q2kms_flip(struct q2kms *k, int i)
+ {
+@@ -1633,6 +1940,9 @@ q2kms_flip(struct q2kms *k, int i)
+ 	}
+ 	if (k->fake) {
+ 		now_shown(k, i);
++		if (k->ov.on) {
++			overlay_change(k, false, i, 0, NULL);
++		}
+ 		if (k->events) {
+ 			fake_vblank(k);
+ 		}
+@@ -1640,12 +1950,18 @@ q2kms_flip(struct q2kms *k, int i)
+ 	}
+ 	struct q2kms_areq r;
+ 	build_plane(k, &r, k->fb[i].fb_id);
++	if (k->ov.on) {
++		build_overlay_off(k, &r);
++	}
+ 	int rc = commit_plane(k, &r, "flip");
+ 	if (rc != 0) {
+ 		SAY("flip failed rc=%d\n", rc);
+ 		return Q2KMS_RUN;
+ 	}
+ 	now_shown(k, i);
++	if (k->ov.on) {
++		overlay_change(k, false, i, 0, NULL);
++	}
+ 	return Q2KMS_OK;
+ }
+ 
+@@ -1677,6 +1993,19 @@ q2kms_flips_text(struct q2kms *k, struct q2kms_flip_counts *last, char *out, siz
+ 	}
+ 	snprintf(out, size, "client_images=%llu client_new=%llu flips=%s plane_fb=%u last_fb=%u",
+ 	         (unsigned long long)client, (unsigned long long)client_new, list, plane_fb, last_fb);
++	if (k->ov.plane_id != 0) {
++		const struct q2kms_rect *a = &k->ov.area;
++		char area[64] = "off";
++		if (k->ov.on) {
++			snprintf(area, sizeof(area), "%dx%d+%d+%d", a->w, a->h, a->x, a->y);
++		}
++		const size_t len = strlen(out);
++		snprintf(out + len, size - len, " overlay=%llu refused=%llu area=%s",
++		         (unsigned long long)(k->ov.shown - last->overlay), (unsigned long long)(k->ov.refused - last->refused),
++		         area);
++		last->overlay = k->ov.shown;
++		last->refused = k->ov.refused;
++	}
+ }
+ 
+ void
+@@ -1746,6 +2075,7 @@ q2kms_restore(struct q2kms *k)
+ 		return Q2KMS_OK;
+ 	}
+ 	k->restored = true;
++	k->ov.on = false; // every way below takes it off
+ 	if (k->fake) {
+ 		fake_dump(k);
+ 		k->shown = -1;
+diff --git a/src/xrt/compositor/main/comp_q2kms_drm.h b/src/xrt/compositor/main/comp_q2kms_drm.h
+index fc97038d..f95a3cb7 100644
+--- a/src/xrt/compositor/main/comp_q2kms_drm.h
++++ b/src/xrt/compositor/main/comp_q2kms_drm.h
+@@ -100,8 +100,8 @@ enum q2kms_plane_prop
+ //! A prebuilt atomic request (also used from the watchdog thread).
+ struct q2kms_areq
+ {
+-	uint32_t objs[4], counts[4], props[16];
+-	uint64_t vals[16];
++	uint32_t objs[4], counts[4], props[32];
++	uint64_t vals[32];
+ 	int nobj, nprop;
+ };
+ 
+@@ -109,11 +109,40 @@ struct q2kms_fb
+ {
+ 	uint32_t handle, fb_id, pitch;
+ 	uint64_t size;
++	//! The same buffer as ARGB8888, for the overlay plane (q2kms_create_overlay; 0: none).
++	uint32_t argb_fb_id;
+ 	bool ubwc; //!< the framebuffer is UBWC-compressed (no CPU mapping: map is NULL)
+ 	int memfd; //!< fake mode only
+ 	uint8_t *map;
+ };
+ 
++//! A rectangle of the panel, in pixels.
++struct q2kms_rect
++{
++	int32_t x, y, w, h;
++};
++
++//! The overlay plane's properties beyond the ones every plane here has (enum q2kms_plane_prop).
++struct q2kms_overlay
++{
++	uint32_t plane_id; //!< 0: there is none to use
++	uint32_t p[Q2KMS_PL_N], p_zpos, p_alpha, p_blend;
++	uint64_t premultiplied; //!< the value of p_blend
++	uint32_t p_primary_zpos;
++	uint64_t orig_primary_zpos;
++
++	bool on; //!< the last commit left it on the display
++	struct q2kms_rect area;
++	uint64_t shown, refused;
++	//! The last commit with it was refused so, and when: not asked again for a second.
++	int refused_rc;
++	int64_t refused_ns;
++	//! On and off changes said in the second that began at said_ns, and those not said.
++	int64_t said_ns;
++	int said_n;
++	uint32_t unsaid;
++};
++
+ struct q2kms
+ {
+ 	const struct q2kms_sys *sys;
+@@ -142,6 +171,8 @@ struct q2kms
+ 	//! Per buffer, the commits that showed it and those of them that replaced another buffer (a new picture).
+ 	uint64_t flips[Q2KMS_NUM_FB_ALL], flips_new[Q2KMS_NUM_FB_ALL];
+ 
++	struct q2kms_overlay ov;
++
+ 	struct q2kms_areq restore_req; //!< the console's plane state, prebuilt at takeover
+ 	struct q2kms_areq disable_req; //!< plane, CRTC and connector off, prebuilt at takeover
+ 
+@@ -188,6 +219,24 @@ q2kms_create_fbs(struct q2kms *k);
+ enum q2kms_rc
+ q2kms_create_client_fbs(struct q2kms *k, int *out_rc);
+ 
++/*!
++ * A second plane over the target's, for the target's own buffers with alpha while a client's buffer is on the target's
++ * plane: finds an overlay plane that takes compressed ARGB8888, premultiplied alpha and a place above, makes the
++ * ARGB8888 framebuffers of the own buffers, and asks the display with a TEST_ONLY commit for the largest case (both
++ * planes over the whole panel; the answer is logged, each frame's own commit decides). Nothing is shown. Before the
++ * takeover, after q2kms_create_client_fbs. Q2KMS_OK: q2kms_flip_over can be used.
++ */
++enum q2kms_rc
++q2kms_create_overlay(struct q2kms *k, int *out_rc);
++
++/*!
++ * The rectangle the overlay plane is given for something drawn in @p r: @p r grown to whole compression blocks, and to
++ * the panel's whole width if it is on both sides of its middle column. Both shapes are ones the target's own plane has
++ * on the panel: one half of the columns at most, or both. The plane is never scaled.
++ */
++void
++q2kms_overlay_area(const struct q2kms *k, struct q2kms_rect *r);
++
+ /*!
+  * Remove the framebuffers and free the dumb buffers (or memfds); no display change. Safe before the takeover only.
+  */
+@@ -237,14 +286,25 @@ q2kms_takeover(struct q2kms *k, int i);
+ enum q2kms_rc
+ q2kms_flip(struct q2kms *k, int i);
+ 
++/*!
++ * As q2kms_flip for @p i, with @p area of the own buffer @p o at the same place over it, in the same commit. If the
++ * display refuses that (@p out_refused, else 0), which changes nothing on it, the values are logged and @p i is shown
++ * alone; for a second it is not asked again (the kernel logs every refusal). A q2kms_flip takes the overlay off in its
++ * commit.
++ */
++enum q2kms_rc
++q2kms_flip_over(struct q2kms *k, int i, int o, const struct q2kms_rect *area, int *out_refused);
++
+ /*!
+  * What the display was given since the last call (@p last, updated): "client_images=N client_new=N flips=fb93:N,..."
+  * and what it has now, "plane_fb=" as the kernel tells it (0 = it did not) and "last_fb=" as last flipped. N are
+- * commits the display took; client_ are those of the client's buffers.
++ * commits the display took; client_ are those of the client's buffers. With an overlay plane also "overlay=N refused=N
++ * area=WxH+X+Y": frames with it, those that asked and are without it, and where it is ("off").
+  */
+ struct q2kms_flip_counts
+ {
+ 	uint64_t flips[Q2KMS_NUM_FB_ALL], flips_new[Q2KMS_NUM_FB_ALL];
++	uint64_t overlay, refused;
+ };
+ 
+ void
+diff --git a/src/xrt/compositor/main/comp_q2kms_pace.c b/src/xrt/compositor/main/comp_q2kms_pace.c
+index 921be41b..5ef0ddac 100644
+--- a/src/xrt/compositor/main/comp_q2kms_pace.c
++++ b/src/xrt/compositor/main/comp_q2kms_pace.c
+@@ -22,6 +22,7 @@ q2kms_pace_init(struct q2kms_pace *p, const struct q2kms_pace_cfg *cfg, int64_t
+ 	p->period_ns = cfg->period_ns;
+ 	p->margin_ns = cfg->margin_ns;
+ 	p->comp_ns = cfg->comp_init_ns;
++	p->kind[0].comp_ns = p->kind[1].comp_ns = cfg->comp_init_ns;
+ 	p->grid0_ns = now_ns;
+ }
+ 
+@@ -119,24 +120,33 @@ q2kms_pace_woke(struct q2kms_pace *p, int64_t frame_id, int64_t when_ns)
+ }
+ 
+ void
+-q2kms_pace_ready(struct q2kms_pace *p, int64_t when_ns)
++q2kms_pace_plan(struct q2kms_pace *p, bool draws)
++{
++	p->planned_kind = draws ? 0 : 1;
++	p->comp_ns = p->kind[p->planned_kind].comp_ns;
++}
++
++static void
++ready(struct q2kms_pace *p, int64_t when_ns, int kind)
+ {
+ 	p->cur_ready_ns = when_ns;
+ 	if (p->cur_woke_ns == 0 || when_ns < p->cur_woke_ns) {
+ 		return;
+ 	}
+ 	int64_t c = when_ns - p->cur_woke_ns;
+-	p->window[p->win_i] = c;
+-	p->win_i = (p->win_i + 1) % Q2KMS_PACE_WINDOW;
+-	if (p->win_n < Q2KMS_PACE_WINDOW) {
+-		p->win_n++;
++	int64_t *window = p->kind[kind].window;
++	window[p->kind[kind].win_i] = c;
++	p->kind[kind].win_i = (p->kind[kind].win_i + 1) % Q2KMS_PACE_WINDOW;
++	if (p->kind[kind].win_n < Q2KMS_PACE_WINDOW) {
++		p->kind[kind].win_n++;
+ 	}
++	const int win_n = p->kind[kind].win_n;
+ 	// The third largest of the window (the largest once the window holds fewer than 8): one stray slow frame (a
+ 	// late wake-up, 12-44 ms on the device) does not move the plan for the next 32 frames; a frame that still
+ 	// misses is late once and raises the margin.
+ 	int64_t top[3] = {0, 0, 0};
+-	for (int i = 0; i < p->win_n; i++) {
+-		int64_t w = p->window[i];
++	for (int i = 0; i < win_n; i++) {
++		int64_t w = window[i];
+ 		if (w > top[0]) {
+ 			top[2] = top[1], top[1] = top[0], top[0] = w;
+ 		} else if (w > top[1]) {
+@@ -145,16 +155,29 @@ q2kms_pace_ready(struct q2kms_pace *p, int64_t when_ns)
+ 			top[2] = w;
+ 		}
+ 	}
+-	int64_t mx = p->win_n >= 8 ? top[2] : top[0];
++	int64_t mx = win_n >= 8 ? top[2] : top[0];
+ 	// Never plan for more than the frame period itself: then every frame is late anyway. Fitting plans for the
+ 	// time as measured (up to four periods), so that a slow frame aims at the vblank it can make.
+ 	int64_t cap = (p->cfg.fit ? 4 : p->cfg.divisor) * p->period_ns;
+-	p->comp_ns = mx < cap ? mx : cap;
++	p->kind[kind].comp_ns = mx < cap ? mx : cap;
++	p->comp_ns = p->kind[p->planned_kind].comp_ns;
+ 	if (c > p->comp_max_ns) {
+ 		p->comp_max_ns = c;
+ 	}
+ }
+ 
++void
++q2kms_pace_ready(struct q2kms_pace *p, int64_t when_ns)
++{
++	ready(p, when_ns, 0);
++}
++
++void
++q2kms_pace_ready_client(struct q2kms_pace *p, int64_t when_ns)
++{
++	ready(p, when_ns, 1);
++}
++
+ bool
+ q2kms_pace_flipped(struct q2kms_pace *p, int64_t vbl_ns, uint64_t seq)
+ {
+diff --git a/src/xrt/compositor/main/comp_q2kms_pace.h b/src/xrt/compositor/main/comp_q2kms_pace.h
+index 7a68fc59..bb267e38 100644
+--- a/src/xrt/compositor/main/comp_q2kms_pace.h
++++ b/src/xrt/compositor/main/comp_q2kms_pace.h
+@@ -53,7 +53,19 @@ struct q2kms_pace
+ 
+ 	int64_t period_ns; //!< measured (from the vblank sequence), else nominal
+ 	int64_t margin_ns;
+-	int64_t comp_ns; //!< the largest compositor time of the last window
++	int64_t comp_ns; //!< the largest compositor time of the last window, of the kind of frame planned
++
++	/*!
++	 * Frames this compositor draws [0] and a client's finished images [1] are ready after very different times: each
++	 * kind has its own window, so a change between them plans the first frame with what its kind took last.
++	 */
++	struct
++	{
++		int64_t comp_ns;
++		int64_t window[Q2KMS_PACE_WINDOW];
++		int win_n, win_i;
++	} kind[2];
++	int planned_kind;
+ 
+ 	bool have_vbl;
+ 	int64_t vbl_ns; //!< the last flip's vblank
+@@ -62,9 +74,6 @@ struct q2kms_pace
+ 	uint64_t first_seq;
+ 	int64_t grid0_ns; //!< no vblank yet: the fake grid's origin
+ 
+-	int64_t window[Q2KMS_PACE_WINDOW];
+-	int win_n, win_i;
+-
+ 	// The frame in flight.
+ 	int64_t frame_id;
+ 	int64_t cur_desired_ns, cur_display_ns, cur_woke_ns, cur_ready_ns;
+@@ -97,10 +106,18 @@ q2kms_pace_predict(struct q2kms_pace *p,
+ void
+ q2kms_pace_woke(struct q2kms_pace *p, int64_t frame_id, int64_t when_ns);
+ 
++//! The kind of the frames predicted from now on: drawn by this compositor (the start's) or a client's images.
++void
++q2kms_pace_plan(struct q2kms_pace *p, bool draws);
++
+ //! The frame is rendered and copied: the commit is next.
+ void
+ q2kms_pace_ready(struct q2kms_pace *p, int64_t when_ns);
+ 
++//! As q2kms_pace_ready, of a frame that is a client's image, whatever it was planned as.
++void
++q2kms_pace_ready_client(struct q2kms_pace *p, int64_t when_ns);
++
+ /*!
+  * The flip landed at vblank @p vbl_ns (sequence @p seq). Returns true if it was later than desired (a late
+  * frame: the previous one stayed on the panel one or more extra refreshes).
+diff --git a/src/xrt/compositor/main/comp_renderer.c b/src/xrt/compositor/main/comp_renderer.c
+index 3f4ef499..b2e2bf92 100644
+--- a/src/xrt/compositor/main/comp_renderer.c
++++ b/src/xrt/compositor/main/comp_renderer.c
+@@ -196,9 +196,20 @@ struct comp_renderer
+ 		// Per-layer split (OQVR_COMP_LAYER_TIMES on the layer mesh path): frames timed and the sums.
+ 		uint32_t layer_n, layer_count;
+ 		double layer_ms_sum[RENDER_LAYER_TIMESTAMP_MAX];
++		//! Frames drawn for a plane over a client's display image.
++		uint32_t over_client;
+ 	} pass_stats;
+ 	struct u_stats_log stats_log;
+ 
++	//! This frame's layers go over the client's display image @p index (comp_renderer_draw_over).
++	struct
++	{
++		bool on;
++		uint32_t index;
++		//! Where they are on the target; empty: nowhere, nothing is drawn.
++		VkRect2D area;
++	} over;
++
+ 	//! Frames left to try the device's changed lens model again after it could not be taken.
+ 	int lens_tries;
+ };
+@@ -220,12 +231,12 @@ renderer_say_pass_stats(struct comp_renderer *r)
+ 	                  r->pass_stats.frames[3];
+ 	double n = r->pass_stats.n > 0 ? (double)r->pass_stats.n : 1.0;
+ 	printf("oqvr-kms: comp: t=%u frames=%u fast=%u squash=%u layers_avg=%.2f gpu_ms_avg=%.2f max=%.2f "
+-	       "squash_ms_avg=%.2f max=%.2f dist_ms_avg=%.2f max=%.2f timed=%u mesh=%u empty=%u\n",
++	       "squash_ms_avg=%.2f max=%.2f dist_ms_avg=%.2f max=%.2f timed=%u mesh=%u empty=%u over_client=%u\n",
+ 	       r->pass_stats.sec_index, frames, r->pass_stats.frames[0], r->pass_stats.frames[1],
+ 	       frames > 0 ? (double)r->pass_stats.layers_sum / (double)frames : 0.0,
+ 	       r->pass_stats.gpu_ms_sum / n, r->pass_stats.gpu_ms_max, r->pass_stats.squash_ms_sum / n,
+ 	       r->pass_stats.squash_ms_max, r->pass_stats.dist_ms_sum / n, r->pass_stats.dist_ms_max,
+-	       r->pass_stats.n, r->pass_stats.frames[2], r->pass_stats.frames[3]);
++	       r->pass_stats.n, r->pass_stats.frames[2], r->pass_stats.frames[3], r->pass_stats.over_client);
+ 	if (r->pass_stats.layer_n > 0) {
+ 		// Layer 0's time starts at the end of the squashing: it holds the render pass's start and any clear.
+ 		char ms[RENDER_LAYER_TIMESTAMP_MAX * 8 + 1] = {0};
+@@ -260,6 +271,7 @@ renderer_pass_stats(struct comp_renderer *r, enum comp_renderer_path path, uint3
+ 	}
+ 
+ 	r->pass_stats.frames[path]++;
++	r->pass_stats.over_client += r->over.on ? 1 : 0;
+ 	r->pass_stats.layers_sum += layer_count;
+ 
+ 	uint64_t total_ns = 0, squash_ns = 0, dist_ns = 0;
+@@ -606,6 +618,10 @@ renderer_create_renderings_and_fences(struct comp_renderer *r)
+ 		    r->c->target->format,          //
+ 		    r->c->target->present_load_op, // load_op
+ 		    r->c->target->final_layout);   // final_layout
++		if (r->c->target->present_over_display_image != NULL &&
++		    !render_gfx_render_pass_add_overlay(&r->target_render_pass)) {
++			COMP_WARN(r->c, "The pipelines for layers over a display image are not made ahead.");
++		}
+ 
+ 		for (uint32_t i = 0; i < r->buffer_count; ++i) {
+ 			renderer_build_rendering_target_resources(r, &r->rtr_array[i], i);
+@@ -971,14 +987,27 @@ renderer_present_swapchain_image(struct comp_renderer *r, uint64_t desired_prese
+ 	assert(!comp_frame_is_invalid_locked(&r->c->frame.rendering));
+ 	uint64_t render_complete_signal_value = (uint64_t)r->c->frame.rendering.id;
+ 
+-	ret = comp_target_present(        //
+-	    r->c->target,                 //
+-	    r->c->base.vk.main_queue,     //
+-	    r->acquired_buffer,           //
+-	    render_complete_signal_value, //
+-	    desired_present_time_ns,      //
+-	    present_slop_ns);             //
+-	r->acquired_buffer = -1;
++	if (r->over.on && r->over.area.extent.width == 0) {
++		// Nothing was drawn: the acquired image is kept for the next frame that is.
++		ret = comp_target_present_display_image(r->c->target, r->over.index);
++	} else if (r->over.on) {
++		ret = comp_target_present_over_display_image( //
++		    r->c->target,                             //
++		    r->c->base.vk.main_queue,                 //
++		    r->acquired_buffer,                       //
++		    r->over.index,                            //
++		    &r->over.area);                           //
++		r->acquired_buffer = -1;
++	} else {
++		ret = comp_target_present(        //
++		    r->c->target,                 //
++		    r->c->base.vk.main_queue,     //
++		    r->acquired_buffer,           //
++		    render_complete_signal_value, //
++		    desired_present_time_ns,      //
++		    present_slop_ns);             //
++		r->acquired_buffer = -1;
++	}
+ 
+ 	if (ret == VK_ERROR_OUT_OF_DATE_KHR || ret == VK_SUBOPTIMAL_KHR) {
+ 		renderer_resize(r);
+@@ -1110,6 +1139,42 @@ dispatch_graphics(struct comp_renderer *r,
+ 	    eye_poses,                 //
+ 	    render->r->view_count);    //
+ 
++	if (r->over.on) {
++		chl_frame_state_gfx_set_views( //
++		    frame_state,               //
++		    world_poses_scanout_begin, //
++		    world_poses_scanout_end,   //
++		    eye_poses,                 //
++		    fovs,                      //
++		    layer_count);              //
++		chl_frame_state_gfx_set_target( //
++		    frame_state,                //
++		    rtr,                        //
++		    viewport_datas,             //
++		    viewport_datas,             //
++		    vertex_rots);               //
++
++		U_ZERO(&r->over.area);
++		if (!comp_render_gfx_overlay_area(&c->nr, layers, layer_count, &frame_state->data, &r->over.area)) {
++			// Nothing to submit; the frame's timing points all the same.
++			comp_target_mark_submit_begin(c->target, c->frame.rendering.id, os_monotonic_get_ns());
++			comp_target_mark_submit_end(c->target, c->frame.rendering.id, os_monotonic_get_ns());
++			return VK_SUCCESS;
++		}
++		comp_target_overlay_area(c->target, &r->over.area);
++		frame_state->data.overlay.on = true;
++		frame_state->data.overlay.area = r->over.area;
++
++		render_gfx_begin(render);
++		comp_render_gfx_dispatch(render, layers, layer_count, &frame_state->data);
++		render_gfx_end(render);
++
++		ret = renderer_submit_queue(r, render->r->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
++		VK_CHK_AND_RET(ret, "renderer_submit_queue");
++
++		return ret;
++	}
++
+ 	// Does everything.
+ 	chl_frame_state_gfx_default_pipeline( //
+ 	    frame_state,                      //
+@@ -1294,6 +1359,7 @@ comp_renderer_draw(struct comp_renderer *r)
+ 	    &c->scratch);     //
+ 
+ 	frame_state.data.mesh_layers = mesh_layers;
++	assert(!r->over.on || mesh_layers);
+ 
+ 	bool use_compute = r->settings->use_compute;
+ 	struct render_gfx render_g = {0};
+@@ -1356,6 +1422,7 @@ comp_renderer_draw(struct comp_renderer *r)
+ 
+ 	// Asked right after the present, before anything else is submitted.
+ 	bool queue_idle = present_success && comp_target_present_left_queue_idle(ct);
++	const bool drawn = !r->over.on || r->over.area.extent.width != 0;
+ 
+ 	xrt_result_t xret = XRT_SUCCESS;
+ 	comp_mirror_fixup_ui_state(&r->mirror_to_debug_gui, c);
+@@ -1407,7 +1474,7 @@ comp_renderer_draw(struct comp_renderer *r)
+ 	chl_frame_state_fini(&frame_state);
+ 
+ 	// Check timestamps.
+-	if (xret == XRT_SUCCESS) {
++	if (xret == XRT_SUCCESS && drawn) {
+ 		/*
+ 		 * Get timestamps of GPU work (if available).
+ 		 */
+@@ -1453,6 +1520,16 @@ comp_renderer_draw(struct comp_renderer *r)
+ 	return xret;
+ }
+ 
++xrt_result_t
++comp_renderer_draw_over(struct comp_renderer *r, uint32_t index)
++{
++	r->over.on = true;
++	r->over.index = index;
++	xrt_result_t xret = comp_renderer_draw(r);
++	r->over.on = false;
++	return xret;
++}
++
+ xrt_result_t
+ comp_renderer_show_display_image(struct comp_renderer *r, uint32_t index)
+ {
+diff --git a/src/xrt/compositor/main/comp_renderer.h b/src/xrt/compositor/main/comp_renderer.h
+index 191d3e9a..add476f2 100644
+--- a/src/xrt/compositor/main/comp_renderer.h
++++ b/src/xrt/compositor/main/comp_renderer.h
+@@ -60,6 +60,17 @@ comp_renderer_destroy(struct comp_renderer **ptr_r);
+ XRT_CHECK_RESULT xrt_result_t
+ comp_renderer_draw(struct comp_renderer *r);
+ 
++/*!
++ * As @ref comp_renderer_draw, but the layers are drawn on nothing for a display plane of their own, over the client's
++ * display image @p index, which the display takes as it is (comp_target::present_over_display_image). With no layer in
++ * sight it is @ref comp_renderer_show_display_image. The caller has decided for the layer mesh path.
++ *
++ * @public @memberof comp_renderer
++ * @ingroup comp_main
++ */
++XRT_CHECK_RESULT xrt_result_t
++comp_renderer_draw_over(struct comp_renderer *r, uint32_t index);
++
+ /*!
+  * A frame that is the client's display image @p index as it is (comp_target::present_display_image), instead of
+  * @ref comp_renderer_draw: nothing is rendered.
+diff --git a/src/xrt/compositor/main/comp_target.h b/src/xrt/compositor/main/comp_target.h
+index 3c029630..fb08089a 100644
+--- a/src/xrt/compositor/main/comp_target.h
++++ b/src/xrt/compositor/main/comp_target.h
+@@ -378,8 +378,8 @@ struct comp_target
+ 
+ 	/*
+ 	 *
+-	 * Display images: scan-out buffers a client renders itself (XRT_SWAPCHAIN_CREATE_DISPLAY_IMAGES). Optional, all
+-	 * three or none (NULL).
++	 * Display images: scan-out buffers a client renders itself (XRT_SWAPCHAIN_CREATE_DISPLAY_IMAGES). Optional, the
++	 * first three all or none (NULL).
+ 	 *
+ 	 */
+ 
+@@ -400,6 +400,29 @@ struct comp_target
+ 	 */
+ 	VkResult (*present_display_image)(struct comp_target *ct, uint32_t index);
+ 
++	/*!
++	 * Show display image @p display_index as @ref present_display_image does, with @p area of the target's own image
++	 * @p own_index over it at the same place: as @ref present otherwise. The own image has premultiplied alpha, is
++	 * drawn in @p area only and is blended by the display: nobody copies or draws the display image. If the display
++	 * refuses that, it shows the display image without the other, which is not an error. NULL: it cannot be done.
++	 */
++	VkResult (*present_over_display_image)(struct comp_target *ct,
++	                                       struct vk_bundle_queue *present_queue,
++	                                       uint32_t own_index,
++	                                       uint32_t display_index,
++	                                       const VkRect2D *area);
++
++	/*!
++	 * With @ref present_over_display_image: grows @p area to one the display can show.
++	 */
++	void (*overlay_area)(struct comp_target *ct, VkRect2D *area);
++
++	/*!
++	 * Whether the frames planned from now on are drawn by this compositor, or a client's display images, which take
++	 * no time between the wake-up and the display.
++	 */
++	void (*plan_drawing)(struct comp_target *ct, bool draws);
++
+ 	/*
+ 	 *
+ 	 * Misc functions.
+@@ -824,6 +847,54 @@ comp_target_present_display_image(struct comp_target *ct, uint32_t index)
+ 	return ct->present_display_image(ct, index);
+ }
+ 
++/*!
++ * @copydoc comp_target::present_over_display_image
++ *
++ * @public @memberof comp_target
++ * @ingroup comp_main
++ */
++static inline VkResult
++comp_target_present_over_display_image(struct comp_target *ct,
++                                       struct vk_bundle_queue *present_queue,
++                                       uint32_t own_index,
++                                       uint32_t display_index,
++                                       const VkRect2D *area)
++{
++	COMP_TRACE_MARKER();
++
++	return ct->present_over_display_image(ct, present_queue, own_index, display_index, area);
++}
++
++/*!
++ * @copydoc comp_target::overlay_area
++ *
++ * @public @memberof comp_target
++ * @ingroup comp_main
++ */
++static inline void
++comp_target_overlay_area(struct comp_target *ct, VkRect2D *area)
++{
++	COMP_TRACE_MARKER();
++
++	ct->overlay_area(ct, area);
++}
++
++/*!
++ * @copydoc comp_target::plan_drawing
++ *
++ * @public @memberof comp_target
++ * @ingroup comp_main
++ */
++static inline void
++comp_target_plan_drawing(struct comp_target *ct, bool draws)
++{
++	COMP_TRACE_MARKER();
++
++	if (ct->plan_drawing != NULL) {
++		ct->plan_drawing(ct, draws);
++	}
++}
++
+ /*!
+  * @copydoc comp_target::set_title
+  *
+diff --git a/src/xrt/compositor/main/comp_window_q2kms.c b/src/xrt/compositor/main/comp_window_q2kms.c
+index ee4b29e0..87f5a139 100644
+--- a/src/xrt/compositor/main/comp_window_q2kms.c
++++ b/src/xrt/compositor/main/comp_window_q2kms.c
+@@ -154,6 +154,8 @@ DEBUG_GET_ONCE_BOOL_OPTION(q2_align, "OQVR_KMS_ALIGN", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_no_clear, "OQVR_KMS_NO_CLEAR", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_ubwc, "OQVR_KMS_UBWC", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_client_images, "OQVR_KMS_CLIENT_IMAGES", false)
++//! 0: no second plane; other layers over a client's image are left out (to compare with and without).
++DEBUG_GET_ONCE_BOOL_OPTION(q2kms_overlay, "OQVR_KMS_OVERLAY", true)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_planes_probe, "OQVR_KMS_PLANES_PROBE", false)
+ DEBUG_GET_ONCE_OPTION(q2kms_panel_view, "OQVR_KMS_PANEL_VIEW", NULL)
+ DEBUG_GET_ONCE_NUM_OPTION(q2kms_panel_view_div, "OQVR_KMS_PANEL_VIEW_DIV", 8)
+@@ -224,6 +226,8 @@ struct q2kms_target
+ 	bool client_images;
+ 	_Atomic int client_images_lent;
+ 	uint64_t client_presents;
++	//! Other layers can be shown over a client's image, on a second plane (q2kms_create_overlay).
++	bool overlay;
+ 	//! New client images named in the log since the last lend.
+ 	_Atomic int client_named;
+ 	//! What the last per-second line had counted.
+@@ -812,13 +816,14 @@ ubwc_supported(struct q2kms_target *t, VkImageUsageFlags usage)
+ }
+ 
+ /*
+- * A UBWC-compressed image on the display buffer's dma-buf, so the distortion pass writes the scanout memory itself:
++ * A UBWC-compressed image on display buffer @p i's dma-buf, so the distortion pass writes the scanout memory itself:
+  * DRM_FORMAT_MOD_QCOM_COMPRESSED with the explicit layout of comp_q2kms_ubwc.h (one memory plane at offset 0, the
+  * pixel pitch), taken when the driver accepts it, reports that pitch and its memory fits the buffer. Else false (the
+  * caller falls back to the copy). Takes the fd in every case.
+  */
+ static bool
+-import_image(struct q2kms_target *t, int i, int fd, VkImageUsageFlags usage)
++import_scanout(
++    struct q2kms_target *t, int i, int fd, VkImageUsageFlags usage, VkImage *out_image, VkDeviceMemory *out_mem)
+ {
+ 	struct vk_bundle *vk = &t->base.c->base.vk;
+ 	const struct q2kms_ubwc_layout ul = q2kms_ubwc_layout_rgba8888(Q2KMS_MODE_W, Q2KMS_MODE_H);
+@@ -857,7 +862,7 @@ import_image(struct q2kms_target *t, int i, int fd, VkImageUsageFlags usage)
+ 	    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+ 	    .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+ 	};
+-	ret = vk->vkCreateImage(vk->device, &ici, NULL, &t->images[i].handle);
++	ret = vk->vkCreateImage(vk->device, &ici, NULL, out_image);
+ 	if (ret != VK_SUCCESS) {
+ 		SAY("ubwc %d: vkCreateImage(QCOM_COMPRESSED, explicit layout): %s\n", i, vk_str_result(ret));
+ 		close(fd);
+@@ -865,9 +870,9 @@ import_image(struct q2kms_target *t, int i, int fd, VkImageUsageFlags usage)
+ 	}
+ 	VkImageSubresource sub = {VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT, 0, 0};
+ 	VkSubresourceLayout lay;
+-	vk->vkGetImageSubresourceLayout(vk->device, t->images[i].handle, &sub, &lay);
++	vk->vkGetImageSubresourceLayout(vk->device, *out_image, &sub, &lay);
+ 	VkMemoryRequirements req;
+-	vk->vkGetImageMemoryRequirements(vk->device, t->images[i].handle, &req);
++	vk->vkGetImageMemoryRequirements(vk->device, *out_image, &req);
+ 	VkMemoryFdPropertiesKHR fp = {.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
+ 	ret = get_fd_props(vk->device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fp);
+ 	uint32_t bits = req.memoryTypeBits & fp.memoryTypeBits;
+@@ -876,8 +881,8 @@ import_image(struct q2kms_target *t, int i, int fd, VkImageUsageFlags usage)
+ 		SAY("ubwc %d: not taken (row pitch %llu vs %u, offset %llu, size %llu vs %lld, memory types 0x%x)\n", i,
+ 		    (unsigned long long)lay.rowPitch, ul.pitch, (unsigned long long)lay.offset,
+ 		    (unsigned long long)req.size, (long long)real, bits);
+-		vk->vkDestroyImage(vk->device, t->images[i].handle, NULL);
+-		t->images[i].handle = VK_NULL_HANDLE;
++		vk->vkDestroyImage(vk->device, *out_image, NULL);
++		*out_image = VK_NULL_HANDLE;
+ 		close(fd);
+ 		return false;
+ 	}
+@@ -887,7 +892,7 @@ import_image(struct q2kms_target *t, int i, int fd, VkImageUsageFlags usage)
+ 	}
+ 	VkMemoryDedicatedAllocateInfo ded = {
+ 	    .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+-	    .image = t->images[i].handle,
++	    .image = *out_image,
+ 	};
+ 	VkImportMemoryFdInfoKHR imp = {
+ 	    .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+@@ -901,29 +906,41 @@ import_image(struct q2kms_target *t, int i, int fd, VkImageUsageFlags usage)
+ 	    .allocationSize = req.size,
+ 	    .memoryTypeIndex = mt,
+ 	};
+-	ret = vk->vkAllocateMemory(vk->device, &mai, NULL, &t->image_mem[i]);
++	ret = vk->vkAllocateMemory(vk->device, &mai, NULL, out_mem);
+ 	if (ret != VK_SUCCESS) {
+ 		SAY("ubwc %d: vkAllocateMemory(import): %s\n", i, vk_str_result(ret));
+ 		close(fd);
+ 		return false; // the image is destroyed by the caller's fallback
+ 	}
+ 	// The fd now belongs to the memory object.
+-	ret = vk->vkBindImageMemory(vk->device, t->images[i].handle, t->image_mem[i], 0);
++	ret = vk->vkBindImageMemory(vk->device, *out_image, *out_mem, 0);
+ 	if (ret != VK_SUCCESS) {
+ 		SAY("ubwc %d: vkBindImageMemory: %s\n", i, vk_str_result(ret));
+ 		return false;
+ 	}
++	SAY("ubwc %d: compressed image on the display buffer (QCOM_COMPRESSED, plane 0 offset %llu pitch %llu, "
++	    "memory %llu of %lld bytes (layout %llu), memory type %u)\n",
++	    i, (unsigned long long)lay.offset, (unsigned long long)lay.rowPitch, (unsigned long long)req.size,
++	    (long long)real, (unsigned long long)ul.total, mt);
++	return true;
++}
++
++//! One of the target's own images on display buffer @p i.
++static bool
++import_image(struct q2kms_target *t, int i, int fd, VkImageUsageFlags usage)
++{
++	struct vk_bundle *vk = &t->base.c->base.vk;
++	if (!import_scanout(t, i, fd, usage, &t->images[i].handle, &t->image_mem[i])) {
++		return false;
++	}
+ 	VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+-	ret = vk_create_view(vk, t->images[i].handle, VK_IMAGE_VIEW_TYPE_2D, t->format, range, &t->images[i].view);
++	VkResult ret =
++	    vk_create_view(vk, t->images[i].handle, VK_IMAGE_VIEW_TYPE_2D, t->format, range, &t->images[i].view);
+ 	if (ret != VK_SUCCESS) {
+ 		SAY("ubwc %d: vk_create_view failed\n", i);
+ 		return false;
+ 	}
+ 	t->released[i] = false;
+-	SAY("ubwc %d: compressed image on the display buffer (QCOM_COMPRESSED, plane 0 offset %llu pitch %llu, "
+-	    "memory %llu of %lld bytes (layout %llu), memory type %u)\n",
+-	    i, (unsigned long long)lay.offset, (unsigned long long)lay.rowPitch, (unsigned long long)req.size,
+-	    (long long)real, (unsigned long long)ul.total, mt);
+ 	return true;
+ }
+ 
+@@ -1284,6 +1301,16 @@ drop_images(struct q2kms_target *t)
+ 	}
+ }
+ 
++static VkResult
++target_present_over_display_image(struct comp_target *ct,
++                                  struct vk_bundle_queue *present_queue,
++                                  uint32_t own_index,
++                                  uint32_t display_index,
++                                  const VkRect2D *area);
++
++static void
++target_overlay_area(struct comp_target *ct, VkRect2D *area);
++
+ static void
+ target_create_images(struct comp_target *ct,
+                      const struct comp_target_create_images_info *create_info,
+@@ -1313,7 +1340,7 @@ target_create_images(struct comp_target *ct,
+ 	t->kms.map_rw = t->align || t->panel_marks;
+ 	// The panel view blits from the target images: they need transfer-source usage on every path.
+ 	const bool pv_wanted = debug_get_option_q2kms_panel_view() != NULL;
+-	const VkImageUsageFlags rusage = create_info->image_usage | (pv_wanted ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
++	VkImageUsageFlags rusage = create_info->image_usage | (pv_wanted ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
+ 
+ 	// UBWC: the display's buffers at the compressed size, its TEST_ONLY check, then the GPU's import; any step
+ 	// that does not fit puts the linear buffers back (before anything was shown).
+@@ -1373,6 +1400,21 @@ target_create_images(struct comp_target *ct,
+ 			SAY("client images: %d more display buffers for a client that renders the panel itself "
+ 			    "(OQVR_KMS_CLIENT_IMAGES)\n",
+ 			    Q2KMS_NUM_CLIENT_FB);
++			const char *why = "OQVR_KMS_OVERLAY=0";
++			if (debug_get_bool_option_q2kms_overlay()) {
++				t->overlay = q2kms_create_overlay(&t->kms, &trc) == Q2KMS_OK;
++				why = "the display has no plane or no framebuffer for them";
++			}
++			if (t->overlay) {
++				t->base.present_over_display_image = target_present_over_display_image;
++				t->base.overlay_area = target_overlay_area;
++				SAY("client images: other layers go on overlay plane %u, over the client's image on plane %u\n",
++				    t->kms.ov.plane_id, t->kms.plane_id);
++			} else {
++				SAY("client images: no overlay plane (%s, rc=%d): while other layers are up the client's image is "
++				    "shown without them\n",
++				    why, trc);
++			}
+ 		} else {
+ 			SAY("client images: none: %s (%s, rc=%d)\n",
+ 			    t->ubwc ? "the display did not take more compressed buffers"
+@@ -1644,7 +1686,7 @@ second_line(struct q2kms_target *t, int64_t now)
+ 	uint64_t faults = 0;
+ 	q2kms_gpu_faults(&t->kms, &faults);
+ 	// Which buffers the display was given, and how many were a client's (no render pass of this compositor).
+-	char client[320] = "";
++	char client[400] = "";
+ 	if (t->client_images) {
+ 		client[0] = ' ';
+ 		q2kms_flips_text(&t->kms, &t->sec_flips, client + 1, sizeof(client) - 1);
+@@ -1958,11 +2000,15 @@ struct frame_times
+ {
+ 	int64_t t0;
+ 	double fence_ms, submit_ms, copy_gpu_ms;
++	//! Set: this part of own buffer @p over goes over the buffer shown, on the overlay plane.
++	const struct q2kms_rect *over_area;
++	int over;
+ };
+ 
+ /*!
+  * Buffer @p i on the display, its content complete: the takeover (first frame) or a flip, which returns at the
+- * vblank that shows it; then the pacer, the statistics and the liveness stamps.
++ * vblank that shows it; then the pacer, the statistics and the liveness stamps. The first frame of all is without its
++ * overlay.
+  */
+ static VkResult
+ show_buffer(struct q2kms_target *t, int i, const struct frame_times *ft)
+@@ -1976,7 +2022,11 @@ show_buffer(struct q2kms_target *t, int i, const struct frame_times *ft)
+ 	double wake_late_ms = (t->cur_woke_ns != 0 && t->cur_wake_plan_ns != 0)
+ 	                          ? (double)(t->cur_woke_ns - t->cur_wake_plan_ns) / 1e6
+ 	                          : 0.0;
+-	q2kms_pace_ready(&t->pace, t1);
++	if (i >= Q2KMS_NUM_FB && ft->over_area == NULL) {
++		q2kms_pace_ready_client(&t->pace, t1);
++	} else {
++		q2kms_pace_ready(&t->pace, t1);
++	}
+ 	pthread_mutex_lock(&t->kms_mu);
+ 	if (t->idle) {
+ 		pthread_mutex_unlock(&t->kms_mu);
+@@ -2010,7 +2060,10 @@ show_buffer(struct q2kms_target *t, int i, const struct frame_times *ft)
+ 		}
+ 		SAY("flip events: %s\n", t->kms.have_vbl ? "on (vblank timestamps)" : "off (nominal grid)");
+ 	} else {
+-		enum q2kms_rc rc = q2kms_flip(&t->kms, i);
++		int refused = 0; // logged there, and the buffer is shown alone
++		enum q2kms_rc rc = ft->over_area != NULL
++		                       ? q2kms_flip_over(&t->kms, i, ft->over, ft->over_area, &refused)
++		                       : q2kms_flip(&t->kms, i);
+ 		if (rc != Q2KMS_OK) {
+ 			fatal(t, rc, "flip failed");
+ 		}
+@@ -2069,15 +2122,34 @@ show_buffer(struct q2kms_target *t, int i, const struct frame_times *ft)
+ 	return VK_SUCCESS;
+ }
+ 
++//! Shows buffer @p i, a client's: the first ones by name, to compare with the images the client says it presented.
+ static VkResult
+-target_present(struct comp_target *ct,
+-               struct vk_bundle_queue *present_queue,
+-               uint32_t index,
+-               uint64_t timeline_semaphore_value,
+-               int64_t desired_present_time_ns,
+-               int64_t present_slop_ns)
++show_client_buffer(struct q2kms_target *t, int i, const struct frame_times *ft)
++{
++	if (t->client_presents++ == 0) {
++		SAY("client images: the first one goes to the display, without this compositor's distortion\n");
++	}
++	const uint64_t new_before = t->kms.flips_new[i];
++	VkResult ret = show_buffer(t, i, ft);
++	if (t->kms.flips_new[i] != new_before && atomic_load(&t->client_named) < CLIENT_IMAGES_NAMED) {
++		atomic_fetch_add(&t->client_named, 1);
++		SAY("client images: on the display: image %d (fb=%u) at vblank %llu\n", i - Q2KMS_NUM_FB,
++		    t->kms.fb[i].fb_id, t->kms.have_vbl ? (unsigned long long)t->kms.vbl_seq : 0ULL);
++	}
++	return ret;
++}
++
++/*!
++ * The target's own buffer @p index: waits for its drawing, then shows it, or with @p area shows that part of it over
++ * the client's buffer @p client.
++ */
++static VkResult
++present_own(struct q2kms_target *t,
++            struct vk_bundle_queue *present_queue,
++            uint32_t index,
++            int client,
++            const struct q2kms_rect *area)
+ {
+-	struct q2kms_target *t = q2kms_target(ct);
+ 	struct vk_bundle *vk = &t->base.c->base.vk;
+ 	VkResult ret;
+ 	int i = (int)index;
+@@ -2157,12 +2229,52 @@ target_present(struct comp_target *ct,
+ 		draw_panel_marks(t, i);
+ 	}
+ 
+-	return show_buffer(t, i, &(struct frame_times){
+-	                             .t0 = t0,
+-	                             .fence_ms = fence_ms,
+-	                             .submit_ms = submit_ms,
+-	                             .copy_gpu_ms = copy_gpu_ms,
+-	                         });
++	const struct frame_times ft = {
++	    .t0 = t0,
++	    .fence_ms = fence_ms,
++	    .submit_ms = submit_ms,
++	    .copy_gpu_ms = copy_gpu_ms,
++	    .over_area = area,
++	    .over = i,
++	};
++	return area != NULL ? show_client_buffer(t, client, &ft) : show_buffer(t, i, &ft);
++}
++
++static VkResult
++target_present(struct comp_target *ct,
++               struct vk_bundle_queue *present_queue,
++               uint32_t index,
++               uint64_t timeline_semaphore_value,
++               int64_t desired_present_time_ns,
++               int64_t present_slop_ns)
++{
++	return present_own(q2kms_target(ct), present_queue, index, -1, NULL);
++}
++
++static VkResult
++target_present_over_display_image(struct comp_target *ct,
++                                  struct vk_bundle_queue *present_queue,
++                                  uint32_t own_index,
++                                  uint32_t display_index,
++                                  const VkRect2D *area)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	if (!t->overlay || display_index >= Q2KMS_NUM_CLIENT_FB) {
++		return VK_ERROR_UNKNOWN;
++	}
++	const struct q2kms_rect r = {area->offset.x, area->offset.y, (int32_t)area->extent.width,
++	                             (int32_t)area->extent.height};
++	return present_own(t, present_queue, own_index, Q2KMS_NUM_FB + (int)display_index, &r);
++}
++
++static void
++target_overlay_area(struct comp_target *ct, VkRect2D *area)
++{
++	struct q2kms_rect r = {area->offset.x, area->offset.y, (int32_t)area->extent.width,
++	                       (int32_t)area->extent.height};
++	q2kms_overlay_area(&q2kms_target(ct)->kms, &r);
++	area->offset = (VkOffset2D){r.x, r.y};
++	area->extent = (VkExtent2D){(uint32_t)r.w, (uint32_t)r.h};
+ }
+ 
+ //! Show display image @p index (the client's): its rendering is done, nothing is submitted here.
+@@ -2177,19 +2289,13 @@ target_present_display_image(struct comp_target *ct, uint32_t index)
+ 	atomic_store(&t->present_since_ns, t0);
+ 	q2kms_trace_mark(&t->trace, t->pace.frame_id, Q2KMS_TP_PRESENT, t0);
+ 	q2kms_trace_mark(&t->trace, t->pace.frame_id, Q2KMS_TP_FENCE, t0);
+-	const int i = Q2KMS_NUM_FB + (int)index;
+-	if (t->client_presents++ == 0) {
+-		SAY("client images: the first one goes to the display, without this compositor's distortion\n");
+-	}
+-	const uint64_t new_before = t->kms.flips_new[i];
+-	VkResult ret = show_buffer(t, i, &(struct frame_times){.t0 = t0});
+-	// The first ones by name, to compare with the images the client says it presented.
+-	if (t->kms.flips_new[i] != new_before && atomic_load(&t->client_named) < CLIENT_IMAGES_NAMED) {
+-		atomic_fetch_add(&t->client_named, 1);
+-		SAY("client images: on the display: image %u (fb=%u) at vblank %llu\n", index, t->kms.fb[i].fb_id,
+-		    t->kms.have_vbl ? (unsigned long long)t->kms.vbl_seq : 0ULL);
+-	}
+-	return ret;
++	return show_client_buffer(t, Q2KMS_NUM_FB + (int)index, &(struct frame_times){.t0 = t0});
++}
++
++static void
++target_plan_drawing(struct comp_target *ct, bool draws)
++{
++	q2kms_pace_plan(&q2kms_target(ct)->pace, draws);
+ }
+ 
+ static bool
+@@ -2460,7 +2566,7 @@ target_destroy(struct comp_target *ct)
+ 	// The totals also when an idle has given the display back since (q2kms_restore then does nothing).
+ 	if (t->kms.taken_over || t->presents > 0) {
+ 		if (t->client_images) {
+-			char text[320];
++			char text[400];
+ 			q2kms_flips_text(&t->kms, &(struct q2kms_flip_counts){0}, text, sizeof(text));
+ 			SAY("client images: total: %s\n", text);
+ 		}
+@@ -2568,6 +2674,7 @@ target_create(struct comp_compositor *c)
+ 	t->base.lend_display_images = target_lend_display_images;
+ 	t->base.return_display_images = target_return_display_images;
+ 	t->base.present_display_image = target_present_display_image;
++	t->base.plan_drawing = target_plan_drawing;
+ 	t->base.set_title = target_set_title;
+ 	t->base.queue_supports_present = target_queue_supports_present;
+ 	t->base.is_shared_presentable_image = target_is_shared_presentable_image;
+diff --git a/src/xrt/compositor/util/CMakeLists.txt b/src/xrt/compositor/util/CMakeLists.txt
+index 571dc7c3..9304b719 100644
+--- a/src/xrt/compositor/util/CMakeLists.txt
++++ b/src/xrt/compositor/util/CMakeLists.txt
+@@ -15,6 +15,7 @@ add_library(
+ 	comp_high_level_scratch.c
+ 	comp_high_level_scratch.h
+ 	comp_layer_accum.h
++	comp_overlay_area.h
+ 	comp_layer_accum.c
+ 	comp_render.h
+ 	comp_render_cs.c
+diff --git a/src/xrt/compositor/util/comp_overlay_area.h b/src/xrt/compositor/util/comp_overlay_area.h
+new file mode 100644
+index 00000000..e593e1a6
+--- /dev/null
++++ b/src/xrt/compositor/util/comp_overlay_area.h
+@@ -0,0 +1,147 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Where on the target a quad layer can leave pixels, through the distortion mesh. Never too small.
++ *
++ * What is drawn for an overlay plane, and the plane itself, are limited to it. No Vulkan: also tested on a host.
++ *
++ * @ingroup comp_util
++ */
++
++#pragma once
++
++#include "xrt/xrt_defines.h"
++#include "math/m_api.h"
++
++#include <float.h>
++#include <math.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++//! A box in a view's texture coordinates or in its part of the target, both 0..1 over the view.
++struct comp_overlay_box
++{
++	float x0, y0, x1, y1;
++};
++
++/*!
++ * The texture coordinates of a view (what the distortion mesh looks up) in which a quad is seen, over the whole
++ * scanout. False: it is not seen in this view. A quad that reaches past the eye has a box without limits.
++ *
++ * @param pose, size, margin  The quad, and how far outside it is drawn, as a part of its size.
++ * @param view_mat            From the quad's space to the view at scanout begin.
++ * @param scanout_delta       A direction in the view at scanout end, as one at scanout begin.
++ * @param pre_transform       @ref render_calc_uv_to_tangent_lengths_rect of the view.
++ */
++static inline bool
++comp_overlay_quad_uv(const struct xrt_pose *pose,
++                     const struct xrt_vec2 *size,
++                     float margin,
++                     const struct xrt_matrix_4x4 *view_mat,
++                     const struct xrt_quat *scanout_delta,
++                     const struct xrt_normalized_rect *pre_transform,
++                     struct comp_overlay_box *out_uv)
++{
++	// Seen from behind or edge on: not drawn (the same test as the drawing's).
++	struct xrt_vec3 center, tip, n = {0.0f, 0.0f, 1.0f};
++	math_quat_rotate_vec3(&pose->orientation, &n, &n);
++	n.x += pose->position.x;
++	n.y += pose->position.y;
++	n.z += pose->position.z;
++	math_matrix_4x4_transform_vec3(view_mat, &pose->position, &center);
++	math_matrix_4x4_transform_vec3(view_mat, &n, &tip);
++	if (center.x * (tip.x - center.x) + center.y * (tip.y - center.y) + center.z * (tip.z - center.z) >= -0.00001f) {
++		return false;
++	}
++
++	struct xrt_quat end_from_begin;
++	math_quat_invert(scanout_delta, &end_from_begin);
++
++	struct comp_overlay_box b = {FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX};
++	int behind = 0;
++	for (int c = 0; c < 4; c++) {
++		struct xrt_vec3 p = {
++		    ((c & 1) != 0 ? 1.0f : -1.0f) * (0.5f + margin) * size->x,
++		    ((c & 2) != 0 ? 1.0f : -1.0f) * (0.5f + margin) * size->y,
++		    0.0f,
++		};
++		math_quat_rotate_vec3(&pose->orientation, &p, &p);
++		p.x += pose->position.x;
++		p.y += pose->position.y;
++		p.z += pose->position.z;
++		struct xrt_vec3 v[2];
++		math_matrix_4x4_transform_vec3(view_mat, &p, &v[0]);
++		math_quat_rotate_vec3(&end_from_begin, &v[0], &v[1]);
++		for (int s = 0; s < 2; s++) {
++			if (v[s].z > -0.02f) {
++				behind++;
++				continue;
++			}
++			const float u = (v[s].x / -v[s].z - pre_transform->x) / pre_transform->w;
++			const float w = (v[s].y / v[s].z - pre_transform->y) / pre_transform->h;
++			b.x0 = fminf(b.x0, u);
++			b.x1 = fmaxf(b.x1, u);
++			b.y0 = fminf(b.y0, w);
++			b.y1 = fmaxf(b.y1, w);
++		}
++	}
++	if (behind == 8) {
++		return false;
++	}
++	if (behind > 0) {
++		b.x0 = b.y0 = -FLT_MAX;
++		b.x1 = b.y1 = FLT_MAX;
++	}
++	*out_uv = b;
++	return true;
++}
++
++/*!
++ * The part of the target that the mesh vertices @p first up to @p end draw @p uv in: the box of every vertex that has
++ * a point of @p uv within its reach (render_resources::mesh::vertex_reach_uv), so of every triangle that shows some of
++ * it. False: none. Without the mesh's data it is the whole view.
++ *
++ * @param place Per vertex its position (-1..1) and its green channel's texture coordinates.
++ */
++static inline bool
++comp_overlay_mesh_box(const float *place,
++                      const float *reach,
++                      uint32_t first,
++                      uint32_t end,
++                      const struct comp_overlay_box *uv,
++                      const struct xrt_matrix_2x2 *rot,
++                      struct comp_overlay_box *out_box)
++{
++	if (place == NULL || reach == NULL) {
++		out_box->x0 = out_box->y0 = 0.0f;
++		out_box->x1 = out_box->y1 = 1.0f;
++		return true;
++	}
++	struct comp_overlay_box b = {FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX};
++	for (uint32_t i = first; i < end; i++) {
++		const float *p = place + (size_t)i * 4;
++		// A little more than the reach, for the scanout's bend between its begin and its end.
++		const float r = reach[i] + 0.002f;
++		if (p[2] + r < uv->x0 || p[2] - r > uv->x1 || p[3] + r < uv->y0 || p[3] - r > uv->y1) {
++			continue;
++		}
++		const float x = (rot->v[0] * p[0] + rot->v[2] * p[1]) * 0.5f + 0.5f;
++		const float y = (rot->v[1] * p[0] + rot->v[3] * p[1]) * 0.5f + 0.5f;
++		b.x0 = fminf(b.x0, x);
++		b.x1 = fmaxf(b.x1, x);
++		b.y0 = fminf(b.y0, y);
++		b.y1 = fmaxf(b.y1, y);
++	}
++	if (b.x0 > b.x1) {
++		return false;
++	}
++	*out_box = b;
++	return true;
++}
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/compositor/util/comp_render.h b/src/xrt/compositor/util/comp_render.h
+index 12f5696f..048f6490 100644
+--- a/src/xrt/compositor/util/comp_render.h
++++ b/src/xrt/compositor/util/comp_render.h
+@@ -192,6 +192,17 @@ struct comp_render_dispatch_data
+ 	 */
+ 	bool mesh_layers;
+ 
++	/*!
++	 * With @ref mesh_layers: the layers are drawn for a display plane over another picture, over nothing (transparent)
++	 * and only in @p area of the target, which holds all of them (@ref comp_render_gfx_overlay_area). The rest of the
++	 * target is left undefined.
++	 */
++	struct
++	{
++		bool on;
++		VkRect2D area;
++	} overlay;
++
+ 	struct
+ 	{
+ 		//! Has this struct been setup to use the target.
+@@ -470,6 +481,30 @@ comp_render_gfx_layers(struct render_gfx *render,
+ bool
+ comp_render_gfx_can_mesh_layers(struct vk_bundle *vk, const struct comp_layer *layers, uint32_t layer_count);
+ 
++//! Layers the layer mesh path takes per frame.
++#define COMP_RENDER_GFX_MESH_LAYERS_MAX 16
++
++/*!
++ * Where on the target @p layers can leave pixels, over all views: @p d has its views and its target. False: nowhere.
++ *
++ * @ingroup comp_render
++ */
++bool
++comp_render_gfx_overlay_area(const struct render_resources *r,
++                             const struct comp_layer *layers,
++                             uint32_t layer_count,
++                             const struct comp_render_dispatch_data *d,
++                             VkRect2D *out_area);
++
++/*!
++ * True if the layer mesh path can draw @p layer for a display plane over another picture
++ * (@ref comp_render_dispatch_data::overlay).
++ *
++ * @ingroup comp_render
++ */
++bool
++comp_render_gfx_can_mesh_over(struct vk_bundle *vk, const struct comp_layer *layer);
++
+ /*!
+  * Writes the needed commands to the @ref render_gfx to do a full composition with distortion.
+  *
+diff --git a/src/xrt/compositor/util/comp_render_gfx.c b/src/xrt/compositor/util/comp_render_gfx.c
+index 4aeed290..a3510f8c 100644
+--- a/src/xrt/compositor/util/comp_render_gfx.c
++++ b/src/xrt/compositor/util/comp_render_gfx.c
+@@ -25,6 +25,7 @@
+ 
+ #include "util/comp_render.h"
+ #include "util/comp_render_helpers.h"
++#include "util/comp_overlay_area.h"
+ 
+ 
+ /*
+@@ -118,6 +119,11 @@ static const VkClearColorValue background_color_idle = {
+     .float32 = {0.0f, 0.0f, 0.0f, 1.0f},
+ };
+ 
++//! Under the layers of an overlay plane: what the display shows there is the other plane.
++static const VkClearColorValue background_color_overlay = {
++    .float32 = {0.0f, 0.0f, 0.0f, 0.0f},
++};
++
+ static const VkClearColorValue background_color_active = {
+     .float32 = {0.0f, 0.0f, 0.0f, 1.0f},
+ };
+@@ -789,9 +795,6 @@ mesh_layer_quad(const struct comp_layer *layer,
+ 
+ static_assert(sizeof(struct render_gfx_mesh_layer_ubo_data) == 288, "std140 layout of mesh_layer.inc.glsl's Config");
+ 
+-//! Layers the layer mesh path takes per frame.
+-#define CRG_MESH_LAYERS_MAX 16
+-
+ /*
+  * How far outside a quad with alpha the mesh is still drawn, in quad coordinates: more than half a
+  * texel of any image a quad layer is likely to have, so the sampler's transparent border is reached.
+@@ -821,7 +824,7 @@ comp_render_gfx_can_mesh_layers(struct vk_bundle *vk, const struct comp_layer *l
+ 		return false;
+ 	}
+ 
+-	if (layer_count < 1 || layer_count > CRG_MESH_LAYERS_MAX) {
++	if (layer_count < 1 || layer_count > COMP_RENDER_GFX_MESH_LAYERS_MAX) {
+ 		return false;
+ 	}
+ 
+@@ -859,6 +862,13 @@ comp_render_gfx_can_mesh_layers(struct vk_bundle *vk, const struct comp_layer *l
+ 	return true;
+ }
+ 
++bool
++comp_render_gfx_can_mesh_over(struct vk_bundle *vk, const struct comp_layer *layer)
++{
++	return comp_render_gfx_can_mesh_layers(vk, layer, 1) &&
++	       (layer->data.type == XRT_LAYER_QUAD || has_layer_alpha(&layer->data));
++}
++
+ /*
+  * Quad images get mip levels made by the compositor (a copy per released image, render_gfx_quad_mip_view),
+  * sampled trilinearly: a quad image denser than the panel is then read from the level that matches.
+@@ -1043,6 +1053,87 @@ quad_mip_levels(struct render_gfx *render, const struct comp_layer *layer, VkSam
+ 	*sampler = alpha ? render->r->quad_mips.clamp_to_border_transparent : render->r->quad_mips.clamp_to_edge;
+ }
+ 
++//! @p rect limited to @p area; false (and empty) if they have nothing in common.
++static bool
++rect_intersect(const VkRect2D *area, render_scissor_data_t *rect)
++{
++	const int64_t ax0 = area->offset.x, ay0 = area->offset.y;
++	const int64_t x0 = MAX(ax0, (int64_t)rect->x), y0 = MAX(ay0, (int64_t)rect->y);
++	const int64_t x1 = MIN(ax0 + area->extent.width, (int64_t)rect->x + rect->w);
++	const int64_t y1 = MIN(ay0 + area->extent.height, (int64_t)rect->y + rect->h);
++	if (x0 >= x1 || y0 >= y1) {
++		U_ZERO(rect);
++		return false;
++	}
++	rect->x = (uint32_t)x0;
++	rect->y = (uint32_t)y0;
++	rect->w = (uint32_t)(x1 - x0);
++	rect->h = (uint32_t)(y1 - y0);
++	return true;
++}
++
++bool
++comp_render_gfx_overlay_area(const struct render_resources *r,
++                             const struct comp_layer *layers,
++                             uint32_t layer_count,
++                             const struct comp_render_dispatch_data *d,
++                             VkRect2D *out_area)
++{
++	int64_t x0 = INT32_MAX, y0 = INT32_MAX, x1 = 0, y1 = 0;
++
++	for (uint32_t i = 0; i < d->target.view_count; i++) {
++		const struct comp_render_view_data *view = &d->views[i];
++
++		// As crg_distortion_mesh_layers has them.
++		struct xrt_matrix_4x4 world_view_mat, eye_view_mat;
++		math_matrix_4x4_view_from_pose(&view->world_pose_scanout_begin, &world_view_mat);
++		math_matrix_4x4_view_from_pose(&view->eye_pose, &eye_view_mat);
++		struct xrt_quat begin_inv, delta;
++		math_quat_invert(&view->world_pose_scanout_begin.orientation, &begin_inv);
++		math_quat_rotate(&begin_inv, &view->world_pose_scanout_end.orientation, &delta);
++
++		for (uint32_t k = 0; k < layer_count; k++) {
++			const struct xrt_layer_data *data = &layers[k].data;
++			struct comp_overlay_box box = {0.0f, 0.0f, 1.0f, 1.0f};
++			if (data->type == XRT_LAYER_QUAD) {
++				struct comp_overlay_box uv;
++				if (!is_layer_view_visible(data, i) ||
++				    !comp_overlay_quad_uv(&data->quad.pose, &data->quad.size, CRG_MESH_QUAD_MARGIN,
++				                          is_layer_view_space(data) ? &eye_view_mat : &world_view_mat,
++				                          &delta, &view->pre_transform, &uv) ||
++				    !comp_overlay_mesh_box(r->mesh.vertex_place, r->mesh.vertex_reach_uv,
++				                           r->mesh.view_vertex_first[i], r->mesh.view_vertex_end[i], &uv,
++				                           &view->target.gfx.vertex_rot, &box)) {
++					continue;
++				}
++			}
++			const struct render_viewport_data *vp = &view->target.viewport_data;
++			const uint32_t left = vp->x + (uint32_t)floorf(CLAMP(box.x0, 0.0f, 1.0f) * (float)vp->w);
++			const uint32_t top = vp->y + (uint32_t)floorf(CLAMP(box.y0, 0.0f, 1.0f) * (float)vp->h);
++			const uint32_t right = vp->x + (uint32_t)ceilf(CLAMP(box.x1, 0.0f, 1.0f) * (float)vp->w);
++			const uint32_t bottom = vp->y + (uint32_t)ceilf(CLAMP(box.y1, 0.0f, 1.0f) * (float)vp->h);
++			const VkRect2D px = {
++			    .offset = {(int32_t)left, (int32_t)top},
++			    .extent = {right - left, bottom - top},
++			};
++			render_scissor_data_t seen = view->target.scissor_data;
++			if (!rect_intersect(&px, &seen)) {
++				continue;
++			}
++			x0 = MIN(x0, (int64_t)seen.x);
++			y0 = MIN(y0, (int64_t)seen.y);
++			x1 = MAX(x1, (int64_t)seen.x + seen.w);
++			y1 = MAX(y1, (int64_t)seen.y + seen.h);
++		}
++	}
++	if (x0 >= x1 || y0 >= y1) {
++		return false;
++	}
++	out_area->offset = (VkOffset2D){(int32_t)x0, (int32_t)y0};
++	out_area->extent = (VkExtent2D){(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)};
++	return true;
++}
++
+ static void
+ crg_distortion_mesh_layers(struct render_gfx *render,
+                            const struct comp_layer *layers,
+@@ -1053,19 +1144,22 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 	VkSampler clamp_to_edge = render->r->samplers.clamp_to_edge;
+ 	VkSampler clamp_to_border_black = render->r->samplers.clamp_to_border_black;
+ 	VkSampler clamp_to_border_transparent = render->r->samplers.clamp_to_border_transparent;
+-	VkDescriptorSet descriptor_sets[XRT_MAX_VIEWS][CRG_MESH_LAYERS_MAX] = {0};
+-	uint32_t flags[CRG_MESH_LAYERS_MAX] = {0};
+-	uint32_t draw_flag[XRT_MAX_VIEWS][CRG_MESH_LAYERS_MAX] = {0};
+-	bool draw[XRT_MAX_VIEWS][CRG_MESH_LAYERS_MAX] = {0};
++	VkDescriptorSet descriptor_sets[XRT_MAX_VIEWS][COMP_RENDER_GFX_MESH_LAYERS_MAX] = {0};
++	uint32_t flags[COMP_RENDER_GFX_MESH_LAYERS_MAX] = {0};
++	uint32_t draw_flag[XRT_MAX_VIEWS][COMP_RENDER_GFX_MESH_LAYERS_MAX] = {0};
++	bool draw[XRT_MAX_VIEWS][COMP_RENDER_GFX_MESH_LAYERS_MAX] = {0};
+ 	VkResult ret;
+ 
+-	assert(layer_count <= CRG_MESH_LAYERS_MAX);
++	assert(layer_count <= COMP_RENDER_GFX_MESH_LAYERS_MAX);
+ 
+ 	/*
+ 	 * A projection layer as the first layer writes every pixel of the target: over black, blending it is
+ 	 * the same as writing its (premultiplied) colour, so it is not blended and nothing is cleared for it.
+ 	 */
+-	bool first_covers = layers[0].data.type != XRT_LAYER_QUAD;
++	const bool over = d->overlay.on;
++	const VkClearColorValue *background = over ? &background_color_overlay : &background_color_active;
++	const VkRect2D target_area = over ? d->overlay.area : d->target.gfx.rtr->render_area;
++	bool first_covers = !over && layers[0].data.type != XRT_LAYER_QUAD;
+ 
+ 	bool quad_mips = debug_get_bool_option_quad_mips();
+ 	if (quad_mips) {
+@@ -1077,9 +1171,9 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 	 * could make an empty texel visible) and view, before the pass. Views that sample the same image view
+ 	 * share one mask.
+ 	 */
+-	int32_t mask_slot[XRT_MAX_VIEWS][CRG_MESH_LAYERS_MAX];
+-	uint32_t mask_tiles[XRT_MAX_VIEWS][CRG_MESH_LAYERS_MAX];
+-	uint32_t mask_size[XRT_MAX_VIEWS][CRG_MESH_LAYERS_MAX][2];
++	int32_t mask_slot[XRT_MAX_VIEWS][COMP_RENDER_GFX_MESH_LAYERS_MAX];
++	uint32_t mask_tiles[XRT_MAX_VIEWS][COMP_RENDER_GFX_MESH_LAYERS_MAX];
++	uint32_t mask_size[XRT_MAX_VIEWS][COMP_RENDER_GFX_MESH_LAYERS_MAX][2];
+ 	bool any_mask = false;
+ 	for (uint32_t k = 0; k < layer_count; k++) {
+ 		for (uint32_t i = 0; i < d->target.view_count; i++) {
+@@ -1244,7 +1338,8 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 					ld.quad_position[1] = scale[1];
+ 				}
+ 			}
+-			uint32_t draw_flags = flags[k] | (masked ? RENDER_GFX_MESH_LAYER_MASKED : 0);
++			uint32_t draw_flags = flags[k] | (masked ? RENDER_GFX_MESH_LAYER_MASKED : 0) |
++			                      (over ? RENDER_GFX_MESH_LAYER_OVERLAY : 0);
+ 
+ 			struct render_gfx_mesh_layer_ubo_data data = {
+ 			    .vertex_rot = view->target.gfx.vertex_rot,
+@@ -1291,6 +1386,17 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 
+ 	render_gfx_mark_squash_end(render);
+ 
++	// Nothing may be drawn outside the passes' area.
++	render_scissor_data_t scissors[XRT_MAX_VIEWS];
++	for (uint32_t i = 0; i < d->target.view_count; i++) {
++		scissors[i] = d->views[i].target.scissor_data;
++		if (over && !rect_intersect(&target_area, &scissors[i])) {
++			for (uint32_t k = 0; k < layer_count; k++) {
++				draw[i][k] = false;
++			}
++		}
++	}
++
+ 	VkRect2D areas[XRT_MAX_VIEWS];
+ 	if (debug_get_bool_option_pass_per_view() &&
+ 	    view_areas_tile_target(d, &d->target.gfx.rtr->render_area, areas)) {
+@@ -1300,14 +1406,23 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 
+ 		// One pass per view (or more, OQVR_COMP_PASS_DRAWS_MAX), each with that view's draws in layer order.
+ 		for (uint32_t i = 0; i < d->target.view_count; i++) {
+-			render_gfx_begin_target_area(  //
+-			    render,                    //
+-			    d->target.gfx.rtr,         //
+-			    &background_color_active,  //
+-			    &areas[i]);                //
++			if (over) {
++				// The views' parts of the area; together they are all of it.
++				if (scissors[i].w == 0) {
++					continue;
++				}
++				areas[i].offset = (VkOffset2D){(int32_t)scissors[i].x, (int32_t)scissors[i].y};
++				areas[i].extent = (VkExtent2D){scissors[i].w, scissors[i].h};
++			}
++
++			render_gfx_begin_target_area( //
++			    render,                   //
++			    d->target.gfx.rtr,        //
++			    background,               //
++			    &areas[i]);               //
+ 
+ 			if (!first_covers && !render_gfx_target_is_cleared(render)) {
+-				render_gfx_clear_color_attachment(render, &background_color_active);
++				render_gfx_clear_color_attachment(render, background);
+ 			}
+ 
+ 			struct crg_pass_split split;
+@@ -1321,7 +1436,7 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 					    render,                            //
+ 					    i,                                 // view_index
+ 					    &d->views[i].target.viewport_data, //
+-					    &d->views[i].target.scissor_data); //
++					    &scissors[i]); //
+ 
+ 					render_gfx_mesh_layer_draw(render, i, draw_flag[i][k], descriptor_sets[i][k]);
+ 
+@@ -1338,18 +1453,19 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 		return;
+ 	}
+ 
+-	render_gfx_begin_target(       //
+-	    render,                    //
+-	    d->target.gfx.rtr,         //
+-	    &background_color_active); //
++	render_gfx_begin_target_area( //
++	    render,                   //
++	    d->target.gfx.rtr,        //
++	    background,               //
++	    &target_area);            //
+ 
+-	// Black under the layers, unless the pass has cleared the target or the first layer writes all of it.
++	// The background under the layers, unless the pass has cleared the target or the first layer writes all of it.
+ 	if (!first_covers && !render_gfx_target_is_cleared(render)) {
+-		render_gfx_clear_color_attachment(render, &background_color_active);
++		render_gfx_clear_color_attachment(render, background);
+ 	}
+ 
+ 	struct crg_pass_split split;
+-	crg_pass_split_init(&split, d->target.gfx.rtr, &d->target.gfx.rtr->render_area);
++	crg_pass_split_init(&split, d->target.gfx.rtr, &target_area);
+ 
+ 	// Layer by layer over both views: a first projection layer's two draws fill the target, the others blend.
+ 	for (uint32_t k = 0; k < layer_count; k++) {
+@@ -1364,7 +1480,7 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 			    render,                            //
+ 			    i,                                 // view_index
+ 			    &d->views[i].target.viewport_data, //
+-			    &d->views[i].target.scissor_data); //
++			    &scissors[i]); //
+ 
+ 			render_gfx_mesh_layer_draw(render, i, draw_flag[i][k], descriptor_sets[i][k]);
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 3311fceb..8675349a 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -152,7 +152,7 @@ if(XRT_HAVE_VULKAN)
+ 	target_include_directories(
+ 		tests_steamvr_display PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/steamvr_drv
+ 		)
+-	target_link_libraries(tests_comp_display_images PRIVATE xrt-interfaces comp_util)
++	target_link_libraries(tests_comp_display_images PRIVATE xrt-interfaces comp_util aux_math)
+ 	target_include_directories(
+ 		tests_comp_display_images PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor
+ 		)
+diff --git a/tests/tests_comp_display_images.cpp b/tests/tests_comp_display_images.cpp
+index 51c406f1..8afb8c8f 100644
+--- a/tests/tests_comp_display_images.cpp
++++ b/tests/tests_comp_display_images.cpp
+@@ -6,9 +6,15 @@
+  */
+ 
+ #include "main/comp_display_images.h"
++#include "util/u_change_log.h"
++
++#include "util/comp_overlay_area.h"
+ 
+ #include "catch_amalgamated.hpp"
+ 
++#include <cmath>
++#include <vector>
++
+ static struct xrt_swapchain panel, other_panel, normal;
+ 
+ static bool
+@@ -30,63 +36,168 @@ projection(struct xrt_swapchain *left, struct xrt_swapchain *right, uint32_t li,
+ 	return l;
+ }
+ 
+-TEST_CASE("a client's display image is shown alone or not at all")
++static bool
++is_covering(const struct xrt_layer_data *data)
++{
++	return data->type == XRT_LAYER_PROJECTION &&
++	       (data->flags & XRT_LAYER_COMPOSITION_BLEND_TEXTURE_SOURCE_ALPHA_BIT) == 0;
++}
++
++static struct comp_layer
++quad()
++{
++	struct comp_layer l = projection(&normal, nullptr, 1, 0);
++	l.data.type = XRT_LAYER_QUAD;
++	return l;
++}
++
++TEST_CASE("a client's display image is never lost to another layer")
+ {
+ 	panel.image_count = other_panel.image_count = 4;
+ 	normal.image_count = 3;
+ 	static struct comp_layer_accum cla;
+ 	cla = {};
+-	uint32_t index = 99;
+ 
+-	SECTION("one projection layer, both views the same image")
++	SECTION("one projection layer, both views the same image: alone")
+ 	{
+ 		cla.layers[0] = projection(&panel, &panel, 2, 2);
+ 		cla.layer_count = 1;
+-		CHECK(comp_display_images_pick(&cla, is_panel, &index) == &panel);
+-		CHECK(index == 2);
+-		CHECK(cla.layer_count == 1);
++		struct comp_display_images_pick p = comp_display_images_pick(&cla, is_panel, is_covering);
++		CHECK(p.use == COMP_DISPLAY_IMAGES_ALONE);
++		CHECK(p.xsc == &panel);
++		CHECK(p.index == 2);
++		CHECK(cla.layer_count == 0);
+ 	}
+ 	SECTION("ordinary layers stay as they are")
+ 	{
+ 		cla.layers[0] = projection(&normal, &normal, 1, 1);
+ 		cla.layers[1] = projection(&normal, &normal, 2, 2);
+ 		cla.layer_count = 2;
+-		CHECK(comp_display_images_pick(&cla, is_panel, &index) == nullptr);
++		CHECK(comp_display_images_pick(&cla, is_panel, is_covering).use == COMP_DISPLAY_IMAGES_NONE);
+ 		CHECK(cla.layer_count == 2);
+ 	}
+-	SECTION("under another layer (the menu) it is left out, the other stays")
++	SECTION("layers over it go over it, those under it are hidden")
+ 	{
+-		cla.layers[0] = projection(&panel, &panel, 2, 2);
+-		cla.layers[1] = projection(&normal, &normal, 1, 1);
+-		cla.layers[1].data.type = XRT_LAYER_QUAD;
+-		cla.layer_count = 2;
+-		CHECK(comp_display_images_pick(&cla, is_panel, &index) == nullptr);
+-		REQUIRE(cla.layer_count == 1);
+-		CHECK(cla.layers[0].sc_array[0] == &normal);
++		cla.layers[0] = projection(&normal, &normal, 1, 1);
++		cla.layers[1] = projection(&panel, &panel, 3, 3);
++		cla.layers[2] = quad();
++		cla.layers[3] = projection(&normal, &normal, 2, 2);
++		cla.layers[3].data.flags = XRT_LAYER_COMPOSITION_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
++		cla.layer_count = 4;
++		struct comp_display_images_pick p = comp_display_images_pick(&cla, is_panel, is_covering);
++		CHECK(p.use == COMP_DISPLAY_IMAGES_UNDER);
++		CHECK(p.xsc == &panel);
++		CHECK(p.index == 3);
++		REQUIRE(cla.layer_count == 2);
+ 		CHECK(cla.layers[0].data.type == XRT_LAYER_QUAD);
++		CHECK(cla.layers[1].data.proj.v[0].sub.image_index == 2);
+ 	}
+-	SECTION("views that are not one image of one swapchain")
++	SECTION("an opaque application over it hides it")
+ 	{
++		cla.layers[0] = projection(&panel, &panel, 3, 3);
++		cla.layers[1] = projection(&normal, &normal, 2, 2);
++		cla.layers[2] = quad();
++		cla.layer_count = 3;
++		CHECK(comp_display_images_pick(&cla, is_panel, is_covering).use == COMP_DISPLAY_IMAGES_NONE);
++		CHECK(cla.layer_count == 2);
++	}
++	SECTION("what cannot be shown as it is, is left out and counted")
++	{
++		struct comp_layer hidden = projection(&panel, &panel, 0, 0); // a hidden session has scale 0
++		hidden.data.flags = XRT_LAYER_COMPOSITION_COLOR_BIAS_SCALE;
+ 		const struct comp_layer bad[] = {
+ 		    projection(&panel, &panel, 1, 2),
+ 		    projection(&panel, &other_panel, 1, 1),
+ 		    projection(&panel, &normal, 1, 1),
+ 		    projection(&normal, &panel, 1, 1),
+ 		    projection(&panel, &panel, 4, 4), // past the images
++		    hidden,
+ 		};
+ 		for (const struct comp_layer &l : bad) {
+ 			cla.layers[0] = l;
+-			cla.layer_count = 1;
+-			CHECK(comp_display_images_pick(&cla, is_panel, &index) == nullptr);
+-			CHECK(cla.layer_count == 0);
++			cla.layers[1] = quad();
++			cla.layer_count = 2;
++			struct comp_display_images_pick p = comp_display_images_pick(&cla, is_panel, is_covering);
++			CHECK(p.use == COMP_DISPLAY_IMAGES_NONE);
++			CHECK(p.unfit == 1);
++			REQUIRE(cla.layer_count == 1);
++			CHECK(cla.layers[0].data.type == XRT_LAYER_QUAD);
+ 		}
+ 	}
+-	SECTION("a colour change cannot be applied (a hidden session has scale 0)")
+-	{
+-		cla.layers[0] = projection(&panel, &panel, 0, 0);
+-		cla.layers[0].data.flags = XRT_LAYER_COMPOSITION_COLOR_BIAS_SCALE;
+-		cla.layer_count = 1;
+-		CHECK(comp_display_images_pick(&cla, is_panel, &index) == nullptr);
+-		CHECK(cla.layer_count == 0);
++}
++
++TEST_CASE("a state is logged at every change, and the last one always")
++{
++	struct u_change_log l = {};
++	uint32_t before = 0;
++	int64_t t = 5000000000;
++	CHECK_FALSE(u_change_log_due(&l, "", t, &before));
++	CHECK(u_change_log_due(&l, "a", t, &before));
++	CHECK_FALSE(u_change_log_due(&l, "a", t, &before));
++	int said = 0;
++	for (int i = 0; i < 50; i++) {
++		said += u_change_log_due(&l, i % 2 == 0 ? "b" : "a", t + i * 1000000, &before) ? 1 : 0;
+ 	}
++	CHECK(said == U_CHANGE_LOG_MAX - 1);
++	CHECK(u_change_log_due(&l, "a", t + 1000000000, &before));
++	CHECK(before == 40);
++	CHECK_FALSE(u_change_log_due(&l, "a", t + 1010000000, &before));
++}
++
++TEST_CASE("the part of the target a quad is drawn in")
++{
++	// A view of +-45 degrees whose mesh is a grid that changes nothing.
++	const struct xrt_normalized_rect pre = {-1.f, -1.f, 2.f, 2.f};
++	constexpr int n = 21;
++	std::vector<float> place, reach;
++	for (int y = 0; y < n; y++) {
++		for (int x = 0; x < n; x++) {
++			const float u = (float)x / (n - 1), v = (float)y / (n - 1);
++			place.insert(place.end(), {u * 2.f - 1.f, v * 2.f - 1.f, u, v});
++			reach.push_back(0.05f * 1.5f);
++		}
++	}
++	struct xrt_matrix_2x2 rot = {};
++	rot.v[0] = rot.v[3] = 1.f;
++	struct xrt_matrix_4x4 view;
++	const struct xrt_pose eye = {{0.f, 0.f, 0.f, 1.f}, {0.f, 0.f, 0.f}};
++	math_matrix_4x4_view_from_pose(&eye, &view);
++	const struct xrt_quat still = {0.f, 0.f, 0.f, 1.f};
++	const struct xrt_vec2 size = {0.4f, 0.2f};
++	struct xrt_pose pose = eye;
++	struct comp_overlay_box uv, box;
++
++	// Up and to the right, 1 m away: x 0.3..0.7 m, y 0.2..0.4 m, so u 0.65..0.85 and v 0.3..0.4 (v is down).
++	pose.position = {0.5f, 0.3f, -1.f};
++	REQUIRE(comp_overlay_quad_uv(&pose, &size, 0.f, &view, &still, &pre, &uv));
++	CHECK(std::abs(uv.x0 - 0.65f) < 1e-4f);
++	CHECK(std::abs(uv.x1 - 0.85f) < 1e-4f);
++	CHECK(std::abs(uv.y0 - 0.3f) < 1e-4f);
++	CHECK(std::abs(uv.y1 - 0.4f) < 1e-4f);
++	REQUIRE(comp_overlay_mesh_box(place.data(), reach.data(), 0, n * n, &uv, &rot, &box));
++	CHECK(box.x0 <= uv.x0);
++	CHECK(box.x1 >= uv.x1);
++	CHECK(box.y0 <= uv.y0);
++	CHECK(box.y1 >= uv.y1);
++	CHECK((box.x1 - box.x0) * (box.y1 - box.y0) < 0.15f);
++
++	// The head turns while the panel is lit: both ends are in it.
++	struct xrt_quat turned = {0.f, 0.0499792f, 0.f, 0.9987503f}; // 0.1 rad to the left
++	struct comp_overlay_box uv2;
++	REQUIRE(comp_overlay_quad_uv(&pose, &size, 0.f, &view, &turned, &pre, &uv2));
++	CHECK(uv2.x1 - uv2.x0 > uv.x1 - uv.x0 + 0.03f);
++
++	// Past the eye: no limits. Behind it, or its back: nothing. Without the mesh's data: the whole view.
++	pose.position = {0.f, 0.f, -0.01f};
++	REQUIRE(comp_overlay_quad_uv(&pose, &size, 0.f, &view, &still, &pre, &uv) == false);
++	pose.position = {0.f, 0.f, 1.f};
++	CHECK_FALSE(comp_overlay_quad_uv(&pose, &size, 0.f, &view, &still, &pre, &uv));
++	pose = {{0.f, 1.f, 0.f, 0.f}, {0.f, 0.f, -1.f}};
++	CHECK_FALSE(comp_overlay_quad_uv(&pose, &size, 0.f, &view, &still, &pre, &uv));
++	pose = {{0.f, 0.6f, 0.f, 0.8f}, {0.f, 0.f, -0.1f}};
++	REQUIRE(comp_overlay_quad_uv(&pose, &size, 0.f, &view, &still, &pre, &uv));
++	REQUIRE(comp_overlay_mesh_box(place.data(), reach.data(), 0, n * n, &uv, &rot, &box));
++	CHECK(box.x1 - box.x0 > 0.99f);
++	REQUIRE(comp_overlay_mesh_box(nullptr, nullptr, 0, 0, &uv, &rot, &box));
++	CHECK(box.y1 - box.y0 == 1.f);
+ }
+diff --git a/tests/tests_comp_main_display_images.cpp b/tests/tests_comp_main_display_images.cpp
+index b95f8666..0200021a 100644
+--- a/tests/tests_comp_main_display_images.cpp
++++ b/tests/tests_comp_main_display_images.cpp
+@@ -3,7 +3,8 @@
+ /*!
+  * @file
+  * @brief A client's display images through the whole main compositor: asked for by flag, lent by the target, and shown
+- * by the target without a render pass. The target is the debug image one with display images that only count.
++ * by the target without a render pass, also while another client's layer is up: that one is drawn on nothing, for a
++ * second plane. The target is the debug image one with display images that only count.
+  */
+ 
+ #include "xrt/xrt_config_os.h"
+@@ -11,10 +12,13 @@
+ #include "xrt/xrt_device.h"
+ #include "xrt/xrt_session.h"
+ 
++#include "main/comp_compositor.h"
+ #include "main/comp_main_interface.h"
+ #include "main/comp_target.h"
+ #include "main/comp_window.h"
+ 
++#include "util/u_distortion_mesh.h"
++
+ #include "simulated/simulated_interface.h"
+ 
+ #include "catch_amalgamated.hpp"
+@@ -30,7 +34,8 @@ static constexpr uint32_t kImages = 4;
+ static constexpr uint32_t kWidth = 1920, kHeight = 3664;
+ 
+ static std::atomic<int> lent, returned, presented;
+-static std::atomic<int> shown_index;
++static std::atomic<int> shown_index{-1};
++static struct comp_target *fake_ct;
+ 
+ static bool
+ fake_lend(struct comp_target *ct, struct comp_target_display_images *out)
+@@ -66,15 +71,116 @@ fake_present(struct comp_target *ct, uint32_t index)
+ 	return VK_SUCCESS;
+ }
+ 
++//! What the target was given for its second plane last: the pixels at the middle of the left view and between the views.
++static std::atomic<uint32_t> middle, between;
++static std::atomic<int> drawn; //!< frames drawn as the whole picture
++static std::atomic<int> over;  //!< frames for the second plane, and the client's image under the last one
++static std::atomic<int> over_index{-1};
++static VkRect2D over_area;
++static std::atomic<int> plans_drawing{-1};
++static struct vk_cmd_pool pool;
++static VkBuffer readback;
++static VkDeviceMemory readback_mem;
++static uint32_t *readback_map;
++static VkResult (*debug_present)(struct comp_target *, struct vk_bundle_queue *, uint32_t, uint64_t, int64_t, int64_t);
++static void (*debug_create_images)(struct comp_target *,
++                                   const struct comp_target_create_images_info *,
++                                   struct vk_bundle_queue *);
++
++static void
++image_barrier(struct vk_bundle *vk, VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to)
++{
++	vk_cmd_image_barrier_locked(vk, cmd, image, VK_ACCESS_MEMORY_WRITE_BIT,
++	                            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, from, to,
++	                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++	                            {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1});
++}
++
++static void
++fake_create_images(struct comp_target *ct,
++                   const struct comp_target_create_images_info *info,
++                   struct vk_bundle_queue *queue)
++{
++	debug_create_images(ct, info, queue);
++	struct vk_bundle *vk = &ct->c->base.vk;
++	if (readback != VK_NULL_HANDLE) {
++		return;
++	}
++	REQUIRE(vk_buffer_init(vk, (VkDeviceSize)ct->width * ct->height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++	                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &readback,
++	                       &readback_mem));
++	REQUIRE(vk->vkMapMemory(vk->device, readback_mem, 0, VK_WHOLE_SIZE, 0, (void **)&readback_map) == VK_SUCCESS);
++	REQUIRE(vk_cmd_pool_init(vk, &pool, 0) == VK_SUCCESS);
++
++}
++
++static VkResult
++fake_present_own(struct comp_target *ct,
++                 struct vk_bundle_queue *queue,
++                 uint32_t index,
++                 uint64_t value,
++                 int64_t desired_ns,
++                 int64_t slop_ns)
++{
++	drawn++;
++	return debug_present(ct, queue, index, value, desired_ns, slop_ns);
++}
++
++static VkResult
++fake_present_over(struct comp_target *ct,
++                  struct vk_bundle_queue *queue,
++                  uint32_t own_index,
++                  uint32_t display_index,
++                  const VkRect2D *area)
++{
++	struct vk_bundle *vk = &ct->c->base.vk;
++	VkCommandBuffer cmd = VK_NULL_HANDLE;
++	vk_cmd_pool_lock(&pool);
++	vk_cmd_pool_create_and_begin_cmd_buffer_locked(vk, &pool, 0, &cmd);
++	VkImage image = ct->images[own_index].handle;
++	image_barrier(vk, cmd, image, ct->final_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
++	VkBufferImageCopy copy = {};
++	copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++	copy.imageExtent = {ct->width, ct->height, 1};
++	vk->vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &copy);
++	vk_cmd_pool_end_submit_wait_and_free_cmd_buffer_locked(vk, &pool, cmd);
++	vk_cmd_pool_unlock(&pool);
++	const uint32_t *row = readback_map + (size_t)ct->height / 2 * ct->width;
++	middle = row[ct->width / 4];
++	between = row[ct->width / 2];
++	over_area = *area;
++	over_index = (int)display_index;
++	over++;
++	return debug_present(ct, queue, own_index, 0, 0, 0);
++}
++
++static void
++fake_area(struct comp_target *, VkRect2D *)
++{}
++
++static void
++fake_plan(struct comp_target *, bool draws)
++{
++	plans_drawing = draws ? 1 : 0;
++}
++
+ static bool
+ fake_create(const struct comp_target_factory *ctf, struct comp_compositor *c, struct comp_target **out_ct)
+ {
+ 	if (!comp_target_factory_debug_image.create_target(&comp_target_factory_debug_image, c, out_ct)) {
+ 		return false;
+ 	}
++	fake_ct = *out_ct;
+ 	(*out_ct)->lend_display_images = fake_lend;
+ 	(*out_ct)->return_display_images = fake_return;
+ 	(*out_ct)->present_display_image = fake_present;
++	(*out_ct)->present_over_display_image = fake_present_over;
++	(*out_ct)->overlay_area = fake_area;
++	(*out_ct)->plan_drawing = fake_plan;
++	debug_present = (*out_ct)->present;
++	(*out_ct)->present = fake_present_own;
++	debug_create_images = (*out_ct)->create_images;
++	(*out_ct)->create_images = fake_create_images;
+ 	return true;
+ }
+ 
+@@ -131,8 +237,51 @@ frame(struct xrt_compositor *xc, struct xrt_device *xdev, struct xrt_swapchain *
+ 	return xrt_comp_layer_commit(xc, XRT_GRAPHICS_SYNC_HANDLE_INVALID);
+ }
+ 
++//! An overlay client's frame: a quad with its image @p index at @p z m from the head, or nothing.
++static void
++overlay_frame(struct xrt_compositor *xc, struct xrt_device *xdev, struct xrt_swapchain *xsc, bool shown, uint32_t index = 0, float z = -1.f)
++{
++	int64_t frame_id = -1, display_ns = 0, period_ns = 0;
++	REQUIRE(xrt_comp_wait_frame(xc, &frame_id, &display_ns, &period_ns) == XRT_SUCCESS);
++	xrt_comp_begin_frame(xc, frame_id);
++	if (!shown) {
++		xrt_comp_discard_frame(xc, frame_id); // as xrEndFrame without layers
++		return;
++	}
++	struct xrt_layer_frame_data fd = {};
++	fd.frame_id = frame_id;
++	fd.display_time_ns = display_ns;
++	fd.env_blend_mode = XRT_BLEND_MODE_OPAQUE;
++	xrt_comp_layer_begin(xc, &fd);
++	struct xrt_layer_data data = {};
++	data.type = XRT_LAYER_QUAD;
++	data.name = XRT_INPUT_GENERIC_HEAD_POSE;
++	data.timestamp = display_ns;
++	data.flags = (enum xrt_layer_composition_flags)(XRT_LAYER_COMPOSITION_VIEW_SPACE_BIT |
++	                                                XRT_LAYER_COMPOSITION_BLEND_TEXTURE_SOURCE_ALPHA_BIT);
++	data.quad.sub.image_index = index;
++	data.quad.visibility = XRT_LAYER_EYE_VISIBILITY_BOTH;
++	data.quad.sub.norm_rect = {0.f, 0.f, 1.f, 1.f};
++	data.quad.pose = {{0.f, 0.f, 0.f, 1.f}, {0.f, 0.f, z}};
++	data.quad.size = {0.5f, 0.5f};
++	xrt_comp_layer_quad(xc, xdev, xsc, &data);
++	REQUIRE(xrt_comp_layer_commit(xc, XRT_GRAPHICS_SYNC_HANDLE_INVALID) == XRT_SUCCESS);
++}
++
++//! Until @p what has moved on by @p n, at most 2 s.
++static bool
++wait_for(std::atomic<int> &what, int n)
++{
++	const int end = what.load() + n;
++	for (int ms = 0; ms < 2000 && what.load() < end; ms++) {
++		usleep(1000);
++	}
++	return what.load() >= end;
++}
++
+ TEST_CASE("a client's display images reach the target through the main compositor", "[.][needgpu]")
+ {
++	setenv("XRT_COMPOSITOR_COMPUTE", "0", 1); // layers are drawn for a second plane by the graphics path only
+ 	struct comp_target_factory ctf = comp_target_factory_debug_image;
+ 	ctf.create_target = fake_create;
+ 
+@@ -140,11 +289,14 @@ TEST_CASE("a client's display images reach the target through the main composito
+ 	center.orientation.w = 1.f;
+ 	struct xrt_device *xdev = simulated_hmd_create(SIMULATED_MOVEMENT_STATIONARY, &center);
+ 	REQUIRE(xdev != nullptr);
++	u_distortion_mesh_fill_in_compute(xdev); // a grid, as a headset with lenses has; its own is one cell per view
+ 
+ 	struct xrt_system_compositor *xsysc = nullptr;
+ 	REQUIRE(comp_main_create_system_compositor(xdev, &ctf, nullptr, &xsysc) == XRT_SUCCESS);
+ 
+ 	struct xrt_session_info xsi = {};
++	xsi.keep_on_discard = true;
++	snprintf(xsi.name, sizeof(xsi.name), "client");
+ 	struct xrt_session_event_sink sink = {push_event};
+ 	struct xrt_compositor_native *xcn = nullptr;
+ 	REQUIRE(xrt_syscomp_create_native_compositor(xsysc, &xsi, &sink, &xcn) == XRT_SUCCESS);
+@@ -194,6 +346,100 @@ TEST_CASE("a client's display images reach the target through the main composito
+ 	CHECK(all_ok);
+ 	CHECK(matched == 60);
+ 	CHECK(presented.load() >= 60);
++	CHECK(plans_drawing.load() == 0);
++
++	// A discarded frame leaves the picture before it: nothing is drawn, the client's image is shown again.
++	int drawn_before = drawn.load();
++	for (int f = 0; f < 5; f++) {
++		int64_t frame_id = -1, display_ns = 0, period_ns = 0;
++		REQUIRE(xrt_comp_wait_frame(xc, &frame_id, &display_ns, &period_ns) == XRT_SUCCESS);
++		xrt_comp_begin_frame(xc, frame_id);
++		xrt_comp_discard_frame(xc, frame_id);
++		CHECK(wait_for(presented, 2));
++	}
++	CHECK(drawn.load() == drawn_before);
++
++	// Another client's quad over it: on the second plane, the client's image on the first as before. The overlay gone:
++	// no second plane.
++	struct xrt_session_info oxsi = {};
++	oxsi.is_overlay = true;
++	oxsi.z_order = 1;
++	snprintf(oxsi.name, sizeof(oxsi.name), "overlay");
++	struct xrt_compositor_native *oxcn = nullptr;
++	REQUIRE(xrt_syscomp_create_native_compositor(xsysc, &oxsi, &sink, &oxcn) == XRT_SUCCESS);
++	struct xrt_compositor *oxc = &oxcn->base;
++	REQUIRE(xrt_comp_begin_session(oxc, &begin) == XRT_SUCCESS);
++	xrt_syscomp_set_state(xsysc, oxc, true, true, 0);
++	xrt_syscomp_set_z_order(xsysc, oxc, 1);
++	struct xrt_swapchain_create_info oinfo = display_info(VK_FORMAT_R8G8B8A8_UNORM);
++	oinfo.create = (enum xrt_swapchain_create_flags)0;
++	oinfo.bits = (enum xrt_swapchain_usage_bits)(XRT_SWAPCHAIN_USAGE_COLOR | XRT_SWAPCHAIN_USAGE_SAMPLED |
++	                                             XRT_SWAPCHAIN_USAGE_TRANSFER_DST);
++	oinfo.width = oinfo.height = 64;
++	struct xrt_swapchain *oxsc = nullptr;
++	REQUIRE(xrt_comp_create_swapchain(oxc, &oinfo, &oxsc) == XRT_SUCCESS);
++	REQUIRE(oxsc->image_count >= 2);
++	for (uint32_t i = 0; i < 2; i++) {
++		// Image 0 is red, image 1 red at half its strength, in the layout the compositor samples them in.
++		struct vk_bundle *vk = &fake_ct->c->base.vk;
++		VkImage image = ((struct comp_swapchain *)oxsc)->vkic.images[i].handle;
++		VkCommandBuffer cmd = VK_NULL_HANDLE;
++		vk_cmd_pool_lock(&pool);
++		REQUIRE(vk_cmd_pool_create_and_begin_cmd_buffer_locked(vk, &pool, 0, &cmd) == VK_SUCCESS);
++		image_barrier(vk, cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++		const float v = i == 0 ? 1.f : 0.5f;
++		const VkClearColorValue red = {{v, 0.f, 0.f, v}};
++		const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++		vk->vkCmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &red, 1, &range);
++		image_barrier(vk, cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++		              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++		REQUIRE(vk_cmd_pool_end_submit_wait_and_free_cmd_buffer_locked(vk, &pool, cmd) == VK_SUCCESS);
++		vk_cmd_pool_unlock(&pool);
++	}
++	const int drawn_whole = drawn.load();
++	const uint32_t w = fake_ct->width, h = fake_ct->height;
++	for (int round = 0; round < 3; round++) {
++		overlay_frame(oxc, xdev, oxsc, true);
++		REQUIRE(wait_for(over, 3));
++		CHECK(plans_drawing.load() == 1);
++		CHECK(over_index.load() == shown_index.load()); // the client's image goes to the display itself
++		CHECK(middle.load() == 0xff0000ff);             // the quad
++		CHECK(between.load() == 0);                     // nothing beside it: the display shows the client's there
++		const VkRect2D a = over_area;
++		CHECK(a.extent.width * a.extent.height > 0);
++		CHECK(a.extent.height < h);
++		CHECK(a.offset.x < (int32_t)(w / 4));
++		CHECK(a.offset.x + a.extent.width > w * 3 / 4);
++
++		overlay_frame(oxc, xdev, oxsc, false);
++		REQUIRE(wait_for(presented, 3));
++		const int over_before = over.load();
++		CHECK(wait_for(presented, 40));
++		CHECK(over.load() == over_before);
++		CHECK(plans_drawing.load() == 0);
++	}
++	// Half transparent: the display adds half of the stored values under it, so half of the stored colour is stored.
++	overlay_frame(oxc, xdev, oxsc, true, 1);
++	REQUIRE(wait_for(over, 3));
++	CHECK(std::abs((int)(middle.load() & 0xff) - 128) <= 2);
++	CHECK(std::abs((int)(middle.load() >> 24) - 128) <= 2);
++	// A layer nobody sees (behind the head) needs no plane.
++	overlay_frame(oxc, xdev, oxsc, true, 0, 1.f);
++	REQUIRE(wait_for(presented, 3));
++	int over_before = over.load();
++	CHECK(wait_for(presented, 5));
++	CHECK(over.load() == over_before);
++	// No plane for it: the overlay is what goes, not the client's picture.
++	fake_ct->present_over_display_image = nullptr;
++	overlay_frame(oxc, xdev, oxsc, true);
++	REQUIRE(wait_for(presented, 3));
++	over_before = over.load();
++	CHECK(wait_for(presented, 5));
++	CHECK(over.load() == over_before);
++	CHECK(drawn.load() == drawn_whole); // never a picture of our own in place of the client's
++	xrt_comp_end_session(oxc);
++	xrt_swapchain_reference(&oxsc, nullptr);
++	xrt_comp_native_destroy(&oxcn);
+ 
+ 	xrt_comp_end_session(xc);
+ 	xrt_swapchain_reference(&xsc, nullptr);
+-- 
+2.53.0
+

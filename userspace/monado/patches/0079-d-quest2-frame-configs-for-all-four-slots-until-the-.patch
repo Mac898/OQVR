@@ -1,0 +1,128 @@
+From ac64774f31518e874f95f59e879dcb3e80271853 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 16 Dec 2026 23:34:31 +1100
+Subject: [PATCH] d/quest2: frame configs for all four slots until the LED
+ schedule is in effect
+
+---
+ src/xrt/drivers/quest2/q2_ae.c      | 10 +++++++---
+ src/xrt/drivers/quest2/q2_ae.h      |  7 ++++---
+ src/xrt/drivers/quest2/q2_ctrl.c    |  4 ++++
+ src/xrt/drivers/quest2/q2_sb_lock.h | 13 ++++++++++++-
+ src/xrt/drivers/quest2/q2_tracker.c |  3 ++-
+ 5 files changed, 29 insertions(+), 8 deletions(-)
+
+diff --git a/src/xrt/drivers/quest2/q2_ae.c b/src/xrt/drivers/quest2/q2_ae.c
+index 0982ccb1..ba31c6be 100644
+--- a/src/xrt/drivers/quest2/q2_ae.c
++++ b/src/xrt/drivers/quest2/q2_ae.c
+@@ -514,12 +514,16 @@ link_thread(void *ptr)
+ 		pthread_mutex_unlock(&l->lock);
+ 
+ 		uint8_t pkt[Q2_AE_PKT_LEN];
+-		int n = q2_ae_build_packet(pkt, sizeof(pkt), seq, l->mask, l->tags, &c);
+ 		int64_t status = -EINVAL;
+ 		int64_t t0 = mono_ns();
+ 		bool refused = false, busy = false;
++		// The tracking slots alone only while the LED schedule is in effect: before it the slots of tags 2 and 4
++		// run at the MCU's boot exposure and would reach SLAM between the tracking sets. Built under the lock, so
++		// no four-record config goes out after the schedule's commit.
++		pthread_mutex_lock(&q2_sb_tx_lock);
++		uint32_t tags = l->tags == Q2_AE_TAGS_SLAM && !q2_sb_led_slots ? Q2_AE_TAGS_ALL : l->tags;
++		int n = q2_ae_build_packet(pkt, sizeof(pkt), seq, l->mask, tags, &c);
+ 		if (n > 0) {
+-			pthread_mutex_lock(&q2_sb_tx_lock);
+ 			// Drain stale replies so the wait only sees this one's.
+ 			uint8_t junk[512];
+ 			while (read(l->fd_control, junk, sizeof(junk)) > 0) {
+@@ -539,8 +543,8 @@ link_thread(void *ptr)
+ 				refused = errno == EPERM;
+ 				busy = errno == EBUSY;
+ 			}
+-			pthread_mutex_unlock(&q2_sb_tx_lock);
+ 		}
++		pthread_mutex_unlock(&q2_sb_tx_lock);
+ 		int64_t dt = (mono_ns() - t0) / 100000;
+ 
+ 		pthread_mutex_lock(&l->lock);
+diff --git a/src/xrt/drivers/quest2/q2_ae.h b/src/xrt/drivers/quest2/q2_ae.h
+index 062c70f1..41b4c49f 100644
+--- a/src/xrt/drivers/quest2/q2_ae.h
++++ b/src/xrt/drivers/quest2/q2_ae.h
+@@ -11,9 +11,10 @@
+  * gain, then zeros. This file sends one value for all the cameras streamed, as four records (tags 1..4) in one
+  * packet, within the bounds the kernel's syncboss write check admits (mask not 0, within the started cameras;
+  * tag 1..4; exposure 38..12000 us; gain 16..248; 1..4 records; the rest zero). Gain 16 (0x10) is 1x.
+- * OQVR_CAM_AE_SLOTS=slam (default all) sends only the records of tags 1 and 3: with the controllers' LED schedule
+- * (SET_DATA 0xef, records tag 2 and 4 at 38 us) those are the tracking slots, and four records would overwrite
+- * the LED slots' exposure with the tracking one.
++ * OQVR_CAM_AE_SLOTS=slam (default all) sends only the records of tags 1 and 3 once the controllers' LED schedule is
++ * in effect (SET_DATA 0xef, records tag 2 and 4 at 38 us; q2_sb_led_slots): those are then the tracking slots, and
++ * four records would overwrite the LED slots' exposure with the tracking one. Until then it sends all four: the
++ * slots of tags 2 and 4 would otherwise stay at the boot exposure and reach SLAM between the tracking sets.
+  *
+  * Exposure and gain actually applied come back in each frame's embedded line (q2_ae_row0): register values 6
+  * and 7 are the exposure in lines, value 3 the gain. The loop only takes its next step once the frames show the
+diff --git a/src/xrt/drivers/quest2/q2_ctrl.c b/src/xrt/drivers/quest2/q2_ctrl.c
+index 5b6678c1..f71421f5 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl.c
++++ b/src/xrt/drivers/quest2/q2_ctrl.c
+@@ -629,6 +629,9 @@ q2_ctrl_led_schedule(struct q2_ctrl *c, struct q2_ctrl_led_result *out)
+ 	if (r.slots == 0) {
+ 		n = q2_ctrl_build_nice_commit(pkt);
+ 		r.commit = command_status(c, pkt, n);
++		if (r.commit == 0) {
++			q2_sb_led_slots = true; // the exposure sender's next frame config: the tracking slots alone
++		}
+ 	}
+ 	pthread_mutex_unlock(&q2_sb_tx_lock);
+ 	SAY("led schedule: slots 0xef status %lld, commit 0x64 status %lld\n", (long long)r.slots, (long long)r.commit);
+@@ -845,6 +848,7 @@ q2_ctrl_idle(struct q2_ctrl *c, bool idle)
+ 			c->beacon = false;
+ 			close(c->fd_main); // with the other parts' closed: the kernel shuts the MCU down
+ 			c->fd_main = -1;
++			q2_sb_led_slots = false; // and the MCU forgets the LED schedule
+ 		}
+ 		pthread_mutex_unlock(&q2_sb_tx_lock);
+ 		SAY("idle: beacon stop status %lld%s\n", (long long)st, st == 0 ? ", syncboss0 closed" : "");
+diff --git a/src/xrt/drivers/quest2/q2_sb_lock.h b/src/xrt/drivers/quest2/q2_sb_lock.h
+index 00465902..29eeb692 100644
+--- a/src/xrt/drivers/quest2/q2_sb_lock.h
++++ b/src/xrt/drivers/quest2/q2_sb_lock.h
+@@ -14,7 +14,18 @@
+ #pragma once
+ 
+ #include <pthread.h>
++#include <stdbool.h>
+ 
+ extern pthread_mutex_t q2_sb_tx_lock;
+ 
+-#define Q2_SB_TX_LOCK_DEFINE pthread_mutex_t q2_sb_tx_lock __attribute__((weak)) = PTHREAD_MUTEX_INITIALIZER
++/*!
++ * The controllers' LED schedule is in effect on the MCU: the slots of tags 2 and 4 are LED slots. Set by the
++ * schedule's sender under q2_sb_tx_lock as its commit returns status 0, cleared when the controllers' link closes
++ * syncboss0 for the idle mode (the MCU forgets the schedule when it shuts down). Read under q2_sb_tx_lock: the
++ * exposure sender addresses the tracking slots alone only while it is set (q2_ae.h).
++ */
++extern bool q2_sb_led_slots;
++
++#define Q2_SB_TX_LOCK_DEFINE                                                                                           \
++	pthread_mutex_t q2_sb_tx_lock __attribute__((weak)) = PTHREAD_MUTEX_INITIALIZER;                               \
++	bool q2_sb_led_slots __attribute__((weak)) = false
+diff --git a/src/xrt/drivers/quest2/q2_tracker.c b/src/xrt/drivers/quest2/q2_tracker.c
+index c6c7c13d..dfc8b084 100644
+--- a/src/xrt/drivers/quest2/q2_tracker.c
++++ b/src/xrt/drivers/quest2/q2_tracker.c
+@@ -1039,7 +1039,8 @@ ae_setup(struct q2_tracker *t, const struct q2_cam_config *c, char *err, size_t
+ 	}
+ 	SAY("cameras: exposure %s: start %d us gain %d, auto range %d..%d us gain %d..%d, target %.0f, %s, %s\n", m,
+ 	    ac.exp_us, ac.gain, ac.exp_min_us, ac.exp_max_us, ac.gain_min, ac.gain_max, ac.target, floor,
+-	    t->link_on ? (tags == Q2_AE_TAGS_SLAM ? "frame configs to the MCU for tags 1 and 3 (the tracking slots)"
++	    t->link_on ? (tags == Q2_AE_TAGS_SLAM ? "frame configs to the MCU for tags 1-4, then for tags 1 and 3 (the "
++	                                            "tracking slots) once the controllers' LED schedule is in effect"
+ 	                                          : "frame configs to the MCU for tags 1-4")
+ 	               : "nothing sent (no MCU cameras)");
+ 	return true;
+-- 
+2.53.0
+

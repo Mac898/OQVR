@@ -1,0 +1,288 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 26 Dec 2026 21:28:23 +1100
+Subject: [PATCH 158/158] d/quest2: keep a measured floor for the next service
+
+A floor set by touching it was gone with the service, and another application
+of the display (SteamVR, then the lobby again) starts a new one, whose tracker
+has a new origin. OQVR_FLOOR_STATE_FILE keeps the eyes' height above the floor
+at the end: a service that starts within 30 s goes on from it, a later one puts
+the head at the wearer's standing height at each put-on, not at the configured
+one.
+---
+ src/xrt/drivers/quest2/q2_comfort.c | 94 +++++++++++++++++++++++++++++
+ src/xrt/drivers/quest2/q2_comfort.h | 45 ++++++++++++++
+ src/xrt/drivers/quest2/q2_hmd.c     | 42 +++++++++++--
+ 3 files changed, 176 insertions(+), 5 deletions(-)
+
+diff --git a/src/xrt/drivers/quest2/q2_comfort.c b/src/xrt/drivers/quest2/q2_comfort.c
+index 591e5f78..e0fbfdf2 100644
+--- a/src/xrt/drivers/quest2/q2_comfort.c
++++ b/src/xrt/drivers/quest2/q2_comfort.c
+@@ -10,6 +10,7 @@
+ 
+ #include <errno.h>
+ #include <math.h>
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+@@ -155,6 +156,99 @@ q2_floor_anchor_measure(struct q2_floor_anchor *a, float floor_y)
+ 	return a->shift;
+ }
+ 
++static bool
++floor_height_ok(float m, float min)
++{
++	return isfinite(m) && m >= min && m <= Q2_FLOOR_MEASURED_HEAD_MAX_M;
++}
++
++void
++q2_floor_keep_measured(struct q2_floor_keep *k)
++{
++	*k = (struct q2_floor_keep){.known = true};
++}
++
++void
++q2_floor_keep_note(struct q2_floor_keep *k, float y, int64_t now_ns)
++{
++	if (!k->known || !floor_height_ok(y, Q2_FLOOR_MEASURED_HEAD_MIN_M)) {
++		return;
++	}
++	if (k->low_ns == 0 || now_ns - k->at_ns > 200000000) { // the first, or after a gap
++		k->low = y;
++		k->low_ns = now_ns;
++	}
++	k->last = y;
++	k->at_ns = now_ns;
++	if (y < k->low) {
++		k->low = y;
++	}
++	if (now_ns - k->low_ns >= 1000000000) {
++		if (k->low > k->standing) {
++			k->standing = k->low;
++		}
++		k->low = y;
++		k->low_ns = now_ns;
++	}
++}
++
++float
++q2_floor_keep_height(const struct q2_floor_keep *k, int64_t now_ns, float height_m, bool *out_same)
++{
++	*out_same = false;
++	if (!k->known) {
++		return height_m;
++	}
++	const int64_t age_ns = now_ns - k->at_ns;
++	if (floor_height_ok(k->last, Q2_FLOOR_MEASURED_HEAD_MIN_M) && age_ns >= 0 && age_ns <= Q2_FLOOR_KEEP_NS) {
++		*out_same = true;
++		return k->last;
++	}
++	return floor_height_ok(k->standing, Q2_FLOOR_HEIGHT_MIN_M) ? k->standing : height_m;
++}
++
++bool
++q2_floor_keep_load(struct q2_floor_keep *k, const char *path)
++{
++	*k = (struct q2_floor_keep){0};
++	FILE *f = fopen(path, "re");
++	if (f == NULL) {
++		return false;
++	}
++	float last = 0.0f, standing = 0.0f;
++	long long at_ns = 0;
++	int n = fscanf(f, "floor 1 %f %f %lld", &last, &standing, &at_ns);
++	fclose(f);
++	if (n != 3 || !isfinite(last) || !isfinite(standing)) {
++		return false;
++	}
++	k->known = true;
++	k->last = last;
++	k->standing = standing;
++	k->at_ns = at_ns;
++	return true;
++}
++
++bool
++q2_floor_keep_save(const struct q2_floor_keep *k, const char *path)
++{
++	if (!k->known) {
++		return true;
++	}
++	char tmp[512];
++	int len = snprintf(tmp, sizeof(tmp), "%s.new", path);
++	if (len < 0 || (size_t)len >= sizeof(tmp)) {
++		return false;
++	}
++	FILE *f = fopen(tmp, "we");
++	if (f == NULL) {
++		return false;
++	}
++	bool ok = fprintf(f, "floor 1 %.3f %.3f %lld\n", (double)k->last, (double)k->standing, (long long)k->at_ns) > 0;
++	ok = fclose(f) == 0 && ok;
++	return ok && rename(tmp, path) == 0;
++}
++
+ float
+ q2_floor_contact_depth(const float (*pts)[3], uint32_t n, const float up[3], float shell)
+ {
+diff --git a/src/xrt/drivers/quest2/q2_comfort.h b/src/xrt/drivers/quest2/q2_comfort.h
+index 1126d8c9..5a8f9ce1 100644
+--- a/src/xrt/drivers/quest2/q2_comfort.h
++++ b/src/xrt/drivers/quest2/q2_comfort.h
+@@ -23,6 +23,8 @@
+  *                                head's start position only (as before)
+  *   Both are the fallback until the floor is measured: a controller touching it (XR_OQVR_set_floor, the
+  *   application's "Set floor") puts the floor there for the rest of the run, and later put-ons keep it.
++ *   OQVR_FLOOR_STATE_FILE=path   carries a measured floor to the next service (the tracker starts anew with each, so
++ *                                it is kept as the eyes' height above it): written at the end, read at the start
+  *   OQVR_PROX_MODE=on|off               the proximity consumer (default off in the driver; the run script turns it on):
+  *                                off the face = the session is not visible, the panel shows black
+  *   OQVR_PROX_CAL_FILE=path        the unit's proximity calibration, one HIGH,LOW,CANC line (required for on)
+@@ -162,6 +164,49 @@ q2_floor_anchor_update(struct q2_floor_anchor *a,
+ float
+ q2_floor_anchor_measure(struct q2_floor_anchor *a, float floor_y);
+ 
++/*!
++ * A measured floor for the next service, as heights of the eyes above it. A service that starts while the last one's
++ * wearer still stands there (@ref Q2_FLOOR_KEEP_NS) goes on from the last height; a later one takes the height the
++ * wearer stands at, instead of the configured one, each time the headset is put on.
++ */
++struct q2_floor_keep
++{
++	bool known;     //!< the floor was measured, by this service or one before
++	float last;     //!< m, the newest tracked height while worn; 0 = none
++	int64_t at_ns;  //!< when (CLOCK_MONOTONIC)
++	float standing; //!< m, the highest that was held for a second; 0 = none
++	float low;      //!< the lowest of the second in progress
++	int64_t low_ns; //!< when that second began; 0 = none in progress
++};
++
++#define Q2_FLOOR_KEEP_NS (30 * (int64_t)1000000000)
++
++/*! The floor was measured just now: what was known of the wearer's heights was above another floor. */
++void
++q2_floor_keep_measured(struct q2_floor_keep *k);
++
++/*!
++ * A tracked height @p y above the measured floor while the headset is worn. Not for a height that itself came from
++ * @p k's standing height: a bent head at each put-on would raise it every time.
++ */
++void
++q2_floor_keep_note(struct q2_floor_keep *k, float y, int64_t now_ns);
++
++/*!
++ * The height to put the head at, for a pose that sets it: @p height_m (the configured one) unless a floor is known.
++ * @p out_same: it goes on from the last height, so the floor is as good as measured here.
++ */
++float
++q2_floor_keep_height(const struct q2_floor_keep *k, int64_t now_ns, float height_m, bool *out_same);
++
++/*! Read @p path; false, and @p k unknown, without a file or with a malformed one. */
++bool
++q2_floor_keep_load(struct q2_floor_keep *k, const char *path);
++
++/*! Write @p path (a new file moved into place); false when that failed. Nothing to write while no floor is known. */
++bool
++q2_floor_keep_save(const struct q2_floor_keep *k, const char *path);
++
+ /*!
+  * How far a rigid body's lowest point is below its origin, for the body's points @p pts (@p n of them, m, body
+  * frame) and the world's up @p up in the body frame (unit length): the largest depth -dot(p, up) of the points,
+diff --git a/src/xrt/drivers/quest2/q2_hmd.c b/src/xrt/drivers/quest2/q2_hmd.c
+index 50620caf..5516af37 100644
+--- a/src/xrt/drivers/quest2/q2_hmd.c
++++ b/src/xrt/drivers/quest2/q2_hmd.c
+@@ -115,6 +115,7 @@ DEBUG_GET_ONCE_OPTION(q2_decenter, "OQVR_OPTICS_DECENTER", "1")
+ DEBUG_GET_ONCE_OPTION(q2_lens, "OQVR_OPTICS_LENS", "nominal")
+ DEBUG_GET_ONCE_OPTION(q2_chroma, "OQVR_OPTICS_CHROMA", "inverse")
+ DEBUG_GET_ONCE_OPTION(q2_floor_at, "OQVR_STAGE_FLOOR_AT", NULL)
++DEBUG_GET_ONCE_OPTION(q2_floor_state_file, "OQVR_FLOOR_STATE_FILE", NULL)
+ DEBUG_GET_ONCE_OPTION(q2_subpx, "OQVR_OPTICS_SUBPX", "off")
+ DEBUG_GET_ONCE_FLOAT_OPTION(q2_eye_dt_ms, "OQVR_HMD_EYE_DT_MS", 4.0f)
+ DEBUG_GET_ONCE_FLOAT_OPTION(q2_lens_dx_mm, "OQVR_OPTICS_LENS_DX_MM", -2.0f)
+@@ -190,6 +191,8 @@ struct q2_hmd
+ 	struct os_mutex lock;
+ 	//! The tracked head's height: set to center.y when the headset goes on (OQVR_STAGE_FLOOR_AT), under lock.
+ 	struct q2_floor_anchor floor;
++	//! What the next service gets of a measured floor (OQVR_FLOOR_STATE_FILE), under lock.
++	struct q2_floor_keep floor_keep;
+ 	struct m_imu_3dof fusion;
+ 	struct q2_head_start head_start;
+ 	struct xrt_space_relation last;
+@@ -357,16 +360,29 @@ q2_hmd_get_tracked_pose(struct xrt_device *xdev,
+ 		bool present = q2_presence_get(h->presence);
+ 		uint64_t ons = q2_presence_ons(h->presence);
+ 		bool tracked = (rel.relation_flags & XRT_SPACE_RELATION_POSITION_TRACKED_BIT) != 0;
+-		bool set = false;
++		bool set = false, same = false;
++		int64_t now_ns = (int64_t)os_monotonic_get_ns();
+ 		os_mutex_lock(&h->lock);
+-		float now = q2_floor_anchor_update(&h->floor, present, ons, tracked, rel.pose.position.y - shift,
+-		                                   h->center.position.y, &set);
++		float height = q2_floor_keep_height(&h->floor_keep, now_ns, h->center.position.y, &same);
++		float now = q2_floor_anchor_update(&h->floor, present, ons, tracked, rel.pose.position.y - shift, height,
++		                                   &set);
++		if (set && same) {
++			h->floor.measured = true; // the last service's floor: put-ons keep it
++		}
++		if (present && tracked && h->floor.measured) {
++			q2_floor_keep_note(&h->floor_keep, rel.pose.position.y - shift + now, now_ns);
++		}
+ 		uint32_t anchors = h->floor.anchors;
++		bool kept = h->floor_keep.known;
+ 		os_mutex_unlock(&h->lock);
+ 		rel.pose.position.y += now - shift;
+ 		if (set) {
+-			SAY("floor: head at %.2f m above the floor (put on %u; the tracker's height %+.2f m from its start)\n",
+-			    (double)h->center.position.y, anchors, (double)-now);
++			SAY("floor: head at %.2f m above the floor (put on %u; the tracker's height %+.2f m from its start; "
++			    "%s)\n",
++			    (double)height, anchors, (double)(height - h->center.position.y - now),
++			    same   ? "the floor measured before, from the last height above it"
++			    : kept ? "the floor measured before, from the wearer's standing height"
++			           : "the configured height");
+ 		}
+ 		if (h->use_imu) {
+ 			// For the compositor's per-frame trace: the tracker's pose beside the IMU fusion's state.
+@@ -608,6 +624,7 @@ q2_hmd_floor_measured(struct xrt_device *head, float floor_y, const char *why)
+ 	os_mutex_lock(&h->lock);
+ 	float before = h->floor.shift;
+ 	float now = q2_floor_anchor_measure(&h->floor, floor_y);
++	q2_floor_keep_measured(&h->floor_keep);
+ 	uint32_t n = h->floor.measures;
+ 	os_mutex_unlock(&h->lock);
+ 	SAY("floor: measured %u (%s): the measured floor %.3f m %s the old one, heights moved %+.3f m; put-ons keep "
+@@ -680,6 +697,18 @@ q2_hmd_destroy(struct xrt_device *xdev)
+ 	q2_tracker_stop_restarts(h->tracker);
+ 	u_idle_unregister(h); // waits for an idle transition in progress
+ 	q2_presence_destroy(&h->presence);
++	const char *floor_file = debug_get_option_q2_floor_state_file();
++	if (floor_file != NULL) {
++		os_mutex_lock(&h->lock);
++		struct q2_floor_keep keep = h->floor_keep;
++		os_mutex_unlock(&h->lock);
++		if (!q2_floor_keep_save(&keep, floor_file)) {
++			SAY("floor: cannot write %s: the next service starts with the configured height\n", floor_file);
++		} else if (keep.known) {
++			SAY("floor: kept for the next service: head at %.2f m, standing %.2f m\n", (double)keep.last,
++			    (double)keep.standing);
++		}
++	}
+ 	if (h->use_imu) {
+ 		q2_ctrl_set_mcu_map(NULL, NULL);
+ 		q2_imu_stop(&h->imu);
+@@ -1173,6 +1202,9 @@ q2_hmd_create(struct xrt_frame_context *xfctx)
+ 	h->start_ns = (int64_t)os_monotonic_get_ns();
+ 	h->center = (struct xrt_pose){XRT_QUAT_IDENTITY, {0.0f, floor_m, 0.0f}};
+ 	q2_floor_anchor_init(&h->floor, floor_wear);
++	if (debug_get_option_q2_floor_state_file() != NULL) {
++		q2_floor_keep_load(&h->floor_keep, debug_get_option_q2_floor_state_file());
++	}
+ 
+ 	// The half on rows 0.. is scanned (and lit) first.
+ 	int64_t half_dt = (int64_t)(eye_dt_ms * 0.5f * 1e6f);
+-- 
+2.53.0
+

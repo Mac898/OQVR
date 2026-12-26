@@ -1,0 +1,1083 @@
+From 31abd48ee2bcd9d05f46adc86992114ae89014a7 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Fri, 25 Dec 2026 13:38:51 +1100
+Subject: [PATCH 136/138] d/quest2: a gamepad as /user/gamepad, there while one
+ is connected
+
+---
+ src/xrt/drivers/CMakeLists.txt                |   2 +
+ src/xrt/drivers/quest2/q2_pad.c               | 568 ++++++++++++++++++
+ src/xrt/drivers/quest2/q2_pad.h               |  99 +++
+ .../targets/common/target_builder_quest2.c    |  38 ++
+ tests/CMakeLists.txt                          |   8 +
+ tests/tests_quest2_pad.cpp                    | 271 +++++++++
+ 6 files changed, 986 insertions(+)
+ create mode 100644 src/xrt/drivers/quest2/q2_pad.c
+ create mode 100644 src/xrt/drivers/quest2/q2_pad.h
+ create mode 100644 tests/tests_quest2_pad.cpp
+
+diff --git a/src/xrt/drivers/CMakeLists.txt b/src/xrt/drivers/CMakeLists.txt
+index cd138b11..cc96daad 100644
+--- a/src/xrt/drivers/CMakeLists.txt
++++ b/src/xrt/drivers/CMakeLists.txt
+@@ -121,6 +121,8 @@ if(XRT_BUILD_DRIVER_QUEST2)
+ 		quest2/q2_led_slots.h
+ 		quest2/q2_optics.c
+ 		quest2/q2_optics.h
++		quest2/q2_pad.c
++		quest2/q2_pad.h
+ 		quest2/q2_presence.c
+ 		quest2/q2_presence.h
+ 		quest2/q2_prox.c
+diff --git a/src/xrt/drivers/quest2/q2_pad.c b/src/xrt/drivers/quest2/q2_pad.c
+new file mode 100644
+index 00000000..eb3785e7
+--- /dev/null
++++ b/src/xrt/drivers/quest2/q2_pad.c
+@@ -0,0 +1,568 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  A gamepad (Bluetooth or USB) as OpenXR's /user/gamepad.
++ *
++ * @ingroup drv_quest2
++ */
++
++#include "q2_pad.h"
++
++#include "xrt/xrt_device.h"
++
++#include "os/os_threading.h"
++#include "os/os_time.h"
++
++#include "util/u_device.h"
++#include "util/u_logging.h"
++
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <math.h>
++#include <poll.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/eventfd.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++#define LOOK_EVERY_MS 2000
++#define SYS_INPUT "/sys/class/input"
++#define DEV_INPUT "/dev/input"
++#define WORD_BITS (sizeof(long) * 8)
++
++#define VENDOR_SONY 0x054c
++#define VENDOR_NINTENDO 0x057e
++
++#define SAY(...)                                                                                                       \
++	do {                                                                                                           \
++		printf("quest2 pad: " __VA_ARGS__);                                                                    \
++		fflush(stdout);                                                                                        \
++	} while (0)
++
++
++/*
++ *
++ * From evdev to the profile's inputs.
++ *
++ */
++
++static bool
++bit(const uint8_t *bits, unsigned n)
++{
++	return (bits[n / 8] >> (n % 8) & 1) != 0;
++}
++
++void
++q2_pad_event(struct q2_pad_state *s, const struct input_event *ev)
++{
++	if (ev->type == EV_KEY && ev->code <= KEY_MAX) {
++		uint8_t m = (uint8_t)(1u << (ev->code % 8));
++		s->key[ev->code / 8] = (uint8_t)(ev->value != 0 ? s->key[ev->code / 8] | m : s->key[ev->code / 8] & ~m);
++	} else if (ev->type == EV_ABS && ev->code <= ABS_MAX) {
++		s->abs[ev->code].value = ev->value;
++	}
++}
++
++//! A stick's axis, -1..1, 0 inside the kernel's own flat zone around the middle.
++static float
++centred(const struct q2_pad_state *s, unsigned code)
++{
++	const struct input_absinfo *a = &s->abs[code];
++	double half = ((double)a->maximum - a->minimum) / 2.0;
++	if (!bit(s->abs_has, code) || half <= 0.0) {
++		return 0.0f;
++	}
++	double d = a->value - (a->minimum + half);
++	double v = fabs(d) <= a->flat ? 0.0 : d / half;
++	return (float)fmax(-1.0, fmin(1.0, v));
++}
++
++//! A trigger's axis, 0..1.
++static float
++pulled(const struct q2_pad_state *s, unsigned code)
++{
++	const struct input_absinfo *a = &s->abs[code];
++	double range = (double)a->maximum - a->minimum;
++	if (range <= 0.0 || a->value <= (double)a->minimum + a->flat) {
++		return 0.0f;
++	}
++	return (float)fmin(1.0, (a->value - (double)a->minimum) / range);
++}
++
++void
++q2_pad_map(const struct q2_pad_state *s, struct q2_pad_values *out)
++{
++	memset(out, 0, sizeof(*out));
++	bool *b = out->button;
++
++	b[Q2_PAD_MENU] = bit(s->key, BTN_START);
++	b[Q2_PAD_VIEW] = bit(s->key, BTN_SELECT);
++	b[Q2_PAD_SHOULDER_LEFT] = bit(s->key, BTN_TL);
++	b[Q2_PAD_SHOULDER_RIGHT] = bit(s->key, BTN_TR);
++	b[Q2_PAD_STICK_LEFT_CLICK] = bit(s->key, BTN_THUMBL);
++	b[Q2_PAD_STICK_RIGHT_CLICK] = bit(s->key, BTN_THUMBR);
++
++	// By place: A is the lower button, whatever is printed on it. The kernel's PlayStation and Switch drivers name the
++	// upper and the left button by their place; every other pad reports the left one as BTN_X, which is the same
++	// number as BTN_NORTH.
++	bool by_place = s->vendor == VENDOR_SONY || s->vendor == VENDOR_NINTENDO;
++	b[Q2_PAD_A] = bit(s->key, BTN_SOUTH);
++	b[Q2_PAD_B] = bit(s->key, BTN_EAST);
++	b[Q2_PAD_X] = bit(s->key, by_place ? BTN_WEST : BTN_X);
++	b[Q2_PAD_Y] = bit(s->key, by_place ? BTN_NORTH : BTN_Y);
++
++	float hat_x = centred(s, ABS_HAT0X), hat_y = centred(s, ABS_HAT0Y);
++	b[Q2_PAD_DPAD_LEFT] = hat_x < -0.5f || bit(s->key, BTN_DPAD_LEFT);
++	b[Q2_PAD_DPAD_RIGHT] = hat_x > 0.5f || bit(s->key, BTN_DPAD_RIGHT);
++	b[Q2_PAD_DPAD_UP] = hat_y < -0.5f || bit(s->key, BTN_DPAD_UP);
++	b[Q2_PAD_DPAD_DOWN] = hat_y > 0.5f || bit(s->key, BTN_DPAD_DOWN);
++
++	// The right stick is on RX and RY, or on Z and RZ where the pad has no RX and RY. The triggers are brake and gas;
++	// or Z and RZ, if those are not the stick; or buttons only.
++	bool r = bit(s->abs_has, ABS_RX) && bit(s->abs_has, ABS_RY);
++	bool z = bit(s->abs_has, ABS_Z) && bit(s->abs_has, ABS_RZ);
++	bool pedals = bit(s->abs_has, ABS_BRAKE) && bit(s->abs_has, ABS_GAS);
++	out->stick[0][0] = centred(s, ABS_X);
++	out->stick[0][1] = 0.0f - centred(s, ABS_Y);
++	out->stick[1][0] = centred(s, r ? ABS_RX : ABS_Z);
++	out->stick[1][1] = 0.0f - centred(s, r ? ABS_RY : ABS_RZ);
++	if (pedals) {
++		out->trigger[0] = pulled(s, ABS_BRAKE);
++		out->trigger[1] = pulled(s, ABS_GAS);
++	} else if (r && z) {
++		out->trigger[0] = pulled(s, ABS_Z);
++		out->trigger[1] = pulled(s, ABS_RZ);
++	} else {
++		out->trigger[0] = bit(s->key, BTN_TL2) ? 1.0f : 0.0f;
++		out->trigger[1] = bit(s->key, BTN_TR2) ? 1.0f : 0.0f;
++	}
++}
++
++//! Bit @p n of a sysfs capabilities line.
++static bool
++caps_bit(const char *line, unsigned word_bits, unsigned n)
++{
++	unsigned long long words[KEY_CNT / 32 + 1];
++	unsigned count = 0;
++	char *end = NULL;
++	for (const char *c = line; count < sizeof(words) / sizeof(words[0]); c = end) {
++		unsigned long long v = strtoull(c, &end, 16);
++		if (end == c) {
++			break;
++		}
++		words[count++] = v;
++	}
++	unsigned w = n / word_bits;
++	return w < count && (words[count - 1 - w] >> (n % word_bits) & 1) != 0;
++}
++
++bool
++q2_pad_is_gamepad(const char *key, const char *abs, unsigned word_bits)
++{
++	return caps_bit(key, word_bits, BTN_SOUTH) && caps_bit(abs, word_bits, ABS_X) &&
++	       caps_bit(abs, word_bits, ABS_Y);
++}
++
++
++/*
++ *
++ * The device.
++ *
++ */
++
++struct q2_pad
++{
++	struct xrt_device base;
++
++	pthread_t thread;
++	int stop_fd;
++	char refused[32]; //!< the thread's: the last node that did not open
++
++	struct os_mutex lock; //!< for everything below
++	bool connected;
++	uint64_t changes;
++	struct q2_pad_state state;
++	int fd;              //!< the pad's node, or -1
++	bool can_rumble;     //!< and it is open for writing
++	int16_t effect[2];   //!< the kernel's ids of the strong and the weak motor's effect, -1: none yet
++	bool said_no_rumble; //!< a failed write was logged for this pad
++};
++
++static inline struct q2_pad *
++q2_pad(struct xrt_device *xdev)
++{
++	return (struct q2_pad *)xdev;
++}
++
++static bool
++read_line(const char *path, char *buf, size_t size)
++{
++	FILE *f = fopen(path, "re");
++	if (f == NULL) {
++		return false;
++	}
++	bool ok = fgets(buf, (int)size, f) != NULL;
++	fclose(f);
++	return ok;
++}
++
++//! The whole state from the kernel: at the start, and after events were lost.
++static bool
++read_state(int fd, struct q2_pad_state *s)
++{
++	if (ioctl(fd, EVIOCGKEY(sizeof(s->key)), s->key) < 0) {
++		return false;
++	}
++	for (unsigned i = 0; i < ABS_CNT; i++) {
++		if (bit(s->abs_has, i) && ioctl(fd, EVIOCGABS(i), &s->abs[i]) < 0) {
++			return false;
++		}
++	}
++	return true;
++}
++
++//! Opens the node @p name; true if it is the pad now.
++static bool
++open_pad(struct q2_pad *p, const char *name)
++{
++	char path[PATH_MAX];
++	snprintf(path, sizeof(path), DEV_INPUT "/%s", name);
++	bool rw = true;
++	int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
++	if (fd < 0) {
++		rw = false;
++		fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
++	}
++	if (fd < 0) {
++		// Gone again, or its node is not there yet: looked for again. Said once a node.
++		if (strncmp(p->refused, name, sizeof(p->refused) - 1) != 0) {
++			SAY("%s is a gamepad, but does not open: %s\n", path, strerror(errno));
++			snprintf(p->refused, sizeof(p->refused), "%.31s", name);
++		}
++		return false;
++	}
++
++	struct q2_pad_state s = {0};
++	struct input_id id = {0};
++	uint8_t ff[Q2_PAD_BITS_LEN(FF_MAX)] = {0};
++	char title[80] = "?";
++	int clock = CLOCK_MONOTONIC;
++	if (ioctl(fd, EVIOCGID, &id) < 0 || ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(s.key_has)), s.key_has) < 0 ||
++	    ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(s.abs_has)), s.abs_has) < 0 || ioctl(fd, EVIOCSCLOCKID, &clock) < 0 ||
++	    !read_state(fd, &s)) {
++		close(fd);
++		return false;
++	}
++	s.vendor = id.vendor;
++	(void)ioctl(fd, EVIOCGNAME(sizeof(title) - 1), title);
++	bool rumble = rw && ioctl(fd, EVIOCGBIT(EV_FF, sizeof(ff)), ff) >= 0 && bit(ff, FF_RUMBLE);
++
++	os_mutex_lock(&p->lock);
++	p->fd = fd;
++	p->state = s;
++	p->can_rumble = rumble;
++	p->effect[0] = p->effect[1] = -1;
++	p->said_no_rumble = false;
++	p->connected = true;
++	p->changes++;
++	os_mutex_unlock(&p->lock);
++	SAY("connected: %s (%s, %04x:%04x, rumble %s)\n", title, name, id.vendor, id.product, rumble ? "yes" : "no");
++	return true;
++}
++
++static void
++close_pad(struct q2_pad *p, const char *why)
++{
++	os_mutex_lock(&p->lock);
++	int fd = p->fd;
++	p->fd = -1;
++	p->connected = false;
++	p->changes++;
++	os_mutex_unlock(&p->lock);
++	close(fd); // the kernel stops and removes its effects
++	SAY("gone (%s)\n", why);
++}
++
++//! Looks through the input devices for a pad.
++static bool
++look(struct q2_pad *p)
++{
++	DIR *d = opendir(SYS_INPUT);
++	if (d == NULL) {
++		return false;
++	}
++	bool found = false;
++	for (struct dirent *e = NULL; !found && (e = readdir(d)) != NULL;) {
++		char path[PATH_MAX], key[512], abs[128];
++		if (strncmp(e->d_name, "event", 5) != 0) {
++			continue;
++		}
++		snprintf(path, sizeof(path), SYS_INPUT "/%s/device/capabilities/key", e->d_name);
++		if (!read_line(path, key, sizeof(key))) {
++			continue;
++		}
++		snprintf(path, sizeof(path), SYS_INPUT "/%s/device/capabilities/abs", e->d_name);
++		if (!read_line(path, abs, sizeof(abs)) || !q2_pad_is_gamepad(key, abs, WORD_BITS)) {
++			continue;
++		}
++		found = open_pad(p, e->d_name);
++	}
++	closedir(d);
++	return found;
++}
++
++//! Reads what is there. NULL, or why the pad is gone.
++static const char *
++drain(struct q2_pad *p)
++{
++	struct input_event ev[32];
++	while (true) {
++		ssize_t n = read(p->fd, ev, sizeof(ev));
++		if (n < 0 && errno == EINTR) {
++			continue;
++		}
++		if (n < 0) {
++			return errno == EAGAIN ? NULL : strerror(errno);
++		}
++		if (n < (ssize_t)sizeof(ev[0])) {
++			return "end of its events";
++		}
++		bool ok = true;
++		os_mutex_lock(&p->lock);
++		for (size_t i = 0; i < (size_t)n / sizeof(ev[0]); i++) {
++			if (ev[i].type == EV_SYN && ev[i].code == SYN_DROPPED) {
++				// Newer than every event still queued, which then only repeat what it says.
++				ok = read_state(p->fd, &p->state);
++			}
++			q2_pad_event(&p->state, &ev[i]);
++		}
++		os_mutex_unlock(&p->lock);
++		if (!ok) {
++			return "its state cannot be read";
++		}
++	}
++}
++
++static void *
++pad_thread(void *ptr)
++{
++	struct q2_pad *p = (struct q2_pad *)ptr;
++	pthread_setname_np(pthread_self(), "quest2 pad");
++
++	while (true) {
++		// Only this thread changes fd.
++		struct pollfd pf[2] = {{.fd = p->stop_fd, .events = POLLIN}, {.fd = p->fd, .events = POLLIN}};
++		int n = 0;
++		if (p->fd >= 0 || !look(p)) {
++			pf[1].fd = p->fd;
++			n = poll(pf, 2, p->fd >= 0 ? -1 : LOOK_EVERY_MS);
++		}
++		if (n < 0 && errno != EINTR) {
++			U_LOG_E("quest2 pad: poll: %s: no gamepad from here on", strerror(errno));
++			break;
++		}
++		if (n <= 0) {
++			continue;
++		}
++		if (pf[0].revents != 0) {
++			break;
++		}
++		const char *why = drain(p);
++		if (why != NULL) {
++			close_pad(p, why);
++		}
++	}
++	return NULL;
++}
++
++static xrt_result_t
++q2_pad_update_inputs(struct xrt_device *xdev)
++{
++	struct q2_pad *p = q2_pad(xdev);
++	struct q2_pad_values v = {0};
++
++	os_mutex_lock(&p->lock);
++	bool connected = p->connected;
++	if (connected) {
++		q2_pad_map(&p->state, &v);
++	}
++	int64_t now = (int64_t)os_monotonic_get_ns();
++	for (int i = 0; i < Q2_PAD_INPUT_COUNT; i++) {
++		struct xrt_input *in = &p->base.inputs[i];
++		in->active = connected;
++		in->timestamp = now;
++		switch (i) {
++		case Q2_PAD_STICK_LEFT:
++		case Q2_PAD_STICK_RIGHT:
++			in->value.vec2.x = v.stick[i - Q2_PAD_STICK_LEFT][0];
++			in->value.vec2.y = v.stick[i - Q2_PAD_STICK_LEFT][1];
++			break;
++		case Q2_PAD_TRIGGER_LEFT:
++		case Q2_PAD_TRIGGER_RIGHT: in->value.vec1.x = v.trigger[i - Q2_PAD_TRIGGER_LEFT]; break;
++		default: in->value.boolean = v.button[i]; break;
++		}
++	}
++	os_mutex_unlock(&p->lock);
++	return XRT_SUCCESS;
++}
++
++static xrt_result_t
++q2_pad_get_tracked_pose(struct xrt_device *xdev,
++                        enum xrt_input_name name,
++                        int64_t at_timestamp_ns,
++                        struct xrt_space_relation *out_relation)
++{
++	U_LOG_XDEV_UNSUPPORTED_INPUT(xdev, u_log_get_global_level(), name);
++	return XRT_ERROR_INPUT_UNSUPPORTED;
++}
++
++/*!
++ * The profile's left motor is the pad's strong one, its right motor the weak one. Each has an effect of its own, which
++ * the kernel ends after its length and mixes with the other. The pad's trigger motors have no evdev interface.
++ */
++static xrt_result_t
++q2_pad_set_output(struct xrt_device *xdev, enum xrt_output_name name, const struct xrt_output_value *value)
++{
++	struct q2_pad *p = q2_pad(xdev);
++	int motor;
++
++	switch (name) {
++	case XRT_OUTPUT_NAME_XBOX_HAPTIC_LEFT: motor = 0; break;
++	case XRT_OUTPUT_NAME_XBOX_HAPTIC_RIGHT: motor = 1; break;
++	case XRT_OUTPUT_NAME_XBOX_HAPTIC_LEFT_TRIGGER:
++	case XRT_OUTPUT_NAME_XBOX_HAPTIC_RIGHT_TRIGGER: return XRT_SUCCESS;
++	default: return XRT_ERROR_OUTPUT_UNSUPPORTED;
++	}
++	if (value->type != XRT_OUTPUT_VALUE_TYPE_VIBRATION) {
++		return XRT_ERROR_OUTPUT_UNSUPPORTED;
++	}
++	float amp = fmaxf(0.0f, fminf(1.0f, value->vibration.amplitude));
++	// 0 and below: the shortest one (XR_MIN_HAPTIC_DURATION), long enough for a motor to turn. The most the kernel
++	// takes is 0x7fff ms, which also bounds an endless one.
++	int64_t ms = value->vibration.duration_ns / (int64_t)U_TIME_1MS_IN_NS;
++	ms = ms < 30 ? 30 : ms > 0x7fff ? 0x7fff : ms;
++
++	os_mutex_lock(&p->lock);
++	if (p->can_rumble && (amp > 0.0f || p->effect[motor] >= 0)) {
++		struct ff_effect e = {.type = FF_RUMBLE, .id = p->effect[motor], .replay = {.length = (uint16_t)ms}};
++		uint16_t m = (uint16_t)(amp * 0xffff);
++		e.u.rumble.strong_magnitude = motor == 0 ? m : 0;
++		e.u.rumble.weak_magnitude = motor == 1 ? m : 0;
++		bool ok = amp <= 0.0f || ioctl(p->fd, EVIOCSFF, &e) >= 0;
++		if (ok) {
++			struct input_event play = {.type = EV_FF, .code = (uint16_t)e.id, .value = amp > 0.0f ? 1 : 0};
++			p->effect[motor] = e.id;
++			ok = write(p->fd, &play, sizeof(play)) == (ssize_t)sizeof(play);
++		}
++		if (!ok && !p->said_no_rumble) {
++			p->said_no_rumble = true;
++			U_LOG_W("quest2 pad: a vibration was refused: %s", strerror(errno));
++		}
++	}
++	os_mutex_unlock(&p->lock);
++	return XRT_SUCCESS;
++}
++
++static void
++q2_pad_destroy(struct xrt_device *xdev)
++{
++	struct q2_pad *p = q2_pad(xdev);
++	uint64_t one = 1;
++	if (write(p->stop_fd, &one, sizeof(one)) != (ssize_t)sizeof(one)) {
++		U_LOG_E("quest2 pad: stop: %s", strerror(errno));
++	}
++	pthread_join(p->thread, NULL);
++	if (p->fd >= 0) {
++		close(p->fd);
++	}
++	close(p->stop_fd);
++	os_mutex_destroy(&p->lock);
++	u_device_free(&p->base);
++}
++
++bool
++q2_pad_connected(struct xrt_device *xdev, uint64_t *out_changes)
++{
++	struct q2_pad *p = q2_pad(xdev);
++	os_mutex_lock(&p->lock);
++	bool connected = p->connected;
++	*out_changes = p->changes;
++	os_mutex_unlock(&p->lock);
++	return connected;
++}
++
++struct xrt_device *
++q2_pad_create(struct xrt_device *head)
++{
++	static const enum xrt_input_name names[Q2_PAD_INPUT_COUNT] = {
++	    [Q2_PAD_MENU] = XRT_INPUT_XBOX_MENU_CLICK,
++	    [Q2_PAD_VIEW] = XRT_INPUT_XBOX_VIEW_CLICK,
++	    [Q2_PAD_A] = XRT_INPUT_XBOX_A_CLICK,
++	    [Q2_PAD_B] = XRT_INPUT_XBOX_B_CLICK,
++	    [Q2_PAD_X] = XRT_INPUT_XBOX_X_CLICK,
++	    [Q2_PAD_Y] = XRT_INPUT_XBOX_Y_CLICK,
++	    [Q2_PAD_DPAD_DOWN] = XRT_INPUT_XBOX_DPAD_DOWN_CLICK,
++	    [Q2_PAD_DPAD_RIGHT] = XRT_INPUT_XBOX_DPAD_RIGHT_CLICK,
++	    [Q2_PAD_DPAD_UP] = XRT_INPUT_XBOX_DPAD_UP_CLICK,
++	    [Q2_PAD_DPAD_LEFT] = XRT_INPUT_XBOX_DPAD_LEFT_CLICK,
++	    [Q2_PAD_SHOULDER_LEFT] = XRT_INPUT_XBOX_SHOULDER_LEFT_CLICK,
++	    [Q2_PAD_SHOULDER_RIGHT] = XRT_INPUT_XBOX_SHOULDER_RIGHT_CLICK,
++	    [Q2_PAD_STICK_LEFT_CLICK] = XRT_INPUT_XBOX_THUMBSTICK_LEFT_CLICK,
++	    [Q2_PAD_STICK_RIGHT_CLICK] = XRT_INPUT_XBOX_THUMBSTICK_RIGHT_CLICK,
++	    [Q2_PAD_STICK_LEFT] = XRT_INPUT_XBOX_THUMBSTICK_LEFT,
++	    [Q2_PAD_STICK_RIGHT] = XRT_INPUT_XBOX_THUMBSTICK_RIGHT,
++	    [Q2_PAD_TRIGGER_LEFT] = XRT_INPUT_XBOX_LEFT_TRIGGER_VALUE,
++	    [Q2_PAD_TRIGGER_RIGHT] = XRT_INPUT_XBOX_RIGHT_TRIGGER_VALUE,
++	};
++	static const enum xrt_output_name motors[] = {
++	    XRT_OUTPUT_NAME_XBOX_HAPTIC_LEFT,
++	    XRT_OUTPUT_NAME_XBOX_HAPTIC_RIGHT,
++	    XRT_OUTPUT_NAME_XBOX_HAPTIC_LEFT_TRIGGER,
++	    XRT_OUTPUT_NAME_XBOX_HAPTIC_RIGHT_TRIGGER,
++	};
++	struct q2_pad *p = U_DEVICE_ALLOCATE(struct q2_pad, U_DEVICE_ALLOC_TRACKING_NONE, Q2_PAD_INPUT_COUNT,
++	                                     sizeof(motors) / sizeof(motors[0]));
++	if (p == NULL) {
++		return NULL;
++	}
++	u_device_populate_function_pointers(&p->base, q2_pad_get_tracked_pose, q2_pad_destroy);
++	p->base.update_inputs = q2_pad_update_inputs;
++	p->base.set_output = q2_pad_set_output;
++	p->base.name = XRT_DEVICE_XBOX_CONTROLLER;
++	p->base.device_type = XRT_DEVICE_TYPE_GAMEPAD;
++	p->base.tracking_origin = head->tracking_origin;
++	snprintf(p->base.str, XRT_DEVICE_NAME_LEN, "Gamepad");
++	snprintf(p->base.serial, XRT_DEVICE_NAME_LEN, "quest2-gamepad");
++	for (int i = 0; i < Q2_PAD_INPUT_COUNT; i++) {
++		p->base.inputs[i].name = names[i];
++	}
++	for (size_t i = 0; i < sizeof(motors) / sizeof(motors[0]); i++) {
++		p->base.outputs[i].name = motors[i];
++	}
++
++	p->fd = -1;
++	p->effect[0] = p->effect[1] = -1;
++	p->stop_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
++	if (p->stop_fd < 0 || os_mutex_init(&p->lock) != 0) {
++		U_LOG_E("quest2 pad: %s: no gamepad", strerror(errno));
++		if (p->stop_fd >= 0) {
++			close(p->stop_fd);
++		}
++		u_device_free(&p->base);
++		return NULL;
++	}
++	int ret = pthread_create(&p->thread, NULL, pad_thread, p);
++	if (ret != 0) {
++		U_LOG_E("quest2 pad: thread: %s: no gamepad", strerror(ret));
++		os_mutex_destroy(&p->lock);
++		close(p->stop_fd);
++		u_device_free(&p->base);
++		return NULL;
++	}
++	return &p->base;
++}
+diff --git a/src/xrt/drivers/quest2/q2_pad.h b/src/xrt/drivers/quest2/q2_pad.h
+new file mode 100644
+index 00000000..496aee7a
+--- /dev/null
++++ b/src/xrt/drivers/quest2/q2_pad.h
+@@ -0,0 +1,99 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  A gamepad (Bluetooth or USB) as OpenXR's /user/gamepad.
++ *
++ * The kernel makes an evdev node of a connected pad. The first node that has a gamepad's south button and a left stick
++ * becomes the system's one gamepad, with the inputs of the Xbox controller profile; when it goes away the next one is
++ * looked for. Only nodes whose capabilities (read from sysfs) are a gamepad's are ever opened: never the headset's own
++ * keys. A pad is not grabbed: other programs that may read it see it too.
++ *
++ * @ingroup drv_quest2
++ */
++
++#pragma once
++
++#include <linux/input.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct xrt_device;
++
++//! The device's inputs, in the order of xrt_device::inputs.
++enum q2_pad_input
++{
++	Q2_PAD_MENU,
++	Q2_PAD_VIEW,
++	Q2_PAD_A,
++	Q2_PAD_B,
++	Q2_PAD_X,
++	Q2_PAD_Y,
++	Q2_PAD_DPAD_DOWN,
++	Q2_PAD_DPAD_RIGHT,
++	Q2_PAD_DPAD_UP,
++	Q2_PAD_DPAD_LEFT,
++	Q2_PAD_SHOULDER_LEFT,
++	Q2_PAD_SHOULDER_RIGHT,
++	Q2_PAD_STICK_LEFT_CLICK,
++	Q2_PAD_STICK_RIGHT_CLICK,
++	Q2_PAD_STICK_LEFT,
++	Q2_PAD_STICK_RIGHT,
++	Q2_PAD_TRIGGER_LEFT,
++	Q2_PAD_TRIGGER_RIGHT,
++	Q2_PAD_INPUT_COUNT,
++};
++
++#define Q2_PAD_BITS_LEN(MAX) ((MAX) / 8 + 1)
++
++//! What a pad's node can do and its state now.
++struct q2_pad_state
++{
++	uint16_t vendor;
++	uint8_t key_has[Q2_PAD_BITS_LEN(KEY_MAX)];
++	uint8_t abs_has[Q2_PAD_BITS_LEN(ABS_MAX)];
++	struct input_absinfo abs[ABS_CNT]; //!< of the axes in abs_has; value follows the events
++	uint8_t key[Q2_PAD_BITS_LEN(KEY_MAX)];
++};
++
++//! The state as the profile's inputs: buttons 0 or 1, triggers 0..1, sticks -1..1 with up and right positive.
++struct q2_pad_values
++{
++	bool button[Q2_PAD_INPUT_COUNT];
++	float trigger[2];
++	float stick[2][2];
++};
++
++//! One event into the state (EV_KEY and EV_ABS; others change nothing).
++void
++q2_pad_event(struct q2_pad_state *s, const struct input_event *ev);
++
++void
++q2_pad_map(const struct q2_pad_state *s, struct q2_pad_values *out);
++
++/*!
++ * Is it a gamepad, from the text of sysfs' capabilities/key and capabilities/abs (hexadecimal words of @p word_bits
++ * bits, the highest first)?
++ */
++bool
++q2_pad_is_gamepad(const char *key, const char *abs, unsigned word_bits);
++
++/*!
++ * The gamepad device: always there, its inputs inactive without a pad. @p head gives the tracking origin (a pad has no
++ * pose). NULL if it cannot be made.
++ */
++struct xrt_device *
++q2_pad_create(struct xrt_device *head);
++
++//! Is a pad there? @p out_changes: how often that has changed, for the system roles' generation.
++bool
++q2_pad_connected(struct xrt_device *xdev, uint64_t *out_changes);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/targets/common/target_builder_quest2.c b/src/xrt/targets/common/target_builder_quest2.c
+index 2ff4edb5..debb3971 100644
+--- a/src/xrt/targets/common/target_builder_quest2.c
++++ b/src/xrt/targets/common/target_builder_quest2.c
+@@ -22,6 +22,7 @@
+ #include "target_builder_interface.h"
+ 
+ #include "quest2/q2_interface.h"
++#include "quest2/q2_pad.h"
+ 
+ #ifndef XRT_BUILD_DRIVER_QUEST2
+ #error "Must only be built with XRT_BUILD_DRIVER_QUEST2 set"
+@@ -45,6 +46,10 @@ quest2_estimate_system(struct xrt_builder *xb,
+ 	return XRT_SUCCESS;
+ }
+ 
++static struct xrt_device *quest2_pad;
++static int32_t quest2_pad_index;
++static xrt_result_t (*quest2_inner_get_roles)(struct xrt_system_devices *xsysd, struct xrt_system_roles *out_roles);
++
+ static xrt_result_t
+ quest2_open_system_impl(struct xrt_builder *xb,
+                         cJSON *config,
+@@ -80,6 +85,34 @@ quest2_open_system_impl(struct xrt_builder *xb,
+ 			tbo->right = right;
+ 		}
+ 	}
++
++	// The gamepad: always a device, its role only while a pad is connected (quest2_get_roles). Without the device
++	// the rest runs.
++	quest2_pad = q2_pad_create(head);
++	if (quest2_pad != NULL) {
++		quest2_pad_index = (int32_t)xsysd->static_xdev_count;
++		xsysd->static_xdevs[xsysd->static_xdev_count++] = quest2_pad;
++	}
++	return XRT_SUCCESS;
++}
++
++/*
++ * The roles as the static ones, plus the gamepad while one is connected. An application then sees /user/gamepad's
++ * interaction profile come and go with the pad.
++ */
++static xrt_result_t
++quest2_get_roles(struct xrt_system_devices *xsysd, struct xrt_system_roles *out_roles)
++{
++	xrt_result_t xret = quest2_inner_get_roles(xsysd, out_roles);
++	if (xret != XRT_SUCCESS) {
++		return xret;
++	}
++	uint64_t changes = 0;
++	if (q2_pad_connected(quest2_pad, &changes)) {
++		out_roles->gamepad = quest2_pad_index;
++		out_roles->gamepad_profile = quest2_pad->name;
++	}
++	out_roles->generation_id += changes;
+ 	return XRT_SUCCESS;
+ }
+ 
+@@ -108,6 +141,11 @@ quest2_open_system(struct xrt_builder *xb,
+ 	if (xret != XRT_SUCCESS || out_xso == NULL || *out_xso == NULL) {
+ 		return xret;
+ 	}
++	struct xrt_system_devices *xsysd = *out_xsysd;
++	if (quest2_pad != NULL && xsysd->get_roles != quest2_get_roles) {
++		quest2_inner_get_roles = xsysd->get_roles;
++		xsysd->get_roles = quest2_get_roles;
++	}
+ 	struct xrt_space_overseer *xso = *out_xso;
+ 	if (xso->destroy != quest2_xso_destroy) {
+ 		quest2_xso_inner_destroy = xso->destroy;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index d68a6024..1a54a213 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -31,6 +31,9 @@ set(tests
+     tests_pose
+     tests_vec3_angle
+ 	)
++if(XRT_BUILD_DRIVER_QUEST2)
++	list(APPEND tests tests_quest2_pad)
++endif()
+ if(XRT_HAVE_D3D11)
+ 	list(APPEND tests tests_aux_d3d_d3d11 tests_comp_client_d3d11)
+ endif()
+@@ -100,6 +103,11 @@ target_link_libraries(tests_quat_change_of_basis PRIVATE aux_math)
+ target_link_libraries(tests_quat_swing_twist PRIVATE aux_math)
+ target_link_libraries(tests_vec3_angle PRIVATE aux_math)
+ 
++if(XRT_BUILD_DRIVER_QUEST2)
++	target_link_libraries(tests_quest2_pad PRIVATE drv_quest2 xrt-interfaces)
++	target_include_directories(tests_quest2_pad PRIVATE ../src/xrt/drivers)
++endif()
++
+ if(XRT_BUILD_DRIVER_HANDTRACKING)
+ 	target_link_libraries(
+ 		tests_levenbergmarquardt
+diff --git a/tests/tests_quest2_pad.cpp b/tests/tests_quest2_pad.cpp
+new file mode 100644
+index 00000000..2ff78e28
+--- /dev/null
++++ b/tests/tests_quest2_pad.cpp
+@@ -0,0 +1,271 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  The Quest 2 driver's gamepad: which input devices are one, and what its events become.
++ *
++ * With OQVR_PAD_TEST_UINPUT=1 and write access to /dev/uinput also a pad of the kernel's own: found, read, made to
++ * vibrate, and gone.
++ */
++
++#include "catch_amalgamated.hpp"
++
++#include "quest2/q2_pad.h"
++
++#include "xrt/xrt_device.h"
++#include "xrt/xrt_tracking.h"
++
++#include <linux/uinput.h>
++
++#include <chrono>
++#include <cstdlib>
++#include <cstring>
++#include <fcntl.h>
++#include <functional>
++#include <initializer_list>
++#include <sys/ioctl.h>
++#include <thread>
++#include <unistd.h>
++
++using Catch::Approx;
++
++namespace {
++
++struct Axis
++{
++	unsigned code;
++	int min, max, flat;
++};
++
++struct Pad
++{
++	q2_pad_state s = {};
++
++	Pad(uint16_t vendor, std::initializer_list<Axis> axes)
++	{
++		s.vendor = vendor;
++		for (const Axis &a : axes) {
++			s.abs_has[a.code / 8] |= (uint8_t)(1u << (a.code % 8));
++			s.abs[a.code].minimum = a.min;
++			s.abs[a.code].maximum = a.max;
++			s.abs[a.code].flat = a.flat;
++			s.abs[a.code].value = a.min < 0 ? 0 : a.code == ABS_BRAKE || a.code == ABS_GAS ? 0 : (a.min + a.max + 1) / 2;
++		}
++	}
++
++	q2_pad_values
++	send(uint16_t type, uint16_t code, int value)
++	{
++		input_event ev = {};
++		ev.type = type;
++		ev.code = code;
++		ev.value = value;
++		q2_pad_event(&s, &ev);
++		return get();
++	}
++
++	q2_pad_values
++	get()
++	{
++		q2_pad_values v;
++		q2_pad_map(&s, &v);
++		return v;
++	}
++};
++
++// As the kernel's generic HID driver reports an Xbox pad over Bluetooth, and as its PlayStation driver a DualSense.
++const std::initializer_list<Axis> kXbox = {{ABS_X, 0, 65535, 4095},  {ABS_Y, 0, 65535, 4095},  {ABS_Z, 0, 65535, 4095},
++                                           {ABS_RZ, 0, 65535, 4095}, {ABS_BRAKE, 0, 1023, 63}, {ABS_GAS, 0, 1023, 63},
++                                           {ABS_HAT0X, -1, 1, 0},    {ABS_HAT0Y, -1, 1, 0}};
++const std::initializer_list<Axis> kSony = {{ABS_X, 0, 255, 0},  {ABS_Y, 0, 255, 0},  {ABS_RX, 0, 255, 0},
++                                           {ABS_RY, 0, 255, 0}, {ABS_Z, 0, 255, 0},  {ABS_RZ, 0, 255, 0},
++                                           {ABS_HAT0X, -1, 1, 0}, {ABS_HAT0Y, -1, 1, 0}};
++const std::initializer_list<Axis> kSwitch = {{ABS_X, -32767, 32767, 500},
++                                             {ABS_Y, -32767, 32767, 500},
++                                             {ABS_RX, -32767, 32767, 500},
++                                             {ABS_RY, -32767, 32767, 500},
++                                             {ABS_HAT0X, -1, 1, 0},
++                                             {ABS_HAT0Y, -1, 1, 0}};
++
++} // namespace
++
++TEST_CASE("quest2 pad: which input device is a gamepad")
++{
++	// BTN_SOUTH is bit 304: word 4 of 64 bits, bit 48.
++	CHECK(q2_pad_is_gamepad("7fdb000000000000 0 0 0 0\n", "3003f\n", 64));
++	CHECK(q2_pad_is_gamepad("7fdb0000 0 0 0 0 0 0 0 0 0\n", "3003f\n", 32));
++	// The headset's power key (KEY_POWER, 116), a keyboard, a pad's motion sensors and its touchpad.
++	CHECK_FALSE(q2_pad_is_gamepad("10000000000000 0\n", "0\n", 64));
++	CHECK_FALSE(q2_pad_is_gamepad("1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe\n", "0\n", 64));
++	CHECK_FALSE(q2_pad_is_gamepad("0\n", "3f\n", 64));
++	CHECK_FALSE(q2_pad_is_gamepad("2420 10000 0 0 0 0\n", "260800000000003\n", 64));
++	CHECK_FALSE(q2_pad_is_gamepad("", "", 64));
++}
++
++TEST_CASE("quest2 pad: the button by its place")
++{
++	Pad xbox(0x045e, kXbox), sony(0x054c, kSony), nintendo(0x057e, kSwitch);
++	CHECK(xbox.send(EV_KEY, BTN_SOUTH, 1).button[Q2_PAD_A]);
++	CHECK_FALSE(xbox.send(EV_KEY, BTN_SOUTH, 0).button[Q2_PAD_A]);
++	CHECK(xbox.send(EV_KEY, BTN_X, 1).button[Q2_PAD_X]);
++	CHECK_FALSE(xbox.get().button[Q2_PAD_Y]);
++	// The same number, 0x133, is the PlayStation driver's triangle, the upper button.
++	CHECK(sony.send(EV_KEY, BTN_NORTH, 1).button[Q2_PAD_Y]);
++	CHECK_FALSE(sony.get().button[Q2_PAD_X]);
++	CHECK(nintendo.send(EV_KEY, BTN_WEST, 1).button[Q2_PAD_X]);
++}
++
++TEST_CASE("quest2 pad: sticks, triggers and the cross")
++{
++	Pad xbox(0x045e, kXbox), sony(0x054c, kSony), nintendo(0x057e, kSwitch);
++	SECTION("at rest: nothing, also just off the middle")
++	{
++		for (Pad *p : {&xbox, &sony, &nintendo}) {
++			q2_pad_values v = p->get();
++			for (int i = 0; i < 2; i++) {
++				CHECK(v.stick[i][0] == Approx(0).margin(0.005));
++				CHECK(v.stick[i][1] == Approx(0).margin(0.005));
++			}
++			CHECK_FALSE(v.button[Q2_PAD_DPAD_UP]);
++			CHECK_FALSE(v.button[Q2_PAD_DPAD_DOWN]);
++		}
++		CHECK(xbox.send(EV_ABS, ABS_X, 34000).stick[0][0] == 0.0f);
++	}
++	SECTION("the right stick, up positive, wherever the pad has it")
++	{
++		CHECK(xbox.send(EV_ABS, ABS_RZ, 0).stick[1][1] == Approx(1));
++		CHECK(xbox.get().trigger[1] == 0.0f);
++		CHECK(sony.send(EV_ABS, ABS_RY, 0).stick[1][1] == Approx(1));
++		CHECK(nintendo.send(EV_ABS, ABS_RX, -32767).stick[1][0] == Approx(-1));
++	}
++	SECTION("triggers: pedals, axes or buttons")
++	{
++		CHECK(xbox.send(EV_ABS, ABS_BRAKE, 1023).trigger[0] == Approx(1));
++		CHECK(sony.send(EV_ABS, ABS_RZ, 255).trigger[1] == Approx(1));
++		CHECK(sony.get().stick[1][1] == Approx(0).margin(0.005));
++		CHECK(nintendo.send(EV_KEY, BTN_TL2, 1).trigger[0] == 1.0f);
++	}
++	SECTION("the cross")
++	{
++		CHECK(xbox.send(EV_ABS, ABS_HAT0Y, -1).button[Q2_PAD_DPAD_UP]);
++		CHECK(xbox.send(EV_ABS, ABS_HAT0X, 1).button[Q2_PAD_DPAD_RIGHT]);
++		CHECK_FALSE(xbox.get().button[Q2_PAD_DPAD_DOWN]);
++	}
++}
++
++namespace {
++
++bool
++within(double seconds, const std::function<bool()> &f)
++{
++	auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
++	while (!f()) {
++		if (std::chrono::steady_clock::now() > end) {
++			return false;
++		}
++		std::this_thread::sleep_for(std::chrono::milliseconds(5));
++	}
++	return true;
++}
++
++void
++emit(int fd, uint16_t type, uint16_t code, int value)
++{
++	input_event ev[2] = {};
++	ev[0].type = type;
++	ev[0].code = code;
++	ev[0].value = value;
++	ev[1].type = EV_SYN;
++	REQUIRE(write(fd, ev, sizeof(ev)) == (ssize_t)sizeof(ev));
++}
++
++} // namespace
++
++TEST_CASE("quest2 pad: a pad of the kernel's, coming, moving, vibrating, going")
++{
++	const char *on = getenv("OQVR_PAD_TEST_UINPUT");
++	if (on == nullptr || strcmp(on, "1") != 0) {
++		SKIP("OQVR_PAD_TEST_UINPUT is not 1");
++	}
++	xrt_tracking_origin origin = {};
++	xrt_device head = {};
++	head.tracking_origin = &origin;
++	xrt_device *x = q2_pad_create(&head);
++	REQUIRE(x != nullptr);
++	uint64_t changes = 0;
++	CHECK_FALSE(q2_pad_connected(x, &changes));
++	CHECK(xrt_device_update_inputs(x) == XRT_SUCCESS);
++	CHECK_FALSE(x->inputs[Q2_PAD_A].active);
++
++	for (uint64_t round = 0; round < 2; round++) {
++		int fd = open("/dev/uinput", O_RDWR | O_NONBLOCK | O_CLOEXEC);
++		REQUIRE(fd >= 0);
++		for (int t : {EV_KEY, EV_ABS, EV_FF}) {
++			REQUIRE(ioctl(fd, UI_SET_EVBIT, t) == 0);
++		}
++		REQUIRE(ioctl(fd, UI_SET_KEYBIT, BTN_SOUTH) == 0);
++		REQUIRE(ioctl(fd, UI_SET_FFBIT, FF_RUMBLE) == 0);
++		for (int a : {ABS_X, ABS_Y}) {
++			uinput_abs_setup as = {};
++			as.code = (uint16_t)a;
++			as.absinfo.minimum = -100;
++			as.absinfo.maximum = 100;
++			REQUIRE(ioctl(fd, UI_ABS_SETUP, &as) == 0);
++		}
++		uinput_setup us = {};
++		us.id.bustype = BUS_BLUETOOTH;
++		us.ff_effects_max = 4;
++		strcpy(us.name, "Test pad");
++		REQUIRE(ioctl(fd, UI_DEV_SETUP, &us) == 0);
++		REQUIRE(ioctl(fd, UI_DEV_CREATE) == 0);
++		CHECK(within(5, [&] { return q2_pad_connected(x, &changes); }));
++		CHECK(changes == 2 * round + 1);
++
++		emit(fd, EV_KEY, BTN_SOUTH, 1);
++		emit(fd, EV_ABS, ABS_Y, -100);
++		CHECK(within(1, [&] {
++			xrt_device_update_inputs(x);
++			return x->inputs[Q2_PAD_A].active && x->inputs[Q2_PAD_A].value.boolean &&
++			       x->inputs[Q2_PAD_STICK_LEFT].value.vec2.y == 1.0f;
++		}));
++
++		// The kernel asks the pad's driver, here this test, to take the effect; so it is sent from another thread.
++		xrt_output_value v = {};
++		v.type = XRT_OUTPUT_VALUE_TYPE_VIBRATION;
++		v.vibration.amplitude = 0.5f;
++		v.vibration.duration_ns = 200 * 1000 * 1000;
++		std::thread send([&] { xrt_device_set_output(x, XRT_OUTPUT_NAME_XBOX_HAPTIC_LEFT, &v); });
++		int strong = 0, length = 0;
++		bool played = within(2, [&] {
++			input_event ev;
++			while (read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
++				if (ev.type == EV_UINPUT && ev.code == UI_FF_UPLOAD) {
++					uinput_ff_upload up = {};
++					up.request_id = (uint32_t)ev.value;
++					ioctl(fd, UI_BEGIN_FF_UPLOAD, &up);
++					strong = up.effect.u.rumble.strong_magnitude;
++					length = up.effect.replay.length;
++					up.retval = 0;
++					ioctl(fd, UI_END_FF_UPLOAD, &up);
++				} else if (ev.type == EV_FF && ev.code < FF_GAIN && ev.value == 1) {
++					return true;
++				}
++			}
++			return false;
++		});
++		send.join();
++		CHECK(played);
++		CHECK(strong == Approx(0x7fff).margin(1));
++		CHECK(length == 200);
++
++		// Gone while a button is held: the inputs do not stay as they were.
++		ioctl(fd, UI_DEV_DESTROY);
++		close(fd);
++		CHECK(within(2, [&] { return !q2_pad_connected(x, &changes); }));
++		CHECK(changes == 2 * round + 2);
++		xrt_device_update_inputs(x);
++		CHECK_FALSE(x->inputs[Q2_PAD_A].active);
++		CHECK_FALSE(x->inputs[Q2_PAD_A].value.boolean);
++	}
++	xrt_device_destroy(&x);
++}

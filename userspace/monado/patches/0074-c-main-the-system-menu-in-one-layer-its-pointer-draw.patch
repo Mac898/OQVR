@@ -1,0 +1,312 @@
+From da6fa0e528e372aeffdb0f340b7f93564e12719e Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 16 Dec 2026 19:11:47 +1100
+Subject: [PATCH] c/main: the system menu in one layer, its pointer drawn as
+ the panel quad's mark
+
+The pointer dot was a second quad layer, 1.8 cm across, over the panel:
+with an application's three layers under the menu the per-view render pass
+then held five draws, enough for the GPU driver to tune it into tiled
+rendering, which cost more than the dot itself. The pointer is now the
+panel quad's mark (xrt_layer_quad_data::mark_radius), drawn by the
+compositor in the panel's own draw: the menu adds one layer, its pointer
+needs no swapchain or upload, and nothing is drawn on the CPU when it
+moves. The panel itself is still drawn on the CPU only when it changes.
+u_smp_draw_cursor goes, unused.
+---
+ src/xrt/auxiliary/util/u_system_menu_panel.c | 21 -----
+ src/xrt/auxiliary/util/u_system_menu_panel.h |  6 --
+ src/xrt/compositor/main/comp_system_menu.c   | 82 +++++++-------------
+ src/xrt/compositor/main/comp_system_menu.h   |  8 +-
+ tests/tests_system_menu_panel.cpp            |  6 --
+ 5 files changed, 34 insertions(+), 89 deletions(-)
+
+diff --git a/src/xrt/auxiliary/util/u_system_menu_panel.c b/src/xrt/auxiliary/util/u_system_menu_panel.c
+index 52c7d561..672b5f45 100644
+--- a/src/xrt/auxiliary/util/u_system_menu_panel.c
++++ b/src/xrt/auxiliary/util/u_system_menu_panel.c
+@@ -1311,24 +1311,3 @@ u_smp_draw(const struct u_system_menu_panel *p, uint8_t *px)
+ 	}
+ 	text(px, 32, 590, 3, p->message, C_TEXT, 960);
+ }
+-
+-void
+-u_smp_draw_cursor(uint8_t *px, int size)
+-{
+-	float c = (float)size * 0.5f;
+-	float r_in = (float)size * 0.30f, r_out = (float)size * 0.46f;
+-	for (int j = 0; j < size; j++) {
+-		for (int i = 0; i < size; i++) {
+-			float dx = (float)i + 0.5f - c, dy = (float)j + 0.5f - c;
+-			float d = sqrtf(dx * dx + dy * dy);
+-			// White dot, dark ring, both with a one pixel soft edge; premultiplied.
+-			float a_out = fminf(fmaxf(r_out - d + 0.5f, 0.0f), 1.0f);
+-			float a_in = fminf(fmaxf(r_in - d + 0.5f, 0.0f), 1.0f);
+-			float a = a_out * 0.85f + a_in * 0.15f;
+-			float v = a_in; // white inside, black ring
+-			uint8_t *o = px + ((size_t)j * (size_t)size + (size_t)i) * 4;
+-			o[0] = o[1] = o[2] = (uint8_t)(v * 255.0f + 0.5f);
+-			o[3] = (uint8_t)(a * 255.0f + 0.5f);
+-		}
+-	}
+-}
+diff --git a/src/xrt/auxiliary/util/u_system_menu_panel.h b/src/xrt/auxiliary/util/u_system_menu_panel.h
+index 0ae2a38f..381585ef 100644
+--- a/src/xrt/auxiliary/util/u_system_menu_panel.h
++++ b/src/xrt/auxiliary/util/u_system_menu_panel.h
+@@ -273,12 +273,6 @@ u_smp_find(const struct u_system_menu_panel *p, enum u_smp_action action, int ar
+ void
+ u_smp_draw(const struct u_system_menu_panel *p, uint8_t *rgba);
+ 
+-/*!
+- * The pointer dot (premultiplied RGBA8, @p size x @p size).
+- */
+-void
+-u_smp_draw_cursor(uint8_t *rgba, int size);
+-
+ /*!
+  * Wipe the passphrase from @p p (also done by Join and by leaving the keyboard).
+  */
+diff --git a/src/xrt/compositor/main/comp_system_menu.c b/src/xrt/compositor/main/comp_system_menu.c
+index 41a0bae8..4a36cef9 100644
+--- a/src/xrt/compositor/main/comp_system_menu.c
++++ b/src/xrt/compositor/main/comp_system_menu.c
+@@ -47,9 +47,8 @@ DEBUG_GET_ONCE_OPTION(menu_panel, "OQVR_MENU_PANEL", NULL)
+ #define PANEL_DROP_M 0.10f
+ #define PANEL_W_M 0.96f
+ #define PANEL_H_M (PANEL_W_M * (float)U_SMP_HEIGHT / (float)U_SMP_WIDTH)
+-#define CURSOR_PX 32
+-#define CURSOR_M 0.018f
+-#define CURSOR_LIFT_M 0.004f
++//! The pointer's outer radius on the panel, drawn by the compositor as the panel quad's mark.
++#define POINTER_RADIUS_M 0.0083f
+ #define RAY_MAX_M 5.0f
+ #define TRIGGER_ON 0.6f
+ #define QUEUE_MAX 4
+@@ -114,8 +113,8 @@ struct menu
+ 	pthread_t io_thread, draw_thread;
+ 	bool io_started, draw_started;
+ 
+-	//! The draw thread's: swapchains, staging buffer, what it drew last.
+-	struct xrt_swapchain *panel_xsc, *cursor_xsc;
++	//! The draw thread's: the panel's swapchain, staging buffer, what it drew last.
++	struct xrt_swapchain *panel_xsc;
+ 	bool swapchains_failed;
+ 	bool bgra;
+ 	struct vk_bundle *vk;
+@@ -126,16 +125,15 @@ struct menu
+ 	bool drawn_any;
+ 	int64_t draws;
+ 
+-	//! Published by the draw thread (atomics): the newest panel image, the dot's image.
++	//! Published by the draw thread (atomic): the newest panel image.
+ 	int ready_index;
+-	int cursor_index;
+ 
+ 	//! The compositor thread's.
+ 	bool was_open;
+ 	bool placed;
+ 	struct xrt_pose pose;
+ 	bool hit;
+-	struct xrt_pose cursor_pose;
++	struct xrt_vec2 pointer; //!< where the ray meets the panel, in the panel image's normalised coordinates
+ 	int active_hand; //!< 0 left, 1 right
+ 	bool select_was; //!< for the press log line
+ 	int cur_index;   //!< the panel image shown, its use held
+@@ -438,8 +436,7 @@ setup_drawing(struct menu *m)
+ 		return false;
+ 	}
+ 	m->panel_xsc = make_swapchain(m, format, U_SMP_WIDTH, U_SMP_HEIGHT);
+-	m->cursor_xsc = make_swapchain(m, format, CURSOR_PX, CURSOR_PX);
+-	if (m->panel_xsc == NULL || m->cursor_xsc == NULL) {
++	if (m->panel_xsc == NULL) {
+ 		return false;
+ 	}
+ 	m->vk = comp_swapchain(m->panel_xsc)->vk;
+@@ -457,14 +454,8 @@ setup_drawing(struct menu *m)
+ 	}
+ 	m->staging_map = map;
+ 
+-	u_smp_draw_cursor(m->staging_map, CURSOR_PX);
+-	swizzle(m, CURSOR_PX * CURSOR_PX);
+-	int ci = upload(m, m->cursor_xsc, CURSOR_PX, CURSOR_PX);
+-	if (ci < 0) {
+-		return false;
+-	}
+-	__atomic_store_n(&m->cursor_index, ci, __ATOMIC_RELEASE);
+-	U_LOG_I("System menu: panel %dx%d px (%.2f x %.2f m, %.1f m ahead), format %u; drawn on change only.",
++	U_LOG_I("System menu: panel %dx%d px (%.2f x %.2f m, %.1f m ahead), format %u; drawn on change only, "
++	        "one layer with the pointer as its mark.",
+ 	        U_SMP_WIDTH, U_SMP_HEIGHT, (double)PANEL_W_M, (double)PANEL_H_M, (double)PANEL_DIST_M, format);
+ 	return true;
+ }
+@@ -586,9 +577,9 @@ place(struct menu *m, struct xrt_device *head, int64_t at_ns)
+ 	return true;
+ }
+ 
+-//! Where the ray @p aim meets the panel: panel pixels and the point on the panel plane. False if it does not.
++//! Where the ray @p aim meets the panel, in panel pixels. False if it does not.
+ static bool
+-ray_hit(const struct xrt_pose *panel, const struct xrt_pose *aim, float *out_x, float *out_y, struct xrt_vec3 *out_p)
++ray_hit(const struct xrt_pose *panel, const struct xrt_pose *aim, float *out_x, float *out_y)
+ {
+ 	struct xrt_pose inv;
+ 	math_pose_invert(panel, &inv);
+@@ -610,7 +601,6 @@ ray_hit(const struct xrt_pose *panel, const struct xrt_pose *aim, float *out_x,
+ 	}
+ 	*out_x = u * (float)U_SMP_WIDTH;
+ 	*out_y = v * (float)U_SMP_HEIGHT;
+-	*out_p = (struct xrt_vec3){x, y, 0.0f};
+ 	return true;
+ }
+ 
+@@ -746,9 +736,8 @@ menu_frame(struct comp_multi_system_layers *sl, int64_t display_time_ns)
+ 	const struct hand *h = &hands[m->active_hand];
+ 
+ 	struct u_smp_input in = {.now_ns = display_time_ns};
+-	struct xrt_vec3 p = {0};
+ 	if (h->valid) {
+-		in.ray_hit = ray_hit(&m->pose, &h->aim, &in.x, &in.y, &p);
++		in.ray_hit = ray_hit(&m->pose, &h->aim, &in.x, &in.y);
+ 		in.select = h->select;
+ 		in.back = h->back;
+ 		in.stick_x = h->stick_x;
+@@ -756,8 +745,7 @@ menu_frame(struct comp_multi_system_layers *sl, int64_t display_time_ns)
+ 	}
+ 	m->hit = in.ray_hit;
+ 	if (m->hit) {
+-		struct xrt_pose local = {XRT_QUAT_IDENTITY, {p.x, p.y, CURSOR_LIFT_M}};
+-		math_pose_transform(&m->pose, &local, &m->cursor_pose);
++		m->pointer = (struct xrt_vec2){in.x / (float)U_SMP_WIDTH, in.y / (float)U_SMP_HEIGHT};
+ 	}
+ 
+ 	struct u_smp_output out;
+@@ -790,37 +778,35 @@ menu_frame(struct comp_multi_system_layers *sl, int64_t display_time_ns)
+ 	}
+ }
+ 
++/*!
++ * The panel as one quad layer; the pointer, where the ray meets the panel, is the quad's mark, drawn by the
++ * compositor in the quad's own draw (no layer of its own, nothing drawn on the CPU when it moves).
++ */
+ static void
+-quad(struct xrt_compositor *xc,
+-     struct xrt_device *head,
+-     struct xrt_swapchain *xsc,
+-     uint32_t index,
+-     uint32_t w,
+-     uint32_t h,
+-     const struct xrt_pose *pose,
+-     float w_m,
+-     float h_m,
+-     enum xrt_layer_composition_flags flags,
+-     int64_t display_time_ns)
++panel_quad(struct menu *m, struct xrt_compositor *xc, struct xrt_device *head, int64_t display_time_ns)
+ {
+ 	struct xrt_layer_data data = {
+ 	    .type = XRT_LAYER_QUAD,
+ 	    .name = XRT_INPUT_GENERIC_HEAD_POSE,
+ 	    .timestamp = display_time_ns,
+-	    .flags = flags,
++	    .flags = 0,
+ 	    .flip_y = false,
+ 	};
+ 	data.quad.visibility = XRT_LAYER_EYE_VISIBILITY_BOTH;
+-	data.quad.sub.image_index = index;
++	data.quad.sub.image_index = (uint32_t)m->cur_index;
+ 	data.quad.sub.array_index = 0;
+ 	data.quad.sub.rect.offset.w = 0;
+ 	data.quad.sub.rect.offset.h = 0;
+-	data.quad.sub.rect.extent.w = (int)w;
+-	data.quad.sub.rect.extent.h = (int)h;
++	data.quad.sub.rect.extent.w = U_SMP_WIDTH;
++	data.quad.sub.rect.extent.h = U_SMP_HEIGHT;
+ 	data.quad.sub.norm_rect = (struct xrt_normalized_rect){0.0f, 0.0f, 1.0f, 1.0f};
+-	data.quad.pose = *pose;
+-	data.quad.size = (struct xrt_vec2){w_m, h_m};
+-	xrt_comp_layer_quad(xc, head, xsc, &data);
++	data.quad.pose = m->pose;
++	data.quad.size = (struct xrt_vec2){PANEL_W_M, PANEL_H_M};
++	if (m->hit) {
++		data.quad.mark_center = m->pointer;
++		data.quad.mark_radius = POINTER_RADIUS_M;
++	}
++	xrt_comp_layer_quad(xc, head, m->panel_xsc, &data);
+ }
+ 
+ static void
+@@ -847,13 +833,7 @@ menu_layers(struct comp_multi_system_layers *sl, struct xrt_compositor *xc, int6
+ 	if (m->cur_index < 0) {
+ 		return; // not drawn yet
+ 	}
+-	quad(xc, head, m->panel_xsc, (uint32_t)m->cur_index, U_SMP_WIDTH, U_SMP_HEIGHT, &m->pose, PANEL_W_M,
+-	     PANEL_H_M, 0, display_time_ns);
+-	int ci = __atomic_load_n(&m->cursor_index, __ATOMIC_ACQUIRE);
+-	if (m->hit && ci >= 0) {
+-		quad(xc, head, m->cursor_xsc, (uint32_t)ci, CURSOR_PX, CURSOR_PX, &m->cursor_pose, CURSOR_M, CURSOR_M,
+-		     XRT_LAYER_COMPOSITION_BLEND_TEXTURE_SOURCE_ALPHA_BIT, display_time_ns);
+-	}
++	panel_quad(m, xc, head, display_time_ns);
+ }
+ 
+ static void
+@@ -897,7 +877,6 @@ menu_destroy(struct comp_multi_system_layers *sl)
+ 		m->vk->vkFreeMemory(m->vk->device, m->staging_mem, NULL);
+ 	}
+ 	xrt_swapchain_reference(&m->panel_xsc, NULL);
+-	xrt_swapchain_reference(&m->cursor_xsc, NULL);
+ 
+ 	u_smp_wipe(&m->panel);
+ 	for (int i = 0; i < QUEUE_MAX; i++) {
+@@ -928,7 +907,6 @@ comp_system_menu_create(struct xrt_compositor_native *xcn)
+ 	m->xcn = xcn;
+ 	m->have_sock = u_system_menu_daemon_path(m->sock, sizeof(m->sock));
+ 	m->ready_index = -1;
+-	m->cursor_index = -1;
+ 	m->cur_index = -1;
+ 	m->dec_index = -1;
+ 	m->active_hand = 1;
+diff --git a/src/xrt/compositor/main/comp_system_menu.h b/src/xrt/compositor/main/comp_system_menu.h
+index 383cbc87..8082da53 100644
+--- a/src/xrt/compositor/main/comp_system_menu.h
++++ b/src/xrt/compositor/main/comp_system_menu.h
+@@ -2,7 +2,7 @@
+ // SPDX-License-Identifier: BSL-1.0
+ /*!
+  * @file
+- * @brief  The runtime's system menu drawn by the system compositor: a panel quad and a pointer dot over every
++ * @brief  The runtime's system menu drawn by the system compositor: a panel quad with a pointer over every
+  *         application while the menu is open, or over an empty scene when none runs (u_system_menu.h,
+  *         u_system_menu_panel.h).
+  *
+@@ -10,9 +10,9 @@
+  * below the eyes), world-locked. A controller's aim ray picks its items, the trigger (or A/X) activates them,
+  * the thumbstick moves between them, B/Y goes back. Requests go to the menu daemon (OQVR_MENU_SOCK) from a thread
+  * of their own; the panel is drawn on the CPU on another thread only when it changes, copied into a swapchain of
+- * the native compositor and shown as one quad layer (and a small one for the dot). Nothing runs on the
+- * compositor's thread but the input, the ray and two layers. OQVR_MENU_PANEL=off: not drawn (the menu still takes
+- * the focus).
++ * the native compositor and shown as one quad layer. The pointer is that quad's mark (xrt_layer_quad_data::
++ * mark_radius), drawn by the compositor in the quad's own draw. Nothing runs on the compositor's thread but the
++ * input, the ray and the one layer. OQVR_MENU_PANEL=off: not drawn (the menu still takes the focus).
+  *
+  * @ingroup comp_main
+  */
+diff --git a/tests/tests_system_menu_panel.cpp b/tests/tests_system_menu_panel.cpp
+index e93b2dda..9dc06451 100644
+--- a/tests/tests_system_menu_panel.cpp
++++ b/tests/tests_system_menu_panel.cpp
+@@ -526,10 +526,4 @@ TEST_CASE("system menu panel: picture")
+ 	t.p.hover = -1;
+ 	u_smp_draw(&t.p, b.data());
+ 	CHECK(a == b);
+-
+-	std::vector<uint8_t> c(32 * 32 * 4);
+-	u_smp_draw_cursor(c.data(), 32);
+-	CHECK(c[(16 * 32 + 16) * 4 + 3] == 255);
+-	CHECK(c[(16 * 32 + 16) * 4 + 0] == 255);
+-	CHECK(c[0 + 3] == 0);
+ }
+-- 
+2.53.0
+

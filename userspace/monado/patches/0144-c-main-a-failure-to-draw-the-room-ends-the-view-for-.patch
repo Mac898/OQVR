@@ -1,0 +1,1304 @@
+From 7e0a5e1765bf0469caa6c246b6749ddec59b51fe Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 26 Dec 2026 05:14:50 +1100
+Subject: [PATCH] c/main: a failure to draw the room ends the view for good
+
+When a step on the GPU's side of the room's view failed, the view went on:
+without its pipelines the wearer saw black outside the boundary, they were
+tried again in every frame, and a frame whose memory could not be had was
+shown with whatever its image had before, an earlier picture of the room.
+
+Now any such failure ends the view: its pipelines, the memory for a frame
+with it, the command buffer, the submit, the fence, the present, and the
+clearing of the images afterwards. The room is left out of the frame that
+failed, in both eyes, and that frame has nothing of an earlier one. From the
+next frame on it is as when nobody looks: the pictures are wiped, the
+target's images cleared, the planes as without the room. It is not offered
+and not tried again until the service starts again; the log says why. An
+image that could not be cleared is tried once more at the end.
+
+A frame that was not submitted no longer keeps its frame slot, descriptor
+sets and scratch images, so that the next one can be drawn. A command buffer
+that could not be recorded is not submitted.
+---
+ src/xrt/auxiliary/render/render_gfx.c         |   5 +-
+ src/xrt/auxiliary/render/render_interface.h   |   4 +-
+ src/xrt/auxiliary/util/u_passthrough.c        |  28 +-
+ src/xrt/auxiliary/util/u_passthrough.h        |  21 +-
+ src/xrt/compositor/main/comp_passthrough.c    |  24 +-
+ src/xrt/compositor/main/comp_passthrough.h    |   5 +
+ src/xrt/compositor/main/comp_renderer.c       |  88 ++-
+ src/xrt/compositor/main/comp_renderer.h       |  13 +-
+ .../compositor/util/comp_high_level_render.h  |  12 +-
+ src/xrt/compositor/util/comp_render_gfx.c     |  37 +-
+ tests/tests_comp_main_passthrough.cpp         | 537 +++++++++++++++---
+ tests/tests_passthrough.cpp                   |  34 ++
+ 12 files changed, 682 insertions(+), 126 deletions(-)
+
+diff --git a/src/xrt/auxiliary/render/render_gfx.c b/src/xrt/auxiliary/render/render_gfx.c
+index 22955f4e..96ee12d3 100644
+--- a/src/xrt/auxiliary/render/render_gfx.c
++++ b/src/xrt/auxiliary/render/render_gfx.c
+@@ -1607,8 +1607,9 @@ render_gfx_mesh_layer_draw(struct render_gfx *render,
+ 	assert(flags < ARRAY_SIZE(render->rtr->rgrp->mesh.pipeline_layer));
+ 
+ 	bool masked = (flags & RENDER_GFX_MESH_LAYER_MASKED) != 0;
+-	const bool on_use = (flags & (RENDER_GFX_MESH_LAYER_MASKED | RENDER_GFX_MESH_LAYER_OVERLAY |
+-	                              RENDER_GFX_MESH_LAYER_PASSTHROUGH)) != 0;
++	// Not the view of the room: without its pipelines it is given up.
++	const bool on_use = (flags & (RENDER_GFX_MESH_LAYER_MASKED | RENDER_GFX_MESH_LAYER_OVERLAY)) != 0 &&
++	                    (flags & RENDER_GFX_MESH_LAYER_PASSTHROUGH) == 0;
+ 	if (on_use && render->rtr->rgrp->mesh.pipeline_layer[flags] == VK_NULL_HANDLE) {
+ 		// Made on first use (the masks' pipeline layout exists once a mask was made).
+ 		VkResult ret = create_mesh_layer_pipeline(render->rtr->rgrp, flags);
+diff --git a/src/xrt/auxiliary/render/render_interface.h b/src/xrt/auxiliary/render/render_interface.h
+index 11eeea02..9bd75cb2 100644
+--- a/src/xrt/auxiliary/render/render_interface.h
++++ b/src/xrt/auxiliary/render/render_interface.h
+@@ -908,8 +908,8 @@ struct render_gfx_render_pass
+ 		 * (RENDER_GFX_MESH_LAYER_QUAD), 16-23 masked projection layers (RENDER_GFX_MESH_LAYER_MASKED,
+ 		 * created on first use), 32 more for an overlay plane (RENDER_GFX_MESH_LAYER_OVERLAY,
+ 		 * @ref render_gfx_render_pass_add_overlay), 64, 65 and 97 the view of the room
+-		 * (RENDER_GFX_MESH_LAYER_PASSTHROUGH). VK_NULL_HANDLE without dual source blending and clip
+-		 * distances.
++		 * (RENDER_GFX_MESH_LAYER_PASSTHROUGH), VK_NULL_HANDLE if they could not be made: never made on use.
++		 * All VK_NULL_HANDLE without dual source blending and clip distances.
+ 		 */
+ 		VkPipeline pipeline_layer[98];
+ 	} mesh;
+diff --git a/src/xrt/auxiliary/util/u_passthrough.c b/src/xrt/auxiliary/util/u_passthrough.c
+index 80184767..3b3ff5b6 100644
+--- a/src/xrt/auxiliary/util/u_passthrough.c
++++ b/src/xrt/auxiliary/util/u_passthrough.c
+@@ -9,6 +9,7 @@
+ #include "util/u_passthrough.h"
+ 
+ #include "os/os_time.h"
++#include "util/u_logging.h"
+ 
+ #include <float.h>
+ #include <math.h>
+@@ -50,6 +51,7 @@ static struct
+ 
+ 	int64_t wanted_until_ns; //!< the lease's end, 0 none (atomic)
+ 	bool stopped, shown, offered, asked, missing; //!< atomic
++	const char *failure; //!< why it was given up, NULL: it was not (atomic)
+ 	int writing; //!< the sheet being written or wiped, -1 none
+ 	int newest;
+ 	int held[2]; //!< the last one taken and the one before
+@@ -161,7 +163,7 @@ void
+ u_passthrough_want(bool want)
+ {
+ 	pthread_mutex_lock(&g_pt.lock);
+-	if (!want || g_pt.stopped) {
++	if (!want || g_pt.stopped || u_passthrough_failure() != NULL) {
+ 		give_back();
+ 	} else {
+ 		(void)wanted_locked(); // one that ran out: its frames are not this one's
+@@ -356,6 +358,27 @@ u_passthrough_is_shown(void)
+ 	return __atomic_load_n(&g_pt.shown, __ATOMIC_ACQUIRE);
+ }
+ 
++void
++u_passthrough_fail(const char *why)
++{
++	const char *none = NULL;
++	if (__atomic_compare_exchange_n(&g_pt.failure, &none, why, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++		U_LOG_E("Passthrough: not shown: stopped by a fault, until the service starts again: %s.", why);
++	}
++}
++
++const char *
++u_passthrough_failure(void)
++{
++	return __atomic_load_n(&g_pt.failure, __ATOMIC_ACQUIRE);
++}
++
++void
++u_passthrough_forget_failure(void)
++{
++	__atomic_store_n(&g_pt.failure, NULL, __ATOMIC_RELEASE);
++}
++
+ void
+ u_passthrough_set_offered(bool offered)
+ {
+@@ -366,7 +389,8 @@ bool
+ u_passthrough_is_offered(void)
+ {
+ 	pthread_mutex_lock(&g_pt.lock);
+-	const bool can = __atomic_load_n(&g_pt.offered, __ATOMIC_ACQUIRE) && g_pt.have_rig;
++	const bool can =
++	    __atomic_load_n(&g_pt.offered, __ATOMIC_ACQUIRE) && g_pt.have_rig && u_passthrough_failure() == NULL;
+ 	pthread_mutex_unlock(&g_pt.lock);
+ 	return can;
+ }
+diff --git a/src/xrt/auxiliary/util/u_passthrough.h b/src/xrt/auxiliary/util/u_passthrough.h
+index 1be5b21b..c4ed267b 100644
+--- a/src/xrt/auxiliary/util/u_passthrough.h
++++ b/src/xrt/auxiliary/util/u_passthrough.h
+@@ -9,7 +9,8 @@
+  * pictures are of the wearer's home, so this is their only way and it ends here: nothing in this file or in what uses
+  * it hands them, or anything made of them, to a client, a file, a log line or a network. Their memory is wiped once
+  * the view is no longer wanted. The wish for them is a lease that the compositor renews with every frame, so one that
+- * sleeps, hangs or is gone wants nothing. Either side wipes: whichever comes first.
++ * sleeps, hangs or is gone wants nothing. Either side wipes: whichever comes first. A compositor that fails to draw
++ * them gives the view up for good.
+  *
+  * The four cameras' pictures of one set lie in one 8-bit image (the sheet), 640x480 each, two by two. The compositor
+  * gives the memory of U_PASSTHROUGH_SHEETS of them; the driver writes a set straight into one that nobody reads.
+@@ -178,11 +179,27 @@ u_passthrough_set_shown(bool shown);
+ bool
+ u_passthrough_is_shown(void);
+ 
++/*!
++ * The compositor could not draw the view, or not clear what it was drawn into: @p why, a string that stays. That is a
++ * fault, not a state that passes: no frame is wanted and the view is not offered until u_passthrough_forget_failure, so
++ * nothing tries again by itself. The first reason stays, and is logged. What is there is wiped by u_passthrough_end.
++ */
++void
++u_passthrough_fail(const char *why);
++
++//! Why the view was given up, NULL: it was not.
++const char *
++u_passthrough_failure(void);
++
++//! A new compositor, with pipelines of its own.
++void
++u_passthrough_forget_failure(void);
++
+ //! The compositor: whether it can show the view at all.
+ void
+ u_passthrough_set_offered(bool offered);
+ 
+-//! Whether the wearer can be offered the view: the compositor can show it, and there are cameras for it.
++//! Whether the wearer can be offered the view: the compositor can show it and has not failed, and there are cameras.
+ bool
+ u_passthrough_is_offered(void);
+ 
+diff --git a/src/xrt/compositor/main/comp_passthrough.c b/src/xrt/compositor/main/comp_passthrough.c
+index db92c147..a2840f92 100644
+--- a/src/xrt/compositor/main/comp_passthrough.c
++++ b/src/xrt/compositor/main/comp_passthrough.c
+@@ -56,6 +56,7 @@ DEBUG_GET_ONCE_FLOAT_OPTION(passthrough_lost_s, "OQVR_PASSTHROUGH_LOST_S", U_PAS
+ //! than in the last frame, for the wall's panels that come while others still go.
+ #define LAYERS_OVER 8
+ #define LAYERS_OVER_MORE 2
++#define NO_PIPELINES "its GPU pipelines could not be made"
+ 
+ struct sheet
+ {
+@@ -349,9 +350,18 @@ passthrough_frame(struct comp_multi_system_layers *sl, int64_t display_time_ns)
+ 		U_LOG_I("Passthrough: no longer asked for: %s.", worn ? "a pause without frames" : "the headset is off");
+ 	}
+ 
++	// What could not be drawn once is not tried again: it goes as when nobody looks, at once.
++	if (!comp_renderer_can_draw_room(p->c->r)) {
++		u_passthrough_fail(NO_PIPELINES);
++	}
++	const bool failed = u_passthrough_failure() != NULL;
++	if (failed) {
++		u_passthrough_set_asked(false);
++	}
++
+ 	// The last frame before nobody looks has nothing of the room in it: it stays on the panel. And whoever looks next
+ 	// starts afresh: where the head was then says nothing about a position that is not known yet.
+-	const bool nobody = !worn || sl->ending;
++	const bool nobody = !worn || sl->ending || failed;
+ 	if (nobody || paused) {
+ 		p->edge = (struct u_passthrough_edge){0};
+ 	}
+@@ -478,9 +488,9 @@ passthrough_committed(struct comp_multi_system_layers *sl)
+ 	if (!u_passthrough_is_shown()) {
+ 		comp_renderer_forget_room(p->c->r, false);
+ 	}
+-	// The pictures themselves: at once when nobody looks any more, else one for each frame. The driver does this too,
+-	// but only while its cameras run.
+-	if (sl->ending) {
++	// The pictures themselves: at once when nobody looks any more or drawing it failed, else one for each frame. The
++	// driver does this too, but only while its cameras run.
++	if (sl->ending || u_passthrough_failure() != NULL) {
+ 		u_passthrough_end();
+ 	} else {
+ 		(void)u_passthrough_wipe_one();
+@@ -524,6 +534,12 @@ comp_passthrough_create(struct comp_compositor *c, struct comp_multi_system_laye
+ 		return over;
+ 	}
+ 
++	u_passthrough_forget_failure();
++	if (!comp_renderer_can_draw_room(c->r)) {
++		u_passthrough_fail(NO_PIPELINES);
++		return over;
++	}
++
+ 	struct passthrough *p = U_TYPED_CALLOC(struct passthrough);
+ 	p->c = c;
+ 	if (!sheets_init(p)) {
+diff --git a/src/xrt/compositor/main/comp_passthrough.h b/src/xrt/compositor/main/comp_passthrough.h
+index 81f9092b..395eebc6 100644
+--- a/src/xrt/compositor/main/comp_passthrough.h
++++ b/src/xrt/compositor/main/comp_passthrough.h
+@@ -24,6 +24,11 @@
+  * more, the target's images that had it are cleared, and once no picture is wanted, the pictures. The last frame before
+  * the native session ends never has it.
+  *
++ * When it cannot be drawn (its pipelines, the memory for a frame, the submit, the present, the clearing afterwards) it
++ * is gone from the next frame on, everything is wiped and cleared as at any other end, and it stays away until the
++ * service starts again (u_passthrough_fail). A frame that is shown although drawing it failed has nothing of an earlier
++ * one; one that the GPU does not take leaves the last one on the display until the next is taken.
++ *
+  * @ingroup comp_main
+  */
+ 
+diff --git a/src/xrt/compositor/main/comp_renderer.c b/src/xrt/compositor/main/comp_renderer.c
+index ed61a2b7..774d8774 100644
+--- a/src/xrt/compositor/main/comp_renderer.c
++++ b/src/xrt/compositor/main/comp_renderer.c
+@@ -205,6 +205,8 @@ struct comp_renderer
+ 	//! The target's images that hold a frame with the view of the room, by bit, and the one on the display (-1 none).
+ 	uint32_t room_images;
+ 	int32_t displayed_buffer;
++	//! Those that could not be cleared of it, tried once more at the end.
++	uint32_t uncleared_images;
+ 
+ 	//! This frame's layers go over the client's display image @p index (comp_renderer_draw_over).
+ 	struct
+@@ -685,6 +687,7 @@ renderer_close_renderings_and_fences(struct comp_renderer *r)
+ 
+ 	r->buffer_count = 0;
+ 	r->room_images = 0;
++	r->uncleared_images = 0;
+ 	r->displayed_buffer = -1;
+ 	r->acquired_buffer = -1;
+ 	r->fenced_buffer = -1;
+@@ -836,6 +839,9 @@ renderer_wait_for_last_fence(struct comp_renderer *r)
+ 	ret = vk->vkWaitForFences(vk->device, 1, &r->fences[r->fenced_buffer], VK_TRUE, UINT64_MAX);
+ 	if (ret != VK_SUCCESS) {
+ 		COMP_ERROR(r->c, "vkWaitForFences: %s", vk_str_result(ret));
++		if ((r->room_images & (1u << r->fenced_buffer)) != 0) {
++			u_passthrough_fail("the GPU did not finish a frame with it");
++		}
+ 	}
+ 
+ 	r->fenced_buffer = -1;
+@@ -1001,6 +1007,7 @@ renderer_present_swapchain_image(struct comp_renderer *r, uint64_t desired_prese
+ 		r->room_images |= bit;
+ 	} else if (!r->over.on) {
+ 		r->room_images &= ~bit;
++		r->uncleared_images &= ~bit;
+ 	}
+ 	r->displayed_buffer = r->acquired_buffer;
+ 
+@@ -1033,6 +1040,9 @@ renderer_present_swapchain_image(struct comp_renderer *r, uint64_t desired_prese
+ 	}
+ 	if (ret != VK_SUCCESS) {
+ 		COMP_ERROR(r->c, "vk_swapchain_present: %s", vk_str_result(ret));
++		if (u_passthrough_is_shown()) {
++			u_passthrough_fail("the display did not take a frame with it");
++		}
+ 		return false;
+ 	}
+ 	return true;
+@@ -1183,9 +1193,14 @@ dispatch_graphics(struct comp_renderer *r,
+ 		frame_state->data.overlay.on = true;
+ 		frame_state->data.overlay.area = r->over.area;
+ 
+-		render_gfx_begin(render);
++		// A buffer that is not whole is not submitted: it may still have an earlier frame in it.
++		if (!render_gfx_begin(render)) {
++			return VK_ERROR_INITIALIZATION_FAILED;
++		}
+ 		comp_render_gfx_dispatch(render, layers, layer_count, &frame_state->data);
+-		render_gfx_end(render);
++		if (!render_gfx_end(render)) {
++			return VK_ERROR_INITIALIZATION_FAILED;
++		}
+ 
+ 		ret = renderer_submit_queue(r, render->r->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+ 		VK_CHK_AND_RET(ret, "renderer_submit_queue");
+@@ -1194,7 +1209,7 @@ dispatch_graphics(struct comp_renderer *r,
+ 	}
+ 
+ 	// Does everything.
+-	chl_frame_state_gfx_default_pipeline( //
++	const bool whole = chl_frame_state_gfx_default_pipeline( //
+ 	    frame_state,                      //
+ 	    render,                           //
+ 	    layers,                           //
+@@ -1206,6 +1221,9 @@ dispatch_graphics(struct comp_renderer *r,
+ 	    rtr,                              //
+ 	    viewport_datas,                   //
+ 	    vertex_rots);                     //
++	if (!whole) {
++		return VK_ERROR_INITIALIZATION_FAILED;
++	}
+ 
+ 	// Everything is ready, submit to the queue.
+ 	ret = renderer_submit_queue(r, render->r->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+@@ -1393,6 +1411,18 @@ comp_renderer_draw(struct comp_renderer *r)
+ 		res = dispatch_graphics(r, &render_g, &frame_state, fov_source);
+ 	}
+ 	if (res != VK_SUCCESS) {
++		if (u_passthrough_is_shown()) {
++			u_passthrough_fail("the GPU did not take a frame with it");
++		}
++		// Nothing was submitted, and the acquired image is kept: the next frame starts as if this one had not been.
++		comp_frame_clear_locked(&c->frame.rendering);
++		renderer_wait_queue_idle(r);
++		chl_frame_state_fini(&frame_state);
++		if (use_compute) {
++			render_compute_fini(&render_c);
++		} else {
++			render_gfx_fini(&render_g);
++		}
+ 		return XRT_ERROR_VULKAN;
+ 	}
+ 
+@@ -1586,7 +1616,7 @@ comp_renderer_show_display_image(struct comp_renderer *r, uint32_t index)
+ }
+ 
+ //! Clears one of the target's images; nothing else is on the GPU.
+-static bool
++static VkResult
+ renderer_clear_image(struct comp_renderer *r, uint32_t index)
+ {
+ 	struct vk_bundle *vk = &r->c->base.vk;
+@@ -1594,36 +1624,54 @@ renderer_clear_image(struct comp_renderer *r, uint32_t index)
+ 	const VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+ 	VkFence fence = VK_NULL_HANDLE;
+ 	VkResult ret = vk->vkCreateFence(vk->device, &fence_info, NULL, &fence);
+-	VK_CHK_WITH_RET(ret, "vkCreateFence", false);
++	VK_CHK_AND_RET(ret, "vkCreateFence");
+ 
+ 	struct render_gfx render = {0};
+ 	render_gfx_init(&render, &r->c->nr);
+-	render_gfx_begin(&render);
+-	render_gfx_begin_target(&render, &r->rtr_array[index], &black);
+-	render_gfx_clear_color_attachment(&render, &black); // the pass itself may not clear
+-	render_gfx_end_target(&render);
+-	render_gfx_end(&render);
++	bool whole = render_gfx_begin(&render);
++	if (whole) {
++		render_gfx_begin_target(&render, &r->rtr_array[index], &black);
++		render_gfx_clear_color_attachment(&render, &black); // the pass itself may not clear
++		render_gfx_end_target(&render);
++		whole = render_gfx_end(&render);
++	}
+ 
+ 	const VkSubmitInfo info = {
+ 	    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+ 	    .commandBufferCount = 1,
+ 	    .pCommandBuffers = &r->c->nr.cmd,
+ 	};
+-	ret = vk_cmd_submit_locked(vk, vk->main_queue, 1, &info, fence);
++	ret = whole ? vk_cmd_submit_locked(vk, vk->main_queue, 1, &info, fence) : VK_ERROR_INITIALIZATION_FAILED;
+ 	if (ret == VK_SUCCESS) {
+ 		ret = vk->vkWaitForFences(vk->device, 1, &fence, VK_TRUE, 2 * (uint64_t)U_TIME_1S_IN_NS);
+ 	}
+ 	if (ret == VK_TIMEOUT) {
+-		return false; // the fence is still in use: lost with a GPU that hangs
++		return ret; // the fence is still in use: lost with a GPU that hangs
+ 	}
+ 	render_gfx_fini(&render);
+ 	vk->vkDestroyFence(vk->device, fence, NULL);
+-	return ret == VK_SUCCESS;
++	return ret;
++}
++
++bool
++comp_renderer_can_draw_room(const struct comp_renderer *r)
++{
++	if (r->rtr_array == NULL) {
++		return true;
++	}
++	const VkPipeline *made = r->target_render_pass.mesh.pipeline_layer;
++	const uint32_t alone = RENDER_GFX_MESH_LAYER_PASSTHROUGH, blend = alone | RENDER_GFX_MESH_LAYER_BLEND;
++	return made[alone] != VK_NULL_HANDLE && made[blend] != VK_NULL_HANDLE &&
++	       (r->c->target->present_over_display_image == NULL ||
++	        made[blend | RENDER_GFX_MESH_LAYER_OVERLAY] != VK_NULL_HANDLE);
+ }
+ 
+ void
+ comp_renderer_forget_room(struct comp_renderer *r, bool all)
+ {
++	if (all) {
++		r->room_images |= r->uncleared_images;
++	}
+ 	if (r->room_images == 0 || r->rtr_array == NULL) {
+ 		return;
+ 	}
+@@ -1634,8 +1682,18 @@ comp_renderer_forget_room(struct comp_renderer *r, bool all)
+ 			continue;
+ 		}
+ 		r->room_images &= ~(1u << i); // tried once: a GPU that cannot will not the next time
+-		if (!renderer_clear_image(r, i)) {
+-			COMP_ERROR(r->c, "Image %u could not be cleared.", i);
++		r->uncleared_images &= ~(1u << i);
++		const VkResult ret = renderer_clear_image(r, i);
++		if (ret != VK_SUCCESS) {
++			COMP_ERROR(r->c, "Image %u could not be cleared: %s", i, vk_str_result(ret));
++			r->uncleared_images |= 1u << i;
++			u_passthrough_fail("an image that showed it could not be cleared");
++			if (ret == VK_TIMEOUT) {
++				// The GPU still has the command buffer.
++				r->uncleared_images |= r->room_images;
++				r->room_images = 0;
++				return;
++			}
+ 		} else if (ct->image_cleared != NULL) {
+ 			ct->image_cleared(ct, i);
+ 		}
+diff --git a/src/xrt/compositor/main/comp_renderer.h b/src/xrt/compositor/main/comp_renderer.h
+index 2c3eabbf..e1957daa 100644
+--- a/src/xrt/compositor/main/comp_renderer.h
++++ b/src/xrt/compositor/main/comp_renderer.h
+@@ -81,10 +81,21 @@ comp_renderer_draw_over(struct comp_renderer *r, uint32_t index);
+ XRT_CHECK_RESULT xrt_result_t
+ comp_renderer_show_display_image(struct comp_renderer *r, uint32_t index);
+ 
++/*!
++ * Whether the pipelines for the view of the room are there; true also while there are none at all, because the target
++ * has no images yet. They are made with the target's images only, never later.
++ *
++ * @public @memberof comp_renderer
++ * @ingroup comp_main
++ */
++bool
++comp_renderer_can_draw_room(const struct comp_renderer *r);
++
+ /*!
+  * Clears the target's images that still hold a frame with the view of the room (u_passthrough_is_shown when it was
+  * drawn) and are not on the display; with @p all those that are, too. After a frame's commit or without one, on the
+- * thread that draws. Nothing is presented.
++ * thread that draws. Nothing is presented. An image that cannot be cleared is a u_passthrough_fail, and tried once more
++ * with @p all.
+  *
+  * @public @memberof comp_renderer
+  * @ingroup comp_main
+diff --git a/src/xrt/compositor/util/comp_high_level_render.h b/src/xrt/compositor/util/comp_high_level_render.h
+index 3d49a5ff..105d67b5 100644
+--- a/src/xrt/compositor/util/comp_high_level_render.h
++++ b/src/xrt/compositor/util/comp_high_level_render.h
+@@ -116,11 +116,11 @@ chl_frame_state_gfx_set_target(struct chl_frame_state *frame_state,
+                                const struct xrt_matrix_2x2 vertex_rots[XRT_MAX_VIEWS]);
+ 
+ /*!
+- * A single do all function, runs the default graphics pipeline.
++ * A single do all function, runs the default graphics pipeline. False: there is no command buffer to submit.
+  *
+  * @memberof chl_frame_state
+  */
+-static inline void
++XRT_CHECK_RESULT static inline bool
+ chl_frame_state_gfx_default_pipeline(struct chl_frame_state *frame_state,
+                                      struct render_gfx *render,
+                                      const struct comp_layer *layers,
+@@ -148,8 +148,10 @@ chl_frame_state_gfx_default_pipeline(struct chl_frame_state *frame_state,
+ 	    target_viewport_datas,      //
+ 	    vertex_rots);               //
+ 
+-	// Start the compute pipeline.
+-	render_gfx_begin(render);
++	// Start the graphics pipeline.
++	if (!render_gfx_begin(render)) {
++		return false;
++	}
+ 
+ 	// Build the command buffer.
+ 	comp_render_gfx_dispatch( //
+@@ -159,7 +161,7 @@ chl_frame_state_gfx_default_pipeline(struct chl_frame_state *frame_state,
+ 	    &frame_state->data);  //
+ 
+ 	// Make the command buffer submittable.
+-	render_gfx_end(render);
++	return render_gfx_end(render);
+ }
+ 
+ 
+diff --git a/src/xrt/compositor/util/comp_render_gfx.c b/src/xrt/compositor/util/comp_render_gfx.c
+index acde8dc1..c5ea16b1 100644
+--- a/src/xrt/compositor/util/comp_render_gfx.c
++++ b/src/xrt/compositor/util/comp_render_gfx.c
+@@ -1236,9 +1236,13 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 	uint32_t flags[COMP_RENDER_GFX_MESH_LAYERS_MAX] = {0};
+ 	uint32_t draw_flag[XRT_MAX_VIEWS][COMP_RENDER_GFX_MESH_LAYERS_MAX] = {0};
+ 	bool draw[XRT_MAX_VIEWS][COMP_RENDER_GFX_MESH_LAYERS_MAX] = {0};
++	bool has_room = false, no_room = false;
+ 	VkResult ret;
+ 
+ 	assert(layer_count <= COMP_RENDER_GFX_MESH_LAYERS_MAX);
++	for (uint32_t k = 0; k < layer_count; k++) {
++		has_room = has_room || (layers[k].data.type == XRT_LAYER_PASSTHROUGH && d->passthrough != NULL);
++	}
+ 
+ 	/*
+ 	 * A projection layer as the first layer writes every pixel of the target: over black, blending it is
+@@ -1340,10 +1344,13 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 			bool alpha = has_layer_alpha(layer_data);
+ 
+ 			if (layer_data->type == XRT_LAYER_PASSTHROUGH) {
+-				if (d->passthrough == NULL) {
++				if (d->passthrough == NULL || no_room) {
+ 					continue;
+ 				}
+ 				const float visible = passthrough_alpha(layer_data);
++				draw_flag[i][k] = RENDER_GFX_MESH_LAYER_PASSTHROUGH |
++				                  (over ? RENDER_GFX_MESH_LAYER_OVERLAY : 0) |
++				                  (over || visible < 1.0f ? RENDER_GFX_MESH_LAYER_BLEND : 0);
+ 				struct render_gfx_passthrough_ubo_data room;
+ 				passthrough_ubo(d, i, visible, &room);
+ 				ret = render_gfx_passthrough_alloc_and_write( //
+@@ -1352,10 +1359,19 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 				    clamp_to_edge,                            //
+ 				    d->passthrough->sheet,                    //
+ 				    &descriptor_sets[i][k]);                  //
+-				VK_CHK_WITH_GOTO(ret, "render_gfx_passthrough_alloc_and_write", err_no_memory);
+-				draw_flag[i][k] = RENDER_GFX_MESH_LAYER_PASSTHROUGH |
+-				                  (over ? RENDER_GFX_MESH_LAYER_OVERLAY : 0) |
+-				                  (over || visible < 1.0f ? RENDER_GFX_MESH_LAYER_BLEND : 0);
++				const bool made =
++				    d->target.gfx.rtr->rgrp->mesh.pipeline_layer[draw_flag[i][k]] != VK_NULL_HANDLE;
++				if (ret != VK_SUCCESS || !made) {
++					// In no eye then, and not what the target had before either.
++					u_passthrough_fail(made ? "no GPU memory to draw it with"
++					                        : "its GPU pipeline is not there");
++					no_room = true;
++					first_covers = false;
++					for (uint32_t v = 0; v < d->target.view_count; v++) {
++						draw[v][k] = false;
++					}
++					continue;
++				}
+ 				draw[i][k] = true;
+ 				continue;
+ 			}
+@@ -1610,6 +1626,17 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ err_no_memory:
+ 	// Allocator reset at end of frame, nothing to clean up.
+ 	VK_ERROR(vk, "Could not allocate the layer mesh path's UBOs or descriptor sets!");
++	if (has_room) {
++		u_passthrough_fail("no GPU memory for a frame with it");
++	}
++
++	// The target is shown all the same: not with the frame it had before, which may have the room in it.
++	render_gfx_mark_squash_end(render);
++	render_gfx_begin_target_area(render, d->target.gfx.rtr, background, &target_area);
++	if (!render_gfx_target_is_cleared(render)) {
++		render_gfx_clear_color_attachment(render, background);
++	}
++	render_gfx_end_target(render);
+ }
+ 
+ 
+diff --git a/tests/tests_comp_main_passthrough.cpp b/tests/tests_comp_main_passthrough.cpp
+index fdd630a4..c07a4795 100644
+--- a/tests/tests_comp_main_passthrough.cpp
++++ b/tests/tests_comp_main_passthrough.cpp
+@@ -5,8 +5,8 @@
+  * @brief The view of the room through the whole main compositor, with made-up cameras that see bright marks: each mark
+  * is on the panel where a wearer would see it; over a client's display image the view comes on the second plane, and the
+  * client's image is neither read nor replaced by a copy; it follows the head's place around the boundary. However it
+- * ends, nothing of the made-up pictures is left in the process or in the target's images. The target is the debug image
+- * one, its pictures read back.
++ * ends, nothing of the made-up pictures is left in the process or in the target's images. The same when any step of
++ * drawing it fails, and then it does not come back. The target is the debug image one, its pictures read back.
+  */
+ 
+ #include "xrt/xrt_config_os.h"
+@@ -37,6 +37,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <mutex>
++#include <string>
+ #include <thread>
+ #include <vector>
+ 
+@@ -63,6 +64,126 @@ static VkResult (*debug_present)(struct comp_target *, struct vk_bundle_queue *,
+ static void (*debug_create_images)(struct comp_target *,
+                                    const struct comp_target_create_images_info *,
+                                    struct vk_bundle_queue *);
++static void (*debug_destroy)(struct comp_target *);
++
++//! A step that fails once, when it is next done for a frame with the view (the last: when an image is cleared of it).
++enum class Fault
++{
++	None,
++	PipelineAlone,
++	PipelineBlended,
++	PipelineOver,
++	Memory,          //!< the first eye's descriptor set of a frame
++	MemorySecondSet, //!< the second one of a frame: the other eye's, or the wall's
++	Begin,
++	End,
++	Submit,
++	Finish,
++	Present,
++	Clear,
++};
++static std::atomic<Fault> fault{Fault::None};
++static std::atomic<int> room_pipelines; //!< tried
++static std::atomic<int> cleared;        //!< images cleared of the view
++static int sets;                        //!< descriptor sets of this frame, the compositor thread's
++static std::atomic<bool> picture_next;  //!< the next frame's picture is wanted whatever it has
++static std::vector<uint32_t> fault_picture;
++static thread_local bool test_reads;    //!< not the compositor's own work
++static struct vk_bundle real;           //!< the driver's functions
++
++static bool
++fails(Fault f, bool now = true)
++{
++	Fault want = f;
++	if (!now || test_reads || !fault.compare_exchange_strong(want, Fault::None)) {
++		return false;
++	}
++	picture_next = true;
++	return true;
++}
++
++static bool
++is_own_cmd(VkCommandBuffer cmd)
++{
++	return fake_ct != nullptr && cmd == fake_ct->c->nr.cmd;
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++faulty_pipelines(VkDevice dev,
++                 VkPipelineCache cache,
++                 uint32_t count,
++                 const VkGraphicsPipelineCreateInfo *infos,
++                 const VkAllocationCallbacks *alloc,
++                 VkPipeline *out)
++{
++	bool room = false;
++	for (uint32_t i = 0; i < infos[0].stageCount; i++) {
++		room = room || infos[0].pStages[i].module == fake_ct->c->shaders.mesh_passthrough_vert;
++	}
++	if (room) {
++		const Fault which[] = {Fault::PipelineAlone, Fault::PipelineBlended, Fault::PipelineOver};
++		const int n = room_pipelines++;
++		if (n < 3 && fails(which[n])) {
++			return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++		}
++	}
++	return real.vkCreateGraphicsPipelines(dev, cache, count, infos, alloc, out);
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++faulty_reset_sets(VkDevice dev, VkDescriptorPool p, VkDescriptorPoolResetFlags flags)
++{
++	sets = 0;
++	return real.vkResetDescriptorPool(dev, p, flags);
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++faulty_sets(VkDevice dev, const VkDescriptorSetAllocateInfo *info, VkDescriptorSet *out)
++{
++	const int n = sets++;
++	if (u_passthrough_is_shown() && (fails(Fault::Memory, n == 0) || fails(Fault::MemorySecondSet, n == 1))) {
++		return VK_ERROR_OUT_OF_POOL_MEMORY;
++	}
++	return real.vkAllocateDescriptorSets(dev, info, out);
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++faulty_begin(VkCommandBuffer cmd, const VkCommandBufferBeginInfo *info)
++{
++	return fails(Fault::Begin, is_own_cmd(cmd) && u_passthrough_is_shown()) ? VK_ERROR_OUT_OF_HOST_MEMORY
++	                                                                         : real.vkBeginCommandBuffer(cmd, info);
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++faulty_end(VkCommandBuffer cmd)
++{
++	const VkResult ret = real.vkEndCommandBuffer(cmd);
++	return fails(Fault::End, is_own_cmd(cmd) && u_passthrough_is_shown()) ? VK_ERROR_OUT_OF_HOST_MEMORY : ret;
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++faulty_submit(VkQueue queue, uint32_t count, const VkSubmitInfo *infos, VkFence fence)
++{
++	const bool own = count == 1 && infos[0].commandBufferCount == 1 && is_own_cmd(infos[0].pCommandBuffers[0]);
++	const bool shown = u_passthrough_is_shown();
++	if (fails(Fault::Submit, own && shown) || fails(Fault::Clear, own && !shown)) {
++		return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++	}
++	return real.vkQueueSubmit(queue, count, infos, fence);
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++faulty_finish(VkDevice dev, uint32_t count, const VkFence *fences, VkBool32 all, uint64_t timeout_ns)
++{
++	const VkResult ret = real.vkWaitForFences(dev, count, fences, all, timeout_ns);
++	return fails(Fault::Finish, u_passthrough_is_shown()) ? VK_ERROR_DEVICE_LOST : ret;
++}
++
++static void
++fake_cleared(struct comp_target *, uint32_t)
++{
++	cleared++;
++}
+ 
+ static bool
+ fake_lend(struct comp_target *, struct comp_target_display_images *out)
+@@ -103,6 +224,15 @@ fake_create_images(struct comp_target *ct,
+ 	if (readback != VK_NULL_HANDLE) {
+ 		return;
+ 	}
++	// The pipelines are made after the images.
++	real = *vk;
++	vk->vkCreateGraphicsPipelines = faulty_pipelines;
++	vk->vkResetDescriptorPool = faulty_reset_sets;
++	vk->vkAllocateDescriptorSets = faulty_sets;
++	vk->vkBeginCommandBuffer = faulty_begin;
++	vk->vkEndCommandBuffer = faulty_end;
++	vk->vkQueueSubmit = faulty_submit;
++	vk->vkWaitForFences = faulty_finish;
+ 	REQUIRE(vk_buffer_init(vk, (VkDeviceSize)ct->width * ct->height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+ 	                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &readback,
+ 	                       &readback_mem));
+@@ -113,6 +243,7 @@ fake_create_images(struct comp_target *ct,
+ static void
+ read_back(struct comp_target *ct, uint32_t index, std::vector<uint32_t> &out)
+ {
++	test_reads = true;
+ 	struct vk_bundle *vk = &ct->c->base.vk;
+ 	VkCommandBuffer cmd = VK_NULL_HANDLE;
+ 	vk_cmd_pool_lock(&pool);
+@@ -127,10 +258,40 @@ read_back(struct comp_target *ct, uint32_t index, std::vector<uint32_t> &out)
+ 	vk->vkCmdCopyImageToBuffer(cmd, ct->images[index].handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &copy);
+ 	REQUIRE(vk_cmd_pool_end_submit_wait_and_free_cmd_buffer_locked(vk, &pool, cmd) == VK_SUCCESS);
+ 	vk_cmd_pool_unlock(&pool);
++	test_reads = false;
+ 	std::lock_guard<std::mutex> l(picture_lock);
+ 	out.assign(readback_map, readback_map + (size_t)ct->width * ct->height);
+ }
+ 
++//! Pixels that can only be the cameras' pictures: grey and not black. The wall's are coloured.
++static size_t
++grey(const std::vector<uint32_t> &pic)
++{
++	return (size_t)std::count_if(pic.begin(), pic.end(), [](uint32_t v) {
++		return (v & 0xff) != 0 && (v & 0xff) == ((v >> 8) & 0xff) && (v & 0xff) == ((v >> 16) & 0xff);
++	});
++}
++
++//! In the target's images when the compositor gives them up.
++static size_t grey_at_end;
++
++static void
++fake_destroy(struct comp_target *ct)
++{
++	for (uint32_t i = 0; i < ct->image_count; i++) {
++		std::vector<uint32_t> pic;
++		read_back(ct, i, pic);
++		grey_at_end += grey(pic);
++	}
++	struct vk_bundle *vk = &ct->c->base.vk;
++	vk_cmd_pool_destroy(vk, &pool);
++	vk->vkDestroyBuffer(vk->device, readback, nullptr);
++	vk->vkFreeMemory(vk->device, readback_mem, nullptr);
++	readback = VK_NULL_HANDLE;
++	fake_ct = nullptr;
++	debug_destroy(ct);
++}
++
+ static VkResult
+ fake_present_own(struct comp_target *ct,
+                  struct vk_bundle_queue *queue,
+@@ -142,16 +303,24 @@ fake_present_own(struct comp_target *ct,
+ 	if (u_passthrough_is_shown()) {
+ 		read_back(ct, index, own_picture);
+ 	}
++	if (picture_next.exchange(false)) {
++		read_back(ct, index, fault_picture);
++	}
+ 	whole++;
+-	return debug_present(ct, queue, index, value, desired_ns, slop_ns);
++	const VkResult ret = debug_present(ct, queue, index, value, desired_ns, slop_ns);
++	return fails(Fault::Present, u_passthrough_is_shown()) ? VK_ERROR_DEVICE_LOST : ret;
+ }
+ 
+ static VkResult
+ fake_present_over(struct comp_target *ct, struct vk_bundle_queue *queue, uint32_t own_index, uint32_t, const VkRect2D *)
+ {
+ 	read_back(ct, own_index, over_picture);
++	if (picture_next.exchange(false)) {
++		read_back(ct, own_index, fault_picture);
++	}
+ 	over++;
+-	return debug_present(ct, queue, own_index, 0, 0, 0);
++	const VkResult ret = debug_present(ct, queue, own_index, 0, 0, 0);
++	return fails(Fault::Present, u_passthrough_is_shown()) ? VK_ERROR_DEVICE_LOST : ret;
+ }
+ 
+ static void
+@@ -179,6 +348,9 @@ fake_create(const struct comp_target_factory *, struct comp_compositor *c, struc
+ 	ct->present = fake_present_own;
+ 	debug_create_images = ct->create_images;
+ 	ct->create_images = fake_create_images;
++	debug_destroy = ct->destroy;
++	ct->destroy = fake_destroy;
++	ct->image_cleared = fake_cleared;
+ 	return true;
+ }
+ 
+@@ -416,64 +588,75 @@ find_mark(const std::vector<uint32_t> &pic, uint32_t view, const xrt_fov &fov, f
+ 	return true;
+ }
+ 
+-TEST_CASE("the view of the room through the main compositor", "[.][needgpu]")
++//! The main compositor with the simulated head, and one client that shows the display's own images.
++struct Service
+ {
+-	setenv("XRT_COMPOSITOR_COMPUTE", "0", 1);
+-	setenv("OQVR_PASSTHROUGH", "auto", 1);
+-	setenv("OQVR_BOUNDARY_FILE", "off", 1);
+-	struct comp_target_factory ctf = comp_target_factory_debug_image;
+-	ctf.create_target = fake_create;
+-
+-	struct xrt_pose center = {};
+-	center.orientation.w = 1.f;
+-	struct xrt_device *xdev = simulated_hmd_create(SIMULATED_MOVEMENT_STATIONARY, &center);
+-	REQUIRE(xdev != nullptr);
+-	u_distortion_mesh_fill_in_compute(xdev);
+-	struct xrt_input *own_inputs = xdev->inputs;
+-	head_inputs[0] = own_inputs[0];
+-	head_inputs[1].name = XRT_INPUT_GENERIC_HEAD_DETECT;
+-	head_inputs[1].active = true;
+-	head_inputs[1].value.boolean = true;
+-	xdev->inputs = head_inputs;
+-	xdev->input_count = 2;
+-	xdev->supported.presence = true;
+-	xdev->update_inputs = fake_inputs;
+-	simulated_pose = xdev->get_tracked_pose;
+-	xdev->get_tracked_pose = fake_pose;
+-	const xrt_vec3 ipd = {0.063f, 0.0f, 0.0f};
+-	struct xrt_space_relation head = {};
++	struct xrt_device *xdev = nullptr;
++	struct xrt_input *own_inputs = nullptr;
+ 	struct xrt_fov fovs[2];
+ 	struct xrt_pose eyes[2];
+-	REQUIRE(xrt_device_get_view_poses(xdev, &ipd, (int64_t)os_monotonic_get_ns(), XRT_VIEW_TYPE_STEREO, 2, &head, fovs,
+-	                                  eyes) == XRT_SUCCESS);
+-
+ 	struct xrt_system_compositor *xsysc = nullptr;
+-	REQUIRE(comp_main_create_system_compositor(xdev, &ctf, nullptr, &xsysc) == XRT_SUCCESS);
+-
+-	struct xrt_session_info xsi = {};
+-	xsi.keep_on_discard = true;
+ 	struct xrt_session_event_sink sink = {push_event};
+ 	struct xrt_compositor_native *xcn = nullptr;
+-	REQUIRE(xrt_syscomp_create_native_compositor(xsysc, &xsi, &sink, &xcn) == XRT_SUCCESS);
+-	struct xrt_compositor *xc = &xcn->base;
++	struct xrt_compositor *xc = nullptr;
+ 	struct xrt_begin_session_info begin = {};
+-	begin.view_type = XRT_VIEW_TYPE_STEREO;
+-	REQUIRE(xrt_comp_begin_session(xc, &begin) == XRT_SUCCESS);
+-	xrt_syscomp_set_state(xsysc, xc, true, true, 0);
+-	xrt_syscomp_set_main_app_visibility(xsysc, xc, true);
+-
+-	struct xrt_swapchain_create_info info = {};
+-	info.create = XRT_SWAPCHAIN_CREATE_DISPLAY_IMAGES;
+-	info.bits = XRT_SWAPCHAIN_USAGE_COLOR;
+-	info.format = VK_FORMAT_B8G8R8A8_UNORM;
+-	info.sample_count = info.face_count = info.array_size = info.mip_count = 1;
+-	info.width = kWidth;
+-	info.height = kHeight;
+ 	struct xrt_swapchain *xsc = nullptr;
+-	REQUIRE(xrt_comp_create_swapchain(xc, &info, &xsc) == XRT_SUCCESS);
++	struct xrt_system_devices xsysd = {};
++	struct xrt_space_overseer xso = {};
++
++	Service()
++	{
++		setenv("XRT_COMPOSITOR_COMPUTE", "0", 1);
++		setenv("OQVR_PASSTHROUGH", "auto", 1);
++		setenv("OQVR_BOUNDARY_FILE", "off", 1);
++		struct comp_target_factory ctf = comp_target_factory_debug_image;
++		ctf.create_target = fake_create;
++
++		struct xrt_pose center = {};
++		center.orientation.w = 1.f;
++		xdev = simulated_hmd_create(SIMULATED_MOVEMENT_STATIONARY, &center);
++		REQUIRE(xdev != nullptr);
++		u_distortion_mesh_fill_in_compute(xdev);
++		own_inputs = xdev->inputs;
++		head_inputs[0] = own_inputs[0];
++		head_inputs[1].name = XRT_INPUT_GENERIC_HEAD_DETECT;
++		head_inputs[1].active = true;
++		head_inputs[1].value.boolean = true;
++		xdev->inputs = head_inputs;
++		xdev->input_count = 2;
++		xdev->supported.presence = true;
++		xdev->update_inputs = fake_inputs;
++		simulated_pose = xdev->get_tracked_pose;
++		xdev->get_tracked_pose = fake_pose;
++		const xrt_vec3 ipd = {0.063f, 0.0f, 0.0f};
++		struct xrt_space_relation head = {};
++		REQUIRE(xrt_device_get_view_poses(xdev, &ipd, (int64_t)os_monotonic_get_ns(), XRT_VIEW_TYPE_STEREO, 2, &head,
++		                                  fovs, eyes) == XRT_SUCCESS);
+ 
+-	// The client, showing the display's own images.
+-	auto client_frame = [&] {
++		REQUIRE(comp_main_create_system_compositor(xdev, &ctf, nullptr, &xsysc) == XRT_SUCCESS);
++
++		struct xrt_session_info xsi = {};
++		xsi.keep_on_discard = true;
++		REQUIRE(xrt_syscomp_create_native_compositor(xsysc, &xsi, &sink, &xcn) == XRT_SUCCESS);
++		xc = &xcn->base;
++		begin.view_type = XRT_VIEW_TYPE_STEREO;
++		REQUIRE(xrt_comp_begin_session(xc, &begin) == XRT_SUCCESS);
++		xrt_syscomp_set_state(xsysc, xc, true, true, 0);
++		xrt_syscomp_set_main_app_visibility(xsysc, xc, true);
++
++		struct xrt_swapchain_create_info info = {};
++		info.create = XRT_SWAPCHAIN_CREATE_DISPLAY_IMAGES;
++		info.bits = XRT_SWAPCHAIN_USAGE_COLOR;
++		info.format = VK_FORMAT_B8G8R8A8_UNORM;
++		info.sample_count = info.face_count = info.array_size = info.mip_count = 1;
++		info.width = kWidth;
++		info.height = kHeight;
++		REQUIRE(xrt_comp_create_swapchain(xc, &info, &xsc) == XRT_SUCCESS);
++	}
++
++	void
++	client_frame()
++	{
+ 		uint32_t index = 0;
+ 		REQUIRE(xrt_swapchain_acquire_image(xsc, &index) == XRT_SUCCESS);
+ 		REQUIRE(xrt_swapchain_wait_image(xsc, 1000000000, index) == XRT_SUCCESS);
+@@ -501,7 +684,68 @@ TEST_CASE("the view of the room through the main compositor", "[.][needgpu]")
+ 		}
+ 		REQUIRE(xrt_comp_layer_projection(xc, xdev, xscs, &data) == XRT_SUCCESS);
+ 		REQUIRE(xrt_comp_layer_commit(xc, XRT_GRAPHICS_SYNC_HANDLE_INVALID) == XRT_SUCCESS);
+-	};
++	}
++
++	//! The boundary, a circle of 1 m around the middle.
++	void
++	stage()
++	{
++		xsysd.static_roles.head = xdev;
++		xsysd.get_roles = fake_roles;
++		xso.get_reference_space_offset = fake_stage;
++		u_system_menu_set_system(&xsysd, &xso);
++	}
++
++	void
++	end()
++	{
++		xrt_comp_end_session(xc);
++		xrt_swapchain_reference(&xsc, nullptr);
++		xrt_comp_native_destroy(&xcn);
++		xrt_syscomp_destroy(&xsysc);
++	}
++
++	void
++	end_head()
++	{
++		xdev->inputs = own_inputs;
++		xdev->input_count = 1;
++		xrt_device_destroy(&xdev);
++	}
++};
++
++/*!
++ * Whatever ends the view, nothing of it stays: no picture anywhere, and nothing in the target's images, which are
++ * not drawn again as long as the client's image is on the panel. Lines of one colour are what a cleared one has.
++ */
++static void
++nothing_left(const char *after)
++{
++	CAPTURE(after);
++	for (int ms = 0; ms < 3000 && u_passthrough_wanted(); ms++) {
++		usleep(1000);
++	}
++	CHECK_FALSE(u_passthrough_wanted());
++	usleep(100000); // a few frames
++	CHECK_FALSE(u_passthrough_is_shown());
++	CHECK(find_pattern() == 0);
++	for (uint32_t i = 0; i < fake_ct->image_count; i++) {
++		CAPTURE(i);
++		std::vector<uint32_t> pic;
++		read_back(fake_ct, i, pic);
++		const uint32_t first = pic[0] & 0xffffff;
++		CHECK(first == 0);
++		CHECK(std::all_of(pic.begin(), pic.end(), [first](uint32_t v) { return (v & 0xffffff) == first; }));
++	}
++}
++
++TEST_CASE("the view of the room through the main compositor", "[.][needgpu]")
++{
++	Service svc;
++	struct xrt_compositor *xc = svc.xc;
++	const struct xrt_fov *fovs = svc.fovs;
++	const struct xrt_pose *eyes = svc.eyes;
++	auto client_frame = [&] { svc.client_frame(); };
+ 	client_frame();
+ 	REQUIRE(wait_for(client_only, 10));
+ 
+@@ -587,26 +831,6 @@ TEST_CASE("the view of the room through the main compositor", "[.][needgpu]")
+ 
+ 	CHECK_FALSE(u_passthrough_is_missing());
+ 
+-	// Whatever ends the view, nothing of it stays: no picture anywhere, and nothing in the target's images, which are
+-	// not drawn again as long as the client's image is on the panel. Lines of one colour are what a cleared one has.
+-	auto nothing_left = [&](const char *after) {
+-		CAPTURE(after);
+-		for (int ms = 0; ms < 3000 && u_passthrough_wanted(); ms++) {
+-			usleep(1000);
+-		}
+-		CHECK_FALSE(u_passthrough_wanted());
+-		usleep(100000); // a few frames
+-		CHECK_FALSE(u_passthrough_is_shown());
+-		CHECK(find_pattern() == 0);
+-		for (uint32_t i = 0; i < fake_ct->image_count; i++) {
+-			CAPTURE(i);
+-			std::vector<uint32_t> pic;
+-			read_back(fake_ct, i, pic);
+-			const uint32_t first = pic[0] & 0xffffff;
+-			CHECK(first == 0);
+-			CHECK(std::all_of(pic.begin(), pic.end(), [first](uint32_t v) { return (v & 0xffffff) == first; }));
+-		}
+-	};
+ 	CHECK(find_pattern() > 0); // the search works
+ 
+ 	// No longer asked for: gone, and asked for again it is back.
+@@ -635,13 +859,8 @@ TEST_CASE("the view of the room through the main compositor", "[.][needgpu]")
+ 	CHECK_FALSE(u_passthrough_is_shown());
+ 
+ 	// The boundary, a circle of 1 m: half way through the fade the room stays half visible, on the second plane.
+-	struct xrt_system_devices xsysd = {};
+-	xsysd.static_roles.head = xdev;
+-	xsysd.get_roles = fake_roles;
+-	struct xrt_space_overseer xso = {};
+-	xso.get_reference_space_offset = fake_stage;
+ 	head_x = 0.4f;
+-	u_system_menu_set_system(&xsysd, &xso);
++	svc.stage();
+ 	REQUIRE(wait_for(client_only, 20));
+ 	CHECK_FALSE(u_passthrough_is_shown());
+ 	head_x = 1.125f;
+@@ -723,20 +942,162 @@ TEST_CASE("the view of the room through the main compositor", "[.][needgpu]")
+ 	nothing_left("the last session ended");
+ 
+ 	// The service stops under the view.
+-	REQUIRE(xrt_comp_begin_session(xc, &begin) == XRT_SUCCESS);
++	REQUIRE(xrt_comp_begin_session(xc, &svc.begin) == XRT_SUCCESS);
+ 	u_passthrough_set_asked(true);
+ 	client_frame();
+ 	REQUIRE(wait_for(whole, 10));
+-	xrt_comp_end_session(xc);
+-	xrt_swapchain_reference(&xsc, nullptr);
+-	xrt_comp_native_destroy(&xcn);
+-	xrt_syscomp_destroy(&xsysc);
++	grey_at_end = 0;
++	svc.end();
++	CHECK(grey_at_end == 0);
+ 	cams.end();
+ 	CHECK_FALSE(u_passthrough_wanted());
+ 	CHECK(find_pattern() == 0);
+ 	CHECK(lent.load() == returned.load());
+ 	u_passthrough_set_rig(nullptr);
+-	xdev->inputs = own_inputs;
+-	xdev->input_count = 1;
+-	xrt_device_destroy(&xdev);
++	svc.end_head();
++}
++
++static bool
++all_dark(const std::vector<uint32_t> &pic, uint32_t mask)
++{
++	return !pic.empty() && std::all_of(pic.begin(), pic.end(), [mask](uint32_t v) { return (v & mask) == 0; });
++}
++
++TEST_CASE("a step of drawing the room that fails ends the view for good", "[.][needgpu]")
++{
++	struct Step
++	{
++		Fault fault;
++		bool over; //!< in the fade outside the boundary, with the wall, over the client's image; else alone
++		const char *why;
++	};
++	const Step step = GENERATE(Step{Fault::PipelineAlone, false, "its GPU pipelines could not be made"},
++	                           Step{Fault::PipelineBlended, false, "its GPU pipelines could not be made"},
++	                           Step{Fault::PipelineOver, false, "its GPU pipelines could not be made"},
++	                           Step{Fault::Memory, false, "no GPU memory to draw it with"},
++	                           Step{Fault::MemorySecondSet, false, "no GPU memory to draw it with"},
++	                           Step{Fault::Memory, true, "no GPU memory to draw it with"},
++	                           Step{Fault::MemorySecondSet, true, "no GPU memory for a frame with it"},
++	                           Step{Fault::Begin, false, "the GPU did not take a frame with it"},
++	                           Step{Fault::End, true, "the GPU did not take a frame with it"},
++	                           Step{Fault::Submit, false, "the GPU did not take a frame with it"},
++	                           Step{Fault::Submit, true, "the GPU did not take a frame with it"},
++	                           Step{Fault::Finish, false, "the GPU did not finish a frame with it"},
++	                           Step{Fault::Present, false, "the display did not take a frame with it"},
++	                           Step{Fault::Present, true, "the display did not take a frame with it"},
++	                           Step{Fault::Clear, false, "an image that showed it could not be cleared"});
++	const bool at_start = step.fault <= Fault::PipelineOver;
++	CAPTURE((int)step.fault, step.over);
++
++	head_x = 0.0f;
++	head_tracked = head_worn = true;
++	room_pipelines = 0;
++	picture_next = false;
++	fault_picture.clear();
++	grey_at_end = 0;
++	fault = at_start ? step.fault : Fault::None;
++	Service svc;
++	Cameras cams;
++	cams.start();
++	svc.client_frame();
++	REQUIRE(wait_for(client_only, 10));
++	const int made = room_pipelines.load();
++	CHECK(made == (step.fault == Fault::PipelineAlone ? 2 : 3));
++	const int cleared_before = cleared.load();
++
++	if (at_start) {
++		// Never in the menu, and nothing comes for whoever asks all the same.
++		CHECK_FALSE(u_passthrough_is_offered());
++		u_passthrough_set_asked(true);
++	} else {
++		CHECK(u_passthrough_is_offered());
++		CHECK(u_passthrough_failure() == nullptr);
++		if (step.over) {
++			svc.stage();
++			head_x = 1.125f;
++			REQUIRE(wait_for(over, 60));
++		} else {
++			u_passthrough_set_asked(true);
++			REQUIRE(wait_for(whole, 20));
++		}
++		CHECK(u_passthrough_is_shown());
++		CHECK(find_pattern() > 0);
++		{
++			std::lock_guard<std::mutex> l(picture_lock);
++			const std::vector<uint32_t> &pic = step.over ? over_picture : own_picture;
++			CHECK(grey(pic) > pic.size() / 2);
++		}
++		fault = step.fault;
++		if (step.fault == Fault::Clear) {
++			u_passthrough_set_asked(false);
++		}
++		for (int ms = 0; ms < 5000 && u_passthrough_failure() == nullptr; ms++) {
++			usleep(1000);
++		}
++		CHECK(fault.load() == Fault::None); // it was met
++		usleep(100000);
++	}
++
++	REQUIRE(u_passthrough_failure() != nullptr);
++	CHECK(std::string(u_passthrough_failure()) == step.why);
++	if (step.fault == Fault::Memory || step.fault == Fault::MemorySecondSet) {
++		// The frame it happened in was shown: with nothing of an earlier one. The wall may be in it.
++		std::lock_guard<std::mutex> l(picture_lock);
++		const bool wall = step.over && step.fault == Fault::Memory;
++		CHECK(grey(fault_picture) == 0);
++		CHECK((wall ? middle_alpha(fault_picture) == 0 : all_dark(fault_picture, step.over ? ~0u : 0xffffffu)));
++	}
++
++	// The application is back, whoever asks, wherever the head is, and nothing is tried again.
++	for (int i = 0; i < 2; i++) {
++		CHECK_FALSE(u_passthrough_is_offered());
++		CHECK_FALSE(u_passthrough_is_shown());
++		CHECK_FALSE(u_passthrough_wanted());
++		CHECK((at_start || !u_passthrough_is_asked())); // without the pipelines there is nobody to take it back
++		if (step.over) {
++			REQUIRE(wait_for(over, 10)); // the wall, over it
++			std::lock_guard<std::mutex> l(picture_lock);
++			CHECK(middle_alpha(over_picture) == 0);
++		} else {
++			REQUIRE(wait_for(client_only, 10));
++		}
++		u_passthrough_set_asked(true);
++		usleep(100000);
++	}
++	CHECK(room_pipelines.load() == made);
++	u_passthrough_set_asked(false);
++
++	u_system_menu_set_system(nullptr, nullptr);
++	head_x = 0.0f;
++	REQUIRE(wait_for(client_only, 20));
++	if (step.over) {
++		// The images have the wall's last frames instead.
++		CHECK(find_pattern() == 0);
++		for (uint32_t i = 0; i < fake_ct->image_count; i++) {
++			CAPTURE(i);
++			std::vector<uint32_t> pic;
++			read_back(fake_ct, i, pic);
++			CHECK(grey(pic) == 0);
++		}
++	} else if (step.fault != Fault::Clear) {
++		nothing_left("a fault");
++	} else {
++		CHECK(find_pattern() == 0);
++	}
++	CHECK((at_start ? cleared.load() == cleared_before : cleared.load() > cleared_before));
++	if (step.fault == Fault::Clear) {
++		size_t left = 0;
++		for (uint32_t i = 0; i < fake_ct->image_count; i++) {
++			std::vector<uint32_t> pic;
++			read_back(fake_ct, i, pic);
++			left += grey(pic);
++		}
++		CHECK(left > 0);
++	}
++	svc.end();
++	CHECK(grey_at_end == 0); // the image that could not be cleared was tried again
++	cams.end();
++	CHECK(find_pattern() == 0);
++	u_passthrough_set_rig(nullptr);
++	svc.end_head();
+ }
+diff --git a/tests/tests_passthrough.cpp b/tests/tests_passthrough.cpp
+index b79a16ad..2bf5c313 100644
+--- a/tests/tests_passthrough.cpp
++++ b/tests/tests_passthrough.cpp
+@@ -15,6 +15,7 @@
+ #include <atomic>
+ #include <cfloat>
+ #include <cstring>
++#include <string>
+ #include <thread>
+ #include <vector>
+ 
+@@ -655,3 +656,36 @@ TEST_CASE("passthrough: offered only with cameras")
+ 	CHECK_FALSE(u_passthrough_is_offered());
+ 	u_passthrough_set_rig(nullptr);
+ }
++
++TEST_CASE("passthrough: a compositor that failed gets nothing more, whatever is asked for")
++{
++	Sheets s;
++	const u_passthrough_rig rig = make_rig();
++	u_passthrough_set_rig(&rig);
++	u_passthrough_set_offered(true);
++	s.fill();
++	CHECK(u_passthrough_is_offered());
++	CHECK(u_passthrough_failure() == nullptr);
++
++	u_passthrough_fail("the first");
++	u_passthrough_fail("the second");
++	CHECK(std::string(u_passthrough_failure()) == "the first");
++	CHECK_FALSE(u_passthrough_is_offered());
++	u_passthrough_want(true);
++	CHECK_FALSE(u_passthrough_wanted());
++	CHECK_FALSE(s.write(100));
++	u_passthrough_end();
++	CHECK(s.left() == 0);
++
++	// The cameras' next start changes nothing about it, a new compositor does.
++	u_passthrough_stop();
++	u_passthrough_start();
++	u_passthrough_want(true);
++	CHECK_FALSE(u_passthrough_wanted());
++	u_passthrough_forget_failure();
++	CHECK(u_passthrough_is_offered());
++	u_passthrough_want(true);
++	CHECK(s.write(101));
++	u_passthrough_end();
++	u_passthrough_set_offered(false);
++}
+-- 
+2.53.0
+

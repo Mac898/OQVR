@@ -1,0 +1,539 @@
+From dac9e91d509641ad7fb956d72703bd4d39187530 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 10 Dec 2026 01:28:47 +1100
+Subject: [PATCH] st/steamvr_drv: mirror each eye on its own and import sets on
+ first use
+
+SteamVR mirrors an eye by swapping the min and max of its texture bounds.
+One flip_y for the whole projection layer, set when either eye was
+mirrored, turned the other eye upside down whenever the two differed.
+Each view now carries its bounds as a signed normalized rect, which every
+Monado render path samples mirrored.
+
+Sets are imported into Monado when they are first handed out or
+submitted, not when created: SteamVR also asks for sets this component
+never sees, some applications one per frame, and each import cost a
+Monado swapchain and a round trip to the service.
+
+Logged: the layers' bounds whenever their mirroring changes, the first
+sets one by one with their use, and the rest of the set and index
+counters every few seconds while they change.
+---
+ .../steamvr_drv/ovrd_direct_mode.cpp          | 251 +++++++++++++-----
+ .../steamvr_drv/ovrd_direct_mode.hpp          |  46 +++-
+ 2 files changed, 229 insertions(+), 68 deletions(-)
+
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.cpp b/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.cpp
+index c71befec..9b67b70d 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.cpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.cpp
+@@ -11,12 +11,18 @@
+  *   SharedTextureHandle_t through vrserver's IPC resource manager, which also
+  *   holds the image description, so the three images are allocated there
+  *   (IVRIPCResourceManagerClient::NewSharedVulkanImage). Their memory, a
+- *   dma-buf, is imported into one Monado swapchain per set, as images created
+- *   with the same parameters as SteamVR's (ovrd_shared_image.hpp).
++ *   dma-buf, is imported into one Monado swapchain per set when the set is
++ *   first handed out or submitted: sets that never reach this component
++ *   (SteamVR also asks for sets it only uses itself, some apps one per frame)
++ *   cost no Monado swapchain. The import creates images with the same
++ *   parameters as SteamVR's (ovrd_shared_image.hpp).
+  * - GetNextSwapTextureSetIndex: returns the image currently acquired for
+  *   rendering; one image per set is kept acquired (and waited) at all times.
+  * - SubmitLayer: one projection layer per call, eye poses = HMD pose times the
+- *   eye-to-head transform, FOV from the submitted projection matrix.
++ *   eye-to-head transform, FOV from the submitted projection matrix. Each eye's
++ *   VRTextureBounds_t becomes its view's normalized rect as it is: a mirrored
++ *   eye (min > max) gets a negative extent, which every Monado render path
++ *   samples mirrored, so the two eyes may differ.
+  * - Present: releases the submitted images, commits the frame, acquires the
+  *   next images.
+  * - PostPresent: waits for Monado's next frame (wait_frame + begin_frame), so
+@@ -38,6 +44,7 @@
+ 
+ extern "C" {
+ #include "math/m_api.h"
++#include "os/os_time.h"
+ #include "util/u_debug.h"
+ }
+ 
+@@ -152,6 +159,14 @@ receive_image_fd(vr::IVRIPCResourceManagerClient *rm, vr::SharedTextureHandle_t
+ }
+ 
+ 
++//! Mirroring of one eye's bounds: bit 0 u (uMin > uMax), bit 1 v (vMin > vMax).
++static uint8_t
++bounds_mirror(const vr::VRTextureBounds_t &b)
++{
++	return (uint8_t)((b.uMin > b.uMax ? 1 : 0) | (b.vMin > b.vMax ? 2 : 0));
++}
++
++
+ /*
+  *
+  * Member functions.
+@@ -175,6 +190,7 @@ OvrdDirectMode::~OvrdDirectMode()
+ 		destroy_set(set);
+ 	}
+ 	m_sets.clear();
++	log_summary(true);
+ 
+ 	if (m_xcn != nullptr && m_session_running) {
+ 		xrt_comp_end_session(&m_xcn->base);
+@@ -257,6 +273,39 @@ OvrdDirectMode::find_set(vr::SharedTextureHandle_t handle, uint32_t *out_index)
+ 	return nullptr;
+ }
+ 
++bool
++OvrdDirectMode::import_set(TextureSet *set)
++{
++	if (set->xsc != nullptr) {
++		return true;
++	}
++	if (set->import_failed) {
++		return false;
++	}
++
++	struct xrt_image_native natives[kSetImages] = {};
++	for (uint32_t i = 0; i < kSetImages; i++) {
++		natives[i].handle = set->fds[i];
++		natives[i].size = set->sizes[i];
++	}
++
++	// The IPC client sends copies of the descriptors, ours are closed here.
++	xrt_result_t xret = xrt_comp_import_swapchain(&m_xcn->base, &set->import_info, natives, kSetImages, &set->xsc);
++	for (uint32_t i = 0; i < kSetImages; i++) {
++		close(set->fds[i]);
++		set->fds[i] = -1;
++	}
++	if (xret != XRT_SUCCESS || set->xsc == nullptr) {
++		ovrd_log_xret("direct mode: Monado swapchain import failed", xret);
++		set->xsc = nullptr;
++		set->import_failed = true;
++		return false;
++	}
++
++	acquire_next(set);
++	return true;
++}
++
+ void
+ OvrdDirectMode::acquire_next(TextureSet *set)
+ {
+@@ -281,14 +330,53 @@ OvrdDirectMode::acquire_next(TextureSet *set)
+ void
+ OvrdDirectMode::destroy_set(TextureSet *set)
+ {
+-	if (set->acquired >= 0) {
++	if (set->xsc != nullptr && set->acquired >= 0) {
+ 		xrt_swapchain_release_image(set->xsc, (uint32_t)set->acquired);
+ 	}
+ 	xrt_swapchain_reference(&set->xsc, nullptr);
++	for (uint32_t i = 0; i < kSetImages; i++) {
++		if (set->fds[i] >= 0) {
++			close(set->fds[i]);
++		}
++	}
+ 	unref_handles(set->handles, kSetImages);
++
++	bool unused = set->handed_out == 0 && set->submits == 0;
++	if (m_sets_destroyed++ < kSetsLogged) {
++		ovrd_log("direct mode: set of pid %u %ux%u destroyed after %" PRId64
++		         " ms, handed out %u times, submitted %u times\n",
++		         set->pid, set->width, set->height, (os_monotonic_get_ns() - set->created_ns) / 1000000,
++		         set->handed_out, set->submits);
++	}
++	m_summary.destroyed++;
++	if (unused) {
++		m_summary.destroyed_unused++;
++	}
+ 	delete set;
+ }
+ 
++void
++OvrdDirectMode::log_summary(bool force)
++{
++	int64_t now = os_monotonic_get_ns();
++	if (m_summary.since_ns == 0) {
++		m_summary.since_ns = now;
++	}
++	if (!force && now - m_summary.since_ns < kSummaryPeriodNs) {
++		return;
++	}
++
++	const Summary &c = m_summary;
++	if (c.created != 0 || c.destroyed != 0 || c.index_mismatches != 0 || c.pattern_changes != 0) {
++		ovrd_log("direct mode: in %.1f s: %u sets created, %u destroyed (%u never handed out or submitted), "
++		         "%zu live, %u submits of an image not handed out, %u changes of the layers' mirroring\n",
++		         (double)(now - c.since_ns) / 1e9, c.created, c.destroyed, c.destroyed_unused, m_sets.size(),
++		         c.index_mismatches, c.pattern_changes);
++	}
++	m_summary = {};
++	m_summary.since_ns = now;
++}
++
+ void
+ OvrdDirectMode::CreateSwapTextureSet(uint32_t unPid,
+                                      const SwapTextureSetDesc_t *pSwapTextureSetDesc,
+@@ -304,8 +392,10 @@ OvrdDirectMode::CreateSwapTextureSet(uint32_t unPid,
+ 	}
+ 
+ 	const SwapTextureSetDesc_t *d = pSwapTextureSetDesc;
+-	ovrd_log("direct mode: CreateSwapTextureSet pid %u %ux%u format %u samples %u\n", unPid, d->nWidth,
+-	         d->nHeight, d->nFormat, d->nSampleCount);
++	if (m_sets_created < kSetsLogged) {
++		ovrd_log("direct mode: CreateSwapTextureSet pid %u %ux%u format %u samples %u\n", unPid, d->nWidth,
++		         d->nHeight, d->nFormat, d->nSampleCount);
++	}
+ 
+ 	// Initialised asynchronously by vrserver: fetch it on use, not in Init.
+ 	vr::IVRIPCResourceManagerClient *rm = vr::VRIPCResourceManager();
+@@ -332,65 +422,58 @@ OvrdDirectMode::CreateSwapTextureSet(uint32_t unPid,
+ 
+ 	// The images SteamVR's compositor creates and the ones Monado's import creates must be alike.
+ 	const struct ovrd_shared_image_request req = ovrd_direct_image_request(d->nFormat, d->nWidth, d->nHeight);
+-	struct xrt_swapchain_create_info info = {};
+-	if (!ovrd_shared_image_import_info(req, &info)) {
++	struct xrt_swapchain_create_info import_info = {};
++	if (!ovrd_shared_image_import_info(req, &import_info)) {
+ 		ovrd_log("direct mode: format %u images cannot be imported as created\n", d->nFormat);
+ 		return;
+ 	}
+ 
+-	vr::SharedTextureHandle_t handles[kSetImages] = {};
+-	struct xrt_image_native natives[kSetImages] = {};
++	TextureSet *set = new TextureSet{};
++	set->pid = unPid;
++	set->import_info = import_info;
++	set->width = d->nWidth;
++	set->height = d->nHeight;
++	set->acquired = -1;
++	set->created_ns = os_monotonic_get_ns();
++	for (uint32_t i = 0; i < kSetImages; i++) {
++		set->fds[i] = -1;
++	}
++
+ 	uint32_t count = 0;
+ 	for (; count < kSetImages; count++) {
+ 		if (!rm->NewSharedVulkanImage(req.format, req.width, req.height, req.renderable, req.mappable,
+-		                              req.compute, 1, 1, 0, 0, &handles[count])) {
++		                              req.compute, 1, 1, 0, 0, &set->handles[count])) {
+ 			ovrd_log("direct mode: NewSharedVulkanImage failed\n");
+ 			break;
+ 		}
+-		int fd = -1;
+-		uint64_t size = 0;
+-		if (!receive_image_fd(rm, handles[count], &fd, &size)) {
+-			rm->UnrefResource(handles[count]);
++		if (!receive_image_fd(rm, set->handles[count], &set->fds[count], &set->sizes[count])) {
++			rm->UnrefResource(set->handles[count]);
++			set->handles[count] = 0;
+ 			break;
+ 		}
+-		natives[count].handle = fd;
+-		natives[count].size = size;
+ 	}
+-
+-	struct xrt_swapchain *xsc = nullptr;
+-	xrt_result_t xret = XRT_ERROR_ALLOCATION;
+-	if (count == kSetImages) {
+-		// The IPC client sends copies of the descriptors, ours are closed below.
+-		xret = xrt_comp_import_swapchain(&m_xcn->base, &info, natives, kSetImages, &xsc);
+-		if (xret != XRT_SUCCESS) {
+-			ovrd_log_xret("direct mode: Monado swapchain import failed", xret);
++	if (count < kSetImages) {
++		for (uint32_t i = 0; i < count; i++) {
++			close(set->fds[i]);
+ 		}
+-	}
+-	for (uint32_t i = 0; i < count; i++) {
+-		close((int)natives[i].handle);
+-	}
+-	if (xret != XRT_SUCCESS || xsc == nullptr) {
+-		unref_handles(handles, count);
++		unref_handles(set->handles, count);
++		delete set;
+ 		return;
+ 	}
+ 
+-	TextureSet *set = new TextureSet{};
+-	set->pid = unPid;
+-	set->xsc = xsc;
+-	set->width = d->nWidth;
+-	set->height = d->nHeight;
+-	set->acquired = -1;
+-
++	bool log_set = m_sets_created++ < kSetsLogged;
+ 	for (uint32_t i = 0; i < kSetImages; i++) {
+-		set->handles[i] = handles[i];
+-		pOutSwapTextureSet->rSharedTextureHandles[i] = handles[i];
+-		ovrd_log("direct mode:   image %u handle %" PRIu64 " size %" PRIu64 "\n", i, handles[i],
+-		         natives[i].size);
++		pOutSwapTextureSet->rSharedTextureHandles[i] = set->handles[i];
++		if (log_set) {
++			ovrd_log("direct mode:   image %u handle %" PRIu64 " size %" PRIu64 "\n", i, set->handles[i],
++			         set->sizes[i]);
++		}
+ 	}
+ 	pOutSwapTextureSet->unTextureFlags = 0;
+ 
+-	acquire_next(set);
+ 	m_sets.push_back(set);
++	m_summary.created++;
++	log_summary(false);
+ }
+ 
+ void
+@@ -411,6 +494,7 @@ OvrdDirectMode::DestroySwapTextureSet(vr::SharedTextureHandle_t sharedTextureHan
+ 		}
+ 	}
+ 	destroy_set(set);
++	log_summary(false);
+ }
+ 
+ void
+@@ -426,6 +510,7 @@ OvrdDirectMode::DestroyAllSwapTextureSets(uint32_t unPid)
+ 			++it;
+ 		}
+ 	}
++	log_summary(true);
+ }
+ 
+ void
+@@ -439,6 +524,11 @@ OvrdDirectMode::GetNextSwapTextureSetIndex(vr::SharedTextureHandle_t sharedTextu
+ 			(*pIndices)[eye] = 0;
+ 			continue;
+ 		}
++		set->handed_out++;
++		if (!import_set(set)) {
++			(*pIndices)[eye] = 0;
++			continue;
++		}
+ 		if (set->acquired < 0) {
+ 			acquire_next(set);
+ 		}
+@@ -465,9 +555,16 @@ OvrdDirectMode::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2])
+ 			ovrd_log("direct mode: SubmitLayer unknown handle %" PRIu64 "\n", perEye[eye].hTexture);
+ 			return;
+ 		}
++		set->submits++;
++		if (!import_set(set)) {
++			return;
++		}
+ 		if (set->acquired != (int32_t)index) {
+ 			// SteamVR rendered into an image we did not hand out; show what we hold.
+-			TRACE("direct mode: submitted index %u, acquired %d\n", index, set->acquired);
++			if (m_summary.index_mismatches++ == 0) {
++				ovrd_log("direct mode: pid %u submitted image %u, handed out %d\n", set->pid, index,
++				         set->acquired);
++			}
+ 			if (set->acquired < 0) {
+ 				return;
+ 			}
+@@ -526,34 +623,57 @@ OvrdDirectMode::fill_view(const TextureSet *set,
+                           const vr::VRTextureBounds_t &bounds,
+                           const struct xrt_pose &pose,
+                           const struct xrt_fov &fov,
+-                          struct xrt_layer_projection_view_data *out_view,
+-                          bool *out_flip_y)
++                          struct xrt_layer_projection_view_data *out_view)
+ {
+-	float u0 = bounds.uMin, u1 = bounds.uMax;
+-	float v0 = bounds.vMin, v1 = bounds.vMax;
+-
+-	// OpenVR flips an image by swapping vMin and vMax.
+-	if (v0 > v1) {
+-		float tmp = v0;
+-		v0 = v1;
+-		v1 = tmp;
+-		*out_flip_y = true;
+-	}
++	// OpenVR mirrors an eye by swapping min and max; the signed extent keeps that per view.
++	float u0 = std::fmin(bounds.uMin, bounds.uMax);
++	float v0 = std::fmin(bounds.vMin, bounds.vMax);
+ 
+ 	out_view->sub.image_index = index;
+ 	out_view->sub.array_index = 0;
+ 	out_view->sub.rect.offset.w = (int32_t)(u0 * set->width);
+ 	out_view->sub.rect.offset.h = (int32_t)(v0 * set->height);
+-	out_view->sub.rect.extent.w = (int32_t)((u1 - u0) * set->width);
+-	out_view->sub.rect.extent.h = (int32_t)((v1 - v0) * set->height);
+-	out_view->sub.norm_rect.x = u0;
+-	out_view->sub.norm_rect.y = v0;
+-	out_view->sub.norm_rect.w = u1 - u0;
+-	out_view->sub.norm_rect.h = v1 - v0;
++	out_view->sub.rect.extent.w = (int32_t)(std::fabs(bounds.uMax - bounds.uMin) * set->width);
++	out_view->sub.rect.extent.h = (int32_t)(std::fabs(bounds.vMax - bounds.vMin) * set->height);
++	out_view->sub.norm_rect.x = bounds.uMin;
++	out_view->sub.norm_rect.y = bounds.vMin;
++	out_view->sub.norm_rect.w = bounds.uMax - bounds.uMin;
++	out_view->sub.norm_rect.h = bounds.vMax - bounds.vMin;
+ 	out_view->fov = fov;
+ 	out_view->pose = pose;
+ }
+ 
++void
++OvrdDirectMode::log_layer_pattern()
++{
++	bool changed = m_layer_count != m_pattern_layers;
++	for (uint32_t i = 0; i < m_layer_count; i++) {
++		const Layer &l = m_layers[i];
++		uint8_t p = (uint8_t)(bounds_mirror(l.bounds[0]) | bounds_mirror(l.bounds[1]) << 2);
++		changed = changed || p != m_pattern[i];
++		m_pattern[i] = p;
++	}
++	if (!changed) {
++		return;
++	}
++	m_pattern_layers = m_layer_count;
++	m_summary.pattern_changes++;
++	if (m_patterns_logged++ >= kPatternsLogged) {
++		return;
++	}
++
++	ovrd_log("direct mode: frame %" PRId64 ": %u layers\n", m_frame_id, m_layer_count);
++	for (uint32_t i = 0; i < m_layer_count; i++) {
++		const Layer &l = m_layers[i];
++		const vr::VRTextureBounds_t &a = l.bounds[0];
++		const vr::VRTextureBounds_t &b = l.bounds[1];
++		ovrd_log("direct mode:   layer %u pid %u/%u bounds left u %.3f..%.3f v %.3f..%.3f right u %.3f..%.3f "
++		         "v %.3f..%.3f\n",
++		         i, l.set[0]->pid, l.set[1]->pid, a.uMin, a.uMax, a.vMin, a.vMax, b.uMin, b.uMax, b.vMin,
++		         b.vMax);
++	}
++}
++
+ void
+ OvrdDirectMode::Present(vr::SharedTextureHandle_t syncTexture)
+ {
+@@ -581,6 +701,7 @@ OvrdDirectMode::Present(vr::SharedTextureHandle_t syncTexture)
+ 	frame_data.display_time_ns = m_display_time_ns;
+ 	frame_data.env_blend_mode = XRT_BLEND_MODE_OPAQUE;
+ 	xrt_comp_layer_begin(&m_xcn->base, &frame_data);
++	log_layer_pattern();
+ 
+ 	for (uint32_t i = 0; i < m_layer_count; i++) {
+ 		const Layer &l = m_layers[i];
+@@ -595,14 +716,11 @@ OvrdDirectMode::Present(vr::SharedTextureHandle_t syncTexture)
+ 		data.color_bias = {0.f, 0.f, 0.f, 0.f};
+ 		data.view_count = 2;
+ 
+-		bool flip_y = false;
+ 		struct xrt_swapchain *xscs[XRT_MAX_VIEWS] = {};
+ 		for (uint32_t eye = 0; eye < 2; eye++) {
+-			fill_view(l.set[eye], l.index[eye], l.bounds[eye], l.pose[eye], l.fov[eye], &data.proj.v[eye],
+-			          &flip_y);
++			fill_view(l.set[eye], l.index[eye], l.bounds[eye], l.pose[eye], l.fov[eye], &data.proj.v[eye]);
+ 			xscs[eye] = l.set[eye]->xsc;
+ 		}
+-		data.flip_y = flip_y;
+ 
+ 		xrt_comp_layer_projection(&m_xcn->base, m_xhmd, xscs, &data);
+ 	}
+@@ -620,6 +738,7 @@ OvrdDirectMode::Present(vr::SharedTextureHandle_t syncTexture)
+ 	m_frame_begun = false;
+ 	m_layer_count = 0;
+ 	m_presents++;
++	log_summary(false);
+ 
+ 	// Hand out the next images.
+ 	for (TextureSet *set : m_sets) {
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.hpp b/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.hpp
+index 7274adcf..879ae8ff 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.hpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.hpp
+@@ -11,6 +11,7 @@
+ 
+ #include "openvr_driver.h"
+ 
++#include <cstdint>
+ #include <mutex>
+ #include <vector>
+ 
+@@ -69,17 +70,33 @@ public:
+ private:
+ 	static constexpr uint32_t kSetImages = 3;
+ 	static constexpr uint32_t kMaxLayers = 16;
++	//! Sets logged one by one when created and when destroyed; the rest go into summaries.
++	static constexpr uint32_t kSetsLogged = 8;
++	//! Changes of the layers' mirroring logged in full; the rest go into summaries.
++	static constexpr uint32_t kPatternsLogged = 16;
++	//! Shortest time between two summary lines.
++	static constexpr int64_t kSummaryPeriodNs = 5000000000;
+ 
+ 	struct TextureSet
+ 	{
+ 		uint32_t pid;
++		//! Monado swapchain, imported when the set is first used; null before.
+ 		struct xrt_swapchain *xsc;
+ 		uint32_t width, height;
++		//! How Monado imports the images: as SteamVR's compositor created them.
++		struct xrt_swapchain_create_info import_info;
+ 		vr::SharedTextureHandle_t handles[kSetImages];
++		//! Image memory (dma-buf) kept for the import, -1 once imported.
++		int fds[kSetImages];
++		uint64_t sizes[kSetImages];
++		bool import_failed;
+ 		//! Image index currently handed to SteamVR for rendering, -1 if none.
+ 		int32_t acquired;
+ 		//! Set when the acquired image was submitted in the current frame.
+ 		bool submitted;
++		int64_t created_ns;
++		//! Times the set was handed out by GetNextSwapTextureSetIndex and submitted.
++		uint32_t handed_out, submits;
+ 	};
+ 
+ 	struct Layer
+@@ -91,8 +108,17 @@ private:
+ 		struct xrt_fov fov[2];
+ 	};
+ 
++	//! Counters since the last summary line.
++	struct Summary
++	{
++		uint32_t created, destroyed, destroyed_unused, index_mismatches, pattern_changes;
++		int64_t since_ns;
++	};
++
+ 	TextureSet *
+ 	find_set(vr::SharedTextureHandle_t handle, uint32_t *out_index);
++	bool
++	import_set(TextureSet *set);
+ 	void
+ 	acquire_next(TextureSet *set);
+ 	void
+@@ -105,8 +131,11 @@ private:
+ 	          const vr::VRTextureBounds_t &bounds,
+ 	          const struct xrt_pose &pose,
+ 	          const struct xrt_fov &fov,
+-	          struct xrt_layer_projection_view_data *out_view,
+-	          bool *out_flip_y);
++	          struct xrt_layer_projection_view_data *out_view);
++	void
++	log_layer_pattern();
++	void
++	log_summary(bool force);
+ 
+ 	struct xrt_system *m_xsys = nullptr;
+ 	struct xrt_system_compositor *m_xsysc = nullptr;
+@@ -131,4 +160,17 @@ private:
+ 	uint32_t m_presents = 0;
+ 	uint32_t m_dropped = 0;
+ 	bool m_logged_first_submit = false;
++
++	/*!
++	 * Mirroring per layer of the last logged frame: bits 0 and 1 the left
++	 * eye's u and v, bits 2 and 3 the right eye's; m_pattern_layers is that
++	 * frame's layer count (none logged yet: UINT32_MAX).
++	 */
++	uint8_t m_pattern[kMaxLayers] = {};
++	uint32_t m_pattern_layers = UINT32_MAX;
++	uint32_t m_patterns_logged = 0;
++
++	uint32_t m_sets_created = 0;
++	uint32_t m_sets_destroyed = 0;
++	Summary m_summary = {};
+ };
+-- 
+2.53.0
+

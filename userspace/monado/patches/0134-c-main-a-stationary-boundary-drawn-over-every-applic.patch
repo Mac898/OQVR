@@ -1,0 +1,1648 @@
+From cabb91b0145f8fe1b3b0d4959961a04fa9e84939 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 23:38:14 +1100
+Subject: [PATCH] c/main: a stationary boundary drawn over every application
+
+A circle around the STAGE origin, 1 m and on by default. Where the head or a
+controller with a tracked position comes within 0.5 m of it, the panels of its
+wall there fade in, each one quad layer under the system menu. With nothing
+near, no layer is added and a single projection layer keeps the fast path.
+
+The system menu gets a Boundary page (off, or the radius); the setting is kept
+in OQVR_BOUNDARY_FILE. OQVR_STAGE_BOUNDARY_M still sets the radius (0: none) and
+wins over the file. STAGE bounds stay the square inside the circle.
+---
+ doc/quest2-native-linux.md                   |   3 +-
+ src/xrt/auxiliary/util/CMakeLists.txt        |   2 +
+ src/xrt/auxiliary/util/u_boundary.c          | 303 ++++++++++++++
+ src/xrt/auxiliary/util/u_boundary.h          | 130 ++++++
+ src/xrt/auxiliary/util/u_system_menu.c       |   9 +
+ src/xrt/auxiliary/util/u_system_menu.h       |   4 +
+ src/xrt/auxiliary/util/u_system_menu_panel.c |  56 ++-
+ src/xrt/auxiliary/util/u_system_menu_panel.h |  19 +-
+ src/xrt/compositor/main/CMakeLists.txt       |   2 +
+ src/xrt/compositor/main/comp_boundary.c      | 418 +++++++++++++++++++
+ src/xrt/compositor/main/comp_boundary.h      |  35 ++
+ src/xrt/compositor/main/comp_compositor.c    |  27 +-
+ src/xrt/compositor/main/comp_stage_bounds.h  |   4 +-
+ src/xrt/compositor/main/comp_system_menu.c   |  30 +-
+ tests/CMakeLists.txt                         |   1 +
+ tests/tests_boundary.cpp                     | 198 +++++++++
+ tests/tests_system_menu_panel.cpp            |  30 +-
+ 17 files changed, 1244 insertions(+), 27 deletions(-)
+ create mode 100644 src/xrt/auxiliary/util/u_boundary.c
+ create mode 100644 src/xrt/auxiliary/util/u_boundary.h
+ create mode 100644 src/xrt/compositor/main/comp_boundary.c
+ create mode 100644 src/xrt/compositor/main/comp_boundary.h
+ create mode 100644 tests/tests_boundary.cpp
+
+diff --git a/doc/quest2-native-linux.md b/doc/quest2-native-linux.md
+index d0142035..871f9462 100644
+--- a/doc/quest2-native-linux.md
++++ b/doc/quest2-native-linux.md
+@@ -156,7 +156,8 @@ Each file documents its own switches at the top. The main ones:
+ | `OQVR_STAGE_RECENTRE`, `OQVR_STAGE_FLOOR_HEIGHT_M`, `OQVR_PROX_MODE`, ... | recentre button, floor height, the wearer's presence from the proximity sensor | `q2_comfort.h` |
+ | `OQVR_MENU_PANEL=off`, `OQVR_MENU_TOAST=off`, `OQVR_MENU_SOCK=path\|off` | the system menu not drawn, its notices not drawn, the menu daemon's socket or no link to it | `comp_system_menu.c`, `u_system_menu.h` |
+ | `OQVR_LOG_STATS_S` | seconds between two of a statistics line after the first ten minutes (default 60; 0 prints every one) | `u_stats_log.h` |
+-| `OQVR_STAGE_BOUNDARY_M` | a stationary boundary's radius around the STAGE origin (default 0: no bounds) | `comp_compositor.c` |
++| `OQVR_STAGE_BOUNDARY_M` | the stationary boundary's radius around the STAGE origin in metres (0.5 to 5; 0: none); wins over the file | `u_boundary.h` |
++| `OQVR_BOUNDARY_FILE=path\|off` | where the boundary set in the system menu is kept (default `/var/lib/oqvr/boundary`; no file: on, 1 m) | `u_boundary.h` |
+ 
+ ## Setting the floor
+ 
+diff --git a/src/xrt/auxiliary/util/CMakeLists.txt b/src/xrt/auxiliary/util/CMakeLists.txt
+index 95620b94..d2d09b2d 100644
+--- a/src/xrt/auxiliary/util/CMakeLists.txt
++++ b/src/xrt/auxiliary/util/CMakeLists.txt
+@@ -25,6 +25,8 @@ add_library(
+ 	u_body_tracker.h
+ 	u_body_tracker_ni.c
+ 	u_body_tracker_ni.h
++	u_boundary.c
++	u_boundary.h
+ 	u_builder_helpers.c
+ 	u_builder_helpers.h
+ 	u_builder_search.c
+diff --git a/src/xrt/auxiliary/util/u_boundary.c b/src/xrt/auxiliary/util/u_boundary.c
+new file mode 100644
+index 00000000..4434eaa8
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_boundary.c
+@@ -0,0 +1,303 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  The stationary boundary's setting and geometry. See u_boundary.h.
++ * @ingroup aux_util
++ */
++
++#include "util/u_boundary.h"
++
++#include "util/u_debug.h"
++#include "util/u_logging.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <math.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++DEBUG_GET_ONCE_OPTION(boundary_m, "OQVR_STAGE_BOUNDARY_M", NULL)
++DEBUG_GET_ONCE_OPTION(boundary_file, "OQVR_BOUNDARY_FILE", NULL)
++
++//! The width a panel should have, about.
++#define PANEL_WIDTH_M 0.8f
++//! The visibility's change per second at most.
++#define APPEAR_PER_S 10.0f
++#define GO_PER_S 4.0f
++
++static struct
++{
++	pthread_once_t once;
++	pthread_mutex_t lock;
++	struct u_boundary_settings s;
++} g_boundary = {.once = PTHREAD_ONCE_INIT, .lock = PTHREAD_MUTEX_INITIALIZER};
++
++
++/*
++ *
++ * The setting.
++ *
++ */
++
++static bool
++radius_ok(float r)
++{
++	return isfinite(r) && r >= U_BOUNDARY_RADIUS_MIN_M && r <= U_BOUNDARY_RADIUS_MAX_M;
++}
++
++static const char *
++file_path(void)
++{
++	const char *p = debug_get_option_boundary_file();
++	if (p == NULL || p[0] == '\0') {
++		return U_BOUNDARY_FILE_DEFAULT;
++	}
++	return strcmp(p, "off") == 0 ? NULL : p;
++}
++
++static void
++load_once(void)
++{
++	struct u_boundary_settings s = {.on = true, .radius_m = U_BOUNDARY_RADIUS_DEFAULT_M};
++	const char *from = "the default";
++
++	const char *env = debug_get_option_boundary_m();
++	const char *path = file_path();
++	bool by_env = false;
++	if (env != NULL && env[0] != '\0') {
++		char *end = NULL;
++		float r = strtof(env, &end);
++		by_env = end != env && *end == '\0' && (r == 0.0f || radius_ok(r));
++		if (by_env) {
++			s.on = r != 0.0f;
++			s.radius_m = s.on ? r : s.radius_m;
++			from = "OQVR_STAGE_BOUNDARY_M";
++		} else {
++			U_LOG_W("Boundary: OQVR_STAGE_BOUNDARY_M=%s ignored: not 0 or %.1f to %.1f m.", env,
++			        (double)U_BOUNDARY_RADIUS_MIN_M, (double)U_BOUNDARY_RADIUS_MAX_M);
++		}
++	}
++	if (!by_env && path != NULL && u_boundary_load_file(path, &s)) {
++		from = path;
++	}
++	g_boundary.s = s;
++	U_LOG_I("Boundary: %s, radius %.2f m (from %s).", s.on ? "on" : "off", (double)s.radius_m, from);
++}
++
++void
++u_boundary_get(struct u_boundary_settings *out)
++{
++	pthread_once(&g_boundary.once, load_once);
++	pthread_mutex_lock(&g_boundary.lock);
++	*out = g_boundary.s;
++	pthread_mutex_unlock(&g_boundary.lock);
++}
++
++bool
++u_boundary_set(const struct u_boundary_settings *s)
++{
++	if (!radius_ok(s->radius_m)) {
++		return false;
++	}
++	pthread_once(&g_boundary.once, load_once);
++	pthread_mutex_lock(&g_boundary.lock);
++	g_boundary.s = *s;
++	pthread_mutex_unlock(&g_boundary.lock);
++	return true;
++}
++
++bool
++u_boundary_save(void)
++{
++	struct u_boundary_settings s;
++	u_boundary_get(&s);
++	const char *path = file_path();
++	return path != NULL && u_boundary_save_file(path, &s);
++}
++
++bool
++u_boundary_parse(const char *text, struct u_boundary_settings *out)
++{
++	int version = 0, on = -1;
++	float r = 0.0f;
++	if (sscanf(text, "oqvr-boundary %d circle on %d radius_m %f", &version, &on, &r) != 3 || version != 1 ||
++	    (on != 0 && on != 1) || !radius_ok(r)) {
++		return false;
++	}
++	out->on = on == 1;
++	out->radius_m = r;
++	return true;
++}
++
++bool
++u_boundary_load_file(const char *path, struct u_boundary_settings *out)
++{
++	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
++	if (fd < 0) {
++		return false;
++	}
++	char text[128];
++	ssize_t n = read(fd, text, sizeof(text) - 1);
++	close(fd);
++	if (n <= 0) {
++		return false;
++	}
++	text[n] = '\0';
++	if (!u_boundary_parse(text, out)) {
++		U_LOG_W("Boundary: %s is not a boundary this version knows; not used.", path);
++		return false;
++	}
++	return true;
++}
++
++bool
++u_boundary_save_file(const char *path, const struct u_boundary_settings *s)
++{
++	char dir[256], tmp[280], text[128];
++	const char *slash = strrchr(path, '/');
++	if (strlen(path) >= sizeof(dir)) {
++		return false;
++	}
++	if (slash != NULL && slash != path) {
++		snprintf(dir, sizeof(dir), "%.*s", (int)(slash - path), path);
++		(void)mkdir(dir, 0755); // its parent exists, or the open below says so
++	}
++	snprintf(tmp, sizeof(tmp), "%s.new", path);
++	int n = snprintf(text, sizeof(text), "oqvr-boundary 1\ncircle\non %d\nradius_m %.2f\n", s->on ? 1 : 0,
++	                 (double)s->radius_m);
++
++	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
++	bool ok = fd >= 0 && write(fd, text, (size_t)n) == n && fsync(fd) == 0;
++	int err = errno;
++	if (fd >= 0) {
++		close(fd);
++	}
++	if (ok && rename(tmp, path) != 0) {
++		err = errno;
++		ok = false;
++	}
++	if (!ok) {
++		U_LOG_W("Boundary: not kept in %s: %s.", path, strerror(err));
++		if (fd >= 0) {
++			unlink(tmp);
++		}
++	}
++	return ok;
++}
++
++
++/*
++ *
++ * The wall.
++ *
++ */
++
++int
++u_boundary_panel_count(float radius_m)
++{
++	int n = (int)lroundf(2.0f * (float)M_PI * radius_m / PANEL_WIDTH_M);
++	return n < U_BOUNDARY_PANELS_MIN ? U_BOUNDARY_PANELS_MIN : n > U_BOUNDARY_PANELS_MAX ? U_BOUNDARY_PANELS_MAX : n;
++}
++
++//! The direction from the middle to panel @p i's: panel 0 is straight ahead (-z), the next ones to the right.
++static struct xrt_vec2
++panel_dir(float radius_m, int i, float *out_angle)
++{
++	float a = 2.0f * (float)M_PI * (float)i / (float)u_boundary_panel_count(radius_m);
++	*out_angle = a;
++	return (struct xrt_vec2){sinf(a), -cosf(a)};
++}
++
++static float
++panel_half_width(float radius_m)
++{
++	return radius_m * tanf((float)M_PI / (float)u_boundary_panel_count(radius_m));
++}
++
++void
++u_boundary_panel(float radius_m, int i, bool from_outside, struct xrt_pose *out_pose, struct xrt_vec2 *out_size)
++{
++	float a;
++	struct xrt_vec2 d = panel_dir(radius_m, i, &a);
++	float yaw = from_outside ? (float)M_PI - a : -a;
++	out_pose->orientation = (struct xrt_quat){0.0f, sinf(yaw * 0.5f), 0.0f, cosf(yaw * 0.5f)};
++	out_pose->position = (struct xrt_vec3){d.x * radius_m, U_BOUNDARY_WALL_HEIGHT_M * 0.5f, d.y * radius_m};
++	*out_size = (struct xrt_vec2){2.0f * panel_half_width(radius_m), U_BOUNDARY_WALL_HEIGHT_M};
++}
++
++bool
++u_boundary_behind_panel(float radius_m, int i, struct xrt_vec2 p)
++{
++	float a;
++	struct xrt_vec2 d = panel_dir(radius_m, i, &a);
++	return p.x * d.x + p.y * d.y > radius_m;
++}
++
++bool
++u_boundary_in_reach(struct xrt_vec2 head, struct xrt_vec2 p)
++{
++	return hypotf(p.x - head.x, p.y - head.y) <= U_BOUNDARY_REACH_M;
++}
++
++float
++u_boundary_fade(float radius_m, float distance_m)
++{
++	float start = fminf(U_BOUNDARY_FADE_START_M, 0.5f * radius_m);
++	float full = start * U_BOUNDARY_FADE_FULL;
++	float t = (start - distance_m) / (start - full);
++	if (!(t > 0.0f)) {
++		return 0.0f; // also for a distance that is no number
++	}
++	return t >= 1.0f ? 1.0f : t * t * (3.0f - 2.0f * t);
++}
++
++//! The distance from @p p, taken back to the circle if it is beyond it, to panel @p i.
++static float
++panel_distance(float radius_m, int i, struct xrt_vec2 p)
++{
++	float r = sqrtf(p.x * p.x + p.y * p.y);
++	if (r > radius_m) {
++		p.x *= radius_m / r;
++		p.y *= radius_m / r;
++	}
++	float a;
++	struct xrt_vec2 d = panel_dir(radius_m, i, &a);
++	float out = radius_m - (p.x * d.x + p.y * d.y); // towards the panel's plane
++	float along = fabsf(p.y * d.x - p.x * d.y) - panel_half_width(radius_m);
++	return along > 0.0f ? sqrtf(out * out + along * along) : out;
++}
++
++int
++u_boundary_targets(float radius_m, const struct xrt_vec2 *p, int count, float *out)
++{
++	int n = u_boundary_panel_count(radius_m), shown = 0;
++	for (int i = 0; i < U_BOUNDARY_PANELS_MAX; i++) {
++		out[i] = 0.0f;
++		for (int k = 0; i < n && k < count; k++) {
++			out[i] = fmaxf(out[i], u_boundary_fade(radius_m, panel_distance(radius_m, i, p[k])));
++		}
++		shown += out[i] > 0.0f;
++	}
++	for (; shown > U_BOUNDARY_SHOWN_MAX; shown--) {
++		int weakest = -1;
++		for (int i = 0; i < n; i++) {
++			if (out[i] > 0.0f && (weakest < 0 || out[i] < out[weakest])) {
++				weakest = i;
++			}
++		}
++		out[weakest] = 0.0f;
++	}
++	return shown;
++}
++
++float
++u_boundary_step(float shown, float target, float dt_s)
++{
++	dt_s = dt_s > 0.0f ? fminf(dt_s, 0.1f) : 0.0f;
++	return target > shown ? fminf(target, shown + APPEAR_PER_S * dt_s) : fmaxf(target, shown - GO_PER_S * dt_s);
++}
+diff --git a/src/xrt/auxiliary/util/u_boundary.h b/src/xrt/auxiliary/util/u_boundary.h
+new file mode 100644
+index 00000000..4313ae40
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_boundary.h
+@@ -0,0 +1,130 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  The stationary boundary: a circle around the STAGE origin, its setting and the geometry of its drawn wall.
++ *
++ * The setting (on or off, the radius) is one per process. It is read at first use: OQVR_STAGE_BOUNDARY_M if it is set
++ * (a radius in metres, 0 = off), else the file kept from an earlier session (OQVR_BOUNDARY_FILE, default
++ * U_BOUNDARY_FILE_DEFAULT, "off" = no file), else on with U_BOUNDARY_RADIUS_DEFAULT_M. The system menu changes it with
++ * u_boundary_set and keeps it with u_boundary_save.
++ *
++ * The wall is a ring of flat panels standing on the floor, each touching the circle at its middle and fixed to the
++ * STAGE space (quads: the compositor's cheapest layer). A panel shows only while a tracked point, the head or a
++ * controller, is near that part of the circle.
++ *
++ * The boundary is an aid, not a safety device: it knows nothing of the room.
++ *
++ * @ingroup aux_util
++ */
++
++#pragma once
++
++#include "xrt/xrt_defines.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define U_BOUNDARY_RADIUS_DEFAULT_M 1.0f
++#define U_BOUNDARY_RADIUS_MIN_M 0.5f
++#define U_BOUNDARY_RADIUS_MAX_M 5.0f
++#define U_BOUNDARY_FILE_DEFAULT "/var/lib/oqvr/boundary"
++
++//! A point this near the circle starts to show it (at most half the radius: the middle is always clear) ...
++#define U_BOUNDARY_FADE_START_M 0.5f
++//! ... and at this share of that distance the wall is fully there.
++#define U_BOUNDARY_FADE_FULL 0.4f
++//! A controller further than this from the head, horizontally, is not held.
++#define U_BOUNDARY_REACH_M 1.1f
++
++#define U_BOUNDARY_WALL_HEIGHT_M 2.4f
++#define U_BOUNDARY_PANELS_MIN 8
++#define U_BOUNDARY_PANELS_MAX 40
++//! At most this many panels are wanted at once (each is a layer): the strongest.
++#define U_BOUNDARY_SHOWN_MAX 4
++
++struct u_boundary_settings
++{
++	bool on;
++	float radius_m; //!< kept while off
++};
++
++
++/*
++ *
++ * The setting.
++ *
++ */
++
++//! The setting in use.
++void
++u_boundary_get(struct u_boundary_settings *out);
++
++//! Change the setting; false (nothing changed) for a radius outside the limits. Not written to the file.
++bool
++u_boundary_set(const struct u_boundary_settings *s);
++
++/*!
++ * Write the setting in use to its file: false if that failed (logged; it then lasts as long as the process). Blocks
++ * on the storage: not for the compositor's thread.
++ */
++bool
++u_boundary_save(void);
++
++//! The setting from a file's text; false (and @p out untouched) if it is not a version 1 circle within the limits.
++bool
++u_boundary_parse(const char *text, struct u_boundary_settings *out);
++
++//! The setting from @p path; false if there is none or it cannot be read as one.
++bool
++u_boundary_load_file(const char *path, struct u_boundary_settings *out);
++
++//! The setting to @p path, whole or not at all (a temporary file, synced and renamed); makes its directory.
++bool
++u_boundary_save_file(const char *path, const struct u_boundary_settings *s);
++
++
++/*
++ *
++ * The wall. Points are horizontal, in the STAGE space: x is the pose's x, y is the pose's z.
++ *
++ */
++
++//! How many panels the wall has: each about 0.8 m wide.
++int
++u_boundary_panel_count(float radius_m);
++
++/*!
++ * Panel @p i's pose in the STAGE space and its size. It faces (+z) the middle, or away from it with @p from_outside:
++ * a quad is only seen from its front.
++ */
++void
++u_boundary_panel(float radius_m, int i, bool from_outside, struct xrt_pose *out_pose, struct xrt_vec2 *out_size);
++
++//! Whether @p p is behind panel @p i, seen from the middle.
++bool
++u_boundary_behind_panel(float radius_m, int i, struct xrt_vec2 p);
++
++//! Whether a controller at @p p can be in the hand of a wearer whose head is at @p head: one put down is not counted.
++bool
++u_boundary_in_reach(struct xrt_vec2 head, struct xrt_vec2 p);
++
++//! How visible the wall is for a point @p distance_m from it: 0 far, 1 near.
++float
++u_boundary_fade(float radius_m, float distance_m);
++
++/*!
++ * How visible each panel should be for the points @p p, into @p out (U_BOUNDARY_PANELS_MAX values); returns how many
++ * are above 0, at most U_BOUNDARY_SHOWN_MAX. A point beyond the circle counts as on it: the wall stays where it left.
++ */
++int
++u_boundary_targets(float radius_m, const struct xrt_vec2 *p, int count, float *out);
++
++//! One frame of @p dt_s from the visibility shown towards the wanted one: quick to appear, slower to go, never a jump.
++float
++u_boundary_step(float shown, float target, float dt_s);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/auxiliary/util/u_system_menu.c b/src/xrt/auxiliary/util/u_system_menu.c
+index ebf95ea8..81c57567 100644
+--- a/src/xrt/auxiliary/util/u_system_menu.c
++++ b/src/xrt/auxiliary/util/u_system_menu.c
+@@ -207,6 +207,15 @@ u_system_menu_get_devices(void)
+ 	return xsysd;
+ }
+ 
++struct xrt_space_overseer *
++u_system_menu_get_space_overseer(void)
++{
++	pthread_mutex_lock(&g_menu.lock);
++	struct xrt_space_overseer *xso = g_menu.xso;
++	pthread_mutex_unlock(&g_menu.lock);
++	return xso;
++}
++
+ void
+ u_system_menu_set_recentre(u_system_menu_recentre_func_t func, void *data)
+ {
+diff --git a/src/xrt/auxiliary/util/u_system_menu.h b/src/xrt/auxiliary/util/u_system_menu.h
+index 9d5801ff..3f9a4f9f 100644
+--- a/src/xrt/auxiliary/util/u_system_menu.h
++++ b/src/xrt/auxiliary/util/u_system_menu.h
+@@ -101,6 +101,10 @@ u_system_menu_set_system(struct xrt_system_devices *xsysd, struct xrt_space_over
+ struct xrt_system_devices *
+ u_system_menu_get_devices(void);
+ 
++//! The space overseer given to u_system_menu_set_system, or NULL.
++struct xrt_space_overseer *
++u_system_menu_get_space_overseer(void);
++
+ //! A driver's recentre (its controllers and the reference spaces), called for the menu's Recentre.
+ typedef void (*u_system_menu_recentre_func_t)(void *data, const char *why);
+ 
+diff --git a/src/xrt/auxiliary/util/u_system_menu_panel.c b/src/xrt/auxiliary/util/u_system_menu_panel.c
+index 1f09c853..2cefe916 100644
+--- a/src/xrt/auxiliary/util/u_system_menu_panel.c
++++ b/src/xrt/auxiliary/util/u_system_menu_panel.c
+@@ -295,6 +295,14 @@ out_label(const char *name)
+ 	return name;
+ }
+ 
++//! The boundary's choices: the radius in centimetres, 0 off.
++static const struct
++{
++	int cm;
++	const char *label;
++} boundary_choices[] = {{0, "Off"}, {75, "0.75 m"}, {100, "1 m"}, {150, "1.5 m"}, {200, "2 m"}};
++#define U_SMP_BOUNDARIES 5
++
+ static const char *const key_rows[2][4] = {
+     {"1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"},
+     {"!@#$%^&*()", "-_=+[]{}\\|", ";:'\",.<>/?", "`~"},
+@@ -320,6 +328,7 @@ has_arg(enum u_smp_action action)
+ 	case U_SMP_ACT_BT_FORGET:
+ 	case U_SMP_ACT_BT_PAGE:
+ 	case U_SMP_ACT_OUT:
++	case U_SMP_ACT_BOUNDARY_SET:
+ 	case U_SMP_ACT_MIC: return true;
+ 	default: return false;
+ 	}
+@@ -351,8 +360,9 @@ build(struct u_system_menu_panel *p)
+ 		add(p, 882, 240, 110, 56, U_SMP_ACT_VOL_UP, 0, "+");
+ 		snprintf(l, sizeof(l), "Sound: %.12s, mic %.4s", out_label(p->sound_out), p->sound_mic);
+ 		add(p, 520, 304, 472, 56, U_SMP_ACT_SOUND, 0, l);
+-		add(p, 32, 368, 472, 56, U_SMP_ACT_RECENTRE, 0, "Recentre");
+-		add(p, 520, 368, 472, 56, U_SMP_ACT_SLEEP, 0, "Sleep");
++		add(p, 32, 368, 310, 56, U_SMP_ACT_RECENTRE, 0, "Recentre");
++		add(p, 357, 368, 310, 56, U_SMP_ACT_BOUNDARY, 0, "Boundary");
++		add(p, 682, 368, 310, 56, U_SMP_ACT_SLEEP, 0, "Sleep");
+ 		add(p, 32, 432, 960, 56, U_SMP_ACT_RETURN, 0, "Return to Android");
+ 		add(p, 32, 496, 472, 56, U_SMP_ACT_CLOSE, 0, "Close");
+ 		if (strcmp(p->update_state, "available") == 0) {
+@@ -412,6 +422,14 @@ build(struct u_system_menu_panel *p)
+ 		add(p, 520, 416, 472, 56, U_SMP_ACT_MIC, 0, "Microphone off");
+ 		p->items[p->item_count - 1].on = strcmp(p->sound_mic, "off") == 0;
+ 		break;
++	case U_SMP_PAGE_BOUNDARY:
++		add(p, 792, 100, 200, 56, U_SMP_ACT_BACK, 0, "Back");
++		for (int i = 0; i < U_SMP_BOUNDARIES; i++) {
++			add(p, 32 + i * 195, 240, 180, 56, U_SMP_ACT_BOUNDARY_SET, boundary_choices[i].cm,
++			    boundary_choices[i].label);
++			p->items[p->item_count - 1].on = p->boundary_cm == boundary_choices[i].cm;
++		}
++		break;
+ 	case U_SMP_PAGE_UPDATE:
+ 		add(p, 32, 100, 300, 56, U_SMP_ACT_UPDATE_CHECK, 0, "Check now");
+ 		add(p, 792, 100, 200, 56, U_SMP_ACT_BACK, 0, "Back");
+@@ -542,6 +560,15 @@ u_smp_set_lenses(struct u_system_menu_panel *p, const char *text)
+ 	set_text(p, p->lenses, sizeof(p->lenses), text);
+ }
+ 
++void
++u_smp_set_boundary(struct u_system_menu_panel *p, int radius_cm)
++{
++	if (p->boundary_cm != radius_cm) {
++		p->boundary_cm = radius_cm;
++		build(p);
++	}
++}
++
+ int
+ u_smp_item_at(const struct u_system_menu_panel *p, float x, float y)
+ {
+@@ -611,6 +638,7 @@ back(struct u_system_menu_panel *p, struct u_smp_output *out)
+ 	case U_SMP_PAGE_BT:
+ 	case U_SMP_PAGE_SOUND:
+ 	case U_SMP_PAGE_UPDATE:
++	case U_SMP_PAGE_BOUNDARY:
+ 	case U_SMP_PAGE_RETURN: go(p, U_SMP_PAGE_MAIN); break;
+ 	}
+ }
+@@ -679,6 +707,15 @@ u_smp_activate(struct u_system_menu_panel *p, int index, struct u_smp_output *ou
+ 		snprintf(p->message, sizeof(p->message), "Recentred.");
+ 		p->version++;
+ 		break;
++	case U_SMP_ACT_BOUNDARY:
++		go(p, U_SMP_PAGE_BOUNDARY);
++		p->message[0] = '\0';
++		break;
++	case U_SMP_ACT_BOUNDARY_SET:
++		out->local = U_SMP_LOCAL_BOUNDARY;
++		out->boundary_cm = it.arg;
++		u_smp_set_boundary(p, it.arg);
++		break;
+ 	case U_SMP_ACT_RETURN: go(p, U_SMP_PAGE_RETURN); break;
+ 	case U_SMP_ACT_SLEEP: request(p, out, "sleep", "Sleep"); break;
+ 	case U_SMP_ACT_SOUND:
+@@ -1550,6 +1587,21 @@ u_smp_draw(const struct u_system_menu_panel *p, uint8_t *px)
+ 		text(px, 32, 264, 2, "Output", C_DIM, 960);
+ 		text(px, 32, 384, 2, "Microphone", C_DIM, 960);
+ 		break;
++	case U_SMP_PAGE_BOUNDARY:
++		text(px, 32, 14, 4, "Boundary", C_TEXT, 740);
++		if (p->boundary_cm > 0) {
++			snprintf(t, sizeof(t), "Now: a circle of %d.%02d m around you.", p->boundary_cm / 100,
++			         p->boundary_cm % 100);
++		} else {
++			snprintf(t, sizeof(t), "Now: off.");
++		}
++		text(px, 32, 70, 2, t, C_DIM, 740);
++		text(px, 32, 208, 2, "Radius", C_DIM, 960);
++		text(px, 32, 340, 2, "A wall shows when your head or a controller nears the edge.", C_TEXT, 960);
++		text(px, 32, 364, 2, "Recentre puts the circle around where you stand.", C_TEXT, 960);
++		text(px, 32, 412, 2, "It is an aid, not a safety device: it does not know your", C_WARN, 960);
++		text(px, 32, 436, 2, "room, and nothing shows while your position is not tracked.", C_WARN, 960);
++		break;
+ 	case U_SMP_PAGE_UPDATE: {
+ 		text(px, 32, 14, 4, "Updates", C_TEXT, 960);
+ 		char v[48];
+diff --git a/src/xrt/auxiliary/util/u_system_menu_panel.h b/src/xrt/auxiliary/util/u_system_menu_panel.h
+index 2a1255e1..2ac4f286 100644
+--- a/src/xrt/auxiliary/util/u_system_menu_panel.h
++++ b/src/xrt/auxiliary/util/u_system_menu_panel.h
+@@ -10,10 +10,11 @@
+  * go back in with u_smp_answer; u_smp_draw draws the panel into an RGBA8 buffer of U_SMP_WIDTH x U_SMP_HEIGHT.
+  * @ref u_system_menu_panel::version changes whenever the picture would.
+  *
+- * Pages: the main page (status, Wi-Fi, Bluetooth, sound volume, the read-write volume's state, Sound, Recentre, Sleep,
+- * Return to Android, Close, Updates), the updates page (the running version, the release check's last answer, Check
++ * Pages: the main page (status, Wi-Fi, Bluetooth, sound volume, the read-write volume's state, Sound, Recentre, Boundary,
++ * Sleep, Return to Android, Close, Updates), the updates page (the running version, the release check's last answer, Check
+  * now: the menu daemon's "update check", which asks the project's release feed once), the sound page (volume; the
+- * output and the microphone, which the menu daemon keeps for the next start of the lobby), the Wi-Fi page (current
++ * output and the microphone, which the menu daemon keeps for the next start of the lobby), the boundary page (off, or its
++ * radius: a local action), the Wi-Fi page (current
+  * network, Scan, Saved, the networks seen), a keyboard for a network's passphrase, the saved networks (Forget, after a
+  * confirmation), the Bluetooth page (its mode; Turn on or off; in full mode Scan and every device with Pair, Connect,
+  * Disconnect and Forget, a few at a time, in the daemon's order), and a confirmation before the return to Android. While a page with a list shows, the caller refreshes it
+@@ -59,6 +60,7 @@ enum u_smp_page
+ 	U_SMP_PAGE_BT,
+ 	U_SMP_PAGE_SOUND,
+ 	U_SMP_PAGE_UPDATE,
++	U_SMP_PAGE_BOUNDARY,
+ };
+ 
+ enum u_smp_action
+@@ -96,6 +98,8 @@ enum u_smp_action
+ 	U_SMP_ACT_MIC,            //!< 1 on, 0 off: sound mic
+ 	U_SMP_ACT_UPDATE,         //!< to the updates page
+ 	U_SMP_ACT_UPDATE_CHECK,   //!< update check
++	U_SMP_ACT_BOUNDARY,       //!< to the boundary page
++	U_SMP_ACT_BOUNDARY_SET,   //!< local: the boundary's radius arg in centimetres, 0 off
+ };
+ 
+ //! What the caller should do after an input or an activation.
+@@ -105,6 +109,7 @@ enum u_smp_local
+ 	U_SMP_LOCAL_REQUEST,  //!< send @ref u_smp_output::request to the menu daemon
+ 	U_SMP_LOCAL_CLOSE,    //!< close the system menu
+ 	U_SMP_LOCAL_RECENTRE, //!< recentre (u_system_menu_recentre)
++	U_SMP_LOCAL_BOUNDARY, //!< set the boundary to @ref u_smp_output::boundary_cm and keep it
+ };
+ 
+ //! The kind of a request, for its answer.
+@@ -131,6 +136,8 @@ struct u_smp_output
+ 	char request[U_SMP_REQUEST];
+ 	//! The request holds a passphrase: never log it, wipe it after sending.
+ 	bool secret;
++	//! The boundary's radius in centimetres, 0 off (U_SMP_LOCAL_BOUNDARY).
++	int boundary_cm;
+ 	//! The activated item's label for a log line ("key" for the keyboard's characters), "" if none.
+ 	char what[48];
+ };
+@@ -219,6 +226,8 @@ struct u_system_menu_panel
+ 	char update_name[64];
+ 	char update_why[24];
+ 	char update_age[32];
++	//! The boundary's radius in centimetres, 0 off (u_smp_set_boundary).
++	int boundary_cm;
+ 	//! The last action's answer or progress, and the action waiting for its answer.
+ 	char message[U_SMP_TEXT];
+ 	char pending[64];
+@@ -299,6 +308,10 @@ u_smp_answer(struct u_system_menu_panel *p, enum u_smp_kind kind, const char *li
+ void
+ u_smp_set_lenses(struct u_system_menu_panel *p, const char *text);
+ 
++//! The boundary in use: its radius in centimetres, 0 off.
++void
++u_smp_set_boundary(struct u_system_menu_panel *p, int radius_cm);
++
+ //! The item index whose rectangle holds (x, y), or -1.
+ int
+ u_smp_item_at(const struct u_system_menu_panel *p, float x, float y);
+diff --git a/src/xrt/compositor/main/CMakeLists.txt b/src/xrt/compositor/main/CMakeLists.txt
+index e802a4e0..8f3f9a81 100644
+--- a/src/xrt/compositor/main/CMakeLists.txt
++++ b/src/xrt/compositor/main/CMakeLists.txt
+@@ -8,6 +8,8 @@
+ 
+ add_library(
+ 	comp_main STATIC
++	comp_boundary.c
++	comp_boundary.h
+ 	comp_compositor.c
+ 	comp_compositor.h
+ 	comp_display_images.h
+diff --git a/src/xrt/compositor/main/comp_boundary.c b/src/xrt/compositor/main/comp_boundary.c
+new file mode 100644
+index 00000000..34e0bfae
+--- /dev/null
++++ b/src/xrt/compositor/main/comp_boundary.c
+@@ -0,0 +1,418 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  The stationary boundary's wall drawn by the system compositor. See comp_boundary.h.
++ * @ingroup comp_main
++ */
++
++#include "main/comp_boundary.h"
++
++#include "xrt/xrt_compositor.h"
++#include "xrt/xrt_device.h"
++#include "xrt/xrt_space.h"
++#include "xrt/xrt_system.h"
++#include "xrt/xrt_tracking.h"
++
++#include "math/m_api.h"
++#include "util/u_boundary.h"
++#include "util/u_logging.h"
++#include "util/u_misc.h"
++#include "util/u_system_menu.h"
++#include "util/u_time.h"
++#include "vk/vk_cmd_pool.h"
++#include "vk/vk_helpers.h"
++
++#include "multi/comp_multi_interface.h"
++#include "util/comp_swapchain.h"
++
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++//! The picture: a grid of square cells, one panel's.
++#define CELL_PX 64
++#define CELLS_W 4
++#define CELLS_H 12
++#define PIC_W (CELL_PX * CELLS_W)
++#define PIC_H (CELL_PX * CELLS_H)
++//! On each side of a cell, so a line is twice this.
++#define LINE_PX 2
++//! The line along the floor.
++#define FLOOR_PX 8
++//! Fainter than this is not drawn.
++#define ALPHA_MIN (1.0f / 255.0f)
++//! At most one "shown" log line in this time.
++#define LOG_EVERY_NS (10 * (int64_t)U_TIME_1S_IN_NS)
++
++struct boundary
++{
++	struct comp_multi_system_layers base;
++	struct comp_multi_system_layers *over;
++	struct xrt_swapchain *xsc;
++
++	//! All the compositor thread's.
++	float radius_m;
++	float shown[U_BOUNDARY_PANELS_MAX];
++	bool behind[U_BOUNDARY_PANELS_MAX]; //!< the head is on the outer side of the panel
++	struct xrt_pose stage;              //!< the STAGE space in the head's tracking space
++	bool any, tracked_logged, untracked_logged;
++	int64_t last_ns, last_log_ns;
++	char shown_text[96]; //!< base.shown with the wall in it
++};
++
++static inline struct boundary *
++boundary(struct comp_multi_system_layers *sl)
++{
++	return (struct boundary *)sl;
++}
++
++
++/*
++ *
++ * The picture.
++ *
++ */
++
++//! The grid, R, G, B, A bytes with straight alpha: one colour all over, so filtering leaves no dark edges.
++static void
++draw_grid(uint8_t *px)
++{
++	for (int y = 0; y < PIC_H; y++) {
++		for (int x = 0; x < PIC_W; x++) {
++			int cx = x % CELL_PX, cy = y % CELL_PX;
++			bool line = cx < LINE_PX || cx >= CELL_PX - LINE_PX || cy < LINE_PX || cy >= CELL_PX - LINE_PX ||
++			            y >= PIC_H - FLOOR_PX;
++			uint8_t *p = px + ((size_t)y * PIC_W + (size_t)x) * 4;
++			p[0] = 90;
++			p[1] = 200;
++			p[2] = 255;
++			p[3] = line ? 230 : 20;
++		}
++	}
++}
++
++static bool
++upload(struct comp_swapchain *sc, VkBuffer staging)
++{
++	struct vk_bundle *vk = sc->vk;
++	struct vk_cmd_pool *pool = &sc->cscs->pool;
++	VkImage image = sc->vkic.images[0].handle;
++	VkImageSubresourceRange range = {
++	    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++	    .levelCount = 1,
++	    .layerCount = 1,
++	};
++	VkBufferImageCopy region = {
++	    .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
++	    .imageExtent = {PIC_W, PIC_H, 1},
++	};
++
++	// The swapchain's images rest in SHADER_READ_ONLY_OPTIMAL (comp_swapchain), sampled by the compositor.
++	vk_cmd_pool_lock(pool);
++	VkCommandBuffer cmd = VK_NULL_HANDLE;
++	VkResult ret = vk_cmd_pool_create_and_begin_cmd_buffer_locked(vk, pool, 0, &cmd);
++	if (ret == VK_SUCCESS) {
++		vk_cmd_image_barrier_gpu_locked(vk, cmd, image, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
++		                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++		                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, range);
++		vk->vkCmdCopyBufferToImage(cmd, staging, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
++		vk_cmd_image_barrier_gpu_locked(vk, cmd, image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
++		                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++		                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, range);
++		ret = vk_cmd_pool_end_submit_wait_and_free_cmd_buffer_locked(vk, pool, cmd);
++	}
++	vk_cmd_pool_unlock(pool);
++	return ret == VK_SUCCESS;
++}
++
++//! The grid in a swapchain of one image, or NULL.
++static struct xrt_swapchain *
++make_picture(struct xrt_compositor_native *xcn)
++{
++	struct xrt_swapchain_create_info info = {
++	    .create = XRT_SWAPCHAIN_CREATE_STATIC_IMAGE,
++	    .bits = XRT_SWAPCHAIN_USAGE_SAMPLED | XRT_SWAPCHAIN_USAGE_TRANSFER_DST,
++	    .format = VK_FORMAT_R8G8B8A8_SRGB,
++	    .sample_count = 1,
++	    .width = PIC_W,
++	    .height = PIC_H,
++	    .face_count = 1,
++	    .array_size = 1,
++	    .mip_count = 1,
++	};
++	struct xrt_swapchain *xsc = NULL;
++	if (xrt_comp_create_swapchain(&xcn->base, &info, &xsc) != XRT_SUCCESS || xsc == NULL) {
++		return NULL;
++	}
++
++	struct comp_swapchain *sc = comp_swapchain(xsc);
++	struct vk_bundle *vk = sc->vk;
++	VkBuffer staging = VK_NULL_HANDLE;
++	VkDeviceMemory mem = VK_NULL_HANDLE;
++	void *map = NULL;
++	uint32_t index = 0;
++	bool ok = false;
++	if (vk_buffer_init(vk, (VkDeviceSize)PIC_W * PIC_H * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
++	                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &staging, &mem) &&
++	    vk->vkMapMemory(vk->device, mem, 0, VK_WHOLE_SIZE, 0, &map) == VK_SUCCESS) {
++		draw_grid(map);
++		vk->vkUnmapMemory(vk->device, mem);
++		if (xrt_swapchain_acquire_image(xsc, &index) == XRT_SUCCESS) {
++			ok = xrt_swapchain_wait_image(xsc, U_TIME_1S_IN_NS, index) == XRT_SUCCESS && upload(sc, staging);
++			xrt_swapchain_release_image(xsc, index);
++		}
++	}
++	if (staging != VK_NULL_HANDLE) {
++		vk->vkDestroyBuffer(vk->device, staging, NULL);
++	}
++	if (mem != VK_NULL_HANDLE) {
++		vk->vkFreeMemory(vk->device, mem, NULL);
++	}
++	if (!ok) {
++		xrt_swapchain_reference(&xsc, NULL);
++	}
++	return xsc;
++}
++
++
++/*
++ *
++ * The compositor thread: what is near the wall, and its layers.
++ *
++ */
++
++//! Where @p xdev's @p name is in the STAGE space (horizontally); false without a tracked position.
++static bool
++stage_point(struct xrt_device *xdev,
++            enum xrt_input_name name,
++            int64_t at_ns,
++            const struct xrt_pose *stage_world,
++            struct xrt_vec2 *out)
++{
++	const enum xrt_space_relation_flags need =
++	    XRT_SPACE_RELATION_POSITION_VALID_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT;
++	struct xrt_space_relation rel = XRT_SPACE_RELATION_ZERO;
++	if (xrt_device_get_tracked_pose(xdev, name, at_ns, &rel) != XRT_SUCCESS ||
++	    (rel.relation_flags & need) != need) {
++		return false;
++	}
++	struct xrt_pose inv;
++	struct xrt_vec3 world = rel.pose.position, p;
++	if (xdev->tracking_origin != NULL) {
++		math_pose_transform_point(&xdev->tracking_origin->initial_offset, &rel.pose.position, &world);
++	}
++	math_pose_invert(stage_world, &inv);
++	math_pose_transform_point(&inv, &world, &p);
++	*out = (struct xrt_vec2){p.x, p.z};
++	return isfinite(p.x) && isfinite(p.z);
++}
++
++static bool
++grip_name(const struct xrt_device *xdev, enum xrt_input_name *out)
++{
++	static const enum xrt_input_name grips[] = {
++	    XRT_INPUT_TOUCH_GRIP_POSE,
++	    XRT_INPUT_INDEX_GRIP_POSE,
++	    XRT_INPUT_WMR_GRIP_POSE,
++	    XRT_INPUT_SIMPLE_GRIP_POSE,
++	};
++	for (uint32_t i = 0; i < xdev->input_count; i++) {
++		for (size_t k = 0; k < ARRAY_SIZE(grips); k++) {
++			if (xdev->inputs[i].name == grips[k]) {
++				*out = grips[k];
++				return true;
++			}
++		}
++	}
++	return false;
++}
++
++/*!
++ * The tracked points in the STAGE space, the head first, into @p out (at least 3). None without a tracked head, or
++ * where the STAGE space is not the space overseer's own.
++ */
++static int
++find_points(struct boundary *b, int64_t at_ns, struct xrt_vec2 *out)
++{
++	struct xrt_system_devices *xsysd = u_system_menu_get_devices();
++	struct xrt_space_overseer *xso = u_system_menu_get_space_overseer();
++	struct xrt_pose stage_world;
++	if (xsysd == NULL || xso == NULL || xsysd->static_roles.head == NULL ||
++	    xrt_space_overseer_get_reference_space_offset(xso, XRT_SPACE_REFERENCE_TYPE_STAGE, &stage_world) !=
++	        XRT_SUCCESS) {
++		return 0;
++	}
++
++	struct xrt_device *head = xsysd->static_roles.head;
++	if (!stage_point(head, XRT_INPUT_GENERIC_HEAD_POSE, at_ns, &stage_world, &out[0])) {
++		return 0;
++	}
++	int count = 1;
++
++	// The layers' poses are in the head's tracking space.
++	b->stage = stage_world;
++	if (head->tracking_origin != NULL) {
++		struct xrt_pose inv;
++		math_pose_invert(&head->tracking_origin->initial_offset, &inv);
++		math_pose_transform(&inv, &stage_world, &b->stage);
++	}
++
++	struct xrt_system_roles roles = XRT_SYSTEM_ROLES_INIT;
++	xrt_system_devices_get_roles(xsysd, &roles);
++	const int32_t hands[2] = {roles.left, roles.right};
++	for (int k = 0; k < 2; k++) {
++		enum xrt_input_name name;
++		if (hands[k] < 0 || (size_t)hands[k] >= xsysd->static_xdev_count) {
++			continue;
++		}
++		struct xrt_device *xdev = xsysd->static_xdevs[hands[k]];
++		if (grip_name(xdev, &name) && stage_point(xdev, name, at_ns, &stage_world, &out[count]) &&
++		    u_boundary_in_reach(out[0], out[count])) {
++			count++;
++		}
++	}
++	return count;
++}
++
++static void
++log_frame(struct boundary *b, const struct xrt_vec2 *p, int count, bool any, int64_t now_ns)
++{
++	if (count > 0 && !b->tracked_logged) {
++		b->tracked_logged = true;
++		U_LOG_I("Boundary: position tracked, the wall shows near %.2f m.", (double)b->radius_m);
++	} else if (count == 0 && !b->tracked_logged && !b->untracked_logged) {
++		b->untracked_logged = true;
++		U_LOG_I("Boundary: no tracked position, nothing drawn until there is one.");
++	}
++	if (any && !b->any && now_ns - b->last_log_ns >= LOG_EVERY_NS) {
++		b->last_log_ns = now_ns;
++		float furthest = 0.0f;
++		for (int k = 0; k < count; k++) {
++			furthest = fmaxf(furthest, hypotf(p[k].x, p[k].y));
++		}
++		U_LOG_I("Boundary: shown (from the middle: head %.2f m, the furthest of %d tracked %.2f m; radius %.2f m).",
++		        count > 0 ? (double)hypotf(p[0].x, p[0].y) : 0.0, count, (double)furthest, (double)b->radius_m);
++	}
++}
++
++static void
++boundary_frame(struct comp_multi_system_layers *sl, int64_t display_time_ns)
++{
++	struct boundary *b = boundary(sl);
++
++	struct u_boundary_settings s;
++	u_boundary_get(&s);
++	if (s.radius_m != b->radius_m) {
++		b->radius_m = s.radius_m; // other panels: none shown yet
++		U_ZERO_ARRAY(b->shown);
++	}
++
++	struct xrt_vec2 p[3];
++	float target[U_BOUNDARY_PANELS_MAX];
++	int count = s.on ? find_points(b, display_time_ns, p) : 0;
++	u_boundary_targets(b->radius_m, p, count, target);
++
++	float dt_s = (float)((double)(display_time_ns - b->last_ns) / (double)U_TIME_1S_IN_NS);
++	b->last_ns = display_time_ns;
++	bool any = false;
++	for (int i = 0; i < u_boundary_panel_count(b->radius_m); i++) {
++		b->shown[i] = u_boundary_step(b->shown[i], target[i], dt_s);
++		any = any || b->shown[i] >= ALPHA_MIN;
++		if (count > 0) {
++			b->behind[i] = u_boundary_behind_panel(b->radius_m, i, p[0]);
++		}
++	}
++	if (s.on) {
++		log_frame(b, p, count, any, display_time_ns);
++	}
++	b->any = any;
++
++	if (b->over != NULL) {
++		b->over->frame(b->over, display_time_ns);
++	}
++}
++
++static void
++boundary_layers(struct comp_multi_system_layers *sl, struct xrt_compositor *xc, int64_t display_time_ns)
++{
++	struct boundary *b = boundary(sl);
++	struct xrt_system_devices *xsysd = b->any ? u_system_menu_get_devices() : NULL;
++	struct xrt_device *head = xsysd != NULL ? xsysd->static_roles.head : NULL;
++	bool drawn = false;
++
++	for (int i = 0; head != NULL && i < u_boundary_panel_count(b->radius_m); i++) {
++		if (b->shown[i] < ALPHA_MIN) {
++			continue;
++		}
++		struct xrt_layer_data data = {
++		    .type = XRT_LAYER_QUAD,
++		    .name = XRT_INPUT_GENERIC_HEAD_POSE,
++		    .timestamp = display_time_ns,
++		    .flags = XRT_LAYER_COMPOSITION_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
++		             XRT_LAYER_COMPOSITION_UNPREMULTIPLIED_ALPHA_BIT | XRT_LAYER_COMPOSITION_COLOR_BIAS_SCALE,
++		    .color_scale = {1.0f, 1.0f, 1.0f, b->shown[i]},
++		};
++		struct xrt_pose panel;
++		u_boundary_panel(b->radius_m, i, b->behind[i], &panel, &data.quad.size);
++		math_pose_transform(&b->stage, &panel, &data.quad.pose);
++		data.quad.visibility = XRT_LAYER_EYE_VISIBILITY_BOTH;
++		data.quad.sub.rect.extent.w = PIC_W;
++		data.quad.sub.rect.extent.h = PIC_H;
++		data.quad.sub.norm_rect = (struct xrt_normalized_rect){0.0f, 0.0f, 1.0f, 1.0f};
++		xrt_comp_layer_quad(xc, head, b->xsc, &data);
++		drawn = true;
++	}
++
++	const char *over = NULL;
++	if (b->over != NULL) {
++		b->over->layers(b->over, xc, display_time_ns);
++		over = b->over->shown;
++	}
++	sl->shown = over;
++	if (drawn) {
++		snprintf(b->shown_text, sizeof(b->shown_text), "the boundary%s%s", over != NULL ? ", " : "",
++		         over != NULL ? over : "");
++		sl->shown = b->shown_text;
++	}
++}
++
++static void
++boundary_committed(struct comp_multi_system_layers *sl)
++{
++	struct boundary *b = boundary(sl);
++	if (b->over != NULL) {
++		b->over->committed(b->over);
++	}
++}
++
++static void
++boundary_destroy(struct comp_multi_system_layers *sl)
++{
++	struct boundary *b = boundary(sl);
++	if (b->over != NULL) {
++		b->over->destroy(b->over);
++	}
++	xrt_swapchain_reference(&b->xsc, NULL);
++	free(b);
++}
++
++struct comp_multi_system_layers *
++comp_boundary_create(struct xrt_compositor_native *xcn, struct comp_multi_system_layers *over)
++{
++	struct xrt_swapchain *xsc = make_picture(xcn);
++	if (xsc == NULL) {
++		U_LOG_E("Boundary: no picture for its wall; not drawn.");
++		return over;
++	}
++	struct boundary *b = U_TYPED_CALLOC(struct boundary);
++	b->base.frame = boundary_frame;
++	b->base.layers = boundary_layers;
++	b->base.committed = boundary_committed;
++	b->base.destroy = boundary_destroy;
++	b->over = over;
++	b->xsc = xsc;
++	b->stage = (struct xrt_pose)XRT_POSE_IDENTITY;
++	b->last_log_ns = -LOG_EVERY_NS;
++	return &b->base;
++}
+diff --git a/src/xrt/compositor/main/comp_boundary.h b/src/xrt/compositor/main/comp_boundary.h
+new file mode 100644
+index 00000000..558758dc
+--- /dev/null
++++ b/src/xrt/compositor/main/comp_boundary.h
+@@ -0,0 +1,35 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  The stationary boundary's wall (u_boundary.h) drawn by the system compositor over every application.
++ *
++ * Once per frame the head's and the controllers' places in the STAGE space decide which panels of the wall show and
++ * how strongly. Each one shown is a quad layer of one grid picture, drawn once at the start. With nothing near the
++ * circle, or the boundary off, no layer is added and the frame is the one it would be without a boundary. Only points
++ * with a tracked position count: with 3DoF, or while tracking is lost, nothing is drawn (a wall in the wrong place is
++ * worse than none).
++ *
++ * @ingroup comp_main
++ */
++
++#pragma once
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct xrt_compositor_native;
++struct comp_multi_system_layers;
++
++/*!
++ * The boundary's layers for the multi system compositor (comp_multi_set_system_layers), with @p over (the system
++ * menu's, may be NULL) drawn after them; it is destroyed with them. Draws through the native compositor @p xcn (its
++ * swapchains must be comp_swapchain ones). Returns @p over itself if the picture cannot be made.
++ */
++struct comp_multi_system_layers *
++comp_boundary_create(struct xrt_compositor_native *xcn, struct comp_multi_system_layers *over);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/compositor/main/comp_compositor.c b/src/xrt/compositor/main/comp_compositor.c
+index d0a4673b..337d7cd7 100644
+--- a/src/xrt/compositor/main/comp_compositor.c
++++ b/src/xrt/compositor/main/comp_compositor.c
+@@ -56,6 +56,7 @@
+ #include "util/u_var.h"
+ #include "util/u_misc.h"
+ #include "util/u_time.h"
++#include "util/u_boundary.h"
+ #include "util/u_debug.h"
+ #include "util/u_logging.h"
+ #include "util/u_pacing.h"
+@@ -70,6 +71,7 @@
+ #include "util/comp_render.h"
+ #include "main/comp_compositor.h"
+ #include "main/comp_frame.h"
++#include "main/comp_boundary.h"
+ #include "main/comp_stage_bounds.h"
+ 
+ #ifdef XRT_FEATURE_WINDOW_PEEK
+@@ -117,11 +119,6 @@ DEBUG_GET_ONCE_BOOL_OPTION(layer_skip, "OQVR_COMP_LAYER_SKIP", false)
+  * from their submission until they are replaced). 0 = not held (as upstream), only counted.
+  */
+ DEBUG_GET_ONCE_BOOL_OPTION(hold_images, "OQVR_COMP_HOLD_IMAGES", true)
+-/*
+- * The stationary boundary's radius in metres around the STAGE origin (comp_stage_bounds.h): STAGE bounds = the
+- * inscribed square. 0 (default) = no bounds (XR_SPACE_BOUNDS_UNAVAILABLE), as upstream.
+- */
+-DEBUG_GET_ONCE_FLOAT_OPTION(q2_boundary_m, "OQVR_STAGE_BOUNDARY_M", 0.0f)
+ 
+ 
+ /*
+@@ -1613,9 +1610,12 @@ compositor_get_reference_bounds_rect(struct xrt_compositor *xc,
+                                      enum xrt_reference_space_type reference_space_type,
+                                      struct xrt_vec2 *bounds)
+ {
++	// The square inside the circle in use (u_boundary.h).
++	struct u_boundary_settings boundary;
++	u_boundary_get(&boundary);
+ 	float w = 0.0f, d = 0.0f;
+-	if (reference_space_type != XRT_SPACE_REFERENCE_TYPE_STAGE ||
+-	    !comp_stage_bounds_from_radius(debug_get_float_option_q2_boundary_m(), &w, &d)) {
++	if (reference_space_type != XRT_SPACE_REFERENCE_TYPE_STAGE || !boundary.on ||
++	    !comp_stage_bounds_from_radius(boundary.radius_m, &w, &d)) {
+ 		bounds->x = 0.0f;
+ 		bounds->y = 0.0f;
+ 		return XRT_SPACE_BOUNDS_UNAVAILABLE;
+@@ -1894,14 +1894,11 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
+ 			comp_multi_set_presence_device(*out_xsysc, xdev);
+ 		}
+ 		// The runtime's system menu, drawn over every client while it is open (comp_system_menu.h).
+-		struct comp_multi_system_layers *menu = comp_system_menu_create(&c->base.base);
+-		if (menu != NULL) {
+-			comp_multi_set_system_layers(*out_xsysc, menu);
+-		}
+-		float w = 0.0f, d = 0.0f;
+-		if (comp_stage_bounds_from_radius(debug_get_float_option_q2_boundary_m(), &w, &d)) {
+-			U_LOG_I("STAGE bounds: %.2f x %.2f m (boundary radius %.2f m, OQVR_STAGE_BOUNDARY_M; not drawn)", w, d,
+-			        debug_get_float_option_q2_boundary_m());
++		struct comp_multi_system_layers *layers = comp_system_menu_create(&c->base.base);
++		// Under it the boundary's wall, where the wearer comes near it (comp_boundary.h).
++		layers = comp_boundary_create(&c->base.base, layers);
++		if (layers != NULL) {
++			comp_multi_set_system_layers(*out_xsysc, layers);
+ 		}
+ 		return xret;
+ 	}
+diff --git a/src/xrt/compositor/main/comp_stage_bounds.h b/src/xrt/compositor/main/comp_stage_bounds.h
+index 47e8c8d9..06db5d89 100644
+--- a/src/xrt/compositor/main/comp_stage_bounds.h
++++ b/src/xrt/compositor/main/comp_stage_bounds.h
+@@ -5,8 +5,8 @@
+  * @brief  The stationary boundary as STAGE bounds: a circle of a configured radius around the STAGE origin.
+  *
+  * xrGetReferenceSpaceBoundsRect reports an axis-aligned rectangle centred on the STAGE origin that lies inside
+- * the play area; for a circle of radius r the largest one is the inscribed square, side r * sqrt(2). Nothing is
+- * drawn and no passthrough is shown: an application that asks gets the square, the wearer sees no boundary.
++ * the play area; for a circle of radius r the largest one is the inscribed square, side r * sqrt(2). The wearer
++ * sees the circle itself (comp_boundary.h).
+  *
+  * Pure C, header only, so a host test can include it.
+  *
+diff --git a/src/xrt/compositor/main/comp_system_menu.c b/src/xrt/compositor/main/comp_system_menu.c
+index 8d63aa8f..70925875 100644
+--- a/src/xrt/compositor/main/comp_system_menu.c
++++ b/src/xrt/compositor/main/comp_system_menu.c
+@@ -18,6 +18,7 @@
+ 
+ #include "math/m_api.h"
+ #include "os/os_time.h"
++#include "util/u_boundary.h"
+ #include "util/u_debug.h"
+ #include "util/u_lens_update.h"
+ #include "util/u_logging.h"
+@@ -106,7 +107,7 @@ struct menu_request
+ //! Requests to the daemon that wait for each other, but not for another lane's: each lane has its thread.
+ enum lane_id
+ {
+-	LANE_MAIN,      //!< the status, the Wi-Fi lists, every quick action, the recentre
++	LANE_MAIN,      //!< the status, the Wi-Fi lists, every quick action, the recentre, the boundary's file
+ 	LANE_BT_ACTION, //!< U_SMP_KIND_BT_ACTION: up to 25 s
+ 	LANE_BT_LIST,   //!< slow only when bluetoothd does not answer
+ 	LANE_COUNT,
+@@ -156,10 +157,11 @@ struct menu
+ 	pthread_mutex_t lock;
+ 	pthread_cond_t cond;
+ 	bool stop;
+-	//! Under lock: the panel, whether the menu is open, a recentre asked.
++	//! Under lock: the panel, whether the menu is open, a recentre asked, a boundary to keep.
+ 	struct u_system_menu_panel panel;
+ 	bool open;
+ 	bool recentre;
++	bool boundary_save;
+ 	int64_t next_status_ns;
+ 	//! Under lock: the notice to draw.
+ 	struct u_system_menu_toast toast_draw;
+@@ -358,7 +360,7 @@ lane_thread(void *ptr)
+ 	while (!m->stop) {
+ 		int64_t now = os_monotonic_get_ns();
+ 		bool status_due = main_lane && m->open && now >= m->next_status_ns;
+-		if (l->queue_count == 0 && !(main_lane && m->recentre) && !status_due) {
++		if (l->queue_count == 0 && !(main_lane && (m->recentre || m->boundary_save)) && !status_due) {
+ 			if (!main_lane) {
+ 				pthread_cond_wait(&m->cond, &m->lock);
+ 				continue;
+@@ -382,6 +384,18 @@ lane_thread(void *ptr)
+ 			continue;
+ 		}
+ 
++		if (main_lane && m->boundary_save) {
++			m->boundary_save = false;
++			pthread_mutex_unlock(&m->lock);
++			bool kept = u_boundary_save();
++			pthread_mutex_lock(&m->lock);
++			snprintf(m->panel.message, sizeof(m->panel.message), "%s",
++			         kept ? "Boundary set." : "Boundary set for this session only.");
++			m->panel.version++;
++			pthread_cond_broadcast(&m->cond);
++			continue;
++		}
++
+ 		struct menu_request rq;
+ 		if (l->queue_count > 0) {
+ 			rq = l->queue[0];
+@@ -945,14 +959,24 @@ menu_frame(struct comp_multi_system_layers *sl, int64_t display_time_ns)
+ 	char lenses[U_SMP_TEXT];
+ 	u_lens_update_get_text(lenses, sizeof(lenses));
+ 
++	struct u_boundary_settings boundary;
++	u_boundary_get(&boundary);
++
+ 	struct u_smp_output out;
+ 	pthread_mutex_lock(&m->lock);
++	u_smp_set_boundary(&m->panel, boundary.on ? (int)lroundf(boundary.radius_m * 100.0f) : 0);
+ 	u_smp_set_lenses(&m->panel, lenses);
+ 	u_smp_update(&m->panel, &in, &out);
+ 	if (out.local == U_SMP_LOCAL_REQUEST) {
+ 		enqueue_locked(m, &out);
+ 	} else if (out.local == U_SMP_LOCAL_RECENTRE) {
+ 		m->recentre = true;
++	} else if (out.local == U_SMP_LOCAL_BOUNDARY) {
++		boundary.on = out.boundary_cm > 0;
++		if (boundary.on) {
++			boundary.radius_m = (float)out.boundary_cm / 100.0f;
++		}
++		m->boundary_save = u_boundary_set(&boundary); // kept by the io thread
+ 	}
+ 	if (out.local != U_SMP_LOCAL_NONE || m->panel.version != m->drawn_version) {
+ 		pthread_cond_broadcast(&m->cond);
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 8675349a..d68a6024 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -4,6 +4,7 @@
+ # SPDX-License-Identifier: BSL-1.0
+ 
+ set(tests
++    tests_boundary
+     tests_cxx_wrappers
+     tests_deque
+     tests_generic_callbacks
+diff --git a/tests/tests_boundary.cpp b/tests/tests_boundary.cpp
+new file mode 100644
+index 00000000..64611d3d
+--- /dev/null
++++ b/tests/tests_boundary.cpp
+@@ -0,0 +1,198 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief The stationary boundary: its setting and file, the wall's geometry, when it shows.
++ */
++
++#include "util/u_boundary.h"
++
++#include "catch_amalgamated.hpp"
++
++#include <cmath>
++#include <cstdlib>
++#include <fstream>
++#include <string>
++#include <unistd.h>
++
++namespace {
++
++struct Targets
++{
++	float v[U_BOUNDARY_PANELS_MAX];
++	int shown;
++
++	Targets(float radius, std::initializer_list<xrt_vec2> points)
++	{
++		shown = u_boundary_targets(radius, points.begin(), (int)points.size(), v);
++	}
++};
++
++//! The horizontal direction panel @p i faces.
++xrt_vec2
++facing(const xrt_pose &p)
++{
++	// +z turned about y.
++	float yaw = 2.0f * std::atan2(p.orientation.y, p.orientation.w);
++	return {std::sin(yaw), std::cos(yaw)};
++}
++
++} // namespace
++
++TEST_CASE("boundary: the wall stands on the floor around the middle, closed")
++{
++	for (float radius : {0.5f, 0.75f, 1.0f, 1.5f, 2.0f, 5.0f}) {
++		CAPTURE(radius);
++		int n = u_boundary_panel_count(radius);
++		REQUIRE(n >= U_BOUNDARY_PANELS_MIN);
++		REQUIRE(n <= U_BOUNDARY_PANELS_MAX);
++		for (int i = 0; i < n; i++) {
++			xrt_pose in, out, next;
++			xrt_vec2 size;
++			u_boundary_panel(radius, i, true, &out, &size);
++			u_boundary_panel(radius, i, false, &in, &size);
++			u_boundary_panel(radius, (i + 1) % n, false, &next, &size);
++			CHECK(std::hypot(in.position.x, in.position.z) == Catch::Approx(radius));
++			CHECK(in.position.y - size.y / 2 == Catch::Approx(0.0f).margin(1e-5));
++
++			// A quad is seen from the side it faces: the middle, or the outside.
++			xrt_vec2 f = facing(in), g = facing(out);
++			CHECK(f.x * in.position.x + f.y * in.position.z == Catch::Approx(-radius));
++			CHECK(g.x * in.position.x + g.y * in.position.z == Catch::Approx(radius));
++
++			// Its right edge (+x turned) or left one is the next panel's.
++			xrt_vec2 fn = facing(next);
++			float ex = in.position.x - f.y * size.x / 2, ez = in.position.z + f.x * size.x / 2;
++			float nx = next.position.x + fn.y * size.x / 2, nz = next.position.z - fn.x * size.x / 2;
++			float ox = in.position.x + f.y * size.x / 2, oz = in.position.z - f.x * size.x / 2;
++			float mx = next.position.x - fn.y * size.x / 2, mz = next.position.z + fn.x * size.x / 2;
++			float gap = std::min(std::hypot(ex - nx, ez - nz), std::hypot(ox - mx, oz - mz));
++			CHECK(gap < 1e-4f);
++		}
++	}
++}
++
++TEST_CASE("boundary: the fade")
++{
++	CHECK(u_boundary_fade(1.0f, 0.5f) == 0.0f);
++	CHECK(u_boundary_fade(1.0f, 3.0f) == 0.0f);
++	CHECK(u_boundary_fade(1.0f, 0.2f) == Catch::Approx(1.0f));
++	CHECK(u_boundary_fade(1.0f, 0.0f) == 1.0f);
++	CHECK(u_boundary_fade(1.0f, NAN) == 0.0f);
++	float last = 0.0f;
++	for (float d = 0.5f; d >= 0.0f; d -= 0.01f) {
++		float a = u_boundary_fade(1.0f, d);
++		CHECK(a >= last);
++		last = a;
++	}
++}
++
++TEST_CASE("boundary: nothing shows in the middle, the near side shows before the edge")
++{
++	for (float radius : {0.5f, 0.75f, 1.0f, 2.0f, 5.0f}) {
++		CAPTURE(radius);
++		CHECK(Targets(radius, {{0, 0}}).shown == 0);
++		CHECK(Targets(radius, {}).shown == 0);
++
++		// Towards every direction: fully there with a tenth of the radius (or 20 cm) to go, never more than the cap.
++		for (int deg = 0; deg < 360; deg += 5) {
++			float a = (float)deg * (float)M_PI / 180.0f;
++			float r = radius - std::min(0.2f, 0.1f * radius);
++			Targets t(radius, {{r * std::sin(a), -r * std::cos(a)}});
++			float most = 0;
++			for (float v : t.v) {
++				most = std::max(most, v);
++			}
++			CHECK(most > 0.95f);
++			CHECK(t.shown <= U_BOUNDARY_SHOWN_MAX);
++		}
++	}
++}
++
++TEST_CASE("boundary: a controller shows its own side, and a point outside keeps the wall")
++{
++	// Panel 0 is straight ahead (-z); panel n/2 is behind.
++	int half = u_boundary_panel_count(1.0f) / 2;
++	Targets hand(1.0f, {{0, 0}, {0, -0.9f}});
++	CHECK(hand.v[0] == 1.0f);
++	CHECK(hand.v[half] == 0.0f);
++
++	Targets both(1.0f, {{0, 0}, {0, -0.9f}, {0, 0.9f}});
++	CHECK(both.v[0] == 1.0f);
++	CHECK(both.v[half] == 1.0f);
++
++	CHECK(Targets(1.0f, {{0, -2.5f}}).v[0] == 1.0f);
++	CHECK(u_boundary_behind_panel(1.0f, 0, {0, -2.5f}));
++	CHECK_FALSE(u_boundary_behind_panel(1.0f, 0, {0, -0.9f}));
++
++	// Points on many sides at once: the cap, the strongest kept.
++	Targets many(1.0f, {{0, -0.95f}, {0.95f, 0}, {-0.6f, 0.6f}});
++	CHECK(many.shown == U_BOUNDARY_SHOWN_MAX);
++	CHECK(many.v[0] == 1.0f);
++
++	CHECK(u_boundary_in_reach({0, 0}, {0.7f, -0.5f}));
++	CHECK_FALSE(u_boundary_in_reach({0, 0}, {1.0f, 1.0f})); // put down
++}
++
++TEST_CASE("boundary: the visibility never jumps")
++{
++	const float dt = 1.0f / 120.0f;
++	float a = 0.0f;
++	int frames = 0;
++	for (; a < 1.0f && frames < 1000; frames++) {
++		float b = u_boundary_step(a, 1.0f, dt);
++		CHECK(b - a < 0.1f);
++		a = b;
++	}
++	CHECK(frames * dt < 0.15f);
++	for (frames = 0; a > 0.0f && frames < 1000; frames++) {
++		a = u_boundary_step(a, 0.0f, dt);
++	}
++	CHECK(frames * dt < 0.3f);
++	CHECK(u_boundary_step(0.0f, 1.0f, 60.0f) == 1.0f); // after a pause: still within 0..1
++	CHECK(u_boundary_step(0.5f, 1.0f, -1.0f) == 0.5f);
++}
++
++TEST_CASE("boundary: the setting and its file")
++{
++	char dir[] = "/tmp/tests_boundary.XXXXXX";
++	REQUIRE(mkdtemp(dir) != nullptr);
++	std::string sub = std::string(dir) + "/oqvr", path = sub + "/boundary";
++	setenv("OQVR_BOUNDARY_FILE", path.c_str(), 1);
++	unsetenv("OQVR_STAGE_BOUNDARY_M");
++
++	// No file: on, 1 m.
++	u_boundary_settings s{};
++	u_boundary_get(&s);
++	CHECK(s.on);
++	CHECK(s.radius_m == 1.0f);
++
++	// Set, kept (the directory made), read back.
++	s = {false, 1.5f};
++	CHECK(u_boundary_set(&s));
++	CHECK(u_boundary_save());
++	u_boundary_settings r{true, 1.0f};
++	REQUIRE(u_boundary_load_file(path.c_str(), &r));
++	CHECK_FALSE(r.on);
++	CHECK(r.radius_m == 1.5f);
++
++	// Out of range, or not such a file: refused, the setting as it was.
++	s = {true, 0.1f};
++	CHECK_FALSE(u_boundary_set(&s));
++	s = {true, NAN};
++	CHECK_FALSE(u_boundary_set(&s));
++	u_boundary_get(&s);
++	CHECK(s.radius_m == 1.5f);
++	for (const char *bad : {"", "garbage", "oqvr-boundary 2\ncircle\non 1\nradius_m 1\n",
++	                        "oqvr-boundary 1\npolygon\non 1\nradius_m 1\n",
++	                        "oqvr-boundary 1\ncircle\non 1\nradius_m 90\n", "oqvr-boundary 1\ncircle\non 1\n"}) {
++		CAPTURE(bad);
++		std::ofstream(path) << bad;
++		CHECK_FALSE(u_boundary_load_file(path.c_str(), &r));
++		CHECK(r.radius_m == 1.5f);
++	}
++
++	unlink(path.c_str());
++	rmdir(sub.c_str());
++	CHECK(rmdir(dir) == 0); // no temporary file left behind
++}
+diff --git a/tests/tests_system_menu_panel.cpp b/tests/tests_system_menu_panel.cpp
+index 263ad76a..72175b65 100644
+--- a/tests/tests_system_menu_panel.cpp
++++ b/tests/tests_system_menu_panel.cpp
+@@ -221,7 +221,10 @@ TEST_CASE("system menu panel: thumbstick")
+ 	t.stick(0, -1); // down: Sleep under it
+ 	CHECK(t.focused() == U_SMP_ACT_SLEEP);
+ 	t.stick(0, 0);
+-	t.stick(-1, 0); // left: Recentre beside it
++	t.stick(-1, 0); // left: Boundary, then Recentre
++	CHECK(t.focused() == U_SMP_ACT_BOUNDARY);
++	t.stick(0, 0);
++	t.stick(-1, 0);
+ 	CHECK(t.focused() == U_SMP_ACT_RECENTRE);
+ 	t.stick(0, 0);
+ 
+@@ -637,6 +640,31 @@ TEST_CASE("system menu panel: sound settings")
+ 	}
+ }
+ 
++TEST_CASE("system menu panel: boundary")
++{
++	Panel t;
++	u_smp_set_boundary(&t.p, 100);
++	CHECK(t.click(U_SMP_ACT_BOUNDARY).local == U_SMP_LOCAL_NONE);
++	REQUIRE(t.p.page == U_SMP_PAGE_BOUNDARY);
++	CHECK(t.p.items[u_smp_find(&t.p, U_SMP_ACT_BOUNDARY_SET, 100)].on);
++
++	u_smp_output o = t.click(U_SMP_ACT_BOUNDARY_SET, 150);
++	CHECK(o.local == U_SMP_LOCAL_BOUNDARY);
++	CHECK(o.boundary_cm == 150);
++	CHECK(t.p.items[u_smp_find(&t.p, U_SMP_ACT_BOUNDARY_SET, 150)].on);
++	CHECK_FALSE(t.p.items[u_smp_find(&t.p, U_SMP_ACT_BOUNDARY_SET, 100)].on);
++
++	o = t.click(U_SMP_ACT_BOUNDARY_SET, 0);
++	CHECK(o.local == U_SMP_LOCAL_BOUNDARY);
++	CHECK(o.boundary_cm == 0);
++
++	uint32_t v = t.p.version;
++	u_smp_set_boundary(&t.p, 0);
++	CHECK(t.p.version == v); // the same setting draws nothing again
++	t.click(U_SMP_ACT_BACK);
++	CHECK(t.p.page == U_SMP_PAGE_MAIN);
++}
++
+ TEST_CASE("system menu panel: updates")
+ {
+ 	Panel t;
+-- 
+2.53.0
+

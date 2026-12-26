@@ -1,0 +1,1223 @@
+From 3f5df7f7599d424891bbaacf9d4af9326d9e93dd Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 26 Dec 2026 21:38:56 +1100
+Subject: [PATCH] st/steamvr_drv: Steam Frame controllers can be packed as
+ Touch
+
+A PC reads some of what a Steam Frame controller sends as another input when it
+is told of a Touch controller. OVRD_TOUCH_PACK=1 lets a client that does so ask
+for the components in the order the PC reads then; the pose's origin becomes a
+Touch controller's with it. Programs on this machine read the trigger and the
+stick under names of their own, so the packing does not reach them.
+---
+ .../steamvr_drv/ovrd_driver.cpp               | 115 ++++++++-
+ .../steamvr_drv/ovrd_frame_controller.hpp     | 145 ++++++++++++
+ ...touch_packed_frame_controller_profile.json | 158 +++++++++++++
+ ...cked_frame_controller_profile.json.license |   2 +
+ .../input/touch_packed_legacy_bindings.json   | 218 ++++++++++++++++++
+ .../touch_packed_legacy_bindings.json.license |   2 +
+ .../touch_packed_vrcompositor_bindings.json   | 208 +++++++++++++++++
+ ..._packed_vrcompositor_bindings.json.license |   2 +
+ tests/tests_steamvr_frame_controller.cpp      | 156 +++++++++++++
+ 9 files changed, 1002 insertions(+), 4 deletions(-)
+ create mode 100644 src/xrt/targets/steamvr_drv/resources_ipc/input/touch_packed_frame_controller_profile.json
+ create mode 100644 src/xrt/targets/steamvr_drv/resources_ipc/input/touch_packed_frame_controller_profile.json.license
+ create mode 100644 src/xrt/targets/steamvr_drv/resources_ipc/input/touch_packed_legacy_bindings.json
+ create mode 100644 src/xrt/targets/steamvr_drv/resources_ipc/input/touch_packed_legacy_bindings.json.license
+ create mode 100644 src/xrt/targets/steamvr_drv/resources_ipc/input/touch_packed_vrcompositor_bindings.json
+ create mode 100644 src/xrt/targets/steamvr_drv/resources_ipc/input/touch_packed_vrcompositor_bindings.json.license
+
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp b/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
+index 3105c2ab..c57baaf8 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
+@@ -18,6 +18,7 @@
+ #include <cstdio>
+ #include <ctime>
+ #include <array>
++#include <atomic>
+ #include <thread>
+ #include <vector>
+ 
+@@ -93,6 +94,9 @@ DEBUG_GET_ONCE_BOOL_OPTION(ovrd_display_scanout, OVRD_DISPLAY_SCANOUT_ENV, false
+ //! Touch controllers offered as Steam Frame controllers (IPC driver only, which has the input profile).
+ DEBUG_GET_ONCE_BOOL_OPTION(ovrd_frame_controller, OVRD_FRAME_CONTROLLER_ENV, false)
+ 
++//! They can be packed for a PC that takes them for Touch controllers, when a client asks for it.
++DEBUG_GET_ONCE_BOOL_OPTION(ovrd_touch_pack, OVRD_TOUCH_PACK_ENV, false)
++
+ //! A Touch controller's pose has the origin SteamVR expects of its type (IPC driver only).
+ DEBUG_GET_ONCE_BOOL_OPTION(ovrd_controller_match, OVRD_CONTROLLER_MATCH_ENV, true)
+ 
+@@ -146,6 +150,17 @@ struct SteamVRDriverControlInput : SteamVRDriverControl
+ 	bool missing_said;
+ };
+ 
++//! A component of a controller that can be packed, see ovrd_frame_controller.hpp.
++struct SteamVRDriverPackInput
++{
++	struct ovrd_pack_component c;
++	vr::VRInputComponentHandle_t handle;
++
++	//! Log the component's first use; that the device has no such input was said.
++	bool log_first_use;
++	bool missing_said;
++};
++
+ struct SteamVRDriverControlOutput : SteamVRDriverControl
+ {
+ 	enum xrt_output_type monado_output_type;
+@@ -438,6 +453,7 @@ public:
+ 		m_frame_controller = g_direct_mode && !m_emulate_index_controller &&
+ 		                     xdev->name == XRT_DEVICE_TOUCH_CONTROLLER &&
+ 		                     debug_get_bool_option_ovrd_frame_controller();
++		m_pack = m_frame_controller && debug_get_bool_option_ovrd_touch_pack();
+ 
+ 		if (g_direct_mode && !m_emulate_index_controller && xdev->name == XRT_DEVICE_TOUCH_CONTROLLER) {
+ 			const char *origin = "the grip pose itself";
+@@ -606,6 +622,72 @@ public:
+ 		AddOutputControl(XRT_OUTPUT_NAME_TOUCH_HAPTIC, "/output/haptic");
+ 	}
+ 
++	//! The components of a controller that can be packed. False if SteamVR did not take one: then none is ever packed.
++	bool
++	AddPackControls()
++	{
++		struct ovrd_pack_component all[OVRD_PACK_MAX];
++		const size_t count = ovrd_pack_components(m_hand, all);
++		bool ok = true;
++
++		m_pack_inputs.clear();
++		for (size_t i = 0; i < count; i++) {
++			struct SteamVRDriverPackInput in = {all[i], vr::k_ulInvalidInputComponentHandle, true, false};
++			vr::EVRInputError err;
++			if (ovrd_pack_is_value(in.c.path)) {
++				// two-sided all of them: packed, trigger/value has the stick's y
++				err = vr::VRDriverInput()->CreateScalarComponent(
++				    m_ulPropertyContainer, in.c.path, &in.handle, vr::VRScalarType_Absolute,
++				    vr::VRScalarUnits_NormalizedTwoSided);
++			} else {
++				err = vr::VRDriverInput()->CreateBooleanComponent(m_ulPropertyContainer, in.c.path,
++				                                                  &in.handle);
++			}
++			if (err != vr::VRInputError_None) {
++				ovrd_log("Error %d adding input %s\n", err, in.c.path);
++				ok = false;
++				continue;
++			}
++			m_pack_inputs.push_back(in);
++		}
++		AddOutputControl(XRT_OUTPUT_NAME_TOUCH_HAPTIC, "/output/haptic");
++		return ok;
++	}
++
++	void
++	UpdatePackControls()
++	{
++		const bool packed = m_packed;
++		const int64_t now_ns = (int64_t)os_monotonic_get_ns();
++
++		for (auto &in : m_pack_inputs) {
++			const struct xrt_input *input = NULL;
++			for (uint32_t i = 0; i < m_xdev->input_count && input == NULL; i++) {
++				if (m_xdev->inputs[i].name == in.c.from[packed].input) {
++					input = &m_xdev->inputs[i];
++				}
++			}
++			if (input == NULL) {
++				if (!in.missing_said) {
++					in.missing_said = true;
++					ovrd_log("Input for %s not found!\n", in.c.path);
++				}
++				continue;
++			}
++			const float value = ovrd_pack_read(&in.c, packed, &input->value, now_ns);
++			if (ovrd_pack_is_value(in.c.path)) {
++				vr::VRDriverInput()->UpdateScalarComponent(in.handle, value, 0);
++			} else {
++				vr::VRDriverInput()->UpdateBooleanComponent(in.handle, value != 0.0f, 0);
++			}
++			if (in.log_first_use && fabsf(value) > 0.5f) {
++				in.log_first_use = false;
++				ovrd_log("%s controller: first use of %s\n", m_hand == XRT_HAND_LEFT ? "Left" : "Right",
++				         in.c.path);
++			}
++		}
++	}
++
+ 	void
+ 	AddSkeletonControl(const char *steamvr_skeleton_name,
+ 	                   const char *steamvr_control_path,
+@@ -956,7 +1038,8 @@ public:
+ 				m_render_model = "{indexcontroller}valve_controller_knu_1_0_right";
+ 			}
+ 		} else if (m_frame_controller) {
+-			m_input_profile = std::string("{monado_ipc}/input/" OVRD_FRAME_CONTROLLER_PROFILE);
++			m_input_profile = std::string("{monado_ipc}/input/") +
++			                  (m_pack ? OVRD_TOUCH_PACK_PROFILE : OVRD_FRAME_CONTROLLER_PROFILE);
+ 			m_controller_type = OVRD_FRAME_CONTROLLER_TYPE;
+ 			ovrd_log("Touch controller offered as controller type %s\n", m_controller_type);
+ 		} else {
+@@ -985,6 +1068,8 @@ public:
+ 		m_input_controls.clear();
+ 		if (m_emulate_index_controller) {
+ 			AddEmulatedIndexControls();
++		} else if (m_pack) {
++			m_pack_ready = AddPackControls();
+ 		} else if (m_frame_controller) {
+ 			AddFrameControls();
+ 		} else {
+@@ -1026,12 +1111,21 @@ public:
+ 		return NULL;
+ 	}
+ 
+-	/** debug request from a client */
++	/** debug request from a client: @ref OVRD_TOUCH_PACK_REQUEST only, which packs the components and the pose. */
+ 	void
+ 	DebugRequest(const char *pchRequest, char *pchResponseBuffer, uint32_t unResponseBufferSize)
+ 	{
+-		if (unResponseBufferSize >= 1)
+-			pchResponseBuffer[0] = 0;
++		const char *answer = "";
++		if (m_pack_ready && strcmp(pchRequest, OVRD_TOUCH_PACK_REQUEST) == 0) {
++			answer = OVRD_TOUCH_PACK_ANSWER;
++			if (unResponseBufferSize > strlen(answer) && !m_packed.exchange(true)) {
++				ovrd_log("%s controller: packed for a PC that takes it for a Touch controller\n",
++				         m_hand == XRT_HAND_LEFT ? "Left" : "Right");
++			}
++		}
++		if (unResponseBufferSize >= 1) {
++			snprintf(pchResponseBuffer, unResponseBufferSize, "%s", answer);
++		}
+ 	}
+ 
+ 	//! Once a second: where the origin lies from the grip, which the controller's calibration may change.
+@@ -1039,6 +1133,12 @@ public:
+ 	UpdateOrigin()
+ 	{
+ 		const int64_t now_ns = (int64_t)os_monotonic_get_ns();
++		if (m_packed && m_origin == &ovrd_origin_frame) {
++			m_origin = &ovrd_origin_touch;
++			m_origin_in_grip = ovrd_origin_in_grip(m_origin, m_hand, NULL);
++			m_origin_known = false;
++			m_next_origin_ns = 0;
++		}
+ 		if (m_origin == NULL || now_ns < m_next_origin_ns) {
+ 			return;
+ 		}
+@@ -1149,6 +1249,7 @@ public:
+ 	{
+ 		m_xdev->update_inputs(m_xdev);
+ 
++		UpdatePackControls();
+ 
+ 		for (auto &in : m_input_controls) {
+ 
+@@ -1311,6 +1412,12 @@ public:
+ 	//! Offered as a Steam Frame controller, see ovrd_frame_controller.hpp.
+ 	bool m_frame_controller = false;
+ 
++	//! It can be packed (@ref OVRD_TOUCH_PACK_ENV), SteamVR has all components for it, and a client asked for it.
++	bool m_pack = false;
++	std::atomic<bool> m_pack_ready{false};
++	std::atomic<bool> m_packed{false};
++	std::vector<struct SteamVRDriverPackInput> m_pack_inputs;
++
+ 	//! What SteamVR expects of the pose's origin (NULL: the grip pose goes out as it is), and the origin seen from
+ 	//! the grip: the type's own until grip and aim were read. See ovrd_controller_origin.hpp.
+ 	const struct ovrd_origin *m_origin = NULL;
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_frame_controller.hpp b/src/xrt/state_trackers/steamvr_drv/ovrd_frame_controller.hpp
+index 82b2c552..3ab6e3b5 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_frame_controller.hpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_frame_controller.hpp
+@@ -11,6 +11,14 @@
+  * no switch behind its trigger and grip: their click comes from the value. The bumpers, the left up and left direction
+  * buttons, the right X, Y and menu buttons have no Touch counterpart and are not offered.
+  *
++ * With @ref OVRD_TOUCH_PACK_ENV set as well, a client that passes the controllers on to a PC as Touch controllers can
++ * have some of these components carry what the PC takes them for there (@ref ovrd_touch_pack): the PC's reading of them
++ * differs with the controller's type. Such a client asks for it for each controller, with @ref OVRD_TOUCH_PACK_REQUEST
++ * as a debug request, and has the packing only if @ref OVRD_TOUCH_PACK_ANSWER comes back. Until then, and with every
++ * other client, the components are those of the table below. For programs on this machine the trigger and the stick are
++ * there a second time under names of their own (@ref ovrd_touch_own), which always have their real values; the input
++ * profile's bindings use those.
++ *
+  * @ingroup st_ovrd
+  */
+ 
+@@ -20,6 +28,7 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <cstring>
+ 
+ 
+ //! Environment variable: 1 offers Touch controllers as Steam Frame controllers.
+@@ -31,6 +40,16 @@
+ //! The input profile, in the driver's resources/input.
+ #define OVRD_FRAME_CONTROLLER_PROFILE "touch_as_frame_controller_profile.json"
+ 
++//! Environment variable: 1 lets a client have the components packed for a PC that takes them for Touch controllers.
++#define OVRD_TOUCH_PACK_ENV "OVRD_TOUCH_PACK"
++
++//! The debug request for it, and the answer when the controller's components are packed from now on.
++#define OVRD_TOUCH_PACK_REQUEST "oqvr touch pack"
++#define OVRD_TOUCH_PACK_ANSWER "packed"
++
++//! The input profile with every component of both tables.
++#define OVRD_TOUCH_PACK_PROFILE "touch_packed_frame_controller_profile.json"
++
+ //! How a component gets its value from the Touch input.
+ enum ovrd_frame_part
+ {
+@@ -40,6 +59,7 @@ enum ovrd_frame_part
+ 	OVRD_FRAME_CLICK, //!< Pressed or not, from a value (@ref ovrd_frame_click).
+ 	OVRD_FRAME_SHORT, //!< A button until it has been held for a while (@ref ovrd_frame_menu).
+ 	OVRD_FRAME_HELD,  //!< The same button from then on.
++	OVRD_FRAME_OFF,   //!< Not pressed.
+ };
+ 
+ struct ovrd_frame_input
+@@ -86,6 +106,47 @@ static const struct ovrd_frame_input ovrd_frame_inputs_right[] = {
+     {"/input/thumbstick/touch",  XRT_INPUT_TOUCH_THUMBSTICK_TOUCH, OVRD_FRAME_AS_IS},
+     {"/input/thumbrest/touch",   XRT_INPUT_TOUCH_THUMBREST_TOUCH,  OVRD_FRAME_AS_IS},
+ };
++
++/*
++ * Packed for a PC that takes the pair for Touch controllers: the components that carry something else than their name
++ * says. It reads thumbstick/x as the trigger, thumbstick/y as the stick's x and trigger/value as the stick's y, which
++ * goes from -1 to 1. The third button is the menu button (system on the PC) and the trigger's touch, the fourth the
++ * stick's click and touch, the menu button's touch is the thumb rest's. The buttons A, B, X and Y and the grip are as
++ * they are. The right system button is the headset's own and does not go out as the PC's menu button.
++ */
++static const struct ovrd_frame_input ovrd_touch_pack_left[] = {
++    {"/input/dpad_left/click",   XRT_INPUT_TOUCH_MENU_CLICK,       OVRD_FRAME_AS_IS},
++    {"/input/dpad_left/touch",   XRT_INPUT_TOUCH_TRIGGER_TOUCH,    OVRD_FRAME_AS_IS},
++    {"/input/dpad_up/click",     XRT_INPUT_TOUCH_THUMBSTICK_CLICK, OVRD_FRAME_AS_IS},
++    {"/input/dpad_up/touch",     XRT_INPUT_TOUCH_THUMBSTICK_TOUCH, OVRD_FRAME_AS_IS},
++    {"/input/view/click",        XRT_INPUT_TOUCH_MENU_CLICK,       OVRD_FRAME_OFF},
++    {"/input/view/touch",        XRT_INPUT_TOUCH_THUMBREST_TOUCH,  OVRD_FRAME_AS_IS},
++    {"/input/system/click",      XRT_INPUT_TOUCH_MENU_CLICK,       OVRD_FRAME_OFF},
++    {"/input/thumbstick/x",      XRT_INPUT_TOUCH_TRIGGER_VALUE,    OVRD_FRAME_AS_IS},
++    {"/input/thumbstick/y",      XRT_INPUT_TOUCH_THUMBSTICK,       OVRD_FRAME_X},
++    {"/input/trigger/value",     XRT_INPUT_TOUCH_THUMBSTICK,       OVRD_FRAME_Y},
++};
++
++static const struct ovrd_frame_input ovrd_touch_pack_right[] = {
++    {"/input/x/touch",           XRT_INPUT_TOUCH_TRIGGER_TOUCH,    OVRD_FRAME_AS_IS},
++    {"/input/y/click",           XRT_INPUT_TOUCH_THUMBSTICK_CLICK, OVRD_FRAME_AS_IS},
++    {"/input/y/touch",           XRT_INPUT_TOUCH_THUMBSTICK_TOUCH, OVRD_FRAME_AS_IS},
++    {"/input/menu/touch",        XRT_INPUT_TOUCH_THUMBREST_TOUCH,  OVRD_FRAME_AS_IS},
++    {"/input/thumbstick/x",      XRT_INPUT_TOUCH_TRIGGER_VALUE,    OVRD_FRAME_AS_IS},
++    {"/input/thumbstick/y",      XRT_INPUT_TOUCH_THUMBSTICK,       OVRD_FRAME_X},
++    {"/input/trigger/value",     XRT_INPUT_TOUCH_THUMBSTICK,       OVRD_FRAME_Y},
++};
++
++//! The trigger and the stick of either hand as they are, packed or not, for the bindings on this machine.
++static const struct ovrd_frame_input ovrd_touch_own[] = {
++    {"/input/touch_trigger/value", XRT_INPUT_TOUCH_TRIGGER_VALUE,    OVRD_FRAME_AS_IS},
++    {"/input/touch_trigger/click", XRT_INPUT_TOUCH_TRIGGER_VALUE,    OVRD_FRAME_CLICK},
++    {"/input/touch_trigger/touch", XRT_INPUT_TOUCH_TRIGGER_TOUCH,    OVRD_FRAME_AS_IS},
++    {"/input/touch_stick/x",       XRT_INPUT_TOUCH_THUMBSTICK,       OVRD_FRAME_X},
++    {"/input/touch_stick/y",       XRT_INPUT_TOUCH_THUMBSTICK,       OVRD_FRAME_Y},
++    {"/input/touch_stick/click",   XRT_INPUT_TOUCH_THUMBSTICK_CLICK, OVRD_FRAME_AS_IS},
++    {"/input/touch_stick/touch",   XRT_INPUT_TOUCH_THUMBSTICK_TOUCH, OVRD_FRAME_AS_IS},
++};
+ // clang-format on
+ 
+ //! The components of @p hand and their number.
+@@ -128,3 +189,87 @@ ovrd_frame_menu(enum ovrd_frame_part part, bool down, int64_t now_ns, int64_t *s
+ 	const bool held = now_ns - *since_ns >= OVRD_FRAME_HOLD_NS;
+ 	return held == (part == OVRD_FRAME_HELD);
+ }
++
++//! What the packing changes for @p hand, and its number.
++static inline const struct ovrd_frame_input *
++ovrd_touch_pack(enum xrt_hand hand, size_t *out_count)
++{
++	if (hand == XRT_HAND_LEFT) {
++		*out_count = sizeof(ovrd_touch_pack_left) / sizeof(ovrd_touch_pack_left[0]);
++		return ovrd_touch_pack_left;
++	}
++	*out_count = sizeof(ovrd_touch_pack_right) / sizeof(ovrd_touch_pack_right[0]);
++	return ovrd_touch_pack_right;
++}
++
++//! One component of a controller that can be packed: its source as it is ([0]) and packed ([1]).
++struct ovrd_pack_component
++{
++	const char *path;
++	struct
++	{
++		enum xrt_input_name input;
++		enum ovrd_frame_part part;
++	} from[2];
++	bool pressed;     //!< For @ref ovrd_frame_click.
++	int64_t since_ns; //!< For @ref ovrd_frame_menu.
++};
++
++//! The most components a hand has.
++#define OVRD_PACK_MAX 40
++
++//! Every component of @p hand; returns their number. One only the packing has is not pressed without it.
++static inline size_t
++ovrd_pack_components(enum xrt_hand hand, struct ovrd_pack_component out[OVRD_PACK_MAX])
++{
++	size_t n = 0, count = 0;
++	const struct ovrd_frame_input *in = ovrd_frame_inputs(hand, &count);
++
++	for (size_t i = 0; i < count; i++) {
++		out[n++] = {in[i].path, {{in[i].input, in[i].part}, {in[i].input, in[i].part}}, false, 0};
++	}
++	for (size_t i = 0; i < sizeof(ovrd_touch_own) / sizeof(ovrd_touch_own[0]); i++) {
++		const struct ovrd_frame_input &own = ovrd_touch_own[i];
++		out[n++] = {own.path, {{own.input, own.part}, {own.input, own.part}}, false, 0};
++	}
++	in = ovrd_touch_pack(hand, &count);
++	for (size_t i = 0; i < count; i++) {
++		size_t at = 0;
++		while (at < n && strcmp(out[at].path, in[i].path) != 0) {
++			at++;
++		}
++		if (at == n) {
++			out[n++] = {in[i].path, {{in[i].input, OVRD_FRAME_OFF}, {}}, false, 0};
++		}
++		out[at].from[1] = {in[i].input, in[i].part};
++	}
++	return n;
++}
++
++//! A component's last part: a value (with x and y) or a button.
++static inline bool
++ovrd_pack_is_value(const char *path)
++{
++	const char *part = strrchr(path, '/');
++	return strcmp(part, "/value") == 0 || strcmp(part, "/x") == 0 || strcmp(part, "/y") == 0;
++}
++
++//! The component's value now, from its Touch input's; a button is 0 or 1.
++static inline float
++ovrd_pack_read(struct ovrd_pack_component *c, bool packed, const union xrt_input_value *v, int64_t now_ns)
++{
++	const enum ovrd_frame_part part = c->from[packed].part;
++
++	switch (part) {
++	case OVRD_FRAME_X: return v->vec2.x;
++	case OVRD_FRAME_Y: return v->vec2.y;
++	case OVRD_FRAME_CLICK:
++		c->pressed = ovrd_frame_click(v->vec1.x, c->pressed);
++		return c->pressed ? 1.0f : 0.0f;
++	case OVRD_FRAME_SHORT:
++	case OVRD_FRAME_HELD: return ovrd_frame_menu(part, v->boolean, now_ns, &c->since_ns) ? 1.0f : 0.0f;
++	case OVRD_FRAME_OFF: return 0.0f;
++	case OVRD_FRAME_AS_IS: break;
++	}
++	return ovrd_pack_is_value(c->path) ? v->vec1.x : (v->boolean ? 1.0f : 0.0f);
++}
+diff --git a/src/xrt/targets/steamvr_drv/resources_ipc/input/touch_packed_frame_controller_profile.json b/src/xrt/targets/steamvr_drv/resources_ipc/input/touch_packed_frame_controller_profile.json
+new file mode 100644
+index 00000000..63be98df
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/resources_ipc/input/touch_packed_frame_controller_profile.json
+@@ -0,0 +1,158 @@
++{
++	"json_id": "input_profile",
++	"controller_type": "frame_controller",
++	"device_class": "TrackedDeviceClass_Controller",
++	"resource_root": "monado_ipc",
++	"driver_name": "monado_ipc",
++	"input_bindingui_mode": "controller_handed",
++	"should_show_binding_errors": true,
++	"legacy_binding": "{monado_ipc}/input/touch_packed_legacy_bindings.json",
++	"default_bindings": [
++		{
++			"app_key": "openvr.component.vrcompositor",
++			"binding_url": "touch_packed_vrcompositor_bindings.json"
++		}
++	],
++	"input_source": {
++		"/input/system": {
++			"type": "button",
++			"order": 1,
++			"binding_image_point": [0, 0],
++			"click": true,
++			"touch": false
++		},
++		"/input/view": {
++			"type": "button",
++			"order": 1,
++			"binding_image_point": [0, 0],
++			"click": true,
++			"touch": true,
++			"side": "left"
++		},
++		"/input/trigger": {
++			"type": "trigger",
++			"order": 2,
++			"binding_image_point": [0, 0],
++			"click": true,
++			"touch": true,
++			"value": true
++		},
++		"/input/grip": {
++			"type": "trigger",
++			"order": 3,
++			"binding_image_point": [0, 0],
++			"click": true,
++			"touch": false,
++			"value": true
++		},
++		"/input/thumbstick": {
++			"type": "joystick",
++			"order": 4,
++			"binding_image_point": [0, 0],
++			"click": true,
++			"touch": true
++		},
++		"/input/a": {
++			"type": "button",
++			"order": 5,
++			"binding_image_point": [0, 0],
++			"click": true,
++			"touch": true,
++			"side": "right"
++		},
++		"/input/b": {
++			"type": "button",
++			"order": 6,
++			"binding_image_point": [0, 0],
++			"click": true,
++			"touch": true,
++			"side": "right"
++		},
++		"/input/dpad_down": {
++			"type": "button",
++			"order": 7,
++			"binding_image_point": [0, 0],
++			"click": true,
++			"touch": true,
++			"side": "left"
++		},
++		"/input/dpad_right": {
++			"type": "button",
++			"order": 8,
++			"binding_image_point": [0, 0],
++			"click": true,
++			"touch": true,
++			"side": "left"
++		},
++		"/input/thumbrest": {
++			"type": "button",
++			"order": 9,
++			"binding_image_point": [0, 0],
++			"click": false,
++			"touch": true
++		},
++		"/pose/raw": {
++			"type": "pose",
++			"binding_image_point": [0, 0]
++		},
++		"/output/haptic": {
++			"type": "vibration",
++			"binding_image_point": [0, 0]
++		},
++		"/input/dpad_left": {
++			"type": "button",
++			"order": 8,
++			"binding_image_point": [0, 0],
++			"click": true,
++			"touch": true,
++			"side": "left"
++		},
++		"/input/dpad_up": {
++			"type": "button",
++			"order": 8,
++			"binding_image_point": [0, 0],
++			"click": true,
++			"touch": true,
++			"side": "left"
++		},
++		"/input/x": {
++			"type": "button",
++			"order": 8,
++			"binding_image_point": [0, 0],
++			"click": false,
++			"touch": true,
++			"side": "right"
++		},
++		"/input/y": {
++			"type": "button",
++			"order": 8,
++			"binding_image_point": [0, 0],
++			"click": true,
++			"touch": true,
++			"side": "right"
++		},
++		"/input/menu": {
++			"type": "button",
++			"order": 8,
++			"binding_image_point": [0, 0],
++			"click": false,
++			"touch": true,
++			"side": "right"
++		},
++		"/input/touch_trigger": {
++			"type": "trigger",
++			"order": 9,
++			"binding_image_point": [0, 0],
++			"click": true,
++			"touch": true,
++			"value": true
++		},
++		"/input/touch_stick": {
++			"type": "joystick",
++			"order": 9,
++			"binding_image_point": [0, 0],
++			"click": true,
++			"touch": true
++		}
++	}
++}
+diff --git a/src/xrt/targets/steamvr_drv/resources_ipc/input/touch_packed_frame_controller_profile.json.license b/src/xrt/targets/steamvr_drv/resources_ipc/input/touch_packed_frame_controller_profile.json.license
+new file mode 100644
+index 00000000..28c2c40c
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/resources_ipc/input/touch_packed_frame_controller_profile.json.license
+@@ -0,0 +1,2 @@
++Copyright 2026, mac.
++SPDX-License-Identifier: BSL-1.0
+diff --git a/src/xrt/targets/steamvr_drv/resources_ipc/input/touch_packed_legacy_bindings.json b/src/xrt/targets/steamvr_drv/resources_ipc/input/touch_packed_legacy_bindings.json
+new file mode 100644
+index 00000000..db862660
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/resources_ipc/input/touch_packed_legacy_bindings.json
+@@ -0,0 +1,218 @@
++{
++	"category": "steamvr_input",
++	"controller_type": "frame_controller",
++	"name": "Touch controllers",
++	"description": "For programs without bindings of their own, from the trigger and stick as they are",
++	"bindings": {
++		"/actions/legacy": {
++			"sources": [
++				{
++					"path": "/user/hand/left/input/touch_stick",
++					"mode": "joystick",
++					"inputs": {
++						"click": {
++							"output": "/actions/legacy/in/left_axis0_press"
++						},
++						"touch": {
++							"output": "/actions/legacy/in/left_axis0_touch"
++						},
++						"position": {
++							"output": "/actions/legacy/in/left_axis0_value"
++						}
++					}
++				},
++				{
++					"path": "/user/hand/left/input/touch_trigger",
++					"mode": "trigger",
++					"parameters": {
++						"haptic_amplitude": "0"
++					},
++					"inputs": {
++						"click": {
++							"output": "/actions/legacy/in/left_axis1_press"
++						},
++						"touch": {
++							"output": "/actions/legacy/in/left_axis1_touch"
++						},
++						"pull": {
++							"output": "/actions/legacy/in/left_axis1_value"
++						}
++					}
++				},
++				{
++					"path": "/user/hand/left/input/grip",
++					"mode": "trigger",
++					"parameters": {
++						"haptic_amplitude": "0"
++					},
++					"inputs": {
++						"click": {
++							"output": "/actions/legacy/in/left_axis2_press"
++						},
++						"pull": {
++							"output": "/actions/legacy/in/left_axis2_value1"
++						}
++					}
++				},
++				{
++					"path": "/user/hand/left/input/grip",
++					"mode": "button",
++					"parameters": {
++						"haptic_amplitude": "0"
++					},
++					"inputs": {
++						"click": {
++							"output": "/actions/legacy/in/left_grip_press"
++						}
++					}
++				},
++				{
++					"path": "/user/hand/left/input/dpad_down",
++					"mode": "button",
++					"inputs": {
++						"click": {
++							"output": "/actions/legacy/in/left_a_press"
++						},
++						"touch": {
++							"output": "/actions/legacy/in/left_a_touch"
++						}
++					}
++				},
++				{
++					"path": "/user/hand/left/input/dpad_right",
++					"mode": "button",
++					"inputs": {
++						"click": {
++							"output": "/actions/legacy/in/left_applicationmenu_press"
++						},
++						"touch": {
++							"output": "/actions/legacy/in/left_applicationmenu_touch"
++						}
++					}
++				},
++				{
++					"path": "/user/hand/left/input/system",
++					"mode": "button",
++					"inputs": {
++						"click": {
++							"output": "/actions/legacy/in/left_system_press"
++						}
++					}
++				},
++				{
++					"path": "/user/hand/right/input/touch_stick",
++					"mode": "joystick",
++					"inputs": {
++						"click": {
++							"output": "/actions/legacy/in/right_axis0_press"
++						},
++						"touch": {
++							"output": "/actions/legacy/in/right_axis0_touch"
++						},
++						"position": {
++							"output": "/actions/legacy/in/right_axis0_value"
++						}
++					}
++				},
++				{
++					"path": "/user/hand/right/input/touch_trigger",
++					"mode": "trigger",
++					"parameters": {
++						"haptic_amplitude": "0"
++					},
++					"inputs": {
++						"click": {
++							"output": "/actions/legacy/in/right_axis1_press"
++						},
++						"touch": {
++							"output": "/actions/legacy/in/right_axis1_touch"
++						},
++						"pull": {
++							"output": "/actions/legacy/in/right_axis1_value"
++						}
++					}
++				},
++				{
++					"path": "/user/hand/right/input/grip",
++					"mode": "trigger",
++					"parameters": {
++						"haptic_amplitude": "0"
++					},
++					"inputs": {
++						"click": {
++							"output": "/actions/legacy/in/right_axis2_press"
++						},
++						"pull": {
++							"output": "/actions/legacy/in/right_axis2_value1"
++						}
++					}
++				},
++				{
++					"path": "/user/hand/right/input/grip",
++					"mode": "button",
++					"parameters": {
++						"haptic_amplitude": "0"
++					},
++					"inputs": {
++						"click": {
++							"output": "/actions/legacy/in/right_grip_press"
++						}
++					}
++				},
++				{
++					"path": "/user/hand/right/input/a",
++					"mode": "button",
++					"inputs": {
++						"click": {
++							"output": "/actions/legacy/in/right_a_press"
++						},
++						"touch": {
++							"output": "/actions/legacy/in/right_a_touch"
++						}
++					}
++				},
++				{
++					"path": "/user/hand/right/input/b",
++					"mode": "button",
++					"inputs": {
++						"click": {
++							"output": "/actions/legacy/in/right_applicationmenu_press"
++						},
++						"touch": {
++							"output": "/actions/legacy/in/right_applicationmenu_touch"
++						}
++					}
++				},
++				{
++					"path": "/user/hand/right/input/system",
++					"mode": "button",
++					"inputs": {
++						"click": {
++							"output": "/actions/legacy/in/right_system_press"
++						}
++					}
++				}
++			],
++			"poses": [
++				{
++					"output": "/actions/legacy/in/Left_Pose",
++					"path": "/user/hand/left/pose/raw"
++				},
++				{
++					"output": "/actions/legacy/in/Right_Pose",
++					"path": "/user/hand/right/pose/raw"
++				}
++			],
++			"haptics": [
++				{
++					"output": "/actions/legacy/out/left_haptic",
++					"path": "/user/hand/left/output/haptic"
++				},
++				{
++					"output": "/actions/legacy/out/right_haptic",
++					"path": "/user/hand/right/output/haptic"
++				}
++			]
++		}
++	}
++}
+diff --git a/src/xrt/targets/steamvr_drv/resources_ipc/input/touch_packed_legacy_bindings.json.license b/src/xrt/targets/steamvr_drv/resources_ipc/input/touch_packed_legacy_bindings.json.license
+new file mode 100644
+index 00000000..28c2c40c
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/resources_ipc/input/touch_packed_legacy_bindings.json.license
+@@ -0,0 +1,2 @@
++Copyright 2026, mac.
++SPDX-License-Identifier: BSL-1.0
+diff --git a/src/xrt/targets/steamvr_drv/resources_ipc/input/touch_packed_vrcompositor_bindings.json b/src/xrt/targets/steamvr_drv/resources_ipc/input/touch_packed_vrcompositor_bindings.json
+new file mode 100644
+index 00000000..76a47342
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/resources_ipc/input/touch_packed_vrcompositor_bindings.json
+@@ -0,0 +1,208 @@
++{
++	"app_key": "openvr.component.vrcompositor",
++	"category": "steamvr_input",
++	"controller_type": "frame_controller",
++	"name": "Touch controllers",
++	"description": "SteamVR's own menus, from the trigger and stick as they are",
++	"bindings": {
++		"/actions/lasermouse": {
++			"sources": [
++				{
++					"path": "/user/hand/left/input/touch_trigger",
++					"mode": "button",
++					"inputs": {
++						"click": {
++							"output": "/actions/lasermouse/in/LeftClick"
++						}
++					}
++				},
++				{
++					"path": "/user/hand/left/input/touch_trigger",
++					"mode": "button",
++					"parameters": {
++						"click_activate_threshold": "0.1",
++						"click_deactivate_threshold": "0.05",
++						"haptic_amplitude": "0"
++					},
++					"inputs": {
++						"click": {
++							"output": "/actions/lasermouse/in/LockMousePosition"
++						}
++					}
++				},
++				{
++					"path": "/user/hand/left/input/grip",
++					"mode": "button",
++					"inputs": {
++						"click": {
++							"output": "/actions/lasermouse/in/Back"
++						}
++					}
++				},
++				{
++					"path": "/user/hand/left/input/touch_stick",
++					"mode": "joystick",
++					"inputs": {
++						"click": {
++							"output": "/actions/lasermouse/in/RightClick"
++						},
++						"touch": {
++							"output": "/actions/lasermouse/in/TrackpadTouch"
++						},
++						"position": {
++							"output": "/actions/lasermouse/in/TrackpadValue"
++						}
++					}
++				},
++				{
++					"path": "/user/hand/right/input/touch_trigger",
++					"mode": "button",
++					"inputs": {
++						"click": {
++							"output": "/actions/lasermouse/in/LeftClick"
++						}
++					}
++				},
++				{
++					"path": "/user/hand/right/input/touch_trigger",
++					"mode": "button",
++					"parameters": {
++						"click_activate_threshold": "0.1",
++						"click_deactivate_threshold": "0.05",
++						"haptic_amplitude": "0"
++					},
++					"inputs": {
++						"click": {
++							"output": "/actions/lasermouse/in/LockMousePosition"
++						}
++					}
++				},
++				{
++					"path": "/user/hand/right/input/grip",
++					"mode": "button",
++					"inputs": {
++						"click": {
++							"output": "/actions/lasermouse/in/Back"
++						}
++					}
++				},
++				{
++					"path": "/user/hand/right/input/touch_stick",
++					"mode": "joystick",
++					"inputs": {
++						"click": {
++							"output": "/actions/lasermouse/in/RightClick"
++						},
++						"touch": {
++							"output": "/actions/lasermouse/in/TrackpadTouch"
++						},
++						"position": {
++							"output": "/actions/lasermouse/in/TrackpadValue"
++						}
++					}
++				}
++			],
++			"poses": [
++				{
++					"output": "/actions/lasermouse/in/Pointer",
++					"path": "/user/hand/left/pose/tip"
++				},
++				{
++					"output": "/actions/lasermouse/in/Pointer",
++					"path": "/user/hand/right/pose/tip"
++				}
++			]
++		},
++		"/actions/lasermouse_secondary": {
++			"sources": [
++				{
++					"path": "/user/hand/left/input/touch_trigger",
++					"mode": "button",
++					"parameters": {
++						"haptic_amplitude": "0"
++					},
++					"inputs": {
++						"click": {
++							"output": "/actions/lasermouse_secondary/in/SwitchLaserHand"
++						}
++					}
++				},
++				{
++					"path": "/user/hand/right/input/touch_trigger",
++					"mode": "button",
++					"parameters": {
++						"haptic_amplitude": "0"
++					},
++					"inputs": {
++						"click": {
++							"output": "/actions/lasermouse_secondary/in/SwitchLaserHand"
++						}
++					}
++				}
++			]
++		},
++		"/actions/system": {
++			"sources": [
++				{
++					"path": "/user/hand/right/input/system",
++					"mode": "button",
++					"inputs": {
++						"click": {
++							"output": "/actions/system/in/ToggleDashboard"
++						}
++					}
++				}
++			]
++		},
++		"/actions/scroll_discrete": {
++			"sources": [
++				{
++					"path": "/user/hand/left/input/touch_stick",
++					"mode": "scroll",
++					"inputs": {
++						"scroll": {
++							"output": "/actions/scroll_discrete/in/Scroll"
++						}
++					}
++				},
++				{
++					"path": "/user/hand/right/input/touch_stick",
++					"mode": "scroll",
++					"inputs": {
++						"scroll": {
++							"output": "/actions/scroll_discrete/in/Scroll"
++						}
++					}
++				}
++			]
++		},
++		"/actions/scroll_smooth": {
++			"sources": [
++				{
++					"path": "/user/hand/left/input/touch_stick",
++					"mode": "scroll",
++					"parameters": {
++						"scroll_mode": "smooth"
++					},
++					"inputs": {
++						"scroll": {
++							"output": "/actions/scroll_smooth/in/Scroll"
++						}
++					}
++				},
++				{
++					"path": "/user/hand/right/input/touch_stick",
++					"mode": "scroll",
++					"parameters": {
++						"scroll_mode": "smooth"
++					},
++					"inputs": {
++						"scroll": {
++							"output": "/actions/scroll_smooth/in/Scroll"
++						}
++					}
++				}
++			]
++		}
++	}
++}
+diff --git a/src/xrt/targets/steamvr_drv/resources_ipc/input/touch_packed_vrcompositor_bindings.json.license b/src/xrt/targets/steamvr_drv/resources_ipc/input/touch_packed_vrcompositor_bindings.json.license
+new file mode 100644
+index 00000000..28c2c40c
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/resources_ipc/input/touch_packed_vrcompositor_bindings.json.license
+@@ -0,0 +1,2 @@
++Copyright 2026, mac.
++SPDX-License-Identifier: BSL-1.0
+diff --git a/tests/tests_steamvr_frame_controller.cpp b/tests/tests_steamvr_frame_controller.cpp
+index f686b510..089543b3 100644
+--- a/tests/tests_steamvr_frame_controller.cpp
++++ b/tests/tests_steamvr_frame_controller.cpp
+@@ -12,6 +12,7 @@
+ #include "catch_amalgamated.hpp"
+ 
+ #include <fstream>
++#include <map>
+ #include <set>
+ #include <sstream>
+ #include <string>
+@@ -74,6 +75,7 @@ TEST_CASE("each component takes a Touch input of the right type")
+ 				break;
+ 			case OVRD_FRAME_SHORT:
+ 			case OVRD_FRAME_HELD: CHECK(type == XRT_INPUT_TYPE_BOOLEAN); break;
++			case OVRD_FRAME_OFF: CHECK(false); break;
+ 			case OVRD_FRAME_AS_IS:
+ 				CHECK(type == (part == "value" ? XRT_INPUT_TYPE_VEC1_ZERO_TO_ONE : XRT_INPUT_TYPE_BOOLEAN));
+ 				break;
+@@ -111,3 +113,157 @@ TEST_CASE("the menu button is view, and held the system button, never both")
+ 		CHECK(ovrd_frame_menu(OVRD_FRAME_HELD, s.down, start + s.at_ms * ms, &system_since) == s.system);
+ 	}
+ }
++
++namespace {
++
++cJSON *
++load(const std::string &name)
++{
++	std::ifstream f(PROFILE_DIR + name);
++	std::stringstream text;
++	text << f.rdbuf();
++	return cJSON_Parse(text.str().c_str());
++}
++
++//! The components of a hand, by path, as they are or packed, with every other input at rest.
++std::map<std::string, float>
++components(enum xrt_hand hand, bool packed, enum xrt_input_name name, union xrt_input_value value)
++{
++	struct ovrd_pack_component all[OVRD_PACK_MAX];
++	const size_t count = ovrd_pack_components(hand, all);
++	std::map<std::string, float> out;
++	for (size_t i = 0; i < count; i++) {
++		union xrt_input_value v = {};
++		if (all[i].from[packed].input == name) {
++			v = value;
++		}
++		out[all[i].path] = ovrd_pack_read(&all[i], packed, &v, 1000);
++	}
++	return out;
++}
++
++//! What is not 0, without the components for this machine.
++std::map<std::string, float>
++sent(enum xrt_hand hand, enum xrt_input_name name, union xrt_input_value value)
++{
++	std::map<std::string, float> out;
++	for (const auto &c : components(hand, true, name, value)) {
++		if (c.second != 0.0f && c.first.rfind("/input/touch_", 0) != 0) {
++			out.insert(c);
++		}
++	}
++	return out;
++}
++
++} // namespace
++
++TEST_CASE("the packing's profile and bindings have the components the driver makes")
++{
++	cJSON *profile = load(OVRD_TOUCH_PACK_PROFILE);
++	REQUIRE(profile != nullptr);
++	CHECK(std::string(cJSON_GetStringValue(cJSON_GetObjectItem(profile, "controller_type"))) ==
++	      OVRD_FRAME_CONTROLLER_TYPE);
++	cJSON *sources = cJSON_GetObjectItem(profile, "input_source");
++	std::set<std::string> made[2];
++
++	for (enum xrt_hand hand : {XRT_HAND_LEFT, XRT_HAND_RIGHT}) {
++		struct ovrd_pack_component all[OVRD_PACK_MAX];
++		const size_t count = ovrd_pack_components(hand, all);
++		REQUIRE(count <= OVRD_PACK_MAX);
++		for (size_t i = 0; i < count; i++) {
++			const std::string path = all[i].path;
++			const size_t cut = path.rfind('/');
++			INFO(path);
++			made[hand == XRT_HAND_RIGHT].insert(path.substr(0, cut));
++			cJSON *source = cJSON_GetObjectItemCaseSensitive(sources, path.substr(0, cut).c_str());
++			REQUIRE(source != nullptr);
++			const std::string part = path.substr(cut + 1);
++			if (part == "x" || part == "y") {
++				CHECK(std::string(cJSON_GetStringValue(cJSON_GetObjectItem(source, "type"))) == "joystick");
++			} else {
++				CHECK(cJSON_IsTrue(cJSON_GetObjectItem(source, part.c_str())));
++			}
++		}
++	}
++
++	for (const char *name : {"touch_packed_legacy_bindings.json", "touch_packed_vrcompositor_bindings.json"}) {
++		cJSON *file = load(name);
++		REQUIRE(file != nullptr);
++		size_t seen = 0;
++		cJSON *set = nullptr, *source = nullptr;
++		cJSON_ArrayForEach(set, cJSON_GetObjectItem(file, "bindings"))
++		{
++			cJSON_ArrayForEach(source, cJSON_GetObjectItem(set, "sources"))
++			{
++				const std::string path = cJSON_GetStringValue(cJSON_GetObjectItem(source, "path"));
++				const bool right = path.rfind("/user/hand/right", 0) == 0;
++				const std::string at = path.substr(path.find("/input/"));
++				INFO(path);
++				CHECK(made[right].count(at) == 1);
++				// these two are not what they say while packed
++				CHECK((at != "/input/trigger" && at != "/input/thumbstick"));
++				seen++;
++			}
++		}
++		CHECK(seen > 0);
++		cJSON_Delete(file);
++	}
++	cJSON_Delete(profile);
++}
++
++TEST_CASE("packed, every Touch input goes out once, where a Touch controller has it")
++{
++	typedef std::map<std::string, float> M;
++	union xrt_input_value on = {}, half = {}, up = {}, down = {}, left = {}, right = {};
++	on.boolean = true;
++	half.vec1.x = 0.5f;
++	up.vec2.y = 1.0f;
++	down.vec2.y = -1.0f;
++	left.vec2.x = -0.75f;
++	right.vec2.x = 0.75f;
++
++	for (enum xrt_hand hand : {XRT_HAND_LEFT, XRT_HAND_RIGHT}) {
++		const bool l = hand == XRT_HAND_LEFT;
++		const std::string third = l ? "/input/dpad_left" : "/input/x", fourth = l ? "/input/dpad_up" : "/input/y";
++		INFO((l ? "left" : "right"));
++		CHECK(sent(hand, XRT_INPUT_TOUCH_TRIGGER_VALUE, half) == M{{"/input/thumbstick/x", 0.5f}});
++		CHECK(sent(hand, XRT_INPUT_TOUCH_THUMBSTICK, left) == M{{"/input/thumbstick/y", -0.75f}});
++		CHECK(sent(hand, XRT_INPUT_TOUCH_THUMBSTICK, right) == M{{"/input/thumbstick/y", 0.75f}});
++		CHECK(sent(hand, XRT_INPUT_TOUCH_THUMBSTICK, up) == M{{"/input/trigger/value", 1.0f}});
++		CHECK(sent(hand, XRT_INPUT_TOUCH_THUMBSTICK, down) == M{{"/input/trigger/value", -1.0f}});
++		CHECK(sent(hand, XRT_INPUT_TOUCH_SQUEEZE_VALUE, half) == M{{"/input/grip/value", 0.5f}});
++		CHECK(sent(hand, XRT_INPUT_TOUCH_TRIGGER_TOUCH, on).count(third + "/touch") == 1);
++		CHECK(sent(hand, XRT_INPUT_TOUCH_THUMBSTICK_CLICK, on).count(fourth + "/click") == 1);
++		CHECK(sent(hand, XRT_INPUT_TOUCH_THUMBSTICK_TOUCH, on).count(fourth + "/touch") == 1);
++		CHECK(sent(hand, XRT_INPUT_TOUCH_THUMBREST_TOUCH, on).count(l ? "/input/view/touch" : "/input/menu/touch") == 1);
++	}
++	CHECK(sent(XRT_HAND_LEFT, XRT_INPUT_TOUCH_X_CLICK, on) == M{{"/input/dpad_down/click", 1.0f}});
++	CHECK(sent(XRT_HAND_LEFT, XRT_INPUT_TOUCH_Y_CLICK, on) == M{{"/input/dpad_right/click", 1.0f}});
++	CHECK(sent(XRT_HAND_RIGHT, XRT_INPUT_TOUCH_A_CLICK, on) == M{{"/input/a/click", 1.0f}});
++	CHECK(sent(XRT_HAND_RIGHT, XRT_INPUT_TOUCH_B_CLICK, on) == M{{"/input/b/click", 1.0f}});
++	CHECK(sent(XRT_HAND_LEFT, XRT_INPUT_TOUCH_MENU_CLICK, on) == M{{"/input/dpad_left/click", 1.0f}});
++	CHECK(sent(XRT_HAND_RIGHT, XRT_INPUT_TOUCH_SYSTEM_CLICK, on) == M{{"/input/system/click", 1.0f}});
++}
++
++TEST_CASE("not packed, the components are the Steam Frame controller's; the own trigger and stick are always real")
++{
++	union xrt_input_value stick = {}, on = {};
++	stick.vec2.x = 0.25f;
++	stick.vec2.y = -1.0f;
++	on.boolean = true;
++	for (enum xrt_hand hand : {XRT_HAND_LEFT, XRT_HAND_RIGHT}) {
++		auto c = components(hand, false, XRT_INPUT_TOUCH_THUMBSTICK, stick);
++		CHECK(c["/input/thumbstick/x"] == 0.25f);
++		CHECK(c["/input/thumbstick/y"] == -1.0f);
++		CHECK(c["/input/trigger/value"] == 0.0f);
++		for (bool packed : {false, true}) {
++			c = components(hand, packed, XRT_INPUT_TOUCH_THUMBSTICK, stick);
++			CHECK(c["/input/touch_stick/x"] == 0.25f);
++			CHECK(c["/input/touch_stick/y"] == -1.0f);
++			CHECK(c["/input/touch_trigger/value"] == 0.0f);
++		}
++	}
++	CHECK(components(XRT_HAND_LEFT, false, XRT_INPUT_TOUCH_MENU_CLICK, on)["/input/view/click"] == 1.0f);
++	CHECK(components(XRT_HAND_LEFT, false, XRT_INPUT_TOUCH_MENU_CLICK, on)["/input/dpad_left/click"] == 0.0f);
++	CHECK(components(XRT_HAND_LEFT, false, XRT_INPUT_TOUCH_THUMBSTICK_CLICK, on)["/input/dpad_up/click"] == 0.0f);
++}
+-- 
+2.53.0
+

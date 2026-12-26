@@ -1,0 +1,549 @@
+From 28568a8a88cce8a964142ae56fa9b91e653277ba Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 14:07:09 +1100
+Subject: [PATCH] u/pacing: step an app that is too slow through 90 and 72 Hz,
+ never lower
+
+An app whose CPU, draw or GPU time passed the display period was paced at
+the next whole multiple of it, so on a 120 Hz display one that needs a
+little more than 8.3 ms dropped to 60 Hz, a rate that is uncomfortable to
+look at in a headset.
+
+The app is now moved one step slower, from the display rate to 90 Hz and
+then 72 Hz, when it has been too slow for its rate for 100 ms. That is the
+last step: an app that cannot hold 72 Hz stays paced at it and the
+compositor re-projects its late frames. It moves one step faster when it
+has been fast enough for that rate, with 1/16 to spare, for a second. The
+second doubles, up to 16, when the faster rate was not held for five, so
+the rate does not go to and fro.
+
+The steps use the even grid the requested app rates already have, for
+which the two rates need not divide. A requested rate is still a ceiling,
+and neither it nor the offered list goes below 72 Hz any more.
+
+U_PACING_APP_ALIGN_PREDICTED_DISPLAY_TIME_TO_APP_PERIOD is gone: it only
+mattered for periods of several refreshes.
+---
+ src/xrt/auxiliary/util/u_pacing.h     |  11 +-
+ src/xrt/auxiliary/util/u_pacing_app.c | 171 ++++++++++++++++++-----
+ tests/tests_pacing.cpp                | 186 ++++++++++++++++++++++++++
+ 3 files changed, 331 insertions(+), 37 deletions(-)
+
+diff --git a/src/xrt/auxiliary/util/u_pacing.h b/src/xrt/auxiliary/util/u_pacing.h
+index c34c4c46..9fe32bd6 100644
+--- a/src/xrt/auxiliary/util/u_pacing.h
++++ b/src/xrt/auxiliary/util/u_pacing.h
+@@ -495,7 +495,9 @@ struct u_pacing_app
+ 	 * at its own rate (the compositor re-projects the newest frame on every refresh). The predicted display
+ 	 * times stay on the display's refreshes and are spread as evenly as the two rates allow (90 on 120: one,
+ 	 * one, then two refreshes per frame); the predicted period is the app's. 0 = follow the display (the
+-	 * default behaviour). NULL if the pacer does not support it.
++	 * default behaviour). A rate below the slowest the pacer uses (72 Hz) is raised to it. An app that cannot
++	 * hold its rate is paced slower, down to that slowest rate, until it can. NULL if the pacer does not
++	 * support it.
+ 	 */
+ 	void (*set_app_rate)(struct u_pacing_app *upa, float app_rate_hz);
+ 
+@@ -840,9 +842,10 @@ u_pa_factory_create(struct u_pacing_app_factory **out_upaf);
+ 
+ /*!
+  * App frame rates below the display rate offered to clients (XR_FB_display_refresh_rate as app rates, the
+- * display staying at @p display_hz), from the OQVR_PACE_APP_RATES option: a comma list such as "60,72,90".
+- * Rates at or above the display rate, or outside 20..display, are left out. Writes at most @p max rates in
+- * ascending order and returns how many; 0 when the option is not set (the default: only the display rate).
++ * display staying at @p display_hz), from the OQVR_PACE_APP_RATES option: a comma list such as "72,90".
++ * Rates at or above the display rate, or below 72 Hz (the slowest an app is paced at), are left out. Writes at
++ * most @p max rates in ascending order and returns how many; 0 when the option is not set (the default: only the
++ * display rate).
+  *
+  * @ingroup aux_pacing
+  */
+diff --git a/src/xrt/auxiliary/util/u_pacing_app.c b/src/xrt/auxiliary/util/u_pacing_app.c
+index 0766d61a..4241231d 100644
+--- a/src/xrt/auxiliary/util/u_pacing_app.c
++++ b/src/xrt/auxiliary/util/u_pacing_app.c
+@@ -9,6 +9,8 @@
+ 
+ #include "os/os_time.h"
+ 
++#include "math/m_api.h"
++
+ #include "util/u_var.h"
+ #include "util/u_time.h"
+ #include "util/u_misc.h"
+@@ -30,16 +32,14 @@ DEBUG_GET_ONCE_BOOL_OPTION(immediate_wait_frame_return, "U_PACING_APP_IMMEDIATE_
+ DEBUG_GET_ONCE_BOOL_OPTION(immediate_wait_frame_return_below_refresh,
+                            "U_PACING_APP_IMMEDIATE_WAIT_FRAME_RETURN_BELOW_REFRESH",
+                            false)
+-DEBUG_GET_ONCE_BOOL_OPTION(align_predicted_display_time_to_app_period,
+-                           "U_PACING_APP_ALIGN_PREDICTED_DISPLAY_TIME_TO_APP_PERIOD",
+-                           false)
+ /*
+  * App frame rates below the display rate (the display keeps its own rate and the compositor re-projects the
+  * newest frame on every refresh):
+- *   OQVR_PACE_APP_RATES=60,72,90   rates offered to clients next to the display rate (XR_FB_display_refresh_rate);
++ *   OQVR_PACE_APP_RATES=72,90      rates offered to clients next to the display rate (XR_FB_display_refresh_rate);
+  *                                 unset (default): only the display rate, as upstream
+  *   OQVR_PACE_APP_RATE=72          the rate every client starts with until it asks for one; 0/unset (default): the
+  *                                 display rate
++ * Neither goes below the slowest of app_rate_steps_hz.
+  *   OQVR_PACE_APP_PHASE=1          wake the client so that its GPU work is submitted right after the compositor's
+  *                                 submit for the refresh before the frame's own (for GPUs that cannot preempt:
+  *                                 the client's draw then has the whole gap between two compositor passes);
+@@ -87,6 +87,26 @@ DEBUG_GET_ONCE_FLOAT_OPTION(app_phase_lag_ms, "OQVR_PACE_APP_PHASE_LAG_MS", 2.0f
+  */
+ #define IMMEDIATE_WAIT_FRAME_RETURN_MARGIN_NS U_TIME_HALF_MS_IN_NS
+ 
++/*!
++ * The app rates, fastest first, for an app that cannot hold the display rate. They need not divide the display
++ * rate: the compositor re-projects the newest frame on every refresh. The last one is the slowest rate an app is
++ * paced at: below it the app's own motion gets uncomfortable to look at. An app that cannot hold it either stays
++ * paced at it, and its late frames are re-projected. Steps at or above the display rate do nothing.
++ */
++static const float app_rate_steps_hz[] = {90.0f, 72.0f};
++
++//! How long an app has to be too slow for its rate before it gets the next slower one; rides out a hitch.
++#define STEP_DOWN_AFTER_NS (100 * U_TIME_1MS_IN_NS)
++
++//! How long an app has to be fast enough for the next faster rate before it gets it.
++#define STEP_UP_AFTER_NS (1 * (int64_t)U_TIME_1S_IN_NS)
++
++//! The longest that time grows to, for an app that keeps failing at the faster rate.
++#define STEP_UP_AFTER_MAX_NS (16 * (int64_t)U_TIME_1S_IN_NS)
++
++//! A faster rate that was held for this long did not fail.
++#define STEP_UP_HELD_NS (5 * (int64_t)U_TIME_1S_IN_NS)
++
+ enum u_pa_state
+ {
+ 	U_PA_READY,
+@@ -202,6 +222,20 @@ struct pacing_app
+ 	//! App-rate mode: the last frame's time on the app's own even grid, before it was put on a refresh.
+ 	int64_t last_ideal_ns;
+ 
++	struct
++	{
++		//! The step in use: 0 the display rate, N the Nth of @ref app_rate_steps_hz.
++		uint32_t index;
++		//! Since when the app is too slow for its rate, 0 = it is not.
++		int64_t slow_since_ns;
++		//! Since when the app is fast enough for the next faster rate, 0 = it is not.
++		int64_t fast_since_ns;
++		//! When the app last got a faster rate, 0 = never.
++		int64_t last_up_ns;
++		//! The current value of @ref STEP_UP_AFTER_NS, doubled when a faster rate was not held.
++		int64_t up_after_ns;
++	} step; //!< Which rate the app can hold.
++
+ 	//! Phase mode (OQVR_PACE_APP_PHASE): submit right after the compositor's submit.
+ 	bool phase;
+ };
+@@ -320,32 +354,105 @@ total_app_and_compositor_time_ns(const struct pacing_app *pa)
+ 	return total_app_time_ns(pa) + total_compositor_time_ns(pa);
+ }
+ 
++//! The slowest rate an app is paced at.
++static float
++app_rate_floor_hz(void)
++{
++	return app_rate_steps_hz[ARRAY_SIZE(app_rate_steps_hz) - 1];
++}
++
++//! The app period of step @p index, never shorter than the display's.
++static int64_t
++step_period(uint32_t index, int64_t display_period_ns)
++{
++	if (index == 0) {
++		return display_period_ns;
++	}
++
++	int64_t period_ns = (int64_t)((double)U_TIME_1S_IN_NS / (double)app_rate_steps_hz[index - 1]);
++
++	// Practically the display rate, following the display is better.
++	if (period_ns < display_period_ns + display_period_ns / 20) {
++		return display_period_ns;
++	}
++
++	return period_ns;
++}
++
++/*!
++ * Moves the app one step down when it has been too slow for its rate for a while, and one step up when it has
++ * been fast enough for the faster rate, with some room, for a longer while.
++ */
++static void
++update_step(struct pacing_app *pa, int64_t now_ns, int64_t display_period_ns)
++{
++	uint32_t old_index = pa->step.index;
++	int64_t period_ns = step_period(old_index, display_period_ns);
++
++	// The stages overlap from one frame to the next, so the longest one decides the rate.
++	int64_t needed_ns = MAX(MAX(pa->app.cpu_time_ns, pa->app.draw_time_ns), pa->app.gpu_time_ns);
++
++	bool slow = needed_ns > period_ns && old_index < ARRAY_SIZE(app_rate_steps_hz);
++	bool fast = false;
++	if (old_index > 0) {
++		int64_t faster_ns = step_period(old_index - 1, display_period_ns);
++		fast = needed_ns < faster_ns - faster_ns / 16;
++	}
++
++	if (!slow) {
++		pa->step.slow_since_ns = 0;
++	} else if (pa->step.slow_since_ns == 0) {
++		pa->step.slow_since_ns = now_ns;
++	}
++
++	if (!fast) {
++		pa->step.fast_since_ns = 0;
++	} else if (pa->step.fast_since_ns == 0) {
++		pa->step.fast_since_ns = now_ns;
++	}
++
++	if (slow && now_ns - pa->step.slow_since_ns >= STEP_DOWN_AFTER_NS) {
++		// Failed soon after a step up: wait longer before the next try, so the rate does not go to and fro.
++		if (pa->step.last_up_ns != 0 && now_ns - pa->step.last_up_ns < STEP_UP_HELD_NS) {
++			pa->step.up_after_ns = MIN(pa->step.up_after_ns * 2, STEP_UP_AFTER_MAX_NS);
++		} else {
++			pa->step.up_after_ns = STEP_UP_AFTER_NS;
++		}
++		pa->step.index++;
++	} else if (fast && now_ns - pa->step.fast_since_ns >= pa->step.up_after_ns) {
++		pa->step.last_up_ns = now_ns;
++		pa->step.index--;
++	}
++
++	if (pa->step.index == old_index) {
++		return;
++	}
++
++	pa->step.slow_since_ns = 0;
++	pa->step.fast_since_ns = 0;
++
++	int64_t new_period_ns = step_period(pa->step.index, display_period_ns);
++	if (new_period_ns != period_ns) {
++		U_LOG_I("App pacing: session %" PRIi64 " from %.1f to %.1f Hz, needs %.2f ms per frame", pa->session_id,
++		        1000.0 / time_ns_to_ms_f(period_ns), 1000.0 / time_ns_to_ms_f(new_period_ns),
++		        time_ns_to_ms_f(needed_ns));
++	}
++}
++
+ static int64_t
+ calc_app_period(const struct pacing_app *pa, int64_t display_period_ns)
+ {
+-	// Calculate the using both values separately.
+ 	int64_t app_period_ns = display_period_ns;
+ 
+ 	/*
+-	 * We can either limit the application to a calculated frame rate that
+-	 * depends on it's total frame time. Or we try to use the minimal frame
+-	 * period, aka the compositor's frame period. This will use more power.
++	 * We can either limit the application to a rate it can hold, which depends on its frame time. Or we try
++	 * to use the minimal frame period, aka the compositor's frame period. This will use more power.
+ 	 */
+ 	if (debug_get_bool_option_use_min_frame_period()) {
+ 		return app_period_ns;
+ 	}
+ 
+-	while (pa->app.cpu_time_ns > app_period_ns) {
+-		app_period_ns += display_period_ns;
+-	}
+-
+-	while (pa->app.draw_time_ns > app_period_ns) {
+-		app_period_ns += display_period_ns;
+-	}
+-
+-	while (pa->app.gpu_time_ns > app_period_ns) {
+-		app_period_ns += display_period_ns;
+-	}
++	app_period_ns = step_period(pa->step.index, display_period_ns);
+ 
+ 	// An app rate below the display rate: never faster than it (slower if the app needs more time).
+ 	if (pa->app_rate_period_ns > app_period_ns) {
+@@ -365,10 +472,10 @@ nearest_refresh(int64_t t_ns, int64_t base_ns, int64_t period_ns)
+ }
+ 
+ /*!
+- * App-rate mode: the app's frames on its own even grid (app period apart), each put on the nearest refresh,
+- * at least one refresh after the last one returned and with time for the app and the compositor. 90 on 120
+- * gives one, one, two refreshes per frame; 60 on 120 two each. When a frame cannot make its grid slot the
+- * grid restarts from the refresh it got.
++ * An app rate below the display rate: the app's frames on its own even grid (app period apart), each put on
++ * the nearest refresh, at least one refresh after the last one returned and with time for the app and the
++ * compositor. 90 on 120 gives one, one, two refreshes per frame; 72 on 120 two, two, one. When a frame cannot
++ * make its grid slot the grid restarts from the refresh it got.
+  */
+ static int64_t
+ predict_display_time_app_rate(struct pacing_app *pa,
+@@ -423,7 +530,7 @@ predict_display_time(struct pacing_app *pa, int64_t now_ns, int64_t display_peri
+ 		}
+ 	}
+ 
+-	if (pa->app_rate_period_ns > 0 && app_period_ns == pa->app_rate_period_ns) {
++	if (app_period_ns > display_period_ns) {
+ 		return predict_display_time_app_rate(pa, now_ns, display_period_ns, app_period_ns,
+ 		                                     app_and_compositor_time_ns);
+ 	}
+@@ -439,16 +546,9 @@ predict_display_time(struct pacing_app *pa, int64_t now_ns, int64_t display_peri
+ 		val += app_period_ns;
+ 	}
+ 
+-	int64_t period_ns;
+-	if (debug_get_bool_option_align_predicted_display_time_to_app_period()) {
+-		period_ns = app_period_ns;
+-	} else {
+-		period_ns = display_period_ns;
+-	}
+-
+ 	// Have to have enough time to perform app work.
+ 	while ((val - app_and_compositor_time_ns) <= now_ns) {
+-		val += period_ns;
++		val += display_period_ns;
+ 	}
+ 
+ 	return val;
+@@ -598,6 +698,7 @@ pa_predict(struct u_pacing_app *upa,
+ 		display_period_ns = U_TIME_1MS_IN_NS * 16; // Sure
+ 	}
+ 
++	update_step(pa, now_ns, display_period_ns);
+ 	int64_t app_period_ns = calc_app_period(pa, display_period_ns);
+ 
+ 	int64_t predict_ns = predict_display_time(pa, now_ns, display_period_ns, app_period_ns);
+@@ -854,6 +955,8 @@ pa_set_app_rate(struct u_pacing_app *upa, float app_rate_hz)
+ 
+ 	if (!(app_rate_hz >= 1.0f && app_rate_hz <= 1000.0f)) {
+ 		app_rate_hz = 0.0f;
++	} else if (app_rate_hz < app_rate_floor_hz()) {
++		app_rate_hz = app_rate_floor_hz();
+ 	}
+ 	pa->app_rate_hz = app_rate_hz;
+ 	pa->app_rate_period_ns = app_rate_hz > 0.0f ? (int64_t)((double)U_TIME_1S_IN_NS / (double)app_rate_hz) : 0;
+@@ -896,6 +999,7 @@ pa_create(int64_t session_id, struct u_pacing_app **out_upa)
+ 	pa->phase = debug_get_bool_option_app_phase();
+ 	pa->app.cpu_time_ns = U_TIME_1MS_IN_NS * 2;
+ 	pa->app.draw_time_ns = U_TIME_1MS_IN_NS * 2;
++	pa->step.up_after_ns = STEP_UP_AFTER_NS;
+ 
+ 	pa->min_margin_ms = (struct u_var_draggable_f32){
+ 	    .val = debug_get_float_option_min_margin_ms(),
+@@ -923,6 +1027,7 @@ pa_create(int64_t session_id, struct u_pacing_app **out_upa)
+ 	u_var_add_ro_i64_ns(pa, &pa->app.cpu_time_ns, "CPU time");
+ 	u_var_add_ro_i64_ns(pa, &pa->app.draw_time_ns, "Draw time");
+ 	u_var_add_ro_i64_ns(pa, &pa->app.gpu_time_ns, "GPU time");
++	u_var_add_ro_u32(pa, &pa->step.index, "Rate step (0 the display's)");
+ 
+ 	if (u_pa_default_app_rate() > 0.0f) {
+ 		pa_set_app_rate(&pa->base, u_pa_default_app_rate());
+@@ -994,7 +1099,7 @@ u_pa_app_rates(float display_hz, float *out_rates_hz, uint32_t max)
+ 		for (uint32_t i = 0; i < n; i++) {
+ 			dup = dup || out_rates_hz[i] == hz;
+ 		}
+-		if (hz >= 20.0f && hz < display_hz - 0.5f && !dup) {
++		if (hz >= app_rate_floor_hz() && hz < display_hz - 0.5f && !dup) {
+ 			// Insert sorted.
+ 			uint32_t i = n;
+ 			while (i > 0 && out_rates_hz[i - 1] > hz) {
+diff --git a/tests/tests_pacing.cpp b/tests/tests_pacing.cpp
+index 0d0d050b..02bd76be 100644
+--- a/tests/tests_pacing.cpp
++++ b/tests/tests_pacing.cpp
+@@ -17,6 +17,7 @@
+ #include <sstream>
+ #include <iomanip>
+ #include <queue>
++#include <algorithm>
+ 
+ namespace {
+ 
+@@ -601,3 +602,188 @@ TEST_CASE("u_pacing_compositor_display_timing keeps cadence without present info
+ 
+ 	u_pc_destroy(&upc);
+ }
++
++namespace {
++
++constexpr int64_t display_period_120_ns = 8333333;
++
++//! An app under the app pacer on a 120 Hz display; its frames take a given GPU time and it never waits for them.
++class PacedApp
++{
++public:
++	PacedApp()
++	{
++		REQUIRE(XRT_SUCCESS == u_pa_factory_create(&factory_));
++		u_paf_create(factory_, &upa_);
++		REQUIRE(upa_ != nullptr);
++	}
++
++	~PacedApp()
++	{
++		u_pa_destroy(&upa_);
++		u_paf_destroy(&factory_);
++	}
++
++	/*!
++	 * Runs for @p duration.
++	 *
++	 * @return The rate of the frames in it.
++	 */
++	double
++	run(unanoseconds duration, unanoseconds gpu_time)
++	{
++		const int64_t start_ns = now_ns_;
++		const int64_t first_display_ns = last_display_ns_;
++		int frames = 0;
++
++		while (now_ns_ < start_ns + duration.count()) {
++			// The compositor works on the first refresh that is at least 5 ms away.
++			const int64_t extra_ns = unanoseconds(5ms).count();
++			const int64_t next = (now_ns_ + extra_ns) / display_period_120_ns + 1;
++			u_pa_info(upa_, next * display_period_120_ns, display_period_120_ns, extra_ns);
++
++			int64_t id = 0;
++			int64_t wake_ns = 0;
++			int64_t display_ns = 0;
++			u_pa_predict(upa_, now_ns_, &id, &wake_ns, &display_ns, &period_ns_);
++
++			CHECK(display_ns % display_period_120_ns == 0);
++			CHECK(display_ns > last_display_ns_);
++			slowest_ns_ = std::max(slowest_ns_, period_ns_);
++			last_display_ns_ = display_ns;
++
++			now_ns_ = std::max(now_ns_, wake_ns);
++			u_pa_mark_point(upa_, id, U_TIMING_POINT_WAKE_UP, now_ns_);
++			u_pa_mark_point(upa_, id, U_TIMING_POINT_BEGIN, now_ns_);
++			now_ns_ += unanoseconds(500us).count();
++			u_pa_mark_delivered(upa_, id, now_ns_, display_ns);
++			u_pa_mark_gpu_done(upa_, id, now_ns_ + gpu_time.count());
++			frames++;
++		}
++
++		return frames * 1e9 / double(last_display_ns_ - first_display_ns);
++	}
++
++	//! The rate the app is told.
++	double
++	rate() const
++	{
++		return 1e9 / double(period_ns_);
++	}
++
++	//! The slowest rate the app was ever told.
++	double
++	slowest_rate() const
++	{
++		return 1e9 / double(slowest_ns_);
++	}
++
++	u_pacing_app *
++	get()
++	{
++		return upa_;
++	}
++
++private:
++	u_pacing_app_factory *factory_ = nullptr;
++	u_pacing_app *upa_ = nullptr;
++	int64_t now_ns_ = display_period_120_ns * 120;
++	int64_t last_display_ns_ = display_period_120_ns * 120;
++	int64_t period_ns_ = 0;
++	int64_t slowest_ns_ = 0;
++};
++
++} // namespace
++
++TEST_CASE("u_pacing_app steps the app rate")
++{
++	PacedApp app;
++
++	SECTION("An app that holds the display rate gets it")
++	{
++		CHECK(app.run(2s, 7ms) == Catch::Approx(120).margin(1));
++		CHECK(app.slowest_rate() == Catch::Approx(120).margin(0.1));
++	}
++
++	SECTION("Just too slow for the display rate: 90 Hz")
++	{
++		app.run(1s, 9ms);
++		CHECK(app.run(4s, 9ms) == Catch::Approx(90).margin(1));
++		CHECK(app.slowest_rate() == Catch::Approx(90).margin(0.1));
++	}
++
++	SECTION("Too slow for 90 Hz: 72 Hz")
++	{
++		app.run(1s, 12ms);
++		CHECK(app.run(4s, 12ms) == Catch::Approx(72).margin(1));
++		CHECK(app.rate() == Catch::Approx(72).margin(0.1));
++	}
++
++	SECTION("Too slow for 72 Hz: still 72 Hz")
++	{
++		app.run(1s, 40ms);
++		app.run(4s, 40ms);
++		CHECK(app.rate() == Catch::Approx(72).margin(0.1));
++		CHECK(app.slowest_rate() == Catch::Approx(72).margin(0.1));
++	}
++
++	SECTION("One step at a time, up again when it can")
++	{
++		app.run(1s, 12ms);
++		CHECK(app.rate() == Catch::Approx(72).margin(0.1));
++		app.run(1500ms, 5ms);
++		CHECK(app.rate() == Catch::Approx(90).margin(0.1));
++		app.run(1500ms, 5ms);
++		CHECK(app.rate() == Catch::Approx(120).margin(0.1));
++	}
++
++	SECTION("No step up without room")
++	{
++		app.run(1s, 9ms);
++		app.run(5s, 8200us);
++		CHECK(app.rate() == Catch::Approx(90).margin(0.1));
++	}
++
++	SECTION("A hitch does not change the rate")
++	{
++		app.run(1s, 7ms);
++		app.run(1ms, 30ms); // One frame.
++		app.run(1s, 7ms);
++		CHECK(app.slowest_rate() == Catch::Approx(120).margin(0.1));
++	}
++
++	SECTION("An app that is only fast enough when paced slower is tried less and less often")
++	{
++		int ups = 0;
++		double last = 120;
++		for (int i = 0; i < 600; i++) { // At least 60 s.
++			app.run(100ms, app.rate() > 100 ? 9ms : 7ms);
++			ups += app.rate() > last + 1 ? 1 : 0;
++			last = app.rate();
++		}
++		CHECK(ups >= 3);
++		CHECK(ups <= 8);
++	}
++}
++
++TEST_CASE("u_pacing_app requested app rate")
++{
++	PacedApp app;
++
++	SECTION("Is a ceiling for the steps")
++	{
++		REQUIRE(u_pa_set_app_rate(app.get(), 90.0f));
++		CHECK(app.run(4s, 5ms) == Catch::Approx(90).margin(1));
++		app.run(1s, 12ms);
++		CHECK(app.rate() == Catch::Approx(72).margin(0.1));
++		app.run(4s, 5ms);
++		CHECK(app.rate() == Catch::Approx(90).margin(0.1));
++	}
++
++	SECTION("Is not below the slowest step")
++	{
++		REQUIRE(u_pa_set_app_rate(app.get(), 60.0f));
++		CHECK(u_pa_get_app_rate(app.get()) == 72.0f);
++		CHECK(app.run(4s, 5ms) == Catch::Approx(72).margin(1));
++	}
++}
+-- 
+2.53.0
+

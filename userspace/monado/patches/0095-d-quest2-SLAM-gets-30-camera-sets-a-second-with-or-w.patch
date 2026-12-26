@@ -1,0 +1,133 @@
+From 0200e4735e5c4753ee026d7a2a1b4a8b30f7161d Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 13:53:49 +1100
+Subject: [PATCH] d/quest2: SLAM gets 30 camera sets a second, with or without
+ a controller
+
+With 60 Hz cameras SLAM gets every second set while the controllers' LED
+schedule runs, but got all 60 a second with no controller on the link. It
+now gets 30 in both cases. The cameras and the exposure loop keep their
+rate. The status line says how many sets went to SLAM.
+---
+ src/xrt/drivers/quest2/q2_slam_feed.c | 12 ++++++++++++
+ src/xrt/drivers/quest2/q2_slam_feed.h | 22 ++++++++++++++++++++++
+ src/xrt/drivers/quest2/q2_tracker.c   | 12 +++++++++---
+ 3 files changed, 43 insertions(+), 3 deletions(-)
+
+diff --git a/src/xrt/drivers/quest2/q2_slam_feed.c b/src/xrt/drivers/quest2/q2_slam_feed.c
+index 5050d806..0a7c9eb0 100644
+--- a/src/xrt/drivers/quest2/q2_slam_feed.c
++++ b/src/xrt/drivers/quest2/q2_slam_feed.c
+@@ -61,6 +61,18 @@ q2_slam_feed_frame(struct q2_slam_feed *f, int64_t ts_ns, struct q2_slam_feed_sa
+ 	return k;
+ }
+ 
++bool
++q2_slam_rate_take(struct q2_slam_rate *r, int64_t ts_ns)
++{
++	int64_t d = ts_ns - r->last_ns;
++	if (r->last_ns != 0 && d >= 0 && d < Q2_SLAM_SET_MIN_NS) {
++		return false;
++	}
++	r->last_ns = ts_ns;
++	r->taken++;
++	return true;
++}
++
+ void
+ q2_imu_watch_init(struct q2_imu_watch *w, int64_t limit_ns)
+ {
+diff --git a/src/xrt/drivers/quest2/q2_slam_feed.h b/src/xrt/drivers/quest2/q2_slam_feed.h
+index babf5351..a48e7cc9 100644
+--- a/src/xrt/drivers/quest2/q2_slam_feed.h
++++ b/src/xrt/drivers/quest2/q2_slam_feed.h
+@@ -16,6 +16,10 @@
+  * ones are dropped: the system integrates across the gap). Between two sets the system gets at most
+  * ahead_ns worth of samples plus the ring, under its queue.
+  *
++ * The rate. The system gets 30 camera sets a second. With 60 Hz cameras every second set is an LED set while the
++ * controllers' LED schedule runs; with no controller on the link all 60 are tracking sets, and q2_slam_rate_take
++ * leaves out every second one.
++ *
+  * The watch. No IMU sample for limit_ns: the head pose is no longer tracked (position and orientation held
+  * where they were last reported), until samples come again.
+  *
+@@ -72,6 +76,24 @@ q2_slam_feed_imu(struct q2_slam_feed *f, const struct q2_slam_feed_sample *s, bo
+ uint32_t
+ q2_slam_feed_frame(struct q2_slam_feed *f, int64_t ts_ns, struct q2_slam_feed_sample *out, bool *ended);
+ 
++//! The least time between two sets given to the system: three quarters of 1/30 s, so the trigger's jitter drops none.
++#define Q2_SLAM_SET_MIN_NS (25 * 1000000LL)
++
++//! Zero before the first set.
++struct q2_slam_rate
++{
++	int64_t last_ns; //!< the newest set given (0: none yet)
++	uint64_t taken;
++};
++
++/*!
++ * Whether the tracking set at @p ts_ns goes to the system: the first one, and each at least Q2_SLAM_SET_MIN_NS after
++ * the last given one. A set older than the last
++ * given one goes on (the caller orders the sets).
++ */
++bool
++q2_slam_rate_take(struct q2_slam_rate *r, int64_t ts_ns);
++
+ struct q2_imu_watch
+ {
+ 	int64_t limit_ns; //!< 0: off
+diff --git a/src/xrt/drivers/quest2/q2_tracker.c b/src/xrt/drivers/quest2/q2_tracker.c
+index 571f51d4..a3b3c1e9 100644
+--- a/src/xrt/drivers/quest2/q2_tracker.c
++++ b/src/xrt/drivers/quest2/q2_tracker.c
+@@ -146,6 +146,8 @@ struct q2_tracker
+ 	// The IMU's way into SLAM (q2_slam_feed.h): feed_lock orders the reader's and the camera thread's pushes.
+ 	struct os_mutex feed_lock;
+ 	struct q2_slam_feed feed;
++	struct q2_slam_rate rate; //!< the sets SLAM gets (the camera thread's alone)
++	uint64_t status_slam;     //!< rate.taken at the last status line
+ 	// The IMU-loss watch: when the reader last delivered a sample (CLOCK_MONOTONIC; atomic), and the head pose
+ 	// last reported while samples came (under lock).
+ 	int64_t imu_rx_ns;
+@@ -439,6 +441,7 @@ cam_set_cb(void *user, const struct q2_cam_set *set)
+ 	}
+ 	// Every STATUS_EVERY_NS of set time: what the run has done so far, so a run that dies early still says it.
+ 	bool status = false;
++	double status_s = 0.0;
+ 	char line[400];
+ 	if (ok) {
+ 		if (t->status_first_ns == 0) {
+@@ -457,6 +460,7 @@ cam_set_cb(void *user, const struct q2_cam_set *set)
+ 			for (int i = 0; i < set->count && o > 0 && (size_t)o < sizeof(line) - 16; i++) {
+ 				o += snprintf(line + o, sizeof(line) - (size_t)o, " %" PRIu64, set->f[i].seq);
+ 			}
++			status_s = dt;
+ 			t->status_last_ns = set->ts_ns;
+ 			t->status_sets = t->sets_pushed;
+ 			t->status_poses = t->poses;
+@@ -483,8 +487,10 @@ cam_set_cb(void *user, const struct q2_cam_set *set)
+ 			os_mutex_unlock(&t->lock);
+ 		}
+ 		SAY("cam: %s; sof records %" PRIu64 "/%" PRIu64 " matched %" PRIu64 " unmatched %" PRIu64
+-		    " unmapped %" PRIu64 "%s\n",
+-		    line, so.parsed[0], so.parsed[1], so.matched, so.unmatched, so.unmapped, ae);
++		    " unmapped %" PRIu64 "%s; to SLAM %" PRIu64 " (%.1f/s)\n",
++		    line, so.parsed[0], so.parsed[1], so.matched, so.unmatched, so.unmapped, ae, t->rate.taken,
++		    (double)(t->rate.taken - t->status_slam) / status_s);
++		t->status_slam = t->rate.taken;
+ 	}
+ 	if (!ok) {
+ 		return;
+@@ -504,7 +510,7 @@ cam_set_cb(void *user, const struct q2_cam_set *set)
+ 	if (t->dump[0] != '\0') {
+ 		dump_set(t, set);
+ 	}
+-	if (!t->slam) {
++	if (!t->slam || !q2_slam_rate_take(&t->rate, set->ts_ns)) {
+ 		return;
+ 	}
+ 	if (t->sinks.imus[0] != NULL) {
+-- 
+2.53.0
+

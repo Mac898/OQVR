@@ -1,0 +1,1073 @@
+From 7b0e3e90fb7a2d33575e8d72289c9057c42fec87 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 9 Dec 2026 23:28:40 +1100
+Subject: [PATCH] c/main: draw the system menu over every application
+
+While the runtime's system menu is open the system compositor shows its
+panel as a quad 1 m ahead of where the head looked when it opened (yaw
+only, 0.1 m below the eyes, 0.96 x 0.60 m, world-locked), and a pointer dot
+where the active controller's aim ray meets it. The ray, the input and the
+two layers are all that run on the compositor's thread. The panel is drawn
+on the CPU on a thread of its own, only when it changes, and copied into a
+swapchain of the native compositor (one copy per change); the menu daemon
+(OQVR_MENU_SOCK) is asked for the status every 2 s while the menu is open,
+and for the actions, from another thread. Neither thread runs at
+real-time priority and both sleep while the menu is closed.
+
+OQVR_MENU_PANEL=off leaves the menu undrawn; it still takes the focus from
+the applications.
+---
+ src/xrt/compositor/main/CMakeLists.txt     |   2 +
+ src/xrt/compositor/main/comp_compositor.c  |   6 +
+ src/xrt/compositor/main/comp_system_menu.c | 957 +++++++++++++++++++++
+ src/xrt/compositor/main/comp_system_menu.h |  37 +
+ 4 files changed, 1002 insertions(+)
+ create mode 100644 src/xrt/compositor/main/comp_system_menu.c
+ create mode 100644 src/xrt/compositor/main/comp_system_menu.h
+
+diff --git a/src/xrt/compositor/main/CMakeLists.txt b/src/xrt/compositor/main/CMakeLists.txt
+index 97af3fd2..8c6c9a18 100644
+--- a/src/xrt/compositor/main/CMakeLists.txt
++++ b/src/xrt/compositor/main/CMakeLists.txt
+@@ -16,6 +16,8 @@ add_library(
+ 	comp_renderer.h
+ 	comp_settings.c
+ 	comp_settings.h
++	comp_system_menu.c
++	comp_system_menu.h
+ 	comp_target.h
+ 	comp_target_swapchain.c
+ 	comp_target_swapchain.h
+diff --git a/src/xrt/compositor/main/comp_compositor.c b/src/xrt/compositor/main/comp_compositor.c
+index 189520b3..4a5048ec 100644
+--- a/src/xrt/compositor/main/comp_compositor.c
++++ b/src/xrt/compositor/main/comp_compositor.c
+@@ -74,6 +74,7 @@
+ #include "main/comp_window_peek.h"
+ #endif
+ 
++#include "main/comp_system_menu.h"
+ #include "multi/comp_multi_interface.h"
+ 
+ #include <math.h>
+@@ -1623,6 +1624,11 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
+ 		if (xdev->supported.presence) {
+ 			comp_multi_set_presence_device(*out_xsysc, xdev);
+ 		}
++		// The runtime's system menu, drawn over every client while it is open (comp_system_menu.h).
++		struct comp_multi_system_layers *menu = comp_system_menu_create(&c->base.base);
++		if (menu != NULL) {
++			comp_multi_set_system_layers(*out_xsysc, menu);
++		}
+ 		float w = 0.0f, d = 0.0f;
+ 		if (comp_stage_bounds_from_radius(debug_get_float_option_q2_boundary_m(), &w, &d)) {
+ 			U_LOG_I("STAGE bounds: %.2f x %.2f m (boundary radius %.2f m, OQVR_STAGE_BOUNDARY_M; not drawn)", w, d,
+diff --git a/src/xrt/compositor/main/comp_system_menu.c b/src/xrt/compositor/main/comp_system_menu.c
+new file mode 100644
+index 00000000..ef400fcb
+--- /dev/null
++++ b/src/xrt/compositor/main/comp_system_menu.c
+@@ -0,0 +1,957 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  The runtime's system menu drawn by the system compositor. See comp_system_menu.h.
++ * @ingroup comp_main
++ */
++
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++#include "main/comp_system_menu.h"
++
++#include "xrt/xrt_compositor.h"
++#include "xrt/xrt_device.h"
++#include "xrt/xrt_system.h"
++#include "xrt/xrt_tracking.h"
++
++#include "math/m_api.h"
++#include "os/os_time.h"
++#include "util/u_debug.h"
++#include "util/u_logging.h"
++#include "util/u_system_menu.h"
++#include "util/u_system_menu_panel.h"
++#include "util/u_time.h"
++#include "vk/vk_cmd_pool.h"
++#include "vk/vk_helpers.h"
++
++#include "multi/comp_multi_interface.h"
++#include "util/comp_swapchain.h"
++
++#include <errno.h>
++#include <inttypes.h>
++#include <math.h>
++#include <poll.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++DEBUG_GET_ONCE_OPTION(menu_panel, "OQVR_MENU_PANEL", NULL)
++
++#define PANEL_DIST_M 1.0f
++#define PANEL_DROP_M 0.10f
++#define PANEL_W_M 0.96f
++#define PANEL_H_M (PANEL_W_M * (float)U_SMP_HEIGHT / (float)U_SMP_WIDTH)
++#define CURSOR_PX 32
++#define CURSOR_M 0.018f
++#define CURSOR_LIFT_M 0.004f
++#define RAY_MAX_M 5.0f
++#define TRIGGER_ON 0.6f
++#define QUEUE_MAX 4
++#define STATUS_EVERY_NS (2 * U_TIME_1S_IN_NS)
++#define ANSWER_WAIT_MS 25000
++#define IMAGE_WAIT_NS (100 * U_TIME_1MS_IN_NS)
++
++//! The inputs the menu reads from a controller, by profile.
++struct hand_inputs
++{
++	enum xrt_input_name aim;
++	enum xrt_input_name trigger; //!< VEC1 or BOOLEAN
++	enum xrt_input_name press;   //!< A or X (BOOLEAN), or 0
++	enum xrt_input_name back;    //!< B or Y (BOOLEAN), or 0
++	enum xrt_input_name stick;   //!< VEC2, or 0
++};
++
++static const struct hand_inputs profiles[] = {
++    {XRT_INPUT_TOUCH_AIM_POSE, XRT_INPUT_TOUCH_TRIGGER_VALUE, XRT_INPUT_TOUCH_A_CLICK, XRT_INPUT_TOUCH_B_CLICK,
++     XRT_INPUT_TOUCH_THUMBSTICK},
++    {XRT_INPUT_TOUCH_AIM_POSE, XRT_INPUT_TOUCH_TRIGGER_VALUE, XRT_INPUT_TOUCH_X_CLICK, XRT_INPUT_TOUCH_Y_CLICK,
++     XRT_INPUT_TOUCH_THUMBSTICK},
++    {XRT_INPUT_INDEX_AIM_POSE, XRT_INPUT_INDEX_TRIGGER_VALUE, XRT_INPUT_INDEX_A_CLICK, XRT_INPUT_INDEX_B_CLICK,
++     XRT_INPUT_INDEX_THUMBSTICK},
++    {XRT_INPUT_WMR_AIM_POSE, XRT_INPUT_WMR_TRIGGER_VALUE, 0, 0, XRT_INPUT_WMR_THUMBSTICK},
++    {XRT_INPUT_SIMPLE_AIM_POSE, XRT_INPUT_SIMPLE_SELECT_CLICK, 0, 0, 0},
++};
++
++struct hand
++{
++	bool valid;
++	struct xrt_pose aim; //!< in the head's tracking space
++	bool select, back;
++	float stick_x, stick_y;
++};
++
++struct menu_request
++{
++	char line[U_SMP_REQUEST];
++	enum u_smp_kind kind;
++	bool secret;
++};
++
++struct menu
++{
++	struct comp_multi_system_layers base;
++	struct xrt_compositor_native *xcn;
++	char sock[sizeof(((struct sockaddr_un *)0)->sun_path)];
++	bool have_sock;
++
++	pthread_mutex_t lock;
++	pthread_cond_t cond;
++	bool stop;
++	//! Under lock: the panel, whether the menu is open, the daemon requests waiting, a recentre asked.
++	struct u_system_menu_panel panel;
++	bool open;
++	struct menu_request queue[QUEUE_MAX];
++	int queue_count;
++	bool recentre;
++	int64_t next_status_ns;
++
++	pthread_t io_thread, draw_thread;
++	bool io_started, draw_started;
++
++	//! The draw thread's: swapchains, staging buffer, what it drew last.
++	struct xrt_swapchain *panel_xsc, *cursor_xsc;
++	bool swapchains_failed;
++	bool bgra;
++	struct vk_bundle *vk;
++	VkBuffer staging;
++	VkDeviceMemory staging_mem;
++	uint8_t *staging_map;
++	uint32_t drawn_version;
++	bool drawn_any;
++	int64_t draws;
++
++	//! Published by the draw thread (atomics): the newest panel image, the dot's image.
++	int ready_index;
++	int cursor_index;
++
++	//! The compositor thread's.
++	bool was_open;
++	bool placed;
++	struct xrt_pose pose;
++	bool hit;
++	struct xrt_pose cursor_pose;
++	int active_hand; //!< 0 left, 1 right
++	bool select_was; //!< for the press log line
++	int cur_index;   //!< the panel image shown, its use held
++	int dec_index;   //!< the one shown before, released after the commit
++};
++
++static inline struct menu *
++menu(struct comp_multi_system_layers *sl)
++{
++	return (struct menu *)sl;
++}
++
++
++/*
++ *
++ * The menu daemon (io thread).
++ *
++ */
++
++/*!
++ * One request to the daemon on a connection of its own: every line it answers up to and including "ok ..." or
++ * "err ...", into @p out. False if it could not be reached or did not answer in time.
++ */
++static bool
++daemon_request(const char *path, const char *line, char *out, size_t size)
++{
++	struct sockaddr_un a = {.sun_family = AF_UNIX};
++	snprintf(a.sun_path, sizeof(a.sun_path), "%s", path);
++	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++	if (fd < 0) {
++		return false;
++	}
++	if (connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
++		close(fd);
++		return false;
++	}
++	size_t n = strlen(line);
++	char buf[U_SMP_REQUEST + 2];
++	memcpy(buf, line, n);
++	buf[n] = '\n';
++	bool sent = send(fd, buf, n + 1, MSG_NOSIGNAL) == (ssize_t)(n + 1);
++	explicit_bzero(buf, sizeof(buf)); // it may hold a passphrase
++	if (!sent) {
++		close(fd);
++		return false;
++	}
++
++	size_t len = 0;
++	int64_t until = os_monotonic_get_ns() + (int64_t)ANSWER_WAIT_MS * U_TIME_1MS_IN_NS;
++	bool done = false;
++	while (!done && len + 1 < size) {
++		int64_t left_ms = (until - os_monotonic_get_ns()) / U_TIME_1MS_IN_NS;
++		if (left_ms <= 0) {
++			break;
++		}
++		struct pollfd pf = {.fd = fd, .events = POLLIN};
++		int r = poll(&pf, 1, (int)left_ms);
++		if (r < 0 && errno == EINTR) {
++			continue;
++		}
++		if (r <= 0) {
++			break;
++		}
++		ssize_t got = recv(fd, out + len, size - 1 - len, 0);
++		if (got <= 0) {
++			break;
++		}
++		size_t start = len;
++		len += (size_t)got;
++		out[len] = '\0';
++		// Done at a line that starts with "ok" or "err" and is complete.
++		for (size_t i = start; i < len; i++) {
++			if (out[i] != '\n') {
++				continue;
++			}
++			size_t b = i;
++			while (b > 0 && out[b - 1] != '\n') {
++				b--;
++			}
++			if (strncmp(out + b, "ok", 2) == 0 || strncmp(out + b, "err", 3) == 0) {
++				done = true;
++				len = i + 1;
++				out[len] = '\0';
++				break;
++			}
++		}
++	}
++	close(fd);
++	return done;
++}
++
++static void *
++io_thread(void *ptr)
++{
++	struct menu *m = ptr;
++	pthread_setname_np(pthread_self(), "menu io");
++	static char answer[16384];
++
++	pthread_mutex_lock(&m->lock);
++	while (!m->stop) {
++		int64_t now = os_monotonic_get_ns();
++		bool status_due = m->open && now >= m->next_status_ns;
++		if (m->queue_count == 0 && !m->recentre && !status_due) {
++			struct timespec ts;
++			clock_gettime(CLOCK_MONOTONIC, &ts);
++			ts.tv_nsec += 200 * 1000 * 1000;
++			if (ts.tv_nsec >= 1000000000L) {
++				ts.tv_sec++;
++				ts.tv_nsec -= 1000000000L;
++			}
++			pthread_cond_timedwait(&m->cond, &m->lock, &ts);
++			continue;
++		}
++
++		if (m->recentre) {
++			m->recentre = false;
++			pthread_mutex_unlock(&m->lock);
++			u_system_menu_recentre("system menu");
++			pthread_mutex_lock(&m->lock);
++			continue;
++		}
++
++		struct menu_request rq;
++		if (m->queue_count > 0) {
++			rq = m->queue[0];
++			explicit_bzero(&m->queue[0], sizeof(m->queue[0]));
++			memmove(&m->queue[0], &m->queue[1], sizeof(m->queue[0]) * (size_t)(m->queue_count - 1));
++			m->queue_count--;
++			explicit_bzero(&m->queue[m->queue_count], sizeof(m->queue[0]));
++		} else {
++			// The status, and the networks while their page shows.
++			m->next_status_ns = now + STATUS_EVERY_NS;
++			rq = (struct menu_request){.kind = U_SMP_KIND_STATUS};
++			snprintf(rq.line, sizeof(rq.line), "status");
++			if (m->panel.page == U_SMP_PAGE_WIFI && m->queue_count < QUEUE_MAX) {
++				struct menu_request *l = &m->queue[m->queue_count++];
++				*l = (struct menu_request){.kind = U_SMP_KIND_LIST};
++				snprintf(l->line, sizeof(l->line), "wifi list");
++			}
++		}
++		pthread_mutex_unlock(&m->lock);
++
++		bool ok = m->have_sock && daemon_request(m->sock, rq.line, answer, sizeof(answer));
++		if (rq.secret) {
++			U_LOG_I("System menu: request 'wifi connect' (passphrase not shown): %s",
++			        ok ? "answered" : "no answer");
++		} else if (rq.kind == U_SMP_KIND_ACTION) {
++			U_LOG_I("System menu: request '%s': %s", rq.line, ok ? "answered" : "no answer");
++		}
++		explicit_bzero(&rq.line, sizeof(rq.line));
++
++		pthread_mutex_lock(&m->lock);
++		u_smp_answer(&m->panel, rq.kind, ok ? answer : NULL);
++		if (rq.kind == U_SMP_KIND_ACTION) {
++			m->next_status_ns = 0; // show what the action changed
++		}
++		pthread_cond_broadcast(&m->cond);
++	}
++	pthread_mutex_unlock(&m->lock);
++	return NULL;
++}
++
++
++/*
++ *
++ * Drawing (draw thread).
++ *
++ */
++
++static uint32_t
++pick_format(struct xrt_compositor_native *xcn, bool *out_bgra)
++{
++	// sRGB first: the panel's colours are sRGB values.
++	static const struct
++	{
++		uint32_t vk;
++		bool bgra;
++	} want[] = {
++	    {VK_FORMAT_R8G8B8A8_SRGB, false},
++	    {VK_FORMAT_B8G8R8A8_SRGB, true},
++	    {VK_FORMAT_R8G8B8A8_UNORM, false},
++	    {VK_FORMAT_B8G8R8A8_UNORM, true},
++	};
++	const struct xrt_compositor_info *info = &xcn->base.info;
++	for (size_t w = 0; w < ARRAY_SIZE(want); w++) {
++		for (uint32_t i = 0; i < info->format_count; i++) {
++			if (info->formats[i] == (int64_t)want[w].vk) {
++				*out_bgra = want[w].bgra;
++				return want[w].vk;
++			}
++		}
++	}
++	return 0;
++}
++
++static struct xrt_swapchain *
++make_swapchain(struct menu *m, uint32_t format, uint32_t w, uint32_t h)
++{
++	struct xrt_swapchain_create_info info = {
++	    .bits = XRT_SWAPCHAIN_USAGE_SAMPLED | XRT_SWAPCHAIN_USAGE_TRANSFER_DST,
++	    .format = format,
++	    .sample_count = 1,
++	    .width = w,
++	    .height = h,
++	    .face_count = 1,
++	    .array_size = 1,
++	    .mip_count = 1,
++	};
++	struct xrt_swapchain *xsc = NULL;
++	xrt_result_t xret = xrt_comp_create_swapchain(&m->xcn->base, &info, &xsc);
++	if (xret != XRT_SUCCESS || xsc == NULL) {
++		U_LOG_E("System menu: swapchain %ux%u: %d", w, h, (int)xret);
++		return NULL;
++	}
++	return xsc;
++}
++
++/*!
++ * Copy @p w x @p h RGBA pixels (from the staging buffer, already written) into the next image of @p xsc; returns
++ * the image index, or -1.
++ */
++static int
++upload(struct menu *m, struct xrt_swapchain *xsc, uint32_t w, uint32_t h)
++{
++	uint32_t index = 0;
++	if (xrt_swapchain_acquire_image(xsc, &index) != XRT_SUCCESS) {
++		return -1;
++	}
++	if (xrt_swapchain_wait_image(xsc, IMAGE_WAIT_NS, index) != XRT_SUCCESS) {
++		xrt_swapchain_release_image(xsc, index);
++		return -1;
++	}
++
++	struct comp_swapchain *sc = comp_swapchain(xsc);
++	struct vk_bundle *vk = sc->vk;
++	struct vk_cmd_pool *pool = &sc->cscs->pool;
++	VkImage image = sc->vkic.images[index].handle;
++	VkImageSubresourceRange range = {
++	    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++	    .baseMipLevel = 0,
++	    .levelCount = 1,
++	    .baseArrayLayer = 0,
++	    .layerCount = 1,
++	};
++	VkBufferImageCopy region = {
++	    .imageSubresource =
++	        {
++	            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++	            .mipLevel = 0,
++	            .baseArrayLayer = 0,
++	            .layerCount = 1,
++	        },
++	    .imageExtent = {w, h, 1},
++	};
++
++	// The swapchain's images rest in SHADER_READ_ONLY_OPTIMAL (comp_swapchain), sampled by the compositor.
++	vk_cmd_pool_lock(pool);
++	VkCommandBuffer cmd = VK_NULL_HANDLE;
++	VkResult ret = vk_cmd_pool_create_and_begin_cmd_buffer_locked(vk, pool, 0, &cmd);
++	if (ret == VK_SUCCESS) {
++		vk_cmd_image_barrier_gpu_locked(vk, cmd, image, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
++		                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++		                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, range);
++		vk->vkCmdCopyBufferToImage(cmd, m->staging, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
++		vk_cmd_image_barrier_gpu_locked(vk, cmd, image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
++		                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++		                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, range);
++		ret = vk_cmd_pool_end_submit_wait_and_free_cmd_buffer_locked(vk, pool, cmd);
++	}
++	vk_cmd_pool_unlock(pool);
++	xrt_swapchain_release_image(xsc, index);
++	if (ret != VK_SUCCESS) {
++		U_LOG_E("System menu: upload: %s", vk_str_result(ret));
++		return -1;
++	}
++	return (int)index;
++}
++
++static void
++swizzle(struct menu *m, size_t pixels)
++{
++	if (!m->bgra) {
++		return;
++	}
++	for (size_t i = 0; i < pixels; i++) {
++		uint8_t *p = m->staging_map + i * 4;
++		uint8_t r = p[0];
++		p[0] = p[2];
++		p[2] = r;
++	}
++}
++
++static bool
++setup_drawing(struct menu *m)
++{
++	uint32_t format = pick_format(m->xcn, &m->bgra);
++	if (format == 0) {
++		U_LOG_E("System menu: the compositor offers no 8-bit RGBA format; not drawn.");
++		return false;
++	}
++	m->panel_xsc = make_swapchain(m, format, U_SMP_WIDTH, U_SMP_HEIGHT);
++	m->cursor_xsc = make_swapchain(m, format, CURSOR_PX, CURSOR_PX);
++	if (m->panel_xsc == NULL || m->cursor_xsc == NULL) {
++		return false;
++	}
++	m->vk = comp_swapchain(m->panel_xsc)->vk;
++	VkDeviceSize size = (VkDeviceSize)U_SMP_WIDTH * U_SMP_HEIGHT * 4;
++	if (!vk_buffer_init(m->vk, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
++	                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &m->staging,
++	                    &m->staging_mem)) {
++		U_LOG_E("System menu: no staging buffer; not drawn.");
++		return false;
++	}
++	void *map = NULL;
++	if (m->vk->vkMapMemory(m->vk->device, m->staging_mem, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS) {
++		U_LOG_E("System menu: staging buffer not mappable; not drawn.");
++		return false;
++	}
++	m->staging_map = map;
++
++	u_smp_draw_cursor(m->staging_map, CURSOR_PX);
++	swizzle(m, CURSOR_PX * CURSOR_PX);
++	int ci = upload(m, m->cursor_xsc, CURSOR_PX, CURSOR_PX);
++	if (ci < 0) {
++		return false;
++	}
++	__atomic_store_n(&m->cursor_index, ci, __ATOMIC_RELEASE);
++	U_LOG_I("System menu: panel %dx%d px (%.2f x %.2f m, %.1f m ahead), format %u; drawn on change only.",
++	        U_SMP_WIDTH, U_SMP_HEIGHT, (double)PANEL_W_M, (double)PANEL_H_M, (double)PANEL_DIST_M, format);
++	return true;
++}
++
++static void *
++draw_thread(void *ptr)
++{
++	struct menu *m = ptr;
++	pthread_setname_np(pthread_self(), "menu draw");
++	struct u_system_menu_panel *snap = calloc(1, sizeof(*snap));
++	if (snap == NULL) {
++		return NULL;
++	}
++
++	pthread_mutex_lock(&m->lock);
++	while (!m->stop) {
++		bool want = m->open && !m->swapchains_failed && (!m->drawn_any || m->panel.version != m->drawn_version);
++		if (!want) {
++			pthread_cond_wait(&m->cond, &m->lock);
++			continue;
++		}
++		*snap = m->panel;
++		pthread_mutex_unlock(&m->lock);
++		explicit_bzero(snap->pass, sizeof(snap->pass)); // drawn as its length only
++
++		if (m->panel_xsc == NULL && !setup_drawing(m)) {
++			pthread_mutex_lock(&m->lock);
++			m->swapchains_failed = true;
++			continue;
++		}
++		int64_t t0 = os_monotonic_get_ns();
++		u_smp_draw(snap, m->staging_map);
++		swizzle(m, (size_t)U_SMP_WIDTH * U_SMP_HEIGHT);
++		int64_t t1 = os_monotonic_get_ns();
++		int index = upload(m, m->panel_xsc, U_SMP_WIDTH, U_SMP_HEIGHT);
++		int64_t t2 = os_monotonic_get_ns();
++		if (index >= 0) {
++			__atomic_store_n(&m->ready_index, index, __ATOMIC_RELEASE);
++		}
++		if (m->draws++ < 3 || m->draws % 100 == 0) {
++			U_LOG_I("System menu: drawn (%" PRId64 "): page %d, focus %d, %.2f ms on the CPU, %.2f ms "
++			        "copy%s",
++			        m->draws, (int)snap->page, snap->focus, (double)(t1 - t0) / 1e6,
++			        (double)(t2 - t1) / 1e6, index >= 0 ? "" : " (failed: shown next change)");
++		}
++
++		pthread_mutex_lock(&m->lock);
++		if (index >= 0) {
++			m->drawn_version = snap->version;
++			m->drawn_any = true;
++		}
++	}
++	pthread_mutex_unlock(&m->lock);
++	free(snap);
++	return NULL;
++}
++
++
++/*
++ *
++ * The compositor thread: placement, input, layers.
++ *
++ */
++
++static bool
++get_pose(struct xrt_device *xdev, enum xrt_input_name name, int64_t at_ns, struct xrt_pose *out)
++{
++	struct xrt_space_relation rel = XRT_SPACE_RELATION_ZERO;
++	if (xrt_device_get_tracked_pose(xdev, name, at_ns, &rel) != XRT_SUCCESS) {
++		return false;
++	}
++	const enum xrt_space_relation_flags need =
++	    XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT;
++	if ((rel.relation_flags & need) != need) {
++		return false;
++	}
++	*out = rel.pose;
++	return true;
++}
++
++//! A pose of @p xdev in the head's tracking space (the layers' space), through the tracking origins' offsets.
++static void
++to_head_space(struct xrt_device *head, struct xrt_device *xdev, struct xrt_pose *pose)
++{
++	if (xdev->tracking_origin == head->tracking_origin || xdev->tracking_origin == NULL ||
++	    head->tracking_origin == NULL) {
++		return;
++	}
++	struct xrt_pose world, inv;
++	math_pose_transform(&xdev->tracking_origin->initial_offset, pose, &world);
++	math_pose_invert(&head->tracking_origin->initial_offset, &inv);
++	math_pose_transform(&inv, &world, pose);
++}
++
++static bool
++place(struct menu *m, struct xrt_device *head, int64_t at_ns)
++{
++	struct xrt_pose h;
++	if (!get_pose(head, XRT_INPUT_GENERIC_HEAD_POSE, at_ns, &h)) {
++		return false;
++	}
++	struct xrt_vec3 minus_z = {0.0f, 0.0f, -1.0f}, f;
++	math_quat_rotate_vec3(&h.orientation, &minus_z, &f);
++	float len = sqrtf(f.x * f.x + f.z * f.z);
++	if (len < 0.2f) {
++		f = minus_z; // looking straight up or down: ahead of the space
++	} else {
++		f.x /= len;
++		f.z /= len;
++	}
++	float yaw = atan2f(-f.x, -f.z);
++	m->pose.orientation = (struct xrt_quat){0.0f, sinf(yaw * 0.5f), 0.0f, cosf(yaw * 0.5f)};
++	m->pose.position = (struct xrt_vec3){h.position.x + f.x * PANEL_DIST_M, h.position.y - PANEL_DROP_M,
++	                                     h.position.z + f.z * PANEL_DIST_M};
++	m->placed = true;
++	U_LOG_I("System menu: panel placed %.1f m ahead (yaw %.0f deg), at x %.2f y %.2f z %.2f.", (double)PANEL_DIST_M,
++	        (double)(yaw * 180.0f / (float)M_PI), (double)m->pose.position.x, (double)m->pose.position.y,
++	        (double)m->pose.position.z);
++	return true;
++}
++
++//! Where the ray @p aim meets the panel: panel pixels and the point on the panel plane. False if it does not.
++static bool
++ray_hit(const struct xrt_pose *panel, const struct xrt_pose *aim, float *out_x, float *out_y, struct xrt_vec3 *out_p)
++{
++	struct xrt_pose inv;
++	math_pose_invert(panel, &inv);
++	struct xrt_vec3 o, d, dw, minus_z = {0.0f, 0.0f, -1.0f};
++	math_pose_transform_point(&inv, &aim->position, &o);
++	math_quat_rotate_vec3(&aim->orientation, &minus_z, &dw);
++	math_quat_rotate_vec3(&inv.orientation, &dw, &d);
++	if (o.z <= 0.0f || d.z > -1e-4f) {
++		return false; // behind the panel, or pointing away from it
++	}
++	float t = -o.z / d.z;
++	if (t > RAY_MAX_M) {
++		return false;
++	}
++	float x = o.x + d.x * t, y = o.y + d.y * t;
++	float u = x / PANEL_W_M + 0.5f, v = 0.5f - y / PANEL_H_M;
++	if (u < 0.0f || u >= 1.0f || v < 0.0f || v >= 1.0f) {
++		return false;
++	}
++	*out_x = u * (float)U_SMP_WIDTH;
++	*out_y = v * (float)U_SMP_HEIGHT;
++	*out_p = (struct xrt_vec3){x, y, 0.0f};
++	return true;
++}
++
++static int
++find_input(struct xrt_device *xdev, enum xrt_input_name name)
++{
++	if (name == 0) {
++		return -1;
++	}
++	for (uint32_t i = 0; i < xdev->input_count; i++) {
++		if (xdev->inputs[i].name == name) {
++			return (int)i;
++		}
++	}
++	return -1;
++}
++
++static void
++read_hand(struct xrt_device *head, struct xrt_device *xdev, int64_t at_ns, struct hand *out)
++{
++	memset(out, 0, sizeof(*out));
++	if (xdev == NULL) {
++		return;
++	}
++	const struct hand_inputs *hi = NULL;
++	for (size_t k = 0; k < ARRAY_SIZE(profiles) && hi == NULL; k++) {
++		if (find_input(xdev, profiles[k].aim) >= 0 && find_input(xdev, profiles[k].trigger) >= 0 &&
++		    (profiles[k].press == 0 || find_input(xdev, profiles[k].press) >= 0)) {
++			hi = &profiles[k];
++		}
++	}
++	if (hi == NULL) {
++		return;
++	}
++	// Only the menu reads the controllers while it is open: the application's actions are inactive (not focused).
++	if (xrt_device_update_inputs(xdev) != XRT_SUCCESS) {
++		return;
++	}
++	if (!get_pose(xdev, hi->aim, at_ns, &out->aim)) {
++		return;
++	}
++	to_head_space(head, xdev, &out->aim);
++	out->valid = true;
++
++	int t = find_input(xdev, hi->trigger);
++	if (XRT_GET_INPUT_TYPE(hi->trigger) == XRT_INPUT_TYPE_BOOLEAN) {
++		out->select = xdev->inputs[t].value.boolean;
++	} else {
++		out->select = xdev->inputs[t].value.vec1.x >= TRIGGER_ON;
++	}
++	int p = find_input(xdev, hi->press);
++	if (p >= 0 && xdev->inputs[p].value.boolean) {
++		out->select = true;
++	}
++	int b = find_input(xdev, hi->back);
++	out->back = b >= 0 && xdev->inputs[b].value.boolean;
++	int s = find_input(xdev, hi->stick);
++	if (s >= 0) {
++		out->stick_x = xdev->inputs[s].value.vec2.x;
++		out->stick_y = xdev->inputs[s].value.vec2.y;
++	}
++}
++
++static void
++enqueue_locked(struct menu *m, const struct u_smp_output *out)
++{
++	if (m->queue_count >= QUEUE_MAX) {
++		snprintf(m->panel.message, sizeof(m->panel.message), "Busy: try again.");
++		m->panel.version++;
++		return;
++	}
++	struct menu_request *rq = &m->queue[m->queue_count++];
++	snprintf(rq->line, sizeof(rq->line), "%s", out->request);
++	rq->kind = out->kind;
++	rq->secret = out->secret;
++	pthread_cond_broadcast(&m->cond);
++}
++
++static void
++menu_frame(struct comp_multi_system_layers *sl, int64_t display_time_ns)
++{
++	struct menu *m = menu(sl);
++	bool open = u_system_menu_is_open();
++	if (open != m->was_open) {
++		m->was_open = open;
++		m->placed = false;
++		m->hit = false;
++		pthread_mutex_lock(&m->lock);
++		m->open = open;
++		if (open) {
++			u_smp_reset(&m->panel);
++			m->next_status_ns = 0;
++		}
++		pthread_cond_broadcast(&m->cond);
++		pthread_mutex_unlock(&m->lock);
++	}
++	if (!open) {
++		return;
++	}
++
++	struct xrt_system_devices *xsysd = u_system_menu_get_devices();
++	if (xsysd == NULL || xsysd->static_roles.head == NULL) {
++		return;
++	}
++	struct xrt_device *head = xsysd->static_roles.head;
++	if (!m->placed && !place(m, head, display_time_ns)) {
++		return;
++	}
++
++	struct xrt_system_roles roles = XRT_SYSTEM_ROLES_INIT;
++	xrt_system_devices_get_roles(xsysd, &roles);
++	struct xrt_device *dev[2] = {NULL, NULL};
++	if (roles.left >= 0 && (size_t)roles.left < xsysd->static_xdev_count) {
++		dev[0] = xsysd->static_xdevs[roles.left];
++	}
++	if (roles.right >= 0 && (size_t)roles.right < xsysd->static_xdev_count) {
++		dev[1] = xsysd->static_xdevs[roles.right];
++	}
++	struct hand hands[2];
++	read_hand(head, dev[0], display_time_ns, &hands[0]);
++	read_hand(head, dev[1], display_time_ns, &hands[1]);
++
++	// The hand that pressed last points; the right one to begin with.
++	for (int k = 0; k < 2; k++) {
++		int o = 1 - k;
++		if (hands[k].valid && (hands[k].select || hands[k].back) && !(hands[o].select || hands[o].back)) {
++			m->active_hand = k;
++		}
++	}
++	if (!hands[m->active_hand].valid && hands[1 - m->active_hand].valid) {
++		m->active_hand = 1 - m->active_hand;
++	}
++	const struct hand *h = &hands[m->active_hand];
++
++	struct u_smp_input in = {.now_ns = display_time_ns};
++	struct xrt_vec3 p = {0};
++	if (h->valid) {
++		in.ray_hit = ray_hit(&m->pose, &h->aim, &in.x, &in.y, &p);
++		in.select = h->select;
++		in.back = h->back;
++		in.stick_x = h->stick_x;
++		in.stick_y = h->stick_y;
++	}
++	m->hit = in.ray_hit;
++	if (m->hit) {
++		struct xrt_pose local = {XRT_QUAT_IDENTITY, {p.x, p.y, CURSOR_LIFT_M}};
++		math_pose_transform(&m->pose, &local, &m->cursor_pose);
++	}
++
++	struct u_smp_output out;
++	pthread_mutex_lock(&m->lock);
++	u_smp_update(&m->panel, &in, &out);
++	if (out.local == U_SMP_LOCAL_REQUEST) {
++		enqueue_locked(m, &out);
++	} else if (out.local == U_SMP_LOCAL_RECENTRE) {
++		m->recentre = true;
++	}
++	if (out.local != U_SMP_LOCAL_NONE || m->panel.version != m->drawn_version) {
++		pthread_cond_broadcast(&m->cond);
++	}
++	pthread_mutex_unlock(&m->lock);
++	explicit_bzero(&out.request, sizeof(out.request));
++	if (out.what[0] != '\0') {
++		U_LOG_I("System menu: '%s' (%s).", out.what, in.ray_hit ? "pointed at" : "the focus");
++	} else if (in.select && !m->select_was) {
++		if (in.ray_hit) {
++			U_LOG_I("System menu: press at panel x %.0f y %.0f: no item there.", (double)in.x,
++			        (double)in.y);
++		} else {
++			U_LOG_I("System menu: press with the %s ray off the panel.", m->active_hand ? "right" : "left");
++		}
++	}
++	m->select_was = in.select;
++
++	if (out.local == U_SMP_LOCAL_CLOSE) {
++		u_system_menu_set(false, "system menu Close");
++	}
++}
++
++static void
++quad(struct xrt_compositor *xc,
++     struct xrt_device *head,
++     struct xrt_swapchain *xsc,
++     uint32_t index,
++     uint32_t w,
++     uint32_t h,
++     const struct xrt_pose *pose,
++     float w_m,
++     float h_m,
++     enum xrt_layer_composition_flags flags,
++     int64_t display_time_ns)
++{
++	struct xrt_layer_data data = {
++	    .type = XRT_LAYER_QUAD,
++	    .name = XRT_INPUT_GENERIC_HEAD_POSE,
++	    .timestamp = display_time_ns,
++	    .flags = flags,
++	    .flip_y = false,
++	};
++	data.quad.visibility = XRT_LAYER_EYE_VISIBILITY_BOTH;
++	data.quad.sub.image_index = index;
++	data.quad.sub.array_index = 0;
++	data.quad.sub.rect.offset.w = 0;
++	data.quad.sub.rect.offset.h = 0;
++	data.quad.sub.rect.extent.w = (int)w;
++	data.quad.sub.rect.extent.h = (int)h;
++	data.quad.sub.norm_rect = (struct xrt_normalized_rect){0.0f, 0.0f, 1.0f, 1.0f};
++	data.quad.pose = *pose;
++	data.quad.size = (struct xrt_vec2){w_m, h_m};
++	xrt_comp_layer_quad(xc, head, xsc, &data);
++}
++
++static void
++menu_layers(struct comp_multi_system_layers *sl, struct xrt_compositor *xc, int64_t display_time_ns)
++{
++	struct menu *m = menu(sl);
++	if (!m->was_open || !m->placed) {
++		return;
++	}
++	struct xrt_system_devices *xsysd = u_system_menu_get_devices();
++	if (xsysd == NULL || xsysd->static_roles.head == NULL) {
++		return;
++	}
++	struct xrt_device *head = xsysd->static_roles.head;
++
++	int ready = __atomic_load_n(&m->ready_index, __ATOMIC_ACQUIRE);
++	if (ready >= 0 && ready != m->cur_index) {
++		xrt_swapchain_inc_image_use(m->panel_xsc, (uint32_t)ready);
++		if (m->cur_index >= 0) {
++			m->dec_index = m->cur_index;
++		}
++		m->cur_index = ready;
++	}
++	if (m->cur_index < 0) {
++		return; // not drawn yet
++	}
++	quad(xc, head, m->panel_xsc, (uint32_t)m->cur_index, U_SMP_WIDTH, U_SMP_HEIGHT, &m->pose, PANEL_W_M,
++	     PANEL_H_M, 0, display_time_ns);
++	int ci = __atomic_load_n(&m->cursor_index, __ATOMIC_ACQUIRE);
++	if (m->hit && ci >= 0) {
++		quad(xc, head, m->cursor_xsc, (uint32_t)ci, CURSOR_PX, CURSOR_PX, &m->cursor_pose, CURSOR_M, CURSOR_M,
++		     XRT_LAYER_COMPOSITION_BLEND_TEXTURE_SOURCE_ALPHA_BIT, display_time_ns);
++	}
++}
++
++static void
++menu_committed(struct comp_multi_system_layers *sl)
++{
++	struct menu *m = menu(sl);
++	if (m->dec_index >= 0) {
++		xrt_swapchain_dec_image_use(m->panel_xsc, (uint32_t)m->dec_index);
++		m->dec_index = -1;
++	}
++}
++
++static void
++menu_destroy(struct comp_multi_system_layers *sl)
++{
++	struct menu *m = menu(sl);
++	pthread_mutex_lock(&m->lock);
++	m->stop = true;
++	pthread_cond_broadcast(&m->cond);
++	pthread_mutex_unlock(&m->lock);
++	if (m->io_started) {
++		pthread_join(m->io_thread, NULL);
++	}
++	if (m->draw_started) {
++		pthread_join(m->draw_thread, NULL);
++	}
++
++	if (m->dec_index >= 0) {
++		xrt_swapchain_dec_image_use(m->panel_xsc, (uint32_t)m->dec_index);
++	}
++	if (m->cur_index >= 0) {
++		xrt_swapchain_dec_image_use(m->panel_xsc, (uint32_t)m->cur_index);
++	}
++	if (m->staging_map != NULL) {
++		m->vk->vkUnmapMemory(m->vk->device, m->staging_mem);
++	}
++	if (m->staging != VK_NULL_HANDLE) {
++		m->vk->vkDestroyBuffer(m->vk->device, m->staging, NULL);
++	}
++	if (m->staging_mem != VK_NULL_HANDLE) {
++		m->vk->vkFreeMemory(m->vk->device, m->staging_mem, NULL);
++	}
++	xrt_swapchain_reference(&m->panel_xsc, NULL);
++	xrt_swapchain_reference(&m->cursor_xsc, NULL);
++
++	u_smp_wipe(&m->panel);
++	for (int i = 0; i < QUEUE_MAX; i++) {
++		explicit_bzero(&m->queue[i], sizeof(m->queue[i]));
++	}
++	pthread_cond_destroy(&m->cond);
++	pthread_mutex_destroy(&m->lock);
++	free(m);
++}
++
++struct comp_multi_system_layers *
++comp_system_menu_create(struct xrt_compositor_native *xcn)
++{
++	const char *opt = debug_get_option_menu_panel();
++	if (opt != NULL && strcmp(opt, "off") == 0) {
++		U_LOG_I("System menu: not drawn (OQVR_MENU_PANEL=off); it still takes the focus.");
++		return NULL;
++	}
++
++	struct menu *m = calloc(1, sizeof(*m));
++	if (m == NULL) {
++		return NULL;
++	}
++	m->base.frame = menu_frame;
++	m->base.layers = menu_layers;
++	m->base.committed = menu_committed;
++	m->base.destroy = menu_destroy;
++	m->xcn = xcn;
++	m->have_sock = u_system_menu_daemon_path(m->sock, sizeof(m->sock));
++	m->ready_index = -1;
++	m->cursor_index = -1;
++	m->cur_index = -1;
++	m->dec_index = -1;
++	m->active_hand = 1;
++	u_smp_init(&m->panel);
++	if (!m->have_sock) {
++		snprintf(m->panel.status, sizeof(m->panel.status), "No menu daemon (OQVR_MENU_SOCK=off).");
++	}
++
++	pthread_condattr_t ca;
++	pthread_condattr_init(&ca);
++	pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
++	pthread_cond_init(&m->cond, &ca);
++	pthread_condattr_destroy(&ca);
++	pthread_mutex_init(&m->lock, NULL);
++
++	// Ordinary threads (no real-time priority); they sleep while the menu is closed.
++	m->io_started = pthread_create(&m->io_thread, NULL, io_thread, m) == 0;
++	m->draw_started = pthread_create(&m->draw_thread, NULL, draw_thread, m) == 0;
++	if (!m->io_started || !m->draw_started) {
++		U_LOG_E("System menu: no threads; not drawn.");
++		menu_destroy(&m->base);
++		return NULL;
++	}
++	U_LOG_I("System menu: drawn by the compositor while open (OQVR_MENU_PANEL); menu daemon %s.",
++	        m->have_sock ? m->sock : "off");
++	return &m->base;
++}
+diff --git a/src/xrt/compositor/main/comp_system_menu.h b/src/xrt/compositor/main/comp_system_menu.h
+new file mode 100644
+index 00000000..bf3b5c9a
+--- /dev/null
++++ b/src/xrt/compositor/main/comp_system_menu.h
+@@ -0,0 +1,37 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  The runtime's system menu drawn by the system compositor: a panel quad and a pointer dot over every
++ *         application while the menu is open (u_system_menu.h, u_system_menu_panel.h).
++ *
++ * While the menu is open the panel stands 1 m ahead of where the head looked when it opened (yaw only, a little
++ * below the eyes), world-locked. A controller's aim ray picks its items, the trigger (or A/X) activates them,
++ * the thumbstick moves between them, B/Y goes back. Requests go to the menu daemon (OQVR_MENU_SOCK) from a thread
++ * of their own; the panel is drawn on the CPU on another thread only when it changes, copied into a swapchain of
++ * the native compositor and shown as one quad layer (and a small one for the dot). Nothing runs on the
++ * compositor's thread but the input, the ray and two layers. OQVR_MENU_PANEL=off: not drawn (the menu still takes
++ * the focus).
++ *
++ * @ingroup comp_main
++ */
++
++#pragma once
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct xrt_compositor_native;
++struct comp_multi_system_layers;
++
++/*!
++ * The menu's layers for the multi system compositor (comp_multi_set_system_layers), drawing through the native
++ * compositor @p xcn (its swapchains must be comp_swapchain ones); NULL if OQVR_MENU_PANEL=off.
++ */
++struct comp_multi_system_layers *
++comp_system_menu_create(struct xrt_compositor_native *xcn);
++
++#ifdef __cplusplus
++}
++#endif
+-- 
+2.53.0
+

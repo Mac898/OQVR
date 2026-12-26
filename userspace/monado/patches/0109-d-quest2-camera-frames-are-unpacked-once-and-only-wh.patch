@@ -1,0 +1,653 @@
+From 3fbf1c246b96da7f88aeafe137eb5da071c86e11 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 16:16:25 +1100
+Subject: [PATCH] d/quest2: camera frames are unpacked once, and only where
+ they are used
+
+A frame stays in its V4L2 buffer, as the sensor packs it, until its set is
+done: the LED tracker's and SLAM's frames are unpacked straight into the
+frame they get, where each frame was unpacked and then copied twice. The
+cameras SLAM does not use and the sets it does not take are not unpacked at
+all; the exposure loop reads its grid from the packed lines. At most one
+buffer per camera is held. SLAM's frames are used again.
+
+A camera error ends the reader with a line, and the control program has a
+time limit.
+---
+ src/xrt/drivers/quest2/q2_ae.c      |  45 ++++--
+ src/xrt/drivers/quest2/q2_ae.h      |   4 +
+ src/xrt/drivers/quest2/q2_cam.c     | 217 ++++++++++++++++++++++------
+ src/xrt/drivers/quest2/q2_cam.h     |  21 ++-
+ src/xrt/drivers/quest2/q2_cstl.c    |   4 +-
+ src/xrt/drivers/quest2/q2_tracker.c |  31 ++--
+ 6 files changed, 253 insertions(+), 69 deletions(-)
+
+diff --git a/src/xrt/drivers/quest2/q2_ae.c b/src/xrt/drivers/quest2/q2_ae.c
+index 3c0d5e6c..b0f6d59c 100644
+--- a/src/xrt/drivers/quest2/q2_ae.c
++++ b/src/xrt/drivers/quest2/q2_ae.c
+@@ -167,28 +167,49 @@ q2_ae_split(const struct q2_ae_config *cfg, double b)
+ 	return c;
+ }
+ 
+-void
+-q2_ae_image_stats(const uint8_t *img, uint32_t w, uint32_t h, uint32_t stride, double *mean, double *sat)
++//! Every fourth pixel of every fourth row, four pixels being @p step bytes.
++static void
++grid_stats(const uint8_t *img, uint32_t w, uint32_t h, uint32_t stride, uint32_t step, double *mean, double *sat)
+ {
+ 	const int64_t cx = (int64_t)w / 2, cy = (int64_t)h / 2, r2 = 300 * 300;
++	const uint32_t cols = (w + 1) / 4; // samples at x = 2, 6, ... below w
+ 	uint64_t sum = 0, n = 0, hi = 0;
+ 	for (uint32_t y = 2; y < h; y += 4) {
+-		int64_t dy = (int64_t)y - cy;
+-		for (uint32_t x = 2; x < w; x += 4) {
+-			int64_t dx = (int64_t)x - cx;
+-			if (dx * dx + dy * dy > r2) {
+-				continue;
+-			}
+-			uint8_t v = img[(size_t)y * stride + x];
+-			sum += v;
+-			hi += v >= 250;
+-			n++;
++		// the row's samples inside the circle: a to b
++		int64_t dy = (int64_t)y - cy, in = r2 - dy * dy;
++		uint32_t a = 0, b = cols;
++		for (int64_t dx = 2 - cx; a < b && dx * dx > in; dx += 4) {
++			a++;
+ 		}
++		for (int64_t dx = (int64_t)cols * 4 - 2 - cx; b > a && dx * dx > in; dx -= 4) {
++			b--;
++		}
++		const uint8_t *p = img + (size_t)y * stride + 2 + (size_t)a * step;
++		uint32_t row = 0, row_hi = 0;
++		for (uint32_t k = a; k < b; k++, p += step) {
++			row += *p;
++			row_hi += *p >= 250;
++		}
++		sum += row;
++		hi += row_hi;
++		n += b - a;
+ 	}
+ 	*mean = n ? (double)sum / (double)n : 0.0;
+ 	*sat = n ? (double)hi / (double)n : 0.0;
+ }
+ 
++void
++q2_ae_image_stats(const uint8_t *img, uint32_t w, uint32_t h, uint32_t stride, double *mean, double *sat)
++{
++	grid_stats(img, w, h, stride, 4, mean, sat);
++}
++
++void
++q2_ae_image_stats_raw10(const uint8_t *img, uint32_t w, uint32_t h, uint32_t stride, double *mean, double *sat)
++{
++	grid_stats(img, w, h, stride, 5, mean, sat);
++}
++
+ bool
+ q2_ae_row0(const uint8_t *row, uint32_t w, int *exp_us, int *gain)
+ {
+diff --git a/src/xrt/drivers/quest2/q2_ae.h b/src/xrt/drivers/quest2/q2_ae.h
+index 41b4c49f..9b9b450d 100644
+--- a/src/xrt/drivers/quest2/q2_ae.h
++++ b/src/xrt/drivers/quest2/q2_ae.h
+@@ -201,6 +201,10 @@ q2_ae_applied_us(int exp_us);
+ void
+ q2_ae_image_stats(const uint8_t *img, uint32_t w, uint32_t h, uint32_t stride, double *mean, double *sat);
+ 
++//! The same of a MIPI RAW10 image (4 pixels in 5 bytes, @p w in pixels), from the top 8 bits of the same pixels.
++void
++q2_ae_image_stats_raw10(const uint8_t *img, uint32_t w, uint32_t h, uint32_t stride, double *mean, double *sat);
++
+ /*!
+  * The embedded line (8-bit samples, each a register value): exposure (lines * 19 us) and gain. False if the
+  * line does not look like one (an exposure of 0 lines).
+diff --git a/src/xrt/drivers/quest2/q2_cam.c b/src/xrt/drivers/quest2/q2_cam.c
+index 50e7a2bd..dd8eb3c8 100644
+--- a/src/xrt/drivers/quest2/q2_cam.c
++++ b/src/xrt/drivers/quest2/q2_cam.c
+@@ -19,6 +19,7 @@
+ #include <linux/videodev2.h>
+ #include <math.h>
+ #include <poll.h>
++#include <signal.h>
+ #include <spawn.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+@@ -42,6 +43,9 @@ extern char **environ;
+ 
+ #define NBUFS 4
+ #define REPLAY_MAX_ROWS 200000
++//! The control program's time limit (its longest start, with every reply late, is about 7 s), and for its own clean end.
++#define CTL_LIMIT_MS 10000
++#define CTL_TERM_MS 3000
+ 
+ static bool
+ fail(char *err, size_t errlen, const char *fmt, ...)
+@@ -140,6 +144,19 @@ q2_cam_y10p_line_to_l8(const uint8_t *src, uint32_t w, uint8_t *dst)
+ 	}
+ }
+ 
++void
++q2_cam_frame_to_l8(const struct q2_cam_frame *f, uint8_t *dst, size_t stride)
++{
++	for (uint32_t y = 0; y < f->h; y++) {
++		const uint8_t *src = f->data + (size_t)y * f->stride;
++		if (f->raw10) {
++			q2_cam_y10p_line_to_l8(src, f->w, dst + y * stride);
++		} else {
++			memcpy(dst + y * stride, src, f->w);
++		}
++	}
++}
++
+ int64_t
+ q2_cam_time_default(const struct q2_cam_config *cfg, const struct q2_cam_set *set)
+ {
+@@ -165,6 +182,7 @@ q2_cam_init(struct q2_cam *c, const struct q2_cam_config *cfg, char *err, size_t
+ 	c->cfg = *cfg;
+ 	for (int i = 0; i < Q2_CAM_MAX; i++) {
+ 		c->fd[i] = -1;
++		c->held[i] = -1;
+ 	}
+ 	if (cfg->count < 2 || cfg->count > Q2_CAM_MAX) {
+ 		return fail(err, errlen, "%d cameras (want 2..4)", cfg->count);
+@@ -185,34 +203,84 @@ q2_cam_init(struct q2_cam *c, const struct q2_cam_config *cfg, char *err, size_t
+ 	return true;
+ }
+ 
+-void
+-q2_cam_push_frame(struct q2_cam *c, const struct q2_cam_frame *f)
++static int
++xioctl(int fd, unsigned long req, void *arg)
+ {
+-	int s = f->slot;
+-	if (s < 0 || s >= c->cfg.count || f->w != Q2_CAM_W || f->h != Q2_CAM_H) {
+-		pthread_mutex_lock(&c->lock);
+-		c->st.bad++;
+-		pthread_mutex_unlock(&c->lock);
+-		return;
++	int r;
++	do {
++		r = ioctl(fd, req, arg);
++	} while (r < 0 && errno == EINTR);
++	return r;
++}
++
++//! A stream failed: said once, the capture thread ends and the owner sees it (q2_cam_failed).
++static void
++stream_failed(struct q2_cam *c, int s, const char *what)
++{
++	if (!__atomic_exchange_n(&c->failed, true, __ATOMIC_ACQ_REL)) {
++		fprintf(stderr, "oqvr-cam: %s: %s: the capture ends\n", c->cfg.dev[s], what);
++	}
++}
++
++//! Hand a V4L2 buffer back to the camera's queue.
++static void
++v4l2_queue(struct q2_cam *c, int s, uint32_t index)
++{
++	struct v4l2_plane plane = {0};
++	struct v4l2_buffer b = {.type = c->mplane ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE : V4L2_BUF_TYPE_VIDEO_CAPTURE,
++	                        .memory = V4L2_MEMORY_MMAP,
++	                        .index = index};
++	if (c->mplane) {
++		b.m.planes = &plane;
++		b.length = 1;
++	}
++	if (xioctl(c->fd[s], VIDIOC_QBUF, &b) < 0) {
++		char what[80];
++		snprintf(what, sizeof(what), "QBUF: %s", strerror(errno));
++		stream_failed(c, s, what);
+ 	}
++}
++
++//! The slot's pending frame is done with: its buffer, if it holds one, goes back.
++static void
++release(struct q2_cam *c, int s)
++{
++	c->have[s] = false;
++	if (c->held[s] >= 0) {
++		v4l2_queue(c, s, (uint32_t)c->held[s]);
++		c->held[s] = -1;
++	}
++}
++
++/*!
++ * One frame into the grouping. With @p buf >= 0 its pixels stay in that V4L2 buffer, which goes back to the camera when
++ * the frame's set is delivered or the frame is dropped: at most one buffer per camera is held. Else they are copied.
++ */
++static void
++group_frame(struct q2_cam *c, const struct q2_cam_frame *f, int buf)
++{
++	int s = f->slot;
+ 	pthread_mutex_lock(&c->lock);
+ 	c->st.frames[s]++;
+ 	if (c->have[s]) {
+ 		c->st.dropped++; // the slot's previous frame never found partners
+ 	}
+ 	pthread_mutex_unlock(&c->lock);
+-	for (uint32_t y = 0; y < Q2_CAM_H; y++) {
+-		memcpy(c->pend[s] + y * Q2_CAM_W, f->data + (size_t)y * f->stride, Q2_CAM_W);
+-	}
++	release(c, s);
+ 	c->pf[s] = *f;
+-	c->pf[s].data = c->pend[s];
+-	c->pf[s].stride = Q2_CAM_W;
++	if (buf < 0) {
++		q2_cam_frame_to_l8(f, c->pend[s], Q2_CAM_W);
++		c->pf[s].data = c->pend[s];
++		c->pf[s].stride = Q2_CAM_W;
++		c->pf[s].raw10 = false;
++	}
++	c->held[s] = buf;
+ 	c->have[s] = true;
+ 
+ 	// Drop pending frames too old to belong with the newest one.
+ 	for (int i = 0; i < c->cfg.count; i++) {
+ 		if (c->have[i] && f->ts_ns - c->pf[i].ts_ns > c->cfg.sync_window_ns) {
+-			c->have[i] = false;
++			release(c, i);
+ 			pthread_mutex_lock(&c->lock);
+ 			c->st.dropped++;
+ 			pthread_mutex_unlock(&c->lock);
+@@ -230,11 +298,11 @@ q2_cam_push_frame(struct q2_cam *c, const struct q2_cam_frame *f)
+ 	set.count = c->cfg.count;
+ 	for (int i = 0; i < set.count; i++) {
+ 		set.f[i] = c->pf[i];
+-		c->have[i] = false;
+ 	}
++	set.index = c->st.sets; // written by this thread only; the time hook's log names it
+ 	set.ts_ns = c->cfg.time_fn ? c->cfg.time_fn(c->cfg.user, &set) : q2_cam_time_default(&c->cfg, &set);
+ 	pthread_mutex_lock(&c->lock);
+-	set.index = c->st.sets++;
++	c->st.sets++;
+ 	if (hi - lo > c->st.span_max_ns) {
+ 		c->st.span_max_ns = hi - lo;
+ 	}
+@@ -244,6 +312,21 @@ q2_cam_push_frame(struct q2_cam *c, const struct q2_cam_frame *f)
+ 	c->last_set_ns = set.ts_ns;
+ 	pthread_mutex_unlock(&c->lock);
+ 	c->cfg.on_set(c->cfg.user, &set);
++	for (int i = 0; i < set.count; i++) {
++		release(c, i);
++	}
++}
++
++void
++q2_cam_push_frame(struct q2_cam *c, const struct q2_cam_frame *f)
++{
++	if (f->slot < 0 || f->slot >= c->cfg.count || f->w != Q2_CAM_W || f->h != Q2_CAM_H) {
++		pthread_mutex_lock(&c->lock);
++		c->st.bad++;
++		pthread_mutex_unlock(&c->lock);
++		return;
++	}
++	group_frame(c, f, -1);
+ }
+ 
+ void
+@@ -254,13 +337,44 @@ q2_cam_get_stats(struct q2_cam *c, struct q2_cam_stats *out)
+ 	pthread_mutex_unlock(&c->lock);
+ }
+ 
++bool
++q2_cam_failed(struct q2_cam *c)
++{
++	return __atomic_load_n(&c->failed, __ATOMIC_ACQUIRE);
++}
++
+ /*
+  * The control program (the MCU's camera commands live there, not here).
+  */
+ 
++//! Wait at most @p ms for @p pid. 1: ended (@p status), 0: not yet, -1: its end cannot be learnt.
++static int
++wait_child(pid_t pid, int *status, int ms)
++{
++	int64_t end = mono_ns() + ms * 1000000LL;
++	for (;;) {
++		pid_t r = waitpid(pid, status, WNOHANG);
++		if (r == pid) {
++			return 1;
++		}
++		if (r < 0 && errno != EINTR) {
++			return -1;
++		}
++		if (mono_ns() >= end) {
++			return 0;
++		}
++		sleep_until(mono_ns() + 5000000LL);
++	}
++}
++
++/*!
++ * One run of the control program. A start that fails stops the cameras itself; one that had to be ended may not have, so
++ * *cut says so.
++ */
+ static bool
+-run_ctl(struct q2_cam *c, const char *verb, char *err, size_t errlen)
++run_ctl(struct q2_cam *c, const char *verb, bool *cut, char *err, size_t errlen)
+ {
++	*cut = false;
+ 	if (c->cfg.ctl[0] == '\0') {
+ 		return true;
+ 	}
+@@ -274,7 +388,21 @@ run_ctl(struct q2_cam *c, const char *verb, char *err, size_t errlen)
+ 		return fail(err, errlen, "cannot run %s: %s", c->cfg.ctl, strerror(rc));
+ 	}
+ 	int status = 0;
+-	while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
++	int limit = c->cfg.ctl_limit_ms > 0 ? c->cfg.ctl_limit_ms : CTL_LIMIT_MS;
++	int r = wait_child(pid, &status, limit);
++	if (r == 0) {
++		*cut = true;
++		kill(pid, SIGTERM); // it stops the cameras and ends
++		if (wait_child(pid, &status, CTL_TERM_MS) == 0) {
++			kill(pid, SIGKILL);
++			while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
++			}
++		}
++		return fail(err, errlen, "%s %s %s did not end within %d ms", c->cfg.ctl, verb, mask, limit);
++	}
++	if (r < 0) {
++		*cut = true;
++		return fail(err, errlen, "%s %s %s: no exit status: %s", c->cfg.ctl, verb, mask, strerror(errno));
+ 	}
+ 	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+ 		return fail(err, errlen, "%s %s %s failed (status 0x%x)", c->cfg.ctl, verb, mask, status);
+@@ -286,16 +414,6 @@ run_ctl(struct q2_cam *c, const char *verb, char *err, size_t errlen)
+  * V4L2.
+  */
+ 
+-static int
+-xioctl(int fd, unsigned long req, void *arg)
+-{
+-	int r;
+-	do {
+-		r = ioctl(fd, req, arg);
+-	} while (r < 0 && errno == EINTR);
+-	return r;
+-}
+-
+ static bool
+ v4l2_open_one(struct q2_cam *c, int s, char *err, size_t errlen)
+ {
+@@ -425,7 +543,7 @@ v4l2_close_all(struct q2_cam *c)
+ }
+ 
+ static void
+-v4l2_dequeue(struct q2_cam *c, int s, uint8_t *line_buf)
++v4l2_dequeue(struct q2_cam *c, int s)
+ {
+ 	struct v4l2_plane plane = {0};
+ 	struct v4l2_buffer b = {.type = c->mplane ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE : V4L2_BUF_TYPE_VIDEO_CAPTURE,
+@@ -435,8 +553,14 @@ v4l2_dequeue(struct q2_cam *c, int s, uint8_t *line_buf)
+ 		b.length = 1;
+ 	}
+ 	if (xioctl(c->fd[s], VIDIOC_DQBUF, &b) < 0) {
++		if (errno != EAGAIN) {
++			char what[80];
++			snprintf(what, sizeof(what), "DQBUF: %s", strerror(errno));
++			stream_failed(c, s, what);
++		}
+ 		return;
+ 	}
++	bool keep = false;
+ 	if (b.index < (uint32_t)c->nbufs[s] && !(b.flags & V4L2_BUF_FLAG_ERROR)) {
+ 		const uint8_t *base = c->bufs[s][b.index].ptr;
+ 		uint32_t skip = (c->height == Q2_CAM_H + 1 && c->cfg.embedded_line == 0) ? 1 : 0;
+@@ -464,24 +588,25 @@ v4l2_dequeue(struct q2_cam *c, int s, uint8_t *line_buf)
+ 		    .h = Q2_CAM_H,
+ 		    .stride = c->bpl,
+ 		    .data = img,
++		    .raw10 = c->fourcc == V4L2_PIX_FMT_Y10P,
+ 		};
+-		if (c->fourcc == V4L2_PIX_FMT_Y10P) {
+-			for (uint32_t y = 0; y < Q2_CAM_H; y++) {
+-				q2_cam_y10p_line_to_l8(img + (size_t)y * c->bpl, Q2_CAM_W, line_buf + y * Q2_CAM_W);
+-			}
+-			f.data = line_buf;
+-			f.stride = Q2_CAM_W;
++		if (f.raw10) {
+ 			pthread_mutex_lock(&c->lock);
+ 			c->st.y10++;
+ 			pthread_mutex_unlock(&c->lock);
+ 		}
+-		q2_cam_push_frame(c, &f);
++		// Whoever needs the pixels unpacks them, once, where it wants them. Without an exposure value the
++		// picture itself may be looked at (which sets carry the LEDs), so it is unpacked here.
++		keep = !f.raw10 || exp_us >= 0;
++		group_frame(c, &f, keep ? (int)b.index : -1);
+ 	} else {
+ 		pthread_mutex_lock(&c->lock);
+ 		c->st.bad++;
+ 		pthread_mutex_unlock(&c->lock);
+ 	}
+-	xioctl(c->fd[s], VIDIOC_QBUF, &b);
++	if (!keep) {
++		v4l2_queue(c, s, b.index);
++	}
+ }
+ 
+ static void *
+@@ -489,23 +614,23 @@ v4l2_thread(void *ptr)
+ {
+ 	pthread_setname_np(pthread_self(), "q2 cameras");
+ 	struct q2_cam *c = ptr;
+-	uint8_t *conv = malloc(Q2_CAM_W * Q2_CAM_H);
+ 	struct pollfd pfd[Q2_CAM_MAX];
+ 	for (int s = 0; s < c->cfg.count; s++) {
+ 		pfd[s] = (struct pollfd){.fd = c->fd[s], .events = POLLIN};
+ 	}
+-	while (!c->stop && conv != NULL) {
++	while (!c->stop && !__atomic_load_n(&c->failed, __ATOMIC_ACQUIRE)) {
+ 		int r = poll(pfd, (nfds_t)c->cfg.count, 100);
+ 		if (r <= 0) {
+ 			continue;
+ 		}
+ 		for (int s = 0; s < c->cfg.count; s++) {
+ 			if (pfd[s].revents & POLLIN) {
+-				v4l2_dequeue(c, s, conv);
++				v4l2_dequeue(c, s);
++			} else if (pfd[s].revents & (POLLERR | POLLHUP | POLLNVAL)) {
++				stream_failed(c, s, "poll reports an error");
+ 			}
+ 		}
+ 	}
+-	free(conv);
+ 	return NULL;
+ }
+ 
+@@ -529,7 +654,12 @@ v4l2_start(struct q2_cam *c, char *err, size_t errlen)
+ 	}
+ 	c->streaming = true;
+ 	// The sensors are powered by the pipeline now; the MCU starts the shutters.
+-	if (!run_ctl(c, "start", err, errlen)) {
++	bool cut = false;
++	if (!run_ctl(c, "start", &cut, err, errlen)) {
++		char err2[160];
++		if (cut && !run_ctl(c, "stop", &cut, err2, sizeof(err2))) {
++			fprintf(stderr, "oqvr-cam: after the failed start: %s\n", err2);
++		}
+ 		v4l2_close_all(c);
+ 		return false;
+ 	}
+@@ -793,7 +923,8 @@ q2_cam_stop(struct q2_cam *c)
+ 	}
+ 	if (c->cfg.kind == Q2_CAM_V4L2 && c->streaming) {
+ 		char err[160];
+-		if (!run_ctl(c, "stop", err, sizeof(err))) {
++		bool cut;
++		if (!run_ctl(c, "stop", &cut, err, sizeof(err))) {
+ 			fprintf(stderr, "oqvr-cam: %s\n", err);
+ 		}
+ 	}
+diff --git a/src/xrt/drivers/quest2/q2_cam.h b/src/xrt/drivers/quest2/q2_cam.h
+index 3d85716c..22d35a7d 100644
+--- a/src/xrt/drivers/quest2/q2_cam.h
++++ b/src/xrt/drivers/quest2/q2_cam.h
+@@ -55,7 +55,10 @@ struct q2_cam_frame
+ 	int exp_us;         //!< Exposure the embedded line reports (lines * 19 us); -1 unknown (replay, synthetic).
+ 	int gain;           //!< Gain register the embedded line reports (16 = 1x); -1 unknown.
+ 	uint32_t w, h, stride;
+-	const uint8_t *data; //!< 8-bit, valid during the callback only.
++	//! Pixels, valid during the callback only: 8-bit, or with raw10 set MIPI RAW10 as the sensor sent it, which
++	//! q2_cam_frame_to_l8 unpacks. A RAW10 frame always knows its exposure (exp_us >= 0).
++	const uint8_t *data;
++	bool raw10;
+ };
+ 
+ struct q2_cam_set
+@@ -84,6 +87,7 @@ struct q2_cam_config
+ 	int hz;                      //!< Trigger rate (the control program's argument; synthetic rate).
+ 	uint32_t mask;               //!< Camera mask for the control program (bit = calibration camera id).
+ 	char ctl[256];               //!< Control program, or empty for none.
++	int ctl_limit_ms;            //!< It is ended after this long (0: 10 s).
+ 	int embedded_line;           //!< V4L2 640x481: 0 = the first line is the embedded one, 1 = the last.
+ 	int64_t sync_window_ns;      //!< Frames of one set lie within this window.
+ 	int64_t ts_offset_ns;        //!< Default time_fn: subtracted from the mean buffer time.
+@@ -115,6 +119,7 @@ struct q2_cam
+ 	bool running;
+ 	volatile int stop;
+ 	bool streaming;
++	bool failed; //!< q2_cam_failed (atomic)
+ 
+ 	// V4L2
+ 	int fd[Q2_CAM_MAX];
+@@ -123,9 +128,10 @@ struct q2_cam
+ 	struct q2_cam_buf bufs[Q2_CAM_MAX][4];
+ 	int nbufs[Q2_CAM_MAX];
+ 
+-	// Grouping: the newest frame per slot, copied.
++	// Grouping: the newest frame per slot, copied to pend or left in the V4L2 buffer held[] until its set is done.
+ 	uint8_t *pend[Q2_CAM_MAX];
+ 	bool have[Q2_CAM_MAX];
++	int held[Q2_CAM_MAX]; //!< Buffer index, -1 for none.
+ 	struct q2_cam_frame pf[Q2_CAM_MAX];
+ 	int64_t last_set_ns;
+ 
+@@ -154,6 +160,13 @@ q2_cam_stop(struct q2_cam *c);
+ void
+ q2_cam_get_stats(struct q2_cam *c, struct q2_cam_stats *out);
+ 
++/*!
++ * V4L2: a stream reported an error (said on stderr) and the capture thread ended; q2_cam_stop and a new start are the
++ * only way on. A stream that merely sends nothing is not seen here.
++ */
++bool
++q2_cam_failed(struct q2_cam *c);
++
+ //! The default time hook: mean buffer time of the set minus ts_offset_ns, minus half the frames' mean exposure
+ //! when their embedded lines report it (the middle of the exposure; replay and synthetic frames: unchanged).
+ int64_t
+@@ -163,6 +176,10 @@ q2_cam_time_default(const struct q2_cam_config *cfg, const struct q2_cam_set *se
+ void
+ q2_cam_push_frame(struct q2_cam *c, const struct q2_cam_frame *f);
+ 
++//! The frame as 8-bit pixels at @p dst (f->h rows, @p stride bytes apart): unpacked or copied.
++void
++q2_cam_frame_to_l8(const struct q2_cam_frame *f, uint8_t *dst, size_t stride);
++
+ //! Unpack one line of MIPI RAW10 (4 pixels in 5 bytes) to 8 bits (the top 8 of each 10).
+ void
+ q2_cam_y10p_line_to_l8(const uint8_t *src, uint32_t w, uint8_t *dst);
+diff --git a/src/xrt/drivers/quest2/q2_cstl.c b/src/xrt/drivers/quest2/q2_cstl.c
+index 23e2a0da..cb7fcc58 100644
+--- a/src/xrt/drivers/quest2/q2_cstl.c
++++ b/src/xrt/drivers/quest2/q2_cstl.c
+@@ -1961,9 +1961,7 @@ q2_cstl_take_set(const struct q2_cam_set *set)
+ 		if (xf == NULL) {
+ 			continue;
+ 		}
+-		for (uint32_t y = 0; y < f->h; y++) {
+-			memcpy(xf->data + (size_t)y * xf->stride, f->data + (size_t)y * f->stride, f->w);
+-		}
++		q2_cam_frame_to_l8(f, xf->data, xf->stride);
+ 		xf->timestamp = set->ts_ns;
+ 		xf->source_timestamp = f->ts_ns;
+ 		xf->source_sequence = seq; // the blobwatch's sequence id: one per set, the same on every camera
+diff --git a/src/xrt/drivers/quest2/q2_tracker.c b/src/xrt/drivers/quest2/q2_tracker.c
+index a8b13bf6..b3a6745c 100644
+--- a/src/xrt/drivers/quest2/q2_tracker.c
++++ b/src/xrt/drivers/quest2/q2_tracker.c
+@@ -149,6 +149,7 @@ struct q2_tracker
+ 	struct q2_slam_feed feed;
+ 	struct q2_slam_rate rate; //!< the sets SLAM gets (the camera thread's alone)
+ 	uint64_t status_slam;     //!< rate.taken at the last status line
++	struct xrt_frame *slam_frames[Q2_CAM_MAX]; //!< what SLAM's sinks get, one per slot, used again (camera thread)
+ 	// The IMU-loss watch: when the reader last delivered a sample (CLOCK_MONOTONIC; atomic), and the head pose
+ 	// last reported while samples came (under lock).
+ 	int64_t imu_rx_ns;
+@@ -391,7 +392,12 @@ dump_set(struct q2_tracker *t, const struct q2_cam_set *set)
+ 		}
+ 		fprintf(f, "P5\n%u %u\n255\n", set->f[i].w, set->f[i].h);
+ 		for (uint32_t y = 0; y < set->f[i].h; y++) {
+-			fwrite(set->f[i].data + (size_t)y * set->f[i].stride, 1, set->f[i].w, f);
++			struct q2_cam_frame row = set->f[i];
++			uint8_t px[Q2_CAM_W];
++			row.data += (size_t)y * row.stride;
++			row.h = 1;
++			q2_cam_frame_to_l8(&row, px, sizeof(px));
++			fwrite(px, 1, row.w, f);
+ 		}
+ 		fclose(f);
+ 		fprintf(t->dump_cam[i], "%" PRId64 ",%" PRId64 ".pgm\n", set->ts_ns, set->ts_ns);
+@@ -411,7 +417,11 @@ ae_set(struct q2_tracker *t, const struct q2_cam_set *set)
+ 	struct q2_ae_obs obs = {.count = set->count};
+ 	for (int i = 0; i < set->count; i++) {
+ 		const struct q2_cam_frame *f = &set->f[i];
+-		q2_ae_image_stats(f->data, f->w, f->h, f->stride, &obs.cam[i].mean, &obs.cam[i].sat);
++		if (f->raw10) {
++			q2_ae_image_stats_raw10(f->data, f->w, f->h, f->stride, &obs.cam[i].mean, &obs.cam[i].sat);
++		} else {
++			q2_ae_image_stats(f->data, f->w, f->h, f->stride, &obs.cam[i].mean, &obs.cam[i].sat);
++		}
+ 		obs.cam[i].exp_us = f->exp_us;
+ 		obs.cam[i].gain = f->gain;
+ 	}
+@@ -544,15 +554,18 @@ cam_set_cb(void *user, const struct q2_cam_set *set)
+ 		}
+ 	}
+ 	for (int i = 0; i < set->count && i < t->slam_count; i++) {
+-		struct xrt_frame *xf = NULL;
+-		u_frame_create_one_off(XRT_FORMAT_L8, set->f[i].w, set->f[i].h, &xf);
++		// The slot's frame again, unless a sink kept it: the SLAM system copies the picture as it takes it.
++		if (t->slam_frames[i] != NULL && t->slam_frames[i]->reference.count != 1) {
++			xrt_frame_reference(&t->slam_frames[i], NULL);
++		}
++		if (t->slam_frames[i] == NULL) {
++			u_frame_create_one_off(XRT_FORMAT_L8, set->f[i].w, set->f[i].h, &t->slam_frames[i]);
++		}
++		struct xrt_frame *xf = t->slam_frames[i];
+ 		if (xf == NULL) {
+ 			continue;
+ 		}
+-		for (uint32_t y = 0; y < set->f[i].h; y++) {
+-			memcpy(xf->data + (size_t)y * xf->stride, set->f[i].data + (size_t)y * set->f[i].stride,
+-			       set->f[i].w);
+-		}
++		q2_cam_frame_to_l8(&set->f[i], xf->data, xf->stride);
+ 		xf->timestamp = set->ts_ns;
+ 		xf->source_timestamp = set->f[i].ts_ns;
+ 		xf->source_sequence = set->f[i].seq;
+@@ -560,7 +573,6 @@ cam_set_cb(void *user, const struct q2_cam_set *set)
+ 		if (t->sinks.cams[i] != NULL) {
+ 			xrt_sink_push_frame(t->sinks.cams[i], xf);
+ 		}
+-		xrt_frame_reference(&xf, NULL);
+ 	}
+ }
+ 
+@@ -1619,6 +1631,7 @@ q2_tracker_destroy(struct q2_tracker *t)
+ 		if (t->dump_cam[i] != NULL) {
+ 			fclose(t->dump_cam[i]);
+ 		}
++		xrt_frame_reference(&t->slam_frames[i], NULL);
+ 	}
+ 	if (t->dump_imu != NULL) {
+ 		fclose(t->dump_imu);
+-- 
+2.53.0
+

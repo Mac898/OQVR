@@ -1,0 +1,372 @@
+From 9224517dedca718a33b3ec661190dba6604a4e3b Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sun, 20 Dec 2026 17:36:35 +1100
+Subject: [PATCH] st/steamvr_drv: log every direct mode call of the first
+ presents
+
+Each IVRDriverDirectModeComponent call of the first eight presents is
+logged with its arguments, results and duration (at most 400 lines),
+the rest only with OVRD_DIRECT_TRACE, so a compositor that stops after
+its first frames leaves the calls it made in vrserver's log: the
+handles, indices, layer bounds and prediction, the sync texture, the
+frame and its display time, the wait in PostPresent and the frame
+timing exchanged.
+
+GetFrameTiming now clears the reprojection flags SteamVR passes in
+whatever the struct's size, as the interface's default implementation
+does: they overlap SteamVR's throttle mask.
+---
+ .../steamvr_drv/ovrd_direct_mode.cpp          | 160 ++++++++++++++++--
+ .../steamvr_drv/ovrd_direct_mode.hpp          |  25 +++
+ 2 files changed, 168 insertions(+), 17 deletions(-)
+
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.cpp b/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.cpp
+index 3e61e8c4..b6c88933 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.cpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.cpp
+@@ -27,6 +27,12 @@
+  *   next images.
+  * - PostPresent: waits for Monado's next frame (wait_frame + begin_frame), so
+  *   SteamVR's compositor is paced by Monado.
++ * - GetFrameTiming: clears the reprojection flags SteamVR passes in, as the
++ *   interface's default does (they overlap its throttle mask).
++ *
++ * Every call of the first kCallFramesLogged presents is logged with its
++ * arguments, results and duration (at most kCallLinesLogged lines); later
++ * calls only with OVRD_DIRECT_TRACE.
+  *
+  * @ingroup st_ovrd
+  */
+@@ -403,6 +409,33 @@ OvrdDirectMode::log_summary(bool force)
+ 	m_summary.since_ns = now;
+ }
+ 
++bool
++OvrdDirectMode::log_call()
++{
++	if (debug_get_bool_option_ovrd_direct_trace()) {
++		return true;
++	}
++	if (m_presents < kCallFramesLogged && m_call_lines < kCallLinesLogged) {
++		m_call_lines++;
++		return true;
++	}
++	if (!m_call_log_ended) {
++		m_call_log_ended = true;
++		ovrd_log("direct mode: call log ends after %u presents and %u lines (OVRD_DIRECT_TRACE=1 logs all)\n",
++		         m_presents, m_call_lines);
++	}
++	return false;
++}
++
++double
++OvrdDirectMode::call_ms(int64_t now_ns)
++{
++	if (m_first_call_ns == 0) {
++		m_first_call_ns = now_ns;
++	}
++	return (double)(now_ns - m_first_call_ns) / 1e6;
++}
++
+ void
+ OvrdDirectMode::CreateSwapTextureSet(uint32_t unPid,
+                                      const SwapTextureSetDesc_t *pSwapTextureSetDesc,
+@@ -410,6 +443,23 @@ OvrdDirectMode::CreateSwapTextureSet(uint32_t unPid,
+ {
+ 	std::lock_guard<std::mutex> lock(m_mutex);
+ 
++	int64_t t0 = os_monotonic_get_ns();
++	double at = call_ms(t0);
++	create_set(unPid, pSwapTextureSetDesc, pOutSwapTextureSet);
++
++	if (log_call()) {
++		const SwapTextureSetDesc_t *d = pSwapTextureSetDesc;
++		const vr::SharedTextureHandle_t *h = pOutSwapTextureSet->rSharedTextureHandles;
++		ovrd_log("direct mode: call %.3f ms: CreateSwapTextureSet(pid %u, %ux%u, format %u, samples %u) -> "
++		         "handles %" PRIu64 " %" PRIu64 " %" PRIu64 ", flags %u, %.3f ms\n",
++		         at, unPid, d->nWidth, d->nHeight, d->nFormat, d->nSampleCount, h[0], h[1], h[2],
++		         pOutSwapTextureSet->unTextureFlags, (double)(os_monotonic_get_ns() - t0) / 1e6);
++	}
++}
++
++void
++OvrdDirectMode::create_set(uint32_t unPid, const SwapTextureSetDesc_t *d, SwapTextureSet_t *pOutSwapTextureSet)
++{
+ 	*pOutSwapTextureSet = {};
+ 
+ 	if (m_xcn == nullptr) {
+@@ -417,7 +467,6 @@ OvrdDirectMode::CreateSwapTextureSet(uint32_t unPid,
+ 		return;
+ 	}
+ 
+-	const SwapTextureSetDesc_t *d = pSwapTextureSetDesc;
+ 	if (m_sets_created < kSetsLogged) {
+ 		ovrd_log("direct mode: CreateSwapTextureSet pid %u %ux%u format %u samples %u\n", unPid, d->nWidth,
+ 		         d->nHeight, d->nFormat, d->nSampleCount);
+@@ -507,6 +556,11 @@ OvrdDirectMode::DestroySwapTextureSet(vr::SharedTextureHandle_t sharedTextureHan
+ {
+ 	std::lock_guard<std::mutex> lock(m_mutex);
+ 
++	if (log_call()) {
++		ovrd_log("direct mode: call %.3f ms: DestroySwapTextureSet(%" PRIu64 ")\n",
++		         call_ms(os_monotonic_get_ns()), sharedTextureHandle);
++	}
++
+ 	TextureSet *set = find_set(sharedTextureHandle, nullptr);
+ 	if (set == nullptr) {
+ 		ovrd_log("direct mode: DestroySwapTextureSet unknown handle %" PRIu64 "\n", sharedTextureHandle);
+@@ -528,14 +582,20 @@ OvrdDirectMode::DestroyAllSwapTextureSets(uint32_t unPid)
+ {
+ 	std::lock_guard<std::mutex> lock(m_mutex);
+ 
++	uint32_t n = 0;
+ 	for (auto it = m_sets.begin(); it != m_sets.end();) {
+ 		if ((*it)->pid == unPid) {
+ 			destroy_set(*it);
+ 			it = m_sets.erase(it);
++			n++;
+ 		} else {
+ 			++it;
+ 		}
+ 	}
++	if (log_call()) {
++		ovrd_log("direct mode: call %.3f ms: DestroyAllSwapTextureSets(pid %u) -> %u sets\n",
++		         call_ms(os_monotonic_get_ns()), unPid, n);
++	}
+ 	log_summary(true);
+ }
+ 
+@@ -544,6 +604,7 @@ OvrdDirectMode::GetNextSwapTextureSetIndex(vr::SharedTextureHandle_t sharedTextu
+ {
+ 	std::lock_guard<std::mutex> lock(m_mutex);
+ 
++	int64_t t0 = os_monotonic_get_ns();
+ 	for (uint32_t eye = 0; eye < 2; eye++) {
+ 		TextureSet *set = find_set(sharedTextureHandles[eye], nullptr);
+ 		if (set == nullptr) {
+@@ -560,7 +621,11 @@ OvrdDirectMode::GetNextSwapTextureSetIndex(vr::SharedTextureHandle_t sharedTextu
+ 		}
+ 		(*pIndices)[eye] = set->acquired >= 0 ? (uint32_t)set->acquired : 0;
+ 	}
+-	TRACE("direct mode: next index %u %u\n", (*pIndices)[0], (*pIndices)[1]);
++	if (log_call()) {
++		ovrd_log("direct mode: call %.3f ms: GetNextSwapTextureSetIndex(%" PRIu64 ", %" PRIu64 ") -> %u %u, %.3f ms\n",
++		         call_ms(t0), sharedTextureHandles[0], sharedTextureHandles[1], (*pIndices)[0], (*pIndices)[1],
++		         (double)(os_monotonic_get_ns() - t0) / 1e6);
++	}
+ }
+ 
+ void
+@@ -568,9 +633,27 @@ OvrdDirectMode::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2])
+ {
+ 	std::lock_guard<std::mutex> lock(m_mutex);
+ 
++	double at = call_ms(os_monotonic_get_ns());
++	int32_t layers = submit_layer(perEye);
++
++	if (log_call()) {
++		const SubmitLayerPerEye_t &l = perEye[0];
++		const SubmitLayerPerEye_t &r = perEye[1];
++		ovrd_log("direct mode: call %.3f ms: SubmitLayer(left %" PRIu64 " depth %" PRIu64
++		         " u %.3f..%.3f v %.3f..%.3f, right %" PRIu64 " depth %" PRIu64
++		         " u %.3f..%.3f v %.3f..%.3f, prediction %.4f s %.4f s) -> %d layers\n",
++		         at, l.hTexture, l.hDepthTexture, l.bounds.uMin, l.bounds.uMax, l.bounds.vMin, l.bounds.vMax,
++		         r.hTexture, r.hDepthTexture, r.bounds.uMin, r.bounds.uMax, r.bounds.vMin, r.bounds.vMax,
++		         l.flHmdPosePredictionTimeInSecondsFromNow, r.flHmdPosePredictionTimeInSecondsFromNow, layers);
++	}
++}
++
++int32_t
++OvrdDirectMode::submit_layer(const SubmitLayerPerEye_t (&perEye)[2])
++{
+ 	if (m_layer_count >= kMaxLayers) {
+ 		ovrd_log("direct mode: too many layers, dropping one\n");
+-		return;
++		return -1;
+ 	}
+ 
+ 	Layer &layer = m_layers[m_layer_count];
+@@ -579,11 +662,11 @@ OvrdDirectMode::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2])
+ 		TextureSet *set = find_set(perEye[eye].hTexture, &index);
+ 		if (set == nullptr) {
+ 			ovrd_log("direct mode: SubmitLayer unknown handle %" PRIu64 "\n", perEye[eye].hTexture);
+-			return;
++			return -1;
+ 		}
+ 		set->submits++;
+ 		if (!import_set(set)) {
+-			return;
++			return -1;
+ 		}
+ 		if (set->acquired != (int32_t)index) {
+ 			// SteamVR rendered into an image we did not hand out; show what we hold.
+@@ -592,7 +675,7 @@ OvrdDirectMode::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2])
+ 				         set->acquired);
+ 			}
+ 			if (set->acquired < 0) {
+-				return;
++				return -1;
+ 			}
+ 			index = (uint32_t)set->acquired;
+ 		}
+@@ -618,6 +701,7 @@ OvrdDirectMode::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2])
+ 	}
+ 
+ 	m_layer_count++;
++	return (int32_t)m_layer_count;
+ }
+ 
+ bool
+@@ -705,6 +789,24 @@ OvrdDirectMode::Present(vr::SharedTextureHandle_t syncTexture)
+ {
+ 	std::lock_guard<std::mutex> lock(m_mutex);
+ 
++	int64_t t0 = os_monotonic_get_ns();
++	uint32_t layers = m_layer_count;
++	uint32_t dropped = m_dropped;
++	m_last_commit = XRT_SUCCESS;
++	present();
++
++	if (log_call()) {
++		int64_t now = os_monotonic_get_ns();
++		ovrd_log("direct mode: call %.3f ms: Present(sync %" PRIu64 ") -> %u layers, frame %" PRId64
++		         " shown in %.3f ms, %s, commit %d, %.3f ms\n",
++		         call_ms(t0), syncTexture, layers, m_frame_id, (double)(m_display_time_ns - now) / 1e6,
++		         m_dropped != dropped ? "dropped" : "committed", m_last_commit, (double)(now - t0) / 1e6);
++	}
++}
++
++void
++OvrdDirectMode::present()
++{
+ 	if (m_xcn == nullptr) {
+ 		return;
+ 	}
+@@ -755,8 +857,8 @@ OvrdDirectMode::Present(vr::SharedTextureHandle_t syncTexture)
+ 	 * No sync handle: SteamVR's Linux contract for syncTexture is not
+ 	 * documented. Rendering is assumed complete when Present is called.
+ 	 */
+-	(void)syncTexture;
+ 	xrt_result_t xret = xrt_comp_layer_commit(&m_xcn->base, XRT_GRAPHICS_SYNC_HANDLE_INVALID);
++	m_last_commit = xret;
+ 	if (xret != XRT_SUCCESS) {
+ 		ovrd_log("direct mode: layer_commit failed (%d)\n", xret);
+ 	}
+@@ -772,8 +874,6 @@ OvrdDirectMode::Present(vr::SharedTextureHandle_t syncTexture)
+ 			acquire_next(set);
+ 		}
+ 	}
+-
+-	TRACE("direct mode: present frame %" PRId64 "\n", m_frame_id);
+ }
+ 
+ void
+@@ -786,7 +886,18 @@ OvrdDirectMode::PostPresent(const Throttling_t *pThrottling)
+ 	}
+ 
+ 	// Block until Monado wants the next frame: this paces SteamVR's compositor.
+-	ensure_frame_begun();
++	int64_t t0 = os_monotonic_get_ns();
++	bool begun = ensure_frame_begun();
++
++	if (log_call()) {
++		int64_t now = os_monotonic_get_ns();
++		ovrd_log("direct mode: call %.3f ms: PostPresent(throttle %d frames, predict %d more) -> frame %" PRId64
++		         " %s, shown in %.3f ms, period %.3f ms, waited %.3f ms\n",
++		         call_ms(t0), pThrottling != nullptr ? (int)pThrottling->nFramesToThrottle : -1,
++		         pThrottling != nullptr ? (int)pThrottling->nAdditionalFramesToPredict : -1, m_frame_id,
++		         begun ? "begun" : "not begun", (double)(m_display_time_ns - now) / 1e6,
++		         (double)m_display_period_ns / 1e6, (double)(now - t0) / 1e6);
++	}
+ }
+ 
+ void
+@@ -794,13 +905,28 @@ OvrdDirectMode::GetFrameTiming(vr::DriverDirectMode_FrameTiming *pFrameTiming)
+ {
+ 	std::lock_guard<std::mutex> lock(m_mutex);
+ 
+-	if (pFrameTiming->m_nSize < sizeof(vr::DriverDirectMode_FrameTiming)) {
+-		return;
+-	}
++	uint32_t size = pFrameTiming->m_nSize;
++	uint32_t flags_in = pFrameTiming->m_nReprojectionFlags;
+ 
+-	pFrameTiming->m_nNumFramePresents = 1;
+-	pFrameTiming->m_nNumMisPresented = 0;
+-	pFrameTiming->m_nNumDroppedFrames = m_dropped;
++	// SteamVR passes its motion smoothing flags in; they overlap its throttle mask, so
++	// they are cleared whatever the size, as the interface's default implementation does.
+ 	pFrameTiming->m_nReprojectionFlags = 0;
+-	m_dropped = 0;
++	if (size >= sizeof(vr::DriverDirectMode_FrameTiming)) {
++		pFrameTiming->m_nNumFramePresents = 1;
++		pFrameTiming->m_nNumMisPresented = 0;
++		pFrameTiming->m_nNumDroppedFrames = m_dropped;
++		m_dropped = 0;
++	}
++
++	if (log_call()) {
++		if (size >= sizeof(vr::DriverDirectMode_FrameTiming)) {
++			ovrd_log("direct mode: call %.3f ms: GetFrameTiming(size %u, flags 0x%x) -> presents %u, "
++			         "mispresented %u, dropped %u, flags 0\n",
++			         call_ms(os_monotonic_get_ns()), size, flags_in, pFrameTiming->m_nNumFramePresents,
++			         pFrameTiming->m_nNumMisPresented, pFrameTiming->m_nNumDroppedFrames);
++		} else {
++			ovrd_log("direct mode: call %.3f ms: GetFrameTiming(size %u below %zu, flags 0x%x) -> flags 0\n",
++			         call_ms(os_monotonic_get_ns()), size, sizeof(vr::DriverDirectMode_FrameTiming), flags_in);
++		}
++	}
+ }
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.hpp b/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.hpp
+index 4fc09efe..b69fa733 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.hpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.hpp
+@@ -80,6 +80,10 @@ private:
+ 	static constexpr uint32_t kPatternsLogged = 16;
+ 	//! Shortest time between two summary lines.
+ 	static constexpr int64_t kSummaryPeriodNs = 5000000000;
++	//! Presents during which every call is logged with its arguments and results.
++	static constexpr uint32_t kCallFramesLogged = 8;
++	//! Call lines logged at most, for a compositor that calls on without presenting.
++	static constexpr uint32_t kCallLinesLogged = 400;
+ 
+ 	struct TextureSet
+ 	{
+@@ -119,6 +123,21 @@ private:
+ 		int64_t since_ns;
+ 	};
+ 
++	//! Whether this call is logged (see kCallFramesLogged); counts the line.
++	bool
++	log_call();
++	//! Milliseconds since the first call of this component.
++	double
++	call_ms(int64_t now_ns);
++
++	void
++	create_set(uint32_t pid, const SwapTextureSetDesc_t *d, SwapTextureSet_t *out);
++	//! Returns the layer count after the call, or -1 if the layer was dropped.
++	int32_t
++	submit_layer(const SubmitLayerPerEye_t (&perEye)[2]);
++	void
++	present();
++
+ 	TextureSet *
+ 	find_set(vr::SharedTextureHandle_t handle, uint32_t *out_index);
+ 	bool
+@@ -164,6 +183,12 @@ private:
+ 	uint32_t m_presents = 0;
+ 	uint32_t m_dropped = 0;
+ 	bool m_logged_first_submit = false;
++	//! Result of the last layer commit, for the call log.
++	xrt_result_t m_last_commit = XRT_SUCCESS;
++
++	int64_t m_first_call_ns = 0;
++	uint32_t m_call_lines = 0;
++	bool m_call_log_ended = false;
+ 
+ 	/*!
+ 	 * Mirroring per layer of the last logged frame: bits 0 and 1 the left
+-- 
+2.53.0
+

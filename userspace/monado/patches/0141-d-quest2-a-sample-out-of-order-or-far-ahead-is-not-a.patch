@@ -1,0 +1,138 @@
+From 9810a0d631d128c3e64b1601f82f1806a140ec73 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 26 Dec 2026 02:44:28 +1100
+Subject: [PATCH] d/quest2: a sample out of order or far ahead is not an MCU
+ restart
+
+The proximity reader took any step back in the IMU samples' time for a restart of the
+MCU, and kept a time far ahead of the clock. It now shares the IMU reader's 100 ms, and
+does not keep the time of a sample out of order or far ahead.
+---
+ src/xrt/drivers/quest2/q2_imu.c     |  5 +----
+ src/xrt/drivers/quest2/q2_prox.c    | 18 ++++++++++++++----
+ src/xrt/drivers/quest2/q2_prox.h    |  7 ++++---
+ src/xrt/drivers/quest2/q2_sb_lock.h |  8 ++++++--
+ 4 files changed, 25 insertions(+), 13 deletions(-)
+
+diff --git a/src/xrt/drivers/quest2/q2_imu.c b/src/xrt/drivers/quest2/q2_imu.c
+index e5686f1d..5f2c9520 100644
+--- a/src/xrt/drivers/quest2/q2_imu.c
++++ b/src/xrt/drivers/quest2/q2_imu.c
+@@ -60,9 +60,6 @@ static const uint8_t cmd_disable[4] = {0x6f, 0x02, 0x01, 0x00};
+ 
+ Q2_SB_TX_LOCK_DEFINE;
+ 
+-//! A step back in the MCU's time larger than this is its clock starting again, not a repeated sample.
+-#define CLOCK_RESET_US 100000ULL
+-
+ static void
+ set_err(char *err, size_t len, const char *fmt, ...)
+ {
+@@ -371,7 +368,7 @@ q2_imu_handle_samples(struct q2_imu *imu, const struct q2_imu_sample *s, size_t
+ 			continue;
+ 		}
+ 		struct q2_imu_stats *st = &imu->st;
+-		if (st->samples > 0 && s[i].mcu_us + CLOCK_RESET_US < st->mcu_last_us) {
++		if (st->samples > 0 && s[i].mcu_us + Q2_SB_CLOCK_RESET_US < st->mcu_last_us) {
+ 			// The MCU started again and its clock with it: the samples would be dropped for as long as it ran
+ 			// before. The mapping starts over from this one.
+ 			st->mcu_restarts++;
+diff --git a/src/xrt/drivers/quest2/q2_prox.c b/src/xrt/drivers/quest2/q2_prox.c
+index d95b832f..a8020d9f 100644
+--- a/src/xrt/drivers/quest2/q2_prox.c
++++ b/src/xrt/drivers/quest2/q2_prox.c
+@@ -29,6 +29,7 @@
+ #define PKT_IMU 0x50 // an IMU sample
+ #define READ_BUF 16384
+ #define POLL_MS 100
++#define IMU_AHEAD_US 1000000ULL // more than any sample waits on its way here
+ #define REPLY_TIMEOUT_MS 1500
+ 
+ #define SAY(...)                                                                                                       \
+@@ -165,7 +166,11 @@ q2_prox_init(struct q2_prox *p, q2_prox_cb cb, void *user)
+ 	p->version_status = p->cal_status = -1;
+ }
+ 
+-//! An IMU sample: le64 MCU time in us (bits 3:0 the IMU's id). Time going back = the MCU restarted, its setup lost.
++/*!
++ * An IMU sample: le64 MCU time in us (bits 3:0 the IMU's id). A large step back = the MCU restarted, its setup lost. A
++ * small one is a sample out of order, and one far ahead of the time that has passed here is a bad one: both are samples
++ * heard, but their time is not kept.
++ */
+ static void
+ on_imu(struct q2_prox *p, const uint8_t *d, size_t n, int64_t host_ns)
+ {
+@@ -178,10 +183,15 @@ on_imu(struct q2_prox *p, const uint8_t *d, size_t n, int64_t host_ns)
+ 		us = us << 8 | d[i];
+ 	}
+ 	us &= ~0xfULL;
+-	if (p->imu_ns != 0 && us < p->imu_us && __atomic_exchange_n(&p->state, -1, __ATOMIC_ACQ_REL) >= 0) {
+-		SAY("the MCU restarted: the wearer counts as present\n");
++	if (p->imu_ns != 0 && us + Q2_SB_CLOCK_RESET_US < p->imu_us) {
++		if (__atomic_exchange_n(&p->state, -1, __ATOMIC_ACQ_REL) >= 0) {
++			SAY("the MCU restarted: the wearer counts as present\n");
++		}
++		p->imu_us = us;
++	} else if (p->imu_ns == 0 ||
++	           (us > p->imu_us && us - p->imu_us < (uint64_t)(host_ns - p->imu_ns) / 1000 + IMU_AHEAD_US)) {
++		p->imu_us = us;
+ 	}
+-	p->imu_us = us;
+ 	p->imu_ns = host_ns;
+ }
+ 
+diff --git a/src/xrt/drivers/quest2/q2_prox.h b/src/xrt/drivers/quest2/q2_prox.h
+index abb6d548..ac331338 100644
+--- a/src/xrt/drivers/quest2/q2_prox.h
++++ b/src/xrt/drivers/quest2/q2_prox.h
+@@ -22,8 +22,8 @@
+  * Presence: unknown (no report yet) counts as present, so nothing is blanked before the sensor has spoken; an
+  * "uncovered" report counts as absent once it has lasted the off delay; "covered" counts as present at once.
+  *
+- * The MCU keeps none of this across a restart of its own, and then reports nothing more: its time going back in the
+- * IMU samples makes the state unknown again.
++ * The MCU keeps none of this across a restart of its own, and then reports nothing more: its time going back by
++ * more than Q2_SB_CLOCK_RESET_US in the IMU samples makes the state unknown again.
+  *
+  * The reading for other programs (the headset's sleep): with a state file set, the reader replaces it on each change
+  * and every Q2_PROX_BEAT_MS by one line "STATE SINCE BEAT": STATE on (covered), off or unknown; SINCE when it became
+@@ -87,10 +87,11 @@ q2_prox_parse_cal(const char *s, struct q2_prox_cal *cal);
+ bool
+ q2_prox_read_cal(const char *path, struct q2_prox_cal *cal, char *err, size_t err_len);
+ 
+-//! Called from the reader thread on every state report: covered (on face) or not, host time (CLOCK_MONOTONIC).
++//! The state file: written again this often; and unknown after this long without an IMU sample.
+ #define Q2_PROX_BEAT_MS 2000
+ #define Q2_PROX_STALE_MS 1000
+ 
++//! Called from the reader thread on every state report: covered (on face) or not, host time (CLOCK_MONOTONIC).
+ typedef void (*q2_prox_cb)(void *user, bool covered, int64_t ts_ns);
+ 
+ struct q2_prox
+diff --git a/src/xrt/drivers/quest2/q2_sb_lock.h b/src/xrt/drivers/quest2/q2_sb_lock.h
+index 29eeb692..ca5b4e20 100644
+--- a/src/xrt/drivers/quest2/q2_sb_lock.h
++++ b/src/xrt/drivers/quest2/q2_sb_lock.h
+@@ -2,9 +2,10 @@
+ // SPDX-License-Identifier: BSL-1.0
+ /*!
+  * @file
+- * @brief  Quest 2: the one lock of this process's writers to the syncboss MCU (syncboss0).
++ * @brief  Quest 2: the one lock of this process's writers to the syncboss MCU (syncboss0), and what a restart of the
++ *         MCU looks like to its readers.
+  *
+- * Held by every writer for the time of one command and its reply (the exposure sender, q2_ae.h), and by a
++ * The lock is held by every writer for the time of one command and its reply (the exposure sender, q2_ae.h), and by a
+  * sequence that must reach the MCU with nothing in between: the controllers' LED schedule, whose commit (SET_DATA
+  * 0x64) the kernel admits only when the command sent just before it was the schedule (0xef; the kernel's gate
+  * is per device, not per open file). Defined weak in each file that uses it, so each one links alone.
+@@ -16,6 +17,9 @@
+ #include <pthread.h>
+ #include <stdbool.h>
+ 
++//! A step back in the MCU's time larger than this is its clock starting again, not a repeated sample.
++#define Q2_SB_CLOCK_RESET_US 100000ULL
++
+ extern pthread_mutex_t q2_sb_tx_lock;
+ 
+ /*!

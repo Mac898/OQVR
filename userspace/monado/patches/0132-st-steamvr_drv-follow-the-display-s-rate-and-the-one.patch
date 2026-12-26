@@ -1,0 +1,184 @@
+From b52758ba1415224db402fac94ffc8747c2ee450c Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Fri, 25 Dec 2026 00:09:10 +1100
+Subject: [PATCH] st/steamvr_drv: follow the display's rate, and the one chosen
+ in SteamVR
+
+When Monado's display changes its rate, tell vrserver and a compositor that
+connects later; the vsync messages have the new period already.
+
+OVRD_DISPLAY_HZ=steamvr takes the rate from SteamVR's settings when it starts
+and offers all of Monado's rates there. Without it nothing changes.
+---
+ .../steamvr_drv/ovrd_display_link.cpp         | 17 +++++++++-
+ .../steamvr_drv/ovrd_display_link.hpp         | 13 +++++++
+ .../steamvr_drv/ovrd_display_proto.h          |  4 ++-
+ .../steamvr_drv/ovrd_driver.cpp               | 34 ++++++++++++++++---
+ 4 files changed, 62 insertions(+), 6 deletions(-)
+
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
+index 5046e799..08ac5eaa 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
+@@ -148,6 +148,8 @@ OvrdDisplayLink::init(const struct ovrd_display_mode &mode,
+ 		m_mode = m_scanout_mode;
+ 	}
+ 
++	m_refresh_mhz = m_mode.refresh_mhz;
++
+ 	if (!ovrd_display_socket_path(m_path, sizeof(m_path))) {
+ 		ovrd_log("display link: no socket path (%s or XDG_RUNTIME_DIR)\n", OVRD_DISPLAY_SOCKET_ENV);
+ 		return false;
+@@ -268,6 +270,15 @@ OvrdDisplayLink::poll_events()
+ 		case XRT_SESSION_EVENT_STATE_CHANGE:
+ 			ovrd_log("display link: session visible %d focused %d\n", xse.state.visible, xse.state.focused);
+ 			break;
++		case XRT_SESSION_EVENT_DISPLAY_REFRESH_RATE_CHANGE:
++			// Each vsync message has the period already; this is for vrserver and a compositor that connects.
++			if (xse.display.to_display_refresh_rate_hz > 0.f) {
++				m_rate_change_hz = xse.display.to_display_refresh_rate_hz;
++				m_refresh_mhz = (uint32_t)(m_rate_change_hz * 1000.f + 0.5f);
++				ovrd_log("display link: the display changed from %.3f to %.3f Hz\n",
++				         xse.display.from_display_refresh_rate_hz, m_rate_change_hz);
++			}
++			break;
+ 		case XRT_SESSION_EVENT_LOSS_PENDING:
+ 		case XRT_SESSION_EVENT_LOST: m_session_lost = true; break; // the thread says so and ends the frames
+ 		default: break;
+@@ -558,9 +569,13 @@ OvrdDisplayLink::handle(const struct ovrd_display_msg &msg, const int *fds, uint
+ 		r.type = OVRD_DISPLAY_MSG_MODE;
+ 		r.version = OVRD_DISPLAY_PROTO_VERSION;
+ 		r.u.mode = m_mode;
++		r.u.mode.refresh_mhz = m_refresh_mhz;
++		if (r.u.mode.refresh_mhz != m_mode.refresh_mhz) {
++			r.u.mode.period_ns = (int64_t)(1e12 / (double)r.u.mode.refresh_mhz + 0.5);
++		}
+ 		send(r);
+ 		ovrd_log("display link: compositor pid %u: display %ux%u at %u mHz\n", m_client_pid, m_mode.width,
+-		         m_mode.height, m_mode.refresh_mhz);
++		         m_mode.height, r.u.mode.refresh_mhz);
+ 		break;
+ 	}
+ 	case OVRD_DISPLAY_MSG_IMAGES: import_images(msg.u.images, fds, fd_count); break;
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp
+index b4f92d34..14d3d434 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp
+@@ -278,6 +278,15 @@ public:
+ 		return m_session_lost.load();
+ 	}
+ 
++	//! The rate the display changed to since the last call (after poll_events), 0 if it did not.
++	float
++	take_rate_change()
++	{
++		float hz = m_rate_change_hz;
++		m_rate_change_hz = 0.f;
++		return hz;
++	}
++
+ 	//! Monado's STAGE bounds, false if it has none.
+ 	bool
+ 	stage_bounds(struct xrt_vec2 *out_size);
+@@ -360,6 +369,10 @@ private:
+ 	std::mutex m_session_mutex;
+ 
+ 	struct ovrd_display_mode m_mode = {};
++	//! The refresh offered to a compositor that connects, in mHz: RunFrame's thread follows the display with it.
++	std::atomic<uint32_t> m_refresh_mhz{0};
++	//! RunFrame's thread only.
++	float m_rate_change_hz = 0.f;
+ 	//! The panel as a display (set_scanout), 0x0: not asked for.
+ 	struct ovrd_display_mode m_scanout_mode = {};
+ 	struct xrt_pose m_eye_to_head[2] = {};
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h b/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h
+index 4cf52dab..aa93d52f 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h
+@@ -51,7 +51,9 @@ extern "C" {
+  * Environment of vrserver: the rate SteamVR's compositor runs at, in Hz, one
+  * of the rates Monado offers below its display's (its app rates); unset or
+  * empty: the display's own rate. Monado then paces the display link's session
+- * at that rate and shows its newest frame on every refresh of the display.
++ * at that rate and shows its newest frame on every refresh of the display, or
++ * changes the display to it where the panel can.
++ * "steamvr": the rate chosen in SteamVR's settings, read when SteamVR starts.
+  */
+ #define OVRD_DISPLAY_HZ_ENV "OVRD_DISPLAY_HZ"
+ /*!
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp b/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
+index 1077a6c3..3a5d8ad4 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
+@@ -1330,8 +1330,19 @@ public:
+ 			const char *asked = getenv(OVRD_DISPLAY_HZ_ENV);
+ 			if (asked != NULL && asked[0] != '\0') {
+ 				char *end = NULL;
+-				float hz = strtof(asked, &end);
+-				float chosen = (end != asked && *end == '\0') ? ovrd_display_rate_choose(si->refresh_rates_hz, n, hz) : 0.f;
++				float hz = 0.f;
++				bool valid = true;
++				if (strcmp(asked, "steamvr") == 0) {
++					// The user's choice in SteamVR's settings, 0 or unset: the display's own rate.
++					vr::EVRSettingsError err = vr::VRSettingsError_None;
++					hz = (float)vr::VRSettings()->GetInt32(vr::k_pch_SteamVR_Section, vr::k_pch_SteamVR_PreferredRefreshRate, &err);
++					hz = err == vr::VRSettingsError_None ? hz : 0.f;
++					m_offeredRates.assign(si->refresh_rates_hz, si->refresh_rates_hz + n);
++				} else {
++					hz = strtof(asked, &end);
++					valid = end != asked && *end == '\0';
++				}
++				float chosen = valid ? ovrd_display_rate_choose(si->refresh_rates_hz, n, hz) : 0.f;
+ 				if (chosen > 0.f) {
+ 					m_flDisplayFrequency = chosen;
+ 					ovrd_log("display frequency %s=%s: %f of the %u rates Monado offers (display %f)\n",
+@@ -1410,6 +1421,14 @@ public:
+ 	float GetAppRate() const { return m_flDisplayFrequency > 0.f && m_flDisplayFrequency < m_flPanelFrequency ? m_flDisplayFrequency : 0.f; }
+ 	//! Back to the display's own rate (only the display link can ask Monado for an app rate).
+ 	void UsePanelRate() { m_flDisplayFrequency = m_flPanelFrequency > 0.f ? m_flPanelFrequency : m_flDisplayFrequency; }
++	//! Monado's display changed its rate while SteamVR runs.
++	void SetDisplayRate(float hz)
++	{
++		m_flDisplayFrequency = hz;
++		if (m_ulPropertyContainer != vr::k_ulInvalidPropertyContainer) {
++			vr::VRProperties()->SetFloatProperty(m_ulPropertyContainer, vr::Prop_DisplayFrequency_Float, hz);
++		}
++	}
+ 	//! Once a second from RunFrame: tell SteamVR when Monado's eye separation changed (the wearer moved the lenses).
+ 	void FollowEyeSeparation();
+ 	//! Publish the head pose for a frame shown at @p display_time_ns (see ovrd_publish_pose_fn).
+@@ -1444,6 +1463,8 @@ private:
+ 	float m_flDisplayFrequency = -1;
+ 	//! The display's own rate (the highest Monado offers); m_flDisplayFrequency is lower when an app rate was asked.
+ 	float m_flPanelFrequency = -1;
++	//! OVRD_DISPLAY_HZ=steamvr: the rates to choose from in SteamVR's settings.
++	std::vector<float> m_offeredRates;
+ 	float m_flIPD = -1;
+ 
+ 	void SendEyeToHead();
+@@ -1620,8 +1641,9 @@ CDeviceDriver_Monado::Activate(vr::TrackedDeviceIndex_t unObjectId)
+ 
+ 	vr::VRProperties()->SetUint64Property( m_ulPropertyContainer, vr::Prop_CurrentUniverseId_Uint64, kUniverseId);
+ 
+-	// The rates to choose from: only the one SteamVR's display runs at here, fixed until SteamVR starts again.
+-	std::vector<float> rates = {m_flDisplayFrequency};
++	// The rates to choose from: only the one SteamVR's display runs at here, fixed until SteamVR starts again;
++	// all of Monado's when the choice is read back from SteamVR's settings (OVRD_DISPLAY_HZ=steamvr).
++	std::vector<float> rates = m_offeredRates.empty() ? std::vector<float>{m_flDisplayFrequency} : m_offeredRates;
+ 	const vr::ETrackedPropertyError rates_err = vr::VRProperties()->SetPropertyVector(m_ulPropertyContainer, vr::Prop_DisplayAvailableFrameRates_Float_Array, vr::k_unFloatPropertyTag, &rates);
+ 	ovrd_log("display rates offered: %f (property error %d)\n", rates[0], (int)rates_err);
+ 
+@@ -2344,6 +2366,10 @@ CServerDriver_Monado::RunFrame()
+ 			vr::VRServerDriverHost()->VendorSpecificEvent(vr::k_unTrackedDeviceIndex_Hmd,
+ 			                                              vr::VREvent_DriverRequestedQuit, data, 0.0);
+ 		}
++		float hz = m_link->take_rate_change();
++		if (hz > 0.f && m_MonadoDeviceDriver) {
++			m_MonadoDeviceDriver->SetDisplayRate(hz);
++		}
+ 	}
+ 
+ 	// https://github.com/ValveSoftware/openvr/issues/719#issuecomment-358038640
+-- 
+2.53.0
+

@@ -1,0 +1,503 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 26 Dec 2026 23:34:38 +1100
+Subject: [PATCH 161/162] st/steamvr_drv: an sRGB display that does not encode
+ what is drawn already encoded
+
+---
+ .../steamvr_drv/ovrd_display_proto.h          |   6 +
+ .../display_layer/vk_layer_steamvr_display.c  | 383 +++++++++++++++++-
+ tests/tests_steamvr_display.cpp               |  10 +
+ 3 files changed, 398 insertions(+), 1 deletion(-)
+
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h b/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h
+index aa93d52f..1f90e152 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h
+@@ -98,6 +98,12 @@ extern "C" {
+  * would not reach them.
+  */
+ #define OVRD_DISPLAY_COMPRESSED_ENV "OVRD_DISPLAY_COMPRESSED"
++/*!
++ * "1": what the compositor draws into an sRGB display goes in as it is, not
++ * encoded by the GPU: for a video, whose values are display values already.
++ * Whatever is drawn in linear values into the same image comes out too dark.
++ */
++#define OVRD_DISPLAY_ENCODED_ENV "OVRD_DISPLAY_ENCODED"
+ //! The scan-out buffers' format, the only one the surface offers then.
+ #define OVRD_DISPLAY_SCANOUT_FORMAT VK_FORMAT_B8G8R8A8_UNORM
+ //! Their DRM format modifier: DRM_FORMAT_MOD_QCOM_COMPRESSED (drm_fourcc.h).
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c b/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
+index d2a2474d..a61526db 100644
+--- a/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
++++ b/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
+@@ -64,7 +64,9 @@
+  * OVRD_DISPLAY_TRACE_AT (seconds after the first present for the second
+  * traced window, default TRACE_AT_DEFAULT_S; 0: none),
+  * OVRD_DISPLAY_GPU_PRIO=medium (the compositor's queues at an application's
+- * GPU priority; default high).
++ * GPU priority; default high),
++ * OVRD_DISPLAY_ENCODED=1 (drawing into an sRGB display does not encode; default:
++ * it does).
+  * Every 5 s while frames run it logs how long the compositor waited in
+  * acquire, present wait and display events, how often those timed out, and
+  * how long after the present call the PRESENTED, the GPU (as the release
+@@ -1286,6 +1288,17 @@ struct device
+ 	X(GetDeviceQueue)                                                                                              \
+ 	X(GetDeviceQueue2)                                                                                             \
+ 	X(CreateImage)                                                                                                 \
++	X(CreateImageView)                                                                                             \
++	X(CreateRenderPass)                                                                                            \
++	X(CreateRenderPass2)                                                                                           \
++	X(CreateRenderPass2KHR)                                                                                        \
++	X(DestroyRenderPass)                                                                                           \
++	X(DestroyImageView)                                                                                            \
++	X(CreateFramebuffer)                                                                                           \
++	X(DestroyFramebuffer)                                                                                          \
++	X(CmdBeginRenderPass)                                                                                          \
++	X(CmdBeginRenderPass2)                                                                                         \
++	X(CmdBeginRenderPass2KHR)                                                                                      \
+ 	X(DestroyImage)                                                                                                \
+ 	X(GetImageMemoryRequirements)                                                                                  \
+ 	X(AllocateMemory)                                                                                              \
+@@ -1525,6 +1538,10 @@ struct swapchain
+ 	VkCommandPool pool;
+ 	uint32_t pool_family;
+ 	bool cmd_recorded[OVRD_DISPLAY_MAX_IMAGES];
++	//! The formats and usages of the compositor's views of the images, for the log (under g_objects).
++	VkFormat view_seen[4];
++	VkImageUsageFlags view_usage[4];
++	uint32_t view_seen_count;
+ 
+ 	pthread_t worker;
+ 	bool worker_started;
+@@ -1927,6 +1944,14 @@ scanout_image(struct swapchain *sc,
+ 	return d->BindImageMemory(d->handle, sc->images[i], sc->memory[i], 0);
+ }
+ 
++//! OVRD_DISPLAY_ENCODED_ENV: the compositor's shaders write encoded values into its sRGB display.
++static bool
++drawn_encoded(void)
++{
++	const char *e = getenv(OVRD_DISPLAY_ENCODED_ENV);
++	return e != NULL && strcmp(e, "1") == 0;
++}
++
+ static VkResult
+ swapchain_create(struct device *d, const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR *out)
+ {
+@@ -1934,6 +1959,19 @@ swapchain_create(struct device *d, const VkSwapchainCreateInfoKHR *ci, VkSwapcha
+ 	if (!link_ensure(&mode)) {
+ 		return VK_ERROR_SURFACE_LOST_KHR;
+ 	}
++	const VkImageFormatListCreateInfo *asked = NULL;
++	for (const VkBaseInStructure *s = ci->pNext; s != NULL; s = s->pNext) {
++		if (s->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
++			asked = (const VkImageFormatListCreateInfo *)s;
++		}
++	}
++	const uint32_t asked_n = asked != NULL ? asked->viewFormatCount : 0;
++	lprintf("swapchain: asked for format %d usage 0x%x flags 0x%x, %u view formats (%d %d); %u formats offered, the "
++	        "first %d, the last %d",
++	        ci->imageFormat, ci->imageUsage, ci->flags, asked_n, asked_n > 0 ? asked->pViewFormats[0] : 0,
++	        asked_n > 1 ? asked->pViewFormats[1] : 0, ovrd_fake_surface_format_count(&mode),
++	        ovrd_fake_surface_formats[0].format,
++	        ovrd_fake_surface_formats[ovrd_fake_surface_format_count(&mode) - 1].format);
+ 	if (!ovrd_fake_swapchain_fits(ci, &mode)) {
+ 		lprintf("swapchain %ux%u format %d usage 0x%x layers %u does not fit the display %ux%u",
+ 		        ci->imageExtent.width, ci->imageExtent.height, ci->imageFormat, ci->imageUsage,
+@@ -1964,6 +2002,12 @@ swapchain_create(struct device *d, const VkSwapchainCreateInfoKHR *ci, VkSwapcha
+ 	}
+ 	sc->dev = d;
+ 	sc->count = ovrd_fake_image_count(ci->minImageCount);
++	const VkFormat plain = OVRD_DISPLAY_SCANOUT_FORMAT;
++	if (app_format_count == 0 && ovrd_display_is_srgb(ci->imageFormat) && drawn_encoded()) {
++		// The view it is drawn through. Monado reads the image as sRGB all the same.
++		app_formats = &plain;
++		app_format_count = 1;
++	}
+ 	if (!ovrd_display_images_for(ci->imageFormat, ci->imageUsage, mode.width, mode.height, app_format_count,
+ 	                             app_formats, compressed, &sc->images_info)) {
+ 		lprintf("cannot express usage 0x%x with %u view formats", ci->imageUsage, app_format_count);
+@@ -3099,6 +3143,328 @@ layer_CreateSwapchainKHR(VkDevice device,
+ 	return swapchain_create(d, ci, out);
+ }
+ 
++/*
++ * OVRD_DISPLAY_ENCODED_ENV: the GPU driver encodes to sRGB by the format of the
++ * render pass's attachment, not only by the view's (Turnip: the subpass). So a
++ * pass with sRGB attachments gets a twin without them, and a framebuffer over
++ * one of the display's plain views is drawn with the twin. Passes into the
++ * compositor's other images stay as they are. The pipelines were made for the
++ * first pass: the two differ in the encoding only.
++ */
++#define PLAIN_MAX 128
++
++static pthread_mutex_t g_plain = PTHREAD_MUTEX_INITIALIZER;
++static VkImageView g_plain_views[PLAIN_MAX];
++static VkFramebuffer g_plain_fbs[PLAIN_MAX];
++static struct
++{
++	VkRenderPass pass, twin;
++} g_twins[PLAIN_MAX];
++
++#define PLAIN_SET(ARRAY, FROM, TO)                                                                                     \
++	do {                                                                                                           \
++		bool done_ = false;                                                                                    \
++		pthread_mutex_lock(&g_plain);                                                                          \
++		for (size_t i_ = 0; i_ < PLAIN_MAX && !done_; i_++) {                                                  \
++			if ((ARRAY)[i_] == (FROM)) {                                                                   \
++				(ARRAY)[i_] = (TO);                                                                    \
++				done_ = true;                                                                          \
++			}                                                                                              \
++		}                                                                                                      \
++		pthread_mutex_unlock(&g_plain);                                                                        \
++		if (!done_ && (TO) != VK_NULL_HANDLE) {                                                                \
++			lprintf("swapchain: no room to follow another " #ARRAY ": its drawing encodes to sRGB");       \
++		}                                                                                                      \
++	} while (0)
++
++static void
++twin_add(VkRenderPass pass, VkRenderPass twin)
++{
++	bool done = false;
++	pthread_mutex_lock(&g_plain);
++	for (size_t i = 0; i < PLAIN_MAX && !done; i++) {
++		if (g_twins[i].pass == VK_NULL_HANDLE) {
++			g_twins[i].pass = pass;
++			g_twins[i].twin = twin;
++			done = true;
++		}
++	}
++	pthread_mutex_unlock(&g_plain);
++	if (!done) {
++		lprintf("swapchain: no room to follow another render pass: its drawing encodes to sRGB");
++	}
++}
++
++/*!
++ * Says once for each kind of render pass what it draws into, for the first few:
++ * SteamVR's two renderers differ in the subpasses.
++ */
++static void
++say_pass(uint32_t attachments, uint32_t subpasses, VkFormat first)
++{
++	static uint32_t seen[8];
++	const uint32_t key = 1u << 31 | (attachments & 0xff) << 23 | (subpasses & 0x7f) << 16 | ((uint32_t)first & 0xffff);
++	for (size_t i = 0; i < ARRAY_LEN(seen); i++) {
++		uint32_t none = 0;
++		if (__atomic_compare_exchange_n(&seen[i], &none, key, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++			lprintf("swapchain: the compositor makes a render pass of %u subpasses, %u attachments, the first of "
++			        "format %d", subpasses, attachments, first);
++			return;
++		}
++		if (none == key) {
++			return;
++		}
++	}
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++layer_CreateRenderPass(VkDevice device,
++                       const VkRenderPassCreateInfo *ci,
++                       const VkAllocationCallbacks *alloc,
++                       VkRenderPass *out)
++{
++	struct device *d = DEV(device);
++	VkResult r = d->CreateRenderPass(device, ci, alloc, out);
++	VkAttachmentDescription a[16];
++	bool srgb = false;
++	for (uint32_t i = 0; i < ci->attachmentCount && ci->attachmentCount <= ARRAY_LEN(a); i++) {
++		a[i] = ci->pAttachments[i];
++		if (a[i].format == VK_FORMAT_B8G8R8A8_SRGB) {
++			a[i].format = OVRD_DISPLAY_SCANOUT_FORMAT;
++			srgb = true;
++		}
++	}
++	say_pass(ci->attachmentCount, ci->subpassCount,
++	         ci->attachmentCount > 0 ? ci->pAttachments[0].format : VK_FORMAT_UNDEFINED);
++	if (r == VK_SUCCESS && srgb && drawn_encoded()) {
++		VkRenderPassCreateInfo to = *ci;
++		VkRenderPass twin = VK_NULL_HANDLE;
++		to.pAttachments = a;
++		if (d->CreateRenderPass(device, &to, NULL, &twin) == VK_SUCCESS) {
++			twin_add(*out, twin);
++		}
++	}
++	return r;
++}
++
++static VkResult
++create_render_pass2(struct device *d,
++                    PFN_vkCreateRenderPass2 create,
++                    const VkRenderPassCreateInfo2 *ci,
++                    const VkAllocationCallbacks *alloc,
++                    VkRenderPass *out)
++{
++	VkResult r = create(d->handle, ci, alloc, out);
++	VkAttachmentDescription2 a[16];
++	bool srgb = false;
++	for (uint32_t i = 0; i < ci->attachmentCount && ci->attachmentCount <= ARRAY_LEN(a); i++) {
++		a[i] = ci->pAttachments[i];
++		if (a[i].format == VK_FORMAT_B8G8R8A8_SRGB) {
++			a[i].format = OVRD_DISPLAY_SCANOUT_FORMAT;
++			srgb = true;
++		}
++	}
++	say_pass(ci->attachmentCount, ci->subpassCount,
++	         ci->attachmentCount > 0 ? ci->pAttachments[0].format : VK_FORMAT_UNDEFINED);
++	if (r == VK_SUCCESS && srgb && drawn_encoded()) {
++		VkRenderPassCreateInfo2 to = *ci;
++		VkRenderPass twin = VK_NULL_HANDLE;
++		to.pAttachments = a;
++		if (create(d->handle, &to, NULL, &twin) == VK_SUCCESS) {
++			twin_add(*out, twin);
++		}
++	}
++	return r;
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++layer_CreateRenderPass2(VkDevice device,
++                        const VkRenderPassCreateInfo2 *ci,
++                        const VkAllocationCallbacks *alloc,
++                        VkRenderPass *out)
++{
++	struct device *d = DEV(device);
++	return create_render_pass2(d, d->CreateRenderPass2, ci, alloc, out);
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++layer_CreateRenderPass2KHR(VkDevice device,
++                           const VkRenderPassCreateInfo2 *ci,
++                           const VkAllocationCallbacks *alloc,
++                           VkRenderPass *out)
++{
++	struct device *d = DEV(device);
++	return create_render_pass2(d, d->CreateRenderPass2KHR, ci, alloc, out);
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++layer_DestroyRenderPass(VkDevice device, VkRenderPass pass, const VkAllocationCallbacks *alloc)
++{
++	struct device *d = DEV(device);
++	VkRenderPass twin = VK_NULL_HANDLE;
++	pthread_mutex_lock(&g_plain);
++	for (size_t i = 0; pass != VK_NULL_HANDLE && i < PLAIN_MAX; i++) {
++		if (g_twins[i].pass == pass) {
++			twin = g_twins[i].twin;
++			g_twins[i].pass = g_twins[i].twin = VK_NULL_HANDLE;
++			break;
++		}
++	}
++	pthread_mutex_unlock(&g_plain);
++	if (twin != VK_NULL_HANDLE) {
++		d->DestroyRenderPass(device, twin, NULL);
++	}
++	d->DestroyRenderPass(device, pass, alloc);
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++layer_DestroyImageView(VkDevice device, VkImageView view, const VkAllocationCallbacks *alloc)
++{
++	if (view != VK_NULL_HANDLE) {
++		PLAIN_SET(g_plain_views, view, VK_NULL_HANDLE);
++	}
++	DEV(device)->DestroyImageView(device, view, alloc);
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++layer_CreateFramebuffer(VkDevice device,
++                        const VkFramebufferCreateInfo *ci,
++                        const VkAllocationCallbacks *alloc,
++                        VkFramebuffer *out)
++{
++	VkResult r = DEV(device)->CreateFramebuffer(device, ci, alloc, out);
++	bool plain = false;
++	if (r != VK_SUCCESS || (ci->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT) != 0) {
++		return r;
++	}
++	pthread_mutex_lock(&g_plain);
++	for (uint32_t a = 0; a < ci->attachmentCount; a++) {
++		for (size_t i = 0; i < PLAIN_MAX; i++) {
++			plain = plain || (ci->pAttachments[a] != VK_NULL_HANDLE && g_plain_views[i] == ci->pAttachments[a]);
++		}
++	}
++	pthread_mutex_unlock(&g_plain);
++	if (plain) {
++		PLAIN_SET(g_plain_fbs, VK_NULL_HANDLE, *out);
++	}
++	return r;
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++layer_DestroyFramebuffer(VkDevice device, VkFramebuffer fb, const VkAllocationCallbacks *alloc)
++{
++	if (fb != VK_NULL_HANDLE) {
++		PLAIN_SET(g_plain_fbs, fb, VK_NULL_HANDLE);
++	}
++	DEV(device)->DestroyFramebuffer(device, fb, alloc);
++}
++
++//! The pass to draw @p info with: the twin for the display's plain views. Says once how the display is drawn.
++static VkRenderPass
++pass_for(const VkRenderPassBeginInfo *info)
++{
++	VkRenderPass pass = info->renderPass;
++	bool plain = false, twin = false;
++	if (!drawn_encoded()) {
++		return pass;
++	}
++	pthread_mutex_lock(&g_plain);
++	for (size_t i = 0; i < PLAIN_MAX && !plain; i++) {
++		plain = g_plain_fbs[i] == info->framebuffer;
++	}
++	for (size_t i = 0; plain && i < PLAIN_MAX; i++) {
++		if (g_twins[i].pass == pass) {
++			pass = g_twins[i].twin;
++			twin = true;
++			break;
++		}
++	}
++	pthread_mutex_unlock(&g_plain);
++	static bool said;
++	if (plain && !__atomic_exchange_n(&said, true, __ATOMIC_RELAXED)) {
++		lprintf("swapchain: the display is drawn %s", twin ? "with a pass that does not encode"
++		                                                   : "with a pass that had no sRGB attachment");
++	}
++	return pass;
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++layer_CmdBeginRenderPass(VkCommandBuffer cmd, const VkRenderPassBeginInfo *info, VkSubpassContents contents)
++{
++	VkRenderPassBeginInfo to = *info;
++	to.renderPass = pass_for(info);
++	DEV(cmd)->CmdBeginRenderPass(cmd, &to, contents);
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++layer_CmdBeginRenderPass2(VkCommandBuffer cmd, const VkRenderPassBeginInfo *info, const VkSubpassBeginInfo *sub)
++{
++	VkRenderPassBeginInfo to = *info;
++	to.renderPass = pass_for(info);
++	DEV(cmd)->CmdBeginRenderPass2(cmd, &to, sub);
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++layer_CmdBeginRenderPass2KHR(VkCommandBuffer cmd, const VkRenderPassBeginInfo *info, const VkSubpassBeginInfo *sub)
++{
++	VkRenderPassBeginInfo to = *info;
++	to.renderPass = pass_for(info);
++	DEV(cmd)->CmdBeginRenderPass2KHR(cmd, &to, sub);
++}
++
++//! Says once per format and usage how the compositor writes its display's images: an sRGB view encodes what is drawn.
++static VKAPI_ATTR VkResult VKAPI_CALL
++layer_CreateImageView(VkDevice device, const VkImageViewCreateInfo *ci, const VkAllocationCallbacks *alloc, VkImageView *out)
++{
++	bool say = false, ours = false;
++	VkFormat own = VK_FORMAT_UNDEFINED;
++	VkImageUsageFlags usage = 0;
++	for (const VkBaseInStructure *s = ci->pNext; s != NULL; s = s->pNext) {
++		if (s->sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO) {
++			usage = ((const VkImageViewUsageCreateInfo *)s)->usage;
++		}
++	}
++	pthread_mutex_lock(&g_objects);
++	for (size_t i = 0; i < MAX_OBJECTS; i++) {
++		struct swapchain *sc = g_swapchains[i];
++		for (uint32_t k = 0; sc != NULL && k < sc->count; k++) {
++			if (sc->images[k] != ci->image) {
++				continue;
++			}
++			ours = true;
++			const VkImageUsageFlags u = usage != 0 ? usage : sc->images_info.usage;
++			bool seen = sc->view_seen_count == ARRAY_LEN(sc->view_seen);
++			for (uint32_t f = 0; f < sc->view_seen_count; f++) {
++				seen = seen || (sc->view_seen[f] == ci->format && sc->view_usage[f] == u);
++			}
++			if (!seen) {
++				sc->view_seen[sc->view_seen_count] = ci->format;
++				sc->view_usage[sc->view_seen_count++] = u;
++				own = (VkFormat)sc->images_info.format;
++				usage = u;
++				say = true;
++			}
++		}
++	}
++	pthread_mutex_unlock(&g_objects);
++	if (say) {
++		lprintf("swapchain: a view of format %d usage 0x%x of the images of format %d%s", ci->format, usage, own,
++		        !ovrd_display_is_srgb(ci->format) ? ""
++		        : drawn_encoded()                ? ": made a plain one, nothing is encoded"
++		                                         : ": drawing through it encodes to sRGB");
++	}
++	VkImageViewCreateInfo to = *ci;
++	const bool plain = ours && drawn_encoded() && ovrd_display_is_srgb(ci->format);
++	if (plain) {
++		to.format = OVRD_DISPLAY_SCANOUT_FORMAT;
++	}
++	VkResult r = DEV(device)->CreateImageView(device, &to, alloc, out);
++	if (r == VK_SUCCESS && plain) {
++		PLAIN_SET(g_plain_views, VK_NULL_HANDLE, *out);
++	}
++	return r;
++}
++
+ static VKAPI_ATTR void VKAPI_CALL
+ layer_DestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks *alloc)
+ {
+@@ -4068,6 +4434,17 @@ static const struct entry k_device_entries[] = {
+     E(QueueInsertDebugUtilsLabelEXT),
+     E(DeviceWaitIdle),
+     E(CreateSwapchainKHR),
++    E(CreateImageView),
++    E(CreateRenderPass),
++    E(CreateRenderPass2),
++    E(CreateRenderPass2KHR),
++    E(DestroyRenderPass),
++    E(DestroyImageView),
++    E(CreateFramebuffer),
++    E(DestroyFramebuffer),
++    E(CmdBeginRenderPass),
++    E(CmdBeginRenderPass2),
++    E(CmdBeginRenderPass2KHR),
+     E(DestroySwapchainKHR),
+     E(GetSwapchainImagesKHR),
+     E(AcquireNextImageKHR),
+@@ -4092,6 +4469,10 @@ static const struct entry k_device_entries[] = {
+ 
+ //! Calls the layer only wraps (in their queue's lock, or timed): available exactly when the device has them.
+ static const struct entry k_queue_passthrough[] = {
++    E(CmdBeginRenderPass2),
++    E(CmdBeginRenderPass2KHR),
++    E(CreateRenderPass2),
++    E(CreateRenderPass2KHR),
+     E(QueueSubmit2),
+     E(QueueSubmit2KHR),
+     E(QueueBeginDebugUtilsLabelEXT),
+diff --git a/tests/tests_steamvr_display.cpp b/tests/tests_steamvr_display.cpp
+index 3210af33..cc478497 100644
+--- a/tests/tests_steamvr_display.cpp
++++ b/tests/tests_steamvr_display.cpp
+@@ -233,6 +233,16 @@ TEST_CASE("Monado imports the display's images as the layer created them")
+ 		xrt_swapchain_create_info ci = {};
+ 		REQUIRE(ovrd_display_import_info(s, &ci));
+ 		CHECK(ci.format == VK_FORMAT_B8G8R8A8_SRGB);
++
++		// Drawn through a plain view (nothing encoded): both sides know the view, and Monado still reads sRGB.
++		const VkFormat plain[] = {VK_FORMAT_B8G8R8A8_UNORM};
++		REQUIRE(ovrd_display_images_for(VK_FORMAT_B8G8R8A8_SRGB, usages[0], 3664, 1920, 1, plain, false, &s));
++		REQUIRE(ovrd_display_import_info(s, &ci));
++		CHECK(ci.format == VK_FORMAT_B8G8R8A8_SRGB);
++		REQUIRE(ci.format_count == 2);
++		CHECK(ci.formats[0] == VK_FORMAT_B8G8R8A8_SRGB);
++		CHECK(ci.formats[1] == VK_FORMAT_B8G8R8A8_UNORM);
++		CHECK((ci.bits & XRT_SWAPCHAIN_USAGE_UNORDERED_ACCESS) == 0);
+ 	}
+ 
+ 	// Usages Monado cannot express are refused on both sides.
+-- 
+2.53.0
+

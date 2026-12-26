@@ -1,0 +1,620 @@
+From 25db77617ca55d3be7b2a9b97b54957bbf0cfddf Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 15:07:08 +1100
+Subject: [PATCH] d/quest2: the lens centres, FOV and eye separation follow the
+ lens slider
+
+The slider's sensor was read once at the start. It is now read four times a
+second, and a new detent is taken when the slider has come to rest there.
+The lens centre also stayed where the middle detent has it: the lens moves
+over a fixed panel, so it now moves by the optics file's lens_offset_px
+slope (half the change of the IPD without one). The middle detent is as
+before. OQVR_OPTICS_IPD=min|mid|max keeps one detent.
+---
+ doc/quest2-native-linux.md            |   6 +-
+ src/xrt/drivers/quest2/q2_hmd.c       | 245 ++++++++++++++++++++++----
+ src/xrt/drivers/quest2/q2_interface.h |   2 +-
+ src/xrt/drivers/quest2/q2_optics.c    |  65 ++++++-
+ src/xrt/drivers/quest2/q2_optics.h    |  31 +++-
+ 5 files changed, 305 insertions(+), 44 deletions(-)
+
+diff --git a/doc/quest2-native-linux.md b/doc/quest2-native-linux.md
+index f2f8c34c..5744fb2e 100644
+--- a/doc/quest2-native-linux.md
++++ b/doc/quest2-native-linux.md
+@@ -23,7 +23,9 @@ in-process OpenXR runtime and shows its output on the headset's own panel.
+   `VK_KHR_surface` or `VK_KHR_swapchain`.
+ - The syncboss character devices (`syncboss0`, `syncboss_stream0`,
+   `syncboss_control0`) for the IMU, the controllers and the proximity sensor.
+-- The AS5510 Hall sensor through IIO for the IPD detent.
++- The AS5510 Hall sensor through IIO for the IPD detent, read four times a
++  second: the lens centres, FOV, distortion mesh and eye separation follow
++  the slider.
+ - The tracking cameras as V4L2 capture nodes, for SLAM and the controllers'
+   LED tracking.
+ 
+@@ -121,7 +123,7 @@ Each file documents its own switches at the top. The main ones:
+ | `OQVR_COMP_QUEUE_PRIO=high\|medium` | the compositor queue's global priority (default high) | `comp_vulkan.c` |
+ | `OQVR_OPTICS_FILE=path` | the optics file (required) | `q2_hmd.c` |
+ | `OQVR_HMD_IMU=1` | head orientation from the syncboss IMU (default: a fixed pose) | `q2_hmd.c` |
+-| `OQVR_OPTICS_IPD=auto\|min\|mid\|max` | IPD detent (default auto: nearest to the AS5510 reading) | `q2_hmd.c` |
++| `OQVR_OPTICS_IPD=auto\|min\|mid\|max` | IPD detent (default auto: nearest to the AS5510 reading, followed while the service runs) | `q2_hmd.c` |
+ | `OQVR_HMD_PRED`, `OQVR_HMD_EYE_DT_MS`, `OQVR_OPTICS_CHROMA`, `OQVR_OPTICS_LENS_DX_MM`, ... | prediction and lens model choices | `q2_hmd.c` |
+ | `OQVR_CAM_SOURCE`, `OQVR_SLAM_ENABLE`, `OQVR_HMD_CALIB_DIR`, ... | tracking cameras, SLAM and a EuRoC recording (`OQVR_CAM_DUMP`) | `q2_tracker.h` |
+ | `OQVR_CAM_AE`, ... | the cameras' exposure loop | `q2_ae.h` |
+diff --git a/src/xrt/drivers/quest2/q2_hmd.c b/src/xrt/drivers/quest2/q2_hmd.c
+index 111719f8..8cfe751e 100644
+--- a/src/xrt/drivers/quest2/q2_hmd.c
++++ b/src/xrt/drivers/quest2/q2_hmd.c
+@@ -12,12 +12,15 @@
+  * lens centre and its horizontal position are run-time switches (struct q2_switches).
+  *
+  * The eye views are at -+IPD/2 from the head (the detent's IPD, from the AS5510), looking straight ahead.
++ * The slider is followed while the service runs: once it rests at another detent, the lens centres, FOV, mesh and eye
++ * separation change together between two frames (util/u_lens_update.h).
+  * Each eye's FOV is the tangent extent of its panel half through the lens model, the same FOV the distortion
+  * mesh maps into. It is asymmetric: larger on the nasal side, where more panel lies.
+  *
+  * Environment:
+  *   OQVR_OPTICS_FILE=path        the optics file (required)
+- *   OQVR_OPTICS_IPD=auto|min|mid|max   the IPD detent; auto (default) = nearest to the AS5510 reading
++ *   OQVR_OPTICS_IPD=auto|min|mid|max   the IPD detent; auto (default) = nearest to the AS5510 reading, followed when
++ *                         the slider moves; the others: fixed, the sensor is not read
+  *   OQVR_HMD_IIO_DIR=dir        where to look for the AS5510 (default /sys/bus/iio/devices)
+  *   OQVR_PANEL_ROT=left|right  OQVR_PANEL_MIRROR=none|v|u|uv  OQVR_PANEL_EYE_SWAP=0|1  OQVR_PANEL_Y=file|down|up  OQVR_OPTICS_DECENTER=1|0
+  *   OQVR_OPTICS_LENS=nominal|ipd|offset   the switches above (default nominal: see enum q2_lens_source)
+@@ -73,6 +76,7 @@
+ #include "util/u_device.h"
+ #include "util/u_distortion_mesh.h"
+ #include "util/u_idle.h"
++#include "util/u_lens_update.h"
+ #include "util/u_misc.h"
+ #include "util/u_panel_marks.h"
+ #include "util/u_pose_probe.h"
+@@ -121,6 +125,8 @@ DEBUG_GET_ONCE_OPTION(q2_hmd_imu_offset, "OQVR_HMD_IMU_OFFSET", "none")
+ DEBUG_GET_ONCE_OPTION(q2_head_start, "OQVR_HMD_START", "gravity")
+ 
+ #define PANEL_HZ 120
++//! How often the slider's sensor is read (a change is taken after Q2_FOLLOW_STILL readings at rest).
++#define LENS_POLL_NS (250 * U_TIME_1MS_IN_NS)
+ 
+ #define SAY(...)                                                                                                       \
+ 	do {                                                                                                           \
+@@ -153,8 +159,18 @@ struct q2_hmd
+ {
+ 	struct xrt_device base;
+ 
++	//! The lens model in use and the eye separation; changed only by hmd_lens_update, under lens_lock.
++	struct os_mutex lens_lock;
+ 	struct q2_model model;
+ 	float ipd_m;
++	//! The views' separation fixed by OQVR_HMD_VIEW_IPD_MM, or 0: the detent's.
++	float view_ipd_m;
++	//! The slider followed (OQVR_OPTICS_IPD=auto): its thread leaves a new detent in lens_next, under lens_lock.
++	struct os_thread_helper lens_thread;
++	bool lens_waiting;
++	//! The detent in use is the sensor's (not the middle one for want of a reading).
++	bool lens_read;
++	enum q2_detent lens_next;
+ 	struct xrt_pose center;
+ 	//! Per view: display time offset from the frame's predicted display time (split backlight).
+ 	int64_t eye_dt_ns[2];
+@@ -456,6 +472,19 @@ q2_hmd_get_tracked_pose(struct xrt_device *xdev,
+ 	return XRT_SUCCESS;
+ }
+ 
++//! The model's render FOVs as angles, per view.
++static void
++model_fovs(const struct q2_model *m, struct xrt_fov out[2])
++{
++	for (int view = 0; view < 2; view++) {
++		const struct q2_eye_model *e = &m->eye[view == 0 ? Q2_EYE_LEFT : Q2_EYE_RIGHT];
++		out[view].angle_left = (float)atan(e->tan_left);
++		out[view].angle_right = (float)atan(e->tan_right);
++		out[view].angle_up = (float)atan(e->tan_up);
++		out[view].angle_down = (float)atan(e->tan_down);
++	}
++}
++
+ static xrt_result_t
+ q2_hmd_get_view_poses(struct xrt_device *xdev,
+                       const struct xrt_vec3 *default_eye_relation,
+@@ -467,10 +496,19 @@ q2_hmd_get_view_poses(struct xrt_device *xdev,
+                       struct xrt_pose *out_poses)
+ {
+ 	struct q2_hmd *h = q2_hmd(xdev);
+-	// The IPD of the selected detent, not the application's default.
++	// The IPD of the detent in use, not the application's default; the FOVs of the same lens model.
++	struct xrt_fov fovs[2];
++	os_mutex_lock(&h->lens_lock);
+ 	struct xrt_vec3 eye_relation = {h->ipd_m, 0.0f, 0.0f};
++	model_fovs(&h->model, fovs);
++	os_mutex_unlock(&h->lens_lock);
+ 	xrt_result_t xret = u_device_get_view_poses(xdev, &eye_relation, at_timestamp_ns, view_type, view_count,
+ 	                                            out_head_relation, out_fovs, out_poses);
++	if (xret == XRT_SUCCESS) {
++		for (uint32_t i = 0; i < view_count && i < 2; i++) {
++			out_fovs[i] = fovs[i];
++		}
++	}
+ 	if (xret != XRT_SUCCESS || !h->use_imu || view_count != 2) {
+ 		return xret;
+ 	}
+@@ -506,7 +544,9 @@ q2_hmd_compute_distortion(struct xrt_device *xdev, uint32_t view, float u, float
+ 	double uv[6];
+ 	int eye = view == 0 ? Q2_EYE_LEFT : Q2_EYE_RIGHT;
+ 
++	os_mutex_lock(&h->lens_lock);
+ 	q2_view_to_uv(&h->model, eye, u, v, uv);
++	os_mutex_unlock(&h->lens_lock);
+ 	out->r.x = (float)uv[0];
+ 	out->r.y = (float)uv[1];
+ 	out->g.x = (float)uv[2];
+@@ -531,6 +571,18 @@ log_ipd_reading(const char *when)
+ static void
+ q2_hmd_destroy(struct xrt_device *xdev);
+ 
++//! The last step of the end, also of a refused start.
++static void
++hmd_free(struct q2_hmd *h)
++{
++	u_panel_marks_set(NULL, 0);
++	u_lens_update_set_text(NULL);
++	os_thread_helper_destroy(&h->lens_thread);
++	os_mutex_destroy(&h->lens_lock);
++	os_mutex_destroy(&h->lock);
++	u_device_free(&h->base);
++}
++
+ bool
+ q2_hmd_floor_measured(struct xrt_device *head, float floor_y, const char *why)
+ {
+@@ -597,6 +649,8 @@ q2_hmd_destroy(struct xrt_device *xdev)
+ {
+ 	struct q2_hmd *h = q2_hmd(xdev);
+ 
++	u_lens_update_register(NULL, NULL);
++	os_thread_helper_stop_and_wait(&h->lens_thread);
+ 	u_idle_unregister(h); // waits for an idle transition in progress
+ 	q2_presence_destroy(&h->presence);
+ 	if (h->use_imu) {
+@@ -647,9 +701,7 @@ q2_hmd_destroy(struct xrt_device *xdev)
+ 	if (strcmp(debug_get_option_q2_ipd(), "auto") == 0) {
+ 		log_ipd_reading("end");
+ 	}
+-	u_panel_marks_set(NULL, 0);
+-	os_mutex_destroy(&h->lock);
+-	u_device_free(&h->base);
++	hmd_free(h);
+ }
+ 
+ static void
+@@ -678,13 +730,8 @@ setup_views(struct q2_hmd *h, int divisor)
+ 		v->rot.vecs[0].y = r[1];
+ 		v->rot.vecs[1].x = r[2];
+ 		v->rot.vecs[1].y = r[3];
+-
+-		const struct q2_eye_model *e = &h->model.eye[eye];
+-		p->distortion.fov[view].angle_left = (float)atan(e->tan_left);
+-		p->distortion.fov[view].angle_right = (float)atan(e->tan_right);
+-		p->distortion.fov[view].angle_up = (float)atan(e->tan_up);
+-		p->distortion.fov[view].angle_down = (float)atan(e->tan_down);
+ 	}
++	model_fovs(&h->model, p->distortion.fov);
+ 
+ 	p->blend_modes[0] = XRT_BLEND_MODE_OPAQUE;
+ 	p->blend_mode_count = 1;
+@@ -693,11 +740,12 @@ setup_views(struct q2_hmd *h, int divisor)
+ }
+ 
+ static enum q2_detent
+-pick_detent(const struct q2_optics *o, bool *ok)
++pick_detent(const struct q2_optics *o, bool *ok, bool *read)
+ {
+ 	const char *s = debug_get_option_q2_ipd();
+ 	enum q2_detent d = Q2_DETENT_MID;
+ 	*ok = true;
++	*read = false;
+ 	if (strcmp(s, "auto") != 0) {
+ 		if (!q2_detent_parse(s, &d)) {
+ 			SAY("refused: OQVR_OPTICS_IPD=%s is not auto, min, mid or max\n", s);
+@@ -724,6 +772,7 @@ pick_detent(const struct q2_optics *o, bool *ok)
+ 	}
+ 	SAY("ipd: %s in_magn_raw=%d codes %.0f/%.0f/%.0f -> detent %s (nearest)\n", dev, raw, o->ipd_code[0],
+ 	    o->ipd_code[1], o->ipd_code[2], detent_names[d]);
++	*read = true;
+ 	return d;
+ }
+ 
+@@ -791,6 +840,130 @@ publish_marks(struct q2_hmd *h, const struct q2_optics *o, enum q2_detent detent
+ 	u_panel_marks_set(marks, n);
+ }
+ 
++//! The lens model in use: the log, and the system menu's line.
++static void
++say_lenses(const struct q2_hmd *h)
++{
++	const struct q2_model *m = &h->model;
++	for (int eye = 0; eye < 2; eye++) {
++		const struct q2_eye_model *e = &m->eye[eye];
++		SAY("eye %s: rows %u-%u lens centre panel col=%.1f row=%.1f fov deg left=%.1f right=%.1f up=%.1f "
++		    "down=%.1f\n",
++		    eye == Q2_EYE_LEFT ? "left" : "right", m->row0[eye], m->row0[eye] + m->o.eye_rows - 1, e->lens_col,
++		    e->lens_row, atan(e->tan_left) * 180.0 / M_PI, atan(e->tan_right) * 180.0 / M_PI,
++		    atan(e->tan_up) * 180.0 / M_PI, atan(e->tan_down) * 180.0 / M_PI);
++	}
++	SAY("views: eye separation %.2f mm: left eye x=%+.2f mm, right eye x=%+.2f mm, both looking "
++	    "straight ahead\n",
++	    h->ipd_m * 1e3, -h->ipd_m * 0.5e3, h->ipd_m * 0.5e3);
++
++	static const char *const words[] = {"narrow", "middle", "wide"};
++	char t[96];
++	double mm = m->o.detent_ipd_mm[m->detent];
++	bool fixed = strcmp(debug_get_option_q2_ipd(), "auto") != 0;
++	int n = fixed || h->lens_read
++	            ? snprintf(t, sizeof(t), "Lenses: %s position, %.0f mm", words[m->detent], mm)
++	            : snprintf(t, sizeof(t), "Lenses: position not read, %s (%.0f mm) used", words[m->detent], mm);
++	if (h->view_ipd_m > 0.0f) {
++		n += snprintf(t + n, sizeof(t) - (size_t)n, "; picture set for %.1f mm", h->view_ipd_m * 1e3);
++	}
++	if (fixed) {
++		snprintf(t + n, sizeof(t) - (size_t)n, " (fixed by a setting)");
++	}
++	u_lens_update_set_text(t);
++}
++
++/*!
++ * The compositor's step between two frames (u_lens_update.h): the detent the slider's thread left, if any, taken into
++ * the lens model, the eye separation, the FOVs and the mesh. The compositor draws nothing meanwhile.
++ */
++static bool
++hmd_lens_update(void *user)
++{
++	struct q2_hmd *h = user;
++	os_mutex_lock(&h->lens_lock);
++	bool waiting = h->lens_waiting;
++	enum q2_detent next = h->lens_next;
++	h->lens_waiting = false;
++	os_mutex_unlock(&h->lens_lock);
++	if (!waiting) {
++		return false;
++	}
++	if (next == h->model.detent) {
++		h->lens_read = true;
++		say_lenses(h);
++		return false;
++	}
++
++	int64_t t0 = (int64_t)os_monotonic_get_ns();
++	struct q2_model m;
++	char err[256] = {0};
++	if (!q2_model_setup(&m, &h->model.o, next, &h->model.sw, err, sizeof(err))) {
++		SAY("ipd: detent %s not taken: lens model: %s\n", detent_names[next], err);
++		return false;
++	}
++	os_mutex_lock(&h->lens_lock);
++	h->model = m;
++	h->lens_read = true;
++	h->ipd_m = h->view_ipd_m > 0.0f ? h->view_ipd_m : (float)(m.o.detent_ipd_mm[next] / 1000.0);
++	os_mutex_unlock(&h->lens_lock);
++
++	struct xrt_hmd_parts *p = h->base.hmd;
++	model_fovs(&h->model, p->distortion.fov);
++	free(p->distortion.mesh.vertices);
++	free(p->distortion.mesh.indices);
++	p->distortion.mesh.vertices = NULL;
++	p->distortion.mesh.indices = NULL;
++	u_distortion_mesh_fill_in_compute(&h->base);
++	publish_marks(h, &h->model.o, next);
++	SAY("ipd: the slider moved: detent %s, ipd=%.2f mm, new lens model in %.1f ms\n", detent_names[next],
++	    m.o.detent_ipd_mm[next], (double)((int64_t)os_monotonic_get_ns() - t0) / 1e6);
++	say_lenses(h);
++	return true;
++}
++
++//! Reads the slider's sensor (sysfs, read only) and leaves a detent it came to rest at for hmd_lens_update.
++static void *
++lens_thread_run(void *ptr)
++{
++	struct q2_hmd *h = ptr;
++	os_thread_name_self("q2 lenses");
++	struct q2_detent_follow follow;
++	os_mutex_lock(&h->lens_lock);
++	const struct q2_optics o = h->model.o;
++	q2_detent_follow_init(&follow, h->model.detent);
++	os_mutex_unlock(&h->lens_lock);
++	bool failed = false, read = h->lens_read;
++
++	while (os_thread_helper_is_running(&h->lens_thread)) {
++		os_nanosleep(LENS_POLL_NS);
++		if (u_idle_is_idle()) {
++			continue; // nothing is shown
++		}
++		char err[256] = {0}, dev[64] = {0};
++		int raw = 0;
++		if (!q2_ipd_read(debug_get_option_q2_iio_dir(), &raw, dev, sizeof(dev), err, sizeof(err))) {
++			if (!failed) {
++				SAY("ipd: sensor not read (%s): the detent stays (said once)\n", err);
++			}
++			failed = true;
++			continue;
++		}
++		// Without a reading at the start: the first one that fits the detent used meanwhile confirms it.
++		enum q2_detent d;
++		bool confirmed = !read && q2_detent_from_code(&o, (double)raw, &d) && d == follow.current;
++		if (q2_detent_follow(&follow, &o, (double)raw) || confirmed) {
++			read = true;
++			SAY("ipd: %s in_magn_raw=%d at rest -> detent %s\n", dev, raw, detent_names[follow.current]);
++			os_mutex_lock(&h->lens_lock);
++			h->lens_next = follow.current;
++			h->lens_waiting = true;
++			os_mutex_unlock(&h->lens_lock);
++		}
++	}
++	return NULL;
++}
++
+ /*!
+  * The per-unit IMU rectification for the head path (OQVR_HMD_IMU_RECT). Returns false only for a bad switch value; a
+  * missing or implausible file leaves the fixed axis swap and says why.
+@@ -927,8 +1100,8 @@ q2_hmd_create(struct xrt_frame_context *xfctx)
+ 		SAY("refused: OQVR_STAGE_FLOOR_AT=%s is not wear or start\n", debug_get_option_q2_floor_at());
+ 		return NULL;
+ 	}
+-	bool ok = true;
+-	enum q2_detent detent = pick_detent(&optics, &ok);
++	bool ok = true, lens_read = false;
++	enum q2_detent detent = pick_detent(&optics, &ok, &lens_read);
+ 	if (!ok) {
+ 		return NULL;
+ 	}
+@@ -940,11 +1113,13 @@ q2_hmd_create(struct xrt_frame_context *xfctx)
+ 		return NULL;
+ 	}
+ 	os_mutex_init(&h->lock);
++	os_mutex_init(&h->lens_lock);
++	os_thread_helper_init(&h->lens_thread);
++	h->lens_read = lens_read;
+ 
+ 	if (!q2_model_setup(&h->model, &optics, detent, &sw, err, sizeof(err))) {
+ 		SAY("refused: lens model: %s\n", err);
+-		os_mutex_destroy(&h->lock);
+-		u_device_free(&h->base);
++		hmd_free(h);
+ 		return NULL;
+ 	}
+ 	h->ipd_m = (float)(optics.detent_ipd_mm[detent] / 1000.0);
+@@ -952,7 +1127,8 @@ q2_hmd_create(struct xrt_frame_context *xfctx)
+ 		// The views' separation only: the lens model (lens centres, FOV) stays at the detent.
+ 		float view_ipd_mm = debug_get_float_option_q2_view_ipd_mm();
+ 		if (view_ipd_mm >= 50.0f && view_ipd_mm <= 80.0f) {
+-			h->ipd_m = view_ipd_mm / 1000.0f;
++			h->view_ipd_m = view_ipd_mm / 1000.0f;
++			h->ipd_m = h->view_ipd_m;
+ 			SAY("views: eye separation from OQVR_HMD_VIEW_IPD_MM=%.2f mm (lens model at the detent's %.2f mm)\n",
+ 			    view_ipd_mm, optics.detent_ipd_mm[detent]);
+ 		} else if (view_ipd_mm != 0.0f) {
+@@ -994,14 +1170,7 @@ q2_hmd_create(struct xrt_frame_context *xfctx)
+ 	q2_switches_describe(&sw, swd, sizeof(swd));
+ 	SAY("optics: %s detent=%s ipd=%.2f mm\n", path, detent_names[detent], optics.detent_ipd_mm[detent]);
+ 	SAY("switches: %s\n", swd);
+-	for (int eye = 0; eye < 2; eye++) {
+-		const struct q2_eye_model *e = &h->model.eye[eye];
+-		SAY("eye %s: rows %u-%u lens centre panel col=%.1f row=%.1f fov deg left=%.1f right=%.1f up=%.1f "
+-		    "down=%.1f\n",
+-		    eye == Q2_EYE_LEFT ? "left" : "right", h->model.row0[eye], h->model.row0[eye] + optics.eye_rows - 1,
+-		    e->lens_col, e->lens_row, atan(e->tan_left) * 180.0 / M_PI, atan(e->tan_right) * 180.0 / M_PI,
+-		    atan(e->tan_up) * 180.0 / M_PI, atan(e->tan_down) * 180.0 / M_PI);
+-	}
++	say_lenses(h);
+ 	SAY("lens: 1 mm on the panel at the lens centre = %.3f deg (the tangent scale there)\n",
+ 	    atan(1e-3 / optics.metres_per_tan * q2_catmull_rom(optics.curve, 0.0)) * 180.0 / M_PI);
+ 	{
+@@ -1023,25 +1192,18 @@ q2_hmd_create(struct xrt_frame_context *xfctx)
+ 		        : "");
+ 	}
+ 	SAY("screen 1920x3664, views 1832x1920 rotated, frame interval %d x 1/120 s\n", divisor);
+-	SAY("views: eye separation %.2f mm: left eye x=%+.2f mm, right eye x=%+.2f mm, both looking "
+-	    "straight ahead\n",
+-	    h->ipd_m * 1e3, -h->ipd_m * 0.5e3, h->ipd_m * 0.5e3);
+ 	publish_marks(h, &optics, detent);
+ 
+ 	h->use_imu = debug_get_bool_option_q2_imu();
+ 	if (h->use_imu) {
+ 		if (!setup_rect(h, path)) {
+-			u_panel_marks_set(NULL, 0);
+-			os_mutex_destroy(&h->lock);
+-			u_device_free(&h->base);
++			hmd_free(h);
+ 			return NULL;
+ 		}
+ 		const char *hs = debug_get_option_q2_head_start();
+ 		if (strcmp(hs, "gravity") != 0 && strcmp(hs, "identity") != 0) {
+ 			SAY("refused: OQVR_HMD_START=%s is not gravity or identity\n", hs);
+-			u_panel_marks_set(NULL, 0);
+-			os_mutex_destroy(&h->lock);
+-			u_device_free(&h->base);
++			hmd_free(h);
+ 			return NULL;
+ 		}
+ 		m_imu_3dof_init(&h->fusion, M_IMU_3DOF_USE_GRAVITY_DUR_300MS);
+@@ -1055,9 +1217,7 @@ q2_hmd_create(struct xrt_frame_context *xfctx)
+ 		                     sizeof(err))) {
+ 			SAY("refused: imu: %s\n", err);
+ 			m_imu_3dof_close(&h->fusion);
+-			u_panel_marks_set(NULL, 0);
+-			os_mutex_destroy(&h->lock);
+-			u_device_free(&h->base);
++			hmd_free(h);
+ 			return NULL;
+ 		}
+ 		h->base.supported.orientation_tracking = true;
+@@ -1119,5 +1279,16 @@ q2_hmd_create(struct xrt_frame_context *xfctx)
+ 		u_idle_register("imu", Q2_IDLE_ORDER_IMU, hmd_imu_idle, h); // the MCU down while idle
+ 	}
+ 
++	// Last: nothing after this fails.
++	if (strcmp(debug_get_option_q2_ipd(), "auto") == 0 && optics.has_ipd_codes) {
++		u_lens_update_register(hmd_lens_update, h);
++		if (os_thread_helper_start(&h->lens_thread, lens_thread_run, h) != 0) {
++			SAY("ipd: the slider is not followed: no thread\n");
++		} else {
++			SAY("ipd: the slider is followed: read every %d ms, taken after %d readings at rest\n",
++			    (int)(LENS_POLL_NS / U_TIME_1MS_IN_NS), Q2_FOLLOW_STILL);
++		}
++	}
++
+ 	return &h->base;
+ }
+diff --git a/src/xrt/drivers/quest2/q2_interface.h b/src/xrt/drivers/quest2/q2_interface.h
+index fbc9c949..2d0e9036 100644
+--- a/src/xrt/drivers/quest2/q2_interface.h
++++ b/src/xrt/drivers/quest2/q2_interface.h
+@@ -29,7 +29,7 @@ struct xrt_space_overseer;
+ /*!
+  * Create the HMD from the environment:
+  *   OQVR_OPTICS_FILE=path     the optics file (required)
+- *   OQVR_OPTICS_IPD=auto|min|mid|max  IPD detent (default auto: nearest to the AS5510 reading)
++ *   OQVR_OPTICS_IPD=auto|min|mid|max  IPD detent (default auto: nearest to the AS5510 reading, followed)
+  *   OQVR_HMD_IMU=1           3DoF from the IMU (default: a fixed pose)
+  *   OQVR_HMD_SYNCBOSS_DIR    where the syncboss devices are (default /dev)
+  *   OQVR_KMS_DIVISOR=1..4 compositor frame = this many 120 Hz panel periods (default 1)
+diff --git a/src/xrt/drivers/quest2/q2_optics.c b/src/xrt/drivers/quest2/q2_optics.c
+index 5ea61f6d..c84be516 100644
+--- a/src/xrt/drivers/quest2/q2_optics.c
++++ b/src/xrt/drivers/quest2/q2_optics.c
+@@ -20,8 +20,11 @@
+  *
+  * Model (per output pixel of one eye):
+  *   p      = panel position in metres relative to the lens centre
+- *   lens   = (+-eye_center_x, eye_center_y) + decenter[detent][eye] * to_m   (left eye: -x; the x source
+- *            and the y sign are run-time switches, struct q2_switches)
++ *   lens.x = +-eye_center_x + decenter[mid][eye].x * to_m.x + shift[detent][eye]   (left eye: -x)
++ *   lens.y = eye_center_y + decenter[detent][eye].y * to_m.y
++ *            (the x source and the y sign are run-time switches, struct q2_switches)
++ *   shift  = how far the slider moves the lens over the fixed panel from the middle detent: the change of
++ *            lens_offset_px if the file has it, else half the change of the IPD, outwards
+  *   t      = p / metres_per_tan                      distorted tangent
+  *   scale  = CatmullRom(curve, |t|^2 * (points - 1) / radius^2)
+  *   tan_c  = t * scale * chroma[c]                   per channel
+@@ -582,6 +585,58 @@ q2_detent_from_code(const struct q2_optics *o, double code, enum q2_detent *out)
+ 	return true;
+ }
+ 
++void
++q2_detent_follow_init(struct q2_detent_follow *f, enum q2_detent current)
++{
++	f->current = current;
++	f->candidate = current;
++	f->still = 0;
++	f->last_code = NAN;
++}
++
++bool
++q2_detent_follow(struct q2_detent_follow *f, const struct q2_optics *o, double code)
++{
++	double last = f->last_code;
++	enum q2_detent d;
++	if (!q2_detent_from_code(o, code, &d)) {
++		q2_detent_follow_init(f, f->current);
++		return false;
++	}
++	f->last_code = code;
++
++	const double *c = o->ipd_code;
++	double spacing = fmin(c[1] - c[0], c[2] - c[1]);
++	double past_middle = 0.5 * (fabs(code - c[f->current]) - fabs(code - c[d]));
++	if (d == f->current || past_middle < 0.1 * fabs(c[d] - c[f->current])) {
++		f->candidate = f->current;
++		f->still = 0;
++		return false;
++	}
++	if (d != f->candidate || !(fabs(code - last) <= 0.05 * spacing)) {
++		f->candidate = d;
++		f->still = 1;
++		return false;
++	}
++	if (++f->still < Q2_FOLLOW_STILL) {
++		return false;
++	}
++	f->current = d;
++	f->still = 0;
++	return true;
++}
++
++//! How far the slider moves an eye's lens over the panel from the middle detent to another, lens space metres.
++static double
++slider_shift_m(const struct q2_optics *o, enum q2_detent detent, int eye)
++{
++	double d_mm = o->detent_ipd_mm[detent] - o->detent_ipd_mm[Q2_DETENT_MID];
++	if (o->has_lens_offset) {
++		return o->lens_offset_ab[eye][0] * d_mm * o->pixel_pitch_m;
++	}
++	return (eye == Q2_EYE_LEFT ? -1.0 : 1.0) * d_mm / 2000.0;
++}
++
+ static void
+ setup_map(struct q2_model *m)
+ {
+@@ -651,7 +706,11 @@ q2_model_setup(struct q2_model *m,
+ 			e->lens_x_m = (px - (double)o->eye_rows) * o->pixel_pitch_m;
+ 			break;
+ 		}
+-		default: e->lens_x_m = side * o->eye_center_x_m + dec_k * dec[0] * o->decenter_to_m[0]; break;
++		default:
++			e->lens_x_m = side * o->eye_center_x_m +
++			              dec_k * o->decenter[Q2_DETENT_MID][eye][0] * o->decenter_to_m[0] +
++			              slider_shift_m(o, detent, eye);
++			break;
+ 		}
+ 		e->lens_x_m += side * m->sw.lens_dx_m;
+ 		e->lens_y_m = ysign * (o->eye_center_y_m + dec_k * dec[1] * o->decenter_to_m[1]);
+diff --git a/src/xrt/drivers/quest2/q2_optics.h b/src/xrt/drivers/quest2/q2_optics.h
+index ededceeb..d2cc4a7f 100644
+--- a/src/xrt/drivers/quest2/q2_optics.h
++++ b/src/xrt/drivers/quest2/q2_optics.h
+@@ -82,7 +82,8 @@ struct q2_optics
+ //! Where the horizontal lens centre comes from.
+ enum q2_lens_source
+ {
+-	//! The nominal eye centre (+-x) plus the decenter of the detent (the default).
++	//! The nominal eye centre (+-x) plus the decenter at the middle detent, moved with the slider at the others
++	//! (the default): by the file's per-eye affine if it has one, else by half the change of the IPD.
+ 	Q2_LENS_NOMINAL = 0,
+ 	//! Half the detent's IPD from the panel's middle plus the decenter (the lenses move with the slider).
+ 	Q2_LENS_IPD = 1,
+@@ -267,6 +268,34 @@ q2_model_setup(struct q2_model *m,
+ bool
+ q2_detent_from_code(const struct q2_optics *o, double code, enum q2_detent *out);
+ 
++//! The detent in use while the slider's sensor is read again and again (q2_detent_follow).
++struct q2_detent_follow
++{
++	enum q2_detent current;
++	enum q2_detent candidate;
++	//! Readings in a row at the candidate with the slider at rest.
++	int still;
++	double last_code;
++};
++
++//! Readings in a row at another detent, with the slider at rest, before it is taken.
++#define Q2_FOLLOW_STILL 3
++
++/*!
++ * Start following from the detent in use.
++ */
++void
++q2_detent_follow_init(struct q2_detent_follow *f, enum q2_detent current);
++
++/*!
++ * One more reading. True when the slider has come to rest at another detent: @ref q2_detent_follow::current is
++ * then the new one. At rest: @ref Q2_FOLLOW_STILL readings in a row, each within a twentieth of a detent spacing of
++ * the one before; at another detent: past the middle between the two by a tenth of their spacing, so a slider
++ * left halfway does not switch back and forth. A reading that fits no detent starts the count again.
++ */
++bool
++q2_detent_follow(struct q2_detent_follow *f, const struct q2_optics *o, double code);
++
+ /*!
+  * The view-to-panel rotation of an eye as Monado's 2x2 vertex matrix (column vectors: vecs[0] = (out[0],
+  * out[1]), vecs[1] = (out[2], out[3])).

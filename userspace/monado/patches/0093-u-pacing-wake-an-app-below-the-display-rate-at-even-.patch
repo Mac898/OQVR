@@ -1,0 +1,160 @@
+From 064ddfcda40d3dbcce83ae9206ed0297cdf8e9e7 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 14:18:16 +1100
+Subject: [PATCH] u/pacing: wake an app below the display rate at even times
+
+A frame of an app rate goes to the refresh nearest its place on the app's
+even grid, so on 120 Hz the refreshes of 90 and 72 Hz frames are one or two
+apart, and the wake-ups were counted back from them. An app that waits for
+its next frame only once it is done with the last one then had a single
+refresh, 8.3 ms, before some wake-ups, not its 11.1 or 13.9 ms. When it
+delivered or gave up a frame after that the next one missed its refresh and
+the grid restarted from a later one, each time losing part of a frame.
+
+SteamVR's compositor is such an app: at 90 Hz it got 84 vsyncs a second,
+12 frames a second given up; one that never delivers got 60.
+
+The wake-up now follows the grid, half a refresh early for the refresh a
+frame can be ahead of it: wake-ups are one app period apart and a frame has
+all of it. Frames of an app rate start on average half a refresh earlier.
+---
+ src/xrt/auxiliary/util/u_pacing_app.c | 21 +++++++-
+ tests/tests_pacing.cpp                | 72 +++++++++++++++++++++++++++
+ 2 files changed, 92 insertions(+), 1 deletion(-)
+
+diff --git a/src/xrt/auxiliary/util/u_pacing_app.c b/src/xrt/auxiliary/util/u_pacing_app.c
+index 4241231d..a2365288 100644
+--- a/src/xrt/auxiliary/util/u_pacing_app.c
++++ b/src/xrt/auxiliary/util/u_pacing_app.c
+@@ -475,7 +475,8 @@ nearest_refresh(int64_t t_ns, int64_t base_ns, int64_t period_ns)
+  * An app rate below the display rate: the app's frames on its own even grid (app period apart), each put on
+  * the nearest refresh, at least one refresh after the last one returned and with time for the app and the
+  * compositor. 90 on 120 gives one, one, two refreshes per frame; 72 on 120 two, two, one. When a frame cannot
+- * make its grid slot the grid restarts from the refresh it got.
++ * make its grid slot the grid restarts from the refresh it got. The wake-ups follow the grid, not the refreshes
++ * (@ref even_wake_up_time_ns).
+  */
+ static int64_t
+ predict_display_time_app_rate(struct pacing_app *pa,
+@@ -504,6 +505,22 @@ predict_display_time_app_rate(struct pacing_app *pa,
+ 	return val;
+ }
+ 
++/*!
++ * An app rate below the display rate: when the app has to wake up for the frame just predicted. From the frame's
++ * refresh the wake-ups would be as uneven as the refreshes, one or two apart, and an app that starts a frame only
++ * when it is done with the last one would have a single refresh for some of them, however low its rate: it misses
++ * those and the grid restarts each time, so it never gets its rate. From the grid they are one app period apart. A
++ * frame's refresh is at most half a refresh before its place on the grid, so that is the time to be early by.
++ */
++static int64_t
++even_wake_up_time_ns(const struct pacing_app *pa, int64_t now_ns, int64_t display_period_ns)
++{
++	int64_t wake_up_time_ns = pa->last_ideal_ns - display_period_ns / 2 - total_app_and_compositor_time_ns(pa);
++
++	// The grid just started, or the app is late: it still makes the refresh.
++	return wake_up_time_ns > now_ns ? wake_up_time_ns : now_ns;
++}
++
+ /*!
+  * Phase mode: how long before its display time the app has to wake so that its GPU work is submitted right
+  * after the compositor's submit for the refresh before the frame's own.
+@@ -723,6 +740,8 @@ pa_predict(struct u_pacing_app *upa,
+ 		if (wake_up_time_ns < now_ns) {
+ 			wake_up_time_ns = now_ns;
+ 		}
++	} else if (pa->last_ideal_ns != 0) {
++		wake_up_time_ns = even_wake_up_time_ns(pa, now_ns, display_period_ns);
+ 	} else {
+ 		wake_up_time_ns = predict_ns - total_app_and_compositor_time_ns(pa);
+ 	}
+diff --git a/tests/tests_pacing.cpp b/tests/tests_pacing.cpp
+index 02bd76be..8a8dc299 100644
+--- a/tests/tests_pacing.cpp
++++ b/tests/tests_pacing.cpp
+@@ -664,6 +664,60 @@ public:
+ 		return frames * 1e9 / double(last_display_ns_ - first_display_ns);
+ 	}
+ 
++	/*!
++	 * Runs as an app that starts its next frame only when it is done with this one: it delivers @p draw_time
++	 * after its wake-up, or gives the frame up a millisecond before the next wake-up is due.
++	 *
++	 * @return The rate of its wake-ups, with the shortest and the longest time between two.
++	 */
++	double
++	run_serial(unanoseconds duration, unanoseconds draw_time, int64_t *out_min_ns, int64_t *out_max_ns)
++	{
++		const int64_t start_ns = now_ns_;
++		int64_t first_ns = 0;
++		int64_t last_ns = 0;
++		int wakes = 0;
++		*out_min_ns = INT64_MAX;
++		*out_max_ns = 0;
++
++		while (now_ns_ < start_ns + duration.count()) {
++			const int64_t extra_ns = unanoseconds(5ms).count();
++			const int64_t next = (now_ns_ + extra_ns) / display_period_120_ns + 1;
++			u_pa_info(upa_, next * display_period_120_ns, display_period_120_ns, extra_ns);
++
++			int64_t id = 0;
++			int64_t wake_ns = 0;
++			int64_t display_ns = 0;
++			u_pa_predict(upa_, now_ns_, &id, &wake_ns, &display_ns, &period_ns_);
++			CHECK(display_ns > last_display_ns_);
++			last_display_ns_ = display_ns;
++
++			now_ns_ = std::max(now_ns_, wake_ns);
++			if (last_ns != 0) {
++				*out_min_ns = std::min(*out_min_ns, now_ns_ - last_ns);
++				*out_max_ns = std::max(*out_max_ns, now_ns_ - last_ns);
++				wakes++;
++			} else {
++				first_ns = now_ns_;
++			}
++			last_ns = now_ns_;
++
++			u_pa_mark_point(upa_, id, U_TIMING_POINT_WAKE_UP, now_ns_);
++			u_pa_mark_point(upa_, id, U_TIMING_POINT_BEGIN, now_ns_);
++			const int64_t give_up_ns = period_ns_ - unanoseconds(1ms).count();
++			if (draw_time.count() < give_up_ns) {
++				now_ns_ += draw_time.count();
++				u_pa_mark_delivered(upa_, id, now_ns_, display_ns);
++				u_pa_mark_gpu_done(upa_, id, now_ns_ + unanoseconds(3ms).count());
++			} else {
++				now_ns_ += give_up_ns;
++				u_pa_mark_discarded(upa_, id, now_ns_);
++			}
++		}
++
++		return wakes * 1e9 / double(last_ns - first_ns);
++	}
++
+ 	//! The rate the app is told.
+ 	double
+ 	rate() const
+@@ -787,3 +841,21 @@ TEST_CASE("u_pacing_app requested app rate")
+ 		CHECK(app.run(4s, 5ms) == Catch::Approx(72).margin(1));
+ 	}
+ }
++
++TEST_CASE("u_pacing_app wakes an app evenly below the display rate")
++{
++	const auto rate = GENERATE(90.0f, 72.0f);
++	const auto draw_time = GENERATE(unanoseconds(5ms), unanoseconds(9300us), unanoseconds(1s));
++	INFO("app rate " << rate << " Hz, delivers after " << draw_time.count() / 1000000.0 << " ms");
++
++	PacedApp app;
++	int64_t min_ns = 0;
++	int64_t max_ns = 0;
++	REQUIRE(u_pa_set_app_rate(app.get(), rate));
++	app.run_serial(1s, draw_time, &min_ns, &max_ns);
++
++	// Its frames go to refreshes one or two apart, it still gets the whole app period for each of them.
++	CHECK(app.run_serial(4s, draw_time, &min_ns, &max_ns) == Catch::Approx(rate).margin(0.5));
++	CHECK(min_ns / 1e6 == Catch::Approx(1000.0 / rate).margin(0.1));
++	CHECK(max_ns / 1e6 == Catch::Approx(1000.0 / rate).margin(0.1));
++}
+-- 
+2.53.0
+

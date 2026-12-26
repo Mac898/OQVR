@@ -1,0 +1,344 @@
+From a47ad00cecf182d1ba427fcb1051ec23b999f42e Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 16 Dec 2026 19:19:22 +1100
+Subject: [PATCH] d/quest2: a controller back on the link gets its LED config
+ again
+
+---
+ src/xrt/drivers/quest2/q2_controller.c | 71 +++++++++++++++++++++++---
+ src/xrt/drivers/quest2/q2_ctrl.c       | 70 +++++++++++++++++++++++--
+ src/xrt/drivers/quest2/q2_ctrl.h       | 44 ++++++++++++++--
+ 3 files changed, 173 insertions(+), 12 deletions(-)
+
+diff --git a/src/xrt/drivers/quest2/q2_controller.c b/src/xrt/drivers/quest2/q2_controller.c
+index 583d9964..88ecd21b 100644
+--- a/src/xrt/drivers/quest2/q2_controller.c
++++ b/src/xrt/drivers/quest2/q2_controller.c
+@@ -258,8 +258,10 @@ struct q2_ctrl_sys
+ 	//! OQVR_SYSTEM_BUTTON=runtime: the right Meta button is the runtime's (no click to the application, the menu).
+ 	bool sysbtn_runtime;
+ 
+-	//! OQVR_CTRL_LED_SCHEDULE: the one-shot sender of the controllers' LED schedule (q2_ctrl.h), joined at the end.
+-	bool led_started, led_joinable;
++	//! OQVR_CTRL_LED_SCHEDULE: the sender of the controllers' LED schedule (q2_ctrl.h), one at a time: the schedule
++	//! once, then a controller's 0x28 again when it comes back to the link. led_busy while one runs (it clears it
++	//! as it ends, so a finished one is joined at once); the last one is joined at the end.
++	bool led_started, led_joinable, led_busy;
+ 	pthread_t led_thread;
+ 	//! The LED tracker's camera sets at the last wake from the idle mode: the schedule waits for a second of new ones.
+ 	uint64_t led_sets_base;
+@@ -352,19 +354,68 @@ led_schedule_thread(void *ptr)
+ 	SAY("led schedule %s: slots %lld, commit %lld, left 0x28 %lld, right 0x28 %lld (1 = not sent)\n",
+ 	    sent ? "sent once" : "not sent", (long long)r.slots, (long long)r.commit, (long long)r.ledcfg[0],
+ 	    (long long)r.ledcfg[1]);
++	__atomic_store_n(&sys->led_busy, false, __ATOMIC_RELEASE);
++	return NULL;
++}
++
++//! A controller back on the link (q2_ctrl_led_resend_due): its LED config again, or it stays dark to the cameras.
++static void *
++led_resend_thread(void *ptr)
++{
++	struct q2_ctrl_sys *sys = ptr;
++	for (int h = 0; h < Q2_CTRL_HANDS; h++) {
++		const struct q2_ctrl_hand *s = &sys->link.hand[h];
++		int64_t st = q2_ctrl_led_resend(&sys->link, h, (int64_t)os_monotonic_get_ns());
++		if (st == 1) {
++			continue; // not due
++		}
++		SAY("%s: led config reg 0x28 sent again (the controller came back after %.0f ms, comeback %llu): status "
++		    "%lld%s\n",
++		    h ? "right" : "left", (double)s->last_gap_ns / 1e6,
++		    (unsigned long long)__atomic_load_n(&s->rejoins, __ATOMIC_RELAXED), (long long)st,
++		    st == 0          ? ""
++		    : st == -EPERM ? " (refused by the kernel: no more re-sends in this run)"
++		                   : " (tried again at its next report, a second later at the earliest)");
++	}
++	__atomic_store_n(&sys->led_busy, false, __ATOMIC_RELEASE);
+ 	return NULL;
+ }
+ 
+ /*!
+  * OQVR_CTRL_LED_SCHEDULE=1 (default off): start the one-shot LED schedule once both controllers report, the LED
+  * path runs (OQVR_CTRL_6DOF=1) and its cameras have streamed a second at 60 Hz (the schedule's slot period).
+- * Reader thread.
++ * After it, a controller that came back to the link gets its LED config again (q2_ctrl_led_resend_due), on a
++ * sender of its own once the previous one has ended. Reader thread.
+  */
+ static void
+ led_schedule_maybe(struct q2_ctrl_sys *sys)
+ {
+-	if (!debug_get_bool_option_q2_ctrl_led_schedule() || sys->led_started || !sys->link.hand[0].seen ||
+-	    !sys->link.hand[1].seen || !q2_cstl_running()) {
++	if (!debug_get_bool_option_q2_ctrl_led_schedule()) {
++		return;
++	}
++	if (sys->led_started) {
++		int64_t now = (int64_t)os_monotonic_get_ns();
++		if (__atomic_load_n(&sys->led_busy, __ATOMIC_ACQUIRE) ||
++		    (!q2_ctrl_led_resend_due(&sys->link, 0, now) && !q2_ctrl_led_resend_due(&sys->link, 1, now))) {
++			return;
++		}
++		os_mutex_lock(&sys->lock);
++		// no device left: the last destroy joins the sender, none may start after it
++		bool live = sys->dev[0] != NULL || sys->dev[1] != NULL;
++		if (live && !sys->idle && !__atomic_load_n(&sys->led_busy, __ATOMIC_ACQUIRE)) {
++			if (sys->led_joinable) {
++				pthread_join(sys->led_thread, NULL); // it has ended (led_busy clear)
++			}
++			__atomic_store_n(&sys->led_busy, true, __ATOMIC_RELEASE);
++			sys->led_joinable = pthread_create(&sys->led_thread, NULL, led_resend_thread, sys) == 0;
++			if (!sys->led_joinable) {
++				__atomic_store_n(&sys->led_busy, false, __ATOMIC_RELEASE); // tried again at a later report
++			}
++		}
++		os_mutex_unlock(&sys->lock);
++		return;
++	}
++	if (!sys->link.hand[0].seen || !sys->link.hand[1].seen || !q2_cstl_running()) {
+ 		return;
+ 	}
+ 	int64_t p = q2_cstl_period_ns();
+@@ -379,9 +430,17 @@ led_schedule_maybe(struct q2_ctrl_sys *sys)
+ 		return;
+ 	}
+ 	os_mutex_lock(&sys->lock);
+-	if (!sys->led_started && !sys->idle) {
++	bool live = sys->dev[0] != NULL || sys->dev[1] != NULL;
++	if (live && !sys->led_started && !sys->idle && !__atomic_load_n(&sys->led_busy, __ATOMIC_ACQUIRE)) {
+ 		sys->led_started = true; // one try only, even if the thread cannot start
++		if (sys->led_joinable) {
++			pthread_join(sys->led_thread, NULL); // a sender from before the idle mode, ended
++		}
++		__atomic_store_n(&sys->led_busy, true, __ATOMIC_RELEASE);
+ 		sys->led_joinable = pthread_create(&sys->led_thread, NULL, led_schedule_thread, sys) == 0;
++		if (!sys->led_joinable) {
++			__atomic_store_n(&sys->led_busy, false, __ATOMIC_RELEASE);
++		}
+ 	}
+ 	os_mutex_unlock(&sys->lock);
+ }
+diff --git a/src/xrt/drivers/quest2/q2_ctrl.c b/src/xrt/drivers/quest2/q2_ctrl.c
+index 2a889b56..d063aa57 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl.c
++++ b/src/xrt/drivers/quest2/q2_ctrl.c
+@@ -121,6 +121,7 @@ q2_ctrl_init(struct q2_ctrl *c, q2_ctrl_imu_cb imu_cb, q2_ctrl_input_cb input_cb
+ 		c->hand[h].in.battery = -1;
+ 		c->hand[h].in.index_raw = 0xfff;
+ 		c->hand[h].in.grip_raw = 0xfff;
++		c->hand[h].led_ok_rejoins = -1;
+ 	}
+ }
+ 
+@@ -159,6 +160,7 @@ imu_sample(struct q2_ctrl *c, int hand, const uint8_t *f, int64_t host_ns)
+ 		}
+ 		s->clock_resets++;
+ 		s->have_offset = false;
++		__atomic_add_fetch(&s->rejoins, 1, __ATOMIC_RELEASE); // the controller started again
+ 	}
+ 	s->last_imu_us = us;
+ 	s->imu++;
+@@ -236,6 +238,14 @@ q2_ctrl_report(struct q2_ctrl *c, const uint8_t *d, size_t n, int64_t host_ns)
+ 
+ 	s->seen = true;
+ 	s->in.id = rd_le(d, 8);
++	if (s->reports > 0 && host_ns - s->last_report_ns > Q2_CTRL_REJOIN_GAP_NS) {
++		// no report for this long: the controller left the link (or restarted) and is back
++		s->last_gap_ns = host_ns - s->last_report_ns;
++		uint64_t back = __atomic_add_fetch(&s->rejoins, 1, __ATOMIC_RELEASE);
++		SAY("%s: reports again after %.0f ms without any (comeback %llu)\n", hand ? "right" : "left",
++		    (double)s->last_gap_ns / 1e6, (unsigned long long)back);
++	}
++	s->last_report_ns = host_ns;
+ 	s->reports++;
+ 	for (size_t o = RPT_HDR; o < n; first = false) {
+ 		if (o + 2 > n) {
+@@ -607,7 +617,7 @@ q2_ctrl_led_schedule(struct q2_ctrl *c, struct q2_ctrl_led_result *out)
+ 		*out = c->led;
+ 		return false;
+ 	}
+-	c->led_done = true; // whatever happens below, this run never sends it again
++	c->led_done = true; // whatever happens below, this run never sends it again (q2_ctrl_led_resend: 0x28 alone)
+ 
+ 	uint8_t pkt[Q2_CTRL_NICE_LEN];
+ 	pthread_mutex_lock(&q2_sb_tx_lock); // the commit must be the very next command after the schedule
+@@ -625,18 +635,70 @@ q2_ctrl_led_schedule(struct q2_ctrl *c, struct q2_ctrl_led_result *out)
+ 			if (n == 0) {
+ 				continue;
+ 			}
++			uint64_t rj = __atomic_load_n(&c->hand[h].rejoins, __ATOMIC_ACQUIRE);
+ 			pthread_mutex_lock(&q2_sb_tx_lock);
+ 			r.ledcfg[h] = command_status(c, pkt, n);
+ 			pthread_mutex_unlock(&q2_sb_tx_lock);
++			if (r.ledcfg[h] == 0) {
++				__atomic_store_n(&c->hand[h].led_ok_rejoins, (int64_t)rj, __ATOMIC_RELEASE);
++			}
+ 			SAY("led schedule: %s led config reg 0x28 {%u, %u, %d} status %lld\n", h ? "right" : "left",
+ 			    Q2_CTRL_LED_PERIOD_US, Q2_CTRL_LED_ON_US, Q2_CTRL_LED_DELAY_US, (long long)r.ledcfg[h]);
+ 		}
+ 	}
+ 	c->led = r;
+ 	*out = r;
++	if (r.commit == 0) {
++		__atomic_store_n(&c->led_sent, true, __ATOMIC_RELEASE); // the 0x28 re-sends may follow (only now)
++	}
+ 	return true;
+ }
+ 
++bool
++q2_ctrl_led_resend_due(struct q2_ctrl *c, int hand, int64_t now_ns)
++{
++	if (hand < 0 || hand >= Q2_CTRL_HANDS || !c->running || c->fd_main < 0 ||
++	    !__atomic_load_n(&c->led_sent, __ATOMIC_ACQUIRE) || __atomic_load_n(&c->led_resend_off, __ATOMIC_RELAXED)) {
++		return false;
++	}
++	struct q2_ctrl_hand *s = &c->hand[hand];
++	if (__atomic_load_n(&s->in.id, __ATOMIC_RELAXED) == 0) {
++		return false;
++	}
++	int64_t rj = (int64_t)__atomic_load_n(&s->rejoins, __ATOMIC_ACQUIRE);
++	if (__atomic_load_n(&s->led_ok_rejoins, __ATOMIC_ACQUIRE) == rj) {
++		return false; // it took the config and has not come back since
++	}
++	return now_ns >= __atomic_load_n(&s->led_next_ns, __ATOMIC_RELAXED);
++}
++
++int64_t
++q2_ctrl_led_resend(struct q2_ctrl *c, int hand, int64_t now_ns)
++{
++	if (!q2_ctrl_led_resend_due(c, hand, now_ns)) {
++		return 1;
++	}
++	struct q2_ctrl_hand *s = &c->hand[hand];
++	uint64_t rj = __atomic_load_n(&s->rejoins, __ATOMIC_ACQUIRE);
++	uint8_t pkt[Q2_CTRL_LEDCFG_LEN];
++	size_t n = q2_ctrl_build_led_config(pkt, hand, __atomic_load_n(&s->in.id, __ATOMIC_RELAXED));
++	if (n == 0) {
++		return 1;
++	}
++	__atomic_store_n(&s->led_next_ns, now_ns + Q2_CTRL_LED_RESEND_NS, __ATOMIC_RELAXED);
++	pthread_mutex_lock(&q2_sb_tx_lock);
++	int64_t st = command_status(c, pkt, n);
++	pthread_mutex_unlock(&q2_sb_tx_lock);
++	__atomic_add_fetch(&s->led_resends, 1, __ATOMIC_RELAXED);
++	__atomic_store_n(&s->led_last_status, st, __ATOMIC_RELAXED);
++	if (st == 0) {
++		__atomic_store_n(&s->led_ok_rejoins, (int64_t)rj, __ATOMIC_RELEASE);
++	} else if (st == -EPERM) {
++		__atomic_store_n(&c->led_resend_off, true, __ATOMIC_RELAXED); // the kernel's refusal stands for the run
++	}
++	return st;
++}
++
+ // ---- haptics (only when asked) -------------------------------------------------------------------------------------
+ 
+ size_t
+@@ -793,6 +855,7 @@ q2_ctrl_idle(struct q2_ctrl *c, bool idle)
+ 		c->hand[h].seen = false;
+ 	}
+ 	c->led_done = false;
++	__atomic_store_n(&c->led_sent, false, __ATOMIC_RELEASE); // no 0x28 re-send before the schedule again
+ 	char path[256];
+ 	snprintf(path, sizeof(path), "%s/syncboss0", c->dir);
+ 	pthread_mutex_lock(&q2_sb_tx_lock);
+@@ -835,11 +898,12 @@ q2_ctrl_stop(struct q2_ctrl *c)
+ 			continue;
+ 		}
+ 		SAY("%s: reports=%llu imu=%llu dropped_imu=%llu clock_resets=%llu bad=%llu joined=%llu unknown=%llu battery=%d "
+-		    "ledcfg=%llu {%u, %u, %d}\n",
++		    "ledcfg=%llu {%u, %u, %d} comebacks=%llu led_resends=%llu (last status %lld)\n",
+ 		    h ? "right" : "left", (unsigned long long)s->reports, (unsigned long long)s->imu,
+ 		    (unsigned long long)s->dropped_imu, (unsigned long long)s->clock_resets, (unsigned long long)s->bad,
+ 		    (unsigned long long)s->joined, (unsigned long long)s->unknown, s->in.battery,
+-		    (unsigned long long)s->ledcfg_reports, s->ledcfg_period_us, s->ledcfg_on_us, s->ledcfg_delay_us);
++		    (unsigned long long)s->ledcfg_reports, s->ledcfg_period_us, s->ledcfg_on_us, s->ledcfg_delay_us,
++		    (unsigned long long)s->rejoins, (unsigned long long)s->led_resends, (long long)s->led_last_status);
+ 		if (s->mcu_mapped > 0) {
+ 			SAY("%s: IMU samples on the MCU clock (the cameras' time base) %llu of %llu; at the first, the "
+ 			    "read-time estimate minus it %+.2f ms\n",
+diff --git a/src/xrt/drivers/quest2/q2_ctrl.h b/src/xrt/drivers/quest2/q2_ctrl.h
+index 0a3be2c3..bff0bde8 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl.h
++++ b/src/xrt/drivers/quest2/q2_ctrl.h
+@@ -41,9 +41,14 @@
+  *  - per controller, SET_DATA 0x8f, the relay write of its register 0x28: 03 c6 (left) / c7 (right) 21 8f +
+  *    {le64 controller id, 8 x 00, 60 09 (timeout 0x960), 00, 28} + {34 82 00 00 (period 33332 us), 13 00 00
+  *    00 (on-time 19 us), 82 67 00 00 (delay 26498 us)}; 36 bytes; only when the commit returned status 0.
+- * Nothing else, never again in the run (no resend, no read-back: field 11 shows what the controller took),
+- * nothing on exit (the beacon stop as always; the MCU forgets the schedule when it shuts down at the last
+- * close; the controllers keep the 0x28 value until something else writes it).
++ * No read-back (field 11 shows what the controller took), nothing on exit (the beacon stop as always; the MCU
++ * forgets the schedule when it shuts down at the last close). A controller that restarts runs its firmware's
++ * default (period 33333 us, delay 0) until 0x28 is written again: its LEDs then light outside the cameras' LED
++ * exposure and the tracker never sees them. So after the schedule went out, a controller that comes back to the
++ * link gets the same 0x28 packet again (q2_ctrl_led_resend): a report after Q2_CTRL_REJOIN_GAP_NS without any,
++ * or its IMU clock starting again, marks it; at most one re-send per Q2_CTRL_LED_RESEND_NS and controller until
++ * it takes the config (status 0); a kernel refusal (-EPERM) ends the re-sends for the run. The slot schedule
++ * (0xef, 0x64) is the MCU's and is not sent again.
+  *
+  * Haptics (q2_ctrl_haptic; only when the caller asks, OQVR_CTRL_HAPTICS=1 in the quest2 driver, default off): the
+  * relay write of the controller's haptic register 0x97 with one byte, the amplitude (0 = off), in the same form
+@@ -91,6 +96,10 @@ extern "C" {
+ #define Q2_CTRL_NICE_LEN 72
+ #define Q2_CTRL_COMMIT_LEN 4
+ #define Q2_CTRL_LEDCFG_LEN 36
++//! A controller's reports pausing longer than this: it left the link (or restarted) and came back.
++#define Q2_CTRL_REJOIN_GAP_NS 1000000000LL
++//! At most one LED config re-send per controller in this time (q2_ctrl_led_resend).
++#define Q2_CTRL_LED_RESEND_NS 1000000000LL
+ 
+ //! The haptic relay write (q2_ctrl_build_haptic): controller register, sequence ids, length.
+ #define Q2_CTRL_HAPTIC_REG 0x97
+@@ -160,6 +169,15 @@ struct q2_ctrl_hand
+ 	uint32_t ledcfg_period_us, ledcfg_on_us;
+ 	int32_t ledcfg_delay_us;
+ 	uint64_t ledcfg_reports;
++
++	//! The controller's comebacks: a report after Q2_CTRL_REJOIN_GAP_NS without any, or its IMU clock starting
++	//! again (the reader thread counts them; the newest gap and the time of the last report).
++	uint64_t rejoins;
++	int64_t last_report_ns, last_gap_ns;
++	//! The LED config: the comeback count at the newest 0x28 the controller took (status 0; -1: none), the
++	//! earliest next re-send, the re-sends and the newest one's status (written by the sender).
++	int64_t led_ok_rejoins, led_next_ns, led_last_status;
++	uint64_t led_resends;
+ };
+ 
+ //! What the LED schedule's commands returned: the u32 status, -errno, or 1 when not sent.
+@@ -185,6 +203,8 @@ struct q2_ctrl
+ 	uint64_t records, other, foreign;
+ 
+ 	bool led_done; //!< the LED schedule went out (or was tried) once: never again in this run
++	bool led_sent; //!< ... and its commit returned status 0: the controllers' 0x28 may go out again
++	bool led_resend_off; //!< the kernel refused a 0x28 re-send: none more in this run
+ 	struct q2_ctrl_led_result led;
+ 
+ 	uint32_t cal_seq; //!< the calibration reads' sequence counter (q2_ctrl_cal_read; one caller at a time)
+@@ -277,6 +297,24 @@ q2_ctrl_build_led_config(uint8_t out[Q2_CTRL_LEDCFG_LEN], int hand, uint64_t id)
+ bool
+ q2_ctrl_led_schedule(struct q2_ctrl *c, struct q2_ctrl_led_result *out);
+ 
++/*!
++ * Whether the controller of @p hand needs its LED config (register 0x28) again at @p now_ns: the schedule went
++ * out with the commit's status 0, the controller came back to the link (or restarted) since it last took the
++ * config, or never took it, the last re-send is Q2_CTRL_LED_RESEND_NS old, and the kernel has not refused one.
++ * Does not block.
++ */
++bool
++q2_ctrl_led_resend_due(struct q2_ctrl *c, int hand, int64_t now_ns);
++
++/*!
++ * Send the controller of @p hand its LED config again when q2_ctrl_led_resend_due, the packet of the schedule
++ * (q2_ctrl_build_led_config), and wait for its status (at most 1.5 s). Returns the u32 status, -errno, or 1 when
++ * not due (nothing sent). Thread-safe against the other writers (the syncboss writer lock); call it off the reader
++ * thread.
++ */
++int64_t
++q2_ctrl_led_resend(struct q2_ctrl *c, int hand, int64_t now_ns);
++
+ /*!
+  * The relay write of the haptic register 0x97 with @p amplitude to controller @p id of @p hand
+  * (Q2_CTRL_HAPTIC_LEN bytes into @p out); 0 for a hand outside 0..1 or id 0 (nothing built).
+-- 
+2.53.0
+

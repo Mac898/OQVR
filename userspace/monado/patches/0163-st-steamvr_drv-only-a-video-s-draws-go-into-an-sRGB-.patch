@@ -1,0 +1,997 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 26 Dec 2026 23:44:40 +1100
+Subject: [PATCH] st/steamvr_drv: only a video's draws go into an sRGB display
+ unencoded
+
+---
+ .../steamvr_drv/ovrd_display_proto.h          |   2 +
+ .../display_layer/vk_layer_steamvr_display.c  | 793 +++++++++++++++++-
+ 2 files changed, 783 insertions(+), 12 deletions(-)
+
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h b/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h
+index 1f90e152..c3fb82b6 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h
+@@ -102,6 +102,8 @@ extern "C" {
+  * "1": what the compositor draws into an sRGB display goes in as it is, not
+  * encoded by the GPU: for a video, whose values are display values already.
+  * Whatever is drawn in linear values into the same image comes out too dark.
++ * "video": only the draws that sample a video's picture go in as they are, the
++ * others are encoded.
+  */
+ #define OVRD_DISPLAY_ENCODED_ENV "OVRD_DISPLAY_ENCODED"
+ //! The scan-out buffers' format, the only one the surface offers then.
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c b/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
+index 7ec06e54..d68edfba 100644
+--- a/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
++++ b/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
+@@ -66,7 +66,7 @@
+  * OVRD_DISPLAY_GPU_PRIO=medium (the compositor's queues at an application's
+  * GPU priority; default high),
+  * OVRD_DISPLAY_ENCODED=1 (drawing into an sRGB display does not encode; default:
+- * it does).
++ * it does) or video (only the draws that sample a video do not).
+  * Every 5 s while frames run it logs how long the compositor waited in
+  * acquire, present wait and display events, how often those timed out, and
+  * how long after the present call the PRESENTED, the GPU (as the release
+@@ -1299,6 +1299,25 @@ struct device
+ 	X(CmdBeginRenderPass)                                                                                          \
+ 	X(CmdBeginRenderPass2)                                                                                         \
+ 	X(CmdBeginRenderPass2KHR)                                                                                      \
++	X(CmdEndRenderPass)                                                                                            \
++	X(CmdEndRenderPass2)                                                                                           \
++	X(CmdEndRenderPass2KHR)                                                                                        \
++	X(CmdBeginQuery)                                                                                               \
++	X(CmdDraw)                                                                                                     \
++	X(CmdDrawIndexed)                                                                                              \
++	X(CmdDrawIndirect)                                                                                             \
++	X(CmdDrawIndexedIndirect)                                                                                      \
++	X(CmdBindDescriptorSets)                                                                                       \
++	X(CmdPushDescriptorSet)                                                                                        \
++	X(CmdPushDescriptorSetKHR)                                                                                     \
++	X(AllocateDescriptorSets)                                                                                      \
++	X(UpdateDescriptorSets)                                                                                        \
++	X(CreateDescriptorUpdateTemplate)                                                                              \
++	X(CreateDescriptorUpdateTemplateKHR)                                                                           \
++	X(DestroyDescriptorUpdateTemplate)                                                                             \
++	X(DestroyDescriptorUpdateTemplateKHR)                                                                          \
++	X(UpdateDescriptorSetWithTemplate)                                                                             \
++	X(UpdateDescriptorSetWithTemplateKHR)                                                                          \
+ 	X(DestroyImage)                                                                                                \
+ 	X(GetImageMemoryRequirements)                                                                                  \
+ 	X(AllocateMemory)                                                                                              \
+@@ -1944,7 +1963,21 @@ static bool
+ drawn_encoded(void)
+ {
+ 	const char *e = getenv(OVRD_DISPLAY_ENCODED_ENV);
+-	return e != NULL && strcmp(e, "1") == 0;
++	return e != NULL && (strcmp(e, "1") == 0 || strcmp(e, "video") == 0);
++}
++
++//! "video": only the draws that sample a video's picture do.
++static bool
++encoded_by_draw(void)
++{
++	static int known; // 1 no, 2 yes
++	int k = __atomic_load_n(&known, __ATOMIC_RELAXED);
++	if (k == 0) {
++		const char *e = getenv(OVRD_DISPLAY_ENCODED_ENV);
++		k = e != NULL && strcmp(e, "video") == 0 ? 2 : 1;
++		__atomic_store_n(&known, k, __ATOMIC_RELAXED);
++	}
++	return k == 2;
+ }
+ 
+ static VkResult
+@@ -3161,7 +3194,18 @@ static VkFramebuffer g_plain_fbs[PLAIN_MAX];
+ static struct
+ {
+ 	VkRenderPass pass, twin;
++	//! encoded_by_draw(), a pass of one attachment and one subpass: the same two going on with what is there.
++	VkRenderPass more, twin_more;
+ } g_twins[PLAIN_MAX];
++//! encoded_by_draw(): the display's sRGB views and framebuffers, and the plain ones over the same images.
++static struct
++{
++	VkImageView view, plain;
++} g_view_pairs[PLAIN_MAX];
++static struct
++{
++	VkFramebuffer fb, plain;
++} g_fb_pairs[PLAIN_MAX];
+ 
+ #define PLAIN_SET(ARRAY, FROM, TO)                                                                                     \
+ 	do {                                                                                                           \
+@@ -3180,7 +3224,7 @@ static struct
+ 	} while (0)
+ 
+ static void
+-twin_add(VkRenderPass pass, VkRenderPass twin)
++twin_add(VkRenderPass pass, VkRenderPass twin, VkRenderPass more, VkRenderPass twin_more)
+ {
+ 	bool done = false;
+ 	pthread_mutex_lock(&g_plain);
+@@ -3188,6 +3232,8 @@ twin_add(VkRenderPass pass, VkRenderPass twin)
+ 		if (g_twins[i].pass == VK_NULL_HANDLE) {
+ 			g_twins[i].pass = pass;
+ 			g_twins[i].twin = twin;
++			g_twins[i].more = more;
++			g_twins[i].twin_more = twin_more;
+ 			done = true;
+ 		}
+ 	}
+@@ -3243,7 +3289,15 @@ layer_CreateRenderPass(VkDevice device,
+ 		VkRenderPass twin = VK_NULL_HANDLE;
+ 		to.pAttachments = a;
+ 		if (d->CreateRenderPass(device, &to, NULL, &twin) == VK_SUCCESS) {
+-			twin_add(*out, twin);
++			VkRenderPass more = VK_NULL_HANDLE, twin_more = VK_NULL_HANDLE;
++			if (encoded_by_draw() && ci->attachmentCount == 1 && ci->subpassCount == 1 && ci->pNext == NULL) {
++				a[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
++				a[0].initialLayout = a[0].finalLayout;
++				(void)d->CreateRenderPass(device, &to, NULL, &twin_more);
++				a[0].format = ci->pAttachments[0].format;
++				(void)d->CreateRenderPass(device, &to, NULL, &more);
++			}
++			twin_add(*out, twin, more, twin_more);
+ 		}
+ 	}
+ 	return r;
+@@ -3273,7 +3327,15 @@ create_render_pass2(struct device *d,
+ 		VkRenderPass twin = VK_NULL_HANDLE;
+ 		to.pAttachments = a;
+ 		if (create(d->handle, &to, NULL, &twin) == VK_SUCCESS) {
+-			twin_add(*out, twin);
++			VkRenderPass more = VK_NULL_HANDLE, twin_more = VK_NULL_HANDLE;
++			if (encoded_by_draw() && ci->attachmentCount == 1 && ci->subpassCount == 1 && ci->pNext == NULL) {
++				a[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
++				a[0].initialLayout = a[0].finalLayout;
++				(void)create(d->handle, &to, NULL, &twin_more);
++				a[0].format = ci->pAttachments[0].format;
++				(void)create(d->handle, &to, NULL, &more);
++			}
++			twin_add(*out, twin, more, twin_more);
+ 		}
+ 	}
+ 	return r;
+@@ -3303,31 +3365,94 @@ static VKAPI_ATTR void VKAPI_CALL
+ layer_DestroyRenderPass(VkDevice device, VkRenderPass pass, const VkAllocationCallbacks *alloc)
+ {
+ 	struct device *d = DEV(device);
+-	VkRenderPass twin = VK_NULL_HANDLE;
++	VkRenderPass ours[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+ 	pthread_mutex_lock(&g_plain);
+ 	for (size_t i = 0; pass != VK_NULL_HANDLE && i < PLAIN_MAX; i++) {
+ 		if (g_twins[i].pass == pass) {
+-			twin = g_twins[i].twin;
+-			g_twins[i].pass = g_twins[i].twin = VK_NULL_HANDLE;
++			ours[0] = g_twins[i].twin;
++			ours[1] = g_twins[i].more;
++			ours[2] = g_twins[i].twin_more;
++			memset(&g_twins[i], 0, sizeof(g_twins[i]));
+ 			break;
+ 		}
+ 	}
+ 	pthread_mutex_unlock(&g_plain);
+-	if (twin != VK_NULL_HANDLE) {
+-		d->DestroyRenderPass(device, twin, NULL);
++	for (size_t i = 0; i < ARRAY_LEN(ours); i++) {
++		if (ours[i] != VK_NULL_HANDLE) {
++			d->DestroyRenderPass(device, ours[i], NULL);
++		}
+ 	}
+ 	d->DestroyRenderPass(device, pass, alloc);
+ }
+ 
++static void video_view_gone(VkImageView view);
++
+ static VKAPI_ATTR void VKAPI_CALL
+ layer_DestroyImageView(VkDevice device, VkImageView view, const VkAllocationCallbacks *alloc)
+ {
+ 	if (view != VK_NULL_HANDLE) {
+ 		PLAIN_SET(g_plain_views, view, VK_NULL_HANDLE);
+ 	}
++	if (view != VK_NULL_HANDLE && encoded_by_draw()) {
++		VkImageView plain = VK_NULL_HANDLE;
++		video_view_gone(view);
++		pthread_mutex_lock(&g_plain);
++		for (size_t i = 0; i < PLAIN_MAX; i++) {
++			if (g_view_pairs[i].view == view) {
++				plain = g_view_pairs[i].plain;
++				memset(&g_view_pairs[i], 0, sizeof(g_view_pairs[i]));
++				break;
++			}
++		}
++		pthread_mutex_unlock(&g_plain);
++		if (plain != VK_NULL_HANDLE) {
++			DEV(device)->DestroyImageView(device, plain, NULL);
++		}
++	}
+ 	DEV(device)->DestroyImageView(device, view, alloc);
+ }
+ 
++//! encoded_by_draw(): a framebuffer over one of the display's sRGB views gets a second one over the plain view.
++static void
++fb_pair_add(struct device *d, const VkFramebufferCreateInfo *ci, VkFramebuffer fb)
++{
++	VkFramebufferCreateInfo to = *ci;
++	VkImageView plain = VK_NULL_HANDLE;
++	VkFramebuffer second = VK_NULL_HANDLE;
++	to.renderPass = VK_NULL_HANDLE;
++	if (ci->attachmentCount != 1) {
++		return;
++	}
++	pthread_mutex_lock(&g_plain);
++	for (size_t i = 0; i < PLAIN_MAX; i++) {
++		if (g_view_pairs[i].view != VK_NULL_HANDLE && g_view_pairs[i].view == ci->pAttachments[0]) {
++			plain = g_view_pairs[i].plain;
++		}
++		if (g_twins[i].pass == ci->renderPass) {
++			to.renderPass = g_twins[i].twin;
++		}
++	}
++	pthread_mutex_unlock(&g_plain);
++	to.pAttachments = &plain;
++	if (plain == VK_NULL_HANDLE || to.renderPass == VK_NULL_HANDLE ||
++	    d->CreateFramebuffer(d->handle, &to, NULL, &second) != VK_SUCCESS) {
++		return;
++	}
++	pthread_mutex_lock(&g_plain);
++	for (size_t i = 0; i < PLAIN_MAX && second != VK_NULL_HANDLE; i++) {
++		if (g_fb_pairs[i].fb == VK_NULL_HANDLE) {
++			g_fb_pairs[i].fb = fb;
++			g_fb_pairs[i].plain = second;
++			second = VK_NULL_HANDLE;
++		}
++	}
++	pthread_mutex_unlock(&g_plain);
++	if (second != VK_NULL_HANDLE) {
++		lprintf("swapchain: no room to follow another framebuffer: its drawing encodes to sRGB");
++		d->DestroyFramebuffer(d->handle, second, NULL);
++	}
++}
++
+ static VKAPI_ATTR VkResult VKAPI_CALL
+ layer_CreateFramebuffer(VkDevice device,
+                         const VkFramebufferCreateInfo *ci,
+@@ -3339,6 +3464,10 @@ layer_CreateFramebuffer(VkDevice device,
+ 	if (r != VK_SUCCESS || (ci->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT) != 0) {
+ 		return r;
+ 	}
++	if (encoded_by_draw()) {
++		fb_pair_add(DEV(device), ci, *out);
++		return r;
++	}
+ 	pthread_mutex_lock(&g_plain);
+ 	for (uint32_t a = 0; a < ci->attachmentCount; a++) {
+ 		for (size_t i = 0; i < PLAIN_MAX; i++) {
+@@ -3358,6 +3487,21 @@ layer_DestroyFramebuffer(VkDevice device, VkFramebuffer fb, const VkAllocationCa
+ 	if (fb != VK_NULL_HANDLE) {
+ 		PLAIN_SET(g_plain_fbs, fb, VK_NULL_HANDLE);
+ 	}
++	if (fb != VK_NULL_HANDLE && encoded_by_draw()) {
++		VkFramebuffer plain = VK_NULL_HANDLE;
++		pthread_mutex_lock(&g_plain);
++		for (size_t i = 0; i < PLAIN_MAX; i++) {
++			if (g_fb_pairs[i].fb == fb) {
++				plain = g_fb_pairs[i].plain;
++				memset(&g_fb_pairs[i], 0, sizeof(g_fb_pairs[i]));
++				break;
++			}
++		}
++		pthread_mutex_unlock(&g_plain);
++		if (plain != VK_NULL_HANDLE) {
++			DEV(device)->DestroyFramebuffer(device, plain, NULL);
++		}
++	}
+ 	DEV(device)->DestroyFramebuffer(device, fb, alloc);
+ }
+ 
+@@ -3367,7 +3511,7 @@ pass_for(const VkRenderPassBeginInfo *info)
+ {
+ 	VkRenderPass pass = info->renderPass;
+ 	bool plain = false, twin = false;
+-	if (!drawn_encoded()) {
++	if (!drawn_encoded() || encoded_by_draw()) {
+ 		return pass;
+ 	}
+ 	pthread_mutex_lock(&g_plain);
+@@ -3390,11 +3534,14 @@ pass_for(const VkRenderPassBeginInfo *info)
+ 	return pass;
+ }
+ 
++static void by_draw_begin(VkCommandBuffer cmd, VkRenderPassBeginInfo *to, VkSubpassContents contents);
++
+ static VKAPI_ATTR void VKAPI_CALL
+ layer_CmdBeginRenderPass(VkCommandBuffer cmd, const VkRenderPassBeginInfo *info, VkSubpassContents contents)
+ {
+ 	VkRenderPassBeginInfo to = *info;
+ 	to.renderPass = pass_for(info);
++	by_draw_begin(cmd, &to, contents);
+ 	DEV(cmd)->CmdBeginRenderPass(cmd, &to, contents);
+ }
+ 
+@@ -3403,6 +3550,7 @@ layer_CmdBeginRenderPass2(VkCommandBuffer cmd, const VkRenderPassBeginInfo *info
+ {
+ 	VkRenderPassBeginInfo to = *info;
+ 	to.renderPass = pass_for(info);
++	by_draw_begin(cmd, &to, sub->contents);
+ 	DEV(cmd)->CmdBeginRenderPass2(cmd, &to, sub);
+ }
+ 
+@@ -3411,9 +3559,592 @@ layer_CmdBeginRenderPass2KHR(VkCommandBuffer cmd, const VkRenderPassBeginInfo *i
+ {
+ 	VkRenderPassBeginInfo to = *info;
+ 	to.renderPass = pass_for(info);
++	by_draw_begin(cmd, &to, sub->contents);
+ 	DEV(cmd)->CmdBeginRenderPass2KHR(cmd, &to, sub);
+ }
+ 
++/*
++ * encoded_by_draw(): the display's render pass is drawn in stretches, each in
++ * the pass that encodes or in its twin that does not, over views of the same
++ * image. A draw that samples a video (a view of two or three planes in a
++ * descriptor set bound at that moment) belongs to the twin, whatever else is
++ * drawn to the encoding one. Where the kind changes, the running pass ends and
++ * the other goes on with what is there; bindings and dynamic state outlive a
++ * render pass. A pass begins with the kind the last one began with, so without
++ * a change of kind there is one pass as before. Only passes of one attachment
++ * and one subpass, drawn from the primary command buffer, are taken apart;
++ * others are drawn like OVRD_DISPLAY_ENCODED=1.
++ */
++#define VIDEO_SETS_MAX 1024
++#define SET_SLOTS 8
++
++static VkImageView g_video_views[PLAIN_MAX];
++//! The descriptor sets that hold a video's view, and in which (binding, element): video_bit.
++static struct video_set
++{
++	VkDescriptorSet set;
++	uint64_t bits[4];
++} g_video_sets[VIDEO_SETS_MAX];
++static uint32_t g_video_set_count;
++
++struct image_entry
++{
++	uint32_t binding, element, count;
++	size_t offset, stride;
++};
++static struct
++{
++	VkDescriptorUpdateTemplate handle;
++	uint32_t count;
++	struct image_entry e[16];
++} g_templates[PLAIN_MAX];
++
++struct cmd_state
++{
++	VkCommandBuffer cmd;
++	uint64_t used;
++	VkDescriptorSet sets[SET_SLOTS];
++	bool pushed_video[SET_SLOTS];
++	bool in_pass, drawn, plain, fixed;
++	VkRect2D area;
++	VkRenderPass more[2]; // [plain]
++	VkFramebuffer fb[2];
++};
++static struct cmd_state g_cmds[64];
++static uint64_t g_cmd_clock;
++static bool g_begin_plain = true;
++
++static bool
++is_video_format(VkFormat f)
++{
++	return f == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM || f == VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM ||
++	       f == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
++}
++
++static void
++video_view_add(VkImageView view)
++{
++	PLAIN_SET(g_video_views, VK_NULL_HANDLE, view);
++}
++
++static void
++video_view_gone(VkImageView view)
++{
++	PLAIN_SET(g_video_views, view, VK_NULL_HANDLE);
++}
++
++static void
++view_pair_add(struct device *d, const VkImageViewCreateInfo *ci, VkImageView view)
++{
++	VkImageViewCreateInfo to = *ci;
++	VkImageView plain = VK_NULL_HANDLE;
++	to.format = OVRD_DISPLAY_SCANOUT_FORMAT;
++	if (d->CreateImageView(d->handle, &to, NULL, &plain) != VK_SUCCESS) {
++		lprintf("swapchain: no plain view: a video drawn there encodes to sRGB");
++		return;
++	}
++	pthread_mutex_lock(&g_plain);
++	for (size_t i = 0; i < PLAIN_MAX && plain != VK_NULL_HANDLE; i++) {
++		if (g_view_pairs[i].view == VK_NULL_HANDLE) {
++			g_view_pairs[i].view = view;
++			g_view_pairs[i].plain = plain;
++			plain = VK_NULL_HANDLE;
++		}
++	}
++	pthread_mutex_unlock(&g_plain);
++	if (plain != VK_NULL_HANDLE) {
++		lprintf("swapchain: no room to follow another view: a video drawn there encodes to sRGB");
++		d->DestroyImageView(d->handle, plain, NULL);
++	}
++}
++
++// The helpers below: under g_plain.
++
++static bool
++view_is_video(VkImageView view)
++{
++	for (size_t i = 0; view != VK_NULL_HANDLE && i < PLAIN_MAX; i++) {
++		if (g_video_views[i] == view) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static struct video_set *
++video_set_of(VkDescriptorSet set)
++{
++	for (uint32_t i = 0; i < g_video_set_count; i++) {
++		if (g_video_sets[i].set == set) {
++			return &g_video_sets[i];
++		}
++	}
++	return NULL;
++}
++
++static bool
++video_bit(const struct video_set *s, uint32_t binding, uint32_t element)
++{
++	return s != NULL && (s->bits[element % 4] >> (binding % 64) & 1) != 0;
++}
++
++static void
++video_bit_set(VkDescriptorSet set, uint32_t binding, uint32_t element, bool video)
++{
++	struct video_set *s = video_set_of(set);
++	const uint64_t bit = 1ull << (binding % 64);
++	if (!video) {
++		if (s != NULL) {
++			s->bits[element % 4] &= ~bit;
++			if ((s->bits[0] | s->bits[1] | s->bits[2] | s->bits[3]) == 0) {
++				*s = g_video_sets[--g_video_set_count];
++			}
++		}
++		return;
++	}
++	if (s == NULL && g_video_set_count < VIDEO_SETS_MAX) {
++		s = &g_video_sets[g_video_set_count++];
++		*s = (struct video_set){.set = set};
++	}
++	if (s != NULL) {
++		s->bits[element % 4] |= bit;
++	}
++}
++
++static bool
++holds_images(VkDescriptorType t)
++{
++	return t == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || t == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++}
++
++//! The state of @p cmd, made if there is none: in the place of the one longest not used.
++static struct cmd_state *
++cmd_of(VkCommandBuffer cmd, bool make)
++{
++	struct cmd_state *old = NULL;
++	for (size_t i = 0; i < ARRAY_LEN(g_cmds); i++) {
++		if (g_cmds[i].cmd == cmd) {
++			g_cmds[i].used = ++g_cmd_clock;
++			return &g_cmds[i];
++		}
++		if (!g_cmds[i].in_pass && (old == NULL || g_cmds[i].used < old->used)) {
++			old = &g_cmds[i];
++		}
++	}
++	if (!make || old == NULL) {
++		return NULL;
++	}
++	*old = (struct cmd_state){.cmd = cmd, .used = ++g_cmd_clock};
++	return old;
++}
++
++/*!
++ * A pass into the display: @p to becomes the kind to begin with. Leaves every
++ * other pass alone.
++ */
++static void
++by_draw_begin(VkCommandBuffer cmd, VkRenderPassBeginInfo *to, VkSubpassContents contents)
++{
++	if (!encoded_by_draw()) {
++		return;
++	}
++	pthread_mutex_lock(&g_plain);
++	VkFramebuffer plain = VK_NULL_HANDLE;
++	size_t t = PLAIN_MAX;
++	for (size_t i = 0; i < PLAIN_MAX; i++) {
++		if (g_fb_pairs[i].fb != VK_NULL_HANDLE && g_fb_pairs[i].fb == to->framebuffer) {
++			plain = g_fb_pairs[i].plain;
++		}
++		if (g_twins[i].pass != VK_NULL_HANDLE && g_twins[i].pass == to->renderPass) {
++			t = i;
++		}
++	}
++	if (plain != VK_NULL_HANDLE && t < PLAIN_MAX) {
++		struct cmd_state *c = cmd_of(cmd, true);
++		const bool whole = c == NULL || contents != VK_SUBPASS_CONTENTS_INLINE || to->pNext != NULL ||
++		                   g_twins[t].more == VK_NULL_HANDLE || g_twins[t].twin_more == VK_NULL_HANDLE;
++		const bool start_plain = whole || g_begin_plain;
++		if (c != NULL) {
++			c->in_pass = true;
++			c->drawn = false;
++			c->plain = start_plain;
++			c->fixed = whole;
++			c->area = to->renderArea;
++			c->more[0] = g_twins[t].more;
++			c->more[1] = g_twins[t].twin_more;
++			c->fb[0] = to->framebuffer;
++			c->fb[1] = plain;
++		}
++		if (start_plain) {
++			to->renderPass = g_twins[t].twin;
++			to->framebuffer = plain;
++		}
++		static bool said;
++		if (!said) {
++			said = true;
++			lprintf("swapchain: the display is drawn %s", whole ? "with a pass that does not encode: it cannot be "
++			                                                      "taken apart by draw"
++			                                                    : "by draw: a video's as they are, others encoded");
++		}
++	}
++	pthread_mutex_unlock(&g_plain);
++}
++
++//! Before a draw: the pass goes on as the kind that draw needs.
++static void
++by_draw(VkCommandBuffer cmd)
++{
++	if (!encoded_by_draw()) {
++		return;
++	}
++	bool change = false;
++	VkRenderPassBeginInfo on = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
++	pthread_mutex_lock(&g_plain);
++	struct cmd_state *c = cmd_of(cmd, false);
++	if (c != NULL && c->in_pass && !c->fixed) {
++		bool video = false;
++		for (size_t i = 0; i < SET_SLOTS && !video; i++) {
++			video = c->pushed_video[i] || (c->sets[i] != VK_NULL_HANDLE && video_set_of(c->sets[i]) != NULL);
++		}
++		if (!c->drawn) {
++			g_begin_plain = video;
++			c->drawn = true;
++		}
++		static bool said_video, said_change;
++		if (video && !said_video) {
++			said_video = true;
++			lprintf("swapchain: a draw that samples a video goes into the display as it is");
++		}
++		if (video != c->plain) {
++			change = true;
++			c->plain = video;
++			on.renderPass = c->more[video];
++			on.framebuffer = c->fb[video];
++			on.renderArea = c->area;
++			if (!said_change) {
++				said_change = true;
++				lprintf("swapchain: the display's pass changed its kind before a draw, now %s",
++				        video ? "plain" : "encoding");
++			}
++		}
++	}
++	pthread_mutex_unlock(&g_plain);
++	if (change) {
++		const VkMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++		                           .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
++		                           .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
++		                                            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
++		struct device *d = DEV(cmd);
++		d->CmdEndRenderPass(cmd);
++		d->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b,
++		                      0, NULL, 0, NULL);
++		d->CmdBeginRenderPass(cmd, &on, VK_SUBPASS_CONTENTS_INLINE);
++	}
++}
++
++static void
++by_draw_end(VkCommandBuffer cmd)
++{
++	if (!encoded_by_draw()) {
++		return;
++	}
++	pthread_mutex_lock(&g_plain);
++	struct cmd_state *c = cmd_of(cmd, false);
++	if (c != NULL) {
++		c->in_pass = false;
++	}
++	pthread_mutex_unlock(&g_plain);
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++layer_CmdEndRenderPass(VkCommandBuffer cmd)
++{
++	by_draw_end(cmd);
++	DEV(cmd)->CmdEndRenderPass(cmd);
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++layer_CmdEndRenderPass2(VkCommandBuffer cmd, const VkSubpassEndInfo *end)
++{
++	by_draw_end(cmd);
++	DEV(cmd)->CmdEndRenderPass2(cmd, end);
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++layer_CmdEndRenderPass2KHR(VkCommandBuffer cmd, const VkSubpassEndInfo *end)
++{
++	by_draw_end(cmd);
++	DEV(cmd)->CmdEndRenderPass2KHR(cmd, end);
++}
++
++//! A query cannot go over the end of a pass: from here on this one keeps its kind.
++static VKAPI_ATTR void VKAPI_CALL
++layer_CmdBeginQuery(VkCommandBuffer cmd, VkQueryPool pool, uint32_t query, VkQueryControlFlags flags)
++{
++	if (encoded_by_draw()) {
++		pthread_mutex_lock(&g_plain);
++		struct cmd_state *c = cmd_of(cmd, false);
++		if (c != NULL) {
++			c->fixed = true;
++		}
++		pthread_mutex_unlock(&g_plain);
++	}
++	DEV(cmd)->CmdBeginQuery(cmd, pool, query, flags);
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++layer_CmdDraw(VkCommandBuffer cmd, uint32_t vertices, uint32_t instances, uint32_t first_vertex, uint32_t first_instance)
++{
++	by_draw(cmd);
++	DEV(cmd)->CmdDraw(cmd, vertices, instances, first_vertex, first_instance);
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++layer_CmdDrawIndexed(VkCommandBuffer cmd,
++                     uint32_t indices,
++                     uint32_t instances,
++                     uint32_t first_index,
++                     int32_t vertex_offset,
++                     uint32_t first_instance)
++{
++	by_draw(cmd);
++	DEV(cmd)->CmdDrawIndexed(cmd, indices, instances, first_index, vertex_offset, first_instance);
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++layer_CmdDrawIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, uint32_t draws, uint32_t stride)
++{
++	by_draw(cmd);
++	DEV(cmd)->CmdDrawIndirect(cmd, buffer, offset, draws, stride);
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++layer_CmdDrawIndexedIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, uint32_t draws, uint32_t stride)
++{
++	by_draw(cmd);
++	DEV(cmd)->CmdDrawIndexedIndirect(cmd, buffer, offset, draws, stride);
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++layer_BeginCommandBuffer(VkCommandBuffer cmd, const VkCommandBufferBeginInfo *info)
++{
++	if (encoded_by_draw()) {
++		pthread_mutex_lock(&g_plain);
++		struct cmd_state *c = cmd_of(cmd, false);
++		if (c != NULL) {
++			*c = (struct cmd_state){.cmd = NULL};
++		}
++		pthread_mutex_unlock(&g_plain);
++	}
++	return DEV(cmd)->BeginCommandBuffer(cmd, info);
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++layer_CmdBindDescriptorSets(VkCommandBuffer cmd,
++                            VkPipelineBindPoint point,
++                            VkPipelineLayout layout,
++                            uint32_t first,
++                            uint32_t count,
++                            const VkDescriptorSet *sets,
++                            uint32_t dynamic_count,
++                            const uint32_t *dynamic)
++{
++	if (encoded_by_draw() && point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
++		pthread_mutex_lock(&g_plain);
++		struct cmd_state *c = cmd_of(cmd, true);
++		for (uint32_t i = 0; c != NULL && i < count && first + i < SET_SLOTS; i++) {
++			c->sets[first + i] = sets[i];
++			c->pushed_video[first + i] = false;
++		}
++		pthread_mutex_unlock(&g_plain);
++	}
++	DEV(cmd)->CmdBindDescriptorSets(cmd, point, layout, first, count, sets, dynamic_count, dynamic);
++}
++
++static void
++pushed(VkCommandBuffer cmd, VkPipelineBindPoint point, uint32_t set, uint32_t count, const VkWriteDescriptorSet *w)
++{
++	if (!encoded_by_draw() || point != VK_PIPELINE_BIND_POINT_GRAPHICS || set >= SET_SLOTS) {
++		return;
++	}
++	bool any = false, video = false;
++	pthread_mutex_lock(&g_plain);
++	for (uint32_t i = 0; i < count; i++) {
++		for (uint32_t k = 0; holds_images(w[i].descriptorType) && k < w[i].descriptorCount; k++) {
++			any = true;
++			video = video || view_is_video(w[i].pImageInfo[k].imageView);
++		}
++	}
++	struct cmd_state *c = any ? cmd_of(cmd, true) : NULL;
++	if (c != NULL) {
++		c->sets[set] = VK_NULL_HANDLE;
++		c->pushed_video[set] = video;
++	}
++	pthread_mutex_unlock(&g_plain);
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++layer_CmdPushDescriptorSet(VkCommandBuffer cmd,
++                           VkPipelineBindPoint point,
++                           VkPipelineLayout layout,
++                           uint32_t set,
++                           uint32_t count,
++                           const VkWriteDescriptorSet *writes)
++{
++	pushed(cmd, point, set, count, writes);
++	DEV(cmd)->CmdPushDescriptorSet(cmd, point, layout, set, count, writes);
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++layer_CmdPushDescriptorSetKHR(VkCommandBuffer cmd,
++                              VkPipelineBindPoint point,
++                              VkPipelineLayout layout,
++                              uint32_t set,
++                              uint32_t count,
++                              const VkWriteDescriptorSet *writes)
++{
++	pushed(cmd, point, set, count, writes);
++	DEV(cmd)->CmdPushDescriptorSetKHR(cmd, point, layout, set, count, writes);
++}
++
++//! A new set holds nothing, whatever a freed one of the same handle held.
++static VKAPI_ATTR VkResult VKAPI_CALL
++layer_AllocateDescriptorSets(VkDevice device, const VkDescriptorSetAllocateInfo *info, VkDescriptorSet *sets)
++{
++	VkResult r = DEV(device)->AllocateDescriptorSets(device, info, sets);
++	if (r == VK_SUCCESS && encoded_by_draw()) {
++		pthread_mutex_lock(&g_plain);
++		for (uint32_t i = 0; i < info->descriptorSetCount; i++) {
++			struct video_set *s = video_set_of(sets[i]);
++			if (s != NULL) {
++				*s = g_video_sets[--g_video_set_count];
++			}
++		}
++		pthread_mutex_unlock(&g_plain);
++	}
++	return r;
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++layer_UpdateDescriptorSets(VkDevice device,
++                           uint32_t write_count,
++                           const VkWriteDescriptorSet *writes,
++                           uint32_t copy_count,
++                           const VkCopyDescriptorSet *copies)
++{
++	if (encoded_by_draw()) {
++		pthread_mutex_lock(&g_plain);
++		for (uint32_t i = 0; i < write_count; i++) {
++			const VkWriteDescriptorSet *w = &writes[i];
++			for (uint32_t k = 0; holds_images(w->descriptorType) && k < w->descriptorCount; k++) {
++				video_bit_set(w->dstSet, w->dstBinding, w->dstArrayElement + k,
++				              view_is_video(w->pImageInfo[k].imageView));
++			}
++		}
++		for (uint32_t i = 0; i < copy_count; i++) {
++			const VkCopyDescriptorSet *c = &copies[i];
++			for (uint32_t k = 0; k < c->descriptorCount; k++) {
++				video_bit_set(c->dstSet, c->dstBinding, c->dstArrayElement + k,
++				              video_bit(video_set_of(c->srcSet), c->srcBinding, c->srcArrayElement + k));
++			}
++		}
++		pthread_mutex_unlock(&g_plain);
++	}
++	DEV(device)->UpdateDescriptorSets(device, write_count, writes, copy_count, copies);
++}
++
++static void
++template_add(VkDescriptorUpdateTemplate t, const VkDescriptorUpdateTemplateCreateInfo *ci)
++{
++	if (!encoded_by_draw()) {
++		return;
++	}
++	bool done = false;
++	pthread_mutex_lock(&g_plain);
++	for (size_t i = 0; i < PLAIN_MAX && !done; i++) {
++		if (g_templates[i].handle != VK_NULL_HANDLE) {
++			continue;
++		}
++		uint32_t n = 0;
++		for (uint32_t k = 0; k < ci->descriptorUpdateEntryCount; k++) {
++			const VkDescriptorUpdateTemplateEntry *e = &ci->pDescriptorUpdateEntries[k];
++			if (holds_images(e->descriptorType) && n < ARRAY_LEN(g_templates[i].e)) {
++				g_templates[i].e[n++] = (struct image_entry){e->dstBinding, e->dstArrayElement,
++				                                             e->descriptorCount, e->offset, e->stride};
++			}
++		}
++		g_templates[i].handle = t;
++		g_templates[i].count = n;
++		done = true;
++	}
++	pthread_mutex_unlock(&g_plain);
++	if (!done) {
++		lprintf("swapchain: no room to follow another descriptor template: a video set by it is not seen");
++	}
++}
++
++static void
++template_gone(VkDescriptorUpdateTemplate t)
++{
++	if (!encoded_by_draw() || t == VK_NULL_HANDLE) {
++		return;
++	}
++	pthread_mutex_lock(&g_plain);
++	for (size_t i = 0; i < PLAIN_MAX; i++) {
++		if (g_templates[i].handle == t) {
++			g_templates[i].handle = VK_NULL_HANDLE;
++		}
++	}
++	pthread_mutex_unlock(&g_plain);
++}
++
++static void
++template_used(VkDescriptorSet set, VkDescriptorUpdateTemplate t, const void *data)
++{
++	if (!encoded_by_draw()) {
++		return;
++	}
++	pthread_mutex_lock(&g_plain);
++	for (size_t i = 0; i < PLAIN_MAX; i++) {
++		for (uint32_t k = 0; g_templates[i].handle == t && k < g_templates[i].count; k++) {
++			const struct image_entry *e = &g_templates[i].e[k];
++			for (uint32_t n = 0; n < e->count; n++) {
++				VkDescriptorImageInfo info;
++				memcpy(&info, (const char *)data + e->offset + n * e->stride, sizeof(info));
++				video_bit_set(set, e->binding, e->element + n, view_is_video(info.imageView));
++			}
++		}
++	}
++	pthread_mutex_unlock(&g_plain);
++}
++
++#define TEMPLATE_CALLS(SUFFIX)                                                                                         \
++	static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDescriptorUpdateTemplate##SUFFIX(                            \
++	    VkDevice device, const VkDescriptorUpdateTemplateCreateInfo *ci, const VkAllocationCallbacks *alloc,       \
++	    VkDescriptorUpdateTemplate *out)                                                                           \
++	{                                                                                                              \
++		VkResult r = DEV(device)->CreateDescriptorUpdateTemplate##SUFFIX(device, ci, alloc, out);              \
++		if (r == VK_SUCCESS) {                                                                                 \
++			template_add(*out, ci);                                                                        \
++		}                                                                                                      \
++		return r;                                                                                              \
++	}                                                                                                              \
++	static VKAPI_ATTR void VKAPI_CALL layer_DestroyDescriptorUpdateTemplate##SUFFIX(                               \
++	    VkDevice device, VkDescriptorUpdateTemplate t, const VkAllocationCallbacks *alloc)                         \
++	{                                                                                                              \
++		template_gone(t);                                                                                      \
++		DEV(device)->DestroyDescriptorUpdateTemplate##SUFFIX(device, t, alloc);                                \
++	}                                                                                                              \
++	static VKAPI_ATTR void VKAPI_CALL layer_UpdateDescriptorSetWithTemplate##SUFFIX(                               \
++	    VkDevice device, VkDescriptorSet set, VkDescriptorUpdateTemplate t, const void *data)                      \
++	{                                                                                                              \
++		template_used(set, t, data);                                                                           \
++		DEV(device)->UpdateDescriptorSetWithTemplate##SUFFIX(device, set, t, data);                            \
++	}
++
++TEMPLATE_CALLS()
++TEMPLATE_CALLS(KHR)
++
+ //! Says once per format and usage how the compositor writes its display's images: an sRGB view encodes what is drawn.
+ static VKAPI_ATTR VkResult VKAPI_CALL
+ layer_CreateImageView(VkDevice device, const VkImageViewCreateInfo *ci, const VkAllocationCallbacks *alloc, VkImageView *out)
+@@ -3452,11 +4183,12 @@ layer_CreateImageView(VkDevice device, const VkImageViewCreateInfo *ci, const Vk
+ 	if (say) {
+ 		lprintf("swapchain: a view of format %d usage 0x%x of the images of format %d%s", ci->format, usage, own,
+ 		        !ovrd_display_is_srgb(ci->format) ? ""
++		        : encoded_by_draw() ? ": and a plain one, for the draws that sample a video"
+ 		        : drawn_encoded()                ? ": made a plain one, nothing is encoded"
+ 		                                         : ": drawing through it encodes to sRGB");
+ 	}
+ 	VkImageViewCreateInfo to = *ci;
+-	const bool plain = ours && drawn_encoded() && ovrd_display_is_srgb(ci->format);
++	const bool plain = ours && drawn_encoded() && !encoded_by_draw() && ovrd_display_is_srgb(ci->format);
+ 	if (plain) {
+ 		to.format = OVRD_DISPLAY_SCANOUT_FORMAT;
+ 	}
+@@ -3464,6 +4196,13 @@ layer_CreateImageView(VkDevice device, const VkImageViewCreateInfo *ci, const Vk
+ 	if (r == VK_SUCCESS && plain) {
+ 		PLAIN_SET(g_plain_views, VK_NULL_HANDLE, *out);
+ 	}
++	if (r == VK_SUCCESS && encoded_by_draw()) {
++		if (ours && ovrd_display_is_srgb(ci->format)) {
++			view_pair_add(DEV(device), ci, *out);
++		} else if (is_video_format(ci->format)) {
++			video_view_add(*out);
++		}
++	}
+ 	return r;
+ }
+ 
+@@ -4447,6 +5186,30 @@ static const struct entry k_device_entries[] = {
+     E(DestroyFence),
+ };
+ 
++//! Only with encoded_by_draw(), and only those the device has: other runs do not pay for them.
++static const struct entry k_by_draw_entries[] = {
++    E(CmdEndRenderPass),
++    E(CmdEndRenderPass2),
++    E(CmdEndRenderPass2KHR),
++    E(CmdBeginQuery),
++    E(CmdDraw),
++    E(CmdDrawIndexed),
++    E(CmdDrawIndirect),
++    E(CmdDrawIndexedIndirect),
++    E(CmdBindDescriptorSets),
++    E(CmdPushDescriptorSet),
++    E(CmdPushDescriptorSetKHR),
++    E(BeginCommandBuffer),
++    E(AllocateDescriptorSets),
++    E(UpdateDescriptorSets),
++    E(CreateDescriptorUpdateTemplate),
++    E(DestroyDescriptorUpdateTemplate),
++    E(UpdateDescriptorSetWithTemplate),
++    E(CreateDescriptorUpdateTemplateKHR),
++    E(DestroyDescriptorUpdateTemplateKHR),
++    E(UpdateDescriptorSetWithTemplateKHR),
++};
++
+ //! Calls the layer only wraps (in their queue's lock, or timed): available exactly when the device has them.
+ static const struct entry k_queue_passthrough[] = {
+     E(CmdBeginRenderPass2),
+@@ -4487,6 +5250,9 @@ layer_GetDeviceProcAddr(VkDevice device, const char *name)
+ 		return NULL;
+ 	}
+ 	PFN_vkVoidFunction fn = d->inst->active ? find_entry(k_device_entries, ARRAY_LEN(k_device_entries), name) : NULL;
++	if (fn == NULL && d->inst->active && encoded_by_draw() && d->gdpa(device, name) != NULL) {
++		fn = find_entry(k_by_draw_entries, ARRAY_LEN(k_by_draw_entries), name);
++	}
+ 	if (fn != NULL && find_entry(k_queue_passthrough, ARRAY_LEN(k_queue_passthrough), name) != NULL &&
+ 	    d->gdpa(device, name) == NULL) {
+ 		// Only locked around the device's own: one the device does not have stays unavailable.
+@@ -4528,6 +5294,9 @@ layer_GetInstanceProcAddr(VkInstance instance, const char *name)
+ 		if (fn == NULL) {
+ 			fn = find_entry(k_device_entries, ARRAY_LEN(k_device_entries), name);
+ 		}
++		if (fn == NULL && encoded_by_draw() && inst->gipa(instance, name) != NULL) {
++			fn = find_entry(k_by_draw_entries, ARRAY_LEN(k_by_draw_entries), name);
++		}
+ 		if (fn != NULL) {
+ 			return fn;
+ 		}
+-- 
+2.53.0
+

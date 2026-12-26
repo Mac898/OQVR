@@ -1,0 +1,659 @@
+From 7f283572404f476b30a0f8b5f8898126ce62dbfe Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Tue, 15 Dec 2026 15:37:12 +1100
+Subject: [PATCH] d/quest2: read a controller's calibration over the link when
+ none is cached
+
+OQVR_CTRL_CAL_READ=1 (default off). A controller that reports with no blob
+in OQVR_CTRL_CAL_DIR gets its calibration (register 0x2b, 8160 bytes) read
+by one reader thread over the controllers' own link: 255 relay reads of 32
+bytes, each under the syncboss writer lock and awaited (at most 3 s), the
+packet the kernel allows as SB_CMD_WL_CAL_READ. The blob is checked to
+parse, stored in that directory (under /tmp/ only, mode 600, through a
+temporary name and a rename) and loaded at the controller's next report, so
+its factory IMU calibration and the LED tracker join without a new session,
+whenever the controller is woken. A read with no reply is tried again on a
+later report, at the earliest 5 s later; a refusal, a reply of another
+shape or a blob that does not parse ends the reads of that controller for
+the run. The read stops with the controllers, within one reply timeout.
+---
+ doc/quest2-native-linux.md             |   1 +
+ src/xrt/drivers/quest2/q2_controller.c | 157 +++++++++++++++++++++++++
+ src/xrt/drivers/quest2/q2_ctrl.c       | 103 +++++++++++++++-
+ src/xrt/drivers/quest2/q2_ctrl.h       |  55 +++++++++
+ src/xrt/drivers/quest2/q2_ctrl_model.c |  82 ++++++++++++-
+ src/xrt/drivers/quest2/q2_ctrl_model.h |  26 ++++
+ 6 files changed, 419 insertions(+), 5 deletions(-)
+
+diff --git a/doc/quest2-native-linux.md b/doc/quest2-native-linux.md
+index 777c0d07e..f2f8c34c7 100644
+--- a/doc/quest2-native-linux.md
++++ b/doc/quest2-native-linux.md
+@@ -127,6 +127,7 @@ Each file documents its own switches at the top. The main ones:
+ | `OQVR_CAM_AE`, ... | the cameras' exposure loop | `q2_ae.h` |
+ | `OQVR_CTRL_ENABLE=1` | the Touch controllers: inputs, 3DoF orientation, haptics with `OQVR_CTRL_HAPTICS=1` | `q2_controller.c` |
+ | `OQVR_CTRL_6DOF=1`, ... | the controllers' position from their LEDs in the tracking cameras | `q2_cstl.h` |
++| `OQVR_CTRL_CAL_DIR=dir`, `OQVR_CTRL_CAL_READ=1` | each controller's calibration blob (LED model, IMU calibration) from that directory; with the read on, one with no blob there gets it read over the link when it reports and stored there (a directory under `/tmp/` only) | `q2_controller.c` |
+ | `OQVR_STAGE_RECENTRE`, `OQVR_STAGE_FLOOR_HEIGHT_M`, `OQVR_PROX_MODE`, ... | recentre button, floor height, the wearer's presence from the proximity sensor | `q2_comfort.h` |
+ | `OQVR_STAGE_BOUNDARY_M` | a stationary boundary's radius around the STAGE origin (default 0: no bounds) | `comp_compositor.c` |
+ 
+diff --git a/src/xrt/drivers/quest2/q2_controller.c b/src/xrt/drivers/quest2/q2_controller.c
+index 1ee9c8ceb..b501b1a24 100644
+--- a/src/xrt/drivers/quest2/q2_controller.c
++++ b/src/xrt/drivers/quest2/q2_controller.c
+@@ -29,6 +29,15 @@
+  * grip-space Touch meshes); OQVR_CTRL_GRIP=same makes grip = aim.
+  *
+  * Position needs OQVR_CTRL_6DOF=1, the cameras running and the controller's LED model loaded (OQVR_CTRL_CAL_DIR).
++ * With OQVR_CTRL_CAL_READ=1 (default off: the blobs must already be in OQVR_CTRL_CAL_DIR) a controller that reports
++ * with no blob there gets its calibration read over this link (q2_ctrl_cal_read: register 0x2b, about a second,
++ * one controller at a time, by one reader thread, each read under the syncboss writer lock), stored in that
++ * directory (q2_ctrl_model_store, a directory under /tmp/ only) and loaded at its next report: its factory IMU
++ * calibration and the LED tracker then join without a new session. The read starts at its first report, so a
++ * controller woken at any time during the run gets its calibration then. A read that gets no reply (the controller
++ * went asleep) is tried again on a later report, at the earliest CAL_RETRY_NS later; a refusal (the kernel's or the
++ * MCU's), a reply of another shape or a blob that does not parse ends the reads of that controller for the run.
++ * One line per read with its outcome (bytes, seconds; never the id or the blob).
+  * The LED constellation tracker's poses (q2_cstl.h) are then fused with the IMU orientation (q2_ctrl_fusion.h):
+  *  - The position is tracked while the newest taken pose arrived at most OQVR_CTRL_6DOF_HOLD_MS ago (default 150).
+  *    The orientation is aligned to the optical poses from the first one on.
+@@ -133,6 +142,7 @@ DEBUG_GET_ONCE_BOOL_OPTION(q2_ctrl_led_schedule, "OQVR_CTRL_LED_SCHEDULE", false
+ DEBUG_GET_ONCE_OPTION(q2_ctrl_imu_dump, "OQVR_CTRL_IMU_DUMP", NULL)
+ DEBUG_GET_ONCE_OPTION(q2_ctrl_grip, "OQVR_CTRL_GRIP", NULL)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2_ctrl_haptics, "OQVR_CTRL_HAPTICS", false)
++DEBUG_GET_ONCE_BOOL_OPTION(q2_ctrl_cal_read, "OQVR_CTRL_CAL_READ", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2_ctrl_6dof_tilt_check, "OQVR_CTRL_6DOF_TILT_CHECK", true)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2_ctrl_orient_predict, "OQVR_CTRL_ORIENT_PREDICT", true)
+ DEBUG_GET_ONCE_OPTION(q2_ctrl_orient_predict_ms, "OQVR_CTRL_ORIENT_PREDICT_MS", NULL)
+@@ -267,8 +277,22 @@ struct q2_ctrl_sys
+ 	bool hap_said_off, hap_said_cap;
+ 	int hap_last; //!< the hand written last: the other one goes first when both have a write due
+ 	struct q2_hap_state hap[Q2_CTRL_HANDS]; //!< q2_hap.h, under hap_lock
++
++	//! OQVR_CTRL_CAL_READ: the one reader of the controllers' calibration over the link (cal_lock, cal_cond: a
++	//! request or stop). Per hand: the id asked for (0: none), the id whose reads ended for the run, and the
++	//! earliest next try after a read that got no reply.
++	bool cal_on, cal_started;
++	volatile int cal_stop;
++	pthread_t cal_thread;
++	pthread_mutex_t cal_lock;
++	pthread_cond_t cal_cond;
++	uint64_t cal_want[Q2_CTRL_HANDS], cal_given_up[Q2_CTRL_HANDS];
++	int64_t cal_next_ns[Q2_CTRL_HANDS];
+ };
+ 
++//! OQVR_CTRL_CAL_READ: a read that got no reply is tried again at the earliest this long after it ended.
++#define CAL_RETRY_NS 5000000000LL
++
+ static inline struct q2_controller *
+ q2_controller(struct xrt_device *xdev)
+ {
+@@ -882,6 +906,120 @@ orient_cal_maybe(struct q2_ctrl_sys *sys, int hand)
+ 	}
+ }
+ 
++// ---- the calibration read (OQVR_CTRL_CAL_READ) -----------------------------------------------------------------------
++
++static int64_t
++cal_now_ns(void)
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
++}
++
++static const char *const cal_result_names[] = {
++    "read",
++    "not sent (the link is not running)",
++    "stopped (the end of the run)",
++    "no reply (the controller went quiet: asleep or away)",
++    "the write failed",
++    "refused by the MCU (a status instead of data)",
++    "a reply of another length",
++};
++
++static void *
++cal_thread(void *ptr)
++{
++	struct q2_ctrl_sys *sys = ptr;
++	static uint8_t blob[Q2_CTRL_CAL_SIZE];
++
++	pthread_mutex_lock(&sys->cal_lock);
++	while (!sys->cal_stop) {
++		int hand = sys->cal_want[0] != 0 ? 0 : sys->cal_want[1] != 0 ? 1 : -1;
++		if (hand < 0) {
++			pthread_cond_wait(&sys->cal_cond, &sys->cal_lock);
++			continue;
++		}
++		uint64_t id = sys->cal_want[hand];
++		pthread_mutex_unlock(&sys->cal_lock);
++
++		const char *name = hand ? "right" : "left";
++		SAY("%s: calibration: none in OQVR_CTRL_CAL_DIR yet: reading it over the link (OQVR_CTRL_CAL_READ)\n", name);
++		int64_t t0 = cal_now_ns();
++		uint32_t done = 0;
++		int werr = 0;
++		int rc = q2_ctrl_cal_read(&sys->link, hand, id, blob, &done, &sys->cal_stop, &werr);
++		double secs = (double)(cal_now_ns() - t0) / 1e9;
++		bool retry = rc == Q2_CTRL_CAL_NO_REPLY || rc == Q2_CTRL_CAL_STOPPED || rc == Q2_CTRL_CAL_NOT_SENT;
++		const char *what = rc >= 0 && rc <= Q2_CTRL_CAL_BAD_REPLY ? cal_result_names[rc] : "?";
++		if (rc == Q2_CTRL_CAL_OK) {
++			char err[160];
++			int st = q2_ctrl_model_store(hand, id, blob, sizeof(blob), err, sizeof(err));
++			if (st == 0) {
++				SAY("%s: calibration read: %u bytes in %.1f s, stored; loaded at the controller's next report\n",
++				    name, done, secs);
++			} else {
++				SAY("%s: calibration read: %u bytes in %.1f s, not stored (%s%s%s): no more reads of this "
++				    "controller in this run\n",
++				    name, done, secs, st == -EINVAL ? "it does not parse" : strerror(-st), err[0] ? ": " : "", err);
++			}
++		} else if (rc == Q2_CTRL_CAL_WRITE_ERR) {
++			SAY("%s: calibration read stopped at %u of %u bytes after %.1f s: the write failed (%s%s): no more reads "
++			    "of this controller in this run\n",
++			    name, done, Q2_CTRL_CAL_SIZE, secs, strerror(-werr),
++			    werr == -EPERM ? ", refused by the kernel: no allowlist entry" : "");
++		} else {
++			SAY("%s: calibration read stopped at %u of %u bytes after %.1f s: %s%s\n", name, done, Q2_CTRL_CAL_SIZE,
++			    secs, what,
++			    retry ? (rc == Q2_CTRL_CAL_NO_REPLY ? ": tried again when it reports, at the earliest in 5 s" : "")
++			          : ": no more reads of this controller in this run");
++		}
++
++		pthread_mutex_lock(&sys->cal_lock);
++		sys->cal_want[hand] = 0;
++		if (rc == Q2_CTRL_CAL_NO_REPLY) {
++			sys->cal_next_ns[hand] = cal_now_ns() + CAL_RETRY_NS;
++		} else if (rc != Q2_CTRL_CAL_STOPPED && rc != Q2_CTRL_CAL_NOT_SENT) {
++			sys->cal_given_up[hand] = id; // stored (its file now loads), or a refusal: never asked again
++		}
++	}
++	pthread_mutex_unlock(&sys->cal_lock);
++	return NULL;
++}
++
++/*!
++ * OQVR_CTRL_CAL_READ: ask the reader thread for the calibration of @p hand when its controller (@p id) has no file
++ * (q2_ctrl_model_missing), no read of it runs or ended for good, and no retry wait is pending. Reader thread.
++ */
++static void
++cal_read_maybe(struct q2_ctrl_sys *sys, int hand, uint64_t id)
++{
++	uint64_t mid = 0;
++	if (!sys->cal_on || id == 0 || !q2_ctrl_model_missing(hand, &mid) || mid != id) {
++		return;
++	}
++	int64_t now = cal_now_ns();
++	pthread_mutex_lock(&sys->cal_lock);
++	if (sys->cal_started && !sys->cal_stop && sys->cal_want[hand] == 0 && sys->cal_given_up[hand] != id && now >= sys->cal_next_ns[hand]) {
++		sys->cal_want[hand] = id;
++		pthread_cond_signal(&sys->cal_cond);
++	}
++	pthread_mutex_unlock(&sys->cal_lock);
++}
++
++//! Stop and join the calibration reader (the last device's destroy, before the link stops).
++static void
++cal_close(struct q2_ctrl_sys *sys)
++{
++	pthread_mutex_lock(&sys->cal_lock);
++	bool started = sys->cal_started;
++	sys->cal_stop = 1;
++	pthread_cond_signal(&sys->cal_cond);
++	pthread_mutex_unlock(&sys->cal_lock);
++	if (started) {
++		pthread_join(sys->cal_thread, NULL); // a read in progress ends within one reply timeout
++	}
++}
++
+ static void
+ input_cb(void *user, int hand, int64_t ts_ns, const struct q2_ctrl_input *in)
+ {
+@@ -911,6 +1049,7 @@ input_cb(void *user, int hand, int64_t ts_ns, const struct q2_ctrl_input *in)
+ 		u_system_menu_toggle("right Meta button");
+ 	}
+ 	q2_ctrl_model_note(hand, in->id); // OQVR_CTRL_CAL_DIR: load the LED model once per controller
++	cal_read_maybe(sys, hand, in->id); // OQVR_CTRL_CAL_READ: none there: read it over the link
+ 	orient_cal_maybe(sys, hand);
+ #ifdef XRT_MODULE_CONSTELLATION_TRACKING
+ 	cstl_join(sys, hand);
+@@ -1072,6 +1211,8 @@ q2_controller_set_output(struct xrt_device *xdev, enum xrt_output_name name, con
+ static void
+ sys_free(struct q2_ctrl_sys *sys)
+ {
++	pthread_cond_destroy(&sys->cal_cond);
++	pthread_mutex_destroy(&sys->cal_lock);
+ 	pthread_cond_destroy(&sys->hap_cond);
+ 	pthread_mutex_destroy(&sys->hap_lock);
+ 	free(sys);
+@@ -1473,6 +1614,7 @@ q2_controller_destroy(struct xrt_device *xdev)
+ #endif
+ 		u_floor_unregister(sys);  // waits for a floor call in progress (it takes sys->lock, not held here)
+ 		u_system_menu_set_recentre(NULL, sys); // the menu (and its thread) is gone before the devices
++		cal_close(sys);           // a calibration read in progress ends while the link runs
+ 		hap_close(sys);           // a pulse still on gets its 0 while the link runs
+ 		q2_ctrl_stop(&sys->link); // beacon stop, reader joined, devices closed
+ 		if (sys->imu_dump != NULL) {
+@@ -1617,6 +1759,10 @@ q2_controllers_create(struct xrt_device *head, struct xrt_device **out_left, str
+ 	pthread_condattr_setclock(&ca, CLOCK_MONOTONIC); // hap_wait_until's deadlines
+ 	pthread_cond_init(&sys->hap_cond, &ca);
+ 	pthread_condattr_destroy(&ca);
++	// The reads only where their blobs can be kept: OQVR_CTRL_CAL_DIR, a directory under /tmp/.
++	sys->cal_on = debug_get_bool_option_q2_ctrl_cal_read() && q2_ctrl_model_can_store();
++	pthread_mutex_init(&sys->cal_lock, NULL);
++	pthread_cond_init(&sys->cal_cond, NULL);
+ 	for (int h = 0; h < Q2_CTRL_HANDS; h++) {
+ 		q2_hap_init(&sys->hap[h]);
+ 	}
+@@ -1654,6 +1800,17 @@ q2_controllers_create(struct xrt_device *head, struct xrt_device **out_left, str
+ 	if (sys->hap_on) {
+ 		sys->hap_started = pthread_create(&sys->hap_thread, NULL, hap_thread, sys) == 0;
+ 	}
++	if (sys->cal_on) {
++		pthread_mutex_lock(&sys->cal_lock);
++		sys->cal_started = pthread_create(&sys->cal_thread, NULL, cal_thread, sys) == 0;
++		pthread_mutex_unlock(&sys->cal_lock);
++	}
++	SAY("calibration read: %s (OQVR_CTRL_CAL_READ)\n",
++	    !debug_get_bool_option_q2_ctrl_cal_read()
++	        ? "off (only blobs already in OQVR_CTRL_CAL_DIR are loaded)"
++	    : !sys->cal_on      ? "off: OQVR_CTRL_CAL_DIR is not a directory under /tmp/ to keep the blobs in"
++	    : sys->cal_started ? "on: a controller with no blob in OQVR_CTRL_CAL_DIR gets it read over the link"
++	                       : "on, but the reader did not start: off");
+ 	SAY("haptics: %s (OQVR_CTRL_HAPTICS); grip: %s (OQVR_CTRL_GRIP)\n",
+ 	    !sys->hap_on        ? "off, nothing is written"
+ 	    : sys->hap_started ? "on: the controllers' haptic register 0x97"
+diff --git a/src/xrt/drivers/quest2/q2_ctrl.c b/src/xrt/drivers/quest2/q2_ctrl.c
+index 229e10857..9a095d4ed 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl.c
++++ b/src/xrt/drivers/quest2/q2_ctrl.c
+@@ -362,11 +362,18 @@ reader_thread(void *arg)
+ }
+ 
+ /*!
+- * Wait for a reply of @p type with sequence @p seq on the control device. Returns the reply's payload length
+- * (copied to @p out, at most @p max) or -errno.
++ * Wait for a reply of @p type or @p type2 with sequence @p seq on the control device. Returns the reply's payload
++ * length (copied to @p out, at most @p max; its type in @p got_type unless NULL) or -errno.
+  */
+ static int
+-wait_reply_ms(struct q2_ctrl *c, uint8_t type, uint8_t seq, uint8_t *out, size_t max, int timeout_ms)
++wait_reply_types(struct q2_ctrl *c,
++                 uint8_t type,
++                 uint8_t type2,
++                 uint8_t seq,
++                 uint8_t *out,
++                 size_t max,
++                 int timeout_ms,
++                 uint8_t *got_type)
+ {
+ 	uint8_t buf[512];
+ 	int64_t end = mono_ns() + (int64_t)timeout_ms * 1000000LL;
+@@ -390,15 +397,28 @@ wait_reply_ms(struct q2_ctrl *c, uint8_t type, uint8_t seq, uint8_t *out, size_t
+ 		}
+ 		const uint8_t *pkt = buf + hl;
+ 		size_t pl = pkt[2];
+-		if (pkt[0] != type || pkt[1] != seq || hl + 3 + pl > (size_t)r) {
++		if ((pkt[0] != type && pkt[0] != type2) || pkt[1] != seq || hl + 3 + pl > (size_t)r) {
+ 			continue;
+ 		}
+ 		size_t n = pl < max ? pl : max;
+ 		memcpy(out, pkt + 3, n);
++		if (got_type != NULL) {
++			*got_type = pkt[0];
++		}
+ 		return (int)pl;
+ 	}
+ }
+ 
++/*!
++ * Wait for a reply of @p type with sequence @p seq on the control device. Returns the reply's payload length
++ * (copied to @p out, at most @p max) or -errno.
++ */
++static int
++wait_reply_ms(struct q2_ctrl *c, uint8_t type, uint8_t seq, uint8_t *out, size_t max, int timeout_ms)
++{
++	return wait_reply_types(c, type, type, seq, out, max, timeout_ms, NULL);
++}
++
+ static int
+ wait_reply(struct q2_ctrl *c, uint8_t type, uint8_t seq, uint8_t *out, size_t max)
+ {
+@@ -668,6 +688,81 @@ q2_ctrl_haptic_drain(struct q2_ctrl *c, int hand, int timeout_ms)
+ 	return n >= 0;
+ }
+ 
++// ---- the calibration read (only when asked) ------------------------------------------------------------------------
++
++size_t
++q2_ctrl_build_cal_read(uint8_t out[Q2_CTRL_CAL_READ_LEN], uint8_t seq, uint64_t id, uint32_t off)
++{
++	if (seq < 1 || seq > 253 || id == 0 || off % Q2_CTRL_CAL_CHUNK != 0 || off >= Q2_CTRL_CAL_SIZE) {
++		return 0;
++	}
++	memset(out, 0, Q2_CTRL_CAL_READ_LEN);
++	out[0] = 0x02;
++	out[1] = seq;
++	out[2] = 1 + 20 + 8;
++	out[3] = 0x8f;
++	put_le(out + 4, id, 8);
++	out[4 + 16] = 0x60; // relay timeout 0x960
++	out[4 + 17] = 0x09;
++	out[4 + 19] = Q2_CTRL_CAL_REG;
++	put_le(out + 24, off, 4);
++	put_le(out + 28, Q2_CTRL_CAL_CHUNK, 4);
++	return Q2_CTRL_CAL_READ_LEN;
++}
++
++int
++q2_ctrl_cal_read(struct q2_ctrl *c,
++                 int hand,
++                 uint64_t id,
++                 uint8_t out[Q2_CTRL_CAL_SIZE],
++                 uint32_t *done,
++                 const volatile int *stop,
++                 int *err_out)
++{
++	*done = 0;
++	if (err_out != NULL) {
++		*err_out = 0;
++	}
++	if (hand < 0 || hand >= Q2_CTRL_HANDS || id == 0 || !c->running || c->fd_main < 0) {
++		return Q2_CTRL_CAL_NOT_SENT;
++	}
++	for (uint32_t off = 0; off < Q2_CTRL_CAL_SIZE; off += Q2_CTRL_CAL_CHUNK) {
++		if (c->stop || (stop != NULL && *stop)) {
++			return Q2_CTRL_CAL_STOPPED;
++		}
++		uint8_t pkt[Q2_CTRL_CAL_READ_LEN], r[64], type = 0;
++		uint8_t seq = (uint8_t)(Q2_CTRL_SEQ_CAL_FIRST + c->cal_seq++ % Q2_CTRL_SEQ_CAL_COUNT);
++		size_t n = q2_ctrl_build_cal_read(pkt, seq, id, off);
++		pthread_mutex_lock(&q2_sb_tx_lock);
++		int rc = send_pkt(c, pkt, n);
++		int len = rc == 0 ? wait_reply_types(c, PKT_REPORT, PKT_STATUS, seq, r, sizeof(r), Q2_CTRL_CAL_REPLY_MS, &type)
++		                  : rc;
++		pthread_mutex_unlock(&q2_sb_tx_lock);
++		if (rc != 0) {
++			if (err_out != NULL) {
++				*err_out = rc;
++			}
++			return Q2_CTRL_CAL_WRITE_ERR;
++		}
++		if (len < 0) {
++			return Q2_CTRL_CAL_NO_REPLY;
++		}
++		if (type == PKT_STATUS) {
++			return Q2_CTRL_CAL_REFUSED;
++		}
++		// the relay header (20 bytes), then the 32 bytes; or the header, the 8-byte request, then the 32 bytes
++		if (len == 20 + Q2_CTRL_CAL_CHUNK) {
++			memcpy(out + off, r + 20, Q2_CTRL_CAL_CHUNK);
++		} else if (len == 20 + 8 + Q2_CTRL_CAL_CHUNK) {
++			memcpy(out + off, r + 28, Q2_CTRL_CAL_CHUNK);
++		} else {
++			return Q2_CTRL_CAL_BAD_REPLY;
++		}
++		*done = off + Q2_CTRL_CAL_CHUNK;
++	}
++	return Q2_CTRL_CAL_OK;
++}
++
+ void
+ q2_ctrl_stop(struct q2_ctrl *c)
+ {
+diff --git a/src/xrt/drivers/quest2/q2_ctrl.h b/src/xrt/drivers/quest2/q2_ctrl.h
+index 088423097..0f768ae4c 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl.h
++++ b/src/xrt/drivers/quest2/q2_ctrl.h
+@@ -50,6 +50,14 @@
+  * u32 status). The timeout is the one of the other relay writes. Whether the controller holds the level until
+  * it changes or treats the byte as a pulse is not known, so the caller always ends a pulse with an explicit 0.
+  *
++ * The calibration read (q2_ctrl_cal_read; only when the caller asks, OQVR_CTRL_CAL_READ=1 in the quest2 driver,
++ * default off): the controller's calibration blob, register 0x2b, 0x1fe0 = 8160 bytes, in 255 relay reads of 32
++ * bytes, the packet oqvr-ctrllink's --cal-read sends (the kernel's SB_CMD_WL_CAL_READ): 02 seq 1d 8f + {le64
++ * controller id, 8 x 00, 60 09 (timeout 0x960), 00, 2b} + {le32 offset, le32 32}; 32 bytes, seq rotating over
++ * d0..df. One read at a time under the syncboss writer lock, each awaited (at most 3 s, as oqvr-ctrllink): the
++ * reply 0x8f with the same seq carries the relay header and the 32 bytes (or the header, the 8-byte request and
++ * the 32 bytes); a 0x7d status with that seq is the MCU's refusal. Nothing is written to the controller.
++ *
+  * Pure C (no Monado types) so a host test can link it.
+  *
+  * @ingroup drv_quest2
+@@ -87,6 +95,15 @@ extern "C" {
+ #define Q2_CTRL_SEQ_HAPTIC 0xc8 //!< + hand
+ #define Q2_CTRL_HAPTIC_LEN 25
+ 
++//! The calibration read (q2_ctrl_build_cal_read, q2_ctrl_cal_read): register, blob size, chunk, sequence ids.
++#define Q2_CTRL_CAL_REG 0x2b
++#define Q2_CTRL_CAL_SIZE 0x1fe0 //!< 8160 bytes
++#define Q2_CTRL_CAL_CHUNK 32
++#define Q2_CTRL_CAL_READ_LEN 32 //!< 4 + the 20-byte relay header + {le32 offset, le32 length}
++#define Q2_CTRL_SEQ_CAL_FIRST 0xd0
++#define Q2_CTRL_SEQ_CAL_COUNT 16
++#define Q2_CTRL_CAL_REPLY_MS 3000
++
+ #define Q2_CTRL_BTN_AX (1u << 0)
+ #define Q2_CTRL_BTN_BY (1u << 1)
+ #define Q2_CTRL_BTN_STICK (1u << 2)
+@@ -166,6 +183,20 @@ struct q2_ctrl
+ 
+ 	bool led_done; //!< the LED schedule went out (or was tried) once: never again in this run
+ 	struct q2_ctrl_led_result led;
++
++	uint32_t cal_seq; //!< the calibration reads' sequence counter (q2_ctrl_cal_read; one caller at a time)
++};
++
++//! How a calibration read (q2_ctrl_cal_read) ended.
++enum q2_ctrl_cal_result
++{
++	Q2_CTRL_CAL_OK = 0,
++	Q2_CTRL_CAL_NOT_SENT,  //!< the link is not running, no such hand, or id 0: nothing sent
++	Q2_CTRL_CAL_STOPPED,   //!< the caller's stop flag or the link's stop: ended between two reads
++	Q2_CTRL_CAL_NO_REPLY,  //!< a read got no reply in Q2_CTRL_CAL_REPLY_MS (the controller went away or asleep)
++	Q2_CTRL_CAL_WRITE_ERR, //!< the write failed (the kernel refused it, or another error)
++	Q2_CTRL_CAL_REFUSED,   //!< the MCU answered a read with a status, not data
++	Q2_CTRL_CAL_BAD_REPLY, //!< a reply of an unexpected length
+ };
+ 
+ /*!
+@@ -267,6 +298,30 @@ q2_ctrl_haptic(struct q2_ctrl *c, int hand, uint8_t amplitude);
+ bool
+ q2_ctrl_haptic_drain(struct q2_ctrl *c, int hand, int timeout_ms);
+ 
++/*!
++ * The relay read of 32 bytes of the calibration register 0x2b at @p off of controller @p id with sequence id @p seq
++ * (Q2_CTRL_CAL_READ_LEN bytes into @p out); 0 for a seq outside 1..253, id 0, or an offset that is not a multiple
++ * of 32 inside the blob (nothing built).
++ */
++size_t
++q2_ctrl_build_cal_read(uint8_t out[Q2_CTRL_CAL_READ_LEN], uint8_t seq, uint64_t id, uint32_t off);
++
++/*!
++ * Read the calibration blob of controller @p id (the controller of @p hand) into @p out (Q2_CTRL_CAL_SIZE bytes):
++ * 255 reads, each under the syncboss writer lock and awaited (see the file comment); the first one that fails ends
++ * it. @p done gets the bytes read. @p stop (may be NULL) is checked before each read, as is the link's own stop.
++ * Blocks about a second when the controller answers, at most Q2_CTRL_CAL_REPLY_MS more when it does not: call it
++ * off the reader thread. Returns a q2_ctrl_cal_result; @p err_out (may be NULL) gets -errno of a failed write.
++ */
++int
++q2_ctrl_cal_read(struct q2_ctrl *c,
++                 int hand,
++                 uint64_t id,
++                 uint8_t out[Q2_CTRL_CAL_SIZE],
++                 uint32_t *done,
++                 const volatile int *stop,
++                 int *err_out);
++
+ /*! Stop the reader, stop beacon mode, close the devices. */
+ void
+ q2_ctrl_stop(struct q2_ctrl *c);
+diff --git a/src/xrt/drivers/quest2/q2_ctrl_model.c b/src/xrt/drivers/quest2/q2_ctrl_model.c
+index 6b6bed793..464eef4b1 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl_model.c
++++ b/src/xrt/drivers/quest2/q2_ctrl_model.c
+@@ -12,10 +12,13 @@
+ #include "math/m_api.h"
+ #include "util/u_debug.h"
+ 
++#include <errno.h>
++#include <fcntl.h>
+ #include <math.h>
+ #include <pthread.h>
+ #include <stdio.h>
+ #include <string.h>
++#include <unistd.h>
+ 
+ DEBUG_GET_ONCE_OPTION(q2_ctrl_cal_dir, "OQVR_CTRL_CAL_DIR", NULL)
+ 
+@@ -30,6 +33,7 @@ static struct
+ {
+ 	uint64_t id; //!< the id last tried, 0 = none
+ 	bool loaded;
++	bool missing; //!< the last try found no file for the id
+ 	struct q2_ctrl_cal cal;
+ } g_hand[2];
+ 
+@@ -45,6 +49,7 @@ q2_ctrl_model_note(int hand, uint64_t id)
+ 	if (!tried) {
+ 		g_hand[hand].id = id;
+ 		g_hand[hand].loaded = false;
++		g_hand[hand].missing = false;
+ 	}
+ 	pthread_mutex_unlock(&g_lock);
+ 	if (tried) {
+@@ -56,7 +61,13 @@ q2_ctrl_model_note(int hand, uint64_t id)
+ 	const char *name = hand ? "right" : "left";
+ 	snprintf(path, sizeof(path), "%s/%016llx.bin", dir, (unsigned long long)id);
+ 	if (q2_ctrl_cal_load_file(path, &cal[hand], err, sizeof(err)) != 0) {
+-		SAY("%s: no calibration loaded (%s)\n", name, err);
++		bool missing = access(path, F_OK) != 0 && errno == ENOENT;
++		pthread_mutex_lock(&g_lock);
++		if (g_hand[hand].id == id) {
++			g_hand[hand].missing = missing;
++		}
++		pthread_mutex_unlock(&g_lock);
++		SAY("%s: no calibration loaded (%s)\n", name, missing ? "no file for this controller yet" : err);
+ 		return;
+ 	}
+ 	int fh = q2_ctrl_cal_hand(&cal[hand]);
+@@ -96,3 +107,72 @@ q2_ctrl_model_get(int hand, struct q2_ctrl_cal *out)
+ 	pthread_mutex_unlock(&g_lock);
+ 	return ok;
+ }
++
++bool
++q2_ctrl_model_missing(int hand, uint64_t *id)
++{
++	if (hand < 0 || hand > 1) {
++		return false;
++	}
++	pthread_mutex_lock(&g_lock);
++	bool missing = g_hand[hand].missing && !g_hand[hand].loaded && g_hand[hand].id != 0;
++	*id = g_hand[hand].id;
++	pthread_mutex_unlock(&g_lock);
++	return missing;
++}
++
++bool
++q2_ctrl_model_can_store(void)
++{
++	const char *dir = debug_get_option_q2_ctrl_cal_dir();
++	return dir != NULL && strncmp(dir, "/tmp/", 5) == 0 && strstr(dir, "..") == NULL && strlen(dir) <= 400;
++}
++
++int
++q2_ctrl_model_store(int hand, uint64_t id, const uint8_t *blob, size_t len, char *err, size_t err_len)
++{
++	static struct q2_ctrl_cal cal; // large; one caller at a time
++	const char *dir = debug_get_option_q2_ctrl_cal_dir();
++	if (err_len > 0) {
++		err[0] = '\0';
++	}
++	if (hand < 0 || hand > 1 || id == 0 || !q2_ctrl_model_can_store()) {
++		return -EPERM;
++	}
++	if (q2_ctrl_cal_parse(blob, len, &cal, err, err_len) != 0) {
++		return -EINVAL;
++	}
++	char tmp[512], path[512];
++	snprintf(tmp, sizeof(tmp), "%s/.%016llx.tmp", dir, (unsigned long long)id);
++	snprintf(path, sizeof(path), "%s/%016llx.bin", dir, (unsigned long long)id);
++	uint8_t len8[8];
++	for (int i = 0; i < 8; i++) {
++		len8[i] = (uint8_t)((uint64_t)len >> (8 * i));
++	}
++	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
++	if (fd < 0) {
++		return -errno;
++	}
++	int rc = 0;
++	errno = 0;
++	if (write(fd, len8, sizeof(len8)) != (ssize_t)sizeof(len8) || write(fd, blob, len) != (ssize_t)len) {
++		rc = errno != 0 ? -errno : -EIO;
++	}
++	if (close(fd) != 0 && rc == 0) {
++		rc = -errno;
++	}
++	if (rc == 0 && rename(tmp, path) != 0) {
++		rc = -errno;
++	}
++	if (rc != 0) {
++		unlink(tmp);
++		return rc;
++	}
++	pthread_mutex_lock(&g_lock);
++	if (g_hand[hand].id == id) {
++		g_hand[hand].id = 0; // the next report of the hand loads the file
++		g_hand[hand].missing = false;
++	}
++	pthread_mutex_unlock(&g_lock);
++	return 0;
++}
+diff --git a/src/xrt/drivers/quest2/q2_ctrl_model.h b/src/xrt/drivers/quest2/q2_ctrl_model.h
+index 8e957009d..883d6dfa9 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl_model.h
++++ b/src/xrt/drivers/quest2/q2_ctrl_model.h
+@@ -10,6 +10,12 @@
+  * the angle between the model frame and the measured grip frame), never the id, the path or a string field.
+  * Unset (the default): nothing is loaded and the controllers stay 3DoF.
+  *
++ * A controller whose file is not there yet is marked missing (q2_ctrl_model_missing); with OQVR_CTRL_CAL_READ=1
++ * the controllers' code reads its blob over the link (q2_ctrl_cal_read) and hands it to q2_ctrl_model_store, which
++ * checks that it parses, writes it as the cached form (le64 length + blob, mode 600, through a temporary name and
++ * a rename) and lets the hand's next report load it as above. Written only into a directory under /tmp/ (RAM: the
++ * blob holds the controller's serial number) without "..".
++ *
+  * The model feeds the LED constellation tracker (q2_cstl.h) and the accelerometer between optical poses
+  * (q2_ctrl_fusion.h). The 3DoF orientation uses the raw samples and its own IMU-to-grip rotation
+  * (q2_ctrl_orient.h); q2_ctrl_cal_apply is not applied there.
+@@ -39,6 +45,26 @@ q2_ctrl_model_note(int hand, uint64_t id);
+ bool
+ q2_ctrl_model_get(int hand, struct q2_ctrl_cal *out);
+ 
++/*!
++ * True when the last load for @p hand found no file for its controller (and nothing is loaded); @p id gets that
++ * controller's id. Thread-safe.
++ */
++bool
++q2_ctrl_model_missing(int hand, uint64_t *id);
++
++/*! True when OQVR_CTRL_CAL_DIR is set to a directory q2_ctrl_model_store writes into (under /tmp/, no ".."). */
++bool
++q2_ctrl_model_can_store(void);
++
++/*!
++ * Store the blob @p blob (@p len bytes, read from controller @p id of @p hand) as that controller's cached file in
++ * OQVR_CTRL_CAL_DIR, after checking that it parses; the hand's next report then loads it (q2_ctrl_model_note).
++ * Returns 0, -EINVAL (it does not parse: @p err says why, numbers and field names only), -EPERM (no directory, or
++ * not one under /tmp/), or another -errno of the write. Thread-safe; one caller at a time.
++ */
++int
++q2_ctrl_model_store(int hand, uint64_t id, const uint8_t *blob, size_t len, char *err, size_t err_len);
++
+ #ifdef __cplusplus
+ }
+ #endif
+-- 
+2.53.0
+

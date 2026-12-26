@@ -1,0 +1,723 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 26 Dec 2026 06:03:48 +1100
+Subject: [PATCH] st/steamvr_drv: a log of the refreshes left out
+
+A refresh the display link begins no frame for costs SteamVR's compositor a
+frame, and the 5 s summaries only count them. Finding out why one was lost needs
+the times around it, but logging every frame costs the thread that is measured.
+
+With OVRD_DISPLAY_MISS_FILE set, a line per refresh left out goes to that file:
+when the frame before was asked for, woke, got its present and was committed or
+given up, when this one was asked for and how late that was for the refresh that
+was lost. The frame thread only copies the two frames' times into a ring; a
+thread of its own writes them, at most 1.1 MB. The totals every 10 s tell a run
+without a miss from one that was not logged; the start line comes with them each
+time, so that the end of the file is enough to place its times.
+
+The vsyncs' count makes up for a lost refresh only some frames later, so that is
+a record of its own.
+---
+ .../state_trackers/steamvr_drv/CMakeLists.txt |   2 +-
+ .../steamvr_drv/ovrd_display_link.cpp         |  20 +-
+ .../steamvr_drv/ovrd_display_link.hpp         |   2 +
+ .../steamvr_drv/ovrd_miss_log.hpp             | 321 ++++++++++++++++++
+ tests/tests_steamvr_display.cpp               | 176 +++++++++-
+ 5 files changed, 518 insertions(+), 3 deletions(-)
+ create mode 100644 src/xrt/state_trackers/steamvr_drv/ovrd_miss_log.hpp
+
+diff --git a/src/xrt/state_trackers/steamvr_drv/CMakeLists.txt b/src/xrt/state_trackers/steamvr_drv/CMakeLists.txt
+index e651692..ec2d413 100644
+--- a/src/xrt/state_trackers/steamvr_drv/CMakeLists.txt
++++ b/src/xrt/state_trackers/steamvr_drv/CMakeLists.txt
+@@ -8,7 +8,7 @@ add_library(
+ 	st_ovrd STATIC ovrd_direct_mode.cpp ovrd_direct_mode.hpp ovrd_display_link.cpp ovrd_display_link.hpp
+ 	ovrd_display_proto.h ovrd_distortion.hpp ovrd_display_image.hpp ovrd_display_fake.h ovrd_driver.cpp
+ 	ovrd_frame_controller.hpp ovrd_controller_origin.hpp ovrd_interface.h
+-	ovrd_shared_image.hpp
++	ovrd_miss_log.hpp ovrd_shared_image.hpp
+ 	)
+ 
+ target_include_directories(st_ovrd INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
+index 08ac5ea..982d9af 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
+@@ -29,7 +29,8 @@
+  * The first frames of each connection are logged message by message (at most
+  * kVsyncsLogged vsyncs), then a summary every 5 s with the timings (vsync gaps,
+  * the wait in wait_frame, a present after its vsync, acquire to grant);
+- * OVRD_DISPLAY_TRACE=1 logs every message. The thread is named ovrd-display
++ * OVRD_DISPLAY_TRACE=1 logs every message. OVRD_DISPLAY_MISS_FILE names a file
++ * that gets a line per refresh left out (ovrd_miss_log.hpp). The thread is named ovrd-display
+  * (for its placement: it drives the vsyncs of SteamVR's compositor).
+  *
+  * @ingroup st_ovrd
+@@ -43,6 +44,7 @@
+ #include <cerrno>
+ #include <cinttypes>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <ctime>
+ 
+@@ -74,6 +76,7 @@ OvrdDisplayLink::~OvrdDisplayLink()
+ 	if (m_thread.joinable()) {
+ 		m_thread.join();
+ 	}
++	m_misses.close();
+ 	if (m_client_fd >= 0) {
+ 		drop_client("driver shutting down");
+ 	}
+@@ -174,6 +177,15 @@ OvrdDisplayLink::init(const struct ovrd_display_mode &mode,
+ 	ovrd_log("display link: Monado session running; display %ux%u at %.3f Hz offered on %s\n", m_mode.width,
+ 	         m_mode.height, m_mode.refresh_mhz / 1000.0, m_path);
+ 
++	const char *miss_file = getenv("OVRD_DISPLAY_MISS_FILE");
++	if (miss_file != nullptr && miss_file[0] != '\0') {
++		if (m_misses.open(miss_file)) {
++			ovrd_log("display link: refreshes left out are logged in %s\n", miss_file);
++		} else {
++			ovrd_log("display link: cannot log refreshes left out in %s: %s\n", miss_file, strerror(errno));
++		}
++	}
++
+ 	m_running = true;
+ 	m_thread = std::thread(&OvrdDisplayLink::run, this);
+ 	return true;
+@@ -723,6 +735,7 @@ OvrdDisplayLink::destroy_images()
+ 	m_frames_running = false;
+ 	m_last_vsync_ns = 0;
+ 	m_clock.reset();
++	m_misses.stopped();
+ }
+ 
+ void
+@@ -838,6 +851,8 @@ OvrdDisplayLink::begin_frame()
+ 	}
+ 	m_summary.vsyncs++;
+ 	m_conn_vsyncs++;
++	m_misses.begun(
++	    {seq, tick.advance, wait_start_ns, woke_ns, vsync_ns, m_display_time_ns, m_period_ns, 0, 0});
+ 	if (logging_vsync()) {
+ 		ovrd_log("display link: vsync %" PRIu64 ": frame %" PRId64 " shown in %.3f ms, period %.3f ms, %u refreshes "
+ 		         "on, woke %+.3f sent %+.3f ms off the grid\n",
+@@ -853,6 +868,7 @@ OvrdDisplayLink::discard_frame()
+ 	xrt_comp_discard_frame(&m_xcn->base, m_frame_id);
+ 	m_frame_begun = false;
+ 	m_summary.discarded++;
++	m_misses.given_up(os_monotonic_get_ns());
+ 	if (logging_vsync()) {
+ 		ovrd_log("display link: frame %" PRId64 " discarded: no present before the next frame\n", m_frame_id);
+ 	}
+@@ -873,6 +889,7 @@ OvrdDisplayLink::present(const struct ovrd_display_present &p, int fence_fd)
+ 		}
+ 	} fence{fence_fd};
+ 	int64_t received_ns = os_monotonic_get_ns();
++	m_misses.presented(received_ns, p.seq);
+ 	m_summary.presents++;
+ 	m_summary.fenced += fence_fd >= 0 ? 1 : 0;
+ 	const auto &vt = m_vsync_times[p.seq % OvrdPoseRing::kSize];
+@@ -970,6 +987,7 @@ OvrdDisplayLink::present(const struct ovrd_display_present &p, int fence_fd)
+ 	}
+ 	if (committed) {
+ 		m_summary.committed++;
++		m_misses.committed(commit_ns);
+ 		m_summary.commit.add((double)(commit_ns - received_ns) / 1e6);
+ 	}
+ 
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp
+index 14d3d43..ac637c8 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp
+@@ -11,6 +11,7 @@
+ #pragma once
+ 
+ #include "ovrd_display_proto.h"
++#include "ovrd_miss_log.hpp"
+ 
+ #include <atomic>
+ #include <cstdint>
+@@ -449,4 +450,5 @@ private:
+ 	} m_summary = {};
+ 	int64_t m_last_vsync_ns = 0;
+ 	struct u_stats_log m_summary_log = {};
++	OvrdMissLog m_misses;
+ };
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_miss_log.hpp b/src/xrt/state_trackers/steamvr_drv/ovrd_miss_log.hpp
+new file mode 100644
+index 0000000..9b17433
+--- /dev/null
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_miss_log.hpp
+@@ -0,0 +1,321 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  A line in a file for every refresh the display link's frames left out, with the timing around it.
++ *
++ * The link's thread fills in the turn it is at and, when it left refreshes out, copies that turn and the one before
++ * it into a ring: no file, lock or system call there. A thread of its own writes the lines. The file is bounded:
++ * past kMaxBytes they are only counted.
++ *
++ * One record per line, a word and then name=value fields:
++ * - miss: no frame was begun for one refresh or more;
++ * - jump: the vsyncs' count went on by more than one although no refresh was left out in this turn (OvrdVsyncClock
++ *   makes up for a miss a few turns later);
++ * - start: when the log was opened, on both clocks. Written again, unchanged, before every counts, so that the
++ *   file's tail has it too;
++ * - counts (every 10 s) and end: the totals, so that a file without a miss says that too.
++ * Times are in ms from the vsync of the turn before, `t` in seconds of CLOCK_MONOTONIC, `-` where there is none.
++ *
++ * @ingroup st_ovrd
++ */
++
++#pragma once
++
++#include "xrt/xrt_compiler.h"
++
++#include <atomic>
++#include <chrono>
++#include <cinttypes>
++#include <condition_variable>
++#include <cstdarg>
++#include <cstdint>
++#include <cstdio>
++#include <mutex>
++#include <thread>
++
++#include <fcntl.h>
++#include <pthread.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++
++//! One turn of the link's frame loop; times in ns of CLOCK_MONOTONIC, 0: not (yet).
++struct OvrdTurn
++{
++	//! The vsync's number, and the periods it is after the one before.
++	uint64_t seq;
++	uint32_t advance;
++	//! Asked Monado for the frame, woke for it, sent the vsync; shown then, by Monado's prediction.
++	int64_t asked_ns, woke_ns, vsync_ns, display_ns;
++	int64_t period_ns;
++	//! The frame was committed, or given up without a present.
++	int64_t committed_ns, given_up_ns;
++};
++
++class OvrdMissLog
++{
++public:
++	//! No more misses into the file past this; the counts go on for a while, within kMaxBytesAll.
++	static constexpr int64_t kMaxBytes = 1024 * 1024;
++	static constexpr int64_t kMaxBytesAll = kMaxBytes + 64 * 1024;
++	static constexpr uint32_t kRingSize = 128;
++	static constexpr std::chrono::milliseconds kWritePeriod{250};
++	static constexpr int64_t kCountsPeriodNs = 10000000000;
++
++	~OvrdMissLog()
++	{
++		close();
++	}
++
++	//! Starts the log at the end of the file @p path; false (errno) if it cannot be opened.
++	bool
++	open(const char *path, int64_t counts_period_ns = kCountsPeriodNs)
++	{
++		m_counts_period_ns = counts_period_ns;
++		m_fd = ::open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
++		if (m_fd < 0) {
++			return false;
++		}
++		struct stat st = {};
++		m_bytes = fstat(m_fd, &st) == 0 ? (int64_t)st.st_size : 0;
++		m_thread = std::thread(&OvrdMissLog::run, this);
++		return true;
++	}
++
++	//! Writes what is left. After the last call of the link's thread.
++	void
++	close()
++	{
++		if (m_thread.joinable()) {
++			{
++				std::lock_guard<std::mutex> lock(m_mutex);
++				m_stop = true;
++			}
++			m_wake.notify_all();
++			m_thread.join();
++		}
++		if (m_fd >= 0) {
++			::close(m_fd);
++			m_fd = -1;
++		}
++	}
++
++	/*
++	 * From the link's thread.
++	 */
++
++	//! A frame was begun and its vsync sent.
++	void
++	begun(const OvrdTurn &turn)
++	{
++		if (m_fd < 0) {
++			return;
++		}
++		const OvrdTurn before = m_turn;
++		m_turn = turn;
++		m_turns.fetch_add(1, std::memory_order_relaxed);
++		m_since++;
++		// At an app rate below the display's the display times are up to one and a half periods apart without
++		// a miss.
++		const bool missed = (turn.display_ns - before.display_ns) * 4 >= turn.period_ns * 7;
++		if (before.vsync_ns == 0 || (!missed && turn.advance <= 1)) {
++			return;
++		}
++		(missed ? m_misses : m_jumps).fetch_add(1, std::memory_order_relaxed);
++		const uint64_t n = ++m_events;
++		const uint32_t head = m_head.load(std::memory_order_relaxed);
++		if (head - m_tail.load(std::memory_order_acquire) < kRingSize) {
++			m_ring[head % kRingSize] = {n, missed, m_since, before, turn, m_present_ns, m_present_seq};
++			m_head.store(head + 1, std::memory_order_release);
++		} // else the writer is behind: missing in the numbers
++		m_since = 0;
++	}
++
++	//! A present was read, rendered after vsync @p seq.
++	void
++	presented(int64_t now_ns, uint64_t seq)
++	{
++		m_present_ns = now_ns;
++		m_present_seq = seq;
++	}
++
++	void
++	committed(int64_t now_ns)
++	{
++		m_turn.committed_ns = now_ns;
++	}
++
++	void
++	given_up(int64_t now_ns)
++	{
++		m_turn.given_up_ns = now_ns;
++	}
++
++	//! The frames stop: the next one is after no other.
++	void
++	stopped()
++	{
++		m_turn = {};
++		m_present_ns = 0;
++		m_present_seq = 0;
++		m_since = 0;
++	}
++
++private:
++	struct Miss
++	{
++		uint64_t n;
++		//! Else the vsyncs' count only.
++		bool missed;
++		//! Turns since the record before.
++		uint64_t since;
++		OvrdTurn before, turn;
++		int64_t present_ns;
++		uint64_t present_seq;
++	};
++
++	static int64_t
++	now_ns(clockid_t clock)
++	{
++		struct timespec ts = {};
++		clock_gettime(clock, &ts);
++		return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
++	}
++
++	//! A time in ms, "-" for one that is not there.
++	struct Ms
++	{
++		char text[24];
++		Ms(int64_t ns, int64_t from_ns)
++		{
++			if (ns == 0) {
++				snprintf(text, sizeof(text), "-");
++			} else {
++				snprintf(text, sizeof(text), "%.3f", (double)(ns - from_ns) / 1e6);
++			}
++		}
++	};
++
++	void
++	write_line(int64_t limit, const char *fmt, ...) XRT_PRINTF_FORMAT(3, 4)
++	{
++		char buf[640];
++		va_list args;
++		va_start(args, fmt);
++		const int n = vsnprintf(buf, sizeof(buf), fmt, args);
++		va_end(args);
++		if (n <= 0 || n >= (int)sizeof(buf) || m_bytes + n > limit || ::write(m_fd, buf, (size_t)n) != n) {
++			m_unwritten++;
++			return;
++		}
++		m_bytes += n;
++	}
++
++	void
++	write_miss(const Miss &m)
++	{
++		const OvrdTurn &b = m.before, &c = m.turn;
++		const int64_t zero = b.vsync_ns;
++		// What Monado's pacer wants between a frame's wake and its display.
++		const int64_t lead = c.display_ns - c.woke_ns;
++		// How long after the wake for the next refresh the frame was asked for.
++		const int64_t late = c.asked_ns - (b.display_ns + c.period_ns - lead);
++		char present_vsync[24] = "-";
++		if (m.present_ns != 0) {
++			snprintf(present_vsync, sizeof(present_vsync), "%" PRIu64, m.present_seq);
++		}
++		write_line(kMaxBytes,
++		           "%s n=%" PRIu64 " t=%.6f vsync=%" PRIu64 " before=%" PRIu64 " advance=%u step=%.3f period=%.3f "
++		           "since=%" PRIu64 " late=%.3f lead=%.3f lead_before=%.3f asked_before=%s woke_before=%s "
++		           "shown_before=%s present=%s present_vsync=%s committed=%s given_up=%s asked=%s woke=%s sent=%s "
++		           "shown=%s\n",
++		           m.missed ? "miss" : "jump", m.n, (double)zero / 1e9, c.seq, b.seq, c.advance, (double)(c.display_ns - b.display_ns) / 1e6,
++		           (double)c.period_ns / 1e6, m.since, (double)late / 1e6, (double)lead / 1e6,
++		           (double)(b.display_ns - b.woke_ns) / 1e6, Ms(b.asked_ns, zero).text, Ms(b.woke_ns, zero).text,
++		           Ms(b.display_ns, zero).text, Ms(m.present_ns, zero).text, present_vsync,
++		           Ms(b.committed_ns, zero).text, Ms(b.given_up_ns, zero).text, Ms(c.asked_ns, zero).text,
++		           Ms(c.woke_ns, zero).text, Ms(c.vsync_ns, zero).text, Ms(c.display_ns, zero).text);
++	}
++
++	void
++	write_start(int64_t monotonic_ns, int64_t realtime_ns)
++	{
++		write_line(kMaxBytesAll, "start format=1 t=%.6f unix=%.3f\n", (double)monotonic_ns / 1e9,
++		           (double)realtime_ns / 1e9);
++	}
++
++	void
++	write_counts(const char *what)
++	{
++		write_line(kMaxBytesAll, "%s t=%.6f turns=%" PRIu64 " misses=%" PRIu64 " jumps=%" PRIu64 " unwritten=%" PRIu64
++		           "\n",
++		           what,
++		           (double)now_ns(CLOCK_MONOTONIC) / 1e9, m_turns.load(std::memory_order_relaxed),
++		           m_misses.load(std::memory_order_relaxed), m_jumps.load(std::memory_order_relaxed),
++		           m_unwritten + unqueued());
++	}
++
++	//! Records the ring had no room for.
++	uint64_t
++	unqueued() const
++	{
++		const uint64_t queued = m_head.load(std::memory_order_acquire);
++		const uint64_t events =
++		    m_misses.load(std::memory_order_relaxed) + m_jumps.load(std::memory_order_relaxed);
++		return events > queued ? events - queued : 0;
++	}
++
++	void
++	drain()
++	{
++		uint32_t tail = m_tail.load(std::memory_order_relaxed);
++		while (tail != m_head.load(std::memory_order_acquire)) {
++			write_miss(m_ring[tail % kRingSize]);
++			m_tail.store(++tail, std::memory_order_release);
++		}
++	}
++
++	void
++	run()
++	{
++		pthread_setname_np(pthread_self(), "ovrd-misses");
++		const int64_t start_ns = now_ns(CLOCK_MONOTONIC), start_unix_ns = now_ns(CLOCK_REALTIME);
++		write_start(start_ns, start_unix_ns);
++		int64_t counts_ns = start_ns;
++		std::unique_lock<std::mutex> lock(m_mutex);
++		while (!m_stop) {
++			m_wake.wait_for(lock, kWritePeriod);
++			drain();
++			const int64_t now = now_ns(CLOCK_MONOTONIC);
++			if (now - counts_ns >= m_counts_period_ns) {
++				counts_ns = now;
++				write_start(start_ns, start_unix_ns);
++				write_counts("counts");
++			}
++		}
++		drain();
++		write_counts("end");
++	}
++
++	// The link's thread.
++	OvrdTurn m_turn = {};
++	uint64_t m_events = 0, m_since = 0;
++	int64_t m_present_ns = 0;
++	uint64_t m_present_seq = 0;
++
++	// Between the two.
++	Miss m_ring[kRingSize] = {};
++	std::atomic<uint32_t> m_head{0}, m_tail{0};
++	std::atomic<uint64_t> m_turns{0}, m_misses{0}, m_jumps{0};
++
++	// The writer.
++	int m_fd = -1;
++	int64_t m_bytes = 0;
++	int64_t m_counts_period_ns = kCountsPeriodNs;
++	uint64_t m_unwritten = 0;
++	std::thread m_thread;
++	std::mutex m_mutex;
++	std::condition_variable m_wake;
++	bool m_stop = false;
++};
+diff --git a/tests/tests_steamvr_display.cpp b/tests/tests_steamvr_display.cpp
+index fcbca4b..3210af3 100644
+--- a/tests/tests_steamvr_display.cpp
++++ b/tests/tests_steamvr_display.cpp
+@@ -10,6 +10,7 @@
+ #include "ovrd_display_image.hpp"
+ #include "ovrd_display_link.hpp"
+ #include "ovrd_distortion.hpp"
++#include "ovrd_miss_log.hpp"
+ #include "ovrd_scanout.hpp"
+ 
+ #include <util/u_pacing.h>
+@@ -17,10 +18,20 @@
+ #include "catch_amalgamated.hpp"
+ 
+ #include <algorithm>
++#include <cmath>
++#include <cstdlib>
+ #include <deque>
++#include <fstream>
++#include <map>
++#include <sstream>
++#include <string>
++#include <thread>
+ #include <utility>
+ #include <vector>
+ 
++#include <sys/stat.h>
++#include <unistd.h>
++
+ 
+ static char display_tag, mode_tag;
+ static const VkDisplayKHR kDisplay = (VkDisplayKHR)(uintptr_t)&display_tag;
+@@ -418,7 +429,7 @@ struct LateFramesResult
+  * those the driver's and the layer's summaries show on the headset.
+  */
+ LateFramesResult
+-run_late_frames(const Disturbances &d, double minutes)
++run_late_frames(const Disturbances &d, double minutes, OvrdMissLog *log = nullptr)
+ {
+ 	constexpr int64_t us = 1000, ms = 1000 * us, period = 8333333;
+ 
+@@ -440,6 +451,7 @@ run_late_frames(const Disturbances &d, double minutes)
+ 	int64_t now = start, last_display = 0, skipped = 0, commits = 0;
+ 	int again = 0, since = 100;
+ 	double present_to_display = 0.0;
++	uint64_t seq = 0;
+ 
+ 	// Monado's compositor wakes this long before each display time.
+ 	const auto lead = [](int64_t refresh) { return 8200 * us + refresh * 7919 % 200 * us; };
+@@ -477,6 +489,7 @@ run_late_frames(const Disturbances &d, double minutes)
+ 		if (once_in(d.held)) {
+ 			now += 4 * ms;
+ 		}
++		const int64_t asked = now;
+ 
+ 		// The last refresh Monado's compositor woke for.
+ 		int64_t refresh = now / period + 3;
+@@ -502,6 +515,10 @@ run_late_frames(const Disturbances &d, double minutes)
+ 		u_pa_mark_point(upa, id, U_TIMING_POINT_BEGIN, now);
+ 
+ 		const OvrdVsyncClock::Tick tick = clock.next(display, frame_period, now);
++		if (log != nullptr) {
++			seq += tick.advance;
++			log->begun({seq, tick.advance, asked, now, tick.send_ns, display, frame_period, 0, 0});
++		}
+ 		now = tick.send_ns;
+ 		vsyncs.push_back(now);
+ 		next_present();
+@@ -509,6 +526,10 @@ run_late_frames(const Disturbances &d, double minutes)
+ 		const int64_t deadline = std::max(now, ovrd_display_frame_deadline(tick.grid_ns, frame_period));
+ 		if (presented && present_ns <= deadline) {
+ 			now = std::max(now, present_ns) + 50 * us;
++			if (log != nullptr) {
++				log->presented(now, seq);
++				log->committed(now);
++			}
+ 			gpu_done_until(now);
+ 			u_pa_mark_delivered(upa, id, now, display);
+ 			int64_t done = std::max(now, present_done_ns) + 50 * us;
+@@ -524,6 +545,9 @@ run_late_frames(const Disturbances &d, double minutes)
+ 			now = deadline + between(20 * us, 120 * us);
+ 			gpu_done_until(now);
+ 			u_pa_mark_discarded(upa, id, now);
++			if (log != nullptr) {
++				log->given_up(now);
++			}
+ 		}
+ 	}
+ 
+@@ -554,6 +578,156 @@ TEST_CASE("a present that is late now and then costs no refresh")
+ 	CHECK(r.present_to_display < 14.6);
+ }
+ 
++namespace {
++
++//! The lines of the log at @p path that start with @p word, as their fields.
++std::vector<std::map<std::string, std::string>>
++miss_log_lines(const std::string &path, const std::string &word)
++{
++	std::vector<std::map<std::string, std::string>> out;
++	std::ifstream file(path);
++	for (std::string line; std::getline(file, line);) {
++		std::istringstream words(line);
++		std::string w;
++		words >> w;
++		if (w != word) {
++			continue;
++		}
++		out.emplace_back();
++		while (words >> w) {
++			const size_t eq = w.find('=');
++			REQUIRE(eq != std::string::npos);
++			out.back()[w.substr(0, eq)] = w.substr(eq + 1);
++		}
++	}
++	return out;
++}
++
++struct MissLogFile
++{
++	std::string path = "/tmp/ovrd-misses-XXXXXX";
++	MissLogFile()
++	{
++		const int fd = mkstemp(path.data());
++		REQUIRE(fd >= 0);
++		close(fd);
++	}
++	~MissLogFile()
++	{
++		unlink(path.c_str());
++	}
++};
++
++} // namespace
++
++TEST_CASE("the miss log has a line for every refresh left out")
++{
++	MissLogFile file;
++	double skipped = 0.0;
++	{
++		OvrdMissLog log;
++		REQUIRE(log.open(file.path.c_str()));
++		// A thread held 4 ms and a slow compositor: refreshes still go.
++		skipped = run_late_frames({6500, 100, 200, 100}, 1.0, &log).skipped;
++	}
++	REQUIRE(skipped > 5);
++
++	const auto misses = miss_log_lines(file.path, "miss");
++	double lost = 0.0;
++	for (const auto &m : misses) {
++		const double period = std::stod(m.at("period")), step = std::stod(m.at("step"));
++		const double shown = std::stod(m.at("shown")), asked = std::stod(m.at("asked"));
++		CHECK(shown - std::stod(m.at("shown_before")) == Catch::Approx(step).margin(0.01));
++		// The turn before ended with a commit or without a present, then the frame was asked for.
++		const std::string ended = m.at("committed") != "-" ? m.at("committed") : m.at("given_up");
++		REQUIRE(ended != "-");
++		CHECK(std::stod(ended) <= asked);
++		CHECK(asked <= std::stod(m.at("woke")));
++		// Lost since it was asked for too late for the refresh between, past what the pacer forgives.
++		CHECK(std::stod(m.at("late")) > period / 3 - 0.2);
++		lost += std::round(step / period) - 1;
++	}
++	CHECK(lost == skipped);
++
++	const auto end = miss_log_lines(file.path, "end");
++	REQUIRE(end.size() == 1);
++	CHECK(std::stoul(end[0].at("misses")) == misses.size());
++	// The vsyncs' count makes up for each a few turns later.
++	const auto jumps = miss_log_lines(file.path, "jump");
++	CHECK(std::stoul(end[0].at("jumps")) == jumps.size());
++	CHECK(!jumps.empty());
++	CHECK(end[0].at("unwritten") == "0");
++	CHECK(std::stoul(end[0].at("turns")) > 7000);
++	CHECK(miss_log_lines(file.path, "start").size() == 1);
++}
++
++TEST_CASE("the miss log stays small and quiet")
++{
++	constexpr int64_t period = 8333333;
++	const auto turn = [](int64_t display_periods_x2, uint64_t seq, uint32_t advance, int64_t app_period) {
++		const int64_t at = 1000000000 + display_periods_x2 * period / 2;
++		return OvrdTurn{seq, advance, at, at, at, at + 2 * period, app_period, 0, 0};
++	};
++
++	SECTION("no misses: at the display's rate, at 90 of 120 Hz, over a pause")
++	{
++		MissLogFile file;
++		{
++			OvrdMissLog log;
++			REQUIRE(log.open(file.path.c_str()));
++			for (int i = 0; i < 100; i++) {
++				log.begun(turn(2 * i, i, 1, period));
++			}
++			log.stopped();
++			for (int i = 0; i < 100; i++) {
++				log.begun(turn(1000 + 2 * (i * 4 / 3), i, 1, period * 4 / 3));
++			}
++		}
++		CHECK(miss_log_lines(file.path, "miss").empty());
++		CHECK(miss_log_lines(file.path, "end").at(0).at("turns") == "200");
++	}
++
++	SECTION("every counts has the start before it")
++	{
++		MissLogFile file;
++		{
++			OvrdMissLog log;
++			REQUIRE(log.open(file.path.c_str(), 1));
++			std::this_thread::sleep_for(OvrdMissLog::kWritePeriod * 3);
++		}
++		const auto starts = miss_log_lines(file.path, "start");
++		const auto counts = miss_log_lines(file.path, "counts");
++		CHECK(!counts.empty());
++		CHECK(starts.size() == counts.size() + 1);
++		for (const auto &s : starts) {
++			CHECK(s == starts[0]);
++		}
++	}
++
++	SECTION("a full file and a full ring: the misses are counted")
++	{
++		MissLogFile file;
++		REQUIRE(truncate(file.path.c_str(), OvrdMissLog::kMaxBytes - 3000) == 0);
++		constexpr uint32_t many = 100 * OvrdMissLog::kRingSize;
++		{
++			OvrdMissLog log;
++			REQUIRE(log.open(file.path.c_str()));
++			for (uint32_t i = 0; i <= many; i++) {
++				log.begun(turn(4 * (int64_t)i, 2 * i, 2, period));
++			}
++		}
++		const auto end = miss_log_lines(file.path, "end");
++		REQUIRE(end.size() == 1);
++		CHECK(std::stoul(end[0].at("misses")) == many);
++		const size_t written = miss_log_lines(file.path, "miss").size();
++		CHECK(written > 3);
++		CHECK(written + std::stoul(end[0].at("unwritten")) == many);
++		struct stat st = {};
++		REQUIRE(stat(file.path.c_str(), &st) == 0);
++		CHECK(st.st_size <= OvrdMissLog::kMaxBytesAll);
++	}
++}
++
+ TEST_CASE("scan-out: the display is the panel")
+ {
+ 	// The headset's: the right eye in the upper half, the left in the lower, 1920x1832 each.
+-- 
+2.53.0
+

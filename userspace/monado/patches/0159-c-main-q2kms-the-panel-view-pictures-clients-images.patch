@@ -1,0 +1,448 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 26 Dec 2026 21:32:07 +1100
+Subject: [PATCH] c/main: q2kms: the panel view pictures clients' images too,
+ and logs its colours
+
+---
+ src/xrt/compositor/main/comp_window_q2kms.c | 219 ++++++++++++++++++--
+ tests/q2kms_view.c                          |   6 +
+ tests/q2kms_view.h                          |   4 +
+ tests/tests_comp_main_passthrough_stall.cpp |  34 +++
+ 4 files changed, 243 insertions(+), 20 deletions(-)
+
+diff --git a/src/xrt/compositor/main/comp_window_q2kms.c b/src/xrt/compositor/main/comp_window_q2kms.c
+index 51f057b5..bc85dc91 100644
+--- a/src/xrt/compositor/main/comp_window_q2kms.c
++++ b/src/xrt/compositor/main/comp_window_q2kms.c
+@@ -78,7 +78,9 @@
+  *                            a PPM (replaced each time, path.tmp then rename; only under /tmp/): the compositor's
+  *                            own rendered frame, as the panel shows it (pre-distorted, both eyes), never a camera
+  *                            image. One GPU blit and a 1/DIV^2-size read-back per image; a writer thread at normal
+- *                            priority writes the file
++ *                            priority writes the file. An image a client rendered itself (OQVR_KMS_CLIENT_IMAGES) is
++ *                            copied from the display's buffer in the same way, without another layer shown over it.
++ *                            Each picture also gives a line with the mean colour of the middle of each eye
+  *   OQVR_KMS_NO_CLEAR=1         the render pass does not clear the target first (the distortion mesh writes
+  *                            every pixel; a frame without layers is cleared by a draw instead)
+  *   OQVR_KMS_PANEL_RATES=1      offer the panel's own slower refresh rates (90 and 72 Hz, if the kernel has them) to
+@@ -299,6 +301,14 @@ struct q2kms_target
+ 		uint64_t pending_frame;
+ 		_Atomic uint64_t written, failed;
+ 		uint64_t blits, skipped;
++		//! For a client's images: the target's own views of those buffers, made at the first use.
++		VkImage client_img[Q2KMS_NUM_CLIENT_FB];
++		VkDeviceMemory client_mem[Q2KMS_NUM_CLIENT_FB];
++		bool client_failed;
++		VkCommandBuffer client_cmd;
++		VkFence client_fence;
++		//! Guarded by mu: the pending image is a client's, and client_fence tells when it is there.
++		bool pending_client;
+ 	} pv;
+ 
+ 	VkCommandPool pool;
+@@ -1041,6 +1051,31 @@ import_image(struct q2kms_target *t, int i, int fd, VkImageUsageFlags usage)
+  *
+  */
+ 
++/*!
++ * The mean colour (B8G8R8A8 bytes, 0 to 255) of the middle of the half of the picture that starts at row @p y0, an
++ * eighth of it each way, and the largest distance of a pixel from that mean in any channel.
++ */
++static void
++pv_middle(const uint8_t *src, uint32_t w, uint32_t h, uint32_t y0, double out_rgb[3], double *out_spread)
++{
++	const uint32_t bw = w / 8, bh = h / 16, x0 = (w - bw) / 2;
++	const uint32_t top = y0 + (h / 2 - bh) / 2;
++	for (int c = 0; c < 3; c++) {
++		uint64_t sum = 0;
++		uint8_t lo = 255, hi = 0;
++		for (uint32_t y = top; y < top + bh; y++) {
++			for (uint32_t x = x0; x < x0 + bw; x++) {
++				const uint8_t v = src[((size_t)y * w + x) * 4 + (2 - c)];
++				sum += v;
++				lo = v < lo ? v : lo;
++				hi = v > hi ? v : hi;
++			}
++		}
++		out_rgb[c] = (double)sum / ((double)bw * bh);
++		*out_spread = fmax(c == 0 ? 0.0 : *out_spread, fmax(out_rgb[c] - lo, hi - out_rgb[c]));
++	}
++}
++
+ //! The writer thread: waits for a read-back image, writes it as PPM to path.tmp and renames it to path.
+ static void *
+ pv_writer(void *arg)
+@@ -1070,12 +1105,30 @@ pv_writer(void *arg)
+ 		bool stop = t->pv.stop;
+ 		int64_t when = t->pv.pending_ns;
+ 		uint64_t frame = t->pv.pending_frame;
++		const bool pending = t->pv.pending, client = t->pv.pending_client;
+ 		pthread_mutex_unlock(&t->pv.mu);
++		bool ok = row != NULL;
++		if (pending && client) {
++			struct vk_bundle *vk = &t->base.c->base.vk;
++			ok = vk->vkWaitForFences(vk->device, 1, &t->pv.client_fence, VK_TRUE, FENCE_TIMEOUT_NS) ==
++			         VK_SUCCESS &&
++			     ok;
++		}
+ 		if (stop) {
+ 			break;
+ 		}
+ 		// The read-back buffer is not written again until pending is cleared below.
+-		bool ok = row != NULL;
++		if (ok) {
++			double rgb[2][3], spread[2];
++			for (int e = 0; e < 2; e++) {
++				pv_middle(t->pv.map, t->pv.w, t->pv.h, e == 0 ? 0 : t->pv.h / 2, rgb[e], &spread[e]);
++			}
++			SAY("panel view: %s frame=%llu middle of rows 0-%d: R %.1f G %.1f B %.1f (+-%.0f), of rows "
++			    "%d-%d: R %.1f G %.1f B %.1f (+-%.0f)\n",
++			    client ? "client" : "own", (unsigned long long)frame, Q2KMS_MODE_H / 2 - 1, rgb[0][0],
++			    rgb[0][1], rgb[0][2], spread[0], Q2KMS_MODE_H / 2, Q2KMS_MODE_H - 1, rgb[1][0], rgb[1][1],
++			    rgb[1][2], spread[1]);
++		}
+ 		FILE *f = ok ? fopen(tmp, "wb") : NULL;
+ 		ok = f != NULL;
+ 		if (ok) {
+@@ -1227,13 +1280,12 @@ pv_setup(struct q2kms_target *t)
+ 	    (unsigned long long)t->pv.w * t->pv.h * 3);
+ }
+ 
+-//! Recording the frame's command buffer: the blit and read-back when one is due and the writer is idle.
+-static void
+-pv_record(struct q2kms_target *t, int i, VkImageLayout src_layout, bool need_barrier)
++//! Whether a picture is due and the writer is idle; then the next one is due a period later.
++static bool
++pv_due(struct q2kms_target *t, int64_t now)
+ {
+-	t->pv.recorded = false;
+ 	if (!t->pv.on) {
+-		return;
++		return false;
+ 	}
+ 	if (u_passthrough_is_shown()) {
+ 		// The picture has the wearer's room in it: that never goes into a file.
+@@ -1242,21 +1294,35 @@ pv_record(struct q2kms_target *t, int i, VkImageLayout src_layout, bool need_bar
+ 			SAY("panel view: no picture while the view of the room is shown\n");
+ 			said = true;
+ 		}
+-		return;
++		return false;
+ 	}
+-	int64_t now = os_monotonic_get_ns();
+ 	if (now < t->pv.next_ns) {
+-		return;
++		return false;
+ 	}
+ 	pthread_mutex_lock(&t->pv.mu);
+ 	bool busy = t->pv.pending;
+ 	pthread_mutex_unlock(&t->pv.mu);
+ 	if (busy) {
+ 		t->pv.skipped++;
+-		return;
++		return false;
+ 	}
+ 	t->pv.next_ns = (t->pv.next_ns == 0 || now - t->pv.next_ns > t->pv.period_ns) ? now + t->pv.period_ns
+ 	                                                                             : t->pv.next_ns + t->pv.period_ns;
++	return true;
++}
++
++/*!
++ * The blit of @p image and its read-back into @p cmd. @p need_barrier: the image's writes are made visible here, those
++ * of a pass on this queue, or with @p external those of another device's user of the buffer.
++ */
++static void
++pv_blit(struct q2kms_target *t,
++        VkCommandBuffer cmd,
++        VkImage image,
++        VkImageLayout src_layout,
++        bool need_barrier,
++        bool external)
++{
+ 	struct vk_bundle *vk = &t->base.c->base.vk;
+ 	VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+ 	VkImageMemoryBarrier b[2] = {
+@@ -1267,9 +1333,9 @@ pv_record(struct q2kms_target *t, int i, VkImageLayout src_layout, bool need_bar
+ 	        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+ 	        .oldLayout = src_layout,
+ 	        .newLayout = src_layout,
+-	        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+-	        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+-	        .image = t->images[i].handle,
++	        .srcQueueFamilyIndex = external ? VK_QUEUE_FAMILY_EXTERNAL : VK_QUEUE_FAMILY_IGNORED,
++	        .dstQueueFamilyIndex = external ? t->qfam : VK_QUEUE_FAMILY_IGNORED,
++	        .image = image,
+ 	        .subresourceRange = range,
+ 	    },
+ 	    {
+@@ -1284,7 +1350,7 @@ pv_record(struct q2kms_target *t, int i, VkImageLayout src_layout, bool need_bar
+ 	        .subresourceRange = range,
+ 	    },
+ 	};
+-	vk->vkCmdPipelineBarrier(t->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++	vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+ 	                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, need_barrier ? 2 : 1,
+ 	                         need_barrier ? &b[0] : &b[1]);
+ 	VkImageBlit blit = {
+@@ -1293,21 +1359,21 @@ pv_record(struct q2kms_target *t, int i, VkImageLayout src_layout, bool need_bar
+ 	    .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+ 	    .dstOffsets = {{0, 0, 0}, {(int32_t)t->pv.w, (int32_t)t->pv.h, 1}},
+ 	};
+-	vk->vkCmdBlitImage(t->cmd, t->images[i].handle, src_layout, t->pv.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
++	vk->vkCmdBlitImage(cmd, image, src_layout, t->pv.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+ 	                   &blit, t->pv.filter);
+ 	VkImageMemoryBarrier to_src = b[1];
+ 	to_src.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+ 	to_src.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+ 	to_src.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+ 	to_src.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+-	vk->vkCmdPipelineBarrier(t->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0,
++	vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0,
+ 	                         NULL, 1, &to_src);
+ 	VkBufferImageCopy cp = {
+ 	    .bufferRowLength = t->pv.w,
+ 	    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+ 	    .imageExtent = {t->pv.w, t->pv.h, 1},
+ 	};
+-	vk->vkCmdCopyImageToBuffer(t->cmd, t->pv.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->pv.buf, 1, &cp);
++	vk->vkCmdCopyImageToBuffer(cmd, t->pv.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->pv.buf, 1, &cp);
+ 	VkBufferMemoryBarrier host = {
+ 	    .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+ 	    .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+@@ -1317,11 +1383,106 @@ pv_record(struct q2kms_target *t, int i, VkImageLayout src_layout, bool need_bar
+ 	    .buffer = t->pv.buf,
+ 	    .size = VK_WHOLE_SIZE,
+ 	};
+-	vk->vkCmdPipelineBarrier(t->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &host,
++	vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &host,
+ 	                         0, NULL);
++	t->pv.blits++;
++}
++
++//! Recording the frame's command buffer: the blit and read-back when one is due and the writer is idle.
++static void
++pv_record(struct q2kms_target *t, int i, VkImageLayout src_layout, bool need_barrier)
++{
++	const int64_t now = os_monotonic_get_ns();
++	t->pv.recorded = false;
++	if (!pv_due(t, now)) {
++		return;
++	}
++	pv_blit(t, t->cmd, t->images[i].handle, src_layout, need_barrier, false);
+ 	t->pv.recorded = true;
+ 	t->pv.recorded_ns = now;
+-	t->pv.blits++;
++}
++
++//! What a picture of client image @p index needs, made at its first use. False: no pictures of the clients' images.
++static bool
++pv_client_setup(struct q2kms_target *t, uint32_t index)
++{
++	struct vk_bundle *vk = &t->base.c->base.vk;
++	VkResult ret = VK_SUCCESS;
++	if (t->pv.client_failed) {
++		return false;
++	}
++	if (t->pv.client_cmd == VK_NULL_HANDLE) {
++		const VkCommandBufferAllocateInfo cai = {
++		    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
++		    .commandPool = t->pool,
++		    .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
++		    .commandBufferCount = 1,
++		};
++		const VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
++		ret = vk->vkAllocateCommandBuffers(vk->device, &cai, &t->pv.client_cmd);
++		if (ret == VK_SUCCESS) {
++			ret = vk->vkCreateFence(vk->device, &fci, NULL, &t->pv.client_fence);
++		}
++	}
++	if (ret == VK_SUCCESS && t->pv.client_img[index] == VK_NULL_HANDLE) {
++		int fd = -1;
++		if (q2kms_export(&t->kms, Q2KMS_NUM_FB + (int)index, &fd) != Q2KMS_OK ||
++		    !import_scanout(t, Q2KMS_NUM_FB + (int)index, fd, VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
++		                    &t->pv.client_img[index], &t->pv.client_mem[index])) {
++			ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++		}
++	}
++	if (ret != VK_SUCCESS) {
++		SAY("panel view: no picture of the clients' images: %s\n", vk_str_result(ret));
++		t->pv.client_failed = true;
++	}
++	return ret == VK_SUCCESS;
++}
++
++/*!
++ * A picture of client image @p index, which is on its way to the display: a submit of its own, which the writer waits
++ * for, not this thread. The client does not draw into the image again before another one is shown.
++ */
++static void
++pv_client_image(struct q2kms_target *t, uint32_t index)
++{
++	struct vk_bundle *vk = &t->base.c->base.vk;
++	const int64_t now = os_monotonic_get_ns();
++	if (!pv_due(t, now) || !pv_client_setup(t, index)) {
++		return;
++	}
++	const VkCommandBufferBeginInfo bi = {
++	    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++	    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
++	};
++	const VkSubmitInfo si = {
++	    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++	    .commandBufferCount = 1,
++	    .pCommandBuffers = &t->pv.client_cmd,
++	};
++	VkResult ret = vk->vkBeginCommandBuffer(t->pv.client_cmd, &bi);
++	if (ret == VK_SUCCESS) {
++		pv_blit(t, t->pv.client_cmd, t->pv.client_img[index], VK_IMAGE_LAYOUT_GENERAL, true, true);
++		ret = vk->vkEndCommandBuffer(t->pv.client_cmd);
++	}
++	if (ret == VK_SUCCESS) {
++		ret = vk->vkResetFences(vk->device, 1, &t->pv.client_fence);
++	}
++	if (ret == VK_SUCCESS) {
++		ret = vk_cmd_submit_locked(vk, vk->main_queue, 1, &si, t->pv.client_fence);
++	}
++	if (ret != VK_SUCCESS) {
++		SAY("panel view: no picture of the clients' images: %s\n", vk_str_result(ret));
++		t->pv.client_failed = true;
++		return;
++	}
++	pthread_mutex_lock(&t->pv.mu);
++	t->pv.pending = true;
++	t->pv.pending_client = true;
++	t->pv.pending_ns = now;
++	t->pv.pending_frame = t->presents;
++	pthread_cond_signal(&t->pv.cv);
++	pthread_mutex_unlock(&t->pv.mu);
+ }
+ 
+ //! After the frame's fence: hand a recorded read-back to the writer (no copy on this thread).
+@@ -1334,6 +1495,7 @@ pv_after_fence(struct q2kms_target *t)
+ 	t->pv.recorded = false;
+ 	pthread_mutex_lock(&t->pv.mu);
+ 	t->pv.pending = true;
++	t->pv.pending_client = false;
+ 	t->pv.pending_ns = t->pv.recorded_ns;
+ 	t->pv.pending_frame = t->presents;
+ 	pthread_cond_signal(&t->pv.cv);
+@@ -1359,6 +1521,21 @@ pv_destroy(struct q2kms_target *t)
+ 		    (unsigned long long)atomic_load(&t->pv.failed), (unsigned long long)t->pv.skipped);
+ 	}
+ 	t->pv.on = false;
++	for (int i = 0; i < Q2KMS_NUM_CLIENT_FB; i++) {
++		if (t->pv.client_img[i] != VK_NULL_HANDLE) {
++			vk->vkDestroyImage(vk->device, t->pv.client_img[i], NULL);
++			t->pv.client_img[i] = VK_NULL_HANDLE;
++		}
++		if (t->pv.client_mem[i] != VK_NULL_HANDLE) {
++			vk->vkFreeMemory(vk->device, t->pv.client_mem[i], NULL);
++			t->pv.client_mem[i] = VK_NULL_HANDLE;
++		}
++	}
++	if (t->pv.client_fence != VK_NULL_HANDLE) {
++		vk->vkDestroyFence(vk->device, t->pv.client_fence, NULL);
++		t->pv.client_fence = VK_NULL_HANDLE;
++	}
++	t->pv.client_cmd = VK_NULL_HANDLE; // freed with the pool
+ 	if (t->pv.map != NULL) {
+ 		vk->vkUnmapMemory(vk->device, t->pv.buf_mem);
+ 		t->pv.map = NULL;
+@@ -2598,6 +2775,7 @@ target_present_over_display_image(struct comp_target *ct,
+ 	}
+ 	const struct q2kms_rect r = {area->offset.x, area->offset.y, (int32_t)area->extent.width,
+ 	                             (int32_t)area->extent.height};
++	pv_client_image(t, display_index);
+ 	return present_own(t, present_queue, own_index, Q2KMS_NUM_FB + (int)display_index, &r);
+ }
+ 
+@@ -2623,6 +2801,7 @@ target_present_display_image(struct comp_target *ct, uint32_t index)
+ 	atomic_store(&t->present_since_ns, t0);
+ 	q2kms_trace_mark(&t->trace, t->pace.frame_id, Q2KMS_TP_PRESENT, t0);
+ 	q2kms_trace_mark(&t->trace, t->pace.frame_id, Q2KMS_TP_FENCE, t0);
++	pv_client_image(t, index);
+ 	return show_client_buffer(t, Q2KMS_NUM_FB + (int)index, &(struct frame_times){.t0 = t0});
+ }
+ 
+diff --git a/tests/q2kms_view.c b/tests/q2kms_view.c
+index b5d2908a..7d0aa63e 100644
+--- a/tests/q2kms_view.c
++++ b/tests/q2kms_view.c
+@@ -37,3 +37,9 @@ q2kms_view_is_black_buffer(struct comp_target *ct)
+ 	pthread_mutex_unlock(&t->kms_mu);
+ 	return black;
+ }
++
++void
++q2kms_view_middle(const uint8_t *px, uint32_t w, uint32_t h, uint32_t y0, double out_rgb[3], double *out_spread)
++{
++	pv_middle(px, w, h, y0, out_rgb, out_spread);
++}
+diff --git a/tests/q2kms_view.h b/tests/q2kms_view.h
+index 74aa471f..a7189df7 100644
+--- a/tests/q2kms_view.h
++++ b/tests/q2kms_view.h
+@@ -24,6 +24,10 @@ q2kms_view_pixel(struct comp_target *ct);
+ bool
+ q2kms_view_is_black_buffer(struct comp_target *ct);
+ 
++//! The panel view's mean colour (0 to 255) of the middle of the half of a B8G8R8A8 picture from row @p y0 on.
++void
++q2kms_view_middle(const uint8_t *px, uint32_t w, uint32_t h, uint32_t y0, double out_rgb[3], double *out_spread);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/tests/tests_comp_main_passthrough_stall.cpp b/tests/tests_comp_main_passthrough_stall.cpp
+index d2c409d0..b0e92370 100644
+--- a/tests/tests_comp_main_passthrough_stall.cpp
++++ b/tests/tests_comp_main_passthrough_stall.cpp
+@@ -34,6 +34,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <thread>
++#include <vector>
+ 
+ #include <unistd.h>
+ 
+@@ -211,3 +212,36 @@ TEST_CASE("a GPU that stops does not leave the room on the display", "[.][needgp
+ 	u_passthrough_set_rig(nullptr);
+ 	xrt_device_destroy(&xdev);
+ }
++
++TEST_CASE("the panel view gives the colour of the middle of each eye", "[q2kms]")
++{
++	const uint32_t w = 240, h = 458;
++	std::vector<uint8_t> px((size_t)w * h * 4, 255); // a white rim, which must not count
++	const auto patch = [&](uint32_t y0, uint8_t r, uint8_t g, uint8_t b) {
++		for (uint32_t y = y0 + h / 8; y < y0 + h * 3 / 8; y++) {
++			for (uint32_t x = w / 4; x < w * 3 / 4; x++) {
++				uint8_t *p = &px[((size_t)y * w + x) * 4];
++				p[0] = b;
++				p[1] = g;
++				p[2] = r;
++			}
++		}
++	};
++	patch(0, 192, 64, 32);
++	patch(h / 2, 10, 20, 30);
++
++	double rgb[3], spread;
++	q2kms_view_middle(px.data(), w, h, 0, rgb, &spread);
++	CHECK(rgb[0] == 192);
++	CHECK(rgb[1] == 64);
++	CHECK(rgb[2] == 32);
++	CHECK(spread == 0);
++
++	px[((size_t)(h * 3 / 4) * w + w / 2) * 4 + 2] = 60;
++	q2kms_view_middle(px.data(), w, h, h / 2, rgb, &spread);
++	CHECK(rgb[0] > 10);
++	CHECK(rgb[0] < 11);
++	CHECK(rgb[1] == 20);
++	CHECK(rgb[2] == 30);
++	CHECK(spread > 49);
++}
+-- 
+2.53.0
+

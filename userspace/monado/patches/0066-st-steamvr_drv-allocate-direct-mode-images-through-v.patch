@@ -1,0 +1,562 @@
+From ebfe63a618427b7d04fe4cbd05ed74565306d1df Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 10 Dec 2026 01:03:40 +1100
+Subject: [PATCH] st/steamvr_drv: allocate direct mode images through vrserver
+
+On Linux, SteamVR's compositor opens the shared texture handles that
+CreateSwapTextureSet returns through vrserver's IPC resource manager,
+which also holds each image's description. The handles were Monado
+swapchain file descriptors, which the compositor cannot resolve, so it
+saw a zero-sized texture and failed to open its resolve textures.
+
+Allocate the three images of a set with NewSharedVulkanImage, receive
+their dma-buf memory and import it into a Monado swapchain instead. The
+handles returned are now the resource manager's; the driver holds one
+reference per image until the set is destroyed. The OVRD_DIRECT_HANDLE
+switch, which only chose how file descriptors were passed, is gone.
+
+The images are asked for without compute access and imported with the
+usage SteamVR's compositor creates them with (ovrd_shared_image.hpp,
+tests_steamvr_shared_image): the importing driver lays the memory out
+again from the importing image's parameters, and on Adreno an image
+with storage usage is not compressed while one without it is, so a
+storage image's memory was too small for Monado's import.
+---
+ .../state_trackers/steamvr_drv/CMakeLists.txt |   1 +
+ .../steamvr_drv/ovrd_direct_mode.cpp          | 167 ++++++++++++------
+ .../steamvr_drv/ovrd_direct_mode.hpp          |   7 +-
+ .../steamvr_drv/ovrd_shared_image.hpp         | 149 ++++++++++++++++
+ tests/CMakeLists.txt                          |   6 +
+ tests/tests_steamvr_shared_image.cpp          |  66 +++++++
+ 6 files changed, 336 insertions(+), 60 deletions(-)
+ create mode 100644 src/xrt/state_trackers/steamvr_drv/ovrd_shared_image.hpp
+ create mode 100644 tests/tests_steamvr_shared_image.cpp
+
+diff --git a/src/xrt/state_trackers/steamvr_drv/CMakeLists.txt b/src/xrt/state_trackers/steamvr_drv/CMakeLists.txt
+index e7684e64..93a119b2 100644
+--- a/src/xrt/state_trackers/steamvr_drv/CMakeLists.txt
++++ b/src/xrt/state_trackers/steamvr_drv/CMakeLists.txt
+@@ -6,6 +6,7 @@ add_subdirectory(steamvr_bindings)
+ 
+ add_library(
+ 	st_ovrd STATIC ovrd_direct_mode.cpp ovrd_direct_mode.hpp ovrd_driver.cpp ovrd_interface.h
++	ovrd_shared_image.hpp
+ 	)
+ 
+ target_include_directories(st_ovrd INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.cpp b/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.cpp
+index a213a656..c71befec 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.cpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.cpp
+@@ -7,11 +7,12 @@
+  *
+  * Contract as implemented (the OpenVR header documents the Windows side only):
+  *
+- * - CreateSwapTextureSet: one Monado swapchain per set, allocated by the
+- *   system compositor (monado-service). The three SharedTextureHandle_t values
+- *   are the swapchain's image handles; on Linux these are file descriptors
+- *   valid in this (vrserver) process. How SteamVR's compositor imports them
+- *   is not documented; see OVRD_DIRECT_HANDLE below.
++ * - CreateSwapTextureSet: on Linux SteamVR's compositor opens a
++ *   SharedTextureHandle_t through vrserver's IPC resource manager, which also
++ *   holds the image description, so the three images are allocated there
++ *   (IVRIPCResourceManagerClient::NewSharedVulkanImage). Their memory, a
++ *   dma-buf, is imported into one Monado swapchain per set, as images created
++ *   with the same parameters as SteamVR's (ovrd_shared_image.hpp).
+  * - GetNextSwapTextureSetIndex: returns the image currently acquired for
+  *   rendering; one image per set is kept acquired (and waited) at all times.
+  * - SubmitLayer: one projection layer per call, eye poses = HMD pose times the
+@@ -26,6 +27,7 @@
+ 
+ #include "ovrd_direct_mode.hpp"
+ #include "ovrd_log.hpp"
++#include "ovrd_shared_image.hpp"
+ 
+ #include <cinttypes>
+ #include <cmath>
+@@ -39,14 +41,6 @@ extern "C" {
+ #include "util/u_debug.h"
+ }
+ 
+-/*!
+- * How the image handles are returned to SteamVR:
+- *   0 (default) the file descriptor number as is,
+- *   1 a dup() of it owned by SteamVR.
+- * Kept switchable until the Linux contract is known.
+- */
+-DEBUG_GET_ONCE_NUM_OPTION(ovrd_direct_handle, "OVRD_DIRECT_HANDLE", 0)
+-
+ //! Log every direct mode call (verbose, for bring-up).
+ DEBUG_GET_ONCE_BOOL_OPTION(ovrd_direct_trace, "OVRD_DIRECT_TRACE", false)
+ 
+@@ -57,9 +51,6 @@ DEBUG_GET_ONCE_BOOL_OPTION(ovrd_direct_trace, "OVRD_DIRECT_TRACE", false)
+ 		}                                                                                                      \
+ 	} while (false)
+ 
+-// VkFormat values used when SteamVR passes a format Monado does not list.
+-#define OVRD_VK_FORMAT_R8G8B8A8_SRGB 43
+-
+ 
+ /*
+  *
+@@ -113,6 +104,53 @@ fov_from_projection(const vr::HmdMatrix44_t &p, struct xrt_fov *out_fov)
+ 	return out_fov->angle_left < out_fov->angle_right && out_fov->angle_down < out_fov->angle_up;
+ }
+ 
++//! Drop the resource manager references this driver holds.
++static void
++unref_handles(const vr::SharedTextureHandle_t *handles, uint32_t count)
++{
++	vr::IVRIPCResourceManagerClient *rm = vr::VRIPCResourceManager();
++	if (rm == nullptr) {
++		return;
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		rm->UnrefResource(handles[i]);
++	}
++}
++
++/*!
++ * Get a file descriptor for the memory of a resource manager image, owned by
++ * the caller, and its size. Only a dma-buf has a size to read here, and the
++ * Monado import needs it.
++ */
++static bool
++receive_image_fd(vr::IVRIPCResourceManagerClient *rm, vr::SharedTextureHandle_t handle, int *out_fd, uint64_t *out_size)
++{
++	uint64_t ipc_handle = 0;
++	if (!rm->RefResource(handle, &ipc_handle)) {
++		ovrd_log("direct mode: RefResource failed for handle %" PRIu64 "\n", handle);
++		return false;
++	}
++
++	int fd = -1;
++	bool received = rm->ReceiveSharedFd(ipc_handle, &fd) && fd >= 0;
++	rm->UnrefResource(handle);
++	if (!received) {
++		ovrd_log("direct mode: ReceiveSharedFd failed for handle %" PRIu64 "\n", handle);
++		return false;
++	}
++
++	off_t size = lseek(fd, 0, SEEK_END);
++	if (size <= 0) {
++		ovrd_log("direct mode: image memory of handle %" PRIu64 " is not a dma-buf\n", handle);
++		close(fd);
++		return false;
++	}
++
++	*out_fd = fd;
++	*out_size = (uint64_t)size;
++	return true;
++}
++
+ 
+ /*
+  *
+@@ -246,12 +284,8 @@ OvrdDirectMode::destroy_set(TextureSet *set)
+ 	if (set->acquired >= 0) {
+ 		xrt_swapchain_release_image(set->xsc, (uint32_t)set->acquired);
+ 	}
+-	if (debug_get_num_option_ovrd_direct_handle() == 1) {
+-		for (uint32_t i = 0; i < kSetImages; i++) {
+-			close((int)set->handles[i]);
+-		}
+-	}
+ 	xrt_swapchain_reference(&set->xsc, nullptr);
++	unref_handles(set->handles, kSetImages);
+ 	delete set;
+ }
+ 
+@@ -273,50 +307,73 @@ OvrdDirectMode::CreateSwapTextureSet(uint32_t unPid,
+ 	ovrd_log("direct mode: CreateSwapTextureSet pid %u %ux%u format %u samples %u\n", unPid, d->nWidth,
+ 	         d->nHeight, d->nFormat, d->nSampleCount);
+ 
+-	// Assumption: on Linux nFormat is a VkFormat (DXGI_FORMAT on Windows).
+-	uint32_t format = d->nFormat;
++	// Initialised asynchronously by vrserver: fetch it on use, not in Init.
++	vr::IVRIPCResourceManagerClient *rm = vr::VRIPCResourceManager();
++	if (rm == nullptr) {
++		ovrd_log("direct mode: no IPC resource manager\n");
++		return;
++	}
++
++	// On Linux nFormat is a VkFormat; both sides must use the same one.
+ 	bool listed = false;
+ 	for (uint32_t i = 0; i < m_xcn->base.info.format_count; i++) {
+-		if (m_xcn->base.info.formats[i] == (int64_t)format) {
++		if (m_xcn->base.info.formats[i] == (int64_t)d->nFormat) {
+ 			listed = true;
+ 		}
+ 	}
+ 	if (!listed) {
+-		ovrd_log("direct mode: format %u not offered by Monado, using R8G8B8A8_SRGB\n", format);
+-		format = OVRD_VK_FORMAT_R8G8B8A8_SRGB;
++		ovrd_log("direct mode: format %u not offered by Monado\n", d->nFormat);
++		return;
++	}
++	if (d->nSampleCount > 1) {
++		ovrd_log("direct mode: %u samples not supported\n", d->nSampleCount);
++		return;
+ 	}
+ 
++	// The images SteamVR's compositor creates and the ones Monado's import creates must be alike.
++	const struct ovrd_shared_image_request req = ovrd_direct_image_request(d->nFormat, d->nWidth, d->nHeight);
+ 	struct xrt_swapchain_create_info info = {};
+-	info.bits = (enum xrt_swapchain_usage_bits)(XRT_SWAPCHAIN_USAGE_COLOR | XRT_SWAPCHAIN_USAGE_SAMPLED |
+-	                                            XRT_SWAPCHAIN_USAGE_TRANSFER_DST);
+-	info.format = format;
+-	info.sample_count = d->nSampleCount > 0 ? d->nSampleCount : 1;
+-	info.width = d->nWidth;
+-	info.height = d->nHeight;
+-	info.face_count = 1;
+-	info.array_size = 1;
+-	info.mip_count = 1;
++	if (!ovrd_shared_image_import_info(req, &info)) {
++		ovrd_log("direct mode: format %u images cannot be imported as created\n", d->nFormat);
++		return;
++	}
++
++	vr::SharedTextureHandle_t handles[kSetImages] = {};
++	struct xrt_image_native natives[kSetImages] = {};
++	uint32_t count = 0;
++	for (; count < kSetImages; count++) {
++		if (!rm->NewSharedVulkanImage(req.format, req.width, req.height, req.renderable, req.mappable,
++		                              req.compute, 1, 1, 0, 0, &handles[count])) {
++			ovrd_log("direct mode: NewSharedVulkanImage failed\n");
++			break;
++		}
++		int fd = -1;
++		uint64_t size = 0;
++		if (!receive_image_fd(rm, handles[count], &fd, &size)) {
++			rm->UnrefResource(handles[count]);
++			break;
++		}
++		natives[count].handle = fd;
++		natives[count].size = size;
++	}
+ 
+ 	struct xrt_swapchain *xsc = nullptr;
+-	xrt_result_t xret = xrt_comp_create_swapchain(&m_xcn->base, &info, &xsc);
+-	if (xret != XRT_SUCCESS || xsc == nullptr) {
+-		ovrd_log("direct mode: create_swapchain failed (%d)\n", xret);
+-		return;
++	xrt_result_t xret = XRT_ERROR_ALLOCATION;
++	if (count == kSetImages) {
++		// The IPC client sends copies of the descriptors, ours are closed below.
++		xret = xrt_comp_import_swapchain(&m_xcn->base, &info, natives, kSetImages, &xsc);
++		if (xret != XRT_SUCCESS) {
++			ovrd_log_xret("direct mode: Monado swapchain import failed", xret);
++		}
+ 	}
+-	if (xsc->image_count < kSetImages) {
+-		ovrd_log("direct mode: swapchain has %u images, need %u\n", xsc->image_count, kSetImages);
+-		xrt_swapchain_reference(&xsc, nullptr);
+-		return;
++	for (uint32_t i = 0; i < count; i++) {
++		close((int)natives[i].handle);
+ 	}
+-	if (xsc->image_count > kSetImages) {
+-		// Acquire order is round robin, so more images would hand out indices SteamVR cannot name.
+-		ovrd_log("direct mode: swapchain has %u images, only %u usable\n", xsc->image_count, kSetImages);
+-		xrt_swapchain_reference(&xsc, nullptr);
++	if (xret != XRT_SUCCESS || xsc == nullptr) {
++		unref_handles(handles, count);
+ 		return;
+ 	}
+ 
+-	struct xrt_swapchain_native *xscn = (struct xrt_swapchain_native *)xsc;
+-
+ 	TextureSet *set = new TextureSet{};
+ 	set->pid = unPid;
+ 	set->xsc = xsc;
+@@ -325,14 +382,10 @@ OvrdDirectMode::CreateSwapTextureSet(uint32_t unPid,
+ 	set->acquired = -1;
+ 
+ 	for (uint32_t i = 0; i < kSetImages; i++) {
+-		int fd = (int)xscn->images[i].handle;
+-		if (debug_get_num_option_ovrd_direct_handle() == 1) {
+-			fd = dup(fd);
+-		}
+-		set->handles[i] = (vr::SharedTextureHandle_t)fd;
+-		pOutSwapTextureSet->rSharedTextureHandles[i] = set->handles[i];
+-		ovrd_log("direct mode:   image %u handle %d size %" PRIu64 " dedicated %d\n", i, fd,
+-		         xscn->images[i].size, xscn->images[i].use_dedicated_allocation);
++		set->handles[i] = handles[i];
++		pOutSwapTextureSet->rSharedTextureHandles[i] = handles[i];
++		ovrd_log("direct mode:   image %u handle %" PRIu64 " size %" PRIu64 "\n", i, handles[i],
++		         natives[i].size);
+ 	}
+ 	pOutSwapTextureSet->unTextureFlags = 0;
+ 
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.hpp b/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.hpp
+index 5964ae12..7274adcf 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.hpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.hpp
+@@ -25,9 +25,10 @@ extern "C" {
+  * Implements IVRDriverDirectModeComponent on top of an xrt_system and its
+  * system compositor, normally the IPC client of monado-service.
+  *
+- * SteamVR's compositor renders into swapchains that the Monado service
+- * allocates; each Present becomes one Monado frame with one projection layer
+- * per SubmitLayer call. Monado does distortion, pacing and scanout.
++ * SteamVR's compositor renders into images that vrserver allocates and
++ * Monado imports as swapchains; each Present becomes one Monado frame with one
++ * projection layer per SubmitLayer call. Monado does distortion, pacing and
++ * scanout.
+  *
+  * @ingroup st_ovrd
+  */
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_shared_image.hpp b/src/xrt/state_trackers/steamvr_drv/ovrd_shared_image.hpp
+new file mode 100644
+index 00000000..9f86dcc7
+--- /dev/null
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_shared_image.hpp
+@@ -0,0 +1,149 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  The images of a direct mode texture set: how SteamVR's compositor
++ *         creates an image the driver asks for, and the Monado swapchain
++ *         create info that imports that image's memory.
++ *
++ * The memory of an image comes with no description of its layout. The driver
++ * that imports it lays it out again from the importing image's parameters, so
++ * both images must be created alike: on Adreno, for example, an image with
++ * storage usage is not compressed while one without it is, and the two need
++ * different sizes and layouts.
++ *
++ * @ingroup st_ovrd
++ */
++
++#pragma once
++
++#include "xrt/xrt_compositor.h"
++#include "xrt/xrt_vulkan_includes.h"
++
++#include <cstdint>
++
++
++/*!
++ * One image as asked for with IVRIPCResourceManagerClient::NewSharedVulkanImage
++ * (one level, one layer, no additional create or usage flags).
++ */
++struct ovrd_shared_image_request
++{
++	uint32_t format; //!< VkFormat
++	uint32_t width;
++	uint32_t height;
++	bool renderable;
++	bool mappable;
++	bool compute;
++};
++
++/*!
++ * The VkImageCreateInfo fields SteamVR's compositor sets from a request,
++ * beside the extent, one level, one layer and one sample.
++ */
++struct ovrd_shared_image_vk
++{
++	VkFormat format;
++	VkImageUsageFlags usage;
++	VkImageCreateFlags flags;
++	VkImageTiling tiling;
++};
++
++/*!
++ * How SteamVR's compositor creates the image for a request: transfer source
++ * and destination always, sampled unless mappable, colour attachment when
++ * renderable, storage when compute (R8G8B8A8_SRGB, which has no storage, then
++ * becomes R8G8B8A8_UNORM); linear tiling when mappable, else optimal; no
++ * create flags.
++ */
++static inline struct ovrd_shared_image_vk
++ovrd_shared_image_vk_info(const struct ovrd_shared_image_request &r)
++{
++	struct ovrd_shared_image_vk vk = {};
++	vk.format = (VkFormat)r.format;
++	vk.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++	if (!r.mappable) {
++		vk.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
++	}
++	if (r.renderable) {
++		vk.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++	}
++	if (r.compute) {
++		vk.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
++		if (vk.format == VK_FORMAT_R8G8B8A8_SRGB) {
++			vk.format = VK_FORMAT_R8G8B8A8_UNORM;
++		}
++	}
++	vk.flags = 0;
++	vk.tiling = r.mappable ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;
++	return vk;
++}
++
++/*!
++ * The request this driver makes for each image of a set: one SteamVR's
++ * compositor renders into, which Monado's import creates alike (no storage,
++ * so the image keeps the driver's compression and the format stays sRGB).
++ */
++static inline struct ovrd_shared_image_request
++ovrd_direct_image_request(uint32_t format, uint32_t width, uint32_t height)
++{
++	struct ovrd_shared_image_request r = {};
++	r.format = format;
++	r.width = width;
++	r.height = height;
++	r.renderable = true;
++	r.mappable = false;
++	r.compute = false;
++	return r;
++}
++
++/*!
++ * The create info that imports a request's image into a Monado swapchain as
++ * an image with the same parameters. Monado's import creates optimal tiling
++ * images of the swapchain's format with no create flags, so a request whose
++ * image differs in these is refused (false).
++ */
++static inline bool
++ovrd_shared_image_import_info(const struct ovrd_shared_image_request &r, struct xrt_swapchain_create_info *out_info)
++{
++	const struct ovrd_shared_image_vk vk = ovrd_shared_image_vk_info(r);
++	if (vk.tiling != VK_IMAGE_TILING_OPTIMAL || vk.flags != 0 || vk.format != (VkFormat)r.format) {
++		return false;
++	}
++
++	// As vk_csci_get_image_usage_flags maps the usage bits to Vulkan's.
++	static const struct
++	{
++		VkImageUsageFlags vk;
++		enum xrt_swapchain_usage_bits xrt;
++	} map[] = {
++	    {VK_IMAGE_USAGE_TRANSFER_SRC_BIT, XRT_SWAPCHAIN_USAGE_TRANSFER_SRC},
++	    {VK_IMAGE_USAGE_TRANSFER_DST_BIT, XRT_SWAPCHAIN_USAGE_TRANSFER_DST},
++	    {VK_IMAGE_USAGE_SAMPLED_BIT, XRT_SWAPCHAIN_USAGE_SAMPLED},
++	    {VK_IMAGE_USAGE_STORAGE_BIT, XRT_SWAPCHAIN_USAGE_UNORDERED_ACCESS},
++	    {VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, XRT_SWAPCHAIN_USAGE_COLOR},
++	};
++	uint32_t bits = 0;
++	VkImageUsageFlags mapped = 0;
++	for (const auto &m : map) {
++		if ((vk.usage & m.vk) != 0) {
++			bits |= m.xrt;
++			mapped |= m.vk;
++		}
++	}
++	if (mapped != vk.usage) {
++		return false;
++	}
++
++	struct xrt_swapchain_create_info info = {};
++	info.bits = (enum xrt_swapchain_usage_bits)bits;
++	info.format = r.format;
++	info.sample_count = 1;
++	info.width = r.width;
++	info.height = r.height;
++	info.face_count = 1;
++	info.array_size = 1;
++	info.mip_count = 1;
++	*out_info = info;
++	return true;
++}
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 55553d79..e8515097 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -41,6 +41,7 @@ if(XRT_HAVE_VULKAN)
+ 		tests_comp_client_vulkan
+ 		tests_uv_to_tangent
+ 		tests_render_pipeline_cache
++		tests_steamvr_shared_image
+ 		)
+ endif()
+ if(XRT_FEATURE_OPENXR)
+@@ -128,6 +129,11 @@ if(XRT_HAVE_VULKAN)
+ 		tests_render_pipeline_cache SYSTEM PRIVATE ${_aux_shaders_binary_dir}
+ 		)
+ 	add_dependencies(tests_render_pipeline_cache aux_shaders render_shader_specialization)
++	target_link_libraries(tests_steamvr_shared_image PRIVATE xrt-interfaces)
++	target_include_directories(
++		tests_steamvr_shared_image
++		PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/steamvr_drv
++		)
+ endif()
+ 
+ if(XRT_FEATURE_OPENXR)
+diff --git a/tests/tests_steamvr_shared_image.cpp b/tests/tests_steamvr_shared_image.cpp
+new file mode 100644
+index 00000000..90028223
+--- /dev/null
++++ b/tests/tests_steamvr_shared_image.cpp
+@@ -0,0 +1,66 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief The SteamVR driver's direct mode images: Monado imports them created
++ *        as SteamVR's compositor creates them.
++ */
++
++#include "ovrd_shared_image.hpp"
++
++#include "catch_amalgamated.hpp"
++
++
++TEST_CASE("direct mode images import with SteamVR's own parameters")
++{
++	const uint32_t formats[] = {VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM};
++	for (uint32_t format : formats) {
++		CAPTURE(format);
++		const ovrd_shared_image_request req = ovrd_direct_image_request(format, 1600, 1616);
++		const ovrd_shared_image_vk vk = ovrd_shared_image_vk_info(req);
++
++		xrt_swapchain_create_info info = {};
++		REQUIRE(ovrd_shared_image_import_info(req, &info));
++
++		// What decides the layout: format, usage, flags and tiling.
++		CHECK(info.format == (uint32_t)vk.format);
++		CHECK(vk.tiling == VK_IMAGE_TILING_OPTIMAL);
++		CHECK(vk.flags == 0);
++		CHECK((info.bits & XRT_SWAPCHAIN_USAGE_MUTABLE_FORMAT) == 0);
++
++		// Storage turns compression off on some GPUs: neither side has it.
++		CHECK((vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0);
++		CHECK((info.bits & XRT_SWAPCHAIN_USAGE_UNORDERED_ACCESS) == 0);
++
++		CHECK(((vk.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0) ==
++		      ((info.bits & XRT_SWAPCHAIN_USAGE_TRANSFER_SRC) != 0));
++		CHECK(((vk.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0) ==
++		      ((info.bits & XRT_SWAPCHAIN_USAGE_TRANSFER_DST) != 0));
++		CHECK(((vk.usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0) ==
++		      ((info.bits & XRT_SWAPCHAIN_USAGE_SAMPLED) != 0));
++		CHECK(((vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0) ==
++		      ((info.bits & XRT_SWAPCHAIN_USAGE_COLOR) != 0));
++
++		CHECK(info.width == 1600);
++		CHECK(info.height == 1616);
++		CHECK(info.mip_count == 1);
++		CHECK(info.array_size == 1);
++		CHECK(info.sample_count == 1);
++	}
++}
++
++TEST_CASE("images Monado cannot create alike are refused")
++{
++	xrt_swapchain_create_info info = {};
++
++	// Compute access: storage, and an sRGB R8G8B8A8 image becomes UNORM.
++	ovrd_shared_image_request req = ovrd_direct_image_request(VK_FORMAT_R8G8B8A8_SRGB, 1600, 1616);
++	req.compute = true;
++	CHECK(ovrd_shared_image_vk_info(req).format == VK_FORMAT_R8G8B8A8_UNORM);
++	CHECK_FALSE(ovrd_shared_image_import_info(req, &info));
++
++	// Mappable: linear tiling.
++	req = ovrd_direct_image_request(VK_FORMAT_R8G8B8A8_SRGB, 1600, 1616);
++	req.mappable = true;
++	CHECK_FALSE(ovrd_shared_image_import_info(req, &info));
++}
+-- 
+2.53.0
+

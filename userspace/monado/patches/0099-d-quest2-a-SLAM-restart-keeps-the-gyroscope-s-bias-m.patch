@@ -1,0 +1,284 @@
+From 60188e6daef4adc806b441bfe63007489e010dd8 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 14:39:06 +1100
+Subject: [PATCH 99/99] d/quest2: a SLAM restart keeps the gyroscope's bias
+ measured at rest
+
+A still headset whose view gives no stereo matches (a table close in front of
+the cameras) has nothing to hold its position: the bias the system starts
+without tilts it, and it runs off within seconds. Every restart began without
+the bias again. The mean rate of a still second is now taken off SLAM's samples
+from the next restart on, and the guard restarts a system that ran off at rest
+as soon as that bias is known, instead of after 8 s. OQVR_SLAM_REST_BIAS=0
+leaves the bias to the system.
+---
+ src/xrt/drivers/quest2/q2_slam_guard.c | 57 ++++++++++++++++++++++++--
+ src/xrt/drivers/quest2/q2_slam_guard.h | 25 +++++++++++
+ src/xrt/drivers/quest2/q2_tracker.c    | 41 +++++++++++++++++-
+ src/xrt/drivers/quest2/q2_tracker.h    |  2 +
+ 4 files changed, 120 insertions(+), 5 deletions(-)
+
+diff --git a/src/xrt/drivers/quest2/q2_slam_guard.c b/src/xrt/drivers/quest2/q2_slam_guard.c
+index 70727af8..745eab27 100644
+--- a/src/xrt/drivers/quest2/q2_slam_guard.c
++++ b/src/xrt/drivers/quest2/q2_slam_guard.c
+@@ -178,7 +178,7 @@ q2g_push(struct q2_slam_guard *g, const struct q2g_sample *s)
+ 		runaway = Q2G_WHY_STEP;
+ 	}
+ 	// A velocity at rest waits for the running system to settle (when that is on); the others reset.
+-	bool reset_cause = runaway != Q2G_WHY_NONE && !(settles && runaway == Q2G_WHY_MOVING_AT_REST);
++	bool reset_cause = runaway != Q2G_WHY_NONE && !(settles && runaway == Q2G_WHY_MOVING_AT_REST && !s->bias_better);
+ 
+ 	// A sample of the generation before the asked-for reset says nothing about the restarted system.
+ 	bool old = g->state == Q2G_RESET && s->generation < g->want_generation;
+@@ -238,9 +238,9 @@ q2g_push(struct q2_slam_guard *g, const struct q2g_sample *s)
+ 				g->back_run = 0;
+ 			} else if (g->settle_run >= c->settle_poses) {
+ 				track_from_held(g, s);
+-			} else if (!s->still || s->ts_ns - g->hold_ts > c->settle_max_ns) {
+-				// Moved before it settled (a system restarted in motion can learn its bias), or never
+-				// settled: start over.
++			} else if (!s->still || s->bias_better || s->ts_ns - g->hold_ts > c->settle_max_ns) {
++				// Moved before it settled (a system restarted in motion can learn its bias), never
++				// settled, or its bias is known by now: start over.
+ 				g->reset_due = true;
+ 			}
+ 		} else if (g->back_run >= c->back_poses || (runaway != Q2G_WHY_NONE && !zero)) {
+@@ -400,6 +400,55 @@ q2g_rest_update(struct q2g_rest *r, int64_t ts_ns, double gyro_norm, double acce
+ 	return r->at_rest;
+ }
+ 
++#define BIAS_WINDOW_NS 1000000000LL
++#define BIAS_MIN_SAMPLES 200
++#define BIAS_SD 0.003
++#define BIAS_MAX 0.05
++#define BIAS_BETTER 0.001
++
++void
++q2g_bias_update(struct q2g_bias *b, int64_t ts_ns, const double gyro[3], bool at_rest)
++{
++	if (!at_rest) {
++		b->n = 0;
++		return;
++	}
++	if (b->n == 0) {
++		b->start_ns = ts_ns;
++		for (int i = 0; i < 3; i++) {
++			b->sum[i] = b->sq[i] = 0.0;
++		}
++	}
++	b->n++;
++	for (int i = 0; i < 3; i++) {
++		b->sum[i] += gyro[i];
++		b->sq[i] += gyro[i] * gyro[i];
++	}
++	if (ts_ns - b->start_ns < BIAS_WINDOW_NS) {
++		return;
++	}
++	double mean[3];
++	bool good = b->n >= BIAS_MIN_SAMPLES;
++	for (int i = 0; i < 3; i++) {
++		mean[i] = b->sum[i] / b->n;
++		double var = b->sq[i] / b->n - mean[i] * mean[i];
++		good = good && var <= BIAS_SD * BIAS_SD && fabs(mean[i]) <= BIAS_MAX;
++	}
++	if (good) {
++		memcpy(b->rate, mean, sizeof(mean));
++		b->valid = true;
++		b->windows++;
++	}
++	b->n = 0;
++}
++
++bool
++q2g_bias_better(const struct q2g_bias *b, const double used[3])
++{
++	struct q2g_vec3 d = {b->rate[0] - used[0], b->rate[1] - used[1], b->rate[2] - used[2]};
++	return b->valid && norm3(d) > BIAS_BETTER;
++}
++
+ const char *
+ q2g_state_name(enum q2g_state s)
+ {
+diff --git a/src/xrt/drivers/quest2/q2_slam_guard.h b/src/xrt/drivers/quest2/q2_slam_guard.h
+index 88f67eb8..cec9d5bb 100644
+--- a/src/xrt/drivers/quest2/q2_slam_guard.h
++++ b/src/xrt/drivers/quest2/q2_slam_guard.h
+@@ -30,6 +30,8 @@
+  * restarted at rest, with nothing to observe that bias, drifts again within seconds. The hold ends on the
+  * running system once its speed has settled (settle_v for settle_poses); only a hold or relock that does not
+  * settle within settle_max_ns resets it. Resets that do not lead to stable tracking come at growing intervals.
++ * Once the gyroscope's bias has been measured at rest (q2g_bias_update) a restart no longer loses it: a velocity at
++ * rest then resets at once a system that was started without it (bias_better).
+  * rest_radius 0 and settle_poses 0 turn both off: no bound at rest, and a velocity at rest resets at once.
+  * Pure logic with its own small math, no Monado types, so a host test can link it.
+  * @ingroup drv_quest2
+@@ -86,6 +88,7 @@ struct q2g_sample
+ 	int features;        //!< all cameras together; -1 = unknown (never counts as none)
+ 	bool still;          //!< the IMU says the device is at rest
+ 	uint64_t generation; //!< resets that took effect before this pose
++	bool bias_better;    //!< a restarted system would start with a better gyroscope bias than the running one did
+ };
+ 
+ struct q2g_config
+@@ -195,6 +198,28 @@ struct q2g_rest
+ bool
+ q2g_rest_update(struct q2g_rest *r, int64_t ts_ns, double gyro_norm, double accel_norm);
+ 
++/*!
++ * The gyroscope's bias measured on a device that lies still: the mean rate of a window of BIAS_WINDOW in which no axis
++ * varies by more than BIAS_SD (a table, not a head held still) and the mean is at most BIAS_MAX.
++ */
++struct q2g_bias
++{
++	int64_t start_ns;
++	uint32_t n;
++	double sum[3], sq[3];
++	bool valid;
++	double rate[3]; //!< rad/s, the newest window's
++	uint64_t windows;
++};
++
++//! One gyroscope sample (rad/s) with the rest detector's word for it.
++void
++q2g_bias_update(struct q2g_bias *b, int64_t ts_ns, const double gyro[3], bool at_rest);
++
++//! Whether the measured bias differs from @p used by more than the system should have to learn.
++bool
++q2g_bias_better(const struct q2g_bias *b, const double used[3]);
++
+ const char *
+ q2g_state_name(enum q2g_state s);
+ 
+diff --git a/src/xrt/drivers/quest2/q2_tracker.c b/src/xrt/drivers/quest2/q2_tracker.c
+index 8b8ca68c..a8b13bf6 100644
+--- a/src/xrt/drivers/quest2/q2_tracker.c
++++ b/src/xrt/drivers/quest2/q2_tracker.c
+@@ -81,6 +81,7 @@ DEBUG_GET_ONCE_OPTION(slam_config_env, "SLAM_CONFIG", NULL)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2_slam_guard, "OQVR_SLAM_GUARD", true)
+ DEBUG_GET_ONCE_NUM_OPTION(q2_slam_rest_cm, "OQVR_SLAM_REST_CM", 5)
+ DEBUG_GET_ONCE_NUM_OPTION(q2_slam_settle_s, "OQVR_SLAM_SETTLE_S", 8)
++DEBUG_GET_ONCE_BOOL_OPTION(q2_slam_rest_bias, "OQVR_SLAM_REST_BIAS", true)
+ DEBUG_GET_ONCE_NUM_OPTION(q2_slam_imu_loss_ms, "OQVR_SLAM_IMU_LOSS_MS", 100)
+ DEBUG_GET_ONCE_OPTION(q2_ae, "OQVR_CAM_AE", "auto")
+ DEBUG_GET_ONCE_OPTION(q2_ae_slots, "OQVR_CAM_AE_SLOTS", "all")
+@@ -161,6 +162,11 @@ struct q2_tracker
+ 	struct q2_slam_guard guard;
+ 	struct q2g_rest rest;
+ 	bool at_rest;
++	// OQVR_SLAM_REST_BIAS: the gyroscope's bias measured at rest, and the one taken off SLAM's samples (changed only
++	// where the system starts over, so a running one sees no step).
++	bool rest_bias_on;
++	struct q2g_bias bias;
++	double slam_bias[3];
+ 	int64_t status_first_ns, status_last_ns;
+ 	uint64_t status_sets, status_poses;
+ 
+@@ -230,6 +236,7 @@ static void
+ push_imu(struct q2_tracker *t, int64_t ts_ns, const double a[3], const double g[3])
+ {
+ 	__atomic_store_n(&t->imu_rx_ns, (int64_t)os_monotonic_get_ns(), __ATOMIC_RELAXED);
++	double sg[3] = {g[0], g[1], g[2]};
+ 	os_mutex_lock(&t->lock);
+ 	bool ok = ts_ns > t->last_imu_ns;
+ 	if (ok) {
+@@ -238,6 +245,12 @@ push_imu(struct q2_tracker *t, int64_t ts_ns, const double a[3], const double g[
+ 		double an = sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+ 		double gn = sqrt(g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
+ 		t->at_rest = q2g_rest_update(&t->rest, ts_ns, gn, an);
++		if (t->rest_bias_on) {
++			q2g_bias_update(&t->bias, ts_ns, g, t->at_rest);
++		}
++		for (int i = 0; i < 3; i++) {
++			sg[i] -= t->slam_bias[i];
++		}
+ 	} else {
+ 		t->imu_dropped++;
+ 	}
+@@ -253,7 +266,7 @@ push_imu(struct q2_tracker *t, int64_t ts_ns, const double a[3], const double g[
+ 		os_mutex_unlock(&t->lock);
+ 	}
+ 	if (t->slam && t->sinks.imus[0] != NULL) {
+-		struct q2_slam_feed_sample fs = {ts_ns, {a[0], a[1], a[2]}, {g[0], g[1], g[2]}};
++		struct q2_slam_feed_sample fs = {ts_ns, {a[0], a[1], a[2]}, {sg[0], sg[1], sg[2]}};
+ 		bool started = false;
+ 		os_mutex_lock(&t->feed_lock);
+ 		if (q2_slam_feed_imu(&t->feed, &fs, &started)) {
+@@ -1148,6 +1161,7 @@ q2_tracker_create(struct xrt_frame_context *xfctx,
+ 		    t->slam_count < t->count ? "the first slots only, OQVR_SLAM_SLOTS" : "all slots",
+ 		    t->use_offset ? "subtracted" : "left to the tracker");
+ 		t->guard_on = debug_get_bool_option_q2_slam_guard();
++		t->rest_bias_on = debug_get_bool_option_q2_slam_rest_bias();
+ 		struct q2g_config gc;
+ 		q2g_config_default(&gc);
+ 		long rest_cm = debug_get_num_option_q2_slam_rest_cm();
+@@ -1172,6 +1186,8 @@ q2_tracker_create(struct xrt_frame_context *xfctx,
+ 		    "%s (OQVR_SLAM_SETTLE_S %ld)\n",
+ 		    t->guard_on ? "on" : "off", gc.rest_radius, gc.settle_poses > 0 ? "settle, then reset" : "reset at once",
+ 		    settle_s);
++		SAY("slam: gyroscope bias measured at rest %s (OQVR_SLAM_REST_BIAS)\n",
++		    t->rest_bias_on ? "taken off when the system starts over" : "not used");
+ #else
+ 		fail(err, errlen, "OQVR_SLAM_ENABLE=1 but this build has no SLAM (XRT_FEATURE_SLAM)");
+ 		goto bad;
+@@ -1267,6 +1283,20 @@ bad:
+ }
+ 
+ #ifdef XRT_FEATURE_SLAM
++/*!
++ * The SLAM system starts over: its samples lose the bias measured at rest from here on (with the lock held). Returns
++ * whether that changed.
++ */
++static bool
++take_rest_bias(struct q2_tracker *t)
++{
++	if (!t->rest_bias_on || !q2g_bias_better(&t->bias, t->slam_bias)) {
++		return false;
++	}
++	memcpy(t->slam_bias, t->bias.rate, sizeof(t->slam_bias));
++	return true;
++}
++
+ /*!
+  * The SLAM system's new poses through the position guard (resetting the system when it says so), then
+  * @p pose (the system's pose of the IMU for the asked-for time) turned into the one to report. Returns
+@@ -1291,10 +1321,16 @@ guard_head(struct q2_tracker *t, struct xrt_pose *pose)
+ 		    .features = b->features,
+ 		    .still = rest,
+ 		    .generation = b->generation,
++		    .bias_better = t->rest_bias_on && q2g_bias_better(&t->bias, t->slam_bias),
+ 		};
+ 		enum q2g_state before = t->guard.state;
+ 		bool reset = q2g_push(&t->guard, &s);
+ 		if (reset) {
++			if (take_rest_bias(t)) {
++				SAY("slam: gyroscope bias at rest %.3f %.3f %.3f deg/s taken off from this reset on\n",
++				    t->slam_bias[0] * 180.0 / M_PI, t->slam_bias[1] * 180.0 / M_PI,
++				    t->slam_bias[2] * 180.0 / M_PI);
++			}
+ 			os_mutex_unlock(&t->lock);
+ 			uint64_t gen = t_slam_reset(t->xts);
+ 			os_mutex_lock(&t->lock);
+@@ -1539,6 +1575,9 @@ q2_tracker_idle(struct q2_tracker *t, bool idle, char *why, size_t why_len)
+ 	if (t->slam && t->xts != NULL) {
+ 		// The system starts over on the new data (a gap with none lies behind it); the guard puts its first pose
+ 		// where the head was reported last.
++		os_mutex_lock(&t->lock);
++		take_rest_bias(t);
++		os_mutex_unlock(&t->lock);
+ 		uint64_t gen = t_slam_reset(t->xts);
+ 		os_mutex_lock(&t->lock);
+ 		if (t->guard_on) {
+diff --git a/src/xrt/drivers/quest2/q2_tracker.h b/src/xrt/drivers/quest2/q2_tracker.h
+index 8368bae6..9ad15585 100644
+--- a/src/xrt/drivers/quest2/q2_tracker.h
++++ b/src/xrt/drivers/quest2/q2_tracker.h
+@@ -30,6 +30,8 @@
+  *                          SLAM_CONFIG, when set, is used instead
+  *   OQVR_SLAM_THREADS=1      Basalt's thread limit (0 = all CPUs). Over 1, oneTBB adds workers that start on the
+  *                          process's CPUs, not OQVR_SLAM_CPUS, and spin for up to 1 ms after each parallel part
++ *   OQVR_SLAM_REST_BIAS=1    the gyroscope's bias measured on a still device is taken off SLAM's samples from the next
++ *                          (re)start of the system on (0: left to the system)
+  *   OQVR_SLAM_CPUS=list      CPUs for the SLAM threads (default 4-6; 4-7 with OQVR_SCHED_RT=0 in the legacy core plan;
+  *                          "all" = not pinned)
+  *

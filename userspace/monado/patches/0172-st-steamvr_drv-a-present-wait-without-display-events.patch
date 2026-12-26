@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sun, 27 Dec 2026 02:13:50 +1100
+Subject: [PATCH] st/steamvr_drv: a present wait without display events lasts
+ until the counter has moved
+
+PRESENTED comes when the image goes into Monado's frame, not at a vsync:
+after a late frame, two of them can come between the same two vsyncs, and an
+application that reads the vblank counter after each present wait then finds
+it where it was. On a screen a vsync lies between two FIFO presents. When the
+driver's frame loop is late, the wait can also run into its timeout before
+the next vsync.
+
+While no display event was ever registered, a present wait now also lasts
+until the counter has moved on from the value last read, at most 1 s, whether
+the present was answered or not. With display events nothing changes.
+---
+ .../display_layer/vk_layer_steamvr_display.c  | 26 ++++++++++++++++++-
+ 1 file changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c b/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
+index 87c03473..759d8485 100644
+--- a/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
++++ b/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
+@@ -27,7 +27,10 @@
+  *   counter counts them, present waits end at the driver's PRESENTED: when
+  *   the image went into the Monado frame shown next. The compositor waits for
+  *   its last present before it starts its next frame, so a present wait that
+- *   lasted until the GPU was done would cost it vsyncs;
++ *   lasted until the GPU was done would cost it vsyncs. While no display event
++ *   was ever asked for, a present wait also lasts until the vblank counter has
++ *   moved on from the value last read: an application that takes the counter
++ *   after each present wait counts one vsync a frame by it, as on a screen;
+  * - its queues: a realtime GPU priority it asks for is lowered to high
+  *   (Monado's compositor, which drives the panel, has realtime), or to an
+  *   application's default, medium (OVRD_DISPLAY_GPU_PRIO=medium), and every
+@@ -123,6 +126,8 @@
+ //! A query result wait polls this often (and passes the GPU driver's own wait after QUERY_POLL_LIMIT_NS).
+ #define QUERY_POLL_NS 100000
+ #define QUERY_POLL_LIMIT_NS 2000000000ll
++//! A present wait lasts at most this long for the vblank counter to move on, which it does each vsync.
++#define COUNTER_WAIT_NS 1000000000
+ //! Query result sets kept for answering a wait at once, and the largest one kept.
+ #define QUERY_CACHE_SETS 16
+ #define QUERY_CACHE_BYTES 256
+@@ -532,6 +537,10 @@ struct link
+ 	uint64_t seq;
+ 	//! The newest vsync the compositor saw signalled (its display event).
+ 	uint64_t seen_seq;
++	//! The newest vsync the vblank counter was read at.
++	uint64_t counter_seq;
++	//! A display event was registered: the compositor waits for vsyncs with them.
++	bool events_used;
+ 	int64_t period_ns;
+ 
+ 	int32_t granted;
+@@ -1168,6 +1177,7 @@ link_connect(struct ovrd_display_mode *out_mode)
+ 	g_link.granted = -1;
+ 	g_link.seq = 0;
+ 	g_link.seen_seq = 0;
++	g_link.counter_seq = 0;
+ 
+ 	struct ovrd_display_msg hello = {.type = OVRD_DISPLAY_MSG_HELLO, .version = OVRD_DISPLAY_PROTO_VERSION};
+ 	hello.u.hello.pid = (uint32_t)getpid();
+@@ -4345,6 +4355,18 @@ layer_WaitForPresentKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t pres
+ 			break;
+ 		}
+ 	}
++	// PRESENTED comes when the image goes into Monado's frame, not at a vsync: after a late frame two of them can
++	// come between the same two vsyncs. On a screen a vsync lies between two FIFO presents, and an application that
++	// asks for no display events has only the counter to tell it. The wait's own timeout is for the present alone:
++	// when the driver's frame loop is late, neither PRESENTED nor a vsync comes for longer than that.
++	if (timeout != 0) {
++		deadline_ts(COUNTER_WAIT_NS, &ts);
++	}
++	while (swapchain_state(sc) == VK_SUCCESS && !g_link.events_used && g_link.seq <= g_link.counter_seq) {
++		if (pthread_cond_timedwait(&g_link.cond, &g_link.mutex, &ts) == ETIMEDOUT) {
++			break;
++		}
++	}
+ 	const VkResult state = swapchain_state(sc);
+ 	VkResult r = state != VK_SUCCESS ? state : g_link.presented_id >= present_id ? VK_SUCCESS : VK_TIMEOUT;
+ 	wait_stat_add(&g_link.stats.present_wait, start, timeout, r == VK_TIMEOUT);
+@@ -4392,6 +4414,7 @@ layer_GetSwapchainCounterEXT(VkDevice device,
+ 	}
+ 	link_lock();
+ 	*value = g_link.seq;
++	g_link.counter_seq = g_link.seq;
+ 	link_unlock();
+ 	return VK_SUCCESS;
+ }
+@@ -4409,6 +4432,7 @@ layer_RegisterDisplayEventEXT(VkDevice device,
+ 	static uint32_t serial;
+ 	link_lock();
+ 	*fence = (VkFence)(uintptr_t)ovrd_fake_event_handle(g_link.seq + 1, g_link.conn, serial++);
++	g_link.events_used = true;
+ 	g_link.stats.events_registered++;
+ 	link_unlock();
+ 	return VK_SUCCESS;

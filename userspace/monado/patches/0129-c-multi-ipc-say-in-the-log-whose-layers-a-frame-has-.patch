@@ -1,0 +1,294 @@
+From eda9dca7d2d4fa5f8032166313d5c462364e50f2 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Fri, 25 Dec 2026 02:46:54 +1100
+Subject: [PATCH] c/multi, ipc: say in the log whose layers a frame has, at
+ every change
+
+Clients by their application name with the kinds of their layers, and the
+system compositor's own by what they are (the system menu, the monitor's
+notice). At most ten lines a second; the last state is always said.
+---
+ src/xrt/auxiliary/util/u_change_log.h         | 68 +++++++++++++++++++
+ src/xrt/compositor/main/comp_system_menu.c    |  3 +
+ .../compositor/multi/comp_multi_interface.h   |  8 ++-
+ src/xrt/compositor/multi/comp_multi_private.h |  4 ++
+ src/xrt/compositor/multi/comp_multi_system.c  | 41 +++++++++++
+ src/xrt/compositor/util/comp_layer_accum.h    | 17 +++++
+ src/xrt/include/xrt/xrt_compositor.h          |  3 +
+ src/xrt/ipc/server/ipc_server_handler.c       |  5 +-
+ 8 files changed, 147 insertions(+), 2 deletions(-)
+ create mode 100644 src/xrt/auxiliary/util/u_change_log.h
+
+diff --git a/src/xrt/auxiliary/util/u_change_log.h b/src/xrt/auxiliary/util/u_change_log.h
+new file mode 100644
+index 00000000..bc063e9b
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_change_log.h
+@@ -0,0 +1,68 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  A state said in the log each time it changes, by a caller that knows it anew every frame.
++ *
++ * Every change is a line, up to U_CHANGE_LOG_MAX a second; past that the changes are only counted and the state then
++ * reached is said once lines are left again, so the last line in the log is always the state that holds.
++ *
++ * @ingroup aux_util
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define U_CHANGE_LOG_MAX 10
++
++struct u_change_log
++{
++	char said[480], last[480];
++	int64_t second_ns;
++	uint32_t lines;
++	//! Changes without a line since the last one said.
++	uint32_t left_out;
++};
++
++/*!
++ * Whether the state @p now is to be said at @p now_ns; then it counts as said, and @p out_left_out is how many
++ * changes before it were not. The first state is said unless it is empty.
++ */
++static inline bool
++u_change_log_due(struct u_change_log *l, const char *now, int64_t now_ns, uint32_t *out_left_out)
++{
++	const bool same_as_said = strncmp(l->said, now, sizeof(l->said) - 1) == 0;
++	const bool changed = strncmp(l->last, now, sizeof(l->last) - 1) != 0;
++	if (changed) {
++		snprintf(l->last, sizeof(l->last), "%.*s", (int)sizeof(l->last) - 1, now);
++	}
++	if (same_as_said && l->left_out == 0) {
++		return false;
++	}
++	if (l->second_ns == 0 || now_ns - l->second_ns >= 1000000000LL) {
++		l->second_ns = now_ns;
++		l->lines = 0;
++	}
++	if (l->lines >= U_CHANGE_LOG_MAX) {
++		l->left_out += changed ? 1 : 0;
++		return false;
++	}
++	// The state said now is not one of those left out.
++	*out_left_out = l->left_out > 0 ? l->left_out - (changed ? 0 : 1) : 0;
++	l->left_out = 0;
++	l->lines++;
++	snprintf(l->said, sizeof(l->said), "%.*s", (int)sizeof(l->said) - 1, now);
++	return true;
++}
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/compositor/main/comp_system_menu.c b/src/xrt/compositor/main/comp_system_menu.c
+index e784b306..8d63aa8f 100644
+--- a/src/xrt/compositor/main/comp_system_menu.c
++++ b/src/xrt/compositor/main/comp_system_menu.c
+@@ -1047,6 +1047,7 @@ static void
+ menu_layers(struct comp_multi_system_layers *sl, struct xrt_compositor *xc, int64_t display_time_ns)
+ {
+ 	struct menu *m = menu(sl);
++	sl->shown = NULL;
+ 	bool panel = m->was_open && m->placed;
+ 	// The notice only once its own picture is there (not the one before it).
+ 	bool toast = m->toast_wanted && __atomic_load_n(&m->toast_ready, __ATOMIC_ACQUIRE) == m->toast.version;
+@@ -1061,9 +1062,11 @@ menu_layers(struct comp_multi_system_layers *sl, struct xrt_compositor *xc, int6
+ 
+ 	if (panel && take_image(&m->panel_pic)) {
+ 		panel_quad(m, xc, head, display_time_ns);
++		sl->shown = "the system menu";
+ 	}
+ 	if (toast && take_image(&m->toast_pic)) {
+ 		toast_quad(m, xc, head, display_time_ns);
++		sl->shown = sl->shown != NULL ? "the system menu, the monitor's notice" : "the monitor's notice";
+ 		u_smt_shown(&m->toast, display_time_ns);
+ 	}
+ }
+diff --git a/src/xrt/compositor/multi/comp_multi_interface.h b/src/xrt/compositor/multi/comp_multi_interface.h
+index df536320..ba6393a5 100644
+--- a/src/xrt/compositor/multi/comp_multi_interface.h
++++ b/src/xrt/compositor/multi/comp_multi_interface.h
+@@ -67,7 +67,10 @@ struct comp_multi_system_layers
+ 	//! Once per frame before the layers, no lock held: input and placement for @p display_time_ns.
+ 	void (*frame)(struct comp_multi_system_layers *sl, int64_t display_time_ns);
+ 
+-	//! Adds this frame's layers after the clients' (between layer_begin and layer_commit).
++	/*!
++	 * Adds this frame's layers after the clients' (between layer_begin and layer_commit) and says in @ref shown
++	 * what they are.
++	 */
+ 	void (*layers)(struct comp_multi_system_layers *sl, struct xrt_compositor *xc, int64_t display_time_ns);
+ 
+ 	//! After the frame's layer_commit.
+@@ -75,6 +78,9 @@ struct comp_multi_system_layers
+ 
+ 	//! Once, after the main loop has stopped and before the native compositor goes.
+ 	void (*destroy)(struct comp_multi_system_layers *sl);
++
++	//! What the last @ref layers call added, for the log; NULL: nothing.
++	const char *shown;
+ };
+ 
+ /*!
+diff --git a/src/xrt/compositor/multi/comp_multi_private.h b/src/xrt/compositor/multi/comp_multi_private.h
+index d3a47adb..37abad29 100644
+--- a/src/xrt/compositor/multi/comp_multi_private.h
++++ b/src/xrt/compositor/multi/comp_multi_private.h
+@@ -17,6 +17,7 @@
+ #include "os/os_time.h"
+ #include "os/os_threading.h"
+ 
++#include "util/u_change_log.h"
+ #include "util/u_pacing.h"
+ 
+ #include "comp_multi_interface.h"
+@@ -399,6 +400,9 @@ struct multi_system_compositor
+ 	 */
+ 	bool system_menu_open;
+ 
++	//! Whose layers the frames have, said when it changes (main loop thread).
++	struct u_change_log layers_log;
++
+ 	//! The system compositor's own layers (comp_multi_interface.h) or NULL; set once, read by the main loop.
+ 	struct comp_multi_system_layers *system_layers;
+ 
+diff --git a/src/xrt/compositor/multi/comp_multi_system.c b/src/xrt/compositor/multi/comp_multi_system.c
+index 3926bf31..05767b13 100644
+--- a/src/xrt/compositor/multi/comp_multi_system.c
++++ b/src/xrt/compositor/multi/comp_multi_system.c
+@@ -28,6 +28,7 @@
+ #include "util/u_distortion_mesh.h"
+ #include "util/u_thread_priority.h"
+ #include "util/u_system_menu.h"
++#include "util/comp_layer_accum.h"
+ 
+ #include "multi/comp_multi_private.h"
+ #include "multi/comp_multi_interface.h"
+@@ -252,6 +253,44 @@ find_active_blend_mode(struct multi_compositor **overlay_sorted_clients, size_t
+ 	return XRT_BLEND_MODE_OPAQUE;
+ }
+ 
++/*!
++ * Whose layers the frame has, bottom to top, in the log each time it changes: an overlay that comes and goes changes
++ * how the frame is composited.
++ */
++static void
++log_layers(struct multi_system_compositor *msc, struct multi_compositor **clients, size_t count, const char *system)
++{
++	char text[256] = "";
++	size_t n = 0;
++	for (size_t k = 0; k < count && n < sizeof(text); k++) {
++		const struct multi_layer_slot *slot = &clients[k]->delivered;
++		if (slot->layer_count == 0) {
++			continue;
++		}
++		n += (size_t)snprintf(text + n, sizeof(text) - n, "%s'%s'%s", n > 0 ? "; " : "", clients[k]->xsi.name,
++		                      clients[k]->xsi.is_overlay ? " (overlay)" : "");
++		for (uint32_t i = 0; i < slot->layer_count && n < sizeof(text); i++) {
++			n += (size_t)snprintf(text + n, sizeof(text) - n, "%s%s", i > 0 ? ", " : " ",
++			                      comp_layer_type_str(slot->layers[i].data.type));
++		}
++	}
++	if (system != NULL && n < sizeof(text)) {
++		snprintf(text + n, sizeof(text) - n, "%s%s", n > 0 ? "; " : "", system);
++	}
++	if (text[0] == '\0') {
++		snprintf(text, sizeof(text), "none");
++	}
++
++	uint32_t left_out = 0;
++	if (u_change_log_due(&msc->layers_log, text, os_monotonic_get_ns(), &left_out)) {
++		char more[48] = "";
++		if (left_out > 0) {
++			snprintf(more, sizeof(more), " (%u changes before this not logged)", left_out);
++		}
++		U_LOG_I("Layers now: %s%s", text, more);
++	}
++}
++
+ static void
+ transfer_layers_locked(struct multi_system_compositor *msc, int64_t display_time_ns, int64_t system_frame_id)
+ {
+@@ -377,6 +416,8 @@ transfer_layers_locked(struct multi_system_compositor *msc, int64_t display_time
+ 	if (sl != NULL && !msc->user_absent) {
+ 		sl->layers(sl, xc, display_time_ns);
+ 	}
++
++	log_layers(msc, array, count, sl != NULL && !msc->user_absent ? sl->shown : NULL);
+ }
+ 
+ static void
+diff --git a/src/xrt/compositor/util/comp_layer_accum.h b/src/xrt/compositor/util/comp_layer_accum.h
+index 58ac8e2c..be4095c0 100644
+--- a/src/xrt/compositor/util/comp_layer_accum.h
++++ b/src/xrt/compositor/util/comp_layer_accum.h
+@@ -204,6 +204,23 @@ comp_layer_accum_get_depth_swapchain(const struct comp_layer_accum *cla, uint32_
+ 	return cla->layers[layer_index].sc_array[XRT_MAX_VIEWS + swapchain_index];
+ }
+ 
++//! The kind of layer, for the log.
++static inline const char *
++comp_layer_type_str(enum xrt_layer_type type)
++{
++	switch (type) {
++	case XRT_LAYER_PROJECTION: return "projection";
++	case XRT_LAYER_PROJECTION_DEPTH: return "projection with depth";
++	case XRT_LAYER_QUAD: return "quad";
++	case XRT_LAYER_CUBE: return "cube";
++	case XRT_LAYER_CYLINDER: return "cylinder";
++	case XRT_LAYER_EQUIRECT1:
++	case XRT_LAYER_EQUIRECT2: return "equirect";
++	case XRT_LAYER_PASSTHROUGH: return "passthrough";
++	default: return "unknown";
++	}
++}
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/xrt/include/xrt/xrt_compositor.h b/src/xrt/include/xrt/xrt_compositor.h
+index 86e9a59c..b99a4d1a 100644
+--- a/src/xrt/include/xrt/xrt_compositor.h
++++ b/src/xrt/include/xrt/xrt_compositor.h
+@@ -983,6 +983,9 @@ struct xrt_session_info
+ 	 * Otherwise a discarded frame is an empty one (xrEndFrame without layers), and nothing of the client is shown.
+ 	 */
+ 	bool keep_on_discard;
++
++	//! Who it is, for the log. The service fills it in for its clients.
++	char name[64];
+ };
+ 
+ /*!
+diff --git a/src/xrt/ipc/server/ipc_server_handler.c b/src/xrt/ipc/server/ipc_server_handler.c
+index fa50776d..3da918d3 100644
+--- a/src/xrt/ipc/server/ipc_server_handler.c
++++ b/src/xrt/ipc/server/ipc_server_handler.c
+@@ -423,7 +423,10 @@ ipc_handle_session_create(volatile struct ipc_client_state *ics,
+ 	// This is false in headless sessions, don't create a native compositor.
+ 	xcn_ptr = create_native_compositor ? &xcn : NULL;
+ 
+-	xrt_result_t xret = xrt_system_create_session(ics->server->xsys, xsi, &xs, xcn_ptr);
++	struct xrt_session_info named_xsi = *xsi;
++	snprintf(named_xsi.name, sizeof(named_xsi.name), "%s", (const char *)ics->client_state.info.application_name);
++
++	xrt_result_t xret = xrt_system_create_session(ics->server->xsys, &named_xsi, &xs, xcn_ptr);
+ 	if (xret != XRT_SUCCESS) {
+ 		return xret;
+ 	}
+-- 
+2.53.0
+

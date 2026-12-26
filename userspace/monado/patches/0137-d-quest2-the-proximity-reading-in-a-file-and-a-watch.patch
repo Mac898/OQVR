@@ -1,0 +1,444 @@
+From ac67ece12ccb95b62e56fb17ae53b069bb84f14d Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Fri, 25 Dec 2026 21:56:58 +1100
+Subject: [PATCH] d/quest2: the proximity reading in a file, and a watch for it
+ in the idle mode
+
+For the headset's own sleep: OQVR_PROX_STATE_FILE keeps the sensor's reading, unknown
+once the IMU is silent or the MCU has restarted. With OQVR_PROX_WATCH_FILE there, the
+sensor alone goes on in the idle mode, in an MCU session of its own.
+---
+ src/xrt/drivers/quest2/q2_comfort.h    |   2 +
+ src/xrt/drivers/quest2/q2_hmd.c        |  15 ++++
+ src/xrt/drivers/quest2/q2_idle_order.h |   4 +
+ src/xrt/drivers/quest2/q2_presence.c   |  31 ++++++-
+ src/xrt/drivers/quest2/q2_presence.h   |   8 ++
+ src/xrt/drivers/quest2/q2_prox.c       | 116 +++++++++++++++++++++++++
+ src/xrt/drivers/quest2/q2_prox.h       |  45 ++++++++++
+ 7 files changed, 219 insertions(+), 2 deletions(-)
+
+diff --git a/src/xrt/drivers/quest2/q2_comfort.h b/src/xrt/drivers/quest2/q2_comfort.h
+index c3fc5f44..1126d8c9 100644
+--- a/src/xrt/drivers/quest2/q2_comfort.h
++++ b/src/xrt/drivers/quest2/q2_comfort.h
+@@ -27,6 +27,8 @@
+  *                                off the face = the session is not visible, the panel shows black
+  *   OQVR_PROX_CAL_FILE=path        the unit's proximity calibration, one HIGH,LOW,CANC line (required for on)
+  *   OQVR_PROX_OFF_MS=0..5000       how long "uncovered" must last before it counts as off the face (default 500)
++ *   OQVR_PROX_STATE_FILE=path, OQVR_PROX_WATCH_FILE=path   the sensor's reading for the headset's sleep, and the sensor
++ *                                alone running on in the idle mode while that file is there (q2_presence.c)
+  *
+  * Pure C (no Monado types) so a host test can link it.
+  *
+diff --git a/src/xrt/drivers/quest2/q2_hmd.c b/src/xrt/drivers/quest2/q2_hmd.c
+index 8340bc67..50620caf 100644
+--- a/src/xrt/drivers/quest2/q2_hmd.c
++++ b/src/xrt/drivers/quest2/q2_hmd.c
+@@ -632,6 +632,20 @@ hmd_presence_idle(void *user, bool idle, char *why, size_t why_len)
+ 	return q2_presence_idle(h->presence, idle, why, why_len);
+ }
+ 
++/*!
++ * The service's idle mode (u_idle.h, hook "watch", the last to enter and the first to leave): the proximity sensor alone,
++ * if the sleep asked for it (q2_presence_watch). Never fails the idle or the wake.
++ */
++static bool
++hmd_watch_idle(void *user, bool idle, char *why, size_t why_len)
++{
++	struct q2_hmd *h = user;
++	(void)why;
++	(void)why_len;
++	q2_presence_watch(h->presence, idle);
++	return true;
++}
++
+ /*!
+  * The service's idle mode (u_idle.h, hook "imu", the last part with syncboss0 to stop, the first to start): the IMU
+  * reader stopped, so the MCU shuts down, and at the wake started again in the same directory (the MCU powered up from
+@@ -1293,6 +1307,7 @@ q2_hmd_create(struct xrt_frame_context *xfctx)
+ 		h->base.input_count = 2;
+ 		h->base.supported.presence = true;
+ 		u_idle_register("presence", Q2_IDLE_ORDER_PRESENCE, hmd_presence_idle, h);
++		u_idle_register("watch", Q2_IDLE_ORDER_WATCH, hmd_watch_idle, h);
+ 	}
+ 	if (h->use_imu) {
+ 		u_idle_register("imu", Q2_IDLE_ORDER_IMU, hmd_imu_idle, h); // the MCU down while idle
+diff --git a/src/xrt/drivers/quest2/q2_idle_order.h b/src/xrt/drivers/quest2/q2_idle_order.h
+index 5492eb51..4e0311b7 100644
+--- a/src/xrt/drivers/quest2/q2_idle_order.h
++++ b/src/xrt/drivers/quest2/q2_idle_order.h
+@@ -12,6 +12,9 @@
+  * version, calibration, enable), the controllers (wireless mode read, beacon start). The display (30,
+  * comp_window_q2kms.c) holds no syncboss0.
+  *
++ * The proximity watch, when the sleep asks for it, comes after all of them: once the MCU is down it is started again for
++ * the sensor alone, and it is down again before the wake starts the IMU. No camera ran in that session, so the rule holds.
++ *
+  * @ingroup drv_quest2
+  */
+ 
+@@ -21,3 +24,4 @@
+ #define Q2_IDLE_ORDER_PRESENCE 15    //!< proximity disable, its devices closed (q2_prox_idle)
+ #define Q2_IDLE_ORDER_TRACKING 20    //!< exposure sender closed, camera stop, STREAMOFF (q2_tracker_idle)
+ #define Q2_IDLE_ORDER_IMU 25         //!< IMU disable, its devices closed: the MCU shuts down (q2_imu_idle)
++#define Q2_IDLE_ORDER_WATCH 40       //!< the proximity sensor alone, if asked for (q2_presence_watch)
+diff --git a/src/xrt/drivers/quest2/q2_presence.c b/src/xrt/drivers/quest2/q2_presence.c
+index a493b171..173d9567 100644
+--- a/src/xrt/drivers/quest2/q2_presence.c
++++ b/src/xrt/drivers/quest2/q2_presence.c
+@@ -12,7 +12,8 @@
+  *
+  * Environment (q2_comfort.h): OQVR_PROX_MODE=on|off (default off), OQVR_PROX_CAL_FILE=path (the unit's calibration, one
+  * HIGH,LOW,CANC line; required for on), OQVR_PROX_OFF_MS=0..5000 (default 500), OQVR_PROX_SYNCBOSS_DIR overrides
+- * OQVR_HMD_SYNCBOSS_DIR for this link only (host tests).
++ * OQVR_HMD_SYNCBOSS_DIR for this link only (host tests). For the headset's sleep: OQVR_PROX_STATE_FILE=path, where the
++ * sensor's reading is kept (q2_prox.h), and OQVR_PROX_WATCH_FILE=path (q2_presence_watch).
+  *
+  * A missing calibration or a sensor that does not start leaves the consumer off (said in the log): the run goes
+  * on with the wearer counted as present, as without it.
+@@ -31,11 +32,14 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <unistd.h>
+ 
+ DEBUG_GET_ONCE_OPTION(q2_prox, "OQVR_PROX_MODE", "off")
+ DEBUG_GET_ONCE_OPTION(q2_prox_cal_file, "OQVR_PROX_CAL_FILE", NULL)
+ DEBUG_GET_ONCE_OPTION(q2_prox_off_ms, "OQVR_PROX_OFF_MS", NULL)
+ DEBUG_GET_ONCE_OPTION(q2_prox_dir, "OQVR_PROX_SYNCBOSS_DIR", NULL)
++DEBUG_GET_ONCE_OPTION(q2_prox_state_file, "OQVR_PROX_STATE_FILE", NULL)
++DEBUG_GET_ONCE_OPTION(q2_prox_watch_file, "OQVR_PROX_WATCH_FILE", NULL)
+ DEBUG_GET_ONCE_OPTION(q2_presence_syncboss_dir, "OQVR_HMD_SYNCBOSS_DIR", "/dev")
+ 
+ #define SAY(...)                                                                                                       \
+@@ -96,7 +100,8 @@ q2_presence_create(struct q2_presence **out)
+ 	p->last_present = 1;
+ 	const char *dir = debug_get_option_q2_prox_dir() ? debug_get_option_q2_prox_dir()
+ 	                                                 : debug_get_option_q2_presence_syncboss_dir();
+-	if (!q2_prox_start(&p->prox, dir, &cal, on_report, p, err, sizeof(err))) {
++	if (!q2_prox_start_said(&p->prox, dir, &cal, debug_get_option_q2_prox_state_file(), on_report, p, err,
++	                        sizeof(err))) {
+ 		SAY("consumer off: the sensor did not start: %s; the wearer always counts as present\n", err);
+ 		free(p);
+ 		return Q2_PRESENCE_OFF;
+@@ -151,6 +156,28 @@ q2_presence_idle(struct q2_presence *p, bool idle, char *why, size_t why_len)
+ 	return true;
+ }
+ 
++void
++q2_presence_watch(struct q2_presence *p, bool idle)
++{
++	const char *file = debug_get_option_q2_prox_watch_file();
++	char why[256] = "";
++	if (p == NULL) {
++		return;
++	}
++	if (!idle) {
++		q2_prox_idle(&p->prox, true, NULL, 0);
++		return;
++	}
++	if (file == NULL || access(file, F_OK) != 0) {
++		return;
++	}
++	if (q2_prox_watch(&p->prox, file, why, sizeof(why))) {
++		SAY("idle: the sensor alone watches for the headset being put on\n");
++	} else {
++		SAY("idle: no watch for the headset being put on: %s\n", why);
++	}
++}
++
+ void
+ q2_presence_destroy(struct q2_presence **pp)
+ {
+diff --git a/src/xrt/drivers/quest2/q2_presence.h b/src/xrt/drivers/quest2/q2_presence.h
+index 4b5fe7c4..4dbe288a 100644
+--- a/src/xrt/drivers/quest2/q2_presence.h
++++ b/src/xrt/drivers/quest2/q2_presence.h
+@@ -45,6 +45,14 @@ q2_presence_ons(struct q2_presence *p);
+ bool
+ q2_presence_idle(struct q2_presence *p, bool idle, char *why, size_t why_len);
+ 
++/*!
++ * The service's idle mode, once everything else is idle: with OQVR_PROX_WATCH_FILE set and that file there, the sensor alone
++ * runs on (@p idle true, q2_prox_watch) until the file is gone or the wake (@p idle false). A watch that does not
++ * start is logged only: the headset then sleeps without it. NULL is fine.
++ */
++void
++q2_presence_watch(struct q2_presence *p, bool idle);
++
+ /*! Disable the sensor and free; NULL is fine. */
+ void
+ q2_presence_destroy(struct q2_presence **pp);
+diff --git a/src/xrt/drivers/quest2/q2_prox.c b/src/xrt/drivers/quest2/q2_prox.c
+index 126d43c6..d95b832f 100644
+--- a/src/xrt/drivers/quest2/q2_prox.c
++++ b/src/xrt/drivers/quest2/q2_prox.c
+@@ -26,6 +26,7 @@
+ 
+ #define REC_HDR_LEN 12
+ #define PKT_STATUS 0x7d
++#define PKT_IMU 0x50 // an IMU sample
+ #define READ_BUF 16384
+ #define POLL_MS 100
+ #define REPLY_TIMEOUT_MS 1500
+@@ -160,9 +161,30 @@ q2_prox_init(struct q2_prox *p, q2_prox_cb cb, void *user)
+ 	p->cb = cb;
+ 	p->user = user;
+ 	p->state = -1;
++	p->said = -2;
+ 	p->version_status = p->cal_status = -1;
+ }
+ 
++//! An IMU sample: le64 MCU time in us (bits 3:0 the IMU's id). Time going back = the MCU restarted, its setup lost.
++static void
++on_imu(struct q2_prox *p, const uint8_t *d, size_t n, int64_t host_ns)
++{
++	uint64_t us = 0;
++
++	if (n < 8) {
++		return;
++	}
++	for (int i = 7; i >= 0; i--) {
++		us = us << 8 | d[i];
++	}
++	us &= ~0xfULL;
++	if (p->imu_ns != 0 && us < p->imu_us && __atomic_exchange_n(&p->state, -1, __ATOMIC_ACQ_REL) >= 0) {
++		SAY("the MCU restarted: the wearer counts as present\n");
++	}
++	p->imu_us = us;
++	p->imu_ns = host_ns;
++}
++
+ static void
+ on_state(struct q2_prox *p, const uint8_t *d, size_t n, int64_t host_ns)
+ {
+@@ -198,6 +220,8 @@ q2_prox_feed(struct q2_prox *p, const uint8_t *buf, size_t len, int64_t host_ns)
+ 		p->records++;
+ 		if (buf[k] == Q2_PROX_TYPE_STATE) {
+ 			on_state(p, buf + k + 3, pl, host_ns);
++		} else if (buf[k] == PKT_IMU) {
++			on_imu(p, buf + k + 3, pl, host_ns);
+ 		}
+ 		off = k + 3 + pl;
+ 	}
+@@ -221,6 +245,48 @@ q2_prox_present(const struct q2_prox *p, int64_t now_ns, int64_t off_delay_ns)
+ 	return q2_prox_present_at(st, since, now_ns, off_delay_ns);
+ }
+ 
++// ---- the state file ---------------------------------------------------------------------------------------------
++
++//! One line, whole or not at all.
++static void
++say_state(struct q2_prox *p, int state, int64_t since_ns, int64_t now_ns)
++{
++	char tmp[sizeof(p->state_file) + 8];
++
++	p->said = state;
++	p->said_since_ns = since_ns;
++	p->said_ns = now_ns;
++	snprintf(tmp, sizeof(tmp), "%s.new", p->state_file);
++	FILE *f = fopen(tmp, "we");
++	if (f == NULL) {
++		return;
++	}
++	fprintf(f, "%s %lld %lld\n", state < 0 ? "unknown" : state ? "on" : "off", (long long)(since_ns / 1000000),
++	        (long long)(now_ns / 1000000));
++	if (fclose(f) == 0) {
++		(void)rename(tmp, p->state_file);
++	}
++}
++
++static void
++publish(struct q2_prox *p, int64_t now_ns)
++{
++	if (p->state_file[0] == '\0') {
++		return;
++	}
++	int state = __atomic_load_n(&p->state, __ATOMIC_ACQUIRE);
++	int64_t since = __atomic_load_n(&p->since_ns, __ATOMIC_RELAXED);
++	if (p->watch_file[0] == '\0' && (p->imu_ns == 0 || now_ns - p->imu_ns > Q2_PROX_STALE_MS * 1000000LL)) {
++		state = -1;
++	}
++	if (state < 0) {
++		since = p->said == -1 ? p->said_since_ns : now_ns;
++	}
++	if (state != p->said || since != p->said_since_ns || now_ns - p->said_ns >= Q2_PROX_BEAT_MS * 1000000LL) {
++		say_state(p, state, since, now_ns);
++	}
++}
++
+ // ---- device side ------------------------------------------------------------------------------------------------
+ 
+ //! Drain one device into the decoder; @p buf / @p have keep a partial record.
+@@ -245,6 +311,11 @@ drain(struct q2_prox *p, int fd, uint8_t *buf, size_t *have)
+ 	return 0;
+ }
+ 
++static void
++send_disable(struct q2_prox *p);
++static void
++close_all(struct q2_prox *p);
++
+ static void *
+ reader_thread(void *arg)
+ {
+@@ -255,6 +326,13 @@ reader_thread(void *arg)
+ 	struct q2_reopen re = {0};
+ 
+ 	while (!p->stop) {
++		publish(p, mono_ns());
++		if (p->watch_file[0] != '\0' && access(p->watch_file, F_OK) != 0) {
++			SAY("watch: over\n");
++			send_disable(p);
++			close_all(p); // the last syncboss0: the MCU shuts down
++			break;
++		}
+ 		if (!q2_reopen_step(&re, &p->fd_stream, p->dir, "syncboss_stream0") ||
+ 		    !q2_reopen_step(&re, &p->fd_control, p->dir, "syncboss_control0")) {
+ 			continue;
+@@ -386,6 +464,7 @@ prox_open(struct q2_prox *p, char *err, size_t len)
+ 	uint8_t pkt[16];
+ 
+ 	p->stop = 0;
++	p->imu_ns = 0; // a new MCU session: its clock starts again
+ 	p->fd_main = p->fd_stream = p->fd_control = -1;
+ 	p->version_status = p->cal_status = -1;
+ 	// The readers first, so no reply or report is missed once syncboss0 starts the MCU.
+@@ -452,8 +531,24 @@ q2_prox_start(struct q2_prox *p,
+               void *user,
+               char *err,
+               size_t len)
++{
++	return q2_prox_start_said(p, dir, cal, NULL, cb, user, err, len);
++}
++
++bool
++q2_prox_start_said(struct q2_prox *p,
++                   const char *dir,
++                   const struct q2_prox_cal *cal,
++                   const char *state_file,
++                   q2_prox_cb cb,
++                   void *user,
++                   char *err,
++                   size_t len)
+ {
+ 	q2_prox_init(p, cb, user);
++	if (state_file != NULL && strlen(state_file) < sizeof(p->state_file)) {
++		strcpy(p->state_file, state_file);
++	}
+ 	if (!cal_ok(cal)) {
+ 		if (cal == NULL) {
+ 			set_err(err, len, "no calibration");
+@@ -489,6 +584,22 @@ q2_prox_idle(struct q2_prox *p, bool idle, char *err, size_t len)
+ 	return prox_open(p, err, len);
+ }
+ 
++bool
++q2_prox_watch(struct q2_prox *p, const char *file, char *err, size_t len)
++{
++	if (p->running || p->dir[0] == '\0' || strlen(file) >= sizeof(p->watch_file)) {
++		set_err(err, len, p->running ? "still running" : p->dir[0] == '\0' ? "never started" : "the file's name is too long");
++		return false;
++	}
++	strcpy(p->watch_file, file);
++	__atomic_store_n(&p->state, -1, __ATOMIC_RELEASE);
++	if (!prox_open(p, err, len)) {
++		p->watch_file[0] = '\0';
++		return false;
++	}
++	return true;
++}
++
+ void
+ q2_prox_stop(struct q2_prox *p)
+ {
+@@ -506,4 +617,9 @@ q2_prox_stop(struct q2_prox *p)
+ 		    (unsigned long long)p->changes, st < 0 ? "none" : st ? "covered" : "uncovered");
+ 	}
+ 	close_all(p);
++	p->watch_file[0] = '\0';
++	if (p->state_file[0] != '\0') {
++		int64_t now = mono_ns();
++		say_state(p, -1, now, now);
++	}
+ }
+diff --git a/src/xrt/drivers/quest2/q2_prox.h b/src/xrt/drivers/quest2/q2_prox.h
+index 40f31340..abb6d548 100644
+--- a/src/xrt/drivers/quest2/q2_prox.h
++++ b/src/xrt/drivers/quest2/q2_prox.h
+@@ -22,6 +22,17 @@
+  * Presence: unknown (no report yet) counts as present, so nothing is blanked before the sensor has spoken; an
+  * "uncovered" report counts as absent once it has lasted the off delay; "covered" counts as present at once.
+  *
++ * The MCU keeps none of this across a restart of its own, and then reports nothing more: its time going back in the
++ * IMU samples makes the state unknown again.
++ *
++ * The reading for other programs (the headset's sleep): with a state file set, the reader replaces it on each change
++ * and every Q2_PROX_BEAT_MS by one line "STATE SINCE BEAT": STATE on (covered), off or unknown; SINCE when it became
++ * so, BEAT when the line was written (both CLOCK_MONOTONIC ms). A line whose BEAT is old says nothing. Without IMU
++ * samples for Q2_PROX_STALE_MS the state is unknown there, as a silent MCU cannot say that the headset was put on.
++ *
++ * The watch (q2_prox_watch): the sensor alone, in an MCU session of its own, while everything else is idle and no IMU
++ * sample comes. It ends by itself once its file is gone.
++ *
+  * Pure C (no Monado types) so a host test can link it.
+  *
+  * @ingroup drv_quest2
+@@ -77,6 +88,9 @@ bool
+ q2_prox_read_cal(const char *path, struct q2_prox_cal *cal, char *err, size_t err_len);
+ 
+ //! Called from the reader thread on every state report: covered (on face) or not, host time (CLOCK_MONOTONIC).
++#define Q2_PROX_BEAT_MS 2000
++#define Q2_PROX_STALE_MS 1000
++
+ typedef void (*q2_prox_cb)(void *user, bool covered, int64_t ts_ns);
+ 
+ struct q2_prox
+@@ -99,6 +113,17 @@ struct q2_prox
+ 
+ 	uint64_t reports, changes, records;
+ 	int64_t version_status, cal_status;
++
++	//! The last IMU sample's host time and its MCU time in us; 0 = none yet (the reader's).
++	int64_t imu_ns;
++	uint64_t imu_us;
++	//! The state file; empty: none. Set after q2_prox_init, before the start.
++	char state_file[128];
++	//! The file the watch lasts as long as; empty: not a watch.
++	char watch_file[128];
++	//! The state file's last line: its state (-2: none written) and times (the reader's).
++	int said;
++	int64_t said_since_ns, said_ns;
+ };
+ 
+ /*! Reset the decoder state (q2_prox_start calls it; a host test calls it before q2_prox_feed). */
+@@ -137,6 +162,26 @@ q2_prox_start(struct q2_prox *p,
+               char *err,
+               size_t err_len);
+ 
++/*! As q2_prox_start, the state file being @p state_file (NULL: none). */
++bool
++q2_prox_start_said(struct q2_prox *p,
++                   const char *dir,
++                   const struct q2_prox_cal *cal,
++                   const char *state_file,
++                   q2_prox_cb cb,
++                   void *user,
++                   char *err,
++                   size_t err_len);
++
++/*!
++ * After q2_prox_idle(true) and with every other syncboss0 closed: the sensor started again alone (the same commands),
++ * until @p file is gone (looked at every 100 ms; then the disable is sent and the devices closed, so the MCU shuts
++ * down) or q2_prox_idle(true) or q2_prox_stop ends it. Call q2_prox_idle(true) before anything else opens syncboss0
++ * again. False with @p err set when it did not start (everything closed again).
++ */
++bool
++q2_prox_watch(struct q2_prox *p, const char *file, char *err, size_t err_len);
++
+ /*! Stop the reader, disable the sensor, close the devices. */
+ void
+ q2_prox_stop(struct q2_prox *p);
+-- 
+2.53.0
+

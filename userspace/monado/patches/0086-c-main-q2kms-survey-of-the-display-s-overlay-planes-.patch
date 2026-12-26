@@ -1,0 +1,569 @@
+From 4af7fbb25d6cbb06916edb81e771d9d825b672fc Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 23 Dec 2026 21:11:04 +1100
+Subject: [PATCH] c/main: q2kms survey of the display's overlay planes
+ (TEST_ONLY only)
+
+OQVR_KMS_PLANES_PROBE=1 lists, before the takeover, every plane of the
+display (type, CRTCs, formats, whether it takes UBWC XRGB8888, zpos
+range, alpha, blend mode, rotation and IN_FENCE_FD) and asks the
+display with TEST_ONLY commits whether it would take the target's
+full-screen plane with overlay planes over it: a 512x512 quad across
+the mixers' split on each overlay, the same scaled up 2x, one quad per
+eye half, all overlays at once, one and two full-screen overlays (three
+full-width planes are over the display's bandwidth model), and the
+second display buffer as an overlay. Nothing is shown: the display's
+state does not change. Two ARGB8888 dumb buffers exist for the
+duration of the survey. A plane without one of the properties says so
+in its line, not as an error. Off by default.
+---
+ src/xrt/compositor/main/comp_q2kms_drm.c    | 433 +++++++++++++++++++-
+ src/xrt/compositor/main/comp_q2kms_drm.h    |  12 +
+ src/xrt/compositor/main/comp_window_q2kms.c |   7 +
+ 3 files changed, 443 insertions(+), 9 deletions(-)
+
+diff --git a/src/xrt/compositor/main/comp_q2kms_drm.c b/src/xrt/compositor/main/comp_q2kms_drm.c
+index f820b9fa..10e9d60a 100644
+--- a/src/xrt/compositor/main/comp_q2kms_drm.c
++++ b/src/xrt/compositor/main/comp_q2kms_drm.c
+@@ -33,6 +33,7 @@
+ #define REFRESH_TOL_MHZ 500
+ #define PLANE_TYPE_PRIMARY 1
+ #define COMMIT_TRIES 3
++#define ARRAY_LEN_PP(a) (sizeof(a) / sizeof((a)[0]))
+ 
+ // Adreno 650: MSM_PARAM_GPU_ID 650, MSM_PARAM_CHIP_ID 0x0605xxxx.
+ #define A650_GPU_ID 650
+@@ -254,15 +255,16 @@ same_timings(const struct drm_mode_modeinfo *a, const struct drm_mode_modeinfo *
+ 	       (a->flags & ~DRM_MODE_FLAG_PIC_AR_MASK) == (b->flags & ~DRM_MODE_FLAG_PIC_AR_MASK);
+ }
+ 
+-//! Look up named properties of one object; returns how many are missing.
++//! Look up named properties of one object; returns how many are missing (each one logged when @p report).
+ static int
+-obj_props(struct q2kms *k,
+-          uint32_t obj,
+-          uint32_t type,
+-          const char *const *names,
+-          int n,
+-          uint32_t *ids,
+-          uint64_t *vals)
++obj_props_ex(struct q2kms *k,
++             uint32_t obj,
++             uint32_t type,
++             const char *const *names,
++             int n,
++             uint32_t *ids,
++             uint64_t *vals,
++             bool report)
+ {
+ 	struct drm_mode_obj_get_properties q;
+ 	uint32_t *pids = NULL;
+@@ -309,7 +311,9 @@ obj_props(struct q2kms *k,
+ out:
+ 	for (int j = 0; j < n; j++) {
+ 		if (!ids[j]) {
+-			SAY("error: object %u has no property %s\n", obj, names[j]);
++			if (report) {
++				SAY("error: object %u has no property %s\n", obj, names[j]);
++			}
+ 			missing++;
+ 		}
+ 	}
+@@ -318,6 +322,18 @@ out:
+ 	return missing;
+ }
+ 
++static int
++obj_props(struct q2kms *k,
++          uint32_t obj,
++          uint32_t type,
++          const char *const *names,
++          int n,
++          uint32_t *ids,
++          uint64_t *vals)
++{
++	return obj_props_ex(k, obj, type, names, n, ids, vals, true);
++}
++
+ static int
+ get_crtc(struct q2kms *k, uint32_t id, struct drm_mode_crtc *c)
+ {
+@@ -574,6 +590,7 @@ q2kms_probe(struct q2kms *k)
+ 		if (possible & (1u << i)) {
+ 			crtc_index = (int)i;
+ 			k->crtc_id = crtcs[i];
++			k->crtc_mask = 1u << i;
+ 			break;
+ 		}
+ 	}
+@@ -942,6 +959,404 @@ q2kms_test_fbs(struct q2kms *k, int *out_rc)
+ 	return ret;
+ }
+ 
++
++/*
++ *
++ * Plane survey (read-only: plane queries and TEST_ONLY commits).
++ *
++ */
++
++#define PP_MAX_PLANES 32
++#define PP_MAX_OVERLAYS 6
++#define PP_PLANE_TYPE_OVERLAY 0
++#define PP_PLANE_TYPE_CURSOR 2
++
++enum pp_prop
++{
++	PP_FB_ID,
++	PP_CRTC_ID,
++	PP_SRC_X,
++	PP_SRC_Y,
++	PP_SRC_W,
++	PP_SRC_H,
++	PP_CRTC_X,
++	PP_CRTC_Y,
++	PP_CRTC_W,
++	PP_CRTC_H,
++	PP_TYPE,
++	PP_ZPOS,
++	PP_ALPHA,
++	PP_BLEND,
++	PP_ROTATION,
++	PP_IN_FENCE_FD,
++	PP_IN_FORMATS,
++	PP_N,
++};
++
++static const char *const pp_prop_names[PP_N] = {
++    "FB_ID",  "CRTC_ID", "SRC_X", "SRC_Y", "SRC_W",            "SRC_H",    "CRTC_X",      "CRTC_Y",     "CRTC_W",
++    "CRTC_H", "type",    "zpos",  "alpha", "pixel blend mode", "rotation", "IN_FENCE_FD", "IN_FORMATS",
++};
++
++struct pp_plane
++{
++	uint32_t id, possible_crtcs, nfmt, type;
++	bool argb, xrgb, ubwc_xrgb, zpos_mutable;
++	uint64_t zpos_min, zpos_max;
++	uint32_t prop[PP_N];
++	uint64_t val[PP_N];
++};
++
++//! A bigger atomic request than q2kms_areq: the primary and up to PP_MAX_OVERLAYS overlays.
++struct pp_req
++{
++	uint32_t objs[1 + PP_MAX_OVERLAYS], counts[1 + PP_MAX_OVERLAYS], props[(1 + PP_MAX_OVERLAYS) * 12];
++	uint64_t vals[(1 + PP_MAX_OVERLAYS) * 12];
++	int nobj, nprop;
++};
++
++static void
++pp_add(struct pp_req *r, uint32_t obj, uint32_t prop, uint64_t v)
++{
++	if (prop == 0 || r->nprop >= (int)ARRAY_LEN_PP(r->props)) {
++		return;
++	}
++	if (!r->nobj || r->objs[r->nobj - 1] != obj) {
++		if (r->nobj >= (int)ARRAY_LEN_PP(r->objs)) {
++			return;
++		}
++		r->objs[r->nobj] = obj;
++		r->counts[r->nobj] = 0;
++		r->nobj++;
++	}
++	r->counts[r->nobj - 1]++;
++	r->props[r->nprop] = prop;
++	r->vals[r->nprop] = v;
++	r->nprop++;
++}
++
++static void
++pp_add_plane(struct pp_req *r,
++             const struct pp_plane *p,
++             uint32_t crtc_id,
++             uint32_t fb_id,
++             uint32_t sw,
++             uint32_t sh,
++             int32_t x,
++             int32_t y,
++             uint32_t w,
++             uint32_t h,
++             uint64_t zpos)
++{
++	pp_add(r, p->id, p->prop[PP_FB_ID], fb_id);
++	pp_add(r, p->id, p->prop[PP_CRTC_ID], crtc_id);
++	pp_add(r, p->id, p->prop[PP_SRC_X], 0);
++	pp_add(r, p->id, p->prop[PP_SRC_Y], 0);
++	pp_add(r, p->id, p->prop[PP_SRC_W], (uint64_t)sw << 16);
++	pp_add(r, p->id, p->prop[PP_SRC_H], (uint64_t)sh << 16);
++	pp_add(r, p->id, p->prop[PP_CRTC_X], (uint64_t)(int64_t)x);
++	pp_add(r, p->id, p->prop[PP_CRTC_Y], (uint64_t)(int64_t)y);
++	pp_add(r, p->id, p->prop[PP_CRTC_W], w);
++	pp_add(r, p->id, p->prop[PP_CRTC_H], h);
++	if (p->zpos_mutable) {
++		pp_add(r, p->id, p->prop[PP_ZPOS], zpos);
++	}
++}
++
++static int
++pp_test(struct q2kms *k, struct pp_req *r)
++{
++	struct drm_mode_atomic a;
++	memset(&a, 0, sizeof(a));
++	a.flags = DRM_MODE_ATOMIC_TEST_ONLY;
++	a.count_objs = (uint32_t)r->nobj;
++	a.objs_ptr = ptr64(r->objs);
++	a.count_props_ptr = ptr64(r->counts);
++	a.props_ptr = ptr64(r->props);
++	a.prop_values_ptr = ptr64(r->vals);
++	return xioctl(k, k->fd, DRM_IOCTL_MODE_ATOMIC, &a);
++}
++
++//! The range of a range property (zpos), from its two values.
++static bool
++pp_range(struct q2kms *k, uint32_t prop, uint64_t *lo, uint64_t *hi, bool *immutable)
++{
++	uint64_t v[2] = {0, 0};
++	struct drm_mode_get_property gp;
++	memset(&gp, 0, sizeof(gp));
++	gp.prop_id = prop;
++	if (xioctl(k, k->fd, DRM_IOCTL_MODE_GETPROPERTY, &gp) != 0 || gp.count_values != 2) {
++		return false;
++	}
++	gp.values_ptr = ptr64(v);
++	gp.count_enum_blobs = 0;
++	if (xioctl(k, k->fd, DRM_IOCTL_MODE_GETPROPERTY, &gp) != 0 || gp.count_values != 2) {
++		return false;
++	}
++	*lo = v[0];
++	*hi = v[1];
++	*immutable = (gp.flags & DRM_MODE_PROP_IMMUTABLE) != 0;
++	return true;
++}
++
++//! Whether the IN_FORMATS blob lists DRM_FORMAT_MOD_QCOM_COMPRESSED for XRGB8888.
++static bool
++pp_ubwc_xrgb(struct q2kms *k, uint64_t blob_id)
++{
++	struct drm_mode_get_blob gb;
++	memset(&gb, 0, sizeof(gb));
++	gb.blob_id = (uint32_t)blob_id;
++	if (blob_id == 0 || xioctl(k, k->fd, DRM_IOCTL_MODE_GETPROPBLOB, &gb) != 0 ||
++	    gb.length < sizeof(struct drm_format_modifier_blob) || gb.length > (1u << 20)) {
++		return false;
++	}
++	uint8_t *buf = calloc(1, gb.length);
++	if (buf == NULL) {
++		return false;
++	}
++	bool found = false;
++	gb.data = ptr64(buf);
++	if (xioctl(k, k->fd, DRM_IOCTL_MODE_GETPROPBLOB, &gb) == 0) {
++		const struct drm_format_modifier_blob *h = (const void *)buf;
++		uint64_t fend = (uint64_t)h->formats_offset + (uint64_t)h->count_formats * sizeof(uint32_t);
++		uint64_t mend = (uint64_t)h->modifiers_offset + (uint64_t)h->count_modifiers * sizeof(struct drm_format_modifier);
++		if (fend <= gb.length && mend <= gb.length) {
++			const uint32_t *fmts = (const void *)(buf + h->formats_offset);
++			const struct drm_format_modifier *mods = (const void *)(buf + h->modifiers_offset);
++			for (uint32_t m = 0; m < h->count_modifiers && !found; m++) {
++				if (mods[m].modifier != DRM_FORMAT_MOD_QCOM_COMPRESSED) {
++					continue;
++				}
++				for (uint32_t f = 0; f < 64 && mods[m].offset + f < h->count_formats; f++) {
++					if ((mods[m].formats >> f) & 1u) {
++						found |= fmts[mods[m].offset + f] == DRM_FORMAT_XRGB8888;
++					}
++				}
++			}
++		}
++	}
++	free(buf);
++	return found;
++}
++
++static const char *
++pp_type_name(uint32_t t)
++{
++	switch (t) {
++	case PP_PLANE_TYPE_OVERLAY: return "overlay";
++	case PLANE_TYPE_PRIMARY: return "primary";
++	case PP_PLANE_TYPE_CURSOR: return "cursor";
++	default: return "?";
++	}
++}
++
++//! A linear ARGB8888 dumb buffer with a framebuffer, never mapped or shown (TEST_ONLY only).
++static bool
++pp_create_fb(struct q2kms *k, uint32_t w, uint32_t h, uint32_t *handle, uint32_t *fb_id)
++{
++	struct drm_mode_create_dumb cd;
++	memset(&cd, 0, sizeof(cd));
++	cd.width = w;
++	cd.height = h;
++	cd.bpp = 32;
++	if (xioctl(k, k->fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd) != 0) {
++		return false;
++	}
++	*handle = cd.handle;
++	struct drm_mode_fb_cmd2 fb;
++	memset(&fb, 0, sizeof(fb));
++	fb.width = w;
++	fb.height = h;
++	fb.pixel_format = DRM_FORMAT_ARGB8888;
++	fb.handles[0] = cd.handle;
++	fb.pitches[0] = cd.pitch;
++	if (xioctl(k, k->fd, DRM_IOCTL_MODE_ADDFB2, &fb) != 0) {
++		return false;
++	}
++	*fb_id = fb.fb_id;
++	return true;
++}
++
++static void
++pp_destroy_fb(struct q2kms *k, uint32_t handle, uint32_t fb_id)
++{
++	if (fb_id) {
++		uint32_t id = fb_id;
++		xioctl(k, k->fd, DRM_IOCTL_MODE_RMFB, &id);
++	}
++	if (handle) {
++		struct drm_mode_destroy_dumb d = {.handle = handle};
++		xioctl(k, k->fd, DRM_IOCTL_MODE_DESTROY_DUMB, &d);
++	}
++}
++
++void
++q2kms_plane_probe(struct q2kms *k)
++{
++	if (k->fake) {
++		SAY("planes: no survey in fake mode\n");
++		return;
++	}
++	bool was_master = k->master;
++	if (!was_master) {
++		int rc = xioctl(k, k->fd, DRM_IOCTL_SET_MASTER, NULL);
++		if (rc != 0) {
++			SAY("planes: not master rc=%d: no survey\n", rc);
++			return;
++		}
++		k->master = true;
++	}
++
++	// The planes: type, CRTCs, formats, modifiers, zpos and the properties an overlay needs.
++	static struct pp_plane pl[PP_MAX_PLANES];
++	uint32_t ids[PP_MAX_PLANES];
++	uint32_t n = 0;
++	struct drm_mode_get_plane_res pr;
++	memset(&pr, 0, sizeof(pr));
++	if (xioctl(k, k->fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pr) == 0 && pr.count_planes <= PP_MAX_PLANES) {
++		pr.plane_id_ptr = ptr64(ids);
++		if (xioctl(k, k->fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pr) == 0 && pr.count_planes <= PP_MAX_PLANES) {
++			n = pr.count_planes;
++		}
++	}
++	const struct pp_plane *primary = NULL;
++	const struct pp_plane *ov[PP_MAX_OVERLAYS];
++	int nov = 0;
++	for (uint32_t i = 0; i < n; i++) {
++		struct pp_plane *p = &pl[i];
++		memset(p, 0, sizeof(*p));
++		p->id = ids[i];
++		uint32_t fmts[128];
++		struct drm_mode_get_plane gp;
++		memset(&gp, 0, sizeof(gp));
++		gp.plane_id = p->id;
++		if (xioctl(k, k->fd, DRM_IOCTL_MODE_GETPLANE, &gp) != 0 || gp.count_format_types > 128) {
++			continue;
++		}
++		uint32_t nf = gp.count_format_types;
++		gp.format_type_ptr = ptr64(fmts);
++		if (xioctl(k, k->fd, DRM_IOCTL_MODE_GETPLANE, &gp) != 0 || gp.count_format_types > nf) {
++			continue;
++		}
++		p->possible_crtcs = gp.possible_crtcs;
++		p->nfmt = gp.count_format_types;
++		for (uint32_t j = 0; j < p->nfmt; j++) {
++			p->argb |= fmts[j] == DRM_FORMAT_ARGB8888;
++			p->xrgb |= fmts[j] == DRM_FORMAT_XRGB8888;
++		}
++		// A missing property is reported in the plane's line (alpha=0 ...), not as an error; an overlay without
++		// one of the rectangle's properties or a mutable zpos is not used below.
++		obj_props_ex(k, p->id, DRM_MODE_OBJECT_PLANE, pp_prop_names, PP_N, p->prop, p->val, false);
++		p->type = (uint32_t)p->val[PP_TYPE];
++		bool imm = true;
++		if (p->prop[PP_ZPOS] && pp_range(k, p->prop[PP_ZPOS], &p->zpos_min, &p->zpos_max, &imm)) {
++			p->zpos_mutable = !imm && p->zpos_max > p->zpos_min;
++		}
++		p->ubwc_xrgb = pp_ubwc_xrgb(k, p->val[PP_IN_FORMATS]);
++		bool ours = (p->possible_crtcs & k->crtc_mask) != 0;
++		SAY("planes: id=%u %s crtcs=0x%x%s formats=%u argb=%d xrgb_ubwc=%d zpos=%llu (%llu..%llu%s) alpha=%d "
++		    "blend=%d rotation=%d in_fence=%d%s\n",
++		    p->id, pp_type_name(p->type), p->possible_crtcs, ours ? " (ours)" : "", p->nfmt, p->argb, p->ubwc_xrgb,
++		    (unsigned long long)p->val[PP_ZPOS], (unsigned long long)p->zpos_min,
++		    (unsigned long long)p->zpos_max, p->zpos_mutable ? "" : ", fixed", p->prop[PP_ALPHA] != 0,
++		    p->prop[PP_BLEND] != 0, p->prop[PP_ROTATION] != 0, p->prop[PP_IN_FENCE_FD] != 0,
++		    p->id == k->plane_id ? " = the target's plane" : "");
++		if (p->id == k->plane_id) {
++			primary = p;
++		} else if (ours && p->type == PP_PLANE_TYPE_OVERLAY && p->argb && p->zpos_mutable && nov < PP_MAX_OVERLAYS) {
++			bool all = true;
++			for (int j = PP_FB_ID; j <= PP_CRTC_H; j++) {
++				all &= p->prop[j] != 0;
++			}
++			if (all) {
++				ov[nov++] = p;
++			}
++		}
++	}
++	SAY("planes: %u planes, %d overlays usable on CRTC %u\n", n, nov, k->crtc_id);
++
++	// The layouts: the primary as the target shows it (full screen, buffer 0) plus overlays. TEST_ONLY only.
++	const uint32_t W = Q2KMS_MODE_W, H = Q2KMS_MODE_H, Q = 512;
++	uint32_t small_h = 0, small_fb = 0, full_h = 0, full_fb = 0;
++	bool have_small = pp_create_fb(k, Q, Q, &small_h, &small_fb);
++	bool have_full = pp_create_fb(k, W, H, &full_h, &full_fb);
++	if (primary == NULL || k->fb[0].fb_id == 0 || !have_small) {
++		SAY("planes: no layout tests (primary %s, buffer %u, test buffer %d)\n", primary ? "found" : "missing",
++		    k->fb[0].fb_id, have_small);
++	} else {
++		struct pp_req r;
++		int rc;
++		// Each overlay alone: a 512x512 quad across the mixers' split (columns 704..1215), then the same scaled
++		// up 2x (only pipes with a scaler take it).
++		for (int i = 0; i < nov; i++) {
++			memset(&r, 0, sizeof(r));
++			pp_add_plane(&r, primary, k->crtc_id, k->fb[0].fb_id, W, H, 0, 0, W, H, 0);
++			pp_add_plane(&r, ov[i], k->crtc_id, small_fb, Q, Q, 704, 660, Q, Q, 1);
++			rc = pp_test(k, &r);
++			SAY("planes: test quad512 plane=%u: rc=%d\n", ov[i]->id, rc);
++			memset(&r, 0, sizeof(r));
++			pp_add_plane(&r, primary, k->crtc_id, k->fb[0].fb_id, W, H, 0, 0, W, H, 0);
++			pp_add_plane(&r, ov[i], k->crtc_id, small_fb, Q, Q, 448, 400, 2 * Q, 2 * Q, 1);
++			rc = pp_test(k, &r);
++			SAY("planes: test quad512x2 plane=%u: rc=%d\n", ov[i]->id, rc);
++		}
++		// One quad per eye half (rows 0..1831 and 1832..3663), left of the split only (no crossing).
++		if (nov >= 2) {
++			memset(&r, 0, sizeof(r));
++			pp_add_plane(&r, primary, k->crtc_id, k->fb[0].fb_id, W, H, 0, 0, W, H, 0);
++			pp_add_plane(&r, ov[0], k->crtc_id, small_fb, Q, Q, 200, 660, Q, Q, 1);
++			pp_add_plane(&r, ov[1], k->crtc_id, small_fb, Q, Q, 200, 660 + 1832, Q, Q, 2);
++			rc = pp_test(k, &r);
++			SAY("planes: test quad512-per-eye planes=%u,%u: rc=%d\n", ov[0]->id, ov[1]->id, rc);
++		}
++		// All overlays at once, stacked (zpos 1..n).
++		if (nov >= 1) {
++			memset(&r, 0, sizeof(r));
++			pp_add_plane(&r, primary, k->crtc_id, k->fb[0].fb_id, W, H, 0, 0, W, H, 0);
++			for (int i = 0; i < nov; i++) {
++				pp_add_plane(&r, ov[i], k->crtc_id, small_fb, Q, Q, 100 + 200 * i, 660, Q, Q, (uint64_t)(1 + i));
++			}
++			rc = pp_test(k, &r);
++			SAY("planes: test quad512-all n=%d: rc=%d\n", nov, rc);
++		}
++		// Full-screen overlays over the full-screen primary: two full-width planes fit the display's bandwidth
++		// model, three do not (a kernel that checks the planes being committed refuses three).
++		if (have_full && nov >= 1) {
++			memset(&r, 0, sizeof(r));
++			pp_add_plane(&r, primary, k->crtc_id, k->fb[0].fb_id, W, H, 0, 0, W, H, 0);
++			pp_add_plane(&r, ov[0], k->crtc_id, full_fb, W, H, 0, 0, W, H, 1);
++			rc = pp_test(k, &r);
++			SAY("planes: test full-overlay x1 plane=%u: rc=%d\n", ov[0]->id, rc);
++		}
++		if (have_full && nov >= 2) {
++			memset(&r, 0, sizeof(r));
++			pp_add_plane(&r, primary, k->crtc_id, k->fb[0].fb_id, W, H, 0, 0, W, H, 0);
++			pp_add_plane(&r, ov[0], k->crtc_id, full_fb, W, H, 0, 0, W, H, 1);
++			pp_add_plane(&r, ov[1], k->crtc_id, full_fb, W, H, 0, 0, W, H, 2);
++			rc = pp_test(k, &r);
++			SAY("planes: test full-overlay x2 planes=%u,%u: rc=%d (3 full-width planes: expect -7 = E2BIG when "
++			    "the bandwidth check sees the new planes)\n",
++			    ov[0]->id, ov[1]->id, rc);
++		}
++		// The second display buffer (UBWC when the target uses UBWC) as a full-screen overlay.
++		if (nov >= 1 && k->fb[1].fb_id) {
++			memset(&r, 0, sizeof(r));
++			pp_add_plane(&r, primary, k->crtc_id, k->fb[0].fb_id, W, H, 0, 0, W, H, 0);
++			pp_add_plane(&r, ov[0], k->crtc_id, k->fb[1].fb_id, W, H, 0, 0, W, H, 1);
++			rc = pp_test(k, &r);
++			SAY("planes: test buffer1-overlay%s plane=%u: rc=%d\n", k->fb[1].ubwc ? " (UBWC)" : "", ov[0]->id, rc);
++		}
++	}
++	pp_destroy_fb(k, small_h, small_fb);
++	pp_destroy_fb(k, full_h, full_fb);
++
++	if (!was_master) {
++		xioctl(k, k->fd, DRM_IOCTL_DROP_MASTER, NULL);
++		k->master = false;
++	}
++	SAY("planes: survey done (TEST_ONLY only, nothing shown)\n");
++}
++
+ enum q2kms_rc
+ q2kms_export(struct q2kms *k, int i, int *out_fd)
+ {
+diff --git a/src/xrt/compositor/main/comp_q2kms_drm.h b/src/xrt/compositor/main/comp_q2kms_drm.h
+index 875c4033..4f406f71 100644
+--- a/src/xrt/compositor/main/comp_q2kms_drm.h
++++ b/src/xrt/compositor/main/comp_q2kms_drm.h
+@@ -122,6 +122,7 @@ struct q2kms
+ 	uint64_t faults_start;
+ 
+ 	uint32_t conn_id, crtc_id, plane_id;
++	uint32_t crtc_mask; //!< the CRTC's bit in a plane's possible_crtcs
+ 	struct drm_mode_modeinfo mode;
+ 	uint32_t p_plane[Q2KMS_PL_N];
+ 	uint32_t p_crtc_active, p_crtc_mode, p_conn_crtc;
+@@ -186,6 +187,17 @@ q2kms_destroy_fbs(struct q2kms *k);
+ enum q2kms_rc
+ q2kms_test_fbs(struct q2kms *k, int *out_rc);
+ 
++/*!
++ * Read-only survey of the display planes (OQVR_KMS_PLANES_PROBE): lists every plane (type, CRTCs, formats, whether
++ * it takes UBWC XRGB8888, zpos range, alpha, blend mode, rotation and IN_FENCE_FD properties) and asks the display
++ * with TEST_ONLY commits only whether it would take the target's full-screen primary (buffer 0) with overlay planes
++ * in a set of layouts ("planes: test <layout> ...: rc=<rc>"). Nothing is shown. Two ARGB8888 dumb buffers (512x512
++ * and full screen) exist for the duration of the call; master is taken and dropped as in q2kms_test_fbs. Before
++ * the takeover, after q2kms_create_fbs. Fake mode: nothing.
++ */
++void
++q2kms_plane_probe(struct q2kms *k);
++
+ /*!
+  * Export buffer @p i as a dma-buf (read/write, close-on-exec). The caller owns the fd.
+  */
+diff --git a/src/xrt/compositor/main/comp_window_q2kms.c b/src/xrt/compositor/main/comp_window_q2kms.c
+index 1ccedc1a..9ce1f276 100644
+--- a/src/xrt/compositor/main/comp_window_q2kms.c
++++ b/src/xrt/compositor/main/comp_window_q2kms.c
+@@ -62,6 +62,9 @@
+  *   OQVR_KMS_TRACE_DUMP=path    also write the per-frame timeline as CSV at the end (comp_q2kms_trace.h)
+  *   OQVR_KMS_UBWC=1             render straight into UBWC-compressed display buffers (no copy; see above); not with
+  *                            OQVR_KMS_ALIGN or OQVR_KMS_PANEL_MARKS, which draw into the buffers with the CPU (default 0)
++ *   OQVR_KMS_PLANES_PROBE=1     before the takeover, list the display's planes and ask the display, with TEST_ONLY
++ *                            commits only, whether it would take overlay planes over the target's plane in a set of
++ *                            layouts ("planes: ..." lines; nothing is shown; comp_q2kms_drm.h q2kms_plane_probe)
+  *   OQVR_KMS_PANEL_VIEW=path    once per OQVR_KMS_PANEL_VIEW_MS (default 1000, 250..10000) a copy of the output image
+  *                            scaled down by OQVR_KMS_PANEL_VIEW_DIV (2, 4, 8 or 16; default 8) is written to path as
+  *                            a PPM (replaced each time, path.tmp then rename; only under /tmp/): the compositor's
+@@ -144,6 +147,7 @@ DEBUG_GET_ONCE_BOOL_OPTION(q2_align, "OQVR_KMS_ALIGN", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_zero_copy, "OQVR_KMS_ZERO_COPY", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_no_clear, "OQVR_KMS_NO_CLEAR", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_ubwc, "OQVR_KMS_UBWC", false)
++DEBUG_GET_ONCE_BOOL_OPTION(q2kms_planes_probe, "OQVR_KMS_PLANES_PROBE", false)
+ DEBUG_GET_ONCE_OPTION(q2kms_panel_view, "OQVR_KMS_PANEL_VIEW", NULL)
+ DEBUG_GET_ONCE_NUM_OPTION(q2kms_panel_view_div, "OQVR_KMS_PANEL_VIEW_DIV", 8)
+ DEBUG_GET_ONCE_NUM_OPTION(q2kms_panel_view_ms, "OQVR_KMS_PANEL_VIEW_MS", 1000)
+@@ -1355,6 +1359,9 @@ target_create_images(struct comp_target *ct,
+ 	if (!t->ubwc && q2kms_create_fbs(&t->kms) != Q2KMS_OK) {
+ 		fatal(t, Q2KMS_SETUP, "display buffers");
+ 	}
++	if (debug_get_bool_option_q2kms_planes_probe()) {
++		q2kms_plane_probe(&t->kms);
++	}
+ 
+ 	// Zero-copy first: the renderer's pass writes the display buffers directly.
+ 	if (!t->ubwc) {
+-- 
+2.53.0
+

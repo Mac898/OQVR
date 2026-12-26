@@ -1,0 +1,578 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 26 Dec 2026 21:34:23 +1100
+Subject: [PATCH 154/154] c/main, a/util: How far the head had turned from its
+ picture
+
+The per-second line has the angle between the head at the light of each refresh
+and the pose its picture is right for: the one the compositor turned it to, or
+the one the application drew it for where the display takes its image.
+turn=client:N,own:N says which; the median, the p95 and the largest follow in
+degrees, with the head's speed. A repeated picture counts at each refresh.
+---
+ src/xrt/auxiliary/util/CMakeLists.txt         |   2 +
+ src/xrt/auxiliary/util/u_turn_error.c         | 115 ++++++++++++++++++
+ src/xrt/auxiliary/util/u_turn_error.h         |  87 +++++++++++++
+ src/xrt/compositor/main/comp_compositor.c     |   1 +
+ src/xrt/compositor/main/comp_display_images.h |   6 +-
+ src/xrt/compositor/main/comp_renderer.c       |   8 ++
+ src/xrt/compositor/main/comp_target.h         |   4 +
+ src/xrt/compositor/main/comp_window_q2kms.c   |  59 ++++++++-
+ tests/CMakeLists.txt                          |   2 +
+ tests/tests_turn_error.cpp                    |  98 +++++++++++++++
+ 10 files changed, 378 insertions(+), 4 deletions(-)
+ create mode 100644 src/xrt/auxiliary/util/u_turn_error.c
+ create mode 100644 src/xrt/auxiliary/util/u_turn_error.h
+ create mode 100644 tests/tests_turn_error.cpp
+
+diff --git a/src/xrt/auxiliary/util/CMakeLists.txt b/src/xrt/auxiliary/util/CMakeLists.txt
+index 97ddafdb..ba359153 100644
+--- a/src/xrt/auxiliary/util/CMakeLists.txt
++++ b/src/xrt/auxiliary/util/CMakeLists.txt
+@@ -115,6 +115,8 @@ add_library(
+ 	u_panel_strobe.h
+ 	u_pose_probe.c
+ 	u_pose_probe.h
++	u_turn_error.c
++	u_turn_error.h
+ 	u_pretty_print.c
+ 	u_pretty_print.h
+ 	u_prober.c
+diff --git a/src/xrt/auxiliary/util/u_turn_error.c b/src/xrt/auxiliary/util/u_turn_error.c
+new file mode 100644
+index 00000000..78622a83
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_turn_error.c
+@@ -0,0 +1,115 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  How far the head had turned away from its picture, see u_turn_error.h.
++ * @ingroup aux_util
++ */
++
++#include "u_turn_error.h"
++
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++//! Two refreshes further apart than this give no speed.
++#define MAX_STEP_NS (100 * 1000 * 1000LL)
++
++//! The angle between two orientations. Through the sine: near 0 the cosine of a float has no digits left.
++static double
++angle_deg(const struct xrt_quat *a, const struct xrt_quat *b)
++{
++	const double ax = -(double)a->x, ay = -(double)a->y, az = -(double)a->z, aw = a->w;
++	const double x = aw * b->x + ax * b->w + ay * b->z - az * b->y;
++	const double y = aw * b->y - ax * b->z + ay * b->w + az * b->x;
++	const double z = aw * b->z + ax * b->y - ay * b->x + az * b->w;
++	const double w = aw * b->w - ax * b->x - ay * b->y - az * b->z;
++	return 2.0 * atan2(sqrt(x * x + y * y + z * z), fabs(w)) * 180.0 / 3.14159265358979323846;
++}
++
++static int
++by_size(const void *a, const void *b)
++{
++	const float x = *(const float *)a, y = *(const float *)b;
++	return (x > y) - (x < y);
++}
++
++static float
++share(const float *sorted, uint32_t n, float q)
++{
++	const uint32_t i = (uint32_t)(q * (float)n);
++	return sorted[i < n ? i : n - 1];
++}
++
++void
++u_turn_error_shown(struct u_turn_error *e, int64_t light_ns, const struct u_turn_picture *picture)
++{
++	if (picture->by == U_TURN_BY_NOBODY) {
++		return;
++	}
++	if (e->count == U_TURN_ERROR_PENDING) {
++		e->first = (e->first + 1) % U_TURN_ERROR_PENDING;
++		e->count--;
++	}
++	const uint32_t at = (e->first + e->count) % U_TURN_ERROR_PENDING;
++	e->pending[at].light_ns = light_ns;
++	e->pending[at].picture = *picture;
++	e->count++;
++}
++
++bool
++u_turn_error_due(const struct u_turn_error *e, int64_t now_ns, int64_t *out_light_ns)
++{
++	if (e->count == 0 || now_ns - e->pending[e->first].light_ns < U_TURN_ERROR_WAIT_NS) {
++		return false;
++	}
++	*out_light_ns = e->pending[e->first].light_ns;
++	return true;
++}
++
++void
++u_turn_error_head(struct u_turn_error *e, const struct xrt_quat *orientation)
++{
++	if (e->count == 0) {
++		return;
++	}
++	const int64_t light_ns = e->pending[e->first].light_ns;
++	const struct u_turn_picture picture = e->pending[e->first].picture;
++	e->first = (e->first + 1) % U_TURN_ERROR_PENDING;
++	e->count--;
++	if (orientation == NULL) {
++		e->last_ns = 0;
++		return;
++	}
++	if (e->n < U_TURN_ERROR_MAX) {
++		e->deg[e->n++] = (float)angle_deg(&picture.orientation, orientation);
++		e->by_client += picture.by == U_TURN_BY_CLIENT ? 1 : 0;
++	}
++	const int64_t step_ns = light_ns - e->last_ns;
++	if (e->last_ns != 0 && step_ns > 0 && step_ns < MAX_STEP_NS && e->n_dps < U_TURN_ERROR_MAX) {
++		e->dps[e->n_dps++] = (float)(angle_deg(&e->last_head, orientation) * 1e9 / (double)step_ns);
++	}
++	e->last_head = *orientation;
++	e->last_ns = light_ns;
++}
++
++void
++u_turn_error_text(struct u_turn_error *e, char *out, size_t size)
++{
++	if (size > 0) {
++		out[0] = '\0';
++	}
++	if (e->n == 0 || size == 0) {
++		return;
++	}
++	qsort(e->deg, e->n, sizeof(e->deg[0]), by_size);
++	qsort(e->dps, e->n_dps, sizeof(e->dps[0]), by_size);
++	int k = snprintf(out, size, " turn=client:%u,own:%u turn_deg_p50=%.2f turn_deg_p95=%.2f turn_deg_max=%.2f",
++	                 e->by_client, e->n - e->by_client, (double)share(e->deg, e->n, 0.5f),
++	                 (double)share(e->deg, e->n, 0.95f), (double)e->deg[e->n - 1]);
++	if (e->n_dps > 0 && k > 0 && (size_t)k < size) {
++		snprintf(out + k, size - (size_t)k, " head_dps_p50=%.0f head_dps_max=%.0f",
++		         (double)share(e->dps, e->n_dps, 0.5f), (double)e->dps[e->n_dps - 1]);
++	}
++	e->n = e->n_dps = e->by_client = 0;
++}
+diff --git a/src/xrt/auxiliary/util/u_turn_error.h b/src/xrt/auxiliary/util/u_turn_error.h
+new file mode 100644
+index 00000000..53e36a37
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_turn_error.h
+@@ -0,0 +1,87 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  How far the head had turned away from the pose of the picture it saw.
++ *
++ * A picture is right for one head pose: the one the compositor turned it to last, or the one an application drew it
++ * for if the display takes it as it is. The angle between that and the head at the moment of light is what the wearer
++ * sees of all lateness and prediction. It is known only afterwards: the head's pose for a time that has passed is
++ * asked for once the tracker has data from after it.
++ *
++ * One record per refresh, a repeated picture's again with the same pose. One thread.
++ *
++ * @ingroup aux_util
++ */
++
++#pragma once
++
++#include "xrt/xrt_defines.h"
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++//! After the light of a refresh until the head's pose at it is asked for: later than the tracker's own delay.
++#define U_TURN_ERROR_WAIT_NS (100 * 1000 * 1000LL)
++#define U_TURN_ERROR_PENDING 32
++#define U_TURN_ERROR_MAX 256
++
++//! Who gave the picture its last turn.
++enum u_turn_by
++{
++	U_TURN_BY_NOBODY = 0, //!< no picture of the world, or not known: not measured
++	U_TURN_BY_COMPOSITOR, //!< this compositor, when it drew the refresh
++	U_TURN_BY_CLIENT,     //!< the application: the display takes its image
++};
++
++//! The picture of a refresh: the orientation of the first view it is right for.
++struct u_turn_picture
++{
++	enum u_turn_by by;
++	struct xrt_quat orientation;
++};
++
++struct u_turn_error
++{
++	struct
++	{
++		int64_t light_ns;
++		struct u_turn_picture picture;
++	} pending[U_TURN_ERROR_PENDING];
++	uint32_t first, count;
++
++	float deg[U_TURN_ERROR_MAX]; //!< the angles since the last text
++	float dps[U_TURN_ERROR_MAX]; //!< the head's speed, degrees per second
++	uint32_t n, n_dps, by_client;
++
++	struct xrt_quat last_head;
++	int64_t last_ns; //!< 0: none
++};
++
++//! @p picture lights up at @p light_ns, later than those before. With the ring full the oldest is dropped.
++void
++u_turn_error_shown(struct u_turn_error *e, int64_t light_ns, const struct u_turn_picture *picture);
++
++//! The time of the oldest refresh whose head pose can be asked for at @p now_ns.
++bool
++u_turn_error_due(const struct u_turn_error *e, int64_t now_ns, int64_t *out_light_ns);
++
++//! The answer for the refresh @ref u_turn_error_due named: the first view's orientation then, NULL if there is none.
++void
++u_turn_error_head(struct u_turn_error *e, const struct xrt_quat *orientation);
++
++/*!
++ * " turn=client:N,own:N turn_deg_p50=.. turn_deg_p95=.. turn_deg_max=.. head_dps_p50=.. head_dps_max=.." of the
++ * refreshes since the last call; empty without any.
++ */
++void
++u_turn_error_text(struct u_turn_error *e, char *out, size_t size);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/compositor/main/comp_compositor.c b/src/xrt/compositor/main/comp_compositor.c
+index ff71f039..2bcf8f65 100644
+--- a/src/xrt/compositor/main/comp_compositor.c
++++ b/src/xrt/compositor/main/comp_compositor.c
+@@ -770,6 +770,7 @@ display_image_frame(struct comp_compositor *c)
+ 		xrt_swapchain_reference(&f.xsc, pick.xsc);
+ 		xrt_swapchain_inc_image_use(f.xsc, pick.index);
+ 		f.index = pick.index;
++		c->target->picture = (struct u_turn_picture){U_TURN_BY_CLIENT, pick.orientation};
+ 	}
+ 	return f;
+ }
+diff --git a/src/xrt/compositor/main/comp_display_images.h b/src/xrt/compositor/main/comp_display_images.h
+index 3e493e38..75a0fcb4 100644
+--- a/src/xrt/compositor/main/comp_display_images.h
++++ b/src/xrt/compositor/main/comp_display_images.h
+@@ -49,9 +49,10 @@ enum comp_display_images_use
+ struct comp_display_images_pick
+ {
+ 	enum comp_display_images_use use;
+-	//! The image, unless @ref use is NONE.
++	//! The image, unless @ref use is NONE, and the orientation its first view was drawn for.
+ 	struct xrt_swapchain *xsc;
+ 	uint32_t index;
++	struct xrt_quat orientation;
+ 	//! Layers that read display images and cannot be shown, taken out: views of different images, a colour change.
+ 	uint32_t unfit;
+ };
+@@ -92,7 +93,7 @@ comp_display_images_pick(struct comp_layer_accum *cla,
+                          comp_is_display_swapchain_t is_display,
+                          bool (*is_covering)(const struct xrt_layer_data *data))
+ {
+-	struct comp_display_images_pick pick = {COMP_DISPLAY_IMAGES_NONE, NULL, 0, 0};
++	struct comp_display_images_pick pick = {COMP_DISPLAY_IMAGES_NONE, NULL, 0, {0.0f, 0.0f, 0.0f, 1.0f}, 0};
+ 	bool covered = false;
+ 	uint32_t first = 0; // the first layer to keep
+ 
+@@ -105,6 +106,7 @@ comp_display_images_pick(struct comp_layer_accum *cla,
+ 		} else if (!covered) {
+ 			pick.xsc = layer->sc_array[0];
+ 			pick.index = layer->data.proj.v[0].sub.image_index;
++			pick.orientation = layer->data.proj.v[0].pose.orientation;
+ 			first = i + 1;
+ 			break;
+ 		}
+diff --git a/src/xrt/compositor/main/comp_renderer.c b/src/xrt/compositor/main/comp_renderer.c
+index ce144ced..0d189d50 100644
+--- a/src/xrt/compositor/main/comp_renderer.c
++++ b/src/xrt/compositor/main/comp_renderer.c
+@@ -1170,6 +1170,10 @@ dispatch_graphics(struct comp_renderer *r,
+ 	    world_poses_scanout_end,   //
+ 	    eye_poses,                 //
+ 	    render->r->view_count);    //
++	if (!r->over.on) {
++		r->c->target->picture =
++		    (struct u_turn_picture){U_TURN_BY_COMPOSITOR, world_poses_scanout_begin[0].orientation};
++	}
+ 
+ 	if (r->over.on) {
+ 		chl_frame_state_gfx_set_views( //
+@@ -1275,6 +1279,10 @@ dispatch_compute(struct comp_renderer *r,
+ 	    world_poses_scanout_end,   //
+ 	    eye_poses,                 //
+ 	    render->r->view_count);    //
++	if (!r->over.on) {
++		c->target->picture =
++		    (struct u_turn_picture){U_TURN_BY_COMPOSITOR, world_poses_scanout_begin[0].orientation};
++	}
+ 
+ 	// Target Vulkan resources..
+ 	VkImage target_image = r->c->target->images[r->acquired_buffer].handle;
+diff --git a/src/xrt/compositor/main/comp_target.h b/src/xrt/compositor/main/comp_target.h
+index ef2d1e68..f0819d32 100644
+--- a/src/xrt/compositor/main/comp_target.h
++++ b/src/xrt/compositor/main/comp_target.h
+@@ -15,6 +15,7 @@
+ 
+ #include "vk/vk_helpers.h"
+ 
++#include "util/u_turn_error.h"
+ #include "util/u_trace_marker.h"
+ 
+ 
+@@ -178,6 +179,9 @@ struct comp_target
+ 	//! Whether wait_for_present is supported by this comp_target.
+ 	bool wait_for_present_supported;
+ 
++	//! The pose the frame now presented is right for; set by who draws it, before the present.
++	struct u_turn_picture picture;
++
+ 	/*
+ 	 *
+ 	 * Vulkan functions.
+diff --git a/src/xrt/compositor/main/comp_window_q2kms.c b/src/xrt/compositor/main/comp_window_q2kms.c
+index 51f057b5..7cbd46e5 100644
+--- a/src/xrt/compositor/main/comp_window_q2kms.c
++++ b/src/xrt/compositor/main/comp_window_q2kms.c
+@@ -135,6 +135,8 @@
+ #include "util/u_panel_strobe.h"
+ #include "util/u_passthrough.h"
+ #include "util/u_pose_probe.h"
++#include "util/u_turn_error.h"
++#include "math/m_api.h"
+ #include "util/u_rt_sched.h"
+ 
+ #include "vk/vk_cmd.h"
+@@ -229,6 +231,9 @@ struct q2kms_target
+ 	//! Per-frame timeline, printed at the end (large: the target is heap-allocated).
+ 	struct q2kms_trace trace;
+ 	struct u_frame_log *flip_log; //!< OQVR_KMS_FLIP_LOG, else NULL
++	struct u_turn_error turn;     //!< the pictures shown against the head at their light
++	struct u_turn_picture turn_shown;
++	uint64_t turn_vbl_seq; //!< the vblank of @ref turn_shown, 0: none
+ 	int64_t frame_interval_ns;
+ 	int divisor;
+ 	//! OQVR_KMS_PANEL_RATES: the rate a client asked for (an index of q2kms::rates, -1 none; any thread), and the display offset at 120 Hz.
+@@ -1875,17 +1880,19 @@ second_line(struct q2kms_target *t, int64_t now)
+ 		client[0] = ' ';
+ 		q2kms_flips_text(&t->kms, &t->sec_flips, client + 1, sizeof(client) - 1);
+ 	}
++	char turn[200];
++	u_turn_error_text(&t->turn, turn, sizeof(turn));
+ 	bool notable = t->sec_late > 0 || faults != t->faults_last;
+ 	if (u_stats_log_due(&t->sec_log, now, notable)) {
+ 		SAY("t=%d presents=%llu late=%llu ready_ms_max=%.1f fence_ms_max=%.1f copy_gpu_ms_max=%.1f "
+ 		    "render_gpu_ms_avg=%.1f max=%.1f flip_ms_max=%.1f faults=%llu qwait_ms_avg=%.2f max=%.2f "
+-		    "tail_ms_max=%.2f%s\n",
++		    "tail_ms_max=%.2f%s%s\n",
+ 		    t->sec_index, (unsigned long long)t->sec_presents, (unsigned long long)t->sec_late, t->sec_ready_ms_max,
+ 		    t->sec_fence_ms_max, t->sec_copy_gpu_ms_max,
+ 		    t->sec_render_gpu_n ? t->sec_render_gpu_ms_sum / (double)t->sec_render_gpu_n : 0.0,
+ 		    t->sec_render_gpu_ms_max, t->sec_flip_ms_max, (unsigned long long)faults,
+ 		    t->sec_qwait_n ? t->sec_qwait_ms_sum / (double)t->sec_qwait_n : 0.0, t->sec_qwait_ms_max,
+-		    t->sec_tail_ms_max, client);
++		    t->sec_tail_ms_max, client, turn);
+ 	}
+ 	t->sec_start_ns = now;
+ 	t->sec_presents = 0;
+@@ -2310,6 +2317,53 @@ struct frame_times
+ 	int over;
+ };
+ 
++/*!
++ * The picture just flipped to, and the one before it for every refresh that showed it again, against the head at the
++ * light of those refreshes: that head's pose is asked for a tenth of a second later.
++ */
++static void
++turn_error_step(struct q2kms_target *t)
++{
++	const int64_t period_ns = q2kms_period_ns(&t->kms, t->kms.rate);
++	const int64_t light_ns = t->kms.vbl_ns + t->pace.cfg.display_offset_ns;
++	const uint64_t again = t->turn_vbl_seq != 0 && t->kms.vbl_seq > t->turn_vbl_seq
++	                           ? t->kms.vbl_seq - t->turn_vbl_seq - 1
++	                           : 0;
++	for (uint64_t k = again < U_TURN_ERROR_PENDING ? again : 0; k > 0; k--) {
++		u_turn_error_shown(&t->turn, light_ns - (int64_t)k * period_ns, &t->turn_shown);
++	}
++	t->turn_shown = t->base.picture;
++	t->turn_vbl_seq = t->kms.vbl_seq;
++	u_turn_error_shown(&t->turn, light_ns, &t->turn_shown);
++
++	int64_t at_ns = 0;
++	if (!u_turn_error_due(&t->turn, os_monotonic_get_ns(), &at_ns)) {
++		return;
++	}
++	// The driver's record of the frame's own pose query is not to be one of these.
++	struct u_pose_probe frame_probe, dropped;
++	const bool have_probe = u_pose_probe_take(&frame_probe);
++	do {
++		const struct xrt_vec3 eyes = {0.063f, 0.0f, 0.0f};
++		struct xrt_space_relation head = XRT_SPACE_RELATION_ZERO;
++		struct xrt_fov fovs[XRT_MAX_VIEWS];
++		struct xrt_pose views[XRT_MAX_VIEWS];
++		const xrt_result_t xret = xrt_device_get_view_poses(t->base.c->xdev, &eyes, at_ns, XRT_VIEW_TYPE_STEREO,
++		                                                    2, &head, fovs, views);
++		struct xrt_quat view;
++		const bool known =
++		    xret == XRT_SUCCESS && (head.relation_flags & XRT_SPACE_RELATION_ORIENTATION_VALID_BIT) != 0;
++		if (known) {
++			math_quat_rotate(&head.pose.orientation, &views[0].orientation, &view);
++		}
++		u_turn_error_head(&t->turn, known ? &view : NULL);
++	} while (u_turn_error_due(&t->turn, os_monotonic_get_ns(), &at_ns));
++	(void)u_pose_probe_take(&dropped);
++	if (have_probe) {
++		u_pose_probe_publish(&frame_probe);
++	}
++}
++
+ /*!
+  * Buffer @p i on the display, its content complete: the takeover (first frame) or a flip, which returns at the
+  * vblank that shows it; then the pacer, the statistics and the liveness stamps. The first frame of all is without its
+@@ -2415,6 +2469,7 @@ show_buffer(struct q2kms_target *t, int i, const struct frame_times *ft)
+ 			u_frame_log_shown_get(&f.shown);
+ 			u_frame_log_add_flip(t->flip_log, &f);
+ 		}
++		turn_error_step(t);
+ 	}
+ 
+ 	t->presents++;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 0f34aa90..5237b8d1 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -9,6 +9,7 @@ set(tests
+     tests_cxx_wrappers
+     tests_deque
+     tests_frame_log
++    tests_turn_error
+     tests_generic_callbacks
+     tests_glue_device
+     tests_glue_frameserver
+@@ -103,6 +104,7 @@ target_link_libraries(tests_glue_traits PRIVATE xrt-interfaces aux_glue)
+ target_link_libraries(tests_history_buf PRIVATE aux_math)
+ target_link_libraries(tests_lowpass_float PRIVATE aux_math)
+ target_link_libraries(tests_frame_log PRIVATE aux_util)
++target_link_libraries(tests_turn_error PRIVATE aux_util)
+ target_link_libraries(tests_lowpass_integer PRIVATE aux_math)
+ target_link_libraries(tests_quatexpmap PRIVATE xrt-external-tinyceres aux_math)
+ target_link_libraries(tests_rational PRIVATE aux_math)
+diff --git a/tests/tests_turn_error.cpp b/tests/tests_turn_error.cpp
+new file mode 100644
+index 00000000..60c4339a
+--- /dev/null
++++ b/tests/tests_turn_error.cpp
+@@ -0,0 +1,98 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief The angle between the head and the pose of the picture it sees, per refresh.
++ */
++
++#include "util/u_turn_error.h"
++
++#include "catch_amalgamated.hpp"
++
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++
++
++static constexpr int64_t kPeriod = 8333334; // 12 of them are just over the wait
++
++static struct xrt_quat
++yaw(double deg)
++{
++	const double h = deg * M_PI / 360.0;
++	return {0.f, (float)std::sin(h), 0.f, (float)std::cos(h)};
++}
++
++static double
++field(const std::string &s, const char *name)
++{
++	const size_t at = s.find(std::string(" ") + name + "=");
++	REQUIRE(at != std::string::npos);
++	return atof(s.c_str() + at + strlen(name) + 2);
++}
++
++//! A head turning at 120 degrees/s, so a degree per refresh, sees pictures made for @p late_ms earlier; every
++//! @p repeat-th refresh shows the one before again.
++static std::string
++run(double late_ms, int repeat, enum u_turn_by by)
++{
++	struct u_turn_error e = {};
++	struct u_turn_picture pic = {by, yaw(0)};
++	for (int i = 1; i <= 132; i++) {
++		const int64_t light = i * kPeriod;
++		if (repeat == 0 || i % repeat != 0) {
++			pic.orientation = yaw(120.0 * ((double)light / 1e9 - late_ms / 1e3));
++		}
++		u_turn_error_shown(&e, light, &pic);
++		int64_t at = 0;
++		while (u_turn_error_due(&e, light, &at)) {
++			CHECK(light - at >= U_TURN_ERROR_WAIT_NS);
++			const struct xrt_quat head = yaw(120.0 * (double)at / 1e9);
++			u_turn_error_head(&e, &head);
++		}
++	}
++	char text[256];
++	u_turn_error_text(&e, text, sizeof(text));
++	char again[256];
++	u_turn_error_text(&e, again, sizeof(again));
++	CHECK(again[0] == '\0');
++	return text;
++}
++
++TEST_CASE("a picture in time is off by nothing, a late one by what the head turned meanwhile")
++{
++	std::string s = run(0.0, 0, U_TURN_BY_COMPOSITOR);
++	CHECK(field(s, "turn_deg_max") <= 0.01);
++	CHECK(field(s, "head_dps_p50") == Catch::Approx(120).margin(1));
++	CHECK(s.find("turn=client:0,own:120") != std::string::npos);
++
++	s = run(8.3333, 0, U_TURN_BY_CLIENT);
++	CHECK(field(s, "turn_deg_p50") == Catch::Approx(1.0).margin(0.02));
++	CHECK(s.find("turn=client:120,own:0") != std::string::npos);
++}
++
++TEST_CASE("a repeated picture shows in the p95 and not in the median")
++{
++	const std::string s = run(0.0, 10, U_TURN_BY_CLIENT);
++	CHECK(field(s, "turn_deg_p50") <= 0.01);
++	CHECK(field(s, "turn_deg_p95") == Catch::Approx(1.0).margin(0.02));
++}
++
++TEST_CASE("without a picture of the world or a head pose nothing is counted")
++{
++	struct u_turn_error e = {};
++	const struct u_turn_picture none = {U_TURN_BY_NOBODY, yaw(0)}, own = {U_TURN_BY_COMPOSITOR, yaw(0)};
++	int64_t at = 0;
++	u_turn_error_shown(&e, kPeriod, &none);
++	CHECK_FALSE(u_turn_error_due(&e, 1000000000, &at));
++	for (int i = 1; i <= U_TURN_ERROR_PENDING + 5; i++) { // nobody asks: the oldest go
++		u_turn_error_shown(&e, i * kPeriod, &own);
++	}
++	REQUIRE(u_turn_error_due(&e, 1000000000, &at));
++	CHECK(at == 6 * kPeriod);
++	u_turn_error_head(&e, nullptr);
++	char text[256];
++	u_turn_error_text(&e, text, sizeof(text));
++	CHECK(text[0] == '\0');
++}

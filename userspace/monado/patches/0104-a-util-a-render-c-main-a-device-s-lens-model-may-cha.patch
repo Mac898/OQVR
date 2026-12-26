@@ -1,0 +1,485 @@
+From ba4c94af5e007e7741500f1f55cf4996fb09118d Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 15:07:08 +1100
+Subject: [PATCH] a/util, a/render, c/main: a device's lens model may change
+ between two frames
+
+The compositor uploads the distortion mesh once and reads the field of view
+without a lock, so a headset whose lenses the wearer can move could not
+follow them. A driver can now register a step (u_lens_update) that the
+compositor calls on its own thread before a frame; if it changed something
+the renderer lets the GPU finish and takes the mesh again.
+---
+ src/xrt/auxiliary/render/render_interface.h |  10 ++
+ src/xrt/auxiliary/render/render_resources.c |  30 +++++
+ src/xrt/auxiliary/util/CMakeLists.txt       |   2 +
+ src/xrt/auxiliary/util/u_lens_update.c      |  56 +++++++++
+ src/xrt/auxiliary/util/u_lens_update.h      |  52 ++++++++
+ src/xrt/compositor/main/comp_renderer.c     |  16 +++
+ tests/CMakeLists.txt                        |   5 +
+ tests/tests_lens_update.cpp                 |  62 ++++++++++
+ tests/tests_render_distortion_update.cpp    | 125 ++++++++++++++++++++
+ 9 files changed, 358 insertions(+)
+ create mode 100644 src/xrt/auxiliary/util/u_lens_update.c
+ create mode 100644 src/xrt/auxiliary/util/u_lens_update.h
+ create mode 100644 tests/tests_lens_update.cpp
+ create mode 100644 tests/tests_render_distortion_update.cpp
+
+diff --git a/src/xrt/auxiliary/render/render_interface.h b/src/xrt/auxiliary/render/render_interface.h
+index 029a8446..c3de823a 100644
+--- a/src/xrt/auxiliary/render/render_interface.h
++++ b/src/xrt/auxiliary/render/render_interface.h
+@@ -705,6 +705,16 @@ render_resources_init(struct render_resources *r,
+                       struct vk_bundle *vk,
+                       struct xrt_device *xdev);
+ 
++/*!
++ * Take the device's distortion mesh and field of view again after they changed (the mesh the same size with the same
++ * triangles). The compute path's distortion images are the caller's to close and make again. The GPU must not be using
++ * the resources.
++ *
++ * @public @memberof render_resources
++ */
++bool
++render_resources_update_distortion(struct render_resources *r, struct xrt_device *xdev);
++
+ /*!
+  * Free all pools and static resources, does not free the struct itself.
+  *
+diff --git a/src/xrt/auxiliary/render/render_resources.c b/src/xrt/auxiliary/render/render_resources.c
+index 9f65b5b2..d3009bfa 100644
+--- a/src/xrt/auxiliary/render/render_resources.c
++++ b/src/xrt/auxiliary/render/render_resources.c
+@@ -1193,6 +1193,36 @@ render_resources_init(struct render_resources *r,
+ 	return true;
+ }
+ 
++bool
++render_resources_update_distortion(struct render_resources *r, struct xrt_device *xdev)
++{
++	struct vk_bundle *vk = r->vk;
++	struct xrt_hmd_parts *parts = xdev->hmd;
++
++	if (parts->distortion.mesh.vertices == NULL || r->mesh.vbo.buffer == VK_NULL_HANDLE ||
++	    parts->distortion.mesh.vertex_count != r->mesh.vertex_count ||
++	    parts->distortion.mesh.stride != r->mesh.stride ||
++	    parts->distortion.mesh.index_count_total != r->mesh.index_count_total) {
++		U_LOG_E("The changed distortion mesh does not have the size of the one in use, it stays");
++		return false;
++	}
++
++	VkDeviceSize vbo_size = (VkDeviceSize)r->mesh.stride * r->mesh.vertex_count;
++	VkResult ret = render_buffer_write(vk, &r->mesh.vbo, parts->distortion.mesh.vertices, vbo_size);
++	VK_CHK_WITH_RET(ret, "render_buffer_write(mesh)", false);
++
++	// What the layer masks need to know about the mesh.
++	free(r->mesh.vertex_reach_uv);
++	r->mesh.vertex_reach_uv = mesh_vertex_reach(parts, &r->mesh.max_reach_uv);
++	if (r->layer_mask.ok && r->mesh.vertex_reach_uv != NULL) {
++		VkDeviceSize reach_size = (VkDeviceSize)r->mesh.vertex_count * sizeof(float);
++		ret = render_buffer_map_and_write(vk, &r->layer_mask.reach, r->mesh.vertex_reach_uv, reach_size);
++		VK_CHK_WITH_RET(ret, "render_buffer_map_and_write(mask reach)", false);
++	}
++
++	return true;
++}
++
+ void
+ render_resources_fini(struct render_resources *r)
+ {
+diff --git a/src/xrt/auxiliary/util/CMakeLists.txt b/src/xrt/auxiliary/util/CMakeLists.txt
+index af71823f..0a727433 100644
+--- a/src/xrt/auxiliary/util/CMakeLists.txt
++++ b/src/xrt/auxiliary/util/CMakeLists.txt
+@@ -83,6 +83,8 @@ add_library(
+ 	u_json.c
+ 	u_json.h
+ 	u_json.hpp
++	u_lens_update.c
++	u_lens_update.h
+ 	u_limited_unique_id.cpp
+ 	u_limited_unique_id.h
+ 	u_live_stats.cpp
+diff --git a/src/xrt/auxiliary/util/u_lens_update.c b/src/xrt/auxiliary/util/u_lens_update.c
+new file mode 100644
+index 00000000..fc9dd23d
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_lens_update.c
+@@ -0,0 +1,56 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  The step between two frames where a headset's lens model may change, see u_lens_update.h.
++ * @ingroup aux_util
++ */
++
++#include "u_lens_update.h"
++
++#include <pthread.h>
++#include <stdio.h>
++
++//! Held during the driver's call, so that removing it waits; the text has its own.
++static pthread_mutex_t g_fn_lock = PTHREAD_MUTEX_INITIALIZER;
++static u_lens_update_fn g_fn;
++static void *g_user;
++
++static pthread_mutex_t g_text_lock = PTHREAD_MUTEX_INITIALIZER;
++static char g_text[96];
++
++void
++u_lens_update_register(u_lens_update_fn fn, void *user)
++{
++	pthread_mutex_lock(&g_fn_lock);
++	g_fn = fn;
++	g_user = user;
++	pthread_mutex_unlock(&g_fn_lock);
++}
++
++bool
++u_lens_update_run(void)
++{
++	pthread_mutex_lock(&g_fn_lock);
++	bool changed = g_fn != NULL && g_fn(g_user);
++	pthread_mutex_unlock(&g_fn_lock);
++	return changed;
++}
++
++void
++u_lens_update_set_text(const char *text)
++{
++	pthread_mutex_lock(&g_text_lock);
++	snprintf(g_text, sizeof(g_text), "%s", text != NULL ? text : "");
++	pthread_mutex_unlock(&g_text_lock);
++}
++
++bool
++u_lens_update_get_text(char *out, size_t size)
++{
++	pthread_mutex_lock(&g_text_lock);
++	snprintf(out, size, "%s", g_text);
++	bool have = g_text[0] != '\0';
++	pthread_mutex_unlock(&g_text_lock);
++	return have;
++}
+diff --git a/src/xrt/auxiliary/util/u_lens_update.h b/src/xrt/auxiliary/util/u_lens_update.h
+new file mode 100644
+index 00000000..5c9b508e
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_lens_update.h
+@@ -0,0 +1,52 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  A headset whose lenses move while the service runs: the step between two frames where its lens model may
++ *         change.
++ *
++ * The compositor reads xrt_hmd_parts' field of view and distortion mesh without a lock. A driver that has to change
++ * them registers a function here; the compositor calls it (u_lens_update_run) on its own thread before it draws a
++ * frame, and uploads the mesh again when it says that something changed. Every frame is so drawn with one lens model.
++ *
++ * The driver also leaves a short text about its lenses here, for the system menu.
++ *
++ * Plain C, no Monado types. One driver per process.
++ *
++ * @ingroup aux_util
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/*!
++ * Change the lens model if a change is waiting; true if the field of view or the mesh changed. The mesh keeps its
++ * size and its triangles. Called for every frame: cheap when nothing waits.
++ */
++typedef bool (*u_lens_update_fn)(void *user);
++
++//! Register the driver's function, or remove it with NULL (then waits for a call in progress).
++void
++u_lens_update_register(u_lens_update_fn fn, void *user);
++
++//! The compositor, between two frames: true if the device's field of view or mesh changed.
++bool
++u_lens_update_run(void);
++
++//! The text for the system menu ("" or NULL: none).
++void
++u_lens_update_set_text(const char *text);
++
++//! Copy the text; false if there is none.
++bool
++u_lens_update_get_text(char *out, size_t size);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/compositor/main/comp_renderer.c b/src/xrt/compositor/main/comp_renderer.c
+index 68244e32..d4dc480e 100644
+--- a/src/xrt/compositor/main/comp_renderer.c
++++ b/src/xrt/compositor/main/comp_renderer.c
+@@ -26,6 +26,7 @@
+ #include "util/u_misc.h"
+ #include "util/u_trace_marker.h"
+ #include "util/u_distortion_mesh.h"
++#include "util/u_lens_update.h"
+ #include "util/u_sink.h"
+ #include "util/u_var.h"
+ #include "util/u_frame_times_widget.h"
+@@ -1225,6 +1226,21 @@ comp_renderer_draw(struct comp_renderer *r)
+ 		return XRT_SUCCESS;
+ 	}
+ 
++	// The lenses moved: the new mesh and field of view, for this frame on. The GPU is let finish first, it reads
++	// the old mesh.
++	if (u_lens_update_run()) {
++		renderer_wait_queue_idle(r);
++		bool taken = render_resources_update_distortion(&c->nr, c->xdev);
++		if (taken && r->settings->use_compute) {
++			bool pre_rotated = c->nr.distortion.pre_rotated;
++			render_distortion_images_fini(&c->nr);
++			taken = render_distortion_images_ensure(&c->nr, &c->base.vk, c->xdev, pre_rotated);
++		}
++		if (!taken) {
++			COMP_ERROR(c, "The device's changed distortion could not be taken.");
++		}
++	}
++
+ 	comp_target_flush(ct);
+ 
+ 	comp_target_update_timings(ct);
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 76706ec1..cae8eca7 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -13,6 +13,7 @@ set(tests
+     tests_history_buf
+     tests_id_ringbuffer
+     tests_json
++    tests_lens_update
+     tests_lowpass_float
+     tests_lowpass_integer
+     tests_pacing
+@@ -42,6 +43,7 @@ if(XRT_HAVE_VULKAN)
+ 		tests_comp_client_vulkan
+ 		tests_uv_to_tangent
+ 		tests_render_pipeline_cache
++		tests_render_distortion_update
+ 		tests_steamvr_shared_image
+ 		tests_steamvr_display
+ 		tests_steamvr_projection
+@@ -133,6 +135,9 @@ if(XRT_HAVE_VULKAN)
+ 		tests_render_pipeline_cache SYSTEM PRIVATE ${_aux_shaders_binary_dir}
+ 		)
+ 	add_dependencies(tests_render_pipeline_cache aux_shaders render_shader_specialization)
++	target_link_libraries(
++		tests_render_distortion_update PRIVATE aux_render aux_util aux_vk comp_util xrt-interfaces
++		)
+ 	target_link_libraries(tests_steamvr_shared_image PRIVATE xrt-interfaces)
+ 	target_include_directories(
+ 		tests_steamvr_shared_image
+diff --git a/tests/tests_lens_update.cpp b/tests/tests_lens_update.cpp
+new file mode 100644
+index 00000000..b2c44d98
+--- /dev/null
++++ b/tests/tests_lens_update.cpp
+@@ -0,0 +1,62 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief The step between two frames where a headset's lens model may change.
++ */
++
++#include "util/u_lens_update.h"
++
++#include "catch_amalgamated.hpp"
++
++#include <string>
++
++namespace {
++
++struct Lenses
++{
++	bool waiting = false;
++	int calls = 0;
++};
++
++bool
++update(void *user)
++{
++	auto *l = static_cast<Lenses *>(user);
++	l->calls++;
++	bool was = l->waiting;
++	l->waiting = false;
++	return was;
++}
++
++} // namespace
++
++TEST_CASE("lens update: only a registered driver with a change waiting")
++{
++	CHECK_FALSE(u_lens_update_run());
++
++	Lenses l;
++	u_lens_update_register(update, &l);
++	CHECK_FALSE(u_lens_update_run());
++	l.waiting = true;
++	CHECK(u_lens_update_run());
++	CHECK_FALSE(u_lens_update_run());
++	CHECK(l.calls == 3);
++
++	l.waiting = true;
++	u_lens_update_register(NULL, NULL);
++	CHECK_FALSE(u_lens_update_run());
++	CHECK(l.calls == 3);
++}
++
++TEST_CASE("lens update: the text")
++{
++	char t[32] = "x";
++	CHECK_FALSE(u_lens_update_get_text(t, sizeof(t)));
++	CHECK(std::string(t).empty());
++	u_lens_update_set_text("Lenses: middle position, 63 mm");
++	CHECK(u_lens_update_get_text(t, sizeof(t)));
++	CHECK(std::string(t) == "Lenses: middle position, 63 mm");
++	u_lens_update_set_text(NULL);
++	CHECK_FALSE(u_lens_update_get_text(t, sizeof(t)));
++}
+diff --git a/tests/tests_render_distortion_update.cpp b/tests/tests_render_distortion_update.cpp
+new file mode 100644
+index 00000000..6382f620
+--- /dev/null
++++ b/tests/tests_render_distortion_update.cpp
+@@ -0,0 +1,125 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief A device's distortion mesh that changed while the renderer runs is what the GPU draws with afterwards.
++ */
++
++#include "render/render_interface.h"
++
++#include "util/comp_vulkan.h"
++#include "util/u_device.h"
++#include "util/u_distortion_mesh.h"
++#include "util/u_extension_list.h"
++#include "vk/vk_helpers.h"
++#include "xrt/xrt_device.h"
++
++#include "catch_amalgamated.hpp"
++
++#include <cstring>
++
++namespace {
++
++//! How far the test device's lenses are from the middle, in texture coordinates.
++float g_shift = 0.f;
++
++xrt_result_t
++distort(struct xrt_device *xdev, uint32_t view, float u, float v, struct xrt_uv_triplet *out)
++{
++	const float x = u + (view == 0 ? g_shift : -g_shift);
++	*out = {{x * 1.01f, v}, {x, v}, {x * 0.99f, v}};
++	return XRT_SUCCESS;
++}
++
++void
++fill(struct xrt_device *xdev)
++{
++	free(xdev->hmd->distortion.mesh.vertices);
++	free(xdev->hmd->distortion.mesh.indices);
++	u_distortion_mesh_fill_in_compute(xdev);
++}
++
++bool
++init_vulkan(struct vk_bundle *vk)
++{
++	struct u_extension_list *ext[4];
++	for (auto &l : ext) {
++		l = u_extension_list_create();
++	}
++	const char *props2[] = {VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME};
++	u_extension_list_destroy(&ext[1]);
++	ext[1] = u_extension_list_create_from_array(props2, 1);
++	struct comp_vulkan_arguments args = {};
++	args.required_instance_version = VK_MAKE_VERSION(1, 0, 0);
++	args.get_instance_proc_address = vkGetInstanceProcAddr;
++	args.required_instance_extensions = ext[0];
++	args.optional_instance_extensions = ext[1];
++	args.required_device_extensions = ext[2];
++	args.optional_device_extensions = ext[3];
++	args.log_level = U_LOGGING_WARN;
++	args.selected_gpu_index = -1;
++	args.client_gpu_index = -1;
++	struct comp_vulkan_results res = {};
++	const bool ok = comp_vulkan_init_bundle(vk, &args, &res);
++	for (auto &l : ext) {
++		u_extension_list_destroy(&l);
++	}
++	return ok;
++}
++
++//! The renderer's vertex buffer against the device's mesh.
++bool
++holds_mesh(struct vk_bundle *vk, struct render_resources *r, const struct xrt_device *xdev)
++{
++	const auto &mesh = xdev->hmd->distortion.mesh;
++	REQUIRE(render_buffer_map(vk, &r->mesh.vbo) == VK_SUCCESS);
++	const bool same = memcmp(r->mesh.vbo.mapped, mesh.vertices, (size_t)mesh.vertex_count * mesh.stride) == 0;
++	render_buffer_unmap(vk, &r->mesh.vbo);
++	return same;
++}
++
++} // namespace
++
++TEST_CASE("a changed distortion mesh reaches the renderer", "[aux_render][gpu]")
++{
++	struct vk_bundle vk = {};
++	if (!init_vulkan(&vk)) {
++		SKIP("Vulkan device unavailable on this runner");
++	}
++
++	auto *xdev = (struct xrt_device *)u_device_allocate(
++	    (enum u_device_alloc_flags)(U_DEVICE_ALLOC_HMD | U_DEVICE_ALLOC_TRACKING_NONE), sizeof(struct xrt_device), 0,
++	    0);
++	REQUIRE(xdev != nullptr);
++	xdev->hmd->view_count = 2;
++	xdev->compute_distortion = distort;
++	fill(xdev);
++
++	struct render_shaders shaders = {};
++	REQUIRE(render_shaders_load(&shaders, &vk));
++	struct render_resources r = {};
++	REQUIRE(render_resources_init(&r, &shaders, &vk, xdev));
++	CHECK(holds_mesh(&vk, &r, xdev));
++	const float reach = r.mesh.max_reach_uv;
++
++	g_shift = 0.05f;
++	fill(xdev);
++	CHECK_FALSE(holds_mesh(&vk, &r, xdev));
++	CHECK(render_resources_update_distortion(&r, xdev));
++	CHECK(holds_mesh(&vk, &r, xdev));
++	CHECK(r.mesh.vertex_reach_uv != nullptr);
++	CHECK(r.mesh.max_reach_uv != reach); // the channels are further apart at the shifted edge
++
++	// Another size is refused, the one in use stays.
++	const uint32_t count = xdev->hmd->distortion.mesh.vertex_count;
++	xdev->hmd->distortion.mesh.vertex_count = count / 2;
++	CHECK_FALSE(render_resources_update_distortion(&r, xdev));
++	xdev->hmd->distortion.mesh.vertex_count = count;
++	CHECK(holds_mesh(&vk, &r, xdev));
++
++	render_resources_fini(&r);
++	render_shaders_fini(&shaders, &vk);
++	u_device_free(xdev);
++	vk.vkDestroyDevice(vk.device, nullptr);
++	vk.vkDestroyInstance(vk.instance, nullptr);
++}

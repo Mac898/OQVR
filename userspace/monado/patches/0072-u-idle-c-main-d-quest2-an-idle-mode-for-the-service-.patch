@@ -1,0 +1,2062 @@
+From 1fbcbd06ee7c863ce2936c12738e023277e28379 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Tue, 15 Dec 2026 16:18:47 +1100
+Subject: [PATCH] u/idle, c/main, d/quest2: an idle mode for the service: the
+ display released, cameras and controllers stopped, the MCU shut down, on
+ signals
+
+A part that does not start again at a wake leaves the others stopped too, so
+that the next request starts from the beginning.
+---
+ src/xrt/auxiliary/util/CMakeLists.txt       |   2 +
+ src/xrt/auxiliary/util/u_idle.c             | 344 ++++++++++++++++++++
+ src/xrt/auxiliary/util/u_idle.h             |  89 +++++
+ src/xrt/compositor/main/comp_q2kms_drm.c    |  48 +++
+ src/xrt/compositor/main/comp_q2kms_drm.h    |  16 +
+ src/xrt/compositor/main/comp_window_q2kms.c | 116 ++++++-
+ src/xrt/drivers/quest2/q2_controller.c      | 171 +++++++++-
+ src/xrt/drivers/quest2/q2_ctrl.c            |  53 +++
+ src/xrt/drivers/quest2/q2_ctrl.h            |  18 +-
+ src/xrt/drivers/quest2/q2_hap.c             |  13 +
+ src/xrt/drivers/quest2/q2_hap.h             |   8 +
+ src/xrt/drivers/quest2/q2_head_start.c      |  26 +-
+ src/xrt/drivers/quest2/q2_head_start.h      |  10 +
+ src/xrt/drivers/quest2/q2_hmd.c             |  56 ++++
+ src/xrt/drivers/quest2/q2_idle_order.h      |  23 ++
+ src/xrt/drivers/quest2/q2_imu.c             |  95 ++++--
+ src/xrt/drivers/quest2/q2_imu.h             |  14 +
+ src/xrt/drivers/quest2/q2_presence.c        |  18 +
+ src/xrt/drivers/quest2/q2_presence.h        |   9 +
+ src/xrt/drivers/quest2/q2_prox.c            |  70 ++--
+ src/xrt/drivers/quest2/q2_prox.h            |  12 +
+ src/xrt/drivers/quest2/q2_slam_guard.c      |  24 ++
+ src/xrt/drivers/quest2/q2_slam_guard.h      |   9 +
+ src/xrt/drivers/quest2/q2_tracker.c         |  83 +++++
+ src/xrt/drivers/quest2/q2_tracker.h         |   9 +
+ src/xrt/targets/service/main.c              |   5 +
+ 26 files changed, 1281 insertions(+), 60 deletions(-)
+ create mode 100644 src/xrt/auxiliary/util/u_idle.c
+ create mode 100644 src/xrt/auxiliary/util/u_idle.h
+ create mode 100644 src/xrt/drivers/quest2/q2_idle_order.h
+
+diff --git a/src/xrt/auxiliary/util/CMakeLists.txt b/src/xrt/auxiliary/util/CMakeLists.txt
+index 05f0dc2a..d8fe18a2 100644
+--- a/src/xrt/auxiliary/util/CMakeLists.txt
++++ b/src/xrt/auxiliary/util/CMakeLists.txt
+@@ -74,6 +74,8 @@ add_library(
+ 	u_hashmap.h
+ 	u_hashset.cpp
+ 	u_hashset.h
++	u_idle.c
++	u_idle.h
+ 	u_id_ringbuffer.cpp
+ 	u_id_ringbuffer.h
+ 	u_imu_sink_split.c
+diff --git a/src/xrt/auxiliary/util/u_idle.c b/src/xrt/auxiliary/util/u_idle.c
+new file mode 100644
+index 00000000..13d7081e
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_idle.c
+@@ -0,0 +1,344 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  The service's idle mode, see u_idle.h.
++ * @ingroup aux_util
++ */
++
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++
++#include "u_idle.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#define SAY(...)                                                                                                       \
++	do {                                                                                                           \
++		printf("oqvr-idle: " __VA_ARGS__);                                                                     \
++		fflush(stdout);                                                                                        \
++	} while (0)
++
++struct hook
++{
++	const char *name;
++	int order;
++	u_idle_hook_fn fn;
++	void *user;
++	bool idle;
++};
++
++static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
++static struct hook g_hooks[U_IDLE_HOOKS_MAX];
++static int g_count;
++static bool g_idle;
++
++static struct
++{
++	bool running;
++	pthread_t thread;
++	volatile int stop;
++	char path[256];
++	uint64_t answers;
++} g_ctl;
++
++bool
++u_idle_register(const char *name, int order, u_idle_hook_fn fn, void *user)
++{
++	pthread_mutex_lock(&g_lock);
++	if (g_count >= U_IDLE_HOOKS_MAX || fn == NULL) {
++		pthread_mutex_unlock(&g_lock);
++		SAY("%s: not registered (the table is full)\n", name);
++		return false;
++	}
++	// Sorted by order (ascending); equal orders keep their registration order.
++	int i = g_count;
++	while (i > 0 && g_hooks[i - 1].order > order) {
++		g_hooks[i] = g_hooks[i - 1];
++		i--;
++	}
++	g_hooks[i] = (struct hook){name, order, fn, user, false};
++	g_count++;
++	pthread_mutex_unlock(&g_lock);
++	return true;
++}
++
++void
++u_idle_unregister(void *user)
++{
++	pthread_mutex_lock(&g_lock);
++	int o = 0;
++	for (int i = 0; i < g_count; i++) {
++		if (g_hooks[i].user != user) {
++			g_hooks[o++] = g_hooks[i];
++		}
++	}
++	int removed = g_count - o;
++	g_count = o;
++	// Awake again if the parts that were idle have gone.
++	bool any = removed == 0;
++	for (int i = 0; i < g_count; i++) {
++		any |= g_hooks[i].idle;
++	}
++	g_idle = g_idle && any;
++	pthread_mutex_unlock(&g_lock);
++}
++
++//! One hook's call (with g_lock held); its state changes only when it succeeded.
++static bool
++call(struct hook *h, bool idle, char *why, size_t why_len)
++{
++	char hw[160] = "";
++	if (h->fn(h->user, idle, hw, sizeof(hw))) {
++		h->idle = idle;
++		return true;
++	}
++	snprintf(why, why_len, "%s", hw[0] ? hw : "no reason given");
++	return false;
++}
++
++bool
++u_idle_set(bool idle, char *why, size_t why_len)
++{
++	if (why_len > 0) {
++		why[0] = '\0';
++	}
++	pthread_mutex_lock(&g_lock);
++	bool ok = true;
++	bool changed[U_IDLE_HOOKS_MAX] = {false};
++	char hw[160];
++	if (idle) {
++		for (int i = 0; i < g_count && ok; i++) {
++			struct hook *h = &g_hooks[i];
++			if (h->idle) {
++				continue;
++			}
++			ok = changed[i] = call(h, true, hw, sizeof(hw));
++			if (ok) {
++				SAY("%s: idle\n", h->name);
++			} else {
++				snprintf(why, why_len, "%s: %s", h->name, hw);
++				SAY("%s: idle refused (%s): the parts already stopped are started again\n", h->name, hw);
++			}
++		}
++		for (int i = g_count - 1; i >= 0 && !ok; i--) {
++			if (!changed[i]) {
++				continue;
++			}
++			if (call(&g_hooks[i], false, hw, sizeof(hw))) {
++				SAY("%s: awake again\n", g_hooks[i].name);
++			} else {
++				SAY("%s: not started again (%s)\n", g_hooks[i].name, hw);
++			}
++		}
++	} else {
++		for (int i = g_count - 1; i >= 0 && ok; i--) {
++			struct hook *h = &g_hooks[i];
++			if (!h->idle) {
++				continue;
++			}
++			ok = changed[i] = call(h, false, hw, sizeof(hw));
++			if (ok) {
++				SAY("%s: awake\n", h->name);
++			} else {
++				snprintf(why, why_len, "%s: %s", h->name, hw);
++				SAY("%s: not started again (%s): the parts already started are stopped again\n", h->name, hw);
++			}
++		}
++		for (int i = 0; i < g_count && !ok; i++) {
++			if (!changed[i]) {
++				continue;
++			}
++			if (call(&g_hooks[i], true, hw, sizeof(hw))) {
++				SAY("%s: idle again\n", g_hooks[i].name);
++			} else {
++				SAY("%s: not stopped again (%s): it runs on\n", g_hooks[i].name, hw);
++			}
++		}
++	}
++	g_idle = idle == ok; // a step that failed leaves the state as it was
++	pthread_mutex_unlock(&g_lock);
++	return ok;
++}
++
++bool
++u_idle_restart(int max_order, const char *for_whom, char *why, size_t why_len)
++{
++	if (why_len > 0) {
++		why[0] = '\0';
++	}
++	pthread_mutex_lock(&g_lock);
++	if (g_idle) {
++		pthread_mutex_unlock(&g_lock);
++		snprintf(why, why_len, "the service is idle");
++		return false;
++	}
++	bool ok = true;
++	char hw[160];
++	SAY("restart for %s: the parts up to order %d stop and start\n", for_whom, max_order);
++	for (int i = 0; i < g_count && g_hooks[i].order <= max_order && ok; i++) {
++		struct hook *h = &g_hooks[i];
++		if (!h->idle && !call(h, true, hw, sizeof(hw))) {
++			ok = false;
++			snprintf(why, why_len, "%s: %s", h->name, hw);
++			SAY("%s: does not stop (%s)\n", h->name, hw);
++		}
++	}
++	// Every part starts again, also when one of them does not: the others go on without it.
++	for (int i = g_count - 1; i >= 0; i--) {
++		struct hook *h = &g_hooks[i];
++		if (h->order > max_order || !h->idle) {
++			continue;
++		}
++		if (!call(h, false, hw, sizeof(hw))) {
++			ok = false;
++			snprintf(why, why_len, "%s: %s", h->name, hw);
++			SAY("%s: not started again (%s): the other parts run without it\n", h->name, hw);
++		}
++	}
++	SAY("restart for %s: %s\n", for_whom, ok ? "done" : "failed");
++	pthread_mutex_unlock(&g_lock);
++	return ok;
++}
++
++//! Every part is in the state @p idle, not only the service: a part that failed a step may not be.
++static bool
++all_parts(bool idle)
++{
++	pthread_mutex_lock(&g_lock);
++	bool all = true;
++	for (int i = 0; i < g_count; i++) {
++		all = all && g_hooks[i].idle == idle;
++	}
++	pthread_mutex_unlock(&g_lock);
++	return all;
++}
++
++bool
++u_idle_is_idle(void)
++{
++	pthread_mutex_lock(&g_lock);
++	bool r = g_idle;
++	pthread_mutex_unlock(&g_lock);
++	return r;
++}
++
++
++/*
++ *
++ * The control.
++ *
++ */
++
++//! The answer file: path.tmp written, then renamed over path (O_NOFOLLOW: never through a link).
++static void
++answer(const char *state, const char *why)
++{
++	char tmp[272];
++	snprintf(tmp, sizeof(tmp), "%s.tmp", g_ctl.path);
++	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
++	if (fd < 0) {
++		SAY("answer %s not written (%s: %s)\n", state, tmp, strerror(errno));
++		return;
++	}
++	uint64_t n = g_ctl.answers++;
++	if (why != NULL && why[0] != '\0') {
++		dprintf(fd, "%llu %s: %s\n", (unsigned long long)n, state, why);
++	} else {
++		dprintf(fd, "%llu %s\n", (unsigned long long)n, state);
++	}
++	close(fd);
++	if (rename(tmp, g_ctl.path) != 0) {
++		SAY("answer %s not in place (%s)\n", state, strerror(errno));
++		unlink(tmp);
++	}
++}
++
++static void *
++control_thread(void *arg)
++{
++	(void)arg;
++	sigset_t set;
++	sigemptyset(&set);
++	sigaddset(&set, SIGUSR1);
++	sigaddset(&set, SIGUSR2);
++	while (!g_ctl.stop) {
++		int sig = 0;
++		if (sigwait(&set, &sig) != 0 || g_ctl.stop) {
++			continue;
++		}
++		bool want_idle = sig == SIGUSR1;
++		char why[200];
++		bool was = u_idle_is_idle();
++		if (want_idle == was && all_parts(want_idle)) {
++			SAY("%s asked for: already %s\n", want_idle ? "idle" : "awake", want_idle ? "idle" : "awake");
++			answer(want_idle ? "idle" : "awake", NULL);
++			continue;
++		}
++		SAY("%s asked for (%s)\n", want_idle ? "idle" : "awake", want_idle ? "SIGUSR1" : "SIGUSR2");
++		if (u_idle_set(want_idle, why, sizeof(why))) {
++			SAY("%s\n", want_idle ? "idle: every part stopped" : "awake: every part started again");
++			answer(want_idle ? "idle" : "awake", NULL);
++		} else {
++			SAY("%s failed: %s\n", want_idle ? "idle" : "wake", why);
++			answer(want_idle ? "idle-failed" : "wake-failed", why);
++		}
++	}
++	return NULL;
++}
++
++bool
++u_idle_control_start(void)
++{
++	const char *p = getenv("OQVR_SVC_IDLE_FILE");
++	if (p == NULL || p[0] == '\0') {
++		return false;
++	}
++	if (g_ctl.running) {
++		return true;
++	}
++	if (strncmp(p, "/tmp/", 5) != 0 || strstr(p, "..") != NULL || strlen(p) >= sizeof(g_ctl.path)) {
++		SAY("refused: OQVR_SVC_IDLE_FILE=%s is not a path under /tmp/ without \"..\": no idle control\n", p);
++		return false;
++	}
++	snprintf(g_ctl.path, sizeof(g_ctl.path), "%s", p);
++	sigset_t set, old;
++	sigemptyset(&set);
++	sigaddset(&set, SIGUSR1);
++	sigaddset(&set, SIGUSR2);
++	if (pthread_sigmask(SIG_BLOCK, &set, &old) != 0) {
++		SAY("refused: the signals cannot be blocked: no idle control\n");
++		return false;
++	}
++	g_ctl.stop = 0;
++	if (pthread_create(&g_ctl.thread, NULL, control_thread, NULL) != 0) {
++		pthread_sigmask(SIG_SETMASK, &old, NULL);
++		SAY("refused: the control thread did not start: no idle control\n");
++		return false;
++	}
++	g_ctl.running = true;
++	answer("awake", NULL);
++	SAY("control on: SIGUSR1 idle, SIGUSR2 awake; answers in %s\n", g_ctl.path);
++	return true;
++}
++
++void
++u_idle_control_stop(void)
++{
++	if (!g_ctl.running) {
++		return;
++	}
++	g_ctl.stop = 1;
++	pthread_kill(g_ctl.thread, SIGUSR2); // ends its sigwait (blocked in every thread, so it goes nowhere else)
++	pthread_join(g_ctl.thread, NULL);
++	g_ctl.running = false;
++}
+diff --git a/src/xrt/auxiliary/util/u_idle.h b/src/xrt/auxiliary/util/u_idle.h
+new file mode 100644
+index 00000000..5ffcf2e1
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_idle.h
+@@ -0,0 +1,89 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  The service's idle mode: what runs only for an application (cameras, tracking, the controllers' link, the
++ *         display) stopped while none runs, and started again, without ending the process.
++ *
++ * Parts register a hook with an order; entering idle calls each hook with idle = true in ascending order, leaving it
++ * calls them with idle = false in descending order. A hook that fails while entering has the hooks already entered
++ * left again (descending) and the whole step fails: the service stays awake. A hook that fails while leaving has the
++ * hooks already left entered again (ascending) and the step fails: the service stays idle with nothing running, and the
++ * next leave starts from there. One transition at a time; a hook is never called again for the state it is in.
++ * Unregistering waits for a transition in progress.
++ *
++ * The control (the service only): with OQVR_SVC_IDLE_FILE=path (under /tmp/, no "..") set, u_idle_control_start
++ * blocks SIGUSR1 and SIGUSR2 in the calling thread (call it first in main, before any other thread starts: every
++ * thread inherits the mask, so no other thread is ever interrupted by them) and starts one thread that takes them
++ * with sigwait: SIGUSR1 enters idle, SIGUSR2 leaves it. After every request, also one that finds the state already
++ * there, the file is replaced (path.tmp, then rename) by one line:
++ *   "<n> awake" | "<n> idle" | "<n> idle-failed: <why>" | "<n> wake-failed: <why>"
++ * n counts the answers from 0 ("0 awake", written when the control is ready: before it, the signals would end the
++ * process), so a caller tells its answer from an earlier one. A signal sent twice before the thread takes it counts
++ * once. Without OQVR_SVC_IDLE_FILE nothing is blocked, started or written. Lines on stdout start "oqvr-idle: ".
++ *
++ * Plain C, no Monado types, so host tests can link it.
++ *
++ * @ingroup aux_util
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/*!
++ * A part's idle hook: @p idle true = stop, false = start again. Return false with a short reason in @p why on a
++ * failure (the part then is as before the call, as far as it can tell).
++ */
++typedef bool (*u_idle_hook_fn)(void *user, bool idle, char *why, size_t why_len);
++
++//! At most this many hooks.
++#define U_IDLE_HOOKS_MAX 8
++
++//! Register a hook (@p name a static string). False when the table is full. A part registered while idle starts awake.
++bool
++u_idle_register(const char *name, int order, u_idle_hook_fn fn, void *user);
++
++//! Remove every hook of @p user; waits for a transition in progress.
++void
++u_idle_unregister(void *user);
++
++/*!
++ * One transition: @p idle true enters idle, false leaves it (the file comment's rules). True when the service is in
++ * the asked-for state afterwards; @p why gets the failing hook's name and reason.
++ */
++bool
++u_idle_set(bool idle, char *why, size_t why_len);
++
++/*!
++ * While awake: the hooks with an order up to @p max_order stop (ascending) and start again (descending), for a part that
++ * needs what they share started over; the others run on. A part that does not start again stays stopped while the rest
++ * runs, and is tried again by the next restart or leave. True when all of them run again; false with @p why, also (nothing
++ * done) while idle. @p for_whom names the reason in the log.
++ */
++bool
++u_idle_restart(int max_order, const char *for_whom, char *why, size_t why_len);
++
++//! True while idle (entered and not left again; a failed leave does not end it).
++bool
++u_idle_is_idle(void);
++
++/*!
++ * The service's control (the file comment). False when OQVR_SVC_IDLE_FILE is not set (nothing done) or refused (the
++ * reason printed; nothing blocked).
++ */
++bool
++u_idle_control_start(void);
++
++//! End the control thread (at the service's end; the signals stay blocked).
++void
++u_idle_control_stop(void);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/compositor/main/comp_q2kms_drm.c b/src/xrt/compositor/main/comp_q2kms_drm.c
+index 9a077c4f..fa8a7245 100644
+--- a/src/xrt/compositor/main/comp_q2kms_drm.c
++++ b/src/xrt/compositor/main/comp_q2kms_drm.c
+@@ -1279,6 +1279,54 @@ q2kms_restore(struct q2kms *k)
+ 	return Q2KMS_RESTORE;
+ }
+ 
++enum q2kms_rc
++q2kms_release(struct q2kms *k)
++{
++	if (k->taken_over) {
++		enum q2kms_rc rc = q2kms_restore(k);
++		if (rc != Q2KMS_OK) {
++			return rc;
++		}
++	}
++	if (k->master && !k->fake) {
++		int rc = xioctl(k, k->fd, DRM_IOCTL_DROP_MASTER, NULL);
++		SAY("release: master dropped rc=%d\n", rc);
++	}
++	k->master = false;
++	k->taken_over = false;
++	k->restored = false;
++	k->shown = -1;
++	return Q2KMS_OK;
++}
++
++enum q2kms_rc
++q2kms_check_console(struct q2kms *k)
++{
++	if (k->fake) {
++		return Q2KMS_OK;
++	}
++	struct drm_mode_crtc crtc;
++	const char *const names[1] = {"ACTIVE"};
++	uint32_t ids[1];
++	uint64_t vals[1] = {0};
++	if (get_crtc(k, k->crtc_id, &crtc) != 0 || obj_props(k, k->crtc_id, DRM_MODE_OBJECT_CRTC, names, 1, ids, vals) != 0) {
++		SAY("console check: CRTC %u not readable\n", k->crtc_id);
++		return Q2KMS_REFUSED;
++	}
++	if (!crtc.mode_valid || !vals[0] || !same_timings(&crtc.mode, &k->mode)) {
++		SAY("console check: CRTC %u enabled=%d active=%d in the panel mode=%d: not as the probe found it\n",
++		    k->crtc_id, crtc.mode_valid ? 1 : 0, vals[0] ? 1 : 0, same_timings(&crtc.mode, &k->mode) ? 1 : 0);
++		return Q2KMS_REFUSED;
++	}
++	uint32_t fb = 0, cid = 0;
++	if (plane_state(k, &fb, &cid) != 0 || fb != k->orig[Q2KMS_PL_FB_ID] || cid != k->crtc_id) {
++		SAY("console check: plane %u shows fb %u on CRTC %u, not the console's fb %llu on %u\n", k->plane_id, fb, cid,
++		    (unsigned long long)k->orig[Q2KMS_PL_FB_ID], k->crtc_id);
++		return Q2KMS_REFUSED;
++	}
++	return Q2KMS_OK;
++}
++
+ int
+ q2kms_emergency_restore(struct q2kms *k, const char **out_what)
+ {
+diff --git a/src/xrt/compositor/main/comp_q2kms_drm.h b/src/xrt/compositor/main/comp_q2kms_drm.h
+index 30150acd..875c4033 100644
+--- a/src/xrt/compositor/main/comp_q2kms_drm.h
++++ b/src/xrt/compositor/main/comp_q2kms_drm.h
+@@ -229,6 +229,22 @@ q2kms_active_scan_ns(const struct q2kms *k);
+ enum q2kms_rc
+ q2kms_restore(struct q2kms *k);
+ 
++/*!
++ * The service's idle mode: the console's framebuffer back on its plane (q2kms_restore, read back) and master
++ * dropped, so the console drives the display again (its blank powers it down by the kernel's own sequence); the
++ * next q2kms_takeover shows a buffer again. Q2KMS_OK also when nothing was shown. A failed restore returns its code
++ * with the CRTC disabled (as q2kms_restore leaves it) and master kept: nothing is shown again after it.
++ */
++enum q2kms_rc
++q2kms_release(struct q2kms *k);
++
++/*!
++ * Read only, before a takeover after q2kms_release: the CRTC enabled and active in the panel mode and the console's
++ * framebuffer on the plane, as the probe found them. Q2KMS_OK, or Q2KMS_REFUSED with the reason printed.
++ */
++enum q2kms_rc
++q2kms_check_console(struct q2kms *k);
++
+ /*!
+  * The prebuilt restore commit (then the prebuilt disable if it fails), for the watchdog. Returns the
+  * ioctl result of the last commit tried.
+diff --git a/src/xrt/compositor/main/comp_window_q2kms.c b/src/xrt/compositor/main/comp_window_q2kms.c
+index f7afd2d8..1ccedc1a 100644
+--- a/src/xrt/compositor/main/comp_window_q2kms.c
++++ b/src/xrt/compositor/main/comp_window_q2kms.c
+@@ -44,7 +44,8 @@
+  *   OQVR_KMS_FAKE_STALL_S=N     test mode only (with OQVR_KMS_FAKE): the compositor thread stops presenting N s after
+  *                            the takeover, so the watchdog's liveness rule can be tested without a hang
+  *   OQVR_KMS_FIRST_FRAME_FILE=path  at the end of the first present, create path (under /tmp/ only) with the time:
+- *                            the supervisor's sign that this run showed a frame (the lobby's crash rule)
++ *                            the supervisor's sign that this run showed a frame (the lobby's crash rule); again at
++ *                            the first frame shown after a wake from the idle mode (the wake's sign to light it)
+  *   OQVR_KMS_FAKE=1             test mode without a card: memfd buffers, commits recorded only
+  *   OQVR_KMS_FAKE_DUMP=path     test mode: write the last frame with content as PPM at the restore
+  *   OQVR_KMS_DISPLAY_OFFSET_MS  vblank to "seen" (default: 3/4 of the mode's active scan, the midpoint between
+@@ -84,6 +85,12 @@
+  *                            of the lens centre (horizontal in the view, in pairs above and below it) and one along
+  *                            the lens centre's row across all columns (vertical in the view, through both splits)
+  *
++ * The service's idle mode (util/u_idle.h, hook "display"): once no session runs, the console's framebuffer is put back
++ * (read back) and master dropped, so the console drives the display and its blank can power it down; the watchdog
++ * stays (it counts nothing between sessions). At the wake the display must be as the console's unblank leaves it
++ * (read only); the next frame then takes it over again as the first did and marks OQVR_KMS_FIRST_FRAME_FILE again. A
++ * session that presents while idle has its frames dropped, one frame time each: nothing is committed while released.
++ *
+  * Output: "oqvr-kms: ..." lines on stdout. If it has to stop the process it prints "exit: <n> (...)" and
+  * exits with one of the result codes of comp_q2kms_drm.h (71 and 72: the watchdog's liveness rule, above).
+  *
+@@ -95,6 +102,7 @@
+ #include "os/os_time.h"
+ 
+ #include "util/u_debug.h"
++#include "util/u_idle.h"
+ #include "util/u_misc.h"
+ #include "util/u_panel_marks.h"
+ #include "util/u_pose_probe.h"
+@@ -255,6 +263,14 @@ struct q2kms_target
+ 	//! Set once the first present has finished (the stall status: 71 after it, 72 before it).
+ 	_Atomic int first_present_done;
+ 	_Atomic int watchdog_started;
++	//! The service's idle mode (display_idle): kms_mu orders the takeover and the flips against the release; idle =
++	//! released, nothing is shown; mark_again = the next frame shown marks OQVR_KMS_FIRST_FRAME_FILE again.
++	pthread_mutex_t kms_mu;
++	bool idle;
++	_Atomic int mark_again;
++	//! A session runs (the compositor's begin and end of session only: the idle mode waits for its end).
++	_Atomic int in_session;
++	uint64_t idle_frames;
+ 	pthread_t watchdog;
+ 	bool watchdog_running;
+ 	_Atomic int watchdog_stop;
+@@ -432,9 +448,10 @@ watchdog_thread(void *arg)
+ }
+ 
+ /*!
+- * OQVR_KMS_FIRST_FRAME_FILE: once, at the end of the process's first present, create this file (only a path under
+- * /tmp/, no "..", not through a link) holding the monotonic time in ns. A supervisor that removes it before each start
+- * tells a client that showed a frame from one that ended before its first frame, whatever way it ended.
++ * OQVR_KMS_FIRST_FRAME_FILE: at the end of the process's first present, and of the first one shown after a wake from
++ * the idle mode, create this file (only a path under /tmp/, no "..", not through a link) holding the monotonic time in
++ * ns. A supervisor that removes it before each start tells a client that showed a frame from one that ended before its
++ * first frame, whatever way it ended.
+  */
+ static void
+ mark_first_frame(void)
+@@ -1842,6 +1859,83 @@ hist_add(struct q2kms_target *t, double ms)
+ 	t->hist[b]++;
+ }
+ 
++/*
++ *
++ * The service's idle mode (util/u_idle.h, hook "display", last to stop, first to start again).
++ *
++ */
++
++/*!
++ * A frame while idle (a session that began while the display is released): nothing is committed; the frame's time
++ * passes as if it was shown, so the compositor keeps its pace and the liveness rule holds.
++ */
++static VkResult
++idle_present(struct q2kms_target *t)
++{
++	if (t->idle_frames++ == 0) {
++		SAY("idle: a session presents while the display is released: its frames are not shown\n");
++	}
++	os_nanosleep(t->frame_interval_ns);
++	atomic_store(&t->last_present_ns, os_monotonic_get_ns());
++	atomic_store(&t->present_since_ns, 0);
++	return VK_SUCCESS;
++}
++
++//! The session's end after its application has gone: at most this long.
++#define IDLE_SESSION_WAIT_MS 3000
++
++/*!
++ * Idle: once no session runs, the console's framebuffer back and master dropped (q2kms_release), so the console's
++ * blank can power the display down. Awake: the display as the console's unblank leaves it (q2kms_check_console, read
++ * only), then the next frame takes it over again as at the first (master, a TEST_ONLY commit, the plane commit) and
++ * marks OQVR_KMS_FIRST_FRAME_FILE again.
++ */
++static bool
++display_idle(void *user, bool idle, char *why, size_t why_len)
++{
++	struct q2kms_target *t = user;
++	if (idle) {
++		for (int i = 0; atomic_load(&t->in_session) && i < IDLE_SESSION_WAIT_MS / 50; i++) {
++			os_nanosleep(50000000);
++		}
++		if (atomic_load(&t->in_session)) {
++			snprintf(why, why_len, "a session still runs %d ms on", IDLE_SESSION_WAIT_MS);
++			return false;
++		}
++		pthread_mutex_lock(&t->kms_mu);
++		bool shown = t->kms.taken_over;
++		enum q2kms_rc rc = q2kms_release(&t->kms);
++		if (rc == Q2KMS_OK) {
++			t->idle = true;
++			t->idle_frames = 0;
++		}
++		pthread_mutex_unlock(&t->kms_mu);
++		if (rc != Q2KMS_OK) {
++			snprintf(why, why_len, "the console's framebuffer did not come back (%s)", exit_name(rc));
++			return false;
++		}
++		SAY("idle: %s, master dropped: the console drives the display\n",
++		    shown ? "the console's framebuffer back on the plane" : "nothing was shown");
++		return true;
++	}
++	pthread_mutex_lock(&t->kms_mu);
++	enum q2kms_rc rc = q2kms_check_console(&t->kms);
++	if (rc == Q2KMS_OK) {
++		t->idle = false;
++		atomic_store(&t->mark_again, 1);
++	}
++	uint64_t not_shown = t->idle_frames;
++	pthread_mutex_unlock(&t->kms_mu);
++	if (rc != Q2KMS_OK) {
++		snprintf(why, why_len, "the display is not on as the console drives it (powered off?)");
++		return false;
++	}
++	SAY("awake: the display is the console's as found at the start; the next frame takes it over again (%llu frames "
++	    "were not shown while idle)\n",
++	    (unsigned long long)not_shown);
++	return true;
++}
++
+ static VkResult
+ target_present(struct comp_target *ct,
+                struct vk_bundle_queue *present_queue,
+@@ -1936,6 +2030,11 @@ target_present(struct comp_target *ct,
+ 	                          ? (double)(t->cur_woke_ns - t->cur_wake_plan_ns) / 1e6
+ 	                          : 0.0;
+ 	q2kms_pace_ready(&t->pace, t1);
++	pthread_mutex_lock(&t->kms_mu);
++	if (t->idle) {
++		pthread_mutex_unlock(&t->kms_mu);
++		return idle_present(t);
++	}
+ 	if (!t->kms.taken_over) {
+ 		sample_line(t, i, "first frame");
+ 		enum q2kms_rc rc = q2kms_takeover(&t->kms, i);
+@@ -1969,6 +2068,7 @@ target_present(struct comp_target *ct,
+ 			fatal(t, rc, "flip failed");
+ 		}
+ 	}
++	pthread_mutex_unlock(&t->kms_mu);
+ 	double flip_ms = ms_since(t1);
+ 	q2kms_trace_mark(&t->trace, fid, Q2KMS_TP_FLIP, os_monotonic_get_ns());
+ 	uint64_t skipped_before = t->pace.skipped_vblanks;
+@@ -2015,7 +2115,8 @@ target_present(struct comp_target *ct,
+ 
+ 	atomic_store(&t->last_present_ns, os_monotonic_get_ns());
+ 	atomic_store(&t->present_since_ns, 0);
+-	if (!atomic_exchange(&t->first_present_done, 1)) {
++	bool first = !atomic_exchange(&t->first_present_done, 1);
++	if (atomic_exchange(&t->mark_again, 0) || first) {
+ 		mark_first_frame();
+ 	}
+ 	return VK_SUCCESS;
+@@ -2233,6 +2334,7 @@ target_destroy(struct comp_target *ct)
+ {
+ 	struct q2kms_target *t = q2kms_target(ct);
+ 
++	u_idle_unregister(t); // waits for an idle transition in progress
+ 	if (atomic_load(&t->dying)) {
+ 		return;
+ 	}
+@@ -2292,6 +2394,7 @@ target_destroy(struct comp_target *ct)
+ 	q2kms_close(&t->kms);
+ 	SAY("closed\n");
+ 
++	pthread_mutex_destroy(&t->kms_mu);
+ 	free(t);
+ }
+ 
+@@ -2299,6 +2402,7 @@ void
+ comp_target_q2kms_session(struct comp_target *ct, bool running)
+ {
+ 	struct q2kms_target *t = q2kms_target(ct);
++	atomic_store(&t->in_session, running ? 1 : 0);
+ 	if (running) {
+ 		// A new session: the liveness clock starts now, not at the last present of the one before.
+ 		atomic_store(&t->last_present_ns, os_monotonic_get_ns());
+@@ -2349,6 +2453,7 @@ target_create(struct comp_compositor *c)
+ 	t->kms.fake_dump = debug_get_option_q2kms_fake_dump();
+ 	t->acquired = -1;
+ 	atomic_store(&t->session_running, 1);
++	pthread_mutex_init(&t->kms_mu, NULL);
+ 	t->stall_ns = debug_get_num_option_q2kms_stall_ms() * 1000000LL;
+ 
+ 	// The frame interval comes from the HMD: a whole number of panel periods.
+@@ -2384,6 +2489,7 @@ target_create(struct comp_compositor *c)
+ 	};
+ 	q2kms_pace_init(&t->pace, &pc, os_monotonic_get_ns());
+ 	q2kms_trace_init(&t->trace);
++	u_idle_register("display", 30, display_idle, t); // the service's idle mode: last to stop, first to start
+ 
+ 	return &t->base;
+ }
+diff --git a/src/xrt/drivers/quest2/q2_controller.c b/src/xrt/drivers/quest2/q2_controller.c
+index b501b1a2..583d9964 100644
+--- a/src/xrt/drivers/quest2/q2_controller.c
++++ b/src/xrt/drivers/quest2/q2_controller.c
+@@ -5,7 +5,9 @@
+  * @brief  Quest 2 Touch controllers as Monado devices: the Oculus Touch inputs and a 3DoF pose.
+  *
+  * Both devices share one q2_ctrl link (q2_ctrl.h: beacon mode on the syncboss MCU, the reports on the stream
+- * device).
++ * device). The service's idle mode (u_idle.h, hook "controllers", first to stop, last to start) turns beacon mode off
++ * and closes the link's syncboss0, so the MCU can shut down, and at the wake opens it and starts beacon mode as the
++ * start does (q2_ctrl_idle); while idle no haptic write, calibration read or LED schedule goes out.
+  *
+  * Orientation comes from q2_ctrl_orient.h: the controller IMU through m_imu_3dof, started from gravity. Yaw is
+  * recentred to the head's once the controller is in a hand, pointing level-ish and steady with the head steady.
+@@ -101,6 +103,7 @@
+ #include "q2_ctrl_orient.h"
+ #include "q2_ctrl_pose.h"
+ #include "q2_hap.h"
++#include "q2_idle_order.h"
+ #include "q2_interface.h"
+ #include "xrt/xrt_config_build.h"
+ #ifdef XRT_MODULE_CONSTELLATION_TRACKING
+@@ -115,6 +118,7 @@
+ #include "util/u_debug.h"
+ #include "util/u_device.h"
+ #include "util/u_floor.h"
++#include "util/u_idle.h"
+ #include "util/u_misc.h"
+ #include "util/u_system_menu.h"
+ 
+@@ -257,6 +261,11 @@ struct q2_ctrl_sys
+ 	//! OQVR_CTRL_LED_SCHEDULE: the one-shot sender of the controllers' LED schedule (q2_ctrl.h), joined at the end.
+ 	bool led_started, led_joinable;
+ 	pthread_t led_thread;
++	//! The LED tracker's camera sets at the last wake from the idle mode: the schedule waits for a second of new ones.
++	uint64_t led_sets_base;
++
++	//! The service's idle mode (u_idle.h): beacon mode off, no LED schedule, haptics and calibration reads paused.
++	bool idle;
+ 
+ 	//! OQVR_CTRL_IMU_DUMP: every controller IMU sample as the 3DoF filter gets it (time, hand, accel, gyro: the
+ 	//! CSV for an offline replay of the orientation), under lock.
+@@ -271,6 +280,8 @@ struct q2_ctrl_sys
+ 
+ 	//! OQVR_CTRL_HAPTICS: the one sender thread (hap_lock, hap_cond: a new request or stop).
+ 	bool hap_on, hap_started, hap_stop, hap_failed;
++	bool hap_idle;   //!< the idle mode: requests dropped, nothing written
++	bool hap_parked; //!< the sender waits in the idle mode (no write in flight)
+ 	pthread_t hap_thread;
+ 	pthread_mutex_t hap_lock;
+ 	pthread_cond_t hap_cond;
+@@ -283,6 +294,10 @@ struct q2_ctrl_sys
+ 	//! earliest next try after a read that got no reply.
+ 	bool cal_on, cal_started;
+ 	volatile int cal_stop;
++	//! The idle mode's pause (no new read; one in progress ends at its next chunk), cal_busy while a read runs, and
++	//! cal_halt = cal_stop or cal_pause: the read's own stop flag.
++	bool cal_pause, cal_busy;
++	volatile int cal_halt;
+ 	pthread_t cal_thread;
+ 	pthread_mutex_t cal_lock;
+ 	pthread_cond_t cal_cond;
+@@ -360,11 +375,11 @@ led_schedule_maybe(struct q2_ctrl_sys *sys)
+ 		SAY("led schedule: not sent, the cameras run at a %.3f ms period, not 16.667\n", (double)p / 1e6);
+ 		return;
+ 	}
+-	if (st.led_sets + st.track_sets < 60) {
++	if (st.led_sets + st.track_sets < sys->led_sets_base + 60) {
+ 		return;
+ 	}
+ 	os_mutex_lock(&sys->lock);
+-	if (!sys->led_started) {
++	if (!sys->led_started && !sys->idle) {
+ 		sys->led_started = true; // one try only, even if the thread cannot start
+ 		sys->led_joinable = pthread_create(&sys->led_thread, NULL, led_schedule_thread, sys) == 0;
+ 	}
+@@ -919,7 +934,7 @@ cal_now_ns(void)
+ static const char *const cal_result_names[] = {
+     "read",
+     "not sent (the link is not running)",
+-    "stopped (the end of the run)",
++    "stopped (the end of the run, or the idle mode: tried again when it reports)",
+     "no reply (the controller went quiet: asleep or away)",
+     "the write failed",
+     "refused by the MCU (a status instead of data)",
+@@ -935,11 +950,12 @@ cal_thread(void *ptr)
+ 	pthread_mutex_lock(&sys->cal_lock);
+ 	while (!sys->cal_stop) {
+ 		int hand = sys->cal_want[0] != 0 ? 0 : sys->cal_want[1] != 0 ? 1 : -1;
+-		if (hand < 0) {
++		if (hand < 0 || sys->cal_pause) {
+ 			pthread_cond_wait(&sys->cal_cond, &sys->cal_lock);
+ 			continue;
+ 		}
+ 		uint64_t id = sys->cal_want[hand];
++		sys->cal_busy = true;
+ 		pthread_mutex_unlock(&sys->cal_lock);
+ 
+ 		const char *name = hand ? "right" : "left";
+@@ -947,7 +963,7 @@ cal_thread(void *ptr)
+ 		int64_t t0 = cal_now_ns();
+ 		uint32_t done = 0;
+ 		int werr = 0;
+-		int rc = q2_ctrl_cal_read(&sys->link, hand, id, blob, &done, &sys->cal_stop, &werr);
++		int rc = q2_ctrl_cal_read(&sys->link, hand, id, blob, &done, &sys->cal_halt, &werr);
+ 		double secs = (double)(cal_now_ns() - t0) / 1e9;
+ 		bool retry = rc == Q2_CTRL_CAL_NO_REPLY || rc == Q2_CTRL_CAL_STOPPED || rc == Q2_CTRL_CAL_NOT_SENT;
+ 		const char *what = rc >= 0 && rc <= Q2_CTRL_CAL_BAD_REPLY ? cal_result_names[rc] : "?";
+@@ -976,6 +992,8 @@ cal_thread(void *ptr)
+ 
+ 		pthread_mutex_lock(&sys->cal_lock);
+ 		sys->cal_want[hand] = 0;
++		sys->cal_busy = false;
++		pthread_cond_broadcast(&sys->cal_cond); // the idle mode's pause waits for this
+ 		if (rc == Q2_CTRL_CAL_NO_REPLY) {
+ 			sys->cal_next_ns[hand] = cal_now_ns() + CAL_RETRY_NS;
+ 		} else if (rc != Q2_CTRL_CAL_STOPPED && rc != Q2_CTRL_CAL_NOT_SENT) {
+@@ -999,7 +1017,8 @@ cal_read_maybe(struct q2_ctrl_sys *sys, int hand, uint64_t id)
+ 	}
+ 	int64_t now = cal_now_ns();
+ 	pthread_mutex_lock(&sys->cal_lock);
+-	if (sys->cal_started && !sys->cal_stop && sys->cal_want[hand] == 0 && sys->cal_given_up[hand] != id && now >= sys->cal_next_ns[hand]) {
++	if (sys->cal_started && !sys->cal_stop && !sys->cal_pause && sys->cal_want[hand] == 0 &&
++	    sys->cal_given_up[hand] != id && now >= sys->cal_next_ns[hand]) {
+ 		sys->cal_want[hand] = id;
+ 		pthread_cond_signal(&sys->cal_cond);
+ 	}
+@@ -1013,7 +1032,8 @@ cal_close(struct q2_ctrl_sys *sys)
+ 	pthread_mutex_lock(&sys->cal_lock);
+ 	bool started = sys->cal_started;
+ 	sys->cal_stop = 1;
+-	pthread_cond_signal(&sys->cal_cond);
++	sys->cal_halt = 1;
++	pthread_cond_broadcast(&sys->cal_cond);
+ 	pthread_mutex_unlock(&sys->cal_lock);
+ 	if (started) {
+ 		pthread_join(sys->cal_thread, NULL); // a read in progress ends within one reply timeout
+@@ -1082,6 +1102,16 @@ hap_thread(void *ptr)
+ 	int64_t close_by = INT64_MAX;
+ 	pthread_mutex_lock(&sys->hap_lock);
+ 	for (;;) {
++		if (sys->hap_idle && !sys->hap_stop) {
++			// The idle mode: beacon mode is off, nothing is owed (q2_hap_idle) and nothing is written.
++			for (int h = 0; h < Q2_CTRL_HANDS; h++) {
++				q2_hap_idle(&sys->hap[h]);
++			}
++			sys->hap_parked = true;
++			pthread_cond_wait(&sys->hap_cond, &sys->hap_lock);
++			continue;
++		}
++		sys->hap_parked = false;
+ 		int64_t now = (int64_t)os_monotonic_get_ns();
+ 		bool stopping = sys->hap_stop || sys->hap_failed;
+ 		if (sys->hap_stop && close_by == INT64_MAX) {
+@@ -1201,6 +1231,10 @@ q2_controller_set_output(struct xrt_device *xdev, enum xrt_output_name name, con
+ 	// XR_MIN_HAPTIC_DURATION (-1, or any duration <= 0): the plan's minimum pulse; XR_INFINITE_DURATION: until
+ 	// stopped; a short duration is kept, for the pulse's drive (q2_hap.h)
+ 	pthread_mutex_lock(&sys->hap_lock);
++	if (sys->hap_idle) {
++		pthread_mutex_unlock(&sys->hap_lock);
++		return XRT_SUCCESS; // the idle mode: the controllers are not connected
++	}
+ 	q2_hap_request(&sys->hap[c->hand], amp, value->vibration.duration_ns, value->vibration.frequency, now);
+ 	pthread_cond_signal(&sys->hap_cond);
+ 	pthread_mutex_unlock(&sys->hap_lock);
+@@ -1271,6 +1305,125 @@ hap_close(struct q2_ctrl_sys *sys)
+ 	}
+ }
+ 
++// ---- the service's idle mode (u_idle.h) ------------------------------------------------------------------------------
++
++//! The calibration reads paused (waits at most CAL_PAUSE_WAIT_NS for a read in progress to end) or resumed.
++#define CAL_PAUSE_WAIT_NS 5000000000LL
++
++static bool
++cal_pause(struct q2_ctrl_sys *sys, bool on)
++{
++	bool quiet = true;
++	pthread_mutex_lock(&sys->cal_lock);
++	sys->cal_pause = on;
++	sys->cal_halt = sys->cal_stop || on;
++	if (on) {
++		sys->cal_want[0] = sys->cal_want[1] = 0; // asked again at the controller's next report after the wake
++		int64_t end = cal_now_ns() + CAL_PAUSE_WAIT_NS;
++		while (sys->cal_busy && cal_now_ns() < end) {
++			pthread_mutex_unlock(&sys->cal_lock);
++			os_nanosleep(20000000); // a read ends within one reply timeout (3 s)
++			pthread_mutex_lock(&sys->cal_lock);
++		}
++		quiet = !sys->cal_busy;
++	} else {
++		pthread_cond_broadcast(&sys->cal_cond);
++	}
++	pthread_mutex_unlock(&sys->cal_lock);
++	return quiet;
++}
++
++//! The haptics sender paused (waits at most HAP_PAUSE_WAIT_NS for a write in flight to end) or resumed.
++#define HAP_PAUSE_WAIT_NS 2000000000LL
++
++static bool
++hap_pause(struct q2_ctrl_sys *sys, bool on)
++{
++	bool quiet = true;
++	pthread_mutex_lock(&sys->hap_lock);
++	sys->hap_idle = on;
++	pthread_cond_signal(&sys->hap_cond);
++	if (on && sys->hap_started && !sys->hap_stop) {
++		int64_t end = cal_now_ns() + HAP_PAUSE_WAIT_NS;
++		while (!sys->hap_parked && cal_now_ns() < end) {
++			pthread_mutex_unlock(&sys->hap_lock);
++			os_nanosleep(5000000); // a write ends within its reply timeout
++			pthread_mutex_lock(&sys->hap_lock);
++		}
++		quiet = sys->hap_parked;
++	}
++	pthread_mutex_unlock(&sys->hap_lock);
++	return quiet;
++}
++
++/*!
++ * Idle: no new LED schedule, the LED schedule's sender joined, calibration reads and haptics paused (a read or a
++ * haptic write in progress ends first; a vibration still on stops by itself once its controller leaves the link), then
++ * beacon mode off and syncboss0 closed (q2_ctrl_idle). Awake: syncboss0 open and beacon mode on again as at the start;
++ * the LED schedule may go out once more, once both controllers report and the cameras have run another second (as
++ * after the first start: the MCU forgot it at its shutdown); haptics and calibration reads resume.
++ */
++static bool
++ctrl_idle(void *user, bool idle, char *why, size_t why_len)
++{
++	struct q2_ctrl_sys *sys = user;
++	if (idle) {
++		os_mutex_lock(&sys->lock);
++		sys->idle = true;
++		bool join = sys->led_joinable;
++		sys->led_joinable = false;
++		os_mutex_unlock(&sys->lock);
++		if (join) {
++			pthread_join(sys->led_thread, NULL); // the one-shot sender ends within its reply timeouts
++		}
++		bool cal_quiet = cal_pause(sys, true);
++		bool hap_quiet = hap_pause(sys, true);
++		bool quiet = cal_quiet && hap_quiet;
++		int64_t st = quiet ? q2_ctrl_idle(&sys->link, true) : -1;
++		if (st != 0) {
++			hap_pause(sys, false);
++			cal_pause(sys, false);
++			os_mutex_lock(&sys->lock);
++			sys->idle = false;
++			os_mutex_unlock(&sys->lock);
++			if (!cal_quiet) {
++				snprintf(why, why_len, "a calibration read did not end within %lld s",
++				         (long long)(CAL_PAUSE_WAIT_NS / 1000000000LL));
++			} else if (!hap_quiet) {
++				snprintf(why, why_len, "a haptic write did not end within %lld s",
++				         (long long)(HAP_PAUSE_WAIT_NS / 1000000000LL));
++			} else {
++				snprintf(why, why_len, "beacon stop status %lld", (long long)st);
++			}
++			return false;
++		}
++		SAY("idle: beacon mode off (the controllers leave the link), syncboss0 closed; haptics and calibration "
++		    "reads paused\n");
++		return true;
++	}
++	int64_t st = q2_ctrl_idle(&sys->link, false);
++	if (st != 0) {
++		snprintf(why, why_len, "syncboss0 again and beacon start: %lld", (long long)st);
++		return false;
++	}
++	uint64_t base = 0;
++#ifdef XRT_MODULE_CONSTELLATION_TRACKING
++	struct q2_cstl_stats cs;
++	q2_cstl_get_stats(&cs);
++	base = cs.led_sets + cs.track_sets;
++#endif
++	os_mutex_lock(&sys->lock);
++	sys->led_sets_base = base;
++	sys->led_started = false;
++	sys->idle = false;
++	os_mutex_unlock(&sys->lock);
++	hap_pause(sys, false);
++	cal_pause(sys, false);
++	SAY("awake: beacon mode on again (the controllers join when they wake); haptics and calibration reads resume%s\n",
++	    debug_get_bool_option_q2_ctrl_led_schedule() ? "; the LED schedule once more after both report" : "");
++	return true;
++}
++
+ // ---- xrt_device ---------------------------------------------------------------------------------------------------
+ 
+ static void
+@@ -1607,6 +1760,7 @@ q2_controller_destroy(struct xrt_device *xdev)
+ 	bool last = --sys->refs == 0;
+ 	os_mutex_unlock(&sys->lock);
+ 	if (last) {
++		u_idle_unregister(sys); // waits for an idle transition in progress
+ #ifdef XRT_MODULE_CONSTELLATION_TRACKING
+ 		if (sys->led_joinable) {
+ 			pthread_join(sys->led_thread, NULL); // the one-shot sender ends within its reply timeouts
+@@ -1857,6 +2011,7 @@ q2_controllers_create(struct xrt_device *head, struct xrt_device **out_left, str
+ 	                        : "app (right Meta reported to the application as /input/system/click)");
+ 	u_floor_register(ctrl_floor, sys);
+ 	u_system_menu_set_recentre(menu_recentre, sys);
++	u_idle_register("controllers", Q2_IDLE_ORDER_CONTROLLERS, ctrl_idle, sys); // first to stop, last to start
+ 	*out_left = out[0];
+ 	*out_right = out[1];
+ 	return 0;
+diff --git a/src/xrt/drivers/quest2/q2_ctrl.c b/src/xrt/drivers/quest2/q2_ctrl.c
+index 9a095d4e..2a889b56 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl.c
++++ b/src/xrt/drivers/quest2/q2_ctrl.c
+@@ -496,6 +496,7 @@ q2_ctrl_start(struct q2_ctrl *c,
+ 	char path[256];
+ 
+ 	q2_ctrl_init(c, imu_cb, input_cb, user);
++	snprintf(c->dir, sizeof(c->dir), "%s", dir);
+ 
+ 	// The readers first, so no reply or report is missed once syncboss0 starts the MCU.
+ 	snprintf(path, sizeof(path), "%s/syncboss_control0", dir);
+@@ -763,6 +764,58 @@ q2_ctrl_cal_read(struct q2_ctrl *c,
+ 	return Q2_CTRL_CAL_OK;
+ }
+ 
++int64_t
++q2_ctrl_idle(struct q2_ctrl *c, bool idle)
++{
++	if (!c->running) {
++		return -ENOTCONN;
++	}
++	if (idle) {
++		if (c->fd_main < 0) {
++			return 0; // already: nothing sent
++		}
++		pthread_mutex_lock(&q2_sb_tx_lock);
++		int64_t st = c->beacon ? command_status(c, cmd_beacon_stop, sizeof(cmd_beacon_stop)) : 0;
++		if (st == 0) {
++			c->beacon = false;
++			close(c->fd_main); // with the other parts' closed: the kernel shuts the MCU down
++			c->fd_main = -1;
++		}
++		pthread_mutex_unlock(&q2_sb_tx_lock);
++		SAY("idle: beacon stop status %lld%s\n", (long long)st, st == 0 ? ", syncboss0 closed" : "");
++		return st;
++	}
++	if (c->fd_main >= 0) {
++		return 0;
++	}
++	// The LED schedule waits for both controllers' reports after the start, as at the first start.
++	for (int h = 0; h < Q2_CTRL_HANDS; h++) {
++		c->hand[h].seen = false;
++	}
++	c->led_done = false;
++	char path[256];
++	snprintf(path, sizeof(path), "%s/syncboss0", c->dir);
++	pthread_mutex_lock(&q2_sb_tx_lock);
++	c->fd_main = open(path, O_WRONLY | O_CLOEXEC);
++	if (c->fd_main < 0) {
++		int64_t e = -errno;
++		pthread_mutex_unlock(&q2_sb_tx_lock);
++		SAY("awake: open %s: %s\n", path, strerror((int)-e));
++		return e;
++	}
++	int mode = read_mode(c);
++	int64_t st = command_status(c, cmd_beacon_start, sizeof(cmd_beacon_start));
++	if (st == 0) {
++		c->beacon = true;
++	} else {
++		close(c->fd_main);
++		c->fd_main = -1;
++	}
++	pthread_mutex_unlock(&q2_sb_tx_lock);
++	SAY("awake: wireless mode %d, beacon start status %lld\n", mode, (long long)st);
++	return st;
++}
++
+ void
+ q2_ctrl_stop(struct q2_ctrl *c)
+ {
+diff --git a/src/xrt/drivers/quest2/q2_ctrl.h b/src/xrt/drivers/quest2/q2_ctrl.h
+index 0f768ae4..0a3be2c3 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl.h
++++ b/src/xrt/drivers/quest2/q2_ctrl.h
+@@ -10,7 +10,9 @@
+  * kernel's allowlist:
+  *  - wireless mode read: GET_DATA 02 seq 01 d2 (reply type 0xd2, one byte: 0 idle, 1 device management,
+  *    2 beacon);
+- *  - beacon start 85 seq 01 00, beacon stop 86 seq 00 (reply type 0x7d, u32 status, 0 = OK).
++ *  - beacon start 85 seq 01 00, beacon stop 86 seq 00 (reply type 0x7d, u32 status, 0 = OK): at the start and the
++ *    end; the service's idle mode (q2_ctrl_idle) sends the end's beacon stop and closes syncboss0, and at the wake
++ *    opens it again and sends the start's mode read and beacon start.
+  * This module opens its own syncboss0/stream0/control0 (the kernel serves every reader its own copy), so it
+  * runs next to the IMU reader and the camera control without sharing state with them.
+  *
+@@ -169,6 +171,7 @@ struct q2_ctrl_led_result
+ struct q2_ctrl
+ {
+ 	int fd_main, fd_stream, fd_control;
++	char dir[200]; //!< the devices' directory (q2_ctrl_start), for q2_ctrl_idle's wake
+ 	pthread_t thread;
+ 	bool running;
+ 	volatile int stop;
+@@ -322,6 +325,19 @@ q2_ctrl_cal_read(struct q2_ctrl *c,
+                  const volatile int *stop,
+                  int *err_out);
+ 
++/*!
++ * The service's idle mode, each command under the syncboss writer lock and awaited. @p idle true: the beacon stop
++ * above (the controllers disconnect), then syncboss0 closed, so that with every other part's syncboss0 closed too
++ * the kernel shuts the MCU down (an MCU kept up across a camera stop does not answer the next camera init). @p idle
++ * false: syncboss0 opened again (in the directory of q2_ctrl_start), then exactly the start's commands, the mode
++ * read and the beacon start; both hands must report again before the LED schedule may go out once more. The reader
++ * thread and the reader devices stay as they are (readers do not keep the MCU up). Returns 0 when the link is as
++ * asked (after status 0, or already: nothing sent), else the u32 status or -errno (-ENOTCONN: the link is not
++ * running, nothing sent). A failed beacon stop leaves syncboss0 open; a failed wake leaves it closed.
++ */
++int64_t
++q2_ctrl_idle(struct q2_ctrl *c, bool idle);
++
+ /*! Stop the reader, stop beacon mode, close the devices. */
+ void
+ q2_ctrl_stop(struct q2_ctrl *c);
+diff --git a/src/xrt/drivers/quest2/q2_hap.c b/src/xrt/drivers/quest2/q2_hap.c
+index b812504b..6eb91a94 100644
+--- a/src/xrt/drivers/quest2/q2_hap.c
++++ b/src/xrt/drivers/quest2/q2_hap.c
+@@ -161,6 +161,19 @@ q2_hap_end(struct q2_hap_state *h)
+ 	h->held = false;
+ }
+ 
++void
++q2_hap_idle(struct q2_hap_state *h)
++{
++	q2_hap_end(h);
++	h->amp = 0.0f;
++	h->end_ns = 0;
++	h->dur_ns = 0;
++	h->zeros_owed = 0;
++	h->sent = 0;
++	h->next_ok_ns = 0;
++	h->zero_ok_ns = 0;
++}
++
+ static void
+ wake_at(int64_t *wake, int64_t t)
+ {
+diff --git a/src/xrt/drivers/quest2/q2_hap.h b/src/xrt/drivers/quest2/q2_hap.h
+index 1a8100e5..d9260a9b 100644
+--- a/src/xrt/drivers/quest2/q2_hap.h
++++ b/src/xrt/drivers/quest2/q2_hap.h
+@@ -173,6 +173,14 @@ q2_hap_pick(const int *want, int n, int last);
+ void
+ q2_hap_end(struct q2_hap_state *h);
+ 
++/*!
++ * The service's idle mode: the controllers' link goes quiet (beacon mode off). Nothing is owed any more: a held
++ * pulse is dropped (q2_hap_end), the request is cleared, no 0 is owed, and the controller counts as stopped (it
++ * stops by itself 2 s after its last write, and leaves the link). The counters stay.
++ */
++void
++q2_hap_idle(struct q2_hap_state *h);
++
+ /*!
+  * The byte to write now (0..255), or -1 for nothing now; *wake (never later than it was) gets the next time this hand
+  * needs a look. @p stopping: only stops are sent.
+diff --git a/src/xrt/drivers/quest2/q2_head_start.c b/src/xrt/drivers/quest2/q2_head_start.c
+index b14574e7..16f0bac5 100644
+--- a/src/xrt/drivers/quest2/q2_head_start.c
++++ b/src/xrt/drivers/quest2/q2_head_start.c
+@@ -58,7 +58,7 @@ level_from(const struct xrt_vec3 *ag)
+ 
+ //! Settle: turn the world so the fusion's view of the still window's gravity points up (pitch and roll only).
+ static void
+-settle(struct q2_head_start *s, struct m_imu_3dof *f)
++settle(struct q2_head_start *s, struct m_imu_3dof *f, int64_t ts_ns)
+ {
+ 	struct xrt_vec3 mean = m_vec3_mul_scalar(s->still_sum, 1.0f / (float)s->still_n);
+ 	struct xrt_vec3 w;
+@@ -77,12 +77,28 @@ settle(struct q2_head_start *s, struct m_imu_3dof *f)
+ 	math_quat_rotate(&fix, &f->rot, &r);
+ 	math_quat_normalize(&r);
+ 	f->rot = r;
+-	// The fusion's own pending tilt correction was measured against the old orientation: drop it.
++	// The fusion's own pending tilt correction was measured against the old orientation: drop it, and let its next
++	// measurement wait a whole window, since the samples it averages were turned into world axes with the old one.
+ 	f->grav.error_angle = 0.0f;
++	f->grav.level_timestamp_ns = (uint64_t)ts_ns;
+ 	s->settle_fix_deg = err;
+ 	s->settle_applied = true;
+ }
+ 
++void
++q2_head_start_resume(struct q2_head_start *s, struct m_imu_3dof *f)
++{
++	if (!s->started) {
++		return;
++	}
++	f->state = M_IMU_3DOF_STATE_START; // its next sample only sets the time
++	if (s->mode == Q2_HEAD_START_GRAVITY) {
++		s->settled = false;
++		s->still_n = 0;
++		s->resumed = true;
++	}
++}
++
+ bool
+ q2_head_start_imu(struct q2_head_start *s, struct m_imu_3dof *f, int64_t ts_ns, const struct xrt_vec3 *a,
+                   const struct xrt_vec3 *g)
+@@ -100,6 +116,10 @@ q2_head_start_imu(struct q2_head_start *s, struct m_imu_3dof *f, int64_t ts_ns,
+ 		}
+ 	}
+ 	m_imu_3dof_update(f, (uint64_t)ts_ns, a, g);
++	if (s->resumed) {
++		s->resumed = false;
++		s->start_ns = ts_ns; // the settle window after a resume
++	}
+ 
+ 	if (!s->settled) {
+ 		if (ts_ns - s->start_ns > SETTLE_WINDOW_NS) {
+@@ -112,7 +132,7 @@ q2_head_start_imu(struct q2_head_start *s, struct m_imu_3dof *f, int64_t ts_ns,
+ 			s->still_sum = m_vec3_add(s->still_sum, *a);
+ 			s->still_n++;
+ 			if (ts_ns - s->still_since_ns >= STILL_NS) {
+-				settle(s, f);
++				settle(s, f, ts_ns);
+ 			}
+ 		} else {
+ 			s->still_n = 0;
+diff --git a/src/xrt/drivers/quest2/q2_head_start.h b/src/xrt/drivers/quest2/q2_head_start.h
+index 188254fd..429d98bc 100644
+--- a/src/xrt/drivers/quest2/q2_head_start.h
++++ b/src/xrt/drivers/quest2/q2_head_start.h
+@@ -54,6 +54,7 @@ struct q2_head_start
+ 	float start_tilt_deg;  //!< tilt from level at the start
+ 	float settle_fix_deg;  //!< correction the settle step made (0 if none)
+ 	bool settle_applied;
++	bool resumed; //!< q2_head_start_resume: the settle window starts at the next sample
+ };
+ 
+ void
+@@ -67,6 +68,15 @@ bool
+ q2_head_start_imu(struct q2_head_start *s, struct m_imu_3dof *f, int64_t ts_ns, const struct xrt_vec3 *a,
+                   const struct xrt_vec3 *g);
+ 
++/*!
++ * After a gap in the samples (the service's idle mode stopped the IMU): the orientation is kept and the gap is not
++ * integrated (the fusion takes the next sample's time only, as its first); in gravity mode the settle step runs again
++ * from that sample (pitch and roll from the first still 0.3 s within 5 s, yaw kept), since the headset may have been
++ * moved meanwhile. Before the start (no pose yet) nothing changes.
++ */
++void
++q2_head_start_resume(struct q2_head_start *s, struct m_imu_3dof *f);
++
+ //! "gravity" or "identity".
+ const char *
+ q2_head_start_name(enum q2_head_start_mode mode);
+diff --git a/src/xrt/drivers/quest2/q2_hmd.c b/src/xrt/drivers/quest2/q2_hmd.c
+index 0530c243..bca48986 100644
+--- a/src/xrt/drivers/quest2/q2_hmd.c
++++ b/src/xrt/drivers/quest2/q2_hmd.c
+@@ -50,6 +50,12 @@
+  *   OQVR_PROX_MODE=on|off, OQVR_PROX_CAL_FILE, OQVR_PROX_OFF_MS   the wearer's presence from the proximity sensor as
+  *                         XRT_INPUT_GENERIC_HEAD_DETECT (q2_presence.c; default off)
+  *
++ * The service's idle mode (util/u_idle.h; orders in q2_idle_order.h): hook "tracking", the cameras stop and start
++ * again (q2_tracker_idle); hook "presence", the proximity sensor; hook "imu", last to stop and first to start: the
++ * IMU reader stops and closes syncboss0, the last part to do so, so the kernel shuts the MCU down, and the wake opens
++ * it again (the MCU up from reset) and enables the IMU as the start does. The 3DoF fusion keeps its orientation over
++ * the gap without integrating it and levels pitch and roll again from the first still moment (q2_head_start_resume).
++ *
+  * @ingroup drv_quest2
+  */
+ 
+@@ -66,6 +72,7 @@
+ #include "util/u_debug.h"
+ #include "util/u_device.h"
+ #include "util/u_distortion_mesh.h"
++#include "util/u_idle.h"
+ #include "util/u_misc.h"
+ #include "util/u_panel_marks.h"
+ #include "util/u_pose_probe.h"
+@@ -76,6 +83,7 @@
+ #include "q2_comfort.h"
+ #include "q2_ctrl.h"
+ #include "q2_head_start.h"
++#include "q2_idle_order.h"
+ #include "q2_imu.h"
+ #include "q2_interface.h"
+ #include "q2_ipd.h"
+@@ -544,11 +552,52 @@ q2_hmd_floor_measured(struct xrt_device *head, float floor_y, const char *why)
+ 	return true;
+ }
+ 
++//! The service's idle mode (u_idle.h, hook "tracking"): the cameras stopped and started again (q2_tracker_idle).
++static bool
++hmd_idle(void *user, bool idle, char *why, size_t why_len)
++{
++	struct q2_hmd *h = user;
++	return q2_tracker_idle(h->tracker, idle, why, why_len);
++}
++
++//! The service's idle mode (u_idle.h, hook "presence"): the proximity sensor stopped and started again.
++static bool
++hmd_presence_idle(void *user, bool idle, char *why, size_t why_len)
++{
++	struct q2_hmd *h = user;
++	return q2_presence_idle(h->presence, idle, why, why_len);
++}
++
++/*!
++ * The service's idle mode (u_idle.h, hook "imu", the last part with syncboss0 to stop, the first to start): the IMU
++ * reader stopped, so the MCU shuts down, and at the wake started again in the same directory (the MCU powered up from
++ * reset, the IMU enabled), the fusion resumed over the gap (q2_head_start_resume).
++ */
++static bool
++hmd_imu_idle(void *user, bool idle, char *why, size_t why_len)
++{
++	struct q2_hmd *h = user;
++	if (idle) {
++		q2_imu_idle(&h->imu, true, NULL, 0);
++		SAY("imu: idle: reader stopped, syncboss0 closed (the last part's close shuts the MCU down)\n");
++		return true;
++	}
++	os_mutex_lock(&h->lock);
++	q2_head_start_resume(&h->head_start, &h->fusion);
++	os_mutex_unlock(&h->lock);
++	if (!q2_imu_idle(&h->imu, false, why, why_len)) {
++		return false;
++	}
++	SAY("imu: awake: reader started again (the MCU up from reset); orientation kept, the gap not integrated\n");
++	return true;
++}
++
+ static void
+ q2_hmd_destroy(struct xrt_device *xdev)
+ {
+ 	struct q2_hmd *h = q2_hmd(xdev);
+ 
++	u_idle_unregister(h); // waits for an idle transition in progress
+ 	q2_presence_destroy(&h->presence);
+ 	if (h->use_imu) {
+ 		q2_ctrl_set_mcu_map(NULL, NULL);
+@@ -1041,6 +1090,9 @@ q2_hmd_create(struct xrt_frame_context *xfctx)
+ 		q2_hmd_destroy(&h->base);
+ 		return NULL;
+ 	}
++	if (h->tracker != NULL) {
++		u_idle_register("tracking", Q2_IDLE_ORDER_TRACKING, hmd_idle, h); // the cameras
++	}
+ 	if (h->tracker != NULL && debug_get_bool_option_q2_slam()) {
+ 		h->base.supported.orientation_tracking = true;
+ 		h->base.supported.position_tracking = true;
+@@ -1060,6 +1112,10 @@ q2_hmd_create(struct xrt_frame_context *xfctx)
+ 		h->presence = presence;
+ 		h->base.input_count = 2;
+ 		h->base.supported.presence = true;
++		u_idle_register("presence", Q2_IDLE_ORDER_PRESENCE, hmd_presence_idle, h);
++	}
++	if (h->use_imu) {
++		u_idle_register("imu", Q2_IDLE_ORDER_IMU, hmd_imu_idle, h); // the MCU down while idle
+ 	}
+ 
+ 	return &h->base;
+diff --git a/src/xrt/drivers/quest2/q2_idle_order.h b/src/xrt/drivers/quest2/q2_idle_order.h
+new file mode 100644
+index 00000000..5492eb51
+--- /dev/null
++++ b/src/xrt/drivers/quest2/q2_idle_order.h
+@@ -0,0 +1,23 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Quest 2: the order of the quest2 parts' hooks in the service's idle mode (util/u_idle.h).
++ *
++ * Entering idle runs the hooks in ascending order, the wake in descending order. Every part that holds syncboss0
++ * closes it while idle, so its last close makes the kernel shut the MCU down and hold it in reset: an MCU kept up
++ * across a camera stop does not answer the next camera init. The wake then sends what the service's first start
++ * sends, in the same order, to an MCU fresh from reset: the IMU (its open powers the MCU up; IMU enable), the
++ * tracking (the exposure sender's open; camera init, frame rate, camera start), the presence (proximity config
++ * version, calibration, enable), the controllers (wireless mode read, beacon start). The display (30,
++ * comp_window_q2kms.c) holds no syncboss0.
++ *
++ * @ingroup drv_quest2
++ */
++
++#pragma once
++
++#define Q2_IDLE_ORDER_CONTROLLERS 10 //!< beacon stop, syncboss0 closed (q2_ctrl_idle)
++#define Q2_IDLE_ORDER_PRESENCE 15    //!< proximity disable, its devices closed (q2_prox_idle)
++#define Q2_IDLE_ORDER_TRACKING 20    //!< exposure sender closed, camera stop, STREAMOFF (q2_tracker_idle)
++#define Q2_IDLE_ORDER_IMU 25         //!< IMU disable, its devices closed: the MCU shuts down (q2_imu_idle)
+diff --git a/src/xrt/drivers/quest2/q2_imu.c b/src/xrt/drivers/quest2/q2_imu.c
+index ad8f4436..0f82184e 100644
+--- a/src/xrt/drivers/quest2/q2_imu.c
++++ b/src/xrt/drivers/quest2/q2_imu.c
+@@ -542,31 +542,31 @@ q2_imu_start(struct q2_imu *imu, const char *dir, q2_imu_cb cb, void *user, char
+ 	return q2_imu_start_ex(imu, dir, cb, user, NULL, NULL, err, len);
+ }
+ 
+-bool
+-q2_imu_start_ex(struct q2_imu *imu,
+-                const char *dir,
+-                q2_imu_cb cb,
+-                void *user,
+-                q2_imu_other_fn other,
+-                void *other_user,
+-                char *err,
+-                size_t len)
++//! The clock mapping started over without a new lock (q2_imu_idle: other threads may hold it meanwhile).
++static void
++clock_restart(struct q2_imu *imu)
++{
++	pthread_mutex_lock(&imu->time_lock);
++	imu->have_offset = false;
++	imu->offset_ns = 0;
++	imu->last_ts_ns = 0;
++	imu->src = Q2_IMU_TIME_NONE;
++	imu->nsync_off_us = 0;
++	imu->nsync_mcu_us = 0;
++	imu->map_mcu_us = 0;
++	imu->last_status = 0;
++	pthread_mutex_unlock(&imu->time_lock);
++}
++
++//! Open the devices in imu->dir, enable the IMU, start the reader (q2_imu_start_ex and q2_imu_idle's restart).
++static bool
++imu_open(struct q2_imu *imu, char *err, size_t len)
+ {
+ 	char path[256];
+ 
+-	void (*thread_init)(void *) = imu->thread_init;
+-	void *thread_init_user = imu->thread_init_user;
+-	memset(imu, 0, sizeof(*imu));
+-	imu->thread_init = thread_init;
+-	imu->thread_init_user = thread_init_user;
+-	q2_imu_init_clock(imu);
++	imu->stop = 0;
+ 	imu->fd_main = imu->fd_stream = imu->fd_control = -1;
+-	imu->cb = cb;
+-	imu->user = user;
+-	imu->other = other;
+-	imu->other_user = other_user;
+-
+-	snprintf(path, sizeof(path), "%s/syncboss0", dir);
++	snprintf(path, sizeof(path), "%s/syncboss0", imu->dir);
+ 	int64_t t0 = mono_ns();
+ 	imu->fd_main = open(path, O_RDWR | O_CLOEXEC);
+ 	if (imu->fd_main < 0) {
+@@ -575,12 +575,12 @@ q2_imu_start_ex(struct q2_imu *imu,
+ 	}
+ 	SAY("%s opened in %.0f ms (MCU powered, streaming)\n", path, (double)(mono_ns() - t0) / 1e6);
+ 
+-	snprintf(path, sizeof(path), "%s/syncboss_stream0", dir);
++	snprintf(path, sizeof(path), "%s/syncboss_stream0", imu->dir);
+ 	imu->fd_stream = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+-	snprintf(path, sizeof(path), "%s/syncboss_control0", dir);
++	snprintf(path, sizeof(path), "%s/syncboss_control0", imu->dir);
+ 	imu->fd_control = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+ 	if (imu->fd_stream < 0 || imu->fd_control < 0) {
+-		set_err(err, len, "open stream/control in %s: %s", dir, strerror(errno));
++		set_err(err, len, "open stream/control in %s: %s", imu->dir, strerror(errno));
+ 		close_all(imu);
+ 		return false;
+ 	}
+@@ -609,6 +609,53 @@ q2_imu_start_ex(struct q2_imu *imu,
+ 	return true;
+ }
+ 
++bool
++q2_imu_start_ex(struct q2_imu *imu,
++                const char *dir,
++                q2_imu_cb cb,
++                void *user,
++                q2_imu_other_fn other,
++                void *other_user,
++                char *err,
++                size_t len)
++{
++	void (*thread_init)(void *) = imu->thread_init;
++	void *thread_init_user = imu->thread_init_user;
++	memset(imu, 0, sizeof(*imu));
++	imu->thread_init = thread_init;
++	imu->thread_init_user = thread_init_user;
++	q2_imu_init_clock(imu);
++	imu->fd_main = imu->fd_stream = imu->fd_control = -1;
++	imu->cb = cb;
++	imu->user = user;
++	imu->other = other;
++	imu->other_user = other_user;
++	snprintf(imu->dir, sizeof(imu->dir), "%s", dir);
++	return imu_open(imu, err, len);
++}
++
++bool
++q2_imu_idle(struct q2_imu *imu, bool idle, char *err, size_t len)
++{
++	if (idle) {
++		if (imu->running || imu->fd_main >= 0) {
++			q2_imu_stop(imu);
++		}
++		return true;
++	}
++	if (imu->running) {
++		return true;
++	}
++	if (imu->dir[0] == '\0') {
++		set_err(err, len, "never started");
++		return false;
++	}
++	// The reader is joined: its counters are this thread's again. The raw records are kept again too.
++	memset(&imu->st, 0, sizeof(imu->st));
++	clock_restart(imu);
++	return imu_open(imu, err, len);
++}
++
+ void
+ q2_imu_stop(struct q2_imu *imu)
+ {
+diff --git a/src/xrt/drivers/quest2/q2_imu.h b/src/xrt/drivers/quest2/q2_imu.h
+index 61236928..2f6a89a6 100644
+--- a/src/xrt/drivers/quest2/q2_imu.h
++++ b/src/xrt/drivers/quest2/q2_imu.h
+@@ -120,6 +120,7 @@ struct q2_imu_stats
+ struct q2_imu
+ {
+ 	int fd_main, fd_stream, fd_control;
++	char dir[200]; //!< the devices' directory (q2_imu_start_ex), for q2_imu_idle's restart
+ 	pthread_t thread;
+ 	bool running;
+ 	volatile int stop;
+@@ -237,6 +238,19 @@ q2_imu_start_ex(struct q2_imu *imu,
+ void
+ q2_imu_stop(struct q2_imu *imu);
+ 
++/*!
++ * The service's idle mode. @p idle true: q2_imu_stop (IMU disable 6f, the reader ended, the devices closed; the
++ * last close of syncboss0 in the system makes the kernel shut the MCU down and hold it in reset). @p idle false: the
++ * devices in the directory of q2_imu_start_ex opened again and the IMU enabled exactly as there (syncboss0 first:
++ * its first open powers the MCU up from reset, then 6e awaited, then the reader thread), with the same callbacks
++ * and thread hook; the counters and the clock mapping start over (a reset MCU's clock starts again near 0, and the
++ * old estimate would map it wrongly), the lock is kept (other threads may map times meanwhile: false until the
++ * first new sample). Nothing is done for the state @p imu is already in. False with @p err set when the restart
++ * failed (everything closed again).
++ */
++bool
++q2_imu_idle(struct q2_imu *imu, bool idle, char *err, size_t err_len);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/xrt/drivers/quest2/q2_presence.c b/src/xrt/drivers/quest2/q2_presence.c
+index 58bac199..a493b171 100644
+--- a/src/xrt/drivers/quest2/q2_presence.c
++++ b/src/xrt/drivers/quest2/q2_presence.c
+@@ -133,6 +133,24 @@ q2_presence_ons(struct q2_presence *p)
+ 	return p == NULL ? 0 : __atomic_load_n(&p->ons, __ATOMIC_RELAXED);
+ }
+ 
++bool
++q2_presence_idle(struct q2_presence *p, bool idle, char *why, size_t why_len)
++{
++	if (p == NULL) {
++		return true;
++	}
++	if (idle) {
++		q2_prox_idle(&p->prox, true, NULL, 0);
++		SAY("idle: sensor disabled, its devices closed\n");
++		return true;
++	}
++	if (!q2_prox_idle(&p->prox, false, why, why_len)) {
++		return false;
++	}
++	SAY("awake: sensor enabled again; until its first report the wearer counts as present\n");
++	return true;
++}
++
+ void
+ q2_presence_destroy(struct q2_presence **pp)
+ {
+diff --git a/src/xrt/drivers/quest2/q2_presence.h b/src/xrt/drivers/quest2/q2_presence.h
+index f4593794..4b5fe7c4 100644
+--- a/src/xrt/drivers/quest2/q2_presence.h
++++ b/src/xrt/drivers/quest2/q2_presence.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include <stdbool.h>
++#include <stddef.h>
+ #include <stdint.h>
+ 
+ #ifdef __cplusplus
+@@ -36,6 +37,14 @@ q2_presence_get(struct q2_presence *p);
+ uint64_t
+ q2_presence_ons(struct q2_presence *p);
+ 
++/*!
++ * The service's idle mode: the sensor stopped and its devices closed (@p idle true), or started again as at the
++ * create (q2_prox_idle). True for NULL; false with @p why set when the wake failed (the wearer then counts as
++ * present, as with no consumer).
++ */
++bool
++q2_presence_idle(struct q2_presence *p, bool idle, char *why, size_t why_len);
++
+ /*! Disable the sensor and free; NULL is fine. */
+ void
+ q2_presence_destroy(struct q2_presence **pp);
+diff --git a/src/xrt/drivers/quest2/q2_prox.c b/src/xrt/drivers/quest2/q2_prox.c
+index a152b2e2..eaf7c43e 100644
+--- a/src/xrt/drivers/quest2/q2_prox.c
++++ b/src/xrt/drivers/quest2/q2_prox.c
+@@ -351,35 +351,27 @@ send_disable(struct q2_prox *p)
+ 	p->enabled = false;
+ }
+ 
+-bool
+-q2_prox_start(struct q2_prox *p,
+-              const char *dir,
+-              const struct q2_prox_cal *cal,
+-              q2_prox_cb cb,
+-              void *user,
+-              char *err,
+-              size_t len)
++//! Open the devices in p->dir and send the start's commands with p->cal (q2_prox_start and q2_prox_idle's wake).
++static bool
++prox_open(struct q2_prox *p, char *err, size_t len)
+ {
+ 	char path[256];
+ 	uint8_t pkt[16];
+ 
+-	q2_prox_init(p, cb, user);
+-	if (!cal_ok(cal)) {
+-		set_err(err, len, "calibration out of range");
+-		return false;
+-	}
+-
++	p->stop = 0;
++	p->fd_main = p->fd_stream = p->fd_control = -1;
++	p->version_status = p->cal_status = -1;
+ 	// The readers first, so no reply or report is missed once syncboss0 starts the MCU.
+-	snprintf(path, sizeof(path), "%s/syncboss_control0", dir);
++	snprintf(path, sizeof(path), "%s/syncboss_control0", p->dir);
+ 	p->fd_control = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+-	snprintf(path, sizeof(path), "%s/syncboss_stream0", dir);
++	snprintf(path, sizeof(path), "%s/syncboss_stream0", p->dir);
+ 	p->fd_stream = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+ 	if (p->fd_stream < 0 || p->fd_control < 0) {
+-		set_err(err, len, "open stream/control in %s: %s", dir, strerror(errno));
++		set_err(err, len, "open stream/control in %s: %s", p->dir, strerror(errno));
+ 		close_all(p);
+ 		return false;
+ 	}
+-	snprintf(path, sizeof(path), "%s/syncboss0", dir);
++	snprintf(path, sizeof(path), "%s/syncboss0", p->dir);
+ 	p->fd_main = open(path, O_WRONLY | O_CLOEXEC);
+ 	if (p->fd_main < 0) {
+ 		set_err(err, len, "open %s: %s", path, strerror(errno));
+@@ -390,7 +382,7 @@ q2_prox_start(struct q2_prox *p,
+ 	int rc = send_pkt(p, pkt, q2_prox_build(pkt, Q2_PROX_PKT_VERSION, Q2_PROX_SEQ_VERSION, NULL));
+ 	p->version_status = rc == 0 ? wait_status(p, Q2_PROX_SEQ_VERSION) : rc;
+ 	if (p->version_status == 0) {
+-		rc = send_pkt(p, pkt, q2_prox_build(pkt, Q2_PROX_PKT_CAL, Q2_PROX_SEQ_CAL, cal));
++		rc = send_pkt(p, pkt, q2_prox_build(pkt, Q2_PROX_PKT_CAL, Q2_PROX_SEQ_CAL, &p->cal));
+ 		p->cal_status = rc == 0 ? wait_status(p, Q2_PROX_SEQ_CAL) : rc;
+ 	}
+ 	SAY("config version status %lld, calibration status %lld\n", (long long)p->version_status,
+@@ -421,6 +413,46 @@ q2_prox_start(struct q2_prox *p,
+ 	return true;
+ }
+ 
++bool
++q2_prox_start(struct q2_prox *p,
++              const char *dir,
++              const struct q2_prox_cal *cal,
++              q2_prox_cb cb,
++              void *user,
++              char *err,
++              size_t len)
++{
++	q2_prox_init(p, cb, user);
++	if (!cal_ok(cal)) {
++		set_err(err, len, "calibration out of range");
++		return false;
++	}
++	snprintf(p->dir, sizeof(p->dir), "%s", dir);
++	p->cal = *cal;
++	return prox_open(p, err, len);
++}
++
++bool
++q2_prox_idle(struct q2_prox *p, bool idle, char *err, size_t len)
++{
++	if (idle) {
++		if (p->running || p->fd_main >= 0) {
++			q2_prox_stop(p);
++		}
++		return true;
++	}
++	if (p->running) {
++		return true;
++	}
++	if (p->dir[0] == '\0') {
++		set_err(err, len, "never started");
++		return false;
++	}
++	// As after the start: no report yet, so the wearer counts as present until the sensor reports.
++	__atomic_store_n(&p->state, -1, __ATOMIC_RELEASE);
++	return prox_open(p, err, len);
++}
++
+ void
+ q2_prox_stop(struct q2_prox *p)
+ {
+diff --git a/src/xrt/drivers/quest2/q2_prox.h b/src/xrt/drivers/quest2/q2_prox.h
+index d8b2b45c..40f31340 100644
+--- a/src/xrt/drivers/quest2/q2_prox.h
++++ b/src/xrt/drivers/quest2/q2_prox.h
+@@ -82,6 +82,8 @@ typedef void (*q2_prox_cb)(void *user, bool covered, int64_t ts_ns);
+ struct q2_prox
+ {
+ 	int fd_main, fd_stream, fd_control;
++	char dir[200];          //!< the devices' directory (q2_prox_start), for q2_prox_idle's wake
++	struct q2_prox_cal cal; //!< the calibration q2_prox_start sent, for q2_prox_idle's wake
+ 	pthread_t thread;
+ 	bool running;
+ 	volatile int stop;
+@@ -139,6 +141,16 @@ q2_prox_start(struct q2_prox *p,
+ void
+ q2_prox_stop(struct q2_prox *p);
+ 
++/*!
++ * The service's idle mode. @p idle true: q2_prox_stop (the reader ended, the disable sent, the devices closed, so
++ * syncboss0 no longer keeps the MCU up). @p idle false: exactly what q2_prox_start sent, again, in its directory and
++ * with its calibration (config version and calibration awaited, enable, the reader thread); until the first new
++ * report the wearer counts as present, as after the start. Nothing is done for the state @p p is already in. False
++ * with @p err set when the wake failed (everything closed again).
++ */
++bool
++q2_prox_idle(struct q2_prox *p, bool idle, char *err, size_t err_len);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/xrt/drivers/quest2/q2_slam_guard.c b/src/xrt/drivers/quest2/q2_slam_guard.c
+index bec2745e..70727af8 100644
+--- a/src/xrt/drivers/quest2/q2_slam_guard.c
++++ b/src/xrt/drivers/quest2/q2_slam_guard.c
+@@ -340,6 +340,30 @@ q2g_reset_asked(struct q2_slam_guard *g, uint64_t generation)
+ 	g->state = Q2G_RESET;
+ }
+ 
++void
++q2g_restart(struct q2_slam_guard *g, uint64_t generation, int64_t now_ns)
++{
++	if (g->have_reported) {
++		g->held = g->reported.p;
++	}
++	g->why = Q2G_WHY_NONE;
++	g->reset_due = false;
++	g->reset_ts = now_ns;
++	g->hold_ts = now_ns;
++	g->consec_resets = 0;
++	g->back_run = g->settle_run = g->zero_run = 0;
++	g->was_still = false;
++	g->have_last = false; // no step across the gap
++	if (generation == 0) {
++		g->want_generation = 0;
++		g->state = Q2G_RELOCK;
++		g->sound_run = 0;
++		return;
++	}
++	g->want_generation = generation;
++	g->state = Q2G_RESET;
++}
++
+ #define REST_GYRO 0.06
+ #define REST_ACCEL 0.25
+ #define REST_ENTER_NS 400000000LL
+diff --git a/src/xrt/drivers/quest2/q2_slam_guard.h b/src/xrt/drivers/quest2/q2_slam_guard.h
+index 097c5d64..88f67eb8 100644
+--- a/src/xrt/drivers/quest2/q2_slam_guard.h
++++ b/src/xrt/drivers/quest2/q2_slam_guard.h
+@@ -162,6 +162,15 @@ q2g_push(struct q2_slam_guard *g, const struct q2g_sample *s);
+ void
+ q2g_reset_asked(struct q2_slam_guard *g, uint64_t generation);
+ 
++/*!
++ * The service's idle mode ended: the caller has reset the system (its new @p generation; 0 when it cannot reset)
++ * after a gap with no data. The restarted system's first pose is put where the position was reported last, its
++ * heading turned onto the one reported last (as after any reset), and tracking resumes once it is sound. @p now_ns:
++ * the samples' clock now. Not counted as a reset of the guard's own (no back-off).
++ */
++void
++q2g_restart(struct q2_slam_guard *g, uint64_t generation, int64_t now_ns);
++
+ /*!
+  * The head pose to report for a pose of the system (any time). Returns true when the position is tracked.
+  */
+diff --git a/src/xrt/drivers/quest2/q2_tracker.c b/src/xrt/drivers/quest2/q2_tracker.c
+index cb4fa694..c6c7c13d 100644
+--- a/src/xrt/drivers/quest2/q2_tracker.c
++++ b/src/xrt/drivers/quest2/q2_tracker.c
+@@ -124,6 +124,9 @@ struct q2_tracker
+ 	struct q2_cam cam;
+ 	bool cam_running;
+ 	struct q2_cam_config cfg;
++	//! The service's idle mode (q2_tracker_idle): the cameras and the exposure sender stopped by it, to start again.
++	bool cam_idle, link_idle;
++	uint32_t ae_tags; //!< the exposure sender's frame tags (Q2_AE_TAGS_*)
+ 
+ 	bool slam;
+ 	struct xrt_tracked_slam *xts;
+@@ -1021,6 +1024,7 @@ ae_setup(struct q2_tracker *t, const struct q2_cam_config *c, char *err, size_t
+ 	} else if (strcmp(slots, "all") != 0) {
+ 		return fail(err, errlen, "OQVR_CAM_AE_SLOTS=%s is not all or slam", slots);
+ 	}
++	t->ae_tags = tags;
+ 	if (t->ae_on && c->kind == Q2_CAM_V4L2 && c->ctl[0] != '\0') {
+ 		if (!q2_ae_link_start(&t->link, debug_get_option_q2_ae_syncboss_dir(), c->mask, tags, ae_say, err,
+ 		                      errlen)) {
+@@ -1454,6 +1458,85 @@ q2_tracker_log_stats(struct q2_tracker *t, void (*say)(const char *line))
+ 	say(line);
+ }
+ 
++bool
++q2_tracker_idle(struct q2_tracker *t, bool idle, char *why, size_t why_len)
++{
++	if (idle) {
++		if (!t->cam_running) {
++			return true; // nothing streams (no camera source)
++		}
++		// As at the end: the exposure sender first (no frame config after the cameras' stop), then the cameras.
++		os_mutex_lock(&t->lock);
++		t->ae_closed = true;
++		os_mutex_unlock(&t->lock);
++		if (t->link_on) {
++			q2_ae_link_stop(&t->link);
++			t->link_on = false;
++			t->link_idle = true;
++		}
++		q2_cam_stop(&t->cam);
++		t->cam_running = false;
++		t->cam_idle = true;
++		SAY("idle: cameras stopped (the MCU's camera stop, then STREAMOFF), exposure sender closed; SLAM%s gets no "
++		    "frames\n",
++#ifdef XRT_MODULE_CONSTELLATION_TRACKING
++		    q2_cstl_running() ? " and the LED tracker" : ""
++#else
++		    ""
++#endif
++		);
++		return true;
++	}
++	if (!t->cam_idle) {
++		return true;
++	}
++	char err[200] = "";
++	// As at the start: the exposure loop from its start values, its sender, then the cameras.
++	struct q2_ae_config ac = t->ae.cfg;
++	os_mutex_lock(&t->lock);
++	q2_ae_init(&t->ae, &ac);
++	for (int i = 0; i < Q2_CAM_MAX; i++) {
++		t->ae_exp[i] = t->ae_gain[i] = -1;
++	}
++	os_mutex_unlock(&t->lock);
++	if (t->link_idle) {
++		if (!q2_ae_link_start(&t->link, debug_get_option_q2_ae_syncboss_dir(), t->cfg.mask, t->ae_tags, ae_say, err,
++		                      sizeof(err))) {
++			snprintf(why, why_len, "exposure sender: %s", err);
++			return false;
++		}
++		t->link_on = true;
++		t->link_idle = false;
++	}
++	os_mutex_lock(&t->lock);
++	t->ae_closed = false;
++	os_mutex_unlock(&t->lock);
++	if (!q2_cam_start(&t->cam, &t->cfg, err, sizeof(err))) {
++		snprintf(why, why_len, "cameras: %s", err);
++		return false;
++	}
++	t->cam_running = true;
++	t->cam_idle = false;
++#ifdef XRT_FEATURE_SLAM
++	if (t->slam && t->xts != NULL) {
++		// The system starts over on the new data (a gap with none lies behind it); the guard puts its first pose
++		// where the head was reported last.
++		uint64_t gen = t_slam_reset(t->xts);
++		os_mutex_lock(&t->lock);
++		if (t->guard_on) {
++			q2g_restart(&t->guard, gen, (int64_t)os_monotonic_get_ns());
++		}
++		os_mutex_unlock(&t->lock);
++		SAY("awake: cameras started again (STREAMON, then the MCU's camera start), exposure from its start values; "
++		    "SLAM reset (generation %llu)\n",
++		    (unsigned long long)gen);
++		return true;
++	}
++#endif
++	SAY("awake: cameras started again (STREAMON, then the MCU's camera start), exposure from its start values\n");
++	return true;
++}
++
+ void
+ q2_tracker_destroy(struct q2_tracker *t)
+ {
+diff --git a/src/xrt/drivers/quest2/q2_tracker.h b/src/xrt/drivers/quest2/q2_tracker.h
+index 2b732e63..0738aae2 100644
+--- a/src/xrt/drivers/quest2/q2_tracker.h
++++ b/src/xrt/drivers/quest2/q2_tracker.h
+@@ -86,6 +86,15 @@ q2_tracker_get_head(struct q2_tracker *t, int64_t at_ns, float floor_y, struct x
+ void
+ q2_tracker_log_stats(struct q2_tracker *t, void (*say)(const char *line));
+ 
++/*!
++ * The service's idle mode: @p idle true stops the exposure sender and the cameras as at the end (the MCU's camera
++ * stop, then STREAMOFF), so SLAM and the LED tracker get no frames; false starts them as at the start (the exposure
++ * loop from its start values, STREAMON, then the MCU's camera start) and resets SLAM. True with nothing to do (no
++ * camera source, or not stopped by it); false with the reason in @p why when a start fails.
++ */
++bool
++q2_tracker_idle(struct q2_tracker *t, bool idle, char *why, size_t why_len);
++
+ void
+ q2_tracker_destroy(struct q2_tracker *t);
+ 
+diff --git a/src/xrt/targets/service/main.c b/src/xrt/targets/service/main.c
+index 1d17b014..4e33fdfd 100644
+--- a/src/xrt/targets/service/main.c
++++ b/src/xrt/targets/service/main.c
+@@ -12,6 +12,7 @@
+ #include "xrt/xrt_config_os.h"
+ 
+ #include "util/u_debug.h"
++#include "util/u_idle.h"
+ #include "util/u_metrics.h"
+ #include "util/u_logging.h"
+ #include "util/u_trace_marker.h"
+@@ -39,6 +40,9 @@ main(int argc, char *argv[])
+ 	u_win_try_privilege_or_priority_from_args(U_LOGGING_INFO, argc, argv);
+ #endif
+ 
++	// First, before any thread starts: with OQVR_SVC_IDLE_FILE the idle control takes SIGUSR1/SIGUSR2 (u_idle.h).
++	u_idle_control_start();
++
+ 	u_trace_marker_init();
+ 	u_metrics_init();
+ 
+@@ -55,6 +59,7 @@ main(int argc, char *argv[])
+ 
+ 	int ret = ipc_server_main(argc, argv, &ismi);
+ 
++	u_idle_control_stop();
+ 	u_metrics_close();
+ 
+ 	return ret;
+-- 
+2.53.0
+

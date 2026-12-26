@@ -1,4 +1,5 @@
 #version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
 // A world-locked sky: 10 degree latitude/longitude lines, the horizon (cyan), a yellow ring of 5 degrees
 // radius around world forward (-z), and a view-locked marker in each view's top-left corner (left eye red,
 // right eye green). With mode.x = 1 (--align) each view also gets, locked to the

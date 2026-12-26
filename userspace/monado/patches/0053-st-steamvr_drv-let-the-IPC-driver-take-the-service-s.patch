@@ -1,0 +1,190 @@
+From 179cb1fe517d8745dac0980ee9b6812cd6fd599e Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 9 Dec 2026 23:05:55 +1100
+Subject: [PATCH] st/steamvr_drv: let the IPC driver take the service socket's
+ directory
+
+The IPC driver connects to <dir>/monado_comp_ipc when a directory is given,
+from OVRD_IPC_SOCKET_DIR or else from the key ipcSocketDir of its settings
+section driver_monado_ipc (an absolute path, a leading ~/ meaning the home
+directory), and logs the socket it uses to vrserver's log. Neither set: the
+runtime dir, as before. Pairs with the service's IPC_EXTRA_SOCKET_DIR.
+
+st_ovrd gains ovrd_settings_get_string() and ovrd_log_line() for C targets.
+---
+ .../steamvr_drv/ovrd_driver.cpp               | 29 +++++++++
+ .../steamvr_drv/ovrd_interface.h              | 21 +++++++
+ src/xrt/targets/steamvr_drv/main_ipc.c        | 63 +++++++++++++++++++
+ 3 files changed, 113 insertions(+)
+
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp b/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
+index 9f99c39b..f60c69b2 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
+@@ -1948,6 +1948,35 @@ ovrd_set_direct_mode(bool direct_mode)
+ 	g_direct_mode = direct_mode;
+ }
+ 
++bool
++ovrd_settings_get_string(const char *section, const char *key, char *out, size_t out_size)
++{
++	if (out == NULL || out_size == 0) {
++		return false;
++	}
++	out[0] = '\0';
++
++	vr::IVRSettings *settings = vr::VRSettings();
++	if (settings == NULL) {
++		return false;
++	}
++
++	vr::EVRSettingsError err = vr::VRSettingsError_None;
++	settings->GetString(section, key, out, (uint32_t)out_size, &err);
++	if (err != vr::VRSettingsError_None) {
++		out[0] = '\0';
++		return false;
++	}
++
++	return out[0] != '\0';
++}
++
++void
++ovrd_log_line(const char *line)
++{
++	ovrd_log("%s\n", line);
++}
++
+ void *
+ ovrd_hmd_driver_impl(const char *pInterfaceName, int *pReturnCode)
+ {
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_interface.h b/src/xrt/state_trackers/steamvr_drv/ovrd_interface.h
+index 8d4bb193..1a18885a 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_interface.h
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_interface.h
+@@ -11,6 +11,8 @@
+ 
+ #include "xrt/xrt_defines.h"
+ 
++#include <stddef.h>
++
+ /*!
+  * @defgroup st_ovrd SteamVR driver provider
+  *
+@@ -37,3 +39,22 @@ ovrd_hmd_driver_impl(const char *pInterfaceName, int *pReturnCode);
+  */
+ void
+ ovrd_set_direct_mode(bool direct_mode);
++
++/*!
++ * Read a string from SteamVR's settings (steamvr.vrsettings and the driver's
++ * default.vrsettings). Only valid while SteamVR initialises or runs the driver.
++ *
++ * @return true if the key exists and holds a non-empty string.
++ *
++ * @ingroup st_ovrd
++ */
++bool
++ovrd_settings_get_string(const char *section, const char *key, char *out, size_t out_size);
++
++/*!
++ * Write a line to SteamVR's driver log (vrserver.txt).
++ *
++ * @ingroup st_ovrd
++ */
++void
++ovrd_log_line(const char *line);
+diff --git a/src/xrt/targets/steamvr_drv/main_ipc.c b/src/xrt/targets/steamvr_drv/main_ipc.c
+index 0f1c477d..1fce8b3e 100644
+--- a/src/xrt/targets/steamvr_drv/main_ipc.c
++++ b/src/xrt/targets/steamvr_drv/main_ipc.c
+@@ -11,10 +11,14 @@
+ #include "xrt/xrt_config_os.h"
+ #include "xrt/xrt_instance.h"
+ 
++#include "util/u_debug.h"
++
+ #include "client/ipc_client_interface.h"
+ #include "target_ipc_defaults.h"
+ 
++#include <limits.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ #if defined(__GNUC__)
+@@ -24,6 +28,60 @@
+ #endif
+ 
+ 
++/*
++ * SteamVR runs drivers in a container (pressure-vessel) whose runtime dir does
++ * not hold the service's socket. The service can also listen in a directory the
++ * container shares (IPC_EXTRA_SOCKET_DIR); this selects that directory, from
++ * the environment first, then from the driver's settings section. Neither set:
++ * the socket in the runtime dir, as for every other client.
++ */
++DEBUG_GET_ONCE_OPTION(ipc_socket_dir, "OVRD_IPC_SOCKET_DIR", NULL)
++
++#define SETTINGS_SECTION "driver_monado_ipc"
++#define SETTINGS_KEY_SOCKET_DIR "ipcSocketDir"
++
++/*!
++ * Fill @p out with the socket path in the selected directory, a leading "~/"
++ * meaning the home directory. Returns false if no directory is selected or the
++ * path does not fit.
++ */
++static bool
++get_socket_path(char *out, size_t out_size)
++{
++	char dir[PATH_MAX] = {0};
++	const char *from = "environment";
++
++	const char *env = debug_get_option_ipc_socket_dir();
++	if (env != NULL && env[0] != '\0') {
++		snprintf(dir, sizeof(dir), "%s", env);
++	} else if (ovrd_settings_get_string(SETTINGS_SECTION, SETTINGS_KEY_SOCKET_DIR, dir, sizeof(dir))) {
++		from = "settings";
++	} else {
++		return false;
++	}
++
++	char msg[PATH_MAX + 128];
++	const char *home = getenv("HOME");
++	int ret;
++	if (strncmp(dir, "~/", 2) == 0 && home != NULL && home[0] != '\0') {
++		ret = snprintf(out, out_size, "%s/%s/%s", home, dir + 2, XRT_IPC_MSG_SOCK_FILENAME);
++	} else if (dir[0] == '/') {
++		ret = snprintf(out, out_size, "%s/%s", dir, XRT_IPC_MSG_SOCK_FILENAME);
++	} else {
++		snprintf(msg, sizeof(msg), "monado_ipc: ignoring socket dir '%s' from %s: not absolute", dir, from);
++		ovrd_log_line(msg);
++		return false;
++	}
++	if (ret < 0 || (size_t)ret >= out_size) {
++		ovrd_log_line("monado_ipc: socket dir too long, ignored");
++		return false;
++	}
++
++	snprintf(msg, sizeof(msg), "monado_ipc: socket %s (from %s)", out, from);
++	ovrd_log_line(msg);
++	return true;
++}
++
+ /*!
+  * The instance used by the driver: an IPC client of monado-service, so the
+  * devices and the compositor stay in the service and are not opened twice.
+@@ -44,6 +102,11 @@ xrt_instance_create(struct xrt_instance_info *ii, struct xrt_instance **out_xins
+ 	    .socket_filename = XRT_IPC_MSG_SOCK_FILENAME,
+ 	};
+ 
++	char socket_path[PATH_MAX];
++	if (get_socket_path(socket_path, sizeof(socket_path))) {
++		icci.socket_filename = socket_path;
++	}
++
+ 	return ipc_instance_create(&icci, &info, out_xinst);
+ }
+ 
+-- 
+2.53.0
+

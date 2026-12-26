@@ -1,0 +1,464 @@
+From 2ebee05596ff78b0e1cd5742bcde56a17c88b7c1 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 12 Dec 2026 15:53:44 +1100
+Subject: [PATCH] c/multi, c/main: hold the swapchain images a frame reads
+ until the compositor is done with them
+
+A released image went straight back to the application while the delivered
+frame was still sampled by every compositor frame, so an application running
+ahead of a late compositor redrew an image a frame was reading. The multi
+compositor now raises the use count of each image a submitted layer reads and
+drops it when a newer frame replaces the slot; the native compositor holds the
+images it draws around the render. xrWaitSwapchainImage waits for such an
+image. OQVR_COMP_HOLD_IMAGES=0 keeps upstream's behaviour. Every 5 s a
+"Layer images:" line counts images the application had while a frame read
+them and its waits. Also fixes dec_image_use unlocking the mutex twice.
+---
+ src/xrt/compositor/main/comp_compositor.c     | 98 ++++++++++++++++++-
+ src/xrt/compositor/main/comp_compositor.h     |  7 ++
+ .../compositor/multi/comp_multi_compositor.c  | 53 ++++++++++
+ src/xrt/compositor/multi/comp_multi_private.h |  3 +
+ src/xrt/compositor/util/comp_swapchain.c      | 43 +++++++-
+ src/xrt/compositor/util/comp_swapchain.h      | 18 ++++
+ src/xrt/include/xrt/xrt_compositor.h          | 30 ++++++
+ 7 files changed, 249 insertions(+), 3 deletions(-)
+
+diff --git a/src/xrt/compositor/main/comp_compositor.c b/src/xrt/compositor/main/comp_compositor.c
+index 61fd1d3e..189520b3 100644
+--- a/src/xrt/compositor/main/comp_compositor.c
++++ b/src/xrt/compositor/main/comp_compositor.c
+@@ -78,6 +78,7 @@
+ 
+ #include <math.h>
+ #include <stdio.h>
++#include <inttypes.h>
+ #include <assert.h>
+ #include <stdarg.h>
+ #include <stdlib.h>
+@@ -109,6 +110,12 @@ DEBUG_GET_ONCE_BOOL_OPTION(no_fast_path, "OQVR_COMP_NO_FAST_PATH", false)
+  * and bias are all zero (they add nothing to the target).
+  */
+ DEBUG_GET_ONCE_BOOL_OPTION(layer_skip, "OQVR_COMP_LAYER_SKIP", false)
++/*
++ * The swapchain images a frame reads are held (their use count) until the frame's GPU work is done, so the
++ * application's xrWaitSwapchainImage does not hand one out while it is read (the multi compositor holds them
++ * from their submission until they are replaced). 0 = not held (as upstream), only counted.
++ */
++DEBUG_GET_ONCE_BOOL_OPTION(hold_images, "OQVR_COMP_HOLD_IMAGES", true)
+ /*
+  * The stationary boundary's radius in metres around the STAGE origin (comp_stage_bounds.h): STAGE bounds = the
+  * inscribed square. 0 (default) = no bounds (XR_SPACE_BOUNDS_UNAVAILABLE), as upstream.
+@@ -416,6 +423,89 @@ skip_hidden_layers(struct comp_layer_accum *cla)
+ 	return count - n;
+ }
+ 
++//! One swapchain image a frame reads, and what the application had done with it when the frame began.
++struct image_read
++{
++	struct comp_swapchain *sc;
++	uint32_t index;
++	bool with_app;
++	uint64_t handed;
++};
++
++/*!
++ * The images this frame's layers read (after the layer skip): each one's state at the frame's begin, held when
++ * OQVR_COMP_HOLD_IMAGES is on. Returns how many (at most @p max).
++ */
++static uint32_t
++image_reads_begin(struct comp_compositor *c, struct image_read *reads, uint32_t max, bool hold)
++{
++	uint32_t n = 0;
++	for (uint32_t i = 0; i < c->base.layer_accum.layer_count; i++) {
++		const struct comp_layer *layer = &c->base.layer_accum.layers[i];
++		for (uint32_t k = 0; k < ARRAY_SIZE(layer->sc_array) && n < max; k++) {
++			bool depth = k >= XRT_MAX_VIEWS;
++			uint32_t index = 0;
++			if (layer->sc_array[k] == NULL ||
++			    !xrt_layer_data_image_index(&layer->data, depth ? k - XRT_MAX_VIEWS : k, depth, &index) ||
++			    index >= layer->sc_array[k]->image_count) {
++				continue;
++			}
++			struct comp_swapchain *sc = comp_swapchain(layer->sc_array[k]);
++			if (hold) {
++				xrt_swapchain_inc_image_use(&sc->base.base, index);
++			}
++			reads[n].sc = sc;
++			reads[n].index = index;
++			reads[n].with_app = __atomic_load_n(&sc->images[index].with_app, __ATOMIC_ACQUIRE) != 0;
++			reads[n].handed = __atomic_load_n(&sc->images[index].handed, __ATOMIC_ACQUIRE);
++			n++;
++		}
++	}
++	return n;
++}
++
++/*!
++ * After the frame's GPU work: count the images the application had or was handed while the frame read them,
++ * let go of the held ones, and every 5 s one line.
++ */
++static void
++image_reads_end(struct comp_compositor *c, struct image_read *reads, uint32_t n, bool hold)
++{
++	uint64_t with_app = 0;
++	for (uint32_t r = 0; r < n; r++) {
++		struct comp_swapchain_image *img = &reads[r].sc->images[reads[r].index];
++		if (reads[r].with_app || __atomic_load_n(&img->handed, __ATOMIC_ACQUIRE) != reads[r].handed) {
++			with_app++;
++		}
++		if (hold) {
++			xrt_swapchain_dec_image_use(&reads[r].sc->base.base, reads[r].index);
++		}
++	}
++
++	c->image_reads.frames++;
++	c->image_reads.reads += n;
++	c->image_reads.with_app += with_app;
++	c->image_reads.with_app_frames += with_app > 0 ? 1 : 0;
++
++	int64_t now_ns = os_monotonic_get_ns();
++	if (c->image_reads.next_log_ns == 0) {
++		c->image_reads.next_log_ns = now_ns + 5 * U_TIME_1S_IN_NS;
++		return;
++	}
++	if (now_ns < c->image_reads.next_log_ns) {
++		return;
++	}
++	c->image_reads.next_log_ns = now_ns + 5 * U_TIME_1S_IN_NS;
++	uint64_t waits = 0, wait_sum_ns = 0, wait_max_ns = 0;
++	comp_swapchain_held_waits(&waits, &wait_sum_ns, &wait_max_ns);
++	COMP_INFO(c,
++	          "Layer images: frames=%" PRIu64 " reads=%" PRIu64 " with_app=%" PRIu64 " in_frames=%" PRIu64
++	          " held=%d app_waits=%" PRIu64 " wait_ms_avg=%.2f max=%.2f",
++	          c->image_reads.frames, c->image_reads.reads, c->image_reads.with_app,
++	          c->image_reads.with_app_frames, hold ? 1 : 0, waits,
++	          waits > 0 ? (double)wait_sum_ns / (double)waits / 1e6 : 0.0, (double)wait_max_ns / 1e6);
++}
++
+ static XRT_CHECK_RESULT xrt_result_t
+ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sync_handle)
+ {
+@@ -470,8 +560,14 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
+ 
+ 	u_graphics_sync_unref(&sync_handle);
+ 
+-	// Do the drawing
++	// The images the frame reads: none goes to the application until the drawing below is done on the GPU.
++	bool hold = debug_get_bool_option_hold_images();
++	struct image_read reads[XRT_MAX_LAYERS * 2 * XRT_MAX_VIEWS];
++	uint32_t read_count = image_reads_begin(c, reads, ARRAY_SIZE(reads), hold);
++
++	// Do the drawing; when it returns the GPU is done with the frame (the target's fence or a wait for idle).
+ 	xrt_result_t xret = comp_renderer_draw(c->r);
++	image_reads_end(c, reads, read_count, hold);
+ 	if (xret != XRT_SUCCESS) {
+ 		return xret;
+ 	}
+diff --git a/src/xrt/compositor/main/comp_compositor.h b/src/xrt/compositor/main/comp_compositor.h
+index 201b9325..3bc6cb8a 100644
+--- a/src/xrt/compositor/main/comp_compositor.h
++++ b/src/xrt/compositor/main/comp_compositor.h
+@@ -133,6 +133,13 @@ struct comp_compositor
+ 	//! The layer skip (OQVR_COMP_LAYER_SKIP) has logged that it left a layer out.
+ 	bool layer_skip_logged;
+ 
++	//! The swapchain images the frames read and the ones the application had while they did (comp_compositor.c).
++	struct
++	{
++		int64_t next_log_ns;
++		uint64_t frames, reads, with_app, with_app_frames;
++	} image_reads;
++
+ 	//! On screen window to display the content of the HMD.
+ 	struct comp_window_peek *peek;
+ 
+diff --git a/src/xrt/compositor/multi/comp_multi_compositor.c b/src/xrt/compositor/multi/comp_multi_compositor.c
+index b71cc472..bd2a0aad 100644
+--- a/src/xrt/compositor/multi/comp_multi_compositor.c
++++ b/src/xrt/compositor/multi/comp_multi_compositor.c
+@@ -51,6 +51,51 @@ DEBUG_GET_ONCE_LOG_OPTION(app_frame_lag_level, "XRT_APP_FRAME_LAG_LOG_AS_LEVEL",
+  */
+ 
+ 
++/*
++ * A submitted layer's images stay held (their use count) from the submission until the slot it is in is cleared
++ * (replaced by a newer frame, after the compositor's last frame that read it): the application's
++ * xrWaitSwapchainImage waits for that instead of handing out an image the compositor may still read.
++ * OQVR_COMP_HOLD_IMAGES=0: not held (as upstream); comp_compositor.c reads the same switch.
++ */
++DEBUG_GET_ONCE_BOOL_OPTION(hold_images, "OQVR_COMP_HOLD_IMAGES", true)
++
++//! The image the layer's swapchain @p k is read at (projection layers with depth: the depth ones after the views).
++static bool
++entry_image_index(const struct multi_layer_entry *e, uint32_t k, uint32_t *out_index)
++{
++	bool depth = e->data.type == XRT_LAYER_PROJECTION_DEPTH && k >= e->data.view_count;
++	uint32_t view = depth ? k - e->data.view_count : k;
++	return e->xscs[k] != NULL && xrt_layer_data_image_index(&e->data, view, depth, out_index) &&
++	       *out_index < e->xscs[k]->image_count;
++}
++
++static void
++entry_hold(struct multi_layer_entry *e)
++{
++	if (!debug_get_bool_option_hold_images()) {
++		return;
++	}
++	for (uint32_t k = 0; k < ARRAY_SIZE(e->xscs); k++) {
++		uint32_t index = 0;
++		if (!e->held[k] && entry_image_index(e, k, &index)) {
++			xrt_swapchain_inc_image_use(e->xscs[k], index);
++			e->held[k] = true;
++		}
++	}
++}
++
++static void
++entry_unhold(struct multi_layer_entry *e)
++{
++	for (uint32_t k = 0; k < ARRAY_SIZE(e->xscs); k++) {
++		uint32_t index = 0;
++		if (e->held[k] && entry_image_index(e, k, &index)) {
++			xrt_swapchain_dec_image_use(e->xscs[k], index);
++		}
++		e->held[k] = false;
++	}
++}
++
+ /*!
+  * Clear a slot, need to have the list_and_timing_lock held.
+  */
+@@ -63,6 +108,7 @@ slot_clear_locked(struct multi_compositor *mc, struct multi_layer_slot *slot)
+ 	}
+ 
+ 	for (size_t i = 0; i < slot->layer_count; i++) {
++		entry_unhold(&slot->layers[i]);
+ 		for (size_t k = 0; k < ARRAY_SIZE(slot->layers[i].xscs); k++) {
+ 			xrt_swapchain_reference(&slot->layers[i].xscs[k], NULL);
+ 		}
+@@ -670,6 +716,7 @@ multi_compositor_layer_projection(struct xrt_compositor *xc,
+ 		xrt_swapchain_reference(&mc->progress.layers[index].xscs[i], xsc[i]);
+ 	}
+ 	mc->progress.layers[index].data = *data;
++	entry_hold(&mc->progress.layers[index]);
+ 
+ 	return XRT_SUCCESS;
+ }
+@@ -691,6 +738,7 @@ multi_compositor_layer_projection_depth(struct xrt_compositor *xc,
+ 		xrt_swapchain_reference(&mc->progress.layers[index].xscs[i + data->view_count], d_xsc[i]);
+ 	}
+ 	mc->progress.layers[index].data = *data;
++	entry_hold(&mc->progress.layers[index]);
+ 
+ 	return XRT_SUCCESS;
+ }
+@@ -707,6 +755,7 @@ multi_compositor_layer_quad(struct xrt_compositor *xc,
+ 	mc->progress.layers[index].xdev = xdev;
+ 	xrt_swapchain_reference(&mc->progress.layers[index].xscs[0], xsc);
+ 	mc->progress.layers[index].data = *data;
++	entry_hold(&mc->progress.layers[index]);
+ 
+ 	return XRT_SUCCESS;
+ }
+@@ -723,6 +772,7 @@ multi_compositor_layer_cube(struct xrt_compositor *xc,
+ 	mc->progress.layers[index].xdev = xdev;
+ 	xrt_swapchain_reference(&mc->progress.layers[index].xscs[0], xsc);
+ 	mc->progress.layers[index].data = *data;
++	entry_hold(&mc->progress.layers[index]);
+ 
+ 	return XRT_SUCCESS;
+ }
+@@ -739,6 +789,7 @@ multi_compositor_layer_cylinder(struct xrt_compositor *xc,
+ 	mc->progress.layers[index].xdev = xdev;
+ 	xrt_swapchain_reference(&mc->progress.layers[index].xscs[0], xsc);
+ 	mc->progress.layers[index].data = *data;
++	entry_hold(&mc->progress.layers[index]);
+ 
+ 	return XRT_SUCCESS;
+ }
+@@ -755,6 +806,7 @@ multi_compositor_layer_equirect1(struct xrt_compositor *xc,
+ 	mc->progress.layers[index].xdev = xdev;
+ 	xrt_swapchain_reference(&mc->progress.layers[index].xscs[0], xsc);
+ 	mc->progress.layers[index].data = *data;
++	entry_hold(&mc->progress.layers[index]);
+ 
+ 	return XRT_SUCCESS;
+ }
+@@ -771,6 +823,7 @@ multi_compositor_layer_equirect2(struct xrt_compositor *xc,
+ 	mc->progress.layers[index].xdev = xdev;
+ 	xrt_swapchain_reference(&mc->progress.layers[index].xscs[0], xsc);
+ 	mc->progress.layers[index].data = *data;
++	entry_hold(&mc->progress.layers[index]);
+ 
+ 	return XRT_SUCCESS;
+ }
+diff --git a/src/xrt/compositor/multi/comp_multi_private.h b/src/xrt/compositor/multi/comp_multi_private.h
+index f1e38e66..c9599eb8 100644
+--- a/src/xrt/compositor/multi/comp_multi_private.h
++++ b/src/xrt/compositor/multi/comp_multi_private.h
+@@ -71,6 +71,9 @@ struct multi_layer_entry
+ 	 */
+ 	struct xrt_swapchain *xscs[2 * XRT_MAX_VIEWS];
+ 
++	//! The image of each swapchain above is held (its use count) while the layer is in a slot.
++	bool held[2 * XRT_MAX_VIEWS];
++
+ 	/*!
+ 	 * All basic (trivially-serializable) data associated with a layer,
+ 	 * aside from which swapchain(s) are used.
+diff --git a/src/xrt/compositor/util/comp_swapchain.c b/src/xrt/compositor/util/comp_swapchain.c
+index 502a5ae9..b03bf0cc 100644
+--- a/src/xrt/compositor/util/comp_swapchain.c
++++ b/src/xrt/compositor/util/comp_swapchain.c
+@@ -100,7 +100,6 @@ swapchain_dec_image_use(struct xrt_swapchain *xsc, uint32_t index)
+ 
+ 	sc->images[index].use_count--;
+ 	if (sc->images[index].use_count == 0) {
+-		os_mutex_unlock(&sc->images[index].use_mutex);
+ 		pthread_cond_broadcast(&sc->images[index].use_cond);
+ 	}
+ 
+@@ -111,8 +110,19 @@ swapchain_dec_image_use(struct xrt_swapchain *xsc, uint32_t index)
+ 	return XRT_SUCCESS;
+ }
+ 
++// Waits for an image the compositor still used (wait_use_zero), over all swapchains.
++static uint64_t held_waits, held_wait_sum_ns, held_wait_max_ns;
++
++void
++comp_swapchain_held_waits(uint64_t *out_count, uint64_t *out_sum_ns, uint64_t *out_max_ns)
++{
++	*out_count = __atomic_load_n(&held_waits, __ATOMIC_RELAXED);
++	*out_sum_ns = __atomic_load_n(&held_wait_sum_ns, __ATOMIC_RELAXED);
++	*out_max_ns = __atomic_load_n(&held_wait_max_ns, __ATOMIC_RELAXED);
++}
++
+ static xrt_result_t
+-swapchain_wait_image(struct xrt_swapchain *xsc, int64_t timeout_ns, uint32_t index)
++wait_use_zero(struct xrt_swapchain *xsc, int64_t timeout_ns, uint32_t index)
+ {
+ 	struct comp_swapchain *sc = comp_swapchain(xsc);
+ 
+@@ -204,6 +214,34 @@ swapchain_wait_image(struct xrt_swapchain *xsc, int64_t timeout_ns, uint32_t ind
+ 	return XRT_SUCCESS;
+ }
+ 
++//! The image goes to the application once nothing uses it (the compositor holds the ones its frames read).
++static xrt_result_t
++swapchain_wait_image(struct xrt_swapchain *xsc, int64_t timeout_ns, uint32_t index)
++{
++	struct comp_swapchain *sc = comp_swapchain(xsc);
++
++	os_mutex_lock(&sc->images[index].use_mutex);
++	bool held = sc->images[index].use_count > 0;
++	os_mutex_unlock(&sc->images[index].use_mutex);
++
++	int64_t t0 = held ? os_monotonic_get_ns() : 0;
++	xrt_result_t xret = wait_use_zero(xsc, timeout_ns, index);
++	if (held) {
++		uint64_t ns = (uint64_t)(os_monotonic_get_ns() - t0);
++		__atomic_add_fetch(&held_waits, 1, __ATOMIC_RELAXED);
++		__atomic_add_fetch(&held_wait_sum_ns, ns, __ATOMIC_RELAXED);
++		uint64_t max = __atomic_load_n(&held_wait_max_ns, __ATOMIC_RELAXED);
++		while (ns > max && !__atomic_compare_exchange_n(&held_wait_max_ns, &max, ns, false, __ATOMIC_RELAXED,
++		                                                __ATOMIC_RELAXED)) {
++		}
++	}
++	if (xret == XRT_SUCCESS) {
++		__atomic_store_n(&sc->images[index].with_app, 1, __ATOMIC_RELEASE);
++		__atomic_add_fetch(&sc->images[index].handed, 1, __ATOMIC_ACQ_REL);
++	}
++	return xret;
++}
++
+ static xrt_result_t
+ swapchain_release_image(struct xrt_swapchain *xsc, uint32_t index)
+ {
+@@ -215,6 +253,7 @@ swapchain_release_image(struct xrt_swapchain *xsc, uint32_t index)
+ 	if (index < XRT_MAX_SWAPCHAIN_IMAGES) {
+ 		uint64_t stamp = __atomic_add_fetch(&release_counter, 1, __ATOMIC_RELAXED);
+ 		__atomic_store_n(&sc->images[index].release_stamp, stamp, __ATOMIC_RELEASE);
++		__atomic_store_n(&sc->images[index].with_app, 0, __ATOMIC_RELEASE);
+ 	}
+ 
+ 	int res = u_index_fifo_push(&sc->fifo, index);
+diff --git a/src/xrt/compositor/util/comp_swapchain.h b/src/xrt/compositor/util/comp_swapchain.h
+index b53181d0..0d7d7315 100644
+--- a/src/xrt/compositor/util/comp_swapchain.h
++++ b/src/xrt/compositor/util/comp_swapchain.h
+@@ -80,6 +80,15 @@ struct comp_swapchain_image
+ 	 * mip levels). 0 = never released.
+ 	 */
+ 	uint64_t release_stamp;
++
++	/*!
++	 * Handed to the application: wait_image returned and the image has not been released since (atomic
++	 * accesses). The compositor checks it on the images a frame reads (comp_compositor.c).
++	 */
++	int32_t with_app;
++
++	//! Times wait_image has returned this image (atomic accesses).
++	uint64_t handed;
+ };
+ 
+ /*!
+@@ -219,6 +228,15 @@ comp_swapchain_shared_garbage_collect(struct comp_swapchain_shared *cscs);
+  *
+  */
+ 
++/*!
++ * Waits in wait_image for an image the compositor still used (its use count above zero), over all swapchains:
++ * how many, their summed and longest time.
++ *
++ * @ingroup comp_util
++ */
++void
++comp_swapchain_held_waits(uint64_t *out_count, uint64_t *out_sum_ns, uint64_t *out_max_ns);
++
+ /*!
+  * A compositor function that is implemented in the swapchain code.
+  *
+diff --git a/src/xrt/include/xrt/xrt_compositor.h b/src/xrt/include/xrt/xrt_compositor.h
+index 614a44d7..9dca5e48 100644
+--- a/src/xrt/include/xrt/xrt_compositor.h
++++ b/src/xrt/include/xrt/xrt_compositor.h
+@@ -519,6 +519,36 @@ struct xrt_layer_data
+ 	uint32_t view_count;
+ };
+ 
++/*!
++ * The swapchain image a layer samples: view @p view's colour image (projection layers; 0 for the others) or,
++ * with @p depth, its depth image (projection layers with depth). False when the layer has no such image.
++ */
++static inline bool
++xrt_layer_data_image_index(const struct xrt_layer_data *data, uint32_t view, bool depth, uint32_t *out_index)
++{
++	switch (data->type) {
++	case XRT_LAYER_PROJECTION:
++		if (depth || view >= data->view_count) {
++			return false;
++		}
++		*out_index = data->proj.v[view].sub.image_index;
++		return true;
++	case XRT_LAYER_PROJECTION_DEPTH:
++		if (view >= data->view_count) {
++			return false;
++		}
++		*out_index = depth ? data->depth.d[view].sub.image_index : data->depth.v[view].sub.image_index;
++		return true;
++	case XRT_LAYER_QUAD: *out_index = data->quad.sub.image_index; break;
++	case XRT_LAYER_CUBE: *out_index = data->cube.sub.image_index; break;
++	case XRT_LAYER_CYLINDER: *out_index = data->cylinder.sub.image_index; break;
++	case XRT_LAYER_EQUIRECT1: *out_index = data->equirect1.sub.image_index; break;
++	case XRT_LAYER_EQUIRECT2: *out_index = data->equirect2.sub.image_index; break;
++	default: return false;
++	}
++	return view == 0 && !depth;
++}
++
+ /*!
+  * Per frame data for the layer submission calls, used in
+  * @ref xrt_compositor::layer_begin.
+-- 
+2.53.0
+

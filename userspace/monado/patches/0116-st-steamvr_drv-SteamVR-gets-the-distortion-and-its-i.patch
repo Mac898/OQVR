@@ -1,0 +1,476 @@
+From be50376f7e1f6b4c767f1eb6555939f9c8bd73d2 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 18:33:38 +1100
+Subject: [PATCH] st/steamvr_drv: SteamVR gets the distortion and its inverse
+ from the driver
+
+With the panel's own buffers lent to it, SteamVR's compositor asks the driver
+for the headset's distortion and its inverse at thousands of points. Each
+point was a round trip to Monado's service, and the driver had no inverse:
+the start took too long and the compositor ended before the first frame.
+
+The driver now reads each view's distortion once, on a grid of 65x65 points,
+and answers both from that. If it cannot, Monado distorts as without the
+switch. Nothing changes with OVRD_DISPLAY_SCANOUT off.
+---
+ .../state_trackers/steamvr_drv/CMakeLists.txt |   2 +-
+ .../steamvr_drv/ovrd_distortion.hpp           | 225 ++++++++++++++++++
+ .../steamvr_drv/ovrd_driver.cpp               |  44 +++-
+ tests/tests_steamvr_display.cpp               |  93 ++++++++
+ 4 files changed, 359 insertions(+), 5 deletions(-)
+ create mode 100644 src/xrt/state_trackers/steamvr_drv/ovrd_distortion.hpp
+
+diff --git a/src/xrt/state_trackers/steamvr_drv/CMakeLists.txt b/src/xrt/state_trackers/steamvr_drv/CMakeLists.txt
+index 93bd7af2..135e2eb0 100644
+--- a/src/xrt/state_trackers/steamvr_drv/CMakeLists.txt
++++ b/src/xrt/state_trackers/steamvr_drv/CMakeLists.txt
+@@ -6,7 +6,7 @@ add_subdirectory(steamvr_bindings)
+ 
+ add_library(
+ 	st_ovrd STATIC ovrd_direct_mode.cpp ovrd_direct_mode.hpp ovrd_display_link.cpp ovrd_display_link.hpp
+-	ovrd_display_proto.h ovrd_display_image.hpp ovrd_display_fake.h ovrd_driver.cpp ovrd_interface.h
++	ovrd_display_proto.h ovrd_distortion.hpp ovrd_display_image.hpp ovrd_display_fake.h ovrd_driver.cpp ovrd_interface.h
+ 	ovrd_shared_image.hpp
+ 	)
+ 
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_distortion.hpp b/src/xrt/state_trackers/steamvr_drv/ovrd_distortion.hpp
+new file mode 100644
+index 00000000..c973ddc5
+--- /dev/null
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_distortion.hpp
+@@ -0,0 +1,225 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  The headset's distortion and its inverse, answered inside the driver.
++ *
++ * When SteamVR's compositor renders the panel itself it asks the driver for the
++ * distortion of thousands of points and stops if the answers take too long. In an
++ * IPC client each point would be a round trip to the service, so the distortion is
++ * sampled once on a grid of each view and interpolated.
++ *
++ * The inverse comes from the driver as well: left to SteamVR, it was not found for
++ * this panel, which is mounted a quarter turn from the views.
++ *
++ * @ingroup st_ovrd
++ */
++
++#pragma once
++
++#include "ovrd_scanout.hpp"
++
++#include "xrt/xrt_defines.h"
++
++#include <math.h>
++
++#include <vector>
++
++//! Both views' distortion, in viewport coordinates: 0 to 1 from the upper left of the eye's part of the panel.
++class OvrdDistortion
++{
++public:
++	//! Points per side of each view's grid.
++	static constexpr int kSide = 65;
++
++	/*!
++	 * Sample both views. @p compute is called as compute(view, u, v, &triplet) with points of the
++	 * unrotated view, as xrt_device::compute_distortion, and returns false on failure. False if a
++	 * point failed or the result cannot be inverted: the object must not be used then.
++	 */
++	template <typename F>
++	bool
++	init(const struct xrt_matrix_2x2 rot[2], F compute)
++	{
++		for (int view = 0; view < 2; view++) {
++			m_rot[view] = rot[view];
++			m_grid[view].resize(kSide * kSide);
++			for (int i = 0; i < kSide * kSide; i++) {
++				struct xrt_uv_triplet t = {};
++				const float u = (float)(i % kSide) / (kSide - 1);
++				const float v = (float)(i / kSide) / (kSide - 1);
++				if (!compute(view, u, v, &t)) {
++					return false;
++				}
++				const float c[6] = {t.r.x, t.r.y, t.g.x, t.g.y, t.b.x, t.b.y};
++				for (int k = 0; k < 6; k++) {
++					if (!isfinite(c[k])) {
++						return false;
++					}
++					m_grid[view][i].c[k] = c[k];
++				}
++			}
++		}
++		return invertible();
++	}
++
++	//! Where in the eye's image each channel comes from at (@p u, @p v) of the viewport.
++	struct xrt_uv_triplet
++	distort(int view, float u, float v) const
++	{
++		const struct xrt_vec2 p = ovrd_scanout_view_uv(&m_rot[view], u, v);
++		struct xrt_uv_triplet t;
++		struct xrt_vec2 *const out[3] = {&t.r, &t.g, &t.b};
++		for (int ch = 0; ch < 3; ch++) {
++			const Sample s = sample(view, ch, p.x, p.y);
++			out[ch]->x = (float)s.f[0];
++			out[ch]->y = (float)s.f[1];
++		}
++		return t;
++	}
++
++	/*!
++	 * The point of the viewport that shows (@p u, @p v) of the eye's image in channel @p ch (0 red, 1 green,
++	 * 2 blue): outside 0 to 1 if the panel does not reach it. False if there is no such point.
++	 */
++	bool
++	undistort(int view, int ch, float u, float v, struct xrt_vec2 *out) const
++	{
++		if (view < 0 || view > 1 || ch < 0 || ch > 2 || !isfinite(u) || !isfinite(v)) {
++			return false;
++		}
++
++		// Newton's method in the unrotated view, with the step halved until it gets closer.
++		double x = 0.5, y = 0.5;
++		Sample s = sample(view, ch, x, y);
++		double err = hypot(s.f[0] - u, s.f[1] - v);
++		for (int i = 0; i < 50 && err > kTolerance; i++) {
++			const double det = s.du[0] * s.dv[1] - s.dv[0] * s.du[1];
++			if (fabs(det) < 1e-9) {
++				return false;
++			}
++			const double ex = u - s.f[0], ey = v - s.f[1];
++			const double dx = (ex * s.dv[1] - ey * s.dv[0]) / det;
++			const double dy = (ey * s.du[0] - ex * s.du[1]) / det;
++			double step = 1.0;
++			for (;; step *= 0.5) {
++				if (step < 1e-3) {
++					return false;
++				}
++				const Sample n = sample(view, ch, x + step * dx, y + step * dy);
++				const double e = hypot(n.f[0] - u, n.f[1] - v);
++				if (e < err) {
++					x += step * dx;
++					y += step * dy;
++					s = n;
++					err = e;
++					break;
++				}
++			}
++		}
++		if (err > kTolerance) {
++			return false;
++		}
++
++		// Onto the panel, as mesh.vert does.
++		const struct xrt_matrix_2x2 &r = m_rot[view];
++		const double px = x * 2.0 - 1.0, py = y * 2.0 - 1.0;
++		out->x = (float)((r.vecs[0].x * px + r.vecs[1].x * py + 1.0) / 2.0);
++		out->y = (float)((r.vecs[0].y * px + r.vecs[1].y * py + 1.0) / 2.0);
++		return true;
++	}
++
++private:
++	//! In the eye's image, 0 to 1: far below a pixel.
++	static constexpr double kTolerance = 1e-6;
++
++	struct Node
++	{
++		float c[6]; //!< r.x, r.y, g.x, g.y, b.x, b.y
++	};
++	struct Sample
++	{
++		double f[2], du[2], dv[2]; //!< the value and its derivatives
++	};
++
++	//! The Catmull-Rom weights and their derivatives for the four nodes around @p t (0 to 1).
++	static void
++	weights(double t, double w[4], double d[4])
++	{
++		w[0] = 0.5 * t * (-1.0 + t * (2.0 - t));
++		w[1] = 0.5 * (2.0 + t * t * (-5.0 + 3.0 * t));
++		w[2] = 0.5 * t * (1.0 + t * (4.0 - 3.0 * t));
++		w[3] = 0.5 * t * t * (t - 1.0);
++		d[0] = 0.5 * (-1.0 + t * (4.0 - 3.0 * t));
++		d[1] = 0.5 * t * (-10.0 + 9.0 * t);
++		d[2] = 0.5 * (1.0 + t * (8.0 - 9.0 * t));
++		d[3] = 0.5 * t * (3.0 * t - 2.0);
++	}
++
++	//! A node's value, continued in a parabola one node beyond the grid.
++	double
++	node(int view, int k, int i, int j) const
++	{
++		if (i < 0) {
++			return 3.0 * (node(view, k, 0, j) - node(view, k, 1, j)) + node(view, k, 2, j);
++		}
++		if (i >= kSide) {
++			return 3.0 * (node(view, k, kSide - 1, j) - node(view, k, kSide - 2, j)) +
++			       node(view, k, kSide - 3, j);
++		}
++		if (j < 0) {
++			return 3.0 * (node(view, k, i, 0) - node(view, k, i, 1)) + node(view, k, i, 2);
++		}
++		if (j >= kSide) {
++			return 3.0 * (node(view, k, i, kSide - 1) - node(view, k, i, kSide - 2)) +
++			       node(view, k, i, kSide - 3);
++		}
++		return m_grid[view][j * kSide + i].c[k];
++	}
++
++	//! One channel at a point of the unrotated view; straight on from the edge outside it.
++	Sample
++	sample(int view, int ch, double u, double v) const
++	{
++		const double cu = fmin(fmax(u, 0.0), 1.0), cv = fmin(fmax(v, 0.0), 1.0);
++		const int i = (int)fmin(cu * (kSide - 1), kSide - 2.0);
++		const int j = (int)fmin(cv * (kSide - 1), kSide - 2.0);
++		double wu[4], du[4], wv[4], dv[4];
++		weights(cu * (kSide - 1) - i, wu, du);
++		weights(cv * (kSide - 1) - j, wv, dv);
++
++		Sample s = {};
++		for (int a = 0; a < 2; a++) {
++			for (int n = 0; n < 4; n++) {
++				double row = 0.0, drow = 0.0;
++				for (int m = 0; m < 4; m++) {
++					const double c = node(view, ch * 2 + a, i + m - 1, j + n - 1);
++					row += wu[m] * c;
++					drow += du[m] * c;
++				}
++				s.f[a] += wv[n] * row;
++				s.du[a] += wv[n] * drow * (kSide - 1);
++				s.dv[a] += dv[n] * row * (kSide - 1);
++			}
++			s.f[a] += (u - cu) * s.du[a] + (v - cv) * s.dv[a];
++		}
++		return s;
++	}
++
++	//! Whether every point SteamVR may ask for, up to a quarter image outside it, has an inverse.
++	bool
++	invertible() const
++	{
++		for (int i = 0; i < 2 * 3 * 13 * 13; i++) {
++			const int p = i / 6;
++			struct xrt_vec2 r;
++			if (!undistort(i % 2, i / 2 % 3, -0.25f + p % 13 * 0.125f, -0.25f + p / 13 * 0.125f, &r)) {
++				return false;
++			}
++		}
++		return true;
++	}
++
++	struct xrt_matrix_2x2 m_rot[2] = {};
++	std::vector<Node> m_grid[2];
++};
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp b/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
+index 426d163d..78d4b7b8 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
+@@ -25,6 +25,7 @@
+ #include "ovrd_projection.hpp"
+ #include "ovrd_direct_mode.hpp"
+ #include "ovrd_display_link.hpp"
++#include "ovrd_distortion.hpp"
+ #include "ovrd_scanout.hpp"
+ #include "openvr_driver.h"
+ 
+@@ -1260,6 +1261,8 @@ public:
+ 	struct ovrd_display_mode GetDisplayMode() const;
+ 	//! The panel itself as the display, false if the views do not fill it.
+ 	bool GetScanoutMode(struct ovrd_display_mode *out_mode) const;
++	//! Read the headset's distortion for SteamVR to apply; needed before the panel is offered as the display.
++	bool ReadDistortion();
+ 	//! The app rate Monado is to pace the display link at, 0 for the display's own rate.
+ 	float GetAppRate() const { return m_flDisplayFrequency > 0.f && m_flDisplayFrequency < m_flPanelFrequency ? m_flDisplayFrequency : 0.f; }
+ 	//! Back to the display's own rate (only the display link can ask Monado for an app rate).
+@@ -1305,6 +1308,8 @@ private:
+ 
+ 	struct xrt_fov m_fovs[2];
+ 	struct xrt_pose m_view_pose[2];
++	//! Only with SteamVRScansOut(): as it was at the start, like the FOVs above.
++	OvrdDistortion m_distortion;
+ 
+ 	bool m_poseUpdating = true;
+ 	std::thread *m_poseUpdateThread = NULL;
+@@ -1673,6 +1678,19 @@ CDeviceDriver_Monado::GetScanoutMode(struct ovrd_display_mode *out_mode) const
+ 	return ovrd_scanout_mode_for(v, m_flDisplayFrequency, out_mode);
+ }
+ 
++bool
++CDeviceDriver_Monado::ReadDistortion()
++{
++	const int64_t start_ns = os_monotonic_get_ns();
++	const struct xrt_matrix_2x2 rot[2] = {m_xdev->hmd->views[0].rot, m_xdev->hmd->views[1].rot};
++	const bool ok = m_distortion.init(rot, [this](uint32_t view, float u, float v, struct xrt_uv_triplet *out) {
++		return m_xdev->compute_distortion(m_xdev, view, u, v, out) == XRT_SUCCESS;
++	});
++	ovrd_log("distortion: %d points of each view read in %.0f ms%s\n", OvrdDistortion::kSide * OvrdDistortion::kSide,
++	         (double)(os_monotonic_get_ns() - start_ns) / 1e6, ok ? "" : ": failed, or it has no inverse");
++	return ok;
++}
++
+ void
+ CDeviceDriver_Monado::GetWindowBounds(int32_t *pnX, int32_t *pnY, uint32_t *pnWidth, uint32_t *pnHeight)
+ {
+@@ -1790,7 +1808,12 @@ CDeviceDriver_Monado::ComputeDistortion(vr::EVREye eEye, float fU, float fV)
+ 
+ 	struct xrt_uv_triplet d;
+ 
+-	xrt_result_t xret = m_xdev->compute_distortion(m_xdev, eEye, U, V, &d);
++	xrt_result_t xret = XRT_SUCCESS;
++	if (SteamVRScansOut()) {
++		d = m_distortion.distort(eEye, fU, fV);
++	} else {
++		xret = m_xdev->compute_distortion(m_xdev, eEye, U, V, &d);
++	}
+ 	if (xret != XRT_SUCCESS) {
+ 		ovrd_log("Failed to compute distortion for view %d at %f,%f! Got error %d\n", eEye, U, V, xret);
+ 
+@@ -1822,6 +1845,16 @@ bool
+ CDeviceDriver_Monado::ComputeInverseDistortion(
+     vr::HmdVector2_t *pResult, vr::EVREye eEye, uint32_t unChannel, float fU, float fV)
+ {
++	if (SteamVRScansOut()) {
++		struct xrt_vec2 p;
++		if (!m_distortion.undistort(eEye, (int)unChannel, fU, fV, &p)) {
++			return false;
++		}
++		pResult->v[0] = p.x;
++		pResult->v[1] = p.y;
++		return true;
++	}
++
+ 	// Unsupported, so return false
+ 	return false;
+ }
+@@ -1958,11 +1991,14 @@ CServerDriver_Monado::Init(vr::IVRDriverContext *pDriverContext)
+ 		m_link->set_app_rate(hmd->GetAppRate());
+ 		if (debug_get_bool_option_ovrd_display_scanout()) {
+ 			struct ovrd_display_mode panel = {};
+-			if (hmd->GetScanoutMode(&panel)) {
+-				m_link->set_scanout(panel);
+-			} else {
++			if (!hmd->GetScanoutMode(&panel)) {
+ 				ovrd_log("%s: the views do not fill the panel: Monado distorts\n",
+ 				         OVRD_DISPLAY_SCANOUT_ENV);
++			} else if (!hmd->ReadDistortion()) {
++				ovrd_log("%s: SteamVR cannot be given the distortion: Monado distorts\n",
++				         OVRD_DISPLAY_SCANOUT_ENV);
++			} else {
++				m_link->set_scanout(panel);
+ 			}
+ 		}
+ 		if (!m_link->init(hmd->GetDisplayMode(), hmd->GetEyeToHead(), hmd->GetFovs(), publish)) {
+diff --git a/tests/tests_steamvr_display.cpp b/tests/tests_steamvr_display.cpp
+index dd59f91e..a33ca6e0 100644
+--- a/tests/tests_steamvr_display.cpp
++++ b/tests/tests_steamvr_display.cpp
+@@ -9,6 +9,7 @@
+ #include "ovrd_display_fake.h"
+ #include "ovrd_display_image.hpp"
+ #include "ovrd_display_link.hpp"
++#include "ovrd_distortion.hpp"
+ #include "ovrd_scanout.hpp"
+ 
+ #include "catch_amalgamated.hpp"
+@@ -443,3 +444,95 @@ TEST_CASE("scan-out: a point of the panel is the view's point the mesh puts ther
+ 		}
+ 	}
+ }
++
++//! A lens off the view's centre that magnifies its edge, blue more than red: view point to image point.
++static bool
++test_lens(int view, float u, float v, struct xrt_uv_triplet *out)
++{
++	const double cx = view == 0 ? 0.53 : 0.47, cy = 0.48;
++	const double x = u - cx, y = v - cy, r2 = x * x + y * y;
++	const double s = 0.72 + 0.55 * r2 + 0.6 * r2 * r2;
++	struct xrt_vec2 *const c[3] = {&out->r, &out->g, &out->b};
++	const double scale[3] = {0.99, 1.0, 1.012};
++	for (int i = 0; i < 3; i++) {
++		c[i]->x = (float)(cx + x * s * scale[i]);
++		c[i]->y = (float)(cy + y * s * scale[i]);
++	}
++	return true;
++}
++
++TEST_CASE("scan-out: SteamVR gets the headset's distortion and its inverse")
++{
++	const struct xrt_matrix_2x2 rots[] = {
++	    {{{1.f, 0.f, 0.f, 1.f}}},  // upright
++	    {{{0.f, 1.f, -1.f, 0.f}}}, // a quarter turn
++	    {{{0.f, -1.f, 1.f, 0.f}}}, // the other way
++	    {{{0.f, 1.f, 1.f, 0.f}}},  // mirrored and turned
++	};
++	for (const struct xrt_matrix_2x2 &rot : rots) {
++		const struct xrt_matrix_2x2 both[2] = {rot, rot};
++		int calls = 0;
++		OvrdDistortion d;
++		REQUIRE(d.init(both, [&calls](int view, float u, float v, struct xrt_uv_triplet *out) {
++			calls++;
++			return test_lens(view, u, v, out);
++		}));
++		// Each is a round trip to the service: none is made once the panel is handed over.
++		CHECK(calls == 2 * OvrdDistortion::kSide * OvrdDistortion::kSide);
++
++		double forward = 0.0, round = 0.0, outside = 0.0;
++		int failed = 0;
++		for (int i = 0; i < 2 * 41 * 41; i++) {
++			const int view = i % 2;
++			const float u = (float)(i / 2 % 41) / 40.f, v = (float)(i / 2 / 41) / 40.f;
++			const struct xrt_vec2 p = ovrd_scanout_view_uv(&rot, u, v);
++			struct xrt_uv_triplet want;
++			test_lens(view, p.x, p.y, &want);
++			const struct xrt_uv_triplet got = d.distort(view, u, v);
++			const struct xrt_vec2 w[3] = {want.r, want.g, want.b}, g[3] = {got.r, got.g, got.b};
++			for (int ch = 0; ch < 3; ch++) {
++				forward = fmax(forward, hypot(g[ch].x - w[ch].x, g[ch].y - w[ch].y));
++				struct xrt_vec2 back;
++				if (!d.undistort(view, ch, g[ch].x, g[ch].y, &back)) {
++					failed++;
++					continue;
++				}
++				round = fmax(round, hypot(back.x - u, back.y - v));
++
++				// Image points the panel does not reach: the panel's edges and beyond.
++				struct xrt_vec2 far;
++				if (!d.undistort(view, ch, u * 1.5f - 0.25f, v * 1.5f - 0.25f, &far)) {
++					failed++;
++					continue;
++				}
++				const struct xrt_uv_triplet a = d.distort(view, far.x, far.y);
++				const struct xrt_vec2 f = ch == 0 ? a.r : ch == 1 ? a.g : a.b;
++				outside = fmax(outside, hypot(f.x - (u * 1.5f - 0.25f), f.y - (v * 1.5f - 0.25f)));
++			}
++		}
++		CHECK(failed == 0);
++		CHECK(forward < 5e-5); // a tenth of a pixel of a view 1920 wide
++		CHECK(round < 1e-5);
++		CHECK(outside < 1e-5);
++	}
++}
++
++TEST_CASE("scan-out: a distortion SteamVR cannot be given is refused")
++{
++	const struct xrt_matrix_2x2 rot[2] = {{{{1.f, 0.f, 0.f, 1.f}}}, {{{1.f, 0.f, 0.f, 1.f}}}};
++	OvrdDistortion lost, nan, flat;
++	CHECK_FALSE(lost.init(rot, [](int, float u, float, struct xrt_uv_triplet *) { return u < 0.5f; }));
++	CHECK_FALSE(nan.init(rot, [](int, float, float, struct xrt_uv_triplet *out) {
++		out->g.x = NAN;
++		return true;
++	}));
++	CHECK_FALSE(flat.init(rot, [](int, float, float, struct xrt_uv_triplet *) { return true; }));
++
++	OvrdDistortion good;
++	struct xrt_vec2 p;
++	REQUIRE(good.init(rot, test_lens));
++	CHECK(good.undistort(0, 1, 0.5f, 0.5f, &p));
++	CHECK_FALSE(good.undistort(0, 3, 0.5f, 0.5f, &p));
++	CHECK_FALSE(good.undistort(2, 1, 0.5f, 0.5f, &p));
++	CHECK_FALSE(good.undistort(0, 1, NAN, 0.5f, &p));
++}
+-- 
+2.53.0
+

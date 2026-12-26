@@ -1,0 +1,85 @@
+From 0b57c22938e8cd536f3a8da3eff7aca0160f2355 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 9 Dec 2026 23:01:16 +1100
+Subject: [PATCH] c/main: q2kms: keep at least 2.5 ms of margin before the
+ vblank
+
+The pacer's margin shrinks by 1/16 of a step on every frame that is on
+time and grows by a step on a late one, so it settles at its floor (1 ms)
+until frames start to miss. On the device the misses are frames whose
+render waits behind the application's GPU work (queue wait 1.2-3.5 ms on
+the missed frames against 0.05 ms on the others); each one repeats the
+last image for a refresh, a step of the head speed times 8.3 ms while the
+head turns.
+
+OQVR_KMS_MARGIN_MIN_MS sets the floor (0.5..4, default 2.5; 1 = the old
+behaviour). The compositor then wakes about 1.5 ms earlier, which moves
+the light that much further from the pose it predicts; no other change in
+work, priorities or CPUs.
+---
+ src/xrt/compositor/main/comp_window_q2kms.c | 23 ++++++++++++++++-----
+ 1 file changed, 18 insertions(+), 5 deletions(-)
+
+diff --git a/src/xrt/compositor/main/comp_window_q2kms.c b/src/xrt/compositor/main/comp_window_q2kms.c
+index e51403e0..f7afd2d8 100644
+--- a/src/xrt/compositor/main/comp_window_q2kms.c
++++ b/src/xrt/compositor/main/comp_window_q2kms.c
+@@ -71,6 +71,11 @@
+  *                            every pixel; a frame without layers is cleared by a draw instead)
+  *   OQVR_KMS_PACE_FIT=1         each frame aims at the first vblank its measured time can make and wakes up that
+  *                            time plus the margin before it, or at once (comp_q2kms_pace.h `fit`); default 0
++ *   OQVR_KMS_MARGIN_MIN_MS=0.5..4  the least margin between "ready" and the vblank (default 2.5). On time, the
++ *                            margin shrinks towards it; a late frame raises it. A higher floor wakes the compositor
++ *                            earlier (that much more time from the pose to the light) so that a frame that waits
++ *                            behind the application's GPU work still makes its vblank instead of repeating the last
++ *                            one (out of range: the default)
+  *   OQVR_KMS_PANEL_MARKS=1      dashed lines along the panel columns where the display stream is split (the bonded
+  *                            DSI links' halves at column 960, the compression slices at 480 and 1440), drawn into
+  *                            every frame: in the wearer's view they are horizontal lines across both eyes
+@@ -136,6 +141,7 @@ DEBUG_GET_ONCE_NUM_OPTION(q2kms_panel_view_div, "OQVR_KMS_PANEL_VIEW_DIV", 8)
+ DEBUG_GET_ONCE_NUM_OPTION(q2kms_panel_view_ms, "OQVR_KMS_PANEL_VIEW_MS", 1000)
+ DEBUG_GET_ONCE_OPTION(q2kms_trace_dump, "OQVR_KMS_TRACE_DUMP", NULL)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_pace_fit, "OQVR_KMS_PACE_FIT", false)
++DEBUG_GET_ONCE_FLOAT_OPTION(q2kms_margin_min_ms, "OQVR_KMS_MARGIN_MIN_MS", 2.5f)
+ DEBUG_GET_ONCE_NUM_OPTION(q2kms_panel_marks, "OQVR_KMS_PANEL_MARKS", 0)
+ /*
+  * OQVR_KMS_FENCE_IDLE=1: the present's fence covers every submission the compositor made, so the renderer skips its
+@@ -1437,10 +1443,11 @@ target_create_images(struct comp_target *ct,
+ 	t->base.surface_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+ 	SAY("images: %d x %ux%u format %d, compositor at %.2f Hz (panel 120 Hz / %d)\n", Q2KMS_NUM_FB, Q2KMS_MODE_W,
+ 	    Q2KMS_MODE_H, t->format, 1e9 / (double)t->frame_interval_ns, t->divisor);
+-	SAY("pacing: on the flip events' vblanks, display offset %.2f ms (active scan %.2f ms), margin %.1f ms, "
+-	    "gpu timestamps %s\n",
++	SAY("pacing: on the flip events' vblanks, display offset %.2f ms (active scan %.2f ms), margin %.1f ms "
++	    "(least %.1f), gpu timestamps %s\n",
+ 	    (double)t->pace.cfg.display_offset_ns / 1e6, (double)q2kms_active_scan_ns(&t->kms) / 1e6,
+-	    (double)t->pace.margin_ns / 1e6, t->qpool != VK_NULL_HANDLE ? "on" : "off");
++	    (double)t->pace.margin_ns / 1e6, (double)t->pace.cfg.margin_min_ns / 1e6,
++	    t->qpool != VK_NULL_HANDLE ? "on" : "off");
+ 	if (t->align) {
+ 		t->mark_count = u_panel_marks_get(t->marks, U_PANEL_MARKS_MAX);
+ 		SAY("align: drawing %d marks into every frame (writable display buffers)\n", t->mark_count);
+@@ -2358,12 +2365,18 @@ target_create(struct comp_compositor *c)
+ 		t->panel_marks = 0;
+ 	}
+ 	t->kms.events = true;
++	float margin_min_ms = debug_get_float_option_q2kms_margin_min_ms();
++	if (!(margin_min_ms >= 0.5f && margin_min_ms <= 4.0f)) {
++		SAY("OQVR_KMS_MARGIN_MIN_MS=%.2f is not 0.5..4: 2.5 ms\n", (double)margin_min_ms);
++		margin_min_ms = 2.5f;
++	}
++	int64_t margin_min_ns = (int64_t)(margin_min_ms * 1e6f);
+ 	struct q2kms_pace_cfg pc = {
+ 	    .period_ns = Q2_PANEL_PERIOD_NS,
+ 	    .divisor = t->divisor,
+ 	    .display_offset_ns = 0,
+-	    .margin_ns = 2000000,
+-	    .margin_min_ns = 1000000,
++	    .margin_ns = margin_min_ns > 2000000 ? margin_min_ns : 2000000,
++	    .margin_min_ns = margin_min_ns,
+ 	    .margin_max_ns = 4000000,
+ 	    .margin_step_ns = 500000,
+ 	    .comp_init_ns = 6000000,
+-- 
+2.53.0
+

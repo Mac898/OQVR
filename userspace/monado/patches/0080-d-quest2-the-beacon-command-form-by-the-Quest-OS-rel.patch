@@ -1,0 +1,1316 @@
+From eb0bb975908fc4bf31e3ce6304d0e0560340c0d0 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 19 Dec 2026 16:44:09 +1100
+Subject: [PATCH] d/quest2: the beacon command form by the Quest OS release,
+ its mode check and a controller state record
+
+The readers open their devices again after an error, every command to the MCU
+takes the writers' lock, a controller that is not heard is reported at rest,
+and the statistics lines come once a minute after the first ten minutes.
+---
+ src/xrt/auxiliary/util/u_stats_log.h   |  65 +++++
+ src/xrt/drivers/CMakeLists.txt         |   1 +
+ src/xrt/drivers/quest2/q2_controller.c |  50 +++-
+ src/xrt/drivers/quest2/q2_cstl.c       |   4 +-
+ src/xrt/drivers/quest2/q2_ctrl.c       | 341 ++++++++++++++++++++++++-
+ src/xrt/drivers/quest2/q2_ctrl.h       |  97 ++++++-
+ src/xrt/drivers/quest2/q2_imu.c        |  73 ++++--
+ src/xrt/drivers/quest2/q2_imu.h        |   2 +
+ src/xrt/drivers/quest2/q2_prox.c       |  38 ++-
+ src/xrt/drivers/quest2/q2_reopen.h     |  89 +++++++
+ 10 files changed, 702 insertions(+), 58 deletions(-)
+ create mode 100644 src/xrt/auxiliary/util/u_stats_log.h
+ create mode 100644 src/xrt/drivers/quest2/q2_reopen.h
+
+diff --git a/src/xrt/auxiliary/util/u_stats_log.h b/src/xrt/auxiliary/util/u_stats_log.h
+new file mode 100644
+index 00000000..0c04a20a
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_stats_log.h
+@@ -0,0 +1,65 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  How often a periodic statistics line is printed over a run of days.
++ *
++ * A line keeps its own period (a second, 5 s, ...) for the first ten minutes, which is where a start is looked at. From
++ * then on it is printed once a minute, or, when its owner calls it notable (late frames, a fault count that grew),
++ * at most every 10 s. Lines left out are lost: totals belong in the owner's end report.
++ *
++ * OQVR_LOG_STATS_S: the period from then on in seconds (default 60; 0: every line, as at the start).
++ *
++ * Header only, plain C, no Monado types.
++ * @ingroup aux_util
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdlib.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define U_STATS_LOG_START_NS 600000000000LL
++#define U_STATS_LOG_NOTABLE_NS 10000000000LL
++
++//! One per line; zero at the start.
++struct u_stats_log
++{
++	int64_t first_ns, last_ns;
++	int64_t period_ns; //!< read from the environment at the first line
++};
++
++/*!
++ * At the end of a line's own period, at @p now_ns (CLOCK_MONOTONIC, or any clock that only goes on): whether to print
++ * it.
++ */
++static inline bool
++u_stats_log_due(struct u_stats_log *s, int64_t now_ns, bool notable)
++{
++	if (s->first_ns == 0) {
++		s->first_ns = now_ns;
++		s->period_ns = 60000000000LL;
++		const char *e = getenv("OQVR_LOG_STATS_S");
++		char *end = NULL;
++		long v = e != NULL ? strtol(e, &end, 10) : -1;
++		if (e != NULL && end != e && *end == '\0' && v >= 0 && v <= 86400) {
++			s->period_ns = (int64_t)v * 1000000000LL;
++		}
++	}
++	int64_t since = now_ns - s->last_ns;
++	if (now_ns - s->first_ns > U_STATS_LOG_START_NS && since < s->period_ns &&
++	    !(notable && since >= U_STATS_LOG_NOTABLE_NS)) {
++		return false;
++	}
++	s->last_ns = now_ns;
++	return true;
++}
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/drivers/CMakeLists.txt b/src/xrt/drivers/CMakeLists.txt
+index 3545d85c..cd138b11 100644
+--- a/src/xrt/drivers/CMakeLists.txt
++++ b/src/xrt/drivers/CMakeLists.txt
+@@ -125,6 +125,7 @@ if(XRT_BUILD_DRIVER_QUEST2)
+ 		quest2/q2_presence.h
+ 		quest2/q2_prox.c
+ 		quest2/q2_prox.h
++		quest2/q2_reopen.h
+ 		quest2/q2_slam_feed.c
+ 		quest2/q2_slam_feed.h
+ 		quest2/q2_slam_guard.c
+diff --git a/src/xrt/drivers/quest2/q2_controller.c b/src/xrt/drivers/quest2/q2_controller.c
+index b3c716b5..4ae49182 100644
+--- a/src/xrt/drivers/quest2/q2_controller.c
++++ b/src/xrt/drivers/quest2/q2_controller.c
+@@ -7,7 +7,9 @@
+  * Both devices share one q2_ctrl link (q2_ctrl.h: beacon mode on the syncboss MCU, the reports on the stream
+  * device). The service's idle mode (u_idle.h, hook "controllers", first to stop, last to start) turns beacon mode off
+  * and closes the link's syncboss0, so the MCU can shut down, and at the wake opens it and starts beacon mode as the
+- * start does (q2_ctrl_idle); while idle no haptic write, calibration read or LED schedule goes out.
++ * start does (q2_ctrl_idle); while idle no haptic write, calibration read or LED schedule goes out. The beacon command
++ * form comes from the one line the init writes for this boot (Q2_CTRL_BEACON_FILE, from the launch's Quest OS
++ * release; missing: legacy). The link's state record goes to pmsg 30 s after the start (q2_ctrl.h).
+  *
+  * Orientation comes from q2_ctrl_orient.h: the controller IMU through m_imu_3dof, started from gravity. Yaw is
+  * recentred to the head's once the controller is in a hand, pointing level-ish and steady with the head steady.
+@@ -120,6 +122,7 @@
+ #include "util/u_floor.h"
+ #include "util/u_idle.h"
+ #include "util/u_misc.h"
++#include "util/u_stats_log.h"
+ #include "util/u_system_menu.h"
+ 
+ #include <errno.h>
+@@ -206,6 +209,7 @@ struct q2_controller
+ 	uint64_t optical_said;
+ 	//! OQVR_CTRL_6DOF: what the fusion made of the tracker's poses in the last 10 s (the log's window line; lock).
+ 	int64_t win_start_ns;
++	struct u_stats_log win_log;
+ 	uint32_t win_n[Q2_CTRL_FUSION_NO_IMU + 1];
+ 	float win_tilt[64]; //!< the not-level poses' tilts (deg), the first 64 of the window
+ 	uint32_t win_tilt_n;
+@@ -534,6 +538,17 @@ window_count(struct q2_controller *c, int64_t ts_ns, enum q2_ctrl_fusion_result
+ 	return true;
+ }
+ 
++//! Whether the closed window's two lines are printed (c->lock held; the counts start over either way).
++static void
++show_line(struct q2_controller *c, char *line, size_t len);
++
++static bool
++window_say(struct q2_controller *c, char *sline, size_t len)
++{
++	show_line(c, sline, len);
++	return u_stats_log_due(&c->win_log, (int64_t)os_monotonic_get_ns(), false);
++}
++
+ //! What the runtime was shown over the same window (c->lock held): the position's state per pose query, its
+ //! losses and regains, the poses' latency (camera time to arrival) and age when shown, the largest arrival gap.
+ static void
+@@ -668,10 +683,7 @@ cstl_sample(void *user, int hand, const struct q2_cstl_sample *s)
+ 	                   realigns = f->realigns;
+ 	double tilt = f->last_tilt_deg;
+ 	char wline[1024], sline[1536];
+-	bool wsay = window_count(c, s->ts_ns, r, wline, sizeof(wline));
+-	if (wsay) {
+-		show_line(c, sline, sizeof(sline));
+-	}
++	bool wsay = window_count(c, s->ts_ns, r, wline, sizeof(wline)) && window_say(c, sline, sizeof(sline));
+ 	os_mutex_unlock(&c->lock);
+ 	if (wsay) {
+ 		SAY("%s", wline);
+@@ -810,6 +822,10 @@ check_hold_locked(struct q2_controller *c, int64_t ts_ns, bool *out_fired, bool
+ 	if (!c->have_input) {
+ 		return false;
+ 	}
++	if (c->in.lost) {
++		memset(&c->menu_hold, 0, sizeof(c->menu_hold)); // a button held as the controller went is no press
++		return false;
++	}
+ 	bool pressed = (c->in.buttons & Q2_CTRL_BTN_MENU) != 0;
+ 	if (c->hand == 1 && c->sys->sysbtn_runtime) {
+ 		enum q2_sysbtn_event ev =
+@@ -1127,6 +1143,9 @@ input_cb(void *user, int hand, int64_t ts_ns, const struct q2_ctrl_input *in)
+ 	if (menu) {
+ 		u_system_menu_toggle("right Meta button");
+ 	}
++	if (in->lost) {
++		return; // nothing to load or send for a controller that is gone
++	}
+ 	q2_ctrl_model_note(hand, in->id); // OQVR_CTRL_CAL_DIR: load the LED model once per controller
+ 	cal_read_maybe(sys, hand, in->id); // OQVR_CTRL_CAL_READ: none there: read it over the link
+ 	orient_cal_maybe(sys, hand);
+@@ -1640,7 +1659,11 @@ q2_controller_get_tracked_pose(struct xrt_device *xdev,
+ 	// the orientation at the asked time: turned on by the newest gyro reading past the newest IMU sample (bounded),
+ 	// the same for the drawn orientation, the fusion's alignment and the grip offset
+ 	struct xrt_quat rot = c->orient.fusion.rot;
+-	if (c->sys->orient_predict_ns > 0 && q2_ctrl_orient_predict(&c->orient, at_timestamp_ns,
++	bool lost = c->have_input && c->in.lost; // off the link: held where it was, not tracked
++	if (lost) {
++		gyro = (struct xrt_vec3){0.0f, 0.0f, 0.0f};
++	}
++	if (!lost && c->sys->orient_predict_ns > 0 && q2_ctrl_orient_predict(&c->orient, at_timestamp_ns,
+ 	                                                            c->sys->orient_predict_ns, &rot) > 0) {
+ 		q2_ctrl_orient_to_space(&c->orient, &rot, &o);
+ 	}
+@@ -1675,10 +1698,8 @@ q2_controller_get_tracked_pose(struct xrt_device *xdev,
+ 		if (c->win_start_ns == 0) {
+ 			c->win_start_ns = mono;
+ 		} else if (mono - c->win_start_ns >= WINDOW_NS + WINDOW_LATE_NS) {
+-			wsay = window_count(c, mono, (enum q2_ctrl_fusion_result)-1, wline, sizeof(wline));
+-			if (wsay) {
+-				show_line(c, sline, sizeof(sline));
+-			}
++			wsay = window_count(c, mono, (enum q2_ctrl_fusion_result)-1, wline, sizeof(wline)) &&
++			       window_say(c, sline, sizeof(sline));
+ 		}
+ 	}
+ 	os_mutex_unlock(&c->lock);
+@@ -1718,7 +1739,8 @@ q2_controller_get_tracked_pose(struct xrt_device *xdev,
+ 	if (have_imu) {
+ 		rel.relation_flags = (enum xrt_space_relation_flags)(
+ 		    rel.relation_flags | XRT_SPACE_RELATION_ORIENTATION_VALID_BIT |
+-		    XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT);
++		    (lost ? 0
++		          : XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT));
+ 	}
+ 	*out_relation = rel;
+ 	return XRT_SUCCESS;
+@@ -1999,7 +2021,11 @@ q2_controllers_create(struct xrt_device *head, struct xrt_device **out_left, str
+ 	sys->refs = Q2_CTRL_HANDS;
+ 	const char *dir = debug_get_option_q2_ctrl_dir_override() ? debug_get_option_q2_ctrl_dir_override()
+ 	                                                          : debug_get_option_q2_ctrl_dir();
+-	if (!q2_ctrl_start(&sys->link, dir, imu_cb, input_cb, sys, err, sizeof(err))) {
++	// The beacon command form of this boot's MCU firmware: the init's one line (from the launch's setting).
++	char form_why[160];
++	enum q2_ctrl_beacon form = q2_ctrl_beacon_read(Q2_CTRL_BEACON_FILE, form_why, sizeof(form_why));
++	SAY("beacon form %s (%s)\n", q2_ctrl_beacon_names[form], form_why);
++	if (!q2_ctrl_start(&sys->link, dir, form, imu_cb, input_cb, sys, err, sizeof(err))) {
+ 		SAY("refused: %s\n", err);
+ 		for (int h = 0; h < Q2_CTRL_HANDS; h++) {
+ 			q2_ctrl_orient_close(&sys->dev[h]->orient);
+diff --git a/src/xrt/drivers/quest2/q2_cstl.c b/src/xrt/drivers/quest2/q2_cstl.c
+index c7f6e8db..b7ef1c3d 100644
+--- a/src/xrt/drivers/quest2/q2_cstl.c
++++ b/src/xrt/drivers/quest2/q2_cstl.c
+@@ -27,6 +27,7 @@
+ #include "util/u_debug.h"
+ #include "util/u_frame.h"
+ #include "util/u_sink.h"
++#include "util/u_stats_log.h"
+ #include "xrt/xrt_frame.h"
+ 
+ #include <inttypes.h>
+@@ -250,6 +251,7 @@ static struct
+ 	struct q2_cstl_count_sink count_sinks[Q2_CAM_MAX];
+ 	uint64_t observations, observations_with_blobs, blobs; // atomics: the blobwatch threads add to them
+ 	int64_t status_last_ns;
++	struct u_stats_log status_log;
+ 	uint64_t status_led_sets, status_blobs, status_obs, status_samples[2], status_few[2], status_px[2];
+ 	uint64_t frames_pushed;
+ 	uint64_t samples[2], dropped[2];
+@@ -2010,7 +2012,7 @@ q2_cstl_take_set(const struct q2_cam_set *set)
+ 		memcpy(g.status_few, few, sizeof(few));
+ 		memcpy(g.status_px, px, sizeof(px));
+ 		ncl = status_cameras(cl, sizeof(cl[0]));
+-		say = true;
++		say = u_stats_log_due(&g.status_log, set->ts_ns, false);
+ 	}
+ 	pthread_mutex_unlock(&g.lock);
+ 	if (say) {
+diff --git a/src/xrt/drivers/quest2/q2_ctrl.c b/src/xrt/drivers/quest2/q2_ctrl.c
+index f71421f5..1f8247e9 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl.c
++++ b/src/xrt/drivers/quest2/q2_ctrl.c
+@@ -11,6 +11,7 @@
+ #endif
+ 
+ #include "q2_ctrl.h"
++#include "q2_reopen.h"
+ 
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -27,6 +28,10 @@
+ #define PKT_REPORT 0x8f
+ #define PKT_STATUS 0x7d
+ #define ITEM_MODE 0xd2
++#define ITEM_FWVER 0x40
++#define ITEM_DEVICES 0x7e
++#define PKT_DISPLAY_FRAME 0x55
++#define FWVER_SHA_OFF 84
+ #define RPT_HDR 0x18
+ #define DEV_TOUCH 0x14
+ #define READ_BUF 16384
+@@ -39,7 +44,7 @@
+ #define GYRO_LSB_PER_DPS 8.192f
+ 
+ /*
+- * The packets this file writes. Their sequence ids (0xc1..0xc9) are not used by the IMU reader (1, 2), the
++ * The packets this file writes. Their sequence ids (0xc1..0xcb) are not used by the IMU reader (1, 2), the
+  * exposure sender (0x40..0x4f), the proximity sensor (0xb1..0xb4) or the camera control (0x10..0x16), so a reply
+  * on the shared control stream is never taken for another client's. The LED schedule's three (0xc4..0xc7) are
+  * built below and go out only through q2_ctrl_led_schedule; the haptic writes (0xc8, 0xc9) only through
+@@ -48,6 +53,12 @@
+ static const uint8_t cmd_mode[4] = {0x02, 0xc1, 0x01, ITEM_MODE};
+ static const uint8_t cmd_beacon_start[4] = {0x85, 0xc2, 0x01, 0x00};
+ static const uint8_t cmd_beacon_stop[3] = {0x86, 0xc3, 0x00};
++static const uint8_t cmd_beacon_start_en[5] = {0x85, 0xc2, 0x02, 0x01, 0x00};
++static const uint8_t cmd_beacon_stop_en[5] = {0x85, 0xc3, 0x02, 0x00, 0x00};
++static const uint8_t cmd_fwver[4] = {0x02, 0xca, 0x01, ITEM_FWVER};
++static const uint8_t cmd_devices[4] = {0x02, 0xcb, 0x01, ITEM_DEVICES};
++
++const char *const q2_ctrl_beacon_names[2] = {"legacy", "enable"};
+ 
+ Q2_SB_TX_LOCK_DEFINE;
+ 
+@@ -114,6 +125,8 @@ q2_ctrl_init(struct q2_ctrl *c, q2_ctrl_imu_cb imu_cb, q2_ctrl_input_cb input_cb
+ {
+ 	memset(c, 0, sizeof(*c));
+ 	c->fd_main = c->fd_stream = c->fd_control = -1;
++	c->mode_after_start = c->mode_after_stop = -1;
++	c->offset_status = -1;
+ 	c->imu_cb = imu_cb;
+ 	c->input_cb = input_cb;
+ 	c->user = user;
+@@ -246,6 +259,11 @@ q2_ctrl_report(struct q2_ctrl *c, const uint8_t *d, size_t n, int64_t host_ns)
+ 		    (double)s->last_gap_ns / 1e6, (unsigned long long)back);
+ 	}
+ 	s->last_report_ns = host_ns;
++	changed = s->in.lost; // back: said even when the report has no input
++	s->in.lost = false;
++	if (s->reports == 0) {
++		__atomic_store_n(&s->first_report_ns, host_ns, __ATOMIC_RELEASE);
++	}
+ 	s->reports++;
+ 	for (size_t o = RPT_HDR; o < n; first = false) {
+ 		if (o + 2 > n) {
+@@ -312,6 +330,28 @@ bad:
+ 	return -1;
+ }
+ 
++void
++q2_ctrl_check_lost(struct q2_ctrl *c, int64_t now_ns)
++{
++	for (int h = 0; h < Q2_CTRL_HANDS; h++) {
++		struct q2_ctrl_hand *s = &c->hand[h];
++		if (s->reports == 0 || s->in.lost || now_ns - s->last_report_ns <= Q2_CTRL_REJOIN_GAP_NS) {
++			continue;
++		}
++		s->in.lost = true;
++		s->in.buttons = 0;
++		s->in.touch = 0;
++		s->in.stick[0] = s->in.stick[1] = 0;
++		s->in.index_raw = s->in.grip_raw = 0xfff;
++		s->pend_valid = false;
++		SAY("%s: no report for %.0f ms: buttons, sticks and touches at rest\n", h ? "right" : "left",
++		    (double)(now_ns - s->last_report_ns) / 1e6);
++		if (c->input_cb != NULL) {
++			c->input_cb(c->user, h, now_ns, &s->in);
++		}
++	}
++}
++
+ size_t
+ q2_ctrl_feed(struct q2_ctrl *c, const uint8_t *buf, size_t len, int64_t host_ns)
+ {
+@@ -327,9 +367,14 @@ q2_ctrl_feed(struct q2_ctrl *c, const uint8_t *buf, size_t len, int64_t host_ns)
+ 		}
+ 		size_t pl = buf[p + 2];
+ 		c->records++;
++		// the kernel's time offset status of this record (its header's byte 3)
++		__atomic_store_n(&c->offset_status, (int)buf[off + 3], __ATOMIC_RELAXED);
+ 		if (buf[p] == PKT_REPORT && buf[p + 1] == 0) {
+ 			q2_ctrl_report(c, buf + p + 3, pl, host_ns);
+ 		} else {
++			if (buf[p] == PKT_DISPLAY_FRAME) {
++				__atomic_add_fetch(&c->display_frames, 1, __ATOMIC_RELAXED);
++			}
+ 			c->other++;
+ 		}
+ 		off = p + 3 + pl;
+@@ -345,8 +390,13 @@ reader_thread(void *arg)
+ 	struct q2_ctrl *c = arg;
+ 	static uint8_t buf[READ_BUF];
+ 	size_t have = 0;
++	struct q2_reopen re = {0};
+ 
+ 	while (!c->stop) {
++		q2_ctrl_check_lost(c, mono_ns());
++		if (!q2_reopen_step(&re, &c->fd_stream, c->dir, "syncboss_stream0")) {
++			continue;
++		}
+ 		struct pollfd pfd = {.fd = c->fd_stream, .events = POLLIN};
+ 		if (poll(&pfd, 1, POLL_MS) <= 0) {
+ 			continue;
+@@ -354,12 +404,20 @@ reader_thread(void *arg)
+ 		ssize_t r = read(c->fd_stream, buf + have, sizeof(buf) - have);
+ 		if (r <= 0) {
+ 			if (r < 0 && errno != EAGAIN && errno != EINTR) {
+-				SAY("read error %d, reader stops\n", -errno);
+-				break;
++				int e = -errno;
++				if (q2_reopen_lost(&re, &c->fd_stream)) {
++					SAY("read error %d: the stream is opened again until it reads\n", e);
++				}
++				have = 0;
++			} else if (r == 0) {
++				usleep(1000);
+ 			}
+ 			continue;
+ 		}
+ 		have += (size_t)r;
++		if (q2_reopen_good(&re)) {
++			SAY("reading again\n");
++		}
+ 		size_t used = q2_ctrl_feed(c, buf, have, mono_ns());
+ 		if (used < have && have - used < 512) {
+ 			memmove(buf, buf + used, have - used);
+@@ -479,6 +537,237 @@ read_mode(struct q2_ctrl *c)
+ 	return n < 0 ? n : n >= 1 ? r[0] : -EPROTO;
+ }
+ 
++int
++q2_ctrl_beacon_parse(const char *s, size_t n)
++{
++	if (n > 0 && s[n - 1] == '\n') {
++		n--;
++	}
++	for (int f = Q2_CTRL_BEACON_LEGACY; f <= Q2_CTRL_BEACON_ENABLE; f++) {
++		if (n == strlen(q2_ctrl_beacon_names[f]) && memcmp(s, q2_ctrl_beacon_names[f], n) == 0) {
++			return f;
++		}
++	}
++	return -1;
++}
++
++enum q2_ctrl_beacon
++q2_ctrl_beacon_read(const char *path, char *why, size_t why_len)
++{
++	char b[32];
++	ssize_t n = -1;
++	int fd = open(path, O_RDONLY | O_CLOEXEC);
++	if (fd >= 0) {
++		n = read(fd, b, sizeof(b));
++		close(fd);
++	}
++	int f = n > 0 ? q2_ctrl_beacon_parse(b, (size_t)n) : -1;
++	if (f < 0) {
++		set_err(why, why_len, "%s %s: legacy", path, n > 0 ? "names no form" : "missing");
++		return Q2_CTRL_BEACON_LEGACY;
++	}
++	set_err(why, why_len, "%s", path);
++	return (enum q2_ctrl_beacon)f;
++}
++
++bool
++q2_ctrl_fw_sha(const uint8_t *d, size_t n, char out[Q2_CTRL_FW_SHA_LEN + 1])
++{
++	out[0] = 0;
++	if (n < FWVER_SHA_OFF + Q2_CTRL_FW_SHA_LEN) {
++		return false;
++	}
++	for (int i = 0; i < Q2_CTRL_FW_SHA_LEN; i++) {
++		uint8_t ch = d[FWVER_SHA_OFF + i];
++		if (ch >= 'A' && ch <= 'F') {
++			ch = (uint8_t)(ch + 'a' - 'A');
++		}
++		if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) {
++			out[0] = 0;
++			return false;
++		}
++		out[i] = (char)ch;
++	}
++	out[Q2_CTRL_FW_SHA_LEN] = 0;
++	return true;
++}
++
++//! The MCU firmware's git commit (GET_DATA 0x40) into c->fw_sha; only those 12 characters are ever logged.
++static void
++read_fw_sha(struct q2_ctrl *c)
++{
++	uint8_t r[255];
++	uint8_t got = 0;
++	int n = send_pkt(c, cmd_fwver, sizeof(cmd_fwver));
++	if (n == 0) {
++		n = wait_reply_types(c, ITEM_FWVER, PKT_STATUS, cmd_fwver[1], r, sizeof(r), REPLY_TIMEOUT_MS, &got);
++	}
++	if (n >= 0 && got == ITEM_FWVER && q2_ctrl_fw_sha(r, (size_t)n, c->fw_sha)) {
++		SAY("mcu firmware git %s\n", c->fw_sha);
++	} else if (n >= 0 && got == ITEM_FWVER) {
++		SAY("mcu firmware: a %d-byte build block without a git commit at %d\n", n, FWVER_SHA_OFF);
++	} else if (n >= 0) {
++		SAY("mcu firmware: status 0x%llx\n", (unsigned long long)(n >= 4 ? rd_le(r, 4) : 0));
++	} else {
++		SAY("mcu firmware: %s%s\n", strerror(-n), n == -EPERM ? " (refused by the kernel: no allowlist entry)" : "");
++	}
++}
++
++//! The MCU's connected-device count (GET_DATA 0x7e), or -errno.
++static int
++read_devices(struct q2_ctrl *c)
++{
++	uint8_t r[255];
++	int rc = send_pkt(c, cmd_devices, sizeof(cmd_devices));
++	if (rc != 0) {
++		return rc;
++	}
++	int n = wait_reply(c, ITEM_DEVICES, cmd_devices[1], r, sizeof(r));
++	return n < 0 ? n : n >= 5 ? r[4] : -EPROTO;
++}
++
++//! The mode after a beacon start (2 expected) or stop (0), logged next to the form. Returns the mode or -errno.
++static int
++beacon_check(struct q2_ctrl *c, bool start, const char *what)
++{
++	int mode = read_mode(c);
++	int want = start ? 2 : 0;
++	if (start) {
++		c->mode_after_start = mode;
++	} else {
++		c->mode_after_stop = mode;
++	}
++	const char *form = q2_ctrl_beacon_names[c->form];
++	const char *when = start ? "start" : "stop";
++	if (mode == want) {
++		SAY("%sbeacon %s: mode %d after %s\n", what, form, mode, when);
++	} else if (mode < 0) {
++		SAY("%sbeacon %s: mode unknown after %s (%s)\n", what, form, when, strerror(-mode));
++	} else {
++		SAY("%sbeacon %s: mode %d after %s, expected %d (mismatch)\n", what, form, mode, when, want);
++	}
++	return mode;
++}
++
++//! The beacon start or stop of c->form; returns its u32 status or -errno. Never the other form.
++static int64_t
++beacon_cmd(struct q2_ctrl *c, bool start)
++{
++	if (c->form == Q2_CTRL_BEACON_ENABLE) {
++		return start ? command_status(c, cmd_beacon_start_en, sizeof(cmd_beacon_start_en))
++		             : command_status(c, cmd_beacon_stop_en, sizeof(cmd_beacon_stop_en));
++	}
++	return start ? command_status(c, cmd_beacon_start, sizeof(cmd_beacon_start))
++	             : command_status(c, cmd_beacon_stop, sizeof(cmd_beacon_stop));
++}
++
++//! A mode read's result for the state record: the mode, `-` when none was read, `?` when the read failed.
++static void
++mode_text(char *out, size_t len, int mode)
++{
++	if (mode >= 0) {
++		snprintf(out, len, "%d", mode);
++	} else {
++		snprintf(out, len, "%s", mode == -1 ? "-" : "?");
++	}
++}
++
++void
++q2_ctrl_state_line(const struct q2_ctrl *c, int64_t now_ns, int devices, char *out, size_t len)
++{
++	char ms[8], mp[8], dv[16], hand[Q2_CTRL_HANDS][32];
++	mode_text(ms, sizeof(ms), c->mode_after_start);
++	mode_text(mp, sizeof(mp), c->mode_after_stop);
++	if (devices >= 0) {
++		snprintf(dv, sizeof(dv), "%d", devices);
++	} else {
++		snprintf(dv, sizeof(dv), "%s", devices == -1 ? "not read" : "no reply");
++	}
++	for (int h = 0; h < Q2_CTRL_HANDS; h++) {
++		int64_t f = __atomic_load_n(&c->hand[h].first_report_ns, __ATOMIC_ACQUIRE);
++		if (f > 0) {
++			snprintf(hand[h], sizeof(hand[h]), "at %.1f s", (double)(f - c->start_ns) / 1e9);
++		} else {
++			snprintf(hand[h], sizeof(hand[h]), "none");
++		}
++	}
++	int os = __atomic_load_n(&c->offset_status, __ATOMIC_RELAXED);
++	snprintf(out, len,
++	         "controllers t=%.0fs: beacon %s mode %s after start%s, %s after stop; mcu git %s; mcu devices %s; "
++	         "first report left %s, right %s; time offset %s, display frames %llu",
++	         (double)(now_ns - c->start_ns) / 1e9, q2_ctrl_beacon_names[c->form], ms,
++	         c->mode_after_start == 2 ? "" : " (MISMATCH)", mp, c->fw_sha[0] ? c->fw_sha : "unknown", dv, hand[0],
++	         hand[1],
++	         os == 1   ? "valid"
++	         : os == 0 ? "invalid"
++	         : os == 2 ? "error"
++	         : os < 0  ? "no record"
++	                   : "unknown",
++	         (unsigned long long)__atomic_load_n(&c->display_frames, __ATOMIC_RELAXED));
++}
++
++//! One pmsg record in the init's form `oqvr UPTIME TEXT` (printable ASCII only), in the device directory's pmsg0.
++static void
++pmsg_put(const struct q2_ctrl *c, const char *text)
++{
++	char path[256], line[600];
++	struct timespec ts;
++	clock_gettime(CLOCK_BOOTTIME, &ts);
++	snprintf(path, sizeof(path), "%s/pmsg0", c->dir);
++	int n = snprintf(line, sizeof(line) - 1, "oqvr %lld %s", (long long)ts.tv_sec, text);
++	if (n < 0) {
++		return;
++	}
++	if (n > (int)sizeof(line) - 2) {
++		n = (int)sizeof(line) - 2;
++	}
++	for (int i = 0; i < n; i++) {
++		if (line[i] < ' ' || line[i] > '~') {
++			line[i] = '?';
++		}
++	}
++	line[n++] = '\n';
++	// no O_CREAT: without the ring nothing is written anywhere
++	int fd = open(path, O_WRONLY | O_APPEND | O_CLOEXEC | O_NOCTTY);
++	if (fd >= 0) {
++		(void)!write(fd, line, (size_t)n);
++		close(fd);
++	}
++}
++
++//! The state record: the device list read under the writer lock (if the link is awake), then the log and pmsg.
++static void
++state_record(struct q2_ctrl *c)
++{
++	int devices = -1;
++	pthread_mutex_lock(&q2_sb_tx_lock);
++	if (c->fd_main >= 0) {
++		devices = read_devices(c);
++		if (devices < 0) {
++			devices = -2; // failed or refused (-EPERM is -1, so not "not read")
++		}
++	}
++	pthread_mutex_unlock(&q2_sb_tx_lock);
++	char line[512];
++	q2_ctrl_state_line(c, mono_ns(), devices, line, sizeof(line));
++	SAY("%s\n", line);
++	pmsg_put(c, line);
++	__atomic_store_n(&c->state_written, true, __ATOMIC_RELEASE);
++}
++
++static void *
++state_thread(void *arg)
++{
++	struct q2_ctrl *c = arg;
++	while (!c->stop && mono_ns() - c->start_ns < Q2_CTRL_STATE_AFTER_NS) {
++		usleep(100000);
++	}
++	if (!c->stop) {
++		state_record(c);
++	}
++	return NULL;
++}
++
+ static void
+ close_all(struct q2_ctrl *c)
+ {
+@@ -497,6 +786,7 @@ close_all(struct q2_ctrl *c)
+ bool
+ q2_ctrl_start(struct q2_ctrl *c,
+               const char *dir,
++              enum q2_ctrl_beacon form,
+               q2_ctrl_imu_cb imu_cb,
+               q2_ctrl_input_cb input_cb,
+               void *user,
+@@ -507,6 +797,8 @@ q2_ctrl_start(struct q2_ctrl *c,
+ 
+ 	q2_ctrl_init(c, imu_cb, input_cb, user);
+ 	snprintf(c->dir, sizeof(c->dir), "%s", dir);
++	c->form = form == Q2_CTRL_BEACON_ENABLE ? Q2_CTRL_BEACON_ENABLE : Q2_CTRL_BEACON_LEGACY;
++	c->start_ns = mono_ns();
+ 
+ 	// The readers first, so no reply or report is missed once syncboss0 starts the MCU.
+ 	snprintf(path, sizeof(path), "%s/syncboss_control0", dir);
+@@ -526,24 +818,34 @@ q2_ctrl_start(struct q2_ctrl *c,
+ 		return false;
+ 	}
+ 
++	pthread_mutex_lock(&q2_sb_tx_lock);
++	read_fw_sha(c);
+ 	int mode = read_mode(c);
+-	int64_t st = command_status(c, cmd_beacon_start, sizeof(cmd_beacon_start));
+-	SAY("wireless mode %d, beacon start status %lld\n", mode, (long long)st);
++	int64_t st = beacon_cmd(c, true);
++	pthread_mutex_unlock(&q2_sb_tx_lock);
++	SAY("wireless mode %d, beacon start (%s form) status %lld\n", mode, q2_ctrl_beacon_names[c->form], (long long)st);
+ 	if (st != 0) {
+-		set_err(err, len, "beacon start: %lld%s", (long long)st,
+-		        st == -EPERM ? " (the kernel has no controller entries)" : "");
++		set_err(err, len, "beacon start (%s form): %lld%s", q2_ctrl_beacon_names[c->form], (long long)st,
++		        st == -EPERM ? " (the kernel has no entry for it)" : "");
+ 		close_all(c);
+ 		return false;
+ 	}
+ 	c->beacon = true;
++	// The status says nothing about the form: the mode does (no retry with the other form).
++	pthread_mutex_lock(&q2_sb_tx_lock);
++	beacon_check(c, true, "");
++	pthread_mutex_unlock(&q2_sb_tx_lock);
+ 
+ 	if (pthread_create(&c->thread, NULL, reader_thread, c) != 0) {
+ 		set_err(err, len, "reader thread");
+-		command_status(c, cmd_beacon_stop, sizeof(cmd_beacon_stop));
++		pthread_mutex_lock(&q2_sb_tx_lock);
++		beacon_cmd(c, false);
++		pthread_mutex_unlock(&q2_sb_tx_lock);
+ 		close_all(c);
+ 		return false;
+ 	}
+ 	c->running = true;
++	c->state_started = pthread_create(&c->state_thread, NULL, state_thread, c) == 0;
+ 	return true;
+ }
+ 
+@@ -843,7 +1145,11 @@ q2_ctrl_idle(struct q2_ctrl *c, bool idle)
+ 			return 0; // already: nothing sent
+ 		}
+ 		pthread_mutex_lock(&q2_sb_tx_lock);
+-		int64_t st = c->beacon ? command_status(c, cmd_beacon_stop, sizeof(cmd_beacon_stop)) : 0;
++		bool was = c->beacon;
++		int64_t st = was ? beacon_cmd(c, false) : 0;
++		if (st == 0 && was) {
++			beacon_check(c, false, "idle: ");
++		}
+ 		if (st == 0) {
+ 			c->beacon = false;
+ 			close(c->fd_main); // with the other parts' closed: the kernel shuts the MCU down
+@@ -874,9 +1180,10 @@ q2_ctrl_idle(struct q2_ctrl *c, bool idle)
+ 		return e;
+ 	}
+ 	int mode = read_mode(c);
+-	int64_t st = command_status(c, cmd_beacon_start, sizeof(cmd_beacon_start));
++	int64_t st = beacon_cmd(c, true);
+ 	if (st == 0) {
+ 		c->beacon = true;
++		beacon_check(c, true, "awake: ");
+ 	} else {
+ 		close(c->fd_main);
+ 		c->fd_main = -1;
+@@ -894,9 +1201,19 @@ q2_ctrl_stop(struct q2_ctrl *c)
+ 		pthread_join(c->thread, NULL);
+ 		c->running = false;
+ 	}
++	if (c->state_started) {
++		pthread_join(c->state_thread, NULL);
++		c->state_started = false;
++		if (!__atomic_load_n(&c->state_written, __ATOMIC_ACQUIRE)) {
++			state_record(c); // a run shorter than Q2_CTRL_STATE_AFTER_NS: the record at its end
++		}
++	}
+ 	if (c->beacon && c->fd_main >= 0) {
+-		int64_t st = command_status(c, cmd_beacon_stop, sizeof(cmd_beacon_stop));
+-		SAY("beacon stop status %lld, wireless mode %d\n", (long long)st, read_mode(c));
++		pthread_mutex_lock(&q2_sb_tx_lock);
++		int64_t st = beacon_cmd(c, false);
++		SAY("beacon stop (%s form) status %lld\n", q2_ctrl_beacon_names[c->form], (long long)st);
++		beacon_check(c, false, "");
++		pthread_mutex_unlock(&q2_sb_tx_lock);
+ 		c->beacon = false;
+ 	}
+ 	for (int h = 0; h < Q2_CTRL_HANDS; h++) {
+diff --git a/src/xrt/drivers/quest2/q2_ctrl.h b/src/xrt/drivers/quest2/q2_ctrl.h
+index 1ae4dfbd..55d3274e 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl.h
++++ b/src/xrt/drivers/quest2/q2_ctrl.h
+@@ -6,13 +6,28 @@
+  *
+  * The controllers are paired with the syncboss MCU, which runs the wireless link. The host only starts and
+  * stops beacon mode, in which the paired controllers connect and stream. Kernel interface
+- * (drivers/misc/quest2-syncboss.c): the writes used here are the only three this code builds, all on the
+- * kernel's allowlist:
++ * (drivers/misc/quest2-syncboss.c): the link's own writes, all on the kernel's allowlist:
+  *  - wireless mode read: GET_DATA 02 seq 01 d2 (reply type 0xd2, one byte: 0 idle, 1 device management,
+- *    2 beacon);
+- *  - beacon start 85 seq 01 00, beacon stop 86 seq 00 (reply type 0x7d, u32 status, 0 = OK): at the start and the
+- *    end; the service's idle mode (q2_ctrl_idle) sends the end's beacon stop and closes syncboss0, and at the wake
+- *    opens it again and sends the start's mode read and beacon start.
++ *    2 beacon): before the beacon start, and after every beacon start (2 expected) and stop (0 expected);
++ *  - beacon start and stop in the form the caller names (reply type 0x7d, u32 status, 0 = OK; enum
++ *    q2_ctrl_beacon): legacy start 85 seq 01 00, stop 86 seq 00; enable start 85 seq 02 01 00, stop 85 seq 02 00 00.
++ *    The MCU firmware a Quest OS build installs decides the form (from v2.5 on: enable), and both forms are
++ *    answered with status 0 whether they worked or not: the mode read after each is the check, logged as `beacon
++ *    FORM: mode N after start|stop` (a different mode: `(mismatch)`). The other form is never tried. At the start
++ *    and the end; the service's idle mode (q2_ctrl_idle) sends the end's beacon stop and closes syncboss0, and at
++ *    the wake opens it again and sends the start's mode read and beacon start;
++ *  - the MCU firmware's build block: GET_DATA 02 seq 01 40 (reply type 0x40, 105 bytes), once at the start; only
++ *    the 12 hex characters of its git commit at offset 84 are kept and logged,
++ *    nothing else of the block;
++ *  - the connected-device list: GET_DATA 02 seq 01 7e (reply type 0x7e: le32 state, u8 count, then the entries),
++ *    once for the state record below.
++ *
++ * The state record (q2_ctrl_state_line): Q2_CTRL_STATE_AFTER_NS after the start (or at the stop, if sooner), one
++ * line to the log and to pmsg (the device directory's pmsg0, the ramoops ring Android reads after the return, in the
++ * init's form `oqvr UPTIME TEXT`): the beacon form and its modes, the MCU firmware's commit, the MCU's device count,
++ * when each hand first reported (or none), and from the stream records the kernel's time offset status and the
++ * number of display frame packets (0x55) seen. So a report can tell controllers that never connected from ones that
++ * stayed asleep, and a beacon form that did not start the beacon.
+  * This module opens its own syncboss0/stream0/control0 (the kernel serves every reader its own copy), so it
+  * runs next to the IMU reader and the camera control without sharing state with them.
+  *
+@@ -88,6 +103,19 @@ extern "C" {
+ #define Q2_CTRL_FIELD_MAX 18
+ #define Q2_CTRL_FIELD_LEDCFG 11
+ 
++//! The beacon command forms (the setting's words: q2_ctrl_beacon_names).
++enum q2_ctrl_beacon
++{
++	Q2_CTRL_BEACON_LEGACY = 0, //!< start 85 [00], stop 86: MCU firmware of Quest OS before v2.5
++	Q2_CTRL_BEACON_ENABLE = 1, //!< start 85 [01 00], stop 85 [00 00]: from v2.5 on
++};
++extern const char *const q2_ctrl_beacon_names[2];
++//! The file the init writes the form into (one line, `legacy` or `enable`).
++#define Q2_CTRL_BEACON_FILE "/tmp/oqvr/beacon_form"
++//! The state record's time after the start.
++#define Q2_CTRL_STATE_AFTER_NS 30000000000LL
++#define Q2_CTRL_FW_SHA_LEN 12
++
+ //! The LED schedule's values, not configurable.
+ #define Q2_CTRL_LED_PERIOD_US 33332u
+ #define Q2_CTRL_LED_ON_US 19u
+@@ -138,6 +166,7 @@ struct q2_ctrl_input
+ 	uint16_t index_raw; //!< 0xfff released, 0 fully pressed
+ 	uint16_t grip_raw;  //!< 0xfff released, 0 fully pressed
+ 	int battery;        //!< percent, -1 until seen
++	bool lost;          //!< no report for Q2_CTRL_REJOIN_GAP_NS: off the link, everything above at rest
+ };
+ 
+ /*!
+@@ -146,7 +175,7 @@ struct q2_ctrl_input
+  */
+ typedef void (*q2_ctrl_imu_cb)(void *user, int hand, int64_t ts_ns, const float accel[3], const float gyro[3]);
+ 
+-//! Called from the reader thread after a report changed the input state of @p hand.
++//! Called from the reader thread after a report changed the input state of @p hand, and when it is lost or back.
+ typedef void (*q2_ctrl_input_cb)(void *user, int hand, int64_t ts_ns, const struct q2_ctrl_input *in);
+ 
+ struct q2_ctrl_hand
+@@ -166,6 +195,8 @@ struct q2_ctrl_hand
+ 	int64_t last_ts_ns;
+ 
+ 	uint64_t reports, imu, bad, joined, unknown, dropped_imu, clock_resets;
++	//! CLOCK_MONOTONIC of the first report (0: none yet), for the state record.
++	int64_t first_report_ns;
+ 
+ 	//! Field 11: the LED config the controller reports it runs (period, on-time, delay in us), and how often.
+ 	uint32_t ledcfg_period_us, ledcfg_on_us;
+@@ -204,6 +235,17 @@ struct q2_ctrl
+ 	struct q2_ctrl_hand hand[Q2_CTRL_HANDS];
+ 	uint64_t records, other, foreign;
+ 
++	enum q2_ctrl_beacon form;
++	//! The mode read after the latest beacon start and stop (-1: none yet, < -1: -errno of the read).
++	int mode_after_start, mode_after_stop;
++	char fw_sha[Q2_CTRL_FW_SHA_LEN + 1]; //!< the MCU firmware's git commit ("" until read)
++	int64_t start_ns;                    //!< CLOCK_MONOTONIC of q2_ctrl_start
++	//! From the stream records: display frame packets (0x55) and the kernel's newest time offset status (-1: none).
++	uint64_t display_frames;
++	int offset_status;
++	pthread_t state_thread;
++	bool state_started, state_written;
++
+ 	bool led_done; //!< the LED schedule went out (or was tried) once: never again in this run
+ 	bool led_sent; //!< ... and its commit returned status 0: the controllers' 0x28 may go out again
+ 	bool led_resend_off; //!< the kernel refused a 0x28 re-send: none more in this run
+@@ -235,10 +277,44 @@ typedef bool (*q2_ctrl_mcu_map_fn)(void *user, uint64_t mcu_us, int64_t *out_ns)
+ void
+ q2_ctrl_set_mcu_map(q2_ctrl_mcu_map_fn fn, void *user);
+ 
++/*!
++ * The form a setting names (@p n bytes at @p s: `legacy` or `enable`, an optional newline), or -1.
++ */
++int
++q2_ctrl_beacon_parse(const char *s, size_t n);
++
++/*!
++ * The beacon form from the file @p path (normally Q2_CTRL_BEACON_FILE); a missing or unreadable file, or another
++ * word, is Q2_CTRL_BEACON_LEGACY with @p why (may be NULL) saying so, else the file's form.
++ */
++enum q2_ctrl_beacon
++q2_ctrl_beacon_read(const char *path, char *why, size_t why_len);
++
++/*!
++ * The git commit of a GET_DATA 0x40 reply's build block (@p n bytes at @p d): the 12 hex characters at offset 84,
++ * lower case, into @p out. False (and @p out "") when the reply is too short or those bytes are not hex.
++ */
++bool
++q2_ctrl_fw_sha(const uint8_t *d, size_t n, char out[Q2_CTRL_FW_SHA_LEN + 1]);
++
++/*!
++ * The state record's text (see the file comment) at @p now_ns, with the MCU's device count @p devices (-1: not
++ * read, < -1: -errno of the read).
++ */
++void
++q2_ctrl_state_line(const struct q2_ctrl *c, int64_t now_ns, int devices, char *out, size_t len);
++
+ /*! Reset the decoder state (used by q2_ctrl_start; a host test calls it before q2_ctrl_feed). */
+ void
+ q2_ctrl_init(struct q2_ctrl *c, q2_ctrl_imu_cb imu_cb, q2_ctrl_input_cb input_cb, void *user);
+ 
++/*!
++ * A hand with no report for Q2_CTRL_REJOIN_GAP_NS (an awake controller sends its IMU all the time) has left the link:
++ * its input goes to rest, marked lost, until the next report. The reader thread asks at every turn.
++ */
++void
++q2_ctrl_check_lost(struct q2_ctrl *c, int64_t now_ns);
++
+ /*!
+  * Feed stream bytes (whole records as read from syncboss_stream0) read at host time @p host_ns. Decodes the
+  * controller reports and calls the callbacks. Returns the bytes consumed (an incomplete record at the end is
+@@ -263,12 +339,15 @@ float
+ q2_ctrl_axis(int16_t raw);
+ 
+ /*!
+- * Open the devices in @p dir (normally "/dev"), read the wireless mode, start beacon mode and the reader
+- * thread. False with @p err set if beacon mode did not start (everything closed again).
++ * Open the devices in @p dir (normally "/dev"), read the MCU firmware's commit and the wireless mode, start beacon
++ * mode in @p form, read the mode again, and start the reader thread and the state record's thread. False with @p err
++ * set if the beacon start was not answered with status 0 (everything closed again); a mode other than 2 after it is
++ * logged (and goes into the state record) but the link stays up.
+  */
+ bool
+ q2_ctrl_start(struct q2_ctrl *c,
+               const char *dir,
++              enum q2_ctrl_beacon form,
+               q2_ctrl_imu_cb imu_cb,
+               q2_ctrl_input_cb input_cb,
+               void *user,
+diff --git a/src/xrt/drivers/quest2/q2_imu.c b/src/xrt/drivers/quest2/q2_imu.c
+index 0f82184e..d951e113 100644
+--- a/src/xrt/drivers/quest2/q2_imu.c
++++ b/src/xrt/drivers/quest2/q2_imu.c
+@@ -20,6 +20,8 @@
+ #endif
+ 
+ #include "q2_imu.h"
++#include "q2_reopen.h"
++#include "q2_sb_lock.h"
+ 
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -56,6 +58,11 @@ static const uint8_t cmd_disable[4] = {0x6f, 0x02, 0x01, 0x00};
+ 		fflush(stdout);                                                                                        \
+ 	} while (0)
+ 
++Q2_SB_TX_LOCK_DEFINE;
++
++//! A step back in the MCU's time larger than this is its clock starting again, not a repeated sample.
++#define CLOCK_RESET_US 100000ULL
++
+ static void
+ set_err(char *err, size_t len, const char *fmt, ...)
+ {
+@@ -339,6 +346,22 @@ sample_ok(const struct q2_imu_sample *s)
+ 	return true;
+ }
+ 
++//! The clock mapping started over without a new lock (other threads may hold it meanwhile). The
++//! callback's times go on from the last one (last_ts_ns stays).
++static void
++clock_restart(struct q2_imu *imu)
++{
++	pthread_mutex_lock(&imu->time_lock);
++	imu->have_offset = false;
++	imu->offset_ns = 0;
++	imu->src = Q2_IMU_TIME_NONE;
++	imu->nsync_off_us = 0;
++	imu->nsync_mcu_us = 0;
++	imu->map_mcu_us = 0;
++	imu->last_status = 0;
++	pthread_mutex_unlock(&imu->time_lock);
++}
++
+ void
+ q2_imu_handle_samples(struct q2_imu *imu, const struct q2_imu_sample *s, size_t n, int64_t host_ns)
+ {
+@@ -348,7 +371,15 @@ q2_imu_handle_samples(struct q2_imu *imu, const struct q2_imu_sample *s, size_t
+ 			continue;
+ 		}
+ 		struct q2_imu_stats *st = &imu->st;
+-		if (st->samples > 0) {
++		if (st->samples > 0 && s[i].mcu_us + CLOCK_RESET_US < st->mcu_last_us) {
++			// The MCU started again and its clock with it: the samples would be dropped for as long as it ran
++			// before. The mapping starts over from this one.
++			st->mcu_restarts++;
++			SAY("MCU clock back from %.3f s to %.3f s: it started again; the time mapping starts over\n",
++			    (double)st->mcu_last_us / 1e6, (double)s[i].mcu_us / 1e6);
++			clock_restart(imu);
++			st->mcu_first_us = s[i].mcu_us;
++		} else if (st->samples > 0) {
+ 			if (s[i].mcu_us <= st->mcu_last_us) {
+ 				st->bad++; // repeated or backwards timestamp: dropped
+ 				st->mcu_repeat++;
+@@ -427,8 +458,12 @@ reader_thread(void *arg)
+ 	struct q2_imu_sample samples[MAX_SAMPLES_PER_READ];
+ 	size_t have = 0;
+ 	int64_t last_read = 0;
++	struct q2_reopen re = {0};
+ 
+ 	while (!imu->stop) {
++		if (!q2_reopen_step(&re, &imu->fd_stream, imu->dir, "syncboss_stream0")) {
++			continue;
++		}
+ 		struct pollfd pfd = {.fd = imu->fd_stream, .events = POLLIN};
+ 		int rc = poll(&pfd, 1, POLL_MS);
+ 		if (rc <= 0) {
+@@ -438,8 +473,12 @@ reader_thread(void *arg)
+ 		ssize_t r = read(imu->fd_stream, buf + have, sizeof(buf) - have);
+ 		if (r <= 0) {
+ 			if (r < 0 && errno != EAGAIN && errno != EINTR) {
+-				SAY("read error %d, reader stops\n", -errno);
+-				break;
++				int e = -errno;
++				if (q2_reopen_lost(&re, &imu->fd_stream)) {
++					SAY("read error %d: the stream is opened again until it reads\n", e);
++				}
++				have = 0;
++				continue;
+ 			}
+ 			if (r == 0) {
+ 				usleep(1000);
+@@ -447,6 +486,9 @@ reader_thread(void *arg)
+ 			continue;
+ 		}
+ 		have += (size_t)r;
++		if (q2_reopen_good(&re)) {
++			SAY("reading again\n");
++		}
+ 		int64_t host = mono_ns();
+ 		if (last_read != 0 && host - last_read > imu->st.read_gap_max_ns) {
+ 			imu->st.read_gap_max_ns = host - last_read;
+@@ -542,22 +584,6 @@ q2_imu_start(struct q2_imu *imu, const char *dir, q2_imu_cb cb, void *user, char
+ 	return q2_imu_start_ex(imu, dir, cb, user, NULL, NULL, err, len);
+ }
+ 
+-//! The clock mapping started over without a new lock (q2_imu_idle: other threads may hold it meanwhile).
+-static void
+-clock_restart(struct q2_imu *imu)
+-{
+-	pthread_mutex_lock(&imu->time_lock);
+-	imu->have_offset = false;
+-	imu->offset_ns = 0;
+-	imu->last_ts_ns = 0;
+-	imu->src = Q2_IMU_TIME_NONE;
+-	imu->nsync_off_us = 0;
+-	imu->nsync_mcu_us = 0;
+-	imu->map_mcu_us = 0;
+-	imu->last_status = 0;
+-	pthread_mutex_unlock(&imu->time_lock);
+-}
+-
+ //! Open the devices in imu->dir, enable the IMU, start the reader (q2_imu_start_ex and q2_imu_idle's restart).
+ static bool
+ imu_open(struct q2_imu *imu, char *err, size_t len)
+@@ -585,13 +611,15 @@ imu_open(struct q2_imu *imu, char *err, size_t len)
+ 		return false;
+ 	}
+ 
++	pthread_mutex_lock(&q2_sb_tx_lock);
+ 	int rc = send_cmd(imu, cmd_enable);
++	int status = rc == 0 ? wait_reply(imu, cmd_enable[1]) : 0;
++	pthread_mutex_unlock(&q2_sb_tx_lock);
+ 	if (rc != 0) {
+ 		set_err(err, len, "IMU enable write: %s", strerror(-rc));
+ 		close_all(imu);
+ 		return false;
+ 	}
+-	int status = wait_reply(imu, cmd_enable[1]);
+ 	SAY("enable 6e010100 reply status=%d\n", status);
+ 	if (status != 0) {
+ 		set_err(err, len, "IMU enable reply %d", status);
+@@ -601,7 +629,9 @@ imu_open(struct q2_imu *imu, char *err, size_t len)
+ 
+ 	if (pthread_create(&imu->thread, NULL, reader_thread, imu) != 0) {
+ 		set_err(err, len, "reader thread");
++		pthread_mutex_lock(&q2_sb_tx_lock);
+ 		send_cmd(imu, cmd_disable);
++		pthread_mutex_unlock(&q2_sb_tx_lock);
+ 		close_all(imu);
+ 		return false;
+ 	}
+@@ -653,6 +683,7 @@ q2_imu_idle(struct q2_imu *imu, bool idle, char *err, size_t len)
+ 	// The reader is joined: its counters are this thread's again. The raw records are kept again too.
+ 	memset(&imu->st, 0, sizeof(imu->st));
+ 	clock_restart(imu);
++	imu->last_ts_ns = 0;
+ 	return imu_open(imu, err, len);
+ }
+ 
+@@ -665,8 +696,10 @@ q2_imu_stop(struct q2_imu *imu)
+ 		imu->running = false;
+ 	}
+ 	if (imu->fd_main >= 0) {
++		pthread_mutex_lock(&q2_sb_tx_lock);
+ 		int rc = send_cmd(imu, cmd_disable);
+ 		int status = rc == 0 ? wait_reply(imu, cmd_disable[1]) : rc;
++		pthread_mutex_unlock(&q2_sb_tx_lock);
+ 		SAY("disable 6f020100 reply status=%d\n", status);
+ 	}
+ 	const struct q2_imu_stats *st = &imu->st;
+diff --git a/src/xrt/drivers/quest2/q2_imu.h b/src/xrt/drivers/quest2/q2_imu.h
+index 2f6a89a6..58f473ff 100644
+--- a/src/xrt/drivers/quest2/q2_imu.h
++++ b/src/xrt/drivers/quest2/q2_imu.h
+@@ -107,6 +107,8 @@ struct q2_imu_stats
+ 	int64_t nsync_minus_est_min_us, nsync_minus_est_max_us;
+ 	//! Samples whose MCU time did not increase (dropped; also counted in bad).
+ 	uint64_t mcu_repeat;
++	//! The MCU's clock went back by more than 0.1 s: it had started again, and the time mapping started over.
++	uint64_t mcu_restarts;
+ 	//! Samples whose mapped time was not after the previous one and was moved to it + 1 ns, and the largest
+ 	//! such step back (ns): a clock-mapping step, which would otherwise hide as a run of 1 ns intervals.
+ 	uint64_t ts_bumped;
+diff --git a/src/xrt/drivers/quest2/q2_prox.c b/src/xrt/drivers/quest2/q2_prox.c
+index eaf7c43e..80c3d35c 100644
+--- a/src/xrt/drivers/quest2/q2_prox.c
++++ b/src/xrt/drivers/quest2/q2_prox.c
+@@ -11,6 +11,8 @@
+ #endif
+ 
+ #include "q2_prox.h"
++#include "q2_reopen.h"
++#include "q2_sb_lock.h"
+ 
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -56,6 +58,8 @@ mono_ns(void)
+ 
+ // ---- packets and calibration ------------------------------------------------------------------------------------
+ 
++Q2_SB_TX_LOCK_DEFINE;
++
+ static bool
+ cal_ok(const struct q2_prox_cal *cal)
+ {
+@@ -225,6 +229,9 @@ drain(struct q2_prox *p, int fd, uint8_t *buf, size_t *have)
+ {
+ 	ssize_t r = read(fd, buf + *have, READ_BUF - *have);
+ 	if (r <= 0) {
++		if (r == 0) {
++			usleep(1000); // a pipe without a writer (tests)
++		}
+ 		return r < 0 && errno != EAGAIN && errno != EINTR ? -errno : 0;
+ 	}
+ 	*have += (size_t)r;
+@@ -244,22 +251,39 @@ reader_thread(void *arg)
+ 	struct q2_prox *p = arg;
+ 	static uint8_t sbuf[READ_BUF], cbuf[READ_BUF];
+ 	size_t shave = 0, chave = 0;
++	struct q2_reopen re = {0};
+ 
+ 	while (!p->stop) {
++		if (!q2_reopen_step(&re, &p->fd_stream, p->dir, "syncboss_stream0") ||
++		    !q2_reopen_step(&re, &p->fd_control, p->dir, "syncboss_control0")) {
++			continue;
++		}
+ 		struct pollfd pfd[2] = {{.fd = p->fd_stream, .events = POLLIN}, {.fd = p->fd_control, .events = POLLIN}};
+ 		if (poll(pfd, 2, POLL_MS) <= 0) {
+ 			continue;
+ 		}
+ 		int rc = 0;
+-		if (pfd[0].revents & POLLIN) {
++		uint64_t records = p->records;
++		if (pfd[0].revents != 0) { // an error or a hang-up too: the read says which
+ 			rc = drain(p, p->fd_stream, sbuf, &shave);
+ 		}
+-		if (rc == 0 && (pfd[1].revents & POLLIN)) {
++		if (rc == 0 && pfd[1].revents != 0) {
+ 			rc = drain(p, p->fd_control, cbuf, &chave);
+ 		}
+ 		if (rc < 0) {
+-			SAY("read error %d, reader stops (presence stays as last reported)\n", rc);
+-			break;
++			if (p->fd_control >= 0) {
++				close(p->fd_control);
++				p->fd_control = -1;
++			}
++			if (q2_reopen_lost(&re, &p->fd_stream)) {
++				SAY("read error %d: the wearer counts as present; the devices are opened again until they "
++				    "read\n",
++				    rc);
++			}
++			__atomic_store_n(&p->state, -1, __ATOMIC_RELEASE); // a black picture must not outlive its sensor
++			shave = chave = 0;
++		} else if (p->records != records && q2_reopen_good(&re)) {
++			SAY("reading again\n");
+ 		}
+ 	}
+ 	return NULL;
+@@ -346,7 +370,9 @@ static void
+ send_disable(struct q2_prox *p)
+ {
+ 	uint8_t pkt[4];
++	pthread_mutex_lock(&q2_sb_tx_lock);
+ 	int rc = send_pkt(p, pkt, q2_prox_build(pkt, Q2_PROX_PKT_DISABLE, Q2_PROX_SEQ_DISABLE, NULL));
++	pthread_mutex_unlock(&q2_sb_tx_lock);
+ 	SAY("disable: %s\n", rc == 0 ? "sent" : strerror(-rc));
+ 	p->enabled = false;
+ }
+@@ -379,12 +405,14 @@ prox_open(struct q2_prox *p, char *err, size_t len)
+ 		return false;
+ 	}
+ 
++	pthread_mutex_lock(&q2_sb_tx_lock);
+ 	int rc = send_pkt(p, pkt, q2_prox_build(pkt, Q2_PROX_PKT_VERSION, Q2_PROX_SEQ_VERSION, NULL));
+ 	p->version_status = rc == 0 ? wait_status(p, Q2_PROX_SEQ_VERSION) : rc;
+ 	if (p->version_status == 0) {
+ 		rc = send_pkt(p, pkt, q2_prox_build(pkt, Q2_PROX_PKT_CAL, Q2_PROX_SEQ_CAL, &p->cal));
+ 		p->cal_status = rc == 0 ? wait_status(p, Q2_PROX_SEQ_CAL) : rc;
+ 	}
++	pthread_mutex_unlock(&q2_sb_tx_lock);
+ 	SAY("config version status %lld, calibration status %lld\n", (long long)p->version_status,
+ 	    (long long)p->cal_status);
+ 	if (p->version_status != 0 || p->cal_status != 0) {
+@@ -394,7 +422,9 @@ prox_open(struct q2_prox *p, char *err, size_t len)
+ 		close_all(p);
+ 		return false;
+ 	}
++	pthread_mutex_lock(&q2_sb_tx_lock);
+ 	rc = send_pkt(p, pkt, q2_prox_build(pkt, Q2_PROX_PKT_ENABLE, Q2_PROX_SEQ_ENABLE, NULL));
++	pthread_mutex_unlock(&q2_sb_tx_lock);
+ 	if (rc != 0) {
+ 		set_err(err, len, "enable: %s", strerror(-rc));
+ 		close_all(p);
+diff --git a/src/xrt/drivers/quest2/q2_reopen.h b/src/xrt/drivers/quest2/q2_reopen.h
+new file mode 100644
+index 00000000..34d41743
+--- /dev/null
++++ b/src/xrt/drivers/quest2/q2_reopen.h
+@@ -0,0 +1,89 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Quest 2: a sensor reader's device after a read error: closed and opened again, at growing intervals.
++ *
++ * Only the reading side (syncboss_stream0, syncboss_control0): nothing is sent to the MCU and syncboss0, which keeps it
++ * up, stays as it is. When the MCU itself has stopped, the samples stay away and the owner restarts the parts
++ * (q2_tracker.c).
++ *
++ * Pure C (no Monado types) so a host test can link its users.
++ * @ingroup drv_quest2
++ */
++
++#pragma once
++
++#include <errno.h>
++#include <fcntl.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <time.h>
++#include <unistd.h>
++
++#define Q2_REOPEN_FIRST_NS 100000000LL
++#define Q2_REOPEN_MOST_NS 5000000000LL
++#define Q2_REOPEN_STEP_NS 20000000LL
++
++//! Zero at the reader's start.
++struct q2_reopen
++{
++	int64_t wait_ns, next_ns; //!< wait_ns 0: reading
++	uint64_t losses;
++};
++
++static inline int64_t
++q2_reopen_now(void)
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
++}
++
++//! A read failed: @p fd is closed. True for the first failure of a row, the one to log.
++static inline bool
++q2_reopen_lost(struct q2_reopen *r, int *fd)
++{
++	if (*fd >= 0) {
++		close(*fd);
++		*fd = -1;
++	}
++	bool first = r->wait_ns == 0;
++	r->losses += first;
++	r->wait_ns = first ? Q2_REOPEN_FIRST_NS : r->wait_ns * 2;
++	r->wait_ns = r->wait_ns > Q2_REOPEN_MOST_NS ? Q2_REOPEN_MOST_NS : r->wait_ns;
++	r->next_ns = q2_reopen_now() + r->wait_ns;
++	return first;
++}
++
++//! While @p fd is closed: sleeps a step, or opens @p dir / @p name when it is time. True when it is open.
++static inline bool
++q2_reopen_step(struct q2_reopen *r, int *fd, const char *dir, const char *name)
++{
++	if (*fd >= 0) {
++		return true;
++	}
++	if (q2_reopen_now() < r->next_ns) {
++		struct timespec ts = {0, Q2_REOPEN_STEP_NS};
++		nanosleep(&ts, NULL);
++		return false;
++	}
++	char path[256];
++	snprintf(path, sizeof(path), "%s/%s", dir, name);
++	*fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
++	if (*fd < 0) {
++		q2_reopen_lost(r, fd);
++		return false;
++	}
++	return true;
++}
++
++//! Data was read. True when that ends a failure, to log.
++static inline bool
++q2_reopen_good(struct q2_reopen *r)
++{
++	bool was = r->wait_ns != 0;
++	r->wait_ns = 0;
++	return was;
++}
+-- 
+2.53.0
+

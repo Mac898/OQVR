@@ -1,0 +1,703 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 26 Dec 2026 21:19:13 +1100
+Subject: [PATCH 153/154] st/steamvr_drv: the head's velocity goes to SteamVR
+ with its pose
+
+The driver gave SteamVR the head pose predicted for the frame's display time
+and no velocity, so that its compositor rendered exactly that pose. An
+application that looks further ahead got the same pose: Steam Link's PC draws
+a picture for 35 to 60 ms later, and drew it for where the head had been.
+
+The pose given is now the one from which SteamVR's own step ahead (to the next
+vsync and the light after it) leads to that same predicted pose, with the
+velocity of that step. The compositor renders what it did before, and an
+application can look as far ahead as it needs. A step faster than a head moves
+(the tracker's origin moved) gives no velocity. OVRD_HEAD_VELOCITY=1 turns it
+on; the default is as before.
+
+A log line per 600 frames says how far off the poses given were four frames
+later, with the velocity and without.
+---
+ .../steamvr_drv/ovrd_display_link.cpp         |   4 +-
+ .../steamvr_drv/ovrd_display_link.hpp         |   9 +-
+ .../steamvr_drv/ovrd_driver.cpp               |  69 +++--
+ .../steamvr_drv/ovrd_head_motion.hpp          | 203 ++++++++++++++
+ tests/CMakeLists.txt                          |   5 +
+ tests/tests_steamvr_head_motion.cpp           | 254 ++++++++++++++++++
+ 6 files changed, 523 insertions(+), 21 deletions(-)
+ create mode 100644 src/xrt/state_trackers/steamvr_drv/ovrd_head_motion.hpp
+ create mode 100644 tests/tests_steamvr_head_motion.cpp
+
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
+index a10ff135..4e536ef8 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
+@@ -11,7 +11,7 @@
+  * display period whether the compositor presents or not:
+  *
+  * - wait_frame and begin_frame; the head pose for the frame's display time is
+- *   published to SteamVR with no velocity (the compositor then renders exactly
++ *   published to SteamVR (ovrd_head_motion.hpp: the compositor renders exactly
+  *   it) and kept under the next vsync number; VSYNC to the layer, whose display
+  *   events and vblank counter follow it;
+  * - PRESENT (rendering complete; the layer waited for it on the GPU): the image
+@@ -849,7 +849,7 @@ OvrdDisplayLink::begin_frame()
+ 	const uint64_t seq = m_seq;
+ 	m_vsync_times[seq % OvrdPoseRing::kSize] = {seq, vsync_ns, m_display_time_ns};
+ 	struct xrt_pose head = {};
+-	if (m_publish_pose && m_publish_pose(m_display_time_ns, &head)) {
++	if (m_publish_pose && m_publish_pose(vsync_ns, m_period_ns, m_display_time_ns, &head)) {
+ 		m_poses.put(seq, head);
+ 	}
+ 	m_summary.pose_publish.add((double)((int64_t)os_monotonic_get_ns() - vsync_ns) / 1e6);
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp
+index 8dc9af50..affcaed6 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp
+@@ -28,11 +28,12 @@ extern "C" {
+ }
+ 
+ /*!
+- * The head pose to publish to SteamVR for a frame shown at a display time:
+- * publishes it (with no velocity, so that SteamVR renders exactly this pose
+- * whatever time it predicts for) and returns it. False if there is none.
++ * The head pose to publish to SteamVR for a frame shown at a display time
++ * and rendered after a vsync: publishes it (so that SteamVR renders exactly this
++ * pose, see ovrd_head_motion.hpp) and returns it. False if there is none.
+  */
+-using ovrd_publish_pose_fn = std::function<bool(int64_t display_time_ns, struct xrt_pose *out_head)>;
++using ovrd_publish_pose_fn = std::function<bool(
++    int64_t vsync_ns, int64_t period_ns, int64_t display_time_ns, struct xrt_pose *out_head)>;
+ 
+ /*!
+  * The poses published per vsync, for the frame the compositor renders after it.
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp b/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
+index 3a5d8ad4..7bda0224 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
+@@ -30,6 +30,7 @@
+ #include "ovrd_scanout.hpp"
+ #include "ovrd_frame_controller.hpp"
+ #include "ovrd_controller_origin.hpp"
++#include "ovrd_head_motion.hpp"
+ #include "openvr_driver.h"
+ 
+ extern "C" {
+@@ -94,6 +95,9 @@ DEBUG_GET_ONCE_BOOL_OPTION(ovrd_frame_controller, OVRD_FRAME_CONTROLLER_ENV, fal
+ //! A Touch controller's pose has the origin SteamVR expects of its type (IPC driver only).
+ DEBUG_GET_ONCE_BOOL_OPTION(ovrd_controller_match, OVRD_CONTROLLER_MATCH_ENV, true)
+ 
++//! SteamVR gets the head's velocity with its pose; without it, a pose that stands still.
++DEBUG_GET_ONCE_BOOL_OPTION(ovrd_head_velocity, OVRD_HEAD_VELOCITY_ENV, false)
++
+ //! SteamVR universe of every device: not 0 (invalid) or 1 (reserved for Oculus).
+ static constexpr uint64_t kUniverseId = 2;
+ 
+@@ -1388,6 +1392,7 @@ public:
+ 		m_flIPD = actual_ipd;
+ 
+ 		ovrd_log("Seconds from Vsync to Photons: %f\n", m_flSecondsFromVsyncToPhotons);
++		ovrd_log("head pose with its velocity: %d (%s)\n", m_head_velocity, OVRD_HEAD_VELOCITY_ENV);
+ 		ovrd_log("Display Frequency: %f\n", m_flDisplayFrequency);
+ 		ovrd_log("IPD: %f\n", m_flIPD);
+ 	};
+@@ -1432,7 +1437,7 @@ public:
+ 	//! Once a second from RunFrame: tell SteamVR when Monado's eye separation changed (the wearer moved the lenses).
+ 	void FollowEyeSeparation();
+ 	//! Publish the head pose for a frame shown at @p display_time_ns (see ovrd_publish_pose_fn).
+-	bool PublishPoseAt(int64_t display_time_ns, struct xrt_pose *out_head);
++	bool PublishPoseAt(int64_t vsync_ns, int64_t period_ns, int64_t display_time_ns, struct xrt_pose *out_head);
+ 
+ 	// IVRDisplayComponent
+ 	virtual void GetWindowBounds(int32_t *pnX, int32_t *pnY, uint32_t *pnWidth, uint32_t *pnHeight);
+@@ -1460,6 +1465,10 @@ private:
+ 	vr::PropertyContainerHandle_t m_ulPropertyContainer = vr::k_ulInvalidPropertyContainer;
+ 
+ 	float m_flSecondsFromVsyncToPhotons = -1;
++	bool m_head_velocity = debug_get_bool_option_ovrd_head_velocity();
++	//! How well the poses given foretell the head, a log line per so many frames (display link's thread).
++	static constexpr uint32_t kForecastFrames = 600;
++	OvrdHeadForecast m_forecast;
+ 	float m_flDisplayFrequency = -1;
+ 	//! The display's own rate (the highest Monado offers); m_flDisplayFrequency is lower when an app rate was asked.
+ 	float m_flPanelFrequency = -1;
+@@ -1803,15 +1812,14 @@ CDeviceDriver_Monado::PoseAt(int64_t at_ns)
+ }
+ 
+ bool
+-CDeviceDriver_Monado::PublishPoseAt(int64_t display_time_ns, struct xrt_pose *out_head)
++CDeviceDriver_Monado::PublishPoseAt(int64_t vsync_ns,
++                                    int64_t period_ns,
++                                    int64_t display_time_ns,
++                                    struct xrt_pose *out_head)
+ {
+ 	vr::DriverPose_t t = PoseAt(display_time_ns);
+ 
+-	/*
+-	 * Predicted for the frame's display time already: no velocity, so SteamVR
+-	 * renders this pose whatever time it predicts for, and the display link
+-	 * knows the pose of each frame. No head model either (it would move the pose).
+-	 */
++	// Without a velocity SteamVR renders this pose, whatever time it wants one for. No head model (it would move it).
+ 	for (int i = 0; i < 3; i++) {
+ 		t.vecVelocity[i] = 0;
+ 		t.vecAcceleration[i] = 0;
+@@ -1820,18 +1828,47 @@ CDeviceDriver_Monado::PublishPoseAt(int64_t display_time_ns, struct xrt_pose *ou
+ 	}
+ 	t.poseTimeOffset = 0;
+ 	t.shouldApplyHeadModel = false;
++
++	const struct xrt_pose head = {
++	    {(float)t.qRotation.x, (float)t.qRotation.y, (float)t.qRotation.z, (float)t.qRotation.w},
++	    {(float)t.vecPosition[0], (float)t.vecPosition[1], (float)t.vecPosition[2]},
++	};
++
++	// With one: the pose as long before the display time as SteamVR looks ahead for this frame, and the way there.
++	struct ovrd_head_motion m = {};
++	if (t.poseIsValid && m_head_velocity) {
++		const int64_t lead_ns =
++		    ovrd_head_lead_ns(os_monotonic_get_ns(), vsync_ns, period_ns, m_flSecondsFromVsyncToPhotons);
++		const vr::DriverPose_t b = PoseAt(display_time_ns - lead_ns);
++		const struct xrt_pose before = {
++		    {(float)b.qRotation.x, (float)b.qRotation.y, (float)b.qRotation.z, (float)b.qRotation.w},
++		    {(float)b.vecPosition[0], (float)b.vecPosition[1], (float)b.vecPosition[2]},
++		};
++		if (b.poseIsValid && ovrd_head_motion_between(before, head, lead_ns, &m)) {
++			t.qRotation = b.qRotation;
++			for (int i = 0; i < 3; i++) {
++				t.vecPosition[i] = b.vecPosition[i];
++				t.vecVelocity[i] = m.linear[i];
++				t.vecAngularVelocity[i] = m.angular[i];
++			}
++		}
++	}
+ 	vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_trackedDeviceIndex, t, sizeof(vr::DriverPose_t));
+ 
+ 	if (!t.poseIsValid) {
+ 		return false;
+ 	}
+-	out_head->orientation.x = (float)t.qRotation.x;
+-	out_head->orientation.y = (float)t.qRotation.y;
+-	out_head->orientation.z = (float)t.qRotation.z;
+-	out_head->orientation.w = (float)t.qRotation.w;
+-	out_head->position.x = (float)t.vecPosition[0];
+-	out_head->position.y = (float)t.vecPosition[1];
+-	out_head->position.z = (float)t.vecPosition[2];
++	*out_head = head;
++
++	m_forecast.add(display_time_ns, head, m);
++	if (m_forecast.count() >= kForecastFrames) {
++		const OvrdHeadForecast::Result r = m_forecast.take();
++		ovrd_log("head pose: %.1f ms ahead (mean/max of %u frames): off by %.2f/%.2f deg %.1f/%.1f mm; standing "
++		         "still it would be %.2f/%.2f deg %.1f/%.1f mm\n",
++		         r.ahead_ms, r.count, r.moving.deg_sum / r.count, r.moving.deg_max, r.moving.mm_sum / r.count,
++		         r.moving.mm_max, r.still.deg_sum / r.count, r.still.deg_max, r.still.mm_sum / r.count,
++		         r.still.mm_max);
++	}
+ 	return true;
+ }
+ 
+@@ -2168,7 +2205,9 @@ CServerDriver_Monado::Init(vr::IVRDriverContext *pDriverContext)
+ 	if (g_direct_mode && !debug_get_bool_option_ovrd_direct_mode()) {
+ 		CDeviceDriver_Monado *hmd = m_MonadoDeviceDriver;
+ 		m_link = new OvrdDisplayLink(m_xsys, m_xsysc, m_xhmd);
+-		auto publish = [hmd](int64_t t, struct xrt_pose *out) { return hmd->PublishPoseAt(t, out); };
++		auto publish = [hmd](int64_t vsync_ns, int64_t period_ns, int64_t t, struct xrt_pose *out) {
++			return hmd->PublishPoseAt(vsync_ns, period_ns, t, out);
++		};
+ 		m_link->set_app_rate(hmd->GetAppRate());
+ 		if (debug_get_bool_option_ovrd_display_scanout()) {
+ 			struct ovrd_display_mode panel = {};
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_head_motion.hpp b/src/xrt/state_trackers/steamvr_drv/ovrd_head_motion.hpp
+new file mode 100644
+index 00000000..66e0c1ce
+--- /dev/null
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_head_motion.hpp
+@@ -0,0 +1,203 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  The head pose and velocity given to SteamVR for a frame.
++ *
++ * SteamVR takes a pose as the head's place now and turns it on by its velocity
++ * to the time it wants. Its own compositor wants the light of the frame after
++ * the next vsync; an application that streams from a PC looks several refreshes
++ * further ahead, and without a velocity gets a head that stands still.
++ *
++ * Monado knows the pose for the time the frame is really shown. So the pose
++ * given is the one from which SteamVR's step to its own time for that frame
++ * leads exactly there, whatever the difference between the two times is.
++ * On SteamVR's clock that is the pose at the time of the call: its offset is 0.
++ *
++ * @ingroup st_ovrd
++ */
++
++#pragma once
++
++#include "xrt/xrt_defines.h"
++
++#include <cmath>
++#include <cstdint>
++
++#define OVRD_HEAD_VELOCITY_ENV "OVRD_HEAD_VELOCITY"
++
++struct ovrd_head_motion
++{
++	//! Metres per second, in the space of the poses.
++	double linear[3];
++	//! Radians per second about the head's own axes, as for the controllers. OpenVR's documentation has them in the
++	//! space of the poses; the two are the same for an upright head only.
++	double angular[3];
++};
++
++//! From now until the light of the frame rendered after the vsync at @p vsync_ns, as SteamVR counts it.
++static inline int64_t
++ovrd_head_lead_ns(int64_t now_ns, int64_t vsync_ns, int64_t period_ns, float vsync_to_photons_s)
++{
++	return vsync_ns + period_ns + (int64_t)((double)vsync_to_photons_s * 1e9) - now_ns;
++}
++
++//! The steady motion that leads from @p from to @p to in @p dt_s seconds.
++static inline void
++ovrd_head_step(const struct xrt_pose &from, const struct xrt_pose &to, double dt_s, struct ovrd_head_motion *out)
++{
++	out->linear[0] = ((double)to.position.x - from.position.x) / dt_s;
++	out->linear[1] = ((double)to.position.y - from.position.y) / dt_s;
++	out->linear[2] = ((double)to.position.z - from.position.z) / dt_s;
++
++	// The rotation from one to the other, seen from the head: conjugate(from) * to.
++	const double aw = from.orientation.w, ax = -(double)from.orientation.x, ay = -(double)from.orientation.y,
++	             az = -(double)from.orientation.z;
++	const double bw = to.orientation.w, bx = to.orientation.x, by = to.orientation.y, bz = to.orientation.z;
++	const double w = aw * bw - ax * bx - ay * by - az * bz;
++	const double v[3] = {aw * bx + ax * bw + ay * bz - az * by, aw * by - ax * bz + ay * bw + az * bx,
++	                     aw * bz + ax * by - ay * bx + az * bw};
++	const double s = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
++	// The short way round.
++	const double angle = 2.0 * std::atan2(s, std::fabs(w));
++	const double scale = s > 1e-12 ? (w < 0.0 ? -angle : angle) / s / dt_s : 0.0;
++	for (int i = 0; i < 3; i++) {
++		out->angular[i] = v[i] * scale;
++	}
++}
++
++/*!
++ * The same for two poses @p dt_ns apart. False, and no motion, when it is faster
++ * than a head: the tracker moved its origin between the two, and the step would
++ * be thrown ahead several times over.
++ */
++static inline bool
++ovrd_head_motion_between(const struct xrt_pose &from,
++                         const struct xrt_pose &to,
++                         int64_t dt_ns,
++                         struct ovrd_head_motion *out)
++{
++	constexpr double kMaxLinear = 6.0;
++	constexpr double kMaxAngular = 30.0;
++
++	*out = {};
++	if (dt_ns <= 0) {
++		return false;
++	}
++	struct ovrd_head_motion m;
++	ovrd_head_step(from, to, (double)dt_ns / 1e9, &m);
++	const double lin = std::sqrt(m.linear[0] * m.linear[0] + m.linear[1] * m.linear[1] + m.linear[2] * m.linear[2]);
++	const double ang =
++	    std::sqrt(m.angular[0] * m.angular[0] + m.angular[1] * m.angular[1] + m.angular[2] * m.angular[2]);
++	if (!(lin <= kMaxLinear) || !(ang <= kMaxAngular)) {
++		return false;
++	}
++	*out = m;
++	return true;
++}
++
++//! Where @p pose is after @p dt_s of the motion @p m.
++static inline struct xrt_pose
++ovrd_head_ahead(const struct xrt_pose &pose, const struct ovrd_head_motion &m, double dt_s)
++{
++	const double h[3] = {m.angular[0] * dt_s / 2, m.angular[1] * dt_s / 2, m.angular[2] * dt_s / 2};
++	const double a = std::sqrt(h[0] * h[0] + h[1] * h[1] + h[2] * h[2]);
++	const double k = a > 1e-12 ? std::sin(a) / a : 1.0;
++	const double bx = h[0] * k, by = h[1] * k, bz = h[2] * k, bw = std::cos(a);
++	const struct xrt_quat &q = pose.orientation;
++	struct xrt_pose out;
++	out.orientation = {
++	    (float)(q.w * bx + q.x * bw + q.y * bz - q.z * by),
++	    (float)(q.w * by - q.x * bz + q.y * bw + q.z * bx),
++	    (float)(q.w * bz + q.x * by - q.y * bx + q.z * bw),
++	    (float)(q.w * bw - q.x * bx - q.y * by - q.z * bz),
++	};
++	out.position = {
++	    (float)(pose.position.x + m.linear[0] * dt_s),
++	    (float)(pose.position.y + m.linear[1] * dt_s),
++	    (float)(pose.position.z + m.linear[2] * dt_s),
++	};
++	return out;
++}
++
++/*!
++ * How well the poses given foretell the head: each one, kFrames frames later,
++ * against the pose of that later frame; as it was given and standing still.
++ */
++class OvrdHeadForecast
++{
++public:
++	static constexpr uint32_t kFrames = 4;
++
++	struct Error
++	{
++		double deg_sum, deg_max, mm_sum, mm_max;
++	};
++	struct Result
++	{
++		uint32_t count;
++		double ahead_ms; //!< mean
++		Error moving, still;
++	};
++
++	//! The head @p head at @p display_ns, moving by @p m.
++	void
++	add(int64_t display_ns, const struct xrt_pose &head, const struct ovrd_head_motion &m)
++	{
++		Entry &e = m_ring[m_next % kFrames];
++		const int64_t dt_ns = display_ns - e.display_ns;
++		// A pause in the frames is no forecast.
++		if (m_next >= kFrames && dt_ns > 0 && dt_ns < kMaxNs) {
++			m_result.count++;
++			m_result.ahead_ms += ((double)dt_ns / 1e6 - m_result.ahead_ms) / m_result.count;
++			compare(ovrd_head_ahead(e.head, e.motion, (double)dt_ns / 1e9), head, &m_result.moving);
++			compare(e.head, head, &m_result.still);
++		}
++		e = {display_ns, head, m};
++		m_next++;
++	}
++
++	//! The result since the last call.
++	Result
++	take()
++	{
++		const Result r = m_result;
++		m_result = {};
++		return r;
++	}
++
++	uint32_t
++	count() const
++	{
++		return m_result.count;
++	}
++
++private:
++	static constexpr int64_t kMaxNs = 100000000;
++	struct Entry
++	{
++		int64_t display_ns;
++		struct xrt_pose head;
++		struct ovrd_head_motion motion;
++	};
++
++	static void
++	compare(const struct xrt_pose &a, const struct xrt_pose &b, Error *e)
++	{
++		struct ovrd_head_motion d; // over a second: the difference itself
++		ovrd_head_step(a, b, 1.0, &d);
++		const double deg =
++		    std::sqrt(d.angular[0] * d.angular[0] + d.angular[1] * d.angular[1] + d.angular[2] * d.angular[2]) *
++		    180.0 / 3.14159265358979323846;
++		const double mm =
++		    std::sqrt(d.linear[0] * d.linear[0] + d.linear[1] * d.linear[1] + d.linear[2] * d.linear[2]) * 1e3;
++		e->deg_sum += deg;
++		e->mm_sum += mm;
++		e->deg_max = deg > e->deg_max ? deg : e->deg_max;
++		e->mm_max = mm > e->mm_max ? mm : e->mm_max;
++	}
++
++	Entry m_ring[kFrames] = {};
++	uint64_t m_next = 0;
++	Result m_result = {};
++};
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 576ee7ee..0f34aa90 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -55,6 +55,7 @@ if(XRT_HAVE_VULKAN)
+ 		tests_steamvr_projection
+ 		tests_steamvr_frame_controller
+ 		tests_steamvr_controller_origin
++		tests_steamvr_head_motion
+ 		tests_comp_display_images
+ 		)
+ 	if(XRT_BUILD_DRIVER_SIMULATED AND NOT WIN32)
+@@ -222,6 +223,10 @@ if(XRT_HAVE_VULKAN)
+ 	target_include_directories(
+ 		tests_steamvr_projection PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/steamvr_drv
+ 		)
++	target_link_libraries(tests_steamvr_head_motion PRIVATE aux_math)
++	target_include_directories(
++		tests_steamvr_head_motion PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/steamvr_drv
++		)
+ 	target_link_libraries(tests_steamvr_controller_origin PRIVATE aux_math)
+ 	target_include_directories(
+ 		tests_steamvr_controller_origin PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/steamvr_drv
+diff --git a/tests/tests_steamvr_head_motion.cpp b/tests/tests_steamvr_head_motion.cpp
+new file mode 100644
+index 00000000..dfa9fb51
+--- /dev/null
++++ b/tests/tests_steamvr_head_motion.cpp
+@@ -0,0 +1,254 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief The SteamVR driver's head pose: SteamVR's step ahead by the velocity ends at the pose Monado predicted.
++ */
++
++#include "ovrd_head_motion.hpp"
++
++#include "math/m_api.h"
++
++#include "catch_amalgamated.hpp"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++
++
++//! SteamVR's prediction: the position by the linear velocity, the rotation about the head's own axes.
++static struct xrt_pose
++steamvr_ahead(const struct xrt_pose &pose, const struct ovrd_head_motion &m, double dt)
++{
++	struct xrt_pose out = pose;
++	out.position.x += (float)(m.linear[0] * dt);
++	out.position.y += (float)(m.linear[1] * dt);
++	out.position.z += (float)(m.linear[2] * dt);
++	const double half[3] = {m.angular[0] * dt / 2, m.angular[1] * dt / 2, m.angular[2] * dt / 2};
++	const double a = std::sqrt(half[0] * half[0] + half[1] * half[1] + half[2] * half[2]);
++	const double k = a > 1e-12 ? std::sin(a) / a : 1.0;
++	struct xrt_quat step = {(float)(half[0] * k), (float)(half[1] * k), (float)(half[2] * k), (float)std::cos(a)};
++	math_quat_rotate(&pose.orientation, &step, &out.orientation);
++	return out;
++}
++
++static double
++degrees_between(const struct xrt_quat &a, const struct xrt_quat &b)
++{
++	const double d = std::fabs((double)a.x * b.x + (double)a.y * b.y + (double)a.z * b.z + (double)a.w * b.w);
++	return 2.0 * std::acos(d < 1.0 ? d : 1.0) * 180.0 / M_PI;
++}
++
++static struct xrt_pose
++turned(const struct xrt_pose &pose, struct xrt_vec3 rad_s, struct xrt_vec3 m_s, double dt)
++{
++	return steamvr_ahead(pose, {{m_s.x, m_s.y, m_s.z}, {rad_s.x, rad_s.y, rad_s.z}}, dt);
++}
++
++static struct xrt_pose
++tilted_head()
++{
++	struct xrt_pose p = {{0.2f, -0.5f, 0.3f, 0.75f}, {0.4f, 1.6f, -0.2f}};
++	math_quat_normalize(&p.orientation);
++	return p;
++}
++
++TEST_CASE("SteamVR's time for a frame: the next vsync and the light after it")
++{
++	CHECK(ovrd_head_lead_ns(1000000, 1000000, 8333333, 0.011f) / 1000 == 19333);
++	CHECK(ovrd_head_lead_ns(1200000, 1000000, 8333333, 0.011f) / 1000 == 19133);
++}
++
++TEST_CASE("the pose given leads to the predicted one, and further on")
++{
++	const struct xrt_vec3 rad_s = {0.6f, 3.0f, -0.4f};
++	const struct xrt_vec3 m_s = {0.5f, -0.1f, 0.2f};
++	const struct xrt_pose before = tilted_head();
++	const double lead = 0.0193;
++	struct xrt_pose at = turned(before, rad_s, m_s, lead);
++
++	SECTION("as it is") {}
++	SECTION("with the other sign of the same rotation")
++	{
++		at.orientation = {-at.orientation.x, -at.orientation.y, -at.orientation.z, -at.orientation.w};
++	}
++
++	struct ovrd_head_motion m;
++	REQUIRE(ovrd_head_motion_between(before, at, 19300000, &m));
++	const struct xrt_pose own = steamvr_ahead(before, m, lead);
++	CHECK(degrees_between(own.orientation, at.orientation) < 0.06);
++	CHECK(own.position.x == Catch::Approx(at.position.x).margin(1e-5));
++
++	// A stream's picture is 47 ms away. Standing still it would be 5 degrees and 14 mm off.
++	const struct xrt_pose far = turned(before, rad_s, m_s, 0.047);
++	const struct xrt_pose got = steamvr_ahead(before, m, 0.047);
++	CHECK(degrees_between(got.orientation, far.orientation) < 0.1);
++	CHECK(got.position.x == Catch::Approx(far.position.x).margin(1e-4));
++	CHECK(degrees_between(at.orientation, far.orientation) > 4.0);
++}
++
++TEST_CASE("a still head has no velocity, a moved origin gives none")
++{
++	const struct xrt_pose head = tilted_head();
++	struct ovrd_head_motion m;
++	REQUIRE(ovrd_head_motion_between(head, head, 19300000, &m));
++	for (int i = 0; i < 3; i++) {
++		CHECK(std::fabs(m.linear[i]) < 1e-9);
++		CHECK(std::fabs(m.angular[i]) < 1e-3);
++	}
++
++	struct xrt_pose jumped = head;
++	jumped.position.x += 0.5f;
++	CHECK_FALSE(ovrd_head_motion_between(head, jumped, 19300000, &m));
++	CHECK(m.linear[0] == 0.0);
++	jumped = turned(head, {0.f, 60.f, 0.f}, {0.f, 0.f, 0.f}, 0.0193);
++	CHECK_FALSE(ovrd_head_motion_between(head, jumped, 19300000, &m));
++	CHECK_FALSE(ovrd_head_motion_between(head, head, 0, &m));
++}
++
++TEST_CASE("the forecast's error: with the motion none, standing still what the head did meanwhile")
++{
++	const struct xrt_vec3 rad_s = {0.f, 2.0f, 0.f};
++	const struct xrt_vec3 m_s = {0.3f, 0.f, 0.f};
++	const struct ovrd_head_motion m = {{0.3, 0., 0.}, {0., 2.0, 0.}};
++	OvrdHeadForecast f;
++	for (int i = 0; i < 20; i++) {
++		f.add(i * (int64_t)8333333, turned(tilted_head(), rad_s, m_s, i * 0.008333333), m);
++	}
++	// A stall: the frames across it are not counted.
++	f.add((int64_t)10000000000, tilted_head(), m);
++
++	const OvrdHeadForecast::Result r = f.take();
++	CHECK(r.count == 20 - OvrdHeadForecast::kFrames);
++	CHECK(r.ahead_ms == Catch::Approx(33.33).margin(0.01));
++	CHECK(r.moving.deg_max < 0.1);
++	CHECK(r.moving.mm_max < 0.1);
++	CHECK(r.still.deg_sum / r.count == Catch::Approx(3.82).margin(0.1));
++	CHECK(r.still.mm_sum / r.count == Catch::Approx(10.0).margin(0.1));
++	CHECK(f.count() == 0);
++}
++
++/*
++ * A stream: the driver gives a pose at each vsync, the PC asks for one per picture, 8.33 ms apart with the jitter of a
++ * real stream, and gets the last one with its age. It draws for the light it expects of its picture.
++ */
++struct Stream
++{
++	double deg_mean = 0, deg_max = 0;
++	int same = 0;    //!< pictures drawn for the view of the one before
++	int doubled = 0; //!< the view turned on by over one and a half pictures' worth
++	int pictures = 0;
++};
++
++static constexpr double kPeriod = 1.0 / 120, kLead = kPeriod + 0.011, kDisplay = 0.0158;
++
++//! @p yaw_deg: the head's angle at a time; @p off_s: how much further the PC looks than its picture takes.
++template <typename F>
++static Stream
++stream(F yaw_deg, bool velocity, double light_after_s, double off_s)
++{
++	const auto head = [&](double t) {
++		return turned(tilted_head(), {0.f, (float)(yaw_deg(t) * M_PI / 180), 0.f}, {}, 1.0);
++	};
++	Stream r;
++	uint32_t rnd = 1;
++	struct xrt_pose last = {}, last_head = {};
++	for (int i = 1; i <= 1200; i++) {
++		rnd = rnd * 1103515245u + 12345u;
++		const double asked = 1.0 + i * 1.0007 * kPeriod + ((rnd >> 16) % 1000 / 1000.0 - 0.5) * 0.0035;
++		const double vsync = std::floor(asked / kPeriod) * kPeriod;
++
++		struct xrt_pose given = head(vsync + kDisplay);
++		struct ovrd_head_motion m = {};
++		if (velocity) {
++			const struct xrt_pose before = head(vsync + kDisplay - kLead);
++			REQUIRE(ovrd_head_motion_between(before, given, (int64_t)(kLead * 1e9), &m));
++			// The headset's own compositor: the predicted pose, as without the velocity.
++			CHECK(degrees_between(steamvr_ahead(before, m, kLead).orientation, given.orientation) < 0.06);
++			given = before;
++		}
++		const double light = asked + light_after_s;
++		const struct xrt_pose drawn = steamvr_ahead(given, m, light + off_s - vsync);
++		// SteamVR's clock has a light as much later than the display as its lead is longer.
++		const struct xrt_pose truth = head(light - (kLead - kDisplay));
++		const double deg = degrees_between(drawn.orientation, truth.orientation);
++		r.deg_mean += deg;
++		r.deg_max = std::max(r.deg_max, deg);
++		const double turn = degrees_between(last_head.orientation, truth.orientation);
++		if (i > 1 && turn > 0.4) {
++			const double step = degrees_between(last.orientation, drawn.orientation) / (100 * kPeriod);
++			r.same += step < 0.1 ? 1 : 0;
++			r.doubled += step > 1.6 ? 1 : 0;
++		}
++		last = drawn;
++		last_head = truth;
++		r.pictures++;
++	}
++	r.deg_mean /= r.pictures;
++	return r;
++}
++
++template <typename F>
++static void
++compare(const char *what, F yaw_deg, double ms, double off_ms, Stream *still, Stream *moving)
++{
++	*still = stream(yaw_deg, false, ms / 1e3, off_ms / 1e3);
++	*moving = stream(yaw_deg, true, ms / 1e3, off_ms / 1e3);
++	char line[240];
++	snprintf(line, sizeof(line), "%s, light %.1f ms after, PC's time off by %.0f ms: still %.2f/%.2f deg same %d doubled %d; "
++	         "velocity %.2f/%.2f deg same %d doubled %d", what, ms, off_ms, still->deg_mean, still->deg_max, still->same,
++	         still->doubled, moving->deg_mean, moving->deg_max, moving->same, moving->doubled);
++	INFO(line);
++	CHECK(moving->deg_mean < still->deg_mean / 2);
++	CHECK(moving->same == 0);
++	CHECK(moving->doubled == 0);
++}
++
++TEST_CASE("a PC's pictures of a turning head")
++{
++	const auto steady = [](double t) { return 100.0 * t; };
++	const auto shaken = [](double t) { return 16.0 * std::sin(2 * M_PI * t); }; // up to 100 degrees/s, once a second
++	Stream still, moving;
++	for (double ms : {36.2, 43.6, 50.0}) { // p5, median and p95 of a worn stream
++		compare("steady", steady, ms, 0, &still, &moving);
++		CHECK(still.deg_mean > 2.0);
++		CHECK(still.same > 0);
++		CHECK(still.doubled > 0);
++		CHECK(moving.deg_max < 0.1);
++	}
++	compare("shaken", shaken, 43.6, 0, &still, &moving);
++	CHECK(moving.deg_max < 1.0);
++	// The PC's own allowance for the way back is a constant: a tenth of a degree for each ms it is wrong.
++	compare("steady", steady, 43.6, 10, &still, &moving);
++	CHECK(moving.deg_mean == Catch::Approx(1.0).margin(0.05));
++}
++
++TEST_CASE("a pose that comes late: still in what the PC takes, and still foretelling")
++{
++	// Offset 0 from us; the PC takes off the pose's age and its allowance, and drops one 0.2 s or more away.
++	const struct xrt_vec3 rad_s = {0.f, (float)(100 * M_PI / 180), 0.f};
++	const struct xrt_pose before = tilted_head(), at = turned(before, rad_s, {}, kLead);
++	struct ovrd_head_motion m;
++	REQUIRE(ovrd_head_motion_between(before, at, (int64_t)(kLead * 1e9), &m));
++	for (double age : {0.008, 0.05, 0.1, 0.15}) {
++		CHECK(std::fabs(0.0 - age - 0.028) < 0.2);
++		const double dt = age + 0.028;
++		CHECK(degrees_between(steamvr_ahead(before, m, dt).orientation,
++		                      turned(before, rad_s, {}, dt).orientation) < 0.1);
++	}
++}
++
++TEST_CASE("an angular velocity in the wrong space throws a tilted head off, an upright one not")
++{
++	const struct xrt_quat pitch = {(float)std::sin(-15 * M_PI / 180), 0.f, 0.f, (float)std::cos(-15 * M_PI / 180)};
++	const double rate = 100.0 * M_PI / 180, dt = 0.0436; // about the room's vertical
++	const struct xrt_quat yaw = {0.f, (float)std::sin(rate * dt / 2), 0.f, (float)std::cos(rate * dt / 2)};
++	for (bool tilted : {false, true}) {
++		const struct xrt_pose head = {tilted ? pitch : xrt_quat{0.f, 0.f, 0.f, 1.f}, {}};
++		struct xrt_quat truth;
++		math_quat_rotate(&yaw, &head.orientation, &truth);
++		const struct xrt_pose wrong = steamvr_ahead(head, {{}, {0., rate, 0.}}, dt);
++		const double deg = degrees_between(wrong.orientation, truth);
++		CHECK((tilted ? deg > 2.0 : deg < 0.06));
++	}
++}

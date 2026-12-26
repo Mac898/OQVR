@@ -1,0 +1,359 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 26 Dec 2026 22:29:53 +1100
+Subject: [PATCH 162/162] st/steamvr_drv: a lost display, other counters and
+ unused display events answer plainly
+
+---
+ .../steamvr_drv/ovrd_display_fake.h           |  37 ++++++
+ .../display_layer/vk_layer_steamvr_display.c  | 120 ++++++++----------
+ tests/tests_steamvr_display.cpp               |  20 +++
+ 3 files changed, 107 insertions(+), 70 deletions(-)
+
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_fake.h b/src/xrt/state_trackers/steamvr_drv/ovrd_display_fake.h
+index 5b1116c7..90474491 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_fake.h
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_fake.h
+@@ -158,6 +158,43 @@ ovrd_fake_swapchain_fits(const VkSwapchainCreateInfoKHR *ci, const struct ovrd_d
+ 	       ci->imageArrayLayers == 1 && (ci->imageUsage & ~(VkImageUsageFlags)OVRD_DISPLAY_USAGE_MASK) == 0;
+ }
+ 
++/*!
++ * A display event's fence as a handle that carries all there is to know: the
++ * vsync it waits for (32 bits), the driver connection that counts it and a
++ * serial number (8 bits each). Nothing is kept for it: an application that
++ * never destroys its fences costs nothing, and one that waits again or
++ * destroys late still can. The mark in the top bits is on no GPU driver's
++ * handle: those are user space addresses or small numbers.
++ */
++#define OVRD_FAKE_EVENT_MARK 0xfe4cull
++
++static inline uint64_t
++ovrd_fake_event_handle(uint64_t target_seq, uint64_t conn, uint32_t serial)
++{
++	return OVRD_FAKE_EVENT_MARK << 48 | (conn & 0xff) << 40 | (uint64_t)(serial & 0xff) << 32 |
++	       (target_seq & 0xffffffffull);
++}
++
++static inline bool
++ovrd_fake_is_event(uint64_t handle)
++{
++	return handle >> 48 == OVRD_FAKE_EVENT_MARK;
++}
++
++//! Vsyncs from @p seq to the one the event waits for: 0 its own, negative past it.
++static inline int32_t
++ovrd_fake_event_ahead(uint64_t handle, uint64_t seq)
++{
++	return (int32_t)((uint32_t)handle - (uint32_t)seq);
++}
++
++//! Whether the event counts the vsyncs of connection @p conn.
++static inline bool
++ovrd_fake_event_of_conn(uint64_t handle, uint64_t conn)
++{
++	return ((handle >> 40) & 0xff) == (conn & 0xff);
++}
++
+ //! Whether the process is SteamVR's compositor: the only one the layer changes.
+ static inline bool
+ ovrd_fake_is_compositor(const char *exe_path)
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c b/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
+index a61526db..7ec06e54 100644
+--- a/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
++++ b/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
+@@ -1410,16 +1410,7 @@ struct surface
+ 	VkInstance instance;
+ };
+ 
+-struct event_fence
+-{
+-	uint64_t target_seq;
+-	//! The connection whose vsyncs it counts (g_link.conn).
+-	uint64_t conn;
+-	struct event_fence *next;
+-};
+-
+ static struct surface *g_surfaces[MAX_OBJECTS];
+-static struct event_fence *g_event_fences;
+ 
+ static bool
+ is_our_surface(VkSurfaceKHR s)
+@@ -1433,16 +1424,11 @@ is_our_surface(VkSurfaceKHR s)
+ 	return r;
+ }
+ 
+-//! Our display-event fence, or NULL. Call with the link lock held.
+-static struct event_fence *
+-event_fence_of(VkFence f)
++//! Whether the fence is a display event's, whose handle is all there is of it (ovrd_fake_event_handle).
++static bool
++is_event_fence(VkFence f)
+ {
+-	for (struct event_fence *e = g_event_fences; e != NULL; e = e->next) {
+-		if ((VkFence)(uintptr_t)e == f) {
+-			return e;
+-		}
+-	}
+-	return NULL;
++	return ovrd_fake_is_event((uint64_t)(uintptr_t)f);
+ }
+ 
+ /*!
+@@ -1465,17 +1451,19 @@ event_delay_ns(void)
+ 
+ //! When the fence signals: 0 now, else the time its vsync's delay ends; INT64_MAX before its vsync. With the lock.
+ static int64_t
+-event_fence_due(const struct event_fence *e)
++event_fence_due(VkFence e)
+ {
+-	if (e->conn != g_link.conn) {
++	const uint64_t handle = (uint64_t)(uintptr_t)e;
++	const int32_t ahead = ovrd_fake_event_ahead(handle, g_link.seq);
++	if (!ovrd_fake_event_of_conn(handle, g_link.conn)) {
+ 		// Of a connection before this one, whose vsyncs counted differently: nobody waits for it for ever.
+ 		return 0;
+ 	}
+-	if (g_link.seq < e->target_seq) {
++	if (ahead > 0) {
+ 		return INT64_MAX;
+ 	}
+ 	const int64_t delay = event_delay_ns();
+-	if (delay == 0 || g_link.seq > e->target_seq) {
++	if (delay == 0 || ahead < 0) {
+ 		return 0;
+ 	}
+ 	const struct vsync_rec *v = vsync_rec_of(g_link.seq);
+@@ -1483,13 +1471,13 @@ event_fence_due(const struct event_fence *e)
+ }
+ 
+ static bool
+-event_fence_done(const struct event_fence *e)
++event_fence_done(VkFence e)
+ {
+ 	return event_fence_due(e) == 0;
+ }
+ 
+ static void
+-event_fence_seen(const struct event_fence *e)
++event_fence_seen(void)
+ {
+ 	// The newest vsync, not the fence's own: after a late wake the compositor reads the newest one's pose.
+ 	if (g_link.seq > g_link.seen_seq) {
+@@ -1548,6 +1536,8 @@ struct swapchain
+ 	bool stop;
+ 	//! The connection and image set its images were given to the driver in (g_link.conn, images_gen).
+ 	uint64_t conn, images_gen;
++	//! Its end was logged (at the first acquire after it).
++	bool end_said;
+ 	//! Presents of each image the worker is not done with (it waits on done[]).
+ 	uint32_t worker_has[OVRD_DISPLAY_MAX_IMAGES];
+ 	//! done[] is reset and nothing submitted signals it: not to be waited for.
+@@ -1560,14 +1550,19 @@ struct swapchain
+ 
+ static struct swapchain *g_swapchains[MAX_OBJECTS];
+ 
+-//! VK_SUCCESS while the driver has @p sc's images, else what its calls answer. Call with the lock.
++/*!
++ * VK_SUCCESS while the driver has @p sc's images, else what its calls answer.
++ * Call with the lock. Two things end a swapchain: the connection to the driver
++ * is gone, or the compositor has given the driver a newer swapchain's images
++ * (the driver never replaces them by itself, and has dropped the older ones).
++ * Both are "surface lost": SteamVR's compositor asks again without a pause and
++ * for ever when an acquire is answered "out of date".
++ */
+ static VkResult
+ swapchain_state(const struct swapchain *sc)
+ {
+-	if (g_link.dead || sc->conn != g_link.conn) {
+-		return VK_ERROR_SURFACE_LOST_KHR;
+-	}
+-	return sc->images_gen == g_link.images_gen ? VK_SUCCESS : VK_ERROR_OUT_OF_DATE_KHR;
++	const bool has = !g_link.dead && sc->conn == g_link.conn && sc->images_gen == g_link.images_gen;
++	return has ? VK_SUCCESS : VK_ERROR_SURFACE_LOST_KHR;
+ }
+ 
+ static struct swapchain *
+@@ -2305,6 +2300,9 @@ swapchain_acquire(struct swapchain *sc, uint64_t timeout, VkSemaphore semaphore,
+ 	}
+ 	const VkResult state = swapchain_state(sc);
+ 	int32_t granted = state == VK_SUCCESS ? g_link.granted : -1;
++	const bool say_end = state != VK_SUCCESS && !sc->end_said;
++	const bool replaced = !g_link.dead && sc->conn == g_link.conn;
++	sc->end_said = sc->end_said || say_end;
+ 	if (granted >= 0) {
+ 		g_link.granted = -1;
+ 		struct vsync_rec *v = vsync_rec_of(g_link.seq);
+@@ -2316,6 +2314,10 @@ swapchain_acquire(struct swapchain *sc, uint64_t timeout, VkSemaphore semaphore,
+ 	link_unlock();
+ 	t_acct.acquire_ns += now_ns() - start;
+ 	t_acct.acquire_n++;
++	if (say_end) {
++		lprintf("swapchain: no more images from this one, surface lost: %s",
++		        replaced ? "the compositor has made a newer one" : "the connection to the driver ended");
++	}
+ 
+ 	if (granted < 0) {
+ 		return state != VK_SUCCESS ? state : timeout == 0 ? VK_NOT_READY : VK_TIMEOUT;
+@@ -3661,6 +3663,10 @@ layer_GetSwapchainCounterEXT(VkDevice device,
+ 	if (sc == NULL) {
+ 		return DEV(device)->GetSwapchainCounterEXT(device, swapchain, counter, value);
+ 	}
++	if (counter != VK_SURFACE_COUNTER_VBLANK_BIT_EXT) {
++		// Another counter's value would be taken for what it is not.
++		return VK_ERROR_UNKNOWN;
++	}
+ 	link_lock();
+ 	*value = g_link.seq;
+ 	link_unlock();
+@@ -3677,18 +3683,11 @@ layer_RegisterDisplayEventEXT(VkDevice device,
+ 	if (display != OUR_DISPLAY) {
+ 		return DEV(device)->RegisterDisplayEventEXT(device, display, info, alloc, fence);
+ 	}
+-	struct event_fence *e = calloc(1, sizeof(*e));
+-	if (e == NULL) {
+-		return VK_ERROR_OUT_OF_HOST_MEMORY;
+-	}
++	static uint32_t serial;
+ 	link_lock();
+-	e->target_seq = g_link.seq + 1;
+-	e->conn = g_link.conn;
+-	e->next = g_event_fences;
+-	g_event_fences = e;
++	*fence = (VkFence)(uintptr_t)ovrd_fake_event_handle(g_link.seq + 1, g_link.conn, serial++);
+ 	g_link.stats.events_registered++;
+ 	link_unlock();
+-	*fence = (VkFence)(uintptr_t)e;
+ 	return VK_SUCCESS;
+ }
+ 
+@@ -3732,18 +3731,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL
+ layer_GetFenceStatus(VkDevice device, VkFence fence)
+ {
+ 	link_lock();
+-	struct event_fence *e = event_fence_of(fence);
++	const bool event = is_event_fence(fence);
+ 	VkResult r = VK_NOT_READY;
+-	if (e != NULL && event_fence_done(e)) {
+-		event_fence_seen(e);
++	if (event && event_fence_done(fence)) {
++		event_fence_seen();
+ 		r = VK_SUCCESS;
+ 	}
+-	if (e != NULL) {
++	if (event) {
+ 		g_link.stats.events_found_signalled += r == VK_SUCCESS ? 1 : 0;
+ 		g_link.stats.events_found_pending += r == VK_SUCCESS ? 0 : 1;
+ 	}
+ 	link_unlock();
+-	if (e == NULL) {
++	if (!event) {
+ 		r = DEV(device)->GetFenceStatus(device, fence);
+ 		link_lock();
+ 		g_link.stats.fence_polls++;
+@@ -3966,18 +3965,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL
+ layer_WaitForFences(VkDevice device, uint32_t count, const VkFence *fences, VkBool32 wait_all, uint64_t timeout)
+ {
+ 	VkFence real[16];
+-	struct event_fence *events[16];
++	VkFence events[16];
+ 	uint32_t real_count = 0, event_count = 0;
+-	link_lock();
+ 	for (uint32_t i = 0; i < count; i++) {
+-		struct event_fence *e = event_fence_of(fences[i]);
+-		if (e != NULL && event_count < ARRAY_LEN(events)) {
+-			events[event_count++] = e;
+-		} else if (e == NULL && real_count < ARRAY_LEN(real)) {
++		const bool event = is_event_fence(fences[i]);
++		if (event && event_count < ARRAY_LEN(events)) {
++			events[event_count++] = fences[i];
++		} else if (!event && real_count < ARRAY_LEN(real)) {
+ 			real[real_count++] = fences[i];
+ 		}
+ 	}
+-	link_unlock();
+ 	if (event_count == 0) {
+ 		int64_t t0 = now_ns();
+ 		VkResult fr = DEV(device)->WaitForFences(device, count, fences, wait_all, timeout);
+@@ -4013,7 +4010,7 @@ layer_WaitForFences(VkDevice device, uint32_t count, const VkFence *fences, VkBo
+ 		if (wait_all ? done == event_count : done > 0) {
+ 			for (uint32_t i = 0; i < event_count; i++) {
+ 				if (event_fence_done(events[i])) {
+-					event_fence_seen(events[i]);
++					event_fence_seen();
+ 				}
+ 			}
+ 			r = VK_SUCCESS;
+@@ -4048,14 +4045,11 @@ layer_ResetFences(VkDevice device, uint32_t count, const VkFence *fences)
+ {
+ 	VkFence real[16];
+ 	uint32_t real_count = 0;
+-	link_lock();
+ 	for (uint32_t i = 0; i < count; i++) {
+-		struct event_fence *e = event_fence_of(fences[i]);
+-		if (e == NULL && real_count < ARRAY_LEN(real)) {
++		if (!is_event_fence(fences[i]) && real_count < ARRAY_LEN(real)) {
+ 			real[real_count++] = fences[i];
+ 		}
+ 	}
+-	link_unlock();
+ 	if (real_count == count) {
+ 		return DEV(device)->ResetFences(device, count, fences);
+ 	}
+@@ -4065,21 +4059,7 @@ layer_ResetFences(VkDevice device, uint32_t count, const VkFence *fences)
+ static VKAPI_ATTR void VKAPI_CALL
+ layer_DestroyFence(VkDevice device, VkFence fence, const VkAllocationCallbacks *alloc)
+ {
+-	link_lock();
+-	struct event_fence **p = &g_event_fences;
+-	bool ours = false;
+-	while (*p != NULL) {
+-		if ((VkFence)(uintptr_t)*p == fence) {
+-			struct event_fence *e = *p;
+-			*p = e->next;
+-			free(e);
+-			ours = true;
+-			break;
+-		}
+-		p = &(*p)->next;
+-	}
+-	link_unlock();
+-	if (!ours) {
++	if (!is_event_fence(fence)) {
+ 		DEV(device)->DestroyFence(device, fence, alloc);
+ 	}
+ }
+diff --git a/tests/tests_steamvr_display.cpp b/tests/tests_steamvr_display.cpp
+index cc478497..3284b0ba 100644
+--- a/tests/tests_steamvr_display.cpp
++++ b/tests/tests_steamvr_display.cpp
+@@ -142,6 +142,26 @@ TEST_CASE("the swapchain: enough images, the display's size, the compositor's fo
+ 	CHECK_FALSE(ovrd_fake_swapchain_fits(&ci, &scanout));
+ }
+ 
++TEST_CASE("a display event is all in its handle")
++{
++	const uint64_t e = ovrd_fake_event_handle(1001, 3, 7);
++	CHECK(ovrd_fake_is_event(e));
++	CHECK(ovrd_fake_event_ahead(e, 1000) == 1);
++	CHECK(ovrd_fake_event_ahead(e, 1001) == 0);
++	CHECK(ovrd_fake_event_ahead(e, 5000) < 0);
++	CHECK(ovrd_fake_event_of_conn(e, 3));
++	CHECK_FALSE(ovrd_fake_event_of_conn(e, 4));
++	CHECK(e != ovrd_fake_event_handle(1001, 3, 8));
++	// The vsync count passes 32 bits.
++	const uint64_t far = 0x1ffffffffull;
++	CHECK(ovrd_fake_event_ahead(ovrd_fake_event_handle(far + 1, 3, 0), far) == 1);
++	CHECK(ovrd_fake_event_ahead(ovrd_fake_event_handle(far, 3, 0), far + 1) == -1);
++	// A GPU driver's handles: none, a number, a heap address.
++	CHECK_FALSE(ovrd_fake_is_event(0));
++	CHECK_FALSE(ovrd_fake_is_event(42));
++	CHECK_FALSE(ovrd_fake_is_event(0x0000ffffa1b2c3d0ull));
++}
++
+ TEST_CASE("only SteamVR's compositor gets the display")
+ {
+ 	CHECK(ovrd_fake_is_compositor("/opt/steamvr/bin/linuxarm64/vrcompositor"));
+-- 
+2.53.0
+

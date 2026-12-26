@@ -1,0 +1,371 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sat, 26 Dec 2026 16:14:49 +1100
+Subject: [PATCH] u/rt_sched, ipc/server, c/multi: real-time priority for the
+ threads that serve SteamVR's display
+
+SteamVR's display threads and Monado's compositor are real-time, but the service's
+thread on SteamVR's socket and the one that waits for each frame's fence had normal
+priority: the display could wait behind any busy thread of the headset.
+
+With OQVR_DISPLAY_IPC_RT=1 (default 0) the two get SCHED_FIFO 40, below the
+compositor and level with SteamVR's threads, on the CPUs they had. The SteamVR
+driver asks for it with its session, one client has it at a time, and it ends with
+the session. Threads they start keep normal scheduling. The names 'ipc client rt'
+and 'comp waiter rt' show who has it. SteamVR's process has one connection, so its
+pose calls are served at this priority too.
+---
+ doc/quest2-native-linux.md                    |  1 +
+ src/xrt/auxiliary/util/u_rt_sched.c           | 46 ++++++++++++++++---
+ src/xrt/auxiliary/util/u_rt_sched.h           | 25 ++++++++++
+ .../compositor/multi/comp_multi_compositor.c  | 10 ++++
+ src/xrt/include/xrt/xrt_compositor.h          |  6 +++
+ src/xrt/ipc/server/ipc_server.h               | 20 ++++++++
+ src/xrt/ipc/server/ipc_server_handler.c       |  2 +
+ .../ipc/server/ipc_server_per_client_thread.c | 40 ++++++++++++++++
+ .../steamvr_drv/ovrd_display_link.cpp         |  1 +
+ 9 files changed, 145 insertions(+), 6 deletions(-)
+
+diff --git a/doc/quest2-native-linux.md b/doc/quest2-native-linux.md
+index 5569e803..f77ee42c 100644
+--- a/doc/quest2-native-linux.md
++++ b/doc/quest2-native-linux.md
+@@ -142,6 +142,7 @@ Each file documents its own switches at the top. The main ones:
+ | `OQVR_SCHED_UCLAMP=1\|0` | the utilisation clamps of those threads (default 1; needs CONFIG_UCLAMP_TASK) | `u_rt_sched.h` |
+ | `OQVR_COMP_CPUS`, `OQVR_IMU_CPUS`, `OQVR_WDOG_CPUS`, `OQVR_RENDER_CPUS` | a CPU list within 0-7 per role (defaults 6, 3, 0-6, inherited) | `u_rt_sched.h` |
+ | `OQVR_COMP_UCLAMP`, `OQVR_IMU_UCLAMP`, `OQVR_WDOG_UCLAMP` | MIN-MAX utilisation clamp per real-time role, 0..1024 (defaults 640-1024, 0-1024, 0-1024) | `u_rt_sched.h` |
++| `OQVR_DISPLAY_IPC_RT=1\|0` | SCHED_FIFO 40 for the two threads that serve SteamVR's display: the one on its socket (`ipc client rt`) and the one that waits for its frames' fences (`comp waiter rt`) (default 0; `OQVR_SCHED_RT=0` wins) | `u_rt_sched.h` |
+ | `OQVR_COMP_QUEUE_PRIO=high\|medium` | the compositor queue's global priority (default high) | `comp_vulkan.c` |
+ | `OQVR_OPTICS_FILE=path` | the optics file (required) | `q2_hmd.c` |
+ | `OQVR_HMD_IMU=1` | head orientation from the syncboss IMU (default: a fixed pose) | `q2_hmd.c` |
+diff --git a/src/xrt/auxiliary/util/u_rt_sched.c b/src/xrt/auxiliary/util/u_rt_sched.c
+index 63e685f6..bfd5c912 100644
+--- a/src/xrt/auxiliary/util/u_rt_sched.c
++++ b/src/xrt/auxiliary/util/u_rt_sched.c
+@@ -15,6 +15,7 @@
+ #include <errno.h>
+ #include <pthread.h>
+ #include <sched.h>
++#include <stdatomic.h>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -29,9 +30,9 @@ static const struct
+ {
+ 	const char *name;
+ 	int prio; //!< 0 = not a real-time role (its policy is left as it is)
+-	const char *cpus_env;
+-	const char *uclamp_env;
+-	unsigned cpus; //!< 0 = leave the thread's CPUs
++	const char *cpus_env;   //!< NULL = no switch
++	const char *uclamp_env; //!< NULL = no switch
++	unsigned cpus;          //!< 0 = leave the thread's CPUs
+ 	int uclamp_min;
+ 	int uclamp_max;
+ } g_layout[U_RT_ROLE_COUNT] = {
+@@ -39,6 +40,7 @@ static const struct
+     [U_RT_IMU] = {"imu reader", 42, "OQVR_IMU_CPUS", "OQVR_IMU_UCLAMP", 1u << 3, 0, 1024},
+     [U_RT_WATCHDOG] = {"watchdog", 43, "OQVR_WDOG_CPUS", "OQVR_WDOG_UCLAMP", U_RT_CPUS_NOT_PRIME, 0, 1024},
+     [U_RT_RENDER] = {"render thread", 0, "OQVR_RENDER_CPUS", NULL, 0, -1, -1},
++    [U_RT_DISPLAY_IPC] = {"display ipc", 40, NULL, NULL, 0, 0, 1024},
+ };
+ 
+ static void
+@@ -213,7 +215,7 @@ u_rt_sched_plan(enum u_rt_role role, bool on, int ncpus, struct u_rt_plan *out)
+ 	}
+ 
+ 	unsigned cpus = g_layout[role].cpus;
+-	const char *s = getenv(g_layout[role].cpus_env);
++	const char *s = g_layout[role].cpus_env != NULL ? getenv(g_layout[role].cpus_env) : NULL;
+ 	if (s != NULL && s[0] != '\0') {
+ 		unsigned m = 0;
+ 		if (u_rt_sched_parse_cpus(s, &m)) {
+@@ -237,7 +239,7 @@ u_rt_sched_plan(enum u_rt_role role, bool on, int ncpus, struct u_rt_plan *out)
+ 	bool clamp = uclamp_enabled(out->note, sizeof(out->note));
+ 	int mn = g_layout[role].uclamp_min;
+ 	int mx = g_layout[role].uclamp_max;
+-	s = getenv(g_layout[role].uclamp_env);
++	s = g_layout[role].uclamp_env != NULL ? getenv(g_layout[role].uclamp_env) : NULL;
+ 	if (s != NULL && s[0] != '\0') {
+ 		int a = 0, b = 0;
+ 		if (u_rt_sched_parse_uclamp(s, &a, &b)) {
+@@ -325,7 +327,9 @@ u_rt_sched_apply(enum u_rt_role role, char *msg, size_t len)
+ 	int rc_pol = 0;
+ 	if (p.policy) {
+ 		struct sched_param sp = {.sched_priority = p.fifo ? p.prio : 0};
+-		rc_pol = pthread_setschedparam(self, p.fifo ? SCHED_FIFO : SCHED_OTHER, &sp);
++		// An IPC client's calls may start the driver's threads: those do not inherit the priority.
++		int reset = role == U_RT_DISPLAY_IPC ? SCHED_RESET_ON_FORK : 0;
++		rc_pol = pthread_setschedparam(self, p.fifo ? SCHED_FIFO | reset : SCHED_OTHER, &sp);
+ 	}
+ 
+ 	int rc_cpu = 0;
+@@ -383,9 +387,39 @@ u_rt_sched_apply(enum u_rt_role role, char *msg, size_t len)
+ 	int pol = 0;
+ 	struct sched_param now = {0};
+ 	pthread_getschedparam(self, &pol, &now);
++	pol &= ~SCHED_RESET_ON_FORK;
+ 	snprintf(msg, len, "sched: %s %s: %s %d (was %s %d)%s, %s%s%s%s", p.name, on ? "on" : "off",
+ 	         policy_name(pol), now.sched_priority, policy_name(old_policy), old.sched_priority,
+ 	         rc_pol == 0 ? "" : rc_pol == EPERM ? " [policy not permitted, kept]" : " [policy refused]", where,
+ 	         rc_cpu == 0 ? "" : " [placement refused]", clamp, p.note);
+ 	return rc_pol == 0 && rc_cpu == 0 && clamp_ok;
+ }
++
++//! A client has the display IPC role.
++static atomic_bool g_display_claimed;
++
++bool
++u_rt_sched_display_enabled(void)
++{
++	const char *s = getenv("OQVR_DISPLAY_IPC_RT");
++	return s != NULL && word_on(s) && u_rt_sched_enabled();
++}
++
++bool
++u_rt_sched_display_claim(void)
++{
++	return u_rt_sched_display_enabled() && !atomic_exchange(&g_display_claimed, true);
++}
++
++void
++u_rt_sched_display_release(void)
++{
++	atomic_store(&g_display_claimed, false);
++}
++
++void
++u_rt_sched_leave(void)
++{
++	struct sched_param sp = {0};
++	pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp);
++}
+diff --git a/src/xrt/auxiliary/util/u_rt_sched.h b/src/xrt/auxiliary/util/u_rt_sched.h
+index b8569718..64313cea 100644
+--- a/src/xrt/auxiliary/util/u_rt_sched.h
++++ b/src/xrt/auxiliary/util/u_rt_sched.h
+@@ -12,6 +12,7 @@
+  *   watchdog       SCHED_FIFO 43       0-6             0-1024           OQVR_WDOG_CPUS  OQVR_WDOG_UCLAMP
+  *   IMU reader     SCHED_FIFO 42       3               0-1024           OQVR_IMU_CPUS   OQVR_IMU_UCLAMP
+  *   compositor     SCHED_FIFO 41       6               640-1024         OQVR_COMP_CPUS  OQVR_COMP_UCLAMP
++ *   display IPC    SCHED_FIFO 40       inherited       0-1024           OQVR_DISPLAY_IPC_RT (off by default)
+  *   render thread  unchanged           inherited       none             OQVR_RENDER_CPUS
+  *   SLAM           normal              4-6             default          OQVR_SLAM_CPUS (the driver's)
+  *
+@@ -23,6 +24,13 @@
+  * 1 kHz for short bursts (a late read is a stale head pose); the compositor's frame loop sleeps until its wake-up,
+  * waits on fences and flips. The priorities are fixed: no switch changes them.
+  *
++ * The display IPC role (OQVR_DISPLAY_IPC_RT=1) is for a client that is itself a compositor and asks for it with its
++ * session (xrt_session_info::realtime), one at a time: the service's thread on its socket and the one that waits for
++ * its frames' fences. The client's display threads and this service's compositor are real-time and both wait for
++ * these two. 40 is what the client's threads have (none waits for a lower one) and below every other role. Threads the
++ * two start get normal scheduling (reset on fork). The thread on the socket serves the client's other calls too, its
++ * poses among them.
++ *
+  * A CPU list is one or more items N or N-M (N <= M) separated by commas, each CPU 0..7, nothing else (no spaces).
+  * A utilisation clamp is MIN-MAX, two decimal numbers 0..1024 with MIN <= MAX. CPUs the system lacks are dropped
+  * from a list; a list left empty is "all CPUs". A malformed value is ignored: the role keeps its default
+@@ -77,6 +85,7 @@ enum u_rt_role
+ 	U_RT_IMU = 1,
+ 	U_RT_WATCHDOG = 2,
+ 	U_RT_RENDER = 3,
++	U_RT_DISPLAY_IPC = 4,
+ 	U_RT_ROLE_COUNT,
+ };
+ 
+@@ -122,6 +131,22 @@ u_rt_sched_plan(enum u_rt_role role, bool on, int ncpus, struct u_rt_plan *out);
+ bool
+ u_rt_sched_apply(enum u_rt_role role, char *msg, size_t len);
+ 
++//! OQVR_DISPLAY_IPC_RT=1, and OQVR_SCHED_RT not off.
++bool
++u_rt_sched_display_enabled(void);
++
++//! Claim the display IPC role for one client: false when it is switched off or another client has it.
++bool
++u_rt_sched_display_claim(void);
++
++//! The client that claimed the display IPC role is done with it.
++void
++u_rt_sched_display_release(void);
++
++//! Normal scheduling for the calling thread, its CPUs as they are.
++void
++u_rt_sched_leave(void);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/xrt/compositor/multi/comp_multi_compositor.c b/src/xrt/compositor/multi/comp_multi_compositor.c
+index 3d9b5053..8fc23dc5 100644
+--- a/src/xrt/compositor/multi/comp_multi_compositor.c
++++ b/src/xrt/compositor/multi/comp_multi_compositor.c
+@@ -20,6 +20,7 @@
+ #include "util/u_time.h"
+ #include "util/u_debug.h"
+ #include "util/u_handles.h"
++#include "util/u_rt_sched.h"
+ #include "util/u_trace_marker.h"
+ #include "util/u_distortion_mesh.h"
+ 
+@@ -293,6 +294,15 @@ run_func(void *ptr)
+ 	U_TRACE_SET_THREAD_NAME("Multi Client Module: Waiter");
+ 	os_thread_name_self("comp waiter"); // at most 15 characters: the kernel refuses a longer name
+ 
++	// It hands each frame to the compositor once its fence is done, and the client's next frame waits for that.
++	if (mc->xsi.realtime && u_rt_sched_display_enabled()) {
++		char msg[400];
++		if (u_rt_sched_apply(U_RT_DISPLAY_IPC, msg, sizeof(msg))) {
++			os_thread_name_self("comp waiter rt");
++		}
++		U_LOG_I("Frame waiter of '%s': %s", mc->xsi.name, msg);
++	}
++
+ 	os_thread_helper_lock(&mc->wait_thread.oth);
+ 
+ 	// Signal the start function that we are enterting the loop.
+diff --git a/src/xrt/include/xrt/xrt_compositor.h b/src/xrt/include/xrt/xrt_compositor.h
+index b99a4d1a..73a6098b 100644
+--- a/src/xrt/include/xrt/xrt_compositor.h
++++ b/src/xrt/include/xrt/xrt_compositor.h
+@@ -984,6 +984,12 @@ struct xrt_session_info
+ 	 */
+ 	bool keep_on_discard;
+ 
++	/*!
++	 * The client is itself a compositor whose real-time threads wait for this session: it asks for real-time priority
++	 * for the service's threads that serve it. The service decides, and passes on what it gave.
++	 */
++	bool realtime;
++
+ 	//! Who it is, for the log. The service fills it in for its clients.
+ 	char name[64];
+ };
+diff --git a/src/xrt/ipc/server/ipc_server.h b/src/xrt/ipc/server/ipc_server.h
+index bbf5e123..9aa53802 100644
+--- a/src/xrt/ipc/server/ipc_server.h
++++ b/src/xrt/ipc/server/ipc_server.h
+@@ -155,6 +155,9 @@ struct ipc_client_state
+ 	//! Session for this client.
+ 	struct xrt_session *xs;
+ 
++	//! This client's thread has the display IPC role (util/u_rt_sched.h).
++	bool display_role;
++
+ 	//! Compositor for this client.
+ 	struct xrt_compositor *xc;
+ 
+@@ -627,6 +630,23 @@ ipc_server_client_thread(void *_ics);
+ void
+ ipc_server_client_destroy_session_and_compositor(volatile struct ipc_client_state *ics);
+ 
++/*!
++ * Real-time priority for the calling thread, the client's own, when its session asks for it: see the display IPC role
++ * in util/u_rt_sched.h. True if it has it now.
++ *
++ * @ingroup ipc_server
++ */
++bool
++ipc_server_client_take_display_role(volatile struct ipc_client_state *ics);
++
++/*!
++ * Back to normal scheduling, if the calling client's thread had the display IPC role.
++ *
++ * @ingroup ipc_server
++ */
++void
++ipc_server_client_leave_display_role(volatile struct ipc_client_state *ics);
++
+ /*!
+  * @defgroup ipc_server_internals Server Internals
+  * @brief These are only called by the platform-specific mainloop polling code.
+diff --git a/src/xrt/ipc/server/ipc_server_handler.c b/src/xrt/ipc/server/ipc_server_handler.c
+index 3da918d3..9871a63e 100644
+--- a/src/xrt/ipc/server/ipc_server_handler.c
++++ b/src/xrt/ipc/server/ipc_server_handler.c
+@@ -425,9 +425,11 @@ ipc_handle_session_create(volatile struct ipc_client_state *ics,
+ 
+ 	struct xrt_session_info named_xsi = *xsi;
+ 	snprintf(named_xsi.name, sizeof(named_xsi.name), "%s", (const char *)ics->client_state.info.application_name);
++	named_xsi.realtime = xsi->realtime && ipc_server_client_take_display_role(ics);
+ 
+ 	xrt_result_t xret = xrt_system_create_session(ics->server->xsys, &named_xsi, &xs, xcn_ptr);
+ 	if (xret != XRT_SUCCESS) {
++		ipc_server_client_leave_display_role(ics);
+ 		return xret;
+ 	}
+ 
+diff --git a/src/xrt/ipc/server/ipc_server_per_client_thread.c b/src/xrt/ipc/server/ipc_server_per_client_thread.c
+index 324ea559..0627cc61 100644
+--- a/src/xrt/ipc/server/ipc_server_per_client_thread.c
++++ b/src/xrt/ipc/server/ipc_server_per_client_thread.c
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include "util/u_misc.h"
++#include "util/u_rt_sched.h"
+ #include "util/u_trace_marker.h"
+ 
+ #include "xrt/xrt_body_tracker.h"
+@@ -489,6 +490,45 @@ ipc_server_client_destroy_session_and_compositor(volatile struct ipc_client_stat
+ 
+ 	// Cast away volatile.
+ 	xrt_session_destroy((struct xrt_session **)&ics->xs);
++
++	ipc_server_client_leave_display_role(ics);
++}
++
++bool
++ipc_server_client_take_display_role(volatile struct ipc_client_state *ics)
++{
++	uint32_t id = ics->client_state.id;
++	const char *name = (const char *)ics->client_state.info.application_name;
++
++	if (!u_rt_sched_display_claim()) {
++		IPC_INFO(ics->server, "Display IPC of client %u '%s': normal scheduling (switched off, or another has it)", id,
++		         name);
++		return false;
++	}
++	ics->display_role = true;
++
++	char msg[400];
++	bool ok = u_rt_sched_apply(U_RT_DISPLAY_IPC, msg, sizeof(msg));
++	IPC_INFO(ics->server, "Display IPC of client %u '%s', thread 'ipc client rt': %s", id, name, msg);
++	if (!ok) {
++		ipc_server_client_leave_display_role(ics);
++		return false;
++	}
++	os_thread_name_self("ipc client rt");
++	return true;
++}
++
++void
++ipc_server_client_leave_display_role(volatile struct ipc_client_state *ics)
++{
++	if (!ics->display_role) {
++		return;
++	}
++	u_rt_sched_leave();
++	os_thread_name_self("ipc client");
++	ics->display_role = false;
++	u_rt_sched_display_release();
++	IPC_INFO(ics->server, "Display IPC: back to normal scheduling");
+ }
+ 
+ void *
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
+index 3ec02cd1..a10ff135 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
+@@ -131,6 +131,7 @@ OvrdDisplayLink::init(const struct ovrd_display_mode &mode,
+ 	struct xrt_session_info xsi = {};
+ 	xsi.is_overlay = false;
+ 	xsi.keep_on_discard = true; // no present in time: the last picture stays
++	xsi.realtime = true;        // this thread and SteamVR's compositor wait for the service
+ 	xrt_result_t xret = xrt_system_create_session(m_xsys, &xsi, &m_xs, &m_xcn);
+ 	if (xret != XRT_SUCCESS || m_xcn == nullptr) {
+ 		ovrd_log_xret("display link: failed to create Monado session", xret);
+-- 
+2.53.0
+

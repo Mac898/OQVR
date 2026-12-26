@@ -1,0 +1,401 @@
+From 7c2a34dcdb93fee9cf61f155ae4522a2198918fb Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 18:37:37 +1100
+Subject: [PATCH] st/steamvr_drv: the display's vsyncs on an even grid,
+ counting its refreshes
+
+A vsync went out whenever wait_frame returned: at the thread's wake, whose
+lead before the display time follows Monado's estimate of the frame time, and
+counted one per frame even when a frame skipped a refresh. Any prediction
+made from the last vsync, the period and the counter moved with the wakes and
+by a whole refresh at each skip.
+
+The vsyncs now come from a clock that runs at the frame period, follows the
+wakes slowly, is never more than a quarter period ahead of one, and counts
+the periods from the frames' display times and wakes. At an app rate below
+the display's the wakes are an app period apart, and each frame is shown on
+the refresh nearest to its place. A frame's deadline for a present is counted
+from the clock too: a late wake no longer makes the discard late, and with it
+the next frame.
+
+A third line of the 5 s summary has the phase: how far the wakes and the
+vsyncs sent are off the grid, the refreshes without a frame, and per present
+which vsync's frame it went into and by how much that is off the one it was
+rendered after. The lines of single vsyncs and presents have it too.
+---
+ .../steamvr_drv/ovrd_display_link.cpp         |  59 ++++++++---
+ .../steamvr_drv/ovrd_display_link.hpp         |  91 +++++++++++++++-
+ tests/tests_steamvr_display.cpp               | 100 ++++++++++++++++++
+ 3 files changed, 235 insertions(+), 15 deletions(-)
+
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
+index a0e607a0..b5c70c1a 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.cpp
+@@ -20,6 +20,8 @@
+  *   image after (times the eye-to-head transform) with SteamVR's projection
+  *   FOV; PRESENTED back; the next image acquired, and granted once Monado
+  *   no longer reads it (polled, so the frames go on meanwhile);
++ *   The vsyncs are sent on an even grid and count the display's refreshes
++ *   (OvrdVsyncClock), not the thread's wakes;
+  * - no PRESENT before the next frame's wake (ovrd_display_frame_deadline):
+  *   the frame is discarded, Monado shows the last one again, and a later
+  *   PRESENT goes into the next frame.
+@@ -328,6 +330,12 @@ OvrdDisplayLink::log_summary(bool force)
+ 		         g.mean(), g.max_ms, w.mean(), w.max_ms, p.mean(), p.max_ms, p.count, c.mean(), c.max_ms, c.count,
+ 		         m_summary.fenced, a.mean(), a.max_ms, a.count, d.mean(), d.max_ms, d.count, h.mean(), h.max_ms,
+ 		         m_summary.vsyncs_unsent);
++		const OvrdTimeStat &wp = m_summary.wake_phase, &vp = m_summary.vsync_phase, &pp = m_summary.present_phase;
++		ovrd_log("display link: phase (ms, mean/max): wakes off the vsync grid %.3f/%.3f, vsyncs sent off it "
++		         "%.3f/%.3f, %u refreshes without a frame; presents shown with the vsync they were rendered after "
++		         "%u, the next %u, later %u, phase error per present %.3f/%.3f (%u)\n",
++		         wp.mean(), wp.max_ms, vp.mean(), vp.max_ms, m_summary.skipped, m_summary.own_vsync,
++		         m_summary.next_vsync, m_summary.later_vsync, pp.mean(), pp.max_ms, pp.count);
+ 	}
+ 	m_summary = {};
+ 	m_summary.since_ns = now;
+@@ -379,7 +387,7 @@ OvrdDisplayLink::run()
+ 		int64_t deadline = 0;
+ 		if (m_frame_begun) {
+ 			int64_t period = m_period_ns > 0 ? m_period_ns : m_mode.period_ns;
+-			deadline = ovrd_display_frame_deadline(m_begun_ns, period);
++			deadline = ovrd_display_frame_deadline(m_grid_ns, period);
+ 			int64_t left = deadline - (int64_t)os_monotonic_get_ns();
+ 			timeout_ns = left <= 0 ? 0 : left;
+ 		}
+@@ -688,6 +696,7 @@ OvrdDisplayLink::destroy_images()
+ 	m_images = {};
+ 	m_frames_running = false;
+ 	m_last_vsync_ns = 0;
++	m_clock.reset();
+ }
+ 
+ void
+@@ -764,21 +773,32 @@ OvrdDisplayLink::begin_frame()
+ 	m_frames_failing_ns = 0;
+ 	m_frame_begun = true;
+ 	m_frames_running = true;
+-	m_begun_ns = os_monotonic_get_ns();
+-	m_summary.wait_frame.add((double)(m_begun_ns - wait_start_ns) / 1e6);
++	const int64_t woke_ns = os_monotonic_get_ns();
++	m_summary.wait_frame.add((double)(woke_ns - wait_start_ns) / 1e6);
++
++	const OvrdVsyncClock::Tick tick = m_clock.next(m_display_time_ns, m_period_ns, woke_ns);
++	m_grid_ns = tick.grid_ns;
++	if (tick.send_ns > woke_ns) {
++		os_nanosleep(tick.send_ns - woke_ns);
++	}
++	const int64_t vsync_ns = os_monotonic_get_ns();
++	m_summary.wake_phase.add(fabs((double)(woke_ns - tick.grid_ns)) / 1e6);
++	m_summary.vsync_phase.add(fabs((double)(vsync_ns - tick.grid_ns)) / 1e6);
++	m_summary.skipped += tick.advance - 1;
+ 	if (m_last_vsync_ns != 0) {
+-		m_summary.vsync_gap.add((double)(m_begun_ns - m_last_vsync_ns) / 1e6);
++		m_summary.vsync_gap.add((double)(vsync_ns - m_last_vsync_ns) / 1e6);
+ 	}
+-	m_last_vsync_ns = m_begun_ns;
++	m_last_vsync_ns = vsync_ns;
+ 
+ 	// The pose first: the compositor reads it once the vsync wakes it.
+-	uint64_t seq = ++m_seq;
+-	m_vsync_times[seq % OvrdPoseRing::kSize] = {seq, m_begun_ns};
++	m_seq += tick.advance;
++	const uint64_t seq = m_seq;
++	m_vsync_times[seq % OvrdPoseRing::kSize] = {seq, vsync_ns, m_display_time_ns};
+ 	struct xrt_pose head = {};
+ 	if (m_publish_pose && m_publish_pose(m_display_time_ns, &head)) {
+ 		m_poses.put(seq, head);
+ 	}
+-	m_summary.pose_publish.add((double)((int64_t)os_monotonic_get_ns() - m_begun_ns) / 1e6);
++	m_summary.pose_publish.add((double)((int64_t)os_monotonic_get_ns() - vsync_ns) / 1e6);
+ 
+ 	struct ovrd_display_msg v = {};
+ 	v.type = OVRD_DISPLAY_MSG_VSYNC;
+@@ -786,15 +806,18 @@ OvrdDisplayLink::begin_frame()
+ 	v.u.vsync.seq = seq;
+ 	v.u.vsync.display_time_ns = m_display_time_ns;
+ 	v.u.vsync.period_ns = m_period_ns;
+-	v.u.vsync.now_ns = m_begun_ns;
++	v.u.vsync.now_ns = vsync_ns;
+ 	if (!send(v, true)) {
+ 		m_summary.vsyncs_unsent++;
+ 	}
+ 	m_summary.vsyncs++;
+ 	m_conn_vsyncs++;
+ 	if (logging_vsync()) {
+-		ovrd_log("display link: vsync %" PRIu64 ": frame %" PRId64 " shown in %.3f ms, period %.3f ms\n", seq,
+-		         m_frame_id, (double)(m_display_time_ns - m_begun_ns) / 1e6, (double)m_period_ns / 1e6);
++		ovrd_log("display link: vsync %" PRIu64 ": frame %" PRId64 " shown in %.3f ms, period %.3f ms, %u refreshes "
++		         "on, woke %+.3f sent %+.3f ms off the grid\n",
++		         seq, m_frame_id, (double)(m_display_time_ns - vsync_ns) / 1e6, (double)m_period_ns / 1e6,
++		         tick.advance, (double)(woke_ns - tick.grid_ns) / 1e6,
++		         (double)(vsync_ns - tick.grid_ns) / 1e6);
+ 	}
+ }
+ 
+@@ -909,6 +932,16 @@ OvrdDisplayLink::present(const struct ovrd_display_present &p, int fence_fd)
+ 		m_frame_begun = false;
+ 	}
+ 	int64_t commit_ns = os_monotonic_get_ns();
++	// The frame it went into against the one of the vsync it was rendered after.
++	double phase_ms = 0.0;
++	if (committed && vt.seq == p.seq && p.seq != 0) {
++		phase_ms = (double)(m_display_time_ns - vt.display_ns) / 1e6;
++		m_summary.present_phase.add(phase_ms);
++		const uint64_t behind = m_seq - p.seq;
++		m_summary.own_vsync += behind == 0 ? 1 : 0;
++		m_summary.next_vsync += behind == 1 ? 1 : 0;
++		m_summary.later_vsync += behind > 1 ? 1 : 0;
++	}
+ 	if (committed) {
+ 		m_summary.committed++;
+ 		m_summary.commit.add((double)(commit_ns - received_ns) / 1e6);
+@@ -916,10 +949,10 @@ OvrdDisplayLink::present(const struct ovrd_display_present &p, int fence_fd)
+ 
+ 	if (logging()) {
+ 		ovrd_log("display link: present image %u (vsync %" PRIu64 ", id %" PRIu64 "%s) -> frame %" PRId64
+-		         " of vsync %" PRIu64 " %s in %.3f ms, shown in %.3f ms\n",
++		         " of vsync %" PRIu64 " %s in %.3f ms, shown in %.3f ms, phase error %+.3f ms\n",
+ 		         p.image, p.seq, p.present_id, fence_fd >= 0 ? ", sync file" : "", m_frame_id, m_seq,
+ 		         committed ? "committed" : "dropped", (double)(commit_ns - received_ns) / 1e6,
+-		         (double)(m_display_time_ns - commit_ns) / 1e6);
++		         (double)(m_display_time_ns - commit_ns) / 1e6, phase_ms);
+ 	}
+ 	m_frames++;
+ 
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp
+index 5b581592..b4f92d34 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_link.hpp
+@@ -102,6 +102,82 @@ ovrd_display_frame_deadline(int64_t begun_ns, int64_t period_ns)
+ 	return begun_ns + period_ns - margin;
+ }
+ 
++/*!
++ * The vsyncs SteamVR's compositor sees: an even grid that counts the display's
++ * refreshes, as a display's vblanks do. A vsync sent whenever wait_frame
++ * returned (a thread's wake, at a lead that follows Monado's estimate of the
++ * frame time) and counted per frame moves any prediction made from the vsyncs:
++ * by the wake's jitter, and by a whole refresh each time a frame skips one.
++ *
++ * The grid runs at the frame period and follows the wakes slowly, a little
++ * behind them, so that a usual wake is in time for it, and it is never more
++ * than a quarter period ahead of one. How many periods a frame advances comes
++ * from its display time and its wake; at an app rate below the display's,
++ * frames one or two refreshes apart are one app period each.
++ */
++class OvrdVsyncClock
++{
++public:
++	struct Tick
++	{
++		//! When to send the vsync, never before the wake it was made from.
++		int64_t send_ns;
++		//! Its place on the grid.
++		int64_t grid_ns;
++		//! Periods since the last vsync: 1, more when frames were skipped.
++		uint32_t advance;
++	};
++
++	void
++	reset()
++	{
++		m_period_ns = 0;
++	}
++
++	Tick
++	next(int64_t display_time_ns, int64_t period_ns, int64_t woke_ns)
++	{
++		const int64_t diff = period_ns - m_period_ns;
++		const int64_t behind = period_ns / 32;
++		if (m_period_ns <= 0 || diff > period_ns / 20 || diff < -period_ns / 20 ||
++		    display_time_ns - m_lead_ns - m_grid_ns > kRestartPeriods * period_ns) {
++			// The first frame, another rate, or a stall.
++			int64_t gap = m_period_ns > 0 ? (woke_ns - m_grid_ns + period_ns / 2) / period_ns : 1;
++			m_period_ns = period_ns;
++			m_grid_ns = woke_ns;
++			m_lead_ns = display_time_ns - woke_ns;
++			return {woke_ns, woke_ns, gap > 1 ? (uint32_t)gap : 1u};
++		}
++		m_period_ns = period_ns;
++
++		// The periods that went by, as the display times and as the wakes have it. The lower one: a late
++		// wake alone skips nothing, nor does a display time put on a later refresh for an even wake.
++		const int64_t by_display = (display_time_ns - m_lead_ns - m_grid_ns + period_ns / 2) / period_ns;
++		const int64_t by_wake = (woke_ns - m_grid_ns + period_ns / 2) / period_ns;
++		int64_t n = by_display < by_wake ? by_display : by_wake;
++		n = n > 1 ? n : 1;
++		const int64_t expected = m_grid_ns + n * period_ns;
++		int64_t step = (woke_ns + behind - expected) / 16;
++		const int64_t most = period_ns / 64;
++		step = step > most ? most : (step < -most ? -most : step);
++		// Never far behind the wake: the compositor needs the time, and a grid that ran on ahead of the
++		// wakes would make every frame late.
++		const int64_t latest = woke_ns + period_ns / 4;
++		m_grid_ns = expected + step < latest ? expected + step : latest;
++		// From the wake, not from the grid: an error of the grid must not pass into what corrects it.
++		m_lead_ns += (display_time_ns - woke_ns - m_lead_ns) / 16;
++
++		return {m_grid_ns > woke_ns ? m_grid_ns : woke_ns, m_grid_ns, (uint32_t)n};
++	}
++
++private:
++	static constexpr int64_t kRestartPeriods = 8;
++	int64_t m_period_ns = 0;
++	int64_t m_grid_ns = 0;
++	//! From a wake to its frame's display time, smoothed.
++	int64_t m_lead_ns = 0;
++};
++
+ //! Count, mean and maximum of a time in milliseconds, for the link's summary.
+ struct OvrdTimeStat
+ {
+@@ -323,14 +399,17 @@ private:
+ 	int64_t m_frame_id = -1;
+ 	int64_t m_display_time_ns = 0;
+ 	int64_t m_period_ns = 0;
+-	int64_t m_begun_ns = 0;
++	OvrdVsyncClock m_clock;
++	//! The begun frame's vsync: its place on the grid.
++	int64_t m_grid_ns = 0;
+ 	uint64_t m_seq = 0;
+ 	OvrdPoseRing m_poses;
+-	//! When each recent vsync was sent, by vsync number.
++	//! When each recent vsync was sent and when its frame is shown, by vsync number.
+ 	struct
+ 	{
+ 		uint64_t seq;
+ 		int64_t ns;
++		int64_t display_ns;
+ 	} m_vsync_times[OvrdPoseRing::kSize] = {};
+ 
+ 	uint64_t m_frames = 0;
+@@ -346,6 +425,14 @@ private:
+ 		OvrdTimeStat vsync_gap, wait_frame, present_after_vsync, commit, grant_wait, deadline_wake;
+ 		//! The head pose published to SteamVR before each vsync goes out (part of its delivery time).
+ 		OvrdTimeStat pose_publish;
++		//! Refreshes no frame was begun for (counted by the vsyncs all the same).
++		uint32_t skipped;
++		//! Off the grid, without the sign: Monado's wakes, and the vsyncs as sent.
++		OvrdTimeStat wake_phase, vsync_phase;
++		//! Presents committed into the frame of the vsync they were rendered after, the next, a later one;
++		//! and by how much their display time is off the first one's.
++		uint32_t own_vsync, next_vsync, later_vsync;
++		OvrdTimeStat present_phase;
+ 	} m_summary = {};
+ 	int64_t m_last_vsync_ns = 0;
+ 	struct u_stats_log m_summary_log = {};
+diff --git a/tests/tests_steamvr_display.cpp b/tests/tests_steamvr_display.cpp
+index a0fc6f5a..dd59f91e 100644
+--- a/tests/tests_steamvr_display.cpp
++++ b/tests/tests_steamvr_display.cpp
+@@ -287,6 +287,106 @@ TEST_CASE("the frames keep the display's rate whether the compositor presents or
+ 	CHECK(s.max_ms == 9.0);
+ }
+ 
++TEST_CASE("the vsyncs are an even grid that counts the display's refreshes")
++{
++	const int64_t ms = 1000000;
++	for (int64_t period : {(int64_t)8333333, (int64_t)11111111, (int64_t)13888888}) {
++		OvrdVsyncClock clock;
++		const int64_t lead = 20 * ms;
++		uint64_t count = 0, refresh = 0;
++		int64_t last = 0, worst = 0;
++		for (int i = 0; i < 2000; i++) {
++			// Every 50th frame misses a refresh; the wakes are up to 1.2 ms late.
++			refresh += i > 0 && i % 50 == 0 ? 2 : 1;
++			const int64_t due = 1000 * ms + (int64_t)refresh * period;
++			const int64_t woke = due + (i * 7 % 13) * ms / 10;
++			const auto t = clock.next(due + lead, period, woke);
++			count += t.advance;
++			CHECK(t.send_ns >= woke);
++			CHECK(t.send_ns <= woke + period / 4);
++			if (i > 200) {
++				int64_t off = t.grid_ns - last - (int64_t)t.advance * period;
++				off = off < 0 ? -off : off;
++				worst = off > worst ? off : worst;
++			}
++			last = t.grid_ns;
++		}
++		CHECK(count == refresh);
++		CHECK(worst < ms / 5);
++	}
++
++	// An app rate on a 120 Hz display: 90 is one, one, two refreshes, one vsync each.
++	OvrdVsyncClock clock;
++	const int64_t app = 11111111, display = 8333333;
++	uint64_t count = 0;
++	for (int i = 0; i < 900; i++) {
++		const int64_t ideal = (int64_t)i * app;
++		const int64_t shown = (ideal + display / 2) / display * display;
++		count += clock.next(1000 * ms + shown + 25 * ms, app, 1000 * ms + ideal).advance;
++	}
++	CHECK(count == 900);
++
++	// A stall: the refreshes that went by are counted, the grid starts again.
++	const auto t = clock.next(1000 * ms + 1000 * app + 25 * ms, app, 1000 * ms + 1000 * app);
++	CHECK(t.advance >= 100);
++	CHECK(t.advance <= 102);
++	CHECK(t.send_ns == 1000 * ms + 1000 * app);
++}
++
++TEST_CASE("the vsyncs stay with the wakes at an app rate below the display's")
++{
++	/*
++	 * The whole loop on a 120 Hz display: Monado's pacing (frames an app period apart, each on the refresh
++	 * nearest to its place; a late one restarts from the refresh it gets), the vsync, a compositor that
++	 * presents 3.7 ms before the next one, and the next frame begun after that. A vsync sent late delays the
++	 * next frame, so a grid ahead of the wakes slows the frames down.
++	 */
++	const int64_t ms = 1000000, display = 8333333, need = 18700000;
++	for (int64_t app : {(int64_t)11111111, (int64_t)13888888}) {
++		CAPTURE(app);
++		OvrdVsyncClock clock;
++		uint32_t random = 1;
++		const auto rnd = [&random](uint32_t n) {
++			random = random * 1664525u + 1013904223u;
++			return (int64_t)((random >> 8) % n);
++		};
++		const int64_t start = 1000 * ms, end = start + 60000 * ms;
++		int64_t now = start, shown = 0, ideal = 0, furthest = 0, late = 0;
++		uint64_t frames = 0, count = 0;
++		while (now < end) {
++			const int64_t place = ideal != 0 ? ideal + app : now + need;
++			const int64_t nearest = (place + display / 2) / display * display;
++			int64_t at = nearest;
++			while (at <= shown + display / 2 || at - need <= now) {
++				at += display;
++			}
++			ideal = ideal != 0 && at == nearest ? place : at;
++			shown = at;
++			const int64_t wake = ideal - display / 2 - need;
++			const int64_t woke = (wake > now ? wake : now) + rnd(600) * 1000;
++
++			const auto t = clock.next(shown, app, woke);
++			frames++;
++			count += t.advance;
++			CHECK(t.send_ns >= woke);
++			furthest = t.grid_ns - woke > furthest ? t.grid_ns - woke : furthest;
++			late += t.send_ns - woke;
++
++			// Presented, committed and back in wait_frame; a start with hitches, then one now and then.
++			now = t.send_ns + app - 3700000 + 1000000 + rnd(2000) * 1000;
++			if (frames < 200 ? rnd(4) == 0 : rnd(400) == 0) {
++				now += rnd(20) * ms;
++			}
++		}
++		const double seconds = (double)(now - start) / 1e9, rate = 1e9 / (double)app;
++		CHECK((double)frames / seconds > 0.96 * rate);
++		CHECK((double)count / seconds > 0.985 * rate);
++		CHECK((double)count / seconds < 1.005 * rate);
++		CHECK(furthest <= app / 4);
++		CHECK((double)late / (double)frames < 0.06 * (double)app);
++	}
++}
++
+ TEST_CASE("scan-out: the display is the panel")
+ {
+ 	// The headset's: the right eye in the upper half, the left in the lower, 1920x1832 each.
+-- 
+2.53.0
+

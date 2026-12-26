@@ -1,0 +1,1280 @@
+From 921bc0ab6a98cdb8bb1ef7e64c1c8cd4dca2ef36 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 15:13:36 +1100
+Subject: [PATCH] c/main: display buffers a client renders itself, shown as
+ they are
+
+With OQVR_KMS_CLIENT_IMAGES=1 (and compressed scan-out) the panel's target
+makes four more display buffers before the first frame, each checked with a
+TEST_ONLY commit. A swapchain created with
+XRT_SWAPCHAIN_CREATE_DISPLAY_IMAGES gets them. A frame whose only layer is
+one such image is flipped without a render pass; in a frame with other
+layers it is left out, as nothing can be drawn over it. The buffers stay
+until the target goes, so none is removed while the panel shows it, and an
+image goes back to the client only once another one has replaced it.
+---
+ src/xrt/compositor/main/CMakeLists.txt        |   1 +
+ src/xrt/compositor/main/comp_compositor.c     | 143 ++++++++-
+ src/xrt/compositor/main/comp_compositor.h     |  17 ++
+ src/xrt/compositor/main/comp_display_images.h |  78 +++++
+ src/xrt/compositor/main/comp_q2kms_drm.c      |  60 +++-
+ src/xrt/compositor/main/comp_q2kms_drm.h      |  15 +-
+ src/xrt/compositor/main/comp_renderer.c       |  35 +++
+ src/xrt/compositor/main/comp_renderer.h       |  10 +
+ src/xrt/compositor/main/comp_target.h         |  81 +++++
+ src/xrt/compositor/main/comp_window_q2kms.c   | 287 ++++++++++++------
+ src/xrt/compositor/util/comp_swapchain.c      |  34 +++
+ src/xrt/compositor/util/comp_swapchain.h      |  17 ++
+ src/xrt/include/xrt/xrt_defines.h             |   8 +
+ tests/CMakeLists.txt                          |   5 +
+ tests/tests_comp_display_images.cpp           |  92 ++++++
+ 15 files changed, 782 insertions(+), 101 deletions(-)
+ create mode 100644 src/xrt/compositor/main/comp_display_images.h
+ create mode 100644 tests/tests_comp_display_images.cpp
+
+diff --git a/src/xrt/compositor/main/CMakeLists.txt b/src/xrt/compositor/main/CMakeLists.txt
+index 8c6c9a18..e802a4e0 100644
+--- a/src/xrt/compositor/main/CMakeLists.txt
++++ b/src/xrt/compositor/main/CMakeLists.txt
+@@ -10,6 +10,7 @@ add_library(
+ 	comp_main STATIC
+ 	comp_compositor.c
+ 	comp_compositor.h
++	comp_display_images.h
+ 	comp_documentation.h
+ 	comp_main_interface.h
+ 	comp_renderer.c
+diff --git a/src/xrt/compositor/main/comp_compositor.c b/src/xrt/compositor/main/comp_compositor.c
+index 4a5048ec..c9e2e76d 100644
+--- a/src/xrt/compositor/main/comp_compositor.c
++++ b/src/xrt/compositor/main/comp_compositor.c
+@@ -75,6 +75,7 @@
+ #endif
+ 
+ #include "main/comp_system_menu.h"
++#include "main/comp_display_images.h"
+ #include "multi/comp_multi_interface.h"
+ 
+ #include <math.h>
+@@ -167,6 +168,9 @@ compositor_init_renderer(struct comp_compositor *c);
+ static void
+ compositor_session_cleanup(struct comp_compositor *c);
+ 
++static void
++display_image_hold(struct comp_compositor *c, struct xrt_swapchain *xsc, uint32_t index);
++
+ static xrt_result_t
+ compositor_begin_session(struct xrt_compositor *xc, const struct xrt_begin_session_info *info)
+ {
+@@ -202,6 +206,9 @@ compositor_end_session(struct xrt_compositor *xc)
+ 	struct comp_compositor *c = comp_compositor(xc);
+ 	COMP_DEBUG(c, "END_SESSION");
+ 
++	// Nothing is rendered until the next session begins: the panel keeps the last frame, its buffer stays valid.
++	display_image_hold(c, NULL, 0);
++
+ #if defined(XRT_OS_LINUX) && !defined(XRT_OS_ANDROID)
+ 	if (c->target != NULL && c->target->name != NULL && strcmp(c->target->name, "q2kms") == 0) {
+ 		comp_target_q2kms_session(c->target, false);
+@@ -507,6 +514,123 @@ image_reads_end(struct comp_compositor *c, struct image_read *reads, uint32_t n,
+ 	          waits > 0 ? (double)wait_sum_ns / (double)waits / 1e6 : 0.0, (double)wait_max_ns / 1e6);
+ }
+ 
++/*
++ *
++ * Display images: the panel's own scan-out buffers, rendered by the client.
++ *
++ */
++
++/*!
++ * A swapchain of the target's display images (XRT_SWAPCHAIN_CREATE_DISPLAY_IMAGES).
++ */
++struct display_swapchain
++{
++	struct comp_swapchain base;
++	struct comp_compositor *c;
++	//! The deferred destroy of comp_swapchain.
++	void (*base_destroy)(struct xrt_swapchain *xsc);
++};
++
++//! Nothing refers to it any more: the target's images can be lent again at once, the rest at the next collection.
++static void
++display_swapchain_destroy(struct xrt_swapchain *xsc)
++{
++	struct display_swapchain *dsc = (struct display_swapchain *)xsc;
++	comp_target_return_display_images(dsc->c->target);
++	dsc->base_destroy(xsc);
++}
++
++static void
++display_swapchain_really_destroy(struct comp_swapchain *sc)
++{
++	comp_swapchain_teardown(sc);
++	free(sc);
++}
++
++static bool
++is_display_swapchain(const struct xrt_swapchain *xsc)
++{
++	return xsc->destroy == display_swapchain_destroy;
++}
++
++static xrt_result_t
++create_display_swapchain(struct comp_compositor *c,
++                         const struct xrt_swapchain_create_info *info,
++                         struct xrt_swapchain **out_xsc)
++{
++	struct comp_target_display_images di = {0};
++	if (c->target == NULL || !comp_target_lend_display_images(c->target, &di)) {
++		COMP_INFO(c, "Display images asked for: this display has none to lend");
++		return XRT_ERROR_SWAPCHAIN_FLAG_VALID_BUT_UNSUPPORTED;
++	}
++
++	xrt_result_t xret = XRT_ERROR_SWAPCHAIN_FLAG_VALID_BUT_UNSUPPORTED;
++	struct display_swapchain *dsc = NULL;
++	if (info->width != di.width || info->height != di.height || info->format != (uint32_t)di.format ||
++	    info->array_size != 1 || info->face_count != 1 || info->mip_count != 1 || info->sample_count != 1) {
++		COMP_INFO(c, "Display images asked for as %ux%u format %u: the display has %ux%u format %i",
++		          info->width, info->height, info->format, di.width, di.height, di.format);
++	} else {
++		dsc = U_TYPED_CALLOC(struct display_swapchain);
++	}
++	if (dsc == NULL) {
++		for (uint32_t i = 0; i < di.count; i++) {
++			u_graphics_buffer_unref(&di.handles[i]);
++		}
++		comp_target_return_display_images(c->target);
++		return xret;
++	}
++
++	xret = comp_swapchain_handles_init(    //
++	    &dsc->base,                        //
++	    display_swapchain_really_destroy,  //
++	    &c->base.vk,                       //
++	    &c->base.cscs,                     //
++	    di.handles,                        //
++	    di.size,                           //
++	    di.count);                         //
++	if (xret != XRT_SUCCESS) {
++		comp_target_return_display_images(c->target);
++		free(dsc);
++		return xret;
++	}
++	dsc->c = c;
++	dsc->base_destroy = dsc->base.base.base.destroy;
++	dsc->base.base.base.destroy = display_swapchain_destroy;
++
++	xrt_swapchain_reference(out_xsc, &dsc->base.base.base);
++	return XRT_SUCCESS;
++}
++
++static xrt_result_t
++compositor_create_swapchain(struct xrt_compositor *xc,
++                            const struct xrt_swapchain_create_info *info,
++                            struct xrt_swapchain **out_xsc)
++{
++	struct comp_compositor *c = comp_compositor(xc);
++	if ((info->create & XRT_SWAPCHAIN_CREATE_DISPLAY_IMAGES) != 0) {
++		return create_display_swapchain(c, info, out_xsc);
++	}
++	return c->base_create_swapchain(xc, info, out_xsc);
++}
++
++//! The image now on the panel (@p xsc NULL: one of the target's own) in place of the one before, which is let go.
++static void
++display_image_hold(struct comp_compositor *c, struct xrt_swapchain *xsc, uint32_t index)
++{
++	if (c->display_image.xsc == xsc && (xsc == NULL || c->display_image.index == index)) {
++		return;
++	}
++	if (xsc != NULL) {
++		xrt_swapchain_inc_image_use(xsc, index);
++	}
++	if (c->display_image.xsc != NULL) {
++		xrt_swapchain_dec_image_use(c->display_image.xsc, c->display_image.index);
++	}
++	xrt_swapchain_reference(&c->display_image.xsc, xsc);
++	c->display_image.index = index;
++}
++
+ static XRT_CHECK_RESULT xrt_result_t
+ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sync_handle)
+ {
+@@ -516,6 +640,15 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
+ 
+ 	COMP_SPEW(c, "LAYER_COMMIT at %8.3fms", ts_ms());
+ 
++	const uint32_t layers_given = c->base.layer_accum.layer_count;
++	uint32_t display_index = 0;
++	struct xrt_swapchain *display_xsc =
++	    comp_display_images_pick(&c->base.layer_accum, is_display_swapchain, &display_index);
++	if (c->base.layer_accum.layer_count != layers_given && !c->display_image.left_out_logged) {
++		COMP_INFO(c, "Display images: left out of a frame with other layers (nothing can be drawn over them)");
++		c->display_image.left_out_logged = true;
++	}
++
+ 	if (debug_get_bool_option_layer_skip()) {
+ 		uint32_t skipped = skip_hidden_layers(&c->base.layer_accum);
+ 		if (skipped > 0 && !c->layer_skip_logged) {
+@@ -567,7 +700,11 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
+ 	uint32_t read_count = image_reads_begin(c, reads, ARRAY_SIZE(reads), hold);
+ 
+ 	// Do the drawing; when it returns the GPU is done with the frame (the target's fence or a wait for idle).
+-	xrt_result_t xret = comp_renderer_draw(c->r);
++	xrt_result_t xret = display_xsc != NULL ? comp_renderer_show_display_image(c->r, display_index) //
++	                                        : comp_renderer_draw(c->r);
++	if (xret == XRT_SUCCESS) {
++		display_image_hold(c, display_xsc, display_index);
++	}
+ 	image_reads_end(c, reads, read_count, hold);
+ 	if (xret != XRT_SUCCESS) {
+ 		return xret;
+@@ -658,6 +795,8 @@ compositor_destroy(struct xrt_compositor *xc)
+ 
+ 	COMP_DEBUG(c, "COMP_DESTROY");
+ 
++	display_image_hold(c, NULL, 0);
++
+ 	// Need to do this as early as possible.
+ 	u_var_remove_root(c);
+ 
+@@ -1372,6 +1511,8 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
+ 	struct comp_compositor *c = U_TYPED_CALLOC(struct comp_compositor);
+ 
+ 	struct xrt_compositor *iface = &c->base.base.base;
++	c->base_create_swapchain = iface->create_swapchain;
++	iface->create_swapchain = compositor_create_swapchain;
+ 	iface->begin_session = compositor_begin_session;
+ 	iface->end_session = compositor_end_session;
+ 	iface->predict_frame = compositor_predict_frame;
+diff --git a/src/xrt/compositor/main/comp_compositor.h b/src/xrt/compositor/main/comp_compositor.h
+index 3bc6cb8a..a22cdd61 100644
+--- a/src/xrt/compositor/main/comp_compositor.h
++++ b/src/xrt/compositor/main/comp_compositor.h
+@@ -97,6 +97,11 @@ struct comp_compositor
+ 	//! The settings.
+ 	struct comp_settings settings;
+ 
++	//! comp_base's create_swapchain, for every swapchain but the display images'.
++	xrt_result_t (*base_create_swapchain)(struct xrt_compositor *xc,
++	                                      const struct xrt_swapchain_create_info *info,
++	                                      struct xrt_swapchain **out_xsc);
++
+ 	//! The device we are displaying to.
+ 	struct xrt_device *xdev;
+ 
+@@ -140,6 +145,18 @@ struct comp_compositor
+ 		uint64_t frames, reads, with_app, with_app_frames;
+ 	} image_reads;
+ 
++	/*!
++	 * The client's display image on the panel (XRT_SWAPCHAIN_CREATE_DISPLAY_IMAGES), held until another frame has
++	 * replaced it: the display reads it. NULL: one of the target's own.
++	 */
++	struct
++	{
++		struct xrt_swapchain *xsc;
++		uint32_t index;
++		//! Logged: a frame whose other layers took the client's display image out.
++		bool left_out_logged;
++	} display_image;
++
+ 	//! On screen window to display the content of the HMD.
+ 	struct comp_window_peek *peek;
+ 
+diff --git a/src/xrt/compositor/main/comp_display_images.h b/src/xrt/compositor/main/comp_display_images.h
+new file mode 100644
+index 00000000..98600bee
+--- /dev/null
++++ b/src/xrt/compositor/main/comp_display_images.h
+@@ -0,0 +1,78 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Which image of a frame's layers goes to the display as it is.
++ *
++ * A client can render the panel's own scan-out buffers (XRT_SWAPCHAIN_CREATE_DISPLAY_IMAGES): its picture is already
++ * distorted, so it can only be shown alone and unchanged. Nothing can be composed with it: a frame that has other
++ * layers too (the system menu) loses the client's layer and shows the others. No Vulkan: also tested on a host.
++ *
++ * @ingroup comp_main
++ */
++
++#pragma once
++
++#include "xrt/xrt_compositor.h"
++
++#include "util/comp_layer_accum.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++//! True if @p xsc has the display's own images.
++typedef bool (*comp_is_display_swapchain_t)(const struct xrt_swapchain *xsc);
++
++static inline bool
++comp_layer_reads_display_images(const struct comp_layer *layer, comp_is_display_swapchain_t is_display)
++{
++	for (uint32_t k = 0; k < XRT_MAX_VIEWS * 2; k++) {
++		if (layer->sc_array[k] != NULL && is_display(layer->sc_array[k])) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/*!
++ * The display image this frame shows as it is: the frame has one layer, a projection layer whose every view is the
++ * same image of one swapchain of display images, with no colour change asked. Then its swapchain and @p out_index.
++ * Otherwise NULL, and every layer that reads display images is taken out of @p cla.
++ */
++static inline struct xrt_swapchain *
++comp_display_images_pick(struct comp_layer_accum *cla, comp_is_display_swapchain_t is_display, uint32_t *out_index)
++{
++	if (cla->layer_count == 1 && cla->layers[0].data.type == XRT_LAYER_PROJECTION &&
++	    (cla->layers[0].data.flags & XRT_LAYER_COMPOSITION_COLOR_BIAS_SCALE) == 0) {
++		const struct comp_layer *layer = &cla->layers[0];
++		struct xrt_swapchain *xsc = layer->sc_array[0];
++		const uint32_t views = layer->data.view_count;
++		bool ok = xsc != NULL && is_display(xsc) && views > 0 && views <= XRT_MAX_VIEWS;
++		const uint32_t index = layer->data.proj.v[0].sub.image_index;
++		for (uint32_t v = 1; ok && v < views; v++) {
++			ok = layer->sc_array[v] == xsc && layer->data.proj.v[v].sub.image_index == index;
++		}
++		if (ok && index < xsc->image_count) {
++			*out_index = index;
++			return xsc;
++		}
++	}
++
++	uint32_t n = 0;
++	for (uint32_t i = 0; i < cla->layer_count; i++) {
++		if (comp_layer_reads_display_images(&cla->layers[i], is_display)) {
++			continue;
++		}
++		if (n != i) {
++			cla->layers[n] = cla->layers[i];
++		}
++		n++;
++	}
++	cla->layer_count = n;
++	return NULL;
++}
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/compositor/main/comp_q2kms_drm.c b/src/xrt/compositor/main/comp_q2kms_drm.c
+index 10e9d60a..27331f2b 100644
+--- a/src/xrt/compositor/main/comp_q2kms_drm.c
++++ b/src/xrt/compositor/main/comp_q2kms_drm.c
+@@ -456,7 +456,7 @@ q2kms_init(struct q2kms *k, const struct q2kms_sys *sys, bool fake)
+ 	k->fd = -1;
+ 	k->render_fd = -1;
+ 	k->shown = -1;
+-	for (int i = 0; i < Q2KMS_NUM_FB; i++) {
++	for (int i = 0; i < Q2KMS_NUM_FB_ALL; i++) {
+ 		k->fb[i].memfd = -1;
+ 	}
+ }
+@@ -790,15 +790,16 @@ create_fake_fb(struct q2kms *k, struct q2kms_fb *f, int i)
+ 	return Q2KMS_OK;
+ }
+ 
+-enum q2kms_rc
+-q2kms_create_fbs(struct q2kms *k)
++//! Buffers @p first up to @p end, linear or UBWC (q2kms::ubwc).
++static enum q2kms_rc
++create_fb_range(struct q2kms *k, int first, int end)
+ {
+ 	const struct q2kms_ubwc_layout ul = q2kms_ubwc_layout_rgba8888(Q2KMS_MODE_W, Q2KMS_MODE_H);
+ 	if (k->ubwc && k->map_rw) {
+ 		SAY("ubwc: not with CPU-drawn marks (the buffers would be written uncompressed)\n");
+ 		return Q2KMS_SETUP;
+ 	}
+-	for (int i = 0; i < Q2KMS_NUM_FB; i++) {
++	for (int i = first; i < end; i++) {
+ 		struct q2kms_fb *f = &k->fb[i];
+ 		if (k->fake) {
+ 			enum q2kms_rc rc = create_fake_fb(k, f, i);
+@@ -884,10 +885,16 @@ q2kms_create_fbs(struct q2kms *k)
+ 	return Q2KMS_OK;
+ }
+ 
+-void
+-q2kms_destroy_fbs(struct q2kms *k)
++enum q2kms_rc
++q2kms_create_fbs(struct q2kms *k)
+ {
+-	for (int i = 0; i < Q2KMS_NUM_FB; i++) {
++	return create_fb_range(k, 0, Q2KMS_NUM_FB);
++}
++
++static void
++destroy_fb_range(struct q2kms *k, int first, int end)
++{
++	for (int i = first; i < end; i++) {
+ 		struct q2kms_fb *f = &k->fb[i];
+ 		if (k->fake) {
+ 			if (f->map != NULL) {
+@@ -922,12 +929,18 @@ q2kms_destroy_fbs(struct q2kms *k)
+ 	}
+ }
+ 
+-enum q2kms_rc
+-q2kms_test_fbs(struct q2kms *k, int *out_rc)
++void
++q2kms_destroy_fbs(struct q2kms *k)
++{
++	destroy_fb_range(k, 0, Q2KMS_NUM_FB_ALL);
++}
++
++static enum q2kms_rc
++test_fb_range(struct q2kms *k, int first, int end, int *out_rc)
+ {
+ 	*out_rc = 0;
+ 	if (k->fake) {
+-		SAY("test: %d buffers would be shown (fake)\n", Q2KMS_NUM_FB);
++		SAY("test: %d buffers would be shown (fake)\n", end - first);
+ 		return Q2KMS_OK;
+ 	}
+ 	bool was_master = k->master;
+@@ -941,7 +954,7 @@ q2kms_test_fbs(struct q2kms *k, int *out_rc)
+ 		k->master = true;
+ 	}
+ 	enum q2kms_rc ret = Q2KMS_OK;
+-	for (int i = 0; i < Q2KMS_NUM_FB && ret == Q2KMS_OK; i++) {
++	for (int i = first; i < end && ret == Q2KMS_OK; i++) {
+ 		struct q2kms_areq r;
+ 		build_plane(k, &r, k->fb[i].fb_id);
+ 		int rc = areq_commit(k, &r, DRM_MODE_ATOMIC_TEST_ONLY);
+@@ -959,6 +972,29 @@ q2kms_test_fbs(struct q2kms *k, int *out_rc)
+ 	return ret;
+ }
+ 
++enum q2kms_rc
++q2kms_test_fbs(struct q2kms *k, int *out_rc)
++{
++	return test_fb_range(k, 0, Q2KMS_NUM_FB, out_rc);
++}
++
++enum q2kms_rc
++q2kms_create_client_fbs(struct q2kms *k, int *out_rc)
++{
++	*out_rc = 0;
++	if (!k->ubwc || k->taken_over) {
++		return Q2KMS_REFUSED;
++	}
++	enum q2kms_rc rc = create_fb_range(k, Q2KMS_NUM_FB, Q2KMS_NUM_FB_ALL);
++	if (rc == Q2KMS_OK) {
++		rc = test_fb_range(k, Q2KMS_NUM_FB, Q2KMS_NUM_FB_ALL, out_rc);
++	}
++	if (rc != Q2KMS_OK) {
++		destroy_fb_range(k, Q2KMS_NUM_FB, Q2KMS_NUM_FB_ALL);
++	}
++	return rc;
++}
++
+ 
+ /*
+  *
+@@ -1360,7 +1396,7 @@ q2kms_plane_probe(struct q2kms *k)
+ enum q2kms_rc
+ q2kms_export(struct q2kms *k, int i, int *out_fd)
+ {
+-	if (i < 0 || i >= Q2KMS_NUM_FB) {
++	if (i < 0 || i >= Q2KMS_NUM_FB_ALL || (!k->fake && k->fb[i].handle == 0)) {
+ 		return Q2KMS_SETUP;
+ 	}
+ 	if (k->fake) {
+diff --git a/src/xrt/compositor/main/comp_q2kms_drm.h b/src/xrt/compositor/main/comp_q2kms_drm.h
+index 4f406f71..8c768608 100644
+--- a/src/xrt/compositor/main/comp_q2kms_drm.h
++++ b/src/xrt/compositor/main/comp_q2kms_drm.h
+@@ -45,6 +45,10 @@ extern "C" {
+ #define Q2KMS_MODE_H 3664
+ #define Q2KMS_MODE_HZ 120
+ #define Q2KMS_NUM_FB 2
++//! Display buffers a client renders into itself (q2kms_create_client_fbs): one shown, one waiting, two with the client.
++#define Q2KMS_NUM_CLIENT_FB 4
++//! The target's own buffers first, then the client's: the index every function below takes.
++#define Q2KMS_NUM_FB_ALL (Q2KMS_NUM_FB + Q2KMS_NUM_CLIENT_FB)
+ 
+ //! Result codes; also the process exit codes when the target has to stop the process.
+ enum q2kms_rc
+@@ -128,7 +132,7 @@ struct q2kms
+ 	uint32_t p_crtc_active, p_crtc_mode, p_conn_crtc;
+ 	uint64_t orig[Q2KMS_PL_N]; //!< the console's plane state
+ 
+-	struct q2kms_fb fb[Q2KMS_NUM_FB];
++	struct q2kms_fb fb[Q2KMS_NUM_FB_ALL];
+ 
+ 	bool master;
+ 	bool taken_over; //!< a commit that shows our buffer was made
+@@ -173,6 +177,15 @@ q2kms_probe(struct q2kms *k);
+ enum q2kms_rc
+ q2kms_create_fbs(struct q2kms *k);
+ 
++/*!
++ * The client's buffers (indices Q2KMS_NUM_FB up to Q2KMS_NUM_FB_ALL), made as the target's own are and only with ubwc
++ * set, each checked with a TEST_ONLY plane commit; no display change. Before the takeover, after q2kms_create_fbs.
++ * They stay until q2kms_close, so that no framebuffer is removed while the plane shows it, whatever the client does.
++ * On an error none is left.
++ */
++enum q2kms_rc
++q2kms_create_client_fbs(struct q2kms *k, int *out_rc);
++
+ /*!
+  * Remove the framebuffers and free the dumb buffers (or memfds); no display change. Safe before the takeover only.
+  */
+diff --git a/src/xrt/compositor/main/comp_renderer.c b/src/xrt/compositor/main/comp_renderer.c
+index 381be8a8..68244e32 100644
+--- a/src/xrt/compositor/main/comp_renderer.c
++++ b/src/xrt/compositor/main/comp_renderer.c
+@@ -1424,6 +1424,41 @@ comp_renderer_draw(struct comp_renderer *r)
+ 	return xret;
+ }
+ 
++xrt_result_t
++comp_renderer_show_display_image(struct comp_renderer *r, uint32_t index)
++{
++	COMP_TRACE_MARKER();
++
++	struct comp_compositor *c = r->c;
++	struct comp_target *ct = c->target;
++
++	// Check that we don't have any bad data.
++	assert(!comp_frame_is_invalid_locked(&c->frame.waited));
++	assert(comp_frame_is_invalid_locked(&c->frame.rendering));
++
++	comp_frame_move_and_clear_locked(&c->frame.rendering, &c->frame.waited);
++	const int64_t frame_id = c->frame.rendering.id;
++
++	// The frame's timing points as comp_renderer_draw has them, with nothing between them: no GPU work.
++	comp_target_mark_begin(ct, frame_id, os_monotonic_get_ns());
++	comp_target_mark_submit_begin(ct, frame_id, os_monotonic_get_ns());
++	comp_target_mark_submit_end(ct, frame_id, os_monotonic_get_ns());
++
++	VkResult ret = VK_SUCCESS;
++	if (comp_target_check_ready(ct)) {
++		ret = comp_target_present_display_image(ct, index);
++	}
++
++	comp_frame_clear_locked(&c->frame.rendering);
++	comp_target_update_timings(ct);
++
++	if (ret != VK_SUCCESS) {
++		COMP_ERROR(c, "comp_target_present_display_image: %s", vk_str_result(ret));
++		return XRT_ERROR_VULKAN;
++	}
++	return XRT_SUCCESS;
++}
++
+ struct comp_renderer *
+ comp_renderer_create(struct comp_compositor *c, VkExtent2D scratch_extent)
+ {
+diff --git a/src/xrt/compositor/main/comp_renderer.h b/src/xrt/compositor/main/comp_renderer.h
+index 3db8331d..191d3e9a 100644
+--- a/src/xrt/compositor/main/comp_renderer.h
++++ b/src/xrt/compositor/main/comp_renderer.h
+@@ -60,6 +60,16 @@ comp_renderer_destroy(struct comp_renderer **ptr_r);
+ XRT_CHECK_RESULT xrt_result_t
+ comp_renderer_draw(struct comp_renderer *r);
+ 
++/*!
++ * A frame that is the client's display image @p index as it is (comp_target::present_display_image), instead of
++ * @ref comp_renderer_draw: nothing is rendered.
++ *
++ * @public @memberof comp_renderer
++ * @ingroup comp_main
++ */
++XRT_CHECK_RESULT xrt_result_t
++comp_renderer_show_display_image(struct comp_renderer *r, uint32_t index);
++
+ void
+ comp_renderer_add_debug_vars(struct comp_renderer *self);
+ 
+diff --git a/src/xrt/compositor/main/comp_target.h b/src/xrt/compositor/main/comp_target.h
+index 5d3190d2..3c029630 100644
+--- a/src/xrt/compositor/main/comp_target.h
++++ b/src/xrt/compositor/main/comp_target.h
+@@ -117,6 +117,21 @@ struct comp_target_semaphores
+ 	bool render_complete_is_timeline;
+ };
+ 
++/*!
++ * The scan-out buffers a target lends to a client's swapchain (comp_target::lend_display_images).
++ *
++ * @ingroup comp_main
++ */
++struct comp_target_display_images
++{
++	uint32_t count;
++	uint32_t width, height;
++	VkFormat format;
++	//! Bytes of each image's memory.
++	uint64_t size;
++	xrt_graphics_buffer_handle_t handles[XRT_MAX_SWAPCHAIN_IMAGES];
++};
++
+ /*!
+  * @brief A compositor target: where the compositor renders to.
+  *
+@@ -361,6 +376,30 @@ struct comp_target
+ 	 */
+ 	bool (*present_left_queue_idle)(struct comp_target *ct);
+ 
++	/*
++	 *
++	 * Display images: scan-out buffers a client renders itself (XRT_SWAPCHAIN_CREATE_DISPLAY_IMAGES). Optional, all
++	 * three or none (NULL).
++	 *
++	 */
++
++	/*!
++	 * Lend the target's display images to one swapchain. False when the target has none or they are lent already.
++	 * From any thread. The handles are new ones and the caller's.
++	 */
++	bool (*lend_display_images)(struct comp_target *ct, struct comp_target_display_images *out_images);
++
++	/*!
++	 * The swapchain is gone: the images can be lent again. From any thread.
++	 */
++	void (*return_display_images)(struct comp_target *ct);
++
++	/*!
++	 * Show display image @p index instead of one of the target's own; its rendering is complete. Returns once it is
++	 * on the display, as @ref present does; an image acquired from the target stays acquired.
++	 */
++	VkResult (*present_display_image)(struct comp_target *ct, uint32_t index);
++
+ 	/*
+ 	 *
+ 	 * Misc functions.
+@@ -743,6 +782,48 @@ comp_target_present_left_queue_idle(struct comp_target *ct)
+ 	return ct->present_left_queue_idle != NULL && ct->present_left_queue_idle(ct);
+ }
+ 
++/*!
++ * @copydoc comp_target::lend_display_images
++ *
++ * @public @memberof comp_target
++ * @ingroup comp_main
++ */
++static inline bool
++comp_target_lend_display_images(struct comp_target *ct, struct comp_target_display_images *out_images)
++{
++	COMP_TRACE_MARKER();
++
++	return ct->lend_display_images != NULL && ct->lend_display_images(ct, out_images);
++}
++
++/*!
++ * @copydoc comp_target::return_display_images
++ *
++ * @public @memberof comp_target
++ * @ingroup comp_main
++ */
++static inline void
++comp_target_return_display_images(struct comp_target *ct)
++{
++	COMP_TRACE_MARKER();
++
++	ct->return_display_images(ct);
++}
++
++/*!
++ * @copydoc comp_target::present_display_image
++ *
++ * @public @memberof comp_target
++ * @ingroup comp_main
++ */
++static inline VkResult
++comp_target_present_display_image(struct comp_target *ct, uint32_t index)
++{
++	COMP_TRACE_MARKER();
++
++	return ct->present_display_image(ct, index);
++}
++
+ /*!
+  * @copydoc comp_target::set_title
+  *
+diff --git a/src/xrt/compositor/main/comp_window_q2kms.c b/src/xrt/compositor/main/comp_window_q2kms.c
+index 630553e3..121cec67 100644
+--- a/src/xrt/compositor/main/comp_window_q2kms.c
++++ b/src/xrt/compositor/main/comp_window_q2kms.c
+@@ -109,6 +109,7 @@
+ #include "os/os_time.h"
+ 
+ #include "util/u_debug.h"
++#include "util/u_handles.h"
+ #include "util/u_idle.h"
+ #include "util/u_misc.h"
+ #include "util/u_panel_marks.h"
+@@ -151,6 +152,7 @@ DEBUG_GET_ONCE_BOOL_OPTION(q2_align, "OQVR_KMS_ALIGN", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_zero_copy, "OQVR_KMS_ZERO_COPY", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_no_clear, "OQVR_KMS_NO_CLEAR", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_ubwc, "OQVR_KMS_UBWC", false)
++DEBUG_GET_ONCE_BOOL_OPTION(q2kms_client_images, "OQVR_KMS_CLIENT_IMAGES", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_planes_probe, "OQVR_KMS_PLANES_PROBE", false)
+ DEBUG_GET_ONCE_OPTION(q2kms_panel_view, "OQVR_KMS_PANEL_VIEW", NULL)
+ DEBUG_GET_ONCE_NUM_OPTION(q2kms_panel_view_div, "OQVR_KMS_PANEL_VIEW_DIV", 8)
+@@ -217,6 +219,10 @@ struct q2kms_target
+ 	bool zero_copy;
+ 	//! ... and those images are UBWC-compressed (OQVR_KMS_UBWC): zero_copy is set too.
+ 	bool ubwc;
++	//! The buffers a client renders itself (OQVR_KMS_CLIENT_IMAGES) exist; a swapchain has them (any thread).
++	bool client_images;
++	_Atomic int client_images_lent;
++	uint64_t client_presents, sec_client_presents;
+ 
+ 	//! The panel view (OQVR_KMS_PANEL_VIEW): a small copy of the output image, read back and written to a file.
+ 	struct
+@@ -1364,6 +1370,21 @@ target_create_images(struct comp_target *ct,
+ 	if (!t->ubwc && q2kms_create_fbs(&t->kms) != Q2KMS_OK) {
+ 		fatal(t, Q2KMS_SETUP, "display buffers");
+ 	}
++	if (debug_get_bool_option_q2kms_client_images()) {
++		int trc = 0;
++		enum q2kms_rc rc = t->ubwc ? q2kms_create_client_fbs(&t->kms, &trc) : Q2KMS_REFUSED;
++		t->client_images = rc == Q2KMS_OK;
++		if (t->client_images) {
++			SAY("client images: %d more display buffers for a client that renders the panel itself "
++			    "(OQVR_KMS_CLIENT_IMAGES)\n",
++			    Q2KMS_NUM_CLIENT_FB);
++		} else {
++			SAY("client images: none: %s (%s, rc=%d)\n",
++			    t->ubwc ? "the display did not take more compressed buffers"
++			            : "only with compressed display buffers (OQVR_KMS_UBWC)",
++			    exit_name(rc), trc);
++		}
++	}
+ 	if (debug_get_bool_option_q2kms_planes_probe()) {
+ 		q2kms_plane_probe(&t->kms);
+ 	}
+@@ -1648,14 +1669,21 @@ second_line(struct q2kms_target *t, int64_t now)
+ 	t->sec_index++;
+ 	uint64_t faults = 0;
+ 	q2kms_gpu_faults(&t->kms, &faults);
++	// Of the presents, the ones that were a client's display image (no render pass of this compositor).
++	char client[40] = "";
++	if (t->client_images) {
++		snprintf(client, sizeof(client), " client_images=%llu", (unsigned long long)t->sec_client_presents);
++		t->sec_client_presents = 0;
++	}
+ 	SAY("t=%d presents=%llu late=%llu ready_ms_max=%.1f fence_ms_max=%.1f copy_gpu_ms_max=%.1f "
+-	    "render_gpu_ms_avg=%.1f max=%.1f flip_ms_max=%.1f faults=%llu qwait_ms_avg=%.2f max=%.2f tail_ms_max=%.2f\n",
++	    "render_gpu_ms_avg=%.1f max=%.1f flip_ms_max=%.1f faults=%llu qwait_ms_avg=%.2f max=%.2f "
++	    "tail_ms_max=%.2f%s\n",
+ 	    t->sec_index, (unsigned long long)t->sec_presents, (unsigned long long)t->sec_late, t->sec_ready_ms_max,
+ 	    t->sec_fence_ms_max, t->sec_copy_gpu_ms_max,
+ 	    t->sec_render_gpu_n ? t->sec_render_gpu_ms_sum / (double)t->sec_render_gpu_n : 0.0,
+ 	    t->sec_render_gpu_ms_max, t->sec_flip_ms_max, (unsigned long long)faults,
+ 	    t->sec_qwait_n ? t->sec_qwait_ms_sum / (double)t->sec_qwait_n : 0.0, t->sec_qwait_ms_max,
+-	    t->sec_tail_ms_max);
++	    t->sec_tail_ms_max, client);
+ 	t->sec_start_ns = now;
+ 	t->sec_presents = 0;
+ 	t->sec_late = 0;
+@@ -1948,93 +1976,23 @@ display_idle(void *user, bool idle, char *why, size_t why_len)
+ 	return true;
+ }
+ 
+-static VkResult
+-target_present(struct comp_target *ct,
+-               struct vk_bundle_queue *present_queue,
+-               uint32_t index,
+-               uint64_t timeline_semaphore_value,
+-               int64_t desired_present_time_ns,
+-               int64_t present_slop_ns)
++//! What a present did before its buffer was ready to be shown.
++struct frame_times
+ {
+-	struct q2kms_target *t = q2kms_target(ct);
+-	struct vk_bundle *vk = &t->base.c->base.vk;
+-	VkResult ret;
+-	int i = (int)index;
+-
+-	assert(i == t->acquired);
+-	t->acquired = -1;
++	int64_t t0;
++	double fence_ms, submit_ms, copy_gpu_ms;
++};
+ 
+-	int64_t t0 = os_monotonic_get_ns();
+-	atomic_store(&t->present_since_ns, t0);
++/*!
++ * Buffer @p i on the display, its content complete: the takeover (first frame) or a flip, which returns at the
++ * vblank that shows it; then the pacer, the statistics and the liveness stamps.
++ */
++static VkResult
++show_buffer(struct q2kms_target *t, int i, const struct frame_times *ft)
++{
+ 	const int64_t fid = t->pace.frame_id;
+-	q2kms_trace_mark(&t->trace, fid, Q2KMS_TP_PRESENT, t0);
+-	// The IMU state of the head pose this frame was warped with (the renderer asked on this thread).
+-	struct u_pose_probe probe;
+-	if (u_pose_probe_take(&probe) && probe.sample_ns != 0) {
+-		struct q2kms_trace_imu ti = {
+-		    .age_ns = probe.query_ns - probe.sample_ns,
+-		    .horizon_ns = probe.at_ns - probe.sample_ns,
+-		    .gap_ns = probe.prev_sample_ns != 0 ? probe.sample_ns - probe.prev_sample_ns : 0,
+-		    .deliver_ns = probe.deliver_ns != 0 ? probe.query_ns - probe.deliver_ns : 0,
+-		    .bumps = probe.bumps,
+-		    .src = probe.src,
+-		    .at_ns = probe.at_ns,
+-		    .sample_ns = probe.sample_ns,
+-		    .span_ns = probe.span_ns,
+-		};
+-		for (int k = 0; k < 4; k++) {
+-			ti.orient[k] = probe.orient[k];
+-			ti.fused[k] = probe.fused[k];
+-		}
+-		for (int k = 0; k < 3; k++) {
+-			ti.fused_w[k] = probe.fused_w[k];
+-		}
+-		q2kms_trace_set_imu(&t->trace, fid, &ti);
+-		t->imu_frames++;
+-	}
+-
+-	ret = record_copy(t, i);
+-	if (ret != VK_SUCCESS) {
+-		fatal(t, Q2KMS_GPU, "recording the copy failed");
+-	}
+-	ret = vk->vkResetFences(vk->device, 1, &t->fence);
+-	if (ret != VK_SUCCESS) {
+-		fatal(t, Q2KMS_GPU, "vkResetFences failed");
+-	}
+-	VkSubmitInfo si = {
+-	    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+-	    .commandBufferCount = 1,
+-	    .pCommandBuffers = &t->cmd,
+-	};
+-	ret = vk_cmd_submit_locked(vk, present_queue, 1, &si, t->fence);
+-	if (ret != VK_SUCCESS) {
+-		fatal(t, Q2KMS_GPU, "the copy submit failed");
+-	}
+-	double submit_ms = ms_since(t0);
+-	ret = vk->vkWaitForFences(vk->device, 1, &t->fence, VK_TRUE, FENCE_TIMEOUT_NS);
+-	if (ret == VK_TIMEOUT) {
+-		fatal(t, Q2KMS_GPU, "gpu: fence not signalled after 2000 ms");
+-	} else if (ret != VK_SUCCESS) {
+-		fatal(t, Q2KMS_GPU, "vkWaitForFences failed (device lost?)");
+-	}
+-	t->released[i] = true;
+-	int64_t fence_done_ns = os_monotonic_get_ns();
+-	q2kms_trace_mark(&t->trace, fid, Q2KMS_TP_FENCE, fence_done_ns);
+-	clock_fit_add(t, fence_done_ns);
+-	t->left_idle = t->fence_idle;
+-	pv_after_fence(t);
+-	double fence_ms = ms_since(t0);
+-	double copy_gpu_ms = read_copy_gpu_ms(t);
+-
+-	if (t->align && t->mark_count > 0) {
+-		draw_marks(t, i);
+-	}
+-	if (t->panel_marks) {
+-		if (t->panel_marks >= 2) {
+-			draw_panel_lines(t, i);
+-		}
+-		draw_panel_marks(t, i);
+-	}
++	const double fence_ms = ft->fence_ms;
++	const double copy_gpu_ms = ft->copy_gpu_ms;
+ 
+ 	int64_t t1 = os_monotonic_get_ns();
+ 	double ready_ms = t->cur_woke_ns != 0 ? (double)(t1 - t->cur_woke_ns) / 1e6 : 0.0;
+@@ -2113,7 +2071,7 @@ target_present(struct comp_target *ct,
+ 	if (fence_ms >= t->worst_fence_ms) {
+ 		t->worst_fence_ms = fence_ms;
+ 		t->worst_t_s = t->takeover_ns ? (double)(t1 - t->takeover_ns) / 1e9 : 0.0;
+-		t->worst_submit_ms = submit_ms;
++		t->worst_submit_ms = ft->submit_ms;
+ 		t->worst_copy_gpu_ms = copy_gpu_ms;
+ 		t->worst_wake_late_ms = wake_late_ms;
+ 		t->worst_render_gpu_ms = t->last_render_gpu_ms;
+@@ -2134,6 +2092,158 @@ target_present(struct comp_target *ct,
+ 	return VK_SUCCESS;
+ }
+ 
++static VkResult
++target_present(struct comp_target *ct,
++               struct vk_bundle_queue *present_queue,
++               uint32_t index,
++               uint64_t timeline_semaphore_value,
++               int64_t desired_present_time_ns,
++               int64_t present_slop_ns)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	struct vk_bundle *vk = &t->base.c->base.vk;
++	VkResult ret;
++	int i = (int)index;
++
++	assert(i == t->acquired);
++	t->acquired = -1;
++
++	int64_t t0 = os_monotonic_get_ns();
++	atomic_store(&t->present_since_ns, t0);
++	const int64_t fid = t->pace.frame_id;
++	q2kms_trace_mark(&t->trace, fid, Q2KMS_TP_PRESENT, t0);
++	// The IMU state of the head pose this frame was warped with (the renderer asked on this thread).
++	struct u_pose_probe probe;
++	if (u_pose_probe_take(&probe) && probe.sample_ns != 0) {
++		struct q2kms_trace_imu ti = {
++		    .age_ns = probe.query_ns - probe.sample_ns,
++		    .horizon_ns = probe.at_ns - probe.sample_ns,
++		    .gap_ns = probe.prev_sample_ns != 0 ? probe.sample_ns - probe.prev_sample_ns : 0,
++		    .deliver_ns = probe.deliver_ns != 0 ? probe.query_ns - probe.deliver_ns : 0,
++		    .bumps = probe.bumps,
++		    .src = probe.src,
++		    .at_ns = probe.at_ns,
++		    .sample_ns = probe.sample_ns,
++		    .span_ns = probe.span_ns,
++		};
++		for (int k = 0; k < 4; k++) {
++			ti.orient[k] = probe.orient[k];
++			ti.fused[k] = probe.fused[k];
++		}
++		for (int k = 0; k < 3; k++) {
++			ti.fused_w[k] = probe.fused_w[k];
++		}
++		q2kms_trace_set_imu(&t->trace, fid, &ti);
++		t->imu_frames++;
++	}
++
++	ret = record_copy(t, i);
++	if (ret != VK_SUCCESS) {
++		fatal(t, Q2KMS_GPU, "recording the copy failed");
++	}
++	ret = vk->vkResetFences(vk->device, 1, &t->fence);
++	if (ret != VK_SUCCESS) {
++		fatal(t, Q2KMS_GPU, "vkResetFences failed");
++	}
++	VkSubmitInfo si = {
++	    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++	    .commandBufferCount = 1,
++	    .pCommandBuffers = &t->cmd,
++	};
++	ret = vk_cmd_submit_locked(vk, present_queue, 1, &si, t->fence);
++	if (ret != VK_SUCCESS) {
++		fatal(t, Q2KMS_GPU, "the copy submit failed");
++	}
++	double submit_ms = ms_since(t0);
++	ret = vk->vkWaitForFences(vk->device, 1, &t->fence, VK_TRUE, FENCE_TIMEOUT_NS);
++	if (ret == VK_TIMEOUT) {
++		fatal(t, Q2KMS_GPU, "gpu: fence not signalled after 2000 ms");
++	} else if (ret != VK_SUCCESS) {
++		fatal(t, Q2KMS_GPU, "vkWaitForFences failed (device lost?)");
++	}
++	t->released[i] = true;
++	int64_t fence_done_ns = os_monotonic_get_ns();
++	q2kms_trace_mark(&t->trace, fid, Q2KMS_TP_FENCE, fence_done_ns);
++	clock_fit_add(t, fence_done_ns);
++	t->left_idle = t->fence_idle;
++	pv_after_fence(t);
++	double fence_ms = ms_since(t0);
++	double copy_gpu_ms = read_copy_gpu_ms(t);
++
++	if (t->align && t->mark_count > 0) {
++		draw_marks(t, i);
++	}
++	if (t->panel_marks) {
++		if (t->panel_marks >= 2) {
++			draw_panel_lines(t, i);
++		}
++		draw_panel_marks(t, i);
++	}
++
++	return show_buffer(t, i, &(struct frame_times){
++	                             .t0 = t0,
++	                             .fence_ms = fence_ms,
++	                             .submit_ms = submit_ms,
++	                             .copy_gpu_ms = copy_gpu_ms,
++	                         });
++}
++
++//! Show display image @p index (the client's): its rendering is done, nothing is submitted here.
++static VkResult
++target_present_display_image(struct comp_target *ct, uint32_t index)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	if (!t->client_images || index >= Q2KMS_NUM_CLIENT_FB) {
++		return VK_ERROR_UNKNOWN;
++	}
++	int64_t t0 = os_monotonic_get_ns();
++	atomic_store(&t->present_since_ns, t0);
++	q2kms_trace_mark(&t->trace, t->pace.frame_id, Q2KMS_TP_PRESENT, t0);
++	q2kms_trace_mark(&t->trace, t->pace.frame_id, Q2KMS_TP_FENCE, t0);
++	if (t->client_presents++ == 0) {
++		SAY("client images: the first one goes to the display, without this compositor's distortion\n");
++	}
++	t->sec_client_presents++;
++	return show_buffer(t, Q2KMS_NUM_FB + (int)index, &(struct frame_times){.t0 = t0});
++}
++
++static bool
++target_lend_display_images(struct comp_target *ct, struct comp_target_display_images *out_images)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	if (!t->client_images || atomic_exchange(&t->client_images_lent, 1)) {
++		return false;
++	}
++	U_ZERO(out_images);
++	for (int i = 0; i < Q2KMS_NUM_CLIENT_FB; i++) {
++		int fd = -1;
++		if (q2kms_export(&t->kms, Q2KMS_NUM_FB + i, &fd) != Q2KMS_OK) {
++			SAY("client images: buffer %d did not export\n", i);
++			for (int k = 0; k < i; k++) {
++				u_graphics_buffer_unref(&out_images->handles[k]);
++			}
++			atomic_store(&t->client_images_lent, 0);
++			return false;
++		}
++		out_images->handles[i] = fd;
++	}
++	out_images->count = Q2KMS_NUM_CLIENT_FB;
++	out_images->width = Q2KMS_MODE_W;
++	out_images->height = Q2KMS_MODE_H;
++	out_images->format = t->format;
++	out_images->size = q2kms_ubwc_layout_rgba8888(Q2KMS_MODE_W, Q2KMS_MODE_H).total;
++	SAY("client images: lent to a client\n");
++	return true;
++}
++
++static void
++target_return_display_images(struct comp_target *ct)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	atomic_store(&t->client_images_lent, 0);
++	SAY("client images: back from the client\n");
++}
++
+ static VkResult
+ target_wait_for_present(struct comp_target *ct, time_duration_ns timeout_ns)
+ {
+@@ -2454,6 +2564,9 @@ target_create(struct comp_compositor *c)
+ 	t->base.info_gpu = target_info_gpu;
+ 	t->base.info_gpu_ticks = target_info_gpu_ticks;
+ 	t->base.present_left_queue_idle = target_present_left_queue_idle;
++	t->base.lend_display_images = target_lend_display_images;
++	t->base.return_display_images = target_return_display_images;
++	t->base.present_display_image = target_present_display_image;
+ 	t->base.set_title = target_set_title;
+ 	t->base.queue_supports_present = target_queue_supports_present;
+ 	t->base.is_shared_presentable_image = target_is_shared_presentable_image;
+diff --git a/src/xrt/compositor/util/comp_swapchain.c b/src/xrt/compositor/util/comp_swapchain.c
+index b03bf0cc..3ec67035 100644
+--- a/src/xrt/compositor/util/comp_swapchain.c
++++ b/src/xrt/compositor/util/comp_swapchain.c
+@@ -668,6 +668,40 @@ comp_swapchain_import_init(struct comp_swapchain *sc,
+ 	return XRT_SUCCESS;
+ }
+ 
++xrt_result_t
++comp_swapchain_handles_init(struct comp_swapchain *sc,
++                            comp_swapchain_destroy_func_t destroy_func,
++                            struct vk_bundle *vk,
++                            struct comp_swapchain_shared *cscs,
++                            const xrt_graphics_buffer_handle_t *handles,
++                            uint64_t size,
++                            uint32_t image_count)
++{
++	assert(image_count <= ARRAY_SIZE(sc->base.images));
++
++	set_common_fields(sc, destroy_func, vk, cscs, image_count);
++
++	for (uint32_t i = 0; i < image_count; i++) {
++		sc->base.images[i].handle = handles[i];
++		sc->base.images[i].size = size;
++		sc->base.images[i].use_dedicated_allocation = true;
++	}
++
++	for (uint32_t i = 0; i < image_count; i++) {
++		if (pthread_cond_init(&sc->images[i].use_cond, NULL) != 0 ||
++		    os_mutex_init(&sc->images[i].use_mutex) != 0) {
++			VK_ERROR(vk, "Failed to init image use cond or mutex");
++			for (uint32_t k = 0; k < image_count; k++) {
++				u_graphics_buffer_unref(&sc->base.images[k].handle);
++			}
++			return XRT_ERROR_THREADING_INIT_FAILURE;
++		}
++		u_index_fifo_push(&sc->fifo, i);
++	}
++
++	return XRT_SUCCESS;
++}
++
+ void
+ comp_swapchain_teardown(struct comp_swapchain *sc)
+ {
+diff --git a/src/xrt/compositor/util/comp_swapchain.h b/src/xrt/compositor/util/comp_swapchain.h
+index 0d7d7315..f23527ff 100644
+--- a/src/xrt/compositor/util/comp_swapchain.h
++++ b/src/xrt/compositor/util/comp_swapchain.h
+@@ -165,6 +165,23 @@ comp_swapchain_create_init(struct comp_swapchain *sc,
+                            const struct xrt_swapchain_create_info *info,
+                            const struct xrt_swapchain_create_properties *xsccp);
+ 
++/*!
++ * Helper to init a comp_swapchain struct whose images the compositor never touches with Vulkan (the display's own
++ * scan-out buffers, XRT_SWAPCHAIN_CREATE_DISPLAY_IMAGES): handles, counters and the fifo only, no VkImage and no
++ * views, so nothing may sample it. Takes the handles, also on an error. Ref-count is set to zero so the caller needs
++ * to init it correctly.
++ *
++ * @ingroup comp_util
++ */
++xrt_result_t
++comp_swapchain_handles_init(struct comp_swapchain *sc,
++                            comp_swapchain_destroy_func_t destroy_func,
++                            struct vk_bundle *vk,
++                            struct comp_swapchain_shared *cscs,
++                            const xrt_graphics_buffer_handle_t *handles,
++                            uint64_t size,
++                            uint32_t image_count);
++
+ /*!
+  * Helper to init a comp_swachain struct as if it was a import operation,
+  * useful for wrapping comp_swapchain within another struct. Ref-count is
+diff --git a/src/xrt/include/xrt/xrt_defines.h b/src/xrt/include/xrt/xrt_defines.h
+index d0f4d285..9e0ea710 100644
+--- a/src/xrt/include/xrt/xrt_defines.h
++++ b/src/xrt/include/xrt/xrt_defines.h
+@@ -783,6 +783,14 @@ enum xrt_swapchain_create_flags
+ 	 * the flag or implicitly by providing the drm format modifier to the receiving API.
+ 	 */
+ 	XRT_SWAPCHAIN_CREATE_TILING_MAX_PERFORMANCE = (1u << 3u),
++	/*!
++	 * The images are the display's own scan-out buffers, already as the panel shows them: the size and the view
++	 * viewports of the HMD's screen, distorted and rotated by the client. A frame whose only layer is a projection
++	 * layer with one such image for every view is shown as it is, without the compositor's distortion and
++	 * reprojection; in any other frame the layer is left out. The compositor refuses the flag
++	 * (XRT_ERROR_SWAPCHAIN_FLAG_VALID_BUT_UNSUPPORTED) where it has no such buffers or another swapchain has them.
++	 */
++	XRT_SWAPCHAIN_CREATE_DISPLAY_IMAGES = (1u << 4u),
+ };
+ 
+ /*!
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 4478f1f4..76706ec1 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -45,6 +45,7 @@ if(XRT_HAVE_VULKAN)
+ 		tests_steamvr_shared_image
+ 		tests_steamvr_display
+ 		tests_steamvr_projection
++		tests_comp_display_images
+ 		)
+ endif()
+ if(XRT_FEATURE_OPENXR)
+@@ -141,6 +142,10 @@ if(XRT_HAVE_VULKAN)
+ 	target_include_directories(
+ 		tests_steamvr_display PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/steamvr_drv
+ 		)
++	target_link_libraries(tests_comp_display_images PRIVATE xrt-interfaces comp_util)
++	target_include_directories(
++		tests_comp_display_images PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor
++		)
+ 	target_link_libraries(tests_steamvr_projection PRIVATE xrt-interfaces xrt-external-openvr)
+ 	target_include_directories(
+ 		tests_steamvr_projection PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/steamvr_drv
+diff --git a/tests/tests_comp_display_images.cpp b/tests/tests_comp_display_images.cpp
+new file mode 100644
+index 00000000..51c406f1
+--- /dev/null
++++ b/tests/tests_comp_display_images.cpp
+@@ -0,0 +1,92 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief Which frames show the client's display image as it is, and what is left of the others.
++ */
++
++#include "main/comp_display_images.h"
++
++#include "catch_amalgamated.hpp"
++
++static struct xrt_swapchain panel, other_panel, normal;
++
++static bool
++is_panel(const struct xrt_swapchain *xsc)
++{
++	return xsc == &panel || xsc == &other_panel;
++}
++
++static struct comp_layer
++projection(struct xrt_swapchain *left, struct xrt_swapchain *right, uint32_t li, uint32_t ri)
++{
++	struct comp_layer l = {};
++	l.data.type = XRT_LAYER_PROJECTION;
++	l.data.view_count = 2;
++	l.sc_array[0] = left;
++	l.sc_array[1] = right;
++	l.data.proj.v[0].sub.image_index = li;
++	l.data.proj.v[1].sub.image_index = ri;
++	return l;
++}
++
++TEST_CASE("a client's display image is shown alone or not at all")
++{
++	panel.image_count = other_panel.image_count = 4;
++	normal.image_count = 3;
++	static struct comp_layer_accum cla;
++	cla = {};
++	uint32_t index = 99;
++
++	SECTION("one projection layer, both views the same image")
++	{
++		cla.layers[0] = projection(&panel, &panel, 2, 2);
++		cla.layer_count = 1;
++		CHECK(comp_display_images_pick(&cla, is_panel, &index) == &panel);
++		CHECK(index == 2);
++		CHECK(cla.layer_count == 1);
++	}
++	SECTION("ordinary layers stay as they are")
++	{
++		cla.layers[0] = projection(&normal, &normal, 1, 1);
++		cla.layers[1] = projection(&normal, &normal, 2, 2);
++		cla.layer_count = 2;
++		CHECK(comp_display_images_pick(&cla, is_panel, &index) == nullptr);
++		CHECK(cla.layer_count == 2);
++	}
++	SECTION("under another layer (the menu) it is left out, the other stays")
++	{
++		cla.layers[0] = projection(&panel, &panel, 2, 2);
++		cla.layers[1] = projection(&normal, &normal, 1, 1);
++		cla.layers[1].data.type = XRT_LAYER_QUAD;
++		cla.layer_count = 2;
++		CHECK(comp_display_images_pick(&cla, is_panel, &index) == nullptr);
++		REQUIRE(cla.layer_count == 1);
++		CHECK(cla.layers[0].sc_array[0] == &normal);
++		CHECK(cla.layers[0].data.type == XRT_LAYER_QUAD);
++	}
++	SECTION("views that are not one image of one swapchain")
++	{
++		const struct comp_layer bad[] = {
++		    projection(&panel, &panel, 1, 2),
++		    projection(&panel, &other_panel, 1, 1),
++		    projection(&panel, &normal, 1, 1),
++		    projection(&normal, &panel, 1, 1),
++		    projection(&panel, &panel, 4, 4), // past the images
++		};
++		for (const struct comp_layer &l : bad) {
++			cla.layers[0] = l;
++			cla.layer_count = 1;
++			CHECK(comp_display_images_pick(&cla, is_panel, &index) == nullptr);
++			CHECK(cla.layer_count == 0);
++		}
++	}
++	SECTION("a colour change cannot be applied (a hidden session has scale 0)")
++	{
++		cla.layers[0] = projection(&panel, &panel, 0, 0);
++		cla.layers[0].data.flags = XRT_LAYER_COMPOSITION_COLOR_BIAS_SCALE;
++		cla.layer_count = 1;
++		CHECK(comp_display_images_pick(&cla, is_panel, &index) == nullptr);
++		CHECK(cla.layer_count == 0);
++	}
++}

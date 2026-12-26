@@ -1,0 +1,781 @@
+From c15bf0e5df87495ba5ad91f5fcc04b728a006941 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 23:26:17 +1100
+Subject: [PATCH] c/q2kms: the panel's own 90 and 72 Hz, when a client asks for
+ them
+
+OQVR_KMS_PANEL_RATES=1 (off by default) offers the panel's slower modes as display
+rates in place of the app rates. A request switches the panel by a modeset at the
+next frame; the pacer, the display offset and the time between the eyes follow the
+mode. 120 Hz comes back when the client, the session or the process ends.
+---
+ src/xrt/auxiliary/util/CMakeLists.txt         |   2 +
+ src/xrt/auxiliary/util/u_panel_strobe.c       |  25 +++
+ src/xrt/auxiliary/util/u_panel_strobe.h       |  31 ++++
+ src/xrt/compositor/main/comp_compositor.c     |   3 +-
+ src/xrt/compositor/main/comp_q2kms_drm.c      | 170 +++++++++++++++++-
+ src/xrt/compositor/main/comp_q2kms_drm.h      |  38 ++++
+ src/xrt/compositor/main/comp_q2kms_pace.c     |  11 ++
+ src/xrt/compositor/main/comp_q2kms_pace.h     |   7 +
+ src/xrt/compositor/main/comp_window_q2kms.c   | 118 +++++++++++-
+ .../compositor/multi/comp_multi_compositor.c  |  45 ++++-
+ src/xrt/compositor/multi/comp_multi_private.h |   3 +
+ src/xrt/drivers/quest2/q2_hmd.c               |  11 +-
+ 12 files changed, 457 insertions(+), 7 deletions(-)
+ create mode 100644 src/xrt/auxiliary/util/u_panel_strobe.c
+ create mode 100644 src/xrt/auxiliary/util/u_panel_strobe.h
+
+diff --git a/src/xrt/auxiliary/util/CMakeLists.txt b/src/xrt/auxiliary/util/CMakeLists.txt
+index 0a727433..e4a48706 100644
+--- a/src/xrt/auxiliary/util/CMakeLists.txt
++++ b/src/xrt/auxiliary/util/CMakeLists.txt
+@@ -103,6 +103,8 @@ add_library(
+ 	u_pacing_compositor_fake.c
+ 	u_panel_marks.c
+ 	u_panel_marks.h
++	u_panel_strobe.c
++	u_panel_strobe.h
+ 	u_pose_probe.c
+ 	u_pose_probe.h
+ 	u_pretty_print.c
+diff --git a/src/xrt/auxiliary/util/u_panel_strobe.c b/src/xrt/auxiliary/util/u_panel_strobe.c
+new file mode 100644
+index 00000000..26fe8f85
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_panel_strobe.c
+@@ -0,0 +1,25 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  The time between the backlight flashes of a panel's two halves, see u_panel_strobe.h.
++ * @ingroup aux_util
++ */
++
++#include "u_panel_strobe.h"
++
++#include <stdatomic.h>
++
++static _Atomic int64_t g_gap_ns = -1;
++
++void
++u_panel_strobe_set_gap(int64_t gap_ns)
++{
++	atomic_store(&g_gap_ns, gap_ns);
++}
++
++int64_t
++u_panel_strobe_get_gap(void)
++{
++	return atomic_load(&g_gap_ns);
++}
+diff --git a/src/xrt/auxiliary/util/u_panel_strobe.h b/src/xrt/auxiliary/util/u_panel_strobe.h
+new file mode 100644
+index 00000000..98494116
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_panel_strobe.h
+@@ -0,0 +1,31 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  The time between the backlight flashes of a panel's two halves, from the compositor target to the driver.
++ *
++ * The target knows the refresh rate the panel runs at, the driver gives each eye the head pose of its own flash.
++ *
++ * @ingroup aux_util
++ */
++
++#pragma once
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/*!
++ * The time from the first half's flash to the second's at the panel's current rate; negative: the driver's own value.
++ */
++void
++u_panel_strobe_set_gap(int64_t gap_ns);
++
++int64_t
++u_panel_strobe_get_gap(void);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/compositor/main/comp_compositor.c b/src/xrt/compositor/main/comp_compositor.c
+index 0344831d..81eb91b4 100644
+--- a/src/xrt/compositor/main/comp_compositor.c
++++ b/src/xrt/compositor/main/comp_compositor.c
+@@ -1849,7 +1849,8 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
+ 		float display_hz = sys_info->refresh_rates_hz[sys_info->refresh_rate_count - 1];
+ 		float app_hz[XRT_MAX_SUPPORTED_REFRESH_RATES];
+ 		uint32_t max = XRT_MAX_SUPPORTED_REFRESH_RATES - sys_info->refresh_rate_count;
+-		uint32_t n = u_pa_app_rates(display_hz, app_hz, max);
++		// A display that changes its own rate offers those rates instead.
++		uint32_t n = sys_info->refresh_rate_count == 1 ? u_pa_app_rates(display_hz, app_hz, max) : 0;
+ 		if (n > 0) {
+ 			for (uint32_t i = sys_info->refresh_rate_count; i-- > 0;) {
+ 				sys_info->refresh_rates_hz[i + n] = sys_info->refresh_rates_hz[i];
+diff --git a/src/xrt/compositor/main/comp_q2kms_drm.c b/src/xrt/compositor/main/comp_q2kms_drm.c
+index 7cb1f9fa..ddf698b3 100644
+--- a/src/xrt/compositor/main/comp_q2kms_drm.c
++++ b/src/xrt/compositor/main/comp_q2kms_drm.c
+@@ -270,6 +270,18 @@ same_timings(const struct drm_mode_modeinfo *a, const struct drm_mode_modeinfo *
+ 	       (a->flags & ~DRM_MODE_FLAG_PIC_AR_MASK) == (b->flags & ~DRM_MODE_FLAG_PIC_AR_MASK);
+ }
+ 
++//! @p m is the preferred mode with a longer vertical front porch, 60 Hz or more, and nothing else changed.
++static bool
++is_slower_rate(const struct drm_mode_modeinfo *pref, const struct drm_mode_modeinfo *m)
++{
++	return m->clock == pref->clock && m->hdisplay == pref->hdisplay && m->hsync_start == pref->hsync_start &&
++	       m->hsync_end == pref->hsync_end && m->htotal == pref->htotal && m->vdisplay == pref->vdisplay &&
++	       m->vsync_start > pref->vsync_start && m->vsync_end - m->vsync_start == pref->vsync_end - pref->vsync_start &&
++	       m->vtotal - m->vsync_end == pref->vtotal - pref->vsync_end && m->vrefresh >= 60 &&
++	       m->vrefresh < pref->vrefresh &&
++	       (m->flags & ~DRM_MODE_FLAG_PIC_AR_MASK) == (pref->flags & ~DRM_MODE_FLAG_PIC_AR_MASK);
++}
++
+ //! Look up named properties of one object; returns how many are missing (each one logged when @p report).
+ static int
+ obj_props_ex(struct q2kms *k,
+@@ -575,6 +587,18 @@ q2kms_probe(struct q2kms *k)
+ 			return Q2KMS_REFUSED;
+ 		}
+ 		k->mode = modes[m];
++		k->rates[0] = k->mode;
++		k->num_rates = 1;
++		for (m = 0; m < c.count_modes; m++) {
++			if (!is_slower_rate(&k->mode, &modes[m]) || k->num_rates >= Q2KMS_NUM_RATES) {
++				continue;
++			}
++			int at = k->num_rates++;
++			for (; at > 1 && k->rates[at - 1].vrefresh < modes[m].vrefresh; at--) {
++				k->rates[at] = k->rates[at - 1];
++			}
++			k->rates[at] = modes[m];
++		}
+ 		possible = 0;
+ 		for (uint32_t e = 0; e < c.count_encoders; e++) {
+ 			struct drm_mode_get_encoder enc;
+@@ -1671,6 +1695,35 @@ q2kms_read_pixels(struct q2kms *k, int i, const uint32_t *cols, const uint32_t *
+  *
+  */
+ 
++int64_t
++q2kms_period_ns(const struct q2kms *k, int rate)
++{
++	if (rate < 0 || rate >= k->num_rates || k->rates[rate].clock == 0) {
++		return 1000000000LL / Q2KMS_MODE_HZ;
++	}
++	const struct drm_mode_modeinfo *m = &k->rates[rate];
++	return (int64_t)m->htotal * m->vtotal * 1000000LL / m->clock;
++}
++
++void
++q2kms_strobe_ns(const struct drm_mode_modeinfo *m, int64_t *out_first_half, int64_t *out_second_half)
++{
++	*out_first_half = *out_second_half = 0;
++	if (m->clock == 0) {
++		return;
++	}
++	// Lines from the vertical sync, not wrapped at the end of the frame.
++	const int64_t active = m->vtotal - m->vsync_start;
++	const int64_t lit = (int64_t)m->vtotal * 8 / 100;
++	const int64_t latest = active + m->vdisplay + 1200;
++	int64_t first = m->vtotal + active - lit;
++	int64_t second = first + m->vdisplay / 2;
++	first = first < latest ? first : latest;
++	second = second < latest ? second : latest;
++	*out_first_half = (first + lit / 2 - active) * m->htotal * 1000000LL / m->clock;
++	*out_second_half = (second + lit / 2 - active) * m->htotal * 1000000LL / m->clock;
++}
++
+ //! Fake mode: wait for the next emulated 120 Hz vblank and record it.
+ static void
+ fake_vblank(struct q2kms *k)
+@@ -1965,6 +2018,114 @@ q2kms_flip(struct q2kms *k, int i)
+ 	return Q2KMS_OK;
+ }
+ 
++//! The property blob of a rate's mode, made once; the kernel frees it with the card's file.
++static int
++rate_blob(struct q2kms *k, int rate)
++{
++	if (k->rate_blob[rate] != 0) {
++		return 0;
++	}
++	struct drm_mode_create_blob b;
++	memset(&b, 0, sizeof(b));
++	b.data = ptr64(&k->rates[rate]);
++	b.length = sizeof(k->rates[rate]);
++	int rc = xioctl(k, k->fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &b);
++	if (rc == 0) {
++		k->rate_blob[rate] = b.blob_id;
++	}
++	return rc;
++}
++
++static int
++build_rate(struct q2kms *k, struct q2kms_areq *r, int rate, uint32_t fb_id)
++{
++	int rc = rate_blob(k, rate);
++	if (rc != 0) {
++		return rc;
++	}
++	build_plane(k, r, fb_id);
++	if (k->ov.on) {
++		build_overlay_off(k, r); // this frame is the buffer alone; the next one can have the overlay again
++	}
++	areq_add(r, k->crtc_id, k->p_crtc_mode, k->rate_blob[rate]);
++	return 0;
++}
++
++void
++q2kms_test_rates(struct q2kms *k)
++{
++	if (k->fake || k->taken_over || k->num_rates < 2) {
++		return;
++	}
++	int rc = xioctl(k, k->fd, DRM_IOCTL_SET_MASTER, NULL);
++	if (rc != 0) {
++		SAY("rates: not master rc=%d: 120 Hz only\n", rc);
++		k->num_rates = 1;
++		return;
++	}
++	int n = 1;
++	for (int j = 1; j < k->num_rates; j++) {
++		struct q2kms_areq r;
++		rc = build_rate(k, &r, j, k->fb[0].fb_id);
++		if (rc == 0) {
++			rc = areq_commit(k, &r, DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET);
++		}
++		SAY("rates: %u Hz (vtotal %u): TEST_ONLY rc=%d\n", k->rates[j].vrefresh, k->rates[j].vtotal, rc);
++		if (rc == 0) {
++			k->rates[n] = k->rates[j];
++			k->rate_blob[n] = k->rate_blob[j];
++			n++;
++		}
++	}
++	k->num_rates = n;
++	xioctl(k, k->fd, DRM_IOCTL_DROP_MASTER, NULL);
++}
++
++enum q2kms_rc
++q2kms_set_rate(struct q2kms *k, int rate, int i)
++{
++	if (!k->taken_over || k->restored) {
++		return Q2KMS_RUN;
++	}
++	if (rate < 0 || rate >= k->num_rates || k->fake) {
++		return Q2KMS_REFUSED;
++	}
++	// The way back first: the console's plane state with the preferred mode, for the watchdog too.
++	if (!k->restore_modeset) {
++		int brc = rate_blob(k, 0);
++		if (brc != 0) {
++			SAY("rate: no blob for the preferred mode rc=%d\n", brc);
++			return Q2KMS_REFUSED;
++		}
++		build_restore(k, &k->restore_mode_req);
++		areq_add(&k->restore_mode_req, k->crtc_id, k->p_crtc_mode, k->rate_blob[0]);
++		__atomic_store_n(&k->restore_modeset, 1, __ATOMIC_RELEASE);
++	}
++	struct q2kms_areq r;
++	int rc = build_rate(k, &r, rate, k->fb[i].fb_id);
++	if (rc == 0) {
++		rc = areq_commit(k, &r, DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET);
++	}
++	if (rc != 0) {
++		SAY("rate: %u Hz refused rc=%d\n", k->rates[rate].vrefresh, rc);
++		return Q2KMS_REFUSED;
++	}
++	int64_t t0 = mono_ns();
++	rc = commit_tries(k, &r, DRM_MODE_ATOMIC_ALLOW_MODESET, "rate");
++	SAY("rate: %u Hz (vtotal %u) committed rc=%d in %.0f ms\n", k->rates[rate].vrefresh, k->rates[rate].vtotal, rc,
++	    (double)(mono_ns() - t0) / 1e6);
++	if (rc != 0) {
++		return Q2KMS_REFUSED;
++	}
++	k->rate = rate;
++	now_shown(k, i);
++	if (k->ov.on) {
++		overlay_change(k, false, i, 0, NULL);
++	}
++	k->have_vbl = false;
++	return Q2KMS_OK;
++}
++
+ void
+ q2kms_flips_text(struct q2kms *k, struct q2kms_flip_counts *last, char *out, size_t size)
+ {
+@@ -2083,7 +2244,9 @@ q2kms_restore(struct q2kms *k)
+ 		return Q2KMS_OK;
+ 	}
+ 
+-	int rc = commit_tries(k, &k->restore_req, 0, "restore");
++	bool modeset = __atomic_load_n(&k->restore_modeset, __ATOMIC_ACQUIRE) != 0;
++	int rc = commit_tries(k, modeset ? &k->restore_mode_req : &k->restore_req,
++	                      modeset ? DRM_MODE_ATOMIC_ALLOW_MODESET : 0, "restore");
+ 	SAY("restore committed rc=%d\n", rc);
+ 	if (rc == 0) {
+ 		uint32_t fb = 0, crtc = 0;
+@@ -2091,6 +2254,7 @@ q2kms_restore(struct q2kms *k)
+ 		SAY("plane after restore: rc=%d fb=%u crtc=%u\n", arc, fb, crtc);
+ 		if (arc == 0 && fb == k->orig[Q2KMS_PL_FB_ID] && crtc == k->crtc_id) {
+ 			k->shown = -1;
++			k->rate = 0;
+ 			return Q2KMS_OK;
+ 		}
+ 	}
+@@ -2161,7 +2325,9 @@ q2kms_emergency_restore(struct q2kms *k, const char **out_what)
+ 		return 0;
+ 	}
+ 	*out_what = "restore";
+-	int rc = areq_commit(k, &k->restore_req, 0);
++	bool modeset = __atomic_load_n(&k->restore_modeset, __ATOMIC_ACQUIRE) != 0;
++	int rc = areq_commit(k, modeset ? &k->restore_mode_req : &k->restore_req,
++	                     modeset ? DRM_MODE_ATOMIC_ALLOW_MODESET : 0);
+ 	if (rc != 0) {
+ 		*out_what = "disable";
+ 		rc = areq_commit(k, &k->disable_req, DRM_MODE_ATOMIC_ALLOW_MODESET);
+diff --git a/src/xrt/compositor/main/comp_q2kms_drm.h b/src/xrt/compositor/main/comp_q2kms_drm.h
+index f95a3cb7..8ed94105 100644
+--- a/src/xrt/compositor/main/comp_q2kms_drm.h
++++ b/src/xrt/compositor/main/comp_q2kms_drm.h
+@@ -14,6 +14,9 @@
+  *  - two dumb buffers (display-allocated, linear XRGB8888) with framebuffers, exported as dma-bufs; or, when
+  *    asked (ubwc), the same buffers allocated at the UBWC size with UBWC-compressed XRGB8888 framebuffers
+  *    (DRM_FORMAT_MOD_QCOM_COMPRESSED), checked with a TEST_ONLY plane commit before anything is shown;
++ *  - only when asked (q2kms_set_rate), a modeset to one of the panel's own slower modes: the preferred mode with
++ *    nothing but a longer vertical front porch. The kernel switches the panel off and on for it. The restore goes
++ *    back to the preferred mode;
+  *  - SET_MASTER, a TEST_ONLY then a real plane-only commit that swaps one of them in (no modeset, no
+  *    connector or CRTC property, no backlight), plane-only flips, and the console's framebuffer put back at
+  *    the end (checked by readback), or the CRTC disabled if that fails.
+@@ -44,6 +47,8 @@ extern "C" {
+ #define Q2KMS_MODE_W 1920
+ #define Q2KMS_MODE_H 3664
+ #define Q2KMS_MODE_HZ 120
++//! The panel's rates: the preferred mode (120 Hz) and the slower ones it offers with the same clock.
++#define Q2KMS_NUM_RATES 4
+ #define Q2KMS_NUM_FB 2
+ //! Display buffers a client renders into itself (q2kms_create_client_fbs): one shown, one waiting, two with the client.
+ #define Q2KMS_NUM_CLIENT_FB 4
+@@ -157,6 +162,10 @@ struct q2kms
+ 	uint32_t conn_id, crtc_id, plane_id;
+ 	uint32_t crtc_mask; //!< the CRTC's bit in a plane's possible_crtcs
+ 	struct drm_mode_modeinfo mode;
++	//! The panel's rates, fastest first: [0] is @ref mode; their property blobs (0: not made yet) and which is on.
++	struct drm_mode_modeinfo rates[Q2KMS_NUM_RATES];
++	uint32_t rate_blob[Q2KMS_NUM_RATES];
++	int num_rates, rate;
+ 	uint32_t p_plane[Q2KMS_PL_N];
+ 	uint32_t p_crtc_active, p_crtc_mode, p_conn_crtc;
+ 	uint64_t orig[Q2KMS_PL_N]; //!< the console's plane state
+@@ -174,6 +183,9 @@ struct q2kms
+ 	struct q2kms_overlay ov;
+ 
+ 	struct q2kms_areq restore_req; //!< the console's plane state, prebuilt at takeover
++	//! The console's plane state and the preferred mode, for the restore once another mode was asked for.
++	struct q2kms_areq restore_mode_req;
++	int restore_modeset; //!< use restore_mode_req (set before the modeset; the watchdog reads it)
+ 	struct q2kms_areq disable_req; //!< plane, CRTC and connector off, prebuilt at takeover
+ 
+ 	//! Map the buffers writable too (the alignment overlay draws into them); set before q2kms_create_fbs.
+@@ -192,6 +204,32 @@ struct q2kms
+ 	int64_t fake_vbl0_ns;
+ };
+ 
++//! The refresh period of a rate (its clock and totals), ns.
++int64_t
++q2kms_period_ns(const struct q2kms *k, int rate);
++
++/*!
++ * When each half of the panel is lit, from the start of the active scan (the vblank timestamp), at the middle of the
++ * flash and of the backlight's range. The panel driver's arithmetic: a half is lit as late as it can be before its own
++ * rows are written again, but at most 1200 lines into the vertical front porch.
++ */
++void
++q2kms_strobe_ns(const struct drm_mode_modeinfo *m, int64_t *out_first_half, int64_t *out_second_half);
++
++/*!
++ * Ask the display (TEST_ONLY) whether it takes each slower rate and drop the ones it refuses. Before the takeover, with
++ * the buffers created; nothing is shown.
++ */
++void
++q2kms_test_rates(struct q2kms *k);
++
++/*!
++ * Switch to rate @p rate, showing buffer @p i. A modeset: the panel is dark for most of a second and the call blocks.
++ * Q2KMS_REFUSED: the kernel did not take it and the rate is what it was.
++ */
++enum q2kms_rc
++q2kms_set_rate(struct q2kms *k, int rate, int i);
++
+ /*!
+  * Initialise (no system calls). @p sys NULL = the real system calls.
+  */
+diff --git a/src/xrt/compositor/main/comp_q2kms_pace.c b/src/xrt/compositor/main/comp_q2kms_pace.c
+index 5ef0ddac..4d71b4ce 100644
+--- a/src/xrt/compositor/main/comp_q2kms_pace.c
++++ b/src/xrt/compositor/main/comp_q2kms_pace.c
+@@ -26,6 +26,17 @@ q2kms_pace_init(struct q2kms_pace *p, const struct q2kms_pace_cfg *cfg, int64_t
+ 	p->grid0_ns = now_ns;
+ }
+ 
++void
++q2kms_pace_set_period(struct q2kms_pace *p, int64_t period_ns, int64_t display_offset_ns, int64_t now_ns)
++{
++	p->cfg.period_ns = period_ns;
++	p->cfg.display_offset_ns = display_offset_ns;
++	p->period_ns = period_ns;
++	p->have_vbl = false;
++	p->grid0_ns = now_ns;
++	p->cur_desired_ns = 0;
++}
++
+ static int64_t
+ ceil_div(int64_t a, int64_t b)
+ {
+diff --git a/src/xrt/compositor/main/comp_q2kms_pace.h b/src/xrt/compositor/main/comp_q2kms_pace.h
+index bb267e38..e087becf 100644
+--- a/src/xrt/compositor/main/comp_q2kms_pace.h
++++ b/src/xrt/compositor/main/comp_q2kms_pace.h
+@@ -89,6 +89,13 @@ struct q2kms_pace
+ void
+ q2kms_pace_init(struct q2kms_pace *p, const struct q2kms_pace_cfg *cfg, int64_t now_ns);
+ 
++/*!
++ * The panel's refresh rate changed: a new period and flash time, and the vblank grid starts again at the next flip. The
++ * measured compositor time, the margin and the statistics stay.
++ */
++void
++q2kms_pace_set_period(struct q2kms_pace *p, int64_t period_ns, int64_t display_offset_ns, int64_t now_ns);
++
+ /*!
+  * Prediction for the next frame.
+  */
+diff --git a/src/xrt/compositor/main/comp_window_q2kms.c b/src/xrt/compositor/main/comp_window_q2kms.c
+index 87f5a139..ba7c8f5f 100644
+--- a/src/xrt/compositor/main/comp_window_q2kms.c
++++ b/src/xrt/compositor/main/comp_window_q2kms.c
+@@ -73,6 +73,10 @@
+  *                            priority writes the file
+  *   OQVR_KMS_NO_CLEAR=1         the render pass does not clear the target first (the distortion mesh writes
+  *                            every pixel; a frame without layers is cleared by a draw instead)
++ *   OQVR_KMS_PANEL_RATES=1      offer the panel's own slower refresh rates (90 and 72 Hz, if the kernel has them) to
++ *                            clients next to 120 Hz, in place of the app rates of the same value. A client that asks
++ *                            for one gets the panel switched: dark for most of a second, at the next frame. 120 Hz
++ *                            comes back with the client's end, the session's end and the restore (default 0)
+  *   OQVR_KMS_PACE_FIT=1         each frame aims at the first vblank its measured time can make and wakes up that
+  *                            time plus the margin before it, or at once (comp_q2kms_pace.h `fit`); default 0
+  *   OQVR_KMS_MARGIN_MIN_MS=0.5..4  the least margin between "ready" and the vblank (default 2.5). On time, the
+@@ -114,6 +118,7 @@
+ #include "util/u_stats_log.h"
+ #include "util/u_misc.h"
+ #include "util/u_panel_marks.h"
++#include "util/u_panel_strobe.h"
+ #include "util/u_pose_probe.h"
+ #include "util/u_rt_sched.h"
+ 
+@@ -152,6 +157,7 @@ DEBUG_GET_ONCE_NUM_OPTION(q2kms_fake_stall_s, "OQVR_KMS_FAKE_STALL_S", 0)
+ DEBUG_GET_ONCE_FLOAT_OPTION(q2kms_display_offset_ms, "OQVR_KMS_DISPLAY_OFFSET_MS", -1.0f)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2_align, "OQVR_KMS_ALIGN", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_no_clear, "OQVR_KMS_NO_CLEAR", false)
++DEBUG_GET_ONCE_BOOL_OPTION(q2kms_panel_rates, "OQVR_KMS_PANEL_RATES", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_ubwc, "OQVR_KMS_UBWC", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_client_images, "OQVR_KMS_CLIENT_IMAGES", false)
+ //! 0: no second plane; other layers over a client's image are left out (to compare with and without).
+@@ -198,6 +204,11 @@ struct q2kms_target
+ 	struct q2kms_trace trace;
+ 	int64_t frame_interval_ns;
+ 	int divisor;
++	//! OQVR_KMS_PANEL_RATES: the rate asked for (an index of q2kms::rates; any thread), and the display offset at 120 Hz.
++	bool panel_rates;
++	_Atomic int wanted_rate;
++	int shown_rate; //!< the rate the pacer is set for
++	int64_t base_offset_ns;
+ 	bool align;
+ 	//! 0 off, 1 the split marks, 2 the split marks and the uncorrected test lines (OQVR_KMS_PANEL_MARKS).
+ 	int panel_marks;
+@@ -698,6 +709,7 @@ target_init_pre_vulkan(struct comp_target *ct)
+ 		int64_t active = q2kms_active_scan_ns(&t->kms);
+ 		t->pace.cfg.display_offset_ns = active > 0 ? active * 3 / 4 : Q2_PANEL_PERIOD_NS * 3 / 4;
+ 	}
++	t->base_offset_ns = t->pace.cfg.display_offset_ns;
+ 	return true;
+ }
+ 
+@@ -1422,6 +1434,9 @@ target_create_images(struct comp_target *ct,
+ 			    exit_name(rc), trc);
+ 		}
+ 	}
++	if (t->panel_rates) {
++		q2kms_test_rates(&t->kms);
++	}
+ 	if (debug_get_bool_option_q2kms_planes_probe()) {
+ 		q2kms_plane_probe(&t->kms);
+ 	}
+@@ -1995,6 +2010,95 @@ display_idle(void *user, bool idle, char *why, size_t why_len)
+ 	return true;
+ }
+ 
++/*
++ *
++ * Refresh rates (OQVR_KMS_PANEL_RATES).
++ *
++ */
++
++//! The display runs at rate @p rate now: the pacer's period and flash time, and the driver's time between the eyes.
++static void
++rate_changed(struct q2kms_target *t, int rate)
++{
++	int64_t offset = t->base_offset_ns;
++	int64_t gap = -1;
++	if (rate > 0) {
++		// The flashes move with the mode. 120 Hz keeps the offset it has; the others are placed relative to it.
++		int64_t a0, b0, a, b;
++		q2kms_strobe_ns(&t->kms.rates[0], &a0, &b0);
++		q2kms_strobe_ns(&t->kms.rates[rate], &a, &b);
++		offset += (a + b) / 2 - (a0 + b0) / 2;
++		gap = b - a;
++	}
++	int64_t period = q2kms_period_ns(&t->kms, rate);
++	t->shown_rate = rate;
++	t->frame_interval_ns = t->divisor * period;
++	q2kms_pace_set_period(&t->pace, period, offset, os_monotonic_get_ns());
++	u_panel_strobe_set_gap(gap);
++	SAY("rate: the panel runs at %.2f Hz, display offset %.2f ms\n", 1e9 / (double)period, (double)offset / 1e6);
++}
++
++/*!
++ * The rate asked for, if it is not the one in use: a modeset that shows buffer @p i. Called with kms_mu held. True if
++ * the buffer is on the display; false: nothing changed, flip as usual.
++ */
++static bool
++switch_rate(struct q2kms_target *t, int i)
++{
++	int rate = atomic_load(&t->wanted_rate);
++	if (!t->panel_rates || rate == t->kms.rate) {
++		return false;
++	}
++	if (q2kms_set_rate(&t->kms, rate, i) != Q2KMS_OK) {
++		// Unless another one was asked for in the meantime.
++		atomic_compare_exchange_strong(&t->wanted_rate, &rate, t->kms.rate);
++		return false;
++	}
++	rate_changed(t, rate);
++	return true;
++}
++
++static xrt_result_t
++target_get_refresh_rates(struct comp_target *ct, uint32_t *out_count, float *out_rates_hz)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	uint32_t n = 0;
++	// Ascending, as the app rates: the last one is the display's fastest.
++	for (int j = t->panel_rates ? t->kms.num_rates - 1 : 0; j > 0; j--) {
++		out_rates_hz[n++] = (float)t->kms.rates[j].vrefresh / (float)t->divisor;
++	}
++	out_rates_hz[n++] = (float)(1e9 / (double)(t->divisor * Q2_PANEL_PERIOD_NS));
++	*out_count = n;
++	return XRT_SUCCESS;
++}
++
++static xrt_result_t
++target_get_current_refresh_rate(struct comp_target *ct, float *out_rate_hz)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	int rate = atomic_load(&t->wanted_rate);
++	*out_rate_hz = rate > 0 ? (float)t->kms.rates[rate].vrefresh / (float)t->divisor
++	                        : (float)(1e9 / (double)(t->divisor * Q2_PANEL_PERIOD_NS));
++	return XRT_SUCCESS;
++}
++
++//! Any thread; the compositor thread switches at its next present.
++static xrt_result_t
++target_request_refresh_rate(struct comp_target *ct, float rate_hz)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	float rates[Q2KMS_NUM_RATES];
++	uint32_t n = 0;
++	target_get_refresh_rates(ct, &n, rates);
++	for (uint32_t j = 0; j < n; j++) {
++		if (fabsf(rates[j] - rate_hz) < 0.5f) {
++			atomic_store(&t->wanted_rate, (int)(n - 1 - j));
++			return XRT_SUCCESS;
++		}
++	}
++	return XRT_ERROR_FEATURE_NOT_SUPPORTED;
++}
++
+ //! What a present did before its buffer was ready to be shown.
+ struct frame_times
+ {
+@@ -2038,6 +2142,9 @@ show_buffer(struct q2kms_target *t, int i, const struct frame_times *ft)
+ 		if (rc != Q2KMS_OK) {
+ 			fatal(t, rc, "takeover failed");
+ 		}
++		if (t->shown_rate != t->kms.rate) {
++			rate_changed(t, t->kms.rate); // the console put the preferred mode back while this was idle
++		}
+ 		t->takeover_ns = os_monotonic_get_ns();
+ 		int64_t max_s = debug_get_num_option_q2kms_max_seconds();
+ 		atomic_store(&t->deadline_ns, max_s > 0 ? t->takeover_ns + max_s * 1000000000LL : 0);
+@@ -2059,7 +2166,7 @@ show_buffer(struct q2kms_target *t, int i, const struct frame_times *ft)
+ 			SAY("watchdog: no time limit\n");
+ 		}
+ 		SAY("flip events: %s\n", t->kms.have_vbl ? "on (vblank timestamps)" : "off (nominal grid)");
+-	} else {
++	} else if (!switch_rate(t, i)) {
+ 		int refused = 0; // logged there, and the buffer is shown alone
+ 		enum q2kms_rc rc = ft->over_area != NULL
+ 		                       ? q2kms_flip_over(&t->kms, i, ft->over, ft->over_area, &refused)
+@@ -2632,6 +2739,9 @@ comp_target_q2kms_session(struct comp_target *ct, bool running)
+ {
+ 	struct q2kms_target *t = q2kms_target(ct);
+ 	atomic_store(&t->in_session, running ? 1 : 0);
++	if (!running) {
++		atomic_store(&t->wanted_rate, 0);
++	}
+ 	if (running) {
+ 		// A new session: the liveness clock starts now, not at the last present of the one before.
+ 		atomic_store(&t->last_present_ns, os_monotonic_get_ns());
+@@ -2681,6 +2791,12 @@ target_create(struct comp_compositor *c)
+ 	t->base.destroy = target_destroy;
+ 	t->base.c = c;
+ 	t->base.wait_for_present_supported = false;
++	t->panel_rates = debug_get_bool_option_q2kms_panel_rates();
++	if (t->panel_rates) {
++		t->base.get_refresh_rates = target_get_refresh_rates;
++		t->base.get_current_refresh_rate = target_get_current_refresh_rate;
++		t->base.request_refresh_rate = target_request_refresh_rate;
++	}
+ 
+ 	q2kms_init(&t->kms, NULL, debug_get_bool_option_q2kms_fake());
+ 	t->kms.fake_dump = debug_get_option_q2kms_fake_dump();
+diff --git a/src/xrt/compositor/multi/comp_multi_compositor.c b/src/xrt/compositor/multi/comp_multi_compositor.c
+index 79490c99..5eea86e5 100644
+--- a/src/xrt/compositor/multi/comp_multi_compositor.c
++++ b/src/xrt/compositor/multi/comp_multi_compositor.c
+@@ -957,6 +957,46 @@ app_rate_request(struct multi_compositor *mc, struct xrt_compositor *xc, float h
+ 	return true;
+ }
+ 
++/*!
++ * A display that can change its rate: the request changes the display for every client (all are paced by its vblanks),
++ * and the client leaves its app rate. False if the display does not take it or already runs at it.
++ */
++static bool
++display_rate_request(struct multi_compositor *mc, struct xrt_compositor *xc, float hz)
++{
++	struct xrt_compositor *native = &mc->msc->xcn->base;
++	float from = 0.0f, to = 0.0f;
++	if (xrt_comp_get_display_refresh_rate(native, &from) != XRT_SUCCESS || fabsf(from - hz) < 0.5f ||
++	    xrt_comp_request_display_refresh_rate(native, hz) != XRT_SUCCESS ||
++	    xrt_comp_get_display_refresh_rate(native, &to) != XRT_SUCCESS || fabsf(to - hz) >= 0.5f) {
++		return false;
++	}
++	if (mc->display_rate_before_hz <= 0.0f) {
++		mc->display_rate_before_hz = from;
++	}
++	mc->display_rate_asked_hz = to;
++
++	os_mutex_lock(&mc->msc->list_and_timing_lock);
++	u_pa_set_app_rate(mc->upa, 0.0f);
++	os_mutex_unlock(&mc->msc->list_and_timing_lock);
++
++	xrt_syscomp_notify_display_refresh_changed(&mc->msc->base, xc, from, to);
++	return true;
++}
++
++//! The client goes away: the display's rate as it was, unless another client changed it since.
++static void
++display_rate_give_back(struct multi_compositor *mc)
++{
++	struct xrt_compositor *native = &mc->msc->xcn->base;
++	float now = 0.0f;
++	if (mc->display_rate_before_hz <= 0.0f || xrt_comp_get_display_refresh_rate(native, &now) != XRT_SUCCESS ||
++	    fabsf(now - mc->display_rate_asked_hz) >= 0.5f) {
++		return;
++	}
++	xrt_comp_request_display_refresh_rate(native, mc->display_rate_before_hz);
++}
++
+ static xrt_result_t
+ multi_compositor_get_display_refresh_rate(struct xrt_compositor *xc, float *out_display_refresh_rate_hz)
+ {
+@@ -988,7 +1028,8 @@ multi_compositor_request_display_refresh_rate(struct xrt_compositor *xc, float d
+ 
+ 	struct multi_compositor *mc = multi_compositor(xc);
+ 
+-	if (app_rate_request(mc, xc, display_refresh_rate_hz)) {
++	if (display_rate_request(mc, xc, display_refresh_rate_hz) ||
++	    app_rate_request(mc, xc, display_refresh_rate_hz)) {
+ 		return XRT_SUCCESS;
+ 	}
+ 
+@@ -1016,6 +1057,8 @@ multi_compositor_destroy(struct xrt_compositor *xc)
+ 
+ 	struct multi_compositor *mc = multi_compositor(xc);
+ 
++	display_rate_give_back(mc);
++
+ 	if (mc->state.session_active) {
+ 		multi_system_compositor_update_session_status(mc->msc, false);
+ 		mc->state.session_active = false;
+diff --git a/src/xrt/compositor/multi/comp_multi_private.h b/src/xrt/compositor/multi/comp_multi_private.h
+index 37abad29..dc62cdc1 100644
+--- a/src/xrt/compositor/multi/comp_multi_private.h
++++ b/src/xrt/compositor/multi/comp_multi_private.h
+@@ -200,6 +200,9 @@ struct multi_compositor
+ 	struct u_pacing_app *upa;
+ 
+ 	float current_refresh_rate_hz;
++
++	//! The display's rate before this client had it changed, and the one it asked for; 0 = it did not.
++	float display_rate_before_hz, display_rate_asked_hz;
+ };
+ 
+ /*!
+diff --git a/src/xrt/drivers/quest2/q2_hmd.c b/src/xrt/drivers/quest2/q2_hmd.c
+index 3a00e9c9..8340bc67 100644
+--- a/src/xrt/drivers/quest2/q2_hmd.c
++++ b/src/xrt/drivers/quest2/q2_hmd.c
+@@ -83,6 +83,7 @@
+ #include "util/u_lens_update.h"
+ #include "util/u_misc.h"
+ #include "util/u_panel_marks.h"
++#include "util/u_panel_strobe.h"
+ #include "util/u_pose_probe.h"
+ #include "util/u_rt_sched.h"
+ #include "util/u_time.h"
+@@ -522,12 +523,18 @@ q2_hmd_get_view_poses(struct xrt_device *xdev,
+ 	// the head's at that eye's own time, expressed relative to the head pose at the frame's time.
+ 	struct xrt_quat inv0;
+ 	math_quat_invert(&out_head_relation->pose.orientation, &inv0);
++	// At a slower refresh rate the flashes are closer together: the compositor target says how far apart.
++	const int64_t gap_ns = u_panel_strobe_get_gap();
+ 	for (uint32_t i = 0; i < 2; i++) {
+-		if (h->eye_dt_ns[i] == 0) {
++		int64_t eye_dt_ns = h->eye_dt_ns[i];
++		if (eye_dt_ns == 0) {
+ 			continue;
+ 		}
++		if (gap_ns >= 0) {
++			eye_dt_ns = eye_dt_ns < 0 ? -gap_ns / 2 : gap_ns / 2;
++		}
+ 		struct xrt_space_relation hi;
+-		xret = q2_hmd_get_tracked_pose(xdev, XRT_INPUT_GENERIC_HEAD_POSE, at_timestamp_ns + h->eye_dt_ns[i],
++		xret = q2_hmd_get_tracked_pose(xdev, XRT_INPUT_GENERIC_HEAD_POSE, at_timestamp_ns + eye_dt_ns,
+ 		                               &hi);
+ 		if (xret != XRT_SUCCESS) {
+ 			return xret;
+-- 
+2.53.0
+

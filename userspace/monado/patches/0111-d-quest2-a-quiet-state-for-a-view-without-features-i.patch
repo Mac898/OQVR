@@ -1,0 +1,1452 @@
+From 6fa22ba5c97a7733d389b50a483cac5f58e91d40 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 18:37:31 +1100
+Subject: [PATCH] d/quest2: a quiet state for a view without features, instead
+ of resetting SLAM again and again
+
+At rest, a system restarted for running off that places no landmark in its first
+second (or no feature for 1 s) gets no more camera sets: the position is held,
+the orientation comes from the IMU, and the system is started for a look every
+10 s. Motion, features or a stopped camera stream end it.
+
+The same without pictures: the position is held after 200 ms, and silent
+cameras are started again, three times at most.
+---
+ src/xrt/drivers/quest2/q2_hmd.c        |   1 +
+ src/xrt/drivers/quest2/q2_slam_feed.c  |  55 +++-
+ src/xrt/drivers/quest2/q2_slam_feed.h  |  43 ++-
+ src/xrt/drivers/quest2/q2_slam_guard.c | 286 +++++++++++++++++-
+ src/xrt/drivers/quest2/q2_slam_guard.h | 122 +++++++-
+ src/xrt/drivers/quest2/q2_tracker.c    | 388 ++++++++++++++++++++++---
+ src/xrt/drivers/quest2/q2_tracker.h    |  12 +
+ 7 files changed, 864 insertions(+), 43 deletions(-)
+
+diff --git a/src/xrt/drivers/quest2/q2_hmd.c b/src/xrt/drivers/quest2/q2_hmd.c
+index 88eb1164..3a00e9c9 100644
+--- a/src/xrt/drivers/quest2/q2_hmd.c
++++ b/src/xrt/drivers/quest2/q2_hmd.c
+@@ -656,6 +656,7 @@ q2_hmd_destroy(struct xrt_device *xdev)
+ 
+ 	u_lens_update_register(NULL, NULL);
+ 	os_thread_helper_stop_and_wait(&h->lens_thread);
++	q2_tracker_stop_restarts(h->tracker);
+ 	u_idle_unregister(h); // waits for an idle transition in progress
+ 	q2_presence_destroy(&h->presence);
+ 	if (h->use_imu) {
+diff --git a/src/xrt/drivers/quest2/q2_slam_feed.c b/src/xrt/drivers/quest2/q2_slam_feed.c
+index 0a7c9eb0..bee342b6 100644
+--- a/src/xrt/drivers/quest2/q2_slam_feed.c
++++ b/src/xrt/drivers/quest2/q2_slam_feed.c
+@@ -21,14 +21,18 @@ bool
+ q2_slam_feed_imu(struct q2_slam_feed *f, const struct q2_slam_feed_sample *s, bool *started)
+ {
+ 	*started = false;
++	if (f->paused) {
++		return f->n == 0 && f->frame_ns != 0 && s->ts_ns <= f->frame_ns + f->ahead_ns;
++	}
+ 	if (f->n == 0 && f->frame_ns != 0 && s->ts_ns <= f->frame_ns + f->ahead_ns) {
+ 		return true;
+ 	}
+ 	if (!f->holding) {
+ 		f->holding = true;
+ 		f->hold_since_ns = s->ts_ns;
+-		f->holds += f->frame_ns != 0;
+-		*started = f->frame_ns != 0; // before the first set the wait is the normal start
++		f->counted = f->frame_ns != 0;
++		f->holds += f->counted;
++		*started = f->counted; // before the first set the wait is the normal start
+ 	}
+ 	if (f->n == Q2_SLAM_FEED_RING) {
+ 		f->first = (f->first + 1) % Q2_SLAM_FEED_RING;
+@@ -56,11 +60,26 @@ q2_slam_feed_frame(struct q2_slam_feed *f, int64_t ts_ns, struct q2_slam_feed_sa
+ 	}
+ 	if (f->n == 0 && f->holding) {
+ 		f->holding = false;
+-		*ended = f->holds > 0;
++		*ended = f->counted;
+ 	}
+ 	return k;
+ }
+ 
++void
++q2_slam_feed_pause(struct q2_slam_feed *f)
++{
++	f->paused = true;
++}
++
++void
++q2_slam_feed_resume(struct q2_slam_feed *f)
++{
++	f->paused = false;
++	f->frame_ns = 0;
++	f->first = f->n = 0;
++	f->holding = f->counted = false;
++}
++
+ bool
+ q2_slam_rate_take(struct q2_slam_rate *r, int64_t ts_ns)
+ {
+@@ -95,3 +114,33 @@ q2_imu_watch_update(struct q2_imu_watch *w, int64_t now_ns, int64_t last_rx_ns)
+ 	}
+ 	return -1;
+ }
++
++enum q2_restart_do
++q2_restart_update(struct q2_restart *r, int64_t now_ns, bool ok)
++{
++	if (ok) {
++		if (r->good_ns == 0) {
++			r->good_ns = now_ns;
++		} else if (now_ns - r->good_ns >= Q2_RESTART_GOOD_NS) {
++			r->tries = 0;
++			r->next_ns = 0;
++			r->given_up = false;
++		}
++		return Q2_RESTART_NOTHING;
++	}
++	r->good_ns = 0;
++	if (r->given_up || now_ns < r->next_ns) {
++		return Q2_RESTART_NOTHING;
++	}
++	if (r->tries >= Q2_RESTART_TRIES) {
++		r->given_up = true;
++		return Q2_RESTART_GIVE_UP;
++	}
++	int64_t gap = Q2_RESTART_GAP_NS;
++	for (int i = 0; i < r->tries; i++) {
++		gap *= 3;
++	}
++	r->tries++;
++	r->next_ns = now_ns + gap;
++	return Q2_RESTART_TRY;
++}
+diff --git a/src/xrt/drivers/quest2/q2_slam_feed.h b/src/xrt/drivers/quest2/q2_slam_feed.h
+index a48e7cc9..754b445d 100644
+--- a/src/xrt/drivers/quest2/q2_slam_feed.h
++++ b/src/xrt/drivers/quest2/q2_slam_feed.h
+@@ -21,7 +21,11 @@
+  * leaves out every second one.
+  *
+  * The watch. No IMU sample for limit_ns: the head pose is no longer tracked (position and orientation held
+- * where they were last reported), until samples come again.
++ * where they were last reported), until samples come again. A second one watches the tracking camera sets.
++ *
++ * The restart. A sensor that stays silent is started again, a few times at growing intervals; a restart held when the
++ * sensors then run for Q2_RESTART_GOOD_NS. When none of Q2_RESTART_TRIES helped it is a fault: nothing more is tried
++ * until the sensors run again or the caller starts over (the service's idle mode).
+  *
+  * Pure C, no locking (the caller's), so a host test can drive it.
+  * @ingroup drv_quest2
+@@ -56,6 +60,8 @@ struct q2_slam_feed
+ 	int64_t hold_since_ns;   //!< the first held sample's time
+ 	uint64_t held, dropped;  //!< samples that waited, and those of them dropped for newer ones
+ 	uint64_t holds;          //!< times the feed started holding
++	bool counted;            //!< the current hold is one of them (not the wait for the first set)
++	bool paused;             //!< q2_slam_feed_pause
+ };
+ 
+ void
+@@ -76,6 +82,17 @@ q2_slam_feed_imu(struct q2_slam_feed *f, const struct q2_slam_feed_sample *s, bo
+ uint32_t
+ q2_slam_feed_frame(struct q2_slam_feed *f, int64_t ts_ns, struct q2_slam_feed_sample *out, bool *ended);
+ 
++/*!
++ * The system gets no more sets for now (the caller stops them): the IMU goes on to ahead_ns past the last one, which its
++ * work on that set may wait for, and is then left out without counting as a hold.
++ */
++void
++q2_slam_feed_pause(struct q2_slam_feed *f);
++
++//! Sets again, for a system that was reset meanwhile: as at the start, the IMU waits for the first one.
++void
++q2_slam_feed_resume(struct q2_slam_feed *f);
++
+ //! The least time between two sets given to the system: three quarters of 1/30 s, so the trigger's jitter drops none.
+ #define Q2_SLAM_SET_MIN_NS (25 * 1000000LL)
+ 
+@@ -112,6 +129,30 @@ q2_imu_watch_init(struct q2_imu_watch *w, int64_t limit_ns);
+ int
+ q2_imu_watch_update(struct q2_imu_watch *w, int64_t now_ns, int64_t last_rx_ns);
+ 
++#define Q2_RESTART_TRIES 3
++#define Q2_RESTART_GAP_NS 10000000000LL //!< after the first try; three times as long after each further one
++#define Q2_RESTART_GOOD_NS 60000000000LL
++
++//! Zero before the first update, and to start over.
++struct q2_restart
++{
++	int tries;          //!< since the sensors last ran well
++	int64_t next_ns;    //!< no try before this
++	int64_t good_ns;    //!< since when they have been running (0: they are not)
++	bool given_up;
++};
++
++enum q2_restart_do
++{
++	Q2_RESTART_NOTHING,
++	Q2_RESTART_TRY,     //!< start the sensors again now
++	Q2_RESTART_GIVE_UP, //!< the tries are used up (said once)
++};
++
++//! At @p now_ns, whether the sensors run (@p ok): what to do.
++enum q2_restart_do
++q2_restart_update(struct q2_restart *r, int64_t now_ns, bool ok);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/xrt/drivers/quest2/q2_slam_guard.c b/src/xrt/drivers/quest2/q2_slam_guard.c
+index 745eab27..795aaa16 100644
+--- a/src/xrt/drivers/quest2/q2_slam_guard.c
++++ b/src/xrt/drivers/quest2/q2_slam_guard.c
+@@ -30,6 +30,9 @@ q2g_config_default(struct q2g_config *c)
+ 	c->settle_v = 0.1;
+ 	c->settle_poses = 30;
+ 	c->settle_max_ns = S_TO_NS(8.0);
++	c->quiet_poses = 30;
++	c->look_gap_ns = S_TO_NS(10.0);
++	c->look_min_ns = S_TO_NS(2.0);
+ }
+ 
+ void
+@@ -150,10 +153,226 @@ track_from_held(struct q2_slam_guard *g, const struct q2g_sample *s)
+ 	g->relocks++;
+ }
+ 
++/*
++ * The quiet state.
++ */
++
++//! @p q turned by the rate @p w (its own frame) for @p dt s.
++static struct q2g_quat
++quat_turned(struct q2g_quat q, struct q2g_vec3 w, double dt)
++{
++	double a = norm3(w) * dt;
++	double k = fabs(a) > 1e-9 ? sin(a / 2.0) / norm3(w) : dt / 2.0;
++	struct q2g_quat r = quat_mul(q, (struct q2g_quat){w.x * k, w.y * k, w.z * k, cos(a / 2.0)});
++	double n = sqrt(r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w);
++	return (struct q2g_quat){r.x / n, r.y / n, r.z / n, r.w / n};
++}
++
++#define ORIENT_AHEAD_S 0.1    // the pose is predicted at most this far from the newest sample
++#define ORIENT_GAP_S 0.1      // no samples for longer (the IMU stopped): not integrated across
++#define ORIENT_TILT_GAIN 0.5  // 1/s: the tilt's pull to the accelerometer's at rest
++
++static struct q2g_quat
++orient_at(const struct q2g_orient *o, int64_t at_ns)
++{
++	if (o->ts_ns == 0) {
++		return o->q;
++	}
++	double dt = (double)(at_ns - o->ts_ns) / 1e9;
++	dt = dt > ORIENT_AHEAD_S ? ORIENT_AHEAD_S : dt < -ORIENT_AHEAD_S ? -ORIENT_AHEAD_S : dt;
++	return quat_turned(o->q, o->w, dt);
++}
++
++void
++q2g_orient_update(struct q2_slam_guard *g, int64_t ts_ns, const double accel[3], const double gyro[3], bool still)
++{
++	struct q2g_turn *t = &g->turn;
++	uint32_t last = (t->n + Q2G_TURNS - 1) % Q2G_TURNS, next = t->n % Q2G_TURNS;
++	double since = t->n > 0 ? (double)(ts_ns - t->ts_ns[last]) / 1e9 : 0.0;
++	if (t->n == 0 || since > ORIENT_GAP_S) {
++		t->q[next] = t->n == 0 ? (struct q2g_quat){0.0, 0.0, 0.0, 1.0} : t->q[last];
++	} else {
++		t->q[next] = quat_turned(t->q[last], (struct q2g_vec3){gyro[0], gyro[1], gyro[2]}, since);
++	}
++	t->ts_ns[next] = ts_ns;
++	// Counts on past Q2G_TURNS samples; wrapped so that the ring stays full.
++	t->n = t->n + 1 >= 2 * Q2G_TURNS ? Q2G_TURNS : t->n + 1;
++
++	struct q2g_orient *o = &g->orient;
++	if (!o->on) {
++		return;
++	}
++	o->w = (struct q2g_vec3){gyro[0], gyro[1], gyro[2]};
++	double dt = o->ts_ns != 0 ? (double)(ts_ns - o->ts_ns) / 1e9 : 0.0;
++	o->ts_ns = ts_ns;
++	if (dt <= 0.0 || dt > ORIENT_GAP_S) {
++		return;
++	}
++	struct q2g_vec3 w = o->w;
++	double an = sqrt(accel[0] * accel[0] + accel[1] * accel[1] + accel[2] * accel[2]);
++	if (still && an > 1.0) {
++		// The world's up (z) in the device frame against the measured one: the turn between them, as a rate.
++		struct q2g_quat q = o->q;
++		struct q2g_vec3 up = {2.0 * (q.x * q.z - q.w * q.y), 2.0 * (q.y * q.z + q.w * q.x),
++		                      1.0 - 2.0 * (q.x * q.x + q.y * q.y)};
++		struct q2g_vec3 a = {accel[0] / an, accel[1] / an, accel[2] / an};
++		w.x += ORIENT_TILT_GAIN * (a.y * up.z - a.z * up.y);
++		w.y += ORIENT_TILT_GAIN * (a.z * up.x - a.x * up.z);
++		w.z += ORIENT_TILT_GAIN * (a.x * up.y - a.y * up.x);
++	}
++	o->q = quat_turned(o->q, w, dt);
++}
++
++//! @p q, the device's orientation at @p ts_ns, turned on to the newest IMU sample (from the oldest kept one at most).
++static struct q2g_quat
++turned_on(const struct q2g_turn *t, struct q2g_quat q, int64_t ts_ns)
++{
++	uint32_t have = t->n < Q2G_TURNS ? t->n : Q2G_TURNS;
++	if (have == 0) {
++		return q;
++	}
++	uint32_t newest = (t->n + Q2G_TURNS - 1) % Q2G_TURNS, at = newest;
++	for (uint32_t i = 1; i < have && t->ts_ns[at] > ts_ns; i++) {
++		at = (at + Q2G_TURNS - 1) % Q2G_TURNS;
++	}
++	struct q2g_quat back = {-t->q[at].x, -t->q[at].y, -t->q[at].z, t->q[at].w};
++	return quat_mul(q, quat_mul(back, t->q[newest]));
++}
++
++static void
++enter_quiet(struct q2_slam_guard *g)
++{
++	if (!g->quiet) {
++		g->quiet = true;
++		g->quiets++;
++		g->looks = 0;
++		g->quiet_ns = 0;
++	}
++	g->state = Q2G_QUIET;
++	g->why = Q2G_WHY_NOTHING_TO_SEE;
++	g->look_end_ns = 0;
++	g->reset_due = false;
++	g->consec_resets = 0; // the view was the reason for them
++	if (!g->orient.on) {
++		g->orient = (struct q2g_orient){.on = true, .q = g->reported.q};
++	}
++}
++
++//! The IMU's orientation is used until a restarted system's poses take over.
++static void
++orient_done(struct q2_slam_guard *g)
++{
++	if (!g->quiet && g->state != Q2G_QUIET && g->state != Q2G_BLIND && g->state != Q2G_RESET) {
++		g->orient.on = false;
++	}
++}
++
++static void
++leave_quiet(struct q2_slam_guard *g, enum q2g_left left)
++{
++	g->quiet = false;
++	g->left = left;
++	orient_done(g);
++}
++
++void
++q2g_sets_lost(struct q2_slam_guard *g, const struct q2g_vec3 *shown)
++{
++	if (g->state == Q2G_BLIND) {
++		return;
++	}
++	if (g->state == Q2G_TRACKING) {
++		g->held = shown != NULL ? *shown : g->reported.p;
++	}
++	g->state = Q2G_BLIND;
++	g->why = Q2G_WHY_NO_SETS;
++	g->reset_due = false;
++	g->reported.p = g->held;
++	g->blinds++;
++	if (g->quiet) {
++		leave_quiet(g, Q2G_LEFT_NO_SETS);
++	}
++	if (!g->orient.on) {
++		struct q2g_quat q = g->have_reported ? turned_on(&g->turn, g->reported.q, g->last_ts)
++		                                     : (struct q2g_quat){0.0, 0.0, 0.0, 1.0};
++		g->orient = (struct q2g_orient){.on = true, .q = q};
++	}
++}
++
++bool
++q2g_quiet_tick(struct q2_slam_guard *g, int64_t now_ns, bool still, bool light_changed, bool sets_lost)
++{
++	if (!g->quiet) {
++		return false;
++	}
++	if (g->quiet_ns == 0) {
++		g->quiet_ns = now_ns;
++	}
++	bool between = g->state == Q2G_QUIET;
++	if (between && g->look_end_ns == 0) {
++		g->look_end_ns = now_ns;
++	}
++	int64_t waited = now_ns - g->look_end_ns;
++	if (sets_lost) {
++		leave_quiet(g, Q2G_LEFT_NO_SETS);
++	} else if (!still) {
++		leave_quiet(g, Q2G_LEFT_MOVED);
++	} else if (!between) {
++		if (g->state == Q2G_RESET && now_ns - g->reset_ts > S_TO_NS(3.0)) {
++			leave_quiet(g, Q2G_LEFT_NO_POSES);
++		}
++	} else if (waited >= g->cfg.look_gap_ns || (light_changed && waited >= g->cfg.look_min_ns)) {
++		g->looks++;
++	} else {
++		return false;
++	}
++	if (!between) {
++		return false; // the look's system runs already
++	}
++	g->state = Q2G_RESET;
++	g->want_generation = UINT64_MAX; // until the caller knows it: every pose is the old system's
++	g->reset_ts = now_ns;
++	g->have_last = false;
++	return true;
++}
++
++void
++q2g_quiet_restarted(struct q2_slam_guard *g, uint64_t generation)
++{
++	if (g->state != Q2G_RESET || g->want_generation != UINT64_MAX) {
++		return; // q2g_restart came between
++	}
++	g->want_generation = generation; // 0 (it cannot reset): the next pose of the system as it runs
++}
++
++bool
++q2g_quiet_map(const struct q2_slam_guard *g, int64_t at_ns, struct q2g_pose *out)
++{
++	if (!g->orient.on) {
++		return false;
++	}
++	out->q = orient_at(&g->orient, at_ns);
++	out->p = g->held;
++	return true;
++}
++
++bool
++q2g_light_changed(const struct q2g_light *ref, const struct q2g_light *now)
++{
++	if (ref->exposure <= 0.0 || now->exposure <= 0.0) {
++		return false;
++	}
++	double was = fmin(ref->mean * now->exposure / ref->exposure, 255.0);
++	return fabs(now->mean - was) > 8.0 && (now->mean > 2.0 * was || was > 2.0 * now->mean);
++}
++
+ bool
+ q2g_push(struct q2_slam_guard *g, const struct q2g_sample *s)
+ {
+ 	const struct q2g_config *c = &g->cfg;
++	if (g->state == Q2G_QUIET || g->state == Q2G_BLIND) {
++		return false; // what the system still had in work
++	}
+ 	bool settles = c->settle_poses > 0;
+ 
+ 	double step = 0.0;
+@@ -167,6 +386,7 @@ q2g_push(struct q2_slam_guard *g, const struct q2g_sample *s)
+ 	// restarted) has none until it has seen some parallax, which is no sign of trouble. Missing features
+ 	// count once it has had some.
+ 	bool lost = g->seen_features && g->zero_run >= c->zero_poses;
++	g->none_run = zero && s->still ? g->none_run + 1 : 0;
+ 	bool with_features = s->features != 0 && (s->features < 0 || s->features >= c->back_features);
+ 
+ 	enum q2g_why runaway = Q2G_WHY_NONE;
+@@ -187,6 +407,9 @@ q2g_push(struct q2_slam_guard *g, const struct q2g_sample *s)
+ 	// lasts nothing the system does may take the reported position further than rest_radius from there.
+ 	bool rest_starts = s->still && !g->was_still;
+ 	g->rest_on = s->still;
++	if (g->orient.on) {
++		g->reported.q = orient_at(&g->orient, s->ts_ns); // what a restarted system's heading is turned onto
++	}
+ 
+ 	switch (g->state) {
+ 	case Q2G_TRACKING: {
+@@ -227,6 +450,10 @@ q2g_push(struct q2_slam_guard *g, const struct q2g_sample *s)
+ 			g->rest = g->held;
+ 		}
+ 		g->back_run = with_features ? g->back_run + 1 : 0;
++		if (c->quiet_poses > 0 && g->why == Q2G_WHY_NO_FEATURES && g->none_run >= c->quiet_poses) {
++			enter_quiet(g);
++			break;
++		}
+ 		if (g->why == Q2G_WHY_MOVING_AT_REST && settles) {
+ 			// The running system keeps what it has learnt; tracking resumes on it once its speed has settled.
+ 			g->settle_run = with_features && speed < c->settle_v && runaway == Q2G_WHY_NONE ? g->settle_run + 1 : 0;
+@@ -258,17 +485,40 @@ q2g_push(struct q2_slam_guard *g, const struct q2g_sample *s)
+ 			anchor_to(g, &s->pose, g->held);
+ 			g->state = Q2G_RELOCK;
+ 			g->sound_run = 0;
++			g->none_run = 0;
++			g->look_run = 0;
++			g->back_run = 0;
+ 			g->hold_ts = s->ts_ns;
+ 			g->seen_features = false;
+ 		} else if (s->ts_ns - g->reset_ts > S_TO_NS(3.0)) {
+ 			g->reset_due = true; // the restarted system never came: ask again
+ 		}
+ 		break;
+-	case Q2G_RELOCK:
++	case Q2G_RELOCK: {
+ 		if (rest_starts) {
+ 			g->rest = g->held;
+ 		}
+-		if (reset_cause) {
++		if (g->quiet) {
++			// A look: features end the quiet state, and the relock goes on; else quiet again.
++			g->back_run = with_features && s->features > 0 ? g->back_run + 1 : 0;
++			bool sound = runaway == Q2G_WHY_NONE && (!s->still || speed < c->settle_v);
++			g->sound_run = sound ? g->sound_run + 1 : 0;
++			g->look_run++;
++			if (g->back_run >= c->back_poses) {
++				g->why = Q2G_WHY_NONE;
++				leave_quiet(g, Q2G_LEFT_FEATURES);
++			} else if (g->look_run >= c->quiet_poses) {
++				enter_quiet(g);
++			}
++			break;
++		}
++		// Started over because it ran off at rest (or out of the quiet state), and no landmark yet: at rest that is
++		// a view without any, and no reason to report the position as tracked.
++		bool blind = c->quiet_poses > 0 && zero && !g->seen_features && s->still &&
++		             (g->why == Q2G_WHY_MOVING_AT_REST || g->why == Q2G_WHY_NOTHING_TO_SEE);
++		if (blind && g->none_run >= c->quiet_poses) {
++			enter_quiet(g);
++		} else if (reset_cause) {
+ 			g->why = runaway;
+ 			g->sound_run = 0;
+ 			g->reset_due = true;
+@@ -289,16 +539,24 @@ q2g_push(struct q2_slam_guard *g, const struct q2g_sample *s)
+ 			}
+ 		} else {
+ 			g->sound_run++;
+-			if (g->sound_run >= c->relock_poses) {
++			if (g->sound_run >= c->relock_poses && !blind) {
+ 				track_from_held(g, s);
+ 			}
+ 		}
+ 		break;
+ 	}
++	case Q2G_QUIET:
++	case Q2G_BLIND: break;
++	}
++	orient_done(g);
+ 
+ 	// The old system's orientation stays good until the restarted one takes over: its heading is the one
+ 	// the restarted system is turned onto.
+-	q2g_map(g, &s->pose, &g->reported);
++	if (g->orient.on) {
++		g->reported.p = g->held;
++	} else {
++		q2g_map(g, &s->pose, &g->reported);
++	}
+ 	g->have_reported = true;
+ 	if (!old && s->features > 0) {
+ 		g->seen_features = true;
+@@ -346,6 +604,9 @@ q2g_restart(struct q2_slam_guard *g, uint64_t generation, int64_t now_ns)
+ 	if (g->have_reported) {
+ 		g->held = g->reported.p;
+ 	}
++	if (g->quiet) {
++		leave_quiet(g, Q2G_LEFT_RESTART);
++	}
+ 	g->why = Q2G_WHY_NONE;
+ 	g->reset_due = false;
+ 	g->reset_ts = now_ns;
+@@ -457,6 +718,8 @@ q2g_state_name(enum q2g_state s)
+ 	case Q2G_HOLD: return "hold";
+ 	case Q2G_RESET: return "reset";
+ 	case Q2G_RELOCK: return "relock";
++	case Q2G_QUIET: return "quiet";
++	case Q2G_BLIND: return "no pictures";
+ 	}
+ 	return "?";
+ }
+@@ -470,6 +733,21 @@ q2g_why_name(enum q2g_why w)
+ 	case Q2G_WHY_MOVING_AT_REST: return "moving while the IMU is at rest";
+ 	case Q2G_WHY_TOO_FAST: return "faster than a head";
+ 	case Q2G_WHY_STEP: return "a step no head makes";
++	case Q2G_WHY_NOTHING_TO_SEE: return "nothing to see";
++	case Q2G_WHY_NO_SETS: return "no camera sets";
++	}
++	return "?";
++}
++
++const char *
++q2g_left_name(enum q2g_left l)
++{
++	switch (l) {
++	case Q2G_LEFT_FEATURES: return "features in view";
++	case Q2G_LEFT_MOVED: return "the headset moved";
++	case Q2G_LEFT_NO_SETS: return "FAULT: the camera sets stopped";
++	case Q2G_LEFT_NO_POSES: return "FAULT: the SLAM system gave no pose";
++	case Q2G_LEFT_RESTART: return "the cameras started again";
+ 	}
+ 	return "?";
+ }
+diff --git a/src/xrt/drivers/quest2/q2_slam_guard.h b/src/xrt/drivers/quest2/q2_slam_guard.h
+index cec9d5bb..7b82d1b7 100644
+--- a/src/xrt/drivers/quest2/q2_slam_guard.h
++++ b/src/xrt/drivers/quest2/q2_slam_guard.h
+@@ -32,6 +32,23 @@
+  * settle within settle_max_ns resets it. Resets that do not lead to stable tracking come at growing intervals.
+  * Once the gyroscope's bias has been measured at rest (q2g_bias_update) a restart no longer loses it: a velocity at
+  * rest then resets at once a system that was started without it (bias_better).
++ *
++ * Nothing to see. A view the system can place no landmark in (a table close in front of the cameras, a dark room)
++ * makes every restarted system run off again, however often it is reset. The guard takes it for that, and not for a
++ * fault, when the device is at rest, the system answers with poses, and either a system restarted because it ran off
++ * at rest has placed no landmark in its first quiet_poses poses, or the features have been gone for that long. (A
++ * system that sees something from two cameras places landmarks with its first sets, without any motion.) It is then
++ * quiet: the caller gives the system no more data; the position is held, not tracked, and the orientation is
++ * integrated from the IMU. Every look_gap_ns, and when the light in the view changes, the system is started again for
++ * a look of quiet_poses poses; features end the quiet state, as does the first movement of the device (motion can
++ * give a system landmarks one camera alone cannot). A camera stream that stops or a system that gives no pose during
++ * a look is a fault: it ends the quiet state too.
++ *
++ * No pictures. When the caller finds that no camera set has come for a while (q2g_sets_lost) the system has nothing to
++ * hold its pose to: the position is held where it was last shown, not tracked, and the orientation is integrated from
++ * the IMU, from the system's last pose on (the turns since then are kept: q2g_turn). Once sets come again the caller
++ * resets the system (q2g_restart), and it relocks as after any reset.
++ *
+  * rest_radius 0 and settle_poses 0 turn both off: no bound at rest, and a velocity at rest resets at once.
+  * Pure logic with its own small math, no Monado types, so a host test can link it.
+  * @ingroup drv_quest2
+@@ -68,6 +85,8 @@ enum q2g_state
+ 	Q2G_HOLD,
+ 	Q2G_RESET,
+ 	Q2G_RELOCK,
++	Q2G_QUIET, //!< nothing to see: the system gets no data between two looks
++	Q2G_BLIND, //!< no camera sets (q2g_sets_lost), until q2g_restart
+ };
+ 
+ enum q2g_why
+@@ -77,6 +96,18 @@ enum q2g_why
+ 	Q2G_WHY_MOVING_AT_REST,
+ 	Q2G_WHY_TOO_FAST,
+ 	Q2G_WHY_STEP,
++	Q2G_WHY_NOTHING_TO_SEE,
++	Q2G_WHY_NO_SETS,
++};
++
++//! What ended the quiet state.
++enum q2g_left
++{
++	Q2G_LEFT_FEATURES = 0,
++	Q2G_LEFT_MOVED,
++	Q2G_LEFT_NO_SETS,  //!< a fault: the camera sets stopped
++	Q2G_LEFT_NO_POSES, //!< a fault: the system did not answer a look
++	Q2G_LEFT_RESTART,  //!< the caller started everything over (q2g_restart)
+ };
+ 
+ //! One pose of the SLAM system, in its world (z up, gravity along -z).
+@@ -107,15 +138,43 @@ struct q2g_config
+ 	double settle_v;          //!< m/s: a hold for a velocity at rest ends once the speed stays under this ...
+ 	int settle_poses;         //!< ... for this many poses with features (0: reset at once)
+ 	int64_t settle_max_ns;    //!< a hold or relock at rest that has not settled after this long resets the system
++	int quiet_poses;          //!< poses in a row at rest without a feature that mean nothing to see (0: never quiet)
++	int64_t look_gap_ns;      //!< quiet: this long between two looks
++	int64_t look_min_ns;      //!< ... and at least this long when the light changed
+ };
+ 
+ /*!
+  * Defaults: 15 poses (0.5 s at 30 Hz), 5 poses with 3 features, 30 poses (1 s), 0.3 m/s, 4 m/s, 0.3 m, 2 s
+- * (up to 32 s, reset after 10 s of tracking), 0.05 m, 0.1 m/s for 30 poses, 8 s.
++ * (up to 32 s, reset after 10 s of tracking), 0.05 m, 0.1 m/s for 30 poses, 8 s; quiet after 30 poses, a look every
++ * 10 s, 2 s when the light changed.
+  */
+ void
+ q2g_config_default(struct q2g_config *c);
+ 
++/*!
++ * The device's orientation from its IMU alone, for the quiet state: the rate integrated, the tilt drawn slowly to the
++ * accelerometer's while the device is at rest.
++ */
++struct q2g_orient
++{
++	bool on;
++	int64_t ts_ns; //!< the newest sample's (0: none since the start)
++	struct q2g_quat q;
++	struct q2g_vec3 w; //!< rad/s, device frame
++};
++
++/*!
++ * The device's turns over the last half second, from the gyroscope: what the orientation of q2g_orient needs to go on
++ * from a pose of the system that is some time old.
++ */
++#define Q2G_TURNS 512 //!< samples (about 1 kHz)
++struct q2g_turn
++{
++	uint32_t n; //!< samples taken
++	int64_t ts_ns[Q2G_TURNS];
++	struct q2g_quat q[Q2G_TURNS]; //!< from an arbitrary start
++};
++
+ struct q2_slam_guard
+ {
+ 	struct q2g_config cfg;
+@@ -149,6 +208,18 @@ struct q2_slam_guard
+ 	bool reset_due;           //!< a reset is wanted (the caller asks the system, then q2g_reset_asked)
+ 
+ 	uint64_t holds, resets, relocks;
++
++	bool quiet;            //!< nothing to see: in Q2G_QUIET, or in a look (reset, relock)
++	enum q2g_left left;    //!< what ended the last quiet state
++	int none_run;          //!< poses in a row at rest without a feature, since the system started
++	int look_run;          //!< poses of the current look
++	int64_t quiet_ns;      //!< the caller's clock when the quiet state was first seen by q2g_quiet_tick
++	int64_t look_end_ns;   //!< ... and the end of the last look (0: not seen yet)
++	uint64_t quiets;       //!< quiet states entered
++	uint32_t looks;        //!< looks in the current (or last) quiet state
++	struct q2g_orient orient;
++	struct q2g_turn turn;
++	uint64_t blinds; //!< losses of the camera sets
+ };
+ 
+ void
+@@ -166,7 +237,14 @@ void
+ q2g_reset_asked(struct q2_slam_guard *g, uint64_t generation);
+ 
+ /*!
+- * The service's idle mode ended: the caller has reset the system (its new @p generation; 0 when it cannot reset)
++ * No camera sets any more (they stopped, or the caller stopped them): until q2g_restart the position is @p shown (NULL:
++ * as last reported), not tracked, and the orientation the IMU's; the system's poses are left out.
++ */
++void
++q2g_sets_lost(struct q2_slam_guard *g, const struct q2g_vec3 *shown);
++
++/*!
++ * The camera sets come again: the caller has reset the system (its new @p generation; 0 when it cannot reset)
+  * after a gap with no data. The restarted system's first pose is put where the position was reported last, its
+  * heading turned onto the one reported last (as after any reset), and tracking resumes once it is sound. @p now_ns:
+  * the samples' clock now. Not counted as a reset of the guard's own (no back-off).
+@@ -180,6 +258,43 @@ q2g_restart(struct q2_slam_guard *g, uint64_t generation, int64_t now_ns);
+ bool
+ q2g_map(const struct q2_slam_guard *g, const struct q2g_pose *system, struct q2g_pose *out);
+ 
++/*!
++ * The quiet state's clock, to be called before every use of the head pose (nothing happens outside that state).
++ * @p still: the IMU says rest; @p light_changed: q2g_light_changed since the last look; @p sets_lost: the camera sets
++ * have stopped. Returns true when the system is to be started again, for a look or because the state ended: the caller
++ * resets it, gives it data again and reports the generation with q2g_quiet_restarted.
++ */
++bool
++q2g_quiet_tick(struct q2_slam_guard *g, int64_t now_ns, bool still, bool light_changed, bool sets_lost);
++
++void
++q2g_quiet_restarted(struct q2_slam_guard *g, uint64_t generation);
++
++//! Every IMU sample (m/s^2 and rad/s without the known bias): the turns kept, and the IMU's orientation while in use.
++void
++q2g_orient_update(struct q2_slam_guard *g, int64_t ts_ns, const double accel[3], const double gyro[3], bool still);
++
++/*!
++ * The head pose of the quiet state for the time @p at_ns: true (and @p out, position not tracked) from its start until
++ * a restarted system's poses take over; false: q2g_map has it.
++ */
++bool
++q2g_quiet_map(const struct q2_slam_guard *g, int64_t at_ns, struct q2g_pose *out);
++
++//! The light in a camera's view: the picture's mean over exposure time and gain.
++struct q2g_light
++{
++	double mean;     //!< grey levels
++	double exposure; //!< time times gain (any unit; 0 or less: unknown)
++};
++
++/*!
++ * Whether the view's light differs from @p ref: the picture's mean at the exposure in use is over twice or under half of
++ * what the light of @p ref would give, and more than 8 grey levels from it.
++ */
++bool
++q2g_light_changed(const struct q2g_light *ref, const struct q2g_light *now);
++
+ /*!
+  * The IMU's rest detector the guard is fed with (one per IMU). At rest after REST_ENTER of samples with a
+  * gyroscope rate under REST_GYRO and an acceleration whose size stays within REST_ACCEL of its slow average; it
+@@ -226,6 +341,9 @@ q2g_state_name(enum q2g_state s);
+ const char *
+ q2g_why_name(enum q2g_why w);
+ 
++const char *
++q2g_left_name(enum q2g_left l);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/xrt/drivers/quest2/q2_tracker.c b/src/xrt/drivers/quest2/q2_tracker.c
+index b3a6745c..a11751ed 100644
+--- a/src/xrt/drivers/quest2/q2_tracker.c
++++ b/src/xrt/drivers/quest2/q2_tracker.c
+@@ -21,6 +21,7 @@
+ #include "q2_ae.h"
+ #include "q2_calib.h"
+ #include "q2_cam.h"
++#include "q2_idle_order.h"
+ #include "q2_led_slots.h"
+ #include "q2_slam_guard.h"
+ #include "q2_slam_feed.h"
+@@ -34,8 +35,10 @@
+ #include "os/os_time.h"
+ #include "util/u_debug.h"
+ #include "util/u_frame.h"
++#include "util/u_idle.h"
+ #include "util/u_misc.h"
+ #include "util/u_rt_sched.h"
++#include "util/u_stats_log.h"
+ #include "xrt/xrt_config_build.h"
+ #include "xrt/xrt_frame.h"
+ #include "xrt/xrt_tracking.h"
+@@ -81,8 +84,11 @@ DEBUG_GET_ONCE_OPTION(slam_config_env, "SLAM_CONFIG", NULL)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2_slam_guard, "OQVR_SLAM_GUARD", true)
+ DEBUG_GET_ONCE_NUM_OPTION(q2_slam_rest_cm, "OQVR_SLAM_REST_CM", 5)
+ DEBUG_GET_ONCE_NUM_OPTION(q2_slam_settle_s, "OQVR_SLAM_SETTLE_S", 8)
++DEBUG_GET_ONCE_NUM_OPTION(q2_slam_quiet_s, "OQVR_SLAM_QUIET_S", 10)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2_slam_rest_bias, "OQVR_SLAM_REST_BIAS", true)
+ DEBUG_GET_ONCE_NUM_OPTION(q2_slam_imu_loss_ms, "OQVR_SLAM_IMU_LOSS_MS", 100)
++DEBUG_GET_ONCE_NUM_OPTION(q2_slam_cam_loss_ms, "OQVR_SLAM_CAM_LOSS_MS", 200)
++DEBUG_GET_ONCE_BOOL_OPTION(q2_cam_restart, "OQVR_CAM_RESTART", true)
+ DEBUG_GET_ONCE_OPTION(q2_ae, "OQVR_CAM_AE", "auto")
+ DEBUG_GET_ONCE_OPTION(q2_ae_slots, "OQVR_CAM_AE_SLOTS", "all")
+ DEBUG_GET_ONCE_NUM_OPTION(q2_ae_exp_us, "OQVR_CAM_AE_EXP_US", 8000)
+@@ -98,6 +104,15 @@ DEBUG_GET_ONCE_OPTION(q2_ae_syncboss_dir, "OQVR_HMD_SYNCBOSS_DIR", "/dev")
+ //! The running status line (cameras, start-of-frame matches, SLAM poses) every this many ns of set time.
+ #define STATUS_EVERY_NS 5000000000LL
+ 
++//! Quiet (nothing to see): no camera set for this long is a stopped stream, not a view without features.
++#define SETS_LOST_NS 1000000000LL
++//! The cameras or the IMU silent for this long: they are started again (restart_thread, which looks this often).
++#define SENSORS_SILENT_NS 2000000000LL
++#define RESTART_LOOK_NS 200000000LL
++#define RESTART_GRACE_NS 5000000000LL //!< after a start of the parts, before silence counts
++//! ... and "too dark" is the exposure within 5 % of both its limits with every SLAM picture's mean still under this.
++#define DARK_MEAN 16.0
++
+ //! The SLAM system's IMU rate (Basalt uses it for the noise discretisation); measured ~987.5 Hz.
+ #define IMU_HZ 1000.0
+ /*!
+@@ -157,6 +172,14 @@ struct q2_tracker
+ 	struct xrt_pose last_head;
+ 	bool have_last_head;
+ 	uint64_t held_queries;
++	//! The camera-loss watch: when the newest set for tracking came (CLOCK_MONOTONIC, under lock; 0 none yet).
++	int64_t track_rx_ns;
++	struct q2_imu_watch sets_watch;
++
++	// The restart of silent cameras or a silent IMU (restart_thread).
++	pthread_t restart_thread;
++	bool restart_on;
++	volatile int restart_stop;
+ 
+ 	// The position guard (q2_slam_guard.h) and the IMU's rest detector it uses.
+ 	bool guard_on;
+@@ -168,6 +191,13 @@ struct q2_tracker
+ 	bool rest_bias_on;
+ 	struct q2g_bias bias;
+ 	double slam_bias[3];
++	// Nothing to see (q2_slam_guard.h): slam_paused (atomic) keeps the camera sets from the system; the light in
++	// SLAM's cameras at the last look and now (under lock); when the last set came (CLOCK_MONOTONIC, under lock).
++	bool slam_paused;
++	struct q2g_light light_ref[Q2_CAM_MAX], light[Q2_CAM_MAX];
++	int64_t set_rx_ns;
++	struct u_stats_log status_log;
++	int features; //!< of the system's newest pose (the status line; -1 unknown)
+ 	int64_t status_first_ns, status_last_ns;
+ 	uint64_t status_sets, status_poses;
+ 
+@@ -249,6 +279,11 @@ push_imu(struct q2_tracker *t, int64_t ts_ns, const double a[3], const double g[
+ 		if (t->rest_bias_on) {
+ 			q2g_bias_update(&t->bias, ts_ns, g, t->at_rest);
+ 		}
++		if (t->guard_on) {
++			const double *b = t->bias.valid ? t->bias.rate : t->slam_bias;
++			double og[3] = {g[0] - b[0], g[1] - b[1], g[2] - b[2]};
++			q2g_orient_update(&t->guard, ts_ns, a, og, t->at_rest);
++		}
+ 		for (int i = 0; i < 3; i++) {
+ 			sg[i] -= t->slam_bias[i];
+ 		}
+@@ -270,6 +305,9 @@ push_imu(struct q2_tracker *t, int64_t ts_ns, const double a[3], const double g[
+ 		struct q2_slam_feed_sample fs = {ts_ns, {a[0], a[1], a[2]}, {sg[0], sg[1], sg[2]}};
+ 		bool started = false;
+ 		os_mutex_lock(&t->feed_lock);
++		if (__atomic_load_n(&t->slam_paused, __ATOMIC_ACQUIRE)) {
++			q2_slam_feed_pause(&t->feed);
++		}
+ 		if (q2_slam_feed_imu(&t->feed, &fs, &started)) {
+ 			slam_push_imu(t, &fs);
+ 		}
+@@ -432,6 +470,8 @@ ae_set(struct q2_tracker *t, const struct q2_cam_set *set)
+ 		t->ae_exp[i] = set->f[i].exp_us;
+ 		t->ae_gain[i] = set->f[i].gain;
+ 		t->ae_mean[i] = obs.cam[i].mean;
++		t->light[i].mean = fmax(obs.cam[i].mean - t->ae.cfg.black, 0.0);
++		t->light[i].exposure = (double)set->f[i].exp_us * set->f[i].gain; // the frame's own; unknown: not over 0
+ 		if (set->f[i].exp_us >= 0) {
+ 			t->ae_exp_known++;
+ 		} else {
+@@ -449,11 +489,19 @@ ae_set(struct q2_tracker *t, const struct q2_cam_set *set)
+ 	}
+ }
+ 
++//! The guard's state for the status lines (with the lock held); a look is part of the quiet state.
++static const char *
++guard_name(const struct q2_tracker *t)
++{
++	return !t->guard_on ? "off" : q2g_state_name(t->guard.quiet ? Q2G_QUIET : t->guard.state);
++}
++
+ static void
+ cam_set_cb(void *user, const struct q2_cam_set *set)
+ {
+ 	struct q2_tracker *t = user;
+ 	os_mutex_lock(&t->lock);
++	t->set_rx_ns = (int64_t)os_monotonic_get_ns();
+ 	// Sets go out in time order and only after IMU data covers them (Basalt needs both, frames last).
+ 	bool ok = set->ts_ns > t->last_set_ns && (t->last_imu_ns != 0 || !t->slam);
+ 	if (ok) {
+@@ -474,12 +522,12 @@ cam_set_cb(void *user, const struct q2_cam_set *set)
+ 			int o = snprintf(line, sizeof(line),
+ 			                 "status: t=%.1fs sets %" PRIu64 " (%.1f/s) held back %" PRIu64 " sof %" PRIu64
+ 			                 " v4l2 %" PRIu64 " imu %" PRIu64 " poses %" PRIu64 " (%.1f/s) no-pose %" PRIu64
+-			                 " pos %.3f %.3f %.3f guard %s rest %d seq",
++			                 " pos %.3f %.3f %.3f guard %s rest %d features %d seq",
+ 			                 (double)(set->ts_ns - t->status_first_ns) / 1e9, t->sets_pushed,
+ 			                 (double)(t->sets_pushed - t->status_sets) / dt, t->sets_dropped, t->sets_sof,
+ 			                 t->sets_v4l2, t->imu_pushed, t->poses, (double)(t->poses - t->status_poses) / dt,
+ 			                 t->pose_misses, t->last_pos.x, t->last_pos.y, t->last_pos.z,
+-			                 t->guard_on ? q2g_state_name(t->guard.state) : "off", t->at_rest);
++			                 guard_name(t), t->at_rest, t->features);
+ 			for (int i = 0; i < set->count && o > 0 && (size_t)o < sizeof(line) - 16; i++) {
+ 				o += snprintf(line + o, sizeof(line) - (size_t)o, " %" PRIu64, set->f[i].seq);
+ 			}
+@@ -487,7 +535,7 @@ cam_set_cb(void *user, const struct q2_cam_set *set)
+ 			t->status_last_ns = set->ts_ns;
+ 			t->status_sets = t->sets_pushed;
+ 			t->status_poses = t->poses;
+-			status = true;
++			status = u_stats_log_due(&t->status_log, set->ts_ns, false);
+ 		}
+ 	}
+ 	os_mutex_unlock(&t->lock);
+@@ -527,13 +575,16 @@ cam_set_cb(void *user, const struct q2_cam_set *set)
+ 		return;
+ 	}
+ #endif
++	os_mutex_lock(&t->lock);
++	t->track_rx_ns = (int64_t)os_monotonic_get_ns();
++	os_mutex_unlock(&t->lock);
+ 	if (t->ae_on) {
+ 		ae_set(t, set);
+ 	}
+ 	if (t->dump[0] != '\0') {
+ 		dump_set(t, set);
+ 	}
+-	if (!t->slam || !q2_slam_rate_take(&t->rate, set->ts_ns)) {
++	if (!t->slam || __atomic_load_n(&t->slam_paused, __ATOMIC_ACQUIRE) || !q2_slam_rate_take(&t->rate, set->ts_ns)) {
+ 		return;
+ 	}
+ 	if (t->sinks.imus[0] != NULL) {
+@@ -1088,6 +1139,61 @@ ae_setup(struct q2_tracker *t, const struct q2_cam_config *c, char *err, size_t
+ 	return true;
+ }
+ 
++/*
++ * Restart.
++ */
++
++/*!
++ * Cameras or an IMU that stopped sending are started again, by the way the service's idle mode has: every part that
++ * holds the MCU stops and starts, since the MCU takes a camera start only fresh from its reset (q2_idle_order.h). The
++ * display stays on, and the head pose is held meanwhile. q2_restart_update has the tries; a fault stays stopped.
++ */
++static void *
++restart_thread(void *ptr)
++{
++	pthread_setname_np(pthread_self(), "q2 restart");
++	struct q2_tracker *t = ptr;
++	struct q2_restart r = {0};
++	int64_t from = (int64_t)os_monotonic_get_ns() + RESTART_GRACE_NS;
++	while (!t->restart_stop) {
++		os_nanosleep(RESTART_LOOK_NS);
++		int64_t now = (int64_t)os_monotonic_get_ns();
++		if (u_idle_is_idle()) {
++			r = (struct q2_restart){0};
++			from = now + RESTART_GRACE_NS;
++		}
++		if (now < from) {
++			continue;
++		}
++		int64_t imu_rx = __atomic_load_n(&t->imu_rx_ns, __ATOMIC_RELAXED);
++		os_mutex_lock(&t->lock);
++		int64_t set_rx = t->set_rx_ns;
++		os_mutex_unlock(&t->lock);
++		bool cam = __atomic_load_n(&t->cam_running, __ATOMIC_ACQUIRE);
++		bool cam_ok = cam && !q2_cam_failed(&t->cam) && now - set_rx <= SENSORS_SILENT_NS;
++		bool imu_ok = imu_rx == 0 || now - imu_rx <= SENSORS_SILENT_NS;
++		const char *who = cam_ok ? "the IMU" : imu_ok ? "the cameras" : "the cameras and the IMU";
++		char why[200];
++		switch (q2_restart_update(&r, now, cam_ok && imu_ok)) {
++		case Q2_RESTART_NOTHING: break;
++		case Q2_RESTART_TRY:
++			SAY("restart: nothing from %s%s: try %d of %d\n", who, cam ? "" : " (not started)", r.tries,
++			    Q2_RESTART_TRIES);
++			if (!u_idle_restart(Q2_IDLE_ORDER_IMU, who, why, sizeof(why))) {
++				SAY("restart: failed: %s\n", why);
++			}
++			from = (int64_t)os_monotonic_get_ns() + RESTART_GRACE_NS;
++			break;
++		case Q2_RESTART_GIVE_UP:
++			SAY("restart: FAULT: still nothing from %s after %d tries: none more until the service goes idle and "
++			    "wakes, or starts again\n",
++			    who, Q2_RESTART_TRIES);
++			break;
++		}
++	}
++	return NULL;
++}
++
+ /*
+  * Lifecycle.
+  */
+@@ -1184,13 +1290,33 @@ q2_tracker_create(struct xrt_frame_context *xfctx,
+ 		} else {
+ 			gc.settle_poses = 0; // a velocity at rest resets at once
+ 		}
++		long quiet_s = debug_get_num_option_q2_slam_quiet_s();
++		if (quiet_s != 0 && (quiet_s < 2 || quiet_s > 600)) {
++			SAY("slam: OQVR_SLAM_QUIET_S=%ld is not 0 or 2..600: 10 used\n", quiet_s);
++			quiet_s = 10;
++		}
++		if (quiet_s > 0) {
++			gc.look_gap_ns = (int64_t)quiet_s * 1000000000LL;
++		} else {
++			gc.quiet_poses = 0;
++		}
+ 		q2g_init(&t->guard, &gc);
++		t->features = -1;
+ 		long loss_ms = debug_get_num_option_q2_slam_imu_loss_ms();
+ 		if (loss_ms != 0 && (loss_ms < 20 || loss_ms > 2000)) {
+ 			SAY("slam: OQVR_SLAM_IMU_LOSS_MS=%ld is not 0 or 20..2000: 100 used\n", loss_ms);
+ 			loss_ms = 100;
+ 		}
+ 		q2_imu_watch_init(&t->imu_watch, (int64_t)loss_ms * 1000000LL);
++		long cam_ms = debug_get_num_option_q2_slam_cam_loss_ms();
++		if (cam_ms != 0 && (cam_ms < 100 || cam_ms > 2000)) {
++			SAY("slam: OQVR_SLAM_CAM_LOSS_MS=%ld is not 0 or 100..2000: 200 used\n", cam_ms);
++			cam_ms = 200;
++		}
++		q2_imu_watch_init(&t->sets_watch, (int64_t)cam_ms * 1000000LL);
++		SAY("slam: camera-loss watch %s: no tracking set for %ld ms holds the position, not tracked, with the "
++		    "orientation from the IMU (OQVR_SLAM_CAM_LOSS_MS)\n",
++		    cam_ms > 0 ? "on" : "off", cam_ms);
+ 		SAY("slam: IMU-loss watch %s: no sample for %ld ms holds the head pose, not tracked (OQVR_SLAM_IMU_LOSS_MS); "
+ 		    "the IMU goes to SLAM at most %.0f ms past the newest camera set\n",
+ 		    loss_ms > 0 ? "on" : "off", loss_ms, (double)Q2_SLAM_FEED_AHEAD_NS / 1e6);
+@@ -1200,6 +1326,8 @@ q2_tracker_create(struct xrt_frame_context *xfctx,
+ 		    settle_s);
+ 		SAY("slam: gyroscope bias measured at rest %s (OQVR_SLAM_REST_BIAS)\n",
+ 		    t->rest_bias_on ? "taken off when the system starts over" : "not used");
++		SAY("slam: nothing to see at rest: %s (OQVR_SLAM_QUIET_S %ld)\n",
++		    quiet_s > 0 ? "quiet, with a look now and then" : "no quiet state", quiet_s);
+ #else
+ 		fail(err, errlen, "OQVR_SLAM_ENABLE=1 but this build has no SLAM (XRT_FEATURE_SLAM)");
+ 		goto bad;
+@@ -1282,6 +1410,12 @@ q2_tracker_create(struct xrt_frame_context *xfctx,
+ 			goto bad;
+ 		}
+ 		t->cam_running = true;
++		os_mutex_lock(&t->lock);
++		t->set_rx_ns = (int64_t)os_monotonic_get_ns() + 5 * SETS_LOST_NS; // the first sets take a while
++		os_mutex_unlock(&t->lock);
++		if (c->kind == Q2_CAM_V4L2 && debug_get_bool_option_q2_cam_restart()) {
++			t->restart_on = pthread_create(&t->restart_thread, NULL, restart_thread, t) == 0;
++		}
+ 		SAY("cameras: %s, %d slots, %d Hz, mask 0x%x, control %s, embedded line %s, sync window %" PRId64
+ 		    " us, time offset %" PRId64 " us, start-of-frame records %s%s%s\n",
+ 		    spec, c->count, c->hz, c->mask, c->ctl[0] ? c->ctl : "(none)", emb, sync, tso,
+@@ -1309,16 +1443,151 @@ take_rest_bias(struct q2_tracker *t)
+ 	return true;
+ }
+ 
++//! Quiet begins, or a look ended without features: no more camera sets to the system (with the lock held).
++static void
++slam_pause(struct q2_tracker *t)
++{
++	for (int i = 0; i < Q2_CAM_MAX; i++) {
++		t->light_ref[i] = t->light[i];
++	}
++	__atomic_store_n(&t->slam_paused, true, __ATOMIC_RELEASE);
++}
++
++//! Camera sets to the system again, which was just reset (without the lock).
++static void
++slam_resume(struct q2_tracker *t)
++{
++	os_mutex_lock(&t->feed_lock);
++	__atomic_store_n(&t->slam_paused, false, __ATOMIC_RELEASE);
++	q2_slam_feed_resume(&t->feed);
++	os_mutex_unlock(&t->feed_lock);
++}
++
++//! The SLAM system starts over on data that comes again after a gap; the guard puts its first pose where the head is.
++static uint64_t
++slam_restart(struct q2_tracker *t)
++{
++	os_mutex_lock(&t->lock);
++	take_rest_bias(t);
++	os_mutex_unlock(&t->lock);
++	uint64_t gen = t_slam_reset(t->xts);
++	os_mutex_lock(&t->lock);
++	bool quiet = t->guard.quiet;
++	if (t->guard_on) {
++		q2g_restart(&t->guard, gen, (int64_t)os_monotonic_get_ns());
++	}
++	os_mutex_unlock(&t->lock);
++	slam_resume(t);
++	if (quiet) {
++		SAY("slam: quiet ended: %s\n", q2g_left_name(Q2G_LEFT_RESTART));
++	}
++	return gen;
++}
++
++//! No pictures for tracking from now on (with the lock held).
++static void
++guard_blind(struct q2_tracker *t)
++{
++	if (t->guard_on) {
++		struct q2g_vec3 shown = {t->last_pos.x, t->last_pos.y, t->last_pos.z};
++		q2g_sets_lost(&t->guard, t->have_last_head ? &shown : NULL);
++	}
++}
++
++/*!
++ * The camera-loss watch: without pictures the system would only carry on at its last speed. Returns whether they are
++ * missing now.
++ */
++static bool
++watch_sets(struct q2_tracker *t, int64_t now)
++{
++	os_mutex_lock(&t->lock);
++	int64_t rx = t->track_rx_ns;
++	int change = q2_imu_watch_update(&t->sets_watch, now, rx);
++	bool lost = t->sets_watch.lost;
++	double s = (double)(now - t->sets_watch.lost_at_ns) / 1e9;
++	if (change > 0) {
++		guard_blind(t);
++	}
++	os_mutex_unlock(&t->lock);
++	if (change > 0) {
++		SAY("slam: no tracking camera set for %.0f ms (OQVR_SLAM_CAM_LOSS_MS): position held, not tracked%s\n",
++		    (double)(now - rx) / 1e6, t->guard_on ? ", orientation from the IMU" : "");
++	} else if (change < 0) {
++		uint64_t gen = slam_restart(t);
++		SAY("slam: camera sets again after %.1f s: SLAM reset (generation %" PRIu64 ")\n", s, gen);
++	}
++	return lost;
++}
++
++//! The line at the start of the quiet state: which case it is, with the numbers (with the lock held).
++static void
++say_quiet(struct q2_tracker *t)
++{
++	double most = 0.0;
++	char means[64] = "";
++	int o = 0;
++	for (int i = 0; i < t->slam_count && o >= 0 && (size_t)o < sizeof(means); i++) {
++		most = fmax(most, t->ae_mean[i]);
++		o += snprintf(means + o, sizeof(means) - (size_t)o, " %.0f", t->ae_mean[i]);
++	}
++	const struct q2_ae_config *c = &t->ae.cfg;
++	bool limit = t->ae_on && t->ae.cur.exp_us >= 0.95 * c->exp_max_us && t->ae.cur.gain >= 0.95 * c->gain_max;
++	SAY("slam: nothing to see, quiet: %s (at rest, no features; camera means%s at %d us gain %d, limits %d us gain "
++	    "%d); position held, orientation from the IMU, a look every %.0f s\n",
++	    limit && most < DARK_MEAN ? "too dark" : "the view is too close or too plain", means, t->ae.cur.exp_us,
++	    t->ae.cur.gain, c->exp_max_us, c->gain_max, (double)t->guard.cfg.look_gap_ns / 1e9);
++}
++
++/*!
++ * The quiet state's clock: starts the system again for a look or because the state ended, and says the latter.
++ */
++static void
++quiet_tick(struct q2_tracker *t, int64_t now)
++{
++	os_mutex_lock(&t->lock);
++	// Not while the service's idle mode has the cameras.
++	if (!t->guard_on || !t->guard.quiet || t->ae_closed || !__atomic_load_n(&t->cam_running, __ATOMIC_ACQUIRE)) {
++		os_mutex_unlock(&t->lock);
++		return;
++	}
++	bool light = false;
++	for (int i = 0; i < t->slam_count; i++) {
++		light = light || q2g_light_changed(&t->light_ref[i], &t->light[i]);
++	}
++	bool lost = now - t->set_rx_ns > SETS_LOST_NS;
++	bool restart = q2g_quiet_tick(&t->guard, now, t->at_rest, light, lost);
++	bool left = !t->guard.quiet;
++	enum q2g_left why = t->guard.left;
++	double s = (double)(now - t->guard.quiet_ns) / 1e9;
++	uint32_t looks = t->guard.looks;
++	if (restart) {
++		take_rest_bias(t);
++	}
++	os_mutex_unlock(&t->lock);
++	if (restart) {
++		uint64_t gen = t_slam_reset(t->xts);
++		slam_resume(t);
++		os_mutex_lock(&t->lock);
++		q2g_quiet_restarted(&t->guard, gen);
++		os_mutex_unlock(&t->lock);
++	}
++	if (left) {
++		SAY("slam: quiet ended after %.1f s and %u looks: %s\n", s, looks, q2g_left_name(why));
++	}
++}
++
+ /*!
+  * The SLAM system's new poses through the position guard (resetting the system when it says so), then
+- * @p pose (the system's pose of the IMU for the asked-for time) turned into the one to report. Returns
+- * whether the position is tracked.
++ * @p pose (the system's pose of the IMU for the asked-for time @p at_ns) turned into the one to report; in the quiet
++ * state (@p own: @p pose is not filled in) it is the guard's. Returns whether the position is tracked.
+  */
+ static bool
+-guard_head(struct q2_tracker *t, struct xrt_pose *pose)
++guard_head(struct q2_tracker *t, int64_t at_ns, bool own, struct xrt_pose *pose)
+ {
+ 	struct t_slam_sample batch[64];
+ 	uint32_t n = t_slam_pop_samples(t->xts, batch, 64);
++	bool turned = false; // the anchor changed: @p pose may be from the system before it
+ 
+ 	os_mutex_lock(&t->lock);
+ 	bool rest = t->at_rest;
+@@ -1336,7 +1605,20 @@ guard_head(struct q2_tracker *t, struct xrt_pose *pose)
+ 		    .bias_better = t->rest_bias_on && q2g_bias_better(&t->bias, t->slam_bias),
+ 		};
+ 		enum q2g_state before = t->guard.state;
++		bool was_quiet = t->guard.quiet;
+ 		bool reset = q2g_push(&t->guard, &s);
++		turned = turned || t->guard.state != before;
++		t->features = b->features;
++		if (t->guard.state == Q2G_QUIET && before != Q2G_QUIET) {
++			slam_pause(t);
++			if (!was_quiet) {
++				say_quiet(t);
++			}
++		} else if (was_quiet && !t->guard.quiet) {
++			SAY("slam: quiet ended after %.1f s and %u looks: %s (%d)\n",
++			    (double)((int64_t)os_monotonic_get_ns() - t->guard.quiet_ns) / 1e9, t->guard.looks,
++			    q2g_left_name(t->guard.left), b->features);
++		}
+ 		if (reset) {
+ 			if (take_rest_bias(t)) {
+ 				SAY("slam: gyroscope bias at rest %.3f %.3f %.3f deg/s taken off from this reset on\n",
+@@ -1348,7 +1630,8 @@ guard_head(struct q2_tracker *t, struct xrt_pose *pose)
+ 			os_mutex_lock(&t->lock);
+ 			q2g_reset_asked(&t->guard, gen);
+ 		}
+-		if (t->guard.state != before || reset) {
++		// The quiet state has its own two lines, and its looks are only counted.
++		if ((t->guard.state != before && !was_quiet && !t->guard.quiet) || reset) {
+ 			struct q2g_vec3 h = t->guard.held;
+ 			SAY("slam: guard: %s -> %s (%s) features %d speed %.2f m/s vel %.2f %.2f %.2f rest %d held %.3f %.3f "
+ 			    "%.3f%s (holds %" PRIu64 ", resets %" PRIu64 ", relocks %" PRIu64 ", absorbed at rest %.2f m, "
+@@ -1360,10 +1643,21 @@ guard_head(struct q2_tracker *t, struct xrt_pose *pose)
+ 		}
+ 	}
+ 
++	if ((own || turned) && !t->guard.orient.on) {
++		// The restarted system's poses have just taken over.
++		os_mutex_unlock(&t->lock);
++		struct xrt_space_relation rel = XRT_SPACE_RELATION_ZERO;
++		xrt_tracked_slam_get_tracked_pose(t->xts, at_ns, &rel);
++		*pose = rel.pose;
++		os_mutex_lock(&t->lock);
++	}
+ 	struct q2g_pose in = {{pose->orientation.x, pose->orientation.y, pose->orientation.z, pose->orientation.w},
+ 	                      {pose->position.x, pose->position.y, pose->position.z}};
+ 	struct q2g_pose out;
+-	bool tracked = q2g_map(&t->guard, &in, &out);
++	bool tracked = false;
++	if (!q2g_quiet_map(&t->guard, at_ns, &out)) {
++		tracked = q2g_map(&t->guard, &in, &out);
++	}
+ 	os_mutex_unlock(&t->lock);
+ 
+ 	pose->orientation = (struct xrt_quat){(float)out.q.x, (float)out.q.y, (float)out.q.z, (float)out.q.w};
+@@ -1399,7 +1693,8 @@ q2_tracker_get_head(struct q2_tracker *t, int64_t at_ns, float floor_y, struct x
+ 	} else if (change < 0) {
+ 		SAY("slam: IMU samples again: head pose tracked again (%" PRIu64 " queries held)\n", held);
+ 	}
+-	if (lost) {
++	bool no_sets = watch_sets(t, now);
++	if (lost || (no_sets && !t->guard_on)) {
+ 		if (!have_last) {
+ 			return false;
+ 		}
+@@ -1409,9 +1704,15 @@ q2_tracker_get_head(struct q2_tracker *t, int64_t at_ns, float floor_y, struct x
+ 		return true;
+ 	}
+ 	struct xrt_space_relation imu = XRT_SPACE_RELATION_ZERO;
+-	xrt_tracked_slam_get_tracked_pose(t->xts, at_ns, &imu);
+-	if ((imu.relation_flags & XRT_SPACE_RELATION_ORIENTATION_VALID_BIT) == 0 ||
+-	    (imu.relation_flags & XRT_SPACE_RELATION_POSITION_VALID_BIT) == 0) {
++	quiet_tick(t, now);
++	os_mutex_lock(&t->lock);
++	bool own = t->guard_on && t->guard.orient.on;
++	os_mutex_unlock(&t->lock);
++	if (!own) { // else the guard has the pose: the system's is old, or between two starts
++		xrt_tracked_slam_get_tracked_pose(t->xts, at_ns, &imu);
++	}
++	if (!own && ((imu.relation_flags & XRT_SPACE_RELATION_ORIENTATION_VALID_BIT) == 0 ||
++	             (imu.relation_flags & XRT_SPACE_RELATION_POSITION_VALID_BIT) == 0)) {
+ 		os_mutex_lock(&t->lock);
+ 		t->pose_misses++;
+ 		os_mutex_unlock(&t->lock);
+@@ -1419,7 +1720,7 @@ q2_tracker_get_head(struct q2_tracker *t, int64_t at_ns, float floor_y, struct x
+ 	}
+ 	bool position_tracked = true;
+ 	if (t->guard_on) {
+-		position_tracked = guard_head(t, &imu.pose);
++		position_tracked = guard_head(t, at_ns, own, &imu.pose);
+ 	}
+ 	// The tracker's world is z up (gravity -z); OpenXR's is y up: -90 degrees about x.
+ 	struct xrt_pose z_to_y = {{-0.70710678f, 0.0f, 0.0f, 0.70710678f}, {0.0f, 0.0f, 0.0f}};
+@@ -1467,12 +1768,12 @@ q2_tracker_log_stats(struct q2_tracker *t, void (*say)(const char *line))
+ 	snprintf(line, sizeof(line),
+ 	         "slam: imu pushed %" PRIu64 " (out of order %" PRIu64 "), poses %" PRIu64 ", no-pose queries %" PRIu64
+ 	         ", last position (tracker frame) %.3f %.3f %.3f, guard %s holds %" PRIu64 " resets %" PRIu64
+-	         " relocks %" PRIu64 " absorbed at rest %.2f m rest periods %" PRIu64 "\n",
++	         " relocks %" PRIu64 " absorbed at rest %.2f m rest periods %" PRIu64 " quiet %" PRIu64 "\n",
+ 	         t->imu_pushed, t->imu_dropped, t->poses, t->pose_misses, t->last_pos.x, t->last_pos.y, t->last_pos.z,
+-	         t->guard_on ? q2g_state_name(t->guard.state) : "off", t->guard.holds, t->guard.resets,
+-	         t->guard.relocks, t->guard.absorbed, t->rest.entered);
++	         guard_name(t), t->guard.holds, t->guard.resets, t->guard.relocks, t->guard.absorbed, t->rest.entered,
++	         t->guard.quiets);
+ 	uint64_t ss = t->sets_sof, sv = t->sets_v4l2, sw = t->ts_switches;
+-	uint64_t losses = t->imu_watch.losses;
++	uint64_t losses = t->imu_watch.losses, set_losses = t->sets_watch.losses;
+ 	os_mutex_unlock(&t->lock);
+ 	say(line);
+ 	if (t->slam) {
+@@ -1481,8 +1782,8 @@ q2_tracker_log_stats(struct q2_tracker *t, void (*say)(const char *line))
+ 		os_mutex_unlock(&t->feed_lock);
+ 		snprintf(line, sizeof(line),
+ 		         "slam: IMU waits for a camera set %" PRIu64 " (samples waited %" PRIu64 ", dropped %" PRIu64
+-		         "), IMU losses (head pose held) %" PRIu64 "\n",
+-		         holds, held, dropped, losses);
++		         "), IMU losses (head pose held) %" PRIu64 ", losses of the camera sets %" PRIu64 "\n",
++		         holds, held, dropped, losses, set_losses);
+ 		say(line);
+ 	}
+ 	if (t->dump[0] != '\0') {
+@@ -1540,9 +1841,19 @@ q2_tracker_idle(struct q2_tracker *t, bool idle, char *why, size_t why_len)
+ 			t->link_on = false;
+ 			t->link_idle = true;
+ 		}
++		__atomic_store_n(&t->cam_running, false, __ATOMIC_RELEASE);
+ 		q2_cam_stop(&t->cam);
+-		t->cam_running = false;
+ 		t->cam_idle = true;
++#ifdef XRT_FEATURE_SLAM
++		// As when the sets stop by themselves; the start's reset ends it.
++		os_mutex_lock(&t->lock);
++		if (t->slam && t->track_rx_ns != 0) {
++			guard_blind(t);
++			t->track_rx_ns = 0;
++			t->sets_watch.lost = false;
++		}
++		os_mutex_unlock(&t->lock);
++#endif
+ 		SAY("idle: cameras stopped (the MCU's camera stop, then STREAMOFF), exposure sender closed; SLAM%s gets no "
+ 		    "frames\n",
+ #ifdef XRT_MODULE_CONSTELLATION_TRACKING
+@@ -1575,27 +1886,27 @@ q2_tracker_idle(struct q2_tracker *t, bool idle, char *why, size_t why_len)
+ 		t->link_idle = false;
+ 	}
+ 	os_mutex_lock(&t->lock);
++	t->set_rx_ns = (int64_t)os_monotonic_get_ns() + 5 * SETS_LOST_NS; // the cameras' start takes a while
+ 	t->ae_closed = false;
+ 	os_mutex_unlock(&t->lock);
+ 	if (!q2_cam_start(&t->cam, &t->cfg, err, sizeof(err))) {
+ 		snprintf(why, why_len, "cameras: %s", err);
++		// Stopped as before the call: an open sender would keep the MCU from its reset.
++		os_mutex_lock(&t->lock);
++		t->ae_closed = true;
++		os_mutex_unlock(&t->lock);
++		if (t->link_on) {
++			q2_ae_link_stop(&t->link);
++			t->link_on = false;
++			t->link_idle = true;
++		}
+ 		return false;
+ 	}
+-	t->cam_running = true;
++	__atomic_store_n(&t->cam_running, true, __ATOMIC_RELEASE);
+ 	t->cam_idle = false;
+ #ifdef XRT_FEATURE_SLAM
+ 	if (t->slam && t->xts != NULL) {
+-		// The system starts over on the new data (a gap with none lies behind it); the guard puts its first pose
+-		// where the head was reported last.
+-		os_mutex_lock(&t->lock);
+-		take_rest_bias(t);
+-		os_mutex_unlock(&t->lock);
+-		uint64_t gen = t_slam_reset(t->xts);
+-		os_mutex_lock(&t->lock);
+-		if (t->guard_on) {
+-			q2g_restart(&t->guard, gen, (int64_t)os_monotonic_get_ns());
+-		}
+-		os_mutex_unlock(&t->lock);
++		uint64_t gen = slam_restart(t);
+ 		SAY("awake: cameras started again (STREAMON, then the MCU's camera start), exposure from its start values; "
+ 		    "SLAM reset (generation %llu)\n",
+ 		    (unsigned long long)gen);
+@@ -1606,12 +1917,23 @@ q2_tracker_idle(struct q2_tracker *t, bool idle, char *why, size_t why_len)
+ 	return true;
+ }
+ 
++void
++q2_tracker_stop_restarts(struct q2_tracker *t)
++{
++	if (t != NULL && t->restart_on) {
++		t->restart_stop = 1;
++		pthread_join(t->restart_thread, NULL); // a restart in progress ends first
++		t->restart_on = false;
++	}
++}
++
+ void
+ q2_tracker_destroy(struct q2_tracker *t)
+ {
+ 	if (t == NULL) {
+ 		return;
+ 	}
++	q2_tracker_stop_restarts(t);
+ 	// The exposure sender first: no frame config after the cameras' stop.
+ 	os_mutex_lock(&t->lock);
+ 	t->ae_closed = true;
+diff --git a/src/xrt/drivers/quest2/q2_tracker.h b/src/xrt/drivers/quest2/q2_tracker.h
+index 9ad15585..1bc52aa2 100644
+--- a/src/xrt/drivers/quest2/q2_tracker.h
++++ b/src/xrt/drivers/quest2/q2_tracker.h
+@@ -32,6 +32,14 @@
+  *                          process's CPUs, not OQVR_SLAM_CPUS, and spin for up to 1 ms after each parallel part
+  *   OQVR_SLAM_REST_BIAS=1    the gyroscope's bias measured on a still device is taken off SLAM's samples from the next
+  *                          (re)start of the system on (0: left to the system)
++ *   OQVR_SLAM_QUIET_S=10     at rest with nothing to see (no feature after a restart for running off, or none for 1 s):
++ *                          no camera sets to SLAM, position held, orientation from the IMU, and a look every this
++ *                          many seconds (2..600; 0 = off: SLAM is reset again and again)
++ *   OQVR_SLAM_CAM_LOSS_MS=200  no camera set for tracking for this long (100..2000; 0 = off): the position is held, not
++ *                          tracked, and the orientation is the IMU's; SLAM starts over once sets come again
++ *   OQVR_CAM_RESTART=1       cameras or an IMU silent for 2 s are started again (with every part on the MCU, whose reset
++ *                          a camera start needs): at most 3 tries, 10 and 30 s apart, then it is a fault and stays
++ *                          stopped until the service goes idle and wakes
+  *   OQVR_SLAM_CPUS=list      CPUs for the SLAM threads (default 4-6; 4-7 with OQVR_SCHED_RT=0 in the legacy core plan;
+  *                          "all" = not pinned)
+  *
+@@ -98,6 +106,10 @@ q2_tracker_log_stats(struct q2_tracker *t, void (*say)(const char *line));
+ bool
+ q2_tracker_idle(struct q2_tracker *t, bool idle, char *why, size_t why_len);
+ 
++//! No more restarts of silent sensors; before the parts are taken down. q2_tracker_destroy does it too.
++void
++q2_tracker_stop_restarts(struct q2_tracker *t);
++
+ void
+ q2_tracker_destroy(struct q2_tracker *t);
+ 
+-- 
+2.53.0
+

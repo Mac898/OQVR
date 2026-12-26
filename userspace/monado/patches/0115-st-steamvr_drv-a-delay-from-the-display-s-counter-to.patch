@@ -1,0 +1,685 @@
+From 539e122924e1a73f330b88135d9667de958ef6b1 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 24 Dec 2026 18:37:37 +1100
+Subject: [PATCH] st/steamvr_drv: a delay from the display's counter to its
+ display event
+
+OVRD_DISPLAY_EVENT_DELAY (microseconds, up to 2000, default 0: as before)
+signals the display events that long after the vsync has moved the counter.
+With both at one moment, what follows an event may see the counter before or
+after its step. For measuring whether that matters.
+
+The layer tells swapchains and connections apart, and gives an image back
+when its present fails.
+---
+ .../steamvr_drv/ovrd_display_proto.h          |   4 +-
+ .../display_layer/vk_layer_steamvr_display.c  | 294 ++++++++++++++----
+ 2 files changed, 239 insertions(+), 59 deletions(-)
+
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h b/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h
+index 7564dbc1..4cf52dab 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_display_proto.h
+@@ -193,8 +193,8 @@ struct ovrd_display_present
+ 	//! 1: a sync file comes with it that signals once the rendering is done
+ 	//! (Monado waits for it); 0: the rendering is done already.
+ 	uint32_t has_fence;
+-	//! The last vsync the layer had seen when the compositor acquired the
+-	//! image: the compositor rendered for the pose the driver published with it.
++	//! The newest vsync when the compositor last woke on one (its display
++	//! event): it rendered for the pose the driver published with it.
+ 	uint64_t seq;
+ 	//! VkPresentIdKHR's id, 0 if none.
+ 	uint64_t present_id;
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c b/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
+index 230cf5b6..ba23cdb7 100644
+--- a/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
++++ b/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
+@@ -526,6 +526,11 @@ struct link
+ 	pthread_cond_t cond;
+ 	int fd;
+ 	bool dead;
++	//! A caller is (re)connecting: the others wait for it.
++	bool connecting;
++	//! Counts the connections and the image sets given to the driver: a swapchain of an older one is lost or out of
++	//! date (swapchain_state).
++	uint64_t conn, images_gen;
+ 	bool have_mode;
+ 	struct ovrd_display_mode mode;
+ 	pthread_t reader;
+@@ -1101,6 +1106,9 @@ link_reader(void *arg)
+ 			fd_count = 0;
+ 			g_link.images_result = msg.u.images_result;
+ 			g_link.have_images_result = true;
++			// The driver answers in order: grants and presented ids so far were the images' before these.
++			g_link.granted = -1;
++			g_link.presented_id = 0;
+ 			break;
+ 		default: break;
+ 		}
+@@ -1126,19 +1134,14 @@ link_reader(void *arg)
+ 	}
+ }
+ 
+-//! Connected with the driver's mode, connecting first if needed. Call without the lock.
++//! A new connection and its mode. Call with the lock and g_link.connecting set; the lock is released for a while.
+ static bool
+-link_ensure(struct ovrd_display_mode *out_mode)
++link_connect(struct ovrd_display_mode *out_mode)
+ {
+-	link_init_cond();
+-	link_lock();
+-	if (g_link.fd >= 0 && !g_link.dead && g_link.have_mode) {
+-		*out_mode = g_link.mode;
+-		link_unlock();
+-		return true;
+-	}
+ 	if (g_link.fd >= 0) {
+-		// A dead link: its reader is done.
++		// A dead link, or one that never sent its mode: its reader is done, or ends now.
++		g_link.dead = true;
++		shutdown(g_link.fd, SHUT_RDWR);
+ 		link_unlock();
+ 		pthread_join(g_link.reader, NULL);
+ 		link_lock();
+@@ -1149,7 +1152,6 @@ link_ensure(struct ovrd_display_mode *out_mode)
+ 	char path[108];
+ 	if (!ovrd_display_socket_path(path, sizeof(path))) {
+ 		lprintf("no socket path (%s or XDG_RUNTIME_DIR)", OVRD_DISPLAY_SOCKET_ENV);
+-		link_unlock();
+ 		return false;
+ 	}
+ 	int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+@@ -1161,11 +1163,12 @@ link_ensure(struct ovrd_display_mode *out_mode)
+ 		if (fd >= 0) {
+ 			close(fd);
+ 		}
+-		link_unlock();
+ 		return false;
+ 	}
+ 	g_link.fd = fd;
+ 	g_link.dead = false;
++	g_link.conn++;
++	g_link.presented_id = 0;
+ 	g_link.have_mode = false;
+ 	g_link.granted = -1;
+ 	g_link.seq = 0;
+@@ -1177,7 +1180,6 @@ link_ensure(struct ovrd_display_mode *out_mode)
+ 		lprintf("cannot talk to the driver: %s", strerror(errno));
+ 		close(fd);
+ 		g_link.fd = -1;
+-		link_unlock();
+ 		return false;
+ 	}
+ 
+@@ -1197,6 +1199,27 @@ link_ensure(struct ovrd_display_mode *out_mode)
+ 	} else {
+ 		lprintf("no display mode from the driver on %s", path);
+ 	}
++	return ok;
++}
++
++//! Connected with the driver's mode, connecting first if needed. Call without the lock.
++static bool
++link_ensure(struct ovrd_display_mode *out_mode)
++{
++	link_init_cond();
++	link_lock();
++	while (g_link.connecting) {
++		pthread_cond_wait(&g_link.cond, &g_link.mutex);
++	}
++	bool ok = g_link.fd >= 0 && !g_link.dead && g_link.have_mode;
++	if (ok) {
++		*out_mode = g_link.mode;
++	} else {
++		g_link.connecting = true;
++		ok = link_connect(out_mode);
++		g_link.connecting = false;
++		pthread_cond_broadcast(&g_link.cond);
++	}
+ 	link_unlock();
+ 	return ok;
+ }
+@@ -1387,6 +1410,8 @@ struct surface
+ struct event_fence
+ {
+ 	uint64_t target_seq;
++	//! The connection whose vsyncs it counts (g_link.conn).
++	uint64_t conn;
+ 	struct event_fence *next;
+ };
+ 
+@@ -1417,17 +1442,55 @@ event_fence_of(VkFence f)
+ 	return NULL;
+ }
+ 
++/*!
++ * How long after a vsync has moved the counter its display events signal (ns;
++ * OVRD_DISPLAY_EVENT_DELAY in us, 0 to 2000, default 0). An application of
++ * the two extensions waits for the event and reads the counter: with a delay
++ * the counter has settled before anything that follows the event looks at it.
++ */
++static int64_t
++event_delay_ns(void)
++{
++	static int64_t v = -1;
++	if (v < 0) {
++		const char *e = getenv("OVRD_DISPLAY_EVENT_DELAY");
++		int us = e != NULL ? atoi(e) : 0;
++		v = (int64_t)(us < 0 ? 0 : (us > 2000 ? 2000 : us)) * 1000;
++	}
++	return v;
++}
++
++//! When the fence signals: 0 now, else the time its vsync's delay ends; INT64_MAX before its vsync. With the lock.
++static int64_t
++event_fence_due(const struct event_fence *e)
++{
++	if (e->conn != g_link.conn) {
++		// Of a connection before this one, whose vsyncs counted differently: nobody waits for it for ever.
++		return 0;
++	}
++	if (g_link.seq < e->target_seq) {
++		return INT64_MAX;
++	}
++	const int64_t delay = event_delay_ns();
++	if (delay == 0 || g_link.seq > e->target_seq) {
++		return 0;
++	}
++	const struct vsync_rec *v = vsync_rec_of(g_link.seq);
++	return v != NULL && now_ns() < v->got_ns + delay ? v->got_ns + delay : 0;
++}
++
+ static bool
+ event_fence_done(const struct event_fence *e)
+ {
+-	return g_link.seq >= e->target_seq;
++	return event_fence_due(e) == 0;
+ }
+ 
+ static void
+ event_fence_seen(const struct event_fence *e)
+ {
+-	if (e->target_seq > g_link.seen_seq) {
+-		g_link.seen_seq = e->target_seq;
++	// The newest vsync, not the fence's own: after a late wake the compositor reads the newest one's pose.
++	if (g_link.seq > g_link.seen_seq) {
++		g_link.seen_seq = g_link.seq;
+ 	}
+ 	// The compositor's first wake on this vsync (a wait or a status check that found it signalled).
+ 	struct vsync_rec *v = vsync_rec_of(g_link.seq);
+@@ -1476,6 +1539,12 @@ struct swapchain
+ 	pthread_t worker;
+ 	bool worker_started;
+ 	bool stop;
++	//! The connection and image set its images were given to the driver in (g_link.conn, images_gen).
++	uint64_t conn, images_gen;
++	//! Presents of each image the worker is not done with (it waits on done[]).
++	uint32_t worker_has[OVRD_DISPLAY_MAX_IMAGES];
++	//! done[] is reset and nothing submitted signals it: not to be waited for.
++	bool done_unused[OVRD_DISPLAY_MAX_IMAGES];
+ 	struct pending queue[OVRD_DISPLAY_MAX_IMAGES];
+ 	uint32_t queued;
+ 	uint32_t in_flight;
+@@ -1484,6 +1553,16 @@ struct swapchain
+ 
+ static struct swapchain *g_swapchains[MAX_OBJECTS];
+ 
++//! VK_SUCCESS while the driver has @p sc's images, else what its calls answer. Call with the lock.
++static VkResult
++swapchain_state(const struct swapchain *sc)
++{
++	if (g_link.dead || sc->conn != g_link.conn) {
++		return VK_ERROR_SURFACE_LOST_KHR;
++	}
++	return sc->images_gen == g_link.images_gen ? VK_SUCCESS : VK_ERROR_OUT_OF_DATE_KHR;
++}
++
+ static struct swapchain *
+ swapchain_of(VkSwapchainKHR h)
+ {
+@@ -1568,7 +1647,12 @@ swapchain_worker(void *arg)
+ 			m.u.present.image = p.image;
+ 			m.u.present.seq = p.seq;
+ 			m.u.present.present_id = p.present_id;
+-			link_send(&m, NULL, 0);
++			link_lock();
++			bool current = swapchain_state(sc) == VK_SUCCESS;
++			link_unlock();
++			if (current) {
++				link_send(&m, NULL, 0);
++			}
+ 			sent_ns = now_ns();
+ 			if (log_frames()) {
+ 				lprintf("present image %u vsync %" PRIu64 " id %" PRIu64, p.image, p.seq, p.present_id);
+@@ -1587,6 +1671,7 @@ swapchain_worker(void *arg)
+ 		trace[0] = '\0';
+ 		present_recs_collect(trace, sizeof(trace));
+ 		sc->in_flight--;
++		sc->worker_has[p.image]--;
+ 		pthread_cond_broadcast(&g_link.cond);
+ 		if (trace[0] != '\0') {
+ 			link_unlock();
+@@ -1630,7 +1715,9 @@ swapchain_free(struct swapchain *sc)
+ 	}
+ 	for (uint32_t i = 0; i < OVRD_DISPLAY_MAX_IMAGES; i++) {
+ 		if (sc->done[i] != VK_NULL_HANDLE) {
+-			d->WaitForFences(d->handle, 1, &sc->done[i], VK_TRUE, UINT64_MAX);
++			if (!sc->done_unused[i]) {
++				d->WaitForFences(d->handle, 1, &sc->done[i], VK_TRUE, UINT64_MAX);
++			}
+ 			d->DestroyFence(d->handle, sc->done[i], NULL);
+ 		}
+ 		if (sc->ready[i] != VK_NULL_HANDLE) {
+@@ -1665,6 +1752,11 @@ images_exchange(struct swapchain *sc,
+ 	link_lock();
+ 	g_link.have_images_result = false;
+ 	g_link.granted = -1;
++	g_link.presented_id = 0;
++	// From here the driver has no images but these: calls on an older swapchain end.
++	sc->conn = g_link.conn;
++	sc->images_gen = ++g_link.images_gen;
++	pthread_cond_broadcast(&g_link.cond);
+ 	struct ovrd_display_msg m = {.type = OVRD_DISPLAY_MSG_IMAGES, .version = OVRD_DISPLAY_PROTO_VERSION};
+ 	m.u.images = sc->images_info;
+ 	bool sent = link_send(&m, fds, fd_count);
+@@ -1690,12 +1782,17 @@ images_exchange(struct swapchain *sc,
+ 	return ok;
+ }
+ 
+-//! The images are gone: the driver stops its frames.
++//! The images are gone: the driver stops its frames. Not if it has a newer swapchain's by now.
+ static void
+-images_gone(void)
++images_gone(const struct swapchain *sc)
+ {
+ 	struct ovrd_display_msg m = {.type = OVRD_DISPLAY_MSG_IMAGES_GONE, .version = OVRD_DISPLAY_PROTO_VERSION};
+-	link_send(&m, NULL, 0);
++	link_lock();
++	if (swapchain_state(sc) == VK_SUCCESS) {
++		g_link.granted = -1;
++		link_send(&m, NULL, 0);
++	}
++	link_unlock();
+ }
+ 
+ /*!
+@@ -1872,6 +1969,9 @@ swapchain_create(struct device *d, const VkSwapchainCreateInfoKHR *ci, VkSwapcha
+ 	const char *ce = getenv(OVRD_DISPLAY_COMPRESSED_ENV);
+ 	const bool compressed = ce != NULL && strcmp(ce, "1") == 0;
+ 	struct swapchain *sc = calloc(1, sizeof(*sc));
++	if (sc == NULL) {
++		return VK_ERROR_OUT_OF_HOST_MEMORY;
++	}
+ 	sc->dev = d;
+ 	sc->count = ovrd_fake_image_count(ci->minImageCount);
+ 	if (!ovrd_display_images_for(ci->imageFormat, ci->imageUsage, mode.width, mode.height, app_format_count,
+@@ -1937,7 +2037,7 @@ swapchain_create(struct device *d, const VkSwapchainCreateInfoKHR *ci, VkSwapcha
+ 		if (fd_count != result.count || fd_count < 2) {
+ 			lprintf("scan-out: %u images came for %u", fd_count, result.count);
+ 			close_all(fds, fd_count);
+-			images_gone();
++			images_gone(sc);
+ 			swapchain_free(sc);
+ 			return VK_ERROR_INITIALIZATION_FAILED;
+ 		}
+@@ -2015,7 +2115,7 @@ swapchain_create(struct device *d, const VkSwapchainCreateInfoKHR *ci, VkSwapcha
+ 		lprintf("creating the display's images failed (%d)", r);
+ 		close_all(fds, fd_count);
+ 		if (scanout) {
+-			images_gone();
++			images_gone(sc);
+ 		}
+ 		swapchain_free(sc);
+ 		return r;
+@@ -2034,6 +2134,7 @@ swapchain_create(struct device *d, const VkSwapchainCreateInfoKHR *ci, VkSwapcha
+ 	}
+ 
+ 	if (pthread_create(&sc->worker, NULL, swapchain_worker, sc) != 0) {
++		images_gone(sc);
+ 		swapchain_free(sc);
+ 		return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 	}
+@@ -2049,6 +2150,7 @@ swapchain_create(struct device *d, const VkSwapchainCreateInfoKHR *ci, VkSwapcha
+ 	}
+ 	pthread_mutex_unlock(&g_objects);
+ 	if (!placed) {
++		images_gone(sc);
+ 		swapchain_free(sc);
+ 		return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 	}
+@@ -2081,7 +2183,7 @@ swapchain_destroy(struct swapchain *sc)
+ 	}
+ 	link_unlock();
+ 
+-	images_gone();
++	images_gone(sc);
+ 	lprintf("swapchain destroyed after %" PRIu64 " frames", sc->frames);
+ 	swapchain_free(sc);
+ }
+@@ -2125,6 +2227,21 @@ signal_now(struct device *d, VkSemaphore semaphore, VkFence fence)
+ 	return VK_SUCCESS;
+ }
+ 
++/*!
++ * The image the driver granted was not presented (a call failed): the next
++ * acquire gets it again, the driver grants no other before its PRESENT.
++ */
++static void
++grant_back(struct swapchain *sc, uint32_t image)
++{
++	link_lock();
++	if (swapchain_state(sc) == VK_SUCCESS && g_link.granted < 0) {
++		g_link.granted = (int32_t)image;
++		pthread_cond_broadcast(&g_link.cond);
++	}
++	link_unlock();
++}
++
+ static VkResult
+ swapchain_acquire(struct swapchain *sc, uint64_t timeout, VkSemaphore semaphore, VkFence fence, uint32_t *index)
+ {
+@@ -2133,18 +2250,18 @@ swapchain_acquire(struct swapchain *sc, uint64_t timeout, VkSemaphore semaphore,
+ 	if (timeout != UINT64_MAX) {
+ 		struct timespec ts;
+ 		deadline_ts(timeout, &ts);
+-		while (g_link.granted < 0 && !g_link.dead && timeout > 0) {
++		while (swapchain_state(sc) == VK_SUCCESS && g_link.granted < 0 && timeout > 0) {
+ 			if (pthread_cond_timedwait(&g_link.cond, &g_link.mutex, &ts) == ETIMEDOUT) {
+ 				break;
+ 			}
+ 		}
+ 	} else {
+-		while (g_link.granted < 0 && !g_link.dead) {
++		while (swapchain_state(sc) == VK_SUCCESS && g_link.granted < 0) {
+ 			pthread_cond_wait(&g_link.cond, &g_link.mutex);
+ 		}
+ 	}
+-	int32_t granted = g_link.granted;
+-	bool dead = g_link.dead;
++	const VkResult state = swapchain_state(sc);
++	int32_t granted = state == VK_SUCCESS ? g_link.granted : -1;
+ 	if (granted >= 0) {
+ 		g_link.granted = -1;
+ 		struct vsync_rec *v = vsync_rec_of(g_link.seq);
+@@ -2152,13 +2269,13 @@ swapchain_acquire(struct swapchain *sc, uint64_t timeout, VkSemaphore semaphore,
+ 			v->acquire_ns = now_ns();
+ 		}
+ 	}
+-	wait_stat_add(&g_link.stats.acquire, start, timeout, granted < 0 && !dead);
++	wait_stat_add(&g_link.stats.acquire, start, timeout, granted < 0 && state == VK_SUCCESS);
+ 	link_unlock();
+ 	t_acct.acquire_ns += now_ns() - start;
+ 	t_acct.acquire_n++;
+ 
+ 	if (granted < 0) {
+-		return dead ? VK_ERROR_SURFACE_LOST_KHR : timeout == 0 ? VK_NOT_READY : VK_TIMEOUT;
++		return state != VK_SUCCESS ? state : timeout == 0 ? VK_NOT_READY : VK_TIMEOUT;
+ 	}
+ 	if ((uint32_t)granted >= sc->count) {
+ 		lprintf("the driver granted image %d of %u", granted, sc->count);
+@@ -2166,6 +2283,7 @@ swapchain_acquire(struct swapchain *sc, uint64_t timeout, VkSemaphore semaphore,
+ 	}
+ 	VkResult r = signal_now(sc->dev, semaphore, fence);
+ 	if (r != VK_SUCCESS) {
++		grant_back(sc, (uint32_t)granted);
+ 		return r;
+ 	}
+ 	*index = (uint32_t)granted;
+@@ -2220,19 +2338,11 @@ queue_unlock(pthread_mutex_t *m)
+ 	}
+ }
+ 
++//! The image's rendering released to the driver after @p waits: submitted, or nothing changed.
+ static VkResult
+-swapchain_present(struct swapchain *sc,
+-                  VkQueue queue,
+-                  uint32_t image,
+-                  uint64_t present_id,
+-                  uint32_t wait_count,
+-                  const VkSemaphore *waits)
++release_submit(struct swapchain *sc, VkQueue queue, uint32_t image, uint32_t wait_count, const VkSemaphore *waits)
+ {
+ 	struct device *d = sc->dev;
+-	int64_t start_ns = now_ns();
+-	if (image >= sc->count) {
+-		return VK_ERROR_OUT_OF_DATE_KHR;
+-	}
+ 	uint32_t family = queue_family(d, queue);
+ 	VkResult r = VK_SUCCESS;
+ 	if (sc->pool == VK_NULL_HANDLE || sc->pool_family != family) {
+@@ -2258,6 +2368,8 @@ swapchain_present(struct swapchain *sc,
+ 		};
+ 		r = d->AllocateCommandBuffers(d->handle, &cai, sc->cmd);
+ 		if (r != VK_SUCCESS) {
++			d->DestroyCommandPool(d->handle, sc->pool, NULL);
++			sc->pool = VK_NULL_HANDLE;
+ 			return r;
+ 		}
+ 		for (uint32_t i = 0; i < sc->count; i++) {
+@@ -2291,17 +2403,25 @@ swapchain_present(struct swapchain *sc,
+ 		sc->cmd_recorded[image] = true;
+ 	}
+ 
+-	// Granted again only after the driver had its PRESENT, so its last release is done.
+-	d->WaitForFences(d->handle, 1, &sc->done[image], VK_TRUE, UINT64_MAX);
+-	d->ResetFences(d->handle, 1, &sc->done[image]);
+-
+ 	VkPipelineStageFlags stages[16];
+ 	for (uint32_t i = 0; i < ARRAY_LEN(stages); i++) {
+ 		stages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+ 	}
+ 	if (wait_count > ARRAY_LEN(stages)) {
++		lprintf("a present that waits for %u semaphores: at most %zu", wait_count, ARRAY_LEN(stages));
+ 		return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 	}
++	if (!sc->done_unused[image]) {
++		// Granted again only after the driver had its PRESENT, so its last release is done; the worker, which
++		// waits for the same fence, may still have to notice.
++		d->WaitForFences(d->handle, 1, &sc->done[image], VK_TRUE, UINT64_MAX);
++		link_lock();
++		while (sc->worker_has[image] > 0) {
++			pthread_cond_wait(&g_link.cond, &g_link.mutex);
++		}
++		link_unlock();
++		d->ResetFences(d->handle, 1, &sc->done[image]);
++	}
+ 	bool with_sync_file = sc->sync_files && sc->ready[image] != VK_NULL_HANDLE;
+ 	VkSubmitInfo si = {
+ 	    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+@@ -2318,8 +2438,30 @@ swapchain_present(struct swapchain *sc,
+ 	r = d->QueueSubmit(queue, 1, &si, sc->done[image]);
+ 	queue_call_done(qc_start);
+ 	queue_unlock(ql);
++	sc->done_unused[image] = r != VK_SUCCESS;
+ 	if (r != VK_SUCCESS) {
+ 		lprintf("submitting image %u's release failed (%d)", image, r);
++	}
++	return r;
++}
++
++static VkResult
++swapchain_present(struct swapchain *sc,
++                  VkQueue queue,
++                  uint32_t image,
++                  uint64_t present_id,
++                  uint32_t wait_count,
++                  const VkSemaphore *waits)
++{
++	struct device *d = sc->dev;
++	int64_t start_ns = now_ns();
++	if (image >= sc->count) {
++		return VK_ERROR_OUT_OF_DATE_KHR;
++	}
++	bool with_sync_file = sc->sync_files && sc->ready[image] != VK_NULL_HANDLE;
++	VkResult r = release_submit(sc, queue, image, wait_count, waits);
++	if (r != VK_SUCCESS) {
++		grant_back(sc, image);
+ 		return r;
+ 	}
+ 
+@@ -2383,13 +2525,18 @@ swapchain_present(struct swapchain *sc,
+ 	if (sc->queued < OVRD_DISPLAY_MAX_IMAGES) {
+ 		sc->queue[sc->queued++] = p;
+ 		sc->in_flight++;
++		sc->worker_has[image]++;
+ 	} else if (sync_copy >= 0) {
+ 		close(sync_copy);
+ 	}
+ 	sc->frames++;
+ 	g_link.stats.presents++;
+ 	g_link.stats.fenced += rec->fenced ? 1 : 0;
+-	bool dead = g_link.dead;
++	const VkResult state = swapchain_state(sc);
++	if (state == VK_SUCCESS && g_link.granted == (int32_t)image) {
++		// Given back after a failed present, now presented without another acquire.
++		g_link.granted = -1;
++	}
+ 	pthread_cond_broadcast(&g_link.cond);
+ 	link_unlock();
+ 	if (window_starts) {
+@@ -2406,7 +2553,9 @@ swapchain_present(struct swapchain *sc,
+ 		m.u.present.has_fence = sync_fd >= 0 ? 1 : 0;
+ 		m.u.present.seq = p.seq;
+ 		m.u.present.present_id = present_id;
+-		link_send(&m, sync_fd >= 0 ? &sync_fd : NULL, sync_fd >= 0 ? 1 : 0);
++		if (state == VK_SUCCESS) {
++			link_send(&m, sync_fd >= 0 ? &sync_fd : NULL, sync_fd >= 0 ? 1 : 0);
++		}
+ 		sent_ns = now_ns();
+ 		if (sync_fd >= 0) {
+ 			close(sync_fd);
+@@ -2427,7 +2576,7 @@ swapchain_present(struct swapchain *sc,
+ 	t_last_present.n = p.n;
+ 	sched_snap_now(&t_last_present.sched);
+ 	t_last_present.acct = t_acct;
+-	return dead ? VK_ERROR_SURFACE_LOST_KHR : VK_SUCCESS;
++	return state;
+ }
+ 
+ 
+@@ -2582,6 +2731,9 @@ layer_CreateDisplayPlaneSurfaceKHR(VkInstance instance,
+ 		return INST(instance)->CreateDisplayPlaneSurfaceKHR(instance, ci, alloc, out);
+ 	}
+ 	struct surface *s = calloc(1, sizeof(*s));
++	if (s == NULL) {
++		return VK_ERROR_OUT_OF_HOST_MEMORY;
++	}
+ 	s->instance = instance;
+ 	bool placed = false;
+ 	pthread_mutex_lock(&g_objects);
+@@ -3098,14 +3250,13 @@ layer_WaitForPresentKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t pres
+ 	}
+ 	struct timespec ts;
+ 	deadline_ts(timeout == UINT64_MAX ? 3600ull * 1000000000ull : timeout, &ts);
+-	while (g_link.presented_id < present_id && !g_link.dead) {
++	while (swapchain_state(sc) == VK_SUCCESS && g_link.presented_id < present_id) {
+ 		if (pthread_cond_timedwait(&g_link.cond, &g_link.mutex, &ts) == ETIMEDOUT) {
+ 			break;
+ 		}
+ 	}
+-	VkResult r = g_link.presented_id >= present_id ? VK_SUCCESS
+-	             : g_link.dead                     ? VK_ERROR_SURFACE_LOST_KHR
+-	                                               : VK_TIMEOUT;
++	const VkResult state = swapchain_state(sc);
++	VkResult r = state != VK_SUCCESS ? state : g_link.presented_id >= present_id ? VK_SUCCESS : VK_TIMEOUT;
+ 	wait_stat_add(&g_link.stats.present_wait, start, timeout, r == VK_TIMEOUT);
+ 	rec = present_rec_of_id(present_id);
+ 	if (rec != NULL && rec->wait_start == 0) {
+@@ -3129,7 +3280,10 @@ layer_GetSwapchainStatusKHR(VkDevice device, VkSwapchainKHR swapchain)
+ 	if (sc == NULL) {
+ 		return DEV(device)->GetSwapchainStatusKHR(device, swapchain);
+ 	}
+-	return g_link.dead ? VK_ERROR_SURFACE_LOST_KHR : VK_SUCCESS;
++	link_lock();
++	const VkResult state = swapchain_state(sc);
++	link_unlock();
++	return state;
+ }
+ 
+ static VKAPI_ATTR VkResult VKAPI_CALL
+@@ -3164,6 +3318,7 @@ layer_RegisterDisplayEventEXT(VkDevice device,
+ 	}
+ 	link_lock();
+ 	e->target_seq = g_link.seq + 1;
++	e->conn = g_link.conn;
+ 	e->next = g_event_fences;
+ 	g_event_fences = e;
+ 	g_link.stats.events_registered++;
+@@ -3512,8 +3667,11 @@ layer_WaitForFences(VkDevice device, uint32_t count, const VkFence *fences, VkBo
+ 	VkResult r = VK_TIMEOUT;
+ 	while (true) {
+ 		uint32_t done = 0;
++		int64_t due = INT64_MAX;
+ 		for (uint32_t i = 0; i < event_count; i++) {
+-			done += event_fence_done(events[i]) ? 1 : 0;
++			const int64_t d = event_fence_due(events[i]);
++			done += d == 0 ? 1 : 0;
++			due = d != 0 && d < due ? d : due;
+ 		}
+ 		if (wait_all ? done == event_count : done > 0) {
+ 			for (uint32_t i = 0; i < event_count; i++) {
+@@ -3524,8 +3682,22 @@ layer_WaitForFences(VkDevice device, uint32_t count, const VkFence *fences, VkBo
+ 			r = VK_SUCCESS;
+ 			break;
+ 		}
+-		if (left == 0 || g_link.dead ||
+-		    pthread_cond_timedwait(&g_link.cond, &g_link.mutex, &ts) == ETIMEDOUT) {
++		if (left == 0) {
++			break;
++		}
++		if (g_link.dead && left == UINT64_MAX) {
++			r = VK_ERROR_DEVICE_LOST;
++			break;
++		}
++		// With a dead link a limited wait still takes its time: a compositor that goes on must not spin.
++		// Until the fence's delay ends, if that comes before the timeout.
++		struct timespec until = ts;
++		const bool delayed = due < (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
++		if (delayed) {
++			until.tv_sec = (time_t)(due / 1000000000);
++			until.tv_nsec = (long)(due % 1000000000);
++		}
++		if (pthread_cond_timedwait(&g_link.cond, &g_link.mutex, &until) == ETIMEDOUT && !delayed) {
+ 			break;
+ 		}
+ 	}
+@@ -3638,12 +3810,16 @@ layer_CreateInstance(const VkInstanceCreateInfo *ci, const VkAllocationCallbacks
+ 	PFN_vkGetInstanceProcAddr gipa = chain->u.pLayerInfo->pfnNextGetInstanceProcAddr;
+ 	chain->u.pLayerInfo = chain->u.pLayerInfo->pNext;
+ 	PFN_vkCreateInstance create = (PFN_vkCreateInstance)gipa(VK_NULL_HANDLE, "vkCreateInstance");
++	struct instance *inst = calloc(1, sizeof(*inst));
++	if (inst == NULL) {
++		return VK_ERROR_OUT_OF_HOST_MEMORY;
++	}
+ 	VkResult r = create(ci, alloc, out);
+ 	if (r != VK_SUCCESS) {
++		free(inst);
+ 		return r;
+ 	}
+ 
+-	struct instance *inst = calloc(1, sizeof(*inst));
+ 	inst->key = key_of(*out);
+ 	inst->handle = *out;
+ 	inst->gipa = gipa;
+@@ -3814,12 +3990,16 @@ layer_CreateDevice(VkPhysicalDevice pd,
+ 		}
+ 	}
+ 
++	struct device *d = calloc(1, sizeof(*d));
++	if (d == NULL) {
++		return VK_ERROR_OUT_OF_HOST_MEMORY;
++	}
+ 	VkResult r = create(pd, &ci2, alloc, out);
+ 	if (r != VK_SUCCESS) {
++		free(d);
+ 		return r;
+ 	}
+ 
+-	struct device *d = calloc(1, sizeof(*d));
+ 	d->key = key_of(*out);
+ 	d->handle = *out;
+ 	d->physical = pd;
+-- 
+2.53.0
+

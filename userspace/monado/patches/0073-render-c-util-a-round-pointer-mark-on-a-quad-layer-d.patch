@@ -1,0 +1,422 @@
+From f5d03415351b65dd10edbee1c74de945cc7a0b2f Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 16 Dec 2026 19:10:53 +1100
+Subject: [PATCH] render, c/util: a round pointer mark on a quad layer, drawn
+ in the quad's own draw
+
+xrt_layer_quad_data gets mark_center and mark_radius: a white dot in a dark
+ring the compositor draws over the quad's image (centre in the sub image's
+normalised coordinates, outer radius in metres), so a pointer on a panel
+needs no layer of its own. None while the radius is 0, as in every
+application's quad. The layer mesh path draws it per colour channel at that
+channel's position, as the image; the graphics and compute layer squashers
+draw it too; the direct layer path leaves a frame with a marked quad to the
+other paths.
+---
+ src/xrt/auxiliary/render/render_interface.h   |  9 +++++
+ .../auxiliary/render/shaders/CMakeLists.txt   |  2 +-
+ src/xrt/auxiliary/render/shaders/layer.comp   | 21 ++++++++++--
+ .../auxiliary/render/shaders/layer_quad.frag  | 17 ++++++++++
+ .../auxiliary/render/shaders/layer_quad.vert  |  3 ++
+ .../render/shaders/mesh_layer.inc.glsl        |  2 ++
+ .../render/shaders/mesh_layer_quad.frag       | 22 +++++++++++--
+ .../render/shaders/quad_mark.inc.glsl         | 33 +++++++++++++++++++
+ src/xrt/compositor/util/comp_render_cs.c      |  1 +
+ src/xrt/compositor/util/comp_render_gfx.c     | 16 +++++++--
+ src/xrt/compositor/util/comp_render_helpers.h | 26 +++++++++++++++
+ src/xrt/include/xrt/xrt_compositor.h          |  9 +++++
+ 12 files changed, 153 insertions(+), 8 deletions(-)
+ create mode 100644 src/xrt/auxiliary/render/shaders/quad_mark.inc.glsl
+
+diff --git a/src/xrt/auxiliary/render/render_interface.h b/src/xrt/auxiliary/render/render_interface.h
+index 16270114..7b2b286f 100644
+--- a/src/xrt/auxiliary/render/render_interface.h
++++ b/src/xrt/auxiliary/render/render_interface.h
+@@ -1152,6 +1152,8 @@ struct render_gfx_mesh_layer_ubo_data
+ 	float quad_extent[4];
+ 	struct xrt_colour_rgba_f32 color_scale;
+ 	struct xrt_colour_rgba_f32 color_bias;
++	//! Quad: its round mark (quad_mark.inc.glsl), all zero for none.
++	float quad_mark[4];
+ };
+ 
+ /*!
+@@ -1243,6 +1245,10 @@ struct render_gfx_layer_quad_data
+ 	struct xrt_matrix_4x4 mvp;
+ 	struct xrt_colour_rgba_f32 color_scale;
+ 	struct xrt_colour_rgba_f32 color_bias;
++	//! The quad's round mark (quad_mark.inc.glsl), all zero for none.
++	float mark[4];
++	//! [0]: 1 when the colour is unpremultiplied (the mark is drawn over it all the same).
++	int32_t mark_info[4];
+ };
+ 
+ /*!
+@@ -1793,6 +1799,9 @@ struct render_compute_layer_ubo_data
+ 		 */
+ 		struct xrt_colour_rgba_f32 color_scale;
+ 		struct xrt_colour_rgba_f32 color_bias;
++
++		//! A quad's round mark (quad_mark.inc.glsl), all zero for none.
++		float quad_mark[4];
+ 	} layers[RENDER_MAX_LAYERS];
+ };
+ 
+diff --git a/src/xrt/auxiliary/render/shaders/CMakeLists.txt b/src/xrt/auxiliary/render/shaders/CMakeLists.txt
+index 1a34ab23..d475615d 100644
+--- a/src/xrt/auxiliary/render/shaders/CMakeLists.txt
++++ b/src/xrt/auxiliary/render/shaders/CMakeLists.txt
+@@ -8,7 +8,7 @@
+ 
+ include(ShaderSpecialization)
+ 
+-set(DEPENDS blit.inc.glsl hsv.inc.glsl layer_defines.inc.glsl mesh_layer.inc.glsl mesh_layers.inc.glsl srgb.inc.glsl)
++set(DEPENDS blit.inc.glsl hsv.inc.glsl layer_defines.inc.glsl mesh_layer.inc.glsl mesh_layers.inc.glsl quad_mark.inc.glsl srgb.inc.glsl)
+ 
+ set(SHADERS
+     blit.comp
+diff --git a/src/xrt/auxiliary/render/shaders/layer.comp b/src/xrt/auxiliary/render/shaders/layer.comp
+index 537256a0..78849d95 100644
+--- a/src/xrt/auxiliary/render/shaders/layer.comp
++++ b/src/xrt/auxiliary/render/shaders/layer.comp
+@@ -10,6 +10,7 @@
+ #include "srgb.inc.glsl"
+ #include "hsv.inc.glsl"
+ #include "layer_defines.inc.glsl"
++#include "quad_mark.inc.glsl"
+ 
+ #define LAYER ubo.layers[layer]
+ 
+@@ -116,6 +117,9 @@ struct Layer {
+ 	// color scale and bias for all layers
+ 	vec4 color_scale;
+ 	vec4 color_bias;
++
++	// a quad's round mark (quad_mark.inc.glsl), zero for none
++	vec4 quad_mark;
+ };
+ layout(set = 0, binding = 3, std140) uniform restrict Config
+ {
+@@ -505,9 +509,10 @@ vec3 get_direction(vec2 uv)
+ 	return direction;
+ }
+ 
+-vec4 do_quad(vec2 view_uv, uint layer, out bool covered)
++vec4 do_quad(vec2 view_uv, uint layer, out bool covered, out vec2 quad_uv)
+ {
+ 	covered = false;
++	quad_uv = vec2(0.0);
+ 
+ 	uint source_image_index = LAYER.image_info.color_image_index;
+ 
+@@ -575,6 +580,7 @@ vec4 do_quad(vec2 view_uv, uint layer, out bool covered)
+ 			plane_uv = fma(plane_uv, LAYER.post_transform.zw, LAYER.post_transform.xy);
+ 
+ 			colour = texture(source[source_image_index], plane_uv);
++			quad_uv = plane_uv;
+ 		} else {
+ 			// intersection on infinite plane outside of plane bounds
+ 			colour = vec4(0.0, 0.0, 0.0, 0.0);
+@@ -620,12 +626,13 @@ vec4 do_layers(vec2 view_uv)
+ 	for (uint layer = 0; layer < layer_count; layer++) {
+ 		vec4 rgba = vec4(0, 0, 0, 0);
+ 		bool covered = false;
++		vec2 quad_uv = vec2(0.0);
+ 
+ 		switch (LAYER.layer_data.layer_type) {
+ 		case LAYER_COMP_TYPE_NOOP:
+ 			continue;
+ 		case LAYER_COMP_TYPE_QUAD:
+-			rgba = do_quad(view_uv, layer, covered);
++			rgba = do_quad(view_uv, layer, covered, quad_uv);
+ 			// Quad alpha inversion is done inside
+ 			break;
+ 		case LAYER_COMP_TYPE_CYLINDER:
+@@ -670,6 +677,16 @@ vec4 do_layers(vec2 view_uv)
+ 		// Apply color scale and bias
+ 		rgba = clamp(rgba * LAYER.color_scale + LAYER.color_bias, 0.0, 1.0);
+ 
++		// A quad's mark, over its colour (premultiplied for the mark, then back).
++		if (LAYER.layer_data.layer_type == LAYER_COMP_TYPE_QUAD && LAYER.quad_mark.z > 0.0) {
++			bool unpremultiplied = LAYER.layer_data.unpremultiplied_alpha != 0u;
++			vec3 c = unpremultiplied ? rgba.rgb * rgba.a : rgba.rgb;
++			vec2 m = quad_mark_at(quad_mark_distance(LAYER.quad_mark, quad_uv), QUAD_MARK_EDGE);
++			c = m.x + c * (1.0 - m.y);
++			float a = m.y + rgba.a * (1.0 - m.y);
++			rgba = vec4(unpremultiplied ? c / max(a, 1e-6) : c, a);
++		}
++
+ 		if (LAYER.layer_data.advanced_blending != 0) {
+ 			float src_factor_color =
+ 				get_blend_factor(LAYER.advanced_blend.src_factor_color, rgba.a, accum.a);
+diff --git a/src/xrt/auxiliary/render/shaders/layer_quad.frag b/src/xrt/auxiliary/render/shaders/layer_quad.frag
+index c2c7a3dc..bcf97dc3 100644
+--- a/src/xrt/auxiliary/render/shaders/layer_quad.frag
++++ b/src/xrt/auxiliary/render/shaders/layer_quad.frag
+@@ -6,6 +6,9 @@
+ // SPDX-License-Identifier: BSL-1.0
+ 
+ #version 460
++#extension GL_GOOGLE_include_directive : require
++
++#include "quad_mark.inc.glsl"
+ 
+ layout (binding = 0, std140) uniform Config
+ {
+@@ -13,6 +16,9 @@ layout (binding = 0, std140) uniform Config
+ 	mat4 mvp;
+ 	vec4 color_scale;
+ 	vec4 color_bias;
++	// The quad's round mark (quad_mark.inc.glsl), zero for none; mark_info.x: unpremultiplied colour.
++	vec4 mark;
++	ivec4 mark_info;
+ } ubo;
+ 
+ layout (binding = 1) uniform sampler2D image;
+@@ -25,4 +31,15 @@ void main ()
+ {
+ 	out_color = texture(image, uv);
+ 	out_color = clamp(out_color * ubo.color_scale + ubo.color_bias, 0.0, 1.0);
++
++	// The quad's mark over its colour (premultiplied for the mark, then back).
++	if (ubo.mark.z > 0.0) {
++		bool unpremultiplied = ubo.mark_info.x != 0;
++		float d = quad_mark_distance(ubo.mark, uv);
++		vec2 m = quad_mark_at(d, max(QUAD_MARK_EDGE, fwidth(d)));
++		vec3 c = unpremultiplied ? out_color.rgb * out_color.a : out_color.rgb;
++		c = m.x + c * (1.0 - m.y);
++		float a = m.y + out_color.a * (1.0 - m.y);
++		out_color = vec4(unpremultiplied ? c / max(a, 1e-6) : c, a);
++	}
+ }
+diff --git a/src/xrt/auxiliary/render/shaders/layer_quad.vert b/src/xrt/auxiliary/render/shaders/layer_quad.vert
+index 143699ea..a2d766f5 100644
+--- a/src/xrt/auxiliary/render/shaders/layer_quad.vert
++++ b/src/xrt/auxiliary/render/shaders/layer_quad.vert
+@@ -11,6 +11,9 @@ layout (binding = 0, std140) uniform Config
+ 	mat4 mvp;
+ 	vec4 color_scale;
+ 	vec4 color_bias;
++	// The quad's round mark (quad_mark.inc.glsl), zero for none; mark_info.x: unpremultiplied colour.
++	vec4 mark;
++	ivec4 mark_info;
+ } ubo;
+ 
+ layout (location = 0) out vec2 out_uv;
+diff --git a/src/xrt/auxiliary/render/shaders/mesh_layer.inc.glsl b/src/xrt/auxiliary/render/shaders/mesh_layer.inc.glsl
+index 213b5ec0..db06bd28 100644
+--- a/src/xrt/auxiliary/render/shaders/mesh_layer.inc.glsl
++++ b/src/xrt/auxiliary/render/shaders/mesh_layer.inc.glsl
+@@ -26,4 +26,6 @@ layout (binding = 1, std140) uniform Config
+ 	vec4 quad_extent;
+ 	vec4 color_scale;
+ 	vec4 color_bias;
++	// Quad: its round mark (quad_mark.inc.glsl), zero for none.
++	vec4 quad_mark;
+ } ubo;
+diff --git a/src/xrt/auxiliary/render/shaders/mesh_layer_quad.frag b/src/xrt/auxiliary/render/shaders/mesh_layer_quad.frag
+index 2fbf371a..3cf36fb8 100644
+--- a/src/xrt/auxiliary/render/shaders/mesh_layer_quad.frag
++++ b/src/xrt/auxiliary/render/shaders/mesh_layer_quad.frag
+@@ -10,6 +10,7 @@
+ #extension GL_GOOGLE_include_directive : require
+ 
+ #include "mesh_layer.inc.glsl"
++#include "quad_mark.inc.glsl"
+ 
+ // Unpremultiplied alpha: the colour is multiplied here, the blend state is the premultiplied one.
+ layout (constant_id = 1) const bool unpremultiplied = false;
+@@ -35,9 +36,13 @@ vec2 divide(vec3 h)
+ 
+ void main()
+ {
+-	vec4 cr = texture(tex_sampler, divide(in_r_uvw));
+-	vec4 cg = texture(tex_sampler, divide(in_g_uvw));
+-	vec4 cb = texture(tex_sampler, divide(in_b_uvw));
++	vec2 uv_r = divide(in_r_uvw);
++	vec2 uv_g = divide(in_g_uvw);
++	vec2 uv_b = divide(in_b_uvw);
++
++	vec4 cr = texture(tex_sampler, uv_r);
++	vec4 cg = texture(tex_sampler, uv_g);
++	vec4 cb = texture(tex_sampler, uv_b);
+ 
+ 	vec3 c = vec3(cr.r, cg.g, cb.b);
+ 	vec3 a = opaque ? vec3(1.0) : vec3(cr.a, cg.a, cb.a);
+@@ -51,6 +56,17 @@ void main()
+ 		c *= a;
+ 	}
+ 
++	// The quad's mark, per colour channel at that channel's position, as the image.
++	if (ubo.quad_mark.z > 0.0) {
++		float dr = quad_mark_distance(ubo.quad_mark, uv_r);
++		float dg = quad_mark_distance(ubo.quad_mark, uv_g);
++		float db = quad_mark_distance(ubo.quad_mark, uv_b);
++		float e = max(QUAD_MARK_EDGE, fwidth(dg));
++		quad_mark_over(quad_mark_at(dr, e), c.r, a.r);
++		quad_mark_over(quad_mark_at(dg, e), c.g, a.g);
++		quad_mark_over(quad_mark_at(db, e), c.b, a.b);
++	}
++
+ 	out_color = vec4(c, a.g);
+ 	out_factor = vec4(a, a.g);
+ }
+diff --git a/src/xrt/auxiliary/render/shaders/quad_mark.inc.glsl b/src/xrt/auxiliary/render/shaders/quad_mark.inc.glsl
+new file mode 100644
+index 00000000..c23ec851
+--- /dev/null
++++ b/src/xrt/auxiliary/render/shaders/quad_mark.inc.glsl
+@@ -0,0 +1,33 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++//
++// A quad layer's round pointer mark (xrt_layer_quad_data::mark_*), drawn in the quad's own draw: a white
++// dot in a dark ring, with soft edges. mark: xy the centre in texture coordinates, zw the outer radius in
++// texture coordinates per axis; z <= 0: no mark.
++
++// The ring's inner edge (the dot's) as a fraction of the outer radius.
++const float QUAD_MARK_INNER = 0.30 / 0.46;
++// The soft edge, in outer radii: about a panel pixel at the menu's distance.
++const float QUAD_MARK_EDGE = 0.07;
++
++// The distance from the mark's centre, 1 at its outer edge.
++float quad_mark_distance(vec4 mark, vec2 uv)
++{
++	return length((uv - mark.xy) / mark.zw);
++}
++
++// The mark at distance d with a soft edge of width e: its premultiplied colour (x, the same for every
++// channel: white in the dot, black in the ring) and its alpha (y).
++vec2 quad_mark_at(float d, float e)
++{
++	float a_out = clamp((1.0 - d) / e + 0.5, 0.0, 1.0);
++	float a_in = clamp((QUAD_MARK_INNER - d) / e + 0.5, 0.0, 1.0);
++	return vec2(a_in, a_out * 0.85 + a_in * 0.15);
++}
++
++// The mark over a premultiplied colour c with alpha a.
++void quad_mark_over(vec2 m, inout float c, inout float a)
++{
++	c = m.x + c * (1.0 - m.y);
++	a = m.y + a * (1.0 - m.y);
++}
+diff --git a/src/xrt/compositor/util/comp_render_cs.c b/src/xrt/compositor/util/comp_render_cs.c
+index 3ee8d0fd..7c116e2b 100644
+--- a/src/xrt/compositor/util/comp_render_cs.c
++++ b/src/xrt/compositor/util/comp_render_cs.c
+@@ -370,6 +370,7 @@ do_cs_quad_layer(const struct comp_layer *layer,
+ 	ubo_data->layers[cur_layer].quad_position.val = quad_position;
+ 	ubo_data->layers[cur_layer].quad_normal.val = normal_view_space;
+ 	ubo_data->layers[cur_layer].inverse_quad_transform = inverse_quad_transform;
++	quad_mark_from_layer(&layer_data->quad, ubo_data->layers[cur_layer].quad_mark);
+ 	ubo_data->layers[cur_layer].image_info.color_image_index = cur_image;
+ 	cur_image++;
+ 
+diff --git a/src/xrt/compositor/util/comp_render_gfx.c b/src/xrt/compositor/util/comp_render_gfx.c
+index 91bf37dc..3fa3ca93 100644
+--- a/src/xrt/compositor/util/comp_render_gfx.c
++++ b/src/xrt/compositor/util/comp_render_gfx.c
+@@ -478,6 +478,10 @@ do_quad_layer(struct render_gfx *render,
+ 
+ 	apply_bias_and_scale_from_layer(layer_data, &data.color_scale, &data.color_bias);
+ 
++	quad_mark_from_layer(q, data.mark);
++	data.mark_info[0] = is_layer_unpremultiplied(layer_data) ? 1 : 0;
++	data.mark_info[1] = data.mark_info[2] = data.mark_info[3] = 0;
++
+ 	// Can fail if we have too many layers.
+ 	VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+ 	ret = render_gfx_layer_quad_alloc_and_write( //
+@@ -731,7 +735,12 @@ comp_render_gfx_can_direct_layers(const struct comp_layer *layers, uint32_t laye
+ 				return false;
+ 			}
+ 			break;
+-		case XRT_LAYER_QUAD: break;
++		case XRT_LAYER_QUAD:
++			// The direct path's shader draws no mark.
++			if (is_quad_mark(&data->quad)) {
++				return false;
++			}
++			break;
+ 		default: return false;
+ 		}
+ 	}
+@@ -925,7 +934,7 @@ err_no_memory:
+  *
+  */
+ 
+-static_assert(sizeof(struct render_gfx_mesh_layer_ubo_data) == 272, "std140 layout of mesh_layer.inc.glsl's Config");
++static_assert(sizeof(struct render_gfx_mesh_layer_ubo_data) == 288, "std140 layout of mesh_layer.inc.glsl's Config");
+ 
+ //! Layers the layer mesh path takes per frame.
+ #define CRG_MESH_LAYERS_MAX 16
+@@ -1349,6 +1358,9 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 			    .color_scale = ld.color_scale,
+ 			    .color_bias = ld.color_bias,
+ 			};
++			if (layer_data->type == XRT_LAYER_QUAD) {
++				quad_mark_from_layer(&layer_data->quad, data.quad_mark);
++			}
+ 
+ 			if (masked) {
+ 				ret = render_gfx_mesh_layer_masked_alloc_and_write( //
+diff --git a/src/xrt/compositor/util/comp_render_helpers.h b/src/xrt/compositor/util/comp_render_helpers.h
+index e763b7c4..c9fa9327 100644
+--- a/src/xrt/compositor/util/comp_render_helpers.h
++++ b/src/xrt/compositor/util/comp_render_helpers.h
+@@ -161,6 +161,32 @@ apply_bias_and_scale_from_layer(const struct xrt_layer_data *data,
+ 	}
+ }
+ 
++/*!
++ * A quad's round mark (@ref xrt_layer_quad_data::mark_radius) for the shaders' quad_mark.inc.glsl: the centre in
++ * the image's texture coordinates (xy) and the outer radius in texture coordinates per axis (zw); all zero when
++ * the quad has no mark (or no area).
++ */
++static inline bool
++is_quad_mark(const struct xrt_layer_quad_data *q)
++{
++	return q->mark_radius > 0.0f && q->size.x > 0.0f && q->size.y > 0.0f;
++}
++
++static inline void
++quad_mark_from_layer(const struct xrt_layer_quad_data *q, float out_mark[4])
++{
++	if (!is_quad_mark(q)) {
++		out_mark[0] = out_mark[1] = out_mark[2] = out_mark[3] = 0.0f;
++		return;
++	}
++
++	const struct xrt_normalized_rect *r = &q->sub.norm_rect;
++	out_mark[0] = r->x + q->mark_center.x * r->w;
++	out_mark[1] = r->y + q->mark_center.y * r->h;
++	out_mark[2] = q->mark_radius / q->size.x * r->w;
++	out_mark[3] = q->mark_radius / q->size.y * r->h;
++}
++
+ static inline void
+ apply_advanced_blend_from_layer(const struct xrt_layer_data *data,
+                                 uint32_t *out_advanced_blending,
+diff --git a/src/xrt/include/xrt/xrt_compositor.h b/src/xrt/include/xrt/xrt_compositor.h
+index 9dca5e48..676f970a 100644
+--- a/src/xrt/include/xrt/xrt_compositor.h
++++ b/src/xrt/include/xrt/xrt_compositor.h
+@@ -331,6 +331,15 @@ struct xrt_layer_quad_data
+ 
+ 	struct xrt_pose pose;
+ 	struct xrt_vec2 size;
++
++	/*!
++	 * A round pointer mark the compositor draws on the quad in the quad's own draw (a white dot in a dark ring):
++	 * its centre in the sub image's normalised coordinates (0..1, x along the image's columns, y along its
++	 * rows) and its outer radius in metres on the quad. None while the radius is 0, as every application's
++	 * quad has it; set by the system compositor's own layers.
++	 */
++	struct xrt_vec2 mark_center;
++	float mark_radius;
+ };
+ 
+ /*!
+-- 
+2.53.0
+

@@ -1,0 +1,171 @@
+From 830acfcde08d95d60467fcdee49d7091fc071e99 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 10 Dec 2026 01:28:47 +1100
+Subject: [PATCH] st/steamvr_drv: pass Monado's STAGE bounds to SteamVR as the
+ chaperone
+
+Without a chaperone SteamVR starts room setup before any application.
+When Monado has STAGE bounds the HMD now provides them as its driver
+chaperone (play area and walls), as drivers of headsets with their own
+boundary do; without bounds nothing is provided and SteamVR asks for room
+setup as before. Every device uses the same universe id.
+---
+ .../steamvr_drv/ovrd_direct_mode.cpp          | 17 +++++
+ .../steamvr_drv/ovrd_direct_mode.hpp          |  4 ++
+ .../steamvr_drv/ovrd_driver.cpp               | 62 +++++++++++++++++--
+ 3 files changed, 79 insertions(+), 4 deletions(-)
+
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.cpp b/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.cpp
+index 9b67b70d..9e3315e4 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.cpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.cpp
+@@ -257,6 +257,23 @@ OvrdDirectMode::poll_events()
+ 	}
+ }
+ 
++bool
++OvrdDirectMode::stage_bounds(struct xrt_vec2 *out_size)
++{
++	std::lock_guard<std::mutex> lock(m_mutex);
++
++	if (m_xcn == nullptr) {
++		return false;
++	}
++	struct xrt_vec2 size = {};
++	xrt_result_t xret = xrt_comp_get_reference_bounds_rect(&m_xcn->base, XRT_SPACE_REFERENCE_TYPE_STAGE, &size);
++	if (xret != XRT_SUCCESS || !(size.x > 0.f) || !(size.y > 0.f)) {
++		return false;
++	}
++	*out_size = size;
++	return true;
++}
++
+ OvrdDirectMode::TextureSet *
+ OvrdDirectMode::find_set(vr::SharedTextureHandle_t handle, uint32_t *out_index)
+ {
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.hpp b/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.hpp
+index 879ae8ff..4fc09efe 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.hpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_direct_mode.hpp
+@@ -47,6 +47,10 @@ public:
+ 	void
+ 	poll_events();
+ 
++	//! Monado's STAGE bounds (width, depth in metres around the STAGE origin), false if it has none.
++	bool
++	stage_bounds(struct xrt_vec2 *out_size);
++
+ 	// IVRDriverDirectModeComponent
+ 	void
+ 	CreateSwapTextureSet(uint32_t unPid,
+diff --git a/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp b/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
+index bdf53a2d..f7e2d954 100644
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
+@@ -14,6 +14,9 @@
+ 
+ #include <cstring>
+ #include <cassert>
++#include <cinttypes>
++#include <cstdio>
++#include <ctime>
+ #include <array>
+ #include <thread>
+ 
+@@ -69,6 +72,9 @@ DEBUG_GET_ONCE_NUM_OPTION(scale_percentage, "XRT_COMPOSITOR_SCALE_PERCENTAGE", 1
+  */
+ static bool g_direct_mode = false;
+ 
++//! SteamVR universe of every device: not 0 (invalid) or 1 (reserved for Oculus).
++static constexpr uint64_t kUniverseId = 2;
++
+ // Debug define(s), always off.
+ #undef DUMP_POSE
+ #undef DUMP_POSE_CONTROLLERS
+@@ -808,8 +814,7 @@ public:
+ 
+ 		m_ulPropertyContainer = vr::VRProperties()->TrackedDeviceToPropertyContainer(m_unObjectId);
+ 
+-		// return a constant that's not 0 (invalid) or 1 (reserved for Oculus)
+-		vr::VRProperties()->SetUint64Property(m_ulPropertyContainer, vr::Prop_CurrentUniverseId_Uint64, 2);
++		vr::VRProperties()->SetUint64Property(m_ulPropertyContainer, vr::Prop_CurrentUniverseId_Uint64, kUniverseId);
+ 		vr::VRProperties()->SetInt32Property(m_ulPropertyContainer, vr::Prop_DeviceClass_Int32, vr::TrackedDeviceClass_Controller);
+ 
+ 		if (m_hand == XRT_HAND_LEFT) {
+@@ -1251,6 +1256,48 @@ private:
+ 	// clang-format on
+ };
+ 
++/*!
++ * Hand SteamVR a play area of @p size (width x depth, metres, centred on the
++ * origin of the space the poses are reported in) as the driver provided
++ * chaperone of kUniverseId, the way inside-out headsets' drivers pass on their
++ * own boundary instead of asking for room setup. The universe's standing and
++ * seated origins are that space's origin; the walls are the area's edges.
++ */
++static void
++set_driver_chaperone(vr::PropertyContainerHandle_t container, const struct xrt_vec2 &size)
++{
++	const float x = size.x / 2.f;
++	const float z = size.y / 2.f;
++	const float top = 2.5f; // wall height, only drawn by SteamVR
++	const float corner[4][2] = {{-x, -z}, {-x, z}, {x, z}, {x, -z}};
++
++	char walls[1024];
++	size_t used = 0;
++	for (int i = 0; i < 4; i++) {
++		const float *a = corner[i];
++		const float *b = corner[(i + 1) % 4];
++		used += (size_t)snprintf(walls + used, sizeof(walls) - used,
++		                         "%s[[%.3f,0,%.3f],[%.3f,%.3f,%.3f],[%.3f,%.3f,%.3f],[%.3f,0,%.3f]]",
++		                         i ? "," : "", a[0], a[1], a[0], top, a[1], b[0], top, b[1], b[0], b[1]);
++	}
++
++	char when[64] = "";
++	time_t now = time(NULL);
++	struct tm tm = {};
++	if (localtime_r(&now, &tm) != NULL) {
++		strftime(when, sizeof(when), "%a %b %d %H:%M:%S %Y", &tm);
++	}
++
++	char json[2048];
++	snprintf(json, sizeof(json),
++	         "{\"jsonid\":\"chaperone_info\",\"version\":5,\"universes\":[{\"universeID\":\"%" PRIu64
++	         "\",\"time\":\"%s\",\"play_area\":[%.3f,%.3f],\"collision_bounds\":[%s],"
++	         "\"standing\":{\"translation\":[0,0,0],\"yaw\":0},\"seated\":{\"translation\":[0,0,0],\"yaw\":0}}]}",
++	         kUniverseId, when, size.x, size.y, walls);
++	vr::VRProperties()->SetStringProperty(container, vr::Prop_DriverProvidedChaperoneJson_String, json);
++	ovrd_log("chaperone: play area %.2f x %.2f m from Monado's STAGE bounds\n", size.x, size.y);
++}
++
+ static void
+ create_translation_rotation_matrix(struct xrt_pose *pose, struct vr::HmdMatrix34_t *res)
+ {
+@@ -1305,8 +1352,7 @@ CDeviceDriver_Monado::Activate(vr::TrackedDeviceIndex_t unObjectId)
+ 	vr::VRProperties()->SetFloatProperty(m_ulPropertyContainer, vr::Prop_DisplayFrequency_Float, m_flDisplayFrequency);
+ 	vr::VRProperties()->SetFloatProperty( m_ulPropertyContainer, vr::Prop_SecondsFromVsyncToPhotons_Float, m_flSecondsFromVsyncToPhotons);
+ 
+-	// return a constant that's not 0 (invalid) or 1 (reserved for Oculus)
+-	vr::VRProperties()->SetUint64Property( m_ulPropertyContainer, vr::Prop_CurrentUniverseId_Uint64, 2);
++	vr::VRProperties()->SetUint64Property( m_ulPropertyContainer, vr::Prop_CurrentUniverseId_Uint64, kUniverseId);
+ 
+ 	// avoid "not fullscreen" warnings from vrmonitor
+ 	//vr::VRProperties()->SetBoolProperty(m_ulPropertyContainer, vr::Prop_IsOnDesktop_Bool, false);
+@@ -1319,6 +1365,14 @@ CDeviceDriver_Monado::Activate(vr::TrackedDeviceIndex_t unObjectId)
+ 
+ 	// clang-format on
+ 
++	// Without a boundary in Monado SteamVR asks for room setup, as for any headset without one.
++	struct xrt_vec2 stage = {};
++	if (m_direct != NULL && m_direct->stage_bounds(&stage)) {
++		set_driver_chaperone(m_ulPropertyContainer, stage);
++	} else {
++		ovrd_log("chaperone: Monado has no STAGE bounds, none provided\n");
++	}
++
+ 
+ 	//! @todo update when ipd changes
+ 	vr::HmdMatrix34_t left;
+-- 
+2.53.0
+

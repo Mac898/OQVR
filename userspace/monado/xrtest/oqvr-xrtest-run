@@ -1,9 +1,10 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Start oqvr-xrtest with the Monado runtime, Vulkan loader and Turnip of the bundle this script is in.
+# Start the bundle's Monado service (svc/bin/monado-service), then oqvr-xrtest as its IPC client, with the Vulkan
+# loader and Turnip of the bundle this script is in.
 #
-#   oqvr-xrtest-run OPTICS info               instance, system, views, Vulkan device; no session, the panel is
-#                                             not touched
+#   oqvr-xrtest-run OPTICS info               instance, system, views, Vulkan device; no session (the service holds
+#                                             the panel while it runs, showing nothing)
 #   oqvr-xrtest-run OPTICS run [SECONDS]      the sky scene, fixed head pose
 #   oqvr-xrtest-run OPTICS imu [SECONDS]      the sky scene, head orientation from the IMU (3DoF)
 #   oqvr-xrtest-run OPTICS align SECONDS      fixed pose, plus the driver's lens-centre crosses and oqvr-xrtest's
@@ -14,10 +15,14 @@
 # run). The runtime's other switches (OQVR_OPTICS_IPD, OQVR_PANEL_ROT, OQVR_KMS_DIVISOR, ...) pass through from the
 # caller's environment.
 #
-# Ending a run: the script execs the client, so SIGTERM, SIGINT or SIGHUP to it reach oqvr-xrtest, which ends its
-# session cleanly (the runtime gives the console back) within 15 s, else its alarm ends it. With SECONDS it ends
-# itself, its alarm at SECONDS + 30 behind it. The display target's watchdog gives the console back and exits when
-# the compositor stalls (a present over 3 s, or none for 5 s while a session runs); there is no time limit.
+# The service starts with this script's environment; the client once its socket ($XDG_RUNTIME_DIR/monado_comp_ipc,
+# a directory of this run under /tmp) is there, at most 30 s, else the service is stopped and the run exits 2.
+# Ending a run: SIGTERM, SIGINT or SIGHUP to this script go on to oqvr-xrtest, which ends its session cleanly within
+# 15 s, else its alarm ends it. With SECONDS it ends itself, its alarm at SECONDS + 30 behind it. Once the client has
+# ended, the service gets one SIGTERM and at most 10 s for its clean end (the target gives the console back), then
+# SIGKILL. The display target's watchdog gives the console back and ends the service when the compositor stalls (a
+# present over 3 s, or none for 5 s while a session runs); the client then ends too. There is no time limit. The
+# exit is the client's, or the service's when it ended first with a non-zero exit.
 set -eu
 B=$(cd "$(dirname "$0")/.." && pwd)
 
@@ -63,12 +68,77 @@ OQVR_KMS_ALIGN=0
 [ "$mode" = align ] && OQVR_KMS_ALIGN=1
 export OQVR_HMD_IMU OQVR_KMS_ALIGN
 unset OQVR_KMS_MAX_SECONDS
-export OQVR_XRTEST_RUNTIME=$B/lib/libopenxr_monado.so OQVR_XRTEST_VULKAN=$B/lib/libvulkan.so.1
+export OQVR_XRTEST_RUNTIME=$B/svc/lib/libopenxr_monado.so OQVR_XRTEST_VULKAN=$B/lib/libvulkan.so.1
+[ -x "$B/svc/bin/monado-service" ] || { echo "oqvr-xrtest-run: no $B/svc/bin/monado-service" >&2; exit 2; }
 
 case "$mode" in
-info) exec timeout 40 "$B/lib/ld-linux-aarch64.so.1" --library-path "$B/lib" "$B/bin/oqvr-xrtest" --info ;;
-align) set -- --align ;;
-depth) set -- --depth "$kind" ;;
-*) set -- ;;
+info) set -- --info ;;
+align) set -- --align --seconds "$secs" ;;
+depth) set -- --depth "$kind" --seconds "$secs" ;;
+*) set -- --seconds "$secs" ;;
 esac
-exec "$B/lib/ld-linux-aarch64.so.1" --library-path "$B/lib" "$B/bin/oqvr-xrtest" "$@" --seconds "$secs"
+
+# The service's socket directory: this run's own, removed at the end.
+XDG_RUNTIME_DIR=/tmp/oqvr-xrtest-run.$$
+export XDG_RUNTIME_DIR
+rm -rf "$XDG_RUNTIME_DIR"
+mkdir -m 0700 "$XDG_RUNTIME_DIR"
+sock=$XDG_RUNTIME_DIR/monado_comp_ipc
+spid= cpid=
+# A signal goes to the client once it runs, else to the service.
+trap 'if [ -n "$cpid" ]; then kill -TERM "$cpid" 2>/dev/null; elif [ -n "$spid" ]; then kill -TERM "$spid" 2>/dev/null; fi' TERM INT HUP
+trap 'rm -rf "$XDG_RUNTIME_DIR"' EXIT
+# up PID: the process runs and is not a zombie.
+up() {
+	st=
+	read -r st 2>/dev/null < "/proc/$1/stat" || return 1
+	st=${st##*) }
+	case $st in Z* | X*) return 1 ;; esac
+	return 0
+}
+# waitpid PID: its exit status once it has ended (a trap interrupts wait).
+waitpid() {
+	while :; do
+		rc=0
+		wait "$1" || rc=$?
+		up "$1" || return "$rc"
+	done
+}
+# XRT_NO_STDIN=1: the service's main loop does not read its /dev/null stdin (else it ends at once).
+XRT_NO_STDIN=1 "$B/lib/ld-linux-aarch64.so.1" --library-path "$B/lib" "$B/svc/bin/monado-service" < /dev/null &
+spid=$!
+i=0
+while [ ! -S "$sock" ] && [ $i -lt 300 ] && up "$spid"; do sleep 0.1; i=$((i + 1)); done
+if [ ! -S "$sock" ]; then
+	kill -TERM "$spid" 2>/dev/null || true
+	src=0
+	waitpid "$spid" || src=$?
+	echo "oqvr-xrtest-run: the service did not open $sock within 30 s (its exit $src)" >&2
+	exit 2
+fi
+echo "oqvr-xrtest-run: service up (pid $spid, socket after $((i / 10)).$((i % 10)) s)"
+"$B/lib/ld-linux-aarch64.so.1" --library-path "$B/lib" "$B/bin/oqvr-xrtest" "$@" &
+cpid=$!
+# The service's own end (the watchdog, a crash) ends the client.
+(while up "$spid" && up "$cpid"; do sleep 1; done; up "$cpid" && kill -TERM "$cpid" 2>/dev/null) < /dev/null &
+gpid=$!
+crc=0
+waitpid "$cpid" || crc=$?
+cpid=
+kill "$gpid" 2>/dev/null || true
+own=1
+if up "$spid"; then
+	own=
+	kill -TERM "$spid" 2>/dev/null || true
+	i=0
+	while [ $i -lt 100 ] && up "$spid"; do sleep 0.1; i=$((i + 1)); done
+	if up "$spid"; then
+		echo "oqvr-xrtest-run: the service did not end within 10 s of its SIGTERM: SIGKILL" >&2
+		kill -KILL "$spid" 2>/dev/null || true
+	fi
+fi
+src=0
+waitpid "$spid" || src=$?
+echo "oqvr-xrtest-run: service exit $src"
+[ -n "$own" ] && [ "$src" != 0 ] && exit "$src"
+exit "$crc"
