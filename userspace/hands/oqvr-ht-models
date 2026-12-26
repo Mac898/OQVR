@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""oqvr-ht-models: the two models Monado's Mercury hand tracker needs, fetched by the headset itself.
+
+The project does not ship these files. Their upstream repository states no licence for them, so the user fetches
+them, knowingly, from that repository onto their own headset. They are kept in RAM for this session only
+(/run/oqvr-ht-models/models), where the image's link /usr/share/monado/hand-tracking-models points, so Monado finds
+them without anything written to the root filesystem or to storage. Every file is checked against the sha256 and
+size in the list (/usr/share/oqvr/hands/ht-models.sha256) before it becomes visible; anything else leaves hand
+tracking off and the previous state as it was.
+
+  oqvr-ht-models notice            what the fetch does and where the files come from
+  oqvr-ht-models status            HT_MODELS_OK | HT_MODELS_ABSENT | HT_MODELS_BAD <why> (exit 0 | 1 | 2); re-checks
+                                   both files' sha256, so a caller can gate hand tracking on exit 0
+  oqvr-ht-models fetch --accept    download both files from the repository, check them, make them visible
+  oqvr-ht-models import DIR --accept  the same from two files already copied to the headset (no internet on it)
+  oqvr-ht-models remove            delete them from RAM (hand tracking off from the next start)
+Options: --manifest FILE, --dir DIR (state directory), --url URL (base URL instead of the list's).
+
+Network: the system's resolver and routes, on the headset the default route and DNS servers of the Wi-Fi's lease. Only
+outbound connections are made (DNS, HTTPS), so the replies pass wlan0's input filter as replies to connections the
+headset opened. As root, each download runs as the unprivileged user nobody into a directory only it can write; the
+root process then copies and checks the bytes. Redirects (the repository serves large files from its object
+storage) are followed to https only. One output line per step: HT_MODELS_<WORD> ... .
+"""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+
+MANIFEST = "/usr/share/oqvr/hands/ht-models.sha256"
+STATE_DIR = "/run/oqvr-ht-models"
+CA_FILE = "/etc/ssl/certs/ca-certificates.crt"
+NOBODY = 65534
+IO_TIMEOUT = 30          # seconds without progress on one connection: a stalled server never ends otherwise
+MAX_REDIRECTS = 5        # a redirect loop never ends otherwise
+CHUNK = 1 << 16
+
+NOTICE = """Hand tracking needs two model files that this project does not ship:
+  {names}
+They are downloaded from Monado's repository
+  {repo}
+which states no licence for them. Downloading them is your own choice; this project does not grant or
+claim any rights to them. They are checked against fixed sha256 values, kept in RAM for this session
+only, and gone after the return to Android. To go ahead: oqvr-ht-models fetch --accept"""
+
+
+def say(word, msg=""):
+    print(f"HT_MODELS_{word} {msg}".rstrip(), flush=True)
+
+
+class Fail(Exception):
+    """A plain-language reason the models are not available; hand tracking stays off."""
+
+
+def load_manifest(path):
+    repo = url = None
+    files = []
+    try:
+        lines = open(path, encoding="ascii").read().splitlines()
+    except (OSError, UnicodeDecodeError) as e:
+        raise Fail(f"cannot read the model list {path}: {e}")
+    for n, line in enumerate(lines, 1):
+        w = line.split()
+        if not w or w[0].startswith("#"):
+            continue
+        if w[0] == "repo" and len(w) == 2:
+            repo = w[1]
+        elif w[0] == "url" and len(w) == 2:
+            url = w[1].rstrip("/")
+        elif (w[0] == "file" and len(w) == 4 and len(w[1]) == 64 and all(c in "0123456789abcdef" for c in w[1])
+              and w[2].isdigit() and w[3] and "/" not in w[3] and not w[3].startswith(".")):
+            files.append({"sha256": w[1], "size": int(w[2]), "name": w[3]})
+        else:
+            raise Fail(f"model list {path}:{n} not understood")
+    if not url or not files:
+        raise Fail(f"model list {path} names no url or no file")
+    return {"repo": repo or url, "url": url, "files": files}
+
+
+def sha256_file(path, limit):
+    """sha256 and byte count of a file, reading at most limit + 1 bytes."""
+    h = hashlib.sha256()
+    n = 0
+    with open(path, "rb") as f:
+        while n <= limit:
+            b = f.read(min(CHUNK, limit + 1 - n))
+            if not b:
+                break
+            h.update(b)
+            n += len(b)
+    return h.hexdigest(), n
+
+
+def verify_dir(d, man):
+    """None if every file in d matches the list, else the reason."""
+    for f in man["files"]:
+        p = os.path.join(d, f["name"])
+        if not os.path.isfile(p) or os.path.islink(p):
+            return f"{f['name']} missing"
+        digest, n = sha256_file(p, f["size"])
+        if n != f["size"]:
+            return f"{f['name']} has {n} bytes, expected {f['size']}"
+        if digest != f["sha256"]:
+            return f"{f['name']} sha256 {digest} is not the expected {f['sha256']}"
+    return None
+
+
+def copy_checked(src, dst, f):
+    """Copy src to dst (new file, 0644) while hashing the bytes written; Fail unless they match the list."""
+    h = hashlib.sha256()
+    n = 0
+    with open(src, "rb") as i, open(dst, "xb") as o:
+        while True:
+            b = i.read(CHUNK)
+            if not b:
+                break
+            n += len(b)
+            if n > f["size"]:
+                raise Fail(f"{f['name']} is larger than the expected {f['size']} bytes")
+            h.update(b)
+            o.write(b)
+        o.flush()
+        os.fchmod(o.fileno(), 0o644)
+    if n != f["size"]:
+        raise Fail(f"{f['name']} has {n} bytes, expected {f['size']} (incomplete download?)")
+    if h.hexdigest() != f["sha256"]:
+        raise Fail(f"{f['name']} does not match its expected sha256 (got {h.hexdigest()}, expected {f['sha256']}); "
+                   "not used")
+
+
+def install(stage, man, state):
+    """Make the checked files in stage the visible models directory, replacing any previous one in one rename."""
+    models = os.path.join(state, "models")
+    old = os.path.join(state, ".old")
+    shutil.rmtree(old, ignore_errors=True)
+    os.chmod(stage, 0o755)
+    if os.path.isdir(models):
+        os.rename(models, old)
+    os.rename(stage, models)
+    shutil.rmtree(old, ignore_errors=True)
+    return models
+
+
+# ---- one HTTP GET (the unprivileged child) ----
+
+def http_get(url, out, size):
+    """GET url into out (at most size bytes). Returns {"ok": n} | {"redirect": url} | {"fail": why}."""
+    import http.client
+    import ssl
+    u = urllib.parse.urlsplit(url)
+    host, port = u.hostname, u.port or (443 if u.scheme == "https" else 80)
+
+    if u.scheme == "https":
+        ctx = ssl.create_default_context(cafile=CA_FILE if os.path.exists(CA_FILE) else None)
+        c = http.client.HTTPSConnection(host, port, timeout=IO_TIMEOUT, context=ctx)
+    else:
+        c = http.client.HTTPConnection(host, port, timeout=IO_TIMEOUT)
+    path = u.path or "/"
+    if u.query:
+        path += "?" + u.query
+    try:
+        c.request("GET", path, headers={"User-Agent": "oqvr-ht-models", "Accept-Encoding": "identity"})
+        r = c.getresponse()
+        if r.status in (301, 302, 303, 307, 308):
+            loc = r.getheader("Location")
+            if not loc:
+                return {"fail": f"{host} answered {r.status} without a location"}
+            return {"redirect": urllib.parse.urljoin(url, loc)}
+        if r.status != 200:
+            return {"fail": f"{host} answered HTTP {r.status} {r.reason}"}
+        cl = r.getheader("Content-Length")
+        if cl is not None and cl.isdigit() and int(cl) != size:
+            return {"fail": f"{host} offers {cl} bytes, expected {size}"}
+        n = 0
+        with open(out, "xb") as f:
+            while True:
+                b = r.read(CHUNK)
+                if not b:
+                    break
+                n += len(b)
+                if n > size:
+                    return {"fail": f"{host} sent more than the expected {size} bytes"}
+                f.write(b)
+        if n != size:
+            return {"fail": f"download from {host} ended after {n} of {size} bytes"}
+        return {"ok": n}
+    except socket.gaierror as e:
+        return {"fail": f"cannot look up {host} (is the headset on Wi-Fi with internet?): {e}"}
+    except (OSError, http.client.HTTPException, ssl.SSLError) as e:
+        return {"fail": f"connection to {host} failed: {e.__class__.__name__}: {e}"}
+    finally:
+        c.close()
+
+
+def fetch_one(url, out, f, allow_http):
+    """Download one file, following redirects in the parent (which checks each new address)."""
+    for _ in range(MAX_REDIRECTS + 1):
+        u = urllib.parse.urlsplit(url)
+        if u.scheme != "https" and not (allow_http and u.scheme == "http"):
+            raise Fail(f"refusing a non-https address for {f['name']}: {u.scheme}://{u.hostname}")
+        if not u.hostname:
+            raise Fail(f"no host in the address for {f['name']}")
+        cmd = [sys.executable, "-I", os.path.abspath(__file__), "_get", url, out, str(f["size"])]
+        kw = {}
+        if os.geteuid() == 0:
+            kw = dict(user=NOBODY, group=NOBODY, extra_groups=[])
+        r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+        try:
+            res = json.loads(r.stdout.strip().splitlines()[-1])
+        except (IndexError, ValueError):
+            raise Fail(f"the download of {f['name']} stopped unexpectedly: {(r.stderr or '').strip()[-300:]}")
+        if "redirect" in res:
+            url = res["redirect"]
+            continue
+        if "fail" in res:
+            raise Fail(res["fail"])
+        return
+    raise Fail(f"too many redirects for {f['name']}")
+
+
+def lock(state):
+    os.makedirs(state, mode=0o755, exist_ok=True)
+    fd = os.open(os.path.join(state, ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise Fail("another oqvr-ht-models is running")
+    return fd
+
+
+def new_stage(state):
+    for d in os.listdir(state):
+        if d.startswith(".stage-") or d.startswith(".dl-"):
+            shutil.rmtree(os.path.join(state, d), ignore_errors=True)
+    return tempfile.mkdtemp(prefix=".stage-", dir=state)
+
+
+def cmd_fetch(a, man):
+    fd = lock(a.dir)
+    base = (a.url or man["url"]).rstrip("/")
+    allow_http = urllib.parse.urlsplit(base).scheme == "http"
+    stage = new_stage(a.dir)
+    dl = tempfile.mkdtemp(prefix=".dl-", dir=a.dir)
+    if os.geteuid() == 0:
+        os.chown(dl, NOBODY, NOBODY)
+    os.chmod(dl, 0o700)
+    try:
+        for f in man["files"]:
+            out = os.path.join(dl, f["name"])
+            say("GET", f"{f['name']} ({f['size']} bytes)")
+            fetch_one(f"{base}/{urllib.parse.quote(f['name'])}", out, f, allow_http)
+            copy_checked(out, os.path.join(stage, f["name"]), f)
+            os.unlink(out)
+            say("CHECKED", f"{f['name']} sha256 {f['sha256']}")
+        models = install(stage, man, a.dir)
+        say("OK", f"dir={models} (RAM, this session only); hand tracking can use them from the next start")
+        return 0
+    finally:
+        shutil.rmtree(dl, ignore_errors=True)
+        shutil.rmtree(stage, ignore_errors=True)
+        os.close(fd)
+
+
+def cmd_import(a, man):
+    fd = lock(a.dir)
+    stage = new_stage(a.dir)
+    try:
+        for f in man["files"]:
+            src = os.path.join(a.src, f["name"])
+            if not os.path.isfile(src):
+                raise Fail(f"{src} not found (copy both files there first)")
+            copy_checked(src, os.path.join(stage, f["name"]), f)
+            say("CHECKED", f"{f['name']} sha256 {f['sha256']}")
+        models = install(stage, man, a.dir)
+        say("OK", f"dir={models} (RAM, this session only); hand tracking can use them from the next start")
+        return 0
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+        os.close(fd)
+
+
+def cmd_status(a, man):
+    models = os.path.join(a.dir, "models")
+    if not os.path.isdir(models):
+        say("ABSENT", "hand tracking is off: the models are not on the headset (oqvr-ht-models notice)")
+        return 1
+    why = verify_dir(models, man)
+    if why:
+        say("BAD", f"hand tracking is off: {why}")
+        return 2
+    say("OK", f"dir={models}")
+    return 0
+
+
+def cmd_remove(a, man):
+    fd = lock(a.dir)
+    try:
+        for d in ("models", ".old"):
+            shutil.rmtree(os.path.join(a.dir, d), ignore_errors=True)
+        say("REMOVED", "hand tracking is off from the next start")
+        return 0
+    finally:
+        os.close(fd)
+
+
+def main(argv):
+    if argv[:1] == ["_get"]:
+        p = argparse.ArgumentParser()
+        p.add_argument("cmd")
+        p.add_argument("url")
+        p.add_argument("out")
+        p.add_argument("size", type=int)
+        g = p.parse_args(argv)
+        print(json.dumps(http_get(g.url, g.out, g.size)), flush=True)
+        return 0
+    p = argparse.ArgumentParser(prog="oqvr-ht-models", description=__doc__.split("\n")[0])
+    p.add_argument("--manifest", default=MANIFEST)
+    p.add_argument("--dir", default=STATE_DIR)
+    p.add_argument("--url")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("notice")
+    sub.add_parser("status")
+    sub.add_parser("remove")
+    s = sub.add_parser("fetch")
+    s.add_argument("--accept", action="store_true")
+    s = sub.add_parser("import")
+    s.add_argument("src")
+    s.add_argument("--accept", action="store_true")
+    a = p.parse_args(argv)
+    try:
+        man = load_manifest(a.manifest)
+        if a.cmd == "notice" or (a.cmd in ("fetch", "import") and not a.accept):
+            print(NOTICE.format(names="\n  ".join(f["name"] for f in man["files"]), repo=man["repo"]))
+            if a.cmd != "notice":
+                say("REFUSED", "nothing downloaded: run again with --accept to go ahead")
+                return 2
+            return 0
+        return {"status": cmd_status, "fetch": cmd_fetch, "import": cmd_import, "remove": cmd_remove}[a.cmd](a, man)
+    except Fail as e:
+        say("FAIL", f"hand tracking stays off: {e}")
+        return 1
+    except OSError as e:
+        say("FAIL", f"hand tracking stays off: {e.__class__.__name__}: {e}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
