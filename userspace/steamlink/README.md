@@ -4,7 +4,7 @@
 Runs the user's own arm64 SteamVR on the headset, and Steam Link, which streams from SteamVR on a PC.
 
 - SteamVR on the headset runs and shows its test scene.
-- Steam Link streams from a PC ([what was run](#steam-link)). This version has not been worn yet.
+- Steam Link streams from a PC, and has been used worn with Beat Saber, SUPERHOT VR and Half-Life: Alyx.
 
 SteamVR is never part of a build or a release: the app or you make an image of your own copy. The files here are in the root image
 only when it was built with `OQVR_STEAMLINK=1` ([meta-oqvr/](../../meta-oqvr/README.md#options)), which is off by default.
@@ -99,7 +99,7 @@ The GPU is the limit: the light scene and SteamVR's compositor together take lon
 What was run, without wearing the headset: in the first streams, of 20, 60 and 300 s, about 120 frames per second were made, sent and decoded
 until SteamVR on the PC went into standby, 14 to 19 s into each. In a simulated turn of the head, a
 stream's picture now trails it by about 1 ms, like a scene drawn on the headset. It was 56 ms before `link` used the tiled
-renderer. (observed) A worn session of this version is still to do.
+renderer. (observed)
 
 On the PC, once:
 
@@ -130,6 +130,8 @@ oqvr-steamvr link 192.168.1.20 300 speaker  # longer, with sound
 - The PC sees Quest 2 Touch controllers; with `controllers=frame`, Steam Frame controllers. The left menu button opens the
   PC's dashboard, and the right Meta button stays the headset's.
 - The PC is told when a controller's position is lost. A floor set in the lobby holds in the stream.
+- **Known fault:** in about 1 of 75 starts of Linux the video decoder does not come up, and `link` refuses with "no video decoder
+  node". Start Linux again.
 - **Known fault:** while an overlay of the headset's own SteamVR is shown, the stream's colours are wrong (magenta and green).
   The PC's own menu is part of the stream and is not affected.
 - During a Steam Link run SteamVR can reach the internet. The network filter still lets nobody connect to it, and

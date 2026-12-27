@@ -1,11 +1,11 @@
 # Roadmap
 
-Each release is a developer beta until 1.0. There are no dates, and the plan changes as work lands. The next release is
+Each release is a developer beta until 1.0. There are no dates, and the plan changes as work lands. The latest release is
 [beta0.6](beta0.6.md); what works today is in the [README](../../README.md#status).
 
 ## beta0.6
 
-In its last tests. The [release notes](beta0.6.md) say which of these have run on a headset.
+Released. The [release notes](beta0.6.md) say which of these have run on a headset.
 
 - The build system moved to Yocto.
 - Steam Link beside WiVRn, and SteamVR on the headset itself (experimental).
@@ -23,6 +23,9 @@ In its last tests. The [release notes](beta0.6.md) say which of these have run o
 - The volume becomes standard, with a 40 GiB size.
 - Steam's games in the Programs menu.
 - Better controller tracking in fast play and with a controller held low.
+- Wi-Fi and the video decoder come up at every start.
+- Steam Link: fewer frames drawn for the wrong moment, and sound without the
+  small delay.
 
 ## beta0.8
 

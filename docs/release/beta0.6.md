@@ -1,28 +1,189 @@
 # OQVR Beta v0.6
 
-Not released yet: the last tests are running.
+This release adds Steam Link, Bluetooth and a menu inside the headset. It is a beta for developers and needs a rooted
+Quest 2. Read [safety.md](../safety.md) before you install it, and the [user guide](../user-guide.md) for how to use it.
 
-For developers: it needs a rooted Android on the headset. Read [safety.md](../safety.md) first. Installing, the settings and
-day-to-day use are in the [user guide](../user-guide.md). What works in general is in the [status table](../../README.md#status).
+- [New features](#new-features)
+- [Improvements](#improvements)
+- [Fixes](#fixes)
+- [Known issues](#known-issues)
+- [FAQ](#faq)
+- [What was tested](#what-was-tested)
+- [Supported Quest OS and requirements](#supported-quest-os-and-requirements)
+- [Install and upgrade](#install-and-upgrade)
 
-## New since beta0.5
+## New features
 
-- **Steam Link**, from the system menu, beside WiVRn. The PC sees Quest 2 Touch controllers. Experimental.
-- **SteamVR on the headset itself**, imported by the app from Valve's download. Experimental, with few new frames per
-  second.
-- **Bluetooth**: headphones, gamepads, keyboards and mice, paired from the system menu.
-- **The system menu** on the right Meta button, warnings inside the headset, and WayVR for windows over the lobby.
-- **Programs**: installed applications, started from the menu.
-- **Sleep when the headset is taken off**, and a quicker wake.
-- **A read-write volume** of 10 GiB, optional: pairings, settings, installed applications and logs outlive the session. Linux
-  writes to it on Android's storage itself. A fault could damage Android's data and at worst need a factory reset: **back up
-  first**. It can be used on every supported Quest OS version, and has been tested on one.
-- **A boundary**: a circle of 1 m. Do not rely on it for your safety.
-- **Heat limits like Android's**: a hot processor is slowed down first, and streams stop only at 110 C.
-- **The speaker** has limiters that protect it and a tuning chosen by ear.
-- **Security**: the streaming client, SteamVR, WayVR and applications run in sandboxes as users without privileges. The network filter
-  is on, and the USB root shell is off by default.
-- WiVRn v26.11, Linux 6.18.55, and a Yocto build that makes everything with one command.
+**Steam Link and SteamVR**
+
+- **Steam Link** streams SteamVR games from your PC at 120 Hz, with sound and vibration. Start it from the menu in the
+  headset. The PC sees normal Quest 2 Touch controllers. Experimental.
+- **SteamVR on the headset itself.** It runs, but too slowly for games so far. Experimental.
+- **SteamVR import.** SteamVR isn't part of the app. You download Valve's Steam Frame image, and the app takes SteamVR from it.
+
+**In the headset**
+
+- **System menu** on the right Meta button, over any application: battery, Wi-Fi, volume, sound output, microphone,
+  Bluetooth, boundary, sleep, updates and the return to Android. Hold the button to recentre.
+- **Warnings in view** for heat, a low battery and paused charging.
+- **Programs**: a list of installed applications in the menu. Windows open beside the lobby through WayVR.
+- **Boundary**: a wall appears when you get near the edge of a 1 m circle. It knows nothing about your room, so do not rely
+  on it for your safety. Not tried on a headset yet.
+- **Update check** in the menu. It asks GitHub only when you press the button.
+
+**Bluetooth**
+
+- Pair headphones, gamepads, keyboards and mice from the menu. Experimental.
+- During a WiVRn stream, gamepads, keyboards and mice go to the PC.
+
+**Sleep and storage**
+
+- **Automatic sleep** after 30 seconds off your head. The headset wakes when you put it back on.
+- **Storage for Linux**, optional: a 10 GiB file that keeps pairings, settings, applications and logs between sessions. Linux
+  writes to it on Android's own storage. A fault could damage Android's data and at worst need a factory reset, so **back up
+  first**.
+
+## Improvements
+
+**The app**
+
+- New landscape layout with shorter text and a checklist that shows what is ready to launch.
+- The settings survive removing and reinstalling the app.
+- New settings: rendered size, low-delay sound, automatic bitrate, Wi-Fi power saving and Wi-Fi country.
+- After a return, the app says why the last session ended.
+
+**Picture and tracking**
+
+- The picture adjusts when you move the lens slider. Before, the position was read once at the start.
+- An application that can't hold 120 frames per second drops to 90 or 72. Before, it fell to 60.
+- The compositor starts a little earlier, so fewer frames arrive late.
+- Head tracking and the cameras use less processor time.
+- A floor height you set is kept from one application to the next.
+
+**Streaming with WiVRn**
+
+- Updated to WiVRn v26.11. **Update the server on the PC too.**
+- The lobby notices a lost connection within a second, says so, and reconnects when the PC is back.
+- The bitrate can drop by itself when the headset falls behind (off by default).
+
+**Heat, battery and sound**
+
+- A hot processor slows down first, as in Android. Streams stop at 110 C, not at 90 C.
+- The session ends at 10 % battery or 3.5 V, not at 25 %.
+- Charging pauses when the battery or the charger is hot, and starts again by itself.
+- The speaker has a protective limiter and better tuning.
+
+**Security**
+
+- The streaming programs, SteamVR and applications run in sandboxes, without administrator rights.
+- Programs on the headset are kept away from the USB root shell, which stays off unless you turn it on.
+
+**For developers**
+
+- One Yocto command builds everything, and the loader is now part of this repository.
+- Several OpenXR applications can share the headset through Monado's service.
+- Build options for hand tracking, games on the headset and a view of the room through the cameras. All are off and untested.
+
+## Fixes
+
+- **Throwing and punching work.** Games were never told how fast your hands move, so punches did not land, throws failed and
+  hands trailed behind in quick movements.
+- **Vibration no longer stops for the whole session** after a controller loses its radio link for a moment.
+- **No sound after some starts:** Linux now tries again when the sound chip does not answer.
+- **Silence after a sound restart:** a restarted stream could stay silent for five seconds or more.
+- **Head tracking** no longer resets over and over when the headset lies still or sees nothing to track, and drifts less at rest.
+- **Controller tracking** recovers when a controller drops out and comes back, and works with only one controller on.
+- **The video decoder** no longer hangs when a stream starts or changes its size.
+- **Storage not found on some headsets:** Linux now waits longer for slow storage chips. Not confirmed on such a headset yet.
+- **Newer Quest OS versions (v2.5 and later):** support for their controller tracking commands. Not tested yet.
+- **WiVRn:** a server you added by hand is no longer replaced by one found on the network, a server without version information
+  no longer crashes the lobby, and the lobby's window stays where it is.
+
+## Known issues
+
+**Steam Link**
+
+- **Now and then Steam Link does not start.** In about 1 of 75 starts of Linux, the video decoder does not come up. Return to
+  Android and start Linux again. A fix is planned for beta0.7.
+- **Restart SteamVR on the PC before you connect again.** Reconnecting to a running SteamVR can give a poor stream.
+- The stream is **not encrypted**, and the PC accepts any device on its network. Use it only on a network you trust
+  ([setup](../../userspace/steamlink/README.md#steam-link)).
+- A few frames are dropped, up to about 2 %.
+- Sound can come slightly late, for example when you cut a block in Beat Saber.
+- The microphone is not sent to the PC.
+- The colours go magenta and green while an overlay of the headset's own SteamVR is shown. The PC's own menu is not affected.
+
+**Battery and heat**
+
+- The headset charges at 0.5 A at most, so the battery can drain with the cable in. Charge it in Android.
+- Demanding games use about 1 % battery a minute and make the headset hot.
+- Sleep is not a power-off. The battery lasts hours, not days.
+
+**Controllers and tracking**
+
+- With Steam Link, the headset's own menu and SteamVR point in slightly different directions from the same controller.
+- Position can be lost in very fast play, close to the headset, or with a controller held low.
+- New controllers can't be paired in Linux. Pair them in Android.
+- The floor is assumed to be 1.60 m below your eyes when you put the headset on. If it is wrong, use "Set floor" in the lobby.
+  A floor set wrong stays until you set it again or start Linux again.
+
+**Everything else**
+
+- **Now and then there is no Wi-Fi.** In about 1 of 60 starts of Linux the Wi-Fi chip does not come up, so the headset can't reach
+  the PC. Return to Android and start Linux again. A fix is planned for beta0.7.
+- SteamVR on the headset makes only 36 to 40 new frames per second in its test scene.
+- The sound level goes back to its default each time the lobby or a stream starts.
+- A sound output chosen in the menu applies only once the lobby starts again. For Bluetooth headphones, choose it in the app
+  before you start Linux.
+- Automatic sleep closes SteamVR, Steam Link and applications after 5 minutes without saving. The power key closes them at once.
+- H.264 video shows errors in the picture. Use HEVC, the default.
+- IPv4 only. WPA3, open and enterprise Wi-Fi networks do not work.
+- If Android does not show up on USB after the return, unplug the cable and plug it in again.
+
+## FAQ
+
+**Does this replace Quest OS?**
+No. Linux runs from memory, and a restart brings Android back. Without the optional storage, Linux writes nothing to the
+headset's storage.
+
+**Can it break my headset?**
+It is experimental software on hardware without official support, so there is a risk. The [safety page](../safety.md) lists what
+can go wrong.
+
+**Do I need root?**
+Yes, for the Android start you launch from. This project does not provide a way to get it.
+
+**Which headsets work?**
+Only the Quest 2. A Quest Pro port looks possible, and help is welcome. There is no loader for the Quest 3 and 3S, and no plan for
+the Quest 1.
+
+**Which Quest OS versions work?**
+v76 to v2.10 should. Only one has been tested ([which one](#supported-quest-os-and-requirements)).
+
+**Can I play my Quest games in Linux?**
+No. Linux does not run Quest applications. Games are streamed from a PC.
+
+**WiVRn or Steam Link?**
+WiVRn is encrypted, reconnects by itself and has been used the longest, but its server needs Linux on the PC. Steam Link works with
+SteamVR and is new in this release. It has been tested with SteamVR on Linux; Windows has not been tried.
+
+**Why do I have to download 4 GB from Valve for Steam Link?**
+Steam Link needs Valve's own files, and we may not hand them out. You can delete the download after the import.
+
+**How long does the battery last?**
+In our last test, Beat Saber, SUPERHOT VR and Half-Life: Alyx over Steam Link used 30 % in 28 minutes.
+
+**How do I get back to Android?**
+Choose "Return to Android" in the menu, or hold the power key for 3 to 6 seconds. Do not hold it longer.
+
+**Will I lose my settings when I update from 0.5?**
+No, if you install over it. Update the WiVRn server on the PC at the same time.
+
+**Does it have hand tracking or passthrough?**
+Not in this release. Both are on the [roadmap](roadmap.md).
+
+**Is this made by Meta or Valve?**
+No. The project is not affiliated with either.
 
 ## What was tested
 
@@ -30,18 +191,26 @@ One headset, on Quest OS `UP1A.231005.007.A1` (`52056330088900150`).
 
 | | Result |
 |---|---|
-| Steam Link, 120 Hz | streamed for ten minutes without a stall. This version has not been worn yet |
-| An OpenXR application on the headset at 120 Hz | works: 119.8 new pictures per second |
-| Coming back to the lobby after a stream | works: ended from the PC, from the menu and by sleep, held in the hands |
-| Bluetooth headphones over Wi-Fi and Bluetooth together | paired from the menu, reconnected; the PC's sound plays on them |
-| Sleep on the power key and wake | works; about 1.1 W asleep |
-| Falling asleep when taken off, waking when put on | works, tried by covering the sensor by hand |
+| Setting up from scratch, SteamVR import included | works |
+| Steam Link, worn: Beat Saber, SUPERHOT VR, Half-Life: Alyx | works: picture, aim, throwing and vibration |
+| Steam Link, not worn, 3 minutes at 120 Hz | no stalls |
+| WiVRn v26.11 | Beat Saber, worn, with this project's server |
+| An OpenXR application on the headset at 120 Hz | 117 to 120 new pictures per second |
+| Bluetooth headphones and one gamepad | pair from the menu; the headphones play the PC's sound |
+| Sleep and wake, by key and by taking the headset off | works |
 | Return to Android | works; Android is back after about a minute |
-| Importing SteamVR on the headset | not run |
-| The Programs list | works: shows Steam Link and SteamVR, and starts SteamVR (its home is empty) |
+| Programs list | works: shows Steam Link and SteamVR |
 
-**Built, but never run on a headset:** the boundary, keyboards and mice, the room view through the
-cameras, suspending the system, hand tracking and games. The clock limits for a hot chip have not been reached.
+**Built, but never run on a headset:** the boundary, Bluetooth keyboards and mice, installing applications, the view of the
+room, suspending the system, hand tracking and games on the headset. The clock limits for a hot chip have not been reached.
+
+## Measured
+
+- Steam Link, worn for most of 28 minutes in three games: the battery went from 66 to 36 % and reached 53 C. The hottest part of the
+  chip reached about 85 C.
+- Steam Link, not worn: 1.6 to 1.8 % of the frames were not shown. In a simulated turn, the picture trails the head by 1 to 10 ms.
+- WiVRn in beta0.5, worn for 56 minutes: the chip reached 73.6 C and the battery 46 C, and the battery went from 95 to 64 %.
+- Asleep: about 270 mA from the battery (1.1 W).
 
 ## Supported Quest OS and requirements
 
@@ -61,35 +230,6 @@ together with it**: a v26.9 server refuses this release's client.
 
 The APK is on the [GitHub release](https://github.com/Mac898/OQVR/releases/tag/v0.6.0) page. Its signing certificate's
 sha256 is `84ec458169aadca424399243358f8142628ee662db3f658fd580acf1a727b7a4`.
-
-## Measured
-
-- A worn session of beta0.5 with a WiVRn stream at 120 fps and tracking on: the hottest CPU zone reached 73.6 C, the battery 46 C,
-  and the battery went from 95 to 64 % in 56 minutes.
-- Light sleep: about 270 mA from the battery (1.1 W).
-- Steam Link, with a simulated turn of the head: the stream's picture trails the head by about 1 ms, like a scene
-  drawn on the headset.
-- Steam Link, not worn, 60 and 90 s streams: about 0.5 to 1.5 % of the frames were not shown in most runs, 4 % in one.
-
-## Known limits
-
-- **Steam Link** drops frames now and then. Its stream is not encrypted ([setup](../../userspace/steamlink/README.md#steam-link)).
-- **Steam Link, connecting again**: restart SteamVR on the PC first. A reconnect to a running SteamVR gave a poor stream.
-- **Steam Link's colours** are wrong (magenta and green) while an overlay of the headset's own SteamVR is shown. The PC's own
-  menu is part of the stream and is not affected.
-- **The floor** is taken to be 1.60 m below your eyes each time you put the headset on. If it is off, use "Set floor" in the
-  lobby: touch the floor with a controller and pull its trigger. Steam Link keeps a floor set this way.
-- **SteamVR on the headset** makes 36 to 40 new frames per second in its test scene at full size.
-- If Android does not appear on USB after the return, replug the cable.
-- **Charging** is at most 0.5 A, up to 4.10 V, so the battery can drain with the cable in.
-- **Sleep is not a power-off**: the system does not suspend by itself, and the battery lasts for hours, not days.
-- Closing SteamVR, a game or an application by sleep does not save anything.
-- Controller positions can be lost in very fast play, close to the headset and held low. Linux cannot pair controllers.
-- A sound output chosen in the system menu applies only when the lobby starts again. For Bluetooth headphones choose it in the
-  app, before you start Linux.
-- H.264 shows picture artefacts; use HEVC.
-- IPv4 only. WPA3, open and enterprise Wi-Fi networks do not work.
-- If a boot has no sound, start Linux again. The driver now retries, and the retry has worked in one boot that needed it.
 
 ## Reporting problems
 

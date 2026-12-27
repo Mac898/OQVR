@@ -120,7 +120,7 @@ says so after the return. Delete and Create then make an empty one.
 ## Get SteamVR
 
 Steam Link and SteamVR need Valve's own files, which this project may not include. You download Valve's Steam Frame image,
-about 4 GB, and the app imports SteamVR from it. (not yet run on a headset)
+about 4 GB, and the app imports SteamVR from it.
 
 1. Get the image onto the headset, in one of two ways. Read the licence on Valve's page first.
    - **On the headset:** on the Storage page, press **Valve's download page** and download the image.
@@ -293,6 +293,8 @@ paused" gives the reason and ends by itself. Streaming with head tracking is the
 | The LED flashes white and colours in a pattern | see [the blink code](led-diag-code.md) |
 | The display stays dark after a return or reset | hold the power key for about 12 s, then start the headset normally. Charge it if the battery was low |
 | The headset went back to Android by itself | heat or a low battery; the report names the reason |
+| Linux has no Wi-Fi, but the last start did | return to Android and start Linux again. The Wi-Fi chip fails in about 1 of 60 starts |
+| Steam Link says there is no video decoder | return to Android and start Linux again. It happens in about 1 of 75 starts |
 | Steam Link streams poorly after a reconnect | restart SteamVR on the PC, then connect again |
 | The lobby does not list the PC | check the [firewall](#streaming-1), or enter the PC's address in the app |
 
