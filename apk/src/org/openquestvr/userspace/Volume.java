@@ -15,9 +15,8 @@ import java.util.Map;
 final class Volume {
     static final String TOOL = "oqvr-volume.bin";
     static final String OPT_FOR_LINUX = "volume_for_linux";
-    static final String WARNING = "Linux then writes to this file on Android's storage itself. A fault could damage "
-            + "Android's data and at worst need a factory reset: back up first. Only the Quest OS kernel "
-            + "4.19.325-cip124-st8 has been tested.";
+    static final String WARNING = "Back up first: a fault could damage Android's data and at worst need a factory "
+            + "reset. Tested on one Quest OS kernel only (4.19.325-cip124-st8).";
     static final String PREF_STATE = "volume_state";
     // The read-only add-on image (oqvr-volume addon-import | addon-check | addon-delete): the launch option, the last
     // result, the file's name in the handoff, and the two files the user pushes for an import.
@@ -37,7 +36,7 @@ final class Volume {
     static final int MIN_BATTERY = 25;
 
     // Whether a launch needs the volume. Off: the volume is an option (OPT_FOR_LINUX) and a launch without a usable
-    // one goes on in RAM. On: the Launch tab offers to make one, and without a usable one the app and launch.sh
+    // one goes on in RAM. On: the Storage page offers to make one, and without a usable one the app and launch.sh
     // refuse the launch.
     static final boolean REQUIRED = false;
     // The smallest volume a launch that needs one accepts (launch.sh gets it as `volume_required`): the smallest
@@ -95,8 +94,8 @@ final class Volume {
     // Why a launch is refused while PREF_FAILED says WHY (null: it is not).
     static String failedRefusal(String why) {
         return why == null ? null : "In the last launch Linux could not use the volume and returned: " + why + ". "
-                + "Another launch would most likely end the same way. Press \"Try the volume again\" on the Launch tab "
-                + "to allow one more, or delete the volume on the Linux tab (what Linux kept on it is lost) and create "
+                + "Another launch would most likely end the same way. Press \"Try the volume again\" on the Storage "
+                + "page to allow one more, or delete the volume there (what Linux kept on it is lost) and create "
                 + "a new one";
     }
 
@@ -172,15 +171,15 @@ final class Volume {
         if ("none".equals(v)) {
             return ("leftover".equals(u) ? "Only an unfinished volume is there (its create was cut short; "
                     + gib(Math.max(number(state, "reclaim"), 0)) + " of storage). " + needs + ". Choose a size on the "
-                    + "Launch tab: the create removes the unfinished one and starts again"
-                    : "No volume is there. " + needs + ". Choose a size on the Launch tab to create it");
+                    + "Storage page: the create removes the unfinished one and starts again"
+                    : "No volume is there. " + needs + ". Choose a size on the Storage page to create it");
         }
         long size = number(state, "volume_size");
         if (!"there".equals(v) || size < 0) {
             return "The check did not say whether a volume is there. " + needs + ". Press Check again";
         }
         if (size < (long) minMib << 20) {
-            return "The volume is " + gib(size) + ". " + needs + ". Delete it on the Linux tab (what Linux kept on it "
+            return "The volume is " + gib(size) + ". " + needs + ". Delete it on the Storage page (what Linux kept on it "
                     + "is lost), then create a new one";
         }
         return null;

@@ -7,12 +7,12 @@
 //      Android Wi-Fi turned back on if the launch turned it off (option "Restore Android Wi-Fi after the return");
 //   2. the launch's work files in the app's storage removed (the settings archive with the Wi-Fi key, the password
 //      hash and the SSH host key; the device tree; the manifest);
-//   3. with "Give Linux the read-write volume" on: the volume checked again (oqvr-volume.bin check: pin, extents,
+//   3. with "Use this storage" on: the volume checked again (oqvr-volume.bin check: pin, extents,
 //      every canary), its result kept for the screen with how Linux left it (the init's `volume: ` pmsg record). When
 //      launches need the volume and Linux returned because it could not mount it, that reason is kept too
 //      (Volume.PREF_FAILED) and the next launch is refused with it;
 //   4. why the session ended (Report.why: the return's reason the init and its programs left in pstore, or the
-//      kernel's panic or stall line), always: on the status area and kept for the Launch tab (PREF_LAST_RETURN). A log
+//      kernel's panic or stall line), always: on the status area and kept for the Launch page (PREF_LAST_RETURN). A log
 //      that names another launch than the last one (LaunchNote.ID) is an earlier session's and says so;
 //   5. if "Collect a report after the return" is on: the report (Report), kept in the app's private storage until the
 //      user downloads or deletes it; its summary carries the same reason. Nothing is ever sent anywhere.
@@ -50,7 +50,7 @@ final class AfterReturn {
     static final String REPORTS = "reports";
     static final int KEEP = 5;
     static final String PREF_SEQ = "report_seq";
-    // The last session's end, in words, for the Launch tab.
+    // The last session's end, in words, for the Launch page.
     static final String PREF_LAST_RETURN = "last_return";
     // The clean-up is done but the report is not: the app was ended in between (after.sh's output is kept).
     static final String PREF_REPORT_DUE = "report_due";

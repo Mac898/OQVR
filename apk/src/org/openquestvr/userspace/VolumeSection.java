@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // The screen's parts about Linux's storage, and their jobs: the read-write volume (create with a size, check, delete;
-// Volume has the rules in words), the part of the Launch tab that asks for one when a launch needs it (Volume.REQUIRED),
+// Volume has the rules in words), the part of the Storage page that asks for one when a launch needs it (Volume.REQUIRED),
 // and the read-only add-on image. Every run of the volume tool is a job of its own (Jobs), so a delete never meets a
 // create and a launch never checks a volume that is still being written.
 package org.openquestvr.userspace;
@@ -22,18 +22,21 @@ import android.widget.TextView;
 
 final class VolumeSection {
     private static final long CREATE_MS = 2 * 60 * 60 * 1000L;
+    // What the last look found, for the checklist: a size, or Checklist's UNKNOWN, NONE or THERE.
+    static volatile long volumeBytes = Checklist.UNKNOWN;
+    static volatile long addonBytes = Checklist.UNKNOWN;
 
     private final Context app;
     private final SharedPreferences prefs;
     private final Widgets w;
 
-    // The Linux tab's part.
     private final TextView state;
     private final TextView battery;
     private final EditText size;
     private final TextView addonState;
     private final Switch addonForLinux;
-    // The Launch tab's part.
+    private final Switch forLinux;
+    // The part shown when a launch needs the volume.
     private final TextView needState;
     private final Button needRetry;
     private final Button[] needChoice = new Button[Volume.CHOICE_GIB.length];
@@ -43,12 +46,13 @@ final class VolumeSection {
         app = activity.getApplicationContext();
         prefs = Settings.prefs(app);
         this.w = w;
-        state = w.text("Volume: " + prefs.getString(Volume.PREF_STATE, "not checked yet"));
+        state = w.text("Last result: " + prefs.getString(Volume.PREF_STATE, "not checked yet"));
         battery = w.text("");
         size = w.field("GiB, " + Volume.MIN_GIB + " to " + Volume.MAX_GIB, InputType.TYPE_CLASS_NUMBER);
         size.setText(Integer.toString(Volume.DEFAULT_GIB));
-        addonState = w.text("Add-on: " + prefs.getString(Volume.PREF_ADDON_STATE, "not checked yet"));
-        addonForLinux = w.option(Volume.OPT_ADDON, "Give Linux the add-on image");
+        addonState = w.text("Last result: " + prefs.getString(Volume.PREF_ADDON_STATE, "not checked yet"));
+        addonForLinux = w.option(Volume.OPT_ADDON, "Use SteamVR");
+        forLinux = w.option(Volume.OPT_FOR_LINUX, "Use this storage");
         needState = w.text("not checked yet");
         needRetry = w.plain("Try the volume again", new View.OnClickListener() {
             @Override
@@ -82,28 +86,26 @@ final class VolumeSection {
 
     // One fixed-size file in Android's storage that Linux uses as its writable disk: its last result, the battery
     // level, create, check, delete, and whether the launch gives it to Linux.
-    View volume() {
-        LinearLayout c = w.column();
-        c.addView(w.heading("Read-write volume"));
-        c.addView(w.note("Linux's writable storage: one file in Android's storage, made once with a fixed size. "
-                + "Creating it writes the whole size to the headset's storage (battery " + Volume.MIN_BATTERY
-                + " % or more). Deleting it removes everything Linux kept there."));
+    void addVolume(LinearLayout c) {
+        c.addView(w.heading("Storage for Linux"));
+        c.addView(w.note("Keeps pairings, settings, games and logs between sessions."));
+        if (Volume.REQUIRED) {
+            c.addView(needed());
+        }
         c.addView(state);
         c.addView(battery);
-        LinearLayout r1 = w.row();
+        FlowRow r = w.flow();
         if (Volume.SIZE_CHOICE) {
-            r1.addView(size, Widgets.share());
+            r.addView(size);
         }
         String create = Volume.SIZE_CHOICE ? "Create (GiB)" : "Create " + Volume.DEFAULT_GIB + " GiB";
-        r1.addView(w.plain(create, new View.OnClickListener() {
+        r.addView(w.plain(create, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 createTyped();
             }
         }));
-        c.addView(r1);
-        LinearLayout r2 = w.row();
-        r2.addView(w.button("Check", new Runnable() {
+        r.addView(w.button("Check", new Runnable() {
             @Override
             public void run() {
                 // Without a volume: whether its place would take one (read only)
@@ -112,10 +114,10 @@ final class VolumeSection {
                 }
             }
         }));
-        r2.addView(w.plain("Delete", new View.OnClickListener() {
+        r.addView(w.plain("Delete", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                w.confirm("Delete the read-write volume?", "Everything Linux kept on it is lost.", "Delete",
+                w.confirm("Delete Linux's storage?", "Everything Linux kept on it is lost.", "Delete",
                         new Runnable() {
                             @Override
                             public void run() {
@@ -129,12 +131,11 @@ final class VolumeSection {
                         });
             }
         }));
-        c.addView(Widgets.shared(r2));
+        c.addView(r);
         if (!Volume.REQUIRED) {
-            c.addView(w.option(Volume.OPT_FOR_LINUX, "Give Linux the read-write volume"));
-            c.addView(w.text(Volume.WARNING));
+            c.addView(forLinux);
+            c.addView(w.note(Volume.WARNING));
         }
-        return c;
     }
 
     private void createTyped() {
@@ -178,8 +179,8 @@ final class VolumeSection {
 
     private void confirmCreate(final String mib) {
         int gib = Integer.parseInt(mib) / 1024;
-        w.confirm("Create a " + gib + " GiB volume?", "This writes " + gib + " GiB to the headset's storage and takes "
-                + "several minutes. Keep the headset on and charged; the app stays open until it is done.\n\n"
+        w.confirm("Create " + gib + " GiB of storage for Linux?", "This takes several minutes. Keep the headset on and "
+                + "charged, and the app open.\n\n"
                 + Volume.WARNING, "Create",
                 new Runnable() {
                     @Override
@@ -228,6 +229,16 @@ final class VolumeSection {
         }
         if (r.passed()) {
             say("volume: made and checked");
+            // The next launch gives a new volume to Linux; the switch turns that off.
+            prefs.edit().putBoolean(Volume.OPT_FOR_LINUX, true).commit();
+            Settings.changed(app);
+            Screen.post(new Screen.Work() {
+                @Override
+                public void run(MainActivity a) {
+                    a.volumes.forLinux.setChecked(true);
+                    a.showChecklist();
+                }
+            });
         } else {
             Screen.refusal("The volume was not made", r.summary());
         }
@@ -262,14 +273,16 @@ final class VolumeSection {
     private Volume.Result job(String args, Say progress) {
         String verb = args.split(" ")[0];
         Volume.Result r = tool("the volume's " + verb, args, progress);
+        volumeBytes = Checklist.volume(r, volumeBytes);
         String p = verb.equals("probe") || verb.equals("state") ? Volume.presence(r) : null;
         final String text = verb + ": " + (p != null ? p + "; " : "") + r.summary();
         prefs.edit().putString(Volume.PREF_STATE, text).apply();
         Screen.post(new Screen.Work() {
             @Override
             public void run(MainActivity a) {
-                a.volumes.state.setText("Volume: " + text);
+                a.volumes.state.setText("Last result: " + text);
                 a.volumes.showBattery();
+                a.showChecklist();
             }
         });
         return r;
@@ -310,12 +323,10 @@ final class VolumeSection {
 
     // --- the volume a launch needs ------------------------------------------------------------------------------------
 
-    // What is there, and one button per size, greyed with the numbers while that size cannot be made. The Linux tab has
-    // any other size, the check and the delete.
-    View needed() {
+    // What is there, and one button per size, greyed with the numbers while that size cannot be made.
+    private View needed() {
         LinearLayout c = w.column();
         c.setPadding(0, 0, 0, 0);
-        c.addView(w.heading("Linux's storage"));
         c.addView(needState);
         // After a launch whose Linux could not mount the volume: launches are refused until this is pressed.
         needRetry.setVisibility(View.GONE);
@@ -336,7 +347,7 @@ final class VolumeSection {
         return c;
     }
 
-    // The tool's `state` (reads only, off the UI thread), shown on the Launch tab when a launch needs the volume.
+    // The tool's `state` (reads only, off the UI thread), shown on the Storage page when a launch needs the volume.
     Volume.Result need() {
         final Volume.Result r = job("state", null);
         if (r.passed() && "none".equals(r.facts.get("volume"))) {
@@ -382,23 +393,17 @@ final class VolumeSection {
     // --- the read-only add-on image -----------------------------------------------------------------------------------
 
     // A squashfs of programs the user supplies: SteamVR (SteamVrSection makes and imports it) or an image pushed with
-    // adb. It is kept in the app's place in Android's storage; Linux mounts it read-only. Import (of a pushed one),
-    // check, delete, and whether the launch gives it to Linux.
-    View addon() {
-        LinearLayout c = w.column();
-        c.addView(w.heading("Read-only add-on image"));
-        c.addView(w.note("SteamVR, once imported above. For development: another squashfs image (at most 2 GiB), pushed "
-                + "with its sha256 file to " + Volume.ADDON_PUSHED + " and " + Volume.ADDON_PUSHED + ".sha256 with "
-                + "adb, then \"Import pushed\". Linux only reads it."));
+    // adb. It is kept in the app's place in Android's storage; Linux mounts it read-only. Its last result, the check,
+    // the delete, and whether the launch gives it to Linux.
+    void addSteamVr(LinearLayout c) {
         c.addView(addonState);
-        LinearLayout r = w.row();
-        r.addView(addonButton("Import pushed", "import"));
+        FlowRow r = w.flow();
         r.addView(addonButton("Check", "check"));
         r.addView(w.plain("Delete", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                w.confirm("Delete the add-on image?", "It is removed from the headset's storage; import it again to use "
-                        + "it.", "Delete", new Runnable() {
+                w.confirm("Delete SteamVR from the headset?", "Import it again to use Steam Link.", "Delete",
+                        new Runnable() {
                             @Override
                             public void run() {
                                 background("add-on", new Runnable() {
@@ -411,9 +416,17 @@ final class VolumeSection {
                         });
             }
         }));
-        c.addView(Widgets.shared(r));
+        c.addView(r);
         c.addView(addonForLinux);
-        return c;
+    }
+
+    // On the Advanced page: another image in SteamVR's place.
+    void addPushed(LinearLayout c) {
+        c.addView(w.heading("Your own add-on image"));
+        c.addView(w.note("A squashfs pushed to " + Volume.ADDON_PUSHED + ". It takes SteamVR's place on the Storage page."));
+        FlowRow r = w.flow();
+        r.addView(addonButton("Import pushed", "import"));
+        c.addView(r);
     }
 
     private Button addonButton(String label, final String verb) {
@@ -426,7 +439,11 @@ final class VolumeSection {
     }
 
     private void addonJob(String verb) {
-        addonChanged(app, verb + ": " + tool("the add-on's " + verb, "addon-" + verb, null).summary(), false);
+        Volume.Result r = tool("the add-on's " + verb, "addon-" + verb, null);
+        if (r.passed()) {
+            addonBytes = verb.equals("delete") ? Checklist.NONE : Math.max(addonBytes, Checklist.THERE);
+        }
+        addonChanged(app, verb + ": " + r.summary(), false);
     }
 
     // The add-on's last result; USE: a new one is installed, and the next launch gives it to Linux.
@@ -437,15 +454,17 @@ final class VolumeSection {
         }
         e.commit();
         if (use) {
+            addonBytes = Checklist.THERE;
             Settings.changed(app);
         }
         Screen.post(new Screen.Work() {
             @Override
             public void run(MainActivity a) {
-                a.volumes.addonState.setText("Add-on: " + text);
+                a.volumes.addonState.setText("Last result: " + text);
                 if (use) {
                     a.volumes.addonForLinux.setChecked(true);
                 }
+                a.showChecklist();
             }
         });
     }

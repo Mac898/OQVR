@@ -229,6 +229,21 @@ public final class StoreTest {
                 SelfCheck.storage(info, true, false, 16384).get(1).matches("FAIL.*12\\.0 GiB.*16\\.0 GiB.*")
                 && SelfCheck.storage(info, true, false, 4096).get(1).startsWith("PASS"));
         check("storage: unreadable fails", SelfCheck.storage(failed, false, false).get(0).startsWith("FAIL"));
+        check("checklist: only what a launch needs is missing",
+                Checklist.root(false).state == Checklist.MISSING
+                && Checklist.storage(Checklist.NONE, true, false).state == Checklist.OPTIONAL
+                && Checklist.storage(Checklist.NONE, true, true).state == Checklist.MISSING
+                && Checklist.steamVr(Checklist.NONE, true).state == Checklist.OPTIONAL
+                && Checklist.pc("").state == Checklist.OPTIONAL);
+        check("checklist: what is there but turned off is not ready",
+                Checklist.storage(1L << 30, false, false).state == Checklist.OPTIONAL
+                && Checklist.steamVr(1L << 30, false).state == Checklist.OPTIONAL
+                && Checklist.storage(1L << 30, true, false).state == Checklist.READY);
+        check("checklist: a failed self-check shows", Checklist.headset(java.util.Arrays.asList("PASS  a: b",
+                "FAIL  c: d")).state == Checklist.MISSING && Checklist.headset(st).state == Checklist.READY);
+        check("checklist: sizes from store.sh info", Checklist.stored(info, "volume", Checklist.UNKNOWN) == 12884901888L
+                && Checklist.stored(info, "addon", Checklist.THERE) == Checklist.NONE
+                && Checklist.stored(failed, "addon", Checklist.THERE) == Checklist.THERE);
         check("size", SettingsStore.size(512).equals("512 bytes") && SettingsStore.size(1536).equals("1.5 KiB"));
 
         System.out.println(fails == 0 ? "StoreTest: PASS" : "StoreTest: " + fails + " failed");

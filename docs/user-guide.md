@@ -27,14 +27,45 @@ The app has no network permission.
 
 ## The app's settings
 
-The settings survive removing and reinstalling the app. Without root, a "Root needed" panel covers every tab except
-Reports.
+The settings survive removing and reinstalling the app. The pages are listed on the left. The last message stands at the
+bottom; **Show log** shows them all. Without root, a "Root needed" panel covers every page except Reports.
+
+For a first setup, go through Launch's list from top to bottom.
 
 ### Launch
 
-**Launch** asks for a confirmation and starts Linux. **Self-check** shows PASS, WARNING or FAIL for everything a launch
-needs; a FAIL says what to do. **Remove staged files** deletes a launch's leftovers, which the app also does by itself. Two
-options turn Android's Wi-Fi off before the launch and on again after the return. Both are on.
+The list shows what is ready and what is missing: root, the headset, storage, SteamVR, Wi-Fi and the PC address. Press a
+line to go to its settings. Storage, SteamVR and the PC address are optional; Linux also starts without Wi-Fi. Pressing
+**Headset** shows PASS, WARNING or FAIL for everything a launch needs; a FAIL says what to do. **Launch** asks for a
+confirmation and starts Linux.
+
+### Storage
+
+- **Storage for Linux**: [the read-write volume](#the-read-write-volume).
+- **SteamVR**: [its own steps](#get-steamvr). "Use SteamVR" turns on by itself after an import.
+- **Delete storage** removes everything the app keeps outside its own data: Linux's storage, SteamVR and the settings. It
+  names each item first.
+
+### Network
+
+- **Wi-Fi for Linux**: typed, or picked from the networks Android has saved. Without one, Linux leaves Wi-Fi off.
+- **Country**: two letters, for the local Wi-Fi rules. It decides which channels and how much power Linux's Wi-Fi may use.
+  Empty takes Android's.
+- **Android's Wi-Fi**: off before the launch and on again after the return. Both are on.
+- **SSH**: loads an `ssh-ed25519` public key file. Without a key there is no SSH server. The log shows the line for the PC's
+  `known_hosts`.
+
+### Streaming
+
+| Setting | Default | Meaning |
+|---|---|---|
+| PC address | none | address or name, with an optional port (9757). Needed for Steam Link, and for a PC on another subnet |
+| Connect automatically | on | connects at the start, after a wake and when a stream ends |
+| Forget pairing | | makes a new pairing key; the PC asks for a PIN again |
+| Rendered size | 100 % | 120 % and 140 % flicker less in the centre, but the PC renders 1.4 or 2 times the pixels |
+| Low-delay sound | off | about 20 ms sooner; not for Bluetooth |
+| Lower the bitrate when decoding falls behind | off | useful only above the default 130 Mbit/s. With an AMD or Intel graphics card it needs the patched server |
+| Wi-Fi power saving | off while streaming | on, data from the PC can wait up to 0.3 seconds |
 
 ### Linux
 
@@ -42,47 +73,33 @@ options turn Android's Wi-Fi off before the launch and on again after the return
 |---|---|---|
 | Start the lobby after boot | on | |
 | Controllers in the lobby | on | to point at a server and type the PIN |
-| 6DoF tracking | on | head and controller positions, not only their direction |
+| Position tracking (6DoF) | on | head and controller positions, not only their direction. Needs the firmware and calibration (Advanced) |
 | Sound | Speaker | Speaker, Headphones, Bluetooth or Off. Bluetooth plays on the speaker while no headphones are connected |
 | Microphone | on | the PC gets it only while it uses a microphone |
 | Controller vibration | on | |
-| Proximity sleep | on | the picture goes black while the headset is off your face |
-| Sleep when taken off | on | [below](#sleep-and-wake). Needs the option above |
-| Bluetooth in Linux | as last time | off until you turn it on once ([below](#bluetooth)). Needs the read-write volume to remember |
-| Give Linux the read-write volume | off | [below](#the-read-write-volume) |
-| Give Linux this headset's firmware and calibration | on | Linux needs them for the GPU, Wi-Fi, video, sound and tracking. They stay on the headset |
-| USB debug shell | off | **a root shell without a password** on the USB cable. For development only |
-| Root password | none | needed for a launch; SSH accepts it. Leave the field empty to get 12 random digits, shown once. The app keeps only a hash |
-| Optics file | made at launch | from the headset's own display calibration, or load your own file |
-
-**Get SteamVR** has [its own steps](#get-steamvr). **Delete storage** removes everything the app keeps outside its own data: the read-write volume, the add-on image and the
-settings. It names each item first.
-
-### Network
-
-- **Wi-Fi network for Linux**: typed, or picked from the networks Android has saved. Without one, Linux leaves Wi-Fi off.
-- **Country**: two letters, for the local Wi-Fi rules. Empty takes Android's.
-- **SSH key**: loads an `ssh-ed25519` public key file. Without a key there is no SSH server. The status area shows the
-  line for the PC's `known_hosts`.
-- **Extra subnets**: up to four private subnets that may also reach SSH.
-
-### Streaming
-
-| Setting | Default | Meaning |
-|---|---|---|
-| PC address | none | address or name, with an optional port (9757). Needed for a PC on another subnet |
-| Connect automatically | on | connects at the start, after a wake and when a stream ends |
-| Rendered size | 100 % | 120 % and 140 % flicker less in the centre, but the PC renders 1.4 or 2 times the pixels |
-| Low-delay sound | off | about 20 ms sooner; not for Bluetooth |
-| Lower the bitrate when video decoding falls behind | off | useful only above the default 130 Mbit/s. With an AMD or Intel graphics card it needs the patched server |
-| Wi-Fi power saving | off while streaming | on, data from the PC can wait up to 0.3 seconds |
-| Forget pairing | | makes a new pairing key; the PC asks for a PIN again |
+| Bluetooth | as last time | off until you turn it on once ([below](#bluetooth)). Needs the storage to remember |
+| Screen off | on | the picture goes black while the headset is off your face |
+| Sleep after 30 s | on | [below](#sleep-and-wake). Needs the option above |
+| Root password | random | needed for a launch; SSH accepts it. Leave the field empty to get 12 random digits, shown once. The app keeps only a hash |
 
 ### Reports
 
 A report collects the logs of the last session, without network addresses, names and secrets. By default the app makes one
 after each return. **Download report** copies the newest to `/sdcard/Android/data/org.openquestvr.userspace/files/`, from
 where `adb pull` gets it. Send it with a problem report, together with the Quest OS build.
+
+### Advanced
+
+A normal setup needs nothing here.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| Remove staged files | | deletes a launch's leftovers, which the app also does by itself |
+| Give Linux this headset's own files | on | the firmware and calibration Linux needs for the GPU, Wi-Fi, video, sound and tracking. They stay on the headset. **Check the files** lists what is there |
+| Lens settings | made at launch | from the headset's own display calibration, or load your own file |
+| Extra SSH subnets | none | up to four private subnets that may also reach SSH |
+| Your own add-on image | | for development ([how](../apk/README.md)) |
+| USB debug shell | off | **a root shell without a password** on the USB cable. For development only |
 
 ## The read-write volume
 
@@ -94,8 +111,8 @@ need a factory reset. The volume can be used on every Quest OS version this rele
 kernel `4.19.325-cip124-st8` ([what was tested](hardware/storage.md#what-was-tested)); for the others, the storage code of
 their kernels was compared with that one's.
 
-Create, check and delete it on the Linux tab. Creating needs 25 % battery and leaves at least 4 GiB, and a tenth of
-Android's storage, free. Then turn on "Give Linux the read-write volume".
+Create, check and delete it on the Storage page. Creating needs 25 % battery and leaves at least 4 GiB, and a tenth of
+Android's storage, free. Creating it turns on "Use this storage".
 
 After a crash Linux repairs the volume by itself. If it cannot, or a check fails, it runs without the volume, and the app
 says so after the return. Delete and Create then make an empty one.
@@ -106,7 +123,7 @@ Steam Link and SteamVR need Valve's own files, which this project may not includ
 about 4 GB, and the app imports SteamVR from it. (not yet run on a headset)
 
 1. Get the image onto the headset, in one of two ways. Read the licence on Valve's page first.
-   - **On the headset:** on the Linux tab, under "Get SteamVR", press **Valve's download page** and download the image.
+   - **On the headset:** on the Storage page, press **Valve's download page** and download the image.
    - **From a PC:** download it from [Valve's page](https://store.steampowered.com/steamos/download/?ver=steamframe), do not
      unpack it, and copy it over the USB cable while the headset runs Android:
 
@@ -206,7 +223,7 @@ For headphones, gamepads, keyboards and mice. **Experimental**: headphones have 
 played sound, and one gamepad (a DualSense) was paired and vibrated. It has not been tried in an application. Keyboards and mice
 have not run on a headset.
 
-1. In the app, before you start Linux, set "Bluetooth in Linux" to on. For headphones, also set Sound to "Bluetooth".
+1. In the app, before you start Linux, set Bluetooth to On on the Linux page. For headphones, also set Sound to "Bluetooth".
 2. Put the device in pairing mode, then press Scan and Pair on that page. A keyboard shows a code in the menu; type it on the
    keyboard. A device that wants a PIN entered on the headset cannot be paired.
 
@@ -223,7 +240,7 @@ A short press of the power key puts the headset to sleep: the stream stops and t
 it and the headset rejoins the PC. A stock WiVRn server ends a session in which no application runs, and the headset then
 starts a new one.
 
-With "Sleep when taken off" on, the headset also falls asleep after 30 s off your face and wakes when you put it on.
+With "Sleep after 30 s" on, the headset also falls asleep after 30 s off your face and wakes when you put it on.
 Something lying close to the sensor between the lenses counts as a face.
 
 A game from the games launcher is paused meanwhile and goes on when you put the headset on. SteamVR, Steam Link and installed
@@ -281,7 +298,7 @@ paused" gives the reason and ends by itself. Streaming with head tracking is the
 
 ## Uninstall
 
-1. Press "Remove staged files" in the app.
+1. Press "Remove staged files" on the Advanced page.
 2. Press "Delete storage" to leave nothing behind. Otherwise the volume, the add-on image and the settings stay for the
    next install.
 3. Run `adb uninstall org.openquestvr.userspace`.

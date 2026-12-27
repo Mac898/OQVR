@@ -320,8 +320,8 @@ final class Settings {
             return "a launch is running; try again when it ends";
         }
         if (prefs(ctx).getBoolean(LaunchNote.PENDING, false)) {
-            return "a launch was armed and its clean-up has not finished: press Remove staged files on the Launch "
-                    + "tab, or restart the headset, then try again";
+            return "a launch was armed and its clean-up has not finished: press Remove staged files on the "
+                    + "Advanced page, or restart the headset, then try again";
         }
         return null;
     }

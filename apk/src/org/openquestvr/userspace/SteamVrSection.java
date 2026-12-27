@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// "Get SteamVR" on the Linux tab: Valve's download page in the browser, then the import of the downloaded file, picked
+// SteamVR on the Storage page: Valve's download page in the browser, then the import of the downloaded file, picked
 // in Android's document picker. SteamVrImport makes the image from it without root; the volume tool installs it as the
 // add-on image. The job belongs to the process, not to the screen, and holds a wake lock.
 //
@@ -65,15 +65,12 @@ final class SteamVrSection {
         show();
     }
 
-    View view() {
-        LinearLayout c = w.column();
-        c.addView(w.heading("Get SteamVR"));
-        c.addView(w.note("Steam Link and SteamVR in Linux need Valve's own files. Download the Steam Frame image from "
-                + "Valve (about 4 GB; its licence is on the page), then import it here: the app takes SteamVR out of it "
-                + "and keeps nothing else. Leave the app open until it is done. Needs "
-                + SettingsStore.size(SteamVrImport.SPACE) + " of storage beside the download."));
+    // The heading, the note and the buttons; VolumeSection adds what is installed and its switch.
+    void addTo(LinearLayout c) {
+        c.addView(w.heading("SteamVR"));
+        c.addView(w.note("For Steam Link. Taken from Valve's Steam Frame image: download it (about 4 GB), then import it."));
         c.addView(state);
-        LinearLayout r = w.row();
+        FlowRow r = w.flow();
         r.addView(w.plain("Valve's download page", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -86,8 +83,7 @@ final class SteamVrSection {
         }));
         r.addView(importButton);
         r.addView(cancelButton);
-        c.addView(Widgets.shared(r));
-        return c;
+        c.addView(r);
     }
 
     private void show() {

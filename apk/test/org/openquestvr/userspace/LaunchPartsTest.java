@@ -741,7 +741,7 @@ public final class LaunchPartsTest {
             expect(Volume.launchRefusal(larger, least) == null && ("a " + g + " GiB volume is there")
                     .equals(Volume.presence(larger)), "need: an existing " + g + " GiB volume launches");
         }
-        expect(has(Volume.launchRefusal(state("none", 50, 10, 0, "none"), least), "No volume", "10.0 GiB", "Launch tab"),
+        expect(has(Volume.launchRefusal(state("none", 50, 10, 0, "none"), least), "No volume", "10.0 GiB", "Storage page"),
                 "need: none refused, with the need and the next step");
         expect(has(Volume.launchRefusal(state("none", 50, 10, 2, "leftover"), least), "unfinished", "2.0 GiB", "10.0 GiB"),
                 "need: an unfinished one refused, measured");

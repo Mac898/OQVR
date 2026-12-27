@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The open-quest-vr panel, in tabs (Launch, Linux, Network, Streaming, Reports) over a shared live status. This class
-// has the frame, root and the start, the Launch and Reports tabs and the Linux tab's options, root password, optics and
-// delete of the app's storage; VolumeSection has the volume and the add-on, SteamVrSection the
-// SteamVR import, NetworkSection the Network and Streaming tabs, Widgets the views they are made of, Screen the way from
-// background jobs to the screen.
+// The open-quest-vr panel: the pages' names on the left, the chosen page beside them, the last message below. This class
+// has the frame, root and the start, the Launch, Linux, Reports and Advanced pages and the delete of the app's storage;
+// VolumeSection has the volume and the add-on and SteamVrSection the SteamVR import (Storage), NetworkSection the Network
+// and Streaming pages, Widgets the views they are made of, Screen the way from background jobs to the screen.
 //
 // Nothing slow runs on the UI thread, and a job never holds this activity (Screen), so Android may make it anew at any
 // time. What changes something as root runs one at a time (Jobs).
@@ -12,7 +11,7 @@
 // Settings: kept in /data/misc/oqvr/settings through su (Settings, SettingsStore), so they stay when the app is
 // removed; read at the start once root is granted, written after every change.
 //
-// Root: without a grant, a prompt panel stands in front of every tab but Reports until root is granted or put off.
+// Root: without a grant, a prompt panel stands in front of every page but Reports until root is granted or put off.
 // The app only asks su for a grant (the root tool shows its own prompt). It never installs or changes a root tool
 // and never touches the boot image; how root got onto the headset is the owner's business.
 // The app has no network permission, so nothing is ever uploaded.
@@ -29,6 +28,7 @@ import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.AssetFileDescriptor;
+import android.content.res.Configuration;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
@@ -36,6 +36,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PersistableBundle;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
@@ -62,8 +63,19 @@ public class MainActivity extends Activity {
     // The generated root password has not been confirmed as seen (only its hash is kept): when the app ends first, the
     // next start makes a new one.
     private static final String PREF_PW_UNSEEN = "root_password_unseen";
-    private static final String[] TABS = {"Launch", "Linux", "Network", "Streaming", "Reports"};
-    private static final int TAB_REPORTS = 4;
+    private static final String[] PAGES = {"Launch", "Storage", "Network", "Streaming", "Linux", "Reports", "Advanced"};
+    private static final int LAUNCH = 0;
+    private static final int STORAGE = 1;
+    private static final int NETWORK = 2;
+    private static final int STREAMING = 3;
+    private static final int LINUX = 4;
+    private static final int REPORTS = 5;
+    private static final int ADVANCED = 6;
+    // Below this width of the window the names on the left take less room.
+    private static final int WIDE_DP = 640;
+
+    // The checklist's lines.
+    private static final String[] ITEMS = {"Root", "Headset", "Storage", "SteamVR", "Wi-Fi", "PC address"};
 
     // The process's, not the activity's: a screen made anew goes on where the last one was. Written on the UI thread
     // only, as are the ones below; these two are read by background jobs too.
@@ -73,6 +85,8 @@ public class MainActivity extends Activity {
     private static boolean introduced;
     // This activity is made anew because the settings were just read: they are not read again, whatever they hold.
     private static boolean settingsJustLoaded;
+    // The last self-check's lines, null before the first.
+    private static volatile List<String> checked;
     // A generated root password the user has not confirmed seeing.
     private static volatile String unseenPassword;
 
@@ -84,7 +98,10 @@ public class MainActivity extends Activity {
     private Widgets w;
     private TextView status;
     private ScrollView statusScroll;
-    private Button rootButton;
+    private TextView lastLine;
+    private Button logButton;
+    private View nav;
+    private View rootItem;
     private Button rootBig;
     private View rootPanel;
     private Button launchButton;
@@ -92,9 +109,11 @@ public class MainActivity extends Activity {
     private TextView selfCheckView;
     private EditText pwField;
     private Button pwButton;
-    private final Button[] tabButtons = new Button[TABS.length];
-    private final View[] tabPages = new View[TABS.length];
-    private int tab;
+    private final Button[] pageButtons = new Button[PAGES.length];
+    private final View[] pages = new View[PAGES.length];
+    private final TextView[] itemMarks = new TextView[ITEMS.length];
+    private final TextView[] itemTexts = new TextView[ITEMS.length];
+    private int shown;
     // The dialogs on this screen: they go when it goes.
     private final List<AlertDialog> dialogs = new ArrayList<AlertDialog>();
     // A change of an option is written to the settings file; the reference keeps the listener alive.
@@ -125,8 +144,8 @@ public class MainActivity extends Activity {
         volumes = new VolumeSection(this, w);
         networks = new NetworkSection(this, w);
         steamVr = new SteamVrSection(this, w);
-        setContentView(page());
-        showTab(0);
+        setContentView(frame());
+        showPage(LAUNCH);
         Screen.attach(this);
 
         if (!introduced) {
@@ -154,7 +173,7 @@ public class MainActivity extends Activity {
         say("last report: " + (last == null ? "none" : last.getName() + " (\"Download report\" saves a copy)"));
         showUnseenPassword();
         // Root first: a grant remembered from before is checked again at once (the root tool asks only if it forgot
-        // it); otherwise the prompt panel stands in front of every tab but Reports until root is granted.
+        // it); otherwise the prompt panel stands in front of every page but Reports until root is granted.
         if (rooted || prefs.getBoolean(PREF_ROOT_OK, false)) {
             askRoot();
         } else {
@@ -184,76 +203,130 @@ public class MainActivity extends Activity {
         d.show();
     }
 
-    // The tabs on top, the selected tab's page (or the root prompt) in the middle, the live status below.
-    private View page() {
-        int pad = w.dp(16);
-        LinearLayout page = new LinearLayout(this);
-        page.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout bar = w.row();
-        bar.setPadding(pad, w.dp(8), pad, 0);
-        for (int i = 0; i < TABS.length; i++) {
+    // The pages' names on the left, the chosen page (or the root prompt) beside them, the log's last line below.
+    private View frame() {
+        LinearLayout names = new LinearLayout(this);
+        names.setOrientation(LinearLayout.VERTICAL);
+        names.setPadding(w.dp(8), w.dp(8), 0, w.dp(8));
+        for (int i = 0; i < PAGES.length; i++) {
             final int which = i;
-            tabButtons[i] = w.plain(TABS[i], new View.OnClickListener() {
+            pageButtons[i] = w.plain(PAGES[i], new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
-                    showTab(which);
+                    showPage(which);
                 }
             });
-            bar.addView(tabButtons[i], Widgets.share());
+            pageButtons[i].setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+            names.addView(pageButtons[i], Widgets.wide());
         }
-        page.addView(bar);
+        nav = w.scroll(names);
 
         FrameLayout content = new FrameLayout(this);
-        tabPages[0] = w.scroll(launchTab());
-        tabPages[1] = w.scroll(linuxTab());
-        tabPages[2] = w.scroll(networks.network());
-        tabPages[3] = w.scroll(networks.streaming());
-        tabPages[TAB_REPORTS] = w.scroll(reportsTab());
-        for (View v : tabPages) {
+        pages[LAUNCH] = w.scroll(launchPage());
+        pages[STORAGE] = w.scroll(storagePage());
+        pages[NETWORK] = w.scroll(networks.network());
+        pages[STREAMING] = w.scroll(networks.streaming());
+        pages[LINUX] = w.scroll(linuxPage());
+        pages[REPORTS] = w.scroll(reportsPage());
+        pages[ADVANCED] = w.scroll(advancedPage());
+        for (View v : pages) {
             content.addView(v);
         }
         rootPanel = w.scroll(rootPrompt());
         content.addView(rootPanel);
-        page.addView(content, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        TextView title = w.text("Status");
-        title.setTextSize(16);
-        title.setPadding(pad, w.dp(4), pad, 0);
-        page.addView(title);
+        LinearLayout middle = w.row();
+        middle.addView(nav, new LinearLayout.LayoutParams(navWidth(getResources().getConfiguration()),
+                LinearLayout.LayoutParams.MATCH_PARENT));
+        middle.addView(content, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
+
+        int pad = w.dp(16);
         status = w.text("");
         status.setTypeface(Typeface.MONOSPACE);
         status.setTextIsSelectable(true);
-        status.setPadding(pad, 0, pad, pad);
+        status.setPadding(pad, w.dp(8), pad, w.dp(8));
         statusScroll = w.scroll(status);
-        page.addView(statusScroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.7f));
-        return page;
+        statusScroll.setVisibility(View.GONE);
+
+        LinearLayout foot = w.row();
+        foot.setGravity(Gravity.CENTER_VERTICAL);
+        foot.setPadding(pad, 0, pad, w.dp(4));
+        lastLine = w.text("");
+        lastLine.setSingleLine(true);
+        lastLine.setEllipsize(TextUtils.TruncateAt.END);
+        foot.addView(lastLine, Widgets.share());
+        logButton = w.plain("Show log", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showLog(statusScroll.getVisibility() != View.VISIBLE);
+            }
+        });
+        foot.addView(logButton);
+
+        LinearLayout frame = new LinearLayout(this);
+        frame.setOrientation(LinearLayout.VERTICAL);
+        frame.addView(middle, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        frame.addView(statusScroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        frame.addView(foot, Widgets.wide());
+        return frame;
     }
 
-    // The selected tab's page, or the root prompt while root is missing (never in front of Reports).
-    private void showTab(int which) {
-        tab = which;
-        boolean prompt = !rooted && !rootLater && which != TAB_REPORTS;
-        for (int i = 0; i < TABS.length; i++) {
-            tabPages[i].setVisibility(i == which && !prompt ? View.VISIBLE : View.GONE);
-            tabButtons[i].setAlpha(i == which ? 1f : 0.55f);
-            tabButtons[i].setTypeface(null, i == which ? Typeface.BOLD : Typeface.NORMAL);
-        }
-        rootPanel.setVisibility(prompt ? View.VISIBLE : View.GONE);
+    private int navWidth(Configuration c) {
+        return w.dp(c.screenWidthDp >= WIDE_DP ? 160 : 112);
     }
 
-    // Screen's: TEXT added to the status area, or in place of all of it.
-    void showStatus(String text, boolean anew) {
-        if (anew) {
-            status.setText(text);
-        } else {
-            status.append(text);
+    // The window made wider or narrower: this activity stays, only the names' width changes.
+    @Override
+    public void onConfigurationChanged(Configuration c) {
+        super.onConfigurationChanged(c);
+        nav.getLayoutParams().width = navWidth(c);
+        nav.requestLayout();
+    }
+
+    private void showLog(boolean on) {
+        statusScroll.setVisibility(on ? View.VISIBLE : View.GONE);
+        logButton.setText(on ? "Hide log" : "Show log");
+        if (on) {
+            logDown();
         }
+    }
+
+    private void logDown() {
         statusScroll.post(new Runnable() {
             @Override
             public void run() {
                 statusScroll.fullScroll(View.FOCUS_DOWN);
             }
         });
+    }
+
+    // The chosen page, or the root prompt while root is missing (never in front of Reports).
+    private void showPage(int which) {
+        shown = which;
+        boolean prompt = !rooted && !rootLater && which != REPORTS;
+        for (int i = 0; i < PAGES.length; i++) {
+            pages[i].setVisibility(i == which && !prompt ? View.VISIBLE : View.GONE);
+            pageButtons[i].setAlpha(i == which ? 1f : 0.55f);
+            pageButtons[i].setTypeface(null, i == which ? Typeface.BOLD : Typeface.NORMAL);
+        }
+        rootPanel.setVisibility(prompt ? View.VISIBLE : View.GONE);
+        if (which == LAUNCH) {
+            showChecklist();
+        }
+    }
+
+    // Screen's: TEXT added to the log, or in place of all of it.
+    void showStatus(String text, boolean anew) {
+        if (anew) {
+            status.setText(text);
+        } else {
+            status.append(text);
+        }
+        String t = text.trim();
+        if (!t.isEmpty()) {
+            lastLine.setText(t.substring(t.lastIndexOf('\n') + 1));
+        }
+        logDown();
     }
 
     // Screen's: a dialog that only tells something.
@@ -307,8 +380,7 @@ public class MainActivity extends Activity {
         t.setTextSize(30);
         t.setGravity(Gravity.CENTER);
         c.addView(t);
-        TextView m = w.text("Most of this app needs root: a working su on this headset, for this boot. Press the "
-                + "button, then allow this app in your root tool's prompt.");
+        TextView m = w.text("Allow this app in your root tool's prompt. No root on this boot yet? Run your root tool first.");
         m.setTextSize(18);
         m.setGravity(Gravity.CENTER);
         m.setPadding(0, w.dp(12), 0, w.dp(24));
@@ -317,16 +389,11 @@ public class MainActivity extends Activity {
         rootBig.setTextSize(24);
         rootBig.setMinHeight(w.dp(96));
         c.addView(rootBig, Widgets.wide());
-        TextView n = w.note("No root yet? Run your root tool for this boot first. Getting root is up to you; this app "
-                + "never installs a root tool or changes the boot image.");
-        n.setGravity(Gravity.CENTER);
-        n.setPadding(0, w.dp(16), 0, w.dp(8));
-        c.addView(n);
         c.addView(w.plain("Not now", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 rootLater = true;
-                showTab(tab);
+                showPage(shown);
             }
         }));
         return c;
@@ -343,7 +410,7 @@ public class MainActivity extends Activity {
 
     // Root through su: `su -c id`; the root tool shows its grant prompt the first time and remembers the answer.
     private void askRoot() {
-        rootButton.setEnabled(false);
+        rootItem.setEnabled(false);
         rootBig.setEnabled(false);
         rootAsked = true;
         say("root: asking su (your root tool shows its prompt the first time)");
@@ -357,9 +424,9 @@ public class MainActivity extends Activity {
                     @Override
                     public void run(MainActivity a) {
                         rooted = granted;
-                        a.rootButton.setEnabled(true);
+                        a.rootItem.setEnabled(true);
                         a.rootBig.setEnabled(true);
-                        a.showTab(a.tab);
+                        a.showPage(a.shown);
                         a.afterRoot();
                     }
                 });
@@ -456,11 +523,11 @@ public class MainActivity extends Activity {
 
     // --- the self-check -----------------------------------------------------------------------------------------------
 
-    // One line each, PASS, WARNING or FAIL, on the Launch tab and in the status (off the UI thread); with a FAIL a
+    // One line each, PASS, WARNING or FAIL, on the Launch page and in the log (off the UI thread); with a FAIL a
     // screen says what to do. Root's own checks come from launch.sh (selfcheck: the same functions as its launch
     // check), the storage from store.sh info.
     private static void selfCheck(Context app, boolean granted, boolean asked) {
-        List<String> lines = new ArrayList<String>();
+        final List<String> lines = new ArrayList<String>();
         lines.add(SelfCheck.root(granted, granted ? "uid 0" : asked ? "su refused or missing" : "not asked yet"));
         lines.add(SelfCheck.device(Build.DEVICE, Build.MODEL));
         Headset h = new Headset(app);
@@ -474,7 +541,10 @@ public class MainActivity extends Activity {
                 lines.add(SelfCheck.line(SelfCheck.FAIL, "Checks", "not run (" + Bytes.why(e) + ")"));
             }
             LaunchOptions o = new LaunchOptions(Settings.prefs(app).getAll());
-            lines.addAll(SelfCheck.storage(Settings.info(app), o.volume, o.addon,
+            SettingsStore.Out info = Settings.info(app);
+            VolumeSection.volumeBytes = Checklist.stored(info, "volume", VolumeSection.volumeBytes);
+            VolumeSection.addonBytes = Checklist.stored(info, "addon", VolumeSection.addonBytes);
+            lines.addAll(SelfCheck.storage(info, o.volume, o.addon,
                     Volume.REQUIRED ? Volume.LAUNCH_MIN_MIB : 0));
             if (Volume.REQUIRED && Jobs.running() == null) {
                 Screen.post(new Screen.Work() {
@@ -500,10 +570,12 @@ public class MainActivity extends Activity {
             }
         }
         final String text = all.toString().trim();
+        checked = lines;
         Screen.post(new Screen.Work() {
             @Override
             public void run(MainActivity a) {
                 a.selfCheckView.setText(text);
+                a.showChecklist();
             }
         });
         if (granted && fails.length() > 0) {
@@ -511,36 +583,26 @@ public class MainActivity extends Activity {
         }
     }
 
-    // --- the Launch tab -----------------------------------------------------------------------------------------------
+    // --- the Launch page ----------------------------------------------------------------------------------------------
 
-    private View launchTab() {
+    private View launchPage() {
         LinearLayout c = w.column();
-        TextView title = w.text("open-quest-vr");
-        title.setTextSize(24);
-        c.addView(title);
-        c.addView(w.note("Experimental developer build. Linux runs from RAM; hold the power key 3-6 s to return."));
         // Why the last Linux session ended (AfterReturn, after each return).
         lastReturn = w.text("");
-        lastReturn.setTextSize(16);
-        lastReturn.setPadding(0, w.dp(8), 0, 0);
         lastReturn.setTextIsSelectable(true);
         showLastReturn();
         c.addView(lastReturn);
 
-        c.addView(w.heading("Self-check"));
+        for (int i = 0; i < ITEMS.length; i++) {
+            c.addView(item(i), Widgets.wide());
+        }
         selfCheckView = w.text("not run yet");
         selfCheckView.setTextIsSelectable(true);
-        c.addView(selfCheckView);
-        c.addView(w.button("Check again", new Runnable() {
-            @Override
-            public void run() {
-                selfCheck(app, rooted, rootAsked);
-            }
-        }));
+        selfCheckView.setPadding(w.dp(32), 0, 0, w.dp(8));
+        selfCheckView.setVisibility(View.GONE);
+        // Under the headset's line, which shows and hides it.
+        c.addView(selfCheckView, c.indexOfChild((View) itemTexts[1].getParent()) + 1);
 
-        if (Volume.REQUIRED) {
-            c.addView(volumes.needed());
-        }
         launchButton = w.plain("", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -551,26 +613,76 @@ public class MainActivity extends Activity {
         // A touch through an overlay drawn over the app (another app's window) never launches.
         launchButton.setFilterTouchesWhenObscured(true);
         showLaunchButton();
-        c.addView(launchButton, Widgets.wide());
-        LinearLayout buttons = w.row();
-        buttons.setPadding(0, w.dp(12), 0, w.dp(12));
-        rootButton = askButton();
-        buttons.addView(rootButton);
-        buttons.addView(w.button("Remove staged files", new Runnable() {
+        LinearLayout.LayoutParams wide = Widgets.wide();
+        wide.topMargin = w.dp(12);
+        c.addView(launchButton, wide);
+        c.addView(w.note("Experimental. To return to Android from Linux, hold the power key for 3 to 6 seconds."));
+        FlowRow r = w.flow();
+        r.addView(w.button("Check again", new Runnable() {
             @Override
             public void run() {
-                removeStaged(app);
+                selfCheck(app, rooted, rootAsked);
             }
         }));
-        c.addView(Widgets.shared(buttons));
-
-        c.addView(w.heading("Android Wi-Fi"));
-        c.addView(w.option(SettingsStore.WIFI_OFF, "Off before the launch"));
-        c.addView(w.option(AfterReturn.OPT_WIFI_RESTORE, "Back on after the return"));
+        c.addView(r);
         return c;
     }
 
-    // The last session's end on the Launch tab.
+    // One line of the checklist: its mark, name and state; a press leads to where it is set.
+    private View item(final int i) {
+        LinearLayout r = w.row();
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setMinimumHeight(w.dp(48));
+        itemMarks[i] = w.text("");
+        itemMarks[i].setTextSize(18);
+        r.addView(itemMarks[i], new LinearLayout.LayoutParams(w.dp(32), LinearLayout.LayoutParams.WRAP_CONTENT));
+        TextView name = w.text(ITEMS[i]);
+        name.setTextSize(16);
+        r.addView(name, new LinearLayout.LayoutParams(w.dp(112), LinearLayout.LayoutParams.WRAP_CONTENT));
+        itemTexts[i] = w.text("");
+        r.addView(itemTexts[i], Widgets.share());
+        r.addView(w.text("\u203a"));
+        r.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                switch (i) {
+                    case 0: askRoot(); break;
+                    case 1:
+                        selfCheckView.setVisibility(selfCheckView.getVisibility() == View.VISIBLE ? View.GONE
+                                : View.VISIBLE);
+                        break;
+                    case 2:
+                    case 3: showPage(STORAGE); break;
+                    case 4: showPage(NETWORK); break;
+                    default: showPage(STREAMING); break;
+                }
+            }
+        });
+        if (i == 0) {
+            rootItem = r;
+        }
+        return r;
+    }
+
+    // UI thread.
+    void showChecklist() {
+        Checklist.Item[] now = {Checklist.root(rooted), Checklist.headset(checked),
+            Checklist.storage(VolumeSection.volumeBytes, on(Volume.OPT_FOR_LINUX), Volume.REQUIRED),
+            Checklist.steamVr(VolumeSection.addonBytes, on(Volume.OPT_ADDON)),
+            Checklist.wifi(networks.wifiSet()), Checklist.pc(networks.pcAddress())};
+        for (int i = 0; i < now.length; i++) {
+            itemMarks[i].setText(now[i].mark());
+            itemMarks[i].setTextColor(now[i].state == Checklist.READY ? 0xff66cc66
+                    : now[i].state == Checklist.OPTIONAL ? 0xffaaaaaa : 0xffff6666);
+            itemTexts[i].setText(now[i].text);
+        }
+    }
+
+    private boolean on(String key) {
+        return prefs.getBoolean(key, SettingsStore.defaultOn(key));
+    }
+
+    // The last session's end on the Launch page.
     private void showLastReturn() {
         String why = prefs.getString(AfterReturn.PREF_LAST_RETURN, null);
         lastReturn.setText("Last Linux session: " + (why == null ? "none read yet" : "ended: " + why));
@@ -697,71 +809,16 @@ public class MainActivity extends Activity {
         });
     }
 
-    // --- the Linux tab ------------------------------------------------------------------------------------------------
+    // --- the Storage page ---------------------------------------------------------------------------------------------
 
-    private View linuxTab() {
+    private View storagePage() {
         LinearLayout c = w.column();
-        c.addView(w.heading("Lobby"));
-        c.addView(w.option(SettingsStore.LOBBY, "Start the lobby after boot"));
-        c.addView(w.option("lobby_controllers", "Controllers in the lobby"));
-        c.addView(w.option("lobby_6dof", "6DoF tracking (needs the firmware and calibration)"));
+        volumes.addVolume(c);
+        steamVr.addTo(c);
+        volumes.addSteamVr(c);
 
-        c.addView(w.heading("Sound and sensors"));
-        // Bluetooth: headphones while connected, else the speaker.
-        c.addView(w.choice(SettingsStore.AUDIO, "Sound", SettingsStore.AUDIO_VALUES,
-                new String[] {"Speaker", "Headphones", "Bluetooth", "Off"},
-                LaunchOptions.audio(prefs.getString(SettingsStore.AUDIO, null))));
-        c.addView(w.option("mic", "Microphone"));
-        c.addView(w.option("haptics", "Controller vibration"));
-        c.addView(w.option("proximity", "Proximity sleep (screen off when taken off)"));
-        c.addView(w.option(SettingsStore.AUTO_SLEEP, "Sleep when taken off for 30 s (needs Proximity sleep)"));
-        c.addView(w.choice(SettingsStore.BLUETOOTH, "Bluetooth in Linux (headphones, experimental)", SettingsStore.BLUETOOTH_VALUES,
-                new String[] {"As last time", "On", "Off"},
-                LaunchOptions.bluetooth(prefs.getString(SettingsStore.BLUETOOTH, null))));
-
-        c.addView(w.heading("Headset"));
-        c.addView(w.option(SettingsStore.CARRY_FILES, "Give Linux this headset's firmware and calibration"));
-        c.addView(w.option(SettingsStore.USB_SHELL, "USB debug shell (root shell over the cable)"));
-
-        c.addView(volumes.volume());
-        c.addView(steamVr.view());
-        c.addView(volumes.addon());
-
-        c.addView(w.heading("Root password (user root)"));
-        LinearLayout pwRow = w.row();
-        pwField = w.password("empty: a random 12-digit one");
-        pwRow.addView(pwField, Widgets.share());
-        pwButton = w.plain("Set root password", new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                setPassword(pwField.getText().toString());
-            }
-        });
-        pwRow.addView(pwButton);
-        c.addView(pwRow);
-
-        c.addView(w.heading("Optics"));
-        LinearLayout opticsRow = w.row();
-        opticsRow.addView(w.plain("Load optics file", new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                pick(PICK_OPTICS, "optics");
-            }
-        }));
-        opticsRow.addView(w.plain("Use the headset's own", new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                new File(Settings.userDir(app), Optics.FILE).delete();
-                say("optics: made at launch from this headset's calibration");
-                Settings.changed(app);
-            }
-        }));
-        c.addView(Widgets.shared(opticsRow));
-
-        c.addView(w.heading("Delete storage"));
-        c.addView(w.note("Removes everything this app keeps in Android's storage (" + SettingsStore.DIR + "): the "
-                + "read-write volume, the add-on image and the settings. Removing the app alone keeps them; do this "
-                + "first to leave nothing behind."));
+        c.addView(w.heading("Delete everything"));
+        c.addView(w.note("Linux's storage, SteamVR and this app's settings. Removing the app alone keeps them."));
         Button del = w.plain("Delete storage...", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -769,7 +826,104 @@ public class MainActivity extends Activity {
             }
         });
         del.setTextColor(0xffff6666);
-        c.addView(del);
+        FlowRow r = w.flow();
+        r.addView(del);
+        c.addView(r);
+        return c;
+    }
+
+    // --- the Linux page -----------------------------------------------------------------------------------------------
+
+    private View linuxPage() {
+        LinearLayout c = w.column();
+        c.addView(w.heading("Lobby"));
+        c.addView(w.option(SettingsStore.LOBBY, "Start the lobby after boot"));
+        c.addView(w.option("lobby_controllers", "Controllers in the lobby"));
+        c.addView(w.option("lobby_6dof", "Position tracking (6DoF)"));
+
+        c.addView(w.heading("Sound and controllers"));
+        // Bluetooth: headphones while connected, else the speaker.
+        c.addView(w.choice(SettingsStore.AUDIO, "Sound", SettingsStore.AUDIO_VALUES,
+                new String[] {"Speaker", "Headphones", "Bluetooth", "Off"},
+                LaunchOptions.audio(prefs.getString(SettingsStore.AUDIO, null))));
+        c.addView(w.option("mic", "Microphone"));
+        c.addView(w.option("haptics", "Controller vibration"));
+        c.addView(w.choice(SettingsStore.BLUETOOTH, "Bluetooth (experimental)", SettingsStore.BLUETOOTH_VALUES,
+                new String[] {"As last time", "On", "Off"},
+                LaunchOptions.bluetooth(prefs.getString(SettingsStore.BLUETOOTH, null))));
+
+        c.addView(w.heading("When you take the headset off"));
+        c.addView(w.option("proximity", "Screen off"));
+        c.addView(w.option(SettingsStore.AUTO_SLEEP, "Sleep after 30 s (needs Screen off)"));
+
+        c.addView(w.heading("Root password"));
+        c.addView(w.note("For SSH. Leave it empty for a random one, shown once."));
+        LinearLayout pwRow = w.row();
+        pwField = w.password("password");
+        pwRow.addView(pwField, Widgets.share());
+        pwButton = w.plain("Set", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                setPassword(pwField.getText().toString());
+            }
+        });
+        pwRow.addView(pwButton);
+        c.addView(pwRow);
+        return c;
+    }
+
+    // --- the Advanced page --------------------------------------------------------------------------------------------
+
+    private View advancedPage() {
+        LinearLayout c = w.column();
+        c.addView(w.heading("Clean-up"));
+        c.addView(w.note("What a launch left in Android. The app removes it by itself after a return."));
+        FlowRow staged = w.flow();
+        staged.addView(w.button("Remove staged files", new Runnable() {
+            @Override
+            public void run() {
+                removeStaged(app);
+            }
+        }));
+        c.addView(staged);
+
+        c.addView(w.heading("Firmware and calibration"));
+        c.addView(w.option(SettingsStore.CARRY_FILES, "Give Linux this headset's own files"));
+        c.addView(w.note("Graphics, Wi-Fi, sound and tracking need them."));
+        FlowRow files = w.flow();
+        files.addView(w.button("Check the files", new Runnable() {
+            @Override
+            public void run() {
+                scan(app);
+            }
+        }));
+        c.addView(files);
+
+        c.addView(w.heading("Lens settings"));
+        c.addView(w.note("Made from this headset's calibration unless you load your own file."));
+        FlowRow optics = w.flow();
+        optics.addView(w.plain("Load optics file", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                pick(PICK_OPTICS, "optics");
+            }
+        }));
+        optics.addView(w.plain("Use the headset's own", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                new File(Settings.userDir(app), Optics.FILE).delete();
+                say("optics: made at launch from this headset's calibration");
+                Settings.changed(app);
+            }
+        }));
+        c.addView(optics);
+
+        networks.addSubnets(c);
+        volumes.addPushed(c);
+
+        c.addView(w.heading("USB debug shell"));
+        c.addView(w.option(SettingsStore.USB_SHELL, "Root shell over the cable"));
+        c.addView(w.note("No password: whoever holds the cable is root."));
         return c;
     }
 
@@ -848,6 +1002,8 @@ public class MainActivity extends Activity {
             Screen.refusal("Not everything was deleted", o.why());
             return;
         }
+        VolumeSection.volumeBytes = Checklist.UNKNOWN;
+        VolumeSection.addonBytes = Checklist.UNKNOWN;
         b.append("\nClose the app now: it starts fresh the next time it opens. Changes made before then are not kept.");
         final String text = b.toString();
         Screen.dialog(new Screen.Work() {
@@ -1069,13 +1225,14 @@ public class MainActivity extends Activity {
         }
     }
 
-    // --- the Reports tab ----------------------------------------------------------------------------------------------
+    // --- the Reports page ---------------------------------------------------------------------------------------------
 
     // Never behind the root prompt: downloading and deleting reports need no root.
-    private View reportsTab() {
+    private View reportsPage() {
         LinearLayout c = w.column();
-        c.addView(w.heading("Reports (kept in the app; nothing is uploaded)"));
-        LinearLayout reports = w.row();
+        c.addView(w.heading("Reports"));
+        c.addView(w.note("Logs of the last session, kept in the app. Nothing is uploaded."));
+        FlowRow reports = w.flow();
         reports.addView(w.button("Make a report", new Runnable() {
             @Override
             public void run() {
@@ -1099,17 +1256,9 @@ public class MainActivity extends Activity {
                 say("reports: " + AfterReturn.deleteAll(app) + " deleted");
             }
         }));
-        c.addView(Widgets.shared(reports));
+        c.addView(reports);
         c.addView(w.option(AfterReturn.OPT_REPORT, "Make a report after the return"));
         c.addView(w.option(AfterReturn.OPT_AT_BOOT, "Clean up and report when Android starts"));
-
-        c.addView(w.heading("Firmware and calibration"));
-        c.addView(w.button("Check firmware and calibration", new Runnable() {
-            @Override
-            public void run() {
-                scan(app);
-            }
-        }));
         return c;
     }
 

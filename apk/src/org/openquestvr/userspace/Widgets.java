@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The views the tabs are made of: headings, notes, buttons, rows, the options kept in the preferences, and the
+// The views the pages are made of: headings, notes, buttons, rows, the options kept in the preferences, and the
 // confirmation of an action that cannot be taken back.
 package org.openquestvr.userspace;
 
@@ -10,7 +10,6 @@ import android.content.DialogInterface;
 import android.content.SharedPreferences;
 import android.text.InputType;
 import android.text.TextUtils;
-import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
 import android.widget.CompoundButton;
@@ -46,9 +45,14 @@ final class Widgets {
     LinearLayout column() {
         LinearLayout c = new LinearLayout(activity);
         c.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(16);
+        int pad = dp(24);
         c.setPadding(pad, dp(8), pad, pad);
         return c;
+    }
+
+    // Buttons side by side, and under each other where the page is narrow.
+    FlowRow flow() {
+        return new FlowRow(activity, dp(8));
     }
 
     LinearLayout row() {
@@ -67,7 +71,7 @@ final class Widgets {
     TextView heading(String text) {
         TextView t = text(text);
         t.setTextSize(18);
-        t.setPadding(0, dp(12), 0, dp(2));
+        t.setPadding(0, dp(20), 0, dp(4));
         return t;
     }
 
@@ -129,13 +133,12 @@ final class Widgets {
         return b;
     }
 
-    // Normal case (the default all-caps nearly doubles a label's width on the headset's narrow panel), one line, less
-    // side padding.
+    // Normal case (the default all-caps nearly doubles a label's width), one line.
     Button styled(Button b) {
         b.setAllCaps(false);
         b.setSingleLine(true);
         b.setEllipsize(TextUtils.TruncateAt.END);
-        b.setPadding(dp(8), b.getPaddingTop(), dp(8), b.getPaddingBottom());
+        b.setPadding(dp(16), b.getPaddingTop(), dp(16), b.getPaddingBottom());
         return b;
     }
 
@@ -147,13 +150,6 @@ final class Widgets {
     static LinearLayout.LayoutParams wide() {
         return new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-    }
-
-    static LinearLayout shared(LinearLayout r) {
-        for (int i = 0; i < r.getChildCount(); i++) {
-            r.getChildAt(i).setLayoutParams(share());
-        }
-        return r;
     }
 
     // An on|off option, kept under its key.
@@ -172,14 +168,15 @@ final class Widgets {
         return s;
     }
 
-    // One of a few values, kept as key = value; cur: the value now.
+    // One of a few values, kept as key = value; cur: the value now. One value a line under the title: a
+    // RadioGroup does not wrap, so values side by side can end outside the page.
     View choice(final String key, String title, final String[] values, String[] labels, String cur) {
-        LinearLayout r = row();
+        LinearLayout r = new LinearLayout(activity);
+        r.setOrientation(LinearLayout.VERTICAL);
         TextView t = text(title);
-        t.setPadding(0, 0, dp(12), 0);
         r.addView(t);
         RadioGroup g = new RadioGroup(activity);
-        g.setOrientation(RadioGroup.HORIZONTAL);
+        g.setOrientation(RadioGroup.VERTICAL);
         for (int i = 0; i < values.length; i++) {
             final String v = values[i];
             RadioButton b = new RadioButton(activity);
@@ -201,7 +198,6 @@ final class Widgets {
         }
         r.addView(g);
         r.setPadding(0, dp(6), 0, dp(6));
-        r.setGravity(Gravity.CENTER_VERTICAL);
         return r;
     }
 

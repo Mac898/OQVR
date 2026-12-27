@@ -86,7 +86,7 @@ kind() {
 launch_guard() {
 	for n in $LAUNCH_NAMES; do
 		if [ -e "$R$T/$n" ] || [ -L "$R$T/$n" ]; then
-			nogo launch "a launch is in progress or its clean-up has not run ($T/$n is there): nothing changed. Press Remove staged files on the Launch tab, or restart the headset, then try again"
+			nogo launch "a launch is in progress or its clean-up has not run ($T/$n is there): nothing changed. Press Remove staged files on the Advanced page, or restart the headset, then try again"
 		fi
 	done
 }

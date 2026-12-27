@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The Network and Streaming tabs: Linux's Wi-Fi network (typed, or one of Android's saved networks), SSH (the user's
+// The Network and Streaming pages: Linux's Wi-Fi network (typed, or one of Android's saved networks), SSH (the user's
 // public key, the headset's host key, extra source subnets), the PC to stream from and the pairing key. Everything here
 // is a file of the user's settings; after a change the settings are written to their place (Settings.save).
 package org.openquestvr.userspace;
@@ -69,22 +69,29 @@ final class NetworkSection {
         sayPc(oneLine(read(PcAddress.FILE)));
     }
 
-    // --- the tabs -----------------------------------------------------------------------------------------------------
+    // --- the pages ----------------------------------------------------------------------------------------------------
 
     View network() {
         LinearLayout c = w.column();
-        c.addView(w.heading("Wi-Fi for Linux (WPA2 personal)"));
+        c.addView(w.heading("Wi-Fi for Linux"));
+        c.addView(w.note("A network with a WPA2 passphrase."));
         LinearLayout wifi = w.row();
         ssid = w.field("network name");
-        wifi.addView(ssid);
+        wifi.addView(ssid, Widgets.share());
         passphrase = w.password("passphrase");
-        wifi.addView(passphrase);
-        c.addView(Widgets.shared(wifi));
-        LinearLayout buttons = w.row();
+        wifi.addView(passphrase, Widgets.share());
+        c.addView(wifi);
+        FlowRow buttons = w.flow();
         buttons.addView(w.plain("Save", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 saveTypedWifi();
+            }
+        }));
+        buttons.addView(w.button("Use a network from Android", new Runnable() {
+            @Override
+            public void run() {
+                listSavedWifi();
             }
         }));
         buttons.addView(w.plain("Forget", new View.OnClickListener() {
@@ -95,14 +102,9 @@ final class NetworkSection {
                 Settings.changed(app);
             }
         }));
-        c.addView(Widgets.shared(buttons));
-        c.addView(w.button("Use one of Android's saved networks", new Runnable() {
-            @Override
-            public void run() {
-                listSavedWifi();
-            }
-        }));
-        c.addView(w.note("Country (two letters; empty: the one Android uses). " + WifiCountry.WHERE));
+        c.addView(buttons);
+        c.addView(w.text("Country"));
+        c.addView(w.note("Where you use the headset, in two letters. Empty: the one Android uses."));
         country = w.field("e.g. DE");
         country.setText(Settings.prefs(app).getString(WifiCountry.KEY, ""));
         c.addView(saved(country, new Runnable() {
@@ -112,9 +114,13 @@ final class NetworkSection {
             }
         }));
 
-        c.addView(w.heading("SSH for Linux (root over Wi-Fi)"));
-        c.addView(w.note("Your ssh-ed25519 .pub key; the host key to pin shows in the status."));
-        LinearLayout keys = w.row();
+        c.addView(w.heading("Android's Wi-Fi"));
+        c.addView(w.option(SettingsStore.WIFI_OFF, "Off before the launch"));
+        c.addView(w.option(AfterReturn.OPT_WIFI_RESTORE, "Back on after the return"));
+
+        c.addView(w.heading("SSH"));
+        c.addView(w.note("Load your ssh-ed25519 .pub key for a root shell over Wi-Fi. The log shows the host key."));
+        FlowRow keys = w.flow();
         keys.addView(w.plain("Load public key", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -130,8 +136,14 @@ final class NetworkSection {
                 Settings.changed(app);
             }
         }));
-        c.addView(Widgets.shared(keys));
-        c.addView(w.note("Extra subnets allowed to connect (up to 4; empty: the headset's own only)."));
+        c.addView(keys);
+        return c;
+    }
+
+    // On the Advanced page.
+    void addSubnets(LinearLayout c) {
+        c.addView(w.heading("Extra SSH subnets"));
+        c.addView(w.note("Up to 4 that may also connect; empty: the headset's own only."));
         from = w.field("e.g. 192.168.2.0/24");
         from.setText(oneLine(read(SshSettings.FROM)));
         c.addView(saved(from, new Runnable() {
@@ -140,21 +152,12 @@ final class NetworkSection {
                 saveFrom(from.getText().toString());
             }
         }));
-        return c;
     }
 
     View streaming() {
         LinearLayout c = w.column();
-        c.addView(w.heading("Streaming from a PC (WiVRn)"));
-        c.addView(w.note("Pair once: run `wivrnctl pair` on the PC and type its PIN in the lobby."));
-        c.addView(w.plain("Forget pairing", new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                forgetPairing();
-            }
-        }));
-        c.addView(w.note("PC address: the lobby lists this PC from the start (needed when the PC is on another subnet; "
-                + "empty: none)."));
+        c.addView(w.heading("PC address"));
+        c.addView(w.note("Needed for Steam Link (a number), and for WiVRn when the PC is on another subnet."));
         pc = w.field("e.g. 192.168.1.20 or 192.168.1.20:9757");
         pc.setText(oneLine(read(PcAddress.FILE)));
         c.addView(saved(pc, new Runnable() {
@@ -174,21 +177,37 @@ final class NetworkSection {
         });
         c.addView(auto);
 
+        c.addView(w.heading("WiVRn pairing"));
+        c.addView(w.note("Once per PC: run `wivrnctl pair` there and type its PIN in the lobby."));
+        FlowRow pairing = w.flow();
+        pairing.addView(w.plain("Forget pairing", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                forgetPairing();
+            }
+        }));
+        c.addView(pairing);
+
         c.addView(w.heading("Picture and sound"));
         c.addView(w.choice(SettingsStore.DETAIL, "Rendered size", SettingsStore.DETAIL_VALUES,
                 new String[] {"100 %", "120 %", "140 %"},
                 LaunchOptions.detail(Settings.prefs(app).getString(SettingsStore.DETAIL, null))));
-        c.addView(w.note("Above 100 % thin lines flicker less in the centre, for more work on the PC and the headset's "
-                + "GPU."));
-        c.addView(w.option(SettingsStore.LOW_DELAY, "Low-delay sound (speaker and headphones)"));
-        c.addView(w.option(SettingsStore.DECODE_GUARD, "Lower the bitrate when video decoding falls behind"));
-
-        c.addView(w.heading("Wi-Fi"));
+        c.addView(w.note("Above 100 %: less flicker, more work for the PC and the headset."));
+        c.addView(w.option(SettingsStore.LOW_DELAY, "Low-delay sound (not for Bluetooth)"));
+        c.addView(w.option(SettingsStore.DECODE_GUARD, "Lower the bitrate when decoding falls behind"));
         c.addView(w.choice(SettingsStore.WIFI_PS, "Wi-Fi power saving", SettingsStore.WIFI_PS_VALUES,
-                new String[] {"Off while streaming", "Always off", "Always on"},
+                new String[] {"Off while streaming", "Always off", "Always on (adds delay)"},
                 LaunchOptions.wifiPowerSave(Settings.prefs(app).getString(SettingsStore.WIFI_PS, null))));
-        c.addView(w.note("With power saving on, what the PC sends can arrive up to 0.3 seconds late."));
         return c;
+    }
+
+    // The PC's address as set now, or "".
+    String pcAddress() {
+        return oneLine(read(PcAddress.FILE));
+    }
+
+    boolean wifiSet() {
+        return WifiCredential.isSet(userDir);
     }
 
     // A field with its Save button beside it.
@@ -286,7 +305,7 @@ final class NetworkSection {
         final EditText field = w.field("e.g. DE");
         activity.show(new AlertDialog.Builder(activity).setTitle("Which country is this headset used in?")
                 .setMessage(problem + "Android does not know it. Two letters. " + WifiCountry.WHERE + " Without it the "
-                        + "Wi-Fi chip's own default applies. You can change it on the Network tab.")
+                        + "Wi-Fi chip's own default applies. You can change it on the Network page.")
                 .setView(field).setCancelable(false)
                 .setPositiveButton("Save", new DialogInterface.OnClickListener() {
                     @Override

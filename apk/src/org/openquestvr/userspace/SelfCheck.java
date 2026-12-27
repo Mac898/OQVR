@@ -129,7 +129,7 @@ final class SelfCheck {
                 return new String[] {"The display stays off", "put the headset on, or cover its proximity sensor, then "
                         + "try again"};
             case "password":
-                return new String[] {"No root password yet", "set one on the Linux tab, then launch again"};
+                return new String[] {"No root password yet", "set one on the Linux page, then launch again"};
             case "settings":
                 return new String[] {"The kept settings are back", "look at them, then launch again"};
             case "space":
@@ -138,28 +138,28 @@ final class SelfCheck {
                 return new String[] {"Something else is still running", "wait until it ends, then try again. If it "
                         + "does not end, restart the headset"};
             case "cleanup":
-                return new String[] {"The last launch is not cleaned up yet", "press Remove staged files on the Launch "
-                        + "tab, or restart the headset, then try again"};
+                return new String[] {"The last launch is not cleaned up yet", "press Remove staged files on the "
+                        + "Advanced page, or restart the headset, then try again"};
             case "timeout":
             case "unfinished":
-                return new String[] {"The launch did not finish", "press Remove staged files on the Launch tab, then try "
-                        + "again. If it happens again, restart the headset"};
+                return new String[] {"The launch did not finish", "press Remove staged files on the Advanced page, then "
+                        + "try again. If it happens again, restart the headset"};
             case "iomem":
                 return new String[] {"This Quest OS build is not like the tested one", "do not launch on this "
-                        + "build. Make a report on the Reports tab and send it, so it can be looked at"};
+                        + "build. Make a report on the Reports page and send it, so it can be looked at"};
             case "model":
                 return new String[] {"This headset is not a Quest 2", "this app starts Linux on a Quest 2 only. Nothing "
                         + "was changed"};
             case "panel":
                 return new String[] {"This headset's display is not supported yet", "nothing in the headset can change "
-                        + "this. Make a report on the Reports tab and send it, so the display can be added"};
+                        + "this. Make a report on the Reports page and send it, so the display can be added"};
             case "apk":
                 return new String[] {"The app's install cannot be used", "reinstall the app as one complete APK "
                         + "(for example adb install --no-incremental), then try again"};
             case "loader":
             case "selfcheck":
                 return new String[] {"No loader for this Quest OS build", "this build is not supported yet. Make a "
-                        + "report on the Reports tab and send it, so a loader can be added. Nothing was launched"};
+                        + "report on the Reports page and send it, so a loader can be added. Nothing was launched"};
             case "restart":
                 return new String[] {"The loader could not be checked", "restart the headset, then try again. Nothing "
                         + "was launched"};
@@ -168,11 +168,11 @@ final class SelfCheck {
                         + "Nothing was launched"};
             case "stage":
             case "stagedir":
-                return new String[] {"Files left from an earlier launch", "press Remove staged files on the Launch "
-                        + "tab, or restart the headset, then try again"};
+                return new String[] {"Files left from an earlier launch", "press Remove staged files on the "
+                        + "Advanced page, or restart the headset, then try again"};
             case "volume":
-                return new String[] {"No usable read-write volume", "the volume's part of the Launch tab makes one, or "
-                        + "says what is wrong with the one there. Nothing was launched"};
+                return new String[] {"No usable read-write volume", "the Storage page makes one, or says "
+                        + " what is wrong with the one there. Nothing was launched"};
             case "plan":
             case "entries":
             case "args":
@@ -180,10 +180,10 @@ final class SelfCheck {
             case "params":
             case "app":
                 return new String[] {"The app's files do not match", "reinstall the app. If it happens again, make "
-                        + "a report on the Reports tab and send it"};
+                        + "a report on the Reports page and send it"};
             default:
                 return new String[] {"The launch stopped", "restart the headset and try again. If it happens again, "
-                        + "make a report on the Reports tab and send it"};
+                        + "make a report on the Reports page and send it"};
         }
     }
 
@@ -224,22 +224,22 @@ final class SelfCheck {
         if (needMib > 0 && (vol == null || vol.bytes < needBytes)) {
             out.add(line(FAIL, "Read-write volume", (vol == null ? "none" : SettingsStore.size(vol.bytes)) + "; Linux "
                     + "needs one of " + SettingsStore.size(needBytes) + " or more. What to do: "
-                    + (vol == null ? "" : "delete it on the Linux tab, then ") + "create one on the Launch tab"));
+                    + (vol == null ? "" : "delete it, then ") + "create one on the Storage page"));
         } else if (vol != null) {
             out.add(line(PASS, "Read-write volume", SettingsStore.size(vol.bytes)));
         } else if (volumeWanted) {
-            out.add(line(WARN, "Read-write volume", "none, but \"Give Linux the read-write volume\" is on. What to "
-                    + "do: create one on the Linux tab; until then Linux keeps everything in RAM"));
+            out.add(line(WARN, "Read-write volume", "none, but \"Use this storage\" is on. What to do: create one "
+                    + "on the Storage page; until then Linux keeps everything in RAM"));
         } else {
-            out.add(line(PASS, "Read-write volume", "none (Linux keeps everything in RAM; create one on the Linux "
-                    + "tab to keep files between sessions)"));
+            out.add(line(PASS, "Read-write volume", "none (Linux keeps everything in RAM; create one on the "
+                    + "Storage page to keep files between sessions)"));
         }
         Storage.Entry addon = Storage.find(e, "addon");
         if (addon != null) {
             out.add(line(PASS, "Add-on image", SettingsStore.size(addon.bytes)));
         } else if (addonWanted) {
-            out.add(line(WARN, "Add-on image", "none, but \"Give Linux the add-on image\" is on. What to do: import "
-                    + "one on the Linux tab"));
+            out.add(line(WARN, "Add-on image", "none, but \"Use SteamVR\" is on. What to do: import it on the "
+                    + "Storage page"));
         }
         Storage.Entry set = Storage.find(e, "settings");
         out.add(set != null ? line(PASS, "Settings", "kept in " + SettingsStore.PATH + " ("
@@ -247,7 +247,7 @@ final class SelfCheck {
                 + " yet (the app writes them there after the next change)"));
         if (Storage.find(e, "volume-unfinished") != null || Storage.find(e, "addon-unfinished") != null) {
             out.add(line(WARN, "Storage", "an unfinished volume create or add-on import is there. What to do: "
-                    + "press Delete in that section of the Linux tab"));
+                    + "press Delete for it on the Storage page"));
         }
         return out;
     }

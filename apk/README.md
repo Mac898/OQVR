@@ -130,9 +130,9 @@ adb push IMAGE /data/local/tmp/oqvr-addon.sqfs
 adb push IMAGE.sha256 /data/local/tmp/oqvr-addon.sqfs.sha256
 ```
 
-Then use "Import pushed" in the Linux tab's "Read-only add-on image" section and turn on "Give Linux the add-on image".
+Then press "Import pushed" on the Advanced page and turn on "Use SteamVR" on the Storage page: the image takes SteamVR's place.
 
-**Get SteamVR** makes this image from Valve's Steam Frame download, on the headset
+**SteamVR** on the Storage page makes this image from Valve's Steam Frame download, on the headset
 ([user guide](../docs/user-guide.md#get-steamvr)). The app has no network permission: the browser downloads, and the user picks
 the file. The app takes only the files Steam Link needs and leaves out the Steam Frame's drivers and all firmware. It needs 1 GiB free and holds at most 640 MiB while it
 works. A cancel, a failure or a killed app leaves nothing behind. `test/.../SteamVrImportRun.java` runs the same code on a PC.

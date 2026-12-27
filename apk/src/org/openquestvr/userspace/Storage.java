@@ -84,7 +84,7 @@ final class Storage {
             b.append("Total ").append(SettingsStore.size(total)).append(". This cannot be undone.\n");
         }
         b.append("The app's own copy of the settings is reset too, so it starts as if newly installed. Reports stay "
-                + "(Delete reports on the Reports tab removes them).");
+                + "(Delete reports on the Reports page removes them).");
         return b.toString();
     }
 
