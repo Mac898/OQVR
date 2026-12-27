@@ -1,0 +1,686 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sun, 27 Dec 2026 17:05:49 +1100
+Subject: [PATCH] d/quest2: the controllers' velocity goes with their tracked
+ position
+
+The pose query gave the turn rate only, so SteamVR and OpenXR applications saw hands that never move: a runtime that
+looks ahead showed them late by its look-ahead, and what a game measures by speed did not happen.
+
+The velocity is the tracker's own, for the point asked for (the turn moves the grip and the aim differently). There is
+none while the position is held or estimated, and one no larger than its noise is taken down, so a hand at rest is as
+steady as before.
+---
+ src/xrt/drivers/quest2/q2_controller.c  |  21 +-
+ src/xrt/drivers/quest2/q2_ctrl_fusion.c |  39 ++-
+ src/xrt/drivers/quest2/q2_ctrl_fusion.h |  10 +
+ src/xrt/drivers/quest2/q2_ctrl_imupos.c |   6 +
+ src/xrt/drivers/quest2/q2_ctrl_imupos.h |   4 +
+ src/xrt/drivers/quest2/q2_ctrl_pose.c   |  30 ++
+ src/xrt/drivers/quest2/q2_ctrl_pose.h   |  15 +
+ tests/CMakeLists.txt                    |   6 +-
+ tests/tests_q2_ctrl_velocity.cpp        | 346 ++++++++++++++++++++++++
+ 9 files changed, 455 insertions(+), 22 deletions(-)
+ create mode 100644 tests/tests_q2_ctrl_velocity.cpp
+
+diff --git a/src/xrt/drivers/quest2/q2_controller.c b/src/xrt/drivers/quest2/q2_controller.c
+index 96148e3c..f48628f3 100644
+--- a/src/xrt/drivers/quest2/q2_controller.c
++++ b/src/xrt/drivers/quest2/q2_controller.c
+@@ -1680,7 +1680,8 @@ q2_controller_get_tracked_pose(struct xrt_device *xdev,
+ 	// OQVR_CTRL_6DOF: the orientation aligned to the optical poses; the position shown (q2_ctrl_fusion_show: tracked
+ 	// while poses come, else the last one held, then eased onto the estimate below).
+ 	struct xrt_pose fused = {XRT_QUAT_IDENTITY, {0.0f, 0.0f, 0.0f}};
+-	bool aligned = false, pos_tracked = false, pos_shown = false;
++	bool aligned = false, pos_tracked = false, pos_shown = false, have_vel = false;
++	struct xrt_vec3 vel = {0.0f, 0.0f, 0.0f};
+ 	struct xrt_pose aim_from_grip = c->aim_from_grip;
+ 	if (c->cstl_joined && have_imu) {
+ 		q2_ctrl_fusion_get(&c->fusion, at_timestamp_ns, &rot, &fused, &aligned);
+@@ -1690,6 +1691,7 @@ q2_controller_get_tracked_pose(struct xrt_device *xdev,
+ 		uint32_t losses0 = c->fusion.st.losses;
+ 		pos_tracked = q2_ctrl_fusion_show(&c->fusion, at_timestamp_ns, (int64_t)os_monotonic_get_ns(),
+ 		                                  &rot, &est_aim.position, &fused, &aligned);
++		have_vel = q2_ctrl_fusion_velocity(&c->fusion, &vel);
+ 		pos_shown = true;
+ 		if (c->fusion.st.losses != losses0) {
+ 			count_loss_elevation(c, &head);
+@@ -1726,7 +1728,6 @@ q2_controller_get_tracked_pose(struct xrt_device *xdev,
+ 		    (double)rc_head, (double)rc_pitch);
+ 	}
+ 
+-	struct xrt_space_relation rel = XRT_SPACE_RELATION_ZERO;
+ 	struct xrt_pose aim = {o, {0.0f, 0.0f, 0.0f}}, grip;
+ 	if (pos_shown) {
+ 		// the shown position is the LED model's origin, the aim's
+@@ -1735,20 +1736,8 @@ q2_controller_get_tracked_pose(struct xrt_device *xdev,
+ 	} else {
+ 		estimate_grip_aim(c->hand, &head, &o, &aim_from_grip, &grip, &aim);
+ 	}
+-	rel.pose = name == XRT_INPUT_TOUCH_GRIP_POSE ? grip : aim;
+-	math_quat_rotate_derivative(&o, &gyro, &rel.angular_velocity); // one rigid body: the same for both
+-	rel.relation_flags = XRT_SPACE_RELATION_POSITION_VALID_BIT;
+-	if (pos_tracked) {
+-		rel.relation_flags = (enum xrt_space_relation_flags)(rel.relation_flags |
+-		                                                     XRT_SPACE_RELATION_POSITION_TRACKED_BIT);
+-	}
+-	if (have_imu) {
+-		rel.relation_flags = (enum xrt_space_relation_flags)(
+-		    rel.relation_flags | XRT_SPACE_RELATION_ORIENTATION_VALID_BIT |
+-		    (lost ? 0
+-		          : XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT));
+-	}
+-	*out_relation = rel;
++	q2_ctrl_relation(name == XRT_INPUT_TOUCH_GRIP_POSE ? &grip : &aim, &aim.position, &o, &gyro,
++	                 have_vel ? &vel : NULL, pos_tracked, have_imu, lost, out_relation);
+ 	return XRT_SUCCESS;
+ }
+ 
+diff --git a/src/xrt/drivers/quest2/q2_ctrl_fusion.c b/src/xrt/drivers/quest2/q2_ctrl_fusion.c
+index c78fb814..7c7e104d 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl_fusion.c
++++ b/src/xrt/drivers/quest2/q2_ctrl_fusion.c
+@@ -44,6 +44,8 @@
+ #define RESUME_IMU_SPEED_M_S 0.5f      //!< the resume's widening while the accelerometer carries the track
+ #define RUN_SPEED_M_S 2.0f             //!< a run's second pose: within gate_m plus this speed times the gap
+ #define RUN_VEL_MIN_DT_NS 20000000LL   //!< a run's own speed from two poses at least this far apart
++#define VEL_SIGMA_M_S 0.2f             //!< the accelerometer filter's velocity is given out once known this well (1 sigma)
++#define VEL_FIT_SIGMA_M_S 0.02f        //!< the straight-line fit's (host test, poses at 30 Hz with 3 mm of noise)
+ #define LARGE_REALIGN_DEG 45.0f        //!< a new alignment this far from the old one is a large one
+ #define LARGE_RUN_ALIGN_DEG 6.0f       //!< ... its run's alignments within this of the run's first
+ #define LARGE_SPAN_NS 200000000LL      //!< ... spanning this
+@@ -510,6 +512,17 @@ track_velocity(struct q2_ctrl_fusion *f)
+ 	                           (float)((sx[2] - v[2] * st) / n)};
+ }
+ 
++/*!
++ * A velocity to give out: one no larger than its noise (@p sigma, one axis) is taken down, so that a runtime that looks
++ * ahead with it does not make a resting hand shake. At rest a fifth is left, at 0.5 m/s over 95 %.
++ */
++static struct xrt_vec3
++quiet_velocity(struct xrt_vec3 v, float sigma)
++{
++	float v2 = m_vec3_len_sqrd(v), n2 = 3.0f * sigma * sigma;
++	return v2 > 0.0f ? m_vec3_mul_scalar(v, v2 / (v2 + 4.0f * n2)) : v;
++}
++
+ //! The blend still left at @p now_ns (it runs out linearly over SHOW_XFADE_NS from blend_ns).
+ static struct xrt_vec3
+ blend_at(const struct q2_ctrl_fusion *f, int64_t now_ns)
+@@ -521,13 +534,13 @@ blend_at(const struct q2_ctrl_fusion *f, int64_t now_ns)
+ 
+ /*!
+  * The LED model's origin from the accelerometer filter at @p at_ns, plus the blend left at @p now_ns. False when the
+- * filter cannot say (the caller shows the fit).
++ * filter cannot say (the caller shows the fit). @p out_vel: its velocity, the blend left out (may be NULL).
+  */
+ static bool
+-imu_origin(const struct q2_ctrl_fusion *f, int64_t at_ns, int64_t now_ns, struct xrt_vec3 *out)
++imu_origin(const struct q2_ctrl_fusion *f, int64_t at_ns, int64_t now_ns, struct xrt_vec3 *out, struct xrt_vec3 *out_vel)
+ {
+ 	struct xrt_vec3 p;
+-	if (!f->imu_on || !q2_imupos_predict(&f->ip, at_ns, &f->align, &p, NULL)) {
++	if (!f->imu_on || !q2_imupos_predict(&f->ip, at_ns, &f->align, &p, out_vel)) {
+ 		return false;
+ 	}
+ 	struct xrt_vec3 b = blend_at(f, now_ns);
+@@ -995,6 +1008,13 @@ q2_ctrl_fusion_get(struct q2_ctrl_fusion *f,
+ 	return true;
+ }
+ 
++bool
++q2_ctrl_fusion_velocity(const struct q2_ctrl_fusion *f, struct xrt_vec3 *out)
++{
++	*out = f->show.have_vel ? f->show.vel : (struct xrt_vec3){0.0f, 0.0f, 0.0f};
++	return f->show.have_vel;
++}
++
+ bool
+ q2_ctrl_fusion_show(struct q2_ctrl_fusion *f,
+                     int64_t at_ns,
+@@ -1016,12 +1036,19 @@ q2_ctrl_fusion_show(struct q2_ctrl_fusion *f,
+ 	st->queries++;
+ 	bool tracked = f->have_pos && now_ns - f->show.arr_ns <= f->hold_ns;
+ 	struct xrt_vec3 p;
+-	bool from_imu = tracked && imu_origin(f, at_ns, now_ns, &p);
++	struct xrt_vec3 vel = {0.0f, 0.0f, 0.0f};
++	bool from_imu = tracked && imu_origin(f, at_ns, now_ns, &p, &vel), have_vel = false;
+ 	if (from_imu) {
+ 		st->imu_shown++;
++		float sigma = q2_imupos_vel_sigma(&f->ip);
++		have_vel = sigma <= VEL_SIGMA_M_S;
++		vel = quiet_velocity(vel, sigma);
+ 	} else if (tracked) {
+ 		st->imu_fallback += f->imu_on;
+ 		predict(f, at_ns, &p);
++		// the fit is held past its extrapolation limit, and zero stands for no velocity
++		have_vel = at_ns - f->pos_ns <= MAX_EXTRAPOLATE_NS && m_vec3_len(f->vel) > 0.0f;
++		vel = quiet_velocity(f->vel, VEL_FIT_SIGMA_M_S);
+ 		int64_t since = now_ns - f->show.fit_ns;
+ 		if (f->show.have_prev && since < SHOW_XFADE_NS) {
+ 			struct xrt_vec3 q;
+@@ -1084,7 +1111,7 @@ q2_ctrl_fusion_show(struct q2_ctrl_fusion *f,
+ 		}
+ 		int64_t e = f->show.lost_ns != 0 ? now_ns - f->show.lost_ns : INT64_MAX;
+ 		struct xrt_vec3 q;
+-		if (e <= SHOW_COAST_NS && imu_origin(f, at_ns, now_ns, &q)) {
++		if (e <= SHOW_COAST_NS && imu_origin(f, at_ns, now_ns, &q, NULL)) {
+ 			// the accelerometer carries the hand on and stops it (bounded: q2_ctrl_imupos.h); the ease onto the
+ 			// estimate starts from where it is at the end
+ 			p = q;
+@@ -1107,6 +1134,8 @@ q2_ctrl_fusion_show(struct q2_ctrl_fusion *f,
+ 		}
+ 	}
+ 	f->show.tracked = tracked;
++	f->show.have_vel = have_vel;
++	f->show.vel = vel;
+ 	int64_t ahead = at_ns - now_ns;
+ 	f->show.ahead_ns = ahead < 0 ? 0 : ahead > MAX_EXTRAPOLATE_NS ? MAX_EXTRAPOLATE_NS : ahead;
+ 	f->show.shown = p;
+diff --git a/src/xrt/drivers/quest2/q2_ctrl_fusion.h b/src/xrt/drivers/quest2/q2_ctrl_fusion.h
+index b4409fb2..c0a076ea 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl_fusion.h
++++ b/src/xrt/drivers/quest2/q2_ctrl_fusion.h
+@@ -268,6 +268,8 @@ struct q2_ctrl_fusion
+ 		bool have_shown, tracked; //!< something was shown; the last query showed a tracked position
+ 		bool from_imu;            //!< the last tracked query was shown from the accelerometer
+ 		struct xrt_vec3 shown;    //!< the last position shown
++		bool have_vel;            //!< @ref vel is the hand's (q2_ctrl_fusion_velocity)
++		struct xrt_vec3 vel;      //!< the velocity that goes with it
+ 		int64_t lost_ns;          //!< when the last tracked stretch ended
+ 		struct xrt_vec3 lost_pos;   //!< what was shown then (with the accelerometer: where it carried the hand)
+ 		struct xrt_vec3 loss_start; //!< what was shown when the loss began
+@@ -384,6 +386,14 @@ q2_ctrl_fusion_show(struct q2_ctrl_fusion *f,
+                     struct xrt_pose *out,
+                     bool *out_aligned);
+ 
++/*!
++ * The velocity of the LED model's origin (tracking space) at the time and with the position the last
++ * q2_ctrl_fusion_show gave. False, with @p out zero, when that position was not tracked (held, carried on after a loss
++ * or estimated) or the velocity is not known yet (a hand just found).
++ */
++bool
++q2_ctrl_fusion_velocity(const struct q2_ctrl_fusion *f, struct xrt_vec3 *out);
++
+ //! The window statistics so far, and reset them.
+ void
+ q2_ctrl_fusion_take_show_stats(struct q2_ctrl_fusion *f, struct q2_ctrl_fusion_show_stats *out);
+diff --git a/src/xrt/drivers/quest2/q2_ctrl_imupos.c b/src/xrt/drivers/quest2/q2_ctrl_imupos.c
+index 957309ae..e5f6789b 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl_imupos.c
++++ b/src/xrt/drivers/quest2/q2_ctrl_imupos.c
+@@ -398,6 +398,12 @@ q2_imupos_predict(const struct q2_imupos *s,
+ 	return true;
+ }
+ 
++float
++q2_imupos_vel_sigma(const struct q2_imupos *s)
++{
++	return (float)sqrt(s->P[1][1]);
++}
++
+ float
+ q2_imupos_bias_len(const struct q2_imupos *s)
+ {
+diff --git a/src/xrt/drivers/quest2/q2_ctrl_imupos.h b/src/xrt/drivers/quest2/q2_ctrl_imupos.h
+index 3a4b18ad..bbab0ef0 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl_imupos.h
++++ b/src/xrt/drivers/quest2/q2_ctrl_imupos.h
+@@ -120,6 +120,10 @@ q2_imupos_predict(const struct q2_imupos *s,
+                   struct xrt_vec3 *out_p,
+                   struct xrt_vec3 *out_v);
+ 
++//! How uncertain the velocity at the anchor is (m/s, 1 sigma, one axis): large after a start, until poses settle it.
++float
++q2_imupos_vel_sigma(const struct q2_imupos *s);
++
+ //! The bias estimate's size (m/s^2), for the log.
+ float
+ q2_imupos_bias_len(const struct q2_imupos *s);
+diff --git a/src/xrt/drivers/quest2/q2_ctrl_pose.c b/src/xrt/drivers/quest2/q2_ctrl_pose.c
+index 2b1eb1f9..58bd0545 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl_pose.c
++++ b/src/xrt/drivers/quest2/q2_ctrl_pose.c
+@@ -9,6 +9,7 @@
+ #include "q2_ctrl_pose.h"
+ 
+ #include "math/m_api.h"
++#include "math/m_vec3.h"
+ 
+ #include <string.h>
+ 
+@@ -66,3 +67,32 @@ q2_ctrl_aim_from_grip_pose(const struct xrt_pose *grip, const struct xrt_pose *a
+ 	math_pose_invert(aim_from_grip, &grip_from_aim);
+ 	math_pose_transform(grip, &grip_from_aim, out_aim);
+ }
++
++void
++q2_ctrl_relation(const struct xrt_pose *at, const struct xrt_vec3 *aim_position, const struct xrt_quat *aim_rot,
++                 const struct xrt_vec3 *gyro, const struct xrt_vec3 *aim_velocity, bool tracked, bool have_imu,
++                 bool lost, struct xrt_space_relation *out)
++{
++	struct xrt_space_relation rel = XRT_SPACE_RELATION_ZERO;
++	int flags = XRT_SPACE_RELATION_POSITION_VALID_BIT;
++	rel.pose = *at;
++	math_quat_rotate_derivative(aim_rot, gyro, &rel.angular_velocity); // one rigid body: the same for every point
++	if (tracked) {
++		flags |= XRT_SPACE_RELATION_POSITION_TRACKED_BIT;
++	}
++	if (have_imu) {
++		flags |= XRT_SPACE_RELATION_ORIENTATION_VALID_BIT;
++	}
++	if (have_imu && !lost) {
++		flags |= XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT;
++	}
++	if (have_imu && !lost && tracked && aim_velocity != NULL) {
++		// the turn moves a point off the aim's origin as well
++		struct xrt_vec3 arm = m_vec3_sub(at->position, *aim_position), turn;
++		math_vec3_cross(&rel.angular_velocity, &arm, &turn);
++		rel.linear_velocity = m_vec3_add(*aim_velocity, turn);
++		flags |= XRT_SPACE_RELATION_LINEAR_VELOCITY_VALID_BIT;
++	}
++	rel.relation_flags = (enum xrt_space_relation_flags)flags;
++	*out = rel;
++}
+diff --git a/src/xrt/drivers/quest2/q2_ctrl_pose.h b/src/xrt/drivers/quest2/q2_ctrl_pose.h
+index bef33a9c..c082c21e 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl_pose.h
++++ b/src/xrt/drivers/quest2/q2_ctrl_pose.h
+@@ -66,6 +66,21 @@ void
+ q2_ctrl_aim_from_grip_pose(const struct xrt_pose *grip, const struct xrt_pose *aim_from_grip,
+                            struct xrt_pose *out_aim);
+ 
++/*!
++ * The relation for a pose query: @p at (the grip or the aim), with the velocities of that point.
++ *
++ * @param aim_position Where @p aim_velocity holds: the aim's origin, tracking space.
++ * @param gyro         Turn rate about the axes of @p aim_rot, rad/s.
++ * @param aim_velocity Tracking space, m/s; NULL when it is not known. Given out only with a tracked position.
++ * @param tracked      The position is tracked (else held or estimated).
++ * @param have_imu     The controller has been heard, so there is an orientation.
++ * @param lost         It is off the link now.
++ */
++void
++q2_ctrl_relation(const struct xrt_pose *at, const struct xrt_vec3 *aim_position, const struct xrt_quat *aim_rot,
++                 const struct xrt_vec3 *gyro, const struct xrt_vec3 *aim_velocity, bool tracked, bool have_imu,
++                 bool lost, struct xrt_space_relation *out);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index b2e15bef..961fa45a 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -35,7 +35,7 @@ set(tests
+     tests_vec3_angle
+ 	)
+ if(XRT_BUILD_DRIVER_QUEST2)
+-	list(APPEND tests tests_quest2_pad tests_q2_head_sim)
++	list(APPEND tests tests_quest2_pad tests_q2_head_sim tests_q2_ctrl_velocity)
+ endif()
+ if(XRT_HAVE_D3D11)
+ 	list(APPEND tests tests_aux_d3d_d3d11 tests_comp_client_d3d11)
+@@ -123,6 +123,10 @@ if(XRT_BUILD_DRIVER_QUEST2)
+ 	target_include_directories(tests_quest2_pad PRIVATE ../src/xrt/drivers)
+ 	target_link_libraries(tests_q2_head_sim PRIVATE drv_quest2 xrt-interfaces)
+ 	target_include_directories(tests_q2_head_sim PRIVATE ../src/xrt/drivers)
++	target_link_libraries(tests_q2_ctrl_velocity PRIVATE drv_quest2 aux_math xrt-interfaces)
++	target_include_directories(
++		tests_q2_ctrl_velocity PRIVATE ../src/xrt/drivers ../src/xrt/state_trackers/steamvr_drv
++		)
+ endif()
+ 
+ if(XRT_BUILD_DRIVER_HANDTRACKING)
+diff --git a/tests/tests_q2_ctrl_velocity.cpp b/tests/tests_q2_ctrl_velocity.cpp
+new file mode 100644
+index 00000000..520d42e5
+--- /dev/null
++++ b/tests/tests_q2_ctrl_velocity.cpp
+@@ -0,0 +1,346 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief The Quest 2 controllers' velocity: from the tracker to the pose SteamVR is given, against known motions.
++ */
++
++#include "quest2/q2_ctrl_fusion.h"
++#include "quest2/q2_ctrl_pose.h"
++
++#include "ovrd_controller_origin.hpp"
++
++#include "math/m_space.h"
++
++#include "catch_amalgamated.hpp"
++
++#include <cmath>
++#include <functional>
++#include <random>
++#include <vector>
++
++
++namespace {
++
++using Path = std::function<struct xrt_pose(double)>; //!< The LED model's origin (the aim) at a time in seconds.
++
++int64_t
++ns(double t)
++{
++	return (int64_t)llround(1e9 + t * 1e9);
++}
++
++struct xrt_quat
++turned(struct xrt_vec3 axis, double angle)
++{
++	struct xrt_quat q;
++	math_quat_from_angle_vector((float)angle, &axis, &q);
++	return q;
++}
++
++//! The controller's turn rate about its own axes.
++struct xrt_vec3
++gyro_at(const Path &path, double t)
++{
++	const double h = 0.001;
++	struct xrt_quat a = path(t - h).orientation, b = path(t + h).orientation, d;
++	math_quat_unrotate(&a, &b, &d);
++	const float k = (d.w < 0 ? -2.0f : 2.0f) / (float)(2 * h);
++	return {d.x * k, d.y * k, d.z * k};
++}
++
++struct Sample
++{
++	double t;
++	bool tracked;
++	struct xrt_space_relation grip, aim, origin; //!< origin: the pose the SteamVR driver gives.
++};
++
++struct Hand
++{
++	struct xrt_vec3 imu = {0.010f, -0.015f, 0.042f}; //!< The accelerometer's place in the LED model.
++	struct xrt_pose aim_from_grip = {turned({1, 0, 0}, 0.8), {0.01f, -0.02f, 0.05f}};
++	double noise_m = 0.003;
++	double poses_stop = 1e9;
++	bool accelerometer = true;
++
++	struct xrt_pose
++	origin_in_aim() const
++	{
++		struct xrt_quat aim_in_grip;
++		math_quat_invert(&aim_from_grip.orientation, &aim_in_grip);
++		const struct xrt_pose o = ovrd_origin_in_grip(&ovrd_origin_touch, XRT_HAND_RIGHT, &aim_in_grip);
++		struct xrt_pose out;
++		math_pose_transform(&aim_from_grip, &o, &out);
++		return out;
++	}
++
++	//! 500 IMU samples and 30 poses a second, the poses 25 ms late; asked 120 times a second for the time of asking.
++	std::vector<Sample>
++	run(const Path &path, double end) const
++	{
++		std::mt19937 rng(1);
++		std::normal_distribution<double> gauss;
++		const struct xrt_pose same = XRT_POSE_IDENTITY;
++		struct q2_ctrl_fusion f;
++		q2_ctrl_fusion_init(&f, &same, 150000000LL);
++		if (accelerometer) {
++			q2_ctrl_fusion_set_imu(&f, &imu, 300000000LL);
++		}
++
++		std::vector<Sample> out;
++		int pose = 0, query = 0;
++		for (int i = 0; i * 0.002 <= end; i++) {
++			const double t = i * 0.002;
++			const struct xrt_quat rot = path(t).orientation;
++			auto point = [&](double at, double v[3]) {
++				struct xrt_pose p = path(at);
++				struct xrt_vec3 r;
++				math_quat_rotate_vec3(&p.orientation, &imu, &r);
++				v[0] = (double)p.position.x + r.x, v[1] = (double)p.position.y + r.y;
++				v[2] = (double)p.position.z + r.z;
++			};
++			const double h = 0.004;
++			double a[3], b[3], c[3];
++			point(t - h, a), point(t, b), point(t + h, c);
++			struct xrt_vec3 force = {(float)((a[0] - 2 * b[0] + c[0]) / (h * h)),
++			                         (float)((a[1] - 2 * b[1] + c[1]) / (h * h) + 9.80665),
++			                         (float)((a[2] - 2 * b[2] + c[2]) / (h * h))};
++			struct xrt_quat back;
++			math_quat_invert(&rot, &back);
++			math_quat_rotate_vec3(&back, &force, &force);
++			const float accel[3] = {force.x + 0.08f + (float)(0.05 * gauss(rng)),
++			                        force.y - 0.05f + (float)(0.05 * gauss(rng)),
++			                        force.z + 0.08f + (float)(0.05 * gauss(rng))};
++			q2_ctrl_fusion_imu(&f, ns(t), &rot);
++			q2_ctrl_fusion_accel(&f, ns(t), &rot, accel);
++
++			if (pose / 30.0 + 0.025 <= t) {
++				const double at = pose++ / 30.0;
++				struct xrt_pose p = path(at);
++				p.position.x += (float)(noise_m * gauss(rng));
++				p.position.y += (float)(noise_m * gauss(rng));
++				p.position.z += (float)(noise_m * gauss(rng));
++				const struct q2_ctrl_fusion_obs seen = {Q2_CTRL_FUSION_CONFIRMED, false, false, false, false};
++				if (at < poses_stop) {
++					q2_ctrl_fusion_optical_at(&f, ns(at), ns(t), &p, &seen);
++				}
++			}
++			if (query / 120.0 > t) {
++				continue;
++			}
++			query++;
++
++			const struct xrt_vec3 estimate = {0.2f, 0.7f, -0.3f}, gyro = gyro_at(path, t);
++			struct xrt_pose aim;
++			struct xrt_vec3 v;
++			bool aligned;
++			Sample s = {};
++			s.t = t;
++			s.tracked = q2_ctrl_fusion_show(&f, ns(t), ns(t), &rot, &estimate, &aim, &aligned);
++			const struct xrt_vec3 *vel = q2_ctrl_fusion_velocity(&f, &v) ? &v : NULL;
++			struct xrt_pose grip;
++			q2_ctrl_grip_from_aim(&aim, &aim_from_grip, &grip);
++			q2_ctrl_relation(&aim, &aim.position, &aim.orientation, &gyro, vel, s.tracked, true, false, &s.aim);
++			q2_ctrl_relation(&grip, &aim.position, &aim.orientation, &gyro, vel, s.tracked, true, false, &s.grip);
++
++			struct xrt_quat aim_in_grip;
++			math_quat_invert(&aim_from_grip.orientation, &aim_in_grip);
++			const struct xrt_pose o = ovrd_origin_in_grip(&ovrd_origin_touch, XRT_HAND_RIGHT, &aim_in_grip);
++			struct xrt_relation_chain chain = {};
++			m_relation_chain_push_pose(&chain, &o);
++			m_relation_chain_push_relation(&chain, &s.grip);
++			m_relation_chain_resolve(&chain, &s.origin);
++			out.push_back(s);
++		}
++		return out;
++	}
++};
++
++struct xrt_vec3
++point_at(const Path &path, const struct xrt_pose &in_aim, double t)
++{
++	struct xrt_pose p = path(t), out;
++	math_pose_transform(&p, &in_aim, &out);
++	return out.position;
++}
++
++struct xrt_vec3
++speed_at(const Path &path, const struct xrt_pose &in_aim, double t)
++{
++	const double h = 0.002;
++	return m_vec3_mul_scalar(m_vec3_sub(point_at(path, in_aim, t + h), point_at(path, in_aim, t - h)),
++	                         (float)(1 / (2 * h)));
++}
++
++bool
++has_velocity(const struct xrt_space_relation &r)
++{
++	return (r.relation_flags & XRT_SPACE_RELATION_LINEAR_VELOCITY_VALID_BIT) != 0;
++}
++
++//! Where a runtime puts the point @p ahead seconds on, as SteamVR does.
++struct xrt_vec3
++ahead_of(const struct xrt_space_relation &r, double ahead)
++{
++	return m_vec3_add(r.pose.position, m_vec3_mul_scalar(r.linear_velocity, (float)ahead));
++}
++
++struct xrt_pose
++waving(double t)
++{
++	struct xrt_pose p;
++	const struct xrt_quat a = turned({0, 1, 0}, 0.6 * sin(2 * M_PI * 1.1 * t));
++	const struct xrt_quat b = turned({1, 0, 0}, 0.4 * sin(2 * M_PI * 0.9 * t + 0.5));
++	math_quat_rotate(&a, &b, &p.orientation);
++	p.position = {(float)(0.25 + 0.15 * sin(2 * M_PI * 1.2 * t)), (float)(1.05 + 0.08 * sin(2 * M_PI * 0.7 * t + 1)),
++	              (float)(-0.4 + 0.12 * sin(2 * M_PI * 1.5 * t + 2))};
++	return p;
++}
++
++struct xrt_pose
++resting(double)
++{
++	return {turned({1, 0, 0}, 0.3), {0.25f, 1.05f, -0.4f}};
++}
++
++constexpr double kStart = 2.0, kUp = 0.12, kFast = 0.04, kStop = 0.05;
++
++//! Forward from rest, up to @p speed in kUp, at it for kFast, stopped within kStop.
++Path
++punch(double speed)
++{
++	return [speed](double t) {
++		auto ramp = [](double u, double T) { // distance while the speed rises smoothly from 0 to 1 over T
++			const double x = u <= 0 ? 0 : u >= T ? 1 : u / T;
++			return T * (x * x * x - x * x * x * x / 2) + (u > T ? u - T : 0);
++		};
++		const double u = t - kStart;
++		struct xrt_pose p = resting(t);
++		p.position.z -= (float)(speed * (ramp(u, kUp) - ramp(u - kUp - kFast, kStop)));
++		return p;
++	};
++}
++
++} // namespace
++
++TEST_CASE("q2_ctrl_velocity_waving")
++{
++	// a turning hand: each point has its own velocity
++	const Hand hand;
++	const struct xrt_pose at_aim = XRT_POSE_IDENTITY, at_origin = hand.origin_in_aim();
++	double worst_grip = 0, worst_aim = 0, worst_origin = 0, apart = 0;
++	int n = 0;
++	for (const Sample &s : hand.run(waving, 6)) {
++		if (s.t < 1) {
++			continue;
++		}
++		n++;
++		REQUIRE(has_velocity(s.grip));
++		REQUIRE(has_velocity(s.aim));
++		REQUIRE(has_velocity(s.origin));
++		auto off = [&](const struct xrt_space_relation &r, const struct xrt_pose &in_aim) {
++			return (double)m_vec3_len(m_vec3_sub(r.linear_velocity, speed_at(waving, in_aim, s.t)));
++		};
++		worst_grip = std::max(worst_grip, off(s.grip, hand.aim_from_grip));
++		worst_aim = std::max(worst_aim, off(s.aim, at_aim));
++		worst_origin = std::max(worst_origin, off(s.origin, at_origin));
++		apart = std::max(apart, (double)m_vec3_len(m_vec3_sub(s.grip.linear_velocity, s.aim.linear_velocity)));
++	}
++	CHECK(n == 601);
++	CHECK(worst_grip < 0.15);
++	CHECK(worst_aim < 0.15);
++	CHECK(worst_origin < 0.15);
++	CHECK(apart > 0.2); // so a missing lever arm shows
++}
++
++TEST_CASE("q2_ctrl_velocity_resting")
++{
++	// a velocity's noise must not shake a hand at rest: SteamVR shows it 50 ms ahead
++	const Hand hand;
++	double speed = 0, with = 0, without = 0;
++	const std::vector<Sample> all = hand.run(resting, 10);
++	for (size_t i = 1; i < all.size(); i++) {
++		if (all[i].t < 1) {
++			continue;
++		}
++		const struct xrt_space_relation &now = all[i].origin, &last = all[i - 1].origin;
++		REQUIRE(has_velocity(now));
++		speed = std::max(speed, (double)m_vec3_len(now.linear_velocity));
++		with += m_vec3_len_sqrd(m_vec3_sub(ahead_of(now, 0.05), ahead_of(last, 0.05)));
++		without += m_vec3_len_sqrd(m_vec3_sub(now.pose.position, last.pose.position));
++	}
++	CHECK(speed < 0.05);
++	CHECK(sqrt(with) < 1.05 * sqrt(without));
++}
++
++TEST_CASE("q2_ctrl_velocity_punch")
++{
++	const Hand hand;
++	const double speed = GENERATE(3.0, 4.0, 5.0);
++	const Path path = punch(speed);
++	const struct xrt_pose at_origin = hand.origin_in_aim();
++	double peak = 0, behind = 0;
++	for (const Sample &s : hand.run(path, 3)) {
++		if (s.t < kStart || s.t > kStart + kUp + kFast) {
++			continue;
++		}
++		peak = std::max(peak, -(double)s.origin.linear_velocity.z);
++		if (s.t + 0.044 <= kStart + kUp + kFast) {
++			behind = std::max(behind, (double)(ahead_of(s.origin, 0.044).z - point_at(path, at_origin, s.t + 0.044).z));
++		}
++	}
++	CHECK(peak == Catch::Approx(speed).margin(0.15 * speed));
++	CHECK(behind < 0.4 * speed * 0.044); // without a velocity it is about speed x 0.044 s
++}
++
++TEST_CASE("q2_ctrl_velocity_not_tracked")
++{
++	SECTION("before the hand is found, and once the poses stop")
++	{
++		Hand hand;
++		hand.poses_stop = 2;
++		int without = 0;
++		for (const Sample &s : hand.run(waving, 4)) {
++			if (s.tracked) {
++				continue;
++			}
++			without++;
++			CHECK_FALSE(has_velocity(s.origin));
++			CHECK_FALSE(has_velocity(s.grip));
++			CHECK(m_vec3_len(s.grip.linear_velocity) == 0.0f);
++		}
++		CHECK(without > 200);
++	}
++
++	SECTION("off the link")
++	{
++		const struct xrt_pose p = resting(0);
++		const struct xrt_vec3 none = {0, 0, 0}, v = {1, 0, 0};
++		struct xrt_space_relation r;
++		q2_ctrl_relation(&p, &p.position, &p.orientation, &none, &v, true, true, true, &r);
++		CHECK(r.relation_flags == (XRT_SPACE_RELATION_POSITION_VALID_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT |
++		                           XRT_SPACE_RELATION_ORIENTATION_VALID_BIT));
++		CHECK(r.linear_velocity.x == 0.0f);
++	}
++}
++
++TEST_CASE("q2_ctrl_velocity_without_the_accelerometer")
++{
++	// the straight line through the last 0.2 s of poses: slower to follow, but a velocity
++	Hand hand;
++	hand.accelerometer = false;
++	const Path steady = [](double t) {
++		struct xrt_pose p = resting(t);
++		p.position.x = (float)(-0.4 + 0.3 * t);
++		return p;
++	};
++	double worst = 0;
++	for (const Sample &s : hand.run(steady, 3)) {
++		if (s.t >= 1 && has_velocity(s.aim)) {
++			worst = std::max(worst, fabs((double)s.aim.linear_velocity.x - 0.3));
++		}
++	}
++	CHECK(worst > 0);
++	CHECK(worst < 0.1);
++}
