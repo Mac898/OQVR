@@ -194,7 +194,7 @@ One headset, on Quest OS `UP1A.231005.007.A1` (`52056330088900150`).
 | Setting up from scratch, SteamVR import included | works |
 | Steam Link, worn: Beat Saber, SUPERHOT VR, Half-Life: Alyx | works: picture, aim, throwing and vibration |
 | Steam Link, not worn, 3 minutes at 120 Hz | no stalls |
-| WiVRn v26.11 | Beat Saber, worn, with this project's server |
+| WiVRn v26.11 | Beat Saber, worn, with this project's server; a stock server on a table |
 | An OpenXR application on the headset at 120 Hz | 117 to 120 new pictures per second |
 | Bluetooth headphones and one gamepad | pair from the menu; the headphones play the PC's sound |
 | Sleep and wake, by key and by taking the headset off | works |

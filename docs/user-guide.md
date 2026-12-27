@@ -12,7 +12,7 @@ and the known limits.
   the app warns on the others. v74 and older are unsupported.
 - A Wi-Fi network with a WPA2 passphrase. WPA3, open and enterprise networks do not work.
 - Touch controllers paired in Android. Linux cannot pair new ones.
-- A PC with a WiVRn v26.11 server. A stock one should do (not run yet); one with this project's patches
+- A PC with a WiVRn v26.11 server. A stock one works (tried on a table, not worn); one with this project's patches
   [is better](building.md#5-the-pc-server). Version 26.9 and older refuse the headset.
 
 ## Install the app

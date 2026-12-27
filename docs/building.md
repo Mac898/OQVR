@@ -44,8 +44,8 @@ so add `ALLOW_UNREVIEWED=1`. The other options, signing keys and the installer a
 
 ## 5. The PC server
 
-The headset speaks the same protocol as a stock WiVRn v26.11 server, for example the Flatpak, so one should work. That has
-not been run yet. Older versions refuse it with "Incompatible
+The headset speaks the same protocol as a stock WiVRn v26.11 server, and streams from one
+(built from WiVRn's own source and tried on a table with HEVC; the Flatpak has not been tried). Older versions refuse it with "Incompatible
 server version". This project's server is better in these points:
 
 | Without the patches | What you notice |
