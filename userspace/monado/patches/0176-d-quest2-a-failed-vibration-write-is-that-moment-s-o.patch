@@ -1,0 +1,318 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Sun, 27 Dec 2026 17:10:47 +1100
+Subject: [PATCH] d/quest2: a failed vibration write is that moment's only
+
+A controller that dropped off the radio for a second made one write fail, and that ended vibration on both hands until
+the service was started again.
+
+Now a failed write drops what that hand was asked for and nothing else. Nothing more is written to it for 250 ms, nor
+while the link says it is gone, and what is asked for meanwhile is dropped, not played late. The stop it may owe is
+tried until the controller has stopped by itself. Only the kernel's switch being off still ends vibration for the run.
+
+The log has one line when a hand starts to fail, with the status as a signed number, and one when it works again.
+---
+ src/xrt/drivers/quest2/q2_controller.c | 37 ++++++++------
+ src/xrt/drivers/quest2/q2_hap.c        | 67 ++++++++++++++++++++++++--
+ src/xrt/drivers/quest2/q2_hap.h        | 28 +++++++++--
+ 3 files changed, 112 insertions(+), 20 deletions(-)
+
+diff --git a/src/xrt/drivers/quest2/q2_controller.c b/src/xrt/drivers/quest2/q2_controller.c
+index f48628f3..351f908e 100644
+--- a/src/xrt/drivers/quest2/q2_controller.c
++++ b/src/xrt/drivers/quest2/q2_controller.c
+@@ -289,7 +289,7 @@ struct q2_ctrl_sys
+ 	int64_t orient_predict_ns;
+ 
+ 	//! OQVR_CTRL_HAPTICS: the one sender thread (hap_lock, hap_cond: a new request or stop).
+-	bool hap_on, hap_started, hap_stop, hap_failed;
++	bool hap_on, hap_started, hap_stop, hap_refused; //!< refused: the kernel's switch is off
+ 	bool hap_idle;   //!< the idle mode: requests dropped, nothing written
+ 	bool hap_parked; //!< the sender waits in the idle mode (no write in flight)
+ 	pthread_t hap_thread;
+@@ -1131,6 +1131,7 @@ input_cb(void *user, int hand, int64_t ts_ns, const struct q2_ctrl_input *in)
+ 		return;
+ 	}
+ 	os_mutex_lock(&c->lock);
++	const bool went = in->lost != c->in.lost;
+ 	c->in = *in;
+ 	c->in_ns = ts_ns;
+ 	c->have_input = true;
+@@ -1148,6 +1149,12 @@ input_cb(void *user, int hand, int64_t ts_ns, const struct q2_ctrl_input *in)
+ 	if (menu) {
+ 		u_system_menu_toggle("right Meta button");
+ 	}
++	if (went) {
++		pthread_mutex_lock(&sys->hap_lock);
++		q2_hap_gone(&sys->hap[hand], in->lost, (int64_t)os_monotonic_get_ns());
++		pthread_cond_signal(&sys->hap_cond);
++		pthread_mutex_unlock(&sys->hap_lock);
++	}
+ 	if (in->lost) {
+ 		return; // nothing to load or send for a controller that is gone
+ 	}
+@@ -1176,7 +1183,7 @@ hap_wait_until(struct q2_ctrl_sys *sys, int64_t now, int64_t until)
+ /*!
+  * The sender (q2_hap.h's plan): one write at a time, no lock held while it waits for its status; it wakes on a
+  * request, at the plan's next time, or on stop. On stop every hand's stop is finished (both 0) within
+- * Q2_HAP_CLOSE_NS, then it ends; after a failed write (or the kernel's switch off) only that last stop is tried.
++ * Q2_HAP_CLOSE_NS, then it ends. A failed write is this hand's alone (q2_hap.h); the kernel's switch off ends haptics.
+  */
+ static void *
+ hap_thread(void *ptr)
+@@ -1197,7 +1204,7 @@ hap_thread(void *ptr)
+ 		}
+ 		sys->hap_parked = false;
+ 		int64_t now = (int64_t)os_monotonic_get_ns();
+-		bool stopping = sys->hap_stop || sys->hap_failed;
++		bool stopping = sys->hap_stop || sys->hap_refused;
+ 		if (sys->hap_stop && close_by == INT64_MAX) {
+ 			close_by = now + Q2_HAP_CLOSE_NS;
+ 		}
+@@ -1237,6 +1244,8 @@ hap_thread(void *ptr)
+ 		pthread_mutex_lock(&sys->hap_lock);
+ 		now = (int64_t)os_monotonic_get_ns();
+ 		struct q2_hap_state *hh = &sys->hap[hand];
++		const bool was_failing = hh->failing;
++		const int64_t failing_ns = hh->failing_ns;
+ 		enum q2_hap_outcome o = q2_hap_done(hh, want, st, now);
+ 		sys->hap_last = hand;
+ 		const char *why = NULL;
+@@ -1256,28 +1265,28 @@ hap_thread(void *ptr)
+ 			break;
+ 		case Q2_HAP_OFF:
+ 			why = " (refused by the kernel: its haptics switch is off): haptics off for this run";
+-			sys->hap_failed = true;
++			sys->hap_refused = true;
+ 			hh->zeros_owed = 0;
+ 			hh->sent = 0; // a 0 would be refused the same way
+ 			break;
+ 		case Q2_HAP_FAILED:
+-			why = ": haptics off for this run (one last 0 is tried)";
+-			if (sys->hap_failed || want == 0) {
+-				hh->zeros_owed = 0;
+-				hh->sent = 0; // the last 0 was this one: nothing more
+-			} else {
+-				hh->zeros_owed = 1; // one last 0
+-				hh->sent = 0;
++			why = was_failing ? NULL : ": this controller's vibrations are dropped until it answers again";
++			if (stopping) {
++				hh->zeros_owed = 0; // closing: the controller stops by itself
+ 			}
+-			sys->hap_failed = true;
+ 			break;
+ 		}
++		bool back = o == Q2_HAP_OK && was_failing;
+ 		bool say = (o == Q2_HAP_OK && hh->writes == 1) || why != NULL;
+-		if (say || say_cap) {
++		if (say || say_cap || back) {
+ 			pthread_mutex_unlock(&sys->hap_lock);
+ 			if (say) {
+ 				SAY("%s: haptic write reg 0x%02x amplitude %d status %lld%s\n", hand ? "right" : "left",
+-				    Q2_CTRL_HAPTIC_REG, want, (long long)st, why ? why : "");
++				    Q2_CTRL_HAPTIC_REG, want, (long long)q2_hap_status(st), why ? why : "");
++			}
++			if (back) {
++				SAY("%s: haptics work again after %.0f ms\n", hand ? "right" : "left",
++				    (double)(now - failing_ns) / 1e6);
+ 			}
+ 			if (say_cap) {
+ 				SAY("haptics: drive cap reached (%s, status %lld): the request is dropped, the controller "
+diff --git a/src/xrt/drivers/quest2/q2_hap.c b/src/xrt/drivers/quest2/q2_hap.c
+index 6eb91a94..6f11275f 100644
+--- a/src/xrt/drivers/quest2/q2_hap.c
++++ b/src/xrt/drivers/quest2/q2_hap.c
+@@ -84,6 +84,40 @@ waiting(const struct q2_hap_state *h)
+ 	return h->held && h->amp > 0.0f && !(h->sent > 0 && pulse_byte(h) == h->sent);
+ }
+ 
++//! What is asked for is over, and a stop is owed until the controller has stopped by itself.
++static void
++drop_and_stop(struct q2_hap_state *h, int64_t now)
++{
++	q2_hap_end(h);
++	h->amp = 0.0f;
++	h->end_ns = now;
++	h->zeros_owed = 2;
++	h->sent = 0;
++	h->stop_by_ns = now + Q2_HAP_SELF_STOP_NS;
++}
++
++void
++q2_hap_gone(struct q2_hap_state *h, bool gone, int64_t now)
++{
++	if (gone && !h->gone) {
++		if (q2_hap_pending_stop(h)) {
++			drop_and_stop(h, now);
++		} else {
++			q2_hap_end(h);
++			h->amp = 0.0f;
++		}
++	} else if (!gone && h->gone) {
++		h->next_ok_ns = 0;
++	}
++	h->gone = gone;
++}
++
++int64_t
++q2_hap_status(int64_t status)
++{
++	return status > 0 && status <= 0xffffffffLL ? (int64_t)(int32_t)(uint32_t)status : status;
++}
++
+ void
+ q2_hap_request(struct q2_hap_state *h, float amp, int64_t dur_ns, float freq_hz, int64_t now)
+ {
+@@ -112,6 +146,10 @@ q2_hap_request(struct q2_hap_state *h, float amp, int64_t dur_ns, float freq_hz,
+ 	s->req_amp[amp_byte(amp) / 32]++;
+ 	int64_t d = dur_ns <= 0 ? Q2_HAP_MIN_DURATION_NS : dur_ns;
+ 	int64_t end = d >= INT64_MAX - now ? INT64_MAX : now + d;
++	if (h->gone || (h->failing && now < h->next_ok_ns)) {
++		s->dropped++; // not kept: it would be played late
++		return;
++	}
+ 	if (h->held && h->amp > 0.0f) {
+ 		// Not written yet: merge by the strongest amplitude and the latest end, never lose the stronger pulse.
+ 		s->merged++;
+@@ -172,6 +210,8 @@ q2_hap_idle(struct q2_hap_state *h)
+ 	h->sent = 0;
+ 	h->next_ok_ns = 0;
+ 	h->zero_ok_ns = 0;
++	h->stop_by_ns = 0;
++	h->failing = false;
+ }
+ 
+ static void
+@@ -186,6 +226,9 @@ wake_at(int64_t *wake, int64_t t)
+ static int
+ next_byte(const struct q2_hap_state *h, int64_t now, bool stopping, int64_t *wake)
+ {
++	if (h->gone) {
++		return -1; // q2_hap_gone wakes it
++	}
+ 	if (now < h->next_ok_ns) {
+ 		wake_at(wake, h->next_ok_ns);
+ 		return -1;
+@@ -205,7 +248,7 @@ next_byte(const struct q2_hap_state *h, int64_t now, bool stopping, int64_t *wak
+ 	if (h->sent > 0) {
+ 		return 0; // the first 0 of a stop
+ 	}
+-	if (h->zeros_owed > 0) {
++	if (h->zeros_owed > 0 && (h->stop_by_ns == 0 || now < h->stop_by_ns)) {
+ 		if (now < h->zero_ok_ns) {
+ 			wake_at(wake, h->zero_ok_ns);
+ 			return -1;
+@@ -239,13 +282,19 @@ q2_hap_done(struct q2_hap_state *h, int byte, int64_t status, int64_t now)
+ {
+ 	h->last_status = status;
+ 	// The MCU's status is a u32: a negative errno arrives as its two's complement.
+-	int64_t mcu = (status > 1 && status <= 0xffffffffLL) ? (int64_t)(int32_t)(uint32_t)status : 0;
++	int64_t mcu = status > 1 ? q2_hap_status(status) : 0;
+ 	if (status == 1 || mcu == MCU_LINK_DOWN) {
+ 		h->next_ok_ns = now + Q2_HAP_NOT_SENT_NS;
++		if (h->held && now >= h->end_ns) {
++			q2_hap_end(h); // over before it could be sent: not played late
++			h->amp = 0.0f;
++		}
+ 		return Q2_HAP_NOT_SENT;
+ 	}
+ 	h->writes++;
+ 	if (status == 0) {
++		h->failing = false;
++		h->stop_by_ns = 0;
+ 		if (h->sent > 0) {
+ 			h->st.wr_dur[dur_bin(now - h->sent_ns > 0 ? now - h->sent_ns : 1)]++;
+ 		}
+@@ -293,5 +342,17 @@ q2_hap_done(struct q2_hap_state *h, int byte, int64_t status, int64_t now)
+ 		return Q2_HAP_CAPPED;
+ 	}
+ 	h->failed++;
+-	return status == -EPERM ? Q2_HAP_OFF : Q2_HAP_FAILED;
++	if (status == -EPERM) {
++		return Q2_HAP_OFF;
++	}
++	if (!h->failing) {
++		h->failing = true;
++		h->failing_ns = now;
++	}
++	// The failed byte may have arrived. A 0 that fails again leaves the time to give up as it is.
++	int64_t stop_by = byte == 0 ? h->stop_by_ns : 0;
++	drop_and_stop(h, now);
++	h->stop_by_ns = stop_by != 0 ? stop_by : h->stop_by_ns;
++	h->next_ok_ns = now + Q2_HAP_FAILED_NS;
++	return Q2_HAP_FAILED;
+ }
+diff --git a/src/xrt/drivers/quest2/q2_hap.h b/src/xrt/drivers/quest2/q2_hap.h
+index d9260a9b..8d1faf48 100644
+--- a/src/xrt/drivers/quest2/q2_hap.h
++++ b/src/xrt/drivers/quest2/q2_hap.h
+@@ -28,7 +28,10 @@
+  *   the hand's next write, so a status is never taken for the wrong write;
+  * - -EBUSY (the kernel's one command slot) and the MCU's relay queue full are retried shortly; the link not up (or
+  *   the controller's id not known yet) is retried later; -EPERM (the kernel's switch off) ends haptics for the run;
+- *   any other failure too, after one last 0.
++ * - any other failure (a controller that dropped off the radio for a moment) costs this hand what it was asked for, no
++ *   more: requests are dropped, not kept for later, for Q2_HAP_FAILED_NS after it and while the link says that the
++ *   controller is gone (q2_hap_gone); then the next one is tried. The stop owed for it (the failed write may have
++ *   arrived) is tried at the same pace until the controller has stopped by itself, Q2_HAP_SELF_STOP_NS later.
+  * The writes themselves are only ever the one register (q2_ctrl_build_haptic). Each hand counts what it was asked
+  * for and what it wrote (struct q2_hap_stats) for the exit line.
+  *
+@@ -85,6 +88,10 @@ extern "C" {
+ #define Q2_HAP_QFULL_NS 50000000LL
+ //! Retry when the write was not sent (link not up, the controller's id not known yet, MCU status -22).
+ #define Q2_HAP_NOT_SENT_NS 100000000LL
++//! After a failed write nothing is written to the hand for this long: at most 4 writes a second to one that is gone.
++#define Q2_HAP_FAILED_NS 250000000LL
++//! The controller stops by itself this long after its last write.
++#define Q2_HAP_SELF_STOP_NS 2000000000LL
+ //! On close: the stops are tried this long at most (the controller stops by itself 2 s after its last write).
+ #define Q2_HAP_CLOSE_NS 2500000000LL
+ //! The drain of the kernel's own stop status after -EDQUOT waits at most this long (the relay's timeout 0x960 =
+@@ -105,7 +112,7 @@ struct q2_hap_stats
+ 	uint64_t close;     //!< requests less than Q2_HAP_MIN_GAP_NS after the one before
+ 	uint64_t merged;    //!< requests merged into a pulse still held
+ 	uint64_t held;      //!< pulses written after their own end had passed (played for one gap)
+-	uint64_t dropped;   //!< pulses never written (drive cap, haptics ended, closed while held)
++	uint64_t dropped;   //!< pulses never written (drive cap, haptics ended, closed while held, controller away)
+ 	uint64_t req_amp[Q2_HAP_AMP_BINS], wr_amp[Q2_HAP_AMP_BINS];
+ 	uint64_t req_dur[Q2_HAP_DUR_BINS]; //!< the durations asked for
+ 	uint64_t wr_dur[Q2_HAP_DUR_BINS];  //!< how long each non-zero write held (until the hand's next write)
+@@ -127,6 +134,10 @@ struct q2_hap_state
+ 	int64_t next_ok_ns;  //!< no write before this (a back-off)
+ 	int64_t zero_ok_ns;  //!< the second 0 of a stop not before this
+ 	bool drain;          //!< one stale status (the kernel's own stop after -EDQUOT) to drain first
++	bool gone;           //!< the link says that the controller is off (q2_hap_gone)
++	bool failing;        //!< the last write failed; until one is acknowledged
++	int64_t failing_ns;  //!< since when
++	int64_t stop_by_ns;  //!< an owed stop is given up at this time, 0: never (q2_hap_done, q2_hap_gone)
+ 	uint64_t writes, nonzero, failed, capped;
+ 	int64_t last_status;
+ 	struct q2_hap_stats st;
+@@ -140,7 +151,7 @@ enum q2_hap_outcome
+ 	Q2_HAP_RETRY,    //!< -EBUSY or the relay queue full: retried shortly
+ 	Q2_HAP_CAPPED,   //!< the drive cap: request dropped, the two 0 follow, haptics stay on
+ 	Q2_HAP_OFF,      //!< -EPERM: the kernel's switch is off: haptics off for the run
+-	Q2_HAP_FAILED,   //!< anything else: one last 0, then haptics off for the run
++	Q2_HAP_FAILED,   //!< anything else: request dropped, a wait, the two 0 follow, haptics stay on
+ };
+ 
+ void
+@@ -181,6 +192,17 @@ q2_hap_end(struct q2_hap_state *h);
+ void
+ q2_hap_idle(struct q2_hap_state *h);
+ 
++/*!
++ * The link says at @p now that the controller went off it, or is back. While it is gone nothing is written and
++ * requests are dropped; a stop owed is still sent when it comes back before its own stop.
++ */
++void
++q2_hap_gone(struct q2_hap_state *h, bool gone, int64_t now);
++
++//! A write's status as a signed number: the MCU's is a u32 that may hold a negative errno.
++int64_t
++q2_hap_status(int64_t status);
++
+ /*!
+  * The byte to write now (0..255), or -1 for nothing now; *wake (never later than it was) gets the next time this hand
+  * needs a look. @p stopping: only stops are sent.
