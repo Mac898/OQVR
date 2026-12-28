@@ -221,10 +221,11 @@ Programs button while WayVR is off. So far applications are installed [from a sh
 
 ## The system menu
 
-A short press of the right Meta button opens the menu over any application and pauses it; holding the button recentres the
-view. The menu shows the battery, Wi-Fi and the lens position. It sets volume, sound output, microphone, Bluetooth, the
-[floor](#the-floor) and the boundary, and has Sleep, Return to Android and [Updates](#updates). It has been used over the lobby; the boundary page has
-not run on a headset. Changing Wi-Fi networks from the menu is turned off.
+A short press of the right Meta button opens the menu over any application and pauses it; holding the button recentres
+the view. The menu shows the battery, Wi-Fi and the lens position. It sets volume, sound output, microphone, Bluetooth,
+the [floor](#the-floor) and the boundary, and has Sleep, Return to Android and [Updates](#updates). It has been used
+over the lobby and in a Steam Link game; the boundary page has not run on a headset. Changing Wi-Fi networks from the
+menu is turned off.
 
 The speaker starts at -15 dB. A level you set is remembered, one for the speaker and one for wired headphones: with the
 read-write volume across sessions, without it until the return to Android.

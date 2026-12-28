@@ -47,7 +47,7 @@ the code is here and has not run on a headset.
 | Streaming from a PC (WiVRn, 120 fps) | Works with limits: a 25-minute worn session with head tracking peaked at 73.6 C. WiVRn v26.11 has streamed, not yet worn |
 | Controllers: buttons, orientation, vibration | Works. No pairing in Linux |
 | Controllers: position from their LEDs | Experimental: can lose tracking in very fast play and close to the headset |
-| System menu on the Meta button, WayVR overlay | Experimental: used worn over the lobby. The Programs list works |
+| System menu on the Meta button, WayVR overlay | Experimental: used worn over the lobby and in a Steam Link game. The Programs list works |
 | SteamVR on the headset | Experimental: runs, with few new frames per second ([numbers](userspace/steamlink/README.md#frame-rates)) |
 | Steam Link | Experimental: used worn with three games ([known issues](docs/release/beta0.6.md#known-issues)) |
 | Bluetooth | Experimental: headphones and a gamepad pair from the menu; the headphones play sound. Keyboards, mice and gamepads in applications: not run |

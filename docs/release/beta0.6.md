@@ -224,6 +224,7 @@ One headset, on Quest OS `UP1A.231005.007.A1` (`52056330088900150`).
 | Return to Android | works; Android is back after about a minute |
 | Programs list | works: shows Steam Link and SteamVR |
 | beta0.6.1: the decoder and Wi-Fi faults, forced once each at a start | both recover |
+| beta0.6.1, worn for 21 minutes: Beat Saber over Steam Link, the menu's Floor page and Recentre in the game | works; very fast songs still lose the hands at times |
 
 **Built, but never run on a headset:** the boundary, Bluetooth keyboards and mice, installing applications, the view of the
 room, suspending the system, hand tracking and games on the headset. The clock limits for a hot chip have not been reached.
