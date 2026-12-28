@@ -53,12 +53,12 @@ static int vendor_vfp(int hz)
 	return 14 + vtotal / hz * diff + vtotal % hz * diff / hz;
 }
 
-/* dsi_panel_jdi_update_backlight(), duty 80 and maximum offset 1200 */
-static void vendor_strobe(int vfp, u32 level, u32 *right, u32 *left, u32 *lit)
+/* dsi_panel_jdi_update_backlight(), maximum offset 1200 */
+static void vendor_strobe(int vfp, u32 duty, u32 level, u32 *right, u32 *left, u32 *lit)
 {
 	u32 vtotal = 3664 + vfp + 1 + 7, target = vtotal - vfp + 1200;
 
-	*lit = level * vtotal * 80 / 1000000;
+	*lit = level * vtotal * duty / 1000000;
 	*right = vtotal + 1 + 7 - *lit;
 	*left = *right + 3664 / 2;
 	*right = min(target, *right);
@@ -108,6 +108,7 @@ int main(void)
 {
 	static const int rates[] = { 120, 90, 72 };
 	static const u32 levels[] = { 0, 800, 1000, 1200 };
+	static const u32 duties[] = { 80, 100 };	/* Sharp and BOE; JDI */
 	const struct drm_display_mode *m0 = &hollywood_modes[0];
 
 	EQ(ARRAY_SIZE(hollywood_modes), ARRAY_SIZE(rates));
@@ -129,24 +130,25 @@ int main(void)
 		EQ(m->vtotal - m->vsync_end, 7);
 		EQ(!!(m->type & DRM_MODE_TYPE_PREFERRED), i == 0);
 
-		for (int j = 0; j < ARRAY_SIZE(levels); j++) {
+		for (int j = 0; j < ARRAY_SIZE(levels) * ARRAY_SIZE(duties); j++) {
+			u32 level = levels[j % ARRAY_SIZE(levels)], duty = duties[j / ARRAY_SIZE(levels)];
 			u8 p[HOLLYWOOD_BL_PAYLOAD_LEN];
 			u32 right, left, lit;
 
-			hollywood_bl_payload(m, levels[j], p);
-			vendor_strobe(vfp, levels[j], &right, &left, &lit);
+			hollywood_bl_payload(m, duty, level, p);
+			vendor_strobe(vfp, duty, level, &right, &left, &lit);
 			EQ(be16(&p[0]), right);
 			EQ(be16(&p[2]), lit);
 			EQ(be16(&p[8]), left);
 			EQ(be16(&p[10]), lit);
 			EQ(be16(&p[4]) | be16(&p[6]) | be16(&p[12]) | be16(&p[14]), 0);
-			/* At most 9.6 % of the frame, and never while the unit's own rows are written */
-			OK(lit * 1000 <= 96 * m->vtotal);
+			/* At most 1.2 times the duty, and never while the unit's own rows are written */
+			OK(lit * 10000 <= 12 * duty * m->vtotal);
 			OK(!lit_in(right, lit, m->vtotal, 8, 8 + 1832));
 			OK(!lit_in(left, lit, m->vtotal, 8 + 1832, 8 + 3664));
-			if (levels[j])
-				printf("%3d Hz (%.3f) vfp %4d vtotal %4d level %4u: right %4u left %4u lit %3u\n",
-				       rates[i], hz, vfp, m->vtotal, levels[j], right, left, lit);
+			if (level)
+				printf("%3d Hz (%.3f) vfp %4d vtotal %4d duty %3u level %4u: right %4u left %4u lit %3u\n",
+				       rates[i], hz, vfp, m->vtotal, duty, level, right, left, lit);
 		}
 	}
 	porch_changes();

@@ -28,7 +28,9 @@ A launch goes like this:
    not fit. They let the
    loader check itself on this kernel, turn Android's Wi-Fi off, quiet the services that would get in the way and copy
    the boot files out of the installed APK, each checked against its sha256.
-3. The app adds this boot's secure memory ranges to the device tree, so that Linux never touches them.
+3. The app adds this boot's secure memory ranges to the device tree, so that Linux never touches them, and names the
+   headset's display panel in it, so that the panel gets its own start-up commands. The script checks that name again
+   before the jump.
 4. `launch.sh jump` checks everything once more, turns the display off and loads the kexec loader.
 
 A stop at any point undoes what the launch changed, also when the app is killed before the jump. What does not come back is

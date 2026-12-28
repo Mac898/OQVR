@@ -13,10 +13,20 @@ Rows 0-1831 are the right eye, scanned first, and rows 1832-3663 the left eye. (
 gives a usable area of about 1720 x 1890 pixels per eye. Depending on the lens position, each eye's centre is about 883,
 959 or 1035 rows from the middle row (58, 63, 68 mm). (inferred)
 
-**Only one panel type is supported.** The downstream device tree describes about 21 variants (Sharp, BOE, JDI, JDI-NVT),
-and the bootloader names the one in use on the command line (`msm_drm.dsi_display0=...sharp_4k_120Hz_dsc_dvt_video`). The
-driver has the sequence for Sharp's DVT panel only. The app reads the name before a launch and stops on any other, or on
-none.
+**Headsets have panels from different makers.** The downstream device tree describes about 21 variants (Sharp, BOE, JDI,
+JDI-NVT), and the bootloader names the one in use on the command line (`msm_drm.dsi_display0=...`). The driver knows
+three. They share the values below and differ in their commands:
+
+| Panel | Name on the command line | Compatible | Backlight duty | State |
+|---|---|---|---|---|
+| Sharp DVT | `mdss_dsi_sharp_4k_120Hz_dsc_dvt_video` | `oculus,hollywood-sharp-dvt-panel` | 8 % | works |
+| BOE | `mdss_dsi_boe_4k_120Hz_dsc_video` | `oculus,hollywood-boe-panel` | 8 % | not tried yet |
+| JDI | `mdss_dsi_jdi_4k_120Hz_dsc_video` | `oculus,hollywood-jdi-panel` | 10 % | not tried yet |
+
+A panel must never be sent another one's registers. So the kernel's device tree says `oculus,hollywood-panel`, which no
+driver takes, and the app (or `kexec/tools/run.sh`) writes the compatible that fits the bootloader's name. It checks the
+finished device tree against the name before the jump, and stops in Android on a difference, on any other panel and on
+none. The names for 72, 80 and 90 Hz are taken too; the panel then starts at 120 Hz like the others.
 
 | | Value |
 |---|---|
@@ -26,7 +36,7 @@ none.
 | DSC | 8 bits per component and per pixel, block prediction, slices of 480 x 16, two per packet |
 | Topology | 2 layer mixers, 2 DSC encoders, 2 interfaces |
 | Backlight | strobed LED unit, set by the panel command 0xB9 (start line and length per eye) |
-| Backlight level | 800 to 1200: the lit time per frame in 1/12500 of a frame |
+| Backlight level | 800 to 1200: the lit time per frame is level / 1000 times the panel's duty |
 
 There is no PWM, WLED or I2C backlight chip in the path, and no `lt9611uxc` bridge although the bootloader's command line
 names one. **An MCU on the backlight unit has its own firmware-flash driver downstream and must not be touched**
@@ -46,8 +56,9 @@ panel's on commands in low-power mode. Off is the reverse, after backlight level
 and switches it off late in boot, so the mainline panel driver owns it. The LCDB driver only switches; the voltages are
 the boot firmware's.
 
-The command sequence comes verbatim from the downstream device tree and is in patch `0026`. It sends display-on (0x29)
-before sleep-out (0x11), with 120 ms after each. No data sheet explains the vendor registers.
+The command sequences come verbatim from the downstream device tree and are in patches `0027` (Sharp) and `0247` (BOE,
+JDI). All send display-on (0x29) before sleep-out (0x11), with 120 ms after each; BOE's has no wait after the first and
+200 ms after the second. No data sheet explains the vendor registers.
 
 ## DSI and display controller
 
@@ -62,7 +73,7 @@ before sleep-out (0x11), with 120 ms after each. No data sheet explains the vend
 
 ## What the kernel patches add
 
-The panel driver (`0026`, `0027`), the LCDB switch (`0021`, `0022`), DSC and mode support (`0023` to `0025`), and DSI, PHY and
+The panel driver (`0026`, `0027`, `0246` to `0248`), the LCDB switch (`0021`, `0022`), DSC and mode support (`0023` to `0025`), and DSI, PHY and
 DPU fixes (`0028` to `0044`, `0080`). Three of the fixes matter to anyone porting another dual-DSI panel:
 
 | Without | What happens |
@@ -102,4 +113,5 @@ through the lenses.
 ## Not known
 
 - The meaning of the panel's vendor registers, and the real bit clock.
-- Which panels retail headsets carry.
+- Whether BOE's and JDI's panels work: the sequences are the vendor's, but have not run under Linux yet.
+- How common each panel is in retail headsets. All three have been seen.

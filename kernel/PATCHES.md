@@ -253,6 +253,9 @@ release one in the order of [patches-release/series](patches-release/series). Bu
 | 243 | ASoC: qcom: q6asm: Drop the DSP's answers for a closed stream | Restarting a playing stream could lose the DSP's answer to the close: 5 s without sound, then none at all. A backport of two mainline fixes. |
 | 244 | ASoC: qcom: q6asm-dai: Go on when the DSP has closed the stream already | A stream whose close got no answer is set up again at the next try, where every try failed before. |
 | 245 | ASoC: qcom: q6asm: Start again from the first period after a prepare | After a restart the driver's position was a period ahead of ALSA's, and the DSP played the ring from where the last run had stopped. |
+| 246 | dt-bindings: display: panel: Cover the Oculus Quest 2's BOE and JDI panels | Two more compatibles, and `oculus,hollywood-panel` for a device tree that does not know the panel yet. |
+| 247 | drm/panel: oculus-hollywood-sharp: Add the BOE and JDI panels | Their on and off commands and JDI's backlight duty, chosen by the compatible. Not run on a headset yet. The Sharp panel is driven as before. |
+| 248 | arm64: dts: qcom: sm8250-oculus-hollywood: Leave the panel's maker open | The panel's compatible is one no driver takes. The app and `kexec/tools/run.sh` put in the one of the panel the bootloader names; without it the display stays off. |
 
 ## The debug series
 

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // A flattened device tree (DTB), read and written back: just enough to add the one node the launch needs, the
-// reservation of the secure ION ranges Android holds at this moment (/reserved-memory/qkx-ionsec, no-map), and one
-// property, the battery pack's age state (setPackAge). The result is byte for byte what `fdtput -c` and `fdtput`
-// property writes make of the same input (the node becomes the first child, its properties are no-map then reg, a new
-// property comes first in its node, its name is appended to the strings block, the blob is written packed), so it can be
+// reservation of the secure ION ranges Android holds at this moment (/reserved-memory/qkx-ionsec, no-map), one
+// property, the battery pack's age state (setPackAge), and to set another, the display panel's compatible (setPanel).
+// The result is byte for byte what `fdtput -c` and `fdtput` property writes make of the same input (the node becomes the
+// first child, its properties are no-map then reg, a new property comes first in its node, its name is appended to the
+// strings block, the blob is written packed), but for the padding after a changed value (zeros here), so it can be
 // checked against fdtput on a PC.
 //
 // The ranges arrive as the kernel module prints them (`0x<start>-0x<end>`, end exclusive) and are merged into
@@ -582,12 +583,58 @@ final class Fdt {
 
     private static void compatible(Node n, String want, List<Node> out) {
         Prop c = n.prop("compatible");
-        if (c != null && Arrays.asList(new String(c.value, ASCII).split("\0")).contains(want)) {
+        if (c != null && strings(c).contains(want)) {
             out.add(n);
         }
         for (Node k : n.kids) {
             compatible(k, want, out);
         }
+    }
+
+    // The display panel's compatible, as the panel driver's description of each panel has it. The APK's device tree has
+    // the one no driver takes, "oculus,hollywood-panel".
+    static final Pattern PANEL = Pattern.compile("oculus,hollywood-([a-z0-9-]+-)?panel");
+
+    // The panel node's compatible set to WANT, this headset's panel's. Refuses unless WANT is one of a panel and exactly
+    // one node has such a compatible, that one alone: the driver would send a wrong panel another one's registers.
+    void setPanel(String want) throws IOException {
+        Matcher m = PANEL.matcher(want == null ? "" : want);
+        if (!m.matches() || m.group(1) == null) {
+            throw new IOException("not a display panel's compatible: " + want);
+        }
+        List<Node> found = new ArrayList<Node>();
+        panels(root, found);
+        if (found.size() != 1) {
+            throw new IOException("the device tree has " + found.size() + " display panels, not one");
+        }
+        List<Prop> props = found.get(0).props;
+        for (int i = 0; i < props.size(); i++) {
+            if (props.get(i).name.equals("compatible")) {
+                if (strings(props.get(i)).size() != 1) {
+                    throw new IOException("the display panel's node has more than one compatible");
+                }
+                props.set(i, new Prop("compatible", (want + "\0").getBytes(ASCII)));
+            }
+        }
+    }
+
+    private static void panels(Node n, List<Node> out) {
+        Prop c = n.prop("compatible");
+        if (c != null) {
+            for (String s : strings(c)) {
+                if (PANEL.matcher(s).matches()) {
+                    out.add(n);
+                    break;
+                }
+            }
+        }
+        for (Node k : n.kids) {
+            panels(k, out);
+        }
+    }
+
+    private static List<String> strings(Prop p) {
+        return Arrays.asList(new String(p.value, ASCII).split("\0"));
     }
 
     // The checks the launch relies on: the handoff's two no-map reservations at their fixed places, and /chosen's

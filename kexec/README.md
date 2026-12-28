@@ -11,7 +11,7 @@ GPL-2.0 ([LICENSE](LICENSE)), as there.
 | File | Use |
 |---|---|
 | `tools/prepare.py` | puts the kernel, initramfs and device tree in the layout the loader expects; writes host files only |
-| `tools/run.sh` | copies the prepared files and the loader to the headset, checks them and jumps |
+| `tools/run.sh` | names the headset's display panel in the device tree, copies the prepared files and the loader to the headset, checks them and jumps |
 | `tools/board.sh`, `boards/hollywood.sh` | the Quest 2's settings, read by `run.sh` |
 | `tools/handoff-prepare.sh` | checks the installed app against its manifest and gives the loader its parameters, for `run.sh` |
 | `tools/handoff-dtb.sh` | adds the handoff's two memory reservations to a device tree, for `run.sh` |

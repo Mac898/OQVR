@@ -5,7 +5,8 @@
 #   su -c "sh <files>/bin/launch.sh check   <work>"    read-only checks (and the loader map); changes nothing
 #   su -c "sh <files>/bin/launch.sh prepare <work>"    the checks again, the loader's self-check, Android Wi-Fi off,
 #                                                      the quiesce, the boot files copied out of the installed APK,
-#                                                      the secure ION ranges, the battery pack's age state
+#                                                      the secure ION ranges, the battery pack's age state and
+#                                                      the display panel's compatible for Linux's device tree
 #   su -c "sh <files>/bin/launch.sh jump    <work>"    the app-made files staged, the loader's self-check once more,
 #                                                      the display off, the secure ranges once more, the loader
 #   su -c "sh <files>/bin/launch.sh cleanup [wifi-on|wifi-keep]"  what a launch changed undone (after a launch that did
@@ -132,8 +133,18 @@ SVC_FILE=qkx-services.txt
 WIFI_FILE=qkx-wifi.txt
 UNSUPPORTED="this Quest OS build is not supported yet: report it (on Discord, with the app's report) so a loader can be added"
 UNSUPPORTED_PANEL="Report it (on Discord, with the app's report) so it can be added"
-# The panel names (the boot loader's) whose start-up registers Linux's panel driver has: Sharp's DVT panel, each rate
-PANELS="mdss_dsi_sharp_4k_*Hz_dsc_dvt_video"
+# The panels whose start-up registers Linux's panel driver has: a line each with the boot loader's name (a shell pattern)
+# and the compatible Linux's device tree must have for it. Sharp's DVT panel at each rate, BOE's and JDI's by full name:
+# another version of a panel has other registers.
+PANELS="mdss_dsi_sharp_4k_*Hz_dsc_dvt_video oculus,hollywood-sharp-dvt-panel
+mdss_dsi_boe_4k_72Hz_dsc_video oculus,hollywood-boe-panel
+mdss_dsi_boe_4k_80Hz_dsc_video oculus,hollywood-boe-panel
+mdss_dsi_boe_4k_90Hz_dsc_video oculus,hollywood-boe-panel
+mdss_dsi_boe_4k_120Hz_dsc_video oculus,hollywood-boe-panel
+mdss_dsi_jdi_4k_dsc_video oculus,hollywood-jdi-panel
+mdss_dsi_jdi_4k_80Hz_dsc_video oculus,hollywood-jdi-panel
+mdss_dsi_jdi_4k_90Hz_dsc_video oculus,hollywood-jdi-panel
+mdss_dsi_jdi_4k_120Hz_dsc_video oculus,hollywood-jdi-panel"
 
 R=
 if [ -n "${OQVR_TEST_ROOT:-}" ]; then
@@ -780,9 +791,10 @@ check_model() {
 	esac
 }
 
-# The display panel the boot loader found (its name on Android's command line) and the board revision. Linux drives one
-# panel, with that panel's own start-up registers. Any other is a stop, another version of Sharp's and one without a name
-# included: it would be sent registers that are not its own.
+# The display panel the boot loader found (its name on Android's command line) and the board revision. Linux's driver
+# sends each panel in PANELS its own start-up registers, chosen by the compatible in the device tree, which the app puts
+# there from the fact panel_dt. Any other panel is a stop, another version of Sharp's and one without a name included: it
+# would be sent registers that are not its own.
 # Of the command line only these two values are printed: it also has the serial number.
 check_panel() {
 	panel=
@@ -800,11 +812,23 @@ check_panel() {
 	pack=$(sed -n 's/^POWER_SUPPLY_BATTERY_TYPE=//p' "$R/sys/class/power_supply/bms/uevent" 2>/dev/null | head -c 128)
 	qos=$(getprop ro.build.version.incremental | head -c 64)
 	say info headset "board ${board:-unknown}, panel ${panel:-unknown}, storage ${part:-unknown}, battery profile ${pack:-unknown}, Quest OS ${qos:-unknown}"
-	case $panel in
-	$PANELS) say ok panel "$panel" ;;
-	*) nogo panel "Linux has no driver for this headset's display panel: ${panel:-no name} (read: $praw in /proc/cmdline; accepted: $PANELS; board ${board:-unknown}, Quest OS ${qos:-unknown}). $UNSUPPORTED_PANEL" ;;
-	esac
+	PANEL_DT=$(panel_compatible "$panel")
+	[ -n "$PANEL_DT" ] || nogo panel "Linux has no driver for this headset's display panel: ${panel:-no name} (read: $praw in /proc/cmdline; accepted: $(echo "$PANELS" | sed 's/ .*//' | tr '\n' ' ' | sed 's/ $//'); board ${board:-unknown}, Quest OS ${qos:-unknown}). $UNSUPPORTED_PANEL"
+	fact panel_dt "$PANEL_DT"
+	say ok panel "$panel"
 }
+
+# The compatible for the panel the boot loader calls NAME; nothing for one that is not in PANELS.
+panel_compatible() {
+	echo "$PANELS" | while read -r pat dt; do
+		case $1 in $pat) echo "$dt" ;; esac
+	done
+}
+
+# The panel compatibles in the device tree FILE, one a line. The driver takes no panel without one of these strings, so a
+# file whose only one is this headset's panel's cannot make Linux send it another panel's registers. (The kernel compares
+# them without regard to case.)
+panel_strings() { tr -c 'A-Za-z0-9,-' '\n' < "$1" | grep -oiE 'oculus,hollywood-([a-z0-9-]+-)?panel'; }
 
 # The fixed reserved-memory regions of the running Android's device tree (a reg, status okay) against the launch
 # device tree's (<work>/reserved.txt, `r BASE SIZE NAME [no-map]`, made by the app from the APK's boot.dtb): a region Android
@@ -1629,6 +1653,10 @@ v_jump() {
 	stage_made manifest.json qkx-manifest.json
 	stage_made reserved.txt qkx-reserved.txt
 	[ "$(size_of ./qkx-boot.dtb)" -le "$DTB_MAX" ] || nogo stage "the DTB is over the handoff's limit"
+	# The display panel: the device tree that goes to the loader must name this headset's and no other.
+	found=$(panel_strings ./qkx-boot.dtb | tr '\n' ' ')
+	[ "$found" = "$PANEL_DT " ] || nogo app "the launch device tree is for another display panel: it names ${found:-none }(this headset's is $panel; accepted: $PANEL_DT, once). Nothing was launched"
+	say ok panel "the launch device tree is for this headset's panel ($PANEL_DT)"
 	[ "$(size_of ./qkx-manifest.json)" -le "$MANIFEST_MAX" ] || nogo stage "the manifest is over 64 KiB"
 	grep -q "\"sha256\": \"$APK_SHA\"" ./qkx-manifest.json || nogo stage "the manifest does not name this APK's sha256"
 	grep -q "\"size\": $SIZE," ./qkx-manifest.json || nogo stage "the manifest does not name this APK's size"

@@ -38,14 +38,13 @@ if [ -n "${QKX_PANELS:-}" ]; then
 	QOS=$(sed -n 's/^build=//p' <<<"$INFO" | tail -1)
 	PANEL=${RAW%%:*}; PANEL=${PANEL#qcom,}
 	echo "headset: board ${REV:-unknown}, panel ${PANEL:-unknown}, Quest OS ${QOS:-unknown}"
-	known=
-	read -ra PANELS <<<"$QKX_PANELS"
-	for p in "${PANELS[@]}"; do
+	PANEL_DT=
+	while read -r p dt; do
 		# shellcheck disable=SC2053
-		[[ $PANEL == $p ]] && known=1
-	done
-	[ -n "$known" ] || {
-		echo "refusing the jump: no driver for the display panel ${PANEL:-(no name)} (read: msm_drm.dsi_display0=${RAW:-(nothing)} in /proc/cmdline; accepted: $QKX_PANELS; board ${REV:-unknown}, Quest OS ${QOS:-unknown})"
+		[[ $PANEL == $p ]] && PANEL_DT=$dt
+	done <<<"$QKX_PANELS"
+	[ -n "$PANEL_DT" ] || {
+		echo "refusing the jump: no driver for the display panel ${PANEL:-(no name)} (read: msm_drm.dsi_display0=${RAW:-(nothing)} in /proc/cmdline; accepted: $(sed 's/ .*//' <<<"$QKX_PANELS" | paste -sd' '); board ${REV:-unknown}, Quest OS ${QOS:-unknown})"
 		exit 1
 	}
 fi
@@ -278,6 +277,29 @@ if [ -n "${QKX_HANDOFF_MANIFEST:-}" ]; then
 	fi
 	"$HERE/tools/handoff-dtb.sh" "$DTB" || exit 1
 	PARAMS="$PARAMS $HPARAMS"
+fi
+
+# The panel's compatible, by which the next kernel's driver chooses the
+# registers it sends: this headset's, and no other in the whole device tree. A
+# tree that names no panel of this driver is left alone: nothing is sent.
+if [ -n "${QKX_PANELS:-}" ]; then
+	panels() { tr -c 'A-Za-z0-9,-' '\n' < "$DTB" | grep -oiE "$QKX_PANEL_COMPATIBLES"; }
+	if [ -n "$(panels)" ]; then
+		if [ "$DTB" = "$P/boot.dtb" ]; then
+			DTB=$(mktemp --suffix=.dtb)
+			cp "$P/boot.dtb" "$DTB"
+		fi
+		fdtget "$DTB" "$QKX_PANEL_NODE" compatible >/dev/null 2>&1 &&
+			fdtput -t s "$DTB" "$QKX_PANEL_NODE" compatible "$PANEL_DT" ||
+			{ echo "refusing the jump: cannot name the display panel in $QKX_PANEL_NODE"; exit 1; }
+		[ "$(panels)" = "$PANEL_DT" ] || {
+			echo "refusing the jump: the device tree names the display panels $(panels | paste -sd' ') (this headset's is $PANEL; accepted: $PANEL_DT, once)"
+			exit 1
+		}
+		echo "display panel in the device tree: $PANEL_DT"
+	else
+		echo "the device tree names no display panel of this board: left as it is"
+	fi
 fi
 
 # QKX_DTB_CHECK names a host command, run as `$QKX_DTB_CHECK <final dtb>`
