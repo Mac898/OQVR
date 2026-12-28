@@ -174,9 +174,10 @@ For a PC on another subnet, enter its address in the app and allow the headset's
 
 ### The floor
 
-Each time you put the headset on, the floor is placed 1.60 m below your eyes. To set the real one, press "Set floor" on the
-lobby's Tracking page, touch the floor with a controller and pull its trigger. Then keep the headset on for at least 15
-seconds, in your usual position: it learns your eye height.
+Each time you put the headset on, the floor is placed 1.60 m below your eyes. To set the real one, open **Floor** in the
+[system menu](#the-system-menu), in any application, and press "Set floor". Touch the floor with a controller where the
+headset can see it, and pull its trigger. Then keep the headset on for at least 15 seconds, in your usual position: it
+learns your eye height. The lobby's Tracking page has the same buttons.
 
 After a sleep, or when you change between the lobby, Steam Link and other programs, the headset can't see how far it is
 from the floor. It then takes the eye height it learned. If you were bent or seated at that moment, the floor is wrong: take
@@ -221,8 +222,8 @@ Programs button while WayVR is off. So far applications are installed [from a sh
 ## The system menu
 
 A short press of the right Meta button opens the menu over any application and pauses it; holding the button recentres the
-view. The menu shows the battery, Wi-Fi and the lens position. It sets volume, sound output, microphone, Bluetooth and the
-boundary, and has Sleep, Return to Android and [Updates](#updates). It has been used over the lobby; the boundary page has
+view. The menu shows the battery, Wi-Fi and the lens position. It sets volume, sound output, microphone, Bluetooth, the
+[floor](#the-floor) and the boundary, and has Sleep, Return to Android and [Updates](#updates). It has been used over the lobby; the boundary page has
 not run on a headset. Changing Wi-Fi networks from the menu is turned off.
 
 The speaker starts at -15 dB. A level you set is remembered, one for the speaker and one for wired headphones: with the
