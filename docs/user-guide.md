@@ -182,7 +182,7 @@ After a sleep, or when you change between the lobby, Steam Link and other progra
 from the floor. It then takes the eye height it learned. If you were bent or seated at that moment, the floor is wrong: take
 the headset off, and put it on again in your usual position.
 
-A floor more than 2 m below your eyes is not accepted.
+A floor more than 2 m below your eyes is not accepted. "Reset" on the same page goes back to 1.60 m: press it standing up.
 
 ## Streaming
 
