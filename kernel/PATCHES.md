@@ -256,6 +256,7 @@ release one in the order of [patches-release/series](patches-release/series). Bu
 | 246 | dt-bindings: display: panel: Cover the Oculus Quest 2's BOE and JDI panels | Two more compatibles, and `oculus,hollywood-panel` for a device tree that does not know the panel yet. |
 | 247 | drm/panel: oculus-hollywood-sharp: Add the BOE and JDI panels | Their on and off commands and JDI's backlight duty, chosen by the compatible. Not run on a headset yet. The Sharp panel is driven as before. |
 | 248 | arm64: dts: qcom: sm8250-oculus-hollywood: Leave the panel's maker open | The panel's compatible is one no driver takes. The app and `kexec/tools/run.sh` put in the one of the panel the bootloader names; without it the display stays off. |
+| 250 | PCI: Assign a host bridge's resources under the rescan lock | The Wi-Fi chip could show up in the middle of the PCIe controller's set-up and get no memory window: no Wi-Fi in that boot. A rescan now waits until the set-up is done. |
 
 ## The debug series
 
@@ -272,6 +273,13 @@ release one in the order of [patches-release/series](patches-release/series). Bu
 | 09 | media: venus: DIAGNOSTIC: Log the codec clock state at each rate change | On (one log line per change of the requested codec clock). |
 
 All of them only read hardware and log, except 01 and the switches in 03 and 04, which are off unless set.
+
+One more file in `patches-debug/` causes a fault on purpose, to try the patches against it. It is in no series, so no
+build takes it unless its name is added to `patches-debug/series`:
+
+| Patch | What it does |
+|---|---|
+| fault-pci-rescan | Delays in the PCIe controller's set-up and in every rescan: the Wi-Fi chip shows up in the middle, which patch 250 has to prevent. |
 
 ## The release tail
 
