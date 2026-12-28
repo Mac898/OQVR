@@ -22,6 +22,5 @@ app's own key.
 The answer is one line in `/run/oqvr-update/state`. The headset's clock is wrong until a time server has answered, and
 certificates cannot be checked before that, so an early check waits up to 18 s and then reports `why=clock`.
 
-The running version comes from the recipe's `OQVR_RELEASE_VERSION`. It defaults to the series alone (such as `0.6`), so
-that only a newer series counts as an update. A build you publish should set the exact version, for example
-`OQVR_RELEASE_VERSION = "0.6.0-pre12"`.
+The running version comes from `OQVR_RELEASE_VERSION`, set in `meta-oqvr/conf/distro/oqvr.conf` and raised with each release.
+With the series alone (such as `0.6`) only a newer series counts as an update: 0.6.0 was built so and does not show 0.6.1.
