@@ -1,0 +1,384 @@
+From c02f01e4bb1d2a7fdba3bcd600d09bf5e8373cfc Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Mon, 28 Dec 2026 14:28:58 +1100
+Subject: [PATCH 251/251] media: venus: Take a late answer, and start a silent
+ firmware once more
+
+Now and then the probe fails and there is no video decoder until reboot:
+
+  qcom-venus aa00000.video-codec: probe with driver qcom-venus failed with error -110
+
+This was seen in 2 of about 140 starts on an SM8250 board. The image was
+loaded and the core came up, then the wait of 1 s for the answer to the
+init command ran out. On this chip that is the only wait of the start whose
+timeout is not logged, besides the runtime suspend at the end of the probe.
+
+The answer is handled by the interrupt's thread, which is bound to the
+interrupt's CPU. In both logs another driver's probe was printing about 100
+lines to the slow framebuffer console at that time, which holds its CPU for
+up to 2.4 s with preemption off, and the venus probe only came back when
+that ended. So the firmware had probably answered and the thread could not
+run.
+
+When the wait runs out:
+
+ - log the interrupt status, the core's control status and how far both
+   queues were read. That tells a silent firmware from a missed answer;
+ - wait for a woken interrupt thread and take its answer if there is one;
+ - else shut the image down and start once more, from the state of the
+   first start: the interrupt off and its thread finished, no recovery work
+   left, power domain and clocks cycled, the core reset and the queues
+   emptied. The recovery from a system error does the same steps.
+
+There is one second try in all: if venus_boot() used it for an image that a
+previous OS had left, there is no other. If the image can't be shut down
+there is none either, as its memory may still be protected. A second
+failure fails the probe with the same error as before. A good start runs
+the same steps as before.
+
+The failed probe also left the recovery work queued when the firmware had
+reported a system error; the work then ran on freed memory. It is now
+cancelled. A failure of the runtime suspend at the end of the probe is
+logged, so that the two can be told apart.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/media/platform/qcom/venus/core.c      | 124 +++++++++++++++---
+ drivers/media/platform/qcom/venus/firmware.c  |   8 +-
+ drivers/media/platform/qcom/venus/firmware.h  |   2 +-
+ drivers/media/platform/qcom/venus/hfi.c       |  23 +++-
+ drivers/media/platform/qcom/venus/hfi_venus.c |  33 +++++
+ drivers/media/platform/qcom/venus/hfi_venus.h |   1 +
+ 6 files changed, 166 insertions(+), 25 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/venus/core.c b/drivers/media/platform/qcom/venus/core.c
+index 2cb4c0abf..656ce6236 100644
+--- a/drivers/media/platform/qcom/venus/core.c
++++ b/drivers/media/platform/qcom/venus/core.c
+@@ -61,7 +61,7 @@ static void venus_sys_error_handler(struct work_struct *work)
+ 			container_of(work, struct venus_core, work.work);
+ 	int ret, i, max_attempts = RPM_WAIT_FOR_IDLE_MAX_ATTEMPTS;
+ 	const char *err_msg = "";
+-	bool failed = false;
++	bool failed = false, retry = true;
+ 
+ 	ret = pm_runtime_get_sync(core->dev);
+ 	if (ret < 0) {
+@@ -103,7 +103,7 @@ static void venus_sys_error_handler(struct work_struct *work)
+ 		failed = true;
+ 	}
+ 
+-	ret = venus_boot(core);
++	ret = venus_boot(core, &retry);
+ 	if (ret && !failed) {
+ 		err_msg = "boot Venus";
+ 		failed = true;
+@@ -343,6 +343,110 @@ static int venus_add_dynamic_nodes(struct venus_core *core)
+ static void venus_remove_dynamic_nodes(struct venus_core *core) {}
+ #endif
+ 
++/*
++ * Start the core once. Returns 0 with the firmware running, else with it shut
++ * down. When the firmware did not answer, *@silent is set, the interrupt is
++ * disabled with its thread finished, and no recovery work is left.
++ */
++static int venus_start_once(struct venus_core *core, bool *retry, bool *silent)
++{
++	int ret, sret;
++
++	ret = venus_boot(core, retry);
++	if (ret)
++		return ret;
++
++	ret = venus_firmware_cfg(core);
++	if (ret)
++		goto shutdown;
++
++	ret = hfi_core_resume(core, true);
++	if (ret)
++		goto shutdown;
++
++	if (*silent) {
++		*silent = false;
++		enable_irq(core->irq);
++	}
++
++	ret = hfi_core_init(core);
++	if (ret != -ETIMEDOUT) {
++		if (ret)
++			goto shutdown;
++		return 0;
++	}
++
++	/*
++	 * A firmware that reported a system error instead of an answer has
++	 * queued the recovery, which must not run beside or after the probe.
++	 * If it did run, it may have brought the core up.
++	 */
++	cancel_delayed_work_sync(&core->work);
++	if (core->state == CORE_INIT)
++		return 0;
++
++	/* That report has disabled the interrupt already */
++	if (!test_and_clear_bit(0, &core->sys_error))
++		disable_irq(core->irq);
++	*silent = true;
++
++	sret = venus_shutdown(core);
++	if (sret) {
++		dev_err(core->dev, "firmware shutdown failed (%d)\n", sret);
++		/* Its memory may still be protected: no second start */
++		*retry = false;
++	}
++
++	return ret;
++
++shutdown:
++	venus_shutdown(core);
++	return ret;
++}
++
++/*
++ * Start the core. A firmware that does not answer is started once more, from
++ * the state of the first start: no image loaded, power domain and clocks
++ * cycled, the core reset, empty queues, no interrupt. There is one second try
++ * in all, also when venus_boot() has used it.
++ */
++static int venus_start(struct venus_core *core)
++{
++	bool retry = true, silent = false;
++	struct device *dev = core->dev;
++	int ret, pret;
++
++	ret = venus_start_once(core, &retry, &silent);
++	if (!ret || !silent || !retry)
++		return ret;
++
++	retry = false;
++	dev_warn(dev, "starting the firmware once more\n");
++
++	core->ops->core_deinit(core);
++
++	pret = pm_runtime_put_sync(dev);
++	if (pret < 0) {
++		dev_err(dev, "power off failed (%d)\n", pret);
++		pm_runtime_get_noresume(dev);
++		return ret;
++	}
++
++	hfi_reinit(core);
++
++	pret = pm_runtime_get_sync(dev);
++	if (pret < 0) {
++		dev_err(dev, "power on failed (%d)\n", pret);
++		return ret;
++	}
++
++	ret = venus_start_once(core, &retry, &silent);
++	if (!ret)
++		dev_info(dev, "the firmware answered at the second start\n");
++
++	return ret;
++}
++
+ static int venus_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -426,22 +530,10 @@ static int venus_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto err_runtime_disable;
+ 
+-	ret = venus_boot(core);
++	ret = venus_start(core);
+ 	if (ret)
+ 		goto err_firmware_deinit;
+ 
+-	ret = venus_firmware_cfg(core);
+-	if (ret)
+-		goto err_venus_shutdown;
+-
+-	ret = hfi_core_resume(core, true);
+-	if (ret)
+-		goto err_venus_shutdown;
+-
+-	ret = hfi_core_init(core);
+-	if (ret)
+-		goto err_venus_shutdown;
+-
+ 	ret = venus_firmware_check(core);
+ 	if (ret)
+ 		goto err_core_deinit;
+@@ -466,6 +558,7 @@ static int venus_probe(struct platform_device *pdev)
+ 
+ 	ret = pm_runtime_put_sync(dev);
+ 	if (ret) {
++		dev_err(dev, "the first suspend failed (%d)\n", ret);
+ 		pm_runtime_get_noresume(dev);
+ 		goto err_of_depopulate;
+ 	}
+@@ -480,7 +573,6 @@ static int venus_probe(struct platform_device *pdev)
+ 	venus_remove_dynamic_nodes(core);
+ err_core_deinit:
+ 	hfi_core_deinit(core, false);
+-err_venus_shutdown:
+ 	venus_shutdown(core);
+ err_firmware_deinit:
+ 	venus_firmware_deinit(core);
+diff --git a/drivers/media/platform/qcom/venus/firmware.c b/drivers/media/platform/qcom/venus/firmware.c
+index 327a62b76..0f9e5c165 100644
+--- a/drivers/media/platform/qcom/venus/firmware.c
++++ b/drivers/media/platform/qcom/venus/firmware.c
+@@ -246,7 +246,10 @@ static int venus_load_and_start(struct venus_core *core, const char *fwpath,
+ 	return ret;
+ }
+ 
+-int venus_boot(struct venus_core *core)
++/*
++ * @retry: whether a failed start may be tried once more, cleared when it was
++ */
++int venus_boot(struct venus_core *core, bool *retry)
+ {
+ 	struct device *dev = core->dev;
+ 	const struct venus_resources *res = core->res;
+@@ -265,7 +268,7 @@ int venus_boot(struct venus_core *core)
+ 		fwpath = core->res->fwname;
+ 
+ 	ret = venus_load_and_start(core, fwpath, &mem_phys, &mem_size);
+-	if (ret && core->use_tz && ret != -ENOENT) {
++	if (ret && core->use_tz && ret != -ENOENT && *retry) {
+ 		int sret;
+ 
+ 		/*
+@@ -274,6 +277,7 @@ int venus_boot(struct venus_core *core)
+ 		 * new one. Shut that image down, as on a remove, and try once
+ 		 * more.
+ 		 */
++		*retry = false;
+ 		sret = qcom_scm_pas_shutdown(VENUS_PAS_ID);
+ 		dev_info(dev, "firmware start failed (%d); secure-world shutdown of the previous image: %d; retrying once\n",
+ 			 ret, sret);
+diff --git a/drivers/media/platform/qcom/venus/firmware.h b/drivers/media/platform/qcom/venus/firmware.h
+index 87e1d922b..42451281c 100644
+--- a/drivers/media/platform/qcom/venus/firmware.h
++++ b/drivers/media/platform/qcom/venus/firmware.h
+@@ -11,7 +11,7 @@ int venus_firmware_init(struct venus_core *core);
+ void venus_firmware_deinit(struct venus_core *core);
+ int venus_firmware_check(struct venus_core *core);
+ int venus_firmware_cfg(struct venus_core *core);
+-int venus_boot(struct venus_core *core);
++int venus_boot(struct venus_core *core, bool *retry);
+ int venus_shutdown(struct venus_core *core);
+ int venus_set_hw_state(struct venus_core *core, bool suspend);
+ 
+diff --git a/drivers/media/platform/qcom/venus/hfi.c b/drivers/media/platform/qcom/venus/hfi.c
+index dd5f97b47..fa7925174 100644
+--- a/drivers/media/platform/qcom/venus/hfi.c
++++ b/drivers/media/platform/qcom/venus/hfi.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2012-2016, The Linux Foundation. All rights reserved.
+  * Copyright (C) 2017 Linaro Ltd.
+  */
++#include <linux/interrupt.h>
+ #include <linux/slab.h>
+ #include <linux/mutex.h>
+ #include <linux/list.h>
+@@ -63,14 +64,24 @@ int hfi_core_init(struct venus_core *core)
+ 	if (ret)
+ 		goto unlock;
+ 
+-	ret = wait_for_completion_timeout(&core->done, TIMEOUT);
+-	if (!ret) {
+-		ret = -ETIMEDOUT;
+-		goto unlock;
++	if (!wait_for_completion_timeout(&core->done, TIMEOUT)) {
++		venus_hfi_log_no_answer(core);
++		/*
++		 * The firmware may have answered with the interrupt thread
++		 * unable to run: it stays on the interrupt's CPU, which a task
++		 * printing to a slow console can hold for seconds. Let a woken
++		 * thread finish. It needs the lock to report a system error.
++		 */
++		mutex_unlock(&core->lock);
++		synchronize_irq(core->irq);
++		mutex_lock(&core->lock);
++		if (!try_wait_for_completion(&core->done)) {
++			ret = -ETIMEDOUT;
++			goto unlock;
++		}
++		dev_warn(core->dev, "the firmware's answer was handled late\n");
+ 	}
+ 
+-	ret = 0;
+-
+ 	if (core->error != HFI_ERR_NONE) {
+ 		ret = -EIO;
+ 		goto unlock;
+diff --git a/drivers/media/platform/qcom/venus/hfi_venus.c b/drivers/media/platform/qcom/venus/hfi_venus.c
+index d3da35f67..7c8702c34 100644
+--- a/drivers/media/platform/qcom/venus/hfi_venus.c
++++ b/drivers/media/platform/qcom/venus/hfi_venus.c
+@@ -10,6 +10,7 @@
+ #include <linux/interrupt.h>
+ #include <linux/iopoll.h>
+ #include <linux/kernel.h>
++#include <linux/pm_runtime.h>
+ #include <linux/slab.h>
+ 
+ #include "core.h"
+@@ -1203,6 +1204,7 @@ static int venus_core_deinit(struct venus_core *core)
+ 	venus_set_state(hdev, VENUS_STATE_DEINIT);
+ 	hdev->suspended = true;
+ 	hdev->power_enabled = false;
++	hdev->irq_status = 0;
+ 
+ 	return 0;
+ }
+@@ -1776,3 +1778,34 @@ void venus_hfi_queues_reinit(struct venus_core *core)
+ 
+ 	mutex_unlock(&hdev->lock);
+ }
++
++/*
++ * The wait for the answer to the init command ran out: log what tells a silent
++ * firmware from an answer that nobody handled. "Last" is the status that the
++ * interrupt handler saw since the core was started, 0 if it saw none.
++ */
++void venus_hfi_log_no_answer(struct venus_core *core)
++{
++	struct venus_hfi_device *hdev = to_hfi_priv(core);
++	struct hfi_queue_header *cmd, *msg;
++	u32 status = 0, ctrl = 0;
++	bool pending = false;
++
++	mutex_lock(&hdev->lock);
++
++	/* The registers can only be read while the core has power and clocks */
++	if (hdev->power_enabled && pm_runtime_active(core->dev)) {
++		status = readl(core->wrapper_base + WRAPPER_INTR_STATUS);
++		ctrl = readl(core->cpu_cs_base + CPU_CS_SCIACMDARG0);
++	}
++	irq_get_irqchip_state(core->irq, IRQCHIP_STATE_PENDING, &pending);
++
++	cmd = hdev->queues[IFACEQ_CMD_IDX].qhdr;
++	msg = hdev->queues[IFACEQ_MSG_IDX].qhdr;
++	dev_err(core->dev,
++		"no answer to the init command: interrupt status %#x (last %#x, pending %d), control status %#x, commands read %u of %u, messages read %u of %u\n",
++		status, hdev->irq_status, pending, ctrl, cmd->read_idx,
++		cmd->write_idx, msg->read_idx, msg->write_idx);
++
++	mutex_unlock(&hdev->lock);
++}
+diff --git a/drivers/media/platform/qcom/venus/hfi_venus.h b/drivers/media/platform/qcom/venus/hfi_venus.h
+index 1b656ef2b..e8e8bb4fd 100644
+--- a/drivers/media/platform/qcom/venus/hfi_venus.h
++++ b/drivers/media/platform/qcom/venus/hfi_venus.h
+@@ -11,5 +11,6 @@ struct venus_core;
+ void venus_hfi_destroy(struct venus_core *core);
+ int venus_hfi_create(struct venus_core *core);
+ void venus_hfi_queues_reinit(struct venus_core *core);
++void venus_hfi_log_no_answer(struct venus_core *core);
+ 
+ #endif
+-- 
+2.53.0
+

@@ -257,6 +257,7 @@ release one in the order of [patches-release/series](patches-release/series). Bu
 | 247 | drm/panel: oculus-hollywood-sharp: Add the BOE and JDI panels | Their on and off commands and JDI's backlight duty, chosen by the compatible. Not run on a headset yet. The Sharp panel is driven as before. |
 | 248 | arm64: dts: qcom: sm8250-oculus-hollywood: Leave the panel's maker open | The panel's compatible is one no driver takes. The app and `kexec/tools/run.sh` put in the one of the panel the bootloader names; without it the display stays off. |
 | 250 | PCI: Assign a host bridge's resources under the rescan lock | The Wi-Fi chip could show up in the middle of the PCIe controller's set-up and get no memory window: no Wi-Fi in that boot. A rescan now waits until the set-up is done. |
+| 251 | media: venus: Take a late answer, and start a silent firmware once more | The video decoder was now and then missing in a boot because the firmware's first answer wasn't seen within 1 s. An answer that was only handled late now counts, and a silent firmware is started once more. The log says which it was. |
 
 ## The debug series
 
@@ -274,12 +275,13 @@ release one in the order of [patches-release/series](patches-release/series). Bu
 
 All of them only read hardware and log, except 01 and the switches in 03 and 04, which are off unless set.
 
-One more file in `patches-debug/` causes a fault on purpose, to try the patches against it. It is in no series, so no
-build takes it unless its name is added to `patches-debug/series`:
+Two more files in `patches-debug/` cause a fault on purpose, to try the patches against it. They are in no series, so no
+build takes them unless their names are added to `patches-debug/series`:
 
 | Patch | What it does |
 |---|---|
 | fault-pci-rescan | Delays in the PCIe controller's set-up and in every rescan: the Wi-Fi chip shows up in the middle, which patch 250 has to prevent. |
+| fault-venus-answer | The video firmware's first answer is left unread (`venus_core.oqvr_deaf_starts`) or read late (`oqvr_late_ms`), for patch 251. |
 
 ## The release tail
 
