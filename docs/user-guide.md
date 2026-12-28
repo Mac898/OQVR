@@ -213,6 +213,9 @@ view. The menu shows the battery, Wi-Fi and the lens position. It sets volume, s
 boundary, and has Sleep, Return to Android and [Updates](#updates). It has been used over the lobby; the boundary page has
 not run on a headset. Changing Wi-Fi networks from the menu is turned off.
 
+The speaker starts at -15 dB. A level you set is remembered, one for the speaker and one for wired headphones: with the
+read-write volume across sessions, without it until the return to Android.
+
 **The boundary** is a circle of 1 m around the centre of the play space. A wall appears when your head or a controller
 comes within 0.5 m of it. **Do not rely on it for your safety**: it knows nothing of the room, draws nothing without a
 tracked position, and has not been tested on a headset.

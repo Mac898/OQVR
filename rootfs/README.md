@@ -35,7 +35,7 @@ When the launch gives Linux the app's volume, `oqvr-rwvol system` mounts it earl
 badly. If anything does not fit, the boot goes on in RAM and the volume is left alone; the boot stage `volume` says why.
 
 What lasts across sessions is therefore: users' homes (games, saves), Bluetooth's address and pairings, WayVR's layout,
-the boundary setting, and the clock's last time. The app's settings come from the app each time.
+the boundary setting, the sound level, and the clock's last time. The app's settings come from the app each time.
 
 The return to Android closes the volume first: the filesystem is made clean, the cache flushed, and the result kept for
 the app's report. A program that still has files open cannot prevent that.

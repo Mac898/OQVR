@@ -48,6 +48,9 @@ Only one of them can run at a time. SIGTERM or Ctrl-C ends a run cleanly. The se
 | `OQVR_WV_PIN` | none | the server's pairing PIN |
 
 `oqvr-vol up`, `down` and `set DB` change the volume during a run, also that of Bluetooth headphones while they play.
+The level last set for the speaker and for wired headphones is where the next run or Steam Link stream starts; without
+one it is -15 dB on the speaker and -12 dB on headphones. It is kept in `/var/lib/oqvr/level`: across sessions with the
+read-write volume, else until the return to Android.
 
 In the headset's sleep the client ends and the service stays loaded in an idle mode: display, cameras, tracking and the
 sensor hub stop ([sleep](../../initramfs/README.md#sleep)).
