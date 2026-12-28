@@ -36,7 +36,7 @@ apk/boot.py --out boot --kernel $R/Image --initramfs $R/mainline-init.cpio.gz \
 
 ```sh
 ROOTFS=$R/oqvr-image-quest2.rootfs.squashfs BOOT=boot LOADER_BUILD_MAP=$D/oqvr-loader \
-    VERSION_NAME=0.6.0 VERSION_CODE=22 apk/build.sh
+    VERSION_NAME=0.6.1 VERSION_CODE=23 apk/build.sh
 ```
 
 The result is `apk/out/open-quest-vr.apk`. Loaders that you built yourself are not in the project's list of reviewed ones,

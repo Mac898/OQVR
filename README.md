@@ -23,7 +23,7 @@ Read [docs/safety.md](docs/safety.md) first. Some mistakes on this hardware can'
 - [User guide](docs/user-guide.md): install the app, start Linux, stream from a PC
 - [Building](docs/building.md): build everything yourself
 - [Developer guide](docs/developer-guide.md): how the system fits together, and how to work on it
-- [Release notes](docs/release/beta0.6.md): what is new in beta0.6, known issues and a FAQ
+- [Release notes](docs/release/beta0.6.md): what is new in beta0.6 and 0.6.1, known issues and a FAQ
 - [All documentation](docs/README.md), with the [hardware reference](docs/hardware/README.md)
 
 ## Status
@@ -49,7 +49,7 @@ the code is here and has not run on a headset.
 | Controllers: position from their LEDs | Experimental: can lose tracking in very fast play and close to the headset |
 | System menu on the Meta button, WayVR overlay | Experimental: used worn over the lobby. The Programs list works |
 | SteamVR on the headset | Experimental: runs, with few new frames per second ([numbers](userspace/steamlink/README.md#frame-rates)) |
-| Steam Link | Experimental: used worn with three games. Now and then it needs a second start of Linux ([known issues](docs/release/beta0.6.md#known-issues)) |
+| Steam Link | Experimental: used worn with three games ([known issues](docs/release/beta0.6.md#known-issues)) |
 | Bluetooth | Experimental: headphones and a gamepad pair from the menu; the headphones play sound. Keyboards, mice and gamepads in applications: not run |
 | SteamVR imported from Valve's download | Works |
 | Installing applications as packages | Not run |

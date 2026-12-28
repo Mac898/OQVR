@@ -309,8 +309,8 @@ paused" gives the reason and ends by itself. Streaming with head tracking is the
 | The LED flashes white and colours in a pattern | see [the blink code](led-diag-code.md) |
 | The display stays dark after a return or reset | hold the power key for about 12 s, then start the headset normally. Charge it if the battery was low |
 | The headset went back to Android by itself | heat or a low battery; the report names the reason |
-| Linux has no Wi-Fi, but the last start did (the lobby says "Wi-Fi did not start this time") | return to Android and start Linux again. The Wi-Fi chip fails in about 1 of 60 starts |
-| Steam Link says there is no video decoder (the lobby says that it did not start) | return to Android and start Linux again. It happens in about 1 of 75 starts |
+| Linux has no Wi-Fi, but the last start did (the lobby says "Wi-Fi did not start this time") | return to Android and start Linux again |
+| Steam Link says there is no video decoder (the lobby says that it did not start) | return to Android and start Linux again |
 | Steam Link streams poorly after a reconnect | restart SteamVR on the PC, then connect again |
 | You are too tall or too short in VR | take the headset off and put it on again in your usual position. If that does not help, [set the floor](#the-floor) again |
 | The lobby does not list the PC | check the [firewall](#streaming-1), or enter the PC's address in the app |

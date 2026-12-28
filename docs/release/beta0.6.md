@@ -3,6 +3,7 @@
 This release adds Steam Link, Bluetooth and a menu inside the headset. It is a beta for developers and needs a rooted
 Quest 2. Read [safety.md](../safety.md) before you install it, and the [user guide](../user-guide.md) for how to use it.
 
+- [beta0.6.1](#beta061)
 - [New features](#new-features)
 - [Improvements](#improvements)
 - [Fixes](#fixes)
@@ -11,6 +12,29 @@ Quest 2. Read [safety.md](../safety.md) before you install it, and the [user gui
 - [What was tested](#what-was-tested)
 - [Supported Quest OS and requirements](#supported-quest-os-and-requirements)
 - [Install and upgrade](#install-and-upgrade)
+
+## beta0.6.1
+
+A fix release for beta0.6. The rest of this page is about both.
+
+**Fixes**
+
+- **Black screen on some headsets.** Quest 2 displays come from different makers, and beta0.6 could only start one of
+  them. Linux now also has the commands for BOE and JDI displays and picks yours by itself. Not tried on such a headset
+  yet: please report how it goes.
+- **Steam Link that does not start.** When the video decoder does not answer at the start of Linux, it is started again.
+- **No Wi-Fi after some starts.** The Wi-Fi chip could come up without the memory it needs.
+- If the decoder or the Wi-Fi chip still fails, the lobby says so.
+- **A wrong floor height no longer stays** until Linux starts again.
+
+**Changes**
+
+- **Floor in the system menu**, over any application: set it with a controller, or reset it.
+- The system menu is tidied up: buttons in groups, Close at the top right.
+- The sound level you set is remembered. The speaker starts at -15 dB, louder than before.
+
+**Update by hand.** The Updates page of beta0.6 does not show this release. Install the new app over the old one; the
+settings stay. The WiVRn server on the PC stays as it is.
 
 ## New features
 
@@ -103,8 +127,8 @@ Quest 2. Read [safety.md](../safety.md) before you install it, and the [user gui
 
 **Steam Link**
 
-- **Now and then Steam Link does not start.** In about 1 of 75 starts of Linux, the video decoder does not come up. Return to
-  Android and start Linux again. A fix is planned for beta0.7.
+- **In beta0.6, Steam Link now and then does not start** (about 1 of 75 starts of Linux). Return to Android and start Linux
+  again, or update to beta0.6.1.
 - **Restart SteamVR on the PC before you connect again.** Reconnecting to a running SteamVR can give a poor stream.
 - The stream is **not encrypted**, and the PC accepts any device on its network. Use it only on a network you trust
   ([setup](../../userspace/steamlink/README.md#steam-link)).
@@ -124,15 +148,14 @@ Quest 2. Read [safety.md](../safety.md) before you install it, and the [user gui
 - With Steam Link, the headset's own menu and SteamVR point in slightly different directions from the same controller.
 - Position can be lost in very fast play, close to the headset, or with a controller held low.
 - New controllers can't be paired in Linux. Pair them in Android.
-- The floor is assumed to be 1.60 m below your eyes when you put the headset on. If it is wrong, use "Set floor" in the lobby.
-  A floor set wrong stays until you set it again or start Linux again.
+- The floor is assumed to be 1.60 m below your eyes when you put the headset on. If it is wrong, use
+  [Set floor](../user-guide.md#the-floor).
 
 **Everything else**
 
-- **Now and then there is no Wi-Fi.** In about 1 of 60 starts of Linux the Wi-Fi chip does not come up, so the headset can't reach
-  the PC. Return to Android and start Linux again. A fix is planned for beta0.7.
+- **In beta0.6, there is now and then no Wi-Fi** (about 1 of 60 starts of Linux). Return to Android and start Linux again, or
+  update to beta0.6.1.
 - SteamVR on the headset makes only 36 to 40 new frames per second in its test scene.
-- The sound level goes back to its default each time the lobby or a stream starts.
 - A sound output chosen in the menu applies only once the lobby starts again. For Bluetooth headphones, choose it in the app
   before you start Linux.
 - Automatic sleep closes SteamVR, Steam Link and applications after 5 minutes without saving. The power key closes them at once.
@@ -200,6 +223,7 @@ One headset, on Quest OS `UP1A.231005.007.A1` (`52056330088900150`).
 | Sleep and wake, by key and by taking the headset off | works |
 | Return to Android | works; Android is back after about a minute |
 | Programs list | works: shows Steam Link and SteamVR |
+| beta0.6.1: the decoder and Wi-Fi faults, forced once each at a start | both recover |
 
 **Built, but never run on a headset:** the boundary, Bluetooth keyboards and mice, installing applications, the view of the
 room, suspending the system, hand tracking and games on the headset. The clock limits for a hot chip have not been reached.
@@ -228,7 +252,7 @@ room, suspending the system, hand tracking and games on the headset. The clock l
 `apk/install.sh open-quest-vr.apk` installs the app, also over beta0.5; the settings stay. **Update the PC's WiVRn server
 together with it**: a v26.9 server refuses this release's client.
 
-The APK is on the [GitHub release](https://github.com/Mac898/OQVR/releases/tag/v0.6.0) page. Its signing certificate's
+The APK is on the [GitHub release](https://github.com/Mac898/OQVR/releases/tag/v0.6.1) page. Its signing certificate's
 sha256 is `84ec458169aadca424399243358f8142628ee662db3f658fd580acf1a727b7a4`.
 
 ## Reporting problems
