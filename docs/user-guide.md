@@ -172,6 +172,18 @@ the PC. `wivrn-server --no-encrypt` needs no PIN at all; use it only on a networ
 
 For a PC on another subnet, enter its address in the app and allow the headset's subnet in the PC's firewall.
 
+### The floor
+
+Each time you put the headset on, the floor is placed 1.60 m below your eyes. To set the real one, press "Set floor" on the
+lobby's Tracking page, touch the floor with a controller and pull its trigger. Then keep the headset on for at least 15
+seconds, in your usual position: it learns your eye height.
+
+After a sleep, or when you change between the lobby, Steam Link and other programs, the headset can't see how far it is
+from the floor. It then takes the eye height it learned. If you were bent or seated at that moment, the floor is wrong: take
+the headset off, and put it on again in your usual position.
+
+A floor more than 2 m below your eyes is not accepted.
+
 ## Streaming
 
 Open port 9757 (TCP and UDP) and UDP 5353 in the PC's firewall. The headset has IPv4 only.
@@ -299,6 +311,7 @@ paused" gives the reason and ends by itself. Streaming with head tracking is the
 | Linux has no Wi-Fi, but the last start did (the lobby says "Wi-Fi did not start this time") | return to Android and start Linux again. The Wi-Fi chip fails in about 1 of 60 starts |
 | Steam Link says there is no video decoder (the lobby says that it did not start) | return to Android and start Linux again. It happens in about 1 of 75 starts |
 | Steam Link streams poorly after a reconnect | restart SteamVR on the PC, then connect again |
+| You are too tall or too short in VR | take the headset off and put it on again in your usual position. If that does not help, [set the floor](#the-floor) again |
 | The lobby does not list the PC | check the [firewall](#streaming-1), or enter the PC's address in the app |
 
 ## Uninstall
