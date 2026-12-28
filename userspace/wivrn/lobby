@@ -134,6 +134,10 @@
 # supervisor's). A 6DoF join that comes while not awake waits for the wake.
 # The notice: one line in /tmp/oqvr/lobby/notice, left by whatever ended before this lobby (Steam Link: oqvr-steamvr), is
 # taken by the next run and shown by its client until the user closes it (OQVR_LOBBY_NOTICE); a run after that has none.
+# To it comes what this boot's bring-up could not start: Wi-Fi (not when it is off by choice) or the video decoder, said
+# once per boot (/tmp/oqvr/lobby/told). Their results often come after the lobby's start: a watcher beside the run adds
+# a line to /tmp/oqvr/lobby/notice-late (OQVR_LOBBY_NOTICE_FILE), which the client reads as it grows. What a run was to
+# show goes to the next one too if the 6DoF join ended it or it ended before its first frame.
 # Exit: whatever the client exits with; 2 = refused before the client started (the reason on the output).
 # Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) every path is under it.
 set -u
@@ -243,6 +247,11 @@ TUNE_BIN=$R/usr/local/sbin/oqvr-speaker
 STARTED=$LOB/started
 FRAME=$LOB/first-frame
 NOTICE=$LOB/notice
+NOTE_LATE=$LOB/notice-late
+TOLD=$LOB/told
+NOTE_WAIT=180
+CARRY=
+nwp=
 FALLBACK=
 # The 6DoF join (the header): JOIN=1 once the watcher (jw) found the tracking calibration and the cameras ready; it ends
 # the running session. RUN_PRE: the 3DoF runs' environment change (the 6DoF switches out, SLAM off).
@@ -282,6 +291,8 @@ idle_req() {
 		return 0
 	fi
 	echo "lobby: idle: $w requested"
+	# the notice was this client's, not the one's after the wake
+	[ "$w" = idle ] && rm -f "$NOTE_LATE"
 	[ "$w" = idle ] && overlay_stop
 	s0=
 	read -r s0 _ 2>/dev/null < "$WV_IDLE"
@@ -403,6 +414,40 @@ overlay_stop() {
 	[ "$ores" = success ] || systemctl reset-failed "$WAYVR" < /dev/null > /dev/null 2>&1
 	return 0
 }
+# boot_failed: BN = the sentence for what the bring-up could not start and no run has said yet, BNEW its words for TOLD;
+# BWAIT=1 while a result is still to come. No network in reach and no credential are no failure. Reads only.
+boot_failed() {
+	BN= BNEW= BWAIT= bw= bd=
+	[ "$(first "$O/boot-mode")" = autonomous ] || return 0
+	case $(first "$O/boot-bringup/net.status") in
+	'') BWAIT=1 ;;
+	FAIL) bw=1 ;;
+	SKIP) [ "$(first "$O/boot-bringup/wifi.status")" != FAIL ] || bw=1 ;;
+	esac
+	case $(first "$O/boot-bringup/decoder.status") in '') BWAIT=1 ;; FAIL) bd=1 ;; esac
+	! grep -qsx wifi "$TOLD" || bw=
+	! grep -qsx decoder "$TOLD" || bd=
+	case $bw$bd in
+	11) BN="Wi-Fi and the video decoder did not start this time. Restart Linux." BNEW="wifi decoder" ;;
+	1) if [ -n "$bw" ]; then BN="Wi-Fi did not start this time. Restart Linux." BNEW=wifi
+		else BN="The video decoder did not start this time, so Steam Link cannot run. Restart Linux." BNEW=decoder; fi ;;
+	esac
+}
+# note_watch: in the background beside a run, until the bring-up's results are in (at most NOTE_WAIT s).
+note_watch() {
+	i=0
+	while :; do
+		if [ -n "$BN" ]; then
+			# writes: the client's late notice, and what has been said (RAM)
+			echo "$BN" >> "$NOTE_LATE" && printf '%s\n' $BNEW >> "$TOLD"
+			echo "lobby: notice: $BN"
+		fi
+		[ -n "$BWAIT" ] && [ $i -lt $NOTE_WAIT ] || return 0
+		sleep 1
+		i=$((i + 1))
+		boot_failed
+	done
+}
 # session [6dof]: `oqvr-wv-run lobby` (or `service`) until a run ends that is not started again (header); rc = its exit, el = the
 # seconds of the last run. A stop request (SIGTERM/SIGINT/SIGHUP, passed on) ends it without a new start. With
 # 6dof, FALLBACK=1 when the first run ended early before its first frame (the caller starts 3DoF).
@@ -418,10 +463,22 @@ session() {
 		rm -f "$STARTED" "$FRAME" "$WV_IDLE"
 		t0=$(now)
 		unset OQVR_LOBBY_NOTICE
-		if [ "$VERB" = lobby ] && [ -f "$NOTICE" ]; then
-			OQVR_LOBBY_NOTICE=$(head -n 1 "$NOTICE" | tr -cd ' -~' | cut -c 1-160)
-			rm -f "$NOTICE"
-			[ -n "$OQVR_LOBBY_NOTICE" ] && export OQVR_LOBBY_NOTICE && echo "lobby: notice: $OQVR_LOBBY_NOTICE"
+		if [ "$VERB" = lobby ]; then
+			note=$CARRY CARRY=
+			if [ -f "$NOTICE" ]; then
+				note="$note${note:+ }$(head -n 1 "$NOTICE" | tr -cd ' -~' | cut -c 1-160)"
+				rm -f "$NOTICE"
+			fi
+			boot_failed
+			if [ -n "$BN" ]; then
+				note="$note${note:+ }$BN"
+				printf '%s\n' $BNEW >> "$TOLD"
+			fi
+			[ -n "$note" ] && export OQVR_LOBBY_NOTICE="$note" && echo "lobby: notice: $note"
+			rm -f "$NOTE_LATE"
+			export OQVR_LOBBY_NOTICE_FILE=$NOTE_LATE
+			BN=
+			[ -z "$BWAIT" ] || { note_watch & nwp=$!; }
 		fi
 		$RUN_PRE "$B/bin/oqvr-wv-run" "$VERB" &
 		wp=$!
@@ -439,6 +496,15 @@ session() {
 		done
 		wp=
 		el=$(($(now) - t0))
+		if [ -n "$nwp" ]; then
+			kill -TERM "$nwp" 2>/dev/null
+			while running "$nwp"; do wait "$nwp" 2>/dev/null; done
+			nwp=
+		fi
+		if [ "$VERB" = lobby ] && { [ -n "$JOIN" ] || [ ! -e "$FRAME" ]; }; then
+			while read -r bn; do note="$note${note:+ }$bn"; done 2>/dev/null < "$NOTE_LATE"
+			CARRY=$note
+		fi
 		overlay_stop
 		if [ -n "$stop" ] || [ -n "$JOIN" ] || [ -e "$O/client/stop" ]; then
 			pt_planned
