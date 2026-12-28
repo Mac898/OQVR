@@ -8,9 +8,11 @@ Android's data partition. The SD controller (`sdhc_2`) is off.
 
 - Controller `ufshc@1d84000` with a QMP UFS PHY, as in `sm8250.dtsi`. (confirmed)
 - Supplies as downstream: VCC pm8150_l17 (2.952 V), VCCQ pm8150_l6 (1.2 V), VCCQ2 pm8150_s4 (1.8 V), 800 mA each; PHY
-  pm8150_l5 (0.88 V) and pm8150_l9 (1.2 V). (confirmed)
-- VCC and VCCQ go off for 100 ms and on again once, when the driver probes (patches `0252` to `0254`): an SKhynix
-  HN8T05BZGKX015 does not answer after the jump until its power was off. (observed)
+  pm8150_l5 (0.88 V) and pm8150_l9 (1.2 V). VCC and VCCQ are always on, so the device never loses power without notice.
+  (confirmed)
+- One chip is the exception: an SKhynix HN8T05BZGKX015 does not answer after the jump until its power was off. When
+  Android names this chip, the app changes the device tree of that launch: VCC and VCCQ are not always on, and the driver
+  switches both off for 100 ms and on again once at probe (patches `0252` and `0253`). (observed)
 - Reset is GPIO 180. Downstream leaves the device in reset at shutdown, so the host pulses the line at probe.
 - The secure world programs the controller's SMMU streams, so its `iommus` property is deleted
   ([smmu.md](smmu.md)).

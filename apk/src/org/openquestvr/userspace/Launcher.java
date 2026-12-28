@@ -360,8 +360,9 @@ final class Launcher {
         return plan.append("addon ").append(options.addon ? 1 : 0).append('\n').toString();
     }
 
-    // The APK's device tree with the secure ranges reserved, the battery pack's age and this headset's display panel
-    // (launch.sh reads its name, and before the jump checks the panel in the finished file against it).
+    // The APK's device tree with the secure ranges reserved, the battery pack's age, this headset's display panel
+    // (launch.sh reads its name, and before the jump checks the panel in the finished file against it) and, for a
+    // storage chip that needs it, the power cycle at its start.
     private byte[] launchDtb(byte[] apkDtb, Entries ent) throws IOException {
         long initrd = ent.length(INITRAMFS) + ent.slot;
         Fdt fdt = Fdt.parse(apkDtb);
@@ -374,6 +375,10 @@ final class Launcher {
                 + (aged ? " added" : " not added") + " to the device tree");
         fdt.setPanel(fact("panel_dt"));
         out.say("launch: display panel: " + script.facts.get("panel") + ": " + fact("panel_dt") + " in the device tree");
+        if ("1".equals(script.facts.get("storage_power_cycle"))) {
+            out.say("launch: storage chip needs a power cycle: " + Fdt.POWER_CYCLE
+                    + (fdt.setStoragePowerCycle() ? " added" : " not added") + " to the device tree");
+        }
         byte[] dtb = fdt.toBytes();
         Fdt.parse(dtb).checkLaunchNodes(initrd);
         out.say("launch: " + script.ionsec.size() + " secure ranges reserved as " + joined.blocks.size() + " blocks");
