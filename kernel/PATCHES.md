@@ -258,6 +258,9 @@ release one in the order of [patches-release/series](patches-release/series). Bu
 | 248 | arm64: dts: qcom: sm8250-oculus-hollywood: Leave the panel's maker open | The panel's compatible is one no driver takes. The app and `kexec/tools/run.sh` put in the one of the panel the bootloader names; without it the display stays off. |
 | 250 | PCI: Assign a host bridge's resources under the rescan lock | The Wi-Fi chip could show up in the middle of the PCIe controller's set-up and get no memory window: no Wi-Fi in that boot. A rescan now waits until the set-up is done. |
 | 251 | media: venus: Take a late answer, and start a silent firmware once more | The video decoder was now and then missing in a boot because the firmware's first answer wasn't seen within 1 s. An answer that was only handled late now counts, and a silent firmware is started once more. The log says which it was. |
+| 252 | dt-bindings: ufs: qcom: Add oculus,power-cycle-at-probe | For a device that does not answer after the kexec until its power was off. |
+| 253 | scsi: ufs: ufs-qcom: Add a device power cycle at probe | With that property, VCC and VCCQ go off for 100 ms and on again once at probe, in reset, and each reset pulse is followed by 20 ms. |
+| 254 | arm64: dts: qcom: quest2: Power cycle the UFS device at probe | Sets it for the SKhynix HN8T05BZGKX015, which gave "no sda after 30s". L6A and L17A are no longer always on. |
 
 ## The debug series
 
