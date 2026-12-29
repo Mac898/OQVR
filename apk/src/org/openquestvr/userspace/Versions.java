@@ -3,8 +3,9 @@
 // The Quest OS build against the lists shipped in the APK, for the user's information only (never a stop):
 //   - assets/oqvr/versions.json: the tested builds (matched by fingerprint, or by the kernel: uname -r and, when the
 //     row gives one, the sha256 of /proc/version), then the known releases by the first 7 digits of the build's
-//     incremental (unverified: a loader may work but nobody has run it there; unsupported: the kernel is too old for
-//     the loader). Anything else gets the list's own "not supported yet, report it" text.
+//     incremental (tested: Linux has started from it on a user's headset; unverified: a loader may work but nobody has
+//     run it there; unsupported: the kernel is too old for the loader). Anything else gets the list's own "not
+//     supported yet, report it" text.
 //   - assets/oqvr/boot/loaders.json: whether the APK carries a kexec loader for this kernel (by uname -r, as the root
 //     script picks it). The release never chooses the loader: the root script picks by uname -r and the loader's
 //     self-check decides.
@@ -32,9 +33,9 @@ final class Versions {
         return classify(json, fingerprint, incremental, kernel, procVersionSha)[1];
     }
 
-    // {kind, status line}: kind is tested (also a row marked verified), unverified (a listed row or release nobody has
-    // launched from), unsupported (a release whose kernel the loader cannot work with), unknown (not on the list) or
-    // unreadable (the list could not be read).
+    // {kind, status line}: kind is tested (a build or release; also a row marked verified), unverified
+    // (a listed row or release nobody has launched from), unsupported (a release whose kernel the loader cannot work
+    // with), unknown (not on the list) or unreadable (the list could not be read).
     static String[] classify(String json, String fingerprint, String incremental, String kernel,
             String procVersionSha) {
         try {
@@ -65,6 +66,9 @@ final class Versions {
                 if (rel.optString("status", "").equals("unsupported")) {
                     return new String[] {"unsupported", "WARNING " + name + ": "
                             + v.optString("unsupported_warning", FALLBACK)};
+                }
+                if (rel.optString("status", "").equals("tested")) {
+                    return new String[] {"tested", "version: tested (" + name + "; matched by release)"};
                 }
                 return new String[] {"unverified", "WARNING " + name + ": "
                         + v.optString("unverified_warning", UNVERIFIED)};

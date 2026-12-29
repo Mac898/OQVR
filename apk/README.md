@@ -115,9 +115,10 @@ headset.
 
 ## The versions list and the loader map
 
-`versions.json` names the Quest OS builds Linux was tested on (`approved`) and the known releases (`releases`). It
-decides what the app tells the user and never blocks a launch. One value does change a launch: `beacon_enable_from`, the
-first Quest OS build whose sensor-hub firmware expects the newer controller beacon command.
+`versions.json` names the Quest OS builds Linux was tested on (`approved`) and the known releases (`releases`; one is
+`tested` once Linux has started from it on a user's headset). It decides what the app tells the user and never
+blocks a launch. One value does change a launch: `beacon_enable_from`, the first Quest OS build whose sensor-hub
+firmware expects the newer controller beacon command.
 
 `loader_map.py` puts one loader per Android kernel group into the APK and maps kernel releases to them. A launch uses
 the first loader for its kernel whose self-check passes, and on an unknown kernel tries them all.

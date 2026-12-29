@@ -8,7 +8,7 @@ and the known limits.
 - A Quest 2 with working root (`su`) for the Android boot you launch from. This project does not provide or recommend a
   way to get root.
 - Developer mode and USB debugging, as Meta's developer documentation describes, and `adb` on the PC.
-- Quest OS v76 to v2.10. Only one build is tested ([which one](release/beta0.6.md#supported-quest-os-and-requirements));
+- Quest OS v76 to v2.10. Few are tested ([which](release/beta0.6.md#supported-quest-os-and-requirements));
   the app warns on the others. v74 and older are unsupported.
 - A Wi-Fi network with a WPA2 passphrase. WPA3, open and enterprise networks do not work.
 - Touch controllers paired in Android. Linux cannot pair new ones.

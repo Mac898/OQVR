@@ -181,7 +181,7 @@ Only the Quest 2. A Quest Pro port looks possible, and help is welcome. There is
 the Quest 1.
 
 **Which Quest OS versions work?**
-v76 to v2.10 should. Only one has been tested ([which one](#supported-quest-os-and-requirements)).
+v76 to v2.10 should. Few have been tested ([which](#supported-quest-os-and-requirements)).
 
 **Can I play my Quest games in Linux?**
 No. Linux does not run Quest applications. Games are streamed from a PC.
@@ -241,8 +241,10 @@ room, suspending the system, hand tracking and games on the headset. The clock l
 
 - Tested: Quest OS on Android 14, build `UP1A.231005.007.A1` (`52056330088900150`), kernel
   `4.19.325-cip124-st8-gca1c761b6064`, with Magisk v30.7.
+- On users' headsets: v2.10 (`52371960030000150`) works with Steam Link, picture and sound; Linux has started on v2.7. The
+  0.6.1 app still warns on both.
 - Quest OS v76 to v2.10 should work. The loader checks the kernel before it changes anything, and the app warns on every
-  build but the tested one. v74 and older are unsupported.
+  build but the first. v74 and older are unsupported.
 - Working root (`su`), developer mode, USB debugging, and `adb` on the PC.
 - A Wi-Fi network with a WPA2 passphrase, and controllers paired in Android.
 - A PC with a WiVRn v26.11 server, best [this project's](../building.md#5-the-pc-server), or with SteamVR for Steam Link.
