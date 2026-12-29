@@ -19,17 +19,21 @@ Released. The [release notes](beta0.6.md) say which of these have run on a heads
 
 ## beta0.7
 
-- Packages: parts of the system update on their own.
+- Updates from the menu in the headset: signed packages, updated one by one or all together.
 - The volume becomes standard, with a 40 GiB size.
+- Linux started without Android on headsets with an unlocked bootloader, installed from a web page.
+- Steam Link: less delay and GPU work, sound without the small delay, 10-bit colour, right colours under an overlay of the
+  headset's SteamVR, and reconnecting without a restart on the PC.
+- Steam Link: a clear message while it waits for the PC, and the PC's address set in the headset.
+- An easier start: a faster SteamVR import, a boot screen you can read, and Wi-Fi networks joined from Linux, with WPA3, open
+  and enterprise ones.
+- Controllers that point where they should, and better tracking in fast play and with a controller held low.
+- Charging in Linux as fast as in Android.
 - Steam's games in the Programs menu.
-- Better controller tracking in fast play and with a controller held low.
-- Wi-Fi and the video decoder come up at every start.
-- Steam Link: fewer frames drawn for the wrong moment, and sound without the
-  small delay.
+- Tested on a headset: the view of the room, Bluetooth keyboards and mice, 90 and 72 Hz, and system suspend.
 
 ## beta0.8
 
-- Charging above 0.5 A.
 - Deep sleep that lasts for days, and lower power use.
 - Motion smoothing for applications below the display's rate.
 - More work moved to the display hardware and the DSPs.
@@ -51,7 +55,6 @@ Released. The [release notes](beta0.6.md) say which of these have run on a heads
 ## Also open
 
 - New frames per second in SteamVR.
-- Steam Link: the stream's colours under an overlay of the headset's SteamVR, and reconnecting without a restart on the PC.
 - H.264 without picture artefacts.
 - Streaming over IPv6.
 - Other headsets ([README](../../README.md#hardware)).
