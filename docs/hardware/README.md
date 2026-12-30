@@ -4,6 +4,9 @@ Facts about the Meta Quest 2 ("Hollywood", Snapdragon XR2 / SM8250, 6 GiB) for r
 [conventions](../README.md#conventions) explain the confidence labels. Numbers such as `0057` are patches in
 [kernel/patches/](../../kernel/README.md).
 
+For a port, start with power, SMMU, storage and display: they cover what Android leaves set up and what can damage a
+headset.
+
 | Page | Contents |
 |---|---|
 | [power-thermal.md](power-thermal.md) | PMICs, regulators, sensors, the charger and its limits |

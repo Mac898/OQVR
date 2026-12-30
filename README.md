@@ -12,7 +12,7 @@ the app owns ([storage](docs/hardware/storage.md#the-read-write-volume)).
 | Device | Support |
 |---|---|
 | Meta Quest 2 | Supported and tested |
-| Meta Quest Pro | Same SoC family as the Quest 2, so it should be an easy port. Contributions welcome |
+| Meta Quest Pro | Not supported. A port is medium to large work ([compared with the Quest 2](docs/hardware/quest-pro.md)). Contributions welcome |
 | Meta Quest 1 | No support planned |
 | Meta Quest 3 / 3S | No kexec loader exists for their Android kernels. Contributions welcome |
 
@@ -57,7 +57,8 @@ the code is here and has not run on a headset.
 | Launch from the app, return to Android | Works, for developers |
 | Hand tracking, games on the headset | Not run: build options, off by default |
 
-The [roadmap](docs/release/roadmap.md) says what comes next. Help is welcome, in particular ports to other headsets.
+The [roadmap](docs/release/roadmap.md) says what comes next. Help is welcome, in particular ports to other headsets. For a port, start with the
+[Quest 2 hardware reference](docs/hardware/README.md), and [quest-pro.md](docs/hardware/quest-pro.md) for the Quest Pro.
 
 ## Layout
 
