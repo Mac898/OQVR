@@ -41,6 +41,11 @@ fixes have not been tried. `oqvr_gpu_2m_pages=1` runs without a fault and showed
 Three more, as downstream has them, are off by default and have not run on a headset: the current limit (`oqvr_gpu_lm=1`),
 adaptive clocking (`oqvr_gpu_acd=1`) and power collapse between frames (`oqvr_gpu_ifpc=1`).
 
+The kernel takes the top clock when the GPU is busy more than half of the time and leaves it below 40 %. A Steam Link
+stream keeps it busy 51 % at 587 MHz, so it stays there. (observed) With `oqvr_gpu_frame_clock=1` the compositor reports its
+deadline and its late pictures, and the clock is the lowest that ends each frame in time. Off by default, not run on a
+headset yet.
+
 ## Thermal
 
 The clock goes down from 95 C, as downstream; 115 C is critical ([limits](cpufreq-thermal.md#temperature-limits)). In a

@@ -275,6 +275,7 @@ release one in the order of [patches-release/series](patches-release/series). Bu
 | 267 | drm/panel: oculus-hollywood-sharp: Switch off the boot loader's picture | A second driver in the module, for `oculus,hollywood-splash`. It sends the panel its off commands over the running links, then takes the supplies away in order. Until then the display subsystem can't be set up. The panel's maker comes from the boot loader's command line. |
 | 268 | scsi: ufs: core: Optionally add a second unit in read-only mode | With `oculus,second-read-only-unit`: the storage unit with the remote processors' firmware, write protected like unit 0. |
 | 269 | arm64: dts: qcom: sm8250-oculus-hollywood: Add trees for a cold start | `-cold.dtb` for a start from the boot loader and `-cold-shell.dtb`, which stops at a shell over USB (`kernel/cold/`). Neither has run. The app's tree is unchanged. |
+| 270 | drm/msm: Choose the GPU's clock from the frame's work and deadline | With `msm.oqvr_gpu_frame_clock=1` (off by default, not run on the headset yet) the compositor reports how much of a refresh the GPU may use and when a picture was late, and the GPU takes the lowest clock of its table that does it. Without reports the choice is as before. `frame_clock` of the GPU counts the time, the load and the late pictures at each clock. |
 
 ## The debug series
 

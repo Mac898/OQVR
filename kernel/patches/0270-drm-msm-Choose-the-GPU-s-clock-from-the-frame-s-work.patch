@@ -1,0 +1,613 @@
+From e54ca59fd9f854a9e4e035896d784b5c04cab098 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 30 Dec 2026 20:30:50 +1100
+Subject: [PATCH] drm/msm: Choose the GPU's clock from the frame's work and
+ deadline
+
+The simple_ondemand governor goes to the top clock when the GPU is busy
+more than half of the time, and leaves it only below 40 %. A compositor
+that draws the same work for every refresh can sit above that at the top
+clock for as long as it runs, though a lower clock would end its frames
+in time as well.
+
+Add a governor for which the compositor reports, in the sysfs file
+frame_report of the GPU, the refresh period, how much of it the GPU may be
+busy, and whether a picture was late because of the GPU. The clock is then
+the lowest one at which the largest load of the last samples fits. It goes
+up at once and down one step at a time. A late picture brings the top
+clock at once, and keeps the clock it was late with out of use for 10 s,
+up to 160 s if it happens again.
+
+Without a report for 250 ms the choice is simple_ondemand's, so a
+compositor that stops doesn't leave the GPU slow. Only the OPP table's
+clocks are used, and thermal limits hold as before, as both are applied by
+the devfreq core.
+
+It is off by default, msm.oqvr_gpu_frame_clock=1 turns it on. The sysfs
+file frame_clock then has the time, the load and the late pictures for each
+clock.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/gpu/drm/msm/Makefile          |   1 +
+ drivers/gpu/drm/msm/msm_frame_clock.c | 159 ++++++++++++++++++
+ drivers/gpu/drm/msm/msm_frame_clock.h |  61 +++++++
+ drivers/gpu/drm/msm/msm_gpu.c         |   3 +
+ drivers/gpu/drm/msm/msm_gpu.h         |  17 ++
+ drivers/gpu/drm/msm/msm_gpu_devfreq.c | 230 +++++++++++++++++++++++++-
+ 6 files changed, 470 insertions(+), 1 deletion(-)
+ create mode 100644 drivers/gpu/drm/msm/msm_frame_clock.c
+ create mode 100644 drivers/gpu/drm/msm/msm_frame_clock.h
+
+diff --git a/drivers/gpu/drm/msm/Makefile b/drivers/gpu/drm/msm/Makefile
+index 0c0dfb25f..c31975732 100644
+--- a/drivers/gpu/drm/msm/Makefile
++++ b/drivers/gpu/drm/msm/Makefile
+@@ -110,6 +110,7 @@ msm-y += \
+ 	msm_debugfs.o \
+ 	msm_drv.o \
+ 	msm_fence.o \
++	msm_frame_clock.o \
+ 	msm_gem.o \
+ 	msm_gem_prime.o \
+ 	msm_gem_shrinker.o \
+diff --git a/drivers/gpu/drm/msm/msm_frame_clock.c b/drivers/gpu/drm/msm/msm_frame_clock.c
+new file mode 100644
+index 000000000..e4fb8bf2b
+--- /dev/null
++++ b/drivers/gpu/drm/msm/msm_frame_clock.c
+@@ -0,0 +1,159 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * The GPU's clock from the frame's work and deadline: the decisions, without
++ * the hardware.
++ *
++ * A compositor draws the same work for every refresh, and is done when it ends
++ * in time. A governor that only knows how busy the GPU is has to keep half of
++ * it free, as a frame that just misses its refresh looks like an idle GPU. The
++ * compositor knows better: it reports how much of a refresh the GPU may use,
++ * and when a picture was late. With that:
++ *  - the clock is the lowest at which the largest load of the last samples
++ *    fits into the reported part of the refresh
++ *  - it goes up as far as needed at once, and down one step at a time, after
++ *    MSM_FRAME_CLOCK_WINDOW samples that all allow it
++ *  - a late picture brings the top clock at once, and the clock it was late
++ *    with isn't used again for a while, longer each time
++ *
++ * The time of a frame is taken to grow as the clock falls. That is the most it
++ * can grow by for work that waits for the GPU, less for work that waits for
++ * memory. Memory gets slower with some steps too, a late picture is what tells
++ * that it was too much.
++ *
++ * All calls need the caller's lock.
++ */
++
++#include <linux/kernel.h>
++#include <linux/math64.h>
++#include <linux/minmax.h>
++#include <linux/time64.h>
++
++#include "msm_frame_clock.h"
++
++/* Reports older than this are from a compositor that stopped */
++#define REPORT_MAX_AGE_NS	(250 * NSEC_PER_MSEC)
++#define LATE_HOLD_NS		(1 * NSEC_PER_SEC)
++#define AVOID_MIN_NS		(10ULL * NSEC_PER_SEC)
++#define AVOID_MAX_NS		(160ULL * NSEC_PER_SEC)
++/* A sample over fewer refreshes says little about a frame */
++#define SAMPLE_MIN_PERIODS	3
++
++/* The first level that is at least freq, or the top one */
++static unsigned int level_of(const unsigned long *freqs, unsigned int nr_freqs,
++			     unsigned long freq)
++{
++	unsigned int i;
++
++	for (i = 0; i < nr_freqs - 1; i++)
++		if (freqs[i] >= freq)
++			break;
++
++	return i;
++}
++
++void msm_frame_clock_report(struct msm_frame_clock *fc,
++			    const struct msm_frame_clock_report *report,
++			    const unsigned long *freqs, unsigned int nr_freqs,
++			    unsigned long cur, u64 now_ns)
++{
++	unsigned int level = level_of(freqs, nr_freqs, cur);
++
++	fc->report = *report;
++	fc->report_ns = now_ns;
++	fc->reported = true;
++
++	if (!report->late)
++		return;
++
++	if (level < MSM_FRAME_CLOCK_LEVELS)
++		fc->late[level]++;
++
++	/*
++	 * Late again while the clock is already on its way up, or at the top:
++	 * no lower clock is to blame.
++	 */
++	if (now_ns >= fc->hold_until_ns && level < nr_freqs - 1) {
++		if (fc->avoid_ns && now_ns < fc->avoid_until_ns + fc->avoid_ns)
++			fc->avoid_ns = min(fc->avoid_ns * 2, AVOID_MAX_NS);
++		else
++			fc->avoid_ns = AVOID_MIN_NS;
++
++		/* A lower clock can't do what a higher one couldn't */
++		if (now_ns >= fc->avoid_until_ns)
++			fc->avoid_khz = 0;
++		fc->avoid_khz = max_t(u32, fc->avoid_khz, freqs[level] / 1000);
++		fc->avoid_until_ns = now_ns + fc->avoid_ns;
++	}
++
++	fc->hold_until_ns = now_ns + LATE_HOLD_NS;
++}
++
++/* Returns 0 without a fresh report: the caller chooses then */
++unsigned long msm_frame_clock_target(struct msm_frame_clock *fc,
++				     const unsigned long *freqs,
++				     unsigned int nr_freqs, unsigned long cur,
++				     unsigned long busy_us,
++				     unsigned long total_us, u64 now_ns)
++{
++	const struct msm_frame_clock_report *report = &fc->report;
++	unsigned int level = level_of(freqs, nr_freqs, cur);
++	unsigned int fit, i;
++	u32 need = 0;
++
++	if (!fc->reported)
++		return 0;
++
++	if (now_ns > fc->report_ns + REPORT_MAX_AGE_NS) {
++		fc->reported = false;
++		fc->count = 0;
++		fc->lapses++;
++		return 0;
++	}
++
++	if (level < MSM_FRAME_CLOCK_LEVELS) {
++		fc->busy_us[level] += busy_us;
++		fc->time_us[level] += total_us;
++	}
++
++	if (total_us >= SAMPLE_MIN_PERIODS * (u64)report->period_us) {
++		busy_us = min(busy_us, total_us);
++		fc->need[fc->next] = div64_ul((u64)busy_us * (cur / 1000),
++					      total_us);
++		fc->next = (fc->next + 1) % MSM_FRAME_CLOCK_WINDOW;
++		fc->count = min(fc->count + 1, MSM_FRAME_CLOCK_WINDOW);
++	}
++
++	if (now_ns < fc->hold_until_ns)
++		return freqs[nr_freqs - 1];
++
++	for (i = 0; i < fc->count; i++)
++		need = max(need, fc->need[(fc->next + MSM_FRAME_CLOCK_WINDOW -
++					   1 - i) % MSM_FRAME_CLOCK_WINDOW]);
++
++	for (fit = 0; fit < nr_freqs - 1; fit++) {
++		u64 khz = freqs[fit] / 1000;
++		u64 work = (u64)need * report->period_us;
++
++		if (now_ns < fc->avoid_until_ns && khz <= fc->avoid_khz)
++			continue;
++		/* Down only with some room, or it goes back and forth */
++		if (fit < level)
++			work += work / 16;
++		if (work <= khz * report->budget_us)
++			break;
++	}
++
++	if (fit > level) {
++		fc->ups++;
++		return freqs[fit];
++	}
++
++	if (fit < level && fc->count == MSM_FRAME_CLOCK_WINDOW) {
++		/* Look at the load at the new clock before the next step */
++		fc->count = 0;
++		fc->downs++;
++		return freqs[level - 1];
++	}
++
++	return freqs[level];
++}
+diff --git a/drivers/gpu/drm/msm/msm_frame_clock.h b/drivers/gpu/drm/msm/msm_frame_clock.h
+new file mode 100644
+index 000000000..708b76175
+--- /dev/null
++++ b/drivers/gpu/drm/msm/msm_frame_clock.h
+@@ -0,0 +1,61 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * The GPU's clock from the frame's work and deadline: the decisions, without
++ * the hardware. See msm_frame_clock.c.
++ */
++
++#ifndef __MSM_FRAME_CLOCK_H__
++#define __MSM_FRAME_CLOCK_H__
++
++#include <linux/types.h>
++
++/* Samples of the load that a step down looks back on */
++#define MSM_FRAME_CLOCK_WINDOW	8
++/* Clocks that are counted, an A6xx has at most 16 */
++#define MSM_FRAME_CLOCK_LEVELS	16
++
++struct msm_frame_clock_report {
++	/* The display's refresh period */
++	u32 period_us;
++	/* The part of it that the GPU may be busy */
++	u32 budget_us;
++	/* A picture wasn't ready for its refresh because of the GPU */
++	bool late;
++};
++
++struct msm_frame_clock {
++	struct msm_frame_clock_report report;
++	bool reported;
++	u64 report_ns;
++
++	/* The clock (kHz) at which the GPU would have been busy all the time */
++	u32 need[MSM_FRAME_CLOCK_WINDOW];
++	unsigned int count, next;
++
++	/* At the top clock until then, after a late picture */
++	u64 hold_until_ns;
++	/* No clock up to this one until then, a picture was late with it */
++	u32 avoid_khz;
++	u64 avoid_until_ns;
++	u64 avoid_ns;
++
++	/* Totals */
++	u64 busy_us[MSM_FRAME_CLOCK_LEVELS];
++	u64 time_us[MSM_FRAME_CLOCK_LEVELS];
++	u32 late[MSM_FRAME_CLOCK_LEVELS];
++	u32 ups, downs;
++	u32 lapses;
++};
++
++void msm_frame_clock_report(struct msm_frame_clock *fc,
++			    const struct msm_frame_clock_report *report,
++			    const unsigned long *freqs, unsigned int nr_freqs,
++			    unsigned long cur, u64 now_ns);
++
++unsigned long msm_frame_clock_target(struct msm_frame_clock *fc,
++				     const unsigned long *freqs,
++				     unsigned int nr_freqs, unsigned long cur,
++				     unsigned long busy_us,
++				     unsigned long total_us, u64 now_ns);
++
++#endif /* __MSM_FRAME_CLOCK_H__ */
+diff --git a/drivers/gpu/drm/msm/msm_gpu.c b/drivers/gpu/drm/msm/msm_gpu.c
+index 2b342c74e..c42dfbb6f 100644
+--- a/drivers/gpu/drm/msm/msm_gpu.c
++++ b/drivers/gpu/drm/msm/msm_gpu.c
+@@ -1149,6 +1149,9 @@ void msm_gpu_cleanup(struct msm_gpu *gpu)
+ 
+ 	DBG("%s", gpu->name);
+ 
++	/* They queue work on the worker */
++	msm_devfreq_stop_reports(gpu);
++
+ 	for (i = 0; i < ARRAY_SIZE(gpu->rb); i++) {
+ 		msm_ringbuffer_destroy(gpu->rb[i]);
+ 		gpu->rb[i] = NULL;
+diff --git a/drivers/gpu/drm/msm/msm_gpu.h b/drivers/gpu/drm/msm/msm_gpu.h
+index d41e9b41e..c05593ff6 100644
+--- a/drivers/gpu/drm/msm/msm_gpu.h
++++ b/drivers/gpu/drm/msm/msm_gpu.h
+@@ -16,6 +16,7 @@
+ 
+ #include "msm_drv.h"
+ #include "msm_fence.h"
++#include "msm_frame_clock.h"
+ #include "msm_gpu_trace.h"
+ #include "msm_ringbuffer.h"
+ #include "msm_gem.h"
+@@ -197,6 +198,21 @@ struct msm_gpu_devfreq {
+ 
+ 	/** suspended: tracks if we're suspended */
+ 	bool suspended;
++
++	/**
++	 * frame_clock: The clock from the compositor's reports, with
++	 * msm.oqvr_gpu_frame_clock=1 only.
++	 */
++	struct msm_frame_clock frame_clock;
++
++	/** frame_lock: lock for "frame_clock" */
++	spinlock_t frame_lock;
++
++	/** frame_work: Raises the clock after a report of a late picture */
++	struct kthread_work frame_work;
++
++	/** frame_files: The reports' files exist */
++	bool frame_files;
+ };
+ 
+ struct msm_gpu {
+@@ -748,6 +764,7 @@ static inline struct msm_context *msm_context_get(
+ 
+ void msm_devfreq_init(struct msm_gpu *gpu);
+ void msm_devfreq_cleanup(struct msm_gpu *gpu);
++void msm_devfreq_stop_reports(struct msm_gpu *gpu);
+ void msm_devfreq_resume(struct msm_gpu *gpu);
+ void msm_devfreq_suspend(struct msm_gpu *gpu);
+ void msm_devfreq_boost(struct msm_gpu *gpu, unsigned factor);
+diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu_devfreq.c
+index 2e1d5c343..fc893417b 100644
+--- a/drivers/gpu/drm/msm/msm_gpu_devfreq.c
++++ b/drivers/gpu/drm/msm/msm_gpu_devfreq.c
+@@ -10,8 +10,16 @@
+ #include <linux/devfreq.h>
+ #include <linux/devfreq_cooling.h>
+ #include <linux/math64.h>
++#include <linux/module.h>
++#include <linux/sysfs.h>
+ #include <linux/units.h>
+ 
++#include "../../../devfreq/governor.h"
++
++static bool frame_clock;
++MODULE_PARM_DESC(oqvr_gpu_frame_clock, "Choose the GPU's clock from the compositor's reports about its frames, while there are any (0=off (default), 1=on)");
++module_param_named(oqvr_gpu_frame_clock, frame_clock, bool, 0400);
++
+ /*
+  * Power Management:
+  */
+@@ -136,10 +144,207 @@ static bool has_devfreq(struct msm_gpu *gpu)
+ 	return !!df->devfreq;
+ }
+ 
++/* As the simple_ondemand governor, with this driver's thresholds */
++static unsigned long msm_frame_governor_no_report(struct msm_drm_private *priv,
++						  struct devfreq_dev_status *stat)
++{
++	unsigned int up = priv->gpu_devfreq_config.upthreshold;
++	unsigned int down = priv->gpu_devfreq_config.downdifferential;
++	u64 busy = (u64)stat->busy_time * 100;
++	u64 total = stat->total_time;
++
++	if (!total || !stat->current_frequency || busy > total * up)
++		return DEVFREQ_MAX_FREQ;
++
++	if (busy > total * (up - down))
++		return stat->current_frequency;
++
++	return div64_u64(div64_u64(busy * stat->current_frequency, total),
++			 up - down / 2);
++}
++
++/* Called with the devfreq's lock */
++static int msm_frame_governor_target(struct devfreq *devfreq,
++				     unsigned long *freq)
++{
++	struct devfreq_dev_status *stat = &devfreq->last_status;
++	struct msm_gpu *gpu = dev_to_gpu(devfreq->dev.parent);
++	struct msm_gpu_devfreq *df = &gpu->devfreq;
++	unsigned long flags;
++	int ret;
++
++	ret = devfreq_update_stats(devfreq);
++	if (ret)
++		return ret;
++
++	spin_lock_irqsave(&df->frame_lock, flags);
++	*freq = msm_frame_clock_target(&df->frame_clock, devfreq->freq_table,
++				       devfreq->max_state,
++				       stat->current_frequency,
++				       stat->busy_time, stat->total_time,
++				       ktime_get_ns());
++	spin_unlock_irqrestore(&df->frame_lock, flags);
++
++	if (!*freq)
++		*freq = msm_frame_governor_no_report(gpu->dev->dev_private,
++						     stat);
++
++	return 0;
++}
++
++static int msm_frame_governor_event(struct devfreq *devfreq,
++				    unsigned int event, void *data)
++{
++	switch (event) {
++	case DEVFREQ_GOV_START:
++		devfreq_monitor_start(devfreq);
++		break;
++	case DEVFREQ_GOV_STOP:
++		devfreq_monitor_stop(devfreq);
++		break;
++	case DEVFREQ_GOV_UPDATE_INTERVAL:
++		devfreq_update_interval(devfreq, (unsigned int *)data);
++		break;
++	case DEVFREQ_GOV_SUSPEND:
++		devfreq_monitor_suspend(devfreq);
++		break;
++	case DEVFREQ_GOV_RESUME:
++		devfreq_monitor_resume(devfreq);
++		break;
++	}
++
++	return 0;
++}
++
++/* It only knows this driver's devices, so it can't be given to another one */
++static struct devfreq_governor msm_frame_governor = {
++	.name = "msm_frame",
++	.attrs = DEVFREQ_GOV_ATTR_POLLING_INTERVAL | DEVFREQ_GOV_ATTR_TIMER,
++	.flags = DEVFREQ_GOV_FLAG_IMMUTABLE,
++	.get_target_freq = msm_frame_governor_target,
++	.event_handler = msm_frame_governor_event,
++};
++
++static void msm_devfreq_frame_work(struct kthread_work *work)
++{
++	struct msm_gpu_devfreq *df = container_of(work, struct msm_gpu_devfreq,
++						  frame_work);
++
++	mutex_lock(&df->devfreq->lock);
++	update_devfreq(df->devfreq);
++	mutex_unlock(&df->devfreq->lock);
++}
++
++/*
++ * "PERIOD BUDGET LATE" from the compositor: the refresh period and the part of
++ * it that the GPU may be busy, in us, and 1 if a picture wasn't ready for its
++ * refresh because of the GPU, else 0. The writer is the thread that shows the
++ * pictures, so this doesn't wait for a change of the clock.
++ */
++static ssize_t frame_report_store(struct device *dev,
++				  struct device_attribute *attr,
++				  const char *buf, size_t count)
++{
++	struct msm_gpu *gpu = dev_to_gpu(dev);
++	struct msm_frame_clock_report report;
++	struct msm_gpu_devfreq *df;
++	unsigned long flags;
++	unsigned int late;
++
++	if (!gpu)
++		return -ENODEV;
++
++	if (sscanf(buf, "%u %u %u", &report.period_us, &report.budget_us,
++		   &late) != 3)
++		return -EINVAL;
++
++	/* 1000 to 10 Hz */
++	if (report.period_us < 1000 || report.period_us > 100000 ||
++	    !report.budget_us || report.budget_us > report.period_us ||
++	    late > 1)
++		return -EINVAL;
++
++	report.late = late;
++	df = &gpu->devfreq;
++
++	spin_lock_irqsave(&df->frame_lock, flags);
++	msm_frame_clock_report(&df->frame_clock, &report,
++			       df->devfreq->freq_table, df->devfreq->max_state,
++			       READ_ONCE(df->devfreq->previous_freq),
++			       ktime_get_ns());
++	spin_unlock_irqrestore(&df->frame_lock, flags);
++
++	if (late)
++		kthread_queue_work(gpu->worker, &df->frame_work);
++
++	return count;
++}
++static DEVICE_ATTR_WO(frame_report);
++
++/*
++ * For each clock while there were reports: kHz, the time at it and the GPU's
++ * busy time in it (ms), and the reports of a late picture. Then the steps up
++ * and down, and how often the reports stopped.
++ */
++static ssize_t frame_clock_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct msm_gpu *gpu = dev_to_gpu(dev);
++	struct msm_gpu_devfreq *df;
++	struct msm_frame_clock fc;
++	unsigned long flags;
++	int i, len = 0;
++
++	if (!gpu)
++		return -ENODEV;
++
++	df = &gpu->devfreq;
++
++	spin_lock_irqsave(&df->frame_lock, flags);
++	fc = df->frame_clock;
++	spin_unlock_irqrestore(&df->frame_lock, flags);
++
++	for (i = 0; i < min(df->devfreq->max_state, MSM_FRAME_CLOCK_LEVELS); i++)
++		len += sysfs_emit_at(buf, len, "%lu %llu %llu %u\n",
++				     df->devfreq->freq_table[i] / HZ_PER_KHZ,
++				     div_u64(fc.time_us[i], USEC_PER_MSEC),
++				     div_u64(fc.busy_us[i], USEC_PER_MSEC),
++				     fc.late[i]);
++
++	len += sysfs_emit_at(buf, len, "up %u down %u lapsed %u\n", fc.ups,
++			     fc.downs, fc.lapses);
++
++	return len;
++}
++static DEVICE_ATTR_RO(frame_clock);
++
++static struct attribute *msm_frame_attrs[] = {
++	&dev_attr_frame_report.attr,
++	&dev_attr_frame_clock.attr,
++	NULL
++};
++
++static const struct attribute_group msm_frame_group = {
++	.attrs = msm_frame_attrs,
++};
++
++void msm_devfreq_stop_reports(struct msm_gpu *gpu)
++{
++	struct msm_gpu_devfreq *df = &gpu->devfreq;
++
++	if (!df->frame_files)
++		return;
++
++	device_remove_group(&gpu->pdev->dev, &msm_frame_group);
++	kthread_cancel_work_sync(&df->frame_work);
++	df->frame_files = false;
++}
++
+ void msm_devfreq_init(struct msm_gpu *gpu)
+ {
+ 	struct msm_gpu_devfreq *df = &gpu->devfreq;
+ 	struct msm_drm_private *priv = gpu->dev->dev_private;
++	const char *governor = DEVFREQ_GOV_SIMPLE_ONDEMAND;
+ 	int ret;
+ 
+ 	/* We need target support to do devfreq */
+@@ -176,8 +381,22 @@ void msm_devfreq_init(struct msm_gpu *gpu)
+ 	msm_devfreq_profile.freq_table = NULL;
+ 	msm_devfreq_profile.max_state = 0;
+ 
++	if (frame_clock) {
++		spin_lock_init(&df->frame_lock);
++		kthread_init_work(&df->frame_work, msm_devfreq_frame_work);
++
++		ret = devm_devfreq_add_governor(&gpu->pdev->dev,
++						&msm_frame_governor);
++		if (ret)
++			DRM_DEV_ERROR(&gpu->pdev->dev,
++				      "No clock from the frames' reports: %d\n",
++				      ret);
++		else
++			governor = msm_frame_governor.name;
++	}
++
+ 	df->devfreq = devm_devfreq_add_device(&gpu->pdev->dev,
+-			&msm_devfreq_profile, DEVFREQ_GOV_SIMPLE_ONDEMAND,
++			&msm_devfreq_profile, governor,
+ 			&priv->gpu_devfreq_config);
+ 
+ 	if (IS_ERR(df->devfreq)) {
+@@ -200,6 +419,15 @@ void msm_devfreq_init(struct msm_gpu *gpu)
+ 			      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ 	msm_hrtimer_work_init(&df->idle_work, gpu->worker, msm_devfreq_idle_work,
+ 			      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
++
++	if (governor == msm_frame_governor.name) {
++		ret = device_add_group(&gpu->pdev->dev, &msm_frame_group);
++		if (ret)
++			DRM_DEV_ERROR(&gpu->pdev->dev,
++				      "No files for the frames' reports: %d\n",
++				      ret);
++		df->frame_files = !ret;
++	}
+ }
+ 
+ static void cancel_idle_work(struct msm_gpu_devfreq *df)
+-- 
+2.53.0
+
