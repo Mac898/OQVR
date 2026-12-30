@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 SUMMARY = "The application root's packages with their index, and the package lists of the images"
 DESCRIPTION = "oqvr-packages.tar: every package installed in oqvr-apps-image, as its ipk file, and opkg's index \
-(Packages). packages.json: what the root image and the application root were made from, one entry per package (name, \
+(Packages), and the changelogs of our recipes (changelogs/RECIPE.changelog), from which tools/publish-packages.py \
+makes a feed. packages.json: what the root image and the application root were made from, one entry per package (name, \
 version, architecture, recipe, licence, installed size), with the ipk file's sha256 and size for those in the tar."
 LICENSE = "GPL-3.0-or-later"
 INHIBIT_DEFAULT_DEPS = "1"
@@ -12,10 +13,15 @@ inherit nopackages deploy
 OQVR_PACKAGES_BASE = "oqvr-image"
 OQVR_PACKAGES_APPS = "oqvr-apps-image"
 
+# A recipe's changelog lies beside it, RECIPE.changelog, in Debian's format; its newest entry is for the package's whole
+# version, such as 1.0-r0.
+OQVR_CHANGELOGS = "${OQVR_TOP}/meta-oqvr/recipes-*/*/*.changelog"
+do_compile[file-checksums] += "${OQVR_CHANGELOGS}:True"
+
 do_compile[cleandirs] = "${B}"
 do_compile[depends] += "${OQVR_PACKAGES_BASE}:do_image_complete ${OQVR_PACKAGES_APPS}:do_image_complete"
 python do_compile() {
-    import hashlib, json, os, shutil, subprocess
+    import glob, hashlib, json, os, shutil, subprocess
     import oe.packagedata
 
     def installed(image):
@@ -49,8 +55,10 @@ python do_compile() {
         with open(src, 'rb') as f:
             p['sha256'] = hashlib.file_digest(f, 'sha256').hexdigest()
         p['size'] = os.path.getsize(src)
-    # Both checksums, as OpenEmbedded's own index: opkg refuses a package whose index entry has none it was built to
-    # check, and the image's opkg checks MD5 only.
+    os.makedirs(os.path.join(feed, 'changelogs'))
+    for src in glob.glob(d.getVar('OQVR_CHANGELOGS')):
+        shutil.copyfile(src, os.path.join(feed, 'changelogs', os.path.basename(src)))
+    # Both checksums, as OpenEmbedded's own index: opkg checks SHA-256 where the index has it (conf/distro/oqvr.conf).
     subprocess.run(['opkg-make-index', '--checksum', 'md5', '--checksum', 'sha256', '-p',
                     os.path.join(feed, 'Packages'), feed], check=True, stdout=subprocess.DEVNULL)
     with open(os.path.join(d.getVar('B'), 'packages.json'), 'w') as f:

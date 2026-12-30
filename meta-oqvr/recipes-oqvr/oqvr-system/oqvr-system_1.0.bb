@@ -61,11 +61,13 @@ do_install() {
 	# The read-write volume: root only. Its mke2fs and e2fsck: the image's postprocess (oqvr-image).
 	install -D -m 0700 ${B}/oqvr-rwvol ${D}/usr/local/sbin/oqvr-rwvol
 	install -D -m 0700 ${B}/oqvr-logsave ${D}/usr/local/sbin/oqvr-logsave
-	# The applications' root: its set manager, the check of what is added, opkg's configuration and runner.
+	# The applications' root: its set manager, the check of what is added, opkg's configuration, its feed's (not in use yet)
+	# and its runner.
 	install -m 0755 ${S}/rootfs/apps/oqvr-apps ${S}/rootfs/apps/oqvr-apps-check ${S}/rootfs/apps/oqvr-launch \
 		${S}/rootfs/apps/oqvr-programs ${D}${bindir}/
 	install -d ${D}${datadir}/oqvr-apps
-	install -m 0644 ${S}/rootfs/apps/opkg.conf ${S}/rootfs/apps/opkg-run ${D}${datadir}/oqvr-apps/
+	install -m 0644 ${S}/rootfs/apps/opkg.conf ${S}/rootfs/apps/feed.conf ${S}/rootfs/apps/opkg-run \
+		${D}${datadir}/oqvr-apps/
 	# The tracking calibration checker the bring-up's tcal stage runs.
 	install -D -m 0755 ${S}/userspace/slam/oqvr-tcal ${D}/opt/oqvr/bin/oqvr-tcal
 	# The Wi-Fi interface's lease: its address, default route and DNS servers.

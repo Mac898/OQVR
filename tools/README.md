@@ -7,6 +7,7 @@ need Python 3.9 or newer; `dtb_delta.py` also needs `dtc`. Licence: GPL-3.0-or-l
 |---|---|
 | `dev` | runs commands on the headset, with guards against dangerous ones |
 | `serve-usb.py` | serves one folder to the headset over the USB link |
+| `package-key-new.sh`, `publish-packages.py` | make the key of a signed package feed, and [publish one](#package-feed) |
 | `streamperf.py` | measures the network with traffic shaped like a video stream |
 | `led_code.py` | reads the blink code of a headset that has no USB ([what it means](../docs/led-diag-code.md)) |
 | `dtb_delta.py`, `kconfig_delta.py` | compare two device trees or kernel configurations and flag risky changes |
@@ -83,3 +84,23 @@ LABEL kernel/<dir>/<name>.ko sha256:<64 hex> [param=value ...] [loaded:MODULE ..
 matches inside one path component, and the expression must match the whole value, 1 to 64 characters of
 `[A-Za-z0-9_.,:+-]`. The file cannot widen the denylist. Example:
 `/sys/module/msm/parameters/oqvr_* -?[0-9]{1,9}|[YN]`.
+
+## Package feed
+
+`publish-packages.py` turns a build's `oqvr-packages.tar` into a feed that opkg reads: a folder, or a Cloudflare R2 bucket.
+It needs `gpg`, `gpgv` and `rclone`. **No headset reads a feed yet.**
+
+```sh
+K=~/oqvr-release-key/package
+tools/package-key-new.sh $K       # once; keep a backup offline
+tools/publish-packages.py publish oqvr-packages.tar --stream 0.7-testing --target /srv/feed --key $K --dry-run
+tools/publish-packages.py move oqvr-wayvr --from 0.7-testing --stream 0.7 --target /srv/feed --key $K
+```
+
+- A stream is one series, such as `0.7`. Everything in it runs on every system of that series.
+- `--dry-run` signs and writes nothing.
+- Raise a recipe's version with every change to its package. Other contents under a published version are refused.
+- A recipe's changelog is `RECIPE.changelog` beside it, in Debian's format. The newest entry names the package's whole
+  version, such as `1.0-r0`.
+
+`publish-packages.py --help` has the bucket's settings, the feed's layout and everything that is refused.
