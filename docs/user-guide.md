@@ -10,7 +10,7 @@ and the known limits.
 - Developer mode and USB debugging, as Meta's developer documentation describes, and `adb` on the PC.
 - Quest OS v76 to v2.10. Few are tested ([which](release/beta0.6.md#supported-quest-os-and-requirements));
   the app warns on the others. v74 and older are unsupported.
-- A Wi-Fi network: WPA2, WPA3 or open. Enterprise networks can be joined only from a root shell so far.
+- A Wi-Fi network: WPA2, WPA3, open or enterprise (PEAP or TTLS).
 - Touch controllers paired in Android. Linux cannot pair new ones.
 - A PC with a WiVRn v26.11 server. A stock one works (tried on a table, not worn); one with this project's patches
   [is better](building.md#5-the-pc-server). Version 26.9 and older refuse the headset.
@@ -256,7 +256,7 @@ cannot be used now is grey and says why.
 | Home | battery, time, warnings, volume, Steam Link, Programs, Recentre, Set floor, Sleep, Close |
 | Streaming | Steam Link and its [PC](#steam-link) |
 | Sound | volume, output, microphone |
-| Wi-Fi | the network in use and those nearby: join one, forget a saved one. Networks are kept on the read-write volume; without it they are gone after the return to Android. One brought from Android comes back at the next start until you forget it in the app too |
+| Wi-Fi | the network in use and those nearby: join one, forget a saved one. Networks are kept on the read-write volume; without it they are gone after the return to Android. One brought from Android comes back at the next start until you forget it in the app too. An enterprise network asks for your user name, your password and the name in its server's certificate: ask who runs the network for that name |
 | Bluetooth | [devices](#bluetooth) |
 | Play area | the [floor](#the-floor) and the boundary |
 | Display | the lens position; the rate of applications: 72, 90 or 120 Hz |
