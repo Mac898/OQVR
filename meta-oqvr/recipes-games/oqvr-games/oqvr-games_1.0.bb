@@ -11,10 +11,10 @@ LIC_FILES_CHKSUM = "file://oqvr-games;beginline=2;endline=2;md5=eb6d9f9bdbcd341c
 
 FILESEXTRAPATHS:prepend := "${OQVR_TOP}/userspace/games:"
 UNITS = "oqvr-games-image.service oqvr-games-xwayland.service oqvr-games-steam.service oqvr-games-fetch.service \
-    oqvr-games-game.service oqvr-games-downloads.service"
+    oqvr-games-game.service oqvr-games-downloads.service oqvr-games-list.service oqvr-games-client.target"
 PADS = "oqvr-games-steam.service oqvr-games-game.service"
 SANDBOXED = "oqvr-games-xwayland.service oqvr-games-steam.service oqvr-games-fetch.service oqvr-games-game.service"
-SRC_URI = "file://oqvr-games file://oqvr-games-run file://steam-fetch file://proton-fetch file://game-settings \
+SRC_URI = "file://oqvr-games file://oqvr-games-list file://oqvr-games-run file://steam-fetch file://proton-fetch file://game-settings \
     file://oqvr-games-sandbox.conf file://oqvr-games-pad.conf file://70-oqvr-pad.rules ${@' '.join('file://' + u for u in d.getVar('UNITS').split())}"
 S = "${UNPACKDIR}"
 
@@ -38,11 +38,15 @@ do_compile[noexec] = "1"
 
 do_install() {
 	install -D -m 0755 ${S}/oqvr-games ${D}${bindir}/oqvr-games
+	install -m 0755 ${S}/oqvr-games-list ${D}${bindir}/
 	u=${D}${systemd_system_unitdir}
 	install -d $u
 	for f in ${UNITS}; do
 		install -m 0644 ${S}/$f $u/
 	done
+	# Steam's games are read before the programs' list is made.
+	install -d $u/oqvr-programs.service.wants
+	ln -s ../oqvr-games-list.service $u/oqvr-programs.service.wants/
 	for f in ${SANDBOXED}; do
 		install -D -m 0644 ${S}/oqvr-games-sandbox.conf $u/$f.d/sandbox.conf
 	done
@@ -65,7 +69,7 @@ do_install() {
 }
 
 PACKAGES = "${PN}-root ${PN}"
-FILES:${PN} = "${bindir}/oqvr-games ${systemd_system_unitdir} ${nonarch_base_libdir}/udev/rules.d /opt/oqvr-games"
+FILES:${PN} = "${bindir}/oqvr-games ${bindir}/oqvr-games-list ${systemd_system_unitdir} ${nonarch_base_libdir}/udev/rules.d /opt/oqvr-games"
 FILES:${PN}-root = "${libexecdir}/oqvr-games ${datadir}/oqvr-games"
-RDEPENDS:${PN} = "oqvr-lobby oqvr-netguard systemd"
+RDEPENDS:${PN} = "oqvr-lobby oqvr-netguard python3-core python3-io systemd"
 RDEPENDS:${PN}-root = "bs-arm64 python3-core python3-json python3-netclient python3-compression python3-shell"

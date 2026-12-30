@@ -20,6 +20,7 @@ image and the GE-Proton release it names (`proton.pin`) belong together.
 | File | What |
 |---|---|
 | `oqvr-games` | the launcher in the root image; its header describes commands, settings and storage |
+| `oqvr-games-list` | the games Steam has installed, for the Programs list |
 | `oqvr-games-*.service`, `oqvr-games-sandbox.conf` | the units: a user of its own without privileges, only the GPU as a device, network for Steam. They do not start while the USB root shell is [unguarded](../netguard/README.md) |
 | `oqvr-games-pad.conf`, `70-oqvr-pad.rules` | let the game and the Steam client open a connected gamepad, and no other input device |
 | `oqvr-games-run`, `steam-fetch`, `proton-fetch`, `game-settings` | what runs inside the games image |
@@ -39,6 +40,19 @@ oqvr-games start                           # the game
 oqvr-games stop
 oqvr-client stop
 ```
+
+## Steam's own games
+
+A game that this Steam has installed is in the headset's [Programs](../../docs/user-guide.md#programs) list, by its name. It
+comes once it is completely installed and goes when it is uninstalled, within half a minute. Without Steam, or without a
+game, the list has none. Proton, Steam's runtimes and SteamVR are left out.
+
+Starting one ends the lobby and starts Steam, which starts the game with Monado as its OpenXR runtime; when the game ends, the
+lobby comes back. This needs the Steam Link package. Log in once with `oqvr-games login` before. A game that needs SteamVR
+instead of OpenXR will not show in VR. If Steam asks something first, its window is in WayVR; the lobby comes back if no
+game has started after 5 minutes.
+
+## Beat Saber
 
 Installing the game with DepotDownloader and bs-arm64's installer is a separate step that the launcher does not do yet.
 

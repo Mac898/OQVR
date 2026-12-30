@@ -27,7 +27,7 @@ EXTRA_USERS_PARAMS = "usermod -p '*' root;"
 
 # The mount points of what the units bind in (the root's read-only image is a squashfs: they must exist in it).
 games_mount_points() {
-	for d in opt/oqvr home/oqvr-game run/oqvr-games run/oqvr-games-ipc run/oqvr-wayvr tmp; do
+	for d in opt/oqvr home/oqvr-game run/oqvr-games run/oqvr-games-ipc run/oqvr-steamvr-ipc run/oqvr-wayvr tmp; do
 		install -d ${IMAGE_ROOTFS}/$d
 	done
 	# machine-id and resolv.conf come from the root image at run time.

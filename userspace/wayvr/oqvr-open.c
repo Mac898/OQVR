@@ -2,7 +2,8 @@
 // oqvr-open NAME: ask for the installed program NAME from inside WayVR's sandbox, where nothing can start one itself.
 //
 // Sends the name to oqvr-launch.socket and prints its answer (`ok TEXT` or `err TEXT`). A refusal, and that the program
-// runs already, is also shown in WayVR as a notice, over WayVR's own notice port on the sandbox's loopback. Exit: 0 started or running already, 1 refused,
+// runs already, is also shown in WayVR as a notice under the program's name in the list, over WayVR's own notice port on
+// the sandbox's loopback. Exit: 0 started or running already, 1 refused,
 // 64 usage.
 #include <arpa/inet.h>
 #include <errno.h>
@@ -16,6 +17,7 @@
 #include <unistd.h>
 
 #define SOCK "/run/oqvr-launch/sock"
+#define LIST "/run/oqvr-programs/share/applications/%s.desktop"
 #define NOTICE_PORT 42069
 #define WAIT_SECS 45
 #define NAME_MAX_LEN 64
@@ -53,6 +55,25 @@ static void plain(char *s)
 			*s = ' ';
 }
 
+// What the list calls the program NAME, else NAME.
+static void listed_name(const char *name, char *out, size_t size)
+{
+	char p[sizeof(LIST) + NAME_MAX_LEN], l[256];
+	FILE *f;
+
+	snprintf(out, size, "%s", name);
+	snprintf(p, sizeof(p), LIST, name);
+	f = fopen(p, "re");
+	while (f && fgets(l, sizeof(l), f))
+		if (!strncmp(l, "Name=", 5) && l[5] > ' ') {
+			l[strcspn(l, "\n")] = 0;
+			snprintf(out, size, "%.*s", (int)size - 1, l + 5);
+			break;
+		}
+	if (f)
+		fclose(f);
+}
+
 static void notice(const char *title, const char *why)
 {
 	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(NOTICE_PORT),
@@ -79,7 +100,7 @@ int main(int argc, char **argv)
 	}
 	signal(SIGPIPE, SIG_IGN);
 	ask(argv[1], got, sizeof(got));
-	strcpy(name, argv[1]);
+	listed_name(argv[1], name, sizeof(name));
 	plain(name);
 	plain(got);
 	printf("oqvr-open: %s: %s\n", name, got);
