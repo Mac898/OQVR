@@ -1,0 +1,211 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 30 Dec 2026 20:27:20 +1100
+Subject: [PATCH] st/steamvr_drv: the one pass over a video in a third of the
+ instructions
+
+The pixel shader for a video ran some 350 instructions for each pixel of the display
+on an Adreno 650, at half the wave width: it looked up the view's rectangles, divided
+by them and branched for each colour, although they are the same for a whole draw.
+
+They come from uniforms alone now and are computed once a draw. Each colour is read
+once, from the part that shows there, and twice only in the soft edge between the two
+parts. 116 instructions and three reads outside that edge, in few enough registers for
+the full wave width. The picture is the same to 1 of 255.
+---
+ .../steamvr_drv/display_layer/video.glsl      | 132 +++++++++++-------
+ 1 file changed, 81 insertions(+), 51 deletions(-)
+
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/video.glsl b/src/xrt/targets/steamvr_drv/display_layer/video.glsl
+index 4c392205..a8075eb6 100644
+--- a/src/xrt/targets/steamvr_drv/display_layer/video.glsl
++++ b/src/xrt/targets/steamvr_drv/display_layer/video.glsl
+@@ -8,6 +8,13 @@
+  * The picture holds Cr, Y, Cb as r, g, b: BT.709, full range, encoded values as a display takes them. A stream's
+  * picture has two parts for each eye: the whole view, and its middle once more in finer detail, which is laid over it
+  * with a soft edge.
++ *
++ * This runs for every pixel of the display at 120 Hz. What keeps it cheap on an Adreno 650 (Mesa's compiler):
++ *  - all that is the same for a whole draw comes from uniforms alone, so the compiler computes it once a draw;
++ *  - each colour is read once, in the part that shows there; only in the soft edge between the parts is there a second
++ *    read, behind a real branch (an if with others inside is not flattened into every pixel's instructions);
++ *  - few registers live at once: at most 8, or the compiler halves the width of the GPU's waves;
++ *  - an overlay, a scale and a view cut short share one branch, which a plain stream does not take.
+  */
+ 
+ precision highp float;
+@@ -34,7 +41,6 @@ layout(constant_id = 8) const float BLUE_2 = 0.0;
+ layout(location = 0) noperspective in POSITION at_red;
+ layout(location = 1) noperspective in POSITION at_green;
+ layout(location = 2) noperspective in POSITION at_blue;
+-layout(location = 3) flat in uint which;
+ 
+ layout(location = 0) out vec4 color;
+ 
+@@ -75,51 +81,35 @@ layout(set = 0, binding = 25) uniform sampler smooth_;
+ layout(set = 0, binding = 13) uniform texture2D overlay;
+ #endif
+ 
+-// Cr, Y, Cb and 1 to each colour.
++// Weights of Cr and Cb, and a constant, in each colour; Y is in each once.
+ const float MID = 128.0 / 255.0;
+-const vec4 BT709_RED = vec4(1.5748, 1.0, 0.0, -1.5748 * MID);
+-const vec4 BT709_GREEN = vec4(-0.4681, 1.0, -0.1873, (0.4681 + 0.1873) * MID);
+-const vec4 BT709_BLUE = vec4(0.0, 1.0, 1.8556, -1.8556 * MID);
+-// The same for Co, Y, Cg.
+-const vec4 YCOCG_RED = vec4(2.0, 1.0, -2.0, 0.0);
+-const vec4 YCOCG_GREEN = vec4(0.0, 1.0, 2.0, -1.0);
+-const vec4 YCOCG_BLUE = vec4(-2.0, 1.0, -2.0, 2.0);
+-
+-// An index into the images must be a constant on a device without dynamic indexing; a picture has one level.
++const vec3 BT709_RED = vec3(1.5748, 0.0, -1.5748 * MID);
++const vec3 BT709_GREEN = vec3(-0.4681, -0.1873, (0.4681 + 0.1873) * MID);
++const vec3 BT709_BLUE = vec3(0.0, 1.8556, -1.8556 * MID);
++// The same for Co and Cg.
++const vec3 YCOCG_RED = vec3(2.0, -2.0, 0.0);
++const vec3 YCOCG_GREEN = vec3(0.0, 2.0, -1.0);
++const vec3 YCOCG_BLUE = vec3(-2.0, -2.0, 2.0);
++
++// A stream is always the first of the three pictures, as for the compositor's own shader that converts one. It has one
++// level: no derivatives, which would be wrong where one part of it meets the other.
+ vec3
+ fetch(vec2 at)
+ {
+-	if (which == 0u) {
+-		return textureLod(sampler2D(images[0], smooth_), at, 0.0).rgb;
+-	}
+-	if (which == 1u) {
+-		return textureLod(sampler2D(images[1], smooth_), at, 0.0).rgb;
+-	}
+-	return textureLod(sampler2D(images[2], smooth_), at, 0.0).rgb;
++	return textureLod(sampler2D(images[0], smooth_), at, 0.0).rgb;
+ }
+ 
+-// 1 up to @p from of the way from a rectangle's middle to its edge, 0 at 0.99 of it.
++// How far from a rectangle's middle, 1 at its edge, of a place given from -1 to 1 in it.
+ float
+-inside(vec2 at, vec4 rect, float from)
++from_middle(vec2 at)
+ {
+-	vec2 off = abs((at - rect.xy) / (rect.zw - rect.xy) * 2.0 - 1.0);
+-	return clamp((0.99 - max(off.x, off.y)) / (0.99 - from), 0.0, 1.0);
++	return max(abs(at.x), abs(at.y));
+ }
+ 
+ float
+-one_colour(vec2 at, vec4 to_colour, vec4 middle, vec4 whole, vec4 shown, vec2 detail, bool has_middle)
++within(vec2 at, vec4 shown)
+ {
+-	float part = has_middle ? inside(at, middle, 0.8) : 0.0;
+-	vec3 v = vec3(0.0);
+-	if (part < 1.0) {
+-		v = fetch(at) * (1.0 - part);
+-	}
+-	if (part > 0.0) {
+-		vec2 in_middle = (at - middle.xy) / (middle.zw - middle.xy);
+-		v += fetch(detail + in_middle * (whole.zw - whole.xy)) * part;
+-	}
+-	bool show = all(lessThanEqual(abs(at - shown.xy), shown.zw));
+-	return show ? clamp(dot(vec4(v, 1.0), to_colour) * inside(at, whole, 0.95), 0.0, 1.0) : 0.0;
++	return all(lessThanEqual(abs(at - shown.xy), shown.zw)) ? 1.0 : 0.0;
+ }
+ 
+ vec3
+@@ -137,37 +127,77 @@ to_encoded(vec3 v)
+ void
+ main()
+ {
+-	vec4 r[4] = pictures[which].views[eye == 0u ? 0 : 1].rects;
++	// The same for every pixel of a draw.
++	vec4 r[4] = eye == 0u ? pictures[0].views[0].rects : pictures[0].views[1].rects;
+ 	vec4 middle = vec4(r[0].x, r[1].x, r[2].x, r[3].x);
+ 	vec4 whole = vec4(r[0].y, r[1].y, r[2].y, r[3].y);
+ 	vec4 shown = vec4(r[0].z, r[1].z, r[2].z, r[3].z);
+-	vec2 detail = vec2(r[2].w, r[3].w);
+ 	uint flags = floatBitsToUint(r[0].w);
+ 	bool has_middle = (flags & FLAG_NO_MIDDLE) == 0u && all(greaterThan(middle.zw, middle.xy));
+ 	bool ycocg = (flags & FLAG_YCOCG) != 0u;
++	// A place in the picture to one from -1 to 1 in each part: all outside a middle that is not there.
++	vec2 middle_scale = has_middle ? 2.0 / (middle.zw - middle.xy) : vec2(0.0);
++	vec2 middle_from = has_middle ? -1.0 - middle.xy * middle_scale : vec2(2.0);
++	vec2 whole_scale = 2.0 / (whole.zw - whole.xy);
++	vec2 whole_from = -1.0 - whole.xy * whole_scale;
++	// From there to the detailed picture.
++	vec2 half_size = (whole.zw - whole.xy) * 0.5;
++	vec2 detail = vec2(r[2].w, r[3].w) + half_size;
++	// Weights of Cr and Cb and a constant, for each colour; Y counts once in all.
++	vec3 to_red = ycocg ? YCOCG_RED : BT709_RED;
++	vec3 to_green = ycocg ? YCOCG_GREEN : BT709_GREEN;
++	vec3 to_blue = ycocg ? YCOCG_BLUE : BT709_BLUE;
++	// Whether the part to show ends before the picture's own soft edge has.
++	bool cut = any(greaterThan(abs((whole.xy + whole.zw) * 0.5 - shown.xy) + abs(half_size) * 0.99, shown.zw));
++	bool rare = cut || scale.rgb != vec3(1.0);
++#ifdef LAYERED
++	rare = rare || textureSize(sampler2D(overlay, smooth_), 0) != ivec2(1) ||
++	       texelFetch(sampler2D(overlay, smooth_), ivec2(0), 0) != vec4(0.0);
++#endif
+ 
+-	vec3 v = vec3(one_colour(at_red.xy, ycocg ? YCOCG_RED : BT709_RED, middle, whole, shown, detail, has_middle),
+-	              one_colour(at_green.xy, ycocg ? YCOCG_GREEN : BT709_GREEN, middle, whole, shown, detail, has_middle),
+-	              one_colour(at_blue.xy, ycocg ? YCOCG_BLUE : BT709_BLUE, middle, whole, shown, detail, has_middle));
++	// The middle's share: 1 up to 0.8 of the way to its edge, 0 from 0.99.
++	vec2 m_red = at_red.xy * middle_scale + middle_from;
++	vec2 m_green = at_green.xy * middle_scale + middle_from;
++	vec2 m_blue = at_blue.xy * middle_scale + middle_from;
++	vec3 part = clamp(0.99 / 0.19 - vec3(from_middle(m_red), from_middle(m_green), from_middle(m_blue)) / 0.19, 0.0, 1.0);
++
++	vec3 p_red = fetch(part.r > 0.0 ? m_red * half_size + detail : at_red.xy);
++	vec3 p_green = fetch(part.g > 0.0 ? m_green * half_size + detail : at_green.xy);
++	vec3 p_blue = fetch(part.b > 0.0 ? m_blue * half_size + detail : at_blue.xy);
++	vec3 seam = part * (1.0 - part);
++	if (seam.r + seam.g + seam.b > 0.0) {
++		if (seam.r > 0.0) {
++			p_red = mix(fetch(at_red.xy), p_red, part.r);
++		}
++		if (seam.g > 0.0) {
++			p_green = mix(fetch(at_green.xy), p_green, part.g);
++		}
++		if (seam.b > 0.0) {
++			p_blue = mix(fetch(at_blue.xy), p_blue, part.b);
++		}
++	}
++
++	// The view's soft edge, from 0.95 to 0.99. Computed here and not above: it would take registers over the reads.
++	vec3 edge = vec3(from_middle(at_red.xy * whole_scale + whole_from), from_middle(at_green.xy * whole_scale + whole_from),
++	                 from_middle(at_blue.xy * whole_scale + whole_from));
++	vec3 v = vec3(p_red.g + p_red.r * to_red.x + p_red.b * to_red.y + to_red.z,
++	              p_green.g + p_green.r * to_green.x + p_green.b * to_green.y + to_green.z,
++	              p_blue.g + p_blue.r * to_blue.x + p_blue.b * to_blue.y + to_blue.z);
++	v = clamp(v * clamp(24.75 - edge * 25.0, 0.0, 1.0), 0.0, 1.0);
+ 
+ 	// The overlay and the scale are for linear values: without either the picture's own go through as they are.
+-	vec3 over = vec3(0.0);
+-	vec3 hides = vec3(0.0);
++	if (rare) {
++		if (cut) {
++			v *= vec3(within(at_red.xy, shown), within(at_green.xy, shown), within(at_blue.xy, shown));
++		}
++		v = to_linear(v);
+ #ifdef LAYERED
+-	if (textureSize(sampler2D(overlay, smooth_), 0) == ivec2(1)) {
+-		vec4 o = texelFetch(sampler2D(overlay, smooth_), ivec2(0), 0);
+-		over = o.rgb;
+-		hides = o.aaa;
+-	} else {
+ 		vec4 o_red = texture(sampler2D(overlay, smooth_), at_red.zw);
+ 		vec4 o_green = texture(sampler2D(overlay, smooth_), at_green.zw);
+ 		vec4 o_blue = texture(sampler2D(overlay, smooth_), at_blue.zw);
+-		over = vec3(o_red.r, o_green.g, o_blue.b);
+-		hides = vec3(o_red.a, o_green.a, o_blue.a);
+-	}
++		v = vec3(o_red.r, o_green.g, o_blue.b) + v * (1.0 - vec3(o_red.a, o_green.a, o_blue.a));
+ #endif
+-	if (over != vec3(0.0) || hides != vec3(0.0) || scale.rgb != vec3(1.0)) {
+-		v = to_encoded(max((over + to_linear(v) * (1.0 - hides)) * scale.rgb, 0.0));
++		v = to_encoded(max(v * scale.rgb, 0.0));
+ 	}
+ 	v *= vec3(RED_0, GREEN_0, BLUE_0) + v * (vec3(RED_1, GREEN_1, BLUE_1) + v * vec3(RED_2, GREEN_2, BLUE_2));
+ 	color = vec4(max(v * gain, black), 1.0);
+-- 
+2.53.0
+
