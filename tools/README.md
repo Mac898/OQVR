@@ -11,6 +11,7 @@ need Python 3.9 or newer; `dtb_delta.py` also needs `dtc`. Licence: GPL-3.0-or-l
 | `streamperf.py` | measures the network with traffic shaped like a video stream |
 | `led_code.py` | reads the blink code of a headset that has no USB ([what it means](../docs/led-diag-code.md)) |
 | `dtb_delta.py`, `kconfig_delta.py` | compare two device trees or kernel configurations and flag risky changes |
+| `grip-aim.html` | a web page that measures, in the Quest's own browser, how far a controller's aim points below its grip |
 | `latency/` | measures the delay of a stream through the lens ([its README](latency/README.md)) |
 
 ## dev
