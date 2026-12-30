@@ -311,7 +311,7 @@ final class Launcher {
     private void writeWifiCountry(File userDir, String typed) throws IOException, InterruptedException {
         String country = typed;
         String from = "set in the app";
-        if (country == null && WifiCredential.isSet(userDir)) {
+        if (country == null) {
             from = "Android's";
             try {
                 country = WifiCountry.android(Su.capture(script("wifinets.sh"), "country", 4096));
@@ -328,9 +328,7 @@ final class Launcher {
         if (old.exists() && !old.delete()) {
             throw new IOException("the last launch's " + WifiCountry.KEY + " could not be removed");
         }
-        if (WifiCredential.isSet(userDir)) {
-            out.say("launch: Wi-Fi country: none known, the Wi-Fi chip's own default applies");
-        }
+        out.say("launch: Wi-Fi country: none known, the Wi-Fi chip's own default applies");
     }
 
     // An earlier launch's files in the work directory go; the kept user files archive stays (UserFilesCache).

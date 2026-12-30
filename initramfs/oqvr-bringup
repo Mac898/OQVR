@@ -56,15 +56,16 @@
 #            No files from the app: SKIP; refused: FAIL with the reason, nothing placed. Either way the lobby's
 #            tracking stays 3DoF, as before. Never a stop for anything else.
 #   menud    the in-headset menus' backend, oqvr-menud (its socket /tmp/oqvr/menu/sock), run by its unit
-#            and restarted by it. Always without --wifi: its Wi-Fi changes (scan, connect) stay off. With --bt (its
+#            and restarted by it. With --bt (its
 #            Bluetooth switch and actions) only when the plan has a bluetooth group and the user's setting is not
-#            `setup`; it still refuses the actions while there is no controller. Forget removes a network from wpa_supplicant's memory only; its
+#            `setup`; it still refuses the actions while there is no controller. Its Wi-Fi verbs go through
+#            NetworkManager while that has wlan0 (oqvr-wifi); else they only show what wpa_supplicant does. Its
 #            other verbs only use the existing paths (oqvr-vol, oqvr-client, the power key's sleep request, the return request).
 #   cameras, wifi, decoder, audio, gpu   the rest of the plan, one unit per group, side by side (only audio after
 #            decoder: oqvr-units). A module two groups share is loaded by one of them; the other finds it loaded
-#            (also when both start its load at once: the kernel loads a module once). The wifi group loads only when
-#            /tmp/oqvr/user holds a Wi-Fi credential (else `stage wifi SKIP no credential`: no radio powered for
-#            nothing). Wi-Fi check: the wlan0 filter is loaded (`oqvr-ssh filter`) before any Wi-Fi module
+#            (also when both start its load at once: the kernel loads a module once). The wifi group loads on every
+#            boot, since a network can be joined from the menu; only an image without NetworkManager needs a network
+#            from the app (else `stage wifi SKIP no credential`: no radio powered for nothing). Wi-Fi check: the wlan0 filter is loaded (`oqvr-ssh filter`) before any Wi-Fi module
 #            loads (the root telnet shell must never be reachable over Wi-Fi; telnet also binds the USB address
 #            only). After its loads the chip has a driver within CHIP_WAIT s, else the group fails: every module can
 #            load while the chip itself gets none. net then still waits for wlan0 as after an ok group, and the
@@ -80,10 +81,14 @@
 #            the country for the chip, within COUNTRY_WAIT s; else FAIL naming what the chip keeps. Its line names the
 #            chip's country before (00: the world domain). The association goes
 #            on either way, on the rules the chip has.
-#   net, ssh (after the wifi group, the decoder and audio groups) the association with the
-#            credential in /tmp/oqvr/user (the user's own configuration in RAM, which the app sends at each launch;
-#            with no network set these stages SKIP), moved to /run/oqvr-wifi (RAM, mode 600) and kept there while the unit
-#            runs; a DHCP lease, renewed; wlan0's power saving as /tmp/oqvr/user/wifi_power_save asks
+#   netmgr   (in the net unit) NetworkManager on wlan0, once the chip is there: it joins the networks it has saved
+#            (/var/lib/NetworkManager: on the read-write volume, else in RAM), and the menu adds more. The network the app sends (one of
+#            Android's, in /tmp/oqvr/user, moved to /run/oqvr-wifi: RAM, mode 600) is given to it first (`oqvr-wifi import`).
+#            FAIL when it does not start, does not take wlan0 or that network, or stops answering later: then
+#            wpa_supplicant and udhcpc run from here with the app's network alone, as in an image without it.
+#   net, ssh (after the wifi group, the decoder and audio groups) an address on wlan0, from a network's DHCP server; a
+#            network whose addresses overlap the USB link's is left. No network in reach is a wait, not a fault.
+#            Then wlan0's power saving as /tmp/oqvr/user/wifi_power_save asks
 #            (`oqvr-wifi-ps apply`); then dropbear on the wlan0 address (`oqvr-ssh up`). SSH answers the leased subnet, plus
 #            the user's extra source subnets in /tmp/oqvr/user/ssh_from if any (0..4 subnets A.B.C.D/N, separated by
 #            blanks or new lines: a PC on another routed subnet of the same network), passed to `oqvr-ssh up` as
@@ -146,6 +151,12 @@ ASSOC_WAIT=30
 WLAN_WAIT=30
 CHIP_WAIT=2
 WIFI_RETRY=30
+# NetworkManager: how long its start and its hold of wlan0 may take, how long it may be silent later (its unit starts
+# it again after a crash).
+NM_WAIT=30
+NM_SILENT=60
+# Further tries of an SSH start that failed, 5 s apart, for each address: each one that fails is a line in the log.
+SSH_AGAIN=6
 # Test mode only: net ends after this many passes (empty: never).
 NET_PASSES=
 COUNTRY_WAIT=5
@@ -196,6 +207,8 @@ if [ -n "${OQVR_TEST_ROOT:-}" ]; then
 	WLAN_WAIT=${OQVR_TEST_WLAN_WAIT:-$WLAN_WAIT}
 	ASSOC_WAIT=${OQVR_TEST_ASSOC_WAIT:-$ASSOC_WAIT}
 	WIFI_RETRY=${OQVR_TEST_WIFI_RETRY:-$WIFI_RETRY}
+	NM_WAIT=${OQVR_TEST_NM_WAIT:-$NM_WAIT}
+	NM_SILENT=${OQVR_TEST_NM_SILENT:-$NM_SILENT}
 	BT_WAIT=${OQVR_TEST_BT_WAIT:-$BT_WAIT}
 	[ -z "${OQVR_TEST_BT_WAIT:-}" ] || BT_RETRY_WAIT=$((BT_WAIT * 3))
 fi
@@ -476,6 +489,41 @@ wifi_country() {
 # 0 while the program with the pid file /run/$1.pid runs.
 pid_runs() { pr=; read -r pr _ 2>/dev/null < "$R/run/$1.pid"; case $pr in ''|*[!0-9]*) return 1 ;; esac; kill -0 "$pr" 2>/dev/null; }
 
+# NetworkManager is in the image: networks can come from its own store and from the menu too.
+have_nm() { [ -x "$R/usr/sbin/NetworkManager" ] && [ -x "$R/usr/bin/oqvr-wifi" ]; }
+# NetworkManager started, wlan0 its own, the app's network given to it; else NM_WHY. Its mark, /run/oqvr-wifi/nm: while
+# that is there, wlan0 is NetworkManager's, and oqvr-menud asks it.
+nm_start() {
+	have_nm || { NM_WHY="not in the image"; return 1; }
+	# writes: NetworkManager on wlan0 alone, which starts wpa_supplicant; both by their units
+	o=$(s2 "timeout $NM_WAIT systemctl start NetworkManager.service; echo NM_RC=\$?" 2>/dev/null)
+	echo "$o" | grep -qx NM_RC=0 || { NM_WHY="it did not start"; return 1; }
+	i=0
+	while :; do
+		case $(s2 'oqvr-wifi lease' 2>/dev/null) in "lease "*) break ;; esac
+		[ $i -lt "$NM_WAIT" ] || { NM_WHY="it has no wlan0 after ${NM_WAIT}s"; return 1; }
+		sleep 1
+		i=$((i + 1))
+	done
+	from="no network from the app"
+	if [ -f "$cred" ]; then
+		# writes: the app's network into NetworkManager's store (/var/lib/NetworkManager), when it is not there yet
+		o=$(s2 'oqvr-wifi import /run/oqvr-wifi/wpa.conf' 2>/dev/null | tail -n 1)
+		case $o in
+		"ok "*) from="the app's network: ${o#ok }" ;;
+		*) NM_WHY="the app's network was not taken (${o#err })"; return 1 ;;
+		esac
+	fi
+	: > "$R/run/oqvr-wifi/nm"
+	stage netmgr ok "$from"
+}
+nm_stop() {
+	rm -f "$R/run/oqvr-wifi/nm"
+	have_nm || return 0
+	# writes: NetworkManager and its wpa_supplicant ended and its addresses gone, so that wlan0 is free
+	s2 'timeout 30 systemctl stop NetworkManager.service wpa_supplicant.service; ip addr flush dev wlan0' > /dev/null 2>&1
+}
+
 wifi_start() {
 	rm -f "$R/run/wpa_supplicant.pid"
 	# writes: wpa_supplicant on wlan0 (the host's association line 1, the credential kept)
@@ -493,12 +541,75 @@ dhcp_start() {
 
 associated() { s2 'wpa_cli -p /run/wpa_supplicant -i wlan0 status 2>/dev/null' | grep -qx wpa_state=COMPLETED; }
 
-# The network for as long as the headset runs: this never ends by itself once wpa_supplicant started (no network in
-# reach is a wait, not a fault). A program of it that ends is started again WIFI_RETRY s later from here, since the end
-# of this unit would take the SSH sessions with it.
+# An address on wlan0 (ADDR, GW): SSH listens on it, moved with it.
+net_up() {
+	# writes: wlan0's power saving as the user's setting asks, off if a client waits for the network already (oqvr-wifi-ps)
+	s2 'oqvr-wifi-ps apply'
+	stage net ok "wlan0 $ADDR"
+	# `down` first, for the listener on the address before.
+	# writes: dropbear, its keys in RAM, its routes and the filter's set removed
+	[ ! -e "$R/run/oqvr-wifi/ssh-up" ] || (cd "$R/tmp/oqvr" && ssh/bin/oqvr-ssh down) > /dev/null 2>&1
+	: > "$R/run/oqvr-wifi/ssh-up"
+	ssh_up
+}
+
+# The network while NetworkManager has wlan0. Ends (1, NM_WHY) only when it does not answer for NM_SILENT s.
+net_nm() {
+	lease= have= told= idle=0 silent=0 k=0 again=0
+	while [ -z "$NET_PASSES" ] || [ "$k" -lt "$NET_PASSES" ]; do
+		k=$((k + 1))
+		if [ -n "$have" ]; then every=5; else every=1; fi
+		sleep $every
+		[ -e "$R/sys/class/net/wlan0" ] && [ ! -e "$R/tmp/oqvr/boot-return" ] || continue
+		l=$(s2 'oqvr-wifi lease' 2>/dev/null)
+		case $l in
+		"lease refused "*)
+			have= told=1
+			stage net wait "left a network whose addresses (${l#lease refused }) overlap the USB link's"
+			;;
+		"lease none")
+			[ -z "$have" ] || { have= told= idle=0; }
+			idle=$((idle + 1))
+			[ $idle -lt $ASSOC_WAIT ] || [ -n "$told" ] || { told=1; stage net wait "no network joined after ${ASSOC_WAIT}s; NetworkManager keeps looking"; }
+			;;
+		"lease "*)
+			l=${l#lease }
+			if [ "$l" != "$lease" ]; then
+				lease=$l have=1
+				ADDR=${l%%/*}
+				GW=${l#* }
+				again=0
+				net_up || again=$SSH_AGAIN
+			else
+				if [ -z "$have" ]; then
+					# The same address again: SSH still listens on it, and its sessions go on.
+					have=1
+					s2 'oqvr-wifi-ps apply'
+					stage net ok "wlan0 ${l%%/*}"
+				fi
+				# SSH did not start: the address can go for a moment while the network is joined again.
+				if [ "$again" -gt 0 ]; then
+					again=$((again - 1))
+					[ ! -f "$USERCFG/authorized_keys" ] || ! ssh_up || again=0
+				fi
+			fi
+			;;
+		*)
+			silent=$((silent + every))
+			[ $silent -lt "$NM_SILENT" ] || { NM_WHY="no answer for ${NM_SILENT}s"; return 1; }
+			continue
+			;;
+		esac
+		silent=0
+	done
+}
+
+# The network for as long as the headset runs: this never ends by itself once there is something to join with (no
+# network in reach is a wait, not a fault). Without NetworkManager, a program of it that ends is started again WIFI_RETRY s
+# later from here, since the end of this unit would take the SSH sessions with it.
 net() {
 	cred=$R/run/oqvr-wifi/wpa.conf
-	[ -f "$USERCFG/wpa_supplicant.conf" ] || [ -f "$cred" ] || { stage net SKIP "no Wi-Fi credential in /tmp/oqvr/user"; return 1; }
+	[ -f "$USERCFG/wpa_supplicant.conf" ] || [ -f "$cred" ] || have_nm || { stage net SKIP "no Wi-Fi credential in /tmp/oqvr/user"; return 1; }
 	if wifi_loaded; then needs net root || return 1; else needs net wifi root || return 1; fi
 	# wlan0 appears only once the chip has booted its firmware, which goes on after the wifi group's modules load
 	i=0
@@ -510,12 +621,20 @@ net() {
 	fi
 	[ "$(status_of wifi)" = ok ] || stage wifi ok "the chip came late"
 	wifi_country
+	( umask 077 && mkdir -m 700 -p "$R/run/oqvr-wifi" ) || { stage net FAIL "no /run/oqvr-wifi"; return 1; }
 	# The credential moves to /run/oqvr-wifi (RAM, root's alone) and stays there: wpa_supplicant started again needs it.
 	if [ -f "$USERCFG/wpa_supplicant.conf" ]; then
-		( umask 077 && mkdir -m 700 -p "$R/run/oqvr-wifi" && cp "$USERCFG/wpa_supplicant.conf" "$cred" &&
+		( umask 077 && cp "$USERCFG/wpa_supplicant.conf" "$cred" &&
 			chmod 600 "$cred" ) || { stage net FAIL "credential not placed"; return 1; }
 		rm -f "$USERCFG/wpa_supplicant.conf"
 	fi
+	# Started now, NetworkManager would hold the volume, where its networks are, open against the return's close.
+	[ ! -e "$R/tmp/oqvr/boot-return" ] || { stage net SKIP "a return to Android is requested"; return 1; }
+	nm_start && net_nm && return 0
+	# The old way: the app's network alone, with wpa_supplicant and udhcpc from here.
+	! have_nm || stage netmgr FAIL "$NM_WHY; $([ -f "$cred" ] && echo "the app's network without it" || echo "no network from the app to join without it")"
+	nm_stop
+	[ -f "$cred" ] || { stage net FAIL "no NetworkManager ($NM_WHY) and no network from the app"; return 1; }
 	wifi_start || { stage net FAIL "wpa_supplicant did not start"; return 1; }
 	dhcp= lease= told= link= n=0 k=0
 	while [ -z "$NET_PASSES" ] || [ "$k" -lt "$NET_PASSES" ]; do
@@ -561,14 +680,7 @@ net() {
 			ADDR=${l%%/*}
 			GW=${l#* }
 			GW=${GW%% *}
-			# writes: wlan0's power saving as the user's setting asks, off if a client waits for the network already (oqvr-wifi-ps)
-			s2 'oqvr-wifi-ps apply'
-			stage net ok "wlan0 $ADDR"
-			# SSH listens on the address: moved with it (`down` first, for the listener of the one before).
-			# writes: dropbear, its keys in RAM, its routes and the filter's set removed
-			[ ! -e "$R/run/oqvr-wifi/ssh-up" ] || (cd "$R/tmp/oqvr" && ssh/bin/oqvr-ssh down) > /dev/null 2>&1
-			: > "$R/run/oqvr-wifi/ssh-up"
-			ssh_up
+			net_up
 		fi
 	done
 }
@@ -650,8 +762,8 @@ menud() {
 	command -v oqvr-menud > /dev/null 2>&1 || { stage menud SKIP "the image has no oqvr-menud"; return 0; }
 	b=
 	if grep -q '^mod bluetooth ' "$PLAN" && [ "$(bt_setting)" != setup ]; then b=--bt; fi
-	stage menud ok "socket /tmp/oqvr/menu/sock, Wi-Fi changes off, Bluetooth actions $([ -n "$b" ] && echo on || echo off)"
-	# writes: the menus' backend (a root-only socket in /tmp/oqvr/menu; never --wifi; --bt: BlueZ's own client only)
+	stage menud ok "socket /tmp/oqvr/menu/sock, Bluetooth actions $([ -n "$b" ] && echo on || echo off)"
+	# writes: the menus' backend (a root-only socket in /tmp/oqvr/menu; Wi-Fi through NetworkManager; --bt: BlueZ's own client only)
 	exec oqvr-menud --log "$LOGDIR/menud.log" $b
 }
 
@@ -920,8 +1032,8 @@ radios_off() {
 	esac
 	case $was in
 	*wifi*)
-		# writes: wpa_supplicant, the DHCP client and dropbear stopped, wlan0 down
-		s2 'timeout 60 systemctl stop oqvr-wifi.service; ip link set wlan0 down' > /dev/null 2>&1
+		# writes: NetworkManager or the DHCP client, wpa_supplicant and dropbear stopped, wlan0 down
+		s2 'timeout 60 systemctl stop oqvr-wifi.service NetworkManager.service wpa_supplicant.service; ip link set wlan0 down' > /dev/null 2>&1
 		stage net SKIP "off while asleep"
 		# In this order: the power goes with the second, which also puts the PCIe link in its state for that
 		if radio_unload ath11k_pci && radio_unload pci_pwrctrl_pwrseq; then
@@ -1055,7 +1167,7 @@ done_line() {
 	[ "$(status_of client)" = FAIL ] && lb="; $(detail_of client | cut -c 1-140)"
 	# What else has failed by now, beside the module groups (each has its own line with the reason).
 	ot=
-	for x in filter volume optics tcal ctrlcal net ssh bluetooth bt; do
+	for x in filter volume optics tcal ctrlcal netmgr net ssh bluetooth bt; do
 		[ "$x" = optics ] && [ -n "$lb" ] && continue		# the client's own reason names it
 		[ "$(status_of "$x")" = FAIL ] && ot="$ot $x"
 	done
@@ -1112,7 +1224,7 @@ group)
 	cameras) needs cameras root && group cameras ;;
 	wifi)
 		if needs wifi root; then
-			if [ ! -f "$USERCFG/wpa_supplicant.conf" ]; then
+			if [ ! -f "$USERCFG/wpa_supplicant.conf" ] && ! have_nm; then
 				stage wifi SKIP "no credential"
 			elif check_firmware "$WIFI_FW"; then
 				group wifi

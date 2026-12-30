@@ -35,7 +35,7 @@ the code is here and has not run on a headset.
 |---|---|
 | CPUs, frequency scaling, idle, fan | Works. The clock limits for a hot chip: not run |
 | Display (120 Hz), GPU (Turnip) | Works |
-| Wi-Fi, SSH, USB network link | Works, IPv4 only. In about 1 of 60 starts the Wi-Fi chip does not come up |
+| Wi-Fi, SSH, USB network link | Works; SSH and streaming over IPv4 only. In about 1 of 60 starts the Wi-Fi chip does not come up |
 | IMU, proximity sensor, lens slider, keys | Works |
 | Tracking cameras | Works while the display is on |
 | Speaker, headphones, microphones | Works |

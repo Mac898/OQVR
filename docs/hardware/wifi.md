@@ -57,6 +57,10 @@ streams.
 space reaches it only in a kernel with `CONFIG_ATH_REG_DYNAMIC_USER_REG_HINTS=y`. That option makes whoever builds the
 kernel responsible for following local rules. Whether the firmware takes every country is unknown.
 
+**Joining.** NetworkManager has `wlan0` and drives wpa_supplicant; `initramfs/oqvr-wifi.c` is its client for the menu and the
+bring-up. WPA3, open and enterprise networks have not been joined on a headset yet. NetworkManager does not scan while
+joined, because each scan takes the radio off the stream's channel.
+
 **Known limit.** Once, the PCIe window was not assigned (`BAR 0 ... can't assign; no space`) and no `wlan0` appeared. The
 next boot worked. (observed)
 

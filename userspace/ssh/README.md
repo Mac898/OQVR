@@ -19,6 +19,8 @@ stays off.
 - **On Wi-Fi**, only new SSH connections and server discovery answers get in, and only from the headset's own subnet and
   up to four extra private subnets set in the app. Everything else is dropped, the USB shell's port included. The headset's
   own subnet is taken as the network gives it: where that hands out public addresses, public addresses get in.
+- **Over IPv6** nothing gets in but what gives the headset its address (neighbour and router messages, DHCPv6 answers).
+  SSH is on IPv4 only.
 - **Passwords** work only once the user has set one; root is locked otherwise. Each address gets 120 new connections
   at once, then 60 a minute, with three guesses each. The app's 12 random digits hold out for thousands of years at that rate. A
   common word or a date does not, whatever its length.
@@ -59,7 +61,7 @@ The return to Android needs no teardown. To turn Wi-Fi off by hand, use the USB 
 
 ```sh
 tools/dev sh '/tmp/oqvr/ssh/bin/oqvr-ssh down'
-tools/dev sh 'wpa_cli -p /run/wpa_supplicant -i wlan0 terminate; ip -4 addr flush dev wlan0'
+tools/dev sh 'systemctl stop oqvr-wifi.service; ip addr flush dev wlan0'
 tools/dev sh 'ip link set wlan0 down'
 tools/dev sh "dmesg | grep -c 'context fault'"
 tools/dev mod-unload ath11k_pci $A

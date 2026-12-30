@@ -4,7 +4,7 @@ DESCRIPTION = "Stage 2's shell programs of initramfs/ (oqvr-service, oqvr-return
 oqvr-status, oqvr-report, oqvr-sleep, oqvr-sleepkey, oqvr-ctrlcal, \
 oqvr-wifi-ps, oqvr-logcap) in /usr/bin and the libraries they share with \
 stage 1's own programs (initramfs/lib) in /usr/lib/oqvr; the power key's daemon oqvr-sleepd and the menus' \
-backend oqvr-menud built for the image's glibc; the kernel-log patterns; the optics maker and lens profile; \
+backend oqvr-menud and its Wi-Fi program oqvr-wifi (NetworkManager's client) built for the image's glibc; the kernel-log patterns; the optics maker and lens profile; \
 Bluetooth's start script and WirePlumber setting; the read-write volume tool oqvr-rwvol and the \
 copier of the session's logs onto it, oqvr-logsave; the installer of the programs' packages (oqvr-packages); the Wi-Fi lease script. \
 The units that run them: oqvr-units."
@@ -26,10 +26,15 @@ OQVR_SCRIPTS = "oqvr-service oqvr-return oqvr-bringup oqvr-client oqvr-status oq
 OQVR_LIBS = "bringup.sh service.sh return.sh"
 OQVR_CFLAGS = "-std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter"
 
+# sd-bus, for oqvr-wifi.
+DEPENDS = "systemd"
+inherit pkgconfig
+
 do_compile() {
 	for p in oqvr-sleepd oqvr-menud; do
 		${CC} ${OQVR_CFLAGS} ${CFLAGS} ${LDFLAGS} -o ${B}/$p ${S}/initramfs/$p.c
 	done
+	${CC} ${OQVR_CFLAGS} ${CFLAGS} ${LDFLAGS} -o ${B}/oqvr-wifi ${S}/initramfs/oqvr-wifi.c $(pkg-config --cflags --libs libsystemd)
 	${CC} ${OQVR_CFLAGS} ${CFLAGS} ${LDFLAGS} -o ${B}/oqvr-rwvol ${S}/rootfs/rwvol/oqvr-rwvol.c
 	${CC} ${OQVR_CFLAGS} ${CFLAGS} ${LDFLAGS} -o ${B}/oqvr-logsave ${S}/rootfs/logsave/oqvr-logsave.c
 }
@@ -40,7 +45,7 @@ do_install() {
 		head -n 1 ${S}/initramfs/$p | grep -qx '#!/bin/sh' || bbfatal "$p: not a /bin/sh program"
 		install -m 0755 ${S}/initramfs/$p ${D}${bindir}/$p
 	done
-	install -m 0755 ${B}/oqvr-sleepd ${B}/oqvr-menud ${D}${bindir}/
+	install -m 0755 ${B}/oqvr-sleepd ${B}/oqvr-menud ${B}/oqvr-wifi ${D}${bindir}/
 	install -d ${D}${nonarch_libdir}/oqvr
 	for l in ${OQVR_LIBS}; do
 		head -n 1 ${S}/initramfs/lib/$l | grep -q '^# SPDX-License-Identifier: ' || bbfatal "lib/$l: not a sourced library"

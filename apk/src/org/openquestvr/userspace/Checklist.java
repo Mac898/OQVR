@@ -67,7 +67,7 @@ final class Checklist {
     }
 
     static Item wifi(boolean set) {
-        return set ? new Item(READY, "Ready") : new Item(MISSING, "No network: Linux starts without Wi-Fi");
+        return set ? new Item(READY, "Ready") : new Item(OPTIONAL, "None from Android: join one in Linux");
     }
 
     static Item pc(String address) {

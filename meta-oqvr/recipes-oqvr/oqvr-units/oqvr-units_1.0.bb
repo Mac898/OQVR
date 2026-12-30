@@ -27,6 +27,7 @@ SRC_URI = "${@' '.join('file://' + u for u in d.getVar('UNITS').split())} \
     file://oqvr-watchdog.conf file://oqvr-journal.conf file://oqvr-thermal.conf file://oqvr-tmpfiles.conf \
     file://oqvr-memory.conf \
     file://oqvr-app-sandbox.conf \
+    file://oqvr-networkmanager.conf file://oqvr-networkmanager-limits.conf file://oqvr-wpa-supplicant-limits.conf \
     file://oqvr-timesyncd.conf file://oqvr-resolved.conf file://oqvr-device-limits"
 S = "${UNPACKDIR}"
 
@@ -56,6 +57,10 @@ do_install() {
 	install -D -m 0644 ${S}/oqvr-memory.conf $u/system.slice.d/50-oqvr-memory.conf
 	# What a program of another package may do: a drop-in for every unit named oqvr-app-NAME.service.
 	install -D -m 0644 ${S}/oqvr-app-sandbox.conf $u/oqvr-app-.service.d/50-sandbox.conf
+	# NetworkManager and its wpa_supplicant: wlan0 only, quiet, limited (their units come with their packages).
+	install -D -m 0644 ${S}/oqvr-networkmanager.conf ${D}${libdir}/NetworkManager/conf.d/50-oqvr.conf
+	install -D -m 0644 ${S}/oqvr-networkmanager-limits.conf $u/NetworkManager.service.d/50-oqvr.conf
+	install -D -m 0644 ${S}/oqvr-wpa-supplicant-limits.conf $u/wpa_supplicant.service.d/50-oqvr.conf
 	# The mount point of root's SSH directory in RAM (root-.ssh.mount): the root image is read-only.
 	install -d -m 0700 ${D}${ROOT_HOME}/.ssh
 	install -d ${D}${systemd_unitdir}/system.conf.d ${D}${systemd_unitdir}/journald.conf.d
@@ -91,5 +96,5 @@ do_install() {
 FILES:${PN} = "${systemd_system_unitdir} ${systemd_unitdir}/system.conf.d ${systemd_unitdir}/journald.conf.d \
     ${systemd_unitdir}/timesyncd.conf.d ${systemd_unitdir}/resolved.conf.d \
     ${sysconfdir}/systemd/system ${sysconfdir}/systemd/system-generators ${sysconfdir}/udev/rules.d \
-    ${libdir}/sysctl.d ${libdir}/tmpfiles.d ${ROOT_HOME}/.ssh ${bindir}/oqvr-device-limits"
+    ${libdir}/sysctl.d ${libdir}/tmpfiles.d ${libdir}/NetworkManager ${ROOT_HOME}/.ssh ${bindir}/oqvr-device-limits"
 RDEPENDS:${PN} = "systemd busybox"

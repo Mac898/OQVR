@@ -10,7 +10,7 @@ and the known limits.
 - Developer mode and USB debugging, as Meta's developer documentation describes, and `adb` on the PC.
 - Quest OS v76 to v2.10. Few are tested ([which](release/beta0.6.md#supported-quest-os-and-requirements));
   the app warns on the others. v74 and older are unsupported.
-- A Wi-Fi network with a WPA2 passphrase. WPA3, open and enterprise networks do not work.
+- A Wi-Fi network: WPA2, WPA3 or open. Enterprise networks can be joined only from a root shell so far.
 - Touch controllers paired in Android. Linux cannot pair new ones.
 - A PC with a WiVRn v26.11 server. A stock one works (tried on a table, not worn); one with this project's patches
   [is better](building.md#5-the-pc-server). Version 26.9 and older refuse the headset.
@@ -48,7 +48,9 @@ the storage if there is none yet, else it asks for a confirmation and starts Lin
 
 ### Network
 
-- **Wi-Fi for Linux**: typed, or picked from the networks Android has saved. Without one, Linux leaves Wi-Fi off.
+- **Wi-Fi for Linux**: one of the networks Android has saved, WPA2 only. You can join any other from the menu in Linux.
+  A network with addresses in 10.42.0.x is left again, since the USB cable uses them: change the range on the router.
+  SSH answers other devices on whatever network you join, public ones included.
 - **Country**: two letters, for the local Wi-Fi rules. It decides which channels and how much power Linux's Wi-Fi may use.
   Empty takes Android's.
 - **Android's Wi-Fi**: off before the launch and on again after the return. Both are on.
@@ -253,7 +255,7 @@ cannot be used now is grey and says why.
 | Home | battery, time, warnings, volume, Steam Link, Programs, Recentre, Set floor, Sleep, Close |
 | Streaming | Steam Link and its [PC](#steam-link) |
 | Sound | volume, output, microphone |
-| Wi-Fi | the network in use and those nearby; forgetting a saved one. Joining is turned off |
+| Wi-Fi | the network in use and those nearby: join one, forget a saved one. Networks are kept on the read-write volume; without it they are gone after the return to Android. One brought from Android comes back at the next start until you forget it in the app too |
 | Bluetooth | [devices](#bluetooth) |
 | Play area | the [floor](#the-floor) and the boundary |
 | Display | the lens position; the rate of applications: 72, 90 or 120 Hz |

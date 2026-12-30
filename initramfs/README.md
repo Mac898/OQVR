@@ -29,6 +29,7 @@ Each program's header describes it in full.
 | `oqvr-sleep`, `oqvr-sleepkey`, `oqvr-sleepd.c` | sleep on the power key |
 | `oqvr-menud.c` | the system menu's backend, a root daemon with a fixed list of actions |
 | `oqvr-ctrlcal` | reads the controllers' calibration into RAM |
+| `oqvr-wifi.c` | joins, saves and forgets Wi-Fi networks through NetworkManager |
 | `oqvr-wifi-ps` | Wi-Fi power saving |
 | `oqvr-status`, `oqvr-report` | the state at a glance; a redacted bundle of the logs |
 | `klog-patterns` | the kernel log lines that count as faults |

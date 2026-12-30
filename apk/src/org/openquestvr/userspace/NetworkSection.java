@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The Network and Streaming pages: Linux's Wi-Fi network (typed, or one of Android's saved networks), SSH (the user's
+// The Network and Streaming pages: one of Android's saved Wi-Fi networks for Linux, SSH (the user's
 // public key, the headset's host key, extra source subnets), the PC to stream from and the pairing key. Everything here
 // is a file of the user's settings; after a change the settings are written to their place (Settings.save).
 package org.openquestvr.userspace;
@@ -34,8 +34,6 @@ final class NetworkSection {
     private final Context app;
     private final Widgets w;
     private final File userDir;
-    private EditText ssid;
-    private EditText passphrase;
     private EditText country;
     private EditText from;
     private EditText pc;
@@ -61,7 +59,7 @@ final class NetworkSection {
 
     // What is set now, in the status area at the start. Off the UI thread: the SSH host key's public half is computed.
     void sayAll() {
-        say("Wi-Fi for Linux: " + (WifiCredential.isSet(userDir) ? "saved" : "none"));
+        say("Wi-Fi for Linux: " + (WifiCredential.isSet(userDir) ? "a network from Android" : "none from Android"));
         saySsh(app);
         say("streaming pairing key: " + (WivrnKey.privateKey(Bytes.file(new File(userDir, WivrnKey.FILE),
                 WivrnKey.BYTES)) != null ? "kept (a PC you paired knows this headset)"
@@ -74,20 +72,8 @@ final class NetworkSection {
     View network() {
         LinearLayout c = w.column();
         c.addView(w.heading("Wi-Fi for Linux"));
-        c.addView(w.note("A network with a WPA2 passphrase."));
-        LinearLayout wifi = w.row();
-        ssid = w.field("network name");
-        wifi.addView(ssid, Widgets.share());
-        passphrase = w.password("passphrase");
-        wifi.addView(passphrase, Widgets.share());
-        c.addView(wifi);
+        c.addView(w.note("Join any network from the menu in Linux, or bring one of Android's along (WPA2 only)."));
         FlowRow buttons = w.flow();
-        buttons.addView(w.plain("Save", new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                saveTypedWifi();
-            }
-        }));
         buttons.addView(w.button("Use a network from Android", new Runnable() {
             @Override
             public void run() {
@@ -98,7 +84,7 @@ final class NetworkSection {
             @Override
             public void onClick(View v) {
                 WifiCredential.forget(userDir);
-                say("Wi-Fi for Linux: none (Linux starts without Wi-Fi)");
+                say("Wi-Fi for Linux: none from Android (networks saved in Linux stay: forget those in its menu)");
                 Settings.changed(app);
             }
         }));
@@ -226,23 +212,6 @@ final class NetworkSection {
 
     // --- Wi-Fi --------------------------------------------------------------------------------------------------------
 
-    private void saveTypedWifi() {
-        final byte[] name = ssid.getText().toString().getBytes(Charset.forName("UTF-8"));
-        final String pass = passphrase.getText().toString();
-        String why = WifiCredential.check(ssid.getText().toString(), pass);
-        if (why != null) {
-            say("Wi-Fi for Linux: not saved: " + why);
-            return;
-        }
-        passphrase.setText("");
-        background("Wi-Fi", new Runnable() {
-            @Override
-            public void run() {
-                storeWifi(name, pass, "saved");
-            }
-        });
-    }
-
     // An option like the switches: MainActivity's listener writes the settings after the change.
     private void saveCountry(String text) {
         try {
@@ -264,11 +233,11 @@ final class NetworkSection {
         return c;
     }
 
-    // Before a launch with a Wi-Fi network and no country known, neither typed nor from Android: asks for it, once. NEXT
+    // Before a launch with no country known, neither typed nor from Android: asks for it, once. NEXT
     // runs on the UI thread, whatever the answer.
     void countryFirst(final Runnable next) {
         final SharedPreferences prefs = Settings.prefs(app);
-        if (!WifiCredential.isSet(userDir) || WifiCountry.valid(prefs.getString(WifiCountry.KEY, null))
+        if (WifiCountry.valid(prefs.getString(WifiCountry.KEY, null))
                 || prefs.getBoolean(WifiCountry.PREF_ASKED, false)) {
             next.run();
             return;
@@ -357,7 +326,7 @@ final class NetworkSection {
             final List<WifiSaved.Net> nets = WifiSaved.list(Su.capture(Launcher.script(app, "wifinets.sh"), "list",
                     1 << 16));
             if (nets.isEmpty()) {
-                say("Wi-Fi for Linux: no saved networks of Android this app can read (type one above)");
+                say("Wi-Fi for Linux: no saved networks of Android this app can read (join one from the menu in Linux)");
                 return;
             }
             Screen.dialog(new Screen.Work() {
@@ -382,7 +351,7 @@ final class NetworkSection {
         for (int i = 0; i < labels.length; i++) {
             WifiSaved.Net n = nets.get(i);
             labels[i] = n.label + (n.usable() ? "" : n.kind.equals("psk") || n.kind.equals("unreadable")
-                    ? " (passphrase not readable: type it above)" : " (" + n.kind + ": not supported)");
+                    ? " (passphrase not readable: join it in Linux)" : " (" + n.kind + ": join it in Linux)");
         }
         activity.show(new AlertDialog.Builder(activity).setTitle("Android's saved networks")
                 .setItems(labels, new DialogInterface.OnClickListener() {
@@ -390,8 +359,8 @@ final class NetworkSection {
                     public void onClick(DialogInterface d, int which) {
                         final WifiSaved.Net n = nets.get(which);
                         if (!n.usable()) {
-                            say("Wi-Fi for Linux: not saved (that network is " + n.kind + "; WPA2 personal networks "
-                                    + "only)");
+                            say("Wi-Fi for Linux: not saved (that network is " + n.kind + "; join it from the menu "
+                                    + "in Linux)");
                             return;
                         }
                         background("Wi-Fi", new Runnable() {
@@ -413,7 +382,7 @@ final class NetworkSection {
             return;
         }
         String why = pass == null ? "that network's passphrase could not be read, or Android's list changed: pick it "
-                + "again, or type it above"
+                + "again, or join it from the menu in Linux"
                 : WifiCredential.check(n.ssid, pass);
         if (why != null) {
             say("Wi-Fi for Linux: not saved: " + why);

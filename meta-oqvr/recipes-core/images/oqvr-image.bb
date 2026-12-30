@@ -25,6 +25,10 @@ IMAGE_INSTALL = " \
     wireplumber \
     oqvr-speaker \
     wpa-supplicant \
+    openssl-ossl-module-legacy \
+    networkmanager-daemon \
+    networkmanager-wifi \
+    networkmanager-nmcli \
     iw \
     wireless-regdb-static \
     python3-core \

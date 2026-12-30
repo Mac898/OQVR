@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The Wi-Fi network Linux joins: a wpa_supplicant network block made from the network name and its passphrase.
+// The network of Android's that Linux gets: a wpa_supplicant network block made from its name and passphrase.
 // Only the derived key is kept (WPA's PBKDF2-HMAC-SHA1 of the passphrase over the network name, 4096 rounds, 32
 // bytes, as wpa_passphrase computes it), never the passphrase. The name is written in hex, so any byte in it is safe.
-// The file is mode 0600 in the app's private storage; the launch carries it to RAM on the headset, and oqvr-bringup
-// deletes it there once wpa_supplicant has read it. Never logged.
+// The file is mode 0600 in the app's private storage; the launch carries it to RAM on the headset, where
+// oqvr-bringup gives it to NetworkManager. Never logged.
 package org.openquestvr.userspace;
 
 import java.io.File;

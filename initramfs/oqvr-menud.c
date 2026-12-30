@@ -5,7 +5,7 @@
  * command from a client: every verb maps to one fixed action below, every argument is checked against a fixed
  * shape, and programs run with a fixed argv (no shell) and a fixed environment.
  *
- *   oqvr-menud [--socket PATH] [--log PATH] [--wifi] [--bt] [--seconds N]
+ *   oqvr-menud [--socket PATH] [--log PATH] [--bt] [--seconds N]
  *   oqvr-menud ask status | menu open | menu close    asks the running one and prints its answer
  *   oqvr-menud --selftest
  *
@@ -78,15 +78,11 @@
  *                                 menu closes with it (pushed to watchers), so the headset does not wake with the
  *                                 application paused behind a menu nobody opened
  *   return                        the init's return request (/tmp/oqvr/boot-return), as the power key's 3-6 s hold
- *   wifi status                   wpa_supplicant's STATUS (a few keys); reads only
- *   wifi list                     its last SCAN_RESULTS: "net BSSID FREQ SIGNAL FLAGS SSIDHEX"; reads only
- *   wifi saved                    its networks (LIST_NETWORKS): "saved ID SSIDHEX FLAGS" (FLAGS "-" if none, else
- *                                 e.g. [CURRENT]); reads only
- *   wifi forget ID                REMOVE_NETWORK of one of those networks (the saved one too): see below
- *   wifi scan                     SCAN                                                       (--wifi only)
- *   wifi connect SSIDHEX [PSKHEX] a new network: SSID (1-32 bytes, hex), passphrase (8-63 printable characters,
- *                                 hex; none: an open network); selected, then the lease once associated
- *                                                                                            (--wifi only)
+ *   wifi status|list|saved|scan|forget ID
+ *   wifi connect SSIDHEX [PASSHEX | peap|ttls USERHEX PASSHEX SERVER]
+ *                                 oqvr-wifi's verb of that name (its header says what each does and answers), run in a
+ *                                 child that answers the client itself; a connect takes up to 55 s. One of connect and
+ *                                 forget at a time
  *   bt on|off                     oqvr-bt.service restarted or stopped without waiting for it (status shows bt
  *                                 mode), and that remembered (oqvr-bt set) for the next launch too, with the user's
  *                                 bluetooth setting of this boot set to `last` (/tmp/oqvr/user). Off stops it first; an
@@ -106,17 +102,9 @@
  *   bt connect|disconnect ADDR    bluetoothctl connect|disconnect ADDR; connect's ok as pair's          (--bt only)
  *   bt forget ADDR                bluetoothctl remove ADDR                                             (--bt only)
  *
- * The Wi-Fi changes (scan, connect and the lease after them) are off unless --wifi is given. The lease is the
- * bring-up's own: its udhcpc, which keeps running, gives up the old lease and asks anew (SIGUSR2, then SIGUSR1), and
- * the bring-up moves the SSH server and the wlan0 filter along. Only without one, udhcpc is run once from here.
- *
- * Forget removes one network block (its SSID, passphrase and settings) from the running wpa_supplicant's memory, in
- * the image's root in RAM; if it was the current network, wpa_supplicant disconnects from it. The bring-up's
- * credential file (RAM, root's alone) stays as it is, and nothing here ever asks wpa_supplicant to save its
- * configuration. The app's copy on Android is untouched. So the network is back at the next start, or if
- * wpa_supplicant ends and the bring-up starts it again. Without --wifi nothing follows (no other network is selected, no lease is taken: the wlan0
- * address, the SSH server and the filter stay as they are); with --wifi the other networks are enabled again and the
- * lease follows the next association, as after a connect.
+ * While NetworkManager has wlan0 (the bring-up's mark, NM_MARK) every wifi verb is oqvr-wifi's. Without it the bring-up
+ * runs wpa_supplicant itself with the app's one network: status, list and saved are then read from wpa_supplicant, forget
+ * takes a network out of its memory until the next start, and scan and connect are refused.
  *
  * Bluetooth: the actions (scan, pair, connect, disconnect, forget) are off unless --bt is given, and need full mode.
  * They run the image's bluetoothctl (BlueZ's command line client of bluetoothd) in the image's root with a fixed
@@ -128,9 +116,8 @@
  * An action that fails is answered with the reason in words (bt_why). While Bluetooth is off because it failed, the
  * status has a line "bt why TEXT" after "bt mode off": the bring-up's own reason.
  *
- * The passphrase: it is only ever in the request line and in the one command to wpa_supplicant's control socket;
- * both buffers are wiped right after use. It is never logged (a connect is logged as its SSID only), never echoed,
- * never written to a file. Networks added here live in wpa_supplicant's memory until the return to Android.
+ * A Wi-Fi password is only ever in the request line and in the pipe to oqvr-wifi, never in an argument or a log; the line
+ * is wiped after use. A connect is logged without the network's name.
  *
  * Files (under OQVR_TEST_ROOT in test mode: a directory holding the file OQVR_TEST_ROOT):
  *   /tmp/oqvr/menu/sock                 the socket (directory 0700, socket 0600)
@@ -168,12 +155,12 @@
  *   /tmp/oqvr/boot-bringup/bt.status, bt.why   read: why Bluetooth is off (bt.why: its start ended before the driver
  *                                       was loaded)
  *   /run/wpa_supplicant/wlan0           wpa_supplicant's control socket
- *   /run/udhcpc.wlan0.pid               the bring-up's udhcpc, signalled for a new lease
- *   /sbin/udhcpc, /usr/bin/bluetoothctl, /usr/local/sbin/oqvr-bt, /usr/bin/systemctl run
- * Programs run with PATH=/usr/sbin:/usr/bin:/sbin:/bin, at most RUN_MAX_S seconds (the lease LEASE_MAX_S, the
+ *   /run/oqvr-wifi/nm                   looked for: NetworkManager has wlan0
+ *   /usr/bin/oqvr-wifi, /usr/bin/bluetoothctl, /usr/local/sbin/oqvr-bt, /usr/bin/systemctl run
+ * Programs run with PATH=/usr/sbin:/usr/bin:/sbin:/bin, at most RUN_MAX_S seconds (oqvr-wifi ends by itself within 57 s; the
  * Bluetooth actions BT_MAX_S for all their steps together, a report REPORT_MAX_S), then SIGTERM to their process group and SIGKILL 2 s
  * later; at most OUT_MAX bytes of their output are kept (a device list BT_OUT_MAX). Requests are answered one at a
- * time, but for the bt verbs, pc find and report: each runs in a child of this program, which answers it, while the others go on. One
+ * time, but for the bt and wifi verbs, pc find and report: each runs in a child of this program, which answers it, while the others go on. One
  * connection's requests stay in order. One of scan, pair, connect, disconnect and forget runs at a time; another one
  * meanwhile is answered "err busy"; so with pc find and report.
  *
@@ -208,8 +195,8 @@
 #define MOUNTS "/proc/self/mounts"
 #define VOL_DEV "/dev/mapper/qkx-vol"
 #define CLIENT_BIN "/usr/bin/oqvr-client"
-#define UDHCPC_BIN "/sbin/udhcpc"
-#define UDHCPC_PID "/run/udhcpc.wlan0.pid"
+#define WIFI_BIN "/usr/bin/oqvr-wifi"
+#define NM_MARK "/run/oqvr-wifi/nm"
 #define BTCTL_BIN "/usr/bin/bluetoothctl"
 #define OQVR_BT_BIN "/usr/local/sbin/oqvr-bt"
 #define SYSTEMCTL_BIN "/usr/bin/systemctl"
@@ -226,7 +213,6 @@
 #define WAYVR_CGROUP "/sys/fs/cgroup/oqvr.slice/oqvr-apps.slice/oqvr-wayvr.service/cgroup.events"
 #define PROGRAMS_UNIT "oqvr-wayvr-show.service"
 #define WPA_CTRL "/run/wpa_supplicant/wlan0"
-#define LEASE_SCRIPT "/usr/local/share/udhcpc/wlan-lease.script"
 #define BT_QUERY_ONLY "/sys/module/hci_uart/parameters/query_only"
 #define BT_HCI "/sys/class/bluetooth/hci0"
 #define BT_UP "/run/oqvr-bt/up"
@@ -253,14 +239,11 @@
 #define CLIENTS_MAX 8
 #define OUT_MAX 4096
 #define RUN_MAX_S 10
-#define LEASE_MAX_S 40
 #define REPORT_MAX_S 50 /* below the panel's wait of 60 s, with the 2 s to end */
 #define STREAM_WAIT_S 5 /* a PC that is ready sends video sooner */
 #define FOUND_MAX 6
 #define WPA_WAIT_MS 5000
-#define ASSOC_WAIT_S 60
 #define LOG_MAX 262144
-#define ADDED_MAX 16
 /* The panel waits 60 s for an action's answer: each, with the 2 s its programs may take to end, stays below that. */
 #define BT_MAX_S 20
 #define BT_PAIR_S 14
@@ -299,7 +282,6 @@ static struct {
 	const char *log_path;
 	int log_fd;
 	int lfd;
-	int wifi;
 	int bt;
 	long seconds;
 	struct client cl[CLIENTS_MAX];
@@ -307,12 +289,10 @@ static struct {
 	pid_t job_child;         /* the same for a report or a search */
 	time_t waiting_since;    /* Steam Link's stream has waited for video since then (0: it does not) */
 	int waiting_told;        /* the menu was opened for it */
+	pid_t wifi_child;        /* the child that joins or forgets a network (0: none) */
 	struct signals *sig;     /* shared with the children: a scan writes it, a list reads it */
 	char state[512];         /* the last monitor state line sent to watchers */
 	int menu_open;           /* the system menu's state (the menu verb) */
-	int added[ADDED_MAX];    /* networks this program added */
-	int n_added;
-	time_t lease_until;      /* a lease is pending until associated, at most until then (0: none) */
 	char test_env[300];
 } g = { .log_fd = 2 };
 
@@ -408,51 +388,6 @@ static int hexval(char c)
 	if (c >= 'A' && c <= 'F')
 		return c - 'A' + 10;
 	return -1;
-}
-
-/* Decode hex s into out (at most max bytes); the byte count, or -1 for a bad shape. */
-static int unhex(const char *s, unsigned char *out, int max)
-{
-	int n = 0;
-	size_t l = strlen(s);
-	if (l == 0 || l % 2 || (int)(l / 2) > max)
-		return -1;
-	for (; *s; s += 2) {
-		int a = hexval(s[0]), b = hexval(s[1]);
-		if (a < 0 || b < 0)
-			return -1;
-		out[n++] = (unsigned char)(a * 16 + b);
-	}
-	return n;
-}
-
-/* SSID hex: 1-32 bytes, lower-cased into out (for wpa_supplicant's unquoted hex form). */
-static int ssid_hex(const char *s, char *out, size_t n)
-{
-	unsigned char b[32];
-	int k = unhex(s, b, 32), i;
-	if (k < 1 || (size_t)(2 * k + 1) > n)
-		return -1;
-	for (i = 0; i < k; i++)
-		snprintf(out + 2 * i, 3, "%02x", b[i]);
-	wipe(b, sizeof(b));
-	return k;
-}
-
-/* Passphrase hex: 8-63 bytes, each printable ASCII (WPA's passphrase rule); decoded into out. */
-static int psk_from_hex(const char *s, char *out)
-{
-	unsigned char b[63];
-	int k = unhex(s, b, 63), i, ok = k >= 8;
-	for (i = 0; ok && i < k; i++)
-		if (b[i] < 0x20 || b[i] > 0x7e)
-			ok = 0;
-	if (ok) {
-		memcpy(out, b, (size_t)k);
-		out[k] = 0;
-	}
-	wipe(b, sizeof(b));
-	return ok ? k : -1;
 }
 
 /* --- output to a client ------------------------------------------------------------------------------------- */
@@ -695,69 +630,6 @@ static int network_saved(int id)
 		if (saved_line(l, hex, sizeof(hex), &flags) == id)
 			return 1;
 	return 0;
-}
-
-/* --- the lease ---------------------------------------------------------------------------------------------- */
-
-/* The pid of the udhcpc that the bring-up keeps running, 0 if there is none. */
-static pid_t dhcp_pid(void)
-{
-	char p[512], comm[32] = "";
-	int pid = 0;
-	FILE *f;
-
-	path(p, sizeof(p), UDHCPC_PID);
-	f = fopen(p, "re");
-	if (!f)
-		return 0;
-	if (fscanf(f, "%d", &pid) != 1)
-		pid = 0;
-	fclose(f);
-	if (pid <= 1)
-		return 0;
-	snprintf(p, sizeof(p), "/proc/%d/comm", pid);
-	f = fopen(p, "re");
-	if (!f)
-		return 0;
-	if (!fgets(comm, sizeof(comm), f))
-		comm[0] = 0;
-	fclose(f);
-	return strcmp(comm, "udhcpc\n") ? 0 : pid;
-}
-
-static void lease(void)
-{
-	char bin[512], out[OUT_MAX];
-	pid_t pid = dhcp_pid();
-
-	if (pid && kill(pid, SIGUSR2) == 0) {
-		/* The two apart: pending together they would arrive in the other order. */
-		struct timespec ts = { 0, 500 * 1000 * 1000 };
-		nanosleep(&ts, NULL);
-		say("lease: udhcpc %d asks anew (%s)", (int)pid, kill(pid, SIGUSR1) == 0 ? "ok" : strerror(errno));
-		return;
-	}
-	path(bin, sizeof(bin), UDHCPC_BIN);
-	char *argv[] = { bin, "-i", "wlan0", "-n", "-q", "-t", "5", "-T", "3", "-s", LEASE_SCRIPT, NULL };
-	int rc = run(argv, out, sizeof(out), LEASE_MAX_S);
-	say("lease: udhcpc rc %d", rc);
-}
-
-/* Once a second while a lease is pending: associated -> the lease; past the wait -> given up. */
-static void lease_tick(void)
-{
-	char a[2048];
-	if (!g.lease_until)
-		return;
-	if (time(NULL) > g.lease_until) {
-		say("lease: not associated within %d s; no lease taken", ASSOC_WAIT_S);
-		g.lease_until = 0;
-		return;
-	}
-	if (wpa("STATUS", a, sizeof(a)) == 0 && strstr(a, "\nwpa_state=COMPLETED\n")) {
-		g.lease_until = 0;
-		lease();
-	}
 }
 
 /* --- verbs -------------------------------------------------------------------------------------------------- */
@@ -1348,7 +1220,7 @@ static void clock_line(struct client *c)
 
 static const char *const WPA_KEYS[] = { "wpa_state=", "ssid=", "id=", "ip_address=", "key_mgmt=", "freq=", NULL };
 
-static void wifi_status(struct client *c)
+static void wifi_status_wpa(struct client *c)
 {
 	char a[2048], *save = NULL, *l;
 	int k;
@@ -1362,20 +1234,30 @@ static void wifi_status(struct client *c)
 				reply(c, "wifi %s", l);
 }
 
-static int v_wifi(struct client *c, char **w, int nw)
+/* NetworkManager has wlan0. */
+static int nm_mode(void)
 {
-	char a[8192], cmd[256];
+	char p[512];
+	path(p, sizeof(p), NM_MARK);
+	return access(p, F_OK) == 0;
+}
+
+/* A wifi request with wpa_supplicant alone: what it says, and forget */
+static int v_wifi_wpa(struct client *c, char **w, int nw)
+{
+	char a[8192], cmd[64], *save = NULL, *l, hex[80];
+	const char *flags;
+	int id;
 	if (nw == 2 && !strcmp(w[1], "status")) {
-		wifi_status(c);
+		wifi_status_wpa(c);
 		return reply(c, "ok");
 	}
 	if (nw == 2 && !strcmp(w[1], "list")) {
-		char *save = NULL, *l;
 		if (wpa("SCAN_RESULTS", a, sizeof(a)) < 0)
 			return reply(c, "err wpa_supplicant not reachable");
 		for (l = strtok_r(a, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
 			/* bssid, frequency, signal level, flags, ssid (tab-separated; the SSID is escaped, no tab) */
-			char *f[5], *s = l, hex[80];
+			char *f[5], *s = l;
 			int k = 0;
 			if (!strncmp(l, "bssid", 5))
 				continue;
@@ -1393,9 +1275,6 @@ static int v_wifi(struct client *c, char **w, int nw)
 		return reply(c, "ok");
 	}
 	if (nw == 2 && !strcmp(w[1], "saved")) {
-		char *save = NULL, *l, hex[80];
-		const char *flags;
-		int id;
 		if (wpa("LIST_NETWORKS", a, sizeof(a)) < 0)
 			return reply(c, "err wpa_supplicant not reachable");
 		for (l = strtok_r(a, "\n", &save); l; l = strtok_r(NULL, "\n", &save))
@@ -1404,83 +1283,85 @@ static int v_wifi(struct client *c, char **w, int nw)
 		return reply(c, "ok");
 	}
 	if (nw == 3 && !strcmp(w[1], "forget")) {
-		int id, k, have;
-		if (!is_uint(w[2], 6))
-			return reply(c, "err usage: wifi forget ID");
-		id = atoi(w[2]);
-		have = network_saved(id);
+		id = is_uint(w[2], 6) ? atoi(w[2]) : -1;
+		int have = id < 0 ? 0 : network_saved(id);
 		if (have < 0)
 			return reply(c, "err wpa_supplicant not reachable");
 		if (!have)
-			return reply(c, "err no network %d", id);
+			return reply(c, "err no such saved network");
 		snprintf(cmd, sizeof(cmd), "REMOVE_NETWORK %d", id);
 		if (wpa_ok(cmd) < 0)
 			return reply(c, "err remove refused");
-		for (k = 0; k < g.n_added && g.added[k] != id; k++)
-			;
-		if (k < g.n_added)
-			g.added[k] = g.added[--g.n_added];
-		if (g.wifi) {
-			wpa_ok("ENABLE_NETWORK all");
-			g.lease_until = time(NULL) + ASSOC_WAIT_S;
-		}
-		say("wifi forget: network %d removed from wpa_supplicant's memory%s", id,
-		    g.wifi ? "; the others enabled, the lease after association" : "");
+		say("wifi forget: network %d removed from wpa_supplicant's memory", id);
 		return reply(c, "ok");
 	}
-	if (!g.wifi)
-		return reply(c, "err the Wi-Fi changes are off (--wifi)");
-	if (nw == 2 && !strcmp(w[1], "scan")) {
-		say("wifi scan");
-		return reply(c, wpa_ok("SCAN") == 0 ? "ok" : "err scan refused");
+	/* The menu knows these words: it then offers no scan and no joining. */
+	return reply(c, "err the Wi-Fi changes are off: NetworkManager does not run");
+}
+
+/* oqvr-wifi as this process, its answer straight to the client, the words after `connect` on its standard input */
+static void exec_wifi(struct client *c, char **w, int nw)
+{
+	int join = !strcmp(w[1], "connect"), p[2], k;
+	char bin[512];
+
+	if (pipe2(p, O_CLOEXEC) < 0)
+		return;
+	/* at most a request line: it fits in the pipe */
+	for (k = 2; join && k < nw; k++)
+		if (write(p[1], w[k], strlen(w[k])) < 0 || write(p[1], k + 1 < nw ? " " : "\n", 1) < 0)
+			return;
+	close(p[1]);
+	if (dup2(p[0], 0) < 0 || dup2(c->fd, 1) < 0 || dup2(g.log_fd, 2) < 0)
+		return;
+	setsid();
+	signal(SIGPIPE, SIG_DFL);
+	path(bin, sizeof(bin), WIFI_BIN);
+	char *argv[] = { bin, w[1], !join && nw == 3 ? w[2] : NULL, NULL };
+	execve(bin, argv, ENV);
+}
+
+/* A wifi request: a child of its own answers it */
+static int v_wifi(struct client *c, char **w, int nw)
+{
+	static const struct {
+		const char *verb;
+		int words[2];
+	} V[] = { { "status", { 2, 2 } }, { "list", { 2, 2 } }, { "saved", { 2, 2 } }, { "scan", { 2, 2 } },
+		  { "forget", { 3, 3 } }, { "connect", { 3, 7 } } };
+	size_t i;
+	int k, change;
+	pid_t pid;
+
+	for (i = 0; nw > 1 && i < sizeof(V) / sizeof(V[0]) && strcmp(w[1], V[i].verb); i++)
+		;
+	if (nw < 2 || i == sizeof(V) / sizeof(V[0]) || nw < V[i].words[0] || nw > V[i].words[1])
+		return reply(c, "err usage: wifi status|list|saved|scan|forget ID|connect SSIDHEX "
+				"[PASSHEX | peap|ttls USERHEX PASSHEX SERVER]");
+	if (!nm_mode())
+		return v_wifi_wpa(c, w, nw);
+	change = !strcmp(w[1], "connect") || !strcmp(w[1], "forget");
+	if (change && g.wifi_child)
+		return reply(c, "err busy with another network, try again in a moment");
+	if (!strcmp(w[1], "connect"))
+		say("wifi connect: %s", nw == 3 ? "no password given" : nw == 4 ? "with a password" : "with a user name");
+	pid = fork();
+	if (pid < 0)
+		return reply(c, "err no process: %s", strerror(errno));
+	if (pid == 0) {
+		/* Not the others' connections: they would stay open while this runs */
+		for (k = 0; k < CLIENTS_MAX; k++)
+			if (&g.cl[k] != c && g.cl[k].fd >= 0)
+				close(g.cl[k].fd);
+		close(g.lfd);
+		exec_wifi(c, w, nw);
+		reply(c, "err " WIFI_BIN ": %s", strerror(errno));
+		_exit(0);
 	}
-	if ((nw == 3 || nw == 4) && !strcmp(w[1], "connect")) {
-		char ssid[72], psk[64], big[160];
-		int id;
-		if (ssid_hex(w[2], ssid, sizeof(ssid)) < 0)
-			return reply(c, "err ssid: 1-32 bytes in hex");
-		if (nw == 4 && psk_from_hex(w[3], psk) < 0)
-			return reply(c, "err passphrase: 8-63 printable characters, in hex");
-		if (g.n_added >= ADDED_MAX)
-			return reply(c, "err %d networks added already: forget one first", ADDED_MAX);
-		int got = wpa("ADD_NETWORK", a, sizeof(a));
-		a[strcspn(a, "\n")] = 0;
-		if (got < 0 || !is_uint(a, 6)) {
-			if (nw == 4)
-				wipe(psk, sizeof(psk));
-			return reply(c, "err add_network refused");
-		}
-		id = atoi(a);
-		/* never the name: the reports hide only the networks they know */
-		say("wifi connect: network %d, %s", id, nw == 4 ? "with a passphrase" : "open");
-		snprintf(cmd, sizeof(cmd), "SET_NETWORK %d ssid %s", id, ssid);
-		int bad = wpa_ok(cmd);
-		if (!bad && nw == 4) {
-			snprintf(big, sizeof(big), "SET_NETWORK %d psk \"%s\"", id, psk);
-			bad = wpa_ok(big);
-			wipe(big, sizeof(big));
-		} else if (!bad) {
-			snprintf(cmd, sizeof(cmd), "SET_NETWORK %d key_mgmt NONE", id);
-			bad = wpa_ok(cmd);
-		}
-		if (nw == 4)
-			wipe(psk, sizeof(psk));
-		if (!bad) {
-			snprintf(cmd, sizeof(cmd), "SELECT_NETWORK %d", id);
-			bad = wpa_ok(cmd);
-		}
-		if (bad) {
-			snprintf(cmd, sizeof(cmd), "REMOVE_NETWORK %d", id);
-			wpa_ok(cmd);
-			wpa_ok("ENABLE_NETWORK all");
-			say("wifi connect: network %d refused; removed", id);
-			return reply(c, "err wpa_supplicant refused the network");
-		}
-		g.added[g.n_added++] = id;
-		g.lease_until = time(NULL) + ASSOC_WAIT_S;
-		return reply(c, "ok id %d", id);
-	}
-	return reply(c, "err usage: wifi status|list|saved|forget ID|scan|connect SSIDHEX [PSKHEX]");
+	c->child = pid;
+	if (change)
+		g.wifi_child = pid;
+	return 0;
 }
 
 /* The "volume ..." line of the handoff's status TEXT (after the word, printable only) into out; "" if none */
@@ -2060,6 +1941,22 @@ static void bt_status(struct client *c)
 		reply(c, "bt why %.180s", l);
 }
 
+/* The wifi lines of the status */
+static void wifi_status(struct client *c)
+{
+	char bin[512], out[OUT_MAX], *save = NULL, *l;
+	if (!nm_mode()) {
+		wifi_status_wpa(c);
+		return;
+	}
+	path(bin, sizeof(bin), WIFI_BIN);
+	char *argv[] = { bin, "status", NULL };
+	run(argv, out, sizeof(out), RUN_MAX_S);
+	for (l = strtok_r(out, "\n", &save); l; l = strtok_r(NULL, "\n", &save))
+		if (!strncmp(l, "wifi ", 5))
+			reply(c, "%s", l);
+}
+
 static void v_status(struct client *c)
 {
 	char l[512], bin[512], out[OUT_MAX];
@@ -2166,7 +2063,7 @@ static int v_menu(struct client *c, char **w, int nw)
 
 static int handle(struct client *c, char *line)
 {
-	char *w[6];
+	char *w[7];
 	int nw = 0;
 	size_t i, n = strlen(line);
 
@@ -2177,7 +2074,7 @@ static int handle(struct client *c, char *line)
 	if (n == 0 || line[0] == ' ' || line[n - 1] == ' ' || strstr(line, "  "))
 		return reply(c, "err words separated by single spaces");
 	for (char *s = line;;) {
-		if (nw == 6)
+		if (nw == 7)
 			return reply(c, "err too many words");
 		w[nw++] = s;
 		s = strchr(s, ' ');
@@ -2299,6 +2196,8 @@ static void reap(void)
 		}
 		if (g.job_child == c->child)
 			g.job_child = 0;
+		if (g.wifi_child == c->child)
+			g.wifi_child = 0;
 		c->child = 0;
 		/* The child has answered, unless something ended it */
 		if (!WIFEXITED(status)) {
@@ -2387,7 +2286,7 @@ static void on_accept(int lfd)
 static int selftest(void)
 {
 	int bad = 0;
-	char s[80], p[64];
+	char s[80];
 #define T(x) do { if (!(x)) { fprintf(stderr, "selftest: %s\n", #x); bad = 1; } } while (0)
 	T(is_db("0") && is_db("-3") && is_db("-60") && is_db("-99") && is_db("-0.75") && is_db("-14.25") && is_db("-9.5"));
 	T(!is_db("-14.") && !is_db("-14.3") && !is_db("-014.25") && !is_db("-100.5") && !is_db("-.5") && !is_db("-14.25 "));
@@ -2406,12 +2305,6 @@ static int selftest(void)
 		T(zone_offset("", 0, &off) < 0 && zone_offset("x", 0, &off) < 0 && zone_offset("39600 200", 0, &off) < 0 &&
 		  zone_offset("99999", 0, &off) < 0);
 	}
-	T(ssid_hex("414243", s, sizeof(s)) == 3 && !strcmp(s, "414243"));
-	T(ssid_hex("4A", s, sizeof(s)) == 1 && !strcmp(s, "4a"));
-	T(ssid_hex("", s, sizeof(s)) < 0 && ssid_hex("4", s, sizeof(s)) < 0 && ssid_hex("zz", s, sizeof(s)) < 0);
-	T(psk_from_hex("3132333435363738", p) == 8 && !strcmp(p, "12345678"));
-	T(psk_from_hex("31323334353637", p) < 0);            /* 7 bytes */
-	T(psk_from_hex("31323334353637380a", p) < 0);        /* a newline */
 	ssid_text_to_hex("a\\x20b\\\\", s, sizeof(s));
 	T(!strcmp(s, "6120625c"));
 	T(is_uint("12", 6) && !is_uint("1a", 6) && !is_uint("", 6) && !is_uint("1234567", 6));
@@ -2537,8 +2430,6 @@ int main(int argc, char **argv)
 		const char *a = argv[k], *v = k + 1 < argc ? argv[k + 1] : NULL;
 		if (!strcmp(a, "--selftest"))
 			return selftest();
-		else if (!strcmp(a, "--wifi"))
-			g.wifi = 1;
 		else if (!strcmp(a, "--bt"))
 			g.bt = 1;
 		else if (!strcmp(a, "--socket") && v)
@@ -2548,7 +2439,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "--seconds") && v && is_uint(v, 6))
 			g.seconds = atol(v), k++;
 		else {
-			fprintf(stderr, "usage: oqvr-menud [--socket PATH] [--log PATH] [--wifi] [--bt] [--seconds N] | ask status|menu open|menu close | --selftest\n");
+			fprintf(stderr, "usage: oqvr-menud [--socket PATH] [--log PATH] [--bt] [--seconds N] | ask status|menu open|menu close | --selftest\n");
 			return 2;
 		}
 	}
@@ -2595,7 +2486,7 @@ int main(int argc, char **argv)
 	if (lfd < 0)
 		return 1;
 	g.lfd = lfd;
-	say("listening on %s; Wi-Fi changes %s, Bluetooth actions %s", g.sock, g.wifi ? "on" : "off", g.bt ? "on" : "off");
+	say("listening on %s; Bluetooth actions %s", g.sock, g.bt ? "on" : "off");
 	while (!g_stop) {
 		struct pollfd pf[CLIENTS_MAX + 1];
 		int idx[CLIENTS_MAX + 1], n = 0;
@@ -2607,7 +2498,6 @@ int main(int argc, char **argv)
 		if (now != last_tick) {
 			last_tick = now;
 			watch_tick(-1);
-			lease_tick();
 			stream_tick();
 			if (!g.job_child)
 				report_clean(); /* of one that was killed, or cut by the power */
