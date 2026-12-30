@@ -59,7 +59,7 @@ confirmation and starts Linux.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| PC address | none | address or name, with an optional port (9757). Needed for Steam Link, and for a PC on another subnet |
+| PC address | none | address or name, with an optional port (9757). Needed for Steam Link (an IPv4 address) and for a PC on another subnet. The system menu can set it too; the last change counts |
 | Connect automatically | on | connects at the start, after a wake and when a stream ends |
 | Forget pairing | | makes a new pairing key; the PC asks for a PIN again |
 | Rendered size | 100 % | 120 % and 140 % flicker less in the centre, but the PC renders 1.4 or 2 times the pixels |
@@ -183,7 +183,8 @@ After a sleep, or when you change between the lobby, Steam Link and other progra
 from the floor. It then takes the eye height it learned. If you were bent or seated at that moment, the floor is wrong: take
 the headset off, and put it on again in your usual position.
 
-A floor more than 2 m below your eyes is not accepted. **Reset floor** on the menu's Play area page goes
+**1 cm down** and **1 cm up** on the menu's Play area page move the floor from where it is; the page shows your eyes'
+height above it. A floor more than 2.3 m below your eyes is not accepted. **Reset floor** on the menu's Play area page goes
 back to 1.60 m: press it standing up.
 
 ## Streaming
@@ -201,11 +202,27 @@ the lobby gives it up. With "Connect automatically" on, it then tries the PC eve
 
 ## Steam Link
 
-With [SteamVR imported](#get-steamvr), the system menu has **Steam Link**. It streams from SteamVR on the PC in the app's PC
-address setting, which must be an IPv4 address here, for up to an hour. **End, lobby** ends it. The lobby comes back
-after every stream and says why it ended; after a stop for heat, or a sleep, press the power key for it. SteamVR on the PC
-needs [some settings](../userspace/steamlink/README.md#steam-link) once; one of them leaves the stream unencrypted.
-**Experimental.**
+With [SteamVR imported](#get-steamvr), the system menu has **Steam Link**. It streams from SteamVR on your PC, for up to an
+hour. **End, lobby** ends it. The lobby comes back after every stream and says why it ended; after a stop for heat, or a
+sleep, press the power key for it. **Experimental.**
+
+On the PC, once:
+
+1. Install SteamVR and close it. In `steamvr.vrsettings`, in Steam's `config` directory, add
+   `"driver_vrlink": { "reqEncMode": "open", "10bit": false }`. **The stream is then not encrypted, and any device on the
+   network can connect to SteamVR**: use it at home only, and remove the line when you no longer use Steam Link.
+2. Let UDP port 10400 in through the firewall, from your own network.
+3. For 120 Hz, set 120 in SteamVR's video settings.
+
+[More on these settings](../userspace/steamlink/README.md#steam-link).
+
+For each stream, start SteamVR on the PC first, then press **Steam Link**. Without a PC set, the menu asks for its IPv4
+address, which the PC's network settings show. **Change PC** on the Streaming page changes it, during a stream too. The page
+lists PCs that announce themselves, which only those with a WiVRn server do. The address stays for the next start, and the
+app shows it after the return to Android.
+
+While no video comes, the menu opens and shows the address and what to check on the PC. It closes when the picture is
+there. The address page and this one have not run on a headset.
 
 - Restart SteamVR on the PC before you connect again. A reconnect to a running SteamVR gave a poor stream.
 - The PC sees Quest 2 Touch controllers. The left menu button opens the PC's dashboard; the right Meta button opens the
@@ -232,18 +249,23 @@ cannot be used now is grey and says why.
 
 | Tab | Holds |
 |---|---|
-| Home | battery, warnings, volume, Steam Link, Programs, Recentre, Set floor, Sleep, Close |
-| Streaming | Steam Link |
+| Home | battery, time, warnings, volume, Steam Link, Programs, Recentre, Set floor, Sleep, Close |
+| Streaming | Steam Link and its [PC](#steam-link) |
 | Sound | volume, output, microphone |
 | Wi-Fi | the network in use and those nearby; forgetting a saved one. Joining is turned off |
 | Bluetooth | [devices](#bluetooth) |
 | Play area | the [floor](#the-floor) and the boundary |
-| Display | the lens position |
+| Display | the lens position; the rate of applications: 72, 90 or 120 Hz |
 | Updates | [whether a newer release is out](#updates); the tab has a mark if one is |
-| System | version, temperatures, address, storage, Return to Android |
+| System | version, time, temperatures, address, storage, a report, Return to Android |
 
-The speaker starts at -15 dB. A level you set is remembered, one for the speaker and one for wired headphones: with the
-read-write volume across sessions, without it until the return to Android.
+The volume is a slider: point at it and hold the trigger, or push the thumbstick left and right on it. **-** and **+** move it one
+step of 0.75 dB; Bluetooth headphones have steps of 3 dB. The speaker starts at -15 dB. A level you set is remembered, one
+for the speaker and one for wired headphones: with the read-write volume across sessions, without it until the return to
+Android.
+
+A new rate counts from the next start of the lobby or Steam Link. The display itself stays at 120 Hz, so 120 moves the
+smoothest. The time shows once the headset has it from the internet; it is in the time zone Android had when you started Linux.
 
 **The boundary** is a circle of 1 m around the centre of the play space. A wall appears when your head or a controller
 comes within 0.5 m of it. **Do not rely on it for your safety**: it knows nothing of the room, draws nothing without a
@@ -327,9 +349,10 @@ paused" gives the reason and ends by itself. Streaming with head tracking is the
 | The headset went back to Android by itself | heat or a low battery; the report names the reason |
 | Linux has no Wi-Fi, but the last start did (the lobby says "Wi-Fi did not start this time") | return to Android and start Linux again |
 | Steam Link says there is no video decoder (the lobby says that it did not start) | return to Android and start Linux again |
+| Steam Link waits for video | see [what the PC needs](#steam-link) |
 | Steam Link streams poorly after a reconnect | restart SteamVR on the PC, then connect again |
 | You are too tall or too short in VR | take the headset off and put it on again in your usual position. If that does not help, [set the floor](#the-floor) again |
-| The lobby does not list the PC | check the [firewall](#streaming-1), or enter the PC's address in the app |
+| The lobby does not list the PC | check the [firewall](#streaming-1), or enter the PC's address in the app or the system menu |
 
 ## Uninstall
 

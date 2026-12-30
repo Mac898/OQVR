@@ -1,0 +1,615 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 30 Dec 2026 16:15:38 +1100
+Subject: [PATCH] u/system_menu_panel, c/main: the volume is a slider
+
+It was two buttons of 3 dB. The slider takes the card's own steps of 0.75 dB: it
+follows the ray while the trigger is held, the stick's left and right move it, and
+- and + beside it go one step. Bluetooth headphones keep their 3 dB.
+
+One request is under way at a time and the last place wins. Louder goes 3 dB a
+request, so a slip of the hand can be taken back on the way. The output is named in
+the request: the level meant for the speaker does not reach headphones plugged in
+meanwhile.
+---
+ src/xrt/auxiliary/util/u_system_menu_panel.c | 240 ++++++++++++++++---
+ src/xrt/auxiliary/util/u_system_menu_panel.h |  17 +-
+ src/xrt/compositor/main/comp_system_menu.c   |   7 +-
+ tests/tests_system_menu_panel.cpp            | 111 ++++++++-
+ 4 files changed, 336 insertions(+), 39 deletions(-)
+
+diff --git a/src/xrt/auxiliary/util/u_system_menu_panel.c b/src/xrt/auxiliary/util/u_system_menu_panel.c
+index cb944418..5ad9cff1 100644
+--- a/src/xrt/auxiliary/util/u_system_menu_panel.c
++++ b/src/xrt/auxiliary/util/u_system_menu_panel.c
+@@ -277,6 +277,7 @@ bt_state_name(enum u_smp_bt_state s)
+ #define FULL_W 960
+ #define TITLE_H 60
+ #define TEXT_Y 72     //!< a page's first line of text
++#define VOL_EDGE 16   //!< beside the slider's ends
+ #define LIST_Y 188    //!< the first row of the networks and of the devices
+ #define MESSAGE_Y 576 //!< the message's lines, to the panel's end
+ 
+@@ -409,6 +410,7 @@ build_leave(struct u_system_menu_panel *p, enum u_smp_action action)
+ static void
+ build_volume(struct u_system_menu_panel *p, int y, int h)
+ {
++	add(p, PAGE_X, y, PAGE_W - 2 * (112 + PAGE_GAP), h, U_SMP_ACT_VOL_SLIDER, 0, "Volume")->off = p->vol_now < 0;
+ 	add(p, PAGE_X + PAGE_W - 2 * 112 - PAGE_GAP, y, 112, h, U_SMP_ACT_VOL_DOWN, 0, "-");
+ 	add(p, PAGE_X + PAGE_W - 112, y, 112, h, U_SMP_ACT_VOL_UP, 0, "+");
+ }
+@@ -693,6 +695,7 @@ u_smp_init(struct u_system_menu_panel *p)
+ 	p->hover = -1;
+ 	p->join_net = -1;
+ 	p->eyes_cm = -1;
++	p->vol_now = p->vol_want = p->vol_last = -1;
+ 	snprintf(p->status, sizeof(p->status), "Asking the menu daemon...");
+ 	snprintf(p->wifi, sizeof(p->wifi), "?");
+ 	snprintf(p->wifi_name, sizeof(p->wifi_name), "?");
+@@ -715,6 +718,8 @@ u_smp_reset(struct u_system_menu_panel *p)
+ 	p->select_was = true;
+ 	p->back_was = true;
+ 	p->stick_dir = 0;
++	p->vol_drag = false;
++	p->vol_want = -1;
+ 	p->version++;
+ }
+ 
+@@ -854,6 +859,64 @@ bt_request(struct u_system_menu_panel *p, struct u_smp_output *out, const char *
+ 	p->version++;
+ }
+ 
++//! The slider to @p v; vol_request sends it.
++static void
++vol_put(struct u_system_menu_panel *p, int v)
++{
++	const int step = strcmp(p->vol_out, "bluetooth") == 0 ? 4 : 1; // the headphones' own steps of 3 dB
++	v = v > p->vol_top ? p->vol_top : v < U_SMP_VOL_MIN ? U_SMP_VOL_MIN : v;
++	v = U_SMP_VOL_DB0 - (U_SMP_VOL_DB0 - v) / step * step;
++	if (p->vol_want != v) {
++		p->vol_want = v;
++		p->version++;
++	}
++}
++
++//! One step up (1) or down (-1) from where the slider is.
++static void
++vol_step(struct u_system_menu_panel *p, int dir)
++{
++	const int step = strcmp(p->vol_out, "bluetooth") == 0 ? 4 : 1;
++	vol_put(p, (p->vol_want >= 0 ? p->vol_want : p->vol_now) + dir * step);
++}
++
++static void
++vol_point(struct u_system_menu_panel *p, const struct u_smp_item *it, float x)
++{
++	float t = (x - (float)(it->x + VOL_EDGE)) / (float)(it->w - 2 * VOL_EDGE);
++	t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
++	vol_put(p, U_SMP_VOL_MIN + (int)lroundf(t * (float)(p->vol_top - U_SMP_VOL_MIN)));
++}
++
++/*!
++ * The next request towards where the slider is. Louder goes 3 dB a request, so a slip of the hand can be taken back
++ * before it is at its loudest. The output is named: headphones plugged in meanwhile do not get the speaker's level.
++ */
++static void
++vol_request(struct u_system_menu_panel *p, struct u_smp_output *out)
++{
++	if (p->vol_want < 0 || p->vol_busy) {
++		return;
++	}
++	const int v = p->vol_want > p->vol_now + 4 ? p->vol_now + 4 : p->vol_want;
++	if (v == p->vol_now || v == p->vol_last) {
++		if (!p->vol_drag) {
++			p->vol_want = p->vol_last = -1; // there, or as near as the daemon goes
++			p->version++;
++		}
++		return;
++	}
++	const int q = (U_SMP_VOL_DB0 - v) * 3; // quarters of a dB below 0
++	static const char *const parts[4] = {"", ".25", ".5", ".75"};
++	const bool named = strcmp(p->vol_out, "bluetooth") != 0; // the daemon takes the card's two
++	out->local = U_SMP_LOCAL_REQUEST;
++	out->kind = U_SMP_KIND_VOL;
++	snprintf(out->request, sizeof(out->request), "vol set %s%d%s%s%s", q > 0 ? "-" : "", q / 4, parts[q % 4],
++	         named ? " " : "", named ? p->vol_out : "");
++	p->vol_last = v;
++	p->vol_busy = true;
++}
++
+ static void
+ back(struct u_system_menu_panel *p, struct u_smp_output *out)
+ {
+@@ -924,8 +987,17 @@ u_smp_activate(struct u_system_menu_panel *p, int index, struct u_smp_output *ou
+ 		go(p, U_SMP_PAGE_SAVED);
+ 		u_smp_page_request(p, out);
+ 		break;
+-	case U_SMP_ACT_VOL_DOWN: request(p, out, "vol down", "Volume down"); break;
+-	case U_SMP_ACT_VOL_UP: request(p, out, "vol up", "Volume up"); break;
++	case U_SMP_ACT_VOL_DOWN:
++	case U_SMP_ACT_VOL_UP: {
++		const bool up = it.action == U_SMP_ACT_VOL_UP;
++		if (p->vol_now < 0) {
++			request(p, out, up ? "vol up" : "vol down", up ? "Volume up" : "Volume down");
++		} else {
++			vol_step(p, up ? 1 : -1);
++		}
++		break;
++	}
++	case U_SMP_ACT_VOL_SLIDER: break; // u_smp_update
+ 	case U_SMP_ACT_RECENTRE:
+ 		out->local = U_SMP_LOCAL_RECENTRE;
+ 		snprintf(p->message, sizeof(p->message), "Recentred.");
+@@ -1194,29 +1266,42 @@ stick(struct u_system_menu_panel *p, const struct u_smp_input *in)
+ 		return;
+ 	}
+ 	bool step = false;
++	const struct u_smp_item *f = p->focus >= 0 && p->focus < p->item_count ? &p->items[p->focus] : NULL;
++	const bool slider = f != NULL && f->action == U_SMP_ACT_VOL_SLIDER && !f->off && dir >= 3;
+ 	if (dir != p->stick_dir) {
+ 		step = true;
++		p->vol_stick = slider;
+ 		p->stick_next_ns = in->now_ns + STICK_FIRST_NS;
+ 	} else if (in->now_ns >= p->stick_next_ns) {
+ 		step = true;
+ 		p->stick_next_ns = in->now_ns + STICK_REPEAT_NS;
+ 	}
+ 	p->stick_dir = dir;
+-	if (step) {
+-		int f = nav(p, dir);
+-		if (f != p->focus) {
+-			p->focus = f;
++	if (slider) {
++		// Only by a push of its own: the one that led here goes on to nothing.
++		if (step && p->vol_stick) {
++			vol_step(p, dir == 4 ? 1 : -1);
++		}
++	} else if (step) {
++		int to = nav(p, dir);
++		if (to != p->focus) {
++			p->focus = to;
+ 			p->version++;
+ 		}
+ 	}
+ }
+ 
+-void
+-u_smp_update(struct u_system_menu_panel *p, const struct u_smp_input *in, struct u_smp_output *out)
++static void
++input(struct u_system_menu_panel *p, const struct u_smp_input *in, struct u_smp_output *out)
+ {
+-	memset(out, 0, sizeof(*out));
+-
+ 	int h = in->ray_hit ? u_smp_item_at(p, in->x, in->y) : -1;
++	if (p->vol_drag) {
++		h = u_smp_find(p, U_SMP_ACT_VOL_SLIDER, 0); // held, wherever the ray goes
++		p->vol_drag = in->select && h >= 0 && !p->items[h].off;
++		if (p->vol_drag && in->ray_hit) {
++			vol_point(p, &p->items[h], in->x);
++		}
++	}
+ 	if (h != p->hover) {
+ 		p->hover = h;
+ 		p->version++;
+@@ -1261,6 +1346,20 @@ u_smp_update(struct u_system_menu_panel *p, const struct u_smp_input *in, struct
+ 		if (target >= 0) {
+ 			u_smp_activate(p, target, out);
+ 		}
++		if (in->ray_hit && h >= 0 && p->items[h].action == U_SMP_ACT_VOL_SLIDER && !p->items[h].off) {
++			p->vol_drag = true;
++			vol_point(p, &p->items[h], in->x);
++		}
++	}
++}
++
++void
++u_smp_update(struct u_system_menu_panel *p, const struct u_smp_input *in, struct u_smp_output *out)
++{
++	memset(out, 0, sizeof(*out));
++	input(p, in, out);
++	if (out->local == U_SMP_LOCAL_NONE) {
++		vol_request(p, out);
+ 	}
+ }
+ 
+@@ -1310,6 +1409,42 @@ answer_monitor(struct u_system_menu_panel *p, const char *m)
+ 	set_text(p, p->warning, sizeof(p->warning), s);
+ }
+ 
++//! "OUT DB dB (CONTROL VALUE)" (the vol line of status and of a request); true if the slider can be used now or not
++//! any more.
++static bool
++answer_vol(struct u_system_menu_panel *p, const char *s)
++{
++	set_text(p, p->sound, sizeof(p->sound), s);
++	char o[16], unit[4];
++	float db;
++	int now = -1, top = U_SMP_VOL_DB0;
++	if (sscanf(s, "%15s %f %3s", o, &db, unit) == 3 && strcmp(unit, "dB") == 0 && db <= 0.0f && db >= -65.0f) {
++		if (strcmp(o, "speaker") == 0) {
++			top = U_SMP_VOL_DB0 - 4; // -3 dB, its ceiling
++			now = 0;
++		} else if (strcmp(o, "headphone") == 0 || strcmp(o, "bluetooth") == 0) {
++			now = 0;
++		}
++	}
++	if (now == 0) {
++		now = U_SMP_VOL_DB0 + (int)lroundf(db / 0.75f);
++	} else {
++		o[0] = '\0';
++	}
++	const bool other = strcmp(o, p->vol_out) != 0, usable = (now >= 0) != (p->vol_now >= 0);
++	if (other || now < 0) {
++		p->vol_want = p->vol_last = -1; // meant for the other output
++		p->vol_drag = false;
++	}
++	if (other || now != p->vol_now) {
++		p->version++;
++	}
++	snprintf(p->vol_out, sizeof(p->vol_out), "%s", o);
++	p->vol_now = now;
++	p->vol_top = top;
++	return usable;
++}
++
+ //! "out OUT mic MIC" (the sound line of status), or one of them ("out OUT", "mic MIC": an action's ok answer); true
+ //! if either changed.
+ static bool
+@@ -1401,7 +1536,7 @@ answer_status(struct u_system_menu_panel *p, const char *lines)
+ 		if (strncmp(line, "monitor ", 8) == 0) {
+ 			answer_monitor(p, line + 8);
+ 		} else if (strncmp(line, "vol ", 4) == 0) {
+-			set_text(p, p->sound, sizeof(p->sound), line + 4);
++			rebuild |= answer_vol(p, line + 4);
+ 		} else if (strncmp(line, "volume ", 7) == 0) {
+ 			set_text(p, p->storage, sizeof(p->storage), line + 7);
+ 		} else if (strncmp(line, "sound ", 6) == 0) {
+@@ -1649,6 +1784,23 @@ void
+ u_smp_answer(struct u_system_menu_panel *p, enum u_smp_kind kind, const char *lines)
+ {
+ 	char *pending = kind == U_SMP_KIND_BT_ACTION ? p->bt_pending : p->pending;
++	char vol_what[] = "Volume";
++	if (kind == U_SMP_KIND_VOL) {
++		p->vol_busy = false;
++		pending = vol_what;
++		char line[U_SMP_TEXT];
++		for (const char *l = lines; next_line(&l, line, sizeof(line));) {
++			if (strncmp(line, "vol ", 4) == 0 && answer_vol(p, line + 4)) {
++				build(p);
++			}
++			if (strncmp(line, "ok", 2) == 0) {
++				return; // the slider shows it
++			}
++		}
++		p->vol_want = p->vol_last = -1; // refused, or no answer: back to the level there is
++		p->vol_drag = false;
++		p->version++;
++	}
+ 	if (kind == U_SMP_KIND_BT_ACTION) {
+ 		set_text(p, p->bt_code, sizeof(p->bt_code), ""); // the pairing it was for has ended
+ 	}
+@@ -1659,7 +1811,7 @@ u_smp_answer(struct u_system_menu_panel *p, enum u_smp_kind kind, const char *li
+ 			set_text(p, p->status, sizeof(p->status), "The menu daemon does not answer.");
+ 			set_text(p, p->battery, sizeof(p->battery), "");
+ 		}
+-		if ((kind == U_SMP_KIND_ACTION || kind == U_SMP_KIND_BT_ACTION) && pending[0] != '\0') {
++		if ((kind == U_SMP_KIND_VOL || kind == U_SMP_KIND_ACTION || kind == U_SMP_KIND_BT_ACTION) && pending[0] != '\0') {
+ 			char m[U_SMP_TEXT];
+ 			snprintf(m, sizeof(m), "%s: %s", pending, bt ? "no answer." : "the menu daemon does not answer.");
+ 			set_text(p, p->message, sizeof(p->message), m);
+@@ -1672,6 +1824,7 @@ u_smp_answer(struct u_system_menu_panel *p, enum u_smp_kind kind, const char *li
+ 	case U_SMP_KIND_LIST: answer_list(p, lines); return;
+ 	case U_SMP_KIND_SAVED: answer_saved(p, lines); return;
+ 	case U_SMP_KIND_BT_LIST: answer_bt_list(p, lines); return;
++	case U_SMP_KIND_VOL:
+ 	case U_SMP_KIND_ACTION:
+ 	case U_SMP_KIND_BT_ACTION: break;
+ 	}
+@@ -1837,11 +1990,52 @@ para(uint8_t *px, int x, int y, int s, const char *str, struct u_smp_rgb c, int
+ 	return y;
+ }
+ 
++//! The level @p v of the control in dB.
++static float
++vol_db(int v)
++{
++	return (float)(v - U_SMP_VOL_DB0) * 0.75f;
++}
++
++//! The slider: the output and the level, a bar with a knob under them.
++static void
++draw_slider(uint8_t *px, const struct u_system_menu_panel *p, const struct u_smp_item *it, bool focused)
++{
++	char t[U_SMP_TEXT + 16];
++	fill(px, it->x, it->y, it->w, it->h, it->off ? C_FIELD : focused ? C_FOCUS : C_ITEM);
++	int y = it->y + it->h / 2;
++	if (it->off) {
++		snprintf(t, sizeof(t), "Volume: %.*s", (int)strcspn(p->sound, "("), p->sound);
++	} else {
++		const int v = p->vol_want >= 0 ? p->vol_want : p->vol_now;
++		int w = (it->w - 2 * VOL_EDGE) * (v - U_SMP_VOL_MIN) / (p->vol_top - U_SMP_VOL_MIN);
++		w = w < 0 ? 0 : w > it->w - 2 * VOL_EDGE ? it->w - 2 * VOL_EDGE : w;
++		y = it->y + it->h - 18;
++		fill(px, it->x + VOL_EDGE, y - 3, it->w - 2 * VOL_EDGE, 6, C_BG);
++		fill(px, it->x + VOL_EDGE, y - 3, w, 6, C_TEXT);
++		fill(px, it->x + VOL_EDGE + w - 5, y - 11, 10, 22, C_TEXT);
++		y = it->y + (it->h - 26) / 2;
++		const char *o = strcmp(p->vol_out, "speaker") == 0     ? "Speaker"
++		                : strcmp(p->vol_out, "headphone") == 0 ? "Headphones"
++		                                                       : "Bluetooth";
++		snprintf(t, sizeof(t), "%s %g dB", o, (double)vol_db(v));
++	}
++	if (focused) {
++		frame_rect(px, it->x, it->y, it->w, it->h, 3, it->off ? C_DIM : C_EDGE);
++	}
++	const int s = text_w(t, 3) > it->w - 24 ? 2 : 3;
++	text(px, it->x + VOL_EDGE, y - 4 * s, s, t, it->off ? C_OFF : C_TEXT, it->w - 2 * VOL_EDGE);
++}
++
+ static void
+ item(uint8_t *px, const struct u_system_menu_panel *p, int i)
+ {
+ 	const struct u_smp_item *it = &p->items[i];
+ 	const bool focused = i == p->focus, tab = it->action == U_SMP_ACT_TAB;
++	if (it->action == U_SMP_ACT_VOL_SLIDER) {
++		draw_slider(px, p, it, focused);
++		return;
++	}
+ 	const bool here = tab && it->arg == u_smp_tab(p->page);
+ 	struct u_smp_rgb bg = it->off ? C_FIELD : here ? C_BG : it->on && !tab ? C_ON : C_ITEM;
+ 	if (focused && !it->off) {
+@@ -1924,32 +2118,12 @@ release_name(const char *v, char *out, size_t size)
+ 	}
+ }
+ 
+-//! A labelled line in a field box (not an item).
+-static void
+-field(uint8_t *px, int x, int y, int w, int h, const char *label, const char *value)
+-{
+-	fill(px, x, y, w, h, C_FIELD);
+-	char l[U_SMP_TEXT + 32];
+-	snprintf(l, sizeof(l), "%s%s", label, value);
+-	int s = text_w(l, 3) > w - 24 ? 2 : 3;
+-	text(px, x + 12, y + (h - 8 * s) / 2, s, l, C_DIM, w - 24);
+-}
+-
+ static void
+ title(uint8_t *px, const char *str)
+ {
+ 	text(px, PAGE_X, 14, 4, str, C_TEXT, PAGE_W - 168 - PAGE_GAP);
+ }
+ 
+-//! The sound level: "speaker -15 dB (CONTROL VALUE)" without the control.
+-static void
+-draw_volume(const struct u_system_menu_panel *p, uint8_t *px, int y, int h)
+-{
+-	char t[U_SMP_TEXT];
+-	snprintf(t, sizeof(t), "%.*s", (int)strcspn(p->sound, "("), p->sound);
+-	field(px, PAGE_X, y, PAGE_W - 2 * (112 + PAGE_GAP), h, "Volume: ", t);
+-}
+-
+ static void
+ draw_home(const struct u_system_menu_panel *p, uint8_t *px)
+ {
+@@ -1962,7 +2136,6 @@ draw_home(const struct u_system_menu_panel *p, uint8_t *px)
+ 		text(px, PAGE_X, 22, 2, p->status, C_WARN, PAGE_W);
+ 	}
+ 	para(px, PAGE_X, 66, 2, p->warning, C_WARN, PAGE_W, 2);
+-	draw_volume(p, px, 112, 72);
+ }
+ 
+ static void
+@@ -1986,7 +2159,6 @@ draw_sound(const struct u_system_menu_panel *p, uint8_t *px)
+ 	title(px, "Sound");
+ 	para(px, PAGE_X, TEXT_Y, 2, "The output and the microphone change at the next start of the lobby.", C_DIM,
+ 	     PAGE_W, 2);
+-	draw_volume(p, px, 128, 60);
+ 	const char *control = strchr(p->sound, '(');
+ 	if (control != NULL) {
+ 		text(px, PAGE_X, 196, 2, control, C_DIM, PAGE_W);
+diff --git a/src/xrt/auxiliary/util/u_system_menu_panel.h b/src/xrt/auxiliary/util/u_system_menu_panel.h
+index 7dded7a5..b6a6c4d6 100644
+--- a/src/xrt/auxiliary/util/u_system_menu_panel.h
++++ b/src/xrt/auxiliary/util/u_system_menu_panel.h
+@@ -61,6 +61,8 @@ extern "C" {
+ #define U_SMP_BT_MAX 64
+ #define U_SMP_BT_ROWS 6 //!< devices shown at a time
+ #define U_SMP_TEXT 160
++#define U_SMP_VOL_DB0 87 //!< the control's value at 0 dB
++#define U_SMP_VOL_MIN 7  //!< at -60 dB, the lowest level of the menu daemon
+ #define U_SMP_REQUEST 256
+ 
+ enum u_smp_page
+@@ -88,8 +90,9 @@ enum u_smp_action
+ {
+ 	U_SMP_ACT_NONE,
+ 	U_SMP_ACT_TAB,           //!< to the page arg (u_smp_page)
+-	U_SMP_ACT_VOL_DOWN,      //!< vol down
+-	U_SMP_ACT_VOL_UP,        //!< vol up
++	U_SMP_ACT_VOL_DOWN,      //!< vol set, a step down (vol down while the level is not known)
++	U_SMP_ACT_VOL_UP,        //!< vol set, a step up (vol up while the level is not known)
++	U_SMP_ACT_VOL_SLIDER,    //!< vol set, where the ray points while the trigger is held; the stick's left and right
+ 	U_SMP_ACT_RECENTRE,      //!< local: recentre
+ 	U_SMP_ACT_RETURN,        //!< to the confirmation
+ 	U_SMP_ACT_CLOSE,         //!< local: close the menu
+@@ -147,6 +150,7 @@ enum u_smp_kind
+ 	U_SMP_KIND_LIST,    //!< wifi list (the Wi-Fi page's, u_smp_page_request)
+ 	U_SMP_KIND_SAVED,   //!< wifi saved (the saved networks' page)
+ 	U_SMP_KIND_BT_LIST, //!< bt list (the Bluetooth page in full mode)
++	U_SMP_KIND_VOL,     //!< vol set (the slider's: one at a time)
+ 	U_SMP_KIND_ACTION,  //!< anything the panel asked for, but for:
+ 	/*!
+ 	 * bt scan, pair, connect, disconnect, forget: they take up to 60 s, so the caller sends them without holding up
+@@ -260,6 +264,15 @@ struct u_system_menu_panel
+ 	bool wifi_fixed;            //!< the daemon said that it changes no network
+ 	bool known;                 //!< the daemon's status came at least once
+ 	char sound[U_SMP_TEXT];
++	//! The level as the card's control has it, 0.75 dB a step, U_SMP_VOL_DB0 at 0 dB (-1 not known), its output's
++	//! highest, and the output.
++	int vol_now, vol_top;
++	char vol_out[16];
++	int vol_want;   //!< where the slider was put, -1 once the level is there
++	int vol_last;   //!< the level asked for last
++	bool vol_busy;  //!< its answer is still to come
++	bool vol_drag;  //!< the trigger holds the slider
++	bool vol_stick; //!< the stick was pushed on the slider, not on the way to it
+ 	char storage[U_SMP_TEXT];
+ 	//! The headset's lens position, from the driver (u_smp_set_lenses), "" if it has none to say.
+ 	char lenses[U_SMP_TEXT];
+diff --git a/src/xrt/compositor/main/comp_system_menu.c b/src/xrt/compositor/main/comp_system_menu.c
+index 1765610c..2efb3d2f 100644
+--- a/src/xrt/compositor/main/comp_system_menu.c
++++ b/src/xrt/compositor/main/comp_system_menu.c
+@@ -111,7 +111,7 @@ struct menu_request
+ //! Requests to the daemon that wait for each other, but not for another lane's: each lane has its thread.
+ enum lane_id
+ {
+-	LANE_MAIN,      //!< the status, the Wi-Fi lists, every quick action, the recentre, the boundary's file
++	LANE_MAIN,      //!< the status, the volume, the Wi-Fi lists, every quick action, the recentre, the boundary's file
+ 	LANE_BT_ACTION, //!< U_SMP_KIND_BT_ACTION: up to 60 s
+ 	LANE_BT_LIST,   //!< slow only when bluetoothd does not answer
+ 	LANE_COUNT,
+@@ -901,6 +901,11 @@ enqueue_locked(struct menu *m, const struct u_smp_output *out)
+ 	if (push_locked(m, out)) {
+ 		return;
+ 	}
++	if (out->kind == U_SMP_KIND_VOL) {
++		m->panel.vol_busy = false; // the slider asks again
++		m->panel.vol_last = -1;
++		return;
++	}
+ 	snprintf(m->panel.message, sizeof(m->panel.message), "Busy: try again.");
+ 	m->panel.version++;
+ }
+diff --git a/tests/tests_system_menu_panel.cpp b/tests/tests_system_menu_panel.cpp
+index f54e5035..c0021be2 100644
+--- a/tests/tests_system_menu_panel.cpp
++++ b/tests/tests_system_menu_panel.cpp
+@@ -258,7 +258,7 @@ TEST_CASE("system menu panel: thumbstick")
+ 	CHECK(at(U_SMP_PAGE_STREAMING));
+ 	t.stick(0, 0);
+ 	t.stick(1, 0); // right, into the page
+-	CHECK(t.focused() == U_SMP_ACT_STEAMLINK);
++	CHECK(t.focused() == U_SMP_ACT_VOL_SLIDER);
+ 	t.stick(0, 0);
+ 	t.stick(-1, 0); // left again: the page's own tab
+ 	CHECK(at(U_SMP_PAGE_HOME));
+@@ -729,7 +729,114 @@ TEST_CASE("system menu panel: sound settings")
+ 	}
+ 	SECTION("volume on the page too")
+ 	{
+-		CHECK(std::string(t.click(U_SMP_ACT_VOL_DOWN).request) == "vol down");
++		CHECK(std::string(t.click(U_SMP_ACT_VOL_DOWN).request) == "vol set -30.75 speaker");
++	}
++}
++
++TEST_CASE("system menu panel: the volume slider")
++{
++	Panel t;
++	CHECK(t.grey(U_SMP_ACT_VOL_SLIDER)); // no level yet
++	auto status = [&](const char *vol) {
++		u_smp_answer(&t.p, U_SMP_KIND_STATUS, (std::string("vol ") + vol + "\nok\n").c_str());
++	};
++	auto answer = [&](const char *vol) {
++		u_smp_answer(&t.p, U_SMP_KIND_VOL, (std::string("vol ") + vol + "\nok\n").c_str());
++	};
++	//! The ray on the slider, @p at from its left end (0) to its right (1).
++	auto point = [&](float at, bool select, float dy = 0) {
++		const u_smp_item &it = t.p.items[u_smp_find(&t.p, U_SMP_ACT_VOL_SLIDER, 0)];
++		u_smp_input in{};
++		in.ray_hit = true;
++		in.x = (float)it.x + 16 + at * (float)(it.w - 32);
++		in.y = (float)it.y + 5 + dy;
++		in.select = select;
++		return t.frame(in);
++	};
++	status("speaker -15.75 dB (Speaker Playback Volume 66)");
++	REQUIRE_FALSE(t.grey(U_SMP_ACT_VOL_SLIDER));
++
++	SECTION("quieter: at once, one request at a time, the last place wins")
++	{
++		point(0, false);
++		u_smp_output o = point(0, true);
++		CHECK(o.local == U_SMP_LOCAL_REQUEST);
++		CHECK(o.kind == U_SMP_KIND_VOL);
++		CHECK(std::string(o.request) == "vol set -60 speaker");
++		CHECK(point(0.25f, true).local == U_SMP_LOCAL_NONE); // the answer is still to come
++		CHECK(point(0.5f, true, 300).local == U_SMP_LOCAL_NONE); // held, off the slider
++		answer("speaker -60 dB (Speaker Playback Volume 7)");
++		CHECK(std::string(point(0.5f, false).request) == "vol set -57 speaker");
++		CHECK(t.p.vol_want == 45); // half of -60..-3 dB
++	}
++	SECTION("louder: 3 dB a request, up to the place, and no further than the speaker's ceiling")
++	{
++		point(1, false);
++		CHECK(std::string(point(1, true).request) == "vol set -12.75 speaker");
++		answer("speaker -12.75 dB (Speaker Playback Volume 70)");
++		int n = 0, db = 0;
++		for (u_smp_output o = t.idle(); o.local != U_SMP_LOCAL_NONE; o = t.idle(), n++) {
++			float f = 0;
++			REQUIRE(sscanf(o.request, "vol set %f speaker", &f) == 1);
++			db = (int)f;
++			answer(("speaker " + std::to_string(f) + " dB (x)").c_str());
++			REQUIRE(n < 10);
++		}
++		CHECK(db == -3);
++		CHECK(t.p.vol_now == 83);
++		CHECK(t.p.vol_want == -1);
++	}
++	SECTION("the buttons and the stick go one step of the card")
++	{
++		CHECK(std::string(t.click(U_SMP_ACT_VOL_UP).request) == "vol set -15 speaker");
++		answer("speaker -15 dB (Speaker Playback Volume 67)");
++		t.p.focus = u_smp_find(&t.p, U_SMP_ACT_VOL_SLIDER, 0);
++		CHECK(std::string(t.stick(-1, 0).request) == "vol set -15.75 speaker");
++		answer("speaker -15.75 dB (Speaker Playback Volume 66)");
++		CHECK(t.stick(-1, 0).local == U_SMP_LOCAL_NONE); // held, before the repeat
++		t.idle();
++		t.stick(0, -1);
++		CHECK(t.focused() != U_SMP_ACT_VOL_SLIDER); // down leaves it
++	}
++	SECTION("a stick held on the way to the slider does not move it")
++	{
++		t.p.focus = u_smp_find(&t.p, U_SMP_ACT_TAB, U_SMP_PAGE_HOME);
++		for (int i = 0; i < 200; i++) {
++			CHECK(t.stick(1, 0).local == U_SMP_LOCAL_NONE);
++		}
++		CHECK(t.focused() == U_SMP_ACT_VOL_SLIDER);
++	}
++	SECTION("the same level again after somebody else changed it")
++	{
++		t.click(U_SMP_ACT_VOL_DOWN);
++		answer("speaker -16.5 dB (x)");
++		t.idle();
++		status("speaker -15.75 dB (x)"); // the volume key
++		CHECK(std::string(t.click(U_SMP_ACT_VOL_DOWN).request) == "vol set -16.5 speaker");
++	}
++	SECTION("another output meanwhile: nothing of the old place is sent to it")
++	{
++		point(1, false);
++		point(1, true);
++		answer("headphone -30 dB (Headphone Playback Volume 47)");
++		CHECK(point(1, true).local == U_SMP_LOCAL_NONE);
++		CHECK(t.idle().local == U_SMP_LOCAL_NONE);
++	}
++	SECTION("Bluetooth headphones: steps of 3 dB, the output not named")
++	{
++		status("bluetooth -9 dB (volume 0.71)");
++		CHECK(std::string(t.click(U_SMP_ACT_VOL_DOWN).request) == "vol set -12");
++		answer("bluetooth -12 dB (volume 0.63)");
++		CHECK(std::string(t.click(U_SMP_ACT_VOL_UP).request) == "vol set -9");
++	}
++	SECTION("a refusal, and no answer: said, and the slider is back at the level there is")
++	{
++		t.click(U_SMP_ACT_VOL_UP);
++		u_smp_answer(&t.p, U_SMP_KIND_VOL, GENERATE(true, false) ? "err oqvr-vol rc 1\n" : nullptr);
++		CHECK(std::string(t.p.message).find("Volume: ") == 0);
++		CHECK(t.p.vol_want == -1);
++		CHECK(t.idle().local == U_SMP_LOCAL_NONE);
++		CHECK(t.click(U_SMP_ACT_VOL_UP).local == U_SMP_LOCAL_REQUEST);
+ 	}
+ }
+ 
+-- 
+2.53.0
+
