@@ -1,0 +1,1745 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 30 Dec 2026 20:40:12 +1100
+Subject: [PATCH] c/main: draw the second eye while the panel reads the first
+
+OQVR_KMS_SPLIT=1 (default off): the flip shows a picture with only the eye the
+panel reads first drawn. The other eye goes into the same buffer behind the flip,
+for the head pose of then, before the display controller comes to its rows. The
+display has no second flip within a refresh and needs none for this.
+
+The plan (comp_q2kms_beam.c) wakes up as late as the drawing has lately allowed. A
+part that was late is counted from the vblank's timestamp and the time of a row,
+with the rows the panel showed again from the buffer's last picture; after several,
+pictures are drawn whole for a while.
+
+A frame is drawn whole as before when the room is in view, for layers over a
+client's image, for one that is squashed or converted first, and on compute.
+
+Not run on the headset yet.
+---
+ src/xrt/compositor/main/CMakeLists.txt      |   4 +-
+ src/xrt/compositor/main/comp_q2kms_beam.c   | 164 +++++++
+ src/xrt/compositor/main/comp_q2kms_beam.h   | 101 ++++
+ src/xrt/compositor/main/comp_renderer.c     | 189 +++++++-
+ src/xrt/compositor/main/comp_target.h       |  22 +
+ src/xrt/compositor/main/comp_window_q2kms.c | 254 ++++++++--
+ src/xrt/compositor/util/comp_render.h       |  12 +
+ src/xrt/compositor/util/comp_render_gfx.c   |  65 ++-
+ tests/CMakeLists.txt                        |  19 +-
+ tests/q2kms_view.c                          |  21 +
+ tests/q2kms_view.h                          |  12 +
+ tests/tests_comp_main_split.cpp             | 483 ++++++++++++++++++++
+ 12 files changed, 1294 insertions(+), 52 deletions(-)
+ create mode 100644 src/xrt/compositor/main/comp_q2kms_beam.c
+ create mode 100644 src/xrt/compositor/main/comp_q2kms_beam.h
+ create mode 100644 tests/tests_comp_main_split.cpp
+
+diff --git a/src/xrt/compositor/main/CMakeLists.txt b/src/xrt/compositor/main/CMakeLists.txt
+index b800223d..b6fad324 100644
+--- a/src/xrt/compositor/main/CMakeLists.txt
++++ b/src/xrt/compositor/main/CMakeLists.txt
+@@ -45,8 +45,8 @@ target_link_libraries(
+ 
+ if(XRT_HAVE_LINUX AND NOT ANDROID)
+ 	target_sources(
+-		comp_main PRIVATE comp_window_q2kms.c comp_q2kms_drm.c comp_q2kms_drm.h comp_q2kms_pace.c
+-		comp_q2kms_pace.h comp_q2kms_picture_log.c comp_q2kms_picture_log.h comp_q2kms_trace.c comp_q2kms_trace.h comp_q2kms_ubwc.h
++		comp_main PRIVATE comp_window_q2kms.c comp_q2kms_beam.c comp_q2kms_beam.h comp_q2kms_drm.c comp_q2kms_drm.h
++		comp_q2kms_pace.c comp_q2kms_pace.h comp_q2kms_picture_log.c comp_q2kms_picture_log.h comp_q2kms_trace.c comp_q2kms_trace.h comp_q2kms_ubwc.h
+ 		)
+ endif()
+ if(XRT_HAVE_XCB)
+diff --git a/src/xrt/compositor/main/comp_q2kms_beam.c b/src/xrt/compositor/main/comp_q2kms_beam.c
+new file mode 100644
+index 00000000..8c126b8a
+--- /dev/null
++++ b/src/xrt/compositor/main/comp_q2kms_beam.c
+@@ -0,0 +1,164 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Drawing the part of the picture the display reads last while it reads the first (comp_q2kms_beam.h).
++ * @ingroup comp_main
++ */
++#include "comp_q2kms_beam.h"
++
++#include <stdio.h>
++#include <string.h>
++
++//! Late frames with no more than this many between them count as one spell, and so many make a pause.
++#define NEAR_FRAMES 120
++#define LATE_MAX 3
++//! Frames drawn whole after a spell: at first and at most (2 and 32 s at 120 Hz).
++#define PAUSE_FRAMES 240
++#define PAUSE_FRAMES_MAX 3840
++
++static void
++stats_clear(struct q2kms_beam_stats *s)
++{
++	memset(s, 0, sizeof(*s));
++	s->lead_min_ns = INT64_MAX;
++}
++
++static void
++stats_add(struct q2kms_beam_stats *s, int64_t lead_ns, int torn_rows, int64_t woke_ns)
++{
++	s->drawn++;
++	s->late += lead_ns < 0 ? 1 : 0;
++	s->torn_rows_max = torn_rows > s->torn_rows_max ? torn_rows : s->torn_rows_max;
++	s->lead_min_ns = lead_ns < s->lead_min_ns ? lead_ns : s->lead_min_ns;
++	s->lead_sum_ns += lead_ns;
++	s->woke_sum_ns += woke_ns;
++}
++
++void
++q2kms_beam_init(struct q2kms_beam *b, const struct q2kms_beam_cfg *cfg)
++{
++	memset(b, 0, sizeof(*b));
++	b->cfg = *cfg;
++	b->margin_ns = cfg->margin_min_ns;
++	b->draw_ns = cfg->draw_init_ns;
++	b->since_late = NEAR_FRAMES + 1;
++	b->pause_next = PAUSE_FRAMES;
++	stats_clear(&b->sec);
++	stats_clear(&b->all);
++}
++
++int64_t
++q2kms_beam_deadline(const struct q2kms_beam *b, int64_t vbl_ns)
++{
++	return vbl_ns + (int64_t)(b->cfg.split_row - b->cfg.ahead_rows) * b->cfg.line_ns;
++}
++
++int
++q2kms_beam_row(const struct q2kms_beam *b, int64_t vbl_ns, int64_t when_ns)
++{
++	const int64_t row = when_ns >= vbl_ns ? (when_ns - vbl_ns) / b->cfg.line_ns : -1;
++	return row < b->cfg.rows ? (int)row : b->cfg.rows;
++}
++
++bool
++q2kms_beam_begin(struct q2kms_beam *b)
++{
++	if (b->pause > 0) {
++		b->pause--;
++		return false;
++	}
++	return true;
++}
++
++int64_t
++q2kms_beam_plan(struct q2kms_beam *b, int64_t vbl_ns, int64_t now_ns)
++{
++	b->vbl_ns = vbl_ns;
++	b->woke_ns = 0;
++	const int64_t wake = q2kms_beam_deadline(b, vbl_ns) - b->draw_ns - b->margin_ns;
++	return wake > now_ns ? wake : now_ns;
++}
++
++void
++q2kms_beam_woke(struct q2kms_beam *b, int64_t when_ns)
++{
++	b->woke_ns = when_ns;
++}
++
++//! The third largest time of the window, the largest while it holds few: one stray frame does not move the plan.
++static void
++learn(struct q2kms_beam *b, int64_t draw_ns)
++{
++	b->window[b->win_i] = draw_ns;
++	b->win_i = (b->win_i + 1) % Q2KMS_BEAM_WINDOW;
++	b->win_n += b->win_n < Q2KMS_BEAM_WINDOW ? 1 : 0;
++	int64_t top[3] = {0, 0, 0};
++	for (int i = 0; i < b->win_n; i++) {
++		int64_t w = b->window[i];
++		for (int k = 0; k < 3; k++) {
++			if (w > top[k]) {
++				const int64_t lower = top[k];
++				top[k] = w;
++				w = lower;
++			}
++		}
++	}
++	b->draw_ns = b->win_n >= 8 ? top[2] : top[0];
++}
++
++bool
++q2kms_beam_drawn(struct q2kms_beam *b, int64_t when_ns)
++{
++	const int64_t lead_ns = q2kms_beam_deadline(b, b->vbl_ns) - when_ns;
++	const bool late = lead_ns < 0;
++	int torn = 0;
++	if (late) {
++		torn = q2kms_beam_row(b, b->vbl_ns, when_ns) + b->cfg.ahead_rows - b->cfg.split_row;
++		const int most = b->cfg.rows - b->cfg.split_row;
++		torn = torn < 1 ? 1 : torn > most ? most : torn;
++	}
++	stats_add(&b->sec, lead_ns, torn, b->woke_ns - b->vbl_ns);
++	stats_add(&b->all, lead_ns, torn, b->woke_ns - b->vbl_ns);
++	learn(b, when_ns - b->woke_ns);
++
++	if (!late) {
++		b->since_late++;
++		if (b->since_late > NEAR_FRAMES) {
++			b->late_near = 0;
++		}
++		if (b->since_late > 5 * NEAR_FRAMES) {
++			b->pause_next = PAUSE_FRAMES;
++		}
++		b->margin_ns -= b->cfg.margin_step_ns / 16;
++		b->margin_ns = b->margin_ns < b->cfg.margin_min_ns ? b->cfg.margin_min_ns : b->margin_ns;
++		return false;
++	}
++
++	b->margin_ns += b->cfg.margin_step_ns;
++	b->margin_ns = b->margin_ns > b->cfg.margin_max_ns ? b->cfg.margin_max_ns : b->margin_ns;
++	b->since_late = 0;
++	if (++b->late_near >= LATE_MAX) {
++		b->late_near = 0;
++		b->pause = b->pause_next;
++		b->pause_next = 2 * b->pause_next > PAUSE_FRAMES_MAX ? PAUSE_FRAMES_MAX : 2 * b->pause_next;
++		b->pauses++;
++	}
++	return true;
++}
++
++void
++q2kms_beam_text(struct q2kms_beam *b, char *out, size_t size)
++{
++	out[0] = '\0';
++	if (b->sec.drawn > 0) {
++		const double n = 1e6 * (double)b->sec.drawn;
++		snprintf(out, size,
++		         "drawn=%llu late=%llu torn_rows_max=%d lead_ms_min=%.2f avg=%.2f woke_ms_avg=%.2f margin_ms=%.2f "
++		         "pauses=%llu",
++		         (unsigned long long)b->sec.drawn, (unsigned long long)b->sec.late, b->sec.torn_rows_max,
++		         (double)b->sec.lead_min_ns / 1e6, (double)b->sec.lead_sum_ns / n, (double)b->sec.woke_sum_ns / n,
++		         (double)b->margin_ns / 1e6, (unsigned long long)b->pauses);
++	}
++	stats_clear(&b->sec);
++}
+diff --git a/src/xrt/compositor/main/comp_q2kms_beam.h b/src/xrt/compositor/main/comp_q2kms_beam.h
+new file mode 100644
+index 00000000..97ec62bf
+--- /dev/null
++++ b/src/xrt/compositor/main/comp_q2kms_beam.h
+@@ -0,0 +1,101 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Drawing the part of the picture the display reads last while it reads the first.
++ *
++ * The panel has no memory: the display controller reads the framebuffer row by row, once a refresh, at a fixed time per
++ * row from the vblank timestamp on (which the kernel corrects with the controller's line counter). Rows it has not come
++ * to yet can still be drawn. This plans that: when to begin, so that the last row is written before the first of them
++ * is read, and how often it was not.
++ *
++ * Plain C (no Monado types) so a host test can drive it. All times are CLOCK_MONOTONIC ns.
++ *
++ * @ingroup comp_main
++ */
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define Q2KMS_BEAM_WINDOW 32
++
++struct q2kms_beam_cfg
++{
++	int64_t line_ns; //!< one row, with its blanking
++	int rows;        //!< the picture's
++	int split_row;   //!< the first row of the part drawn late
++	int ahead_rows;  //!< how far ahead of the row on the panel the controller may have read
++	//! From the end of the drawing to the read of its first row: least, most, a step up after a late frame.
++	int64_t margin_min_ns, margin_max_ns, margin_step_ns;
++	int64_t draw_init_ns; //!< first guess of the time from the wake-up to the end of the drawing
++};
++
++struct q2kms_beam_stats
++{
++	uint64_t drawn, late;
++	int torn_rows_max;       //!< rows of the last picture shown again in a late frame, the most
++	int64_t lead_min_ns;     //!< the end of the drawing before its deadline, the least (negative: late)
++	int64_t lead_sum_ns;
++	int64_t woke_sum_ns; //!< the wake-up after the vblank
++};
++
++struct q2kms_beam
++{
++	struct q2kms_beam_cfg cfg;
++	int64_t margin_ns, draw_ns;
++	int64_t window[Q2KMS_BEAM_WINDOW];
++	int win_n, win_i;
++
++	int64_t vbl_ns, woke_ns; //!< the frame in flight
++
++	//! Late frames close to each other: pictures are drawn whole for a while, longer each time.
++	int late_near, since_late;
++	int pause, pause_next;
++	uint64_t pauses;
++
++	struct q2kms_beam_stats sec, all;
++};
++
++void
++q2kms_beam_init(struct q2kms_beam *b, const struct q2kms_beam_cfg *cfg);
++
++//! When the display may read the late part's first row in the refresh that began at @p vbl_ns: it has to be drawn.
++int64_t
++q2kms_beam_deadline(const struct q2kms_beam *b, int64_t vbl_ns);
++
++//! The row on its way to the panel at @p when_ns: below 0 before the first, @ref q2kms_beam_cfg::rows after the last.
++int
++q2kms_beam_row(const struct q2kms_beam *b, int64_t vbl_ns, int64_t when_ns);
++
++/*!
++ * Asked once a frame: whether to draw it in two parts. False while the late part was not in time several times in a row
++ * (its drawing takes longer than the display needs for the first part): a torn picture in one eye at every refresh would
++ * be worse than an older one.
++ */
++bool
++q2kms_beam_begin(struct q2kms_beam *b);
++
++//! The first part went on the display at @p vbl_ns: when to wake up for the other (@p now_ns or later).
++int64_t
++q2kms_beam_plan(struct q2kms_beam *b, int64_t vbl_ns, int64_t now_ns);
++
++void
++q2kms_beam_woke(struct q2kms_beam *b, int64_t when_ns);
++
++//! The GPU finished the late part at @p when_ns. True: too late, the display had begun to read it.
++bool
++q2kms_beam_drawn(struct q2kms_beam *b, int64_t when_ns);
++
++//! The numbers since the last call, "drawn=.. late=.. ..."; empty if nothing was drawn so.
++void
++q2kms_beam_text(struct q2kms_beam *b, char *out, size_t size);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/compositor/main/comp_renderer.c b/src/xrt/compositor/main/comp_renderer.c
+index 31d6159a..2061cb02 100644
+--- a/src/xrt/compositor/main/comp_renderer.c
++++ b/src/xrt/compositor/main/comp_renderer.c
+@@ -219,6 +219,19 @@ struct comp_renderer
+ 		VkRect2D area;
+ 	} over;
+ 
++	/*!
++	 * The frame is drawn in two parts, the display's first one before the present and the other after it
++	 * (comp_target::split): the part being drawn, and the view each is.
++	 */
++	struct
++	{
++		bool on;
++		bool rest;
++		bool never; //!< the views do not lie as the parts do
++		VkRect2D areas[2];
++		uint32_t views[2];
++	} parts;
++
+ 	//! Frames left to try the device's changed lens model again after it could not be taken.
+ 	int lens_tries;
+ };
+@@ -919,8 +932,10 @@ renderer_submit_queue(struct comp_renderer *r, VkCommandBuffer cmd, VkPipelineSt
+ 	    &signal_sems,               //
+ 	    NULL);                      //
+ 
+-	// Everything prepared, now we are submitting.
+-	comp_target_mark_submit_begin(ct, frame_id, os_monotonic_get_ns());
++	// Everything prepared, now we are submitting. The frame's timing is that of what the present waits for.
++	if (!r->parts.rest) {
++		comp_target_mark_submit_begin(ct, frame_id, os_monotonic_get_ns());
++	}
+ 
+ 	/*
+ 	 * The renderer command buffer pool is only accessed from one thread,
+@@ -931,7 +946,9 @@ renderer_submit_queue(struct comp_renderer *r, VkCommandBuffer cmd, VkPipelineSt
+ 	ret = vk_cmd_submit_locked(vk, vk->main_queue, 1, &builder.submit_info, r->fences[r->acquired_buffer]);
+ 
+ 	// We have now completed the submit, even if we failed.
+-	comp_target_mark_submit_end(ct, frame_id, os_monotonic_get_ns());
++	if (!r->parts.rest) {
++		comp_target_mark_submit_end(ct, frame_id, os_monotonic_get_ns());
++	}
+ 
+ 	// Check after marking as submit complete.
+ 	VK_CHK_AND_RET(ret, "vk_cmd_submit_locked");
+@@ -1127,6 +1144,52 @@ renderer_fini(struct comp_renderer *r)
+  *
+  */
+ 
++/*!
++ * Whether this frame is drawn in two parts: the target wants it, and one view fills each. Only what goes straight from
++ * the layers into the target, in one pass over them.
++ */
++static bool
++renderer_split(struct comp_renderer *r, bool direct)
++{
++	struct comp_compositor *c = r->c;
++	struct comp_target *ct = c->target;
++
++	U_ZERO(&r->parts.areas);
++	r->parts.on = false;
++	r->parts.rest = false;
++	if (ct->split == NULL || r->parts.never || !direct || r->over.on || r->acquired_buffer < 0 ||
++	    c->nr.view_count != 2 || c->base.layer_accum.layer_count == 0 ||
++	    // The room is taken off the display a whole picture at a time.
++	    u_passthrough_is_shown() || u_passthrough_is_withdrawn() || r->room_images != 0 ||
++	    // Pictures that are drawn into images of the compositor's own first.
++	    (c->video.frame.active && !c->video.frame.one_pass) ||
++	    comp_mirror_is_ready_and_active(&r->mirror_to_debug_gui, c, c->frame.rendering.predicted_display_time_ns)) {
++		return false;
++	}
++	if (!ct->split(ct, (uint32_t)r->acquired_buffer, r->parts.areas)) {
++		return false;
++	}
++
++	struct render_viewport_data vps[XRT_MAX_VIEWS];
++	calc_viewport_data(r, vps, 2);
++	for (uint32_t k = 0; k < 2; k++) {
++		const VkRect2D *a = &r->parts.areas[k];
++		uint32_t v = 0;
++		while (v < 2 && (vps[v].x != (uint32_t)a->offset.x || vps[v].y != (uint32_t)a->offset.y ||
++		                 vps[v].w != a->extent.width || vps[v].h != a->extent.height)) {
++			v++;
++		}
++		if (v == 2) {
++			COMP_WARN(c, "The views are not the parts the display is drawn in: every frame is drawn whole.");
++			r->parts.never = true;
++			return false;
++		}
++		r->parts.views[k] = v;
++	}
++	r->parts.on = true;
++	return true;
++}
++
+ /*!
+  * @pre render_gfx_init(render, &c->nr)
+  */
+@@ -1170,11 +1233,60 @@ dispatch_graphics(struct comp_renderer *r,
+ 	    world_poses_scanout_end,   //
+ 	    eye_poses,                 //
+ 	    render->r->view_count);    //
+-	if (!r->over.on) {
++	if (!r->over.on && (!r->parts.on || r->parts.views[r->parts.rest ? 1 : 0] == 0)) {
+ 		r->c->target->picture =
+ 		    (struct u_turn_picture){U_TURN_BY_COMPOSITOR, world_poses_scanout_begin[0].orientation};
+ 	}
+ 
++	if (r->parts.on) {
++		const uint32_t k = r->parts.rest ? 1 : 0;
++		chl_frame_state_gfx_set_views( //
++		    frame_state,               //
++		    world_poses_scanout_begin, //
++		    world_poses_scanout_end,   //
++		    eye_poses,                 //
++		    fovs,                      //
++		    layer_count);              //
++		chl_frame_state_gfx_set_target( //
++		    frame_state,                //
++		    rtr,                        //
++		    viewport_datas,             //
++		    viewport_datas,             //
++		    vertex_rots);               //
++		frame_state->data.part.on = true;
++		frame_state->data.part.view = r->parts.views[k];
++		frame_state->data.part.area = r->parts.areas[k];
++
++		if (!render_gfx_begin(render)) {
++			return VK_ERROR_INITIALIZATION_FAILED;
++		}
++		// The target gave the image to the display after the last drawing: what is in it is to stay.
++		VkImageMemoryBarrier back = {
++		    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++		    .srcAccessMask = 0,
++		    .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
++		    .oldLayout = c->target->final_layout,
++		    .newLayout = c->target->final_layout,
++		    .srcQueueFamilyIndex =
++		        c->target->images_given_away ? VK_QUEUE_FAMILY_EXTERNAL : VK_QUEUE_FAMILY_IGNORED,
++		    .dstQueueFamilyIndex =
++		        c->target->images_given_away ? vk->main_queue->family_index : VK_QUEUE_FAMILY_IGNORED,
++		    .image = c->target->images[r->acquired_buffer].handle,
++		    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
++		};
++		vk->vkCmdPipelineBarrier(render->r->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
++		                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &back);
++		comp_render_gfx_dispatch(render, layers, layer_count, &frame_state->data);
++		if (!render_gfx_end(render)) {
++			return VK_ERROR_INITIALIZATION_FAILED;
++		}
++
++		ret = renderer_submit_queue(r, render->r->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
++		VK_CHK_AND_RET(ret, "renderer_submit_queue");
++
++		return ret;
++	}
++
+ 	if (r->over.on) {
+ 		chl_frame_state_gfx_set_views( //
+ 		    frame_state,               //
+@@ -1316,6 +1428,67 @@ dispatch_compute(struct comp_renderer *r,
+ }
+ 
+ 
++/*!
++ * The part of the picture in image @p index that was left out of the present: at the time the target says, for the pose
++ * of then. @p frame is the frame as it was drawn first.
++ */
++static void
++renderer_draw_rest(struct comp_renderer *r, const struct comp_frame *frame, int32_t index, bool fast_path, bool mesh_layers)
++{
++	COMP_TRACE_MARKER();
++
++	struct comp_compositor *c = r->c;
++	struct comp_target *ct = c->target;
++	int64_t display_time_ns = 0;
++	if (!ct->wait_rest(ct, (uint32_t)index, &display_time_ns)) {
++		return;
++	}
++
++	c->frame.rendering = *frame;
++	c->frame.rendering.predicted_display_time_ns = display_time_ns;
++	r->acquired_buffer = index;
++	r->parts.rest = true;
++
++	struct chl_frame_state frame_state;
++	chl_frame_state_init( //
++	    &frame_state,     //
++	    &c->nr,           //
++	    c->nr.view_count, //
++	    !c->debug.atw_off, //
++	    fast_path || mesh_layers, //
++	    &c->scratch);     //
++	frame_state.data.mesh_layers = mesh_layers;
++	frame_state.data.passthrough = &c->passthrough;
++	frame_state.data.video = &c->video;
++
++	struct render_gfx render = {0};
++	render_gfx_init(&render, &c->nr);
++	VkResult ret = dispatch_graphics(r, &render, &frame_state, COMP_TARGET_FOV_SOURCE_DISTORTION);
++	if (ret != VK_SUCCESS) {
++		// Not submitted: the old rows stay until the next frame.
++		COMP_ERROR(c, "The second part of a frame was not drawn: %s", vk_str_result(ret));
++	}
++	// Also then: the target closes the frame.
++	VkResult pret = ct->present_rest(ct, c->base.vk.main_queue, (uint32_t)index);
++	if (pret != VK_SUCCESS) {
++		COMP_ERROR(c, "present_rest: %s", vk_str_result(pret));
++	}
++	if (!comp_target_present_left_queue_idle(ct)) {
++		renderer_wait_queue_idle(r);
++	}
++	uint64_t start_ticks = 0, end_ticks = 0;
++	if (ret == VK_SUCCESS && render_resources_get_timestamp_ticks(&c->nr, &start_ticks, &end_ticks)) {
++		ct->info_rest_ticks(ct, start_ticks, end_ticks);
++	}
++
++	chl_frame_state_fini(&frame_state);
++	render_gfx_fini(&render);
++	comp_frame_clear_locked(&c->frame.rendering);
++	r->acquired_buffer = -1;
++	r->parts.rest = false;
++}
++
++
+ /*
+  *
+  * Interface functions.
+@@ -1410,6 +1583,9 @@ comp_renderer_draw(struct comp_renderer *r)
+ 	frame_state.data.passthrough = &c->passthrough;
+ 	frame_state.data.video = &c->video;
+ 	assert(!r->over.on || mesh_layers);
++	renderer_split(r, (fast_path || mesh_layers) && !r->settings->use_compute);
++	const struct comp_frame split_frame = c->frame.rendering;
++	const int32_t split_buffer = r->acquired_buffer;
+ 
+ 	bool use_compute = r->settings->use_compute;
+ 	struct render_gfx render_g = {0};
+@@ -1573,6 +1749,11 @@ comp_renderer_draw(struct comp_renderer *r)
+ 		render_gfx_fini(&render_g);
+ 	}
+ 
++	if (present_success && r->parts.on) {
++		renderer_draw_rest(r, &split_frame, split_buffer, fast_path, mesh_layers);
++	}
++	r->parts.on = false;
++
+ 	if (present_success) {
+ 		renderer_wait_for_present(r, desired_present_time_ns);
+ 	}
+diff --git a/src/xrt/compositor/main/comp_target.h b/src/xrt/compositor/main/comp_target.h
+index f0819d32..c8a2041d 100644
+--- a/src/xrt/compositor/main/comp_target.h
++++ b/src/xrt/compositor/main/comp_target.h
+@@ -436,6 +436,28 @@ struct comp_target
+ 	bool (*make_black)(struct comp_target *ct);
+ 	bool (*show_black)(struct comp_target *ct);
+ 
++	/*!
++	 * @name Drawing a picture in two parts
++	 *
++	 * Optional, all or none. A display that reads its rows one after the other can be given the part it reads first
++	 * alone, and the other while it reads the first, drawn for a newer pose.
++	 *
++	 * 1. @ref split, before the drawing: true if the acquired image is to be drawn so, @p out_parts what of it is
++	 *    drawn first and second. The renderer may draw all of it all the same.
++	 * 2. @ref present as ever, with only the first part drawn.
++	 * 3. @ref wait_rest returns when the second part is to be drawn: false if the image is not on the display, and
++	 *    nothing more is to be done with it. @p out_display_time_ns: the time to draw it for.
++	 * 4. @ref present_rest when it was submitted: returns when the GPU is done with it.
++	 * 5. @ref info_rest_ticks: the GPU's ticks at its start and end.
++	 * @{
++	 */
++	bool images_given_away; //!< each present ends with the image released to VK_QUEUE_FAMILY_EXTERNAL
++	bool (*split)(struct comp_target *ct, uint32_t index, VkRect2D out_parts[2]);
++	bool (*wait_rest)(struct comp_target *ct, uint32_t index, int64_t *out_display_time_ns);
++	VkResult (*present_rest)(struct comp_target *ct, struct vk_bundle_queue *present_queue, uint32_t index);
++	void (*info_rest_ticks)(struct comp_target *ct, uint64_t gpu_start_ticks, uint64_t gpu_end_ticks);
++	//! @}
++
+ 	/*!
+ 	 * Whether the frames planned from now on are drawn by this compositor, or a client's display images, which take
+ 	 * no time between the wake-up and the display.
+diff --git a/src/xrt/compositor/main/comp_window_q2kms.c b/src/xrt/compositor/main/comp_window_q2kms.c
+index b48963d5..c06e0286 100644
+--- a/src/xrt/compositor/main/comp_window_q2kms.c
++++ b/src/xrt/compositor/main/comp_window_q2kms.c
+@@ -103,6 +103,12 @@
+  *                            earlier (that much more time from the pose to the light) so that a frame that waits
+  *                            behind the application's GPU work still makes its vblank instead of repeating the last
+  *                            one (out of range: the default)
++ *   OQVR_KMS_SPLIT=1            what this compositor draws goes on the display with only the eye the panel reads first drawn;
++ *                            the other eye is drawn while the first is read, for a head pose several ms newer
++ *                            (comp_q2kms_beam.h). Only with OQVR_KMS_UBWC (or the fake display). A frame that must be
++ *                            whole is (the view of the room, layers over a client's image, a layer that is squashed
++ *                            first), and all are for a while after several that were late: those show the rows read
++ *                            too early from two pictures before (default 0)
+  *   OQVR_KMS_PANEL_MARKS=1      dashed lines along the panel columns where the display stream is split (the bonded
+  *                            DSI links' halves at column 960, the compression slices at 480 and 1440), drawn into
+  *                            every frame: in the wearer's view they are horizontal lines across both eyes
+@@ -150,6 +156,7 @@
+ #include "vk/vk_helpers.h"
+ 
+ #include "main/comp_window.h"
++#include "main/comp_q2kms_beam.h"
+ #include "main/comp_q2kms_drm.h"
+ #include "main/comp_q2kms_pace.h"
+ #include "main/comp_q2kms_picture_log.h"
+@@ -201,6 +208,7 @@ DEBUG_GET_ONCE_OPTION(q2kms_trace_dump, "OQVR_KMS_TRACE_DUMP", NULL)
+ DEBUG_GET_ONCE_OPTION(q2kms_flip_log, "OQVR_KMS_FLIP_LOG", NULL)
+ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_pace_fit, "OQVR_KMS_PACE_FIT", false)
+ DEBUG_GET_ONCE_FLOAT_OPTION(q2kms_margin_min_ms, "OQVR_KMS_MARGIN_MIN_MS", 2.5f)
++DEBUG_GET_ONCE_BOOL_OPTION(q2kms_split, "OQVR_KMS_SPLIT", false)
+ DEBUG_GET_ONCE_NUM_OPTION(q2kms_panel_marks, "OQVR_KMS_PANEL_MARKS", 0)
+ /*
+  * OQVR_KMS_FENCE_IDLE=1: the present's fence covers every submission the compositor made, so the renderer skips its
+@@ -213,6 +221,12 @@ DEBUG_GET_ONCE_BOOL_OPTION(q2kms_fence_idle, "OQVR_KMS_FENCE_IDLE", false)
+ #define Q2KMS_CLOCK_WINDOW 64
+ 
+ #define Q2_PANEL_PERIOD_NS (1000000000LL / Q2KMS_MODE_HZ)
++/*!
++ * How far ahead of the row on the panel the display controller may have read the buffer: the kernel lets it start 24
++ * lines before the picture, it wants 35 lines ready, and a compression slice is 16. Too few: old rows at the top of the
++ * late part that nothing counts.
++ */
++#define BEAM_AHEAD_ROWS 80
+ #define FENCE_TIMEOUT_NS 2000000000ULL
+ //! How many of a client's first images are logged one by one as they come on the display.
+ #define CLIENT_IMAGES_NAMED 16
+@@ -241,6 +255,15 @@ struct q2kms_target
+ 	struct q2kms kms;
+ 
+ 	struct q2kms_pace pace;
++	//! Drawing in two parts (OQVR_KMS_SPLIT), and whether the frame in flight is.
++	bool split;
++	struct q2kms_beam beam;
++	bool in_parts;
++	//! Per second: when the frame's drawing began, against the vblank that showed it, and the late parts' GPU time.
++	double sec_woke_ms_sum;
++	uint64_t sec_woke_n;
++	double sec_rest_gpu_ms_sum;
++	uint64_t sec_rest_gpu_n;
+ 	//! Per-frame timeline, printed at the end (large: the target is heap-allocated).
+ 	struct q2kms_trace trace;
+ 	struct u_frame_log *flip_log; //!< OQVR_KMS_FLIP_LOG, else NULL
+@@ -422,6 +445,8 @@ static void
+ panel_lines_setup(struct q2kms_target *t);
+ static void
+ pv_destroy(struct q2kms_target *t);
++static void
++split_setup(struct q2kms_target *t);
+ 
+ static inline struct q2kms_target *
+ q2kms_target(struct comp_target *ct)
+@@ -1422,7 +1447,8 @@ pv_record(struct q2kms_target *t, int i, VkImageLayout src_layout, bool need_bar
+ {
+ 	const int64_t now = os_monotonic_get_ns();
+ 	t->pv.recorded = false;
+-	if (!pv_due(t, now)) {
++	// Of a frame in parts the whole one, not the first.
++	if ((t->in_parts && t->kms.shown != i) || !pv_due(t, now)) {
+ 		return;
+ 	}
+ 	pv_blit(t, t->cmd, t->images[i].handle, src_layout, need_barrier, false);
+@@ -1917,6 +1943,7 @@ target_create_images(struct comp_target *ct,
+ 			    t->line_eye[e].row);
+ 		}
+ 	}
++	split_setup(t);
+ }
+ 
+ static bool
+@@ -1931,6 +1958,7 @@ target_acquire(struct comp_target *ct, uint32_t *out_index)
+ 	struct q2kms_target *t = q2kms_target(ct);
+ 	t->acquired = t->next;
+ 	t->next = (t->next + 1) % Q2KMS_NUM_FB;
++	t->in_parts = false; // until target_split says so
+ 	*out_index = (uint32_t)t->acquired;
+ 	return VK_SUCCESS;
+ }
+@@ -2132,18 +2160,32 @@ second_line(struct q2kms_target *t, int64_t now)
+ 	}
+ 	char turn[200];
+ 	u_turn_error_text(&t->turn, turn, sizeof(turn));
++	char woke[40] = "";
++	if (t->sec_woke_n > 0) {
++		snprintf(woke, sizeof(woke), " woke_ms_avg=%.2f", t->sec_woke_ms_sum / (double)t->sec_woke_n);
++	}
++	char beam[240];
++	q2kms_beam_text(&t->beam, beam, sizeof(beam));
+ 	bool notable = t->sec_late > 0 || faults != t->faults_last;
+ 	if (u_stats_log_due(&t->sec_log, now, notable)) {
+ 		SAY("t=%d presents=%llu late=%llu ready_ms_max=%.1f fence_ms_max=%.1f copy_gpu_ms_max=%.1f "
+ 		    "render_gpu_ms_avg=%.1f max=%.1f flip_ms_max=%.1f faults=%llu qwait_ms_avg=%.2f max=%.2f "
+-		    "tail_ms_max=%.2f%s%s\n",
++		    "tail_ms_max=%.2f%s%s%s\n",
+ 		    t->sec_index, (unsigned long long)t->sec_presents, (unsigned long long)t->sec_late, t->sec_ready_ms_max,
+ 		    t->sec_fence_ms_max, t->sec_copy_gpu_ms_max,
+ 		    t->sec_render_gpu_n ? t->sec_render_gpu_ms_sum / (double)t->sec_render_gpu_n : 0.0,
+ 		    t->sec_render_gpu_ms_max, t->sec_flip_ms_max, (unsigned long long)faults,
+ 		    t->sec_qwait_n ? t->sec_qwait_ms_sum / (double)t->sec_qwait_n : 0.0, t->sec_qwait_ms_max,
+-		    t->sec_tail_ms_max, client, turn);
++		    t->sec_tail_ms_max, client, turn, woke);
++		if (beam[0] != '\0') {
++			SAY("split: t=%d %s gpu_ms_avg=%.2f\n", t->sec_index, beam,
++			    t->sec_rest_gpu_n ? t->sec_rest_gpu_ms_sum / (double)t->sec_rest_gpu_n : 0.0);
++		}
+ 	}
++	t->sec_woke_ms_sum = 0;
++	t->sec_woke_n = 0;
++	t->sec_rest_gpu_ms_sum = 0;
++	t->sec_rest_gpu_n = 0;
+ 	t->sec_start_ns = now;
+ 	t->sec_presents = 0;
+ 	t->sec_late = 0;
+@@ -2720,7 +2762,13 @@ show_buffer(struct q2kms_target *t, int i, const struct frame_times *ft)
+ 			u_frame_log_shown_get(&f.shown);
+ 			u_frame_log_add_flip(t->flip_log, &f);
+ 		}
+-		turn_error_step(t);
++		if (t->cur_woke_ns != 0) {
++			t->sec_woke_ms_sum += (double)(t->cur_woke_ns - t->kms.vbl_ns) / 1e6;
++			t->sec_woke_n++;
++		}
++		if (!t->in_parts) {
++			turn_error_step(t);
++		}
+ 	}
+ 
+ 	t->presents++;
+@@ -2779,6 +2827,39 @@ show_client_buffer(struct q2kms_target *t, int i, const struct frame_times *ft)
+ 	return ret;
+ }
+ 
++//! Hands own buffer @p i to the display once all submitted before has been drawn, and waits for that.
++static void
++release_and_wait(struct q2kms_target *t, struct vk_bundle_queue *queue, int i, double *out_submit_ms)
++{
++	struct vk_bundle *vk = &t->base.c->base.vk;
++	const int64_t t0 = os_monotonic_get_ns();
++	VkResult ret = record_copy(t, i);
++	if (ret != VK_SUCCESS) {
++		fatal(t, Q2KMS_GPU, "recording the copy failed");
++	}
++	ret = vk->vkResetFences(vk->device, 1, &t->fence);
++	if (ret != VK_SUCCESS) {
++		fatal(t, Q2KMS_GPU, "vkResetFences failed");
++	}
++	VkSubmitInfo si = {
++	    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++	    .commandBufferCount = 1,
++	    .pCommandBuffers = &t->cmd,
++	};
++	ret = vk_cmd_submit_locked(vk, queue, 1, &si, t->fence);
++	if (ret != VK_SUCCESS) {
++		fatal(t, Q2KMS_GPU, "the copy submit failed");
++	}
++	*out_submit_ms = ms_since(t0);
++	ret = vk->vkWaitForFences(vk->device, 1, &t->fence, VK_TRUE, FENCE_TIMEOUT_NS);
++	if (ret == VK_TIMEOUT) {
++		fatal(t, Q2KMS_GPU, "gpu: fence not signalled after 2000 ms");
++	} else if (ret != VK_SUCCESS) {
++		fatal(t, Q2KMS_GPU, "vkWaitForFences failed (device lost?)");
++	}
++	t->released[i] = true;
++}
++
+ /*!
+  * The target's own buffer @p index: waits for its drawing, then shows it, or with @p area shows that part of it over
+  * the client's buffer @p client.
+@@ -2790,8 +2871,6 @@ present_own(struct q2kms_target *t,
+             int client,
+             const struct q2kms_rect *area)
+ {
+-	struct vk_bundle *vk = &t->base.c->base.vk;
+-	VkResult ret;
+ 	int i = (int)index;
+ 
+ 	assert(i == t->acquired);
+@@ -2826,31 +2905,8 @@ present_own(struct q2kms_target *t,
+ 		t->imu_frames++;
+ 	}
+ 
+-	ret = record_copy(t, i);
+-	if (ret != VK_SUCCESS) {
+-		fatal(t, Q2KMS_GPU, "recording the copy failed");
+-	}
+-	ret = vk->vkResetFences(vk->device, 1, &t->fence);
+-	if (ret != VK_SUCCESS) {
+-		fatal(t, Q2KMS_GPU, "vkResetFences failed");
+-	}
+-	VkSubmitInfo si = {
+-	    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+-	    .commandBufferCount = 1,
+-	    .pCommandBuffers = &t->cmd,
+-	};
+-	ret = vk_cmd_submit_locked(vk, present_queue, 1, &si, t->fence);
+-	if (ret != VK_SUCCESS) {
+-		fatal(t, Q2KMS_GPU, "the copy submit failed");
+-	}
+-	double submit_ms = ms_since(t0);
+-	ret = vk->vkWaitForFences(vk->device, 1, &t->fence, VK_TRUE, FENCE_TIMEOUT_NS);
+-	if (ret == VK_TIMEOUT) {
+-		fatal(t, Q2KMS_GPU, "gpu: fence not signalled after 2000 ms");
+-	} else if (ret != VK_SUCCESS) {
+-		fatal(t, Q2KMS_GPU, "vkWaitForFences failed (device lost?)");
+-	}
+-	t->released[i] = true;
++	double submit_ms = 0.0;
++	release_and_wait(t, present_queue, i, &submit_ms);
+ 	int64_t fence_done_ns = os_monotonic_get_ns();
+ 	q2kms_trace_mark(&t->trace, fid, Q2KMS_TP_FENCE, fence_done_ns);
+ 	clock_fit_add(t, fence_done_ns);
+@@ -2880,6 +2936,138 @@ present_own(struct q2kms_target *t,
+ 	return area != NULL ? show_client_buffer(t, client, &ft) : show_buffer(t, i, &ft);
+ }
+ 
++/*
++ * A picture in two parts (comp_target::split): the flip shows the first, the second is drawn behind it into the same
++ * buffer before the display comes to its rows.
++ */
++
++static bool
++target_split(struct comp_target *ct, uint32_t index, VkRect2D out_parts[2])
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	t->in_parts = false;
++	if (!t->split) {
++		return false;
++	}
++	// The buffer has to have an earlier picture in it, and the panel's timing to be the one the plan is for.
++	pthread_mutex_lock(&t->kms_mu);
++	const bool running = t->kms.taken_over && !t->idle && t->kms.have_vbl && t->released[index] &&
++	                     (!t->panel_rates || wanted_rate(t) == t->kms.rate);
++	pthread_mutex_unlock(&t->kms_mu);
++	if (!running || !q2kms_beam_begin(&t->beam)) {
++		return false;
++	}
++	const uint32_t row = (uint32_t)t->beam.cfg.split_row;
++	out_parts[0] = (VkRect2D){.offset = {0, 0}, .extent = {Q2KMS_MODE_W, row}};
++	out_parts[1] = (VkRect2D){.offset = {0, (int32_t)row}, .extent = {Q2KMS_MODE_W, Q2KMS_MODE_H - row}};
++	t->in_parts = true;
++	return true;
++}
++
++static bool
++target_wait_rest(struct comp_target *ct, uint32_t index, int64_t *out_display_time_ns)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	pthread_mutex_lock(&t->kms_mu);
++	const bool there = !t->idle && t->kms.shown == (int)index && t->kms.have_vbl;
++	pthread_mutex_unlock(&t->kms_mu);
++	if (!t->in_parts || !there) {
++		t->in_parts = false;
++		return false;
++	}
++	const int64_t now = os_monotonic_get_ns();
++	const int64_t wake = q2kms_beam_plan(&t->beam, t->kms.vbl_ns, now);
++	if (wake > now) {
++		const struct timespec ts = {.tv_sec = wake / 1000000000LL, .tv_nsec = wake % 1000000000LL};
++		while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {
++		}
++	}
++	q2kms_beam_woke(&t->beam, os_monotonic_get_ns());
++	*out_display_time_ns = t->kms.vbl_ns + t->pace.cfg.display_offset_ns;
++	return true;
++}
++
++static VkResult
++target_present_rest(struct comp_target *ct, struct vk_bundle_queue *present_queue, uint32_t index)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	const int i = (int)index;
++	double submit_ms = 0.0;
++
++	atomic_store(&t->present_since_ns, os_monotonic_get_ns());
++	release_and_wait(t, present_queue, i, &submit_ms);
++	int64_t done_ns = os_monotonic_get_ns();
++	clock_fit_add(t, done_ns);
++	// The GPU's own time of the end, if it can be placed: the fence's wake-up comes after it.
++	uint64_t tick = 0;
++	struct vk_bundle *vk = &t->base.c->base.vk;
++	if (t->clk.n >= 8 && vk->vkGetQueryPoolResults(vk->device, t->qpool, 2, 1, sizeof(tick), &tick, sizeof(tick),
++	                                               VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
++		const int64_t end_ns =
++		    (int64_t)((double)tick * (double)vk->features.timestamp_period) + t->clk.best_ns;
++		done_ns = end_ns > t->beam.woke_ns && end_ns < done_ns ? end_ns : done_ns;
++	}
++	(void)q2kms_beam_drawn(&t->beam, done_ns);
++	t->left_idle = t->fence_idle;
++	pv_after_fence(t);
++	turn_error_step(t);
++	q2kms_fake_snapshot(&t->kms, i);
++	t->in_parts = false;
++
++	atomic_store(&t->last_present_ns, os_monotonic_get_ns());
++	atomic_store(&t->present_since_ns, 0);
++	return VK_SUCCESS;
++}
++
++static void
++target_info_rest_ticks(struct comp_target *ct, uint64_t gpu_start_ticks, uint64_t gpu_end_ticks)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	const double period = (double)t->base.c->base.vk.features.timestamp_period;
++	t->sec_rest_gpu_ms_sum += (double)(gpu_end_ticks - gpu_start_ticks) * period / 1e6;
++	t->sec_rest_gpu_n++;
++}
++
++/*!
++ * Whether pictures are drawn in two parts, and the plan for it. The parts are the panel's halves, one eye each. Once the
++ * images are there.
++ */
++static void
++split_setup(struct q2kms_target *t)
++{
++	const struct drm_mode_modeinfo *m = &t->kms.mode;
++	const char *why = NULL;
++	if (!debug_get_bool_option_q2kms_split()) {
++		return;
++	}
++	if (!t->ubwc && !t->kms.fake) {
++		why = "only without a copy to the display's buffer (OQVR_KMS_UBWC)";
++	} else if (t->align || t->panel_marks || t->plog != NULL) {
++		why = "not with marks or the picture log";
++	} else if (!t->kms.fake && (m->clock == 0 || m->vdisplay != Q2KMS_MODE_H)) {
++		why = "the panel's timing is not known";
++	}
++	if (why != NULL) {
++		SAY("split: off: %s\n", why);
++		return;
++	}
++	const struct q2kms_beam_cfg cfg = {
++	    .line_ns = m->clock != 0 ? (int64_t)m->htotal * 1000000LL / m->clock : Q2_PANEL_PERIOD_NS / Q2KMS_MODE_H,
++	    .rows = Q2KMS_MODE_H,
++	    .split_row = Q2KMS_MODE_H / 2,
++	    .ahead_rows = BEAM_AHEAD_ROWS,
++	    .margin_min_ns = 1000000,
++	    .margin_max_ns = 2000000,
++	    .margin_step_ns = 250000,
++	    .draw_init_ns = 3000000,
++	};
++	q2kms_beam_init(&t->beam, &cfg);
++	t->split = true;
++	t->base.images_given_away = t->ubwc;
++	SAY("split: on: rows %d to %d are drawn after the flip, by %.2f ms after its vblank\n", cfg.split_row,
++	    cfg.rows - 1, (double)q2kms_beam_deadline(&t->beam, 0) / 1e6);
++}
++
+ static VkResult
+ target_present(struct comp_target *ct,
+                struct vk_bundle_queue *present_queue,
+@@ -3323,6 +3511,10 @@ target_create(struct comp_compositor *c)
+ 	t->base.return_display_images = target_return_display_images;
+ 	t->base.present_display_image = target_present_display_image;
+ 	t->base.plan_drawing = target_plan_drawing;
++	t->base.split = target_split;
++	t->base.wait_rest = target_wait_rest;
++	t->base.present_rest = target_present_rest;
++	t->base.info_rest_ticks = target_info_rest_ticks;
+ 	t->base.image_cleared = target_image_cleared;
+ 	t->base.make_black = target_make_black;
+ 	t->base.show_black = target_show_black;
+diff --git a/src/xrt/compositor/util/comp_render.h b/src/xrt/compositor/util/comp_render.h
+index 72d04ae0..cbebaf9a 100644
+--- a/src/xrt/compositor/util/comp_render.h
++++ b/src/xrt/compositor/util/comp_render.h
+@@ -224,6 +224,18 @@ struct comp_render_dispatch_data
+ 		VkRect2D area;
+ 	} overlay;
+ 
++	/*!
++	 * Only @p view is drawn, onto @p area of the target, which is that view's; the rest of the target is left as it
++	 * is, so the image must have been drawn before. For a display that is given its picture in parts
++	 * (@ref comp_target::split). With the fast path and @ref mesh_layers only, not with @ref overlay.
++	 */
++	struct
++	{
++		bool on;
++		uint32_t view;
++		VkRect2D area;
++	} part;
++
+ 	//! What XRT_LAYER_PASSTHROUGH layers show; NULL: they are not drawn. With @ref mesh_layers only.
+ 	const struct comp_render_passthrough *passthrough;
+ 
+diff --git a/src/xrt/compositor/util/comp_render_gfx.c b/src/xrt/compositor/util/comp_render_gfx.c
+index 1f38fc9b..2896b329 100644
+--- a/src/xrt/compositor/util/comp_render_gfx.c
++++ b/src/xrt/compositor/util/comp_render_gfx.c
+@@ -530,6 +530,13 @@ crg_clear_output(struct render_gfx *render, const struct comp_render_dispatch_da
+  *
+  */
+ 
++//! Whether view @p i is drawn by this dispatch (@ref comp_render_dispatch_data::part).
++static inline bool
++is_view_drawn(const struct comp_render_dispatch_data *d, uint32_t i)
++{
++	return !d->part.on || d->part.view == i;
++}
++
+ /// Used in both fast-path and layer-squashed routes
+ static void
+ crg_distortion_common(struct render_gfx *render,
+@@ -553,6 +560,9 @@ crg_distortion_common(struct render_gfx *render,
+ 	VkPipelineLayout pipeline_layouts[XRT_MAX_VIEWS] = XRT_STRUCT_INIT;
+ 
+ 	for (uint32_t i = 0; i < d->target.view_count; i++) {
++		if (!is_view_drawn(d, i)) {
++			continue;
++		}
+ 
+ 		struct render_gfx_mesh_ubo_data data = {
+ 		    .vertex_rot = d->views[i].target.gfx.vertex_rot,
+@@ -603,12 +613,23 @@ crg_distortion_common(struct render_gfx *render,
+ 	 * Do command writing here.
+ 	 */
+ 
+-	render_gfx_begin_target(       //
+-	    render,                    //
+-	    d->target.gfx.rtr,         //
+-	    &background_color_active); //
++	if (d->part.on) {
++		render_gfx_continue_target_area(render, d->target.gfx.rtr, &d->part.area);
++		if (render_gfx_target_is_cleared(render)) {
++			render_gfx_clear_color_attachment(render, &background_color_active);
++		}
++	} else {
++		render_gfx_begin_target(       //
++		    render,                    //
++		    d->target.gfx.rtr,         //
++		    &background_color_active); //
++	}
+ 
+ 	for (uint32_t i = 0; i < d->target.view_count; i++) {
++		if (!is_view_drawn(d, i)) {
++			continue;
++		}
++
+ 		// Convenience.
+ 		const struct render_viewport_data *viewport_data = &d->views[i].target.viewport_data;
+ 
+@@ -1291,7 +1312,7 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 	 */
+ 	const bool over = d->overlay.on;
+ 	const VkClearColorValue *background = over ? &background_color_overlay : &background_color_active;
+-	const VkRect2D target_area = over ? d->overlay.area : d->target.gfx.rtr->render_area;
++	const VkRect2D target_area = over ? d->overlay.area : d->part.on ? d->part.area : d->target.gfx.rtr->render_area;
+ 	bool first_covers = !over && (layers[0].data.type == XRT_LAYER_PASSTHROUGH
+ 	                                  ? d->passthrough != NULL && passthrough_alpha(&layers[0].data) >= 1.0f
+ 	                                  : layers[0].data.type != XRT_LAYER_QUAD);
+@@ -1322,6 +1343,9 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 		}
+ 		VkImageView seen[XRT_MAX_VIEWS] = {0};
+ 		for (uint32_t i = 0; i < d->target.view_count; i++) {
++			if (!is_view_drawn(d, i)) {
++				continue;
++			}
+ 			const struct xrt_layer_projection_view_data *vd = NULL;
+ 			const struct xrt_layer_depth_data *dvd = NULL;
+ 			if (layer_data->type == XRT_LAYER_PROJECTION) {
+@@ -1364,6 +1388,9 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 	}
+ 
+ 	for (uint32_t i = 0; i < d->target.view_count; i++) {
++		if (!is_view_drawn(d, i)) {
++			continue;
++		}
+ 		const struct comp_render_view_data *view = &d->views[i];
+ 
+ 		// View matrices at scanout begin, as the squasher's.
+@@ -1567,7 +1594,7 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 	}
+ 
+ 	VkRect2D areas[XRT_MAX_VIEWS];
+-	if (debug_get_bool_option_pass_per_view() &&
++	if (!d->part.on && debug_get_bool_option_pass_per_view() &&
+ 	    view_areas_tile_target(d, &d->target.gfx.rtr->render_area, areas)) {
+ 		if (debug_get_bool_option_layer_times() && layer_count * d->target.view_count <= RENDER_LAYER_TIMESTAMP_MAX) {
+ 			render->r->layer_timestamp_passes = d->target.view_count;
+@@ -1622,14 +1649,18 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 		return;
+ 	}
+ 
+-	render_gfx_begin_target_area( //
+-	    render,                   //
+-	    d->target.gfx.rtr,        //
+-	    background,               //
+-	    &target_area);            //
++	if (d->part.on) {
++		render_gfx_continue_target_area(render, d->target.gfx.rtr, &target_area);
++	} else {
++		render_gfx_begin_target_area( //
++		    render,                   //
++		    d->target.gfx.rtr,        //
++		    background,               //
++		    &target_area);            //
++	}
+ 
+ 	// The background under the layers, unless the pass has cleared the target or the first layer writes all of it.
+-	if (!first_covers && !render_gfx_target_is_cleared(render)) {
++	if (!first_covers && (d->part.on || !render_gfx_target_is_cleared(render))) {
+ 		render_gfx_clear_color_attachment(render, background);
+ 	}
+ 
+@@ -1673,8 +1704,12 @@ err_no_memory:
+ 
+ 	// The target is shown all the same: not with the frame it had before, which may have the room in it.
+ 	render_gfx_mark_squash_end(render);
+-	render_gfx_begin_target_area(render, d->target.gfx.rtr, background, &target_area);
+-	if (!render_gfx_target_is_cleared(render)) {
++	if (d->part.on) {
++		render_gfx_continue_target_area(render, d->target.gfx.rtr, &target_area);
++	} else {
++		render_gfx_begin_target_area(render, d->target.gfx.rtr, background, &target_area);
++	}
++	if (d->part.on || !render_gfx_target_is_cleared(render)) {
+ 		render_gfx_clear_color_attachment(render, background);
+ 	}
+ 	render_gfx_end_target(render);
+@@ -1915,6 +1950,8 @@ comp_render_gfx_dispatch(struct render_gfx *render,
+ 	// Consistency check.
+ 	assert(!fast_path || layer_count >= 1);
+ 
++	assert(!d->part.on || ((fast_path || d->mesh_layers) && layer_count > 0 && !d->overlay.on));
++
+ 	// We want to read from the images afterwards.
+ 	VkImageLayout transition_to = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 961fa45a..d05bedf3 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -69,7 +69,7 @@ if(XRT_HAVE_VULKAN)
+ 		list(APPEND tests tests_q2_passthrough)
+ 	endif()
+ 	if(XRT_BUILD_DRIVER_QUEST2 AND XRT_BUILD_DRIVER_SIMULATED)
+-		list(APPEND tests tests_comp_main_passthrough_stall)
++		list(APPEND tests tests_comp_main_passthrough_stall tests_comp_main_split)
+ 	endif()
+ endif()
+ if(XRT_FEATURE_OPENXR)
+@@ -220,6 +220,23 @@ if(XRT_HAVE_VULKAN)
+ 								  ${PROJECT_SOURCE_DIR}/src/xrt/drivers
+ 			)
+ 	endif()
++	if(TARGET tests_comp_main_split)
++		target_sources(tests_comp_main_split PRIVATE q2kms_view.c)
++		target_link_libraries(
++			tests_comp_main_split
++			PRIVATE
++				comp_main
++				comp_multi
++				comp_util
++				aux_vk
++				drv_simulated
++				xrt-interfaces
++			)
++		target_include_directories(
++			tests_comp_main_split PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor
++								  ${PROJECT_SOURCE_DIR}/src/xrt/drivers
++			)
++	endif()
+ 	if(TARGET tests_comp_main_display_images)
+ 		target_link_libraries(
+ 			tests_comp_main_display_images PRIVATE comp_main comp_multi comp_util aux_vk drv_simulated
+diff --git a/tests/q2kms_view.c b/tests/q2kms_view.c
+index 7d0aa63e..9fd9237a 100644
+--- a/tests/q2kms_view.c
++++ b/tests/q2kms_view.c
+@@ -28,6 +28,27 @@ q2kms_view_pixel(struct comp_target *ct)
+ 	return px & 0xffffff;
+ }
+ 
++const uint32_t *
++q2kms_view_rows(struct comp_target *ct)
++{
++	struct q2kms_target *t = q2kms_target(ct);
++	const int i = t->kms.shown;
++	return i >= 0 && t->kms.fb[i].pitch == Q2KMS_MODE_W * 4 ? (const uint32_t *)t->kms.fb[i].map : NULL;
++}
++
++void
++q2kms_view_forgive(struct comp_target *ct)
++{
++	q2kms_target(ct)->beam.pause = 0;
++}
++
++void
++q2kms_view_parts(struct comp_target *ct, uint64_t *out_drawn, uint64_t *out_late)
++{
++	*out_drawn = q2kms_target(ct)->beam.all.drawn;
++	*out_late = q2kms_target(ct)->beam.all.late;
++}
++
+ bool
+ q2kms_view_is_black_buffer(struct comp_target *ct)
+ {
+diff --git a/tests/q2kms_view.h b/tests/q2kms_view.h
+index a7189df7..51320696 100644
+--- a/tests/q2kms_view.h
++++ b/tests/q2kms_view.h
+@@ -20,6 +20,18 @@ struct comp_target;
+ uint32_t
+ q2kms_view_pixel(struct comp_target *ct);
+ 
++//! The rows of the buffer on the display, 1920 pixels each, as 0xXXRRGGBB; NULL: none is. For the presenting thread.
++const uint32_t *
++q2kms_view_rows(struct comp_target *ct);
++
++//! Late parts are forgiven: the next pictures are drawn in two parts again.
++void
++q2kms_view_forgive(struct comp_target *ct);
++
++//! The parts drawn after their flip so far, and those of them that were late.
++void
++q2kms_view_parts(struct comp_target *ct, uint64_t *out_drawn, uint64_t *out_late);
++
+ //! Whether the black buffer is on the display, not one the GPU draws.
+ bool
+ q2kms_view_is_black_buffer(struct comp_target *ct);
+diff --git a/tests/tests_comp_main_split.cpp b/tests/tests_comp_main_split.cpp
+new file mode 100644
+index 00000000..68a646f6
+--- /dev/null
++++ b/tests/tests_comp_main_split.cpp
+@@ -0,0 +1,483 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief A picture drawn in two parts: when the second has to be drawn (comp_q2kms_beam.h), and the whole main
++ * compositor with the Quest 2 display target in its test mode, where the first part is on the display alone until the
++ * second is drawn, and both together are the picture drawn in one.
++ */
++
++#include "xrt/xrt_config_os.h"
++#include "xrt/xrt_compositor.h"
++#include "xrt/xrt_device.h"
++#include "xrt/xrt_session.h"
++#include "xrt/xrt_system.h"
++
++#include "main/comp_compositor.h"
++#include "main/comp_main_interface.h"
++#include "main/comp_q2kms_beam.h"
++#include "main/comp_q2kms_pace.h"
++#include "main/comp_target.h"
++#include "main/comp_window.h"
++
++#include "os/os_time.h"
++#include "util/u_distortion_mesh.h"
++
++#include "simulated/simulated_interface.h"
++
++#include "q2kms_view.h"
++
++#include "catch_amalgamated.hpp"
++
++#include <atomic>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <vector>
++
++#include <unistd.h>
++
++static constexpr int64_t kMs = U_TIME_1MS_IN_NS;
++static constexpr int64_t kPeriod = 8333333;
++static constexpr int64_t kLine = 2261;
++
++static q2kms_beam_cfg
++panel_cfg()
++{
++	q2kms_beam_cfg cfg = {};
++	cfg.line_ns = kLine;
++	cfg.rows = 3664;
++	cfg.split_row = 1832;
++	cfg.ahead_rows = 80;
++	cfg.margin_min_ns = kMs;
++	cfg.margin_max_ns = 2 * kMs;
++	cfg.margin_step_ns = kMs / 4;
++	cfg.draw_init_ns = 3 * kMs;
++	return cfg;
++}
++
++//! One frame whose late part takes @p draw_ns from the wake-up; the panel's refresh began at @p vbl_ns.
++static bool
++beam_frame(q2kms_beam *b, int64_t vbl_ns, int64_t draw_ns)
++{
++	const int64_t woke = q2kms_beam_plan(b, vbl_ns, vbl_ns + kMs / 5);
++	q2kms_beam_woke(b, woke);
++	return q2kms_beam_drawn(b, woke + draw_ns);
++}
++
++TEST_CASE("the late part is planned to end before its first row is read", "[q2kms]")
++{
++	const q2kms_beam_cfg cfg = panel_cfg();
++	q2kms_beam b;
++	q2kms_beam_init(&b, &cfg);
++
++	const int64_t deadline = q2kms_beam_deadline(&b, 0);
++	CHECK(deadline == (1832 - 80) * kLine);
++	CHECK(q2kms_beam_row(&b, 0, -1) < 0);
++	CHECK(q2kms_beam_row(&b, 0, 1832 * kLine) == 1832);
++	CHECK(q2kms_beam_row(&b, 0, kPeriod) == 3664);
++
++	int64_t vbl = 0;
++	for (int f = 0; f < 200; f++, vbl += kPeriod) {
++		CHECK(q2kms_beam_begin(&b));
++		CHECK_FALSE(beam_frame(&b, vbl, 3 * kMs / 2));
++	}
++	// It has learned the time: it wakes that and the least margin before the deadline.
++	const int64_t woke = q2kms_beam_plan(&b, vbl, vbl);
++	CHECK(woke - vbl == deadline - 3 * kMs / 2 - cfg.margin_min_ns);
++	CHECK(b.all.late == 0);
++
++	// Late by some rows: those are the old picture's.
++	q2kms_beam_woke(&b, woke);
++	CHECK(q2kms_beam_drawn(&b, vbl + deadline + 100 * kLine));
++	CHECK(b.all.late == 1);
++	CHECK(b.all.torn_rows_max == 100);
++	CHECK(q2kms_beam_begin(&b));
++}
++
++TEST_CASE("a late part that never fits is given up, tried again, and given up for longer", "[q2kms]")
++{
++	const q2kms_beam_cfg cfg = panel_cfg();
++	q2kms_beam b;
++	q2kms_beam_init(&b, &cfg);
++
++	int64_t vbl = 0;
++	int late = 0;
++	std::vector<int> pauses;
++	int whole = 0;
++	for (int f = 0; f < 120 * 60; f++, vbl += kPeriod) {
++		if (!q2kms_beam_begin(&b)) {
++			whole++;
++			continue;
++		}
++		if (whole > 0) {
++			pauses.push_back(whole);
++			whole = 0;
++		}
++		late += beam_frame(&b, vbl, 5 * kMs) ? 1 : 0;
++	}
++	REQUIRE(pauses.size() >= 3);
++	CHECK(pauses[1] > pauses[0]);
++	CHECK(pauses[2] > pauses[1]);
++	CHECK(late < 30); // of a minute's 7200
++}
++
++TEST_CASE("one thread draws both parts within a refresh", "[q2kms]")
++{
++	// The pacer of the first part and the plan of the second, on one simulated panel: a part takes 1.7 ms from the
++	// wake-up, now and then 1 ms more.
++	q2kms_pace_cfg pc = {};
++	pc.period_ns = kPeriod;
++	pc.divisor = 1;
++	pc.margin_ns = pc.margin_min_ns = 5 * kMs / 2;
++	pc.margin_max_ns = 4 * kMs;
++	pc.margin_step_ns = kMs / 2;
++	pc.comp_init_ns = 6 * kMs;
++	pc.fit = true;
++	q2kms_pace p;
++	q2kms_pace_init(&p, &pc, 0);
++	const q2kms_beam_cfg cfg = panel_cfg();
++	q2kms_beam b;
++	q2kms_beam_init(&b, &cfg);
++
++	int64_t now = 0;
++	int64_t first_age = 0, second_age = 0; // from the wake-up to the vblank
++	const int frames = 2000;
++	for (int f = 0; f < frames; f++) {
++		const int64_t part = 17 * kMs / 10 + (f % 50 == 7 ? kMs : 0);
++		int64_t id, wake, desired, slop, display, period;
++		q2kms_pace_predict(&p, now, &id, &wake, &desired, &slop, &display, &period);
++		now = wake > now ? wake : now;
++		q2kms_pace_woke(&p, id, now);
++		const int64_t woke = now;
++		now += part;
++		q2kms_pace_ready(&p, now);
++		const int64_t seq = (now + kMs / 5 + kPeriod - 1) / kPeriod; // the kernel wants it 0.2 ms before
++		const int64_t vbl = seq * kPeriod;
++		q2kms_pace_flipped(&p, vbl, (uint64_t)seq);
++		now = vbl + kMs / 5;
++
++		now = q2kms_beam_plan(&b, vbl, now);
++		q2kms_beam_woke(&b, now);
++		if (f >= frames / 2) {
++			first_age += vbl - woke;
++			second_age += vbl - now;
++		}
++		now += part;
++		q2kms_beam_drawn(&b, now);
++		now += kMs / 5;
++	}
++	CHECK(p.late <= 1);
++	CHECK(p.skipped_vblanks <= 2);
++	CHECK(b.all.late == 0);
++	// The second part's pose is over 4 ms newer than the first's.
++	CHECK((first_age - second_age) / (frames / 2) > 4 * kMs);
++}
++
++
++/*
++ *
++ * The compositor.
++ *
++ */
++
++static constexpr uint32_t kW = 1920, kH = 3664;
++
++static struct comp_target *target;
++static VkResult (*real_present)(struct comp_target *, struct vk_bundle_queue *, uint32_t, uint64_t, int64_t, int64_t);
++static VkResult (*real_present_rest)(struct comp_target *, struct vk_bundle_queue *, uint32_t);
++static bool (*real_split)(struct comp_target *, uint32_t, VkRect2D[2]);
++
++static std::atomic<bool> want_parts;
++static bool in_parts; //!< the frame being drawn: the presenting thread's
++
++static std::mutex mu;
++//! The display after a flip with the first part only, after the second part, and after a whole picture.
++static std::vector<uint32_t> after_first, after_rest, after_whole;
++static int n_first, n_rest, n_whole;
++
++static void
++look(std::vector<uint32_t> &to, int &n)
++{
++	std::lock_guard<std::mutex> lock(mu);
++	const uint32_t *rows = q2kms_view_rows(target);
++	if (rows != nullptr) {
++		to.assign(rows, rows + (size_t)kW * kH);
++		n++;
++	}
++}
++
++static bool
++view_split(struct comp_target *ct, uint32_t index, VkRect2D out_parts[2])
++{
++	q2kms_view_forgive(ct); // a software GPU is never in time
++	in_parts = want_parts && real_split(ct, index, out_parts);
++	return in_parts;
++}
++
++static VkResult
++view_present(struct comp_target *ct, struct vk_bundle_queue *q, uint32_t index, uint64_t value, int64_t at, int64_t slop)
++{
++	const VkResult ret = real_present(ct, q, index, value, at, slop);
++	look(in_parts ? after_first : after_whole, in_parts ? n_first : n_whole);
++	return ret;
++}
++
++static VkResult
++view_present_rest(struct comp_target *ct, struct vk_bundle_queue *q, uint32_t index)
++{
++	const VkResult ret = real_present_rest(ct, q, index);
++	look(after_rest, n_rest);
++	return ret;
++}
++
++static bool
++create_target(const struct comp_target_factory *, struct comp_compositor *c, struct comp_target **out_ct)
++{
++	if (!comp_target_factory_q2kms.create_target(&comp_target_factory_q2kms, c, out_ct)) {
++		return false;
++	}
++	target = *out_ct;
++	real_present = target->present;
++	real_present_rest = target->present_rest;
++	real_split = target->split;
++	target->present = view_present;
++	target->present_rest = view_present_rest;
++	target->split = view_split;
++	return true;
++}
++
++static xrt_result_t
++push_event(struct xrt_session_event_sink *, const union xrt_session_event *)
++{
++	return XRT_SUCCESS;
++}
++
++static struct xrt_swapchain *
++make_images(struct xrt_compositor *xc)
++{
++	struct xrt_swapchain_create_info info = {};
++	info.bits = (enum xrt_swapchain_usage_bits)(XRT_SWAPCHAIN_USAGE_COLOR | XRT_SWAPCHAIN_USAGE_SAMPLED |
++	                                            XRT_SWAPCHAIN_USAGE_TRANSFER_DST);
++	info.format = VK_FORMAT_R8G8B8A8_UNORM;
++	info.sample_count = 1;
++	info.width = info.height = 64;
++	info.face_count = info.array_size = info.mip_count = 1;
++	struct xrt_swapchain *xsc = nullptr;
++	REQUIRE(xrt_comp_create_swapchain(xc, &info, &xsc) == XRT_SUCCESS);
++	REQUIRE(xsc->image_count >= 2);
++
++	struct vk_bundle *vk = &target->c->base.vk;
++	struct vk_cmd_pool pool;
++	REQUIRE(vk_cmd_pool_init(vk, &pool, 0) == VK_SUCCESS);
++	for (uint32_t i = 0; i < 2; i++) {
++		// Image 0 is red, image 1 green.
++		const VkImage image = ((struct comp_swapchain *)xsc)->vkic.images[i].handle;
++		const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++		const VkClearColorValue colour = {{i == 0 ? 1.f : 0.f, i == 0 ? 0.f : 1.f, 0.f, 1.f}};
++		VkCommandBuffer cmd = VK_NULL_HANDLE;
++		vk_cmd_pool_lock(&pool);
++		REQUIRE(vk_cmd_pool_create_and_begin_cmd_buffer_locked(vk, &pool, 0, &cmd) == VK_SUCCESS);
++		vk_cmd_image_barrier_locked(vk, cmd, image, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
++		                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++		                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, range);
++		vk->vkCmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &colour, 1, &range);
++		vk_cmd_image_barrier_locked(vk, cmd, image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
++		                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++		                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++		                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, range);
++		REQUIRE(vk_cmd_pool_end_submit_wait_and_free_cmd_buffer_locked(vk, &pool, cmd) == VK_SUCCESS);
++		vk_cmd_pool_unlock(&pool);
++	}
++	vk_cmd_pool_destroy(vk, &pool);
++	return xsc;
++}
++
++//! A picture of image @p index in both eyes, with @p quads a quad of the other one in front of it.
++static void
++frame(struct xrt_compositor *xc, struct xrt_device *xdev, struct xrt_swapchain *xsc, uint32_t index, bool quads)
++{
++	int64_t frame_id = -1, display_ns = 0, period_ns = 0;
++	REQUIRE(xrt_comp_wait_frame(xc, &frame_id, &display_ns, &period_ns) == XRT_SUCCESS);
++	xrt_comp_begin_frame(xc, frame_id);
++	struct xrt_layer_frame_data fd = {};
++	fd.frame_id = frame_id;
++	fd.display_time_ns = display_ns;
++	fd.env_blend_mode = XRT_BLEND_MODE_OPAQUE;
++	xrt_comp_layer_begin(xc, &fd);
++
++	struct xrt_layer_data data = {};
++	data.type = XRT_LAYER_PROJECTION;
++	data.name = XRT_INPUT_GENERIC_HEAD_POSE;
++	data.timestamp = display_ns;
++	data.color_scale = {1.f, 1.f, 1.f, 1.f};
++	data.view_count = 2;
++	struct xrt_swapchain *xscs[XRT_MAX_VIEWS] = {xsc, xsc};
++	for (uint32_t v = 0; v < 2; v++) {
++		data.proj.v[v].sub.image_index = index;
++		data.proj.v[v].sub.norm_rect = {0.f, 0.f, 1.f, 1.f};
++		data.proj.v[v].fov = {-0.6f, 0.6f, 0.6f, -0.6f}; // the picture's edges are in view
++		data.proj.v[v].pose.orientation.w = 1.f;
++	}
++	xrt_comp_layer_projection(xc, xdev, xscs, &data);
++
++	if (quads) {
++		struct xrt_layer_data quad = {};
++		quad.type = XRT_LAYER_QUAD;
++		quad.name = XRT_INPUT_GENERIC_HEAD_POSE;
++		quad.timestamp = display_ns;
++		quad.color_scale = {1.f, 1.f, 1.f, 1.f};
++		quad.flags = XRT_LAYER_COMPOSITION_VIEW_SPACE_BIT;
++		quad.quad.sub.image_index = 1 - index;
++		quad.quad.sub.norm_rect = {0.f, 0.f, 1.f, 1.f};
++		quad.quad.visibility = XRT_LAYER_EYE_VISIBILITY_BOTH;
++		quad.quad.pose = {{0.f, 0.f, 0.f, 1.f}, {0.2f, 0.1f, -1.f}};
++		quad.quad.size = {0.3f, 0.3f};
++		xrt_comp_layer_quad(xc, xdev, xsc, &quad);
++	}
++	REQUIRE(xrt_comp_layer_commit(xc, XRT_GRAPHICS_SYNC_HANDLE_INVALID) == XRT_SUCCESS);
++}
++
++//! Until @p n has moved on by @p by, at most 30 s.
++static bool
++wait_for(const int &n, int by)
++{
++	int from;
++	{
++		std::lock_guard<std::mutex> lock(mu);
++		from = n;
++	}
++	for (int ms = 0; ms < 30000; ms++) {
++		usleep(1000);
++		std::lock_guard<std::mutex> lock(mu);
++		if (n >= from + by) {
++			return true;
++		}
++	}
++	return false;
++}
++
++//! The middle of an eye: the first of the panel's halves or the second.
++static uint32_t
++middle(const std::vector<uint32_t> &px, int half)
++{
++	return px[(size_t)(kH / 4 + half * kH / 2) * kW + kW / 2] & 0xffffff;
++}
++
++static size_t
++differing(const std::vector<uint32_t> &a, const std::vector<uint32_t> &b)
++{
++	size_t n = 0;
++	for (size_t i = 0; i < a.size() && i < b.size(); i++) {
++		n += (a[i] ^ b[i]) & 0xffffff ? 1 : 0;
++	}
++	return a.size() == b.size() ? n : SIZE_MAX;
++}
++
++TEST_CASE("the second eye is drawn behind the flip, and the picture is the same", "[.][needgpu]")
++{
++	setenv("XRT_COMPOSITOR_COMPUTE", "0", 1);
++	setenv("OQVR_BOUNDARY_FILE", "off", 1);
++	setenv("OQVR_KMS_FAKE", "1", 1);
++	setenv("OQVR_KMS_SPLIT", "1", 1);
++	setenv("OQVR_KMS_NO_CLEAR", "1", 0);
++	setenv("OQVR_COMP_LAYER_MESH", "1", 0);
++
++	struct xrt_pose centre = {};
++	centre.orientation.w = 1.f;
++	struct xrt_device *xdev = simulated_hmd_create(SIMULATED_MOVEMENT_STATIONARY, &centre);
++	REQUIRE(xdev != nullptr);
++	u_distortion_mesh_fill_in_compute(xdev);
++	xdev->hmd->screens[0].nominal_frame_interval_ns = U_TIME_1S_IN_NS / 120;
++	// The panel stands on its side: one eye above the other, the right one read first.
++	xdev->hmd->screens[0].w_pixels = kW;
++	xdev->hmd->screens[0].h_pixels = kH;
++	for (uint32_t v = 0; v < 2; v++) {
++		xdev->hmd->views[v].viewport.x_pixels = 0;
++		xdev->hmd->views[v].viewport.y_pixels = v == 0 ? kH / 2 : 0;
++		xdev->hmd->views[v].viewport.w_pixels = kW;
++		xdev->hmd->views[v].viewport.h_pixels = kH / 2;
++	}
++
++	struct comp_target_factory ctf = comp_target_factory_q2kms;
++	ctf.create_target = create_target;
++	struct xrt_system_compositor *xsysc = nullptr;
++	REQUIRE(comp_main_create_system_compositor(xdev, &ctf, nullptr, &xsysc) == XRT_SUCCESS);
++	struct xrt_session_event_sink sink = {push_event};
++	struct xrt_session_info xsi = {};
++	struct xrt_compositor_native *xcn = nullptr;
++	REQUIRE(xrt_syscomp_create_native_compositor(xsysc, &xsi, &sink, &xcn) == XRT_SUCCESS);
++	struct xrt_compositor *xc = &xcn->base;
++	struct xrt_begin_session_info begin = {};
++	begin.view_type = XRT_VIEW_TYPE_STEREO;
++	REQUIRE(xrt_comp_begin_session(xc, &begin) == XRT_SUCCESS);
++	xrt_syscomp_set_state(xsysc, xc, true, true, 0);
++	xrt_syscomp_set_main_app_visibility(xsysc, xc, true);
++	struct xrt_swapchain *xsc = make_images(xc);
++
++	for (const bool quads : {false, true}) {
++		INFO("quads " << quads);
++		if (quads && strcmp(getenv("OQVR_COMP_LAYER_MESH"), "0") == 0) {
++			// Squashed into an image first: drawn whole.
++			want_parts = true;
++			frame(xc, xdev, xsc, 0, true);
++			REQUIRE(wait_for(n_whole, 4));
++			break;
++		}
++		// Drawn whole.
++		want_parts = false;
++		frame(xc, xdev, xsc, 0, quads);
++		REQUIRE(wait_for(n_whole, 4));
++		std::vector<uint32_t> red, green;
++		{
++			std::lock_guard<std::mutex> lock(mu);
++			red = after_whole;
++		}
++		CHECK(middle(red, 0) == 0xff0000);
++		CHECK(middle(red, 1) == 0xff0000);
++
++		// Of the new picture the first eye is on the display, the other still has the old one; then both.
++		int mixed = 0;
++		want_parts = true;
++		REQUIRE(wait_for(n_rest, 3));
++		{
++			std::lock_guard<std::mutex> lock(mu);
++			CHECK(differing(after_rest, red) == 0);
++		}
++		frame(xc, xdev, xsc, 1, quads);
++		for (int ms = 0; ms < 30000; ms++) {
++			usleep(500);
++			std::lock_guard<std::mutex> lock(mu);
++			mixed += middle(after_first, 0) == 0x00ff00 && middle(after_first, 1) == 0xff0000 ? 1 : 0;
++			if (middle(after_rest, 1) == 0x00ff00) {
++				CHECK(middle(after_rest, 0) == 0x00ff00);
++				break;
++			}
++		}
++		CHECK(mixed > 0);
++
++		// And that is what it is drawn whole.
++		REQUIRE(wait_for(n_rest, 3));
++		{
++			std::lock_guard<std::mutex> lock(mu);
++			green = after_rest;
++		}
++		want_parts = false;
++		REQUIRE(wait_for(n_whole, 4));
++		{
++			std::lock_guard<std::mutex> lock(mu);
++			CHECK(differing(after_whole, green) == 0);
++			CHECK(differing(after_whole, red) > 0);
++		}
++	}
++
++	uint64_t drawn = 0, late = 0;
++	q2kms_view_parts(target, &drawn, &late);
++	CHECK(drawn == (uint64_t)n_rest);
++
++	xrt_swapchain_reference(&xsc, nullptr);
++	xrt_comp_end_session(xc);
++	xrt_comp_native_destroy(&xcn);
++	xrt_syscomp_destroy(&xsysc);
++	xrt_device_destroy(&xdev);
++}
+-- 
+2.53.0
+
