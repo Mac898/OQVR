@@ -16,7 +16,7 @@ FILESEXTRAPATHS:prepend := "${OQVR_TOP}:"
 SRC_URI = "file://initramfs;subdir=oqvr file://userspace/monado/make_optics.py;subdir=oqvr \
     file://userspace/monado/lens-profile.json;subdir=oqvr file://rootfs/bt;subdir=oqvr \
     file://rootfs/rwvol;subdir=oqvr file://rootfs/logsave;subdir=oqvr \
-    file://rootfs/apps;subdir=oqvr file://apk/firmware.txt;subdir=oqvr \
+    file://rootfs/apps;subdir=oqvr file://apk/firmware.txt;subdir=oqvr file://rootfs/state;subdir=oqvr \
     file://rootfs/udhcpc;subdir=oqvr file://userspace/slam/oqvr-tcal;subdir=oqvr"
 S = "${UNPACKDIR}/oqvr"
 
@@ -68,6 +68,11 @@ do_install() {
 	# The read-write volume: root only. Its mke2fs and e2fsck: the image's postprocess (oqvr-image).
 	install -D -m 0700 ${B}/oqvr-rwvol ${D}/usr/local/sbin/oqvr-rwvol
 	install -D -m 0700 ${B}/oqvr-logsave ${D}/usr/local/sbin/oqvr-logsave
+	# A start without the app: the state partition with its PIN and lock, the settings, the earlier starts' logs. Root
+	# only. Its cryptsetup: the image's postprocess (oqvr-image).
+	for p in oqvr-state oqvr-settings oqvr-sessions; do
+		install -m 0700 ${S}/rootfs/state/$p ${D}/usr/local/sbin/$p
+	done
 	# The programs, which are packages in a folder of the headset's storage: their installer, the check of other people's
 	# packages, opkg's configuration, its feed's and its runner; the way to the feed (feed-get) and
 	# the feed's public key, from package-key-new.sh, without which the menu offers no updates; the folder's mount
@@ -102,4 +107,8 @@ FILES:${PN} = "${bindir} ${nonarch_libdir}/oqvr ${sysconfdir} ${datadir}/oqvr-op
 # The Python split packages the programs above import beyond python3-core: json (oqvr-tcal, make_optics.py), compression
 # and shell (oqvr-packages-check reads package files, feed-get), crypt (hashlib, feed-get). feed-get and opkg-run also run gpg, which opkg brings.
 # The optics stage runs make_optics.py with the image's own python3. iw: oqvr-wifi-ps.
-RDEPENDS:${PN} = "busybox iw util-linux-flock python3-core python3-json python3-compression python3-crypt python3-shell curl ca-certificates opkg oqvr-netguard"
+# python3-crypt (hashlib) and python3-zoneinfo: rootfs/state. The time zones without tzdata's two further copies of them.
+OQVR_ZONES = "tzdata-core tzdata-africa tzdata-americas tzdata-antarctica tzdata-arctic tzdata-asia tzdata-atlantic \
+    tzdata-australia tzdata-europe tzdata-pacific"
+RDEPENDS:${PN} = "busybox iw util-linux-flock python3-core python3-json python3-compression python3-shell \
+    python3-crypt python3-zoneinfo ${OQVR_ZONES} curl ca-certificates opkg oqvr-netguard"

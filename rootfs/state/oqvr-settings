@@ -1,0 +1,282 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""oqvr-settings: the user's settings on a headset that starts Linux without the app.
+
+They are one file on the state partition, /var/lib/oqvr/settings/settings, in the app's own format (`oqvr-settings 1`),
+and become the small files in /tmp/oqvr/user that the app sends with a launch: what reads those knows no difference.
+
+  oqvr-settings apply     the file, else the last good one, else the defaults, into /tmp/oqvr/user
+  oqvr-settings keep      what the menus changed there back into the file; nothing is written when nothing changed
+  oqvr-settings clock     the zone's offset from UTC anew (once the time is known, or the zone changed)
+  oqvr-settings names     the private names among the settings, one a line, for the report to take out
+
+A line this release does not know is kept, so that an older release loses nothing. A new file is written beside the old
+one, on the storage before it takes its name, and the one before stays as settings.last.
+Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) every path is under it.
+"""
+import binascii
+import hashlib
+import os
+import re
+import sys
+import time
+import zoneinfo
+
+R = ""
+STORE = "/var/lib/oqvr/settings"
+USER = "/tmp/oqvr/user"
+PLACE = "/run/oqvr-state/place"
+WIVRN_KEY = "/tmp/oqvr/wv-cache/config/wivrn/private_key.pem"
+HEADER = "oqvr-settings 1"
+MAX, FILE_MAX = 262144, 65536
+ON_OFF = "on|off"
+# option: (the file Linux reads, what it takes, the default; None: no file). The defaults are the app's
+OPTS = {
+    "lobby_autostart": ("client", ON_OFF, "on"),
+    "usb_debug_shell": ("usb_shell", ON_OFF, "off"),
+    "lobby_controllers": ("lobby_controllers", ON_OFF, "on"),
+    "lobby_6dof": ("lobby_6dof", ON_OFF, "on"),
+    "mic": ("mic", ON_OFF, "on"),
+    "haptics": ("haptics", ON_OFF, "on"),
+    "proximity": ("proximity", ON_OFF, "on"),
+    "auto_sleep": ("auto_sleep", ON_OFF, "on"),
+    "stream_low_delay": ("stream_low_delay", ON_OFF, "off"),
+    "stream_decode_guard": ("stream_decode_guard", ON_OFF, "off"),
+    "audio": ("audio", "speaker|headphone|bluetooth|off", "speaker"),
+    "bluetooth": ("bluetooth", "last|on|off", "last"),
+    "stream_detail": ("stream_detail", "100|120|140", "100"),
+    "wifi_power_save": ("wifi_power_save", "auto|off|on", "auto"),
+    "wifi_country": ("wifi_country", "[A-Z]{2}", None),
+    "display_rate": ("display_rate", "72|90|120", None),
+    "lock_after": ("lock_after", "[0-9]{1,5}", None),
+    "time_zone": ("time_zone", "[A-Za-z0-9_+/-]{1,64}", None),
+}
+# The files kept as they are, with the largest that Linux takes
+FILES = {"root_hash": 256, "authorized_keys": 16384, "host_ed25519": 4096, "ssh_from": 512, "wivrn_key": 1024,
+         "pc_address": 64, "pc_autoconnect": 8, "optics.json": 65536}
+# Those that change while Linux runs; the others are the PC's to change, or the image's defaults
+KEPT = ("pc_address", "pc_autoconnect", "wivrn_key")
+# The switches of the lobby start read `lobby` and `none` in Linux
+WORDS = {"client": {"on": "lobby", "off": "none"}}
+
+
+def say(text):
+    print("oqvr-settings: " + text, flush=True)
+
+
+def data(path, most=MAX):
+    """The bytes of a plain file of at most MOST bytes, or None"""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as f:
+        b = f.read(most + 1)
+    return b if len(b) <= most else None
+
+
+def put(path, b, sync=False):
+    fd = os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(b)
+        if sync:
+            f.flush()
+            os.fsync(f.fileno())
+    os.rename(path + ".new", path)
+
+
+def parse(b):
+    """{line's first words: its value}, a damaged file: ValueError"""
+    text = b.decode("ascii")
+    lines = text.split("\n")
+    if lines[0] != HEADER or lines[-1] != "" or len(lines) < 3:
+        raise ValueError("not a settings file")
+    body = "\n".join(lines[:-2]) + "\n"
+    if lines[-2] != "end " + hashlib.sha256(body.encode()).hexdigest():
+        raise ValueError("its checksum is wrong")
+    out = {}
+    for line in lines[1:-2]:
+        kind, _, rest = line.partition(" ")
+        name, _, value = rest.partition(" ")
+        if kind == "file" and name in FILES:
+            if len(binascii.a2b_base64(value, strict_mode=True)) > FILE_MAX:
+                raise ValueError(f"{name} is too long")
+        out[f"{kind} {name}"] = value
+    return out
+
+
+def text_of(s):
+    body = HEADER + "\n" + "".join(f"{k} {v}".rstrip(" ") + "\n" for k, v in sorted(s.items()))
+    return (body + "end " + hashlib.sha256(body.encode()).hexdigest() + "\n").encode()
+
+
+def load():
+    """The settings, and how they were found"""
+    why = "none yet: the defaults"
+    for name in ("settings", "settings.last"):
+        b = data(f"{R}{STORE}/{name}")
+        if b is None:
+            continue
+        try:
+            return parse(b), "" if name == "settings" else f"{why}; the last good ones"
+        except (ValueError, UnicodeDecodeError) as e:
+            why = f"{name} is damaged ({e})"
+    return {}, why if "damaged" not in why else why + "; the defaults"
+
+
+def save(s):
+    d = R + STORE
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    os.chmod(d, 0o700)
+    old, new = data(d + "/settings"), text_of(s)
+    if new == old:
+        return False
+    if len(new) > MAX:
+        raise ValueError("too many settings")
+    if old is not None:
+        try:
+            parse(old)
+            put(d + "/settings.last", old, True)
+        except (ValueError, UnicodeDecodeError):
+            put(d + "/settings.damaged", old, True)
+    put(d + "/settings", new, True)
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+    os.fsync(fd)
+    os.close(fd)
+    return True
+
+
+def option(s, key):
+    _, want, default = OPTS[key]
+    v = s.get("opt " + key)
+    return v if v is not None and re.fullmatch(want, v) else default
+
+
+def offset(zone, now):
+    """The line of the app's utc_offset: the offset in s at NOW, and the next change within a year with its offset"""
+    try:
+        z = zoneinfo.ZoneInfo(zone)
+    except (ValueError, OSError, zoneinfo.ZoneInfoNotFoundError):
+        return None
+    from datetime import datetime, timezone
+
+    def at(t):
+        return int(datetime.fromtimestamp(t, timezone.utc).astimezone(z).utcoffset().total_seconds())
+    first, lo = at(now), now
+    for day in range(1, 367):
+        hi = now + day * 86400
+        if at(hi) != first:
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                lo, hi = (mid, hi) if at(mid) == first else (lo, mid)
+            return f"{first} {hi} {at(hi)}"
+        lo = hi
+    return str(first)
+
+
+def clock(zone=None):
+    zone = zone or (data(f"{R}{USER}/time_zone", 80) or b"UTC").decode("ascii", "replace").strip()
+    line = offset(zone, int(time.time()))
+    if line is None:
+        say("the time zone is not known here: UTC")
+        line = "0"
+    if data(f"{R}{USER}/utc_offset") != (line + "\n").encode():
+        put(f"{R}{USER}/utc_offset", (line + "\n").encode())
+    return 0
+
+
+def apply():
+    s, how = load()
+    # What the first start asked for
+    for w in (data(R + PLACE, 128) or b"").decode("ascii", "replace").splitlines():
+        k, _, v = w.partition(" ")
+        if k in ("wifi_country", "time_zone") and re.fullmatch(OPTS[k][1], v):
+            s["opt " + k] = v
+    d = R + USER
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    os.chmod(d, 0o700)
+    for key, (name, _, _) in OPTS.items():
+        v = option(s, key)
+        if v is not None:
+            put(f"{d}/{name}", (WORDS.get(name, {}).get(v, v) + "\n").encode())
+    for name, most in FILES.items():
+        if "file " + name in s:
+            b = binascii.a2b_base64(s["file " + name])
+            if len(b) <= most:
+                put(f"{d}/{name}", b)
+            else:
+                say(f"{name} is too long: left out")
+    clock(option(s, "time_zone"))
+    say(f"applied{': ' + how if how else ''}")
+    return 0
+
+
+def keep():
+    s, _ = load()
+    d = R + USER
+    for key, (name, want, default) in OPTS.items():
+        b = data(f"{d}/{name}", 80)
+        if b is None:
+            continue
+        v = b.decode("ascii", "replace").split("\n")[0]
+        v = {w: k for k, w in WORDS.get(name, {}).items()}.get(v, v)
+        if re.fullmatch(want, v) and (v != default or "opt " + key in s):
+            s["opt " + key] = v
+    for name in KEPT:
+        most = FILES[name]
+        b = data(f"{d}/{name}", most)
+        # The streaming client makes a key of its own when it has none
+        if b is None and name == "wivrn_key":
+            b = data(R + WIVRN_KEY, most)
+        if b:
+            s["file " + name] = binascii.b2a_base64(b, newline=False).decode()
+        elif b is not None:
+            s.pop("file " + name, None)
+    if save(s):
+        say("kept")
+    return 0
+
+
+def names():
+    """Networks are NetworkManager's: its files' ssid= lines, and their names for enterprise networks"""
+    out = set()
+    d = R + "/var/lib/NetworkManager/system-connections"
+    for root, _, files in os.walk(d) if os.path.isdir(d) else []:
+        for f in files:
+            for line in (data(f"{root}/{f}", 65536) or b"").decode("utf-8", "replace").splitlines():
+                k, _, v = line.partition("=")
+                if k in ("ssid", "identity", "anonymous-identity", "domain-suffix-match") and v:
+                    # An SSID that is not text is a list of its bytes
+                    if re.fullmatch(r"([0-9]+;){2,}", v):
+                        v = bytes(int(x) & 255 for x in v[:-1].split(";")).decode("utf-8", "replace")
+                    out.add(v)
+    pc = (data(f"{R}{USER}/pc_address", 64) or b"").decode("ascii", "replace").strip().split(":")[0]
+    out.add(pc)
+    keys = (data(f"{R}{USER}/authorized_keys", 16384) or b"").decode("utf-8", "replace")
+    out.update(w[-1] for w in (line.split(None, 2) for line in keys.splitlines()) if len(w) == 3)
+    for n in sorted((n for n in out if len(n) >= 3), key=len, reverse=True):
+        print(n)
+    return 0
+
+
+def main(a):
+    global R
+    t = os.environ.get("OQVR_TEST_ROOT")
+    if t:
+        if not t.startswith("/") or not os.path.isfile(t + "/OQVR_TEST_ROOT"):
+            sys.exit("oqvr-settings: OQVR_TEST_ROOT has no marker file")
+        R = t
+    verbs = {"apply": apply, "keep": keep, "clock": clock, "names": names}
+    if len(a) != 1 or a[0] not in verbs:
+        print("usage: oqvr-settings apply | keep | clock | names", file=sys.stderr)
+        return 2
+    os.umask(0o077)
+    try:
+        return verbs[a[0]]()
+    except (OSError, ValueError) as e:
+        say(f"{a[0]} failed: {e}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -86,6 +86,21 @@
  *                                 menu closes with it (pushed to watchers), so the headset does not wake with the
  *                                 application paused behind a menu nobody opened
  *   return                        the init's return request (/tmp/oqvr/boot-return), as the power key's 3-6 s hold
+ *   return android                on a start without the app: Android at power-on from now on (oqvr-choice), then the
+ *                                 same request; refused where that cannot be set (status: android no)
+ *   lock                          lock on|off: the lock of a start without the app (oqvr-state). While it is on, only
+ *                                 ping, warn, watch, lock, sleep, return and a short status are answered
+ *   lock now                      locks
+ *   lock after SECONDS            how long off the head until it locks (60 to 86400); kept with the settings
+ *   lock pin OLD NEW              another PIN (oqvr-state pin): "ok", or "err" with the reason. Up to a minute
+ *   lock try PIN                  "ok" and open, or "err left N"; at 0 the headset restarts
+ *                                 While it is locked the sound and the microphone are off (oqvr-vol mute), also what a
+ *                                 stream switches on meanwhile
+ *   usb on|off                    the USB interface for the PC (oqvr-usb.service) for this start: nothing of it runs until
+ *                                 then. Only on a start without the app, with its program in the image
+ * On a start without the app (/run/oqvr-state/ended, which the bring-up makes) the status also has: lock on|off |
+ * android yes|no (whether `return android` can work) | usb on|off | ended WHY (how the last start ended); a watcher also gets "lock
+ * on|off" at once and at each change.
  *   wifi status|list|saved|scan|forget ID
  *   wifi connect SSIDHEX [PASSHEX | peap|ttls USERHEX PASSHEX SERVER]
  *                                 oqvr-wifi's verb of that name (its header says what each does and answers), run in a
@@ -124,6 +139,7 @@
  * An action that fails is answered with the reason in words (bt_why). While Bluetooth is off because it failed, the
  * status has a line "bt why TEXT" after "bt mode off": the bring-up's own reason.
  *
+ * The lock's PINs go to oqvr-state in the same way.
  * A Wi-Fi password is only ever in the request line and in the pipe to oqvr-wifi, never in an argument or a log; the line
  * is wiped after use. A connect is logged without the network's name.
  *
@@ -249,6 +265,20 @@
 #define SYNCED "/run/systemd/timesync/synchronized"
 #define CLOCK_FLOOR 1798070400 /* 2026-12-24: timesyncd says SYNCED too when the kernel refused the new time */
 #define VERSION_FILE "/usr/share/oqvr-update/version"
+#define STATE_BIN "/usr/local/sbin/oqvr-state"
+#define LOCK_FILE "/run/oqvr-state/locked"
+#define LOCK_PIN "/run/oqvr-state/pin" /* there is a PIN on this start */
+#define LOCK_AFTER "300" /* oqvr-state's own */
+#define MUTE_EVERY_S 5
+#define UNMUTE_EVERY_S 15 /* headphones that were not there at the PIN */
+#define ASLEEP "/tmp/oqvr/sleep/asleep"
+#define ENDED_FILE "/run/oqvr-state/ended"
+#define SLEEP_BIN "/usr/bin/oqvr-sleep"
+#define USB_BIN "/usr/libexec/oqvr-usb/oqvr-usbd"
+#define USB_UNIT "oqvr-usb.service"
+#define USB_DIR "/run/oqvr-usb" /* there while the unit runs: its program ends by itself without the cable, at the lock, after an hour */
+#define CHOICE_BIN "/usr/local/sbin/oqvr-choice"
+#define MISC "/dev/disk/by-partlabel/misc"
 #define UPDATE_WAIT_S 35 /* the check's unit allows 30 s, then 2 s to stop */
 
 #define LINE_MAX_B 1024
@@ -309,8 +339,12 @@ static struct {
 	struct signals *sig;     /* shared with the children: a scan writes it, a list reads it */
 	char state[512];         /* the last monitor state line sent to watchers */
 	int menu_open;           /* the system menu's state (the menu verb) */
+	int locked;              /* the lock as last told to watchers */
+	int muted;               /* the lock's silence is on, or was not undone */
+	long muted_at;
+	int mute_bad;            /* said once */
 	char test_env[300];
-} g = { .log_fd = 2 };
+} g = { .log_fd = 2, .muted = 1 };
 
 static volatile sig_atomic_t g_stop;
 
@@ -887,6 +921,10 @@ static int client_cmd(struct client *c, const char *verb, const char *arg, const
 }
 
 static void menu_push(int force_fd);
+static int child_start(struct client *c, char **w, int nw, int (*fn)(struct client *, char **, int), pid_t *slot);
+static int one_of(const char *s, const char *const *values);
+static int set_setting(const char *name, const char *value);
+static long now_s(void);
 
 /* The menu closed from here: whatever runs next would start behind it. */
 static void menu_close(const char *why)
@@ -1034,6 +1072,212 @@ static int v_return(struct client *c)
 	}
 	say("return to Android requested");
 	return reply(c, "ok return requested");
+}
+
+/* --- a start without the app: its lock, and the way to Android ------------------------------------------------- */
+
+static int here(const char *rel)
+{
+	char p[512];
+	path(p, sizeof(p), rel);
+	return access(p, F_OK) == 0;
+}
+
+/* Whether power-on can be set to Android from here: Linux is its choice, and the field can be written. A block device
+ * is not written in this release (as oqvr-choice). */
+static int android_can(void)
+{
+	char bin[512], misc[512], out[OUT_MAX];
+	char *argv[] = { bin, misc, "show", NULL };
+	struct stat st;
+
+	path(bin, sizeof(bin), CHOICE_BIN);
+	path(misc, sizeof(misc), MISC);
+	return access(bin, X_OK) == 0 && stat(misc, &st) == 0 && S_ISREG(st.st_mode) &&
+	       run(argv, out, sizeof(out), RUN_MAX_S) == 0 && !strncmp(out, "linux", 5);
+}
+
+static int v_return_android(struct client *c)
+{
+	char bin[512], misc[512], out[OUT_MAX];
+	char *argv[] = { bin, misc, "android", NULL };
+
+	if (!here(ENDED_FILE) || !android_can())
+		return reply(c, "err Android cannot be set for power-on here");
+	path(bin, sizeof(bin), CHOICE_BIN);
+	path(misc, sizeof(misc), MISC);
+	/* writes: the power-on choice in misc (oqvr-choice android), before anything ends */
+	if (run(argv, out, sizeof(out), RUN_MAX_S))
+		return reply(c, "err power-on still starts Linux");
+	say("Android at power-on");
+	return v_return(c);
+}
+
+/* oqvr-state VERB with the PINs through a pipe, in a child of its own: 1 ok, 0 not (its words in out), -1 not run and said */
+static int state_pin(struct client *c, char *verb, const char *a, const char *b, char *out)
+{
+	char bin[512];
+	int in[2], from[2], status = -1;
+	size_t got = 0;
+	ssize_t n;
+	pid_t pid;
+
+	path(bin, sizeof(bin), STATE_BIN);
+	if (pipe2(in, O_CLOEXEC) < 0 || pipe2(from, O_CLOEXEC) < 0)
+		return reply(c, "err no pipe");
+	/* at most a request line: it fits in the pipe */
+	if (dprintf(in[1], "%s%s%s\n", a, b ? " " : "", b ? b : "") < 0)
+		return reply(c, "err no pipe");
+	close(in[1]);
+	pid = fork();
+	if (pid < 0)
+		return reply(c, "err no process");
+	if (pid == 0) {
+		char *argv[] = { bin, verb, NULL };
+		dup2(in[0], 0);
+		dup2(from[1], 1);
+		execve(bin, argv, ENV);
+		_exit(127);
+	}
+	close(from[1]);
+	while (got < OUT_MAX - 1 && (n = read(from[0], out + got, OUT_MAX - 1 - got)) > 0)
+		got += (size_t)n;
+	out[got] = 0;
+	while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+		;
+	out[strcspn(out, "\n")] = 0;
+	return WIFEXITED(status) && !WEXITSTATUS(status) && !strcmp(out, "ok") ? 1 : 0;
+}
+
+static int lock_pin(struct client *c, char **w, int nw)
+{
+	char out[OUT_MAX] = "";
+	int left;
+
+	(void)nw;
+	switch (state_pin(c, "pin", w[2], w[3], out)) {
+	case 1: return reply(c, "ok");
+	case 0: break;
+	default: return -1;
+	}
+	if (sscanf(out, "left %d", &left) == 1)
+		return reply(c, "err Wrong PIN. %d tries left.", left);
+	return reply(c, "err %.120s", out[0] ? out : "the PIN could not be changed");
+}
+
+static int lock_try(struct client *c, char **w, int nw)
+{
+	char sleep[512], out[OUT_MAX] = "";
+
+	(void)nw;
+	switch (state_pin(c, "try", w[2], NULL, out)) {
+	case 1: break;
+	case 0: return reply(c, "err %s", strncmp(out, "left ", 5) ? "the PIN could not be checked" : out);
+	default: return -1;
+	}
+	/* what the sleep froze goes on */
+	path(sleep, sizeof(sleep), SLEEP_BIN);
+	char *argv[] = { sleep, "thaw", NULL };
+	run(argv, out, sizeof(out), RUN_MAX_S);
+	return reply(c, "ok");
+}
+
+static int v_lock(struct client *c, char **w, int nw)
+{
+	char bin[512], out[OUT_MAX];
+
+	if (nw == 1) {
+		reply(c, "lock %s", here(LOCK_FILE) ? "on" : "off");
+		return reply(c, "ok");
+	}
+	if (nw == 2 && !strcmp(w[1], "now")) {
+		char *argv[] = { bin, "lock", "the menu", NULL };
+		if (!here(LOCK_PIN))
+			return reply(c, "err there is no PIN on this start");
+		path(bin, sizeof(bin), STATE_BIN);
+		run(argv, out, sizeof(out), RUN_MAX_S);
+		return reply(c, here(LOCK_FILE) ? "ok" : "err not locked");
+	}
+	if (nw == 3 && !strcmp(w[1], "try") && is_uint(w[2], 12)) {
+		if (!here(LOCK_FILE))
+			return reply(c, "ok");
+		return g.job_child ? reply(c, "err busy") : child_start(c, w, nw, lock_try, &g.job_child);
+	}
+	/* The rest is for an open headset; behind the lock only the PIN is */
+	if (here(LOCK_FILE) || !here(LOCK_PIN))
+		return reply(c, "err locked, or without a PIN");
+	if (nw == 3 && !strcmp(w[1], "after") && is_uint(w[2], 5) && atoi(w[2]) >= 60 && atoi(w[2]) <= 86400)
+		return set_setting("lock_after", w[2]) < 0 ? reply(c, "err not kept: %s", strerror(errno)) : reply(c, "ok");
+	if (nw == 4 && !strcmp(w[1], "pin") && is_uint(w[2], 12) && is_uint(w[3], 12))
+		return g.job_child ? reply(c, "err busy") : child_start(c, w, nw, lock_pin, &g.job_child);
+	return reply(c, "err usage: lock [now | try PIN | after SECONDS | pin OLD NEW]");
+}
+
+/* What is answered behind the lock */
+static int lock_lets(char **w)
+{
+	static const char *const V[] = { "ping", "warn", "watch", "lock", "sleep", "return", NULL };
+	return one_of(w[0], V);
+}
+
+static int usb_unit(char *verb)
+{
+	char bin[512], out[OUT_MAX];
+	char *argv[] = { bin, "--no-block", verb, USB_UNIT, NULL };
+
+	path(bin, sizeof(bin), SYSTEMCTL_BIN);
+	return run(argv, out, sizeof(out), RUN_MAX_S);
+}
+
+static int v_usb(struct client *c, char **w, int nw)
+{
+	if (!here(ENDED_FILE) || !here(USB_BIN))
+		return reply(c, "err no USB interface on this start");
+	if (nw == 2 && (!strcmp(w[1], "on") || !strcmp(w[1], "off"))) {
+		int rc = usb_unit(!strcmp(w[1], "on") ? "start" : "stop");
+		return rc ? reply(c, "err systemctl rc %d", rc) : reply(c, "ok");
+	}
+	return reply(c, "err usage: usb on|off");
+}
+
+/* The lock's silence: at once, again every few seconds for what a stream switched on meanwhile (not asleep: nothing
+ * starts then), and undone with the PIN, or by a daemon that starts after it. */
+static void mute_tick(int changed)
+{
+	char bin[512], out[OUT_MAX];
+	char *argv[] = { bin, g.locked ? "mute" : "unmute", NULL };
+	long now = now_s();
+
+	if (!here(ENDED_FILE) || (!g.locked && !g.muted))
+		return;
+	if (!changed && (now - g.muted_at < (g.locked ? MUTE_EVERY_S : UNMUTE_EVERY_S) || (g.locked && here(ASLEEP))))
+		return;
+	g.muted_at = now;
+	path(bin, sizeof(bin), VOL_BIN);
+	if (g.locked)
+		g.muted = 1;
+	int bad = run(argv, out, sizeof(out), RUN_MAX_S) != 0;
+	if (bad && !g.mute_bad)
+		say("%s: %.120s", argv[1], out);
+	g.mute_bad = bad;
+	if (!bad && !g.locked)
+		g.muted = 0;
+}
+
+static void lock_status(struct client *c)
+{
+	char l[256];
+
+	if (!here(ENDED_FILE))
+		return;
+	reply(c, "lock %s", here(LOCK_FILE) ? "on" : "off");
+	reply(c, "android %s", android_can() ? "yes" : "no");
+	if (here(LOCK_PIN) && !here(LOCK_FILE))
+		reply(c, "lock after %s", read_line(USER_DIR "/lock_after", l, sizeof(l)) == 0 && is_uint(l, 5) ? l : LOCK_AFTER);
+	if (here(USB_BIN) && !here(LOCK_FILE))
+		reply(c, "usb %s", here(USB_DIR) ? "on" : "off");
+	if (read_line(ENDED_FILE, l, sizeof(l)) == 0 && l[0])
+		reply(c, "ended %.160s", l);
 }
 
 /* The user's sound settings, as the lobby reads them: a file's first word if it is one of the values, else the
@@ -2069,6 +2313,11 @@ static void v_status(struct client *c)
 {
 	char l[512], bin[512], out[OUT_MAX];
 	reply(c, "monitor %s", read_line(STATE_FILE, l, sizeof(l)) == 0 ? l : "none");
+	lock_status(c);
+	if (here(LOCK_FILE)) {
+		reply(c, "ok");
+		return;
+	}
 	path(bin, sizeof(bin), CLIENT_BIN);
 	char *ca[] = { bin, "status", NULL };
 	run(ca, out, sizeof(out), RUN_MAX_S);
@@ -2127,6 +2376,27 @@ static void menu_push(int force_fd)
 	}
 }
 
+/* The lock: a change goes to every watcher, and the menu closes when it comes on. To force_fd at once, if there is one. */
+static void lock_tick(int force_fd)
+{
+	int k, on = here(LOCK_FILE), changed = on != g.locked;
+
+	if (changed) {
+		g.locked = on;
+		say("lock %s", on ? "on" : "off");
+		if (on)
+			menu_close("locked");
+	}
+	mute_tick(changed);
+	if (!changed && (force_fd < 0 || !here(LOCK_PIN)))
+		return;
+	for (k = 0; k < CLIENTS_MAX; k++) {
+		struct client *c = &g.cl[k];
+		if (c->fd >= 0 && c->watch && (changed || c->fd == force_fd))
+			reply(c, "lock %s", on ? "on" : "off");
+	}
+}
+
 /* Once a second: the menu opened for a stream that waits for video, once per wait. */
 static void stream_tick(void)
 {
@@ -2141,7 +2411,7 @@ static void stream_tick(void)
 	if (g.waiting_told || now_s() - g.waiting_since < STREAM_WAIT_S)
 		return;
 	g.waiting_told = 1;
-	if (!g.menu_open) {
+	if (!g.menu_open && !g.locked) {
 		g.menu_open = 1;
 		say("system menu open (the stream waits for video)");
 		menu_push(-1);
@@ -2195,10 +2465,12 @@ static int handle(struct client *c, char *line)
 	if (strcmp(w[0], "wifi") || nw < 2 || strcmp(w[1], "connect"))
 		say("request: %s%s%s", w[0], nw > 1 ? " " : "", nw > 1 ? w[1] : "");
 
+	if (here(LOCK_FILE) && strcmp(w[0], "status") && !lock_lets(w))
+		return reply(c, "err locked");
 	if (!strcmp(w[0], "ping") && nw == 1)
 		reply(c, "ok oqvr-menud 1");
 	else if (!strcmp(w[0], "help") && nw == 1) {
-		reply(c, "verbs ping help status warn watch menu vol sound app pc rate report sleep return wifi bt update");
+		reply(c, "verbs ping help status warn watch menu vol sound app pc rate report sleep return lock usb wifi bt update");
 		reply(c, "ok");
 	} else if (!strcmp(w[0], "status") && nw == 1)
 		v_status(c);
@@ -2211,7 +2483,12 @@ static int handle(struct client *c, char *line)
 		reply(c, "ok watching");
 		watch_tick(c->fd);
 		menu_push(c->fd);
-	} else if (!strcmp(w[0], "menu"))
+		lock_tick(c->fd);
+	} else if (!strcmp(w[0], "lock"))
+		v_lock(c, w, nw);
+	else if (!strcmp(w[0], "usb"))
+		v_usb(c, w, nw);
+	else if (!strcmp(w[0], "menu"))
 		v_menu(c, w, nw);
 	else if (!strcmp(w[0], "vol"))
 		v_vol(c, w, nw);
@@ -2229,6 +2506,8 @@ static int handle(struct client *c, char *line)
 		v_sleep(c);
 	else if (!strcmp(w[0], "return") && nw == 1)
 		v_return(c);
+	else if (!strcmp(w[0], "return") && nw == 2 && !strcmp(w[1], "android"))
+		v_return_android(c);
 	else if (!strcmp(w[0], "wifi"))
 		v_wifi(c, w, nw);
 	else if (!strcmp(w[0], "bt"))
@@ -2605,6 +2884,7 @@ int main(int argc, char **argv)
 		if (g.seconds && now - t_start >= g.seconds)
 			break;
 		reap();
+		lock_tick(-1);
 		if (now != last_tick) {
 			last_tick = now;
 			watch_tick(-1);

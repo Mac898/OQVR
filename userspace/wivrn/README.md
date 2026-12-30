@@ -47,7 +47,7 @@ Only one of them can run at a time. SIGTERM or Ctrl-C ends a run cleanly. The se
 | `OQVR_CTRL_HAPTICS` | 0 | 1 passes the application's vibration on |
 | `OQVR_WV_PIN` | none | the server's pairing PIN |
 
-`oqvr-vol up` and `down` (3 dB) and `set DB` (steps of 0.75 dB) change the volume during a run, also that of Bluetooth headphones while they play.
+`oqvr-vol up` and `down` (3 dB) and `set DB` (steps of 0.75 dB) change the volume during a run, also that of Bluetooth headphones while they play. `mute` and `unmute` are for the lock.
 The level last set for the speaker and for wired headphones is where the next run or Steam Link stream starts; without
 one it is -15 dB on the speaker and -12 dB on headphones. It is kept in `/var/lib/oqvr/level`: across sessions with the
 read-write volume, else until the return to Android.

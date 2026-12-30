@@ -35,6 +35,7 @@ IMAGE_INSTALL = " \
     python3-json \
     e2fsprogs-mke2fs \
     e2fsprogs-e2fsck \
+    cryptsetup \
     util-linux-dmesg \
     util-linux-taskset \
     util-linux-chrt \
@@ -118,6 +119,16 @@ rwvol_tools() {
 }
 ROOTFS_POSTPROCESS_COMMAND += "rwvol_tools;"
 
+# The state partition's cryptsetup in the same way: in /usr/libexec/oqvr-state, where only oqvr-state runs it.
+state_tools() {
+	f=${IMAGE_ROOTFS}/usr/sbin/cryptsetup
+	[ -f $f ] && [ ! -L $f ] || bbfatal "no cryptsetup"
+	install -d -m 0700 ${IMAGE_ROOTFS}/usr/libexec/oqvr-state
+	cp $f ${IMAGE_ROOTFS}/usr/libexec/oqvr-state/cryptsetup
+	chmod 0700 ${IMAGE_ROOTFS}/usr/libexec/oqvr-state/cryptsetup
+}
+ROOTFS_POSTPROCESS_COMMAND += "state_tools;"
+
 # Programs that can write hardware state are not shipped (BusyBox applet links included), as the image before:
 # block devices and flash; I2C (PMIC, charger, fuel gauge) and PCI config writes; serial line tools (the display's
 # backlight MCU is ttyHS13); watchdog openers; framebuffer modesets and display-driving Vulkan demos; RTC, suspend,
@@ -125,7 +136,7 @@ ROOTFS_POSTPROCESS_COMMAND += "rwvol_tools;"
 # other vendors' firmware and configuration commands. Not a guard on its own: the host's command filter is.
 OQVR_STRIP = "mkfs mkfs.* mke2fs mke2fs.* mkswap mkdosfs fdisk sfdisk cfdisk gdisk sgdisk parted \
     partx partprobe addpart delpart resizepart blkdiscard blkzone blkpr wipefs \
-    tune2fs resize2fs fsck fsck.* e2fsck e2fsck.* hdparm losetup swapon swapoff swaplabel \
+    cryptsetup dmsetup dmstats tune2fs resize2fs fsck fsck.* e2fsck e2fsck.* hdparm losetup swapon swapoff swaplabel \
     blockdev fsfreeze fstrim shred eject raidautorun nbd-client \
     flash_erase flash_eraseall flashcp nandwrite nanddump mtd_debug ubiformat fastboot \
     i2cset i2ctransfer setpci pcilmr \

@@ -406,6 +406,7 @@ led_worker() {
 #            the next
 #   ended    the last program ended and none has followed for SCR_GONE looks, not asleep: its end in words, the way back
 #   return   the return to Android, with its reason
+#   pin      the PIN of a start without the app (oqvr-state), whose lines are in /tmp/oqvr/pin
 # Stage 1 sets it up (screen_setup); stage 2 goes on only where that worked (/tmp/oqvr/screen). Where it did not, the
 # kernel log is drawn as before.
 SCR_LOG=8
@@ -483,6 +484,8 @@ scr_look() {
 	if [ -d "$R/tmp/oqvr/boot-warm.lock" ] || [ -e "$R/tmp/oqvr/boot-return" ]; then
 		SCR_M=return SCR_WHY=
 		read -r SCR_WHY 2>/dev/null < "$R/tmp/oqvr/boot-warm" || read -r SCR_WHY 2>/dev/null < "$R/tmp/oqvr/boot-return"
+	elif [ -e "$R/tmp/oqvr/pin" ]; then
+		SCR_M=pin
 	elif scr_alive "$scr_c/pid" || scr_alive "$scr_c/sup"; then
 		SCR_M=still scr_g=0
 	elif [ ! -e "$R/tmp/oqvr/sleep/asleep" ] && scr_alive "$R/run/oqvr-packages/progress"; then
@@ -555,6 +558,21 @@ scr_count() {
 	scr_n=$scr_i
 	scr_mid 31 0 "$scr_i"
 }
+# The four lines of the PIN's screen: a title, a line, what is typed; drawn when they changed.
+scr_pin() {
+	scr_i=$(cat "$R/tmp/oqvr/pin" 2>/dev/null)
+	[ "$scr_i" != "$scr_n" ] || return 0
+	scr_n=$scr_i
+	scr_y=26
+	printf '%s\n' "$scr_i" | while IFS= read -r scr_e; do
+		case $scr_y in 26) scr_mid 26 1 "$scr_e" ;; *) scr_mid "$scr_y" 0 "$scr_e" ;; esac
+		scr_y=$((scr_y + 2))
+	done
+	# A line that is not there any more
+	for scr_y in 28 30 32; do
+		[ "$(printf '%s\n' "$scr_i" | wc -l)" -gt $(((scr_y - 26) / 2)) ] || scr_mid "$scr_y" 0 ''
+	done
+}
 screen_worker() {
 	trap '' HUP INT
 	[ -e "$R/tmp/oqvr/screen" ] && scr_open || return 0
@@ -570,6 +588,7 @@ screen_worker() {
 			case $SCR_M in
 			boot) scr_page; scr_in= ;;
 			install) scr_mid 29 1 "Installing programs"; scr_n= ;;
+			pin) scr_n= ;;
 			still)
 				scr_mid 29 1 "OQVR"
 				scr_mid 31 0 "One moment"
@@ -594,6 +613,9 @@ screen_worker() {
 		elif [ "$SCR_M" = install ]; then
 			scr_count
 			sleep 0.2
+		elif [ "$SCR_M" = pin ]; then
+			scr_pin
+			sleep 0.1
 		else
 			sleep 2
 		fi

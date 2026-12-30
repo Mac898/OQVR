@@ -1051,9 +1051,11 @@ stage init ok "mode=$MODE release=$(uname -r)"
 # initramfs did not unpack, the switch cannot be read and the shell stays off. The way back to Android (the power
 # key, the return request, the monitor, the watchdog) and the logs (pstore) never depend on it.
 CONSOLE=/bin/sh
+WITHOUT_APP=
 set -f
 for arg in $(cat "$R/proc/cmdline" 2>/dev/null); do
-	case $arg in oqvr_boot_console=*) CONSOLE=/bin/login; [ "$arg" = oqvr_boot_console=login ] || log "unknown $arg: login" ;; esac
+	case $arg in oqvr_boot_console=*) CONSOLE=/bin/login; [ "$arg" = oqvr_boot_console=login ] || log "unknown $arg: login" ;;
+	oqvr_system=?*) WITHOUT_APP=1 ;; esac
 done
 set +f
 USB_SHELL="on $CONSOLE"
@@ -1061,6 +1063,8 @@ USER_EXPECTED=
 [ "$MODE" = autonomous ] && grep -q '"user_bundle"' "$R/sys/kernel/quest2_handoff/manifest" 2>/dev/null && USER_EXPECTED=1
 if [ -n "$USER_EXPECTED" ] && { [ ! -d "$R/etc/oqvr/user" ] || dmesg 2>/dev/null | grep -q 'Initramfs unpacking failed'; }; then
 	USB_SHELL="off the launch's user settings did not arrive (/etc/oqvr/user missing or the initramfs did not unpack)"
+elif [ -n "$WITHOUT_APP" ]; then
+	USB_SHELL="off until the settings are read (a start without the app)"
 elif [ "$MODE" = autonomous ] && [ -d "$R/etc/oqvr/user" ]; then
 	us=
 	read -r us 2>/dev/null < "$R/etc/oqvr/user/usb_shell"

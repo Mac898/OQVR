@@ -714,12 +714,54 @@ static int prepare(enum content c, const char **was)
 	return 0;
 }
 
+/* A start without the app: the starter names the system it took on the kernel's command line */
+static int cmdline_cold(const char *cmd)
+{
+	static const char w[] = "oqvr_system=";
+
+	for (const char *p = cmd; (p = strstr(p, w)); p++)
+		if (p == cmd || p[-1] == ' ')
+			return 1;
+	return 0;
+}
+
+/* There qkx-vol is the state partition that oqvr-state opened, a LUKS2 mapping by its dm uuid */
+static int cold_start(void)
+{
+	char cmd[4096];
+
+	return !read_small("/proc/cmdline", cmd, sizeof(cmd)) && cmdline_cold(cmd);
+}
+
+static int ready_cold(unsigned int *maj, unsigned int *min)
+{
+	char p[128], v[256];
+	int ro;
+
+	if (dm_find(DM_NAME, maj, min, &ro)) {
+		say("stop", "the state partition is not open");
+		return -1;
+	}
+	snprintf(p, sizeof(p), "/sys/dev/block/%u:%u/dm/uuid", *maj, *min);
+	if (read_small(p, v, sizeof(v)) || strncmp(v, "CRYPT-LUKS2-", 12)) {
+		say("stop", "%s is not an opened LUKS2 partition", DM_NAME);
+		return -1;
+	}
+	if (ro != 0) {
+		say("stop", "%s is read-only", DM_NAME);
+		return -1;
+	}
+	return dev_node(*maj, *min);
+}
+
 /* The checks every verb but close needs: the handoff made qkx-vol read-write, its node is DEV */
 static int ready(unsigned int *maj, unsigned int *min)
 {
 	char st[4096], line[512];
 	int ro;
 
+	if (cold_start())
+		return ready_cold(maj, min);
 	if (read_small(STATUS, st, sizeof(st))) {
 		say("stop", "no %s (kernel without the userdata handoff)", STATUS);
 		return -1;
@@ -1602,6 +1644,8 @@ static int selftest(void)
 	int fails = 0;
 
 #define T(cond, what) do { if (!(cond)) { printf("selftest FAIL %s\n", what); fails++; } } while (0)
+	T(cmdline_cold("a=1 oqvr_system=oqvr_sys1\n") && !cmdline_cold("a=1 xoqvr_system=1") && !cmdline_cold("quiet"),
+	  "the command line's word");
 	memset(b, 0, sizeof(b));
 	T(probe(b, sizeof(b)) == C_ZERO, "zeros");
 	b[EXT_MAGIC_OFF] = 0x53;

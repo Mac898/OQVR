@@ -1,0 +1,898 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""oqvr-state: the state partition of a headset that starts Linux without the app: its PIN at the start, its lock.
+
+  oqvr-state open         ask for the PIN on the screen and open the partition as /dev/mapper/qkx-vol, where oqvr-rwvol
+                          takes over as it does for the app's volume. A blank partition is set up first: a PIN, then a
+                          recovery key, shown once
+  oqvr-state lock WHY     lock the running headset; does nothing on a start without a PIN
+  oqvr-state asleep HOW   the sleep begins: `key` locks at once, `light` only notes the time
+  oqvr-state awake        the headset wakes: locked if it slept for longer than the user's lock_after
+  oqvr-state try          one PIN from stdin against the lock: exit 0 and unlocked, or 1 and `left N`. At none left the
+                          headset restarts to the PIN of the start
+  oqvr-state pin          a new PIN: "OLD NEW" from stdin. A wrong OLD counts as a try against the lock
+  oqvr-state --selftest
+
+The partition is LUKS2 with Argon2id. Key slots: 1 the recovery key, 0 and 2 the PIN (the free one takes a new PIN before
+the old one goes, so that a power cut leaves one that opens). A token of our own type, `oqvr-ready`, says that the set-up
+ended; without it nothing was stored yet and the set-up runs again.
+
+What the PIN does and does not: it keeps the data from Android and from someone with the headset in the hand. It does
+not keep it from someone who copies the storage and tries the million six-digit PINs elsewhere: nothing limits tries on a
+copy. The waits below hold for one start only.
+
+The recovery key can be saved on the PC instead of written down: only when the user picks that while the set-up shows it,
+the interface of the menu's "Connect to PC" is started and the key is in KEY_FILE (RAM, root's), for as long as the set-up
+shows it. In that time any program on that PC that may open the headset can read it, as well as root here. Not over SSH:
+at the first start there is no network yet and no login. The last four digits are asked for either way.
+
+Never on a command line, in a log or on storage: the PIN, the recovery key, a hash of the PIN. cryptsetup gets keys
+through pipes. The lock's check is a salted hash in root's part of the RAM (/run/oqvr-state).
+
+A block device is refused (BLOCK_DEVICES): only an image file is opened, named by OQVR_STATE_IMAGE.
+Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) every path is under it.
+"""
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import re
+import select
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import time
+
+BLOCK_DEVICES = False
+PART = "oqvr_state"
+MAPPED = "qkx-vol"
+CRYPTSETUP = "/usr/libexec/oqvr-state/cryptsetup"
+CTRLLINK = "/usr/bin/oqvr-ctrllink"
+RUN = "/run/oqvr-state"
+SCREEN = "/tmp/oqvr/pin"
+RETURN = "/tmp/oqvr/boot-return"
+BACKLIGHT = "/sys/class/backlight/ae94000.dsi.0/brightness"
+LOCK_AFTER = "/tmp/oqvr/user/lock_after"
+ZONEINFO = "/usr/share/zoneinfo"
+KEY_FILE = "/run/oqvr-state/recovery-key"
+USB = "/usr/libexec/oqvr-usb/oqvr-usb-helper"
+USB_UNIT = "oqvr-usb.service"
+USB_DIR = "/run/oqvr-usb"        # there while that unit runs. It ends by itself, as without the cable
+USB_WAIT = 5                     # s for its start
+SYSTEMCTL = "/usr/bin/systemctl"
+
+PIN_MIN, PIN_MAX = 6, 12
+RECOVERY = 24                    # digits: 79 bits
+PIN_SLOTS, RECOVERY_SLOT = (0, 2), 1
+# Argon2id: 1 GiB takes a graphics card's memory as well as its time. Fixed, not timed: with a time to keep, cryptsetup
+# takes less memory on a processor that is slow or busy at the set-up
+KDF = ["--pbkdf", "argon2id", "--pbkdf-memory", "1048576", "--pbkdf-parallel", "4", "--pbkdf-force-iterations", "4"]
+# The recovery key has enough bits of its own
+KDF_RECOVERY = ["--pbkdf", "argon2id", "--pbkdf-memory", "65536", "--pbkdf-parallel", "4",
+                "--pbkdf-force-iterations", "4"]
+WAIT = 30                        # s after the 5th and the 10th wrong PIN, and after each from the 11th
+LOCK_TRIES = 5
+LOCK_ITER = 200000
+LOCK_AFTER_DEFAULT = 300         # s asleep
+DARK_AFTER = 60                  # s without a key: a panel left on empties the battery
+HOLD = (3.0, 6.0)                # s: the power key held, as oqvr-sleepd takes it
+BUSY = b"OQVR-FORMATTING\0"      # oqvr-rwvol's mark of a first format to do
+PIN_MEMORY = 1536 << 10          # kB: Argon2's 1 GiB, and room for what runs beside it, which the kernel would end
+BLANK = 32 << 20                 # bytes read at the start: more than the LUKS2 header and the first file system blocks
+SECTOR = 4096
+
+R = ""
+
+
+def root():
+    global R
+    t = os.environ.get("OQVR_TEST_ROOT")
+    if t:
+        if not t.startswith("/") or not os.path.isfile(t + "/OQVR_TEST_ROOT"):
+            sys.exit("oqvr-state: OQVR_TEST_ROOT has no marker file")
+        R = t
+
+
+def say(kind, text):
+    print(f"OQVR_STATE {kind} {text}", flush=True)
+
+
+def uptime():
+    try:
+        with open(R + "/proc/uptime") as f:
+            return float(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def write(path, text):
+    """A file of root's alone, whole or not at all"""
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = path + ".new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.rename(tmp, path)
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def remove(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def ask_return(why):
+    try:
+        os.makedirs(R + "/tmp/oqvr", exist_ok=True)
+        fd = os.open(R + RETURN, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "w") as f:
+            f.write(why + "\n")
+    except FileExistsError:
+        pass
+
+
+# --- the PIN --------------------------------------------------------------------------------------------------------
+
+def pin_fault(p):
+    """Why P is no PIN to take, or None"""
+    if len(p) < PIN_MIN:
+        return f"At least {PIN_MIN} digits"
+    steps = {(int(b) - int(a)) % 10 for a, b in zip(p, p[1:])}
+    if len(steps) == 1 and steps <= {0, 1, 9} or len(set(p)) < 3:
+        return "Too easy to guess"
+    for n in (2, 3):
+        if len(p) % n == 0 and p == p[:n] * (len(p) // n):
+            return "Too easy to guess"
+    return None
+
+
+def wait_after(wrong):
+    return WAIT if wrong in (5, 10) or wrong > 10 else 0
+
+
+def new_recovery():
+    out = ""
+    while len(out) < RECOVERY:
+        out += "".join(str(b % 10) for b in os.urandom(RECOVERY) if b < 250)
+    return out[:RECOVERY]
+
+
+# --- the partition ---------------------------------------------------------------------------------------------------
+
+class Stop(Exception):
+    """The partition stays shut, with the reason in words"""
+
+
+class Return(Exception):
+    """The power key was held"""
+
+
+def target():
+    """The partition's path, or None: this headset has none"""
+    p = os.environ.get("OQVR_STATE_IMAGE")
+    if not p:
+        # By its name in the partition table, as the kernel has it: this may run before the links in /dev/disk
+        d = R + "/sys/class/block"
+        found = [n for n in (os.listdir(d) if os.path.isdir(d) else [])
+                 if f"\nPARTNAME={PART}\n" in "\n" + (read(f"{d}/{n}/uevent") or "") + "\n"]
+        if not found:
+            return None
+        if len(found) > 1:
+            raise Stop(f"{len(found)} partitions are named {PART}")
+        p = f"{R}/dev/{found[0]}"
+    try:
+        st = os.stat(p)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISBLK(st.st_mode) and not BLOCK_DEVICES:
+        raise Stop(f"{p} is a block device: this release opens image files only")
+    if not (stat.S_ISREG(st.st_mode) or stat.S_ISBLK(st.st_mode)):
+        raise Stop(f"{p} is neither a partition nor an image file")
+    return p
+
+
+def cryptsetup(args, *keys):
+    """cryptsetup with ARGS, where {0} and {1} are KEYS through pipes. (exit code, its words)"""
+    fds = []
+    try:
+        for k in keys:
+            r, w = os.pipe()
+            fds.append(r)
+            os.write(w, k.encode())      # at most 24 bytes: they fit in the pipe
+            os.close(w)
+        argv = [R + CRYPTSETUP] + [a.format(*[f"/proc/self/fd/{f}" for f in fds]) for a in args]
+        p = subprocess.run(argv, pass_fds=fds, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, env={"LC_ALL": "C", "PATH": "/usr/sbin:/usr/bin",
+                                                          # the mapping's node made here, not by udev, which may not run yet
+                                                          "DM_DISABLE_UDEV": "1"})
+        return p.returncode, p.stdout.decode(errors="replace").strip()
+    except OSError as e:
+        raise Stop(f"{CRYPTSETUP}: {e.strerror}") from e
+    finally:
+        for f in fds:
+            os.close(f)
+
+
+def must(what, args, *keys):
+    rc, out = cryptsetup(args, *keys)
+    if rc:
+        raise Stop(f"{what}: cryptsetup exit {rc}: {out.splitlines()[-1] if out else 'no words'}")
+    return out
+
+
+class Store:
+    def __init__(self, path):
+        self.path = path
+
+    def kind(self):
+        """blank | ours | cut (a set-up that did not end) | other"""
+        with open(self.path, "rb") as f:
+            if f.seek(0, os.SEEK_END) < 2 * BLANK:
+                raise Stop("the state partition is too small")
+            f.seek(0)
+            head = f.read(6)
+            f.seek(0)
+            left, zero = BLANK, bytes(1 << 20)
+            while left and f.read(len(zero)) == zero:
+                left -= len(zero)
+        if not left:
+            return "blank"
+        # LUKS2's second header begins the same way with other letters: cryptsetup repairs the first from it
+        rc, _ = cryptsetup(["isLuks", "--type", "luks2", self.path])
+        if rc:
+            return "cut" if head == b"LUKS\xba\xbe" else "other"
+        return "ours" if self.meta()["ready"] else "cut"
+
+    def meta(self):
+        d = json.loads(must("the header", ["luksDump", "--dump-json-metadata", self.path]))
+        return {"slots": {int(k) for k in d["keyslots"]},
+                "ready": any(t.get("type") == "oqvr-ready" for t in d["tokens"].values())}
+
+    def format(self, pin, recovery):
+        must("the format", ["luksFormat", "--batch-mode", "--type", "luks2", "--cipher", "aes-xts-plain64", "--key-size",
+                            "512", "--sector-size", str(SECTOR), "--label", "oqvr-state", *KDF, "--key-slot",
+                            str(PIN_SLOTS[0]), "--key-file", "{0}", self.path], pin)
+        must("the recovery key", ["luksAddKey", "--batch-mode", *KDF_RECOVERY, "--new-key-slot", str(RECOVERY_SLOT),
+                                  "--key-slot", str(PIN_SLOTS[0]), "--key-file", "{0}", self.path, "{1}"], pin, recovery)
+
+    def ready(self):
+        """The set-up ended: a file system is wanted, then the token"""
+        end = os.open(f"{R}/dev/mapper/{MAPPED}", os.O_WRONLY)
+        try:
+            size = os.lseek(end, 0, os.SEEK_END)
+            os.pwrite(end, BUSY.ljust(SECTOR, b"\0"), size - SECTOR)
+            os.fsync(end)
+        finally:
+            os.close(end)
+        must("the set-up's end", ["token", "import", "--json-file", "{0}", self.path],
+             json.dumps({"type": "oqvr-ready", "keyslots": []}))
+
+    def open(self, key, slots):
+        """The slot that KEY opened, or None: a wrong key"""
+        have = self.meta()["slots"]
+        for s in slots:
+            if s not in have:
+                continue
+            rc, out = cryptsetup(["open", "--type", "luks2", "--key-slot", str(s), "--key-file", "{0}", self.path, MAPPED],
+                                 key)
+            if rc == 0:
+                return s
+            if rc != 2:                  # 2: no permission, the wrong passphrase
+                raise Stop(f"the partition does not open: cryptsetup exit {rc}: {out[-160:]}")
+        return None
+
+    def drop_other_pin(self, used, key):
+        """A change of the PIN that a power cut ended: the PIN that opened stays"""
+        for s in self.meta()["slots"] & set(PIN_SLOTS) - {used}:
+            must("the old PIN", ["luksKillSlot", "--batch-mode", "--key-file", "{0}", self.path, str(s)], key)
+
+    def change_pin(self, old, pin):
+        """The free slot, with PIN; the old one stays until drop_other_pin"""
+        free = [s for s in PIN_SLOTS if s not in self.meta()["slots"]]
+        if not free:
+            raise Stop("no free key slot")
+        must("the new PIN", ["luksAddKey", "--batch-mode", *KDF, "--new-key-slot", str(free[0]), "--key-file", "{0}",
+                             self.path, "{1}"], old, pin)
+        return free[0]
+
+    def new_pin(self, recovery, pin):
+        have = self.meta()["slots"] & set(PIN_SLOTS)
+        free = [s for s in PIN_SLOTS if s not in have]
+        if not free:
+            must("the old PIN", ["luksKillSlot", "--batch-mode", "--key-file", "{0}", self.path, str(PIN_SLOTS[1])], recovery)
+            free, have = [PIN_SLOTS[1]], {PIN_SLOTS[0]}
+        must("the new PIN", ["luksAddKey", "--batch-mode", *KDF, "--new-key-slot", str(free[0]), "--key-slot",
+                             str(RECOVERY_SLOT), "--key-file", "{0}", self.path, "{1}"], recovery, pin)
+        for s in have:
+            must("the old PIN", ["luksKillSlot", "--batch-mode", "--key-file", "{0}", self.path, str(s)], recovery)
+
+    def erase(self):
+        """Every key gone, then the header: nobody opens the old data again"""
+        if self.kind() in ("ours", "cut"):
+            cryptsetup(["erase", "--batch-mode", self.path])
+        with open(self.path, "r+b", buffering=0) as f:
+            for _ in range(BLANK >> 20):
+                f.write(bytes(1 << 20))
+            os.fsync(f.fileno())
+
+
+# --- keys and controllers ----------------------------------------------------------------------------------------------
+
+EVENT = struct.Struct("llHHi")
+KEY = {114: "down", 115: "up", 116: "power"}
+
+
+class Input:
+    """up, down, pick and erase, from the headset's keys and from the controllers"""
+
+    def __init__(self):
+        self.poll = select.poll()
+        self.devs = {}
+        self.ctl = None
+        self.ctl_at = -1e9
+        self.buf = b""
+        self.stick = {}
+        self.held = {}
+        self.pressed = None
+        self.queue = []
+        self.scan_at = -1e9
+
+    def scan(self):
+        """The keys' devices and the controllers' reader, as they come: looked for every 2 s"""
+        now = time.monotonic()
+        if now - self.scan_at < 2:
+            return
+        self.scan_at = now
+        d = R + "/dev/input"
+        known = set(self.devs.values())
+        for n in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+            p = f"{d}/{n}"
+            if n.startswith("event") and p not in known:
+                try:
+                    fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+                except OSError:
+                    continue
+                self.devs[fd] = p
+                self.poll.register(fd, select.POLLIN)
+        if self.ctl is None and now - self.ctl_at > 5 and os.access(R + CTRLLINK, os.X_OK):
+            self.ctl_at = now
+            self.ctl = subprocess.Popen([R + CTRLLINK, "--seconds", "120"], stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            os.set_blocking(self.ctl.stdout.fileno(), False)
+            self.poll.register(self.ctl.stdout.fileno(), select.POLLIN)
+
+    def close(self):
+        """The sensor hub free again for the runtime"""
+        for fd in self.devs:
+            os.close(fd)
+        self.devs = {}
+        if self.ctl:
+            self.ctl.terminate()
+            try:
+                self.ctl.wait(5)
+            except subprocess.TimeoutExpired:
+                self.ctl.kill()
+                self.ctl.wait()
+            self.ctl.stdout.close()
+            self.ctl = None
+
+    def key(self, code, value):
+        k = KEY.get(code)
+        if k == "power":
+            if value == 1:
+                self.pressed = time.monotonic()
+            elif value == 0 and self.pressed is not None:
+                t = time.monotonic() - self.pressed
+                self.pressed = None
+                if t < HOLD[0]:
+                    self.queue.append("pick")
+                elif t <= HOLD[1]:
+                    raise Return
+        elif k and value:                # 2, a key held down, repeats
+            self.queue.append(k)
+
+    def line(self, w):
+        """One line of oqvr-ctrllink: `oqvr-ctrllink T HAND stick X Y`, `... triggers index A grip B`, `... buttons 0xNN`"""
+        if len(w) < 5 or w[0] != "oqvr-ctrllink":
+            return
+        hand, what = w[2], w[3]
+        try:
+            if what == "stick" and len(w) == 6:
+                y = int(w[5])
+                now = 1 if y > 20000 else -1 if y < -20000 else 0 if abs(y) < 10000 else self.stick.get(hand, 0)
+                if now and now != self.stick.get(hand, 0):
+                    self.queue.append("up" if now > 0 else "down")
+                self.stick[hand] = now
+            elif what == "triggers":
+                self.edge(hand + "t", float(w[5]) > (0.3 if self.held.get(hand + "t") else 0.7), "pick")
+            elif what == "buttons":
+                b = int(w[4], 16)
+                self.edge(hand + "a", bool(b & 1), "pick")
+                self.edge(hand + "b", bool(b & 2), "erase")
+        except ValueError:
+            pass
+
+    def edge(self, name, down, what):
+        if down and not self.held.get(name):
+            self.queue.append(what)
+        self.held[name] = down
+
+    def next(self, timeout):
+        """The next word, or None after TIMEOUT s"""
+        end = time.monotonic() + timeout
+        while not self.queue:
+            self.scan()
+            left = end - time.monotonic()
+            if left <= 0:
+                return None
+            for fd, _ in self.poll.poll(min(left, 0.5) * 1000):
+                if fd in self.devs:
+                    try:
+                        b = os.read(fd, EVENT.size * 64)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        b = b""
+                    if not b:
+                        self.poll.unregister(fd)
+                        os.close(fd)
+                        del self.devs[fd]
+                    for i in range(0, len(b) - EVENT.size + 1, EVENT.size):
+                        _, _, kind, code, value = EVENT.unpack_from(b, i)
+                        if kind == 1:
+                            self.key(code, value)
+                elif self.ctl and fd == self.ctl.stdout.fileno():
+                    b = os.read(fd, 65536)
+                    if not b:
+                        self.poll.unregister(fd)
+                        self.ctl.stdout.close()
+                        self.ctl.wait()
+                        self.ctl = None
+                    *lines, self.buf = (self.buf + b).split(b"\n")
+                    for text in lines:
+                        self.line(text.decode(errors="replace").split())
+        return self.queue.pop(0)
+
+
+# --- the screen ---------------------------------------------------------------------------------------------------------
+
+class Screen:
+    """The lines that oqvr-service draws: a title, a line, and what is typed"""
+
+    def __init__(self, keys):
+        self.keys = keys
+        self.shown = None
+        self.dark = None
+        self.used = time.monotonic()
+
+    def show(self, title, line="", typed="", more=""):
+        t = f"{title}\n{line}\n{typed}\n{more}\n"
+        if t != self.shown:
+            self.shown = t
+            write(R + SCREEN, t)
+
+    def light(self, on):
+        try:
+            if not on:
+                v = (read(R + BACKLIGHT) or "").strip()
+                if v in ("", "0"):
+                    return
+                self.dark = v
+            # writes: the panel's brightness, 0 or what it had
+            with open(R + BACKLIGHT, "w") as f:
+                f.write("0" if not on else self.dark)
+        except OSError as e:
+            say("info", f"the panel's brightness: {e.strerror}")
+        if on:
+            self.dark = None
+
+    def next(self, timeout=1.0):
+        w = self.keys.next(timeout)
+        now = time.monotonic()
+        if w:
+            self.used = now
+            if self.dark:
+                self.light(True)
+                return None
+        elif not self.dark and now - self.used > DARK_AFTER:
+            self.light(False)
+            self.used = now
+        return w
+
+    def wait(self, title, seconds):
+        end = time.monotonic() + seconds
+        while (left := end - time.monotonic()) > 0:
+            self.show(title, f"Wait {int(left) + 1} s")
+            self.next(min(1.0, left))
+        self.keys.queue.clear()
+
+    def message(self, title, line="", seconds=2):
+        self.show(title, line)
+        self.next(seconds)
+
+    def choose(self, title, line, options):
+        at = 0
+        while True:
+            self.show(title, line, f"< {options[at]} >")
+            w = self.next()
+            if w in ("up", "down"):
+                at = (at + (1 if w == "up" else -1)) % len(options)
+            elif w == "pick":
+                return options[at]
+
+    def digits(self, title, line="", most=PIN_MAX, extra=(), secret=True):
+        """The digits typed, or one of EXTRA. The wheel: 0 to 9, OK, erase, EXTRA"""
+        got, at = "", 0
+        while True:
+            wheel = [*"0123456789"] if len(got) < most else []
+            wheel += ["OK", "Erase"] if got else []
+            wheel += extra
+            at %= len(wheel)
+            text = "*" * len(got) if secret else " ".join(got[i:i + 4] for i in range(0, len(got), 4))
+            self.show(title, line, f"{text} < {wheel[at]} >".strip())
+            w = self.next()
+            line = "" if w else line
+            if w in ("up", "down"):
+                at += 1 if w == "up" else -1
+            elif w == "erase":
+                got = got[:-1]
+            elif w == "pick":
+                c = wheel[at]
+                if c == "OK":
+                    return got
+                if c == "Erase":
+                    got = got[:-1]
+                elif len(c) > 1:
+                    return c
+                else:
+                    got += c
+                    if len(got) == most:
+                        at = 0           # OK
+
+
+# --- the start ------------------------------------------------------------------------------------------------------------
+
+def ask_new_pin(scr):
+    line = f"{PIN_MIN} digits or more"
+    while True:
+        pin = scr.digits("Choose a PIN", line)
+        line = pin_fault(pin)
+        if line:
+            continue
+        if scr.digits("The same PIN again") == pin:
+            return pin
+        line = "The two were not the same"
+
+
+def to_pc(key):
+    """KEY for the PC to fetch, over the interface of "Connect to PC"; None: no longer. Whether it can be"""
+    if key is None:
+        if os.path.exists(R + KEY_FILE):
+            remove(R + KEY_FILE)
+            usb("stop")
+        return False
+    write(R + KEY_FILE, key + "\n")
+    if usb("start"):
+        return True
+    remove(R + KEY_FILE)
+    return False
+
+
+def usb(verb):
+    try:
+        return subprocess.run([R + SYSTEMCTL, "--no-block", verb, USB_UNIT], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def show_recovery(scr, line, key, groups):
+    """Until the user goes on. Up or down: saved on the PC instead, where the image has the interface"""
+    # Only with a helper that knows the request
+    can, on, since = "recovery-key)" in (read(R + USB) or ""), False, 0
+    while True:
+        up = on and os.path.isdir(R + USB_DIR)
+        if up:
+            since = 0
+        elif on and (not since or time.monotonic() - since > USB_WAIT):
+            on = to_pc(None)
+            line = "The PC cannot read it now"
+        s = "A connected PC can read it now" if up else "One moment" if on else line
+        scr.show("Your recovery key", s, " ".join(groups[:3]),
+                 " ".join(groups[3:]) + ("   < Save on PC: volume key >" if can and not on else ""))
+        w = scr.next()
+        if w == "pick":
+            return
+        if w in ("up", "down") and can and not on:
+            on, since = to_pc(key), time.monotonic()
+            if not on:
+                line = "The PC cannot read it now"
+
+
+def set_up(store, scr):
+    pin = ask_new_pin(scr)
+    scr.show("One moment")
+    recovery = new_recovery()
+    store.format(pin, recovery)
+    groups = [recovery[i:i + 4] for i in range(0, RECOVERY, 4)]
+    line = "It opens your data without the PIN"
+    while True:
+        # Confirmed by its last digits: without it a forgotten PIN costs all the data
+        try:
+            show_recovery(scr, line, recovery, groups)
+        finally:
+            to_pc(None)
+        if scr.digits("The key's last 4 digits", most=4, secret=False) == groups[-1]:
+            break
+        line = "Not the same: look again"
+    scr.show("One moment")
+    if store.open(pin, PIN_SLOTS) is None:
+        raise Stop("the new PIN does not open the partition")
+    store.ready()
+    ask_place(scr)
+    return pin
+
+
+def countries():
+    """{country code: (its name, its time zones)}, from the time zone data"""
+    out = {}
+    for line in (read(R + ZONEINFO + "/iso3166.tab") or "").splitlines():
+        if line[:1] != "#" and "\t" in line:
+            out[line[:2]] = (line[3:], [])
+    for line in (read(R + ZONEINFO + "/zone1970.tab") or "").splitlines():
+        w = line.split("\t")
+        if line[:1] != "#" and len(w) > 2:
+            for c in w[0].split(","):
+                out.get(c, ("", []))[1].append(w[2])
+    return {c: v for c, v in out.items() if v[1]}
+
+
+def ask_place(scr):
+    """The country, for Wi-Fi's channels, and the clock's zone: at the first start"""
+    all_ = countries()
+    if not all_:
+        return
+    a = scr.choose("Country", "First letter", ["Skip"] + sorted({c[0] for c in all_}))
+    if a == "Skip":
+        return
+    code = scr.choose("Country", "", [f"{c} {all_[c][0]}" for c in sorted(all_) if c[0] == a])[:2]
+    zones = all_[code][1]
+    zone = zones[0] if len(zones) == 1 else scr.choose("Time zone", "", zones)
+    write(R + RUN + "/place", f"wifi_country {code}\ntime_zone {zone}\n")
+
+
+def sure(scr, title):
+    return scr.choose(title, "All Linux data is lost", ["Back", "Erase"]) == "Erase" and \
+        scr.choose("Really erase?", "This cannot be undone", ["Back", "Erase"]) == "Erase"
+
+
+def forgotten(store, scr):
+    """A new PIN by the recovery key: that PIN. Or None: back, or everything erased"""
+    c = scr.choose("Forgot the PIN?", "", ["Recovery key", "Erase all", "Back"])
+    if c == "Erase all" and sure(scr, "Erase all?"):
+        scr.show("One moment")
+        store.erase()
+    if c != "Recovery key":
+        return None
+    key = scr.digits("Recovery key", most=RECOVERY, extra=("Back",), secret=False)
+    if key == "Back":
+        return None
+    scr.show("One moment")
+    if store.open(key, (RECOVERY_SLOT,)) is None:
+        scr.message("Wrong recovery key")
+        return None
+    pin = ask_new_pin(scr)
+    scr.show("One moment")
+    store.new_pin(key, pin)
+    return pin
+
+
+def unlock(store, scr):
+    """The PIN that opened the partition"""
+    wrong, line = 0, ""
+    while True:
+        kind = store.kind()
+        if kind in ("blank", "cut"):
+            return set_up(store, scr)
+        if kind == "other":
+            if scr.choose("Unknown data", "Not made by OQVR", ["Go on without", "Erase"]) != "Erase":
+                raise Stop("the state partition holds something else")
+            if sure(scr, "Erase it?"):
+                store.erase()
+            continue
+        pin = scr.digits("PIN", line, extra=("Forgot",))
+        if pin == "Forgot":
+            pin, line = forgotten(store, scr), ""
+            if pin:
+                return pin
+            continue
+        scr.show("One moment")
+        used = store.open(pin, PIN_SLOTS)
+        if used is not None:
+            store.drop_other_pin(used, pin)
+            return pin
+        wrong += 1
+        say("info", f"wrong PIN, {wrong} on this start")
+        if wait_after(wrong):
+            scr.wait("Wrong PIN", wait_after(wrong))
+        line = "Wrong PIN"
+
+
+def lock_hash(pin, salt, n):
+    return hashlib.pbkdf2_hmac("sha256", pin.encode(), salt, n).hex()
+
+
+def do_open():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    keys = Input()
+    scr = Screen(keys)
+    try:
+        path = target()
+        if path is None:
+            say("none", "this headset has no state partition")
+            return 0
+        pin = unlock(Store(path), scr)
+        keep_hash(pin)
+        write(R + RUN + "/open", "yes\n")
+        say("ok", "open")
+        return 0
+    except Return:
+        ask_return("the power key, at the PIN")
+        say("stop", "the power key was held: restarting")
+        return 1
+    except (Stop, OSError, KeyError, ValueError) as e:
+        say("stop", str(e))
+        return 1
+    finally:
+        if scr.dark:
+            scr.light(True)
+        keys.close()
+        remove(R + SCREEN)
+
+
+# --- the lock ---------------------------------------------------------------------------------------------------------------
+
+def lock(why):
+    if os.path.exists(R + RUN + "/pin") and not os.path.exists(R + RUN + "/locked"):
+        write(R + RUN + "/locked", why + "\n")
+        say("ok", f"locked: {why}")
+    return 0
+
+
+def asleep(how):
+    if how == "key":
+        return lock("the power key")
+    if os.path.exists(R + RUN + "/pin") and not os.path.exists(R + RUN + "/asleep"):
+        write(R + RUN + "/asleep", f"{uptime():.0f}\n")
+    return 0
+
+
+def awake():
+    at = read(R + RUN + "/asleep")
+    if at is None:
+        return 0
+    after = (read(R + LOCK_AFTER) or "").strip()
+    after = int(after) if re.fullmatch(r"[0-9]{1,5}", after) else LOCK_AFTER_DEFAULT
+    # A time that cannot be read locks
+    if not re.fullmatch(r"[0-9]+\n", at) or uptime() - int(at) >= after:
+        lock("off the head")
+    remove(R + RUN + "/asleep")
+    return 0
+
+
+def try_pin():
+    pin = sys.stdin.readline(64).strip()
+    fd = os.open(R + RUN, os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(fd, fcntl.LOCK_EX)       # one try at a time
+    if not os.path.exists(R + RUN + "/locked"):
+        print("ok", flush=True)
+        return 0
+    ok, left = check_pin(pin)
+    if ok:
+        remove(R + RUN + "/locked")
+        print("ok", flush=True)
+        return 0
+    print(f"left {left}", flush=True)
+    return 1
+
+
+def check_pin(pin):
+    """(PIN is right, the tries left). At none left the headset restarts. The caller holds the lock on RUN"""
+    n, salt, want = (read(R + RUN + "/pin") or "").split()
+    tries = read(R + RUN + "/tries")
+    tries = 0 if tries is None else int(tries)
+    # Counted before the check: a try that is cut off counts
+    write(R + RUN + "/tries", f"{tries + 1}\n")
+    if tries < LOCK_TRIES and lock_hash(pin, bytes.fromhex(salt), int(n)) == want:
+        remove(R + RUN + "/tries")
+        return True, LOCK_TRIES
+    left = max(0, LOCK_TRIES - tries - 1)
+    if not left:
+        ask_return("too many wrong PINs")
+    return False, left
+
+
+def keep_hash(pin):
+    salt = os.urandom(16)
+    write(R + RUN + "/pin", f"{LOCK_ITER} {salt.hex()} {lock_hash(pin, salt, LOCK_ITER)}\n")
+
+
+def change_pin():
+    """A new PIN on the running headset. Its last line: ok, left N (the old one was wrong) or the reason"""
+    def end(words, rc=1):
+        print(words, flush=True)
+        return rc
+    w = sys.stdin.readline(64).split()
+    if len(w) != 2:
+        return end("no PIN")
+    old, new = w
+    fault = pin_fault(new) if re.fullmatch(r"[0-9]{1,12}", new) else "Digits only"
+    if fault:
+        return end(fault)
+    m = re.search(r"^MemAvailable: *([0-9]+) kB", read(R + "/proc/meminfo") or "", re.M)
+    if not m or int(m[1]) < PIN_MEMORY:
+        return end("Close what runs first")
+    fd = os.open(R + RUN, os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    if os.path.exists(R + RUN + "/locked"):
+        return end("locked")
+    ok, left = check_pin(old)
+    if not ok:
+        return end(f"left {left}")
+    try:
+        path = target()
+        if path is None:
+            raise Stop("no state partition")
+        slot = Store(path).change_pin(old, new)
+        # From here the new one opens it; what is left is the old one's end
+        keep_hash(new)
+        Store(path).drop_other_pin(slot, new)
+    except (Stop, OSError, KeyError, ValueError) as e:
+        return end(str(e))
+    return end("ok", 0)
+
+
+def selftest():
+    bad = [p for p in ("12345", "111111", "123456", "987654", "890123", "121212", "123123", "112211") if not pin_fault(p)]
+    good = [p for p in ("135792", "804417", "20261230") if pin_fault(p)]
+    waits = [wait_after(n) for n in range(1, 13)] == [0] * 4 + [WAIT] + [0] * 4 + [WAIT] * 3
+    r = new_recovery()
+    ok = not bad and not good and waits and re.fullmatch(r"[0-9]{24}", r) and r != new_recovery() and EVENT.size == 24
+    print(f"selftest {'PASS' if ok else 'FAIL'} {bad} {good} {waits}")
+    return 0 if ok else 1
+
+
+def main(a):
+    root()
+    if a == ["--selftest"]:
+        return selftest()
+    if a == ["open"]:
+        return do_open()
+    if len(a) == 2 and a[0] == "lock":
+        return lock(a[1])
+    if len(a) == 2 and a[0] == "asleep" and a[1] in ("key", "light"):
+        return asleep(a[1])
+    if a == ["awake"]:
+        return awake()
+    if a == ["try"]:
+        return try_pin()
+    if a == ["pin"]:
+        return change_pin()
+    print("usage: oqvr-state open | lock WHY | asleep key|light | awake | try | pin | --selftest", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

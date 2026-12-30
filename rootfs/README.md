@@ -9,6 +9,7 @@ beside its packages. Licence: GPL-3.0-or-later.
 |---|---|
 | `rwvol/` | `oqvr-rwvol`: formats, checks, mounts and closes the app's read-write volume |
 | `logsave/` | `oqvr-logsave`: copies the session's logs onto the volume |
+| `state/` | a start without the app: the [state partition](#starting-without-the-app) and its PIN, the settings, why the last start ended |
 | `bt/` | `oqvr-bt` and `oqvr-sound`: Bluetooth and its sound server |
 | `apps/` | `oqvr-packages` and `oqvr-launch`: the VR programs and [other packages](#programs-as-packages) |
 | `udhcpc/` | the script that applies a Wi-Fi lease |
@@ -59,6 +60,27 @@ With the volume mounted, `oqvr-logsave` copies the logs to `/var/lib/oqvr/sessio
 report has them even after a reset that cleared RAM. The last 5 sessions stay, at most 32 MiB. They are not redacted on
 the volume; the app redacts them for the report. SteamVR's logs go to `/var/lib/oqvr/steamvr-logs` and never into a
 report, since they may hold account names.
+
+## Starting without the app
+
+Not usable yet: nothing here opens a partition, only an image file (`OQVR_STATE_IMAGE`). A start is without the app when
+`oqvr_system=` is on the kernel command line. Then:
+
+- `oqvr-state` asks for a PIN and opens the state partition, LUKS2 with Argon2id. From there on it is the read-write
+  volume above. The first start sets it up: a PIN of 6 to 12 digits, a recovery key of 24, the country and the time zone.
+- `oqvr-settings` keeps the settings the app would send in `/var/lib/oqvr/settings`, in the app's own format. A damaged
+  file is put aside and the one before it used, then the defaults.
+- `oqvr-sessions` keeps the kernel's log of the last start and says why that start ended. `oqvr-report` adds both.
+- The headset locks when the power key puts it to sleep, or after 5 minutes off the head (System > Lock in the menu,
+  where the PIN is changed too). Five wrong PINs restart it. While it is locked no sound comes out and the microphone is off.
+- The recovery key is written down, or saved on the PC by the USB interface while the set-up shows it. In that time any
+  program on that PC that may open the headset can read it, as well as root on the headset. It is in RAM only
+  (`/run/oqvr-state/recovery-key`, the helper's request `recovery-key`) and goes with that page. There is no SSH yet then.
+- The menu's switch "Connect to PC" starts the USB interface (`oqvr-usb`), once an image has it. It is off at every start, and
+  off the head the headset stays awake while it is on.
+
+The PIN keeps the data from Android and from someone holding the headset. It does not stop someone who copies the storage
+and tries every short PIN on another computer; a longer PIN helps.
 
 ## Bluetooth
 

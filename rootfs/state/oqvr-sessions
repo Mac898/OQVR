@@ -1,0 +1,169 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""oqvr-sessions: the logs of earlier starts, on a headset that starts Linux without the app (which reads them after a
+return otherwise).
+
+  oqvr-sessions start      once a start: what the RAM kept over the restart (pstore: the kernel's last console and our own
+                           last lines) into /var/lib/oqvr/last, and in /run/oqvr-state/ended why the last start ended
+  oqvr-sessions text DIR   the saved sessions as text files, DIR/SESSION/NAME, and the last RAM's: for oqvr-report, which
+                           takes the private names out
+
+The sessions are oqvr-logsave's: blocks with a checksum (its header has the form). SteamVR's logs beside them have
+another mark and are never read here.
+Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) every path is under it.
+"""
+import os
+import re
+import struct
+import sys
+
+R = ""
+SESSIONS = "/var/lib/oqvr/sessions"
+LAST = "/var/lib/oqvr/last"
+PSTORE = "/sys/fs/pstore"
+ENDED = "/run/oqvr-state/ended"
+BLOCK, HEAD = 4096, 80
+FILE_MAX = 2 << 20               # oqvr-logsave's largest file, and more than a pstore record
+TOTAL_MAX = 32 << 20             # and all it keeps
+# Not a program's name before a colon, nor the way out that a return took
+RETURN = re.compile(r"(?<![-\w])return(?: to Android)?: (?!panic path)(.+)")
+
+
+def table():
+    out = []
+    for i in range(256):
+        for _ in range(8):
+            i = (i >> 1) ^ (0x82F63B78 if i & 1 else 0)
+        out.append(i)
+    return out
+
+
+CRC = table()
+
+
+def crc32c(b):
+    c = 0xFFFFFFFF
+    for x in b:
+        c = CRC[(c ^ x) & 255] ^ (c >> 8)
+    return c ^ 0xFFFFFFFF
+
+
+def data(path, most=FILE_MAX):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return b""
+    with os.fdopen(fd, "rb") as f:
+        return f.read(most)
+
+
+def text(session, name, b):
+    """A saved log's text, from the blocks that are whole and its own, in their order"""
+    blocks = {}
+    for at in range(0, len(b) - BLOCK + 1, BLOCK):
+        k = b[at:at + BLOCK]
+        if k[:8] != b"OQVRLOG1":
+            continue
+        crc, n, num = struct.unpack_from("<IIQ", k, 8)
+        head, ring = struct.unpack_from("<II", k, 72)
+        slot = num if num < head else head + (num - head) % ring if ring else -1
+        if k[24:48].rstrip(b"\0") != session.encode() or k[48:72].rstrip(b"\0") != name.encode() or n > BLOCK - HEAD or \
+                slot != at // BLOCK or crc32c(k[:8] + bytes(4) + k[12:]) != crc:
+            continue
+        blocks[num] = k[HEAD:HEAD + n]
+    out, want = [], 0
+    for num in sorted(blocks):
+        if num != want:
+            out.append(b"\n[lines left out]\n")
+        out.append(blocks[num])
+        want = num + 1
+    return b"".join(out)
+
+
+def sessions():
+    d = R + SESSIONS
+    return sorted(n for n in os.listdir(d) if re.fullmatch(r"[0-9]{6}-[0-9a-f]{8}", n)) if os.path.isdir(d) else []
+
+
+def last_return(b):
+    """The reason of the last return in a log, or None"""
+    found = None
+    for line in b.decode("utf-8", "replace").splitlines():
+        m = RETURN.search(line)
+        if m:
+            found = m[1].strip()
+    return found
+
+
+def start():
+    os.umask(0o077)
+    kept = {}
+    d = R + PSTORE
+    for n in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        if re.fullmatch(r"(console|pmsg|dmesg)-ramoops-[0-9]", n):
+            kept[n] = data(f"{d}/{n}")
+    os.makedirs(R + LAST, mode=0o700, exist_ok=True)
+    # Another start's are not this one's
+    for n in os.listdir(R + LAST):
+        os.unlink(f"{R}{LAST}/{n}")
+    for n, b in kept.items():
+        with open(f"{R}{LAST}/{n}", "wb") as f:
+            f.write(b)
+    old = sessions()
+    # Our own lines, then the kernel's, then what the last session saved a moment before its end
+    why = last_return(kept.get("pmsg-ramoops-0", b"")) or last_return(kept.get("console-ramoops-0", b""))
+    if not why and old:
+        why = last_return(text(old[-1], "kernel.log", data(f"{R}{SESSIONS}/{old[-1]}/kernel.log")))
+    if not why:
+        crash = any(n.startswith("dmesg") for n in kept)
+        why = "the kernel stopped" if crash else "a reset or the power" if kept or old else ""
+    os.makedirs(os.path.dirname(R + ENDED), mode=0o700, exist_ok=True)
+    with open(R + ENDED, "w") as f:
+        f.write(why[:160] + "\n")
+    print(f"oqvr-sessions: the last start ended: {why or 'there was none'}")
+    return 0
+
+
+def to_text(out):
+    left = TOTAL_MAX
+    for s in sessions():
+        d = f"{R}{SESSIONS}/{s}"
+        for n in sorted(os.listdir(d)):
+            if not re.fullmatch(r"[a-z][a-z.-]{0,22}", n):
+                continue
+            b = data(f"{d}/{n}")
+            left -= len(b)
+            t = text(s, n, b) if left >= 0 else b""
+            if t:
+                os.makedirs(f"{out}/{s}", exist_ok=True)
+                with open(f"{out}/{s}/{n}", "wb") as f:
+                    f.write(t)
+    d = R + LAST
+    for n in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        os.makedirs(f"{out}/last", exist_ok=True)
+        with open(f"{out}/last/{n}", "wb") as f:
+            f.write(data(f"{d}/{n}"))
+    return 0
+
+
+def main(a):
+    global R
+    t = os.environ.get("OQVR_TEST_ROOT")
+    if t:
+        if not t.startswith("/") or not os.path.isfile(t + "/OQVR_TEST_ROOT"):
+            sys.exit("oqvr-sessions: OQVR_TEST_ROOT has no marker file")
+        R = t
+    try:
+        if a == ["start"]:
+            return start()
+        if len(a) == 2 and a[0] == "text" and os.path.isdir(a[1]):
+            return to_text(a[1])
+    except OSError as e:
+        print(f"oqvr-sessions: {a[0]} failed: {e}", file=sys.stderr)
+        return 1
+    print("usage: oqvr-sessions start | text DIR", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

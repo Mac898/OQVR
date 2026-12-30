@@ -44,6 +44,9 @@
  * time off the head starts again after it. auto_step() is all of these decisions. The state file says what began the last
  * sleep (cause=key, menu or off-head).
  *
+ * --awake-file FILE: while it exists a headset off the head stays awake, and the time off the head starts after it (the
+ * menu's "Connect to PC": the PC is being used, and the headset lies beside it). The power key sleeps as ever.
+ *
  * Holds: work that the END_S step must not end (a download) has a file --state-dir/holds/NAME, "UNTIL_MS TAKEN_MS
  * REASON" on the monotonic clock. It counts until that time, and on battery only from HOLD_MIN_CAP % up. A hold keeps
  * nothing awake: not the light sleep's dark display, not a short press (which removes them all), not the monitor's stops.
@@ -170,6 +173,7 @@ struct cfg {
 	int exit_on_eof;
 	const char *auto_file;  /* NULL: no sleep by itself */
 	const char *worn_file;
+	const char *awake_file; /* NULL: none */
 	const char *cgroup_dir;
 };
 
@@ -816,6 +820,9 @@ static int64_t look(struct daemon *d, struct look *l)
 	first_line(d->c.worn_file, s, sizeof(s));
 	now = (int64_t)(mono_s() * 1000);
 	l->worn = worn_parse(s, now, &l->since);
+	/* As a reading that is lost: no sleep, and the whole time again */
+	if (d->c.awake_file && d->st == ST_AWAKE && l->worn == WORN_OFF && access(d->c.awake_file, F_OK) == 0)
+		l->worn = WORN_UNKNOWN;
 	/* Only looked at while it can matter */
 	if (l->on && ((d->st == ST_AWAKE && l->worn == WORN_OFF) || (d->st == ST_ASLEEP && d->kind == PAUSED))) {
 		l->held = holds(d->c.state_dir, now, 0) > 0;
@@ -1384,7 +1391,7 @@ static void usage(void)
 		"usage: oqvr-sleepd [--observe] [--hook PATH] [--dev PATH | --name NAME] [--state-dir DIR]\n"
 		"                [--short-max-ms N] [--return-min-ms N --return-max-ms N | --no-return]\n"
 		"                [--return-file PATH] [--cue-file PATH]\n"
-		"                [--auto-file FILE] [--worn-file FILE] [--cgroup-dir DIR]\n"
+		"                [--auto-file FILE] [--worn-file FILE] [--awake-file FILE] [--cgroup-dir DIR]\n"
 		"                [--gap-ms N] [--hook-max-s N] [--seconds N] [--exit-on-eof]\n"
 		"                [--devices FILE] [--dev-dir DIR]\n"
 		"       oqvr-sleepd --vt blank|unblank|state [--vt-dev PATH]\n"
@@ -1434,6 +1441,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "--return-file")) d.c.return_file = v;
 		else if (!strcmp(a, "--cue-file")) d.c.cue_file = v;
 		else if (!strcmp(a, "--auto-file")) d.c.auto_file = v;
+		else if (!strcmp(a, "--awake-file")) d.c.awake_file = v;
 		else if (!strcmp(a, "--worn-file")) d.c.worn_file = v;
 		else if (!strcmp(a, "--cgroup-dir")) d.c.cgroup_dir = v;
 		else if (!strcmp(a, "--short-max-ms")) d.c.short_max_ms = num_arg(v, 100, 2000, a);
