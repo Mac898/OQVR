@@ -7,7 +7,7 @@ LICENSE = "GPL-3.0-or-later"
 LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/GPL-3.0-or-later;md5=1c76c4cc354acaac30ed4d5eefea7245"
 
 UNITS = "oqvr-stage2.target oqvr-return@.service oqvr-return-request.path oqvr-return-request.service \
-    oqvr-monitor.service oqvr-klog.service oqvr-deadman.service oqvr-led.service oqvr-usb-net.service \
+    oqvr-monitor.service oqvr-klog.service oqvr-screen.service oqvr-deadman.service oqvr-led.service oqvr-usb-net.service \
     oqvr-telnet.service oqvr-sleepkey.service oqvr-modules@.service oqvr-bringup-done.service oqvr-tcal.service \
     oqvr-optics.service oqvr-ctrlcal.service oqvr-wifi.service oqvr-wifi-awake.service \
     oqvr-wifi-hold@.service oqvr-bt.service oqvr-bluetoothd.service oqvr-bt-watch.service oqvr-sound.service \

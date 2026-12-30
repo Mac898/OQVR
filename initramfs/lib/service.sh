@@ -2,7 +2,7 @@
 # The parts of the headset's long-running services both stages run, sourced by stage 1's oqvr-init-service (in the
 # initramfs, until switch_root) and stage 2's oqvr-service (the root image, one systemd unit each): the status LED's
 # worker (led_worker), the kernel log follower (klog) and the monitor (monitor). Derived, as oqvr-service, from the
-# init of quest-kexec (GPL-2.0-only, see initramfs/README.md).
+# init of quest-kexec (GPL-2.0-only, see initramfs/README.md). Also the screen while no program has it (screen_worker).
 # The sourcing program sets, before it sources this file: R (its root: empty on the headset, the test root in test
 # mode), LOG_OUT (/dev/kmsg, or the test root's console.log), SVC_NAME (its name, the prefix of every log line) and
 # SVC (the service's name); and defines the monitor's hooks:
@@ -389,6 +389,191 @@ led_worker() {
 			applied=$st
 		fi
 		sleep 1
+	done
+}
+
+# The screen while no program has the display: a few words, drawn once in front of each eye, instead of the kernel log.
+# Drawing the log took 4 to 20 ms a line in the program that printed it, with that CPU's interrupts off; whoever printed
+# next had to go on with the lines still waiting, the service manager too. So the kernel's messages go to console
+# SCR_LOG, which is never shown. The log itself, its pstore copy and its levels stay as they are. A panic is still drawn
+# on the screen (the kernel sees to it).
+# What it shows (SCR_M):
+#   boot     each finished stage with its time, a failed one in red with its reason. After SCR_STALL s without a new
+#            one on a boot that runs on its own: that, and the kernel's last errors
+#   still    a program has the display or is about to: a picture that stays as it is, seen whenever one hands over to
+#            the next
+#   ended    the last program ended and none has followed for SCR_GONE looks, not asleep: its end in words, the way back
+#   return   the return to Android, with its reason
+# Stage 1 sets it up (screen_setup); stage 2 goes on only where that worked (/tmp/oqvr/screen). Where it did not, the
+# kernel log is drawn as before.
+SCR_LOG=8
+SCR_ROTATE=3
+SCR_FB_WAIT=2
+SCR_STALL=10
+SCR_GONE=3
+# The part of the console the lenses show, in characters of 16 x 32 pixels: SCR_W wide around each eye's centre, the rows
+# SCR_TOP to SCR_END of 60. The centres are a quarter of the console less one column from the middle (896 pixels): on the
+# headset 883, 959 or 1035 by the lenses' position, and text drawn wider apart than the eyes look cannot be fused.
+SCR_W=50
+SCR_TOP=17
+SCR_LIST=19
+SCR_END=44
+SCR_COLS=229
+
+# scr_row ROW COLOUR TEXT: one row in front of both eyes, blank to its end (COLOUR: the terminal's number).
+scr_row() {
+	printf "\033[0;$2m\033[$1;${SCR_L}H%-$SCR_W.${SCR_W}s\033[$1;${SCR_RT}H%-$SCR_W.${SCR_W}s" "$3" "$3" 2>/dev/null >&5
+}
+# scr_mid ROW COLOUR TEXT: the same, TEXT in the middle.
+scr_mid() {
+	scr_p=$(((SCR_W - ${#3}) / 2))
+	[ "$scr_p" -gt 0 ] || scr_p=0
+	scr_row "$1" "$2" "$(printf "%${scr_p}s%s" '' "$3")"
+}
+# scr_text ROW COLOUR TEXT: TEXT on ROW and the next, printable ASCII only.
+scr_text() {
+	scr_t=$(printf '%s' "$3" | tr -c ' -~' '?')
+	scr_row "$1" "$2" "$scr_t"
+	scr_row $(($1 + 1)) "$2" "$(printf '%s' "$scr_t" | cut -c $((SCR_W + 1))-)"
+}
+scr_clear() { printf '\033[0m\033[2J\033[?25l' 2>/dev/null >&5; }
+scr_open() {
+	scr_d=$R/dev/tty1
+	[ -c "$scr_d" ] || { [ -n "$R" ] && [ -f "$scr_d" ]; } || return 1
+	command exec 5>> "$scr_d" || return 1
+	SCR_L=$((SCR_COLS / 4 + 2 - SCR_W / 2))
+	SCR_RT=$((SCR_COLS - SCR_COLS / 4 - SCR_W / 2))
+} 2>/dev/null
+
+# Stage 1's part, before the display comes up: the kernel's messages to the hidden console, then the console upright as
+# soon as there is a framebuffer. 1: not possible, with the messages on the screen again.
+screen_setup() {
+	scr_open || return 1
+	# writes: a virtual console made, the kernel's messages sent to it (the VT layer's state)
+	{ : > "$R/dev/tty$SCR_LOG" && setlogcons "$SCR_LOG"; } 2>/dev/null || return 1
+	scr_f=$R/sys/class/graphics/fbcon/rotate
+	scr_n=0
+	while :; do
+		# writes: the text console's rotation (without a framebuffer the kernel ignores it)
+		echo "$SCR_ROTATE" 2>/dev/null > "$scr_f"
+		scr_r=
+		read -r scr_r 2>/dev/null < "$scr_f"
+		[ "$scr_r" = "$SCR_ROTATE" ] && break
+		# Once the display's stage is over, SCR_FB_WAIT s more
+		if [ -e "$R/tmp/oqvr/boot-bringup/display.status" ]; then
+			scr_n=$((scr_n + 1))
+			if [ "$scr_n" -gt $((SCR_FB_WAIT * 10)) ]; then
+				# writes: the kernel's messages on the screen again
+				setlogcons 0 2>/dev/null
+				log "no upright text console: the screen shows the kernel log"
+				return 1
+			fi
+		fi
+		sleep 0.1
+	done
+	: > "$R/tmp/oqvr/screen"
+}
+
+scr_alive() { scr_p=; read -r scr_p 2>/dev/null < "$1"; case $scr_p in '' | *[!0-9]*) return 1 ;; esac; kill -0 "$scr_p" 2>/dev/null; }
+# What to show now -> SCR_M, SCR_WHY.
+scr_look() {
+	scr_c=$R/tmp/oqvr/client
+	if [ -d "$R/tmp/oqvr/boot-warm.lock" ] || [ -e "$R/tmp/oqvr/boot-return" ]; then
+		SCR_M=return SCR_WHY=
+		read -r SCR_WHY 2>/dev/null < "$R/tmp/oqvr/boot-warm" || read -r SCR_WHY 2>/dev/null < "$R/tmp/oqvr/boot-return"
+	elif scr_alive "$scr_c/pid" || scr_alive "$scr_c/sup"; then
+		SCR_M=still scr_g=0
+	elif [ ! -e "$scr_c/state" ]; then
+		SCR_M=boot
+	elif [ -e "$R/tmp/oqvr/sleep/asleep" ]; then
+		scr_g=0
+	else
+		scr_g=$((scr_g + 1))
+		[ "$scr_g" -lt "$SCR_GONE" ] && return 0
+		SCR_M=ended
+		read -r SCR_WHY 2>/dev/null < "$scr_c/state"
+	fi
+}
+# The list from its start (a new page when it is full).
+scr_page() {
+	scr_clear
+	scr_row "$SCR_TOP" 1 "OQVR: starting Linux"
+	scr_y=$SCR_LIST
+}
+# The stage lines that are new since the last call (file 4), one short row each; a skipped stage is no news.
+scr_stages() {
+	while read -r scr_w scr_name scr_st scr_d <&4; do
+		[ "$scr_w" = stage ] || continue
+		scr_at=$UP
+		scr_last=$scr_name
+		[ -z "$scr_told" ] || { scr_told=; for scr_i in 0 1 2 3; do scr_row $((SCR_END - scr_i)) 0 ''; done; }
+		[ "$scr_name" = bringup ] && scr_done=1
+		case $scr_st in ok | bound | configured | done | FAIL) ;; *) continue ;; esac
+		[ "$scr_y" -le $((SCR_END - 7)) ] || scr_page
+		scr_s=${scr_d##*t=}
+		if [ "$scr_st" = FAIL ]; then
+			scr_row "$scr_y" "1;31" "$(printf '%7s  %-12s failed' "$scr_s" "$scr_name")"
+			scr_text $((scr_y + 1)) 31 "${scr_d% t=*}"
+			scr_y=$((scr_y + 3))
+		else
+			scr_row "$scr_y" 0 "$(printf '%7s  %s' "$scr_s" "$scr_name")"
+			scr_y=$((scr_y + 1))
+		fi
+	done
+}
+# Nothing new for SCR_STALL s while a boot of its own is not done: said once, with the kernel's last errors.
+scr_stall() {
+	[ -z "$scr_told$scr_done" ] && [ $((UP - scr_at)) -ge "$SCR_STALL" ] || return 0
+	scr_b=
+	read -r scr_b 2>/dev/null < "$R/tmp/oqvr/boot-mode"
+	[ "$scr_b" = autonomous ] || return 0
+	scr_told=1
+	scr_row $((SCR_END - 3)) 33 "Still waiting after: ${scr_last:-the start}"
+	scr_i=2
+	dmesg -r 2>/dev/null | grep '^<[0-3]>' | tail -n 3 | sed 's/^<[0-9]*>\(\[[^]]*\] *\)\{0,1\}//' | tr -c ' -~\n' '?' |
+		while IFS= read -r scr_e; do
+			scr_row $((SCR_END - scr_i)) 31 "$scr_e"
+			scr_i=$((scr_i - 1))
+		done
+}
+screen_worker() {
+	trap '' HUP INT
+	[ -e "$R/tmp/oqvr/screen" ] && scr_open || return 0
+	SCR_M=boot SCR_WHY= scr_was= scr_g=0 scr_told= scr_done= scr_last= scr_in=
+	uptime_s
+	scr_at=$UP
+	while :; do
+		uptime_s
+		scr_look
+		if [ "$SCR_M" != "$scr_was" ]; then
+			scr_was=$SCR_M
+			scr_clear
+			case $SCR_M in
+			boot) scr_page; scr_in= ;;
+			still)
+				scr_mid 29 1 "OQVR"
+				scr_mid 31 0 "One moment"
+				;;
+			ended)
+				scr_mid 26 1 "No program is running"
+				scr_text 28 0 "The last one: ${SCR_WHY:-no reason known}"
+				scr_row 31 0 "Back to Android: hold the power key for 3 to 6 s"
+				scr_row 32 0 "and let go when the LED blinks green fast."
+				;;
+			return)
+				scr_mid 28 1 "Returning to Android"
+				scr_text 30 0 "$SCR_WHY"
+				;;
+			esac
+		fi
+		if [ "$SCR_M" = boot ]; then
+			[ -n "$scr_in" ] || { [ -e "$LOGDIR/stages" ] && exec 4< "$LOGDIR/stages" && scr_in=1; }
+			[ -z "$scr_in" ] || scr_stages
+			scr_stall
+			sleep 0.2
+		else
+			sleep 2
+		fi
 	done
 }
 

@@ -11,8 +11,8 @@
 #      s while the monitor finishes its passes and this script goes on (never the magic 'V'). The loader hands over a running APSS WDT that
 #      the kernel pets only until watchdog.open_timeout=; a hang of the kernel, this script or the monitor ends in
 #      Android (bark at 29 s: panic and warm reset; else the bite at 30 s);
-#   2. the stage-1 services from this archive (oqvr-init-service): the status LED, the kernel log follower and the
-#      monitor (battery, thermal and fan limits; its action is the return to Android). Stage 2 runs its own
+#   2. the stage-1 services from this archive (oqvr-init-service): the status LED, the kernel log follower, the screen
+#      and the monitor (battery, thermal and fan limits; its action is the return to Android). Stage 2 runs its own
 #      (oqvr-service, as units); the parts both run are one library (lib/oqvr/service.sh here);
 #   3. the mode: oqvr_boot_deadman= on the command line = a host drives this boot (stage 2 then runs the dead-man
 #      and loads no module group of its own), else the headset runs on its own;
@@ -305,7 +305,12 @@ wdt_petter() {
 			wp_n=$((wp_n + 1))
 			echo "state=petting dev=$1 pets=$wp_n last=$wp_last every=$PET_EVERY monitor_age=$wp_age" 2>/dev/null > "$R/tmp/oqvr/boot-wdt"
 		fi
-		sleep 1
+		# One second, or less when the handover comes, which waits for this loop.
+		wp_z=0
+		while [ "$wp_z" -lt 10 ] && [ ! -e "$R/tmp/oqvr/s1-handover" ]; do
+			sleep 0.1
+			wp_z=$((wp_z + 1))
+		done
 	done
 }
 
@@ -1028,6 +1033,7 @@ led_stage red
 SVC_PIDS=
 svc_start led
 svc_start klog
+svc_start screen
 svc_start monitor
 
 # The mode: oqvr_boot_deadman= on the command line = a host drives this boot (stage 2 runs the dead-man and loads

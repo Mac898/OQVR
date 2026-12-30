@@ -20,7 +20,7 @@ Each program's header describes it in full.
 | File | What |
 |---|---|
 | `init.sh` | stage 1's init |
-| `oqvr-init-service`, `oqvr-service` | the services of stage 1 and stage 2: status LED, kernel log, monitor; in stage 2 also the USB link, the dead-man and the power key |
+| `oqvr-init-service`, `oqvr-service` | the services of stage 1 and stage 2: status LED, kernel log, the screen between programs, monitor; in stage 2 also the USB link, the dead-man and the power key |
 | `oqvr-init-bringup`, `oqvr-bringup` | load the drivers in the order of `bringup.plan` and prepare the rest: stage 1 the display, storage and root image, stage 2 everything else |
 | `oqvr-init-return`, `oqvr-return` | the return to Android |
 | `lib/` | what both stages share |

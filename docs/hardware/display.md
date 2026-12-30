@@ -106,9 +106,14 @@ Blanking the console powers the whole path down: panel, DSI, display controller 
 repeated cycles) `oqvr-sleepd` does it for the sleep. The request is skipped while another program owns the display, so read
 the result from `/sys/class/drm/card0-DSI-1/dpms`.
 
-The console needs fbcon rotation 3 to stand upright, set through `/sys/class/graphics/fbcon/rotate`, because the
-framebuffer core is a module and ignores `fbcon=` on the command line. Only about the centre half of it is visible
-through the lenses.
+The text console needs fbcon rotation 3 to stand upright, set through `/sys/class/graphics/fbcon/rotate`. That does
+nothing until there is a framebuffer. Only about the centre half of the console is visible through the lenses, and each eye
+sees its own side: text that should be read has to be there twice, about 900 pixels apart.
+
+Drawing a kernel message there takes 4 to 20 ms a line, in the program that printed it and with that CPU's interrupts off.
+(timestamps of recorded boots) So the init sends the kernel's messages to a console that is never shown, and
+`oqvr-service screen` draws the boot's stages, or a still picture while one program hands the display to the next. A panic
+is still drawn. The whole kernel log is in `/tmp/kernel.log`, as before.
 
 ## Not known
 
