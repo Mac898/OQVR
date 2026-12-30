@@ -133,6 +133,9 @@ oqvr-steamvr link 192.168.1.20 300 speaker  # longer, with sound
 - The PC may be on another subnet if the router passes UDP 10400 both ways without changing addresses.
 - Sound is off unless you add `speaker`, `headphone` or `bluetooth`. The microphone is never offered, because it would go
   over the network unencrypted.
+- With `speaker` or `headphone`, `link` ends with the sound card's delay and whether it ran dry between two readings.
+  The card holds 20 ms. `OQVR_STEAMVR_LINK_PERIOD=240` does not shorten that: the card's driver takes only multiples of
+  480 frames.
 - The PC sees Quest 2 Touch controllers; with `controllers=frame`, Steam Frame controllers. The left menu button opens the
   PC's dashboard, and the right Meta button stays the headset's.
 - The PC is told when a controller's position is lost. A floor set in the lobby holds in the stream.
