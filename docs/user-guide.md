@@ -253,7 +253,7 @@ cannot be used now is grey and says why.
 
 | Tab | Holds |
 |---|---|
-| Home | battery, time, warnings, volume, Steam Link, Programs, Recentre, Set floor, Sleep, Close |
+| Home | battery, the controllers' batteries, time, warnings, volume, Steam Link, Programs, Recentre, Set floor, Sleep, Close |
 | Streaming | Steam Link and its [PC](#steam-link) |
 | Sound | volume, output, microphone |
 | Wi-Fi | the network in use and those nearby: join one, forget a saved one. Networks are kept on the read-write volume; without it they are gone after the return to Android. One brought from Android comes back at the next start until you forget it in the app too. An enterprise network asks for your user name, your password and the name in its server's certificate: ask who runs the network for that name |
@@ -266,6 +266,9 @@ cannot be used now is grey and says why.
 The volume is a slider: point at it and hold the trigger, or push the thumbstick left and right on it. **-** and **+** move it one
 step of 0.75 dB; Bluetooth headphones have steps of 3 dB. The speaker starts at -15 dB. A level you set is remembered, one
 for the speaker and one for wired headphones.
+
+The controllers report their batteries in steps of 10 %. At 20 % a notice comes once. That fits alkaline cells; rechargeable
+ones have a lower voltage and may read low while they still have charge.
 
 A new rate counts from the next start of the lobby or Steam Link. The display itself stays at 120 Hz, so 120 moves the
 smoothest. The time shows once the headset has it from the internet; it is in the time zone Android had when you started Linux.
