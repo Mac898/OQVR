@@ -115,8 +115,8 @@ On the PC, once:
 4. If the PC has two network cards in the same network, its answer may come from an address the headset does not accept.
    Disconnect one, or set the sysctls `net.ipv4.conf.all.arp_ignore=1` and `net.ipv4.conf.all.arp_announce=2`.
 
-For each run, start SteamVR on the PC and leave its window open. **Restart it before you connect again**: a reconnect to a
-running SteamVR gave a poor stream. Then, on the headset with Wi-Fi up:
+For each run, start SteamVR on the PC and leave its window open. You can connect again to a SteamVR that is still running.
+Then, on the headset with Wi-Fi up:
 
 ```sh
 oqvr-client start oqvr-steamvr service
@@ -128,6 +128,9 @@ oqvr-steamvr link 192.168.1.20 300 speaker  # longer, with sound
   video, `/run/oqvr-steamvr.stream` says so, the menu shows what to check, and the client is started again when it gives up
   or the PC's address changes.
 - `oqvr-find-pcs` looks for PCs that announce a WiVRn server (mDNS). SteamVR announces nothing.
+- **If the picture freezes and does not come back within 15 s,** SteamVR on the PC has stopped sending, which it does now
+  and then; restart it there. A stream from the system menu connects again by itself. `link` ends, as it is the
+  connection test.
 - `link` prints the client's log, the traffic, the decoder's work and the frame rates. If the headset sent nothing, the
   fault is not on the PC.
 - The PC may be on another subnet if the router passes UDP 10400 both ways without changing addresses.
