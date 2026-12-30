@@ -265,6 +265,7 @@ release one in the order of [patches-release/series](patches-release/series). Bu
 | 256 | misc: quest2-charger-status: Use the charger's own pack temperature too | With a higher current or a raised float voltage, charging also pauses when the charger itself reads the pack above 45 C, so that a gauge that repeats an old value is not the only reading. |
 | 257 | misc: quest2-charger-status: Measure the input voltage before raising its limit | The setting of 132 raises the limit only with a measured input of at most 5.5 V. |
 | 258 | arm64: dts: qcom: sm8250-oculus-hollywood: Describe the input voltage | The ADC input for 257. The charger's `input-voltage` node is disabled. |
+| 260 | vt: Show a panic when the kernel's messages are on another console | The init sends the kernel's messages to a console that is never shown (`setlogcons`), because drawing them held up the boot. A panic still goes to the screen. |
 
 ## The debug series
 
