@@ -40,8 +40,8 @@ Each program's header describes it in full.
 2. It loads the display and storage drivers. Every disk must read as read-only, except the app's own volume file.
 3. It checks the root image against the sha256 in the app's manifest and mounts it. It puts the headset's own firmware
    and calibration, sent by the app, into RAM, and takes the user's settings from `/etc/oqvr/user`.
-4. Stage 2 mounts the read-write volume if there is one, loads the network filter, then the GPU, cameras, Wi-Fi, video
-   decoder and audio side by side, and Bluetooth if it is on.
+4. Stage 2 mounts the read-write volume. A launch by the app returns to Android if that fails. Then it loads the network
+   filter, then the GPU, cameras, Wi-Fi, video decoder and audio side by side, and Bluetooth if it is on.
 5. The lobby starts as soon as the display, GPU and optics are ready. It joins 6DoF tracking when the cameras are up.
 
 A group that fails stops only itself and what needs it, and is never retried on that boot. A failure of the storage

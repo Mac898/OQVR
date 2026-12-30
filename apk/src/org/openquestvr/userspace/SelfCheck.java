@@ -20,7 +20,7 @@ final class SelfCheck {
     // The Quest 2's device name (Build.DEVICE; the build fingerprints in versions.json: oculus/hollywood/hollywood).
     static final String DEVICE = "hollywood";
     // A volume create keeps the larger of this and a tenth of Android's storage free (oqvr-volume.c, FREE_MIN), and
-    // the smallest volume is Volume.MIN_GIB.
+    // the smallest one offered is the first of Volume.CHOICE_GIB.
     static final long CREATE_FREE_MIN = 4L << 30;
 
     private SelfCheck() {
@@ -80,6 +80,7 @@ final class SelfCheck {
             case "platform": return "Headset devices";
             case "model": return "Headset model";
             case "panel": return "Display panel";
+            case "kernel": return "Android kernel";
             default: return step;
         }
     }
@@ -157,6 +158,9 @@ final class SelfCheck {
             case "panel":
                 return new String[] {"This headset's display is not supported yet", "nothing in the headset can change "
                         + "this. Make a report on the Reports page and send it, so the display can be added"};
+            case "kernel":
+                return new String[] {"This Quest OS build is not supported yet", "make a report on the Reports page and "
+                        + "send it"};
             case "apk":
                 return new String[] {"The app's install cannot be used", "reinstall the app as one complete APK "
                         + "(for example adb install --no-incremental), then try again"};
@@ -168,15 +172,13 @@ final class SelfCheck {
                 return new String[] {"The loader could not be checked", "restart the headset, then try again. Nothing "
                         + "was launched"};
             case "creating":
-                return new String[] {"A volume is still being made", "wait until it is done, then launch again. "
-                        + "Nothing was launched"};
+                return new String[] {"The storage is still being made", "wait until it is done, then launch again"};
             case "stage":
             case "stagedir":
                 return new String[] {"Files left from an earlier launch", "press Remove staged files on the "
                         + "Advanced page, or restart the headset, then try again"};
             case "volume":
-                return new String[] {"No usable read-write volume", "the Storage page makes one, or says "
-                        + " what is wrong with the one there. Nothing was launched"};
+                return new String[] {"Linux's storage cannot be used", "see the Storage page"};
             case "plan":
             case "entries":
             case "args":
@@ -194,12 +196,7 @@ final class SelfCheck {
     // --- storage ----------------------------------------------------------------------------------------------------
 
     // store.sh info's facts as self-check lines.
-    static List<String> storage(SettingsStore.Out info, boolean volumeWanted, boolean addonWanted) {
-        return storage(info, volumeWanted, addonWanted, 0);
-    }
-
-    // NEEDMIB: the smallest volume a launch accepts, 0 when it needs none.
-    static List<String> storage(SettingsStore.Out info, boolean volumeWanted, boolean addonWanted, int needMib) {
+    static List<String> storage(SettingsStore.Out info, boolean addonWanted) {
         List<String> out = new ArrayList<String>();
         if (!info.ok()) {
             out.add(line(FAIL, "Storage", "not read: " + info.why() + ". What to do: " + ROOT_ACTION));
@@ -212,32 +209,18 @@ final class SelfCheck {
         if (free < 0) {
             out.add(line(WARN, "Free space", "unreadable"));
         } else {
-            long least = (long) Volume.MIN_GIB << 30;
+            long least = (long) Volume.CHOICE_GIB[0] << 30;
             long need = Math.max(CREATE_FREE_MIN, total / 10) + least;
             if (vol == null && free < need) {
-                out.add(line(WARN, "Free space", SettingsStore.size(free) + " free: not enough for a "
-                        + Volume.MIN_GIB + " GiB volume (a create keeps " + SettingsStore.size(need - least)
-                        + " free). What to do: "
-                        + "free some space in Android"));
+                out.add(line(WARN, "Free space", SettingsStore.size(free) + " free; Linux's storage needs "
+                        + SettingsStore.size(need) + ". What to do: free some space in Android"));
             } else {
                 out.add(line(PASS, "Free space", SettingsStore.size(free) + " free"
                         + (total > 0 ? " of " + SettingsStore.size(total) : "")));
             }
         }
-        long needBytes = (long) needMib << 20;
-        if (needMib > 0 && (vol == null || vol.bytes < needBytes)) {
-            out.add(line(FAIL, "Read-write volume", (vol == null ? "none" : SettingsStore.size(vol.bytes)) + "; Linux "
-                    + "needs one of " + SettingsStore.size(needBytes) + " or more. What to do: "
-                    + (vol == null ? "" : "delete it, then ") + "create one on the Storage page"));
-        } else if (vol != null) {
-            out.add(line(PASS, "Read-write volume", SettingsStore.size(vol.bytes)));
-        } else if (volumeWanted) {
-            out.add(line(WARN, "Read-write volume", "none, but \"Use this storage\" is on. What to do: create one "
-                    + "on the Storage page; until then Linux keeps everything in RAM"));
-        } else {
-            out.add(line(PASS, "Read-write volume", "none (Linux keeps everything in RAM; create one on the "
-                    + "Storage page to keep files between sessions)"));
-        }
+        out.add(vol != null ? line(PASS, "Linux's storage", SettingsStore.size(vol.bytes))
+                : line(WARN, "Linux's storage", "none. What to do: create it on the Storage page"));
         Storage.Entry addon = Storage.find(e, "addon");
         if (addon != null) {
             out.add(line(PASS, "Add-on image", SettingsStore.size(addon.bytes)));
@@ -250,7 +233,7 @@ final class SelfCheck {
                 + SettingsStore.size(set.bytes) + ")") : line(WARN, "Settings", "not in " + SettingsStore.PATH
                 + " yet (the app writes them there after the next change)"));
         if (Storage.find(e, "volume-unfinished") != null || Storage.find(e, "addon-unfinished") != null) {
-            out.add(line(WARN, "Storage", "an unfinished volume create or add-on import is there. What to do: "
+            out.add(line(WARN, "Storage", "an unfinished create or import is there. What to do: "
                     + "press Delete for it on the Storage page"));
         }
         return out;

@@ -10,7 +10,6 @@ import java.util.Map;
 final class LaunchOptions {
     final boolean wifiOff;      // Android's Wi-Fi off before the launch
     final boolean carryFiles;   // this headset's firmware and calibration go to Linux
-    final boolean volume;       // the read-write volume goes to Linux
     final boolean addon;        // the read-only add-on image goes to Linux
     private final Map<String, ?> prefs;
 
@@ -19,7 +18,6 @@ final class LaunchOptions {
         this.prefs = prefs;
         wifiOff = on(SettingsStore.WIFI_OFF);
         carryFiles = on(SettingsStore.CARRY_FILES);
-        volume = Volume.forLinux(on(Volume.OPT_FOR_LINUX));
         addon = on(Volume.OPT_ADDON);
     }
 
@@ -74,8 +72,8 @@ final class LaunchOptions {
         m.put("bluetooth", bluetooth(text(SettingsStore.BLUETOOTH)) + "\n");
         m.put("stream_detail", detail(text(SettingsStore.DETAIL)) + "\n");
         m.put("wifi_power_save", wifiPowerSave(text(SettingsStore.WIFI_PS)) + "\n");
-        // With the volume, Linux keeps its home and state directories there; without it, in RAM.
-        m.put("volume_mount", Volume.mountSetting(volume, Volume.REQUIRED, Volume.RETURN_IF_NOT_MOUNTED));
+        // Linux keeps its home and state directories on the volume, or returns.
+        m.put("volume_mount", Volume.MOUNT);
         return m;
     }
 

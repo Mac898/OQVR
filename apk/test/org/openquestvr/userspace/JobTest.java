@@ -188,6 +188,7 @@ public class JobTest {
         check("options: the stream's settings start off", f.get("stream_low_delay").equals("off\n")
                 && f.get("stream_decode_guard").equals("off\n") && f.get("stream_detail").equals("100\n")
                 && f.get("wifi_power_save").equals("auto\n"));
+        check("options: Linux always uses the storage, or returns", f.get("volume_mount").equals("on return\n"));
         check("options: no country typed", o.wifiCountry() == null);
         p.put("wifi_country", "JP");
         p.put("stream_decode_guard", true);

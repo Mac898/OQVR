@@ -1,21 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The screen's parts about Linux's storage, and their jobs: the read-write volume (create with a size, check, delete;
-// Volume has the rules in words), the part of the Storage page that asks for one when a launch needs it (Volume.REQUIRED),
-// and the read-only add-on image. Every run of the volume tool is a job of its own (Jobs), so a delete never meets a
-// create and a launch never checks a volume that is still being written.
+// The screen's parts about Linux's storage, and their jobs: the read-write volume every launch needs (create in one of
+// the sizes that fit, check, delete; Volume has the rules in words), and the read-only add-on image. Every run of the
+// volume tool is a job of its own (Jobs), so a delete never meets a create and a launch never checks a volume that is
+// still being written.
 package org.openquestvr.userspace;
 
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.os.BatteryManager;
 import android.os.PowerManager;
-import android.text.InputType;
 import android.view.View;
 import android.widget.Button;
-import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.Switch;
 import android.widget.TextView;
@@ -31,30 +30,24 @@ final class VolumeSection {
     private final Widgets w;
 
     private final TextView state;
-    private final TextView battery;
-    private final EditText size;
     private final TextView addonState;
     private final Switch addonForLinux;
-    private final Switch forLinux;
-    // The part shown when a launch needs the volume.
+    // Whether a launch can use the volume, or why not; the way on after one Linux could not use; the sizes to create.
     private final TextView needState;
     private final Button needRetry;
-    private final Button[] needChoice = new Button[Volume.CHOICE_GIB.length];
-    private final TextView[] needWhy = new TextView[Volume.CHOICE_GIB.length];
+    private final LinearLayout needSizes;
 
     VolumeSection(MainActivity activity, Widgets w) {
         app = activity.getApplicationContext();
         prefs = Settings.prefs(app);
         this.w = w;
         state = w.text("Last result: " + prefs.getString(Volume.PREF_STATE, "not checked yet"));
-        battery = w.text("");
-        size = w.field("GiB, " + Volume.MIN_GIB + " to " + Volume.MAX_GIB, InputType.TYPE_CLASS_NUMBER);
-        size.setText(Integer.toString(Volume.DEFAULT_GIB));
         addonState = w.text("Last result: " + prefs.getString(Volume.PREF_ADDON_STATE, "not checked yet"));
         addonForLinux = w.option(Volume.OPT_ADDON, "Use SteamVR");
-        forLinux = w.option(Volume.OPT_FOR_LINUX, "Use this storage");
-        needState = w.text("not checked yet");
-        needRetry = w.plain("Try the volume again", new View.OnClickListener() {
+        needState = w.text("Not checked yet");
+        needSizes = w.column();
+        needSizes.setPadding(0, 0, 0, 0);
+        needRetry = w.plain("Try again", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 prefs.edit().remove(Volume.PREF_FAILED).apply();
@@ -67,7 +60,7 @@ final class VolumeSection {
                 });
             }
         });
-        showBattery();
+        needRetry.setVisibility(View.GONE);
     }
 
     private void say(String line) {
@@ -84,34 +77,19 @@ final class VolumeSection {
 
     // --- the read-write volume ----------------------------------------------------------------------------------------
 
-    // One fixed-size file in Android's storage that Linux uses as its writable disk: its last result, the battery
-    // level, create, check, delete, and whether the launch gives it to Linux.
+    // One fixed-size file in Android's storage that Linux uses as its writable disk: whether a launch can use it, the
+    // sizes to create while there is none, check, delete, and the last result.
     void addVolume(LinearLayout c) {
         c.addView(w.heading("Storage for Linux"));
-        c.addView(w.note("Keeps pairings, settings, games and logs between sessions."));
-        if (Volume.REQUIRED) {
-            c.addView(needed());
-        }
-        c.addView(state);
-        c.addView(battery);
+        c.addView(needState);
+        c.addView(needRetry);
+        c.addView(needSizes);
         FlowRow r = w.flow();
-        if (Volume.SIZE_CHOICE) {
-            r.addView(size);
-        }
-        String create = Volume.SIZE_CHOICE ? "Create (GiB)" : "Create " + Volume.DEFAULT_GIB + " GiB";
-        r.addView(w.plain(create, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                createTyped();
-            }
-        }));
         r.addView(w.button("Check", new Runnable() {
             @Override
             public void run() {
-                // Without a volume: whether its place would take one (read only)
-                if ("no volume".equals(job("check", null).stop)) {
-                    job("probe", null);
-                }
+                job("check", null);
+                need();
             }
         }));
         r.addView(w.plain("Delete", new View.OnClickListener() {
@@ -132,55 +110,83 @@ final class VolumeSection {
             }
         }));
         c.addView(r);
-        if (!Volume.REQUIRED) {
-            c.addView(forLinux);
-            c.addView(w.note(Volume.WARNING));
+        c.addView(state);
+    }
+
+    // One button per size, greyed with the numbers when that size cannot be made. CHOSEN runs before the create's steps.
+    private void addSizes(LinearLayout c, Volume.Result r, final Runnable chosen) {
+        String room = Volume.room(r);
+        if (room != null) {
+            c.addView(w.note(room));
+        }
+        for (final int gib : Volume.CHOICE_GIB) {
+            String no = Volume.choiceRefusal(r, gib);
+            Button b = w.plain("Create " + gib + " GiB", new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    chosen.run();
+                    choose(gib);
+                }
+            });
+            b.setEnabled(no == null);
+            c.addView(b);
+            if (no != null) {
+                c.addView(w.note(no));
+            }
         }
     }
 
-    private void createTyped() {
-        int least = Volume.REQUIRED ? Volume.LAUNCH_MIN_MIB : Volume.MIN_GIB * 1024;
-        String mib = Volume.sizeMib(size.getText().toString(), least);
-        if (mib == null) {
-            Screen.refusal("No volume was made", "The size must be a whole number of GiB, " + (least + 1023) / 1024
-                    + " to " + Volume.MAX_GIB);
-            return;
-        }
-        choose(mib);
+    // A launch without storage: the sizes to create, in a dialog. The create's progress is on the Storage page.
+    static void offer(final Volume.Result r) {
+        Screen.dialog(new Screen.Work() {
+            @Override
+            public void run(final MainActivity a) {
+                final AlertDialog[] d = new AlertDialog[1];
+                LinearLayout c = a.volumes.w.column();
+                a.volumes.addSizes(c, r, new Runnable() {
+                    @Override
+                    public void run() {
+                        d[0].dismiss();
+                        a.showPage(MainActivity.STORAGE);
+                    }
+                });
+                d[0] = new AlertDialog.Builder(a).setTitle("Linux needs storage").setView(c)
+                        .setNegativeButton("Cancel", null).create();
+                a.show(d[0]);
+            }
+        });
     }
 
     // A size chosen: the battery and the tool's `state` (it writes nothing), then the confirmation, so that the user is
     // never asked to confirm a create that cannot happen.
-    private void choose(final String mib) {
-        showBattery();
+    private void choose(final int gib) {
         String refused = Volume.batteryRefusal(batteryPercent());
         String running = Jobs.running();
         if (refused != null || running != null) {
-            Screen.refusal("No volume was made", refused != null ? refused : Jobs.busy(running));
+            Screen.refusal("No storage was made", refused != null ? refused : Jobs.busy(running));
             return;
         }
         background("volume", new Runnable() {
             @Override
             public void run() {
-                String why = Volume.choiceRefusal(need(), Integer.parseInt(mib) / 1024);
+                String why = Volume.choiceRefusal(need(), gib);
                 if (why != null) {
-                    Screen.refusal("No volume was made", why);
+                    Screen.refusal("No storage was made", why);
                     return;
                 }
                 Screen.dialog(new Screen.Work() {
                     @Override
                     public void run(MainActivity a) {
-                        a.volumes.confirmCreate(mib);
+                        a.volumes.confirmCreate(gib);
                     }
                 });
             }
         });
     }
 
-    private void confirmCreate(final String mib) {
-        int gib = Integer.parseInt(mib) / 1024;
-        w.confirm("Create " + gib + " GiB of storage for Linux?", "This takes several minutes. Keep the headset on and "
-                + "charged, and the app open.\n\n"
+    private void confirmCreate(final int gib) {
+        w.confirm("Create " + gib + " GiB of storage for Linux?", "This takes several minutes. Keep the headset on "
+                + "and the app open.\n\n"
                 + Volume.WARNING, "Create",
                 new Runnable() {
                     @Override
@@ -191,9 +197,9 @@ final class VolumeSection {
                                 // Checked again right before the write starts.
                                 String why = Volume.batteryRefusal(batteryPercent());
                                 if (why != null) {
-                                    Screen.refusal("No volume was made", why);
+                                    Screen.refusal("No storage was made", why);
                                 } else {
-                                    create(mib);
+                                    create(gib);
                                 }
                             }
                         });
@@ -204,20 +210,20 @@ final class VolumeSection {
     // The create, with its progress. The wake lock keeps a headset that is taken off from sleeping part-way; Android
     // drops it with the app's process. `follow` also takes the tool's lock: a create that outlives the app is known to
     // the next one.
-    private void create(String mib) {
+    private void create(int gib) {
         PowerManager.WakeLock lock = ((PowerManager) app.getSystemService(Context.POWER_SERVICE))
-                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "open-quest-vr:volume");
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "oqvr:volume");
         // The limit is only for a create that hangs: the largest volume takes minutes.
         lock.acquire(CREATE_MS);
         Volume.Result r;
         try {
-            r = job("create " + mib + " follow", new Say() {
+            r = job("create " + gib * 1024 + " follow", new Say() {
                 @Override
                 public void say(final String line) {
                     Screen.post(new Screen.Work() {
                         @Override
                         public void run(MainActivity a) {
-                            a.volumes.showProgress("Making the volume: " + line);
+                            a.volumes.showProgress("Creating: " + line);
                         }
                     });
                 }
@@ -229,59 +235,48 @@ final class VolumeSection {
         }
         if (r.passed()) {
             say("volume: made and checked");
-            // The next launch gives a new volume to Linux; the switch turns that off.
-            prefs.edit().putBoolean(Volume.OPT_FOR_LINUX, true).commit();
-            Settings.changed(app);
-            Screen.post(new Screen.Work() {
-                @Override
-                public void run(MainActivity a) {
-                    a.volumes.forLinux.setChecked(true);
-                    a.showChecklist();
-                }
-            });
         } else {
-            Screen.refusal("The volume was not made", r.summary());
+            Screen.refusal("No storage was made", r.summary());
         }
         need();
     }
 
     private void showProgress(String text) {
-        state.setText(text);
         needState.setText(text);
-        for (Button b : needChoice) {
-            if (b != null) {
-                b.setEnabled(false);
-            }
-        }
+        needSizes.removeAllViews();
     }
 
     private void delete() {
         // A create whose app was closed may still be writing the file this would remove.
         String why = Volume.storageRefusal(need());
         if (why != null) {
-            Screen.refusal("The volume was not deleted", why);
+            Screen.refusal("The storage was not deleted", why);
             return;
         }
         Volume.Result r = job("delete", null);
         if (!r.passed()) {
-            Screen.refusal("The volume was not deleted", r.summary());
+            Screen.refusal("The storage was not deleted", r.summary());
         }
         need();
     }
 
-    // One run of the volume tool (off the UI thread); its summary becomes the screen's volume line.
+    // One run of the volume tool (off the UI thread); its summary becomes the screen's last result, but for `state`: a
+    // look before a launch says nothing about the volume's contents and must not replace what a check found.
     private Volume.Result job(String args, Say progress) {
         String verb = args.split(" ")[0];
         Volume.Result r = tool("the volume's " + verb, args, progress);
         volumeBytes = Checklist.volume(r, volumeBytes);
-        String p = verb.equals("probe") || verb.equals("state") ? Volume.presence(r) : null;
-        final String text = verb + ": " + (p != null ? p + "; " : "") + r.summary();
-        prefs.edit().putString(Volume.PREF_STATE, text).apply();
+        final String text = verb + ": " + r.summary();
+        final boolean kept = !verb.equals("state");
+        if (kept) {
+            prefs.edit().putString(Volume.PREF_STATE, text).apply();
+        }
         Screen.post(new Screen.Work() {
             @Override
             public void run(MainActivity a) {
-                a.volumes.state.setText("Last result: " + text);
-                a.volumes.showBattery();
+                if (kept) {
+                    a.volumes.state.setText("Last result: " + text);
+                }
                 a.showChecklist();
             }
         });
@@ -314,80 +309,44 @@ final class VolumeSection {
         return level < 0 || scale <= 0 ? -1 : level * 100 / scale;
     }
 
-    // UI thread.
-    private void showBattery() {
-        int pct = batteryPercent();
-        battery.setText("Battery: " + (pct < 0 ? "unknown" : pct + " %")
-                + (Volume.batteryRefusal(pct) == null ? "" : " (too low to create a volume)"));
-    }
-
     // --- the volume a launch needs ------------------------------------------------------------------------------------
 
-    // What is there, and one button per size, greyed with the numbers while that size cannot be made.
-    private View needed() {
-        LinearLayout c = w.column();
-        c.setPadding(0, 0, 0, 0);
-        c.addView(needState);
-        // After a launch whose Linux could not mount the volume: launches are refused until this is pressed.
-        needRetry.setVisibility(View.GONE);
-        c.addView(needRetry);
-        for (int i = 0; i < needChoice.length; i++) {
-            final int gib = Volume.CHOICE_GIB[i];
-            needChoice[i] = w.plain("Create " + gib + " GiB: " + Volume.CHOICE_NAME[i], new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    choose(Integer.toString(gib * 1024));
-                }
-            });
-            needChoice[i].setEnabled(false);
-            c.addView(needChoice[i]);
-            needWhy[i] = w.note("");
-            c.addView(needWhy[i]);
-        }
-        return c;
-    }
-
-    // The tool's `state` (reads only, off the UI thread), shown on the Storage page when a launch needs the volume.
+    // The tool's `state` (reads only, off the UI thread), shown on the Storage page.
     Volume.Result need() {
         final Volume.Result r = job("state", null);
         if (r.passed() && "none".equals(r.facts.get("volume"))) {
             // The volume Linux could not mount is gone.
             prefs.edit().remove(Volume.PREF_FAILED).commit();
         }
-        if (Volume.REQUIRED) {
-            Screen.post(new Screen.Work() {
-                @Override
-                public void run(MainActivity a) {
-                    a.volumes.showNeed(r);
-                }
-            });
-        }
+        Screen.post(new Screen.Work() {
+            @Override
+            public void run(MainActivity a) {
+                a.volumes.showNeed(r);
+            }
+        });
         return r;
     }
 
     private void showNeed(Volume.Result r) {
-        String why = Volume.launchRefusal(r, Volume.LAUNCH_MIN_MIB);
-        String failed = why == null ? failed() : null;
-        needState.setText(why != null ? why : failed != null ? failed : "Ready: " + Volume.presence(r));
-        needRetry.setVisibility(failed != null ? View.VISIBLE : View.GONE);
-        for (int i = 0; i < needChoice.length; i++) {
-            String no = Volume.choiceRefusal(r, Volume.CHOICE_GIB[i]);
-            needChoice[i].setEnabled(no == null);
-            needChoice[i].setVisibility(why == null ? View.GONE : View.VISIBLE);
-            needWhy[i].setText(no == null ? "" : no);
-            needWhy[i].setVisibility(why == null || no == null ? View.GONE : View.VISIBLE);
+        boolean missing = Volume.missing(r);
+        String why = missing ? "None yet" : refusal(r);
+        needState.setText(why != null ? why : "Ready" + Volume.sizeText(r));
+        needRetry.setVisibility(Volume.launchRefusal(r) == null && why != null ? View.VISIBLE : View.GONE);
+        needSizes.removeAllViews();
+        if (missing) {
+            addSizes(needSizes, r, new Runnable() {
+                @Override
+                public void run() {
+                }
+            });
         }
     }
 
-    // Why the last session's failure with the volume refuses a launch, or null.
-    private String failed() {
-        return Volume.remembersFailure() ? Volume.failedRefusal(prefs.getString(Volume.PREF_FAILED, null)) : null;
-    }
-
-    // Why a launch that needs the volume cannot start, or null (off the UI thread).
-    String launchRefusal() {
-        String need = Volume.launchRefusal(need(), Volume.LAUNCH_MIN_MIB);
-        return need != null ? need : failed();
+    // Why a launch cannot start with the volume as `state` R has it, or null: also when the last session's Linux could
+    // not use it.
+    String refusal(Volume.Result r) {
+        String why = Volume.launchRefusal(r);
+        return why != null ? why : Volume.failedRefusal(prefs.getString(Volume.PREF_FAILED, null));
     }
 
     // --- the read-only add-on image -----------------------------------------------------------------------------------

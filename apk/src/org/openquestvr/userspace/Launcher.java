@@ -204,8 +204,7 @@ final class Launcher {
             throw new Stop("password", "no root password is set");
         }
         // A volume Linux could not mount last time: refused here, with nothing changed.
-        String failed = Volume.remembersFailure()
-                ? Volume.failedRefusal(prefs.getString(Volume.PREF_FAILED, null)) : null;
+        String failed = Volume.failedRefusal(prefs.getString(Volume.PREF_FAILED, null));
         if (failed != null) {
             throw new Stop("volume", failed);
         }
@@ -226,8 +225,7 @@ final class Launcher {
         Bytes.store(work, "reserved.txt", ascii(Fdt.parse(apkDtb).reservedList()));
         String plan = plan(ent, options);
         Bytes.store(work, "plan", ascii(plan));
-        // launch.sh copies the tool next to it into root's staging directory and checks it there. Every launch needs it:
-        // without a volume of its own too, a launch must not start while one is still being written.
+        // launch.sh copies the tool next to it into root's staging directory and checks it there.
         script(Volume.TOOL);
         script = launchScript();
         mark("settings");
@@ -356,10 +354,7 @@ final class Launcher {
             plan.append("file ").append(a).append(' ').append(offset(a, ent.length(a))[0]).append('\n');
         }
         plan.append("wifi_off ").append(options.wifiOff ? 1 : 0).append('\n');
-        plan.append("volume ").append(options.volume ? 1 : 0).append('\n');
-        if (options.volume && Volume.REQUIRED) {
-            plan.append("volume_required ").append(Volume.LAUNCH_MIN_MIB).append('\n');
-        }
+        plan.append("volume 1\nvolume_required ").append(Volume.LEAST_MIB).append('\n');
         return plan.append("addon ").append(options.addon ? 1 : 0).append('\n').toString();
     }
 

@@ -65,7 +65,7 @@ public class MainActivity extends Activity {
     private static final String PREF_PW_UNSEEN = "root_password_unseen";
     private static final String[] PAGES = {"Launch", "Storage", "Network", "Streaming", "Linux", "Reports", "Advanced"};
     private static final int LAUNCH = 0;
-    private static final int STORAGE = 1;
+    static final int STORAGE = 1;
     private static final int NETWORK = 2;
     private static final int STREAMING = 3;
     private static final int LINUX = 4;
@@ -301,7 +301,7 @@ public class MainActivity extends Activity {
     }
 
     // The chosen page, or the root prompt while root is missing (never in front of Reports).
-    private void showPage(int which) {
+    void showPage(int which) {
         shown = which;
         boolean prompt = !rooted && !rootLater && which != REPORTS;
         for (int i = 0; i < PAGES.length; i++) {
@@ -544,9 +544,8 @@ public class MainActivity extends Activity {
             SettingsStore.Out info = Settings.info(app);
             VolumeSection.volumeBytes = Checklist.stored(info, "volume", VolumeSection.volumeBytes);
             VolumeSection.addonBytes = Checklist.stored(info, "addon", VolumeSection.addonBytes);
-            lines.addAll(SelfCheck.storage(info, o.volume, o.addon,
-                    Volume.REQUIRED ? Volume.LAUNCH_MIN_MIB : 0));
-            if (Volume.REQUIRED && Jobs.running() == null) {
+            lines.addAll(SelfCheck.storage(info, o.addon));
+            if (Jobs.running() == null) {
                 Screen.post(new Screen.Work() {
                     @Override
                     public void run(final MainActivity a) {
@@ -667,7 +666,7 @@ public class MainActivity extends Activity {
     // UI thread.
     void showChecklist() {
         Checklist.Item[] now = {Checklist.root(rooted), Checklist.headset(checked),
-            Checklist.storage(VolumeSection.volumeBytes, on(Volume.OPT_FOR_LINUX), Volume.REQUIRED),
+            Checklist.storage(VolumeSection.volumeBytes),
             Checklist.steamVr(VolumeSection.addonBytes, on(Volume.OPT_ADDON)),
             Checklist.wifi(networks.wifiSet()), Checklist.pc(networks.pcAddress())};
         for (int i = 0; i < now.length; i++) {
@@ -721,16 +720,13 @@ public class MainActivity extends Activity {
         }
     }
 
-    // When the launch needs the volume, the app looks first and refuses without a usable one; then the confirmation.
+    // The app looks for Linux's storage first: without one it offers to create it, with one that cannot be used it says
+    // why, and only then comes the confirmation.
     // The button is off while it looks, so a second tap asks nothing twice.
     private void confirmLaunch() {
         String running = Jobs.running();
         if (running != null) {
             tell("Not launched", Jobs.busy(running));
-            return;
-        }
-        if (!Volume.REQUIRED) {
-            askLaunch();
             return;
         }
         launchButton.setEnabled(false);
@@ -742,10 +738,15 @@ public class MainActivity extends Activity {
                 try {
                     // The last session's end first, if it has not been read yet: it may say the volume did not mount.
                     AfterReturn.ifPending(app, Screen.sayer(app));
-                    String why = volumes.launchRefusal();
+                    Volume.Result r = volumes.need();
+                    String why = volumes.refusal(r);
                     if (why != null) {
                         Screen.say(app, "STOP launch: " + why);
-                        Screen.refusal("Not launched: no usable volume", why);
+                        if (Volume.missing(r)) {
+                            VolumeSection.offer(r);
+                        } else {
+                            Screen.refusal("Not launched", why);
+                        }
                         return;
                     }
                     Screen.post(new Screen.Work() {

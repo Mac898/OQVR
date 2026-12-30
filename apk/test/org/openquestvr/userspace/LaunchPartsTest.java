@@ -675,17 +675,6 @@ public final class LaunchPartsTest {
 
     // The read-write volume screen's parts: the size, the battery rule, the tool's lines.
     private static void volume() {
-        expect("10240".equals(Volume.sizeMib(" 10 ")) && "10240".equals(Volume.sizeMib("" + Volume.DEFAULT_GIB)),
-                "volume: the default is 10 GiB = 10240 MiB");
-        expect(Volume.SIZE_CHOICE || Volume.sizeMib("12") == null && Volume.sizeMib("40") == null
-                && Volume.sizeMib("9") == null && Volume.CHOICE_GIB.length == 1, "volume: no other size without the choice");
-        expect(Integer.toString(Volume.MIN_GIB * 1024).equals(Volume.sizeMib("" + Volume.MIN_GIB))
-                && Integer.toString(Volume.MAX_GIB * 1024).equals(Volume.sizeMib("" + Volume.MAX_GIB)),
-                "volume: the least and the most");
-        expect(Volume.CHOICE_NAME.length >= Volume.CHOICE_GIB.length, "volume: every size offered has a name");
-        expect(Volume.sizeMib("" + (Volume.MIN_GIB - 1)) == null && Volume.sizeMib("" + (Volume.MAX_GIB + 1)) == null && Volume.sizeMib("1.5") == null
-                && Volume.sizeMib("") == null && Volume.sizeMib("-4") == null && Volume.sizeMib(null) == null,
-                "volume: other sizes refused");
         expect(Volume.batteryRefusal(25) == null && Volume.batteryRefusal(100) == null, "volume: 25 % may create");
         expect(Volume.batteryRefusal(24) != null && Volume.batteryRefusal(-1) != null,
                 "volume: below 25 % or unknown refused");
@@ -750,14 +739,14 @@ public final class LaunchPartsTest {
 
     // A launch that needs the volume: the sizes that fit, the refusals (what was found, the need), a create's progress.
     private static void volumeNeed() {
-        int least = Volume.LAUNCH_MIN_MIB;
         for (int g : Volume.CHOICE_GIB) {
-            expect(g <= Volume.MAX_GIB && g * 1024 >= Volume.LAUNCH_MIN_MIB, "need: a launch accepts the size " + g);
+            expect(g >= 10 && g <= 48 && g % 2 == 0, "need: the volume tool makes the size " + g);
         }
-        expect(Volume.sizeMib("10", least) != null && Volume.sizeMib("9", least) == null, "need: a typed size's least");
         expect(Volume.choiceRefusal(state("none", 15, 10, 0, "none"), 5) == null, "need: 5 GiB fits exactly");
         String no = Volume.choiceRefusal(state("none", 14.9, 10, 0, "none"), 5);
-        expect(has(no, "5.0 GiB", "10.0 GiB", "14.9 GiB"), "need: a size that does not fit names need, margin, free");
+        expect(has(no, "15.0 GiB")
+                && has(Volume.room(state("none", 14.9, 10, 0, "none")), "14.9 GiB", "10.0 GiB"),
+                "need: a size that does not fit names what it needs, the room what is free and what stays");
         expect(Volume.choiceRefusal(state("none", 49, 10, 0, "none"), 40) != null
                 && Volume.choiceRefusal(state("none", 50, 10, 0, "none"), 40) == null, "need: 40 GiB");
         expect(Volume.choiceRefusal(state("none", 11, 10, 4, "leftover"), 5) == null,
@@ -770,23 +759,21 @@ public final class LaunchPartsTest {
         expect(Volume.choiceRefusal(Volume.parse("OQVR_VOLUME_FACT volume none\nOQVR_VOLUME_END 0\n"), 5) != null,
                 "need: a state without its numbers offers no size");
 
-        expect(Volume.launchRefusal(good, least) == null, "need: 10 GiB launches");
-        for (int g : new int[] {12, 40}) {
-            Volume.Result larger = state("there\nOQVR_VOLUME_FACT volume_size " + ((long) g << 30), 50, 10, 0, "none");
-            expect(Volume.launchRefusal(larger, least) == null && ("a " + g + " GiB volume is there")
-                    .equals(Volume.presence(larger)), "need: an existing " + g + " GiB volume launches");
+        expect(Volume.launchRefusal(good) == null, "need: 10 GiB launches");
+        for (long bytes : new long[] {64L << 20, 12L << 30, 40L << 30}) {
+            expect(Volume.launchRefusal(state("there\nOQVR_VOLUME_FACT volume_size " + bytes, 50, 10, 0, "none")) == null,
+                    "need: an existing volume launches whatever its size, " + bytes);
         }
-        expect(has(Volume.launchRefusal(state("none", 50, 10, 0, "none"), least), "No volume", "10.0 GiB", "Storage page"),
-                "need: none refused, with the need and the next step");
-        expect(has(Volume.launchRefusal(state("none", 50, 10, 2, "leftover"), least), "unfinished", "2.0 GiB", "10.0 GiB"),
-                "need: an unfinished one refused, measured");
-        expect(has(Volume.launchRefusal(state("none", 50, 10, 0, "running"), least), "still being made"),
-                "need: refused while one is being made");
-        Volume.Result small = state("there\nOQVR_VOLUME_FACT volume_size 67108864", 50, 10, 0, "none");
-        expect(has(Volume.launchRefusal(small, least), "64.0 MiB", "10.0 GiB", "lost"), "need: too small, measured");
-        expect(Volume.launchRefusal(small, 64) == null, "need: the least size is the caller's");
-        expect(has(Volume.launchRefusal(failed, least), "not root") && Volume.launchRefusal(new Volume.Result(), least)
-                != null, "need: a failed or missing state refuses");
+        for (String left : new String[] {"none", "leftover"}) {
+            Volume.Result s = state("none", 50, 10, 0, left);
+            expect(Volume.missing(s) && Volume.launchRefusal(s) != null, "need: none refused, a create offered: " + left);
+        }
+        Volume.Result making = state("none", 50, 10, 0, "running");
+        expect(!Volume.missing(making) && Volume.launchRefusal(making) != null,
+                "need: refused while one is being made, no second one offered");
+        expect(!Volume.missing(good) && !Volume.missing(failed), "need: a create is offered only where none is there");
+        expect(has(Volume.launchRefusal(failed), "not root") && Volume.launchRefusal(new Volume.Result()) != null,
+                "need: a failed or missing state refuses");
 
         Volume.Result p = new Volume.Result();
         expect(Volume.progress(p) == null, "need: no progress before the first fact");
@@ -795,12 +782,10 @@ public final class LaunchPartsTest {
         expect(has(Volume.progress(p), "25 %", "5.0 GiB"), "need: progress");
         Volume.line(p, "OQVR_VOLUME_FACT written 2560");
         expect(has(Volume.progress(p), "checking"), "need: written, not yet done");
-        expect(Volume.mountSetting(true, false, true).equals("on\n") && Volume.mountSetting(false, true, true)
-                .equals("off\n") && Volume.mountSetting(true, true, false).equals("on\n")
-                && Volume.mountSetting(true, true, true).equals("on return\n"), "need: the setting for Linux");
+        expect("on return\n".equals(Volume.MOUNT), "need: Linux returns when it cannot mount the volume");
 
         String bad = Volume.failedAfter(null, "FAIL RAM only: e2fsck -p exit 4: errors left");
-        expect(has(Volume.failedRefusal(bad), "e2fsck -p exit 4", "Try the volume again", "lost")
+        expect(has(Volume.failedRefusal(bad), "e2fsck -p exit 4", "Try again")
                 && !bad.contains("RAM only"), "need: a volume Linux could not mount refuses the next launch, with why");
         expect(bad.equals(Volume.failedAfter(bad, null)) && bad.equals(Volume.failedAfter(bad, "SKIP not asked")),
                 "need: a log that does not say keeps the refusal");

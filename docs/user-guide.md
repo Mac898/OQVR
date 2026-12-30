@@ -35,9 +35,9 @@ For a first setup, go through Launch's list from top to bottom.
 ### Launch
 
 The list shows what is ready and what is missing: root, the headset, storage, SteamVR, Wi-Fi and the PC address. Press a
-line to go to its settings. Storage, SteamVR and the PC address are optional; Linux also starts without Wi-Fi. Pressing
-**Headset** shows PASS, WARNING or FAIL for everything a launch needs; a FAIL says what to do. **Launch** asks for a
-confirmation and starts Linux.
+line to go to its settings. SteamVR and the PC address are optional; Linux also starts without Wi-Fi. Pressing
+**Headset** shows PASS, WARNING or FAIL for everything a launch needs; a FAIL says what to do. **Launch** offers to create
+the storage if there is none yet, else it asks for a confirmation and starts Linux.
 
 ### Storage
 
@@ -77,7 +77,7 @@ confirmation and starts Linux.
 | Sound | Speaker | Speaker, Headphones, Bluetooth or Off. Bluetooth plays on the speaker while no headphones are connected |
 | Microphone | on | the PC gets it only while it uses a microphone |
 | Controller vibration | on | |
-| Bluetooth | as last time | off until you turn it on once ([below](#bluetooth)). Needs the storage to remember |
+| Bluetooth | as last time | off until you turn it on once ([below](#bluetooth)). Kept on the storage |
 | Screen off | on | the picture goes black while the headset is off your face |
 | Sleep after 30 s | on | [below](#sleep-and-wake). Needs the option above |
 | Root password | random | needed for a launch; SSH accepts it. Leave the field empty to get 12 random digits, shown once. The app keeps only a hash |
@@ -103,8 +103,9 @@ A normal setup needs nothing here.
 
 ## The read-write volume
 
-The volume is the one place where Linux may write: a 10 GiB file in Android's storage that the app makes and owns. It
-keeps Bluetooth pairings, some settings, games and logs across sessions. **Keep nothing on it that you cannot lose.**
+The volume is the one place where Linux may write: a 10 GiB file in Android's storage that the app makes and owns. Linux
+does not start without it. It keeps the VR programs, Bluetooth pairings, some settings, games and logs across sessions.
+An existing volume of another size stays in use. **Keep nothing on it that you cannot lose.**
 
 **Back up first.** Linux writes to this file on Android's storage itself. A fault could damage Android's data and at worst
 need a factory reset. The volume can be used on every Quest OS version this release supports. It has been tested on one, with
@@ -112,10 +113,10 @@ kernel `4.19.325-cip124-st8` ([what was tested](hardware/storage.md#what-was-tes
 their kernels was compared with that one's.
 
 Create, check and delete it on the Storage page. Creating needs 25 % battery and leaves at least 4 GiB, and a tenth of
-Android's storage, free. Creating it turns on "Use this storage".
+Android's storage, free; if it does not fit, the app says how much is needed.
 
-After a crash Linux repairs the volume by itself. If it cannot, or a check fails, it runs without the volume, and the app
-says so after the return. Delete and Create then make an empty one.
+After a crash Linux repairs the volume by itself. If it cannot, or a check fails, it returns to Android, and the app says
+why. "Try again" on the Storage page allows another launch; Delete and Create make an empty volume.
 
 ## Get SteamVR
 
@@ -261,8 +262,7 @@ cannot be used now is grey and says why.
 
 The volume is a slider: point at it and hold the trigger, or push the thumbstick left and right on it. **-** and **+** move it one
 step of 0.75 dB; Bluetooth headphones have steps of 3 dB. The speaker starts at -15 dB. A level you set is remembered, one
-for the speaker and one for wired headphones: with the read-write volume across sessions, without it until the return to
-Android.
+for the speaker and one for wired headphones.
 
 A new rate counts from the next start of the lobby or Steam Link. The display itself stays at 120 Hz, so 120 moves the
 smoothest. The time shows once the headset has it from the internet; it is in the time zone Android had when you started Linux.
@@ -286,7 +286,7 @@ Link. If a device does not pair, choose Forget for it in the menu and pair it ag
 
 Gamepads work in OpenXR applications and games on the headset. During a WiVRn stream, gamepads, keyboards and mice go to the
 PC ([what the PC needs](../userspace/wivrn/README.md#keyboards-mice-and-gamepads)). For Steam Link, pair the gamepad with the
-PC. Linux keeps its pairings apart from Android's, and without the read-write volume they end with the session.
+PC. Linux keeps its pairings apart from Android's.
 
 ## Sleep and wake
 

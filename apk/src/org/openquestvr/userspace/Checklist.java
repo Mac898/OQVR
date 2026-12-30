@@ -51,16 +51,9 @@ final class Checklist {
                 : new Item(READY, warnings == 0 ? "Ready" : "Ready, " + count(warnings, "warning"));
     }
 
-    static Item storage(long bytes, boolean on, boolean required) {
-        if (bytes == UNKNOWN) {
-            return new Item(OPTIONAL, "Not read yet");
-        }
-        if (bytes == NONE) {
-            return required ? new Item(MISSING, "None: Linux needs it")
-                    : new Item(OPTIONAL, "None: nothing is kept after a session");
-        }
-        return on || required ? new Item(READY, "Ready" + size(bytes))
-                : new Item(OPTIONAL, "Turned off: nothing is kept after a session");
+    static Item storage(long bytes) {
+        return bytes == UNKNOWN ? new Item(OPTIONAL, "Not read yet")
+                : bytes == NONE ? new Item(MISSING, "None: press here to create it") : new Item(READY, "Ready" + size(bytes));
     }
 
     static Item steamVr(long bytes, boolean on) {

@@ -60,10 +60,10 @@ final class SettingsStore {
     static final String AUTO_SLEEP = "auto_sleep";
     static final String[] SWITCHES = {LOBBY, WIFI_OFF, "wifi_restore_after_return",
         "report_after_return", "after_return_at_boot", USB_SHELL, CARRY_FILES,
-        "lobby_controllers", "lobby_6dof", "mic", "haptics", "proximity", AUTO_SLEEP, "volume_for_linux", "addon_for_linux",
+        "lobby_controllers", "lobby_6dof", "mic", "haptics", "proximity", AUTO_SLEEP, "addon_for_linux",
         LOW_DELAY, DECODE_GUARD};
     // Those that are off until the user turns them on; the others start on.
-    private static final String[] OFF_AT_FIRST = {USB_SHELL, "volume_for_linux", "addon_for_linux",
+    private static final String[] OFF_AT_FIRST = {USB_SHELL, "addon_for_linux",
         LOW_DELAY, DECODE_GUARD};
     static final String AUDIO = "audio";
     static final String[] AUDIO_VALUES = {"speaker", "headphone", "bluetooth", "off"};

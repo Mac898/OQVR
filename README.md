@@ -4,7 +4,7 @@ Mainline Linux on the Meta Quest 2 (Snapdragon XR2 / SM8250, board "hollywood").
 
 OQVR is a Linux 6.18 kernel with a Quest 2 device tree and driver patches, and a root filesystem that runs from RAM.
 A kexec loader ([loader/](loader/README.md), from [quest-kexec](https://github.com/YusufOzmen01/quest-kexec)) starts it
-from the running Android system. Linux writes nothing to the headset's storage, except into one optional volume file that
+from the running Android system. Linux writes nothing to the headset's storage, except into one volume file that
 the app owns ([storage](docs/hardware/storage.md#the-read-write-volume)).
 
 ## Hardware
@@ -42,7 +42,7 @@ the code is here and has not run on a headset.
 | Video decoder | Works with limits: HEVC is clean at 120 fps, H.264 shows artefacts. In about 1 of 75 starts it does not come up |
 | Battery gauge | Works. Its readings decide when Linux charges, and a low or hot battery returns the headset to Android. Linux never writes to it |
 | Charging | Works with limits: at most 0.5 A, up to 4.10 V, so the battery can drain with the cable in |
-| Internal storage | Read only. One optional 10 GiB file that the app owns is writable ([what was tested](docs/hardware/storage.md#what-was-tested)) |
+| Internal storage | Read only. One 10 GiB file that the app owns is writable ([what was tested](docs/hardware/storage.md#what-was-tested)) |
 | OpenXR (Monado) with 6DoF head tracking | Works with limits: the lobby runs at 120 Hz. The boundary: not tried yet |
 | Streaming from a PC (WiVRn, 120 fps) | Works with limits: a 25-minute worn session with head tracking peaked at 73.6 C. WiVRn v26.11 has streamed, not yet worn |
 | Controllers: buttons, orientation, vibration | Works. No pairing in Linux |

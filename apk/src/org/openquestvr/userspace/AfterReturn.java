@@ -7,10 +7,9 @@
 //      Android Wi-Fi turned back on if the launch turned it off (option "Restore Android Wi-Fi after the return");
 //   2. the launch's work files in the app's storage removed (the settings archive with the Wi-Fi key, the password
 //      hash and the SSH host key; the device tree; the manifest);
-//   3. with "Use this storage" on: the volume checked again (oqvr-volume.bin check: pin, extents,
-//      every canary), its result kept for the screen with how Linux left it (the init's `volume: ` pmsg record). When
-//      launches need the volume and Linux returned because it could not mount it, that reason is kept too
-//      (Volume.PREF_FAILED) and the next launch is refused with it;
+//   3. the volume checked again (oqvr-volume.bin check: pin, extents, every canary), its result kept for the screen
+//      with how Linux left it (the init's `volume: ` pmsg record). When Linux returned because it could not mount it,
+//      that reason is kept too (Volume.PREF_FAILED) and the next launch is refused with it;
 //   4. why the session ended (Report.why: the return's reason the init and its programs left in pstore, or the
 //      kernel's panic or stall line), always: on the status area and kept for the Launch page (PREF_LAST_RETURN). A log
 //      that names another launch than the last one (LaunchNote.ID) is an earlier session's and says so;
@@ -141,12 +140,9 @@ final class AfterReturn {
     private static void report(Context ctx, SharedPreferences prefs, Say out, String after,
             String afterError) {
         // The volume went to Linux: its pin, extents and every canary read again through Android's filesystem.
-        String volume = null;
-        if (Volume.forLinux(prefs.getBoolean(Volume.OPT_FOR_LINUX, false))) {
-            out.say("after the launch: checking the read-write volume");
-            volume = "after the return: " + new Launcher(ctx, prefs, out).volume("check", null).summary();
-            prefs.edit().putString(Volume.PREF_STATE, volume).commit();
-        }
+        out.say("after the launch: checking the read-write volume");
+        String volume = "after the return: " + new Launcher(ctx, prefs, out).volume("check", null).summary();
+        prefs.edit().putString(Volume.PREF_STATE, volume).commit();
         try {
             if (after == null) {
                 throw new IOException(afterError);
@@ -159,11 +155,9 @@ final class AfterReturn {
             Report.Why w = Report.why(sec);
             takePc(ctx, out, w.pc);
             String closed = w.volume;
-            if (Volume.remembersFailure()) {
-                String failed = Volume.failedAfter(prefs.getString(Volume.PREF_FAILED, null), w.volumeStage);
-                prefs.edit().putString(Volume.PREF_FAILED, failed).commit();
-            }
-            if (volume != null && (closed != null || w.volumeStage != null)) {
+            String failed = Volume.failedAfter(prefs.getString(Volume.PREF_FAILED, null), w.volumeStage);
+            prefs.edit().putString(Volume.PREF_FAILED, failed).commit();
+            if (closed != null || w.volumeStage != null) {
                 String words = (w.volumeStage != null ? Report.volumeStageWords(w.volumeStage) : "")
                         + (w.volumeStage != null && closed != null ? "; " : "")
                         + (closed != null ? Report.volumeWords(closed) : "");
@@ -259,9 +253,7 @@ final class AfterReturn {
                 e.put(s.getKey(), s.getValue());
             }
             // The sessions' own logs, as Linux copied them to the read-write volume.
-            if (Volume.forLinux(Settings.prefs(ctx).getBoolean(Volume.OPT_FOR_LINUX, false))) {
-                out.say(SessionLogs.add(Launcher.volumeTool(ctx), e));
-            }
+            out.say(SessionLogs.add(Launcher.volumeTool(ctx), e));
             e.put("app-status", text(new File(AppLog.dir(files), AppLog.STATUS), AppLog.MAX * 2));
             e.put("launch-state", text(new File(AppLog.dir(files), AppLog.STATE), 65536));
             e.put("versions", versions(new Headset(ctx)) + beaconLines(ctx, c));

@@ -111,9 +111,8 @@ backup of the key and its password: an app signed with a lost key can never be u
 
 ## The volume's size
 
-The app makes volumes of 10 GiB. Two constants in `Volume.java` change that for a build of your own: `SIZE_CHOICE` lets the
-user choose 1 to 40 GiB, and `REQUIRED` refuses a launch without a usable volume. No size above 10 GiB has run on a
-headset.
+A launch needs the volume. The app offers the sizes in `CHOICE_GIB` (`Volume.java`), now 10 GiB only, and uses an existing
+volume of any size. No size above 10 GiB has run on a headset.
 
 ## The versions list and the loader map
 

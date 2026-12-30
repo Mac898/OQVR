@@ -1459,7 +1459,7 @@ v_check() {
 # The app's self-check at its start: the checks of `check` that need no plan, each one on its own, so every one is
 # reported even after one fails (a check's stop line ends only its own subshell). Reads only, like `check`.
 v_selfcheck() {
-	for c in check_root check_android check_battery check_iomem check_apk check_platform; do
+	for c in check_root check_android check_battery check_iomem check_apk check_platform check_volume_kernel; do
 		( "$c" ) | grep -v '^OQVR_LAUNCH_END '
 	done
 	say ok selfcheck "done"
@@ -1614,6 +1614,11 @@ volume_kernel() {
 	esac
 	return 1
 }
+# The app's self-check says it before the user makes a volume; `prepare` stops for it.
+check_volume_kernel() {
+	REL=$(uname -r)
+	volume_kernel || nogo kernel "Linux's storage was not checked on Android kernel $REL"
+}
 # The read-write volume's check (jump, and prepare when the launch needs it): VINO, VSIZE, VNONCE; 1 with VWHY when it
 # does not go along. Only a loader that knows the volume gets it. The size against VOLUME_MIN, if there is one: too
 # small a volume fills up, and what Linux's programs then write is lost.
@@ -1637,12 +1642,12 @@ volume_check() {
 	fi
 	volume_facts_ok "$VINO" "$VSIZE" "$VNONCE" || { VWHY="the volume check gave values this launch cannot take (inode $VINO, size $VSIZE: at most 536870911 and 51539607552)"; return 1; }
 	if [ -n "$VOLUME_MIN" ] && awk -v s="$VSIZE" -v m="$VOLUME_MIN" 'BEGIN { exit !(s < m * 1048576) }'; then
-		VWHY="the volume is $(mib "$VSIZE") MiB"
+		VWHY="the volume is $(mib "$VSIZE") MiB, $VOLUME_MIN MiB is the least"
 		return 1
 	fi
 }
 mib() { awk -v s="$1" 'BEGIN { printf "%d", s / 1048576 }'; }
-# The stop of a launch that needs the volume: what was found (VWHY), what is needed, what to do. Deleting it is named
+# The stop of a launch that needs the volume: what was found (VWHY), what to do. Deleting it is named
 # only for what a new volume cures (its size, its blocks, a canary): any other failure may pass, its contents intact.
 volume_refused() {
 	do="restart the headset and try again; if it happens again, make a report (do not delete the volume)"
@@ -1652,7 +1657,7 @@ volume_refused() {
 	"the volume is "* | *"(size "* | *"(extents: "* | *"(canary of group "*)
 		do="delete it in the app (its contents are lost) and create a new one" ;;
 	esac
-	nogo volume "$VWHY; Linux needs a read-write volume of $VOLUME_MIN MiB or more that passes its check: $do"
+	nogo volume "$VWHY: $do"
 }
 # One of the app's files (<work>/NAME) copied into the staging directory as DEST, then checked there against the
 # plan's length and sha256 (the app's copy is never used after the check).

@@ -50,8 +50,8 @@ warranty.
 
 ## Your data
 
-- **The read-write volume** is one file in Android's storage, off by default. A crash or a power loss while Linux writes
-  can cost its contents, nothing else. It has run in short sessions on one headset, with up to 10 GiB
+- **The read-write volume** is one file in Android's storage, which every launch needs. A crash or a power loss while Linux
+  writes can cost its contents, nothing else. It has run in short sessions on one headset, with up to 10 GiB
   ([what was tested](hardware/storage.md#what-was-tested)).
 - **Storage keys.** The loader leaves the keys of the app's own files in reserved RAM. The kernel wipes them early in the
   boot.

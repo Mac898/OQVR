@@ -269,29 +269,24 @@ public final class StoreTest {
         String sum = Storage.deleteSummary(info);
         check("delete summary names each with its size", sum.contains("read-write volume, 12.0 GiB")
                 && sum.contains("settings, 2.0 KiB") && sum.contains("link named odd") && sum.contains("Total 12.0 GiB"));
-        List<String> st = SelfCheck.storage(info, true, true);
-        check("storage lines", st.get(0).startsWith("PASS  Free space") && st.get(1).startsWith("PASS  Read-write")
+        List<String> st = SelfCheck.storage(info, true);
+        check("storage lines", st.get(0).startsWith("PASS  Free space") && st.get(1).startsWith("PASS  Linux's storage")
                 && st.get(2).startsWith("WARNING  Add-on"));
         SettingsStore.Out lowFree = SettingsStore.parseOut("OQVR_STORE_FACT free 1073741824\n"
                 + "OQVR_STORE_FACT userdata 107374182400\nOQVR_STORE_FACT storage none\nOQVR_STORE_END 0\n");
-        check("storage: low free space without a volume warns", SelfCheck.storage(lowFree, false, false).get(0)
+        check("storage: low free space without a volume warns", SelfCheck.storage(lowFree, false).get(0)
                 .startsWith("WARNING"));
-        check("storage: a needed volume that is missing fails, with the need", SelfCheck.storage(lowFree, true, false, 4096)
-                .get(1).matches("FAIL.*none.*4\\.0 GiB.*"));
-        check("storage: a needed volume that is too small fails, one large enough passes",
-                SelfCheck.storage(info, true, false, 16384).get(1).matches("FAIL.*12\\.0 GiB.*16\\.0 GiB.*")
-                && SelfCheck.storage(info, true, false, 4096).get(1).startsWith("PASS"));
-        check("storage: unreadable fails", SelfCheck.storage(failed, false, false).get(0).startsWith("FAIL"));
+        check("storage: none there is said at the start, and is no failure (a launch offers to create it)",
+                SelfCheck.storage(lowFree, false).get(1).startsWith("WARNING"));
+        check("storage: unreadable fails", SelfCheck.storage(failed, false).get(0).startsWith("FAIL"));
         check("checklist: only what a launch needs is missing",
                 Checklist.root(false).state == Checklist.MISSING
-                && Checklist.storage(Checklist.NONE, true, false).state == Checklist.OPTIONAL
-                && Checklist.storage(Checklist.NONE, true, true).state == Checklist.MISSING
+                && Checklist.storage(Checklist.NONE).state == Checklist.MISSING
                 && Checklist.steamVr(Checklist.NONE, true).state == Checklist.OPTIONAL
                 && Checklist.pc("").state == Checklist.OPTIONAL);
         check("checklist: what is there but turned off is not ready",
-                Checklist.storage(1L << 30, false, false).state == Checklist.OPTIONAL
-                && Checklist.steamVr(1L << 30, false).state == Checklist.OPTIONAL
-                && Checklist.storage(1L << 30, true, false).state == Checklist.READY);
+                Checklist.steamVr(1L << 30, false).state == Checklist.OPTIONAL
+                && Checklist.storage(1L << 30).state == Checklist.READY);
         check("checklist: a failed self-check shows", Checklist.headset(java.util.Arrays.asList("PASS  a: b",
                 "FAIL  c: d")).state == Checklist.MISSING && Checklist.headset(st).state == Checklist.READY);
         check("checklist: sizes from store.sh info", Checklist.stored(info, "volume", Checklist.UNKNOWN) == 12884901888L
