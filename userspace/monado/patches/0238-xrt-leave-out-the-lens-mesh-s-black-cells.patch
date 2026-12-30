@@ -1,0 +1,1761 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 30 Dec 2026 21:05:35 +1100
+Subject: [PATCH] xrt: leave out the lens mesh's black cells
+
+The corners of an eye's part of the panel lie outside the source in every colour, some 10 % of its pixels at rest. mesh.vert
+now gives a cull distance to each edge of the source, so that triangles past one are not drawn, where the render pass
+clears its target to black (OQVR_COMP_MESH_CULL=0: draw them). The picture is the same: tests_render_mesh_cull has it for
+each lens position, eye and turn of the head. It holds for one projection layer and for a video in one pass.
+
+OVRD_DISPLAY_VIDEO_CULL=1 (default off) does so for a video that SteamVR's compositor draws into the panel: a vertex stage
+of the display layer's own runs after the compositor's. Not with an overlay, a floor under the colours or anything drawn
+before; a pass that leaves the display undefined is made to clear it.
+---
+ src/xrt/auxiliary/render/render_gfx.c         |  21 +
+ src/xrt/auxiliary/render/render_interface.h   |   3 +-
+ src/xrt/auxiliary/render/shaders/mesh.vert    |  15 +
+ src/xrt/auxiliary/vk/vk_bundle_init.c         |   4 +
+ src/xrt/auxiliary/vk/vk_helpers.h             |   4 +
+ src/xrt/compositor/util/comp_video.c          |   8 +-
+ src/xrt/compositor/util/comp_vulkan.c         |   1 +
+ src/xrt/targets/steamvr_drv/CMakeLists.txt    |   3 +
+ .../steamvr_drv/display_layer/spirv_chain.c   | 364 ++++++++++++++++++
+ .../steamvr_drv/display_layer/spirv_chain.h   |  20 +
+ .../steamvr_drv/display_layer/video.glsl      |  34 +-
+ .../steamvr_drv/display_layer/video_cull.vert |  42 ++
+ .../steamvr_drv/display_layer/video_shader.c  | 106 ++++-
+ .../steamvr_drv/display_layer/video_shader.h  |  16 +-
+ .../display_layer/video_uniforms.glsl         |  39 ++
+ .../display_layer/vk_layer_steamvr_display.c  | 217 ++++++++++-
+ tests/CMakeLists.txt                          |  11 +
+ tests/tests_render_mesh_cull.cpp              | 269 +++++++++++++
+ 18 files changed, 1127 insertions(+), 50 deletions(-)
+ create mode 100644 src/xrt/targets/steamvr_drv/display_layer/spirv_chain.c
+ create mode 100644 src/xrt/targets/steamvr_drv/display_layer/spirv_chain.h
+ create mode 100644 src/xrt/targets/steamvr_drv/display_layer/video_cull.vert
+ create mode 100644 src/xrt/targets/steamvr_drv/display_layer/video_uniforms.glsl
+ create mode 100644 tests/tests_render_mesh_cull.cpp
+
+diff --git a/src/xrt/auxiliary/render/render_gfx.c b/src/xrt/auxiliary/render/render_gfx.c
+index dc50c060..cc2426a2 100644
+--- a/src/xrt/auxiliary/render/render_gfx.c
++++ b/src/xrt/auxiliary/render/render_gfx.c
+@@ -21,6 +21,12 @@
+  * mesh.frag (the distortion of one projection layer, the fast path): 1 = 2x2 taps per channel where a panel pixel
+  * covers more than 1.25 texels of the layer (the minified edge of the lens), 0 = one bilinear tap (default).
+  */
++/*
++ * OQVR_COMP_MESH_CULL=0: also draw the cells of the distortion mesh that lie outside the source in every colour (black),
++ * where the clear of the pass has already made them so.
++ */
++DEBUG_GET_ONCE_BOOL_OPTION(mesh_cull, "OQVR_COMP_MESH_CULL", true)
++
+ DEBUG_GET_ONCE_NUM_OPTION(mesh_footprint_aa, "OQVR_COMP_FAST_AA", 0)
+ 
+ 
+@@ -526,6 +532,9 @@ struct mesh_params
+ {
+ 	uint32_t do_timewarp;
+ 
++	//! Vertex shader constant 1 (mesh.vert), see @ref can_cull.
++	uint32_t cull_black;
++
+ 	//! Fragment shader constants 1 to 3 (the layer mesh path's shaders).
+ 	uint32_t unpremultiplied;
+ 	uint32_t scale_bias;
+@@ -559,6 +568,13 @@ white_point_for(const struct render_resources *r, VkFormat format)
+ 	return w;
+ }
+ 
++//! Whether mesh.vert may leave out what shows nothing: only in a pass that clears its target, to black.
++static bool
++can_cull(const struct vk_bundle *vk, VkAttachmentLoadOp load_op)
++{
++	return load_op == VK_ATTACHMENT_LOAD_OP_CLEAR && vk->features.shader_cull_distance && debug_get_bool_option_mesh_cull();
++}
++
+ XRT_CHECK_RESULT static VkResult
+ create_mesh_pipeline(struct vk_bundle *vk,
+                      VkRenderPass render_pass,
+@@ -697,6 +713,7 @@ create_mesh_pipeline(struct vk_bundle *vk,
+ 
+ 	VkSpecializationMapEntry vert_entries[] = {
+ 	    ENTRY(0, do_timewarp),
++	    ENTRY(1, cull_black),
+ 	};
+ 	VkSpecializationMapEntry frag_entries[] = {
+ 	    ENTRY(1, unpremultiplied),
+@@ -888,6 +905,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
+ 
+ 	struct mesh_params simple_params = {
+ 	    .do_timewarp = false,
++	    .cull_black = can_cull(vk, load_op),
+ 	    .white_point = white_point_for(r, format),
+ 	};
+ 
+@@ -908,6 +926,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
+ 
+ 	struct mesh_params timewarp_params = {
+ 	    .do_timewarp = true,
++	    .cull_black = can_cull(vk, load_op),
+ 	    .white_point = white_point_for(r, format),
+ 	};
+ 
+@@ -1093,6 +1112,7 @@ render_gfx_render_pass_add_overlay(struct render_gfx_render_pass *rgrp)
+ bool
+ render_gfx_video_pipeline(struct render_resources *r,
+                           VkRenderPass render_pass,
++                          VkAttachmentLoadOp load_op,
+                           VkFormat format,
+                           VkPipelineLayout pipeline_layout,
+                           bool lens,
+@@ -1102,6 +1122,7 @@ render_gfx_video_pipeline(struct render_resources *r,
+ 	struct vk_bundle *vk = r->vk;
+ 	struct mesh_params params = {
+ 	    .do_timewarp = true,
++	    .cull_black = can_cull(vk, load_op),
+ 	    .white_point = white_point_for(r, format),
+ 	    .foveated = foveated ? 1 : 0,
+ 	};
+diff --git a/src/xrt/auxiliary/render/render_interface.h b/src/xrt/auxiliary/render/render_interface.h
+index 32c2d4e9..77ad6037 100644
+--- a/src/xrt/auxiliary/render/render_interface.h
++++ b/src/xrt/auxiliary/render/render_interface.h
+@@ -1470,13 +1470,14 @@ render_gfx_mesh_draw_with(struct render_gfx *render,
+ 
+ /*!
+  * A pipeline that reads a video decoder's picture (video.inc.glsl): with @p lens the distortion mesh with timewarp onto
+- * the display, otherwise one triangle over an image of the picture's size.
++ * the display, otherwise one triangle over an image of the picture's size. @p load_op: of @p render_pass.
+  *
+  * @public @memberof render_resources
+  */
+ bool
+ render_gfx_video_pipeline(struct render_resources *r,
+                           VkRenderPass render_pass,
++                          VkAttachmentLoadOp load_op,
+                           VkFormat format,
+                           VkPipelineLayout pipeline_layout,
+                           bool lens,
+diff --git a/src/xrt/auxiliary/render/shaders/mesh.vert b/src/xrt/auxiliary/render/shaders/mesh.vert
+index f31e1be8..f5b87ac8 100644
+--- a/src/xrt/auxiliary/render/shaders/mesh.vert
++++ b/src/xrt/auxiliary/render/shaders/mesh.vert
+@@ -9,6 +9,11 @@
+ // Should we do timewarp.
+ layout(constant_id = 0) const bool do_timewarp = false;
+ 
++// Leave out the triangles that show nothing of the source: black, which the target has to be cleared to.
++layout(constant_id = 1) const bool cull_black = false;
++// How far outside the source (its size is 1) that is: further than any filter of the fragment shaders reaches.
++const float CULL_MARGIN = 1.0 / 64.0;
++
+ layout (binding = 1, std140) uniform Config
+ {
+ 	vec4 vertex_rot;
+@@ -29,6 +34,7 @@ layout (location = 2) out vec2 out_b_uv;
+ out gl_PerVertex
+ {
+ 	vec4 gl_Position;
++	float gl_CullDistance[4];
+ };
+ 
+ 
+@@ -98,4 +104,13 @@ void main()
+ 	out_r_uv = r_uv;
+ 	out_g_uv = g_uv;
+ 	out_b_uv = b_uv;
++
++	// A triangle goes when one of these is negative at all its corners: every colour is then past the same edge of
++	// the source in all of it, for the lookups lie on straight lines between the corners.
++	vec2 low = min(r_uv, min(g_uv, b_uv));
++	vec2 high = max(r_uv, max(g_uv, b_uv));
++	vec4 inside = vec4(high + CULL_MARGIN, 1.0 + CULL_MARGIN - low);
++	for (int i = 0; i < 4; i++) {
++		gl_CullDistance[i] = cull_black ? inside[i] : 1.0;
++	}
+ }
+diff --git a/src/xrt/auxiliary/vk/vk_bundle_init.c b/src/xrt/auxiliary/vk/vk_bundle_init.c
+index 8c71601b..77aea260 100644
+--- a/src/xrt/auxiliary/vk/vk_bundle_init.c
++++ b/src/xrt/auxiliary/vk/vk_bundle_init.c
+@@ -812,6 +812,8 @@ filter_device_features(struct vk_bundle *vk,
+ 
+ 	CHECK(shader_clip_distance, physical_device_features.features.shaderClipDistance);
+ 
++	CHECK(shader_cull_distance, physical_device_features.features.shaderCullDistance);
++
+ #ifdef VK_KHR_sampler_ycbcr_conversion
+ 	CHECK(sampler_ycbcr_conversion, ycbcr_info.samplerYcbcrConversion);
+ #endif
+@@ -984,6 +986,7 @@ vk_create_device(struct vk_bundle *vk,
+ 	vk->features.timeline_semaphore = device_features.timeline_semaphore;
+ 	vk->features.dual_src_blend = device_features.dual_src_blend;
+ 	vk->features.shader_clip_distance = device_features.shader_clip_distance;
++	vk->features.shader_cull_distance = device_features.shader_cull_distance;
+ 	vk->features.sampler_ycbcr_conversion = device_features.sampler_ycbcr_conversion;
+ 	vk->features.synchronization_2 = device_features.synchronization_2;
+ 	vk->features.present_id = device_features.present_id;
+@@ -1170,6 +1173,7 @@ vk_create_device(struct vk_bundle *vk,
+ 	    .shaderImageGatherExtended = device_features.shader_image_gather_extended,
+ 	    .dualSrcBlend = device_features.dual_src_blend,
+ 	    .shaderClipDistance = device_features.shader_clip_distance,
++	    .shaderCullDistance = device_features.shader_cull_distance,
+ 	    .shaderStorageImageWriteWithoutFormat = device_features.shader_storage_image_write_without_format,
+ 	};
+ 
+diff --git a/src/xrt/auxiliary/vk/vk_helpers.h b/src/xrt/auxiliary/vk/vk_helpers.h
+index a7196880..1634b1c9 100644
+--- a/src/xrt/auxiliary/vk/vk_helpers.h
++++ b/src/xrt/auxiliary/vk/vk_helpers.h
+@@ -205,6 +205,9 @@ struct vk_bundle
+ 		//! Were shader clip distances requested, available, and enabled?
+ 		bool shader_clip_distance;
+ 
++		//! Were shader cull distances requested, available, and enabled?
++		bool shader_cull_distance;
++
+ 		//! Was sampling of Y'CbCr images requested, available, and enabled?
+ 		bool sampler_ycbcr_conversion;
+ 
+@@ -734,6 +737,7 @@ struct vk_device_features
+ 	bool shader_storage_image_write_without_format;
+ 	bool dual_src_blend;
+ 	bool shader_clip_distance;
++	bool shader_cull_distance;
+ 	bool sampler_ycbcr_conversion;
+ 	bool null_descriptor;
+ 	bool timeline_semaphore;
+diff --git a/src/xrt/compositor/util/comp_video.c b/src/xrt/compositor/util/comp_video.c
+index 489d8a1f..04f18957 100644
+--- a/src/xrt/compositor/util/comp_video.c
++++ b/src/xrt/compositor/util/comp_video.c
+@@ -714,8 +714,8 @@ ensure_pipelines(struct comp_video *cv, const struct comp_video_format *format)
+ 		VK_CHK_WITH_RET(ret, "vk_create_descriptor_set", NULL);
+ 	}
+ 	for (uint32_t i = 0; i < ARRAY_SIZE(p->resolve); i++) {
+-		if (!render_gfx_video_pipeline(cv->r, cv->resolve_render_pass, STAND_IN_FORMAT, p->pipeline_layout,
+-		                               false, i == 1, &p->resolve[i])) {
++		if (!render_gfx_video_pipeline(cv->r, cv->resolve_render_pass, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
++		                               STAND_IN_FORMAT, p->pipeline_layout, false, i == 1, &p->resolve[i])) {
+ 			return NULL;
+ 		}
+ 	}
+@@ -736,8 +736,8 @@ ensure_lens(struct comp_video *cv, struct comp_video_pipelines *p, const struct
+ 		D(Pipeline, p->lens[i]);
+ 	}
+ 	for (uint32_t i = 0; i < ARRAY_SIZE(p->lens); i++) {
+-		if (!render_gfx_video_pipeline(cv->r, rgrp->render_pass, rgrp->format, p->pipeline_layout, true, i == 1,
+-		                               &p->lens[i])) {
++		if (!render_gfx_video_pipeline(cv->r, rgrp->render_pass, rgrp->load_op, rgrp->format, p->pipeline_layout,
++		                               true, i == 1, &p->lens[i])) {
+ 			return false;
+ 		}
+ 	}
+diff --git a/src/xrt/compositor/util/comp_vulkan.c b/src/xrt/compositor/util/comp_vulkan.c
+index 88e2086b..52971619 100644
+--- a/src/xrt/compositor/util/comp_vulkan.c
++++ b/src/xrt/compositor/util/comp_vulkan.c
+@@ -449,6 +449,7 @@ create_device(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_args)
+ 	    .shader_image_gather_extended = true,
+ 	    .dual_src_blend = true,
+ 	    .shader_clip_distance = true,
++	    .shader_cull_distance = true,
+ 	    .sampler_ycbcr_conversion = true,
+ 	    .shader_storage_image_write_without_format = true,
+ 	    .storage_buffer_8bit_access = true,
+diff --git a/src/xrt/targets/steamvr_drv/CMakeLists.txt b/src/xrt/targets/steamvr_drv/CMakeLists.txt
+index 52851d32..72ffc7a0 100644
+--- a/src/xrt/targets/steamvr_drv/CMakeLists.txt
++++ b/src/xrt/targets/steamvr_drv/CMakeLists.txt
+@@ -135,12 +135,15 @@ if(XRT_FEATURE_IPC_CLIENT AND LINUX)
+ 		SOURCES
+ 		display_layer/video.frag
+ 		display_layer/video_layered.frag
++		display_layer/video_cull.vert
+ 		DEPENDS
+ 		${CMAKE_CURRENT_SOURCE_DIR}/display_layer/video.glsl
++		${CMAKE_CURRENT_SOURCE_DIR}/display_layer/video_uniforms.glsl
+ 		)
+ 	add_library(
+ 		VkLayer_MONADO_steamvr_display MODULE
+ 		display_layer/vk_layer_steamvr_display.c display_layer/sha256.c display_layer/video_shader.c
++		display_layer/spirv_chain.c
+ 		${DISPLAY_LAYER_SHADERS}
+ 		)
+ 	target_include_directories(
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/spirv_chain.c b/src/xrt/targets/steamvr_drv/display_layer/spirv_chain.c
+new file mode 100644
+index 00000000..e50eedbd
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/display_layer/spirv_chain.c
+@@ -0,0 +1,364 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  A shader stage that runs one of ours after another's (spirv_chain.h).
++ */
++
++#include "spirv_chain.h"
++
++#include <stdbool.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define MAGIC 0x07230203u
++#define HEADER 5 // words: magic, version, generator, bound, schema
++#define ID_MAX 100000u
++#define LOCATIONS 16
++
++enum
++{
++	OP_ENTRY_POINT = 15,
++	OP_TYPE_FLOAT = 22,
++	OP_TYPE_VECTOR = 23,
++	OP_TYPE_POINTER = 32,
++	OP_TYPE_FUNCTION = 33,
++	OP_FUNCTION = 54,
++	OP_FUNCTION_END = 56,
++	OP_FUNCTION_CALL = 57,
++	OP_VARIABLE = 59,
++	OP_DECORATE = 71,
++	OP_LABEL = 248,
++	OP_RETURN = 253,
++	DECORATION_LOCATION = 30,
++	STORAGE_OUTPUT = 3,
++};
++
++//! The order in which a module holds its parts.
++enum part
++{
++	CAPABILITIES,
++	EXTENSIONS,
++	IMPORTS,
++	MEMORY_MODEL,
++	ENTRY_POINTS,
++	EXECUTION_MODES,
++	NAMES,
++	DECORATIONS,
++	TYPES,
++	FUNCTIONS,
++	PARTS,
++};
++
++static enum part
++part_of(uint32_t op, bool in_functions)
++{
++	switch (op) {
++	case 17: return CAPABILITIES;
++	case 10: return EXTENSIONS;
++	case 11: return IMPORTS;
++	case 14: return MEMORY_MODEL;
++	case OP_ENTRY_POINT: return ENTRY_POINTS;
++	case 16:
++	case 331: return EXECUTION_MODES;
++	case 3:
++	case 4:
++	case 5:
++	case 6:
++	case 7:
++	case 330: return NAMES;
++	case 71:
++	case 72:
++	case 73:
++	case 74:
++	case 75:
++	case 332:
++	case 5632:
++	case 5633: return DECORATIONS;
++	default: return in_functions ? FUNCTIONS : TYPES;
++	}
++}
++
++//! What the words after an instruction's first are: i an id, l none; the last one goes on. NULL: not known.
++static const char *
++operands_of(uint32_t op)
++{
++	switch (op) {
++	case 10: // Extension
++	case 17: return "l"; // Capability
++	case 11: // ExtInstImport
++	case 21: // TypeInt
++	case 22: // TypeFloat
++	case OP_DECORATE:
++	case 72: // MemberDecorate
++	case 247: return "il"; // SelectionMerge
++	case 12: return "iiili"; // ExtInst
++	case 23: // TypeVector
++	case 24: // TypeMatrix
++	case 25: // TypeImage
++	case 43: // Constant
++	case 62: // Store
++	case 246: return "iil"; // LoopMerge
++	case OP_TYPE_POINTER: return "ili";
++	case OP_FUNCTION:
++	case OP_VARIABLE: return "iili";
++	case 61: // Load
++	case 81: // CompositeExtract
++	case 250: return "iiil"; // BranchConditional
++	case 79: // VectorShuffle
++	case 82: return "iiiil"; // CompositeInsert
++	case 95: return "iiiili"; // ImageFetch
++	case 19: // the other types
++	case 20:
++	case 26:
++	case 27:
++	case 28:
++	case 29:
++	case 30:
++	case OP_TYPE_FUNCTION:
++	case 41: // ConstantTrue
++	case 42: // ConstantFalse
++	case 44: // ConstantComposite
++	case 55: // FunctionParameter
++	case OP_FUNCTION_END:
++	case OP_FUNCTION_CALL:
++	case 65: // AccessChain
++	case 80: // CompositeConstruct
++	case 83: // CopyObject
++	case 100: // Image
++	case 103: // ImageQuerySizeLod
++	case 245: // Phi
++	case OP_LABEL:
++	case 249: // Branch
++	case OP_RETURN: return "i";
++	default: // conversions, arithmetic, comparisons, bits
++		return (op >= 109 && op <= 114) || (op >= 126 && op <= 148) || (op >= 154 && op <= 191) ||
++		               (op >= 194 && op <= 200)
++		           ? "i"
++		           : NULL;
++	}
++}
++
++struct module
++{
++	const uint32_t *w;
++	size_t words;
++	uint32_t bound;
++	uint32_t main, main_type, void_type;
++	//! Of each output at a location: its variable, and the type it points to.
++	uint32_t at[LOCATIONS], pointee[LOCATIONS];
++};
++
++#define EACH(M, I) for (size_t I = HEADER; I < (M)->words; I += (M)->w[I] >> 16)
++#define OP(M, I) ((M)->w[I] & 0xffffu)
++
++static bool
++module_read(struct module *m, const uint32_t *w, size_t size)
++{
++	*m = (struct module){.w = w, .words = size / 4};
++	if (m->words < HEADER || w[0] != MAGIC || w[3] > ID_MAX) {
++		return false;
++	}
++	m->bound = w[3];
++	uint32_t entries = 0;
++	EACH(m, i)
++	{
++		const uint32_t n = w[i] >> 16;
++		if (n == 0 || i + n > m->words) {
++			return false;
++		}
++		if (OP(m, i) == OP_ENTRY_POINT && n >= 4) {
++			m->main = w[i + 2];
++			entries++;
++		}
++		if (OP(m, i) == OP_FUNCTION && n == 5 && w[i + 2] == m->main) {
++			m->void_type = w[i + 1];
++			m->main_type = w[i + 4];
++		}
++	}
++	EACH(m, i)
++	{
++		if (OP(m, i) != OP_DECORATE || w[i + 2] != DECORATION_LOCATION || w[i + 3] >= LOCATIONS) {
++			continue;
++		}
++		EACH(m, k)
++		{
++			if (OP(m, k) != OP_VARIABLE || w[k + 2] != w[i + 1] || w[k + 3] != STORAGE_OUTPUT) {
++				continue;
++			}
++			m->at[w[i + 3]] = w[k + 2];
++			EACH(m, t)
++			{
++				if (OP(m, t) == OP_TYPE_POINTER && w[t + 1] == w[k + 1]) {
++					m->pointee[w[i + 3]] = w[t + 3];
++				}
++			}
++		}
++	}
++	return entries == 1 && m->main_type != 0;
++}
++
++static bool
++is_vec4(const struct module *m, uint32_t type)
++{
++	EACH(m, i)
++	{
++		if (OP(m, i) == OP_TYPE_VECTOR && m->w[i + 1] == type && m->w[i + 3] == 4) {
++			EACH(m, k)
++			{
++				if (OP(m, k) == OP_TYPE_FLOAT && m->w[k + 1] == m->w[i + 2]) {
++					return m->w[k + 2] == 32;
++				}
++			}
++		}
++	}
++	return false;
++}
++
++struct words
++{
++	uint32_t *w;
++	size_t n;
++};
++
++static void
++add(struct words *to, const uint32_t *w, size_t n)
++{
++	memcpy(to->w + to->n, w, n * sizeof(*w));
++	to->n += n;
++}
++
++//! The parts of @p b with the ids of the module to come: where @p a has the same type it is that one.
++static bool
++renamed(const struct module *a, const struct module *b, uint32_t *ids, struct words parts[PARTS])
++{
++	uint32_t shared[LOCATIONS];
++	size_t shared_count = 0;
++	for (size_t l = 0; l < LOCATIONS; l++) {
++		if (b->at[l] != 0) {
++			if (a->at[l] == 0 || !is_vec4(a, a->pointee[l]) || !is_vec4(b, b->pointee[l])) {
++				return false;
++			}
++			ids[b->at[l]] = a->at[l];
++			shared[shared_count++] = b->at[l];
++		}
++	}
++	bool in_functions = false;
++	EACH(b, i)
++	{
++		uint32_t in[64];
++		const uint32_t op = OP(b, i), n = b->w[i] >> 16;
++		in_functions = in_functions || op == OP_FUNCTION;
++		const enum part part = part_of(op, in_functions);
++		if (part == MEMORY_MODEL || part == ENTRY_POINTS || part == NAMES || op == 8 || op == 317) {
++			continue; // lines too
++		}
++		const char *kinds = operands_of(op);
++		if (kinds == NULL || n > sizeof(in) / sizeof(in[0])) {
++			return false;
++		}
++		bool of_shared = false;
++		for (size_t s = 0; s < shared_count; s++) {
++			of_shared = of_shared || (part == DECORATIONS && b->w[i + 1] == shared[s]) ||
++			            (op == OP_VARIABLE && b->w[i + 2] == shared[s]);
++		}
++		if (of_shared) {
++			continue;
++		}
++		in[0] = b->w[i];
++		for (uint32_t k = 1; k < n; k++) {
++			in[k] = b->w[i + k];
++			if (*kinds == 'i') {
++				if (in[k] >= b->bound) {
++					return false;
++				}
++				in[k] = ids[in[k]];
++			}
++			kinds += kinds[1] != '\0';
++		}
++		// A type that is neither a pointer nor made of parts may be there once only.
++		bool there = false;
++		if ((op >= 19 && op <= 27) || op == OP_TYPE_FUNCTION) {
++			EACH(a, k)
++			{
++				if (a->w[k] == in[0] && memcmp(&a->w[k + 2], &in[2], (n > 2 ? n - 2 : 0) * sizeof(in[0])) == 0) {
++					ids[b->w[i + 1]] = a->w[k + 1];
++					there = true;
++				}
++			}
++		}
++		if (!there) {
++			add(&parts[part], in, n);
++		}
++	}
++	return true;
++}
++
++uint32_t *
++spirv_chain(const uint32_t *first, size_t first_size, const uint32_t *then, size_t then_size, size_t *out_size)
++{
++	struct module a, b;
++	if (!module_read(&a, first, first_size) || !module_read(&b, then, then_size)) {
++		return NULL;
++	}
++	const uint32_t main_id = a.bound + b.bound;
++	const size_t room = a.words + b.words + 64;
++	uint32_t *ids = calloc(b.bound, sizeof(*ids));
++	uint32_t *store = calloc(room * (PARTS + 1), sizeof(*store));
++	struct words parts[PARTS], out = {store + room * PARTS, 0};
++	bool ok = ids != NULL && store != NULL;
++	for (uint32_t i = 0; ok && i < b.bound; i++) {
++		ids[i] = a.bound + i;
++	}
++	for (int p = 0; ok && p < PARTS; p++) {
++		parts[p] = (struct words){store + room * (size_t)p, 0};
++	}
++	ok = ok && renamed(&a, &b, ids, parts);
++	if (ok) {
++		// The entry point: both, one after the other.
++		const uint32_t body[] = {
++		    5u << 16 | OP_FUNCTION,      a.void_type, main_id, 0, a.main_type,
++		    2u << 16 | OP_LABEL,         main_id + 1,
++		    4u << 16 | OP_FUNCTION_CALL, a.void_type, main_id + 2, a.main,
++		    4u << 16 | OP_FUNCTION_CALL, a.void_type, main_id + 3, ids[b.main],
++		    1u << 16 | OP_RETURN,        1u << 16 | OP_FUNCTION_END,
++		};
++		add(&parts[FUNCTIONS], body, sizeof(body) / sizeof(body[0]));
++
++		const uint32_t header[HEADER] = {MAGIC, a.w[1] > b.w[1] ? a.w[1] : b.w[1], 0, main_id + 4, 0};
++		add(&out, header, HEADER);
++		for (int p = 0; p < PARTS; p++) {
++			bool in_functions = false;
++			EACH(&a, i)
++			{
++				in_functions = in_functions || OP(&a, i) == OP_FUNCTION;
++				if (part_of(OP(&a, i), in_functions) != (enum part)p) {
++					continue;
++				}
++				const size_t at = out.n;
++				add(&out, &a.w[i], a.w[i] >> 16);
++				if (p == ENTRY_POINTS) {
++					out.w[at + 2] = main_id;
++					// The outputs that only the second has.
++					EACH(&b, k)
++					{
++						if (OP(&b, k) == OP_VARIABLE && b.w[k + 3] == STORAGE_OUTPUT &&
++						    ids[b.w[k + 2]] >= a.bound) {
++							add(&out, &ids[b.w[k + 2]], 1);
++							out.w[at] += 1u << 16;
++						}
++					}
++				}
++			}
++			add(&out, parts[p].w, parts[p].n);
++		}
++	}
++	uint32_t *result = ok ? malloc(out.n * sizeof(uint32_t)) : NULL;
++	if (result != NULL) {
++		memcpy(result, out.w, out.n * sizeof(uint32_t));
++		*out_size = out.n * sizeof(uint32_t);
++	}
++	free(ids);
++	free(store);
++	return result;
++}
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/spirv_chain.h b/src/xrt/targets/steamvr_drv/display_layer/spirv_chain.h
+new file mode 100644
+index 00000000..1b692a64
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/display_layer/spirv_chain.h
+@@ -0,0 +1,20 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  A shader stage that runs one of ours after another's.
++ */
++
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++
++/*!
++ * SPIR-V whose entry point (named as @p first's) runs that of @p first, then that of @p then. What @p then declares as
++ * outputs at a location are @p first's own, to read or to change; there they have to be a vec4. Only for a @p then
++ * built from this folder: an instruction it is not known to hold ends in NULL, as does anything in @p first that does
++ * not fit. Sizes in bytes; to be freed by the caller.
++ */
++uint32_t *
++spirv_chain(const uint32_t *first, size_t first_size, const uint32_t *then, size_t then_size, size_t *out_size);
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/video.glsl b/src/xrt/targets/steamvr_drv/display_layer/video.glsl
+index d042304e..2b2a4921 100644
+--- a/src/xrt/targets/steamvr_drv/display_layer/video.glsl
++++ b/src/xrt/targets/steamvr_drv/display_layer/video.glsl
+@@ -46,42 +46,10 @@ layout(location = 2) noperspective in POSITION at_blue;
+ 
+ layout(location = 0) out vec4 color;
+ 
+-layout(set = 0, binding = 4, std140) uniform Frame
+-{
+-	layout(offset = 160) vec4 scale; // of linear values
+-	layout(offset = 176) vec3 gain;  // of encoded values
+-	layout(offset = 192) float black;
+-	layout(offset = 256) uint eye;
+-};
+-
+-/*
+- * A view's rectangles in the picture, by component: x the detailed middle, y the whole view, z the part to show (its
+- * centre and half its size). The first two as left, top, right, bottom in the elements 0 to 3. w: flags (0), and
+- * where the detailed picture begins (2, 3); it is as large as the whole view's.
+- */
+-struct View
+-{
+-	vec4 unused[24];
+-	vec4 rects[4];
+-};
+-struct Picture
+-{
+-	uvec4 unused[2];
+-	View views[2];
+-};
+-layout(set = 0, binding = 6, std140) uniform Pictures
+-{
+-	uvec4 unused_first;
+-	Picture pictures[3];
+-};
+-#define FLAG_NO_MIDDLE 0x20000u
+-#define FLAG_YCOCG 0x40000u
++#include "video_uniforms.glsl"
+ 
+ layout(set = 0, binding = 9) uniform texture2D images[3];
+ layout(set = 0, binding = 25) uniform sampler smooth_;
+-#ifdef LAYERED
+-layout(set = 0, binding = 13) uniform texture2D overlay;
+-#endif
+ 
+ // Weights of Cr and Cb, and a constant, in each colour; Y is in each once.
+ const float MID = 128.0 / 255.0;
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/video_cull.vert b/src/xrt/targets/steamvr_drv/display_layer/video_cull.vert
+new file mode 100644
+index 00000000..a3b02154
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/display_layer/video_cull.vert
+@@ -0,0 +1,42 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++#version 450
++#extension GL_GOOGLE_include_directive : require
++#extension GL_EXT_samplerless_texture_functions : require
++/*
++ * Runs after the compositor's own vertex shader (spirv_chain.h), before video_layered.frag: the triangles of the lens
++ * mesh in which that one would write nothing but black are left out. The target has to be black before the draw.
++ */
++
++#define LAYERED
++#include "video_uniforms.glsl"
++
++// Written by the compositor's.
++layout(location = 0) out vec4 at_red;
++layout(location = 1) out vec4 at_green;
++layout(location = 2) out vec4 at_blue;
++
++out gl_PerVertex
++{
++	float gl_CullDistance[4];
++};
++
++void
++main()
++{
++	vec4 r[4] = eye == 0u ? pictures[0].views[0].rects : pictures[0].views[1].rects;
++	vec4 whole = vec4(r[0].y, r[1].y, r[2].y, r[3].y);
++	vec2 low = min(at_red.xy, min(at_green.xy, at_blue.xy));
++	vec2 high = max(at_red.xy, max(at_green.xy, at_blue.xy));
++
++	// Beyond the picture's edge, and it is black from 0.99 of the way there. A triangle goes when one of these is
++	// negative at all its corners: all of it is past the same edge then, in every colour.
++	vec4 inside = vec4(high - whole.xy, whole.zw - low);
++
++	// Not with an overlay, which may show there, nor with a floor under the colours.
++	bool plain = black <= 0.0 && textureSize(overlay, 0) == ivec2(1) && texelFetch(overlay, ivec2(0), 0) == vec4(0.0) &&
++	             all(greaterThan(whole.zw, whole.xy));
++	for (int i = 0; i < 4; i++) {
++		gl_CullDistance[i] = plain ? inside[i] : 1.0;
++	}
++}
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/video_shader.c b/src/xrt/targets/steamvr_drv/display_layer/video_shader.c
+index 4ec44e62..55d7688a 100644
+--- a/src/xrt/targets/steamvr_drv/display_layer/video_shader.c
++++ b/src/xrt/targets/steamvr_drv/display_layer/video_shader.c
+@@ -7,9 +7,11 @@
+ 
+ #include "video_shader.h"
+ #include "sha256.h"
++#include "spirv_chain.h"
+ 
+ #include "display_layer/video.frag.h"
+ #include "display_layer/video_layered.frag.h"
++#include "display_layer/video_cull.vert.h"
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -61,10 +63,14 @@ static struct
+ {
+ 	VkShaderModule module;
+ 	struct shader shader;
++	//! The code of a vertex shader that video_cull.vert can follow, with it. NULL: another.
++	uint32_t *culling;
++	size_t culling_size;
+ } g_modules[MODULES_MAX];
+ static struct
+ {
+-	VkPipeline pipeline, twin;
++	//! culling: the twin that leaves out what is black.
++	VkPipeline pipeline, twin, culling;
+ 	struct shader shader;
+ } g_pipelines[PIPELINES_MAX];
+ //! One past the last entry in use.
+@@ -86,6 +92,19 @@ video_shader_on(void)
+ 	return k == 2;
+ }
+ 
++bool
++video_shader_culls(void)
++{
++	static int known; // 1 no, 2 yes
++	int k = __atomic_load_n(&known, __ATOMIC_RELAXED);
++	if (k == 0) {
++		const char *e = getenv(VIDEO_SHADER_CULL_ENV);
++		k = video_shader_on() && e != NULL && strcmp(e, "1") == 0 ? 2 : 1;
++		__atomic_store_n(&known, k, __ATOMIC_RELAXED);
++	}
++	return k == 2;
++}
++
+ void
+ video_shader_init(const pthread_mutexattr_t *attr, void (*say)(const char *text, bool frame))
+ {
+@@ -122,6 +141,10 @@ void
+ video_shader_module(VkShaderModule module, const uint32_t *code, size_t size)
+ {
+ 	const struct shader s = shader_of(code, size);
++	size_t culling_size = 0;
++	uint32_t *culling = video_shader_culls() ? spirv_chain(code, size, display_layer_video_cull_vert,
++	                                                       sizeof(display_layer_video_cull_vert), &culling_size)
++	                                         : NULL;
+ 	pthread_mutex_lock(&g_lock);
+ 	size_t i = 0;
+ 	while (i < g_module_end && g_modules[i].module != VK_NULL_HANDLE) {
+@@ -130,9 +153,13 @@ video_shader_module(VkShaderModule module, const uint32_t *code, size_t size)
+ 	if (i < MODULES_MAX) {
+ 		g_modules[i].module = module;
+ 		g_modules[i].shader = s;
++		g_modules[i].culling = culling;
++		g_modules[i].culling_size = culling_size;
+ 		g_module_end = i == g_module_end ? i + 1 : g_module_end;
++		culling = NULL;
+ 	}
+ 	pthread_mutex_unlock(&g_lock);
++	free(culling);
+ }
+ 
+ void
+@@ -142,6 +169,8 @@ video_shader_module_gone(VkShaderModule module)
+ 	for (size_t i = 0; i < g_module_end && module != VK_NULL_HANDLE; i++) {
+ 		if (g_modules[i].module == module) {
+ 			g_modules[i].module = VK_NULL_HANDLE;
++			free(g_modules[i].culling);
++			g_modules[i].culling = NULL;
+ 		}
+ 	}
+ 	pthread_mutex_unlock(&g_lock);
+@@ -175,12 +204,36 @@ one_read(void)
+ 	return e != NULL && strcmp(e, "1") == 0;
+ }
+ 
+-//! @p info with our pixel shader in stage @p frag, or a null handle.
++//! A module of @p st's shader with video_cull.vert after it, or a null handle.
++static VkShaderModule
++culling_module(const struct video_shader_calls *vk, const VkPipelineShaderStageCreateInfo *st)
++{
++	VkShaderModule module = VK_NULL_HANDLE;
++	pthread_mutex_lock(&g_lock);
++	for (size_t i = 0; i < g_module_end && st->module != VK_NULL_HANDLE; i++) {
++		if (g_modules[i].module == st->module && g_modules[i].culling != NULL) {
++			const VkShaderModuleCreateInfo mi = {
++			    .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++			    .codeSize = g_modules[i].culling_size,
++			    .pCode = g_modules[i].culling,
++			};
++			if (vk->CreateShaderModule(vk->device, &mi, NULL, &module) != VK_SUCCESS) {
++				module = VK_NULL_HANDLE;
++			}
++			break;
++		}
++	}
++	pthread_mutex_unlock(&g_lock);
++	return module;
++}
++
++//! @p info with our pixel shader in stage @p frag, and @p vert (if not null) in the vertex stage; or a null handle.
+ static VkPipeline
+ twin_of(const struct video_shader_calls *vk,
+         VkPipelineCache cache,
+         const VkGraphicsPipelineCreateInfo *info,
+         uint32_t frag,
++        VkShaderModule vert,
+         enum twin_kind kind)
+ {
+ 	VkPipelineShaderStageCreateInfo stages[8];
+@@ -216,6 +269,11 @@ twin_of(const struct video_shader_calls *vk,
+ 	    .pName = "main",
+ 	    .pSpecializationInfo = &spec,
+ 	};
++	for (uint32_t i = 0; i < info->stageCount && vert != VK_NULL_HANDLE; i++) {
++		if (stages[i].stage == VK_SHADER_STAGE_VERTEX_BIT) {
++			stages[i].module = vert;
++		}
++	}
+ 	gi.pStages = stages;
+ 	// A base may be named by its place in the caller's array, which this call does not have.
+ 	gi.flags &= ~(VkPipelineCreateFlags)VK_PIPELINE_CREATE_DERIVATIVE_BIT;
+@@ -245,14 +303,23 @@ video_shader_pipelines(const struct video_shader_calls *vk,
+ 			continue;
+ 		}
+ 		const struct shader s = stage_shader(&infos[i].pStages[frag]);
+-		VkPipeline twin = VK_NULL_HANDLE;
++		VkPipeline twin = VK_NULL_HANDLE, culling = VK_NULL_HANDLE;
+ 		if (s.kind != TWIN_NONE) {
+-			twin = twin_of(vk, cache, &infos[i], frag, s.kind);
++			twin = twin_of(vk, cache, &infos[i], frag, VK_NULL_HANDLE, s.kind);
+ 			if (twin == VK_NULL_HANDLE) {
+ 				snprintf(text, sizeof(text), "video shader: no twin of a pipeline with pixel shader %s", s.hash);
+ 				g_say(text, false);
+ 			}
+ 		}
++		for (uint32_t v = 0; v < infos[i].stageCount && twin != VK_NULL_HANDLE && s.kind == TWIN_LENS_LAYERED; v++) {
++			VkShaderModule vert = infos[i].pStages[v].stage == VK_SHADER_STAGE_VERTEX_BIT
++			                          ? culling_module(vk, &infos[i].pStages[v])
++			                          : VK_NULL_HANDLE;
++			if (vert != VK_NULL_HANDLE) {
++				culling = twin_of(vk, cache, &infos[i], frag, vert, s.kind);
++				vk->DestroyShaderModule(vk->device, vert, NULL);
++			}
++		}
+ 		pthread_mutex_lock(&g_lock);
+ 		size_t k = 0;
+ 		while (k < g_pipeline_end && g_pipelines[k].pipeline != VK_NULL_HANDLE) {
+@@ -262,6 +329,7 @@ video_shader_pipelines(const struct video_shader_calls *vk,
+ 		if (placed) {
+ 			g_pipelines[k].pipeline = pipelines[i];
+ 			g_pipelines[k].twin = twin;
++			g_pipelines[k].culling = culling;
+ 			g_pipelines[k].shader = s;
+ 			g_pipeline_end = k == g_pipeline_end ? k + 1 : g_pipeline_end;
+ 		}
+@@ -270,6 +338,9 @@ video_shader_pipelines(const struct video_shader_calls *vk,
+ 		if (!placed && twin != VK_NULL_HANDLE) {
+ 			vk->DestroyPipeline(vk->device, twin, NULL);
+ 		}
++		if (!placed && culling != VK_NULL_HANDLE) {
++			vk->DestroyPipeline(vk->device, culling, NULL);
++		}
+ 		if (twins == 1) {
+ 			snprintf(text, sizeof(text), "video shader: ready for a video over pixel shader %s", s.hash);
+ 			g_say(text, false);
+@@ -280,32 +351,43 @@ video_shader_pipelines(const struct video_shader_calls *vk,
+ void
+ video_shader_pipeline_gone(const struct video_shader_calls *vk, VkPipeline pipeline)
+ {
+-	VkPipeline twin = VK_NULL_HANDLE;
++	VkPipeline twin = VK_NULL_HANDLE, culling = VK_NULL_HANDLE;
+ 	pthread_mutex_lock(&g_lock);
+ 	for (size_t i = 0; i < g_pipeline_end && pipeline != VK_NULL_HANDLE; i++) {
+ 		if (g_pipelines[i].pipeline == pipeline) {
+ 			twin = g_pipelines[i].twin;
++			culling = g_pipelines[i].culling;
+ 			g_pipelines[i].pipeline = VK_NULL_HANDLE;
+ 			g_pipelines[i].twin = VK_NULL_HANDLE;
++			g_pipelines[i].culling = VK_NULL_HANDLE;
+ 		}
+ 	}
+ 	pthread_mutex_unlock(&g_lock);
+ 	if (twin != VK_NULL_HANDLE) {
+ 		vk->DestroyPipeline(vk->device, twin, NULL);
+ 	}
++	if (culling != VK_NULL_HANDLE) {
++		vk->DestroyPipeline(vk->device, culling, NULL);
++	}
+ }
+ 
+ VkPipeline
+-video_shader_for(VkPipeline pipeline)
++video_shader_for(VkPipeline pipeline, bool *black)
+ {
+ 	static bool said_own, said_other;
+ 	char text[200] = "";
++	char more[120] = "";
++	bool culls = false;
+ 	VkPipeline r = pipeline;
+ 	const char *hash = "unknown";
+ 	pthread_mutex_lock(&g_lock);
+ 	for (size_t i = 0; i < g_pipeline_end && pipeline != VK_NULL_HANDLE; i++) {
+ 		if (g_pipelines[i].pipeline == pipeline) {
+ 			r = g_pipelines[i].twin != VK_NULL_HANDLE ? g_pipelines[i].twin : pipeline;
++			if (*black && g_pipelines[i].culling != VK_NULL_HANDLE) {
++				r = g_pipelines[i].culling;
++				culls = true;
++			}
+ 			hash = g_pipelines[i].shader.hash;
+ 			break;
+ 		}
+@@ -318,7 +400,19 @@ video_shader_for(VkPipeline pipeline)
+ 		                       : "video shader: a video is drawn with pixel shader %s, which has no twin: wrong colours%s",
+ 		         hash, r != pipeline && one_read() ? " (a test: one read a pixel, colours not corrected)" : "");
+ 	}
++	static bool said_culls[2];
++	if (video_shader_culls() && !said_culls[culls]) {
++		said_culls[culls] = true;
++		snprintf(more, sizeof(more), "video shader: the black parts of a video's view are %s",
++		         culls    ? "not drawn"
++		         : *black ? "drawn: no such shader for this pipeline"
++		                  : "drawn: the display is not known to be black before");
++	}
+ 	pthread_mutex_unlock(&g_lock);
++	*black = culls;
++	if (more[0] != '\0') {
++		g_say(more, true);
++	}
+ 	if (text[0] != '\0') {
+ 		g_say(text, true);
+ 	}
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/video_shader.h b/src/xrt/targets/steamvr_drv/display_layer/video_shader.h
+index ab051950..03960881 100644
+--- a/src/xrt/targets/steamvr_drv/display_layer/video_shader.h
++++ b/src/xrt/targets/steamvr_drv/display_layer/video_shader.h
+@@ -31,11 +31,20 @@
+ #define VIDEO_SHADER_ENV "OVRD_DISPLAY_VIDEO_SHADER"
+ //! For measuring only: 1 draws with one read of the picture for a pixel, the lenses' colours uncorrected.
+ #define VIDEO_SHADER_ONE_READ_ENV "OVRD_DISPLAY_VIDEO_TEST_ONE_READ"
++/*!
++ * 1: the triangles of the lens mesh that show nothing of the picture are not drawn (video_cull.vert), in a render pass
++ * that has made the display black before.
++ */
++#define VIDEO_SHADER_CULL_ENV "OVRD_DISPLAY_VIDEO_CULL"
+ 
+ //! Whether the twins are asked for. The other functions are called only then.
+ bool
+ video_shader_on(void);
+ 
++//! Whether that and VIDEO_SHADER_CULL_ENV are.
++bool
++video_shader_culls(void);
++
+ //! Before any other thread runs: the attribute of its lock, and where whole lines go.
+ void
+ video_shader_init(const pthread_mutexattr_t *attr, void (*say)(const char *text, bool frame));
+@@ -73,6 +82,9 @@ video_shader_pipelines(const struct video_shader_calls *vk,
+ void
+ video_shader_pipeline_gone(const struct video_shader_calls *vk, VkPipeline pipeline);
+ 
+-//! What to draw a video with in place of @p pipeline: its twin, or @p pipeline itself (said once).
++/*!
++ * What to draw a video with in place of @p pipeline: its twin, or @p pipeline itself (said once). @p black: the target
++ * is black where it draws; false on return if the draw writes all of it.
++ */
+ VkPipeline
+-video_shader_for(VkPipeline pipeline);
++video_shader_for(VkPipeline pipeline, bool *black);
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/video_uniforms.glsl b/src/xrt/targets/steamvr_drv/display_layer/video_uniforms.glsl
+new file mode 100644
+index 00000000..ae268c56
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/display_layer/video_uniforms.glsl
+@@ -0,0 +1,39 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++//
++// What the compositor prepares for the pixel shader that video.glsl stands in for.
++
++layout(set = 0, binding = 4, std140) uniform Frame
++{
++	layout(offset = 160) vec4 scale; // of linear values
++	layout(offset = 176) vec3 gain;  // of encoded values
++	layout(offset = 192) float black;
++	layout(offset = 256) uint eye;
++};
++
++/*
++ * A view's rectangles in the picture, by component: x the detailed middle, y the whole view, z the part to show (its
++ * centre and half its size). The first two as left, top, right, bottom in the elements 0 to 3. w: flags (0), and
++ * where the detailed picture begins (2, 3); it is as large as the whole view's.
++ */
++struct View
++{
++	vec4 unused[24];
++	vec4 rects[4];
++};
++struct Picture
++{
++	uvec4 unused[2];
++	View views[2];
++};
++layout(set = 0, binding = 6, std140) uniform Pictures
++{
++	uvec4 unused_first;
++	Picture pictures[3];
++};
++#define FLAG_NO_MIDDLE 0x20000u
++#define FLAG_YCOCG 0x40000u
++
++#ifdef LAYERED
++layout(set = 0, binding = 13) uniform texture2D overlay;
++#endif
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c b/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
+index c8004ad6..11582644 100644
+--- a/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
++++ b/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
+@@ -1312,6 +1312,8 @@ struct device
+ 	X(CreateRenderPass2)                                                                                           \
+ 	X(CreateRenderPass2KHR)                                                                                        \
+ 	X(DestroyRenderPass)                                                                                           \
++	X(CreateDescriptorSetLayout)                                                                                   \
++	X(CmdClearAttachments)                                                                                         \
+ 	X(DestroyImageView)                                                                                            \
+ 	X(CreateFramebuffer)                                                                                           \
+ 	X(DestroyFramebuffer)                                                                                          \
+@@ -3270,14 +3272,90 @@ say_pass(uint32_t attachments, uint32_t subpasses, VkFormat first)
+ 	}
+ }
+ 
++/*
++ * video_shader_culls(): what the render passes into the display leave there before the first draw. One whose content
++ * is undefined is made to clear.
++ */
++enum pass_start
++{
++	PASS_OTHER, // kept, or not followed
++	PASS_CLEARS,
++	PASS_MADE_TO_CLEAR,
++};
++static struct
++{
++	VkRenderPass pass;
++	enum pass_start start;
++} g_pass_starts[PLAIN_MAX];
++
++//! Of a pass with one attachment and one subpass.
++static enum pass_start
++pass_start_of(VkFormat format, VkSampleCountFlagBits samples, VkAttachmentLoadOp load)
++{
++	if (!video_shader_culls() || format != OVRD_DISPLAY_SCANOUT_FORMAT || samples != VK_SAMPLE_COUNT_1_BIT ||
++	    load == VK_ATTACHMENT_LOAD_OP_LOAD) {
++		return PASS_OTHER;
++	}
++	return load == VK_ATTACHMENT_LOAD_OP_CLEAR ? PASS_CLEARS : PASS_MADE_TO_CLEAR;
++}
++
++static void
++pass_start_add(VkRenderPass pass, enum pass_start start)
++{
++	if (start == PASS_OTHER) {
++		return;
++	}
++	pthread_mutex_lock(&g_plain);
++	for (size_t i = 0; i < PLAIN_MAX; i++) {
++		if (g_pass_starts[i].pass == VK_NULL_HANDLE) {
++			g_pass_starts[i].pass = pass;
++			g_pass_starts[i].start = start;
++			start = PASS_OTHER;
++			break;
++		}
++	}
++	pthread_mutex_unlock(&g_plain);
++	if (start == PASS_MADE_TO_CLEAR) {
++		lprintf("video shader: no room to follow another pass that is made to clear");
++	}
++}
++
++static void
++pass_start_gone(VkRenderPass pass)
++{
++	pthread_mutex_lock(&g_plain);
++	for (size_t i = 0; i < PLAIN_MAX && pass != VK_NULL_HANDLE; i++) {
++		if (g_pass_starts[i].pass == pass) {
++			g_pass_starts[i].pass = VK_NULL_HANDLE;
++		}
++	}
++	pthread_mutex_unlock(&g_plain);
++}
++
+ static VKAPI_ATTR VkResult VKAPI_CALL
+ layer_CreateRenderPass(VkDevice device,
+-                       const VkRenderPassCreateInfo *ci,
++                       const VkRenderPassCreateInfo *given,
+                        const VkAllocationCallbacks *alloc,
+                        VkRenderPass *out)
+ {
+ 	struct device *d = DEV(device);
++	const VkRenderPassCreateInfo *ci = given;
++	VkRenderPassCreateInfo clears = *given;
++	VkAttachmentDescription cleared;
++	enum pass_start start = PASS_OTHER;
++	if (given->attachmentCount == 1 && given->subpassCount == 1) {
++		cleared = given->pAttachments[0];
++		start = pass_start_of(cleared.format, cleared.samples, cleared.loadOp);
++		if (start == PASS_MADE_TO_CLEAR) {
++			cleared.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
++			clears.pAttachments = &cleared;
++			ci = &clears;
++		}
++	}
+ 	VkResult r = d->CreateRenderPass(device, ci, alloc, out);
++	if (r == VK_SUCCESS) {
++		pass_start_add(*out, start);
++	}
+ 	VkAttachmentDescription a[16];
+ 	bool srgb = false;
+ 	for (uint32_t i = 0; i < ci->attachmentCount && ci->attachmentCount <= ARRAY_LEN(a); i++) {
+@@ -3311,11 +3389,27 @@ layer_CreateRenderPass(VkDevice device,
+ static VkResult
+ create_render_pass2(struct device *d,
+                     PFN_vkCreateRenderPass2 create,
+-                    const VkRenderPassCreateInfo2 *ci,
++                    const VkRenderPassCreateInfo2 *given,
+                     const VkAllocationCallbacks *alloc,
+                     VkRenderPass *out)
+ {
++	const VkRenderPassCreateInfo2 *ci = given;
++	VkRenderPassCreateInfo2 clears = *given;
++	VkAttachmentDescription2 cleared;
++	enum pass_start start = PASS_OTHER;
++	if (given->attachmentCount == 1 && given->subpassCount == 1) {
++		cleared = given->pAttachments[0];
++		start = pass_start_of(cleared.format, cleared.samples, cleared.loadOp);
++		if (start == PASS_MADE_TO_CLEAR) {
++			cleared.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
++			clears.pAttachments = &cleared;
++			ci = &clears;
++		}
++	}
+ 	VkResult r = create(d->handle, ci, alloc, out);
++	if (r == VK_SUCCESS) {
++		pass_start_add(*out, start);
++	}
+ 	VkAttachmentDescription2 a[16];
+ 	bool srgb = false;
+ 	for (uint32_t i = 0; i < ci->attachmentCount && ci->attachmentCount <= ARRAY_LEN(a); i++) {
+@@ -3369,6 +3463,9 @@ layer_CreateRenderPass2KHR(VkDevice device,
+ static VKAPI_ATTR void VKAPI_CALL
+ layer_DestroyRenderPass(VkDevice device, VkRenderPass pass, const VkAllocationCallbacks *alloc)
+ {
++	if (video_shader_culls()) {
++		pass_start_gone(pass);
++	}
+ 	struct device *d = DEV(device);
+ 	VkRenderPass ours[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+ 	pthread_mutex_lock(&g_plain);
+@@ -3543,12 +3640,14 @@ pass_for(const VkRenderPassBeginInfo *info)
+ }
+ 
+ static void by_draw_begin(VkCommandBuffer cmd, VkRenderPassBeginInfo *to, VkSubpassContents contents);
++static void cull_begin(VkCommandBuffer cmd, VkRenderPassBeginInfo *to, VkSubpassContents contents);
+ 
+ static VKAPI_ATTR void VKAPI_CALL
+ layer_CmdBeginRenderPass(VkCommandBuffer cmd, const VkRenderPassBeginInfo *info, VkSubpassContents contents)
+ {
+ 	VkRenderPassBeginInfo to = *info;
+ 	to.renderPass = pass_for(info);
++	cull_begin(cmd, &to, contents);
+ 	by_draw_begin(cmd, &to, contents);
+ 	DEV(cmd)->CmdBeginRenderPass(cmd, &to, contents);
+ }
+@@ -3558,6 +3657,7 @@ layer_CmdBeginRenderPass2(VkCommandBuffer cmd, const VkRenderPassBeginInfo *info
+ {
+ 	VkRenderPassBeginInfo to = *info;
+ 	to.renderPass = pass_for(info);
++	cull_begin(cmd, &to, sub->contents);
+ 	by_draw_begin(cmd, &to, sub->contents);
+ 	DEV(cmd)->CmdBeginRenderPass2(cmd, &to, sub);
+ }
+@@ -3567,6 +3667,7 @@ layer_CmdBeginRenderPass2KHR(VkCommandBuffer cmd, const VkRenderPassBeginInfo *i
+ {
+ 	VkRenderPassBeginInfo to = *info;
+ 	to.renderPass = pass_for(info);
++	cull_begin(cmd, &to, sub->contents);
+ 	by_draw_begin(cmd, &to, sub->contents);
+ 	DEV(cmd)->CmdBeginRenderPass2KHR(cmd, &to, sub);
+ }
+@@ -3616,6 +3717,8 @@ struct cmd_state
+ 	VkDescriptorSet sets[SET_SLOTS];
+ 	bool pushed_video[SET_SLOTS];
+ 	bool in_pass, drawn, plain, fixed;
++	//! video_shader_culls(): nothing but videos' black has been written since the pass made its target black.
++	bool black;
+ 	VkRect2D area;
+ 	VkRenderPass more[2]; // [plain]
+ 	VkFramebuffer fb[2];
+@@ -3767,6 +3870,38 @@ video_bound(const struct cmd_state *c)
+ 	return false;
+ }
+ 
++//! video_shader_culls(): at the begin of a pass, whether it makes its target black. @p to gets the clear of one made to.
++static void
++cull_begin(VkCommandBuffer cmd, VkRenderPassBeginInfo *to, VkSubpassContents contents)
++{
++	static const VkClearValue k_black = {.color.float32 = {0.0f, 0.0f, 0.0f, 1.0f}};
++	if (!video_shader_culls()) {
++		return;
++	}
++	enum pass_start start = PASS_OTHER;
++	pthread_mutex_lock(&g_plain);
++	for (size_t i = 0; i < PLAIN_MAX; i++) {
++		if (g_pass_starts[i].pass != VK_NULL_HANDLE && g_pass_starts[i].pass == to->renderPass) {
++			start = g_pass_starts[i].start;
++		}
++	}
++	if (start == PASS_MADE_TO_CLEAR) {
++		to->clearValueCount = 1;
++		to->pClearValues = &k_black;
++	}
++	const float *v = start != PASS_OTHER && to->clearValueCount > 0 ? to->pClearValues[0].color.float32 : NULL;
++	struct cmd_state *c = cmd_of(cmd, true);
++	if (c != NULL) {
++		c->black = v != NULL && v[0] == 0.0f && v[1] == 0.0f && v[2] == 0.0f && contents == VK_SUBPASS_CONTENTS_INLINE;
++	}
++	pthread_mutex_unlock(&g_plain);
++	static bool said;
++	if (start != PASS_OTHER && !__atomic_exchange_n(&said, true, __ATOMIC_RELAXED)) {
++		lprintf("video shader: the pass into the display %s",
++		        start == PASS_CLEARS ? "clears it of its own" : "left it undefined, and is made to clear it");
++	}
++}
++
+ /*!
+  * A pass into the display: @p to becomes the kind to begin with. Leaves every
+  * other pass alone.
+@@ -3879,7 +4014,10 @@ video_shader_draw(VkCommandBuffer cmd)
+ 	pthread_mutex_lock(&g_plain);
+ 	struct cmd_state *c = cmd_of(cmd, false);
+ 	if (c != NULL && c->pipeline != VK_NULL_HANDLE) {
+-		const VkPipeline want = video_bound(c) ? video_shader_for(c->pipeline) : c->pipeline;
++		bool black = c->black;
++		const bool video = video_bound(c);
++		const VkPipeline want = video ? video_shader_for(c->pipeline, &black) : c->pipeline;
++		c->black = video && black;
+ 		if (want != c->bound) {
+ 			to = c->bound = want;
+ 		}
+@@ -3894,13 +4032,14 @@ video_shader_draw(VkCommandBuffer cmd)
+ static void
+ by_draw_end(VkCommandBuffer cmd)
+ {
+-	if (!encoded_by_draw()) {
++	if (!encoded_by_draw() && !video_shader_culls()) {
+ 		return;
+ 	}
+ 	pthread_mutex_lock(&g_plain);
+ 	struct cmd_state *c = cmd_of(cmd, false);
+ 	if (c != NULL) {
+ 		c->in_pass = false;
++		c->black = false;
+ 	}
+ 	pthread_mutex_unlock(&g_plain);
+ }
+@@ -4325,6 +4464,45 @@ layer_DestroyPipeline(VkDevice device, VkPipeline pipeline, const VkAllocationCa
+ 	DEV(device)->DestroyPipeline(device, pipeline, alloc);
+ }
+ 
++//! video_shader_culls(): video_cull.vert reads what the compositor binds for its pixel shader.
++static VKAPI_ATTR VkResult VKAPI_CALL
++layer_CreateDescriptorSetLayout(VkDevice device,
++                                const VkDescriptorSetLayoutCreateInfo *ci,
++                                const VkAllocationCallbacks *alloc,
++                                VkDescriptorSetLayout *out)
++{
++	VkDescriptorSetLayoutCreateInfo to = *ci;
++	VkDescriptorSetLayoutBinding b[64];
++	uint32_t found = 0;
++	for (uint32_t i = 0; i < ci->bindingCount && ci->bindingCount <= ARRAY_LEN(b); i++) {
++		b[i] = ci->pBindings[i];
++		if (b[i].binding == 4 || b[i].binding == 6 || b[i].binding == 13) {
++			b[i].stageFlags |= VK_SHADER_STAGE_VERTEX_BIT;
++			found++;
++		}
++	}
++	if (found == 3) {
++		to.pBindings = b;
++	}
++	return DEV(device)->CreateDescriptorSetLayout(device, &to, alloc, out);
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++layer_CmdClearAttachments(VkCommandBuffer cmd,
++                          uint32_t count,
++                          const VkClearAttachment *attachments,
++                          uint32_t rect_count,
++                          const VkClearRect *rects)
++{
++	pthread_mutex_lock(&g_plain);
++	struct cmd_state *c = cmd_of(cmd, false);
++	if (c != NULL) {
++		c->black = false;
++	}
++	pthread_mutex_unlock(&g_plain);
++	DEV(cmd)->CmdClearAttachments(cmd, count, attachments, rect_count, rects);
++}
++
+ static VKAPI_ATTR void VKAPI_CALL
+ layer_CmdBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline)
+ {
+@@ -5204,7 +5382,29 @@ layer_CreateDevice(VkPhysicalDevice pd,
+ 	if (d == NULL) {
+ 		return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 	}
++	// video_cull.vert's cull distances. A chained feature struct is the caller's: changed for this call only.
++	VkPhysicalDeviceFeatures features;
++	VkPhysicalDeviceFeatures2 *chained = NULL;
++	VkBool32 chained_had = VK_FALSE;
++	if (inst->active && video_shader_culls()) {
++		for (const VkBaseInStructure *e = ci->pNext; e != NULL; e = e->pNext) {
++			if (e->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
++				chained = (VkPhysicalDeviceFeatures2 *)e;
++			}
++		}
++		if (chained != NULL) {
++			chained_had = chained->features.shaderCullDistance;
++			chained->features.shaderCullDistance = VK_TRUE;
++		} else {
++			features = ci->pEnabledFeatures != NULL ? *ci->pEnabledFeatures : (VkPhysicalDeviceFeatures){0};
++			features.shaderCullDistance = VK_TRUE;
++			ci2.pEnabledFeatures = &features;
++		}
++	}
+ 	VkResult r = create(pd, &ci2, alloc, out);
++	if (chained != NULL) {
++		chained->features.shaderCullDistance = chained_had;
++	}
+ 	if (r != VK_SUCCESS) {
+ 		free(d);
+ 		return r;
+@@ -5377,6 +5577,12 @@ static const struct entry k_shader_entries[] = {
+     E(CmdBindPipeline),
+ };
+ 
++//! Only with video_shader_culls().
++static const struct entry k_cull_entries[] = {
++    E(CreateDescriptorSetLayout),
++    E(CmdClearAttachments),
++};
++
+ //! Calls the layer only wraps (in their queue's lock, or timed): available exactly when the device has them.
+ static const struct entry k_queue_passthrough[] = {
+     E(CmdBeginRenderPass2),
+@@ -5414,6 +5620,9 @@ find_switched_entry(const char *name)
+ 	if (fn == NULL && video_shader_on()) {
+ 		fn = find_entry(k_shader_entries, ARRAY_LEN(k_shader_entries), name);
+ 	}
++	if (fn == NULL && video_shader_culls()) {
++		fn = find_entry(k_cull_entries, ARRAY_LEN(k_cull_entries), name);
++	}
+ 	return fn;
+ }
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 961fa45a..c1e66ac2 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -36,6 +36,9 @@ set(tests
+ 	)
+ if(XRT_BUILD_DRIVER_QUEST2)
+ 	list(APPEND tests tests_quest2_pad tests_q2_head_sim tests_q2_ctrl_velocity)
++	if(XRT_HAVE_VULKAN)
++		list(APPEND tests tests_render_mesh_cull)
++	endif()
+ endif()
+ if(XRT_HAVE_D3D11)
+ 	list(APPEND tests tests_aux_d3d_d3d11 tests_comp_client_d3d11)
+@@ -173,6 +176,14 @@ if(XRT_HAVE_VULKAN)
+ 	target_link_libraries(
+ 		tests_render_distortion_update PRIVATE aux_render aux_util aux_vk comp_util xrt-interfaces
+ 		)
++	if(XRT_BUILD_DRIVER_QUEST2)
++		target_link_libraries(
++			tests_render_mesh_cull PRIVATE aux_math aux_render aux_util aux_vk comp_util
++						       xrt-external-cjson xrt-interfaces
++			)
++		target_sources(tests_render_mesh_cull PRIVATE ../src/xrt/drivers/quest2/q2_optics.c)
++		target_include_directories(tests_render_mesh_cull PRIVATE ../src/xrt/drivers)
++	endif()
+ 	target_link_libraries(tests_steamvr_shared_image PRIVATE xrt-interfaces)
+ 	target_include_directories(
+ 		tests_steamvr_shared_image
+diff --git a/tests/tests_render_mesh_cull.cpp b/tests/tests_render_mesh_cull.cpp
+new file mode 100644
+index 00000000..cfe2f5ec
+--- /dev/null
++++ b/tests/tests_render_mesh_cull.cpp
+@@ -0,0 +1,269 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief The cells of the distortion mesh that mesh.vert leaves out are black in the full picture, and only those.
++ */
++
++#include "render/render_interface.h"
++
++#include "math/m_api.h"
++#include "quest2/q2_optics.h"
++#include "util/comp_vulkan.h"
++#include "util/u_device.h"
++#include "util/u_distortion_mesh.h"
++#include "util/u_extension_list.h"
++#include "vk/vk_helpers.h"
++
++#include "catch_amalgamated.hpp"
++
++#include <cmath>
++#include <cstring>
++#include <vector>
++
++namespace {
++
++constexpr uint32_t W = 458, H = 480; // a quarter of an eye's part of the panel, both ways
++constexpr uint32_t SRC = 256;
++constexpr VkFormat FORMAT = VK_FORMAT_B8G8R8A8_SRGB;
++
++const char *k_optics = R"({"schema": "oqvr-optics-1",
++"panel": {"w": 1920, "h": 3664, "eye_rows": 1832, "pixel_pitch_m": 3.285e-05},
++"lens": {"metres_per_tan": 0.0389, "radius": 1.0, "chroma": [1.006, 1.0, 0.99], "eye_center_m": [0.0317, -0.00125],
++"curve": [1.0, 1.0374, 1.081, 1.133, 1.197, 1.2754, 1.3771, 1.5133, 1.7018, 1.9732, 2.3], "y_up": false},
++"decenter": {"to_m": [-3.285e-05, -3.285e-05], "min": {"ipd_mm": 58, "left": [0, 0], "right": [0, 0]},
++"mid": {"ipd_mm": 63, "left": [0, 0], "right": [0, 0]}, "max": {"ipd_mm": 68, "left": [0, 0], "right": [0, 0]}},
++"fov_limit_deg": 60})";
++
++struct q2_model g_model;
++
++xrt_result_t
++distort(struct xrt_device *xdev, uint32_t view, float u, float v, struct xrt_uv_triplet *out)
++{
++	double uv[6];
++	q2_view_to_uv(&g_model, (int)view, u, v, uv);
++	*out = {{(float)uv[0], (float)uv[1]}, {(float)uv[2], (float)uv[3]}, {(float)uv[4], (float)uv[5]}};
++	return XRT_SUCCESS;
++}
++
++bool
++init_vulkan(struct vk_bundle *vk)
++{
++	struct u_extension_list *ext[4];
++	for (auto &l : ext) {
++		l = u_extension_list_create();
++	}
++	const char *props2[] = {VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME};
++	u_extension_list_destroy(&ext[1]);
++	ext[1] = u_extension_list_create_from_array(props2, 1);
++	struct comp_vulkan_arguments args = {};
++	args.required_instance_version = VK_MAKE_VERSION(1, 0, 0);
++	args.get_instance_proc_address = vkGetInstanceProcAddr;
++	args.required_instance_extensions = ext[0];
++	args.optional_instance_extensions = ext[1];
++	args.required_device_extensions = ext[2];
++	args.optional_device_extensions = ext[3];
++	args.log_level = U_LOGGING_WARN;
++	args.selected_gpu_index = -1;
++	args.client_gpu_index = -1;
++	struct comp_vulkan_results res = {};
++	const bool ok = comp_vulkan_init_bundle(vk, &args, &res);
++	for (auto &l : ext) {
++		u_extension_list_destroy(&l);
++	}
++	return ok;
++}
++
++struct image
++{
++	VkImage image;
++	VkDeviceMemory memory;
++	VkImageView view;
++};
++
++struct image
++make_image(struct vk_bundle *vk, uint32_t w, uint32_t h, VkImageUsageFlags usage)
++{
++	struct image i = {};
++	const VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++	REQUIRE(vk_create_image_simple(vk, {w, h}, FORMAT, usage, &i.memory, &i.image) == VK_SUCCESS);
++	REQUIRE(vk_create_view(vk, i.image, VK_IMAGE_VIEW_TYPE_2D, FORMAT, all, &i.view) == VK_SUCCESS);
++	return i;
++}
++
++void
++image_fini(struct vk_bundle *vk, struct image *i)
++{
++	vk->vkDestroyImageView(vk->device, i->view, nullptr);
++	vk->vkDestroyImage(vk->device, i->image, nullptr);
++	vk->vkFreeMemory(vk->device, i->memory, nullptr);
++}
++
++void
++barrier(struct vk_bundle *vk, VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to)
++{
++	VkImageMemoryBarrier b = {};
++	b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++	b.srcAccessMask = b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++	b.oldLayout = from;
++	b.newLayout = to;
++	b.image = image;
++	b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++	vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
++	                         0, nullptr, 1, &b);
++}
++
++} // namespace
++
++TEST_CASE("the mesh's black cells are left out and nothing else", "[aux_render][gpu]")
++{
++	struct vk_bundle vk = {};
++	if (!init_vulkan(&vk)) {
++		SKIP("Vulkan device unavailable on this runner");
++	}
++	if (!vk.features.shader_cull_distance) {
++		SKIP("no cull distances");
++	}
++
++	char err[200];
++	struct q2_optics optics;
++	REQUIRE(q2_optics_parse(k_optics, &optics, err, sizeof(err)));
++	REQUIRE(q2_model_setup(&g_model, &optics, Q2_DETENT_MID, nullptr, err, sizeof(err)));
++
++	auto *xdev = (struct xrt_device *)u_device_allocate(
++	    (enum u_device_alloc_flags)(U_DEVICE_ALLOC_HMD | U_DEVICE_ALLOC_TRACKING_NONE), sizeof(struct xrt_device), 0,
++	    0);
++	REQUIRE(xdev != nullptr);
++	xdev->hmd->view_count = 2;
++	xdev->compute_distortion = distort;
++	u_distortion_mesh_fill_in_compute(xdev);
++
++	struct render_shaders shaders = {};
++	REQUIRE(render_shaders_load(&shaders, &vk));
++	struct render_resources r = {};
++	REQUIRE(render_resources_init(&r, &shaders, &vk, xdev));
++
++	struct image src = make_image(&vk, SRC, SRC, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
++	struct image dst = make_image(&vk, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
++	struct render_buffer back = {};
++	const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++	REQUIRE(render_buffer_init(&vk, &back, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, W * H * 4) == VK_SUCCESS);
++	REQUIRE(render_buffer_map(&vk, &back) == VK_SUCCESS);
++
++	// Only a pass that clears may leave cells out.
++	const VkImageLayout final_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++	struct render_gfx_render_pass full_pass = {}, cull_pass = {};
++	struct render_gfx_target_resources full = {}, cull = {};
++	REQUIRE(render_gfx_render_pass_init(&full_pass, &r, FORMAT, VK_ATTACHMENT_LOAD_OP_DONT_CARE, final_layout));
++	REQUIRE(render_gfx_render_pass_init(&cull_pass, &r, FORMAT, VK_ATTACHMENT_LOAD_OP_CLEAR, final_layout));
++	REQUIRE(render_gfx_target_resources_init(&full, &r, &full_pass, dst.view, {W, H}));
++	REQUIRE(render_gfx_target_resources_init(&cull, &r, &cull_pass, dst.view, {W, H}));
++
++	const VkClearColorValue black = {{0.f, 0.f, 0.f, 1.f}}, magenta = {{1.f, 0.f, 1.f, 1.f}};
++	bool source_ready = false;
++
++	// One eye's view, drawn over @p background.
++	auto draw = [&](struct render_gfx_target_resources *rtr, uint32_t eye, const struct render_gfx_mesh_ubo_data &data,
++	                const VkClearColorValue &background) {
++		struct render_gfx render = {};
++		VkDescriptorSet set = VK_NULL_HANDLE;
++		REQUIRE(render_gfx_init(&render, &r));
++		REQUIRE(render_gfx_mesh_alloc_and_write(&render, &data, r.samplers.clamp_to_border_black, src.view, &set) ==
++		        VK_SUCCESS);
++		REQUIRE(render_gfx_begin(&render));
++		if (!source_ready) {
++			// White all over: whatever is not outside shows.
++			const VkClearColorValue white = {{1.f, 1.f, 1.f, 1.f}};
++			const VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++			barrier(&vk, r.cmd, src.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++			vk.vkCmdClearColorImage(r.cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &white, 1, &all);
++			barrier(&vk, r.cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++			        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++			source_ready = true;
++		}
++		const struct render_viewport_data vp = {0, 0, W, H};
++		REQUIRE(render_gfx_begin_target(&render, rtr, &black));
++		render_gfx_clear_color_attachment(&render, &background);
++		render_gfx_begin_view(&render, eye, &vp, &vp);
++		render_gfx_mesh_draw(&render, eye, set, true);
++		render_gfx_end_view(&render);
++		render_gfx_end_target(&render);
++		VkBufferImageCopy copy = {};
++		copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++		copy.imageExtent = {W, H, 1};
++		barrier(&vk, r.cmd, dst.image, final_layout, final_layout);
++		vk.vkCmdCopyImageToBuffer(r.cmd, dst.image, final_layout, back.buffer, 1, &copy);
++		REQUIRE(render_gfx_end(&render));
++		VkSubmitInfo si = {};
++		si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
++		si.commandBufferCount = 1;
++		si.pCommandBuffers = &r.cmd;
++		REQUIRE(vk.vkQueueSubmit(vk.main_queue->queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
++		REQUIRE(vk.vkDeviceWaitIdle(vk.device) == VK_SUCCESS);
++		render_gfx_fini(&render);
++		const auto *p = (const uint32_t *)back.mapped;
++		return std::vector<uint32_t>(p, p + W * H);
++	};
++
++	const struct
++	{
++		const char *name;
++		struct xrt_vec3 turn; // degrees
++	} turns[] = {{"at rest", {0, 0, 0}},  {"a little to the side", {0, 3, 0}}, {"up", {8, 0, 0}},
++	             {"far", {-20, 35, 10}}, {"behind", {0, 170, 0}}};
++
++	for (int detent = Q2_DETENT_MIN; detent < Q2_OPTICS_DETENTS; detent++) {
++		REQUIRE(q2_model_setup(&g_model, &optics, (enum q2_detent)detent, nullptr, err, sizeof(err)));
++		free(xdev->hmd->distortion.mesh.vertices);
++		free(xdev->hmd->distortion.mesh.indices);
++		u_distortion_mesh_fill_in_compute(xdev);
++		REQUIRE(render_resources_update_distortion(&r, xdev));
++		for (uint32_t eye = 0; eye < 2; eye++) {
++			for (const auto &t : turns) {
++				const struct q2_eye_model &e = g_model.eye[eye];
++				const struct xrt_fov fov = {(float)atan(e.tan_left), (float)atan(e.tan_right),
++				                            (float)atan(e.tan_up), (float)atan(e.tan_down)};
++				const struct xrt_vec3 rad = {t.turn.x * (float)M_PI / 180, t.turn.y * (float)M_PI / 180,
++				                             t.turn.z * (float)M_PI / 180};
++				struct xrt_pose from = XRT_POSE_IDENTITY, to = XRT_POSE_IDENTITY;
++				math_quat_from_euler_angles(&rad, &to.orientation);
++				struct render_gfx_mesh_ubo_data data = {};
++				data.vertex_rot.v[0] = data.vertex_rot.v[3] = 1;
++				data.post_transform = {0, 0, 1, 1};
++				render_calc_uv_to_tangent_lengths_rect(&fov, &data.pre_transform);
++				render_calc_time_warp_matrix(&from, &fov, &to, &data.transform_scanout_begin);
++				render_calc_time_warp_matrix(&from, &fov, &to, &data.transform_scanout_end);
++
++				const auto whole = draw(&full, eye, data, magenta);
++				const auto culled = draw(&cull, eye, data, black);
++				const auto holes = draw(&cull, eye, data, magenta);
++				size_t left_out = 0, wrong = 0, blacks = 0;
++				const uint32_t hole = 0xffff00ff, none = 0xff000000;
++				for (size_t i = 0; i < whole.size(); i++) {
++					blacks += whole[i] == none;
++					left_out += holes[i] == hole;
++					wrong += holes[i] == hole && whole[i] != none;
++				}
++				UNSCOPED_INFO("lens position " << detent << ", eye " << eye << ", " << t.name << ": black "
++				                               << 100.0 * (double)blacks / (double)whole.size() << " %, left out "
++				                               << 100.0 * (double)left_out / (double)whole.size() << " %");
++				CHECK(culled == whole);
++				CHECK(wrong == 0);
++				CHECK(left_out > 0);
++			}
++		}
++	}
++
++	render_gfx_target_resources_fini(&cull);
++	render_gfx_target_resources_fini(&full);
++	render_gfx_render_pass_fini(&cull_pass);
++	render_gfx_render_pass_fini(&full_pass);
++	render_buffer_fini(&vk, &back);
++	image_fini(&vk, &dst);
++	image_fini(&vk, &src);
++	render_resources_fini(&r);
++	render_shaders_fini(&shaders, &vk);
++	u_device_free(xdev);
++	vk.vkDestroyDevice(vk.device, nullptr);
++	vk.vkDestroyInstance(vk.instance, nullptr);
++}
