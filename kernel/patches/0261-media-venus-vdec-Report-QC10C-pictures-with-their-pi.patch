@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 30 Dec 2026 19:10:58 +1100
+Subject: [PATCH 261/261] media: venus: vdec: Report QC10C pictures with their
+ pitch and size on HFI 6xx
+
+bytesperline of a QC10C CAPTURE buffer is the width aligned to 128, as if
+a pixel took one byte. A line is compressed 10-bit tiles, 48 pixels in 64
+bytes, and a multiple of 256 bytes long: 1536 bytes at 1088 pixels, not
+1152. The sizes were always computed with the right pitch.
+
+sizeimage has the padding that QC08C had, max(24 KiB, 48 * stride) after
+the last plane, which nothing describes. At 1088x4352 the four planes are
+10133504 bytes and sizeimage is 10207232, so a buffer another driver
+allocated for the same format and modifier is refused by vb2 with EFAULT.
+
+Use the planes alone for the buffers userspace sees on HFI 6xx, in
+sizeimage, in the buffer requirements and in the size told to the
+firmware. That is what the vendor driver of this generation gives the
+same firmware at every size (VENUS_BUFFER_SIZE() for
+COLOR_FMT_NV12_BPP10_UBWC). As for QC08C, interlaced content, the
+internal reference buffers and other generations stay as they are.
+
+A buffer is checked against the picture size when it is queued, which can
+be before that size is configured. The padding could hide a buffer that
+is a few lines short, so check a QC10C buffer again before it goes to the
+firmware.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/media/platform/qcom/venus/helpers.c | 45 ++++++++++++++++-----
+ drivers/media/platform/qcom/venus/vdec.c    | 25 ++++++++----
+ 2 files changed, 52 insertions(+), 18 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/venus/helpers.c b/drivers/media/platform/qcom/venus/helpers.c
+index 6160a4c28..c4592e518 100644
+--- a/drivers/media/platform/qcom/venus/helpers.c
++++ b/drivers/media/platform/qcom/venus/helpers.c
+@@ -528,6 +528,22 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
+ 			fdata.buffer_type = HFI_BUFFER_OUTPUT;
+ 		else
+ 			fdata.buffer_type = inst->opb_buftype;
++
++		/*
++		 * The size was checked when the buffer was queued, maybe before
++		 * the picture size was configured. Without padding there is
++		 * nothing to spare, so check it against the configured one.
++		 */
++		if (IS_V6(inst->core) &&
++		    inst->opb_fmt == HFI_COLOR_FORMAT_YUV420_TP10_UBWC &&
++		    buf->size < venus_helper_get_opb_size(inst)) {
++			dev_err_ratelimited(inst->core->dev,
++					    "QC10C buffer %u has %u bytes, a picture needs %u\n",
++					    vb->index, buf->size,
++					    venus_helper_get_opb_size(inst));
++			return -EINVAL;
++		}
++
+ 		fdata.filled_len = 0;
+ 		fdata.offset = 0;
+ 	}
+@@ -1034,15 +1050,13 @@ static u32 get_framesize_raw_p010_ubwc(u32 width, u32 height)
+ 	return ALIGN(size, SZ_4K);
+ }
+ 
+-static u32 get_framesize_raw_yuv420_tp10_ubwc(u32 width, u32 height)
++static u32 get_framesize_yuv420_tp10_ubwc_planes(u32 width, u32 height)
+ {
+ 	u32 y_stride, uv_stride, y_sclines, uv_sclines;
+ 	u32 y_ubwc_plane, uv_ubwc_plane;
+ 	u32 y_meta_stride, y_meta_scanlines;
+ 	u32 uv_meta_stride, uv_meta_scanlines;
+ 	u32 y_meta_plane, uv_meta_plane;
+-	u32 extradata = SZ_16K;
+-	u32 size;
+ 
+ 	y_stride = ALIGN(width * 4 / 3, 256);
+ 	uv_stride = ALIGN(width * 4 / 3, 256);
+@@ -1058,10 +1072,16 @@ static u32 get_framesize_raw_yuv420_tp10_ubwc(u32 width, u32 height)
+ 	uv_meta_scanlines = ALIGN(DIV_ROUND_UP((height + 1) >> 1, 4), 16);
+ 	uv_meta_plane = ALIGN(uv_meta_stride * uv_meta_scanlines, SZ_4K);
+ 
+-	size = y_ubwc_plane + uv_ubwc_plane + y_meta_plane + uv_meta_plane;
+-	size += max(extradata + SZ_8K, y_stride * 48);
++	return y_ubwc_plane + uv_ubwc_plane + y_meta_plane + uv_meta_plane;
++}
+ 
+-	return ALIGN(size, SZ_4K);
++static u32 get_framesize_raw_yuv420_tp10_ubwc(u32 width, u32 height)
++{
++	u32 y_stride = ALIGN(width * 4 / 3, 256);
++	u32 extradata = SZ_16K;
++
++	return ALIGN(get_framesize_yuv420_tp10_ubwc_planes(width, height) +
++		     max(extradata + SZ_8K, y_stride * 48), SZ_4K);
+ }
+ 
+ u32 venus_helper_get_framesz_raw(u32 hfi_fmt, u32 width, u32 height)
+@@ -1086,16 +1106,19 @@ EXPORT_SYMBOL_GPL(venus_helper_get_framesz_raw);
+ 
+ /*
+  * The size of a decoded picture as handed to userspace. On HFI 6xx a
+- * progressive NV12 UBWC picture is its four planes and nothing else, the
+- * layout other drivers compute for the same format and modifier: a buffer
++ * progressive NV12 or TP10 UBWC picture is its four planes and nothing else,
++ * the layout other drivers compute for the same format and modifier: a buffer
+  * they allocate for it has no room for padding after the last plane.
+  */
+ u32 venus_helper_get_framesz_opb(enum hfi_version version, u32 hfi_fmt,
+ 				 u32 width, u32 height, bool interlaced)
+ {
+-	if (version == HFI_VERSION_6XX && !interlaced &&
+-	    hfi_fmt == HFI_COLOR_FORMAT_NV12_UBWC)
+-		return get_framesize_nv12_ubwc_planes(width, height);
++	if (version == HFI_VERSION_6XX && !interlaced) {
++		if (hfi_fmt == HFI_COLOR_FORMAT_NV12_UBWC)
++			return get_framesize_nv12_ubwc_planes(width, height);
++		if (hfi_fmt == HFI_COLOR_FORMAT_YUV420_TP10_UBWC)
++			return get_framesize_yuv420_tp10_ubwc_planes(width, height);
++	}
+ 
+ 	return venus_helper_get_framesz_raw(hfi_fmt, width, height);
+ }
+diff --git a/drivers/media/platform/qcom/venus/vdec.c b/drivers/media/platform/qcom/venus/vdec.c
+index 942b3eac5..14f402f35 100644
+--- a/drivers/media/platform/qcom/venus/vdec.c
++++ b/drivers/media/platform/qcom/venus/vdec.c
+@@ -184,14 +184,19 @@ find_format_by_index(struct venus_inst *inst, unsigned int index, u32 type)
+ static u32 vdec_get_capture_size(struct venus_inst *inst, u32 pixfmt,
+ 				 u32 width, u32 height)
+ {
++	u32 hfi_fmt;
++
+ 	if (pixfmt == V4L2_PIX_FMT_QC08C)
+-		return venus_helper_get_framesz_opb(inst->core->res->hfi_version,
+-						    HFI_COLOR_FORMAT_NV12_UBWC,
+-						    width, height,
+-						    inst->pic_struct !=
+-						    HFI_INTERLACE_FRAME_PROGRESSIVE);
++		hfi_fmt = HFI_COLOR_FORMAT_NV12_UBWC;
++	else if (pixfmt == V4L2_PIX_FMT_QC10C)
++		hfi_fmt = HFI_COLOR_FORMAT_YUV420_TP10_UBWC;
++	else
++		return venus_helper_get_framesz(pixfmt, width, height);
+ 
+-	return venus_helper_get_framesz(pixfmt, width, height);
++	return venus_helper_get_framesz_opb(inst->core->res->hfi_version,
++					    hfi_fmt, width, height,
++					    inst->pic_struct !=
++					    HFI_INTERLACE_FRAME_PROGRESSIVE);
+ }
+ 
+ static const struct venus_format *
+@@ -241,8 +246,14 @@ vdec_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
+ 	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+ 		unsigned int stride = pixmp->width;
+ 
+-		if (pixmp->pixelformat == V4L2_PIX_FMT_P010)
++		if (pixmp->pixelformat == V4L2_PIX_FMT_P010) {
+ 			stride *= 2;
++		} else if (pixmp->pixelformat == V4L2_PIX_FMT_QC10C &&
++			   IS_V6(inst->core) &&
++			   inst->pic_struct == HFI_INTERLACE_FRAME_PROGRESSIVE) {
++			/* 48 pixels take 64 bytes, a line is a multiple of 256 */
++			stride = DIV_ROUND_UP(stride, 192) * 256;
++		}
+ 
+ 		pfmt[0].sizeimage = szimage;
+ 		pfmt[0].bytesperline = ALIGN(stride, 128);
+-- 
+2.53.0
+

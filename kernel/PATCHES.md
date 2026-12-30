@@ -266,6 +266,7 @@ release one in the order of [patches-release/series](patches-release/series). Bu
 | 257 | misc: quest2-charger-status: Measure the input voltage before raising its limit | The setting of 132 raises the limit only with a measured input of at most 5.5 V. |
 | 258 | arm64: dts: qcom: sm8250-oculus-hollywood: Describe the input voltage | The ADC input for 257. The charger's `input-voltage` node is disabled. |
 | 260 | vt: Show a panic when the kernel's messages are on another console | The init sends the kernel's messages to a console that is never shown (`setlogcons`), because drawing them held up the boot. A panic still goes to the screen. |
+| 261 | media: venus: vdec: Report QC10C pictures with their pitch and size on HFI 6xx | As 186, for compressed 10-bit pictures: `sizeimage` is the planes alone, and `bytesperline` is the real pitch (1536 at 1088 wide, before 1152). A buffer smaller than the picture never goes to the firmware. |
 
 ## The debug series
 
