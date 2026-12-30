@@ -43,7 +43,8 @@ report. Nobody but that PC is answered, but the shell has no password.
 
 Every step can end the start, and nothing is changed before the jump but the display. The image's device tree has to be
 the one `apk/boot.py` prepares (`system-image.py make --dtb`). Linux finds `oqvr_system=NAME`, the partition's name, on
-its command line. Nothing reads that yet: Linux still looks for its root image where the app puts it.
+its command line and takes its root image from there. With a system image in a file there is no such name, and Linux
+stops without a root image.
 
 ## The power-on choice
 

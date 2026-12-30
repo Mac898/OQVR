@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-SUMMARY = "The initramfs's static BusyBox (musl)"
+SUMMARY = "The initramfs's static programs: BusyBox and oqvr-parts (musl)"
 DESCRIPTION = "BusyBox 1.36.1 (defconfig plus initramfs/busybox.config.fragment), static, stripped, with the \
-applet set of initramfs/busybox-applets.txt. Built in the musl multiconfig (mc:musl)."
+applet set of initramfs/busybox-applets.txt; and oqvr-parts (initramfs/parts), which reads Android's partitions. Built in the musl multiconfig (mc:musl)."
 HOMEPAGE = "https://busybox.net"
-LICENSE = "GPL-2.0-only"
-LIC_FILES_CHKSUM = "file://busybox-1.36.1/LICENSE;md5=de10de48642ab74318e893a61105afbb"
+LICENSE = "GPL-2.0-only & GPL-3.0-or-later"
+LIC_FILES_CHKSUM = "file://busybox-1.36.1/LICENSE;md5=de10de48642ab74318e893a61105afbb \
+    file://${COMMON_LICENSE_DIR}/GPL-3.0-or-later;md5=1c76c4cc354acaac30ed4d5eefea7245"
 
 SRC_URI = "https://busybox.net/downloads/busybox-1.36.1.tar.bz2;name=busybox \
-    file://busybox.config.fragment file://busybox-applets.txt \
+    file://busybox.config.fragment file://busybox-applets.txt file://parts \
 "
 SRC_URI[busybox.sha256sum] = "b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314"
 FILESEXTRAPATHS:prepend := "${OQVR_TOP}/initramfs:"
@@ -48,11 +49,15 @@ do_compile() {
 		bbfatal "busybox: the applet set differs from initramfs/busybox-applets.txt"
 	}
 
-	${READELF} -l $o/busybox | grep -q INTERP && bbfatal "busybox is not static"
+	CC="${CC}" CFLAGS="${CFLAGS} ${LDFLAGS}" sh ${S}/parts/build.sh $o/oqvr-parts
+	${STRIP} -s $o/oqvr-parts
+	for p in busybox oqvr-parts; do
+		${READELF} -l $o/$p | grep -q INTERP && bbfatal "$p is not static"
+	done
 	{
 		echo "musl $(${CC} -dumpmachine); gcc $(${CC} -dumpversion)"
 		echo "busybox 1.36.1"
-		(cd $o && sha256sum busybox)
+		(cd $o && sha256sum busybox oqvr-parts)
 	} > $o/build-info.txt
 }
 do_install[noexec] = "1"

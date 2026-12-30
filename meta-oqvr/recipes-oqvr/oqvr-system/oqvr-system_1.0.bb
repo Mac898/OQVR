@@ -16,7 +16,7 @@ FILESEXTRAPATHS:prepend := "${OQVR_TOP}:"
 SRC_URI = "file://initramfs;subdir=oqvr file://userspace/monado/make_optics.py;subdir=oqvr \
     file://userspace/monado/lens-profile.json;subdir=oqvr file://rootfs/bt;subdir=oqvr \
     file://rootfs/rwvol;subdir=oqvr file://rootfs/logsave;subdir=oqvr \
-    file://rootfs/apps;subdir=oqvr \
+    file://rootfs/apps;subdir=oqvr file://apk/firmware.txt;subdir=oqvr \
     file://rootfs/udhcpc;subdir=oqvr file://userspace/slam/oqvr-tcal;subdir=oqvr"
 S = "${UNPACKDIR}/oqvr"
 
@@ -52,6 +52,8 @@ do_install() {
 		install -m 0644 ${S}/initramfs/lib/$l ${D}${nonarch_libdir}/oqvr/$l
 	done
 	install -m 0644 ${S}/initramfs/klog-patterns ${D}${sysconfdir}/klog-patterns
+	# The firmware this image was tested with, for stage 1 on a start without the app
+	install -m 0644 ${S}/apk/firmware.txt ${D}${nonarch_libdir}/oqvr/firmware.txt
 	install -m 0644 ${S}/userspace/monado/make_optics.py ${S}/userspace/monado/lens-profile.json \
 		${D}${datadir}/oqvr-optics/
 	# Bluetooth: oqvr-bt starts bluetoothd itself; oqvr-sound is the sound server's unit's program. The link below leads to the pairings: a

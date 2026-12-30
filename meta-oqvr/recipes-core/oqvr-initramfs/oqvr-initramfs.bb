@@ -24,7 +24,7 @@ do_compile() {
 	rm -rf ${B}/out
 	install -d ${B}/out
 	python3 ${S}/plan_repin.py ${S}/bringup.plan $k/modules-quest2.tar.gz ${B}/out/bringup.plan
-	python3 ${S}/build.py --busybox $t/busybox \
+	python3 ${S}/build.py --busybox $t/busybox --parts $t/oqvr-parts \
 		--bringup-plan ${B}/out/bringup.plan --boot-modules $k/modules-quest2.tar.gz \
 		--output ${B}/out/mainline-init.cpio.gz > ${B}/out/build.log
 	cat ${B}/out/build.log

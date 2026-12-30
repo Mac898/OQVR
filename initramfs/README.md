@@ -23,6 +23,7 @@ Each program's header describes it in full.
 | `oqvr-init-service`, `oqvr-service` | the services of stage 1 and stage 2: status LED, kernel log, the screen between programs, monitor; in stage 2 also the USB link, the dead-man and the power key |
 | `oqvr-init-bringup`, `oqvr-bringup` | load the drivers in the order of `bringup.plan` and prepare the rest: stage 1 the display, storage and root image, stage 2 everything else |
 | `oqvr-init-return`, `oqvr-return` | the return to Android |
+| `parts/` | `oqvr-parts`: reads the headset's own firmware and calibration from Android's partitions, and finds a system in a partition of ours; reads only, mounts nothing |
 | `lib/` | what both stages share |
 | `bringup.plan`, `plan_repin.py` | the modules in load order with their parameters and conditions; the script pins them to a build |
 | `oqvr-client` | starts, stops and watches the streaming client |
@@ -40,7 +41,8 @@ Each program's header describes it in full.
 1. Stage 1 starts the watchdog petter, the LED and the monitor, then the USB network link.
 2. It loads the display and storage drivers. Every disk must read as read-only, except the app's own volume file.
 3. It checks the root image against the sha256 in the app's manifest and mounts it. It puts the headset's own firmware
-   and calibration, sent by the app, into RAM, and takes the user's settings from `/etc/oqvr/user`.
+   and calibration, sent by the app, into RAM (or reads them from Android's partitions: the setting `own_files`, off by
+   default; always on a start without the app), and takes the user's settings from `/etc/oqvr/user`.
 4. Stage 2 mounts the read-write volume. A launch by the app returns to Android if that fails. Then it loads the network
    filter, then the GPU, cameras, Wi-Fi, video decoder and audio side by side, and Bluetooth if it is on.
 5. The lobby starts as soon as the display, GPU and optics are ready. It joins 6DoF tracking when the cameras are up.

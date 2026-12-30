@@ -27,6 +27,11 @@ Android's data partition. The SD controller (`sdhc_2`) is off.
 - Query requests only read, apart from the one flag that initialisation needs. Raw UPIU and RPMB requests are refused.
 - The probe changes no device setting, and power management of the device is off.
 - Only unit 0 is added, marked read-only with all its partitions.
+- Stage 1 can read the headset's firmware and calibration from Android's partitions instead of from the app's copy (the
+  setting `own_files`, off by default). Its reader `oqvr-parts` opens them for reading only and mounts nothing: it follows
+  the journal of `persist` in memory, checks `vendor` against its hash tree, and leaves `vendor` alone while an update
+  is unfinished. The modem's partition is on unit 4, which a device tree property adds, read-only too. (observed)
+  Reading the files this way has not run on a headset.
 
 A refused command logs `read-only: refused ...`. (confirmed)
 

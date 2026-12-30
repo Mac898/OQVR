@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Pack stage 1 of the mainline init (init.sh) and a static ARM64 BusyBox into a reproducible gzip newc initramfs.
 
-    python3 -I initramfs/build.py --busybox PATH [--busybox-sha256 HEX] --bringup-plan PLAN
+    python3 -I initramfs/build.py --busybox PATH [--busybox-sha256 HEX] --parts PATH --bringup-plan PLAN
         --boot-modules DIR|TARBALL [--output PATH]
 
 All inputs are explicit. BusyBox must be a static little-endian ARM64 ELF (BusyBox 1.36.1 with
@@ -15,7 +15,7 @@ back only, and everything it runs is listed here.
 
 In the archive: /init, /bin/busybox and its links, the stage-1 programs /bin/oqvr-init-service (the status LED, the
 kernel log follower and the monitor while stage 1 runs), /bin/oqvr-init-return (the warm return) and
-/bin/oqvr-init-bringup (SCRIPTS), the libraries they source in /lib/oqvr (LIBS: the parts stage 2's own programs in the
+/bin/oqvr-init-bringup (SCRIPTS), /bin/oqvr-parts (parts/: reads Android's partitions), the libraries they source in /lib/oqvr (LIBS: the parts stage 2's own programs in the
 root image share with them), /etc/klog-patterns (the kernel-log line classes the monitor counts and the host tools judge by), the bring-up's plan
 as /etc/oqvr/bringup.plan and the .ko files its display and ufs groups load (/lib/oqvr-boot/<path>, from a directory:
 DIR/<path> for each such `mod` line, or from the modules tarball: lib/modules/<release>/<path>; each file's sha256
@@ -175,6 +175,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--busybox", type=Path, required=True, help="static aarch64 BusyBox")
     ap.add_argument("--busybox-sha256", help="refuse unless the BusyBox has this sha256")
+    ap.add_argument("--parts", type=Path, required=True, help="static aarch64 oqvr-parts (parts/build.sh)")
     ap.add_argument("--bringup-plan", type=Path, required=True,
                     help="the bring-up plan (bringup.plan here, after plan_repin.py) as /etc/oqvr/bringup.plan")
     ap.add_argument("--boot-modules", type=Path, required=True,
@@ -199,6 +200,8 @@ def main():
         if not body.startswith(b"#!/bin/sh\n"):
             raise SystemExit(f"{HERE / n}: must start with #!/bin/sh")
         entries += [(f"bin/{n}", stat.S_IFREG | 0o755, body, 0, 0)]
+    parts = check_static_arm64(a.parts, read_input(a.parts, None, "oqvr-parts"))
+    entries += [("bin/oqvr-parts", stat.S_IFREG | 0o755, parts, 0, 0)]
     for n in LIBS:
         body = (HERE / "lib" / n).read_bytes()
         if body.startswith(b"#!") or not body.startswith(b"# SPDX-License-Identifier: "):
