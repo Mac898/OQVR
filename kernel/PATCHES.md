@@ -283,6 +283,7 @@ release one in the order of [patches-release/series](patches-release/series). Bu
 | 279 | usb: dwc3: qcom-legacy: Go to SuperSpeed on request | `dwc3_qcom_legacy.oqvr_superspeed=1` (off by default, writable at run time, N = for N seconds; run on a table with one cable). The port starts at high speed and changes once a PC is there. It goes back when the plug is pulled or turned or the link is lost. The plug's orientation is read from the PMIC. |
 | 280 | dt-bindings: usb: qcom,dwc3: Describe SuperSpeed on request | The properties of 279. |
 | 281 | arm64: dts: qcom: sm8250-oculus-hollywood: Describe the SuperSpeed PHY | For 279, with the PHY's driver built in. L18A may change its power mode with the load, as in the vendor device tree. |
+| 282 | media: venus: vdec: Refuse smaller CAPTURE buffers after a seek | STREAMON on CAPTURE fails with `EINVAL` if the client allocated smaller buffers during a seek: only a source change gives the firmware a new picture size, and until then it may write past their end. |
 
 ## The debug series
 

@@ -23,7 +23,7 @@ fn() {
 		fn helpers.c $f
 	done
 	grep -A1 '^#define is_.*ubwc_fmt' "$V/vdec.c" | grep -v '^--'
-	for f in vdec_get_capture_size vdec_try_fmt_common vdec_output_conf; do fn vdec.c $f; done
+	for f in vdec_get_capture_size vdec_try_fmt_common vdec_output_conf vdec_capture_too_small vdec_start_capture; do fn vdec.c $f; done
 } > "$W/code.h"
 ${CC:-cc} -std=gnu11 -O1 -g -Wall -Wno-unused-function -fsanitize=address,undefined -fno-sanitize-recover=all \
 	-I "$W" -o "$W/t" "$HERE/test.c"

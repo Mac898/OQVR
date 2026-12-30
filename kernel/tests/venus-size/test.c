@@ -34,6 +34,7 @@ enum { V4L2_PIX_FMT_NV12 = 1, V4L2_PIX_FMT_NV21, V4L2_PIX_FMT_QC08C, V4L2_PIX_FM
 enum { V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE = 9, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE };
 enum { V4L2_FIELD_ANY, V4L2_FIELD_NONE };
 enum { VIDC_SESSION_TYPE_ENC = 1, VIDC_SESSION_TYPE_DEC };
+enum vdec_state { VENUS_DEC_STATE_STOPPED, VENUS_DEC_STATE_SEEK, VENUS_DEC_STATE_DECODING, VENUS_DEC_STATE_DRAIN };
 enum hfi_version { HFI_VERSION_1XX, HFI_VERSION_3XX, HFI_VERSION_4XX, HFI_VERSION_6XX };
 #define V4L2_BUF_FLAG_LAST 1
 #define HFI_BUFFERFLAG_EOS 1
@@ -44,13 +45,16 @@ enum hfi_version { HFI_VERSION_1XX, HFI_VERSION_3XX, HFI_VERSION_4XX, HFI_VERSIO
 #define IS_V6(c) ((c)->res->hfi_version == HFI_VERSION_6XX)
 
 struct venus_resources { enum hfi_version hfi_version; };
-struct venus_core { void *dev; const struct venus_resources *res; };
+struct venus_core { void *dev, *dev_dec; const struct venus_resources *res; };
 struct venus_format { u32 pixfmt; unsigned int num_planes; };
 struct venus_inst {
 	struct venus_core *core;
 	const struct venus_format *fmt_cap;
 	u32 width, height, session_type;
-	unsigned int output_buf_size, output2_buf_size, pic_struct;
+	unsigned int output_buf_size, output2_buf_size, conf_opb_size, pic_struct, num_input_bufs, sequence_cap;
+	unsigned int streamon_out, streamon_cap;
+	enum vdec_state codec_state;
+	bool reconfig, next_buf_last, drain_active;
 	u32 dpb_buftype, dpb_fmt, opb_buftype, opb_fmt;
 };
 struct v4l2_plane_pix_format { u32 sizeimage, bytesperline; unsigned short reserved[6]; };
@@ -69,6 +73,7 @@ struct hfi_buffer_requirements { u32 size; };
 
 static const struct venus_format fmts[] = { { V4L2_PIX_FMT_NV12, 1 }, { V4L2_PIX_FMT_QC08C, 1 }, { V4L2_PIX_FMT_QC10C, 1 },
 					    { V4L2_PIX_FMT_P010, 1 }, { V4L2_PIX_FMT_HEVC, 1 } };
+static int handed;			/* times the client's buffers went to the firmware */
 static u32 told[8], sent;		/* the size the firmware is told for an output, of a buffer sent to it */
 
 #define to_venus_buffer(v) ((struct venus_buffer *)(v))
@@ -86,6 +91,12 @@ static u32 told[8], sent;		/* the size the firmware is told for an output, of a 
 #define venus_helper_set_multistream(i, a, b) 0
 #define venus_helper_set_output_resolution(i, w, h, t) 0
 #define venus_helper_set_dyn_bufmode(i) 0
+#define VB2_MAX_FRAME 64
+#define venus_helper_set_num_bufs(i, a, b, c) 0
+#define venus_helper_intbufs_realloc(i) 0
+#define venus_helper_alloc_dpb_bufs(i) 0
+#define venus_helper_free_dpb_bufs(i) ((void)0)
+#define hfi_session_continue(i) 0
 
 static const struct venus_format *find_format(struct venus_inst *inst, u32 pixfmt, u32 type)
 {
@@ -95,6 +106,8 @@ static const struct venus_format *find_format(struct venus_inst *inst, u32 pixfm
 	return NULL;
 }
 
+static int venus_helper_queue_dpb_bufs(struct venus_inst *inst) { return 0; }
+static int venus_helper_process_initial_cap_bufs(struct venus_inst *inst) { handed++; return 0; }
 static int hfi_session_process_buf(struct venus_inst *inst, struct hfi_frame_data *f) { sent = f->alloc_len; return 0; }
 static int venus_helper_set_bufsize(struct venus_inst *inst, u32 size, u32 type) { told[type] = size; return 0; }
 static int venus_helper_get_bufreq(struct venus_inst *inst, u32 type, struct hfi_buffer_requirements *r) { r->size = 0; return 0; }
@@ -144,6 +157,20 @@ static int send(u32 size)
 	return session_process_buf(&inst, &b.vb);
 }
 
+/* STREAMON on CAPTURE with buffers for w x h, after the firmware was configured for 1088x4352; 0 if they were handed over */
+static int restart(u32 pixfmt, u32 w, u32 h, enum vdec_state state, bool output_on, bool reconfig)
+{
+	sizes(HFI_VERSION_6XX, pixfmt, 1088, 4352, false);
+	inst.width = w;
+	inst.height = h;
+	inst.output_buf_size = inst.output2_buf_size = vdec_get_capture_size(&inst, pixfmt, w, h);
+	inst.codec_state = state;
+	inst.streamon_out = output_on;
+	inst.reconfig = reconfig;
+	handed = 0;
+	return vdec_start_capture(&inst) ?: (output_on && !handed);
+}
+
 static int n, bad;
 static void ok(bool good, const char *what)
 {
@@ -157,7 +184,7 @@ int main(int argc, char **argv)
 		{ 1088, 4352, 1536, 10133504 }, { 1920, 1088, 2560, 4210688 },
 		{ 1920, 1920, 2560, 7421952 }, { 4096, 2176, 5632, 18489344 },
 	};
-	bool same = true, planes = true, tail = true, others = true;
+	bool same = true, planes = true, tail = true, others = true, small = true, kept = true, anew = true;
 	struct sizes s, i, o;
 
 	for (int a = 1; a + 1 < argc; a += 2)
@@ -196,6 +223,22 @@ int main(int argc, char **argv)
 	s = sizes(HFI_VERSION_6XX, V4L2_PIX_FMT_QC10C, 1088, 4352, false);
 	ok(!send(s.opb) && sent == s.opb, "a QC10C buffer of the size goes to the firmware");
 	ok(send(s.opb - 1) == -EINVAL && !sent, "a smaller one does not");
+
+	for (unsigned int k = 0; k < 4; k++) {
+		u32 f = fmts[k].pixfmt;
+
+		small &= restart(f, 640, 480, VENUS_DEC_STATE_DECODING, true, false) == -EINVAL && !handed;
+		small &= restart(f, 640, 480, VENUS_DEC_STATE_SEEK, false, false) == -EINVAL && !handed;
+		kept &= !restart(f, 1088, 4352, VENUS_DEC_STATE_DECODING, true, false);
+		kept &= !restart(f, 1088, 4352, VENUS_DEC_STATE_SEEK, false, false);
+		anew &= !restart(f, 640, 480, VENUS_DEC_STATE_DECODING, true, true) &&
+			told[inst.opb_buftype] == vdec_get_capture_size(&inst, f, 640, 480);
+		anew &= !restart(f, 640, 480, VENUS_DEC_STATE_STOPPED, true, false) &&
+			told[inst.opb_buftype] == vdec_get_capture_size(&inst, f, 640, 480);
+	}
+	ok(small, "after a seek, buffers for a smaller picture than the firmware has are refused");
+	ok(kept, "buffers for the same picture are not");
+	ok(anew, "nor smaller ones where the firmware is configured anew");
 	printf("%d of %d\n", n - bad, n);
 	return bad != 0;
 }
