@@ -15,11 +15,13 @@ SRC_URI = "git://gitlab.freedesktop.org/mesa/mesa.git;protocol=https;branch=main
            file://0006-freedreno-fdl-Support-P010-formats.patch \
            file://0007-tu-msm-Add-TU_VM_BIND-0-to-leave-GPU-mappings-to-the.patch \
            file://0008-tu-drm-Align-the-address-of-large-buffers-to-2M-with.patch \
+           file://0009-tu-Read-the-decoder-s-compressed-10-bit-pictures-TP1.patch \
            "
 # The patches: P010 (VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16) sampling, so a 10-bit video decoder's
 # output can be imported and sampled with a YCbCr conversion; Mesa merge request 45721, not merged yet.
-# The last two are ours: 2M GPU pages where the kernel maps the buffers itself (msm.oqvr_gpu_2m_pages=1, or
+# 0007 and 0008 are ours: 2M GPU pages where the kernel maps the buffers itself (msm.oqvr_gpu_2m_pages=1, or
 # TU_VM_BIND=0 in a program's environment). Without either nothing changes.
+# 0009 is ours: TU_TP10=1 reads the video decoder's compressed 10-bit pictures. Without it nothing changes.
 SRCREV = "bffd91947efc1932da99aca69fc540d6d4201b0c"
 PV = "26.3.0~devel"
 

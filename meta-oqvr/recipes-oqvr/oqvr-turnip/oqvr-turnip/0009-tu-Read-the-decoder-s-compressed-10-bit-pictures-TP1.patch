@@ -1,0 +1,264 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 30 Dec 2026 18:41:53 +1100
+Subject: [PATCH] tu: Read the decoder's compressed 10-bit pictures (TP10) with
+ TU_TP10=1
+
+The video decoder writes compressed 10-bit 4:2:0 pictures as TP10
+(V4L2_PIX_FMT_QC10C), three components in each 32-bit word. A program that
+passes such a picture on has only DRM_FORMAT_P010 with
+DRM_FORMAT_MOD_QCOM_COMPRESSED to describe it, which was laid out as P010
+and sampled as NV12.
+
+The layout (pitch, tile size, metadata, plane order and sizes) is that of
+the kernel's venus and iris drivers and of the decoder's frames in Mesa's
+work item 5548. FMT6_TP10, FMT6_TP10_Y and FMT6_TP10_UV are from the
+register database; that they take the same component order and byte pitch as
+the P010 formats is assumed.
+
+Off by default, because the modifier can also mean compressed P010.
+
+Upstream-Status: Pending
+---
+ src/freedreno/fdl/fd6_layout.c       | 50 ++++++++++++++++++++++++
+ src/freedreno/fdl/fd6_layout_test.c  | 57 ++++++++++++++++++++++++++++
+ src/freedreno/fdl/fd6_view.cc        |  6 +++
+ src/freedreno/fdl/freedreno_layout.h |  5 +++
+ src/freedreno/vulkan/tu_image.cc     | 25 +++++++++++-
+ 5 files changed, 141 insertions(+), 2 deletions(-)
+
+diff --git a/src/freedreno/fdl/fd6_layout.c b/src/freedreno/fdl/fd6_layout.c
+index 163c6d20..0fad2e5b 100644
+--- a/src/freedreno/fdl/fd6_layout.c
++++ b/src/freedreno/fdl/fd6_layout.c
+@@ -36,6 +36,12 @@ fdl6_get_ubwc_blockwidth(const struct fdl_layout *layout,
+ 
+    unsigned num_planes = util_format_get_num_planes(layout->format);
+ 
++   if (layout->tp10) {
++      *blockwidth = layout->plane ? 24 : 48;
++      *blockheight = 4;
++      return;
++   }
++
+    if (layout->format == PIPE_FORMAT_X6R10_UNORM) {
+       *blockwidth = 32;
+       *blockheight = 4;
+@@ -403,6 +409,50 @@ fdl6_layout_image(struct fdl_layout *layout, const struct fd_dev_info *info,
+    return true;
+ }
+ 
++/**
++ * Lay out one plane of a TP10 image, the compressed 10-bit 4:2:0 picture of
++ * the video decoder (V4L2_PIX_FMT_QC10C). Three 10-bit components are packed
++ * in each 32-bit word, so in memory a plane is an R10G10B10A2 surface of that
++ * many words: the UBWC block of 16x4 words is 48x4 luma or 24x4 chroma
++ * samples, the pitch 4/3 bytes per luma sample aligned to 256.
++ *
++ * params describes the plane in samples, with the format its samples have
++ * when they are not packed. The image is always UBWC and has one level.
++ */
++bool
++fdl6_layout_tp10_plane(struct fdl_layout *layout, const struct fd_dev_info *info,
++                       const struct fdl_image_params *params,
++                       const struct fdl_explicit_layout *explicit_layout)
++{
++   const uint32_t comps = params->plane ? 2 : 1;
++   struct fdl_image_params words = *params;
++
++   words.format = PIPE_FORMAT_R10G10B10A2_UNORM;
++   words.width0 = DIV_ROUND_UP(params->width0 * comps, 3);
++   words.tile_mode = TILE6_3;
++   words.ubwc = true;
++   words.force_ubwc = true;
++   words.is_mutable = false;
++
++   if (params->mip_levels != 1 || params->depth0 != 1 || params->nr_samples != 1)
++      return false;
++
++   if (!fdl6_layout_image(layout, info, &words, explicit_layout))
++      return false;
++
++   /* The pitch follows from the width. A different one means that the two
++    * sides do not agree on the layout: refuse it, rather than show garbage.
++    */
++   if (layout->pitch0 != align(words.width0 * 4, 1 << layout->pitchalign))
++      return false;
++
++   layout->format = params->format;
++   layout->width0 = params->width0;
++   layout->tp10 = true;
++
++   return true;
++}
++
+ /**
+  * Stitch together the Y and UV plane layouts for a 2-plane YUV (NV12-family)
+  * resource into a single contiguous BO, adjusting UV plane offsets in-place.
+diff --git a/src/freedreno/fdl/fd6_layout_test.c b/src/freedreno/fdl/fd6_layout_test.c
+index ad6cbc1d..fa70b6f7 100644
+--- a/src/freedreno/fdl/fd6_layout_test.c
++++ b/src/freedreno/fdl/fd6_layout_test.c
+@@ -1257,6 +1257,56 @@ static const struct testcase
+          },
+       };
+ 
++/* TP10 as the video decoder writes it: metadata and pixels of Y, then of UV,
++ * nothing after them. The 1920x1088 numbers are those of the decoder's frames
++ * attached to https://gitlab.freedesktop.org/mesa/mesa/-/work_items/5548 (11
++ * frames of 4210688 bytes).
++ */
++static bool
++test_tp10(const struct fd_dev_id *dev_id, uint32_t width, uint32_t height,
++          uint32_t pitch, uint32_t y_meta, uint32_t uv_offset, uint32_t uv_meta,
++          uint32_t size)
++{
++   const struct fd_dev_info info = fd_dev_info(dev_id);
++   struct fdl_layout y = {}, uv = {};
++   struct fdl_image_params params = {
++      .format = PIPE_FORMAT_X6R10_UNORM,
++      .nr_samples = 1,
++      .width0 = width,
++      .height0 = height,
++      .depth0 = 1,
++      .mip_levels = 1,
++      .array_size = 1,
++   };
++   struct fdl_explicit_layout explicit = { .offset = 0, .pitch = pitch };
++
++   if (!fdl6_layout_tp10_plane(&y, &info, &params, &explicit))
++      return false;
++
++   params.format = PIPE_FORMAT_X6R10X6G10_UNORM;
++   params.plane = 1;
++   params.width0 = DIV_ROUND_UP(width, 2);
++   params.height0 = DIV_ROUND_UP(height, 2);
++   explicit.offset = uv_offset;
++   if (!fdl6_layout_tp10_plane(&uv, &info, &params, &explicit))
++      return false;
++
++   bool ok = y.slices[0].offset == y_meta && y.size == uv_offset &&
++             uv.ubwc_slices[0].offset == uv_offset &&
++             uv.slices[0].offset == uv_offset + uv_meta && uv.size == size &&
++             y.width0 == width && uv.width0 == DIV_ROUND_UP(width, 2);
++
++   /* another pitch is another layout */
++   explicit.pitch = pitch + 256;
++   ok &= !fdl6_layout_tp10_plane(&uv, &info, &params, &explicit);
++
++   if (!ok)
++      fprintf(stderr, "TP10 %ux%u: Y pixels at %u, size %u; UV pixels at %u, size %u\n",
++              width, height, y.slices[0].offset, (uint32_t) y.size,
++              uv.slices[0].offset, (uint32_t) uv.size);
++   return ok;
++}
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -1278,5 +1328,12 @@ main(int argc, char **argv)
+          ret = 1;
+    }
+ 
++   struct fd_dev_id a650_dev_id = {
++      .gpu_id = 650,
++   };
++   if (!test_tp10(&a650_dev_id, 1920, 1088, 2560, 20480, 2805760, 12288, 4210688) ||
++       !test_tp10(&a650_dev_id, 1088, 4352, 1536, 69632, 6754304, 36864, 10133504))
++      ret = 1;
++
+    return ret;
+ }
+diff --git a/src/freedreno/fdl/fd6_view.cc b/src/freedreno/fdl/fd6_view.cc
+index f3cecd08..00a4304c 100644
+--- a/src/freedreno/fdl/fd6_view.cc
++++ b/src/freedreno/fdl/fd6_view.cc
+@@ -246,6 +246,12 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
+       texture_format = FMT6_R8_G8B8_2PLANE_420_UNORM;
+    }
+ 
++   if (layout->tp10) {
++      texture_format = multi_plane ? FMT6_TP10 :
++                       layout->plane ? FMT6_TP10_UV : FMT6_TP10_Y;
++      swap = WZYX;
++   }
++
+    bool is_d24s8 = (args->format == PIPE_FORMAT_Z24_UNORM_S8_UINT ||
+                     args->format == PIPE_FORMAT_Z24X8_UNORM ||
+                     args->format == PIPE_FORMAT_X24S8_UINT);
+diff --git a/src/freedreno/fdl/freedreno_layout.h b/src/freedreno/fdl/freedreno_layout.h
+index 05a9f3b3..2f3a1750 100644
+--- a/src/freedreno/fdl/freedreno_layout.h
++++ b/src/freedreno/fdl/freedreno_layout.h
+@@ -142,6 +142,7 @@ struct fdl_layout {
+    bool layer_first : 1; /* see above description */
+    bool tile_all : 1;
+    bool is_mutable : 1;
++   bool tp10 : 1; /* a plane of TP10, see fdl6_layout_tp10_plane() */
+ 
+    /* Note that for tiled textures, beyond a certain mipmap level (ie.
+     * when width is less than block size) things switch to linear.  In
+@@ -321,6 +322,10 @@ bool fdl6_layout_image(struct fdl_layout *layout, const struct fd_dev_info *info
+                        const struct fdl_image_params *params,
+                        const struct fdl_explicit_layout *explicit_layout);
+ 
++bool fdl6_layout_tp10_plane(struct fdl_layout *layout, const struct fd_dev_info *info,
++                            const struct fdl_image_params *params,
++                            const struct fdl_explicit_layout *explicit_layout);
++
+ uint64_t fdl6_layout_multiplanar_image(struct fdl_layout *y_layout,
+                                        struct fdl_layout *uv_layout,
+                                        uint32_t mip_levels);
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+index e2b32612..a3a35f24 100644
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -33,6 +33,14 @@
+ #include "tu_subsampled_image.h"
+ #include "tu_wsi.h"
+ 
++/* DRM has no modifier that tells the two compressed 10-bit 4:2:0 layouts
++ * apart: P010 (16 bits per component) and TP10 (three components in 32 bits).
++ * The video decoder only writes TP10. With TU_TP10=1 an image of the 10-bit
++ * 2-plane format with DRM_FORMAT_MOD_QCOM_COMPRESSED is TP10. It is for
++ * reading: nothing here writes TP10.
++ */
++DEBUG_GET_ONCE_BOOL_OPTION(tp10, "TU_TP10", false)
++
+ uint32_t
+ tu6_plane_count(VkFormat format)
+ {
+@@ -719,6 +727,11 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
+       force_ubwc = true;
+    }
+ 
++   const bool tp10 =
++      modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED &&
++      image->vk.format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 &&
++      debug_get_option_tp10();
++
+    /* R8G8 images have a special tiled layout which we don't implement yet in
+     * fdl6_memcpy, fall back to linear.
+     */
+@@ -792,8 +805,16 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
+          .plane = i,
+       };
+ 
+-      if (!fdl6_layout_image(layout, &device->physical_device->dev_info,
+-                             &params, plane_layouts ? &plane_layout : NULL)) {
++      if (tp10) {
++         if (!fdl6_layout_tp10_plane(layout, &device->physical_device->dev_info,
++                                     &params, plane_layouts ? &plane_layout : NULL)) {
++            return vk_errorf(device, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT,
++                             "TP10 %ux%u, plane %u: a pitch of %" PRIu64 " does not fit",
++                             image->vk.extent.width, image->vk.extent.height, i,
++                             plane_layouts ? (uint64_t) plane_layouts[i].rowPitch : 0);
++         }
++      } else if (!fdl6_layout_image(layout, &device->physical_device->dev_info,
++                                    &params, plane_layouts ? &plane_layout : NULL)) {
+          assert(plane_layouts); /* can only fail with explicit layout */
+          return vk_error(device, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+       }
+-- 
+2.53.0
+
