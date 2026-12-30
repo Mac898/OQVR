@@ -267,6 +267,8 @@ release one in the order of [patches-release/series](patches-release/series). Bu
 | 258 | arm64: dts: qcom: sm8250-oculus-hollywood: Describe the input voltage | The ADC input for 257. The charger's `input-voltage` node is disabled. |
 | 260 | vt: Show a panic when the kernel's messages are on another console | The init sends the kernel's messages to a console that is never shown (`setlogcons`), because drawing them held up the boot. A panic still goes to the screen. |
 | 261 | media: venus: vdec: Report QC10C pictures with their pitch and size on HFI 6xx | As 186, for compressed 10-bit pictures: `sizeimage` is the planes alone, and `bytesperline` is the real pitch (1536 at 1088 wide, before 1152). A buffer smaller than the picture never goes to the firmware. |
+| 262 | misc: quest2-charger-status: Show how the charger's setup differs | `charger_setup` compares the vendor driver's one-time setup with what the charger has: the end and restart of a charge, JEITA compensation, the adaptive input limit, thermal regulation, the port's role. Reads only. |
+| 263 | misc: quest2-charger-status: Optionally set up a charger left by the boot loader | For a start without the vendor's kernel before it, with `oculus,bootloader-handover`, which no device tree here sets: the values of 262 that concern the charge are written, an input limit above 1.5 A is lowered, and the float voltage found says nothing about the pack's age. |
 
 ## The debug series
 

@@ -328,6 +328,8 @@ static const struct scenario {
 	{ "1.8 A, stock float, cool", FOLLOW A18, 0x50, 1, 3900000, 16090, sc_cool, 300, 0x24, 0x50 },
 	{ "1.8 A, stock float, launched worn", FOLLOW A18, 0x32, 0, 4150000, 16090, sc_worn_off, 460, 0x24, 0x47 },
 	{ "1.8 A, stock float, aged, over-voltage", FOLLOW A18, 0x47, 1, 4250000, 16090, sc_over_aged, 300, 0x24, 0x47 },
+	{ "from the boot loader", "oculus,bootloader-handover", 0x32, 1, 3900000, 0, sc_none, 100, 0x0a, 0x32 },
+	{ "from the boot loader, 1.8 A, stock float", "oculus,bootloader-handover" FOLLOW A18, 0x50, 1, 3900000, 16090, sc_warm, 460, 0x24, 0x47 },
 	{ "1.8 A, stock float, asleep", FOLLOW A18, 0x50, 1, 3900000, 16090, sc_sleep, 260, 0x24, 0x50 },
 };
 

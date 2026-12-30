@@ -15,6 +15,7 @@ static int fail_reads;			/* only so many such reads, 0: all */
 static int bend_addr;			/* a register that takes bend_to when bend_from is written */
 static u8 bend_from, bend_to;
 static bool full;			/* the charger considers the battery full */
+static u8 writes[0x4000];		/* per register, up to 255 */
 static int restarts;			/* charging enabled again right after it was disabled, in one pass */
 static const char *props;		/* the device tree properties set, besides the keepalive's */
 static int pack_age;			/* < 0: no property */
@@ -116,6 +117,7 @@ int spmi_ext_register_readl(struct spmi_device *s, u16 addr, u8 *val, size_t n)
 
 int spmi_ext_register_writel(struct spmi_device *s, u16 addr, const u8 *val, size_t n)
 {
+	writes[addr] += writes[addr] < 255;
 	if (addr == fail_write) {
 		if (fail_writes && !--fail_writes)
 			fail_write = 0;
@@ -170,6 +172,7 @@ static int hand_reg, hand_val;		/* another register of the handover */
 static int hand_fail_read, hand_fail_writes;
 static bool hand_bitten;
 static bool hand_no_gauge;
+static int launch_setup, launch_icl;	/* the vendor's one-time setup: 0: zeros, 2: every bit wrong, 3: as it sets it */
 static void defaults(void)
 {
 	props = "";
@@ -189,6 +192,7 @@ static void defaults(void)
 static int launch_with(int bad_write, bool bend)
 {
 	memset(regs, 0, sizeof(regs));
+	memset(writes, 0, sizeof(writes));
 	regs[Q2CHG_REVID_TYPE] = Q2CHG_PMIC_TYPE;
 	regs[Q2CHG_REVID_SUBTYPE] = Q2CHG_PM8150B_SUBTYPE;
 	regs[Q2CHG_CHG_EN_CMD] = hand_en;
@@ -200,6 +204,10 @@ static int launch_with(int bad_write, bool bend)
 	regs[Q2CHG_USBIN_ICL_CFG] = 0x1e;
 	regs[Q2CHG_WD_CFG] = 0x42;
 	regs[Q2CHG_WD_CFG_SNB] = Q2CHG_WD_CFG_ANDROID;
+	for (unsigned int i = 0; launch_setup && i < ARRAY_SIZE(q2chg_setup_stock); i++)
+		regs[q2chg_setup_stock[i].addr] = launch_setup == 3 ? q2chg_setup_stock[i].val : ~q2chg_setup_stock[i].val;
+	if (launch_setup == 2)
+		regs[Q2CHG_USBIN_ICL_CFG] = launch_icl;
 	fail_write = fail_reads = gauge_err = bend_addr = restarts = 0;
 	fail_writes = hand_fail_writes;
 	pets_lost = false;
@@ -970,6 +978,81 @@ static void test_float_temp(void)
 	check(fv() == 0x50 && charging(), "after a pause for heat, at 42.9 degC: 4.40 V, on again");
 }
 
+/* The headset started from its boot loader: unlike the vendor's kernel's, its setup is unknown. Here every bit differs. */
+static void bootloader_launch(int bad_write, int icl)
+{
+	launch_setup = 2;
+	launch_icl = icl;
+	launch_with(bad_write, false);
+	launch_setup = 0;
+}
+
+static void test_bootloader(void)
+{
+	static const char prop[] = "oculus,bootloader-handover";
+	static const char prop_follow[] = "oculus,bootloader-handover oculus,float-voltage-follow-stock";
+	static const u8 fvs[] = { 0x32, 0x50, 0x4b, 0x47, 0x00, 0xff };
+	const struct q2chg_setup *r;
+	unsigned int i, wrong, touched;
+	char buf[4096];
+
+	defaults(); bootloader_launch(0, 0x1e); run(10);
+	for (i = touched = 0; i < ARRAY_SIZE(q2chg_setup_stock); i++)
+		touched += writes[q2chg_setup_stock[i].addr];
+	check(charging() && !touched, "another setup without the property: none of it written");
+	charger_setup_show(&sdev.dev, NULL, buf);
+	check(strstr(buf, "differs") && !strstr(buf, "same"), "... charger_setup shows that it differs");
+	fail_read = q2chg_setup_stock[0].addr;
+	charger_setup_show(&sdev.dev, NULL, buf);
+	check(strstr(buf, "err=-5"), "... and a register that can't be read");
+
+	defaults(); props = prop; bootloader_launch(0, 0x1e); run(10);
+	for (i = wrong = 0; i < ARRAY_SIZE(q2chg_setup_stock); i++) {
+		r = &q2chg_setup_stock[i];
+		/* The bits outside the mask stay, and so does what is only compared */
+		wrong += regs[r->addr] != (r->set ? (u8)((~r->val & ~r->mask) | r->val) : (u8)~r->val);
+	}
+	check(charging() && !wrong && regs[Q2CHG_FCC_CFG] == 0x0a && fv() == 0x32,
+	      "with it: the setup's bits set, no others, then 0.5 A and 4.10 V");
+	check(regs[Q2CHG_USBIN_ICL_CFG] == 0x1e && !writes[Q2CHG_USBIN_ICL_CFG], "... an input limit of 1.5 A stays");
+
+	defaults(); props = prop; bootloader_launch(0, 0x3c); run(10);
+	check(charging() && regs[Q2CHG_USBIN_ICL_CFG] == 0x1e, "... one of 3.0 A goes down to 1.5 A");
+	defaults(); props = prop; bootloader_launch(0, 0x0a); run(10);
+	check(charging() && regs[Q2CHG_USBIN_ICL_CFG] == 0x0a, "... one of 0.5 A is not raised");
+
+	/* As the vendor's kernel leaves it */
+	defaults(); props = prop; launch_setup = 3; launch(); launch_setup = 0; run(10);
+	for (i = touched = 0; i < ARRAY_SIZE(q2chg_setup_stock); i++)
+		touched += writes[q2chg_setup_stock[i].addr];
+	charger_setup_show(&sdev.dev, NULL, buf);
+	check(charging() && !touched && !strstr(buf, "differs"), "with it, on the vendor's setup: nothing of it written");
+
+	for (i = 0; i < ARRAY_SIZE(q2chg_setup_stock); i++) {
+		r = &q2chg_setup_stock[i];
+		if (!r->set)
+			continue;
+		defaults(); props = prop; bootloader_launch(r->addr, 0x1e); run(20);
+		if (charging() || !ka()->halted || last_pet != 10000)
+			break;
+	}
+	check(i == ARRAY_SIZE(q2chg_setup_stock), "one of its writes fails: no charging, the watchdog not fed");
+	defaults(); props = prop; bootloader_launch(Q2CHG_USBIN_ICL_CFG, 0x3c); run(20);
+	check(!charging() && ka()->halted, "the input limit can't be lowered: the same");
+
+	/* The float voltage it finds is no verdict on the pack */
+	for (i = wrong = 0; i < ARRAY_SIZE(fvs); i++) {
+		defaults(); props = prop_follow; res_code = 16090; headset = QUEST2_WORN_NO; hand_fv = fvs[i];
+		bootloader_launch(0, 0x1e);
+		wrong += fv() != 0x32;
+		run(20);
+		wrong += fv() != 0x47 || !charging();
+	}
+	check(!wrong, "any float voltage found, the pack's age unknown: 4.10 V first, off the head at most 4.31 V");
+	defaults(); props = prop_follow; res_code = 16090; headset = QUEST2_WORN_YES; bootloader_launch(0, 0x1e); run(20);
+	check(fv() == 0x32, "... worn: 4.10 V");
+}
+
 int main(void)
 {
 	static const struct { int addr; u8 val; const char *why; } changed[] = {
@@ -1016,6 +1099,7 @@ int main(void)
 	start(); uv = 4400000; run(1);
 	check(charging(), "4.400 V: charging");
 
+	test_bootloader();
 	test_start();
 	test_gauge_missing();
 	test_charger_reads();
