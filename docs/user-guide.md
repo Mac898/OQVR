@@ -174,8 +174,8 @@ For a PC on another subnet, enter its address in the app and allow the headset's
 
 ### The floor
 
-Each time you put the headset on, the floor is placed 1.60 m below your eyes. To set the real one, open **Floor** in the
-[system menu](#the-system-menu), in any application, and press "Set floor". Touch the floor with a controller where the
+Each time you put the headset on, the floor is placed 1.60 m below your eyes. To set the real one, press **Set floor** in the
+[system menu](#the-system-menu), in any application. Touch the floor with a controller where the
 headset can see it, and pull its trigger. Then keep the headset on for at least 15 seconds, in your usual position: it
 learns your eye height. The lobby's Tracking page has the same buttons.
 
@@ -183,7 +183,8 @@ After a sleep, or when you change between the lobby, Steam Link and other progra
 from the floor. It then takes the eye height it learned. If you were bent or seated at that moment, the floor is wrong: take
 the headset off, and put it on again in your usual position.
 
-A floor more than 2 m below your eyes is not accepted. "Reset" on the same page goes back to 1.60 m: press it standing up.
+A floor more than 2 m below your eyes is not accepted. **Reset floor** on the menu's Play area page goes
+back to 1.60 m: press it standing up.
 
 ## Streaming
 
@@ -216,16 +217,30 @@ needs [some settings](../userspace/steamlink/README.md#steam-link) once; one of 
 
 **Programs** in the system menu lists the installed applications. One with windows opens beside the lobby. A VR application
 takes the lobby's place; when it ends, or you press **End, lobby**, the lobby comes back. Steam Link and SteamVR are in the
-list once SteamVR is imported. SteamVR starts with an empty home. A program that can't start now says why. The menu has no
-Programs button while WayVR is off. So far applications are installed [from a shell](../rootfs/README.md#applications); that has not run on a headset yet.
+list once SteamVR is imported. SteamVR starts with an empty home. A program that can't start now says why. The button
+is grey while WayVR is off. So far applications are installed [from a shell](../rootfs/README.md#applications); that has
+not run on a headset yet.
 
 ## The system menu
 
 A short press of the right Meta button opens the menu over any application and pauses it; holding the button recentres
-the view. The menu shows the battery, Wi-Fi and the lens position. It sets volume, sound output, microphone, Bluetooth,
-the [floor](#the-floor) and the boundary, and has Sleep, Return to Android and [Updates](#updates). It has been used
-over the lobby and in a Steam Link game; the boundary page has not run on a headset. Changing Wi-Fi networks from the
-menu is turned off.
+the view. It has been used over the lobby and in a Steam Link game, before it had tabs; the tabs and the boundary page
+have not run on a headset.
+
+The tabs on the left stay in view. The menu always opens on Home. B goes back, and closes the menu from Home. An entry that
+cannot be used now is grey and says why.
+
+| Tab | Holds |
+|---|---|
+| Home | battery, warnings, volume, Steam Link, Programs, Recentre, Set floor, Sleep, Close |
+| Streaming | Steam Link |
+| Sound | volume, output, microphone |
+| Wi-Fi | the network in use and those nearby; forgetting a saved one. Joining is turned off |
+| Bluetooth | [devices](#bluetooth) |
+| Play area | the [floor](#the-floor) and the boundary |
+| Display | the lens position |
+| Updates | [whether a newer release is out](#updates); the tab has a mark if one is |
+| System | version, temperatures, address, storage, Return to Android |
 
 The speaker starts at -15 dB. A level you set is remembered, one for the speaker and one for wired headphones: with the
 read-write volume across sessions, without it until the return to Android.
@@ -276,9 +291,9 @@ To update, download the new APK from the [releases page](https://github.com/Mac8
 
 ## Return to Android
 
-Hold the power key for 3 to 6 s and let go when the LED blinks green fast and the display blinks once. The menu's
-Return to Android does the same. **Don't hold longer**: at about 12 s the headset resets hard and the session's log is
-lost.
+Hold the power key for 3 to 6 s and let go when the LED blinks green fast and the display blinks once. **Return to
+Android** on the menu's System page does the same. **Don't hold longer**: at about 12 s the headset resets hard and the
+session's log is lost.
 
 ## Battery and heat
 
