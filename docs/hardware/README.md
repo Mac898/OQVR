@@ -20,3 +20,4 @@ Facts about the Meta Quest 2 ("Hollywood", Snapdragon XR2 / SM8250, 6 GiB) for r
 | [cameras.md](cameras.md) | the four tracking cameras |
 | [wifi.md](wifi.md) | Wi-Fi and Bluetooth |
 | [sensors-connectivity.md](sensors-connectivity.md) | USB, I2C, buttons and the rest |
+| [quest-pro.md](quest-pro.md) | the Quest Pro on paper: what differs from the Quest 2, to size a port |
