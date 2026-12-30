@@ -1,0 +1,2551 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 30 Dec 2026 18:59:45 +1100
+Subject: [PATCH] comp, render, a/vk: a video decoder's pictures as a
+ projection layer, in one pass
+
+---
+ src/xrt/auxiliary/render/render_gfx.c         |   62 +-
+ src/xrt/auxiliary/render/render_interface.h   |   27 +
+ .../auxiliary/render/shaders/CMakeLists.txt   |    5 +-
+ .../auxiliary/render/shaders/mesh_video.frag  |   29 +
+ .../auxiliary/render/shaders/render_shaders.c |    9 +
+ .../render/shaders/render_shaders_interface.h |    4 +
+ .../auxiliary/render/shaders/video.inc.glsl   |   65 +
+ .../render/shaders/video_resolve.frag         |   17 +
+ .../render/shaders/video_resolve.vert         |   15 +
+ src/xrt/auxiliary/vk/vk_bundle_init.c         |   33 +
+ src/xrt/auxiliary/vk/vk_generate_inc_files.py |    2 +
+ src/xrt/auxiliary/vk/vk_helpers.h             |    4 +
+ src/xrt/compositor/client/comp_vk_client.c    |   53 +
+ src/xrt/compositor/main/comp_compositor.c     |   38 +-
+ src/xrt/compositor/main/comp_compositor.h     |    4 +
+ src/xrt/compositor/main/comp_renderer.c       |    7 +
+ src/xrt/compositor/main/comp_renderer.h       |    9 +
+ src/xrt/compositor/main/comp_window_q2kms.c   |    2 +
+ src/xrt/compositor/util/CMakeLists.txt        |    2 +
+ src/xrt/compositor/util/comp_render.h         |    4 +
+ src/xrt/compositor/util/comp_render_cs.c      |    5 +
+ src/xrt/compositor/util/comp_render_gfx.c     |   69 +-
+ src/xrt/compositor/util/comp_swapchain.c      |   18 +
+ src/xrt/compositor/util/comp_swapchain.h      |   23 +
+ src/xrt/compositor/util/comp_video.c          | 1166 +++++++++++++++++
+ src/xrt/compositor/util/comp_video.h          |  165 +++
+ src/xrt/compositor/util/comp_vulkan.c         |    1 +
+ src/xrt/include/xrt/xrt_compositor.h          |   42 +
+ src/xrt/include/xrt/xrt_defines.h             |    6 +
+ .../ipc/server/ipc_server_handler_swapchain.c |   17 +
+ 30 files changed, 1878 insertions(+), 25 deletions(-)
+ create mode 100644 src/xrt/auxiliary/render/shaders/mesh_video.frag
+ create mode 100644 src/xrt/auxiliary/render/shaders/video.inc.glsl
+ create mode 100644 src/xrt/auxiliary/render/shaders/video_resolve.frag
+ create mode 100644 src/xrt/auxiliary/render/shaders/video_resolve.vert
+ create mode 100644 src/xrt/compositor/util/comp_video.c
+ create mode 100644 src/xrt/compositor/util/comp_video.h
+
+diff --git a/src/xrt/auxiliary/render/render_gfx.c b/src/xrt/auxiliary/render/render_gfx.c
+index 9bd81dce..dc50c060 100644
+--- a/src/xrt/auxiliary/render/render_gfx.c
++++ b/src/xrt/auxiliary/render/render_gfx.c
+@@ -540,6 +540,9 @@ struct mesh_params
+ 	//! Fragment shader constants 6 to 15 (white_point.inc.glsl).
+ 	struct xrt_white_point white_point;
+ 
++	//! Fragment shader constant 16 (video.inc.glsl).
++	int32_t foveated;
++
+ 	//! Per colour channel blending with the second fragment output (the layer mesh path).
+ 	bool dual_source_blend;
+ };
+@@ -677,9 +680,10 @@ create_mesh_pipeline(struct vk_bundle *vk,
+ 
+ 	VkPipelineVertexInputStateCreateInfo vertex_input_state = {
+ 	    .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+-	    .vertexAttributeDescriptionCount = ARRAY_SIZE(vertex_input_attribute_descriptions),
++	    // No stride: a vertex shader that needs no mesh.
++	    .vertexAttributeDescriptionCount = mesh_stride != 0 ? ARRAY_SIZE(vertex_input_attribute_descriptions) : 0,
+ 	    .pVertexAttributeDescriptions = vertex_input_attribute_descriptions,
+-	    .vertexBindingDescriptionCount = ARRAY_SIZE(vertex_input_binding_description),
++	    .vertexBindingDescriptionCount = mesh_stride != 0 ? ARRAY_SIZE(vertex_input_binding_description) : 0,
+ 	    .pVertexBindingDescriptions = vertex_input_binding_description,
+ 	};
+ 	// clang-format on
+@@ -710,6 +714,7 @@ create_mesh_pipeline(struct vk_bundle *vk,
+ 	    ENTRY(13, white_point.linear[6]),
+ 	    ENTRY(14, white_point.linear[7]),
+ 	    ENTRY(15, white_point.linear[8]),
++	    ENTRY(16, foveated),
+ 	};
+ #undef ENTRY
+ 
+@@ -1085,6 +1090,39 @@ render_gfx_render_pass_add_overlay(struct render_gfx_render_pass *rgrp)
+ 	return true;
+ }
+ 
++bool
++render_gfx_video_pipeline(struct render_resources *r,
++                          VkRenderPass render_pass,
++                          VkFormat format,
++                          VkPipelineLayout pipeline_layout,
++                          bool lens,
++                          bool foveated,
++                          VkPipeline *out_pipeline)
++{
++	struct vk_bundle *vk = r->vk;
++	struct mesh_params params = {
++	    .do_timewarp = true,
++	    .white_point = white_point_for(r, format),
++	    .foveated = foveated ? 1 : 0,
++	};
++
++	VkResult ret = create_mesh_pipeline(                                     //
++	    vk,                                                                  //
++	    render_pass,                                                         //
++	    pipeline_layout,                                                     //
++	    r->pipeline_cache,                                                   //
++	    r->mesh.src_binding,                                                 //
++	    r->mesh.index_count_total,                                           //
++	    lens ? r->mesh.stride : 0,                                           //
++	    &params,                                                             //
++	    lens ? r->shaders->mesh_vert : r->shaders->video_resolve_vert,       //
++	    lens ? r->shaders->mesh_video_frag : r->shaders->video_resolve_frag, //
++	    out_pipeline);                                                       // out_mesh_pipeline
++	VK_CHK_WITH_RET(ret, "create_mesh_pipeline(video)", false);
++	VK_NAME_PIPELINE(vk, *out_pipeline, "render_gfx video pipeline");
++	return true;
++}
++
+ void
+ render_gfx_render_pass_fini(struct render_gfx_render_pass *rgrp)
+ {
+@@ -1484,6 +1522,20 @@ render_gfx_mesh_alloc_and_write(struct render_gfx *render,
+ 
+ void
+ render_gfx_mesh_draw(struct render_gfx *render, uint32_t mesh_index, VkDescriptorSet descriptor_set, bool do_timewarp)
++{
++	// Select which pipeline we want.
++	VkPipeline pipeline =
++	    do_timewarp ? render->rtr->rgrp->mesh.pipeline_timewarp : render->rtr->rgrp->mesh.pipeline;
++
++	render_gfx_mesh_draw_with(render, mesh_index, descriptor_set, render->r->mesh.pipeline_layout, pipeline);
++}
++
++void
++render_gfx_mesh_draw_with(struct render_gfx *render,
++                          uint32_t mesh_index,
++                          VkDescriptorSet descriptor_set,
++                          VkPipelineLayout pipeline_layout,
++                          VkPipeline pipeline)
+ {
+ 	struct vk_bundle *vk = vk_from_render(render);
+ 	struct render_resources *r = render->r;
+@@ -1497,17 +1549,13 @@ render_gfx_mesh_draw(struct render_gfx *render, uint32_t mesh_index, VkDescripto
+ 	vk->vkCmdBindDescriptorSets(         //
+ 	    r->cmd,                          //
+ 	    VK_PIPELINE_BIND_POINT_GRAPHICS, // pipelineBindPoint
+-	    r->mesh.pipeline_layout,         // layout
++	    pipeline_layout,                 // layout
+ 	    0,                               // firstSet
+ 	    ARRAY_SIZE(descriptor_sets),     // descriptorSetCount
+ 	    descriptor_sets,                 // pDescriptorSets
+ 	    0,                               // dynamicOffsetCount
+ 	    NULL);                           // pDynamicOffsets
+ 
+-	// Select which pipeline we want.
+-	VkPipeline pipeline =
+-	    do_timewarp ? render->rtr->rgrp->mesh.pipeline_timewarp : render->rtr->rgrp->mesh.pipeline;
+-
+ 	vk->vkCmdBindPipeline(               //
+ 	    r->cmd,                          //
+ 	    VK_PIPELINE_BIND_POINT_GRAPHICS, // pipelineBindPoint
+diff --git a/src/xrt/auxiliary/render/render_interface.h b/src/xrt/auxiliary/render/render_interface.h
+index 2586e8ab..32c2d4e9 100644
+--- a/src/xrt/auxiliary/render/render_interface.h
++++ b/src/xrt/auxiliary/render/render_interface.h
+@@ -1456,6 +1456,33 @@ render_gfx_end_view(struct render_gfx *render);
+ void
+ render_gfx_mesh_draw(struct render_gfx *render, uint32_t mesh_index, VkDescriptorSet descriptor_set, bool do_timewarp);
+ 
++/*!
++ * The same with a pipeline of the caller's (@ref render_gfx_video_pipeline).
++ *
++ * @public @memberof render_gfx
++ */
++void
++render_gfx_mesh_draw_with(struct render_gfx *render,
++                          uint32_t mesh_index,
++                          VkDescriptorSet descriptor_set,
++                          VkPipelineLayout pipeline_layout,
++                          VkPipeline pipeline);
++
++/*!
++ * A pipeline that reads a video decoder's picture (video.inc.glsl): with @p lens the distortion mesh with timewarp onto
++ * the display, otherwise one triangle over an image of the picture's size.
++ *
++ * @public @memberof render_resources
++ */
++bool
++render_gfx_video_pipeline(struct render_resources *r,
++                          VkRenderPass render_pass,
++                          VkFormat format,
++                          VkPipelineLayout pipeline_layout,
++                          bool lens,
++                          bool foveated,
++                          VkPipeline *out_pipeline);
++
+ /*!
+  * Allocate and write the UBO and descriptor set of one layer and view on the layer mesh path.
+  *
+diff --git a/src/xrt/auxiliary/render/shaders/CMakeLists.txt b/src/xrt/auxiliary/render/shaders/CMakeLists.txt
+index 677ecee4..f3dbbfeb 100644
+--- a/src/xrt/auxiliary/render/shaders/CMakeLists.txt
++++ b/src/xrt/auxiliary/render/shaders/CMakeLists.txt
+@@ -8,7 +8,7 @@
+ 
+ include(ShaderSpecialization)
+ 
+-set(DEPENDS blit.inc.glsl hsv.inc.glsl layer_defines.inc.glsl mesh_layer.inc.glsl mesh_passthrough.inc.glsl overlay_plane.inc.glsl quad_mark.inc.glsl srgb.inc.glsl white_point.inc.glsl)
++set(DEPENDS blit.inc.glsl hsv.inc.glsl layer_defines.inc.glsl mesh_layer.inc.glsl mesh_passthrough.inc.glsl overlay_plane.inc.glsl quad_mark.inc.glsl srgb.inc.glsl video.inc.glsl white_point.inc.glsl)
+ 
+ set(SHADERS
+     blit.comp
+@@ -26,6 +26,9 @@ set(SHADERS
+     mesh_layer_quad.vert
+     mesh_passthrough.frag
+     mesh_passthrough.vert
++    mesh_video.frag
++    video_resolve.frag
++    video_resolve.vert
+     layer_cylinder.frag
+     layer_cylinder.vert
+     layer_equirect2.frag
+diff --git a/src/xrt/auxiliary/render/shaders/mesh_video.frag b/src/xrt/auxiliary/render/shaders/mesh_video.frag
+new file mode 100644
+index 00000000..410d6e17
+--- /dev/null
++++ b/src/xrt/auxiliary/render/shaders/mesh_video.frag
+@@ -0,0 +1,29 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++//
++// A video decoder's picture straight onto the display: with mesh.vert, which does the reprojection and the lenses.
++
++#version 450
++#extension GL_GOOGLE_include_directive : require
++
++#include "white_point.inc.glsl"
++#include "video.inc.glsl"
++
++layout (location = 0)  in vec2 in_ruv;
++layout (location = 1)  in vec2 in_guv;
++layout (location = 2)  in vec2 in_buv;
++layout (location = 0) out vec4 out_color;
++
++
++void main()
++{
++	vec3 x = (vec3(in_ruv.x, in_guv.x, in_buv.x) * 2.0 - 1.0) * video.middle.x;
++	vec3 y = (vec3(in_ruv.y, in_guv.y, in_buv.y) * 2.0 - 1.0) * video.middle.y;
++
++	// Black outside, over one pixel: what a linear filter makes of a black border.
++	mediump vec3 inside_x = clamp(video.middle.x + 0.5 - abs(x), 0.0, 1.0);
++	mediump vec3 inside_y = clamp(video.middle.y + 0.5 - abs(y), 0.0, 1.0);
++	mediump vec3 c = video_colour(x, y) * inside_x * inside_y;
++
++	out_color = vec4(to_white_point(c, vec3(1.0)), 1.0);
++}
+diff --git a/src/xrt/auxiliary/render/shaders/render_shaders.c b/src/xrt/auxiliary/render/shaders/render_shaders.c
+index 618dae55..b8f8faa9 100644
+--- a/src/xrt/auxiliary/render/shaders/render_shaders.c
++++ b/src/xrt/auxiliary/render/shaders/render_shaders.c
+@@ -49,6 +49,9 @@
+ #include "mesh_layer_quad.vert.h"
+ #include "mesh_passthrough.frag.h"
+ #include "mesh_passthrough.vert.h"
++#include "mesh_video.frag.h"
++#include "video_resolve.frag.h"
++#include "video_resolve.vert.h"
+ 
+ #if defined(__GNUC__)
+ #pragma GCC diagnostic pop
+@@ -130,6 +133,9 @@ render_shaders_load(struct render_shaders *s, struct vk_bundle *vk)
+ 	LOAD(mesh_layer_quad_frag);
+ 	LOAD(mesh_passthrough_vert);
+ 	LOAD(mesh_passthrough_frag);
++	LOAD(mesh_video_frag);
++	LOAD(video_resolve_vert);
++	LOAD(video_resolve_frag);
+ 
+ 	LOAD(layer_cylinder_frag);
+ 	LOAD(layer_cylinder_vert);
+@@ -163,6 +169,9 @@ render_shaders_fini(struct render_shaders *s, struct vk_bundle *vk)
+ 	D(ShaderModule, s->mesh_layer_quad_frag);
+ 	D(ShaderModule, s->mesh_passthrough_vert);
+ 	D(ShaderModule, s->mesh_passthrough_frag);
++	D(ShaderModule, s->mesh_video_frag);
++	D(ShaderModule, s->video_resolve_vert);
++	D(ShaderModule, s->video_resolve_frag);
+ 
+ 	D(ShaderModule, s->layer_cylinder_frag);
+ 	D(ShaderModule, s->layer_cylinder_vert);
+diff --git a/src/xrt/auxiliary/render/shaders/render_shaders_interface.h b/src/xrt/auxiliary/render/shaders/render_shaders_interface.h
+index 3b62261f..ab78e396 100644
+--- a/src/xrt/auxiliary/render/shaders/render_shaders_interface.h
++++ b/src/xrt/auxiliary/render/shaders/render_shaders_interface.h
+@@ -42,6 +42,10 @@ struct render_shaders
+ 	VkShaderModule mesh_passthrough_vert;
+ 	VkShaderModule mesh_passthrough_frag;
+ 
++	VkShaderModule mesh_video_frag;
++	VkShaderModule video_resolve_vert;
++	VkShaderModule video_resolve_frag;
++
+ 
+ 	/*
+ 	 * New layer renderer.
+diff --git a/src/xrt/auxiliary/render/shaders/video.inc.glsl b/src/xrt/auxiliary/render/shaders/video.inc.glsl
+new file mode 100644
+index 00000000..0c642b11
+--- /dev/null
++++ b/src/xrt/auxiliary/render/shaders/video.inc.glsl
+@@ -0,0 +1,65 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++//
++// A video decoder's picture (struct xrt_layer_video_data) read at a place of the picture it stands for: the foveation
++// undone, linear colours. struct comp_video_ubo_data must match.
++
++// 0: the decoded picture has one pixel for each pixel of the picture it stands for.
++layout (constant_id = 16) const int foveated = 0;
++
++// How finely the table of the foveation is cut.
++const int VIDEO_CELLS = 256;
++
++// The sampler does the conversion to R'G'B'.
++layout (binding = 0) uniform mediump sampler2D video_picture;
++
++// Places in the picture are in its pixels from its middle, those in the decoder's image are 0 to 1.
++layout (binding = 2, std140) uniform Video
++{
++	// For each cell of the picture's columns, then of its rows, the place in the decoder's image at p:
++	// x + y * p + z * max(p - w, 0). First, which saves the driver an addition for each read.
++	vec4 cells[2 * VIDEO_CELLS];
++	vec4 middle;  // xy: the picture's middle in pixels, zw: cells of the table for one pixel
++	vec4 inside;  // xy and zw: the first and last places whose filter reads only the part of the image in use
++	vec4 plain;   // without foveation: the place in the decoder's image is xy + zw * place
++	vec4 shade;   // x: scale, y: bias, of the linear colours
++} video;
++
++float video_place(float p, float scale, int middle)
++{
++	vec4 c = video.cells[int(p * scale + float(middle))];
++	return c.x + c.y * p + c.z * max(p - c.w, 0.0);
++}
++
++vec3 video_axis(vec3 p, float scale, int middle)
++{
++	return vec3(video_place(p.r, scale, middle), video_place(p.g, scale, middle), video_place(p.b, scale, middle));
++}
++
++// Few steps and at half precision: this runs for every pixel of the panel.
++mediump float video_to_linear(mediump float c)
++{
++	mediump float dark = c * (1.0 / 12.92);
++	mediump float bright = pow(c * (1.0 / 1.055) + (0.055 / 1.055), 2.4);
++	return c <= 0.04045 ? dark : bright;
++}
++
++// x and y: where red, green and blue are.
++mediump vec3 video_colour(vec3 x, vec3 y)
++{
++	x = clamp(x, video.inside.x, video.inside.z);
++	y = clamp(y, video.inside.y, video.inside.w);
++	if (foveated != 0) {
++		x = video_axis(x, video.middle.z, VIDEO_CELLS / 2);
++		y = video_axis(y, video.middle.w, VIDEO_CELLS + VIDEO_CELLS / 2);
++	} else {
++		x = video.plain.x + video.plain.z * x;
++		y = video.plain.y + video.plain.w * y;
++	}
++
++	mediump float r = video_to_linear(clamp(textureLod(video_picture, vec2(x.r, y.r), 0.0).r, 0.0, 1.0));
++	mediump float g = video_to_linear(clamp(textureLod(video_picture, vec2(x.g, y.g), 0.0).g, 0.0, 1.0));
++	mediump float b = video_to_linear(clamp(textureLod(video_picture, vec2(x.b, y.b), 0.0).b, 0.0, 1.0));
++	mediump vec2 shade = video.shade.xy;
++	return clamp(vec3(r, g, b) * shade.x + shade.y, 0.0, 1.0);
++}
+diff --git a/src/xrt/auxiliary/render/shaders/video_resolve.frag b/src/xrt/auxiliary/render/shaders/video_resolve.frag
+new file mode 100644
+index 00000000..b55170a2
+--- /dev/null
++++ b/src/xrt/auxiliary/render/shaders/video_resolve.frag
+@@ -0,0 +1,17 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++//
++// A video decoder's picture into an ordinary image of the picture's size, for what cannot read it where it is.
++
++#version 450
++#extension GL_GOOGLE_include_directive : require
++
++#include "video.inc.glsl"
++
++layout (location = 0) out vec4 out_color;
++
++
++void main()
++{
++	out_color = vec4(video_colour(gl_FragCoord.xxx - video.middle.x, gl_FragCoord.yyy - video.middle.y), 1.0);
++}
+diff --git a/src/xrt/auxiliary/render/shaders/video_resolve.vert b/src/xrt/auxiliary/render/shaders/video_resolve.vert
+new file mode 100644
+index 00000000..957eb401
+--- /dev/null
++++ b/src/xrt/auxiliary/render/shaders/video_resolve.vert
+@@ -0,0 +1,15 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++
++#version 450
++
++out gl_PerVertex
++{
++	vec4 gl_Position;
++};
++
++// One triangle over the whole target.
++void main()
++{
++	gl_Position = vec4(gl_VertexIndex == 1 ? 3.0 : -1.0, gl_VertexIndex == 2 ? 3.0 : -1.0, 0.0, 1.0);
++}
+diff --git a/src/xrt/auxiliary/vk/vk_bundle_init.c b/src/xrt/auxiliary/vk/vk_bundle_init.c
+index bfeb5163..8c71601b 100644
+--- a/src/xrt/auxiliary/vk/vk_bundle_init.c
++++ b/src/xrt/auxiliary/vk/vk_bundle_init.c
+@@ -662,11 +662,25 @@ filter_device_features(struct vk_bundle *vk,
+ 	};
+ #endif
+ 
++#ifdef VK_KHR_sampler_ycbcr_conversion
++	VkPhysicalDeviceSamplerYcbcrConversionFeaturesKHR ycbcr_info = {
++	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES_KHR,
++	    .pNext = NULL,
++	};
++#endif
++
+ 	VkPhysicalDeviceFeatures2 physical_device_features = {
+ 	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+ 	    .pNext = NULL,
+ 	};
+ 
++#ifdef VK_KHR_sampler_ycbcr_conversion
++	if (vk->has_KHR_sampler_ycbcr_conversion) {
++		vk_append_to_pnext_chain((VkBaseInStructure *)&physical_device_features,
++		                         (VkBaseInStructure *)&ycbcr_info);
++	}
++#endif
++
+ #ifdef VK_EXT_robustness2
+ 	if (vk->has_EXT_robustness2) {
+ 		vk_append_to_pnext_chain((VkBaseInStructure *)&physical_device_features,
+@@ -798,6 +812,10 @@ filter_device_features(struct vk_bundle *vk,
+ 
+ 	CHECK(shader_clip_distance, physical_device_features.features.shaderClipDistance);
+ 
++#ifdef VK_KHR_sampler_ycbcr_conversion
++	CHECK(sampler_ycbcr_conversion, ycbcr_info.samplerYcbcrConversion);
++#endif
++
+ 	CHECK(shader_storage_image_write_without_format,
+ 	      physical_device_features.features.shaderStorageImageWriteWithoutFormat);
+ 
+@@ -966,6 +984,7 @@ vk_create_device(struct vk_bundle *vk,
+ 	vk->features.timeline_semaphore = device_features.timeline_semaphore;
+ 	vk->features.dual_src_blend = device_features.dual_src_blend;
+ 	vk->features.shader_clip_distance = device_features.shader_clip_distance;
++	vk->features.sampler_ycbcr_conversion = device_features.sampler_ycbcr_conversion;
+ 	vk->features.synchronization_2 = device_features.synchronization_2;
+ 	vk->features.present_id = device_features.present_id;
+ 	vk->features.present_id2 = device_features.present_id2;
+@@ -1139,6 +1158,14 @@ vk_create_device(struct vk_bundle *vk,
+ 	};
+ #endif
+ 
++#ifdef VK_KHR_sampler_ycbcr_conversion
++	VkPhysicalDeviceSamplerYcbcrConversionFeaturesKHR ycbcr_info = {
++	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES_KHR,
++	    .pNext = NULL,
++	    .samplerYcbcrConversion = device_features.sampler_ycbcr_conversion,
++	};
++#endif
++
+ 	VkPhysicalDeviceFeatures enabled_features = {
+ 	    .shaderImageGatherExtended = device_features.shader_image_gather_extended,
+ 	    .dualSrcBlend = device_features.dual_src_blend,
+@@ -1155,6 +1182,12 @@ vk_create_device(struct vk_bundle *vk,
+ 	    .pEnabledFeatures = &enabled_features,
+ 	};
+ 
++#ifdef VK_KHR_sampler_ycbcr_conversion
++	if (vk->has_KHR_sampler_ycbcr_conversion) {
++		vk_append_to_pnext_chain((VkBaseInStructure *)&device_create_info, (VkBaseInStructure *)&ycbcr_info);
++	}
++#endif
++
+ #ifdef VK_EXT_robustness2
+ 	if (vk->has_EXT_robustness2) {
+ 		vk_append_to_pnext_chain((VkBaseInStructure *)&device_create_info, (VkBaseInStructure *)&robust_info);
+diff --git a/src/xrt/auxiliary/vk/vk_generate_inc_files.py b/src/xrt/auxiliary/vk/vk_generate_inc_files.py
+index 3df7ff2e..77916b69 100644
+--- a/src/xrt/auxiliary/vk/vk_generate_inc_files.py
++++ b/src/xrt/auxiliary/vk/vk_generate_inc_files.py
+@@ -328,6 +328,7 @@ DEVICE_EXTENSIONS_TO_CHECK = [
+     "VK_KHR_present_wait",
+     "VK_KHR_present_wait2",
+     "VK_KHR_portability_subset",
++    "VK_KHR_sampler_ycbcr_conversion",
+     "VK_KHR_shared_presentable_image",
+     "VK_KHR_synchronization2",
+     "VK_KHR_timeline_semaphore",
+@@ -340,6 +341,7 @@ DEVICE_EXTENSIONS_TO_CHECK = [
+     "VK_EXT_image_drm_format_modifier",
+     "VK_EXT_image_tiling_control",
+     "VK_EXT_metal_objects",
++    "VK_EXT_queue_family_foreign",
+     "VK_EXT_robustness2",
+     "VK_ANDROID_external_format_resolve",
+     "VK_GOOGLE_display_timing",
+diff --git a/src/xrt/auxiliary/vk/vk_helpers.h b/src/xrt/auxiliary/vk/vk_helpers.h
+index 815c1a8d..a7196880 100644
+--- a/src/xrt/auxiliary/vk/vk_helpers.h
++++ b/src/xrt/auxiliary/vk/vk_helpers.h
+@@ -205,6 +205,9 @@ struct vk_bundle
+ 		//! Were shader clip distances requested, available, and enabled?
+ 		bool shader_clip_distance;
+ 
++		//! Was sampling of Y'CbCr images requested, available, and enabled?
++		bool sampler_ycbcr_conversion;
++
+ 		//! Was synchronization2 requested, available, and enabled?
+ 		bool synchronization_2;
+ 
+@@ -731,6 +734,7 @@ struct vk_device_features
+ 	bool shader_storage_image_write_without_format;
+ 	bool dual_src_blend;
+ 	bool shader_clip_distance;
++	bool sampler_ycbcr_conversion;
+ 	bool null_descriptor;
+ 	bool timeline_semaphore;
+ 	bool synchronization_2;
+diff --git a/src/xrt/compositor/client/comp_vk_client.c b/src/xrt/compositor/client/comp_vk_client.c
+index 1feb386d..664adc78 100644
+--- a/src/xrt/compositor/client/comp_vk_client.c
++++ b/src/xrt/compositor/client/comp_vk_client.c
+@@ -834,6 +834,58 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
+ 	return XRT_SUCCESS;
+ }
+ 
++/*!
++ * Images the application made and keeps (@ref XRT_SWAPCHAIN_CREATE_VIDEO): the wrapper has none of its own, so there is
++ * nothing to acquire or to transition.
++ */
++static xrt_result_t
++client_vk_swapchain_import(struct xrt_compositor *xc,
++                           const struct xrt_swapchain_create_info *info,
++                           struct xrt_image_native *native_images,
++                           uint32_t image_count,
++                           struct xrt_swapchain **out_xsc)
++{
++	COMP_TRACE_MARKER();
++
++	struct client_vk_compositor *c = client_vk_compositor(xc);
++
++	if ((info->create & XRT_SWAPCHAIN_CREATE_VIDEO) == 0) {
++		return XRT_ERROR_SWAPCHAIN_FLAG_VALID_BUT_UNSUPPORTED;
++	}
++
++	struct client_vk_swapchain *sc = U_TYPED_CALLOC(struct client_vk_swapchain);
++	if (sc == NULL) {
++		return XRT_ERROR_ALLOCATION;
++	}
++
++	struct xrt_swapchain *xsc = NULL; // Has to be NULL.
++	xrt_result_t xret = xrt_comp_import_swapchain(&c->xcn->base, info, native_images, image_count, &xsc);
++	if (xret != XRT_SUCCESS) {
++		free(sc);
++		return xret;
++	}
++
++	sc->base.base.destroy = client_vk_swapchain_destroy;
++	sc->base.base.acquire_image = client_vk_swapchain_acquire_image;
++	sc->base.base.wait_image = client_vk_swapchain_wait_image;
++	sc->base.base.barrier_image = client_vk_swapchain_barrier_image;
++	sc->base.base.release_image = client_vk_swapchain_release_image;
++	sc->base.base.reference.count = 1;
++	sc->base.base.image_count = xsc->image_count;
++	sc->c = c;
++	sc->xscn = (struct xrt_swapchain_native *)xsc;
++
++	// Another process has its own now; in this one they are taken and no longer valid.
++	for (uint32_t i = 0; i < image_count; i++) {
++		u_graphics_buffer_unref(&native_images[i].handle);
++		sc->xscn->images[i].handle = XRT_GRAPHICS_BUFFER_HANDLE_INVALID;
++	}
++
++	*out_xsc = &sc->base.base;
++
++	return XRT_SUCCESS;
++}
++
+ struct client_vk_compositor *
+ client_vk_compositor_create(struct xrt_compositor_native *xcn,
+                             VkInstance instance,
+@@ -857,6 +909,7 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
+ 
+ 	c->base.get_swapchain_create_properties = client_vk_compositor_get_swapchain_create_properties;
+ 	c->base.create_swapchain = client_vk_swapchain_create;
++	c->base.import_swapchain = client_vk_swapchain_import;
+ 	c->base.create_passthrough = client_vk_compositor_passthrough_create;
+ 	c->base.create_passthrough_layer = client_vk_compositor_passthrough_layer_create;
+ 	c->base.destroy_passthrough = client_vk_compositor_passthrough_destroy;
+diff --git a/src/xrt/compositor/main/comp_compositor.c b/src/xrt/compositor/main/comp_compositor.c
+index 2bcf8f65..9298e142 100644
+--- a/src/xrt/compositor/main/comp_compositor.c
++++ b/src/xrt/compositor/main/comp_compositor.c
+@@ -784,6 +784,8 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
+ 
+ 	COMP_SPEW(c, "LAYER_COMMIT at %8.3fms", ts_ms());
+ 
++	comp_video_check_layers(&c->video, &c->base.vk, &c->base.layer_accum);
++
+ 	struct display_image_frame di = display_image_frame(c);
+ 
+ 	if (debug_get_bool_option_layer_skip()) {
+@@ -804,6 +806,31 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
+ 	    !c->mirroring_to_debug_gui &&             //
+ 	    !c->debug.disable_fast_path &&            //
+ 	    can_do_one_projection_layer_fast_path(c); //
++
++	u_graphics_sync_unref(&sync_handle);
++
++	// The images the frame reads: none goes to the application until the drawing below is done on the GPU.
++	bool hold = debug_get_bool_option_hold_images();
++	struct image_read reads[XRT_MAX_LAYERS * 2 * XRT_MAX_VIEWS];
++	uint32_t read_count = image_reads_begin(c, reads, ARRAY_SIZE(reads), hold);
++
++	// A decoder's pictures: read where they are, or for this frame through images of our own.
++	if (di.over || di.xsc == NULL) {
++		const char *why_not = NULL;
++		if (di.over) {
++			why_not = "layers over a display image";
++		} else if (c->base.layer_accum.layer_count > 1) {
++			why_not = "other layers with it";
++		} else if (!fast_path) {
++			why_not = "the frame needs the layer paths";
++		} else if (c->settings.use_compute || c->debug.atw_off) {
++			why_not = "not with this compositor setting";
++		}
++		comp_video_frame_begin(&c->video, &c->nr, comp_renderer_get_render_pass(c->r), &c->base.layer_accum,
++		                       why_not);
++		// It may have left its layer out.
++		fast_path = fast_path && c->base.layer_accum.layer_count > 0;
++	}
+ 	c->base.frame_params.one_projection_layer_fast_path = fast_path;
+ 
+ 	// Graphics path, more than the fast path can take: one distortion mesh draw per layer.
+@@ -817,13 +844,6 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
+ 	    (debug_get_bool_option_layer_mesh() || has_passthrough(&c->base.layer_accum)) && //
+ 	    comp_render_gfx_can_mesh_layers(&c->base.vk, c->base.layer_accum.layers, c->base.layer_accum.layer_count));
+ 
+-	u_graphics_sync_unref(&sync_handle);
+-
+-	// The images the frame reads: none goes to the application until the drawing below is done on the GPU.
+-	bool hold = debug_get_bool_option_hold_images();
+-	struct image_read reads[XRT_MAX_LAYERS * 2 * XRT_MAX_VIEWS];
+-	uint32_t read_count = image_reads_begin(c, reads, ARRAY_SIZE(reads), hold);
+-
+ 	// Do the drawing; when it returns the GPU is done with the frame (the target's fence or a wait for idle).
+ 	xrt_result_t xret;
+ 	if (di.over) {
+@@ -841,6 +861,7 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
+ 		xrt_swapchain_dec_image_use(di.xsc, di.index);
+ 		xrt_swapchain_reference(&di.xsc, NULL);
+ 	}
++	comp_video_frame_end(&c->video);
+ 	image_reads_end(c, reads, read_count, hold);
+ 	if (xret != XRT_SUCCESS) {
+ 		return xret;
+@@ -945,6 +966,9 @@ compositor_destroy(struct xrt_compositor *xc)
+ 	// Make sure we don't have anything to destroy.
+ 	comp_swapchain_shared_garbage_collect(&c->base.cscs);
+ 
++	// Its pipelines have the samplers of the swapchains' formats.
++	comp_video_fini(&c->video);
++
+ 	// Must be destroyed before Vulkan.
+ 	comp_swapchain_shared_destroy(&c->base.cscs, vk);
+ 
+diff --git a/src/xrt/compositor/main/comp_compositor.h b/src/xrt/compositor/main/comp_compositor.h
+index 4803dcee..c2757f81 100644
+--- a/src/xrt/compositor/main/comp_compositor.h
++++ b/src/xrt/compositor/main/comp_compositor.h
+@@ -25,6 +25,7 @@
+ #include "util/comp_sync.h"
+ #include "util/comp_scratch.h"
+ #include "util/comp_swapchain.h"
++#include "util/comp_video.h"
+ #include "util/comp_high_level_scratch.h"
+ 
+ #include "render/render_interface.h"
+@@ -169,6 +170,9 @@ struct comp_compositor
+ 	//! What a frame's view of the room shows (comp_passthrough.c).
+ 	struct comp_render_passthrough passthrough;
+ 
++	//! Layers that show a video decoder's pictures.
++	struct comp_video video;
++
+ 	//! On screen window to display the content of the HMD.
+ 	struct comp_window_peek *peek;
+ 
+diff --git a/src/xrt/compositor/main/comp_renderer.c b/src/xrt/compositor/main/comp_renderer.c
+index 0d189d50..31d6159a 100644
+--- a/src/xrt/compositor/main/comp_renderer.c
++++ b/src/xrt/compositor/main/comp_renderer.c
+@@ -1408,6 +1408,7 @@ comp_renderer_draw(struct comp_renderer *r)
+ 
+ 	frame_state.data.mesh_layers = mesh_layers;
+ 	frame_state.data.passthrough = &c->passthrough;
++	frame_state.data.video = &c->video;
+ 	assert(!r->over.on || mesh_layers);
+ 
+ 	bool use_compute = r->settings->use_compute;
+@@ -1581,6 +1582,12 @@ comp_renderer_draw(struct comp_renderer *r)
+ 	return xret;
+ }
+ 
++struct render_gfx_render_pass *
++comp_renderer_get_render_pass(struct comp_renderer *r)
++{
++	return r->rtr_array != NULL ? &r->target_render_pass : NULL;
++}
++
+ xrt_result_t
+ comp_renderer_draw_over(struct comp_renderer *r, uint32_t index)
+ {
+diff --git a/src/xrt/compositor/main/comp_renderer.h b/src/xrt/compositor/main/comp_renderer.h
+index 2ce89228..a79c75f1 100644
+--- a/src/xrt/compositor/main/comp_renderer.h
++++ b/src/xrt/compositor/main/comp_renderer.h
+@@ -60,6 +60,15 @@ comp_renderer_destroy(struct comp_renderer **ptr_r);
+ XRT_CHECK_RESULT xrt_result_t
+ comp_renderer_draw(struct comp_renderer *r);
+ 
++/*!
++ * The render pass of the target's images in graphics, NULL while there are none.
++ *
++ * @public @memberof comp_renderer
++ * @ingroup comp_main
++ */
++struct render_gfx_render_pass *
++comp_renderer_get_render_pass(struct comp_renderer *r);
++
+ /*!
+  * As @ref comp_renderer_draw, but the layers are drawn on nothing for a display plane of their own, over the client's
+  * display image @p index, which the display takes as it is (comp_target::present_over_display_image). With no layer in
+diff --git a/src/xrt/compositor/main/comp_window_q2kms.c b/src/xrt/compositor/main/comp_window_q2kms.c
+index 8a1af22a..b48963d5 100644
+--- a/src/xrt/compositor/main/comp_window_q2kms.c
++++ b/src/xrt/compositor/main/comp_window_q2kms.c
+@@ -3449,6 +3449,8 @@ static const char *q2kms_device_extensions[] = {
+     VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME,
+     VK_KHR_BIND_MEMORY_2_EXTENSION_NAME,
+     VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME,
++    // Pictures of a video decoder, sampled where they are.
++    VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
+ };
+ 
+ const struct comp_target_factory comp_target_factory_q2kms = {
+diff --git a/src/xrt/compositor/util/CMakeLists.txt b/src/xrt/compositor/util/CMakeLists.txt
+index 9304b719..171378f6 100644
+--- a/src/xrt/compositor/util/CMakeLists.txt
++++ b/src/xrt/compositor/util/CMakeLists.txt
+@@ -29,6 +29,8 @@ add_library(
+ 	comp_swapchain.c
+ 	comp_sync.h
+ 	comp_sync.c
++	comp_video.h
++	comp_video.c
+ 	comp_vulkan.h
+ 	comp_vulkan.c
+ 	)
+diff --git a/src/xrt/compositor/util/comp_render.h b/src/xrt/compositor/util/comp_render.h
+index 6b7e1070..72d04ae0 100644
+--- a/src/xrt/compositor/util/comp_render.h
++++ b/src/xrt/compositor/util/comp_render.h
+@@ -26,6 +26,7 @@ extern "C" {
+ #endif
+ 
+ struct comp_layer;
++struct comp_video;
+ struct render_compute;
+ struct render_gfx;
+ struct render_gfx_target_resources;
+@@ -226,6 +227,9 @@ struct comp_render_dispatch_data
+ 	//! What XRT_LAYER_PASSTHROUGH layers show; NULL: they are not drawn. With @ref mesh_layers only.
+ 	const struct comp_render_passthrough *passthrough;
+ 
++	//! The frame's video layer (@ref comp_video_frame_begin); NULL or without one: nothing to do.
++	struct comp_video *video;
++
+ 	struct
+ 	{
+ 		//! Has this struct been setup to use the target.
+diff --git a/src/xrt/compositor/util/comp_render_cs.c b/src/xrt/compositor/util/comp_render_cs.c
+index 7c116e2b..e1a54689 100644
+--- a/src/xrt/compositor/util/comp_render_cs.c
++++ b/src/xrt/compositor/util/comp_render_cs.c
+@@ -30,6 +30,7 @@
+ 
+ #include "util/comp_render.h"
+ #include "util/comp_render_helpers.h"
++#include "util/comp_video.h"
+ #include "util/comp_base.h"
+ 
+ 
+@@ -841,6 +842,8 @@ comp_render_cs_dispatch(struct render_compute *render,
+ 	// We want to read from the images afterwards.
+ 	VkImageLayout transition_to = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+ 
++	comp_video_record_begin(d->video, render->r->cmd);
++
+ 	if (fast_path && layer->data.type == XRT_LAYER_PROJECTION) {
+ 		// Fast path.
+ 		const struct xrt_layer_projection_data *proj = &layer->data.proj;
+@@ -896,4 +899,6 @@ comp_render_cs_dispatch(struct render_compute *render,
+ 		    render,       //
+ 		    d);           //
+ 	}
++
++	comp_video_record_end(d->video, render->r->cmd);
+ }
+diff --git a/src/xrt/compositor/util/comp_render_gfx.c b/src/xrt/compositor/util/comp_render_gfx.c
+index c5ea16b1..1f38fc9b 100644
+--- a/src/xrt/compositor/util/comp_render_gfx.c
++++ b/src/xrt/compositor/util/comp_render_gfx.c
+@@ -25,6 +25,7 @@
+ 
+ #include "util/comp_render.h"
+ #include "util/comp_render_helpers.h"
++#include "util/comp_video.h"
+ #include "util/comp_overlay_area.h"
+ 
+ 
+@@ -106,6 +107,9 @@ struct gfx_mesh_view_data
+ struct gfx_mesh_data
+ {
+ 	struct gfx_mesh_view_data views[XRT_MAX_VIEWS];
++
++	//! The source is the frame's video layer: its own pipeline and descriptors (comp_video.h).
++	bool video;
+ };
+ 
+ 
+@@ -544,6 +548,10 @@ crg_distortion_common(struct render_gfx *render,
+ 
+ 	struct gfx_mesh_state ms = XRT_STRUCT_INIT;
+ 
++	// With md->video only.
++	VkPipeline pipelines[XRT_MAX_VIEWS] = XRT_STRUCT_INIT;
++	VkPipelineLayout pipeline_layouts[XRT_MAX_VIEWS] = XRT_STRUCT_INIT;
++
+ 	for (uint32_t i = 0; i < d->target.view_count; i++) {
+ 
+ 		struct render_gfx_mesh_ubo_data data = {
+@@ -568,6 +576,17 @@ crg_distortion_common(struct render_gfx *render,
+ 			    &data.transform_scanout_end);        //
+ 		}
+ 
++		if (md->video) {
++			struct render_sub_alloc ubo = XRT_STRUCT_INIT;
++			ret = render_sub_alloc_ubo_alloc_and_write(vk, &render->ubo_tracker, &data, sizeof(data), &ubo);
++			VK_CHK_WITH_GOTO(ret, "render_sub_alloc_ubo_alloc_and_write", err_no_memory);
++			if (!comp_video_get_lens(d->video, i, &ubo, &pipelines[i], &pipeline_layouts[i],
++			                         &ms.descriptor_sets[i])) {
++				goto err_no_memory;
++			}
++			continue;
++		}
++
+ 		ret = render_gfx_mesh_alloc_and_write( //
+ 		    render,                            //
+ 		    &data,                             //
+@@ -601,11 +620,15 @@ crg_distortion_common(struct render_gfx *render,
+ 		    viewport_data,     //
+ 		    scissor_data);     //
+ 
+-		render_gfx_mesh_draw(      //
+-		    render,                //
+-		    i,                     // mesh_index
+-		    ms.descriptor_sets[i], //
+-		    do_timewarp);          //
++		if (md->video) {
++			render_gfx_mesh_draw_with(render, i, ms.descriptor_sets[i], pipeline_layouts[i], pipelines[i]);
++		} else {
++			render_gfx_mesh_draw(      //
++			    render,                //
++			    i,                     // mesh_index
++			    ms.descriptor_sets[i], //
++			    do_timewarp);          //
++		}
+ 
+ 		render_gfx_end_view(render);
+ 	}
+@@ -651,6 +674,24 @@ crg_distortion_after_squash(struct render_gfx *render, const struct comp_render_
+ 	    d);                //
+ }
+ 
++/// A video decoder's picture in one pass (comp_video.h)
++static void
++crg_distortion_video(struct render_gfx *render,
++                     const struct comp_render_dispatch_data *d,
++                     const struct xrt_layer_projection_data *proj)
++{
++	struct gfx_mesh_data md = {.video = true};
++	for (uint32_t i = 0; i < d->target.view_count; i++) {
++		// The shader reads the part in use, in pixels of the picture.
++		const struct xrt_normalized_rect whole = {0.0f, 0.0f, 1.0f, 1.0f};
++		struct xrt_pose src_pose = proj->v[i].pose;
++		struct xrt_fov src_fov = proj->v[i].fov;
++		gfx_mesh_add_view(&md, i, &src_pose, &src_fov, &whole, VK_NULL_HANDLE, VK_NULL_HANDLE);
++	}
++
++	crg_distortion_common(render, true, &md, d);
++}
++
+ /// Fast path
+ static void
+ crg_distortion_fast_path(struct render_gfx *render,
+@@ -1877,6 +1918,8 @@ comp_render_gfx_dispatch(struct render_gfx *render,
+ 	// We want to read from the images afterwards.
+ 	VkImageLayout transition_to = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+ 
++	comp_video_record_begin(d->video, render->r->cmd);
++
+ 	if (d->mesh_layers && layer_count > 0) {
+ 		// One distortion mesh draw per layer, straight into the target.
+ 		crg_distortion_mesh_layers( //
+@@ -1893,11 +1936,15 @@ comp_render_gfx_dispatch(struct render_gfx *render,
+ 			vds[view] = &proj->v[view];
+ 		}
+ 		render_gfx_mark_squash_end(render);
+-		crg_distortion_fast_path( //
+-		    render,               //
+-		    d,                    //
+-		    layer,                //
+-		    vds);                 //
++		if (proj->video.on) {
++			crg_distortion_video(render, d, proj);
++		} else {
++			crg_distortion_fast_path( //
++			    render,               //
++			    d,                    //
++			    layer,                //
++			    vds);                 //
++		}
+ 
+ 	} else if (fast_path && layer->data.type == XRT_LAYER_PROJECTION_DEPTH) {
+ 		// Fast path.
+@@ -1945,4 +1992,6 @@ comp_render_gfx_dispatch(struct render_gfx *render,
+ 		    render,       //
+ 		    d);           //
+ 	}
++
++	comp_video_record_end(d->video, render->r->cmd);
+ }
+diff --git a/src/xrt/compositor/util/comp_swapchain.c b/src/xrt/compositor/util/comp_swapchain.c
+index 365f3e37..ca44429c 100644
+--- a/src/xrt/compositor/util/comp_swapchain.c
++++ b/src/xrt/compositor/util/comp_swapchain.c
+@@ -24,6 +24,7 @@
+ #include "vk/vk_mini_helpers.h"
+ 
+ #include "util/comp_swapchain.h"
++#include "util/comp_video.h"
+ 
+ #include "util/u_debug.h"
+ 
+@@ -226,6 +227,10 @@ swapchain_wait_image(struct xrt_swapchain *xsc, int64_t timeout_ns, uint32_t ind
+ 
+ 	int64_t t0 = held ? os_monotonic_get_ns() : 0;
+ 	xrt_result_t xret = wait_use_zero(xsc, timeout_ns, index);
++	if (sc->video != NULL) {
++		// A question whether the decoder may have the picture back, not a hand over: nothing releases it later.
++		return xret;
++	}
+ 	if (held) {
+ 		uint64_t ns = (uint64_t)(os_monotonic_get_ns() - t0);
+ 		__atomic_add_fetch(&held_waits, 1, __ATOMIC_RELAXED);
+@@ -592,6 +597,11 @@ comp_swapchain_create_init(struct comp_swapchain *sc,
+ 		return XRT_ERROR_SWAPCHAIN_FLAG_VALID_BUT_UNSUPPORTED;
+ 	}
+ 
++	if ((info->create & XRT_SWAPCHAIN_CREATE_VIDEO) != 0) {
++		VK_WARN(vk, "The images of a video swapchain are imported, not created!");
++		return XRT_ERROR_SWAPCHAIN_FLAG_VALID_BUT_UNSUPPORTED;
++	}
++
+ 	if ((info->create & XRT_SWAPCHAIN_CREATE_DISPLAY_IMAGES) != 0) {
+ 		// Ordinary images in their place would be distorted a second time.
+ 		VK_WARN(vk, "Swapchain info is valid but this compositor has no display images to lend!");
+@@ -653,6 +663,10 @@ comp_swapchain_import_init(struct comp_swapchain *sc,
+ 
+ 	set_common_fields(sc, destroy_func, vk, cscs, native_image_count);
+ 
++	if ((info->create & XRT_SWAPCHAIN_CREATE_VIDEO) != 0) {
++		return comp_video_import_images(sc, info, native_images, native_image_count);
++	}
++
+ 	// Use the image helper to get the images.
+ 	ret = vk_ic_from_natives(vk, info, native_images, native_image_count, &sc->vkic);
+ 	if (ret == VK_ERROR_FEATURE_NOT_PRESENT) {
+@@ -760,6 +774,10 @@ comp_swapchain_shared_init(struct comp_swapchain_shared *cscs, struct vk_bundle
+ void
+ comp_swapchain_shared_destroy(struct comp_swapchain_shared *cscs, struct vk_bundle *vk)
+ {
++	for (uint32_t i = 0; i < ARRAY_SIZE(cscs->video_formats); i++) {
++		comp_video_format_fini(vk, &cscs->video_formats[i]);
++	}
++
+ 	vk_cmd_pool_destroy(vk, &cscs->pool);
+ }
+ 
+diff --git a/src/xrt/compositor/util/comp_swapchain.h b/src/xrt/compositor/util/comp_swapchain.h
+index f23527ff..51c803af 100644
+--- a/src/xrt/compositor/util/comp_swapchain.h
++++ b/src/xrt/compositor/util/comp_swapchain.h
+@@ -32,6 +32,23 @@ struct comp_swapchain;
+  */
+ typedef void (*comp_swapchain_destroy_func_t)(struct comp_swapchain *sc);
+ 
++/*!
++ * How a video decoder's pictures of one format are sampled (@ref XRT_SWAPCHAIN_CREATE_VIDEO). An image view and the
++ * sampler that reads it must have the same conversion object, so there is one per format for all swapchains and
++ * pipelines.
++ *
++ * @ingroup comp_util
++ */
++struct comp_video_format
++{
++	VkFormat format;
++	VkSamplerYcbcrConversion conversion;
++	VkSampler sampler;
++};
++
++//! 8 bit and 10 bit.
++#define COMP_VIDEO_FORMAT_COUNT 2
++
+ /*!
+  * Shared resource(s) and garbage collector for swapchains. The garbage
+  * collector allows to delay the destruction until it's safe to destroy them.
+@@ -46,6 +63,9 @@ struct comp_swapchain_shared
+ 	struct u_threading_stack destroy_swapchains;
+ 
+ 	struct vk_cmd_pool pool;
++
++	//! Made at the first import of a format (guarded by the pool's lock), never changed after that.
++	struct comp_video_format video_formats[COMP_VIDEO_FORMAT_COUNT];
+ };
+ 
+ /*!
+@@ -120,6 +140,9 @@ struct comp_swapchain
+ 	 */
+ 	struct u_index_fifo fifo;
+ 
++	//! Set for a video decoder's pictures: only the video paths (comp_video.h) may sample them.
++	const struct comp_video_format *video;
++
+ 	//! Virtual real destroy function.
+ 	comp_swapchain_destroy_func_t real_destroy;
+ };
+diff --git a/src/xrt/compositor/util/comp_video.c b/src/xrt/compositor/util/comp_video.c
+new file mode 100644
+index 00000000..489d8a1f
+--- /dev/null
++++ b/src/xrt/compositor/util/comp_video.c
+@@ -0,0 +1,1166 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Projection layers whose images are a video decoder's pictures.
++ * @ingroup comp_util
++ */
++
++#include "xrt/xrt_config_os.h"
++#include "xrt/xrt_handles.h"
++
++#include "os/os_time.h"
++
++#include "util/u_handles.h"
++#include "util/u_logging.h"
++#include "util/u_misc.h"
++
++#include "vk/vk_cmd.h"
++#include "vk/vk_cmd_pool.h"
++#include "vk/vk_mini_helpers.h"
++
++#include "util/comp_video.h"
++
++#include <inttypes.h>
++#include <math.h>
++#include <stdio.h>
++#include <string.h>
++
++#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
++#include <unistd.h>
++#endif
++
++//! DRM_FORMAT_MOD_LINEAR
++#define MODIFIER_LINEAR 0ull
++
++//! What an image is drawn into for the paths that cannot read the decoder's: the format the layers' images have.
++#define STAND_IN_FORMAT VK_FORMAT_R8G8B8A8_SRGB
++
++//! VIDEO_CELLS of video.inc.glsl.
++#define CELLS 256
++
++//! The uniform buffer of video.inc.glsl.
++struct comp_video_ubo_data
++{
++	float cells[2][CELLS][4];
++	float middle[4];
++	float inside[4];
++	float plain[4];
++	float shade[4];
++};
++
++static const VkImageSubresourceRange whole_image = {
++    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++    .levelCount = 1,
++    .layerCount = 1,
++};
++
++
++/*
++ *
++ * Images.
++ *
++ */
++
++void
++comp_video_format_fini(struct vk_bundle *vk, struct comp_video_format *vf)
++{
++	D(Sampler, vf->sampler);
++#ifdef VK_KHR_sampler_ycbcr_conversion
++	if (vf->conversion != VK_NULL_HANDLE) {
++		PFN_vkDestroySamplerYcbcrConversionKHR destroy =
++		    (PFN_vkDestroySamplerYcbcrConversionKHR)vk->vkGetDeviceProcAddr(
++		        vk->device, "vkDestroySamplerYcbcrConversionKHR");
++		if (destroy != NULL) {
++			destroy(vk->device, vf->conversion, NULL);
++		}
++	}
++#endif
++	U_ZERO(vf);
++}
++
++#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD) && defined(VK_KHR_sampler_ycbcr_conversion) &&                           \
++    defined(VK_EXT_image_drm_format_modifier) && defined(VK_EXT_external_memory_dma_buf)
++
++//! The part of the video formats that is common to the images of all swapchains, made at the first one.
++static const struct comp_video_format *
++get_format(struct vk_bundle *vk, struct comp_swapchain_shared *cscs, VkFormat format)
++{
++	const uint32_t at = format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ? 0 : 1;
++	struct comp_video_format *vf = &cscs->video_formats[at];
++	const struct comp_video_format *found = NULL;
++
++	vk_cmd_pool_lock(&cscs->pool);
++	if (vf->sampler != VK_NULL_HANDLE) {
++		found = vf;
++		goto out;
++	}
++
++	VkFormatProperties props = {0};
++	vk->vkGetPhysicalDeviceFormatProperties(vk->physical_device, format, &props);
++	const VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
++	                                    VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
++	                                    VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT;
++	if ((props.linearTilingFeatures & needed) != needed) {
++		VK_WARN(vk, "Video images: %s has no linear filter here", vk_str_format(format));
++		goto out;
++	}
++	// The chroma of the encoder is the mean of 2x2 pixels: between them.
++	const bool between = (props.linearTilingFeatures & VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT) != 0;
++	if (!between) {
++		VK_WARN(vk, "Video images: chroma a quarter of its texel off, %s", vk_str_format(format));
++	}
++	const VkChromaLocation where = between ? VK_CHROMA_LOCATION_MIDPOINT : VK_CHROMA_LOCATION_COSITED_EVEN;
++
++	PFN_vkCreateSamplerYcbcrConversionKHR create = (PFN_vkCreateSamplerYcbcrConversionKHR)vk->vkGetDeviceProcAddr(
++	    vk->device, "vkCreateSamplerYcbcrConversionKHR");
++	if (create == NULL) {
++		goto out;
++	}
++
++	VkSamplerYcbcrConversionCreateInfo conversion_info = {
++	    .sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO,
++	    .format = format,
++	    .ycbcrModel = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709,
++	    .ycbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
++	    .xChromaOffset = where,
++	    .yChromaOffset = where,
++	    .chromaFilter = VK_FILTER_LINEAR,
++	};
++	VkResult ret = create(vk->device, &conversion_info, NULL, &vf->conversion);
++	VK_CHK_WITH_GOTO(ret, "vkCreateSamplerYcbcrConversion", out);
++
++	VkSamplerYcbcrConversionInfo with_conversion = {
++	    .sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO,
++	    .conversion = vf->conversion,
++	};
++	VkSamplerCreateInfo sampler_info = {
++	    .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
++	    .pNext = &with_conversion,
++	    .magFilter = VK_FILTER_LINEAR,
++	    .minFilter = VK_FILTER_LINEAR,
++	    .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
++	    .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++	    .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++	    .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++	};
++	ret = vk->vkCreateSampler(vk->device, &sampler_info, NULL, &vf->sampler);
++	VK_CHK_WITH_GOTO(ret, "vkCreateSampler", out);
++
++	vf->format = format;
++	found = vf;
++
++out:
++	if (found == NULL) {
++		comp_video_format_fini(vk, vf);
++	}
++	vk_cmd_pool_unlock(&cscs->pool);
++	return found;
++}
++
++//! Whether the planes are inside a buffer of @p size bytes; the sizes come from another process.
++static bool
++planes_fit(const struct xrt_swapchain_create_info *info, uint32_t bytes_per_sample, uint64_t size)
++{
++	for (uint32_t p = 0; p < ARRAY_SIZE(info->planes); p++) {
++		const uint64_t rows = p == 0 ? info->height : info->height / 2;
++		if (info->planes[p].stride < (uint64_t)info->width * bytes_per_sample ||
++		    info->planes[p].offset + rows * info->planes[p].stride > size) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static bool
++is_importable(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info)
++{
++	VkPhysicalDeviceImageDrmFormatModifierInfoEXT modifier_info = {
++	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
++	    .drmFormatModifier = MODIFIER_LINEAR,
++	    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++	};
++	VkPhysicalDeviceExternalImageFormatInfo external_info = {
++	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
++	    .pNext = &modifier_info,
++	    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++	};
++	VkPhysicalDeviceImageFormatInfo2 format_info = {
++	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
++	    .pNext = &external_info,
++	    .format = (VkFormat)info->format,
++	    .type = VK_IMAGE_TYPE_2D,
++	    .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
++	    .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
++	};
++	VkExternalImageFormatProperties external_props = {
++	    .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
++	};
++	VkImageFormatProperties2 props = {
++	    .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
++	    .pNext = &external_props,
++	};
++	VkResult ret = vk->vkGetPhysicalDeviceImageFormatProperties2(vk->physical_device, &format_info, &props);
++	return ret == VK_SUCCESS &&
++	       (external_props.externalMemoryProperties.externalMemoryFeatures &
++	        VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) != 0 &&
++	       info->width <= props.imageFormatProperties.maxExtent.width &&
++	       info->height <= props.imageFormatProperties.maxExtent.height;
++}
++
++static VkResult
++import_image(struct vk_bundle *vk,
++             const struct xrt_swapchain_create_info *info,
++             struct xrt_image_native *native,
++             uint64_t real_size,
++             struct vk_image *out)
++{
++	VkSubresourceLayout layouts[2] = {0};
++	for (uint32_t p = 0; p < ARRAY_SIZE(layouts); p++) {
++		layouts[p].offset = info->planes[p].offset;
++		layouts[p].rowPitch = info->planes[p].stride;
++	}
++	VkImageDrmFormatModifierExplicitCreateInfoEXT modifier_info = {
++	    .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
++	    .drmFormatModifier = MODIFIER_LINEAR,
++	    .drmFormatModifierPlaneCount = ARRAY_SIZE(layouts),
++	    .pPlaneLayouts = layouts,
++	};
++	VkExternalMemoryImageCreateInfo external_info = {
++	    .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++	    .pNext = &modifier_info,
++	    .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++	};
++	VkImageCreateInfo image_info = {
++	    .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++	    .pNext = &external_info,
++	    .imageType = VK_IMAGE_TYPE_2D,
++	    .format = (VkFormat)info->format,
++	    .extent = {info->width, info->height, 1},
++	    .mipLevels = 1,
++	    .arrayLayers = 1,
++	    .samples = VK_SAMPLE_COUNT_1_BIT,
++	    .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
++	    .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
++	    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++	    .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++	};
++
++	// What was made so far is the caller's to destroy, also on an error.
++	VkResult ret = vk->vkCreateImage(vk->device, &image_info, NULL, &out->handle);
++	VK_CHK_AND_RET(ret, "vkCreateImage");
++
++	VkMemoryRequirements req = {0};
++	vk->vkGetImageMemoryRequirements(vk->device, out->handle, &req);
++
++	PFN_vkGetMemoryFdPropertiesKHR get_fd_props =
++	    (PFN_vkGetMemoryFdPropertiesKHR)vk->vkGetDeviceProcAddr(vk->device, "vkGetMemoryFdPropertiesKHR");
++	if (get_fd_props == NULL) {
++		return VK_ERROR_EXTENSION_NOT_PRESENT;
++	}
++	VkMemoryFdPropertiesKHR fd_props = {.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
++	ret = get_fd_props(vk->device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, native->handle, &fd_props);
++	VK_CHK_AND_RET(ret, "vkGetMemoryFdPropertiesKHR");
++
++	const uint32_t bits = req.memoryTypeBits & fd_props.memoryTypeBits;
++	if (bits == 0 || req.size > real_size) {
++		VK_ERROR(vk, "Video image: no memory type (0x%x, 0x%x) or %" PRIu64 " bytes for one of %" PRIu64,
++		         req.memoryTypeBits, fd_props.memoryTypeBits, real_size, (uint64_t)req.size);
++		return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++	}
++	uint32_t type = 0;
++	while ((bits & (1u << type)) == 0) {
++		type++;
++	}
++
++	VkMemoryDedicatedAllocateInfo dedicated_info = {
++	    .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++	    .image = out->handle,
++	};
++	VkImportMemoryFdInfoKHR import_info = {
++	    .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
++	    .pNext = &dedicated_info,
++	    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++	    .fd = native->handle,
++	};
++	VkMemoryAllocateInfo alloc_info = {
++	    .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++	    .pNext = &import_info,
++	    .allocationSize = req.size,
++	    .memoryTypeIndex = type,
++	};
++	ret = vk->vkAllocateMemory(vk->device, &alloc_info, NULL, &out->memory);
++	VK_CHK_AND_RET(ret, "vkAllocateMemory");
++
++	// The handle belongs to the memory now.
++	native->handle = XRT_GRAPHICS_BUFFER_HANDLE_INVALID;
++	out->size = req.size;
++	out->use_dedicated_allocation = true;
++
++	ret = vk->vkBindImageMemory(vk->device, out->handle, out->memory, 0);
++	VK_CHK_AND_RET(ret, "vkBindImageMemory");
++	return VK_SUCCESS;
++}
++
++static void
++destroy_images(struct vk_bundle *vk, struct comp_swapchain *sc, uint32_t image_count)
++{
++	for (uint32_t i = 0; i < image_count; i++) {
++		struct comp_swapchain_image *image = &sc->images[i];
++		if (image->views.alpha != NULL) {
++			D(ImageView, image->views.alpha[0]);
++		}
++		free(image->views.alpha);
++		free(image->views.no_alpha);
++		U_ZERO(&image->views);
++		D(Image, sc->vkic.images[i].handle);
++		if (sc->vkic.images[i].memory != VK_NULL_HANDLE) {
++			vk->vkFreeMemory(vk->device, sc->vkic.images[i].memory, NULL);
++			sc->vkic.images[i].memory = VK_NULL_HANDLE;
++		}
++	}
++}
++
++//! The images belong to the decoder; from the first layout on, every frame borrows them.
++static VkResult
++hand_to_decoder(struct vk_bundle *vk, struct comp_swapchain *sc, uint32_t image_count)
++{
++	VkImageMemoryBarrier barriers[XRT_MAX_SWAPCHAIN_IMAGES];
++	for (uint32_t i = 0; i < image_count; i++) {
++		barriers[i] = (VkImageMemoryBarrier){
++		    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++		    .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++		    .newLayout = VK_IMAGE_LAYOUT_GENERAL,
++		    .srcQueueFamilyIndex = vk->main_queue->family_index,
++		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
++		    .image = sc->vkic.images[i].handle,
++		    .subresourceRange = whole_image,
++		};
++	}
++
++	struct vk_cmd_pool *pool = &sc->cscs->pool;
++	VkCommandBuffer cmd = VK_NULL_HANDLE;
++	vk_cmd_pool_lock(pool);
++	VkResult ret = vk_cmd_pool_create_and_begin_cmd_buffer_locked(vk, pool, 0, &cmd);
++	if (ret == VK_SUCCESS) {
++		vk->vkCmdPipelineBarrier(                 //
++		    cmd,                                  //
++		    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,    // srcStageMask
++		    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, // dstStageMask
++		    0, 0, NULL, 0, NULL,                  //
++		    image_count, barriers);               //
++		ret = vk_cmd_pool_end_submit_wait_and_free_cmd_buffer_locked(vk, pool, cmd);
++	}
++	vk_cmd_pool_unlock(pool);
++	return ret;
++}
++
++xrt_result_t
++comp_video_import_images(struct comp_swapchain *sc,
++                         const struct xrt_swapchain_create_info *info,
++                         struct xrt_image_native *native_images,
++                         uint32_t image_count)
++{
++	struct vk_bundle *vk = sc->vk;
++	const VkFormat format = (VkFormat)info->format;
++	xrt_result_t xret = XRT_ERROR_VULKAN;
++
++	if (!vk->features.sampler_ycbcr_conversion || !vk->has_EXT_image_drm_format_modifier ||
++	    !vk->has_EXT_external_memory_dma_buf || !vk->has_EXT_queue_family_foreign) {
++		VK_WARN(vk,
++		        "Video images: not with this Vulkan device (conversion=%i modifier=%i dma_buf=%i foreign=%i)",
++		        vk->features.sampler_ycbcr_conversion, vk->has_EXT_image_drm_format_modifier,
++		        vk->has_EXT_external_memory_dma_buf, vk->has_EXT_queue_family_foreign);
++		return XRT_ERROR_SWAPCHAIN_FLAG_VALID_BUT_UNSUPPORTED;
++	}
++	if (format != VK_FORMAT_G8_B8R8_2PLANE_420_UNORM &&
++	    format != VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16) {
++		return XRT_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
++	}
++	if (image_count == 0 || image_count > XRT_MAX_SWAPCHAIN_IMAGES || info->width == 0 || info->height == 0 ||
++	    info->width % 2 != 0 || info->height % 2 != 0 || info->array_size != 1 || info->face_count != 1 ||
++	    info->mip_count != 1 || info->sample_count != 1 || !is_importable(vk, info)) {
++		VK_ERROR(vk, "Video images: %u of %ux%u cannot be imported", image_count, info->width, info->height);
++		return XRT_ERROR_SWAPCHAIN_FLAG_VALID_BUT_UNSUPPORTED;
++	}
++
++	const struct comp_video_format *vf = get_format(vk, sc->cscs, format);
++	if (vf == NULL) {
++		return XRT_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
++	}
++
++	// The memory takes the handles, nothing gives them out again.
++	for (uint32_t i = 0; i < image_count; i++) {
++		sc->base.images[i].handle = XRT_GRAPHICS_BUFFER_HANDLE_INVALID;
++	}
++
++	const uint32_t bytes_per_sample = format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ? 1 : 2;
++	VkSamplerYcbcrConversionInfo with_conversion = {
++	    .sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO,
++	    .conversion = vf->conversion,
++	};
++
++	for (uint32_t i = 0; i < image_count; i++) {
++		off_t end = lseek(native_images[i].handle, 0, SEEK_END);
++		if (end < 0 || !planes_fit(info, bytes_per_sample, (uint64_t)end)) {
++			VK_ERROR(vk, "Video image %u: %ux%u, planes at %u and %u, strides %u and %u, not in %lld bytes",
++			         i, info->width, info->height, info->planes[0].offset, info->planes[1].offset,
++			         info->planes[0].stride, info->planes[1].stride, (long long)end);
++			goto error;
++		}
++		VkResult ret = import_image(vk, info, &native_images[i], (uint64_t)end, &sc->vkic.images[i]);
++		if (ret != VK_SUCCESS) {
++			goto error;
++		}
++
++		VkImageViewCreateInfo view_info = {
++		    .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++		    .pNext = &with_conversion,
++		    .image = sc->vkic.images[i].handle,
++		    .viewType = VK_IMAGE_VIEW_TYPE_2D,
++		    .format = format,
++		    .subresourceRange = whole_image,
++		};
++		// One view: no_alpha stays empty, nothing but this file samples it.
++		struct comp_swapchain_image *image = &sc->images[i];
++		image->views.alpha = U_TYPED_ARRAY_CALLOC(VkImageView, 1);
++		if (image->views.alpha == NULL) {
++			goto error;
++		}
++		image->array_size = 1;
++		ret = vk->vkCreateImageView(vk->device, &view_info, NULL, &image->views.alpha[0]);
++		VK_CHK_WITH_GOTO(ret, "vkCreateImageView", error);
++	}
++
++	VkResult ret = hand_to_decoder(vk, sc, image_count);
++	VK_CHK_WITH_GOTO(ret, "hand_to_decoder", error);
++
++	for (uint32_t i = 0; i < image_count; i++) {
++		if (pthread_cond_init(&sc->images[i].use_cond, NULL) != 0 ||
++		    os_mutex_init(&sc->images[i].use_mutex) != 0) {
++			xret = XRT_ERROR_THREADING_INIT_FAILURE;
++			goto error;
++		}
++	}
++
++	sc->vkic.info = *info;
++	sc->vkic.image_count = image_count;
++	sc->video = vf;
++	U_LOG_I("Video images: %u of %ux%u, %s", image_count, info->width, info->height, vk_str_format(format));
++	return XRT_SUCCESS;
++
++error:
++	destroy_images(vk, sc, image_count);
++	return xret;
++}
++
++#else
++
++xrt_result_t
++comp_video_import_images(struct comp_swapchain *sc,
++                         const struct xrt_swapchain_create_info *info,
++                         struct xrt_image_native *native_images,
++                         uint32_t image_count)
++{
++	return XRT_ERROR_SWAPCHAIN_FLAG_VALID_BUT_UNSUPPORTED;
++}
++
++#endif
++
++
++/*
++ *
++ * Layers.
++ *
++ */
++
++//! Decoded pixels of an axis, and the pixels of the picture they stand for; false if the segments are not usable.
++static bool
++axis_sizes(const struct xrt_layer_video_axis *axis, uint32_t *out_coded, uint32_t *out_size)
++{
++	if (axis->count == 0 || axis->count > XRT_VIDEO_MAX_SEGMENTS || axis->count % 2 != 1) {
++		return false;
++	}
++	const int32_t middle = (int32_t)axis->count / 2;
++	uint32_t coded = 0, size = 0;
++	for (int32_t i = 0; i <= 2 * middle; i++) {
++		coded += axis->pixels[i];
++		size += axis->pixels[i] * (uint32_t)(abs(i - middle) + 1);
++	}
++	*out_coded = coded;
++	*out_size = size;
++	return coded > 0;
++}
++
++static const char *
++video_layer_fault(const struct comp_layer *layer)
++{
++	const struct xrt_layer_projection_data *proj = &layer->data.proj;
++	if (layer->data.view_count == 0 || layer->data.view_count > XRT_MAX_VIEWS) {
++		return "its number of views";
++	}
++	if (!isfinite(proj->video.scale) || !isfinite(proj->video.bias)) {
++		return "its scale and bias";
++	}
++	for (uint32_t i = 0; i < layer->data.view_count; i++) {
++		const struct comp_swapchain *sc = comp_swapchain(layer->sc_array[i]);
++		const struct xrt_sub_image *sub = &proj->v[i].sub;
++		if (sc == NULL || sc->video == NULL) {
++			return "an image that is not a video picture";
++		}
++		if (sub->image_index >= sc->base.base.image_count) {
++			return "an image that does not exist";
++		}
++		uint32_t cw = 0, ch = 0, w = 0, h = 0;
++		if (!axis_sizes(&proj->video.v[i].x, &cw, &w) || !axis_sizes(&proj->video.v[i].y, &ch, &h)) {
++			return "its foveation";
++		}
++		if (w > XRT_VIDEO_MAX_SIZE || h > XRT_VIDEO_MAX_SIZE) {
++			return "a picture larger than the compositor keeps";
++		}
++		if (sub->rect.offset.w < 0 || sub->rect.offset.h < 0 ||
++		    (uint64_t)sub->rect.offset.w + cw > sc->vkic.info.width ||
++		    (uint64_t)sub->rect.offset.h + ch > sc->vkic.info.height) {
++			return "a part outside its image";
++		}
++	}
++	// All views are drawn with one format's pipeline.
++	for (uint32_t i = 1; i < layer->data.view_count; i++) {
++		if (comp_swapchain(layer->sc_array[i])->video != comp_swapchain(layer->sc_array[0])->video) {
++			return "images of two formats";
++		}
++	}
++	return NULL;
++}
++
++void
++comp_video_check_layers(struct comp_video *cv, struct vk_bundle *vk, struct comp_layer_accum *cla)
++{
++	uint32_t n = 0;
++	bool have_one = false;
++	const char *fault = "";
++	for (uint32_t i = 0; i < cla->layer_count; i++) {
++		const struct comp_layer *layer = &cla->layers[i];
++		const bool on = layer->data.type == XRT_LAYER_PROJECTION && layer->data.proj.video.on;
++		const char *why = NULL;
++		if (on) {
++			why = cv->broken ? "resources that could not be made" //
++			      : have_one ? "another video layer before it"    //
++			                 : video_layer_fault(layer);
++			have_one = have_one || why == NULL;
++		} else {
++			for (uint32_t k = 0; k < ARRAY_SIZE(layer->sc_array); k++) {
++				if (layer->sc_array[k] != NULL && comp_swapchain(layer->sc_array[k])->video != NULL) {
++					why = "a video picture in a layer that is not a video layer";
++				}
++			}
++		}
++		if (why != NULL) {
++			fault = why;
++			continue;
++		}
++		if (n != i) {
++			cla->layers[n] = cla->layers[i];
++		}
++		n++;
++	}
++	cla->layer_count = n;
++
++	uint32_t before = 0;
++	if (u_change_log_due(&cv->dropped_log, fault, os_monotonic_get_ns(), &before)) {
++		if (fault[0] != '\0') {
++			VK_WARN(vk, "Video layer left out for %s", fault);
++		} else {
++			VK_INFO(vk, "Video layer: none left out any more");
++		}
++	}
++}
++
++
++/*
++ *
++ * Drawing.
++ *
++ */
++
++static bool
++ensure_shared(struct comp_video *cv)
++{
++	struct vk_bundle *vk = cv->r->vk;
++	if (cv->descriptor_pool != VK_NULL_HANDLE) {
++		return true;
++	}
++
++	for (uint32_t i = 0; i < ARRAY_SIZE(cv->ubos); i++) {
++		VkResult ret = render_buffer_init(                                              //
++		    vk,                                                                         //
++		    &cv->ubos[i],                                                               //
++		    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,                                         //
++		    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, //
++		    sizeof(struct comp_video_ubo_data));                                        //
++		VK_CHK_WITH_RET(ret, "render_buffer_init", false);
++		ret = render_buffer_map(vk, &cv->ubos[i]);
++		VK_CHK_WITH_RET(ret, "render_buffer_map", false);
++	}
++
++	VkAttachmentDescription attachment = {
++	    .format = STAND_IN_FORMAT,
++	    .samples = VK_SAMPLE_COUNT_1_BIT,
++	    .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
++	    .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
++	    .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
++	    .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
++	    .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++	    .finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++	};
++	VkAttachmentReference reference = {.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
++	VkSubpassDescription subpass = {
++	    .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
++	    .colorAttachmentCount = 1,
++	    .pColorAttachments = &reference,
++	};
++	// Read by whatever draws the frame, in graphics or compute.
++	VkSubpassDependency dependencies[2] = {
++	    {
++	        .srcSubpass = VK_SUBPASS_EXTERNAL,
++	        .dstSubpass = 0,
++	        .srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++	        .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
++	        .srcAccessMask = 0,
++	        .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
++	    },
++	    {
++	        .srcSubpass = 0,
++	        .dstSubpass = VK_SUBPASS_EXTERNAL,
++	        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
++	        .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++	        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
++	        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
++	    },
++	};
++	VkRenderPassCreateInfo render_pass_info = {
++	    .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
++	    .attachmentCount = 1,
++	    .pAttachments = &attachment,
++	    .subpassCount = 1,
++	    .pSubpasses = &subpass,
++	    .dependencyCount = ARRAY_SIZE(dependencies),
++	    .pDependencies = dependencies,
++	};
++	VkResult ret = vk->vkCreateRenderPass(vk->device, &render_pass_info, NULL, &cv->resolve_render_pass);
++	VK_CHK_WITH_RET(ret, "vkCreateRenderPass", false);
++
++	const uint32_t set_count = COMP_VIDEO_FORMAT_COUNT * XRT_MAX_VIEWS;
++	// A conversion may take a descriptor for each of the format's planes.
++	struct vk_descriptor_pool_info pool_info = {
++	    .uniform_per_descriptor_count = 2,
++	    .sampler_per_descriptor_count = 3,
++	    .descriptor_count = set_count,
++	};
++	ret = vk_create_descriptor_pool(vk, &pool_info, &cv->descriptor_pool);
++	return ret == VK_SUCCESS;
++}
++
++static struct comp_video_pipelines *
++ensure_pipelines(struct comp_video *cv, const struct comp_video_format *format)
++{
++	struct vk_bundle *vk = cv->r->vk;
++	struct comp_video_pipelines *p = NULL;
++	for (uint32_t i = 0; i < ARRAY_SIZE(cv->pipelines) && p == NULL; i++) {
++		if (cv->pipelines[i].format == format) {
++			return &cv->pipelines[i];
++		}
++		if (cv->pipelines[i].format == NULL) {
++			p = &cv->pipelines[i];
++		}
++	}
++	if (p == NULL) {
++		return NULL;
++	}
++
++	VkDescriptorSetLayoutBinding bindings[3] = {
++	    {
++	        .binding = 0,
++	        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++	        .descriptorCount = 1,
++	        .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
++	        .pImmutableSamplers = &format->sampler,
++	    },
++	    {
++	        .binding = 1,
++	        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
++	        .descriptorCount = 1,
++	        .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
++	    },
++	    {
++	        .binding = 2,
++	        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
++	        .descriptorCount = 1,
++	        .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
++	    },
++	};
++	VkDescriptorSetLayoutCreateInfo layout_info = {
++	    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
++	    .bindingCount = ARRAY_SIZE(bindings),
++	    .pBindings = bindings,
++	};
++	VkResult ret = vk->vkCreateDescriptorSetLayout(vk->device, &layout_info, NULL, &p->descriptor_set_layout);
++	VK_CHK_WITH_RET(ret, "vkCreateDescriptorSetLayout", NULL);
++	ret = vk_create_pipeline_layout(vk, p->descriptor_set_layout, &p->pipeline_layout);
++	VK_CHK_WITH_RET(ret, "vk_create_pipeline_layout", NULL);
++	for (uint32_t i = 0; i < ARRAY_SIZE(p->descriptor_sets); i++) {
++		ret =
++		    vk_create_descriptor_set(vk, cv->descriptor_pool, p->descriptor_set_layout, &p->descriptor_sets[i]);
++		VK_CHK_WITH_RET(ret, "vk_create_descriptor_set", NULL);
++	}
++	for (uint32_t i = 0; i < ARRAY_SIZE(p->resolve); i++) {
++		if (!render_gfx_video_pipeline(cv->r, cv->resolve_render_pass, STAND_IN_FORMAT, p->pipeline_layout,
++		                               false, i == 1, &p->resolve[i])) {
++			return NULL;
++		}
++	}
++	p->format = format;
++	return p;
++}
++
++//! Both kinds at once, so that a change of the stream's foveation does not wait for one.
++static bool
++ensure_lens(struct comp_video *cv, struct comp_video_pipelines *p, const struct render_gfx_render_pass *rgrp)
++{
++	struct vk_bundle *vk = cv->r->vk;
++	if (p->lens_render_pass == rgrp->render_pass) {
++		return p->lens[0] != VK_NULL_HANDLE && p->lens[1] != VK_NULL_HANDLE;
++	}
++	p->lens_render_pass = rgrp->render_pass;
++	for (uint32_t i = 0; i < ARRAY_SIZE(p->lens); i++) {
++		D(Pipeline, p->lens[i]);
++	}
++	for (uint32_t i = 0; i < ARRAY_SIZE(p->lens); i++) {
++		if (!render_gfx_video_pipeline(cv->r, rgrp->render_pass, rgrp->format, p->pipeline_layout, true, i == 1,
++		                               &p->lens[i])) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static void
++stand_in_fini(struct vk_bundle *vk, struct comp_video_stand_in *si)
++{
++	D(Framebuffer, si->framebuffer);
++	D(ImageView, si->view);
++	D(Image, si->image);
++	if (si->memory != VK_NULL_HANDLE) {
++		vk->vkFreeMemory(vk->device, si->memory, NULL);
++	}
++	U_ZERO(si);
++}
++
++static bool
++ensure_stand_in(struct comp_video *cv, struct comp_video_stand_in *si, uint32_t w, uint32_t h)
++{
++	struct vk_bundle *vk = cv->r->vk;
++	if (si->framebuffer != VK_NULL_HANDLE && si->extent.width == w && si->extent.height == h) {
++		return true;
++	}
++	// No earlier frame is on the GPU any more.
++	stand_in_fini(vk, si);
++
++	VkResult ret = vk_create_image_simple(                                //
++	    vk,                                                               //
++	    (VkExtent2D){w, h},                                               //
++	    STAND_IN_FORMAT,                                                  //
++	    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, //
++	    &si->memory,                                                      //
++	    &si->image);                                                      //
++	VK_CHK_WITH_RET(ret, "vk_create_image_simple", false);
++	ret = vk_create_view(vk, si->image, VK_IMAGE_VIEW_TYPE_2D, STAND_IN_FORMAT, whole_image, &si->view);
++	VK_CHK_WITH_RET(ret, "vk_create_view", false);
++	VkFramebufferCreateInfo framebuffer_info = {
++	    .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
++	    .renderPass = cv->resolve_render_pass,
++	    .attachmentCount = 1,
++	    .pAttachments = &si->view,
++	    .width = w,
++	    .height = h,
++	    .layers = 1,
++	};
++	ret = vk->vkCreateFramebuffer(vk->device, &framebuffer_info, NULL, &si->framebuffer);
++	VK_CHK_WITH_RET(ret, "vkCreateFramebuffer", false);
++
++	si->extent = (VkExtent2D){w, h};
++	si->sc.vk = vk;
++	si->sc.base.base.image_count = 1;
++	si->sc.images[0].views.alpha = &si->view;
++	si->sc.images[0].views.no_alpha = &si->view;
++	si->sc.images[0].array_size = 1;
++	return true;
++}
++
++/*!
++ * One axis of a view (0: columns, 1: rows) as video.inc.glsl reads it. The place in the decoder's image is a line per
++ * segment, so in a cell of the table it is a line and, where a segment ends in the cell, a second one from there. With
++ * segments so short that two end in one cell (a 256th of the picture; WiVRn's tables have none) it is right at the
++ * cell's ends and less than a cell off between them.
++ */
++static void
++fill_axis(const struct xrt_layer_video_axis *axis,
++          uint32_t a,
++          uint32_t start,
++          uint32_t image_size,
++          struct comp_video_ubo_data *data)
++{
++	// Where each segment starts, in pixels of the picture and of the decoder's image, and how steep it is.
++	double at[XRT_VIDEO_MAX_SEGMENTS], coded[XRT_VIDEO_MAX_SEGMENTS], slope[XRT_VIDEO_MAX_SEGMENTS];
++	uint32_t count = 0;
++	double size = 0, coded_size = 0;
++	for (int32_t i = 0; i < (int32_t)axis->count; i++) {
++		if (axis->pixels[i] == 0) {
++			continue;
++		}
++		const int32_t ratio = abs(i - (int32_t)axis->count / 2) + 1;
++		at[count] = size;
++		coded[count] = coded_size;
++		slope[count++] = 1.0 / ratio;
++		size += (double)axis->pixels[i] * ratio;
++		coded_size += axis->pixels[i];
++	}
++
++	const double middle = size / 2, cell = size / CELLS, unit = 1.0 / image_size;
++	uint32_t first = 0;
++	for (uint32_t i = 0; i < CELLS; i++) {
++		const double begin = i * cell, end = begin + cell;
++		while (first + 1 < count && at[first + 1] <= begin) {
++			first++;
++		}
++		uint32_t last = first;
++		while (last + 1 < count && at[last + 1] < end) {
++			last++;
++		}
++		// Both lines at the picture's middle, and where they meet.
++		const double y0 = start + coded[first] + (middle - at[first]) * slope[first];
++		const double y1 = start + coded[last] + (middle - at[last]) * slope[last];
++		const double bend = slope[last] - slope[first];
++		float *c = data->cells[a][i];
++		c[0] = (float)(y0 * unit);
++		c[1] = (float)(slope[first] * unit);
++		c[2] = (float)(bend * unit);
++		c[3] = bend != 0 ? (float)((y0 - y1) / bend) : 0.0f;
++	}
++
++	data->middle[a] = (float)middle;
++	data->middle[2 + a] = (float)(1.0 / cell);
++	// Half a texel from the ends of the part in use.
++	data->inside[a] = (float)(0.5 / slope[0] - middle);
++	data->inside[2 + a] = (float)(middle - 0.5 / slope[count - 1]);
++	data->plain[a] = (float)((start + middle) * unit);
++	data->plain[2 + a] = (float)unit;
++}
++
++static bool
++prepare_view(struct comp_video *cv, uint32_t view, bool one_pass)
++{
++	struct vk_bundle *vk = cv->r->vk;
++	const struct comp_layer *layer = cv->frame.layer;
++	const struct xrt_layer_projection_data *proj = &layer->data.proj;
++	const struct xrt_sub_image *sub = &proj->v[view].sub;
++	const struct comp_swapchain *sc = comp_swapchain(layer->sc_array[view]);
++
++	uint32_t cw = 0, ch = 0, w = 0, h = 0;
++	axis_sizes(&proj->video.v[view].x, &cw, &w);
++	axis_sizes(&proj->video.v[view].y, &ch, &h);
++
++	struct comp_video_ubo_data data;
++	fill_axis(&proj->video.v[view].x, 0, (uint32_t)sub->rect.offset.w, sc->vkic.info.width, &data);
++	fill_axis(&proj->video.v[view].y, 1, (uint32_t)sub->rect.offset.h, sc->vkic.info.height, &data);
++	data.shade[0] = proj->video.scale;
++	data.shade[1] = proj->video.bias;
++	data.shade[2] = 0.0f;
++	data.shade[3] = 0.0f;
++	memcpy(cv->ubos[view].mapped, &data, sizeof(data));
++
++	cv->frame.images[view] = sc->vkic.images[sub->image_index].handle;
++	cv->frame.foveated[view] = w != cw || h != ch;
++
++	VkDescriptorImageInfo image_info = {
++	    .imageView = sc->images[sub->image_index].views.alpha[0],
++	    .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++	};
++	VkDescriptorBufferInfo buffer_info = {.buffer = cv->ubos[view].buffer, .range = sizeof(data)};
++	VkWriteDescriptorSet writes[2] = {
++	    {
++	        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++	        .dstSet = cv->frame.p->descriptor_sets[view],
++	        .dstBinding = 0,
++	        .descriptorCount = 1,
++	        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++	        .pImageInfo = &image_info,
++	    },
++	    {
++	        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++	        .dstSet = cv->frame.p->descriptor_sets[view],
++	        .dstBinding = 2,
++	        .descriptorCount = 1,
++	        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
++	        .pBufferInfo = &buffer_info,
++	    },
++	};
++	vk->vkUpdateDescriptorSets(vk->device, ARRAY_SIZE(writes), writes, 0, NULL);
++
++	// Also when the frame does not need it: the one that opens a menu must not wait for the memory.
++	return ensure_stand_in(cv, &cv->stand_ins[view], w, h) || one_pass;
++}
++
++static void
++put_stand_ins(struct comp_video *cv)
++{
++	struct comp_layer *layer = cv->frame.layer;
++	for (uint32_t i = 0; i < cv->frame.view_count; i++) {
++		struct comp_video_stand_in *si = &cv->stand_ins[i];
++		cv->frame.sc_array[i] = layer->sc_array[i];
++		layer->sc_array[i] = &si->sc.base.base;
++		layer->data.proj.v[i].sub = (struct xrt_sub_image){
++		    .rect = {.extent = {(int)si->extent.width, (int)si->extent.height}},
++		    .norm_rect = {0.0f, 0.0f, 1.0f, 1.0f},
++		};
++	}
++	layer->data.proj.video.on = false;
++}
++
++static void
++say(struct comp_video *cv, const char *text)
++{
++	uint32_t before = 0;
++	if (u_change_log_due(&cv->log, text, os_monotonic_get_ns(), &before)) {
++		char more[48] = "";
++		if (before > 0) {
++			snprintf(more, sizeof(more), " (%u changes before this not logged)", before);
++		}
++		VK_INFO(cv->r->vk, "Video layer: %s%s", text, more);
++	}
++}
++
++bool
++comp_video_frame_begin(struct comp_video *cv,
++                       struct render_resources *r,
++                       struct render_gfx_render_pass *rgrp,
++                       struct comp_layer_accum *cla,
++                       const char *why_not)
++{
++	U_ZERO(&cv->frame);
++	uint32_t at = 0;
++	while (at < cla->layer_count &&
++	       (cla->layers[at].data.type != XRT_LAYER_PROJECTION || !cla->layers[at].data.proj.video.on)) {
++		at++;
++	}
++	if (at == cla->layer_count) {
++		if (cv->log.said[0] != '\0') {
++			say(cv, "none");
++		}
++		return false;
++	}
++
++	struct comp_layer *layer = &cla->layers[at];
++	cv->r = r;
++	cv->frame.layer = layer;
++	cv->frame.view_count = layer->data.view_count;
++	cv->frame.proj = layer->data.proj;
++
++	bool good = ensure_shared(cv);
++	if (good) {
++		cv->frame.p = ensure_pipelines(cv, comp_swapchain(layer->sc_array[0])->video);
++		good = cv->frame.p != NULL;
++	}
++	if (good && why_not == NULL && (rgrp == NULL || !ensure_lens(cv, cv->frame.p, rgrp))) {
++		why_not = "the pass onto the display could not be made";
++	}
++	if (good && why_not == NULL && cv->frame.view_count != r->view_count) {
++		why_not = "its views are not the display's";
++	}
++	if (good && why_not == NULL && layer->data.flip_y) {
++		why_not = "its picture is upside down";
++	}
++	if (!good) {
++		// Not tried again at every frame.
++		VK_ERROR(r->vk, "Video layer: the pipelines could not be made, none is drawn from now on");
++		cv->broken = true;
++	}
++	for (uint32_t i = 0; good && i < cv->frame.view_count; i++) {
++		good = prepare_view(cv, i, why_not == NULL);
++	}
++	if (!good) {
++		// Without it the frame has whatever else is in it; nothing samples the picture the wrong way.
++		say(cv, "left out, no resources for it");
++		for (uint32_t i = at + 1; i < cla->layer_count; i++) {
++			cla->layers[i - 1] = cla->layers[i];
++		}
++		cla->layer_count--;
++		U_ZERO(&cv->frame);
++		return false;
++	}
++
++	cv->frame.active = true;
++	cv->frame.one_pass = why_not == NULL;
++	if (!cv->frame.one_pass) {
++		put_stand_ins(cv);
++	}
++
++	char text[160];
++	snprintf(text, sizeof(text), "%s%s",
++	         why_not == NULL ? "in one pass" : "in a pass of its own first: ", why_not == NULL ? "" : why_not);
++	say(cv, text);
++	return cv->frame.one_pass;
++}
++
++static void
++record_owner(struct comp_video *cv, VkCommandBuffer cmd, bool take)
++{
++	struct vk_bundle *vk = cv->r->vk;
++	VkImageMemoryBarrier barriers[XRT_MAX_VIEWS];
++	uint32_t n = 0;
++	for (uint32_t i = 0; i < cv->frame.view_count; i++) {
++		bool seen = false;
++		for (uint32_t k = 0; k < i; k++) {
++			seen = seen || cv->frame.images[k] == cv->frame.images[i];
++		}
++		if (seen) {
++			continue;
++		}
++		const uint32_t ours = vk->main_queue->family_index;
++		barriers[n++] = (VkImageMemoryBarrier){
++		    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++		    .srcAccessMask = 0,
++		    .dstAccessMask = take ? VK_ACCESS_SHADER_READ_BIT : 0,
++		    .oldLayout = take ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++		    .newLayout = take ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL,
++		    .srcQueueFamilyIndex = take ? VK_QUEUE_FAMILY_FOREIGN_EXT : ours,
++		    .dstQueueFamilyIndex = take ? ours : VK_QUEUE_FAMILY_FOREIGN_EXT,
++		    .image = cv->frame.images[i],
++		    .subresourceRange = whole_image,
++		};
++	}
++	vk->vkCmdPipelineBarrier(                                                                //
++	    cmd,                                                                                 //
++	    take ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,    // srcStageMask
++	    take ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, // dstStageMask
++	    0, 0, NULL, 0, NULL,                                                                 //
++	    n, barriers);                                                                        //
++}
++
++void
++comp_video_record_begin(struct comp_video *cv, VkCommandBuffer cmd)
++{
++	if (cv == NULL || !cv->frame.active) {
++		return;
++	}
++	struct vk_bundle *vk = cv->r->vk;
++	record_owner(cv, cmd, true);
++	if (cv->frame.one_pass) {
++		return;
++	}
++
++	const struct comp_video_pipelines *p = cv->frame.p;
++	for (uint32_t i = 0; i < cv->frame.view_count; i++) {
++		const struct comp_video_stand_in *si = &cv->stand_ins[i];
++		VkRenderPassBeginInfo begin_info = {
++		    .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
++		    .renderPass = cv->resolve_render_pass,
++		    .framebuffer = si->framebuffer,
++		    .renderArea = {.extent = si->extent},
++		};
++		VkViewport viewport = {
++		    .width = (float)si->extent.width, .height = (float)si->extent.height, .maxDepth = 1.0f};
++		vk->vkCmdBeginRenderPass(cmd, &begin_info, VK_SUBPASS_CONTENTS_INLINE);
++		vk->vkCmdSetViewport(cmd, 0, 1, &viewport);
++		vk->vkCmdSetScissor(cmd, 0, 1, &begin_info.renderArea);
++		vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->resolve[cv->frame.foveated[i] ? 1 : 0]);
++		vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipeline_layout, 0, 1,
++		                            &p->descriptor_sets[i], 0, NULL);
++		vk->vkCmdDraw(cmd, 3, 1, 0, 0);
++		vk->vkCmdEndRenderPass(cmd);
++	}
++}
++
++bool
++comp_video_get_lens(struct comp_video *cv,
++                    uint32_t view_index,
++                    const struct render_sub_alloc *mesh_ubo,
++                    VkPipeline *out_pipeline,
++                    VkPipelineLayout *out_pipeline_layout,
++                    VkDescriptorSet *out_descriptor_set)
++{
++	if (cv == NULL || !cv->frame.active || !cv->frame.one_pass || view_index >= cv->frame.view_count) {
++		return false;
++	}
++	struct vk_bundle *vk = cv->r->vk;
++	const struct comp_video_pipelines *p = cv->frame.p;
++	VkDescriptorBufferInfo buffer_info = {
++	    .buffer = mesh_ubo->buffer,
++	    .offset = mesh_ubo->offset,
++	    .range = mesh_ubo->size,
++	};
++	VkWriteDescriptorSet write = {
++	    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++	    .dstSet = p->descriptor_sets[view_index],
++	    .dstBinding = 1,
++	    .descriptorCount = 1,
++	    .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
++	    .pBufferInfo = &buffer_info,
++	};
++	vk->vkUpdateDescriptorSets(vk->device, 1, &write, 0, NULL);
++
++	*out_pipeline = p->lens[cv->frame.foveated[view_index] ? 1 : 0];
++	*out_pipeline_layout = p->pipeline_layout;
++	*out_descriptor_set = p->descriptor_sets[view_index];
++	return true;
++}
++
++void
++comp_video_record_end(struct comp_video *cv, VkCommandBuffer cmd)
++{
++	if (cv != NULL && cv->frame.active) {
++		record_owner(cv, cmd, false);
++	}
++}
++
++void
++comp_video_frame_end(struct comp_video *cv)
++{
++	if (cv->frame.active && !cv->frame.one_pass) {
++		for (uint32_t i = 0; i < cv->frame.view_count; i++) {
++			cv->frame.layer->sc_array[i] = cv->frame.sc_array[i];
++		}
++		cv->frame.layer->data.proj = cv->frame.proj;
++	}
++	U_ZERO(&cv->frame);
++}
++
++void
++comp_video_fini(struct comp_video *cv)
++{
++	if (cv->r == NULL) {
++		return;
++	}
++	struct vk_bundle *vk = cv->r->vk;
++	vk_queue_lock(vk->main_queue);
++	vk->vkDeviceWaitIdle(vk->device);
++	vk_queue_unlock(vk->main_queue);
++	for (uint32_t i = 0; i < ARRAY_SIZE(cv->pipelines); i++) {
++		struct comp_video_pipelines *p = &cv->pipelines[i];
++		for (uint32_t k = 0; k < ARRAY_SIZE(p->lens); k++) {
++			D(Pipeline, p->lens[k]);
++			D(Pipeline, p->resolve[k]);
++		}
++		D(PipelineLayout, p->pipeline_layout);
++		D(DescriptorSetLayout, p->descriptor_set_layout);
++	}
++	for (uint32_t i = 0; i < ARRAY_SIZE(cv->stand_ins); i++) {
++		stand_in_fini(vk, &cv->stand_ins[i]);
++	}
++	for (uint32_t i = 0; i < ARRAY_SIZE(cv->ubos); i++) {
++		render_buffer_fini(vk, &cv->ubos[i]);
++	}
++	D(DescriptorPool, cv->descriptor_pool);
++	D(RenderPass, cv->resolve_render_pass);
++	U_ZERO(cv);
++}
+diff --git a/src/xrt/compositor/util/comp_video.h b/src/xrt/compositor/util/comp_video.h
+new file mode 100644
+index 00000000..9187831c
+--- /dev/null
++++ b/src/xrt/compositor/util/comp_video.h
+@@ -0,0 +1,165 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Projection layers whose images are a video decoder's pictures (@ref XRT_SWAPCHAIN_CREATE_VIDEO).
++ *
++ * The decoder's buffers are imported as they are and sampled where they are. A frame with only such a layer is drawn in
++ * one pass: the distortion mesh with a fragment shader that undoes the foveation, converts the colours and corrects the
++ * white. In any other frame the picture is first drawn into an image of the compositor's own, which then stands in for
++ * the layer's image, so that every other path draws it as it draws any projection layer.
++ *
++ * @ingroup comp_util
++ */
++
++#pragma once
++
++#include "xrt/xrt_compositor.h"
++
++#include "util/u_change_log.h"
++
++#include "vk/vk_helpers.h"
++
++#include "render/render_interface.h"
++
++#include "util/comp_layer_accum.h"
++#include "util/comp_swapchain.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++
++/*
++ *
++ * Images, used by comp_swapchain.c.
++ *
++ */
++
++/*!
++ * Imports a video decoder's pictures into @p sc (@ref vk_image_collection and views), after checking the layout against
++ * the buffers' real sizes. Takes the handles of the images it imported, the others stay the caller's.
++ */
++xrt_result_t
++comp_video_import_images(struct comp_swapchain *sc,
++                         const struct xrt_swapchain_create_info *info,
++                         struct xrt_image_native *native_images,
++                         uint32_t image_count);
++
++//! Destroys the conversion and the sampler, if they were made.
++void
++comp_video_format_fini(struct vk_bundle *vk, struct comp_video_format *vf);
++
++
++/*
++ *
++ * Drawing, used by the main compositor.
++ *
++ */
++
++//! What is kept for one format (@ref comp_video_format).
++struct comp_video_pipelines
++{
++	const struct comp_video_format *format;
++	VkDescriptorSetLayout descriptor_set_layout;
++	VkPipelineLayout pipeline_layout;
++	//! One per view: a frame is done on the GPU before the next one is drawn.
++	VkDescriptorSet descriptor_sets[XRT_MAX_VIEWS];
++	//! Into an image of the compositor's own, without and with foveation.
++	VkPipeline resolve[2];
++	//! Onto the display, without and with foveation; for a render pass compatible with @ref lens_render_pass.
++	VkPipeline lens[2];
++	VkRenderPass lens_render_pass;
++};
++
++//! An image of the compositor's own that stands in for a video picture.
++struct comp_video_stand_in
++{
++	VkExtent2D extent;
++	VkDeviceMemory memory;
++	VkImage image;
++	VkImageView view;
++	VkFramebuffer framebuffer;
++	//! A swapchain only the layer paths see, during one frame.
++	struct comp_swapchain sc;
++};
++
++struct comp_video
++{
++	struct render_resources *r;
++
++	VkDescriptorPool descriptor_pool;
++	VkRenderPass resolve_render_pass;
++	struct render_buffer ubos[XRT_MAX_VIEWS];
++	struct comp_video_pipelines pipelines[COMP_VIDEO_FORMAT_COUNT];
++	struct comp_video_stand_in stand_ins[XRT_MAX_VIEWS];
++	//! Something could not be made: video layers are left out from then on.
++	bool broken;
++
++	//! The frame being drawn.
++	struct
++	{
++		bool active;
++		bool one_pass;
++		uint32_t view_count;
++		struct comp_video_pipelines *p;
++		struct comp_layer *layer;
++		//! What the layer was before a stand-in took its place.
++		struct xrt_swapchain *sc_array[XRT_MAX_VIEWS];
++		struct xrt_layer_projection_data proj;
++		VkImage images[XRT_MAX_VIEWS];
++		bool foveated[XRT_MAX_VIEWS];
++	} frame;
++
++	struct u_change_log log;
++	struct u_change_log dropped_log;
++};
++
++/*!
++ * Takes the layers out of the list that cannot be drawn: video data that does not fit its images, a video image without
++ * it, a second video layer. Before anything looks at the layers.
++ */
++void
++comp_video_check_layers(struct comp_video *cv, struct vk_bundle *vk, struct comp_layer_accum *cla);
++
++/*!
++ * Prepares the frame's video layer, if it has one. With @p why_not NULL it is drawn in one pass onto @p rgrp;
++ * otherwise, or if that cannot be done, the layer gets stand-in images until @ref comp_video_frame_end.
++ *
++ * @return true if the frame is drawn in one pass.
++ */
++bool
++comp_video_frame_begin(struct comp_video *cv,
++                       struct render_resources *r,
++                       struct render_gfx_render_pass *rgrp,
++                       struct comp_layer_accum *cla,
++                       const char *why_not);
++
++//! Records what the frame's drawing needs first: the pictures handed over by the decoder, and the stand-ins drawn.
++void
++comp_video_record_begin(struct comp_video *cv, VkCommandBuffer cmd);
++
++//! The one pass: the descriptors of a view, with the distortion's UBO. False if this frame has no such pass.
++bool
++comp_video_get_lens(struct comp_video *cv,
++                    uint32_t view_index,
++                    const struct render_sub_alloc *mesh_ubo,
++                    VkPipeline *out_pipeline,
++                    VkPipelineLayout *out_pipeline_layout,
++                    VkDescriptorSet *out_descriptor_set);
++
++//! Records the hand over of the pictures back to the decoder, after the drawing.
++void
++comp_video_record_end(struct comp_video *cv, VkCommandBuffer cmd);
++
++//! After the frame's GPU work: the layer as it was.
++void
++comp_video_frame_end(struct comp_video *cv);
++
++void
++comp_video_fini(struct comp_video *cv);
++
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/compositor/util/comp_vulkan.c b/src/xrt/compositor/util/comp_vulkan.c
+index 4fc0a5ba..88e2086b 100644
+--- a/src/xrt/compositor/util/comp_vulkan.c
++++ b/src/xrt/compositor/util/comp_vulkan.c
+@@ -449,6 +449,7 @@ create_device(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_args)
+ 	    .shader_image_gather_extended = true,
+ 	    .dual_src_blend = true,
+ 	    .shader_clip_distance = true,
++	    .sampler_ycbcr_conversion = true,
+ 	    .shader_storage_image_write_without_format = true,
+ 	    .storage_buffer_8bit_access = true,
+ 	    .null_descriptor = only_compute_queue,
+diff --git a/src/xrt/include/xrt/xrt_compositor.h b/src/xrt/include/xrt/xrt_compositor.h
+index 73a6098b..e83e121f 100644
+--- a/src/xrt/include/xrt/xrt_compositor.h
++++ b/src/xrt/include/xrt/xrt_compositor.h
+@@ -265,6 +265,39 @@ struct xrt_layer_projection_view_data
+ 	struct xrt_pose pose;
+ };
+ 
++/*!
++ * How one axis of a decoded picture is spread over the picture it stands for. The part in use is cut into an odd number
++ * of segments; the middle one has the picture's own pixels, and every segment further out has one more picture pixel
++ * for each decoded pixel: 1 in the middle, then 2, 3 and so on. One segment: no foveation.
++ */
++#define XRT_VIDEO_MAX_SEGMENTS 31
++struct xrt_layer_video_axis
++{
++	uint32_t count;
++	//! Decoded pixels of each segment.
++	uint16_t pixels[XRT_VIDEO_MAX_SEGMENTS];
++};
++
++//! The largest picture (after the foveation is undone) of a video layer: the compositor may have to keep one.
++#define XRT_VIDEO_MAX_SIZE 4096
++
++/*!
++ * A projection layer whose images are decoded video pictures (@ref XRT_SWAPCHAIN_CREATE_VIDEO): BT.709, full range,
++ * sRGB transfer. The sub images' rectangles give where the part in use starts; its size is the sum of the segments.
++ */
++struct xrt_layer_video_data
++{
++	bool on;
++	//! linear colour * scale + bias
++	float scale;
++	float bias;
++	struct
++	{
++		struct xrt_layer_video_axis x;
++		struct xrt_layer_video_axis y;
++	} v[XRT_MAX_VIEWS];
++};
++
+ /*!
+  * All the pure data values associated with a projection layer.
+  *
+@@ -276,6 +309,8 @@ struct xrt_layer_projection_data
+ 	struct xrt_layer_projection_view_data v[XRT_MAX_VIEWS];
+ 
+ 	struct xrt_layer_chroma_key_data chroma_key;
++
++	struct xrt_layer_video_data video;
+ };
+ 
+ /*!
+@@ -929,6 +964,13 @@ struct xrt_swapchain_create_info
+ 	uint32_t array_size;
+ 	uint32_t mip_count;
+ 
++	//! With @ref XRT_SWAPCHAIN_CREATE_VIDEO: where the luma and the chroma plane are in each buffer, in bytes.
++	struct
++	{
++		uint32_t offset;
++		uint32_t stride;
++	} planes[2];
++
+ 	/*
+ 	 * List of formats that could be used when creating views of the swapchain images.
+ 	 * See XR_KHR_vulkan_swapchain_format_list and VK_KHR_image_format_list
+diff --git a/src/xrt/include/xrt/xrt_defines.h b/src/xrt/include/xrt/xrt_defines.h
+index 9e0ea710..ed5cc44e 100644
+--- a/src/xrt/include/xrt/xrt_defines.h
++++ b/src/xrt/include/xrt/xrt_defines.h
+@@ -791,6 +791,12 @@ enum xrt_swapchain_create_flags
+ 	 * (XRT_ERROR_SWAPCHAIN_FLAG_VALID_BUT_UNSUPPORTED) where it has no such buffers or another swapchain has them.
+ 	 */
+ 	XRT_SWAPCHAIN_CREATE_DISPLAY_IMAGES = (1u << 4u),
++	/*!
++	 * The images are pictures of a video decoder: linear Y'CbCr DMA-BUFs with two planes in one buffer, imported
++	 * (@ref xrt_swapchain_create_info::planes). Only a projection layer with @ref xrt_layer_video_data can show
++	 * them.
++	 */
++	XRT_SWAPCHAIN_CREATE_VIDEO = (1u << 5u),
+ };
+ 
+ /*!
+diff --git a/src/xrt/ipc/server/ipc_server_handler_swapchain.c b/src/xrt/ipc/server/ipc_server_handler_swapchain.c
+index d0df9e25..8c3cfba9 100644
+--- a/src/xrt/ipc/server/ipc_server_handler_swapchain.c
++++ b/src/xrt/ipc/server/ipc_server_handler_swapchain.c
+@@ -10,6 +10,7 @@
+  * @ingroup ipc_server
+  */
+ 
++#include "util/u_handles.h"
+ #include "util/u_misc.h"
+ #include "util/u_trace_marker.h"
+ 
+@@ -162,7 +163,17 @@ ipc_handle_swapchain_import(volatile struct ipc_client_state *ics,
+ 	uint32_t index = 0;
+ 
+ 	xret = validate_swapchain_state(ics, &index);
++	if (xret == XRT_SUCCESS && (handle_count == 0 || handle_count > XRT_MAX_SWAPCHAIN_IMAGES)) {
++		IPC_ERROR(ics->server, "Swapchain import of %u images, at most %u", handle_count,
++		          XRT_MAX_SWAPCHAIN_IMAGES);
++		xret = XRT_ERROR_IPC_FAILURE;
++	}
+ 	if (xret != XRT_SUCCESS) {
++		// They are this process's own by now.
++		for (uint32_t i = 0; i < handle_count; i++) {
++			xrt_graphics_buffer_handle_t handle = handles[i];
++			u_graphics_buffer_unref(&handle);
++		}
+ 		return xret;
+ 	}
+ 
+@@ -184,6 +195,12 @@ ipc_handle_swapchain_import(volatile struct ipc_client_state *ics,
+ 	struct xrt_swapchain *xsc = NULL;
+ 	xret = xrt_comp_import_swapchain(ics->xc, info, xins, handle_count, &xsc);
+ 	if (xret != XRT_SUCCESS) {
++		if ((info->create & XRT_SWAPCHAIN_CREATE_VIDEO) != 0) {
++			// The ones the compositor did not take.
++			for (uint32_t i = 0; i < handle_count; i++) {
++				u_graphics_buffer_unref(&xins[i].handle);
++			}
++		}
+ 		return xret;
+ 	}
+ 
