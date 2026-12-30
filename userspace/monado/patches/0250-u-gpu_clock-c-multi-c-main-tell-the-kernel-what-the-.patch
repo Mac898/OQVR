@@ -1,0 +1,582 @@
+From 7306153fd8a4e04b1c4eefd7c071e61fc0103891 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 30 Dec 2026 20:36:09 +1100
+Subject: [PATCH] u/gpu_clock, c/multi, c/main: tell the kernel what the GPU's
+ clock is for
+
+Reports the refresh period, the part of it the GPU may be busy and late pictures to the kernel's
+frame_report file, if its driver has one (msm.oqvr_gpu_frame_clock=1, off by default). The budget is the
+period less the pacing's margin, and half of the period with a menu, a second layer or the room in the
+picture and while an application misses two refreshes in a second. OQVR_GPU_CLOCK=0 sends none.
+---
+ src/xrt/auxiliary/util/CMakeLists.txt         |   2 +
+ src/xrt/auxiliary/util/u_gpu_clock.c          | 150 ++++++++++++++++++
+ src/xrt/auxiliary/util/u_gpu_clock.h          |  90 +++++++++++
+ src/xrt/compositor/main/comp_window_q2kms.c   |   4 +
+ .../compositor/multi/comp_multi_compositor.c  |  13 +-
+ src/xrt/compositor/multi/comp_multi_private.h |   5 +-
+ src/xrt/compositor/multi/comp_multi_system.c  |  17 +-
+ tests/CMakeLists.txt                          |   2 +
+ tests/tests_gpu_clock.cpp                     | 107 +++++++++++++
+ 9 files changed, 386 insertions(+), 4 deletions(-)
+ create mode 100644 src/xrt/auxiliary/util/u_gpu_clock.c
+ create mode 100644 src/xrt/auxiliary/util/u_gpu_clock.h
+ create mode 100644 tests/tests_gpu_clock.cpp
+
+diff --git a/src/xrt/auxiliary/util/CMakeLists.txt b/src/xrt/auxiliary/util/CMakeLists.txt
+index ba359153..b155fded 100644
+--- a/src/xrt/auxiliary/util/CMakeLists.txt
++++ b/src/xrt/auxiliary/util/CMakeLists.txt
+@@ -62,6 +62,8 @@ add_library(
+ 	u_frame.h
+ 	u_frame_log.c
+ 	u_frame_log.h
++	u_gpu_clock.c
++	u_gpu_clock.h
+ 	u_frameserver.c
+ 	u_frameserver.h
+ 	u_frameserver_ni.c
+diff --git a/src/xrt/auxiliary/util/u_gpu_clock.c b/src/xrt/auxiliary/util/u_gpu_clock.c
+new file mode 100644
+index 00000000..5e1a95f8
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_gpu_clock.c
+@@ -0,0 +1,150 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Reports for the kernel's choice of the GPU's clock, see u_gpu_clock.h.
++ * @ingroup aux_util
++ */
++
++#include "u_gpu_clock.h"
++
++#include "os/os_time.h"
++#include "util/u_debug.h"
++#include "util/u_logging.h"
++#include "util/u_misc.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <inttypes.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++DEBUG_GET_ONCE_BOOL_OPTION(gpu_clock, "OQVR_GPU_CLOCK", true)
++DEBUG_GET_ONCE_OPTION(gpu_clock_file,
++                      "OQVR_GPU_CLOCK_FILE",
++                      "/sys/bus/platform/devices/3d00000.gpu/frame_report")
++
++#define REPORT_PERIOD_NS (100 * (int64_t)U_TIME_1MS_IN_NS)
++#define REPEATED_HOLD_NS (1000 * (int64_t)U_TIME_1MS_IN_NS)
++
++static _Thread_local struct
++{
++	uint32_t layers;
++	bool late, repeated;
++
++	bool opened;
++	int fd;
++	struct u_gpu_clock clock;
++} g;
++
++bool
++u_gpu_clock_next(struct u_gpu_clock *gc,
++                 const struct u_gpu_clock_frame *frame,
++                 int64_t now_ns,
++                 char *out_text,
++                 size_t size)
++{
++	if (frame->repeated) {
++		gc->repeated_before_ns = gc->last_repeated_ns;
++		gc->last_repeated_ns = now_ns;
++	}
++	const bool may_grow = frame->more || frame->layers > 1 ||
++	                      (gc->repeated_before_ns != 0 && now_ns - gc->repeated_before_ns < REPEATED_HOLD_NS);
++
++	int64_t budget_ns = frame->period_ns - frame->margin_ns;
++	if (may_grow && budget_ns > frame->period_ns / 2) {
++		budget_ns = frame->period_ns / 2;
++	}
++	const int64_t period_us = frame->period_ns / 1000;
++	const int64_t budget_us = budget_ns / 1000;
++	if (period_us <= 0 || budget_us <= 0) {
++		return false;
++	}
++
++	// The measured period and the margin move by a few us from frame to frame: that is no change.
++	const int64_t slack_us = period_us / 32;
++	const bool changed = llabs(period_us - gc->period_us) > slack_us || llabs(budget_us - gc->budget_us) > slack_us;
++	if (!frame->late && !changed && now_ns - gc->last_report_ns < REPORT_PERIOD_NS) {
++		return false;
++	}
++	gc->last_report_ns = now_ns;
++	gc->period_us = period_us;
++	gc->budget_us = budget_us;
++	snprintf(out_text, size, "%" PRId64 " %" PRId64 " %d", period_us, budget_us, frame->late ? 1 : 0);
++	return true;
++}
++
++void
++u_gpu_clock_begin(void)
++{
++	g.layers = 0;
++	g.late = false;
++	g.repeated = false;
++}
++
++void
++u_gpu_clock_client_late(void)
++{
++	g.late = true;
++}
++
++void
++u_gpu_clock_client_repeated(void)
++{
++	g.repeated = true;
++}
++
++void
++u_gpu_clock_layers(uint32_t count)
++{
++	g.layers = count;
++}
++
++static void
++open_file(void)
++{
++	g.opened = true;
++	g.fd = -1;
++	const char *path = debug_get_option_gpu_clock_file();
++	if (!debug_get_bool_option_gpu_clock()) {
++		U_LOG_I("GPU clock: no reports to the kernel (OQVR_GPU_CLOCK)");
++		return;
++	}
++	g.fd = open(path, O_WRONLY | O_CLOEXEC);
++	if (g.fd < 0) {
++		U_LOG_I("GPU clock: the kernel's own choice (%s: %s)", path, strerror(errno));
++		return;
++	}
++	U_LOG_I("GPU clock: from the frames (%s)", path);
++}
++
++void
++u_gpu_clock_shown(int64_t period_ns, int64_t margin_ns, bool more, bool own_late)
++{
++	if (!g.opened) {
++		open_file();
++	}
++	if (g.fd < 0) {
++		return;
++	}
++
++	const struct u_gpu_clock_frame frame = {
++	    .period_ns = period_ns,
++	    .margin_ns = margin_ns,
++	    .layers = g.layers,
++	    .more = more,
++	    .late = g.late || own_late,
++	    .repeated = g.repeated,
++	};
++	char text[64];
++	if (!u_gpu_clock_next(&g.clock, &frame, os_monotonic_get_ns(), text, sizeof(text))) {
++		return;
++	}
++	if (pwrite(g.fd, text, strlen(text), 0) < 0) {
++		U_LOG_W("GPU clock: no more reports, '%s' was refused: %s", text, strerror(errno));
++		close(g.fd);
++		g.fd = -1;
++	}
++}
+diff --git a/src/xrt/auxiliary/util/u_gpu_clock.h b/src/xrt/auxiliary/util/u_gpu_clock.h
+new file mode 100644
+index 00000000..c4121716
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_gpu_clock.h
+@@ -0,0 +1,90 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Tells the kernel what the GPU has to do in a refresh, so that it can choose the GPU's clock.
++ *
++ * The kernel's side is off unless its driver was loaded with msm.oqvr_gpu_frame_clock=1; without its file nothing
++ * happens here. A report is the refresh period, the part of it that the GPU may be busy, and whether a picture was late
++ * because of the GPU. The kernel chooses the lowest clock for that, and the top one at once after a late picture.
++ * Without reports for a quarter of a second it chooses as it does without this.
++ *
++ * The part is the period less the margin the compositor's pacing keeps before the vblank. While the load may grow from
++ * one refresh to the next it is half of the period, the kernel's own rule: with a menu, a second layer or the room in
++ * the picture, and while an application has no new picture for two refreshes in a second.
++ *
++ * All calls are from the compositor's thread.
++ *
++ * @ingroup aux_util
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++//! What one refresh was like.
++struct u_gpu_clock_frame
++{
++	int64_t period_ns;
++	int64_t margin_ns;
++	//! Layers of all clients and of the system.
++	uint32_t layers;
++	//! The room, or anything else that is drawn besides the layers.
++	bool more;
++	//! A picture was not ready for this refresh because the GPU was not done with it.
++	bool late;
++	//! The application had no new picture for this refresh, for whatever reason.
++	bool repeated;
++};
++
++struct u_gpu_clock
++{
++	int64_t last_report_ns;
++	//! The last two refreshes without a new picture.
++	int64_t last_repeated_ns, repeated_before_ns;
++	int64_t period_us, budget_us;
++};
++
++/*!
++ * The report for a frame at @p now_ns in @p out_text, or false if none is due: one is when a picture was late, when the
++ * numbers change and every tenth of a second.
++ */
++bool
++u_gpu_clock_next(struct u_gpu_clock *gc,
++                 const struct u_gpu_clock_frame *frame,
++                 int64_t now_ns,
++                 char *out_text,
++                 size_t size);
++
++/*
++ * From the part of the compositor that takes the clients' frames to the target that shows them (thread-local).
++ */
++
++//! A new frame of the compositor.
++void
++u_gpu_clock_begin(void);
++
++//! A client's picture for this refresh is still on the GPU, and it has no other new one.
++void
++u_gpu_clock_client_late(void);
++
++//! A client has no new picture for this refresh.
++void
++u_gpu_clock_client_repeated(void);
++
++void
++u_gpu_clock_layers(uint32_t count);
++
++//! The frame is on the display: reports it if that is due. @p own_late: the compositor's own drawing missed its vblank.
++void
++u_gpu_clock_shown(int64_t period_ns, int64_t margin_ns, bool more, bool own_late);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/compositor/main/comp_window_q2kms.c b/src/xrt/compositor/main/comp_window_q2kms.c
+index b48963d5..d5fef07b 100644
+--- a/src/xrt/compositor/main/comp_window_q2kms.c
++++ b/src/xrt/compositor/main/comp_window_q2kms.c
+@@ -133,6 +133,7 @@
+ 
+ #include "util/u_debug.h"
+ #include "util/u_frame_log.h"
++#include "util/u_gpu_clock.h"
+ #include "util/u_handles.h"
+ #include "util/u_idle.h"
+ #include "util/u_stats_log.h"
+@@ -2712,6 +2713,9 @@ show_buffer(struct q2kms_target *t, int i, const struct frame_times *ft)
+ 	if (t->kms.have_vbl) {
+ 		q2kms_trace_mark(&t->trace, fid, Q2KMS_TP_VBLANK, t->kms.vbl_ns);
+ 		q2kms_trace_set_late(&t->trace, fid, late || t->pace.skipped_vblanks != skipped_before);
++		// A wake-up that came late is not the GPU's doing, and a clock would not cure it.
++		const bool own_late = late && wake_late_ms < 1.0;
++		u_gpu_clock_shown(t->pace.period_ns, t->pace.margin_ns, room, own_late);
+ 		if (t->flip_log != NULL) {
+ 			struct u_frame_log_flip f = {.vblank_ns = t->kms.vbl_ns,
+ 			                             .seq = t->kms.vbl_seq,
+diff --git a/src/xrt/compositor/multi/comp_multi_compositor.c b/src/xrt/compositor/multi/comp_multi_compositor.c
+index 8fc23dc5..694de222 100644
+--- a/src/xrt/compositor/multi/comp_multi_compositor.c
++++ b/src/xrt/compositor/multi/comp_multi_compositor.c
+@@ -346,6 +346,9 @@ run_func(void *ptr)
+ 		// We now know that we should wait.
+ 		mc->wait_thread.waiting = true;
+ 
++		// The client does not touch the progress slot while this thread waits.
++		__atomic_store_n(&mc->wait_thread.on_gpu_for_ns, mc->progress.data.display_time_ns, __ATOMIC_RELEASE);
++
+ 		os_thread_helper_unlock(&mc->wait_thread.oth);
+ 
+ 		if (xcsem != NULL) {
+@@ -354,6 +357,7 @@ run_func(void *ptr)
+ 		if (xcf != NULL) {
+ 			wait_fence(mc, &xcf);
+ 		}
++		__atomic_store_n(&mc->wait_thread.on_gpu_for_ns, 0, __ATOMIC_RELEASE);
+ 
+ 		// Sample time outside of lock.
+ 		int64_t now_ns = os_monotonic_get_ns();
+@@ -1131,18 +1135,21 @@ log_frame_time_diff(int64_t frame_time_ns, int64_t display_time_ns)
+ 	LOG_FRAME_LAG("Frame %s by %.2fms!", late ? "late" : "early", time_ns_to_ms_f(diff_ns));
+ }
+ 
+-void
++bool
+ multi_compositor_deliver_any_frames(struct multi_compositor *mc, int64_t display_time_ns)
+ {
++	bool delivered = false;
++
+ 	os_mutex_lock(&mc->slot_lock);
+ 
+ 	if (!mc->scheduled.active) {
+ 		os_mutex_unlock(&mc->slot_lock);
+-		return;
++		return false;
+ 	}
+ 
+ 	if (time_is_greater_then_or_within_half_ms(display_time_ns, mc->scheduled.data.display_time_ns)) {
+ 		slot_move_and_clear_locked(mc, &mc->delivered, &mc->scheduled);
++		delivered = true;
+ 
+ 		int64_t frame_time_ns = mc->delivered.data.display_time_ns;
+ 		if (!time_is_within_half_ms(frame_time_ns, display_time_ns)) {
+@@ -1151,6 +1158,8 @@ multi_compositor_deliver_any_frames(struct multi_compositor *mc, int64_t display
+ 	}
+ 
+ 	os_mutex_unlock(&mc->slot_lock);
++
++	return delivered;
+ }
+ 
+ void
+diff --git a/src/xrt/compositor/multi/comp_multi_private.h b/src/xrt/compositor/multi/comp_multi_private.h
+index 1c7c4843..e368b09e 100644
+--- a/src/xrt/compositor/multi/comp_multi_private.h
++++ b/src/xrt/compositor/multi/comp_multi_private.h
+@@ -166,6 +166,9 @@ struct multi_compositor
+ 		//! Is the thread waiting, if so the client should block.
+ 		bool waiting;
+ 
++		//! Display time of the frame whose GPU work is waited for, else 0. Atomic.
++		int64_t on_gpu_for_ns;
++
+ 		/*!
+ 		 * Is the client thread blocked?
+ 		 *
+@@ -245,7 +248,7 @@ multi_compositor_push_event(struct multi_compositor *mc, const union xrt_session
+  * @ingroup comp_multi
+  * @private @memberof multi_compositor
+  */
+-void
++bool
+ multi_compositor_deliver_any_frames(struct multi_compositor *mc, int64_t display_time_ns);
+ 
+ /*!
+diff --git a/src/xrt/compositor/multi/comp_multi_system.c b/src/xrt/compositor/multi/comp_multi_system.c
+index f6e1c50b..c3c6fcce 100644
+--- a/src/xrt/compositor/multi/comp_multi_system.c
++++ b/src/xrt/compositor/multi/comp_multi_system.c
+@@ -25,6 +25,7 @@
+ #include "util/u_wait.h"
+ #include "util/u_debug.h"
+ #include "util/u_frame_log.h"
++#include "util/u_gpu_clock.h"
+ #include "util/u_trace_marker.h"
+ #include "util/u_distortion_mesh.h"
+ #include "util/u_thread_priority.h"
+@@ -304,6 +305,7 @@ transfer_layers_locked(struct multi_system_compositor *msc, int64_t display_time
+ 	// To mark latching.
+ 	int64_t now_ns = os_monotonic_get_ns();
+ 	u_frame_log_shown_begin();
++	u_gpu_clock_begin();
+ 
+ 	size_t count = 0;
+ 	for (size_t k = 0; k < ARRAY_SIZE(array); k++) {
+@@ -315,7 +317,8 @@ transfer_layers_locked(struct multi_system_compositor *msc, int64_t display_time
+ 		}
+ 
+ 		// Even if it's not shown, make sure that frames are delivered.
+-		multi_compositor_deliver_any_frames(mc, display_time_ns);
++		const int64_t on_gpu_for_ns = __atomic_load_n(&mc->wait_thread.on_gpu_for_ns, __ATOMIC_ACQUIRE);
++		const bool delivered = multi_compositor_deliver_any_frames(mc, display_time_ns);
+ 
+ 		// None of the data in this slot is valid, don't check access it.
+ 		if (!mc->delivered.active) {
+@@ -341,6 +344,12 @@ transfer_layers_locked(struct multi_system_compositor *msc, int64_t display_time
+ 		// The list_and_timing_lock is held when callign this function.
+ 		multi_compositor_latch_frame_locked(mc, now_ns, system_frame_id);
+ 		u_frame_log_shown_add((uint32_t)k, mc->delivered.data.frame_id);
++		if (!delivered) {
++			u_gpu_clock_client_repeated();
++			if (on_gpu_for_ns != 0 && on_gpu_for_ns <= display_time_ns + U_TIME_HALF_MS_IN_NS) {
++				u_gpu_clock_client_late();
++			}
++		}
+ 
+ 		array[count++] = msc->clients[k];
+ 	}
+@@ -420,6 +429,12 @@ transfer_layers_locked(struct multi_system_compositor *msc, int64_t display_time
+ 		sl->layers(sl, xc, display_time_ns);
+ 	}
+ 
++	uint32_t layers = sl != NULL && !msc->user_absent && sl->shown != NULL ? 1 : 0;
++	for (size_t k = 0; k < count; k++) {
++		layers += array[k]->delivered.layer_count;
++	}
++	u_gpu_clock_layers(layers);
++
+ 	log_layers(msc, array, count, sl != NULL && !msc->user_absent ? sl->shown : NULL);
+ }
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 961fa45a..2bda86f1 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -9,6 +9,7 @@ set(tests
+     tests_cxx_wrappers
+     tests_deque
+     tests_frame_log
++    tests_gpu_clock
+     tests_turn_error
+     tests_generic_callbacks
+     tests_glue_device
+@@ -107,6 +108,7 @@ target_link_libraries(tests_glue_traits PRIVATE xrt-interfaces aux_glue)
+ target_link_libraries(tests_history_buf PRIVATE aux_math)
+ target_link_libraries(tests_lowpass_float PRIVATE aux_math)
+ target_link_libraries(tests_frame_log PRIVATE aux_util)
++target_link_libraries(tests_gpu_clock PRIVATE aux_util)
+ target_link_libraries(tests_turn_error PRIVATE aux_util)
+ target_link_libraries(tests_lowpass_integer PRIVATE aux_math)
+ target_link_libraries(tests_quatexpmap PRIVATE xrt-external-tinyceres aux_math)
+diff --git a/tests/tests_gpu_clock.cpp b/tests/tests_gpu_clock.cpp
+new file mode 100644
+index 00000000..2c1f9b34
+--- /dev/null
++++ b/tests/tests_gpu_clock.cpp
+@@ -0,0 +1,107 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief The reports for the kernel's choice of the GPU's clock: when one is due and what it says.
++ */
++
++#include "util/u_gpu_clock.h"
++
++#include "catch_amalgamated.hpp"
++
++#include <cstdio>
++
++namespace {
++
++constexpr int64_t kPeriod = 8333333;
++constexpr int64_t kMs = 1000000;
++
++struct Reports
++{
++	struct u_gpu_clock gc = {};
++	struct u_gpu_clock_frame frame = {kPeriod, 5 * kMs / 2, 1, false, false, false};
++	int64_t now = 1000 * kMs;
++	int period = 0, budget = 0, late = 0;
++
++	bool
++	next()
++	{
++		char text[64] = "";
++		now += kPeriod;
++		if (!u_gpu_clock_next(&gc, &frame, now, text, sizeof(text))) {
++			return false;
++		}
++		REQUIRE(sscanf(text, "%d %d %d", &period, &budget, &late) == 3);
++		return true;
++	}
++};
++
++} // namespace
++
++TEST_CASE("gpu_clock")
++{
++	Reports r;
++	REQUIRE(r.next());
++	CHECK(r.period == 8333);
++	CHECK(r.budget == 5833);
++	CHECK(r.late == 0);
++
++	SECTION("ten a second while nothing changes")
++	{
++		int n = 0;
++		for (int i = 0; i < 120; i++) {
++			n += r.next();
++		}
++		CHECK(n >= 9);
++		CHECK(n <= 11);
++	}
++
++	SECTION("a late picture at once, and each of them")
++	{
++		r.frame.late = true;
++		REQUIRE(r.next());
++		CHECK(r.late == 1);
++		CHECK(r.next());
++		r.frame.late = false;
++		CHECK_FALSE(r.next());
++	}
++
++	SECTION("half of the period while something else is drawn")
++	{
++		r.frame.layers = 2;
++		REQUIRE(r.next());
++		CHECK(r.budget == 4166);
++		r.frame.layers = 1;
++		REQUIRE(r.next());
++		CHECK(r.budget == 5833);
++		r.frame.more = true;
++		REQUIRE(r.next());
++		CHECK(r.budget == 4166);
++	}
++
++	SECTION("and for a second after two refreshes without a new picture")
++	{
++		r.frame.repeated = true;
++		CHECK_FALSE(r.next());
++		REQUIRE(r.next());
++		CHECK(r.budget == 4166);
++		CHECK(r.late == 0);
++		r.frame.repeated = false;
++		for (int i = 0; i < 100; i++) {
++			r.next();
++		}
++		CHECK(r.budget == 4166);
++		for (int i = 0; i < 40; i++) {
++			r.next();
++		}
++		CHECK(r.budget == 5833);
++	}
++
++	SECTION("a margin larger than half of the period stays")
++	{
++		r.frame.margin_ns = 5 * kMs;
++		r.frame.layers = 3;
++		REQUIRE(r.next());
++		CHECK(r.budget == 3333);
++	}
++}
+-- 
+2.53.0
+
