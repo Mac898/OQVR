@@ -37,7 +37,6 @@ Released. The [release notes](beta0.6.md) say which of these have run on a heads
 - Deep sleep that lasts for days, and lower power use.
 - Motion smoothing for applications below the display's rate.
 - More work moved to the display hardware and the DSPs.
-- Pairing new controllers.
 
 ## beta0.9
 
@@ -54,6 +53,7 @@ Released. The [release notes](beta0.6.md) say which of these have run on a heads
 
 ## Also open
 
+- Pairing new controllers.
 - New frames per second in SteamVR.
 - H.264 without picture artefacts.
 - Streaming over IPv6.

@@ -8,11 +8,12 @@ Read [safety.md](safety.md) first. Each component's own page is in its folder ([
 | [safety.md](safety.md) | what can damage the headset, and who can reach it |
 | [building.md](building.md) | building everything, from the kernel to the app and the PC server |
 | [developer-guide.md](developer-guide.md) | how the system fits together, logs, contributing |
+| [packages.md](packages.md) | making a program that installs on the headset |
 | [booting.md](booting.md) | the jump into Linux, the USB link and the return to Android |
 | [led-diag-code.md](led-diag-code.md) | reading the LED when a boot brings up no USB |
 | [hardware/](hardware/README.md) | hardware reference, one page per topic |
 | [release/roadmap.md](release/roadmap.md) | what is planned |
-| [release/beta0.6.md](release/beta0.6.md), [beta0.5](release/beta0.5.md) | release notes |
+| [release/beta0.7.md](release/beta0.7.md), [beta0.6](release/beta0.6.md), [beta0.5](release/beta0.5.md) | release notes |
 
 ## Conventions
 

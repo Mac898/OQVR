@@ -1,6 +1,6 @@
 # User guide
 
-Read [safety.md](safety.md) first. The [release notes](release/beta0.6.md) list what the release contains, what was tested
+Read [safety.md](safety.md) first. The [release notes](release/beta0.7.md) list what the release contains, what was tested
 and the known limits.
 
 ## What you need
@@ -8,7 +8,7 @@ and the known limits.
 - A Quest 2 with working root (`su`) for the Android boot you launch from. This project does not provide or recommend a
   way to get root.
 - Developer mode and USB debugging, as Meta's developer documentation describes, and `adb` on the PC.
-- Quest OS v76 to v2.10. Few are tested ([which](release/beta0.6.md#supported-quest-os-and-requirements));
+- Quest OS v76 to v2.10. Few are tested ([which](release/beta0.7.md#supported-quest-os-and-requirements));
   the app warns on the others. v74 and older are unsupported.
 - A Wi-Fi network: WPA2, WPA3, open or enterprise (PEAP or TTLS).
 - Touch controllers paired in Android. Linux cannot pair new ones.
@@ -19,7 +19,7 @@ and the known limits.
 
 1. Run `apk/install.sh open-quest-vr.apk`. It installs the app and checks the installed file. Add `--replace` if an app
    signed with another key is installed. The release's signing certificate is in the
-   [release notes](release/beta0.6.md#install-and-upgrade); `apksigner` checks it.
+   [release notes](release/beta0.7.md#install-and-upgrade); `apksigner` checks it.
 2. In the headset's library, open "Unknown sources" and start OQVR.
 3. Allow it in your root tool's prompt.
 
@@ -90,6 +90,9 @@ A report collects the logs of the last session, without network addresses, names
 after each return. **Download report** copies the newest to `/sdcard/Android/data/org.openquestvr.userspace/files/`, from
 where `adb pull` gets it. Send it with a problem report, together with the Quest OS build.
 
+The system menu's System page makes a report of the running session. With the read-write volume it is kept there, where
+the app does not reach it; fetch it over SSH.
+
 ### Advanced
 
 A normal setup needs nothing here.
@@ -147,7 +150,11 @@ installed stays.
 Press Launch and confirm. **The launch refuses** with a reason and the measured value when something does not fit: battery
 below 40 % or above 42 C (or below 10 % or 3.5 V on the pack's own gauge), no root password, Android still starting, no
 root, a headset that is not a Quest 2, or no loader for the Quest OS build. If the jump fails, the headset restarts into
-Android.
+Android. If it says that Android's secure memory is in the way, press Launch again; if that does not help, restart the
+headset.
+
+The display lists the steps of the start, and a failed one in red with its reason. The first start of a new release also
+installs the VR programs' [packages](packages.md), and the display counts them.
 
 The front LED shows the progress. The lobby appears once it has left red.
 
@@ -207,8 +214,8 @@ the lobby gives it up. With "Connect automatically" on, it then tries the PC eve
 ## Steam Link
 
 With [SteamVR imported](#get-steamvr), the system menu has **Steam Link**. It streams from SteamVR on your PC, until
-**End, lobby** ends it. The lobby comes back after every stream and says why it ended; after a stop for heat, or a
-sleep, press the power key for it. **Experimental.**
+**End, lobby** ends it. When a stream ends, the lobby comes back and says why; after a stop for heat, or a sleep,
+press the power key for it. **Experimental.**
 
 On the PC, once:
 
@@ -228,7 +235,8 @@ app shows it after the return to Android.
 While no video comes, the menu opens and shows the address and what to check on the PC. It closes when the picture is
 there. The address page and this one have not run on a headset.
 
-- Restart SteamVR on the PC before you connect again. A reconnect to a running SteamVR gave a poor stream.
+- When the PC goes silent for 15 s, the headset connects again by itself. SteamVR on the PC sometimes stops sending in
+  mid-stream; restart it there if the picture does not come back. This reconnecting has not run on a headset yet.
 - The PC sees Quest 2 Touch controllers. The left menu button opens the PC's dashboard; the right Meta button opens the
   headset's own [menu](#the-system-menu).
 - While an overlay of the headset's own SteamVR is shown, the stream's colours are wrong (magenta and green). The PC's own
@@ -255,8 +263,7 @@ Turn it off, or pull the cable. An app you copied in is installed [by a command]
 ## The system menu
 
 A short press of the right Meta button opens the menu over any application and pauses it; holding the button recentres
-the view. It has been used over the lobby and in a Steam Link game, before it had tabs; the tabs and the boundary page
-have not run on a headset.
+the view. It has been used worn over the lobby, and in a Steam Link game before it had tabs.
 
 The tabs on the left stay in view. The menu always opens on Home. B goes back, and closes the menu from Home. An entry that
 cannot be used now is grey and says why.
@@ -277,18 +284,18 @@ The volume is a slider: point at it and hold the trigger, or push the thumbstick
 step of 0.75 dB; Bluetooth headphones have steps of 3 dB. The speaker starts at -15 dB. A level you set is remembered, one
 for the speaker and one for wired headphones.
 
-The controllers report their batteries in steps of 10 %. At 20 % a notice comes once. That fits alkaline cells; rechargeable
-ones have a lower voltage and may read low while they still have charge.
-
 The headset's volume buttons change the same level by 3 dB a press, and go on while one is held. They do nothing while the
 headset sleeps or is locked. Not tried on a headset yet.
+
+The controllers report their batteries in steps of 10 %. At 20 % a notice comes once. That fits alkaline cells; rechargeable
+ones have a lower voltage and may read low while they still have charge.
 
 A new rate counts from the next start of the lobby or Steam Link. The display itself stays at 120 Hz, so 120 moves the
 smoothest. The time shows once the headset has it from the internet; it is in the time zone Android had when you started Linux.
 
 **The boundary** is a circle of 1 m around the centre of the play space. A wall appears when your head or a controller
 comes within 0.5 m of it. **Do not rely on it for your safety**: it knows nothing of the room, draws nothing without a
-tracked position, and has not been tested on a headset.
+tracked position, and can appear when tracking jumps. It has been tried once: the wall was seen in time.
 
 ## Bluetooth
 
@@ -360,7 +367,7 @@ the cable in**, and always does above 4.10 V. Charge in Android.
 | battery above 59 C, below 10 %, or below 3.5 V, three readings in a row | the headset returns to Android |
 | a part of the chip at 115 C, or one that stays hot after the stream stopped | the headset returns to Android |
 
-The lower clocks and the stops at 110 and 115 C are new and have not been reached on a headset.
+The lower clocks and the stops at 110 and 115 C have not been reached on a headset.
 Linux does not measure how warm the outside gets. Take the headset off if it feels hot.
 
 "The battery is not charging" in the headset means that charging is off until the next start of Linux. "Charging is
@@ -379,7 +386,9 @@ paused" gives the reason and ends by itself. Streaming with head tracking is the
 | Linux has no Wi-Fi, but the last start did (the lobby says "Wi-Fi did not start this time") | return to Android and start Linux again |
 | Steam Link says there is no video decoder (the lobby says that it did not start) | return to Android and start Linux again |
 | Steam Link waits for video | see [what the PC needs](#steam-link) |
-| Steam Link streams poorly after a reconnect | restart SteamVR on the PC, then connect again |
+| Steam Link's picture freezes or stays poor | restart SteamVR on the PC |
+| The launch says Android's secure memory is in the way | press Launch again; if it stays, restart the headset |
+| The view slides away, or the controllers hang in the air | mirrors, windows, switched-off TVs and other large glossy surfaces mislead the cameras. Cover them or face away from them |
 | You are too tall or too short in VR | take the headset off and put it on again in your usual position. If that does not help, [set the floor](#the-floor) again |
 | The lobby does not list the PC | check the [firewall](#streaming-1), or enter the PC's address in the app or the system menu |
 

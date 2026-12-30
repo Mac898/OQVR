@@ -23,7 +23,7 @@ Read [docs/safety.md](docs/safety.md) first. Some mistakes on this hardware can'
 - [User guide](docs/user-guide.md): install the app, start Linux, stream from a PC
 - [Building](docs/building.md): build everything yourself
 - [Developer guide](docs/developer-guide.md): how the system fits together, and how to work on it
-- [Release notes](docs/release/beta0.6.md): what is new in beta0.6 and 0.6.1, known issues and a FAQ
+- [Release notes](docs/release/beta0.7.md): what is new in beta0.7 and what was tested
 - [All documentation](docs/README.md), with the [hardware reference](docs/hardware/README.md)
 
 ## Status
@@ -34,25 +34,25 @@ the code is here and has not run on a headset.
 | Part | State |
 |---|---|
 | CPUs, frequency scaling, idle, fan | Works. The clock limits for a hot chip: not run |
-| Display (120 Hz), GPU (Turnip) | Works |
+| Display (120 Hz), GPU (Turnip) | Works. 90 and 72 Hz for applications: seen on a table only |
 | Wi-Fi, SSH, USB network link | Works; SSH and streaming over IPv4 only. In about 1 of 60 starts the Wi-Fi chip does not come up |
 | IMU, proximity sensor, lens slider, keys | Works |
 | Tracking cameras | Works while the display is on |
 | Speaker, headphones, microphones | Works |
 | Video decoder | Works with limits: HEVC is clean at 120 fps, H.264 shows artefacts. In about 1 of 75 starts it does not come up |
 | Battery gauge | Works. Its readings decide when Linux charges, and a low or hot battery returns the headset to Android. Linux never writes to it |
-| Charging | Works with limits: at most 0.5 A, up to 4.10 V, so the battery can drain with the cable in |
+| Charging | Works with limits: at most 0.5 A, up to 4.10 V, so the battery can drain with the cable in. Faster charging is off; 0.70 A has run on a table, more has not |
 | Internal storage | Read only. One 10 GiB file that the app owns is writable ([what was tested](docs/hardware/storage.md#what-was-tested)) |
-| OpenXR (Monado) with 6DoF head tracking | Works with limits: the lobby runs at 120 Hz. The boundary: not tried yet |
+| OpenXR (Monado) with 6DoF head tracking | Works with limits: the lobby runs at 120 Hz. The boundary: tried once, worn |
 | Streaming from a PC (WiVRn, 120 fps) | Works with limits: a 25-minute worn session with head tracking peaked at 73.6 C. WiVRn v26.11 has streamed, not yet worn |
 | Controllers: buttons, orientation, vibration | Works. No pairing in Linux |
 | Controllers: position from their LEDs | Experimental: can lose tracking in very fast play and close to the headset |
-| System menu on the Meta button, WayVR overlay | Experimental: used worn over the lobby and in a Steam Link game. The Programs list works |
+| System menu on the Meta button, WayVR overlay | Experimental: used worn over the lobby, and in a Steam Link game before it had tabs. The Programs list works |
 | SteamVR on the headset | Experimental: runs, with few new frames per second ([numbers](userspace/steamlink/README.md#frame-rates)) |
-| Steam Link | Experimental: used worn with three games ([known issues](docs/release/beta0.6.md#known-issues)) |
+| Steam Link | Experimental: used worn with three games ([known issues](docs/release/beta0.7.md#known-issues)) |
 | Bluetooth | Experimental: headphones and a gamepad pair from the menu; the headphones play sound. Keyboards, mice and gamepads in applications: not run |
 | SteamVR imported from Valve's download | Works |
-| Installing applications as packages | Not run |
+| [Packages](docs/packages.md): the VR programs and your own | The programs' packages work. Of others, one small test package has run. Updates from the package feed: not run |
 | Sleep | Works on the power key. Falling asleep when taken off works, tried by covering the sensor by hand. Suspending the system: off, one suspend has run |
 | Launch from the app, return to Android | Works, for developers |
 | Hand tracking, games on the headset | Not run: build options, off by default |
