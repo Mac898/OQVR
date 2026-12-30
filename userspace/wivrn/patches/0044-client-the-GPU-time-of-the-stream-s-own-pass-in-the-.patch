@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 30 Dec 2026 19:12:40 +1100
+Subject: [PATCH] client: the GPU time of the stream's own pass in the frame
+ statistics
+
+---
+ client/decoder/frame_stats.cpp | 22 ++++++++++++++++++++++
+ client/decoder/frame_stats.h   |  7 +++++++
+ client/scenes/stream.cpp       |  4 ++++
+ client/scenes/stream.h         |  1 +
+ 4 files changed, 34 insertions(+)
+
+diff --git a/client/decoder/frame_stats.cpp b/client/decoder/frame_stats.cpp
+index 72ea2bd6..76c25b30 100644
+--- a/client/decoder/frame_stats.cpp
++++ b/client/decoder/frame_stats.cpp
+@@ -138,6 +138,7 @@ struct period
+ 	uint64_t rendered_new = 0;
+ 	uint64_t rendered_repeat = 0;
+ 	uint64_t rendered_none = 0;
++	dist gpu_pass;
+ 	int64_t start_ns = 0;
+ 
+ 	void reset(int64_t now)
+@@ -297,6 +298,7 @@ void print_full(FILE * out, const state_t & s, const period & p, const char * se
+ 			std::string name = std::string(stage_names[int(i)]) + (e ? " eye1" : " eye0");
+ 			print_line(out, set, name.c_str(), p.d[e][int(i)]);
+ 		}
++	print_line(out, set, "gpu_pass", p.gpu_pass);
+ 	if (p.any_audio)
+ 	{
+ 		if (!s.audio_info.empty())
+@@ -357,6 +359,16 @@ void print_window(const state_t & s, const period & p, int64_t now)
+ 	             hs.quantile_ms(0.5),
+ 	             hs.quantile_ms(0.99),
+ 	             e2e.quantile_ms(0.5));
++	if (p.gpu_pass.n)
++		std::fprintf(stdout,
++		             "wivrn-stats: window gpu_pass n=%llu avg=%.2f p50=%.2f p99=%.2f max=%.2f ms\n",
++		             (unsigned long long)p.gpu_pass.n,
++		             p.gpu_pass.sum_ms / double(p.gpu_pass.n),
++		             p.gpu_pass.quantile_ms(0.5),
++		             p.gpu_pass.quantile_ms(0.99),
++		             double(p.gpu_pass.max) * 1e-6);
++	else
++		std::fprintf(stdout, "wivrn-stats: window gpu_pass none\n");
+ 	print_audio(stdout, p, "window", secs);
+ 	std::fflush(stdout);
+ }
+@@ -604,6 +616,16 @@ void rendered(bool any_image, bool any_new)
+ 	}
+ }
+ 
++void gpu_pass(int64_t ns)
++{
++	auto & s = st();
++	std::scoped_lock lock(s.mutex);
++	if (!s.on || !s.active)
++		return;
++	s.window.gpu_pass.add(ns);
++	s.total.gpu_pass.add(ns);
++}
++
+ void tick()
+ {
+ 	auto & s = st();
+diff --git a/client/decoder/frame_stats.h b/client/decoder/frame_stats.h
+index f6773115..0e776409 100644
+--- a/client/decoder/frame_stats.h
++++ b/client/decoder/frame_stats.h
+@@ -38,6 +38,10 @@
+ // unshown: decoded frames the renderer never used; unshown_early: of those, the ones replaced before their display
+ // time came (the decoded-frame slots, OQVR_STREAM_IMAGE_SLOTS, were too few for how long they waited).
+ //
++// GPU time of the stream scene's own pass (it draws the decoded pictures into its swapchain; the compositor's pass
++// is not in it): "wivrn-stats: window gpu_pass n=... avg=... p50=... p99=... max=... ms" each period, "none" when the
++// scene drew nothing, and a distribution in the full report.
++//
+ // Audio (ALSA backend): a second line per period, "wivrn-stats: audio window ...", once any audio was counted:
+ //   spk_frames      frames written to the playback device (stream data and silence)
+ //   spk_silence     of those, frames of silence written because no stream data was queued
+@@ -112,6 +116,9 @@ void shown(const wivrn::from_headset::feedback & feedback, int64_t complete_ns,
+ // One rendered frame of the stream scene: whether its eye images were new, repeated, or missing.
+ void rendered(bool any_image, bool any_new);
+ 
++// GPU time of the stream scene's own pass, one drawn frame.
++void gpu_pass(int64_t ns);
++
+ // Called from the render loop: prints and writes the period report when it is due.
+ void tick();
+ 
+diff --git a/client/scenes/stream.cpp b/client/scenes/stream.cpp
+index 823b88b5..b4055cf4 100644
+--- a/client/scenes/stream.cpp
++++ b/client/scenes/stream.cpp
+@@ -50,6 +50,7 @@
+ #include <ranges>
+ #include <string_view>
+ #include <thread>
++#include <utility>
+ #include <vulkan/vulkan_raii.hpp>
+ 
+ #include "wivrn_config.h"
+@@ -976,6 +977,8 @@ void scenes::stream::render(const XrFrameState & frame_state)
+ 			boost::pfr::for_each_field(timestamps, [n = 1, &timestamps2](float & t) mutable {
+ 				t = (timestamps2[n++] - timestamps2[0]) * application::get_physical_device_properties().limits.timestampPeriod / 1e9;
+ 			});
++			if (std::exchange(gpu_pass_pending, false))
++				wivrn::frame_stats::gpu_pass(int64_t(timestamps.gpu_time * 1e9f));
+ 		}
+ 	}
+ 
+@@ -1288,6 +1291,7 @@ void scenes::stream::render(const XrFrameState & frame_state)
+ 
+ 		device.resetFences(*fence);
+ 		queue.lock()->submit(submit_info, *fence);
++		gpu_pass_pending = true;
+ #if WIVRN_FEATURE_RENDERDOC
+ 		renderdoc_end(*vk_instance);
+ #endif
+diff --git a/client/scenes/stream.h b/client/scenes/stream.h
+index 2a109b8e..0402de5a 100644
+--- a/client/scenes/stream.h
++++ b/client/scenes/stream.h
+@@ -377,6 +377,7 @@ private:
+ 
+ 	vk::raii::QueryPool query_pool = nullptr;
+ 	bool query_pool_filled = false;
++	bool gpu_pass_pending = false; // the last frame drew: its timestamps are not in the statistics yet
+ 
+ 	// Used for plots
+ 	uint64_t bytes_received = 0;

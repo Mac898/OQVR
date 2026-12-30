@@ -1,0 +1,844 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 30 Dec 2026 19:12:40 +1100
+Subject: [PATCH] client: the decoder's pictures shown by the runtime in one
+ pass (OQVR_STREAM_ONE_PASS)
+
+---
+ client/application.cpp               |   2 +
+ client/application.h                 |  10 ++
+ client/decoder/decoder.h             |   8 ++
+ client/decoder/v4l2/v4l2_decoder.cpp |  51 +++++++-
+ client/decoder/v4l2/v4l2_decoder.h   |   4 +
+ client/scene.cpp                     |  27 +++++
+ client/scene.h                       |  19 +++
+ client/scenes/stream.cpp             | 175 +++++++++++++++++++++++----
+ client/scenes/stream.h               |  10 ++
+ client/xr/oqvr_video_layer.h         | 108 +++++++++++++++++
+ client/xr/video_swapchain.cpp        |  72 +++++++++++
+ client/xr/video_swapchain.h          |  49 ++++++++
+ 12 files changed, 510 insertions(+), 25 deletions(-)
+ create mode 100644 client/xr/oqvr_video_layer.h
+ create mode 100644 client/xr/video_swapchain.cpp
+ create mode 100644 client/xr/video_swapchain.h
+
+diff --git a/client/application.cpp b/client/application.cpp
+index 8d10ccb4..525793e3 100644
+--- a/client/application.cpp
++++ b/client/application.cpp
+@@ -36,6 +36,7 @@
+ #include "xr/htc_exts.h"
+ #include "xr/htc_face_tracker.h"
+ #include "xr/oqvr_set_floor.h"
++#include "xr/oqvr_video_layer.h"
+ #include "xr/to_string.h"
+ #include <algorithm>
+ #include <boost/locale.hpp>
+@@ -1417,6 +1418,7 @@ void application::initialize()
+ 	        XR_META_VULKAN_SWAPCHAIN_CREATE_INFO_EXTENSION_NAME,
+ 
+ 	        XR_OQVR_SET_FLOOR_EXTENSION_NAME,
++	        XR_OQVR_VIDEO_LAYER_EXTENSION_NAME,
+ 	};
+ 
+ 	for (const auto & i: interaction_profiles)
+diff --git a/client/application.h b/client/application.h
+index fb21f45f..16d455f1 100644
+--- a/client/application.h
++++ b/client/application.h
+@@ -395,6 +395,16 @@ public:
+ 		return instance().vk_physical_device;
+ 	}
+ 
++	static xr::instance & get_xr_instance()
++	{
++		return instance().xr_instance;
++	}
++
++	static xr::session & get_xr_session()
++	{
++		return instance().xr_session;
++	}
++
+ 	static xr::system & get_system()
+ 	{
+ 		return instance().xr_system_id;
+diff --git a/client/decoder/decoder.h b/client/decoder/decoder.h
+index cd536dca..c08d14e2 100644
+--- a/client/decoder/decoder.h
++++ b/client/decoder/decoder.h
+@@ -32,6 +32,11 @@ namespace scenes
+ class stream;
+ }
+ 
++namespace xr
++{
++class video_swapchain;
++}
++
+ namespace wivrn
+ {
+ class shard_accumulator;
+@@ -53,6 +58,9 @@ public:
+ 		// transfers between Vulkan and external engine
+ 		uint32_t foreign_queue_family = vk::QueueFamilyIgnored;
+ #endif
++		// The same picture for the runtime to read (xr::video_swapchain::enabled); null: only this client can
++		std::shared_ptr<xr::video_swapchain> video;
++		uint32_t video_image = 0;
+ 		// CLOCK_MONOTONIC ns for frame_stats (0: not known): frame complete, handed to the decoder, decoded
+ 		int64_t stats_complete_ns = 0;
+ 		int64_t stats_queued_ns = 0;
+diff --git a/client/decoder/v4l2/v4l2_decoder.cpp b/client/decoder/v4l2/v4l2_decoder.cpp
+index f0c43a18..aa54de93 100644
+--- a/client/decoder/v4l2/v4l2_decoder.cpp
++++ b/client/decoder/v4l2/v4l2_decoder.cpp
+@@ -16,6 +16,7 @@
+ #include "scenes/stream.h"
+ #include "spdlog/spdlog.h"
+ #include "utils/named_thread.h"
++#include "xr/video_swapchain.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -45,6 +46,7 @@ constexpr auto output_type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+ constexpr auto capture_type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+ constexpr unsigned int output_buffer_count = 8;
+ constexpr unsigned int capture_buffer_count = 12;
++constexpr unsigned int video_buffer_count = 2; // more: pictures the runtime still shows after this client has moved on
+ constexpr int64_t keyframe_retry_ns = 500'000'000; // a request the server has not answered with a keyframe
+ constexpr uint64_t drm_format_mod_linear = 0;
+ 
+@@ -448,6 +450,7 @@ decoder::~decoder()
+ // Back to the state before setup_device, after a failed start (the node is closed, which ends its session).
+ void decoder::reset_device()
+ {
++	video_swapchains.clear();
+ 	capture_buffers.clear();
+ 	ycbcr_sampler = nullptr;
+ 	ycbcr_conversion = nullptr;
+@@ -578,6 +581,9 @@ void decoder::import_capture_buffer(unsigned int index, const std::vector<size_t
+ 	};
+ 	ioctl_or_throw(fd.get_fd(), VIDIOC_EXPBUF, &exp, "VIDIOC_EXPBUF(CAPTURE)");
+ 	int dma_fd = exp.fd;
++	wivrn::fd_base for_runtime;
++	if (xr::video_swapchain::enabled(application::get_xr_instance()))
++		for_runtime = wivrn::fd_base(fcntl(dma_fd, F_DUPFD_CLOEXEC, 0));
+ 
+ 	const vk::DeviceSize chroma_offset = vk::DeviceSize(capture_bytesperline) * capture_height;
+ 	if (chroma_offset >= plane_lengths[0])
+@@ -687,6 +693,41 @@ void decoder::import_capture_buffer(unsigned int index, const std::vector<size_t
+ 	capture.image_view = std::move(image_view);
+ 	capture.current_layout = vk::ImageLayout::eUndefined;
+ 	capture.held_by_vulkan = false;
++	capture.dma_buf = std::move(for_runtime);
++}
++
++// The same buffers as swapchains of the runtime. Any failure leaves them to this client's own pass.
++void decoder::make_video_swapchains()
++{
++	xr::instance & instance = application::get_xr_instance();
++	if (not xr::video_swapchain::enabled(instance))
++		return;
++
++	try
++	{
++		for (size_t first = 0; first < capture_buffers.size(); first += xr::video_swapchain::max_images)
++		{
++			std::vector<int> fds;
++			for (size_t i = first; i < std::min(capture_buffers.size(), first + xr::video_swapchain::max_images); ++i)
++				fds.push_back(capture_buffers[i].dma_buf.get_fd());
++			video_swapchains.push_back(std::make_shared<xr::video_swapchain>(
++			        instance,
++			        application::get_xr_session(),
++			        capture_vk_format,
++			        vk::Extent2D{capture_width, capture_height},
++			        capture_bytesperline,
++			        capture_bytesperline * capture_height,
++			        fds));
++		}
++		spdlog::info("One pass: V4L2 decoder stream {}: the runtime reads its {} pictures", stream_index, capture_buffers.size());
++	}
++	catch (const std::exception & e)
++	{
++		video_swapchains.clear();
++		spdlog::warn("One pass: V4L2 decoder stream {}: the runtime cannot read its pictures ({}), the client draws them itself", stream_index, e.what());
++	}
++	for (auto & capture: capture_buffers)
++		capture.dma_buf = wivrn::fd_base{};
+ }
+ 
+ void decoder::initialize_capture_ownership()
+@@ -846,7 +887,8 @@ void decoder::setup_capture_queue()
+ 
+ 	setup_ycbcr_sampler();
+ 
+-	v4l2_requestbuffers req{.count = capture_buffer_count, .type = capture_type, .memory = V4L2_MEMORY_MMAP};
++	const bool for_runtime = xr::video_swapchain::enabled(application::get_xr_instance());
++	v4l2_requestbuffers req{.count = capture_buffer_count + (for_runtime ? video_buffer_count : 0), .type = capture_type, .memory = V4L2_MEMORY_MMAP};
+ 	ioctl_or_throw(fd.get_fd(), VIDIOC_REQBUFS, &req, "VIDIOC_REQBUFS(CAPTURE)");
+ 	if (!req.count)
+ 		throw std::runtime_error("iris decoder allocated no CAPTURE buffers");
+@@ -864,6 +906,7 @@ void decoder::setup_capture_queue()
+ 	}
+ 
+ 	initialize_capture_ownership();
++	make_video_swapchains();
+ 	for (uint32_t i = 0; i < capture_buffers.size(); ++i)
+ 		queue_capture_buffer(i);
+ 
+@@ -888,6 +931,7 @@ void decoder::teardown_capture_queue()
+ 		capture_streaming = false;
+ 	}
+ 
++	video_swapchains.clear();
+ 	// first destroy Vulkan imports so image views don't reference the YCbCr conversion
+ 	capture_buffers.clear();
+ 	ycbcr_sampler = nullptr;
+@@ -1308,6 +1352,11 @@ void decoder::submit_capture(unsigned int capture_index, uint64_t timestamp, int
+ 	handle->stats_decoded_ns = decoded_ns;
+ 	handle->stats_bytes = pending.bytes;
+ 	handle->stats_keyframe = pending.keyframe ? 1 : 0;
++	if (not video_swapchains.empty())
++	{
++		handle->video = video_swapchains[capture_index / xr::video_swapchain::max_images];
++		handle->video_image = capture_index % xr::video_swapchain::max_images;
++	}
+ 	if (auto scene = weak_scene.lock())
+ 		scene->push_blit_handle(accumulator, std::move(handle));
+ }
+diff --git a/client/decoder/v4l2/v4l2_decoder.h b/client/decoder/v4l2/v4l2_decoder.h
+index ff9cbcc7..48d81678 100644
+--- a/client/decoder/v4l2/v4l2_decoder.h
++++ b/client/decoder/v4l2/v4l2_decoder.h
+@@ -70,6 +70,7 @@ private:
+ 		vk::raii::ImageView image_view = nullptr;
+ 		vk::ImageLayout current_layout = vk::ImageLayout::eUndefined;
+ 		bool held_by_vulkan = false;
++		wivrn::fd_base dma_buf; // for the runtime (make_video_swapchains), closed after that
+ 	};
+ 
+ 	struct pending_frame
+@@ -103,6 +104,8 @@ private:
+ 	vk::raii::SamplerYcbcrConversion ycbcr_conversion = nullptr;
+ 	vk::raii::Sampler ycbcr_sampler = nullptr;
+ 	vk::Format capture_vk_format = vk::Format::eUndefined;
++	// The capture buffers for the runtime to read, max_images in each (none: only this client reads them).
++	std::vector<std::shared_ptr<xr::video_swapchain>> video_swapchains;
+ 
+ 	wivrn::fd_base fd;
+ 	std::vector<output_buffer> output_buffers;
+@@ -186,6 +189,7 @@ private:
+ 	void setup_ycbcr_sampler();
+ 	void import_capture_buffer(unsigned int index, const std::vector<size_t> & plane_lengths);
+ 	void initialize_capture_ownership();
++	void make_video_swapchains();
+ 	void queue_capture_buffer(unsigned int index);
+ 	void release_capture_buffer(unsigned int index);
+ 	void recycle_capture_buffers();
+diff --git a/client/scene.cpp b/client/scene.cpp
+index b9913d53..fe6172c3 100644
+--- a/client/scene.cpp
++++ b/client/scene.cpp
+@@ -396,6 +396,19 @@ void scene::set_layer_settings(XrCompositionLayerSettingsFlagsFB flags)
+ 	};
+ }
+ 
++void scene::set_video(std::array<layer::video_view, layer::max_views> views, float scale, float bias)
++{
++	assert(not layers.empty());
++	layers.back().video = layer::video_pictures{
++	        .views = std::move(views),
++	        .layer = {
++	                .type = XR_TYPE_COMPOSITION_LAYER_VIDEO_OQVR,
++	                .colorScale = scale,
++	                .colorBias = bias,
++	        },
++	};
++}
++
+ void scene::render_end()
+ {
+ 	// Fixup all pointers
+@@ -439,6 +452,20 @@ void scene::render_end()
+ 			base->next = &*i.settings;
+ 		}
+ 
++		if (i.video)
++		{
++			for (auto && [from, to]: std::views::zip(i.video->views, i.video->xr_views))
++				to = {
++				        .imageIndex = from.image,
++				        .x = {uint32_t(from.x.size()), from.x.data()},
++				        .y = {uint32_t(from.y.size()), from.y.data()},
++				};
++			i.video->layer.viewCount = i.video->xr_views.size();
++			i.video->layer.views = i.video->xr_views.data();
++			i.video->layer.next = base->next;
++			base->next = &i.video->layer;
++		}
++
+ 		openxr_layers.push_back(base);
+ 	}
+ 
+diff --git a/client/scene.h b/client/scene.h
+index 33e2f268..84bab0dc 100644
+--- a/client/scene.h
++++ b/client/scene.h
+@@ -26,11 +26,13 @@
+ #include "utils/cache.h"
+ #include "xr/actionset.h"
+ #include "xr/instance.h"
++#include "xr/oqvr_video_layer.h"
+ #include "xr/session.h"
+ #include "xr/swapchain.h"
+ #include "xr/system.h"
+ #include <inplace_vector.hpp>
+ 
++#include <array>
+ #include <cstdint>
+ #include <entt/entity/registry.hpp>
+ #include <filesystem>
+@@ -144,6 +146,21 @@ protected:
+ 		std::optional<XrCompositionLayerColorScaleBiasKHR> color_scale_bias;
+ 		std::optional<XrCompositionLayerDepthTestFB> depth_test;
+ 		std::optional<XrCompositionLayerSettingsFB> settings;
++
++		// XrCompositionLayerVideoOQVR, for an XrCompositionLayerProjection
++		struct video_view
++		{
++			uint32_t image;
++			std::vector<uint16_t> x;
++			std::vector<uint16_t> y;
++		};
++		struct video_pictures
++		{
++			std::array<video_view, max_views> views;
++			std::array<XrVideoViewOQVR, max_views> xr_views{};
++			XrCompositionLayerVideoOQVR layer{};
++		};
++		std::optional<video_pictures> video;
+ 	};
+ 
+ 	std::vector<layer> layers;
+@@ -196,6 +213,8 @@ protected:
+ 	void set_color_scale_bias(XrColor4f scale, XrColor4f bias);
+ 	void set_depth_test(bool write, XrCompareOpFB op);
+ 	void set_layer_settings(XrCompositionLayerSettingsFlagsFB flags);
++	// The last layer, a projection layer, shows images of xr::video_swapchain
++	void set_video(std::array<layer::video_view, layer::max_views> views, float scale, float bias);
+ 
+ 	void render_end();
+ 
+diff --git a/client/scenes/stream.cpp b/client/scenes/stream.cpp
+index b4055cf4..6dc515b9 100644
+--- a/client/scenes/stream.cpp
++++ b/client/scenes/stream.cpp
+@@ -20,6 +20,7 @@
+ #include "xr/body_tracker.h"
+ #include "xr/face_tracker.h"
+ #include "xr/fb_face_tracker2.h"
++#include "xr/video_swapchain.h"
+ #include "xr/space.h"
+ #include "xr/system.h"
+ #include <glm/gtc/matrix_access.hpp>
+@@ -47,6 +48,7 @@
+ #include <cstdlib>
+ #include <cmath>
+ #include <mutex>
++#include <numeric>
+ #include <ranges>
+ #include <string_view>
+ #include <thread>
+@@ -908,6 +910,112 @@ bool scenes::stream::is_gui_interactable() const
+ 	return is_interactable(gui_status);
+ }
+ 
++std::pair<float, float> scenes::stream::update_dimming(XrDuration period)
++{
++	switch (gui_status)
++	{
++		case stream_tab::hidden:
++		case stream_tab::foveation_settings:
++		case stream_tab::compact:
++		case stream_tab::overlay_only:
++			dimming = dimming - period / (1e9 * constants::stream::fade_duration);
++			break;
++		case stream_tab::stats:
++		case stream_tab::settings:
++		case stream_tab::applications:
++		case stream_tab::application_launcher:
++			dimming = dimming + period / (1e9 * constants::stream::fade_duration);
++			break;
++	}
++
++	dimming = std::clamp<float>(dimming, 0, 1);
++	float x = dimming * dimming * (3 - 2 * dimming); // Easing function
++
++	return {
++	        std::lerp(1, constants::stream::dimming_scale, x),
++	        std::lerp(0, constants::stream::dimming_bias, x),
++	};
++}
++
++bool scenes::stream::can_one_pass()
++{
++	if (not xr::video_swapchain::enabled(instance))
++		return false;
++
++	const char * why_not = nullptr;
++	for (size_t i = 0; i < view_count and not why_not; ++i)
++	{
++		const auto & handle = current_blit_handles[i];
++		if (not handle)
++		{
++			why_not = "no picture for an eye";
++			break;
++		}
++		const auto & foveation = handle->view_info.foveation[i];
++		const auto usable = [](const auto & axis, uint32_t decoded) {
++			return axis.size() % 2 == 1 and axis.size() <= XR_OQVR_VIDEO_MAX_SEGMENTS and
++			       std::accumulate(axis.begin(), axis.end(), uint32_t(0)) <= decoded;
++		};
++		const auto size = stream_defoveator::defoveated_size(foveation);
++		if (not handle->video)
++			why_not = "the runtime cannot read the decoder's pictures";
++		else if (handle->view_info.alpha)
++			why_not = "a stream with transparency";
++		else if (not usable(foveation.x, handle->extent.width) or not usable(foveation.y, handle->extent.height) or
++		         size.width <= 0 or size.width > XR_OQVR_VIDEO_MAX_SIZE or size.height <= 0 or size.height > XR_OQVR_VIDEO_MAX_SIZE)
++			why_not = "foveation the runtime cannot undo";
++	}
++	if (not why_not and foveation_center.get_layer())
++		why_not = "a layer for the runtime's own foveation";
++
++	if (std::string said = why_not ? why_not : "yes"; said != one_pass_said)
++	{
++		if (why_not)
++			spdlog::info("One pass: no, the client draws the pictures itself: {}", why_not);
++		else
++			spdlog::info("One pass: the runtime draws the decoder's pictures");
++		one_pass_said = std::move(said);
++	}
++	return not why_not;
++}
++
++void scenes::stream::submit_one_pass(const XrFrameState & frame_state, float scale, float bias)
++{
++	session.disable_passthrough();
++	render_start(false, frame_state.predictedDisplayTime);
++
++	std::array<XrCompositionLayerProjectionView, view_count> layer_view;
++	std::array<layer::video_view, view_count> video_view;
++	for (size_t i = 0; i < view_count; ++i)
++	{
++		const auto & handle = current_blit_handles[i];
++		const auto & [x, y] = handle->view_info.foveation[i];
++		layer_view[i] = {
++		        .type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW,
++		        .pose = handle->view_info.pose[i],
++		        .fov = handle->view_info.fov[i],
++		        .subImage = {
++		                .swapchain = *handle->video,
++		                .imageRect = {
++		                        .extent = {
++		                                std::accumulate(x.begin(), x.end(), int32_t(0)),
++		                                std::accumulate(y.begin(), y.end(), int32_t(0)),
++		                        },
++		                },
++		        },
++		};
++		video_view[i] = {
++		        .image = handle->video_image,
++		        .x = {x.begin(), x.end()},
++		        .y = {y.begin(), y.end()},
++		};
++		if (std::ranges::find(lent_blit_handles, handle) == lent_blit_handles.end())
++			lent_blit_handles.push_back(handle);
++	}
++	add_projection_layer(0, application::space(xr::spaces::world), layer_view);
++	set_video(std::move(video_view), scale, bias);
++}
++
+ void scenes::stream::render(const XrFrameState & frame_state)
+ {
+ 	if (state_ == state::shutdown)
+@@ -935,6 +1043,8 @@ void scenes::stream::render(const XrFrameState & frame_state)
+ 	rendered_display_time = frame_state.predictedDisplayTime;
+ 
+ 	std::shared_lock lock(decoder_mutex);
++	// Back to the decoder once the runtime has shown something else
++	std::erase_if(lent_blit_handles, [](const auto & handle) { return handle->video->is_free(handle->video_image); });
+ 	if (not frame_state.shouldRender or decoders[0].empty() or decoders[1].empty() or state_ == state::shutdown)
+ 	{
+ 		// TODO: stop/restart video stream
+@@ -1006,7 +1116,10 @@ void scenes::stream::render(const XrFrameState & frame_state)
+ 		max_height = std::max(max_height, extents[i].height);
+ 	}
+ 
+-	if (max_width > 0 and max_height > 0)
++	const bool one_pass = can_one_pass();
++	// The first frame of the client's own pass has no earlier layer to repeat
++	const bool one_pass_ended = std::exchange(one_pass_frame, one_pass) and not one_pass;
++	if (max_width > 0 and max_height > 0 and not one_pass)
+ 		ensure_swapchain(foveation_center.is_cropped(fov, valid_fov), max_width, max_height);
+ 
+ 	session.begin_frame();
+@@ -1061,6 +1174,9 @@ void scenes::stream::render(const XrFrameState & frame_state)
+ 
+ 		use_alpha = blit_handle->view_info.alpha;
+ 
++		if (one_pass)
++			continue;
++
+ #if WIVRN_USE_V4L2
+ 		if (blit_handle->foreign_queue_family != vk::QueueFamilyIgnored)
+ 		{
+@@ -1152,8 +1268,31 @@ void scenes::stream::render(const XrFrameState & frame_state)
+ 	// Allow the headset to time warp if we are redisplaying a frame
+ 	const bool full_render = (not application::get_hmd_traits().discard_frame) or repeat == repeat_mode::render or
+ 	                         std::ranges::any_of(current_blit_handles, [](const auto & h) { return h and h->feedback.times_displayed < 2; }) or
+-	                         is_gui_interactable();
+-	if (not full_render and repeat == repeat_mode::submit and last_layer_valid)
++	                         is_gui_interactable() or one_pass_ended;
++	if (one_pass)
++	{
++		// Every frame, a new picture or not: there is nothing to draw, the runtime reads the picture again anyway
++		const auto [scale, bias] = update_dimming(frame_state.predictedDisplayPeriod);
++		submit_one_pass(frame_state, scale, bias);
++		if (const configuration::openxr_post_processing_settings openxr_post_processing = application::get_config().openxr_post_processing;
++		    (openxr_post_processing.sharpening | openxr_post_processing.super_sampling) > 0)
++			set_layer_settings(openxr_post_processing.sharpening | openxr_post_processing.super_sampling);
++
++		accumulate_metrics(frame_state.predictedDisplayTime, current_blit_handles, {});
++		draw_gui(frame_state.predictedDisplayTime, frame_state.predictedDisplayPeriod);
++		try
++		{
++			render_end();
++		}
++		catch (std::system_error & e)
++		{
++			if (e.code().category() == xr::error_category() and e.code().value() == XR_ERROR_POSE_INVALID)
++				spdlog::info("Invalid pose submitted");
++			else
++				throw;
++		}
++	}
++	else if (not full_render and repeat == repeat_mode::submit and last_layer_valid)
+ 	{
+ 		// No new picture: the same stream layer as the last frame, from the swapchain image released last (nothing
+ 		// acquired or drawn). A discarded frame would make the runtime drop what it shows (a black frame on Monado).
+@@ -1198,27 +1337,7 @@ void scenes::stream::render(const XrFrameState & frame_state)
+ 		int image_index = swapchain.acquire();
+ 		swapchain.wait();
+ 
+-		switch (gui_status)
+-		{
+-			case stream_tab::hidden:
+-			case stream_tab::foveation_settings:
+-			case stream_tab::compact:
+-			case stream_tab::overlay_only:
+-				dimming = dimming - frame_state.predictedDisplayPeriod / (1e9 * constants::stream::fade_duration);
+-				break;
+-			case stream_tab::stats:
+-			case stream_tab::settings:
+-			case stream_tab::applications:
+-			case stream_tab::application_launcher:
+-				dimming = dimming + frame_state.predictedDisplayPeriod / (1e9 * constants::stream::fade_duration);
+-				break;
+-		}
+-
+-		dimming = std::clamp<float>(dimming, 0, 1);
+-		float x = dimming * dimming * (3 - 2 * dimming); // Easing function
+-
+-		const float scale = std::lerp(1, constants::stream::dimming_scale, x);
+-		const float bias = std::lerp(0, constants::stream::dimming_bias, x);
++		const auto [scale, bias] = update_dimming(frame_state.predictedDisplayPeriod);
+ 
+ 		defoveator->defoveate(command_buffer,
+ 		                      foveation,
+@@ -1476,8 +1595,16 @@ void scenes::stream::setup(const to_headset::video_stream_description & descript
+ 
+ 	// Free the previous decoders first: a hardware decoder admits a new session from the load of the sessions
+ 	// still open (venus, see v4l2_decoder.cpp set_frame_rate).
++	// Their pictures before them: a picture goes back to its decoder.
++	if (device.waitForFences(*fence, VK_TRUE, UINT64_MAX) == vk::Result::eTimeout)
++		throw std::runtime_error("Vulkan fence timeout");
++	current_blit_handles.fill(nullptr);
++	lent_blit_handles.clear();
+ 	for (auto & item: decoders)
++	{
++		item.latest_frames = {};
+ 		item = accumulator_images{};
++	}
+ 
+ 	for (const auto & [stream_index, item]: utils::enumerate(decoders))
+ 	{
+diff --git a/client/scenes/stream.h b/client/scenes/stream.h
+index 0402de5a..64f4e216 100644
+--- a/client/scenes/stream.h
++++ b/client/scenes/stream.h
+@@ -259,6 +259,16 @@ private:
+ 	// Keep a reference to the resources needed to blit the images until vkWaitForFences
+ 	std::array<std::shared_ptr<wivrn::shard_accumulator::blit_handle>, decoder_count> current_blit_handles;
+ 
++	// The runtime reads the decoders' pictures itself (OQVR_STREAM_ONE_PASS): the ones it was given and may still read.
++	std::vector<std::shared_ptr<wivrn::shard_accumulator::blit_handle>> lent_blit_handles;
++	std::string one_pass_said; // the last log line about it
++	bool one_pass_frame = false;
++	// Whether it can for the current pictures; the reason why not is logged when it changes.
++	bool can_one_pass();
++	void submit_one_pass(const XrFrameState & frame_state, float scale, float bias);
++	// Fades the picture behind the menu: the scale and bias for this frame.
++	std::pair<float, float> update_dimming(XrDuration period);
++
+ 	XrTime running_application_req = 0;
+ 	thread_safe<to_headset::running_applications> running_applications;
+ 
+diff --git a/client/xr/oqvr_video_layer.h b/client/xr/oqvr_video_layer.h
+new file mode 100644
+index 00000000..c2386190
+--- /dev/null
++++ b/client/xr/oqvr_video_layer.h
+@@ -0,0 +1,108 @@
++/*
++ * WiVRn VR streaming
++ * Copyright (C) 2026  mac
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++// XR_OQVR_video_layer, an unregistered extension of the Monado-based runtime of the Quest 2 running Linux (the runtime's
++// header, XR_OQVR_video_layer.h).
++//
++// The runtime shows a video decoder's pictures straight from the decoder's buffers, so that the application does not draw
++// them into a swapchain of its own first: undoing the foveation, the colour conversion, the reprojection and the lens
++// correction are then one pass.
++//
++// xrCreateVideoSwapchainOQVR makes a swapchain out of DMA-BUFs that hold linear two plane Y'CbCr 4:2:0 pictures (both planes in
++// one buffer; BT.709, full range, sRGB transfer, a chroma sample in the middle of its four pixels). The runtime keeps its own
++// references to the buffers: the file descriptors stay the application's. The images are not acquired or released, and
++// xrEnumerateSwapchainImages does not apply. xrDestroySwapchain destroys it.
++//
++// XrCompositionLayerVideoOQVR in the next chain of an XrCompositionLayerProjection whose views refer to such swapchains says
++// which image each view shows and how the decoded pixels are spread over the picture. The view's imageRect is the part of the
++// decoded image in use. The decoder must have finished an image before the xrEndFrame that refers to it, and must not write it
++// again until xrWaitVideoImageOQVR has returned XR_SUCCESS for it after a later xrEndFrame that does not.
++//
++// The runtime draws the layer in one pass when it is the only thing in the frame and otherwise, for example with a quad layer
++// over it, through an image of its own: with the same result.
++//
++// Results of xrCreateVideoSwapchainOQVR: XR_ERROR_FEATURE_UNSUPPORTED (the runtime cannot read such images here: draw the
++// pictures into an ordinary swapchain), XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED, XR_ERROR_VALIDATION_FAILURE,
++// XR_ERROR_RUNTIME_FAILURE. xrWaitVideoImageOQVR: XR_SUCCESS (the runtime does not read the image), XR_TIMEOUT_EXPIRED.
++
++#include <cstdint>
++#include <openxr/openxr.h>
++
++#ifndef XR_OQVR_video_layer
++#define XR_OQVR_video_layer 1
++#define XR_OQVR_video_layer_SPEC_VERSION 1
++#define XR_OQVR_VIDEO_LAYER_EXTENSION_NAME "XR_OQVR_video_layer"
++
++// Not registered: far above the numbers Khronos gives out.
++#define XR_TYPE_VIDEO_SWAPCHAIN_CREATE_INFO_OQVR ((XrStructureType)2110420000)
++#define XR_TYPE_COMPOSITION_LAYER_VIDEO_OQVR ((XrStructureType)2110420001)
++
++//! Images one video swapchain can have; an application with more makes several.
++#define XR_OQVR_VIDEO_MAX_IMAGES 8
++//! Segments of one axis (XrVideoAxisOQVR).
++#define XR_OQVR_VIDEO_MAX_SEGMENTS 31
++//! Width and height of the picture after the foveation is undone.
++#define XR_OQVR_VIDEO_MAX_SIZE 4096
++
++typedef struct XrVideoSwapchainCreateInfoOQVR
++{
++	XrStructureType type;
++	const void *XR_MAY_ALIAS next;
++	int64_t format; //!< VkFormat: G8_B8R8_2PLANE_420_UNORM or G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
++	uint32_t width;
++	uint32_t height;
++	uint32_t planeOffsets[2]; //!< bytes, luma then chroma
++	uint32_t planeStrides[2]; //!< bytes
++	uint32_t imageCount;
++	const int *dmaBufs; //!< imageCount file descriptors
++} XrVideoSwapchainCreateInfoOQVR;
++
++/*!
++ * One axis of a view: an odd number of segments, their sum the imageRect's extent. A decoded pixel of the middle segment is
++ * one pixel of the picture; of the segments next to it two, of the next ones three, and so on.
++ */
++typedef struct XrVideoAxisOQVR
++{
++	uint32_t segmentCount;
++	const uint16_t *segments; //!< decoded pixels of each
++} XrVideoAxisOQVR;
++
++typedef struct XrVideoViewOQVR
++{
++	uint32_t imageIndex;
++	XrVideoAxisOQVR x;
++	XrVideoAxisOQVR y;
++} XrVideoViewOQVR;
++
++typedef struct XrCompositionLayerVideoOQVR
++{
++	XrStructureType type;
++	const void *XR_MAY_ALIAS next;
++	float colorScale; //!< linear colour * colorScale + colorBias
++	float colorBias;
++	uint32_t viewCount; //!< that of the projection layer
++	const XrVideoViewOQVR *views;
++} XrCompositionLayerVideoOQVR;
++
++typedef XrResult(XRAPI_PTR *PFN_xrCreateVideoSwapchainOQVR)(XrSession session,
++                                                            const XrVideoSwapchainCreateInfoOQVR *createInfo,
++                                                            XrSwapchain *swapchain);
++typedef XrResult(XRAPI_PTR *PFN_xrWaitVideoImageOQVR)(XrSwapchain swapchain, uint32_t imageIndex, XrDuration timeout);
++#endif
+diff --git a/client/xr/video_swapchain.cpp b/client/xr/video_swapchain.cpp
+new file mode 100644
+index 00000000..308f7348
+--- /dev/null
++++ b/client/xr/video_swapchain.cpp
+@@ -0,0 +1,72 @@
++/*
++ * WiVRn VR streaming
++ * Copyright (C) 2026  mac
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++#include "video_swapchain.h"
++
++#include "check.h"
++#include "instance.h"
++
++#include <cassert>
++#include <cstdlib>
++#include <cstring>
++#include <spdlog/spdlog.h>
++
++bool xr::video_swapchain::enabled(xr::instance & inst)
++{
++	static const bool on = [&] {
++		const char * e = std::getenv("OQVR_STREAM_ONE_PASS");
++		if (not e or not *e or std::strcmp(e, "0") == 0)
++			return false;
++		if (std::strcmp(e, "1") != 0)
++		{
++			spdlog::warn("OQVR_STREAM_ONE_PASS={} ignored (0 or 1)", e);
++			return false;
++		}
++		if (not inst.has_extension(XR_OQVR_VIDEO_LAYER_EXTENSION_NAME))
++		{
++			spdlog::warn("One pass: the runtime has no {}, the client draws the video itself", XR_OQVR_VIDEO_LAYER_EXTENSION_NAME);
++			return false;
++		}
++		return true;
++	}();
++	return on;
++}
++
++xr::video_swapchain::video_swapchain(xr::instance & inst, XrSession session, vk::Format format, vk::Extent2D size, uint32_t stride, uint32_t chroma_offset, std::span<const int> dma_bufs) :
++        xrWaitVideoImageOQVR(inst.get_proc<PFN_xrWaitVideoImageOQVR>("xrWaitVideoImageOQVR"))
++{
++	assert(dma_bufs.size() <= max_images);
++	XrVideoSwapchainCreateInfoOQVR info{
++	        .type = XR_TYPE_VIDEO_SWAPCHAIN_CREATE_INFO_OQVR,
++	        .format = static_cast<VkFormat>(format),
++	        .width = size.width,
++	        .height = size.height,
++	        .planeOffsets = {0, chroma_offset},
++	        .planeStrides = {stride, stride},
++	        .imageCount = uint32_t(dma_bufs.size()),
++	        .dmaBufs = dma_bufs.data(),
++	};
++	auto xrCreateVideoSwapchainOQVR = inst.get_proc<PFN_xrCreateVideoSwapchainOQVR>("xrCreateVideoSwapchainOQVR");
++	CHECK_XR(xrCreateVideoSwapchainOQVR(session, &info, &id));
++}
++
++bool xr::video_swapchain::is_free(uint32_t image) const
++{
++	// After an error (the session is lost) the runtime shows nothing any more.
++	return xrWaitVideoImageOQVR(id, image, 0) != XR_TIMEOUT_EXPIRED;
++}
+diff --git a/client/xr/video_swapchain.h b/client/xr/video_swapchain.h
+new file mode 100644
+index 00000000..367711fa
+--- /dev/null
++++ b/client/xr/video_swapchain.h
+@@ -0,0 +1,49 @@
++/*
++ * WiVRn VR streaming
++ * Copyright (C) 2026  mac
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include "oqvr_video_layer.h"
++#include "utils/handle.h"
++
++#include <span>
++#include <vulkan/vulkan.hpp>
++
++namespace xr
++{
++class instance;
++
++// A decoder's pictures, which the runtime reads where they are (XR_OQVR_video_layer).
++class video_swapchain : public utils::handle<XrSwapchain, xrDestroySwapchain>
++{
++public:
++	static constexpr size_t max_images = XR_OQVR_VIDEO_MAX_IMAGES;
++
++	// OQVR_STREAM_ONE_PASS=1 and a runtime that has the extension. Says once why not when the switch is set.
++	static bool enabled(instance &);
++
++	// Linear two plane pictures; the files stay the caller's. Throws when the runtime cannot read them.
++	video_swapchain(instance &, XrSession, vk::Format format, vk::Extent2D size, uint32_t stride, uint32_t chroma_offset, std::span<const int> dma_bufs);
++
++	// Whether the runtime does not read the image any more.
++	bool is_free(uint32_t image) const;
++
++private:
++	PFN_xrWaitVideoImageOQVR xrWaitVideoImageOQVR;
++};
++} // namespace xr

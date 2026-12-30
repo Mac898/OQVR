@@ -13,7 +13,7 @@ the fallback), and sound goes through ALSA. For use from the app, see the
 | `oqvr-vol` | the volume while the client runs |
 | `oqvr-wv-decbench.c` | a benchmark of software decoding |
 | `server-build.sh` | builds the PC's server from the same source |
-| `patches/` | 43 patches on WiVRn v26.11, GPL-3.0-or-later; [PATCHES.md](PATCHES.md) lists them with their switches |
+| `patches/` | 45 patches on WiVRn v26.11, GPL-3.0-or-later; [PATCHES.md](PATCHES.md) lists them with their switches |
 
 The patches make the client run without Android, decode through V4L2, play through ALSA and recover from late and lost
 frames. Some change only the PC server ([building it](../../docs/building.md#5-the-pc-server)). The recipe
