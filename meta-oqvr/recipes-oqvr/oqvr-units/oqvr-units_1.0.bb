@@ -14,6 +14,7 @@ UNITS = "oqvr-stage2.target oqvr-return@.service oqvr-return-request.path oqvr-r
     oqvr-radios.service \
     oqvr-menud.service oqvr-client.service oqvr-volume.service oqvr-logsave.service oqvr-filter.service root-.ssh.mount \
     oqvr-apps.slice oqvr-packages.service oqvr-packages-up.service oqvr-packages-opkg.service \
+    oqvr-packages-feed.service oqvr-packages-update@.service \
     oqvr-launch.socket oqvr-launch@.service oqvr-programs.service"
 # The module groups (cameras, wifi, decoder, audio, gpu) load side by side; a module two groups share is loaded once
 # (oqvr-bringup). The orderings kept, GROUP:BEFORE (oqvr-modules@GROUP.service after oqvr-modules@BEFORE.service):

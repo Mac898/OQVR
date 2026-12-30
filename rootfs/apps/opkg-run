@@ -6,12 +6,17 @@
 #   again          the shipped packages, over whatever is there
 #   install        the .ipk files beside `do`
 #   remove NAME... these packages
-# An install or a remove that fails leaves the folder as it was: its last line is then "nothing was installed".
-set -u
+#   feed STREAM upgrade NAME...      these packages and what they need, from the files feed-get has brought: the index's
+#   feed STREAM back NAME=VERSION... signature and each file's sha256 are checked again, before the first is installed
+# An install, a remove or a feed that fails leaves the folder as it was: its last line is then "nothing was installed".
+# A name or a version that is not one, or a list for another stream, is refused.
+set -uf
 # A package's scripts are root: only where no process of the system is in reach. Without PID namespaces in the kernel
 # systemd ignores PrivatePIDs= and starts this among the system's processes. There this is never process 1, which is the
 # system's own, and /proc lists that one and the kernel's threads; without a /proc the pattern stays and is refused too.
+set +f
 set -- /proc/[0-9]*
+set -f
 if [ $$ != 1 ] || [ "$*" != /proc/1 ]; then
 	echo "error: refused, no process namespace of its own: opkg-run is process $$ and sees $# in /proc (must be process 1, alone)"
 	exit 1
@@ -21,24 +26,58 @@ JOB=/run/oqvr-packages/job
 TOP=/opt/oqvr
 DB=$TOP/.opkg
 KEEP=$TOP/.oqvr/before
+# opkg's cache for the feed's files: outside its records, which `changing` copies
+FETCHED=$TOP/.oqvr/fetched
+# Nothing has changed, or all of it is back: oqvr-packages looks for this line.
+as_it_was() { echo "nothing was installed"; exit 1; }
+# A name goes to opkg, which would take a word with a dash for an option and one with a star for all that fit; without any
+# name `upgrade` is everything.
+bad() { echo "error: refused, $1"; as_it_was; }
+names_ok() {
+	[ $# -gt 0 ] || bad "no package named"
+	for n in "$@"; do
+		case $n in [!a-z0-9]* | *[!a-z0-9+._-]* | '') bad "bad package name '$n'" ;; esac
+	done
+}
+versions_ok() {
+	[ $# -gt 0 ] || bad "no package named"
+	for v in "$@"; do
+		case $v in *=*) ;; *) bad "no version in '$v'" ;; esac
+		names_ok "${v%%=*}"
+		v=${v#*=}
+		case $v in [!A-Za-z0-9]* | *[!A-Za-z0-9.+~:-]* | '') bad "bad version '$v'" ;; esac
+	done
+}
 read -r op names < $JOB/do || exit 1
-cat /etc/opkg/arch.conf $SHIPPED/opkg.conf > /run/opkg.conf || exit 1
-# writes: opkg's records in the packages' folder, and what a cut left in KEEP
-rm -rf "${DB:?}/tmp" "${DB:?}/cache" "${KEEP:?}" && mkdir -p $DB/info $DB/tmp $DB/cache || exit 1
+if [ "$op" = feed ]; then
+	# shellcheck disable=SC2086
+	set -- $names
+	stream=${1:-} how=${2:-}
+	[ $# -lt 2 ] || shift 2
+	case $stream in *[!0-9.a-z-]* | [!0-9]* | *..* | '') bad "bad stream '$stream'" ;; esac
+	case $how in upgrade) names_ok "$@" ;; back) versions_ok "$@" ;; *) bad "bad request '$how'" ;; esac
+	# writes: opkg's configuration and gpg's folder, in this unit's own RAM. No unsigned source, as feed.conf says
+	mkdir -p /run/oqvr-feed && mkdir -m 0700 /run/oqvr-feed/gpg &&
+		gpg --homedir /run/oqvr-feed/gpg --batch --quiet --import $SHIPPED/feed.gpg &&
+		cat /etc/opkg/arch.conf $SHIPPED/opkg.conf $SHIPPED/feed.conf |
+		sed "/^src shipped /d; s|^src/gz oqvr .*|src oqvr file:///run/feed/$stream|; s|^option cache_dir .*|option cache_dir $FETCHED|" > /run/opkg.conf || exit 1
+else
+	cat /etc/opkg/arch.conf $SHIPPED/opkg.conf > /run/opkg.conf || exit 1
+fi
+# writes: opkg's records in the packages' folder, and what a cut left in KEEP and FETCHED
+rm -rf "${DB:?}/tmp" "${DB:?}/cache" "${KEEP:?}" "${FETCHED:?}" && mkdir -p $DB/info $DB/tmp $DB/cache || exit 1
 
 # opkg goes on after a file it could not write (a full storage), calls the package installed and ends with 0: its messages
-# decide too.
+# decide too. Not the one it always has of the key: gpg has no agent here, which only a private key would need.
 run() {
 	opkg --conf /run/opkg.conf "$@" > /run/opkg.out 2>&1
 	rc=$?
 	cat /run/opkg.out
-	[ $rc = 0 ] && ! grep -qi '^warning when extracting\|^error' /run/opkg.out
+	[ $rc = 0 ] && ! grep -v '^error: load_all_keys: ' /run/opkg.out | grep -qi '^warning when extracting\|^error'
 }
-# Nothing has changed, or all of it is back: oqvr-packages looks for this line.
-as_it_was() { echo "nothing was installed"; exit 1; }
 # What is in the folder $1, one name a line, without the marks of oqvr-packages.
 entries() {
-	(cd "$1" && for e in * .[!.]*; do
+	(set +f; cd "$1" && for e in * .[!.]*; do
 		[ "$e" = .oqvr ] || { [ ! -e "$e" ] && [ ! -L "$e" ]; } || echo "$e"
 	done)
 }
@@ -62,6 +101,31 @@ changing() {
 		rm -rf "${KEEP:?}" && as_it_was
 	return 1
 }
+feed() {
+	trap 'rm -rf "${FETCHED:?}"' EXIT
+	rm -rf "${DB:?}/lists" && mkdir -p $FETCHED || as_it_was
+	if ! run update; then
+		# Whose signature it is, if it is not our key's: opkg does not say
+		key=$(gpg --homedir /run/oqvr-feed/gpg --batch --status-fd 1 --verify /run/feed/$stream/Packages.asc /run/feed/$stream/Packages 2> /dev/null |
+			awk '$2 == "ERRSIG" { print ($9 ~ /^[0-9A-F]+$/ ? $9 : $3) }')
+		[ -z "$key" ] || echo "error: the list is signed by the key $key, not by $(gpg --homedir /run/oqvr-feed/gpg --batch --with-colons --list-keys 2> /dev/null |
+			awk -F: '$1 == "fpr" { print $10 }')"
+		as_it_was
+	fi
+	# opkg takes any index that the key signed. An older one could take a program back to a fault that is known.
+	list=$DB/lists/oqvr mark=$TOP/.oqvr/signed-$stream
+	at=$(gpg --homedir /run/oqvr-feed/gpg --batch --status-fd 1 --verify $list.asc $list 2> /dev/null | awk '$2 == "VALIDSIG" { print $5 }')
+	seen=0
+	[ ! -s "$mark" ] || read -r seen < "$mark"
+	[ "${at:-0}" -ge "$seen" ] || { echo "error: the list is older (signed at ${at:-0}) than one installed from before ($seen)"; as_it_was; }
+	# The key signs every stream's: a test version is not to pass for a release
+	other=$(awk -v s="$stream" '/^Package:/ { p++ } /^Stream:/ { if ($2 == s) n++; else o = $2 } END { if (!p || n != p) print (o == "" ? "none" : o) }' $list)
+	[ -z "$other" ] || { echo "error: the list is for the stream $other, not for $stream"; as_it_was; }
+	run --download-only "$@" || as_it_was
+	changing "$@" || return 1
+	# writes: when the index was signed, in the packages' folder
+	echo "$at" > "$mark"
+}
 # The packages that are installed in the version of this release, NAME=VERSION.
 same() {
 	awk 'function put() { if (s == "installed" && (p in v) && v[p] == n) print p "=" n; p = n = s = "" }
@@ -82,10 +146,19 @@ shipped | again)
 		# back, though both do; the shipped ones fit each other
 		run --force-reinstall --force-downgrade --force-depends install $(sed 's/ /=/' $SHIPPED/versions)
 	fi ;;
-install) changing --force-reinstall --force-downgrade install $JOB/*.ipk ;;
+feed)
+	case $how in
+	upgrade) feed -- upgrade "$@" ;;
+	back) feed --force-downgrade -- install "$@" ;;
+	esac ;;
+install)
+	set +f
+	changing --force-reinstall --force-downgrade -- install $JOB/*.ipk ;;
 remove)
 	# shellcheck disable=SC2086
-	changing remove $names ;;
+	names_ok $names
+	# shellcheck disable=SC2086
+	changing -- remove $names ;;
 *)
 	echo "error: unknown operation '$op'"
 	false ;;

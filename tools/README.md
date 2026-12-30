@@ -88,11 +88,12 @@ matches inside one path component, and the expression must match the whole value
 ## Package feed
 
 `publish-packages.py` turns a build's `oqvr-packages.tar` into a feed that opkg reads: a folder, or a Cloudflare R2 bucket.
-It needs `gpg`, `gpgv` and `rclone`. **No headset reads a feed yet.**
+It needs `gpg`, `gpgv` and `rclone`. The headset's [Updates page](../docs/user-guide.md#updates) reads it.
 
 ```sh
 K=~/oqvr-release-key/package
 tools/package-key-new.sh $K       # once; keep a backup offline
+cp $K/oqvr-packages.gpg rootfs/apps/feed.gpg    # the public part, for the image
 tools/publish-packages.py publish oqvr-packages.tar --stream 0.7-testing --target /srv/feed --key $K --dry-run
 tools/publish-packages.py move oqvr-wayvr --from 0.7-testing --stream 0.7 --target /srv/feed --key $K
 ```

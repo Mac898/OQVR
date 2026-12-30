@@ -260,7 +260,7 @@ cannot be used now is grey and says why.
 | Bluetooth | [devices](#bluetooth) |
 | Play area | the [floor](#the-floor) and the boundary |
 | Display | the lens position; the rate of applications: 72, 90 or 120 Hz |
-| Updates | [whether a newer release is out](#updates); the tab has a mark if one is |
+| Updates | [updates of the programs, and whether a newer system is out](#updates); the tab has a mark if so |
 | System | version, time, temperatures, address, storage, a report, Return to Android |
 
 The volume is a slider: point at it and hold the trigger, or push the thumbstick left and right on it. **-** and **+** move it one
@@ -307,12 +307,22 @@ headset: then only the key wakes it.
 
 ## Updates
 
-The menu's **Updates** page says whether a newer release is out. It asks only when you press **Check now**, and sends one
-request to github.com, which sees your IP address ([details](../userspace/oqvr-update/README.md)). If it says that the
-clock is not set, try again a minute later.
+Opening the menu's **Updates** page checks for updates, and nothing else does. The project's update server and github.com
+then see your IP address ([details](../userspace/oqvr-update/README.md)). If it says that the clock is not set, try again a
+minute later.
 
-To update, download the new APK from the [releases page](https://github.com/Mac898/OQVR/releases) on the PC and
-[install it](#install-the-app).
+**Programs** (the lobby, Monado, WiVRn, Steam Link, WayVR) update in the headset: **Update all**, or one of the list, which
+shows what is new first. Nothing is downloaded before you press Update, and nothing installed before every file is there and
+checked. The lobby then starts again. If it does not come up, the headset goes back to the versions it came with.
+
+An update needs 20 % battery and does not start during a stream, a game or a program. Updating this way has not run on a
+headset yet.
+
+**Test versions** are newer and less tried. Turn them on to see them, then update all or only one. After you turn them off,
+**Back to the release** installs the release's versions again.
+
+**The system** (Linux itself) does not update in the headset. If a newer one is out, download the new APK from the
+[releases page](https://github.com/Mac898/OQVR/releases) on the PC and [install it](#install-the-app).
 
 ## Return to Android
 

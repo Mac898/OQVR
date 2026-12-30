@@ -18,7 +18,8 @@
 
 The feed:
   pool/FILE.ipk                          every package file, once. A file never changes under its name
-  STREAM/Packages.gz, Packages.asc       opkg's index, and the signature of the index as unpacked
+  STREAM/Packages.gz, Packages.asc       opkg's index, and the signature of the index as unpacked. Each entry says its
+                                         stream, so that no index passes for another stream's
   STREAM/Packages.changelog, .asc        the packages' changelogs, one after the other, in Debian's format, and its signature
 On the headset: rootfs/apps/feed.conf.
 
@@ -105,9 +106,11 @@ def unmet(pkgs, base=()):
 
 # ---- the index and the changelogs -----------------------------------------------------------------------------------
 class Package:
-    """One entry of an index, its text as opkg-make-index wrote it."""
+    """One entry of an index, its text as opkg-make-index wrote it, without the stream (`write` adds that)."""
 
     def __init__(self, text):
+        self.stream = "".join(re.findall(r"(?m)^Stream: (.*)$", text))
+        text = re.sub(r"(?m)^Stream: .*\n?", "", text).strip("\n")
         self.text = text
         self.fields = dict(re.findall(r"(?m)^([A-Za-z0-9-]+): *(.*)$", text))
         self.name, self.version, self.sha256 = self.get("Package"), self.get("Version"), self.get("SHA256sum")
@@ -288,6 +291,9 @@ def published(target, key, work):
                               "finish it: publish-packages.py upload STAGE")
         with open(os.path.join(d, "Packages")) as f, open(os.path.join(d, "Packages.changelog")) as g:
             out[s] = read_index(f.read()), read_changelogs(g.read())
+        others = {p.stream or "none" for p in out[s][0].values()} - {s}
+        if others:
+            raise Refused(f"{s}: the published index is for the stream {', '.join(sorted(others))}")
     return out
 
 
@@ -353,7 +359,7 @@ def write(stage, stream, pkgs, logs):
     """The stream's files; returns those to sign."""
     d = os.path.join(stage, stream)
     os.makedirs(d)
-    index = "".join(pkgs[n].text + "\n\n" for n in sorted(pkgs)).encode()
+    index = "".join(f"{pkgs[n].text}\nStream: {stream}\n\n" for n in sorted(pkgs)).encode()
     for name, data in (("Packages", index), ("Packages.gz", gzip.compress(index, mtime=0)),
                        ("Packages.changelog", "".join(logs[r][1] for r in sorted(logs)).encode())):
         with open(os.path.join(d, name), "wb") as f:

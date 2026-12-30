@@ -20,7 +20,8 @@
  *                                 pc address HOST|- yes|no (as pc) | stream waiting|video HOST (Steam Link's stream,
  *                                 while there is one) | rate N | version V | clock HH:MM (only while it is known) |
  *                                 programs ready (only while WayVR runs) |
- *                                 wifi KEY=VALUE... | update LINE (as update), then ok. volume:
+ *                                 wifi KEY=VALUE... | update LINE (as update) | packages STATE... (oqvr-packages'
+ *                                 update; none without one), then ok. volume:
  *                                 the read-write volume as the kernel's userdata handoff reports it and whether it is
  *                                 mounted, or "none (...)"; bt mode: off, starting, full (up: the actions work),
  *                                 stopping, or query-only (hci_uart's query_only: the chip's version read, then
@@ -58,8 +59,15 @@
  *                                 none"; a request or a check with no answer in time reads as "failed ...
  *                                 why=no-answer"; reads only
  *   update check                  a release check request (/tmp/oqvr/update-request; its path unit starts the check
- *                                 as an unprivileged user), only if the check is installed. Nothing here touches the
- *                                 network
+ *                                 as an unprivileged user), only if the check is installed; and the package feed asked
+ *                                 (oqvr-packages update check, in its unit). Nothing here touches the network
+ *   update list                   what oqvr-packages last found there: "stream release|testing", "last ok|reverted" (how
+ *                                 the last update ended), "pkg NAME OLD NEW BYTES MORE", "held NAME OLD NEW", "back NAME
+ *                                 OLD NEW BYTES"; reads only
+ *   update changes NAME           "change VERSION TEXT", the news of one of these packages; reads only
+ *   update all|back|get NAME      oqvr-packages update, in its unit: every newer package, those from the test stream
+ *                                 back to the release's, or one. It asks for itself whether it may; status has its state
+ *   update stream release|testing where updates come from (oqvr-packages stream), then update check
  *   pc                            pc address HOST|- yes|no: the user's PC, and whether Steam Link can use it (an IPv4
  *                                 address on a private network); reads only
  *   pc set ADDRESS                the user's PC from now on, an IPv4 address on a private network (is_pc): the user's
@@ -140,6 +148,8 @@
  *                                       as a link, without blocking: the check's unprivileged user owns it)
  *   /tmp/oqvr/update-request            written: the release check request; its time read
  *   /usr/bin/oqvr-update-check          looked for (not run here)
+ *   /run/oqvr-packages/update, update.list, update.last, store/.oqvr/stream   read: the package feed's answers
+ *   /usr/bin/oqvr-packages              run (stream)
  *   /sys/kernel/quest2_handoff/status   read: its volume line
  *   /proc/self/mounts                   read: where the volume's device is mounted
  *   /usr/bin/oqvr-client                run
@@ -222,6 +232,12 @@
 #define UPDATE_STATE "/run/oqvr-update/state"
 #define UPDATE_REQUEST "/tmp/oqvr/update-request"
 #define UPDATE_BIN "/usr/bin/oqvr-update-check"
+#define PACKAGES_BIN "/usr/bin/oqvr-packages"
+#define PACKAGES_STATE "/run/oqvr-packages/update"
+#define PACKAGES_LIST "/run/oqvr-packages/update.list"
+#define PACKAGES_LAST "/run/oqvr-packages/update.last"
+#define PACKAGES_STREAM "/run/oqvr-packages/store/.oqvr/stream"
+#define PACKAGES_UNIT "oqvr-packages-update@%s.service"
 #define PC_LIVE "/tmp/oqvr/pc-address"
 #define STORE_DIR "/var/lib/oqvr"
 #define REPORT_DIR "/var/lib/oqvr/reports"
@@ -715,6 +731,96 @@ static void update_line(struct client *c)
 	reply(c, "update failed running=%s checked=%lld why=no-answer", run, since);
 }
 
+static int packages_here(void)
+{
+	char p[512];
+	path(p, sizeof(p), PACKAGES_BIN);
+	return access(p, X_OK) == 0;
+}
+
+static int packages_busy(void)
+{
+	char l[80];
+	return read_line(PACKAGES_STATE, l, sizeof(l)) == 0 &&
+	       (!strncmp(l, "checking", 8) || !strncmp(l, "downloading", 11) || !strncmp(l, "installing", 10));
+}
+
+/* A name as oqvr-packages takes it */
+static int is_package(const char *s)
+{
+	return s[0] != '.' && s[0] != '_' && s[0] != '-' && s[0] && strlen(s) <= 64 &&
+	       s[strspn(s, "abcdefghijklmnopqrstuvwxyz0123456789._-")] == 0;
+}
+
+/* oqvr-packages update WHAT in its unit; 0, or systemctl's status */
+static int packages_start(const char *what)
+{
+	char bin[512], unit[160], out[OUT_MAX];
+	char *argv[] = { bin, "--no-block", "start", unit, NULL };
+	path(bin, sizeof(bin), SYSTEMCTL_BIN);
+	snprintf(unit, sizeof(unit), PACKAGES_UNIT, what);
+	return run(argv, out, sizeof(out), RUN_MAX_S);
+}
+
+/* The list's lines: without NAME all but the changes, with it that package's changes */
+static void packages_list(struct client *c, const char *name)
+{
+	char p[512], l[512];
+	size_t n = name ? strlen(name) : 0;
+	FILE *f;
+	path(p, sizeof(p), PACKAGES_LIST);
+	f = fopen(p, "re");
+	while (f && fgets(l, sizeof(l), f)) {
+		l[strcspn(l, "\n")] = 0;
+		if (strncmp(l, "change ", 7)) {
+			if (!name)
+				reply(c, "%s", l);
+		} else if (name && !strncmp(l + 7, name, n) && l[7 + n] == ' ') {
+			reply(c, "change %s", l + 8 + n);
+		}
+	}
+	if (f)
+		fclose(f);
+}
+
+static int v_packages(struct client *c, char **w, int nw)
+{
+	char l[80], bin[512], out[OUT_MAX], what[80];
+	if (nw == 2 && !strcmp(w[1], "list")) {
+		int t = read_line(PACKAGES_STREAM, l, sizeof(l)) == 0 && !strcmp(l, "testing");
+		reply(c, "stream %s", t ? "testing" : "release");
+		if (read_line(PACKAGES_LAST, l, sizeof(l)) == 0)
+			reply(c, "last %s", l);
+		packages_list(c, NULL);
+		return reply(c, "ok");
+	}
+	if (nw == 3 && !strcmp(w[1], "changes") && is_package(w[2])) {
+		packages_list(c, w[2]);
+		return reply(c, "ok");
+	}
+	if (!packages_here())
+		return reply(c, "err this image takes no updates");
+	if (packages_busy())
+		return reply(c, "err an update or a check is at work");
+	if (nw == 3 && !strcmp(w[1], "stream") && (!strcmp(w[2], "release") || !strcmp(w[2], "testing"))) {
+		char *argv[] = { bin, "stream", w[2], NULL };
+		path(bin, sizeof(bin), PACKAGES_BIN);
+		if (run(argv, out, sizeof(out), RUN_MAX_S) || packages_start("check"))
+			return reply(c, "err the setting was not kept");
+		return reply(c, "ok update stream %s", w[2]);
+	}
+	if (nw == 2 && (!strcmp(w[1], "all") || !strcmp(w[1], "back")))
+		snprintf(what, sizeof(what), "%s", w[1]);
+	else if (nw == 3 && !strcmp(w[1], "get") && is_package(w[2]))
+		snprintf(what, sizeof(what), "get-%s", w[2]);
+	else
+		return reply(c, "err usage: update [check|list|changes NAME|all|back|get NAME|stream release|testing]");
+	if (packages_start(what))
+		return reply(c, "err the update did not start");
+	say("update %s", what);
+	return reply(c, "ok update started");
+}
+
 static int v_update(struct client *c, char **w, int nw)
 {
 	char p[512];
@@ -724,10 +830,12 @@ static int v_update(struct client *c, char **w, int nw)
 		return reply(c, "ok");
 	}
 	if (nw != 2 || strcmp(w[1], "check"))
-		return reply(c, "err usage: update | update check");
+		return v_packages(c, w, nw);
+	if (packages_here() && !packages_busy() && packages_start("check"))
+		say("the package feed's check did not start");
 	path(p, sizeof(p), UPDATE_BIN);
 	if (access(p, X_OK) < 0)
-		return reply(c, "err the release check is not installed");
+		return reply(c, packages_here() ? "ok update check requested" : "err the release check is not installed");
 	path(p, sizeof(p), UPDATE_REQUEST);
 	fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
 	if (fd < 0 || write(fd, "check\n", 6) != 6) {
@@ -1988,6 +2096,8 @@ static void v_status(struct client *c)
 	clock_line(c);
 	wifi_status(c);
 	update_line(c);
+	if (read_line(PACKAGES_STATE, l, sizeof(l)) == 0)
+		reply(c, "packages %s", l);
 	reply(c, "ok");
 }
 

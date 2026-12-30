@@ -67,12 +67,20 @@ do_install() {
 	install -D -m 0700 ${B}/oqvr-rwvol ${D}/usr/local/sbin/oqvr-rwvol
 	install -D -m 0700 ${B}/oqvr-logsave ${D}/usr/local/sbin/oqvr-logsave
 	# The programs, which are packages in a folder of the headset's storage: their installer, the check of other people's
-	# packages, opkg's configuration, its feed's (not in use yet) and its runner; the folder's mount point; the directory in it where systemd finds the
+	# packages, opkg's configuration, its feed's and its runner; the way to the feed (feed-get) and
+	# the feed's public key, from package-key-new.sh, without which the menu offers no updates; the folder's mount
+	# point; the directory in it where systemd finds the
 	# programs' units; the programs that the image's own call by these names; the mount point of the user's SteamVR.
 	install -m 0755 ${S}/rootfs/apps/oqvr-packages ${S}/rootfs/apps/oqvr-packages-check ${S}/rootfs/apps/oqvr-launch \
 		${S}/rootfs/apps/oqvr-programs ${D}${bindir}/
 	install -d ${D}${nonarch_libdir}/oqvr/packages ${D}/opt/oqvr ${D}/opt/steamvr ${D}/usr/local/lib/systemd
-	install -m 0644 ${S}/rootfs/apps/opkg.conf ${S}/rootfs/apps/feed.conf ${S}/rootfs/apps/opkg-run ${D}${nonarch_libdir}/oqvr/packages/
+	install -m 0644 ${S}/rootfs/apps/opkg.conf ${S}/rootfs/apps/feed.conf ${S}/rootfs/apps/opkg-run \
+		${S}/rootfs/apps/feed-get ${D}${nonarch_libdir}/oqvr/packages/
+	if [ -e ${S}/rootfs/apps/feed.gpg ]; then
+		install -m 0644 ${S}/rootfs/apps/feed.gpg ${D}${nonarch_libdir}/oqvr/packages/
+	else
+		bbwarn "no rootfs/apps/feed.gpg: the headset takes no updates from the package feed"
+	fi
 	ln -s /opt/oqvr/lib/systemd/system ${D}/usr/local/lib/systemd/system
 	for p in oqvr-steamvr oqvr-wayvr oqvr-open; do ln -s /opt/oqvr/bin/$p ${D}${bindir}/$p; done
 	# The tracking calibration checker the bring-up's tcal stage runs.
@@ -90,6 +98,6 @@ oqvr_rwvol_selftest() {
 
 FILES:${PN} = "${bindir} ${nonarch_libdir}/oqvr ${sysconfdir} ${datadir}/oqvr-optics /opt/oqvr /opt/steamvr /usr/local ${localstatedir}/lib/bluetooth"
 # The Python split packages the programs above import beyond python3-core: json (oqvr-tcal, make_optics.py), compression
-# and shell (oqvr-packages-check reads package files).
+# and shell (oqvr-packages-check reads package files, feed-get), crypt (hashlib, feed-get). feed-get and opkg-run also run gpg, which opkg brings.
 # The optics stage runs make_optics.py with the image's own python3. iw: oqvr-wifi-ps.
-RDEPENDS:${PN} = "busybox iw util-linux-flock python3-core python3-json python3-compression python3-shell oqvr-netguard"
+RDEPENDS:${PN} = "busybox iw util-linux-flock python3-core python3-json python3-compression python3-crypt python3-shell curl ca-certificates opkg oqvr-netguard"

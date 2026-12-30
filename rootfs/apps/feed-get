@@ -1,0 +1,379 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""The way to the package feed: what oqvr-packages-feed.service runs, for `oqvr-packages update`. It installs nothing.
+
+The unit is the only part of an update that goes online. It has a user of its own, no device, and two places to write:
+its folder on the storage (STATE_DIRECTORY) and one in RAM (RUNTIME_DIRECTORY). The packages' folder is read-only to it.
+curl fetches over HTTPS from the address in feed.conf, no more bytes than each file may have; the index is checked for its
+signature, its stream and its age, each package for the size and sha256 that the index says. opkg, which only sees files that
+are here, says what they would change. Whoever installs checks all of it again (opkg-run), without a network.
+
+/run/oqvr-packages/feed.job holds the request, STREAM one of 0.7 and 0.7-testing:
+  check STREAM                  the index and the changelogs
+  get STREAM upgrade NAME...    the files that these need, by the index of the last check
+  get STREAM back NAME...       the same, to the versions of the stream, which are lower than the installed ones
+
+The answer is on stdout, printable ASCII, the last line `ready ...` or `failed TEXT`:
+  pkg NAME OLD NEW BYTES MORE   a newer version, the size of all that comes with it, and how many other packages that are
+  held NAME OLD NEW             a newer version that this system cannot take: it needs a newer root image
+  back NAME OLD NEW BYTES       an installed version above the release stream's that is not the root image's own: from testing
+  change NAME VERSION TEXT      a changelog's point of a version newer than the installed one, below its package
+  have BYTES of BYTES           while files come
+  ready BYTES [BACK]            check: of all that can be updated, and of all that can go back; get: of the files. A server
+                                without a list for a stream that never had one: ready 0 0, no updates
+
+In the folder: index/ and lists/ (the index and its signature, as they came and opkg's), signed-STREAM (when the newest index seen was signed), and
+feed/ for the installer: STREAM/Packages, STREAM/Packages.asc, pool/FILE.ipk.
+"""
+import gzip
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import zlib
+
+SHIPPED = "/usr/lib/oqvr/packages"
+JOB = "/run/oqvr-packages/feed.job"
+TOP = "/opt/oqvr"
+SYNCED = "/run/systemd/timesync/synchronized"
+CLOCK_FLOOR = 1798070400     # 2026-12-24 UTC: timesyncd makes SYNCED also when the kernel refused the new time
+CLOCK_WAIT_S = 18
+# A server that sends slower than this for so long: an update would take more than the hour that its unit has, on battery.
+STALL_S = 60
+SLOWEST = 20000              # bytes/s
+# What is not known from the signed index may not fill the storage, nor the RAM: many times what they are (10 kB).
+INDEX_MAX = 1 << 20          # the index as it comes, and the changelogs
+OPEN_MAX = 8 << 20           # the index unpacked
+SIGNATURE_MAX = 16 << 10
+NAME = re.compile(r"[a-z0-9][a-z0-9+._-]*")
+FILE = re.compile(r"\.\./pool/([A-Za-z0-9][A-Za-z0-9+._~-]*\.ipk)")
+# curl's exit codes, as the menu says them.
+WHY = {6: "No internet connection.", 7: "No internet connection.", 23: "The storage is full.", 28: "The update server does not answer.",
+       **dict.fromkeys((35, 51, 58, 60, 77, 83), "No secure connection to the update server.")}
+
+
+class Failed(Exception):
+    pass
+
+
+class NotThere(Failed):
+    """The server answers that it has no such file (404)."""
+
+
+def say(line):
+    print("".join(c if " " <= c <= "~" else "?" for c in line), flush=True)
+
+
+def paragraphs(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for par in re.split(r"\n\s*\n", f.read()):
+            got = dict(re.findall(r"(?m)^([A-Za-z0-9-]+): *(.*)$", par))
+            if NAME.fullmatch(got.get("Package", "")):
+                yield got
+
+
+def signed(base, home):
+    """When the file BASE was signed (Unix time) by the key in HOME; 0 if it was not."""
+    p = subprocess.run(["gpg", "--homedir", home, "--batch", "--status-fd", "1", "--verify", base + ".asc", base],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    m = re.search(r"(?m)^\[GNUPG:\] VALIDSIG \S+ \S+ (\d+) ", p.stdout)
+    return int(m[1]) if p.returncode == 0 and m else 0
+
+
+def stranger(base, home):
+    """The fingerprint of the key that signed BASE, if it is not the one in HOME; "" if that did, or nobody."""
+    p = subprocess.run(["gpg", "--homedir", home, "--batch", "--status-fd", "1", "--verify", base + ".asc", base],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    m = re.search(r"(?m)^\[GNUPG:\] ERRSIG (\S+)(?: \S+){5}(?: ([0-9A-F]{40,64}))?", p.stdout)
+    if not m:
+        return ""
+    ours = subprocess.run(["gpg", "--homedir", home, "--batch", "--with-colons", "--list-keys"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True)
+    print(f"feed-get: signed by {m[2] or m[1]}, not by {' '.join(re.findall(r'(?m)^fpr:+([0-9A-F]+):', ours.stdout)) or 'any key here'}", file=sys.stderr)
+    return m[2] or m[1]
+
+
+def number(path):
+    try:
+        with open(path) as f:
+            return int(f.read(20))
+    except (OSError, ValueError):
+        return 0
+
+
+class Feed:
+    def __init__(self, stream):
+        self.dir, self.run, self.stream = os.environ["STATE_DIRECTORY"], os.environ["RUNTIME_DIRECTORY"], stream
+        self.home, self.lists, self.index = self.run + "/gpg", self.dir + "/lists", self.dir + "/index"
+        os.makedirs(self.home, mode=0o700, exist_ok=True)
+        os.makedirs(self.run + "/tmp", exist_ok=True)
+        os.makedirs(self.lists, exist_ok=True)
+        subprocess.run(["gpg", "--homedir", self.home, "--batch", "--quiet", "--import", SHIPPED + "/feed.gpg"],
+                       stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        own = dict(lists_dir=self.lists, cache_dir=self.run + "/cache", tmp_dir=self.run + "/tmp", lock_file=self.run + "/lock",
+                   gpg_dir=self.home)
+        conf = ""
+        for name in ("/etc/opkg/arch.conf", SHIPPED + "/opkg.conf", SHIPPED + "/feed.conf"):
+            with open(name) as f:
+                for line in f:
+                    w = line.split()
+                    if w[:2] == ["src", "shipped"]:
+                        continue
+                    if w[:2] == ["src/gz", "oqvr"]:
+                        self.url = w[2].rsplit("/", 1)[0] + "/" + stream
+                        line = f"src oqvr file://{self.index}\n"
+                    elif w[:1] == ["option"] and w[1] in own:
+                        line = f"option {w[1]} {own[w[1]]}\n"
+                    conf += line
+        self.conf = self.run + "/opkg.conf"
+        with open(self.conf, "w") as f:
+            f.write(conf)
+
+    def fetch(self, url, to, most, what, before=0, of=0):
+        """The file at URL, WHAT to the user, as TO: at most MOST bytes. BEFORE, OF: what to say of a longer download."""
+        p = subprocess.Popen(["curl", "-q", "--silent", "--show-error", "--fail", "--proto", "=https", "--max-redirs", "0", "--connect-timeout", "15",
+                              "--max-filesize", str(most), "--output", to, "--write-out", "%{http_code} %header{content-length}", url],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        had, since, have = 0, time.monotonic(), 0
+        try:
+            while p.poll() is None:
+                try:
+                    p.wait(0.2)
+                except subprocess.TimeoutExpired:
+                    pass
+                have = os.path.getsize(to) if os.path.exists(to) else 0
+                if of and have:
+                    say(f"have {min(before + have, of)} of {of}")
+                if have > most:
+                    raise Failed(self.large(what, have, most))
+                past = time.monotonic() - since
+                if p.poll() is None and past >= STALL_S:
+                    if have - had < SLOWEST * past:
+                        raise Failed(f"The update server is too slow: {(have - had) / past / 1000:.1f} kB/s, the least is {SLOWEST // 1000} kB/s.")
+                    had, since = have, time.monotonic()
+        except Failed:
+            p.kill()
+            p.communicate()
+            raise
+        got, said = p.communicate()
+        status, _, length = got.partition(" ")
+        if p.returncode == 63:
+            raise Failed(self.large(what, max(have, int(length) if length.isdigit() else 0), most))
+        if p.returncode:
+            print(f"curl {url}: status {p.returncode}: {said.strip()}", file=sys.stderr, flush=True)
+            raise (NotThere if (p.returncode, status) == (22, "404") else Failed)(WHY.get(p.returncode, "The update server gave an error."))
+        if not os.path.exists(to):              # nothing came: curl makes no file
+            open(to, "w").close()
+
+    @staticmethod
+    def large(what, have, most):
+        return f"{what} is too large: {have / 1000:.0f} kB or more, the limit is {most / 1000:.0f} kB."
+
+    def opkg(self, *args):
+        """opkg's messages."""
+        p = subprocess.run(["opkg", "--conf", self.conf, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                           errors="replace")
+        if p.returncode:
+            print(f"opkg {' '.join(args)}: status {p.returncode}", *p.stdout.splitlines(), sep="\n  ", file=sys.stderr, flush=True)
+            raise Failed("The storage is full." if re.search(r"No space|errno=28", p.stdout) else "The list cannot be read here.")
+        return p.stdout
+
+    def takes(self, *args):
+        """The packages that an opkg command would install."""
+        return re.findall(r"(?m)^(?:Upgrading|Installing|Downgrading|Reinstalling) (\S+) ", self.opkg("--noaction", *args))
+
+    def newer(self, a, b):
+        return subprocess.run(["opkg", "compare-versions", a, ">>", b], stdin=subprocess.DEVNULL).returncode == 0
+
+    # ---- check ------------------------------------------------------------------------------------------------------
+    def clock(self):
+        """Certificates and the list's age mean nothing before the clock is set, which a network does."""
+        end = time.monotonic() + CLOCK_WAIT_S
+        while not (os.path.exists(SYNCED) and time.time() >= CLOCK_FLOOR):
+            if time.monotonic() > end:
+                raise Failed("The clock is not set yet. Is there internet? Try again soon.")
+            time.sleep(0.25)
+
+    def changelogs(self):
+        """{recipe: [(version, [point])]}, {} if there is none that the key signed."""
+        path = self.run + "/changelog"
+        try:
+            for end, most in ((".asc", SIGNATURE_MAX), ("", INDEX_MAX)):
+                self.fetch(f"{self.url}/Packages.changelog{end}", path + end, most, "The list of changes")
+        except Failed as e:
+            print(f"feed-get: no changelogs: {e}", file=sys.stderr)
+            for end in ("", ".asc"):
+                if os.path.exists(path + end):
+                    os.remove(path + end)
+            return {}
+        if not signed(path, self.home):
+            return {}
+        out, points = {}, None
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                m = re.match(r"([a-z0-9][a-z0-9+.-]*) \(([^()\s]+)\) ", line)
+                if m:
+                    points = []
+                    out.setdefault(m[1], []).append((m[2], points))
+                elif points is not None and line.startswith("  * "):
+                    points.append(line[4:].strip())
+                elif points and line.startswith("    ") and line.strip():
+                    points[-1] += " " + line.strip()
+        return out
+
+    def check(self):
+        self.clock()
+        for d in (self.lists, self.index, self.dir + "/feed"):
+            shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(self.lists)
+        os.makedirs(self.index)
+        mark = f"{self.dir}/signed-{self.stream}"
+        index = self.index + "/Packages"
+        # The newest list seen, here or by an installation
+        seen = max(number(mark), number(f"{TOP}/.oqvr/signed-{self.stream}"))
+        try:
+            try:
+                self.fetch(f"{self.url}/Packages.gz", index + ".gz", INDEX_MAX, "The package list")
+            except NotThere:
+                if seen:
+                    raise
+                # Nothing was published in this stream yet
+                say("ready 0 0")
+                return
+            self.fetch(f"{self.url}/Packages.asc", index + ".asc", SIGNATURE_MAX, "The list's signature")
+            try:
+                with gzip.open(index + ".gz") as f:
+                    text = f.read(OPEN_MAX + 1)
+            except (OSError, EOFError, zlib.error):
+                raise Failed("The package list was damaged on its way.")
+            if len(text) > OPEN_MAX:
+                raise Failed(self.large("The package list, unpacked,", len(text), OPEN_MAX))
+            with open(index, "wb") as f:
+                f.write(text)
+            os.remove(index + ".gz")
+            at = signed(index, self.home)
+            other = stranger(index, self.home)
+            if other:
+                raise Failed(f"The list is signed by another key: {other}.")
+            if not at:
+                raise Failed("The list's signature is not right. Try again later.")
+            streams = re.findall(rb"(?m)^Stream: *(.*)$", text)
+            if len(streams) != len(re.findall(rb"(?m)^Package:", text)) or set(streams) != {self.stream.encode()}:
+                named = " and ".join(sorted({s.decode(errors="replace") for s in streams})) or "none"
+                raise Failed(f"The server's list is for {named[:60]}, not for {self.stream}.")
+            if at < seen:
+                raise Failed(f"The server's list is older ({time.strftime('%Y-%m-%d %H:%M', time.gmtime(at))}) than one seen before "
+                             f"({time.strftime('%Y-%m-%d %H:%M', time.gmtime(seen))}).")
+            self.opkg("update")
+        except (Failed, OSError):
+            shutil.rmtree(self.lists)
+            shutil.rmtree(self.index)
+            raise
+        with open(mark + ".new", "w") as f:
+            f.write(f"{at}\n")
+        os.replace(mark + ".new", mark)
+        self.compare(self.changelogs())
+
+    def compare(self, logs):
+        have = {p["Package"]: p["Version"] for p in paragraphs(f"{TOP}/.opkg/status") if p.get("Status", "").endswith(" installed")}
+        with open(SHIPPED + "/versions") as f:
+            shipped = dict(line.split() for line in f)
+        index = {p["Package"]: p for p in paragraphs(self.lists + "/oqvr")}
+        up, back = [], []
+        for name in sorted(have.keys() & index.keys()):
+            new, old = index[name]["Version"], have[name]
+            if self.newer(new, old):
+                up.append(name)
+            # not below the root image's version: its first start would bring that one again
+            elif new != old and not self.stream.endswith("-testing") and shipped.get(name) != old and not self.newer(shipped.get(name, new), new):
+                back.append(name)
+        size = {n: int(p.get("Size", 0)) for n, p in index.items()}
+        can = set()
+        for name in up:
+            new, old = index[name]["Version"], have[name]
+            takes = self.takes("--", "upgrade", name)
+            if name not in takes:
+                say(f"held {name} {old} {new}")
+                continue
+            can.update(takes)
+            say(f"pkg {name} {old} {new} {sum(size.get(n, 0) for n in takes)} {len(takes) - 1}")
+            for version, points in logs.get(index[name].get("OE", name), []):
+                if self.newer(version, old) and not self.newer(version, new):
+                    for point in points:
+                        say(f"change {name} {version} {point}"[:400])
+        for name in back:
+            say(f"back {name} {have[name]} {index[name]['Version']} {size[name]}")
+        say(f"ready {sum(size.get(n, 0) for n in can)} {sum(size[n] for n in back)}")
+
+    # ---- get --------------------------------------------------------------------------------------------------------
+    def get(self, op, names):
+        if not os.path.exists(self.lists + "/oqvr"):
+            raise Failed("Check for updates again.")
+        index = {p["Package"]: p for p in paragraphs(self.lists + "/oqvr")}
+        if not names or not index.keys() >= set(names):
+            raise Failed("Check for updates again.")
+        what = ["--", "upgrade", *names] if op == "upgrade" else ["--force-downgrade", "--", "install", *(f"{n}={index[n]['Version']}" for n in names)]
+        takes = self.takes(*what)
+        if not set(names) <= set(takes):
+            raise Failed("This system cannot take all of these.")
+        files = []
+        for n in takes:
+            m, size = FILE.fullmatch(index[n]["Filename"]), int(index[n]["Size"])
+            if not m or size <= 0:
+                raise Failed("Check for updates again.")
+            files.append((n, m[1], size, index[n]["SHA256sum"]))
+        of = sum(size for _, _, size, _ in files)
+        feed = self.dir + "/feed"
+        shutil.rmtree(feed, ignore_errors=True)
+        # What comes, and on the same storage what oqvr-packages wants free to install it
+        need = of * (5 if os.stat(self.dir).st_dev == os.stat(TOP).st_dev else 1)
+        free = shutil.disk_usage(self.dir).free
+        if free < need:
+            raise Failed(f"The storage is too full: {free / 1e6:.1f} MB free, the update needs {need / 1e6:.1f} MB.")
+        os.makedirs(f"{feed}/{self.stream}")
+        os.mkdir(feed + "/pool")
+        before = 0
+        for name, file, size, sha256 in files:
+            to = f"{feed}/pool/{file}"
+            self.fetch(f"{self.url}/../pool/{file}", to, size, name, before, of)
+            with open(to, "rb") as f:
+                got = hashlib.file_digest(f, "sha256").hexdigest()
+            if os.path.getsize(to) != size:
+                raise Failed(f"{name} was damaged on its way: {os.path.getsize(to)} of {size} bytes came.")
+            if got != sha256:
+                print(f"feed-get: {file}: sha256 {got}, the list says {sha256}", file=sys.stderr)
+                raise Failed(f"{name} was damaged on its way: its checksum is not the list's.")
+            before += size
+        for end in ("", ".asc"):
+            shutil.copyfile(f"{self.lists}/oqvr{end}", f"{feed}/{self.stream}/Packages{end}")
+        say(f"ready {of}")
+
+
+def main():
+    with open(JOB) as f:
+        verb, stream, *rest = f.read().split()
+    try:
+        if not re.fullmatch(r"\d+\.\d+(-testing)?", stream):
+            raise Failed("No such stream.")
+        feed = Feed(stream)
+        if verb == "check":
+            feed.check()
+        elif verb == "get" and rest[0] in ("upgrade", "back"):
+            feed.get(rest[0], rest[1:])
+        else:
+            raise Failed("No such request.")
+    except Failed as e:
+        say(f"failed {e}")
+        return 1
+    except (OSError, subprocess.CalledProcessError, KeyError, ValueError) as e:
+        print(f"feed-get: {type(e).__name__}: {e}", file=sys.stderr)
+        say("failed " + ("The storage is full." if getattr(e, "errno", 0) == 28 else "The check did not work here."))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

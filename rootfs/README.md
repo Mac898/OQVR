@@ -88,10 +88,11 @@ Opus. Expect 150 to 250 ms of delay with most headphones.
 Monado, WiVRn, Steam Link, WayVR and the lobby are opkg packages in one folder, `/opt/oqvr`. The folder is on the
 [volume](#the-read-write-volume), so it stays there across reboots; without the volume it is in RAM. The root image is
 read-only and brings the packages of its release. They have been installed, kept and replaced by a newer release's on a
-headset.
+headset. **Updates from the package feed have not run on a headset yet.**
 
 ```sh
 oqvr-packages list                               # what is installed; (added) and (updated) are not from this release
+oqvr-packages update check | all | get-NAME      # from the package feed, as the menu's Updates page does
 oqvr-packages install [--accept] FILE.ipk...
 oqvr-packages remove [--state] NAME...           # --state: also what the program saved
 oqvr-packages start NAME | stop NAME
@@ -104,6 +105,12 @@ oqvr-packages reset                              # empties the folder and instal
 - **If the lobby does not come up** after a change, the release's packages are installed over what is there, then into an
   emptied folder. That also removes packages you added; what they saved stays. If that does not help, the headset returns
   to Android.
+
+- **Updates** come from a signed [package feed](../tools/README.md#package-feed). `oqvr-packages-feed.service` fetches them
+  as a temporary user without rights; `oqvr-packages-opkg.service`, which has no network, checks the signature and every
+  file again and installs them. A list that is older than one seen before, or another
+  stream's, is refused, and so is a file larger than the list says. The feed's public key is
+  `apps/feed.gpg`, from `package-key-new.sh`; without it the menu offers no updates of the programs.
 
 What a package of your own may bring, and what its program may do, is in [docs/packages.md](../docs/packages.md). For the
 user's shared files, its unit has `BindPaths=/home/shared`, and it needs `--accept`.
