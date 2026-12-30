@@ -6,6 +6,7 @@
  * shape, and programs run with a fixed argv (no shell) and a fixed environment.
  *
  *   oqvr-menud [--socket PATH] [--log PATH] [--wifi] [--bt] [--seconds N]
+ *   oqvr-menud ask status | menu open | menu close    asks the running one and prints its answer
  *   oqvr-menud --selftest
  *
  * Protocol: a request is one line of printable ASCII words separated by single spaces (at most 1023 bytes). The
@@ -2459,6 +2460,70 @@ static int selftest(void)
 	return bad;
 }
 
+/* `ask`: one of three fixed requests to the running daemon, its answer on stdout up to the "ok" or "err" line.
+ * 0 for ok, 1 for err or no whole answer within ASK_MAX_S, 2 for another request. */
+#define ASK_MAX_S 20
+
+static int ask(int n, char **w)
+{
+	static const char *const verbs[] = { "status", "menu open", "menu close" };
+	struct sockaddr_un a = { .sun_family = AF_UNIX };
+	char line[32], buf[4096], p[300];
+	size_t len = 0, k;
+	time_t t0 = time(NULL);
+	int fd, rc = -1;
+
+	snprintf(line, sizeof(line), "%s%s%s", n > 0 ? w[0] : "", n > 1 ? " " : "", n > 1 ? w[1] : "");
+	for (k = 0; k < sizeof(verbs) / sizeof(verbs[0]); k++)
+		if (n <= 2 && !strcmp(line, verbs[k]))
+			break;
+	if (k == sizeof(verbs) / sizeof(verbs[0])) {
+		fprintf(stderr, "usage: oqvr-menud ask status | menu open | menu close\n");
+		return 2;
+	}
+	path(p, sizeof(p), SOCK_PATH);
+	if (strlen(p) >= sizeof(a.sun_path)) {
+		fprintf(stderr, "oqvr-menud: %s: the path is too long\n", p);
+		return 1;
+	}
+	strcpy(a.sun_path, p);
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	signal(SIGPIPE, SIG_IGN);
+	if (fd < 0 || connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0 || dprintf(fd, "%s\n", verbs[k]) < 0) {
+		fprintf(stderr, "oqvr-menud: %s: %s\n", a.sun_path, strerror(errno));
+		return 1;
+	}
+	while (rc < 0 && time(NULL) - t0 < ASK_MAX_S) {
+		struct pollfd pf = { .fd = fd, .events = POLLIN };
+		char *nl;
+		ssize_t r;
+
+		if (poll(&pf, 1, 1000) <= 0)
+			continue;
+		r = read(fd, buf + len, sizeof(buf) - 1 - len);
+		if (r <= 0)
+			break;
+		len += r;
+		buf[len] = 0;
+		while (rc < 0 && (nl = strchr(buf, '\n'))) {
+			*nl = 0;
+			puts(buf);
+			if (!strcmp(buf, "ok") || !strncmp(buf, "ok ", 3))
+				rc = 0;
+			else if (!strncmp(buf, "err ", 4))
+				rc = 1;
+			len -= nl + 1 - buf;
+			memmove(buf, nl + 1, len + 1);
+		}
+		if (len == sizeof(buf) - 1)
+			break;	/* no answer has a line this long */
+	}
+	if (rc < 0)
+		fprintf(stderr, "oqvr-menud: no whole answer after %ld s\n", (long)(time(NULL) - t0));
+	close(fd);
+	return rc < 0 ? 1 : rc;
+}
+
 int main(int argc, char **argv)
 {
 	const char *sock = NULL, *tr = getenv("OQVR_TEST_ROOT");
@@ -2466,7 +2531,9 @@ int main(int argc, char **argv)
 	time_t t_start = time(NULL), last_tick = 0;
 	int lfd, k;
 
-	for (k = 1; k < argc; k++) {
+	const int asks = argc > 1 && !strcmp(argv[1], "ask");
+
+	for (k = 1; !asks && k < argc; k++) {
 		const char *a = argv[k], *v = k + 1 < argc ? argv[k + 1] : NULL;
 		if (!strcmp(a, "--selftest"))
 			return selftest();
@@ -2481,7 +2548,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "--seconds") && v && is_uint(v, 6))
 			g.seconds = atol(v), k++;
 		else {
-			fprintf(stderr, "usage: oqvr-menud [--socket PATH] [--log PATH] [--wifi] [--bt] [--seconds N] | --selftest\n");
+			fprintf(stderr, "usage: oqvr-menud [--socket PATH] [--log PATH] [--wifi] [--bt] [--seconds N] | ask status|menu open|menu close | --selftest\n");
 			return 2;
 		}
 	}
@@ -2498,6 +2565,8 @@ int main(int argc, char **argv)
 		snprintf(g.test_env, sizeof(g.test_env), "OQVR_TEST_ROOT=%s", tr);
 		ENV[2] = g.test_env;
 	}
+	if (asks)
+		return ask(argc - 2, argv + 2);
 	if (sock)
 		snprintf(g.sock, sizeof(g.sock), "%s", sock);
 	else
