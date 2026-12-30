@@ -4,7 +4,7 @@ import { Fastboot, FastbootError, FASTBOOT } from "./fastboot.js";
 import { judge, readVariables } from "./headset.js";
 import { BadImage, checkImage, importKey } from "./image.js";
 import { fetchImage, readList } from "./images.js";
-import { INTERFACE, Link, LinkError } from "./link.js";
+import { INTERFACE, Link, LinkError, Refused } from "./link.js";
 import { RELEASE_KEY } from "./release-key.js";
 import { confirmation, install, NotBuilt, REPAIR, REST, RESTORE, savedTable, STEPS, storage, UPDATE } from "./steps.js";
 
@@ -26,9 +26,10 @@ function element(tag, text, kind = "") {
 
 function update() {
 	$("start").disabled = !!running || !ready.headset || !(ready.image || [REPAIR, RESTORE].includes(steps));
-	for (const id of ["connect", "image", "online", "download", "versions", "size"])
+	for (const id of ["connect", "image", "online", "download", "versions", "size", "key-save"])
 		$(id).disabled = !!running;
 	$("stop").hidden = !running;
+	$("key").hidden = ready.link?.facts["recovery-key"] !== "waiting";
 	$("room").hidden = steps !== STEPS || !ready.storage;
 }
 
@@ -99,6 +100,7 @@ async function connect() {
 	update();
 	$("headset-lines").replaceChildren();
 	say("headset-status", "");
+	say("key-status", "");
 	try {
 		device = await navigator.usb.requestDevice({ filters: [FASTBOOT, INTERFACE] });
 	} catch (e) {
@@ -126,6 +128,39 @@ async function connect() {
 	} finally {
 		await fastboot?.close().catch(() => {});	// unplugged: already closed
 		showSteps();
+		update();
+	}
+}
+
+// To the file the user names, and nowhere else: not shown, not kept
+async function saveKey() {
+	const link = ready.link, report = (...a) => say("key-status", ...a);
+	let file, out;
+	report("");
+	try {
+		file = await showSaveFilePicker({ id: "oqvr-key", startIn: "documents", suggestedName: "oqvr-recovery-key.txt" });
+	} catch (e) {
+		return e.name === "AbortError" ? undefined : report(e.message, "bad");
+	}
+	running = new AbortController();
+	update();
+	try {
+		out = await file.createWritable();
+		const key = await link.request(["recovery-key"]);
+		if (!/^\d{24}$/.test(key))
+			throw new LinkError("The headset's answer makes no sense. Try again.");
+		await out.write(`OQVR recovery key: ${key.match(/.{4}/g).join(" ")}\n`);
+		await out.close();
+		report("Saved. Now go on in the headset.", "good");
+	} catch (e) {
+		await out?.abort().catch(() => {});
+		if (!(await file.getFile().catch(() => null))?.size)	// the browser made it, empty
+			await file.remove?.().catch(() => {});
+		report(`Not saved. ${problem(e)}`, "bad");
+		if (e instanceof Refused)
+			delete link.facts["recovery-key"];
+	} finally {
+		running = null;
 		update();
 	}
 }
@@ -271,6 +306,7 @@ if (unfit) {
 	$("online").addEventListener("click", lookOnline);
 	$("download").addEventListener("click", download);
 	$("start").addEventListener("click", start);
+	$("key-save").addEventListener("click", saveKey);
 	$("stop").addEventListener("click", () => running?.abort());
 	addEventListener("beforeunload", e => { if (running) e.preventDefault(); });
 	navigator.usb.addEventListener("disconnect", e => {

@@ -63,8 +63,8 @@ The headset drops what it was doing; it refuses the reset while it writes to the
     hello 1 NONCE        ->  NONCE oqvr-usb 1 TOKEN role=installer writes=closed model=hollywood ...
 
 NONCE is 16 hex digits of the PC's choice. The PC skips everything that comes before an answer with it: the rest of a
-transfer that was cut off. Every later request starts with TOKEN, so a program that takes over the device has to greet
-first.
+transfer that was cut off. `recovery-key=waiting` is among the words while the headset waits for the PC to take that key.
+Every later request starts with TOKEN, so a program that takes over the device has to greet first.
 
 | Request | Role | |
 |---|---|---|
@@ -78,6 +78,7 @@ first.
 | `image SIZE` | both | writes: the PC sends a system image. The first MiB, with everything that is signed, is checked before anything is written |
 | `report` | both | the report's data |
 | `restart android` or `linux` | both | |
+| `recovery-key` | system | the recovery key, 24 digits, while the first start shows it |
 
 Information is `wait` (every 2 seconds, so silence means the link is dead) or `send N`: the PC sends one data frame of N
 bytes. It sends none unasked.
@@ -102,6 +103,7 @@ pulled. A helper that writes is never killed: it ends its write whatever the PC 
 | `restore-table FILE` | the regions `head` and `tail`. FILE is the backup's list | text |
 | `restore UNIT/REGION FILE` | the region. FILE is the backup's list | text |
 | `restart android` or `linux` | | |
+| `recovery-key` | | the key. It is read from `/run/oqvr-state/recovery-key` |
 
 What comes from a backup is checked in one place, `oqvr-store`: the list, the headset's name in it, and the data's sums.
 The page and the tool only pass the table on.
@@ -128,3 +130,10 @@ The menu's "Connect to PC" is the user's only consent, so whatever draws the men
 - **Lock:** make FILE before the screen goes off for a lock, remove it after the right PIN. The switch cannot be turned on
   while it is there. FILE lies in a folder that only root can write.
 - While it is on, a PC can write a signed system beside the one in use, take a report and restart the headset. Nothing else.
+
+## The recovery key
+
+The first start shows the key. If the user picks "Save on PC" there, `oqvr-state` puts it in `/run/oqvr-state/recovery-key`
+and starts this interface; when the user goes on, both are gone. In between any program on that PC that may open the headset
+can take it. The page and the tool offer to save it only while the headset says that it waits. They write it to the file the
+user names and nowhere else, and never show it. It is in no log and no report.

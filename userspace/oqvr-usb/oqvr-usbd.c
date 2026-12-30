@@ -58,6 +58,7 @@
 #define IMAGE_MAX	(1ull << 30)	/* a system partition */
 #define WAIT_S		2		/* a sign of life for the host, which gives up after 15 s of silence */
 #define RESET_S		3
+#define KEY_FILE	"/run/oqvr-state/recovery-key"	/* there while the first start shows it; oqvr-usb-helper reads it */
 #define BATTERY_MIN	50
 #define IDLE_S		3600		/* a forgotten switch would serve the next PC the headset charges at */
 #define UNPLUGGED_S	10		/* shorter is a PC that sets the link up anew, or a plug that was turned */
@@ -669,6 +670,17 @@ static void simple(bool writes, const char *a, const char *b, const char *d, con
 		send_frame(OK, text, strlen(text));
 }
 
+/* Whether the headset waits for the PC to take the recovery key */
+static bool key_waits(void)
+{
+	char path[300];
+
+	snprintf(path, sizeof(path), "%s", KEY_FILE);
+	if (files)
+		snprintf(path, sizeof(path), "%s/recovery-key", files);
+	return !installer && !access(path, F_OK);
+}
+
 static void hello(char **w, int n)
 {
 	if (n != 3 || !hex(w[2], 16)) {
@@ -681,8 +693,8 @@ static void hello(char **w, int n)
 		return;
 	}
 	random_hex(token);
-	answer(OK, "%s oqvr-usb " VERSION " %s role=%s writes=%s%s%s", w[2], token, installer ? "installer" : "system",
-	       files ? "open" : "closed", *about ? " " : "", about);
+	answer(OK, "%s oqvr-usb " VERSION " %s role=%s writes=%s%s%s%s", w[2], token, installer ? "installer" : "system",
+	       files ? "open" : "closed", key_waits() ? " recovery-key=waiting" : "", *about ? " " : "", about);
 }
 
 static void request(char *line)
@@ -696,6 +708,7 @@ static void request(char *line)
 		{ "plan", 0, true, false, false }, { "make-room", 2, true, false, true }, { "stock", 1, true, false, true },
 		{ "repair", 0, true, false, true }, { "restore", 3, true, false, true }, { "restore-table", 2, true, false, true },
 		{ "image", 1, true, true, true }, { "report", 0, true, true, false }, { "restart", 1, true, true, false },
+		{ "recovery-key", 0, false, true, false },
 	};
 	char *w[6] = { 0 };
 	int n = 0;
@@ -726,7 +739,7 @@ static void request(char *line)
 	if (i == sizeof(verbs) / sizeof(*verbs) || verbs[i].words != n - 2)
 		goto bad;
 	if (installer ? !verbs[i].installer : !verbs[i].system) {
-		answer(ERR, "role Only the installer can do this.");
+		answer(ERR, "role Only the %s can do this.", installer ? "installed Linux" : "installer");
 		return;
 	}
 	if (verbs[i].writes && !files) {
@@ -786,6 +799,18 @@ static void request(char *line)
 			run(true, "restart", w[2], "The headset could not be restarted.");
 		}
 		return;
+	case 12: {
+		struct child c;
+
+		/* Fixed words when it fails, as failed() logs what the helper said: here that can be the key */
+		text[0] = 0;
+		if (spawn(&c, false, false, "recovery-key", NULL, NULL, NULL) && finish(&c))
+			send_frame(OK, text, strlen(text));
+		else
+			answer(ERR, "helper The headset does not show its recovery key now.");
+		explicit_bzero(text, sizeof(text));
+		return;
+	}
 	}
 bad:
 	answer(ERR, "protocol This request is not known here.");

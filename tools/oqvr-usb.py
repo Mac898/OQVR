@@ -13,6 +13,8 @@
   oqvr-usb.py stock                    remove Linux and give its storage back to Android
   oqvr-usb.py image FILE               write a system image
   oqvr-usb.py report FILE              save the headset's report
+  oqvr-usb.py recovery-key FILE        save the recovery key, while the headset's first start offers it. Whoever has this
+                                       file and the headset can open its storage
   oqvr-usb.py restart android|linux
 
 The web installer does the same, and either can go on with the other's backup; headset-backup.py checks one. What loses
@@ -466,12 +468,32 @@ def report(headset, path):
             raise
 
 
+def recovery_key(headset, path):
+    """To this file and nowhere else: not shown, not beside a backup."""
+    if headset.facts.get("recovery-key") != "waiting":
+        raise Failed('The headset offers no recovery key now. It does at its first start, after "Save on PC".')
+    if any(os.path.exists(os.path.join(os.path.dirname(path) or ".", n)) for n in ("list", "list.part")):
+        raise Failed("This folder holds a backup. Save the key somewhere else.")
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        try:
+            key = headset.ask("recovery-key")
+            if not re.fullmatch("[0-9]{24}", key):
+                raise Failed("The headset's answer makes no sense. Try again.")
+            f.write(f"OQVR recovery key: {' '.join(re.findall('....', key))}\n")
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            os.unlink(path)
+            raise
+    print(f"Saved in {path}. Whoever has this file and the headset can open its storage. Now go on in the headset.")
+
+
 def main(connect=Usb.find):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
     for name, words in (("info", ()), ("backup", ("DIR",)), ("table", ()), ("repair", ()), ("restore", ("DIR", "PARTITION")),
                         ("restore-table", ("DIR",)), ("make-room", ("DIR", "SIZE")), ("stock", ()),
-                        ("image", ("FILE",)), ("report", ("FILE",)), ("restart", ("SYSTEM",))):
+                        ("image", ("FILE",)), ("report", ("FILE",)), ("recovery-key", ("FILE",)), ("restart", ("SYSTEM",))):
         p = sub.add_parser(name)
         for w in words:
             p.add_argument(w)
@@ -498,6 +520,8 @@ def main(connect=Usb.find):
             image(headset, a.FILE, a.yes)
         elif a.cmd == "report":
             report(headset, a.FILE)
+        elif a.cmd == "recovery-key":
+            recovery_key(headset, a.FILE)
         else:
             headset.ask("restart", a.SYSTEM)
     except (Failed, folder_of.Refused, OSError, ValueError) as e:

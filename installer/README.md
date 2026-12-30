@@ -1,10 +1,11 @@
 # installer/
 
 The web page that will install OQVR on a Quest 2 whose bootloader is already unlocked. **It cannot install yet:** the
-steps that need fastboot stop with "not built yet", and the installer on the headset refuses to write. It reads the headset's
-state, fetches and checks a system image, and backs up a headset that runs the installer. For one whose partition table is
-damaged it offers the repair, or the table from the backup. Before it erases anything it says what is lost, and asks once.
-No real headset has been read with it.
+steps that need fastboot stop with "not built yet", and the installer on the headset refuses to write. It reads the
+headset's state, fetches and checks a system image, and backs up a headset that runs the installer. For one whose
+partition table is damaged it offers the repair, or the table from the backup. Before it erases anything it says what is
+lost, and asks once. At the first start of Linux it can save the recovery key to a file. No real headset has been read
+with it.
 
 It needs Chrome or Edge on a PC, for WebUSB. Files from this folder are all it loads. The one other address it may contact is
 the update server, when you ask it to look for versions.
