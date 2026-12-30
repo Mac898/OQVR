@@ -14,6 +14,7 @@ Licence: GPL-3.0-or-later.
 | `headset.js` | decides whether an installation could start: model, lock, battery |
 | `image.js` | checks a system image: signature, model, size, every part |
 | `steps.js` | the steps, what each one writes, and what an interruption means |
+| `headset/` | the headset's side: backup, partitions, writing the system. It works on image files only ([README](headset/README.md)) |
 | `release-key.js` | the public key that images are checked with |
 
 ## Trying it

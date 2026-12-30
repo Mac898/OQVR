@@ -122,3 +122,10 @@ tools/system-image.py check oqvr.img --pub PUB.pem
 
 `check` refuses a file that is damaged, incomplete, for another headset or not signed with this key. The layout is in
 `system-image.py --help`. It has room for a second, post-quantum signature, which nothing makes or checks yet.
+
+## Headset backup
+
+`headset-backup.py` stores a headset's partitions on the PC, all but the user's data, checks every file, and hands single
+ones back. **It works on image files only so far**, through [`oqvr-store`](../installer/headset/README.md). A backup
+holds the headset's identity and calibration: keep it, and give it to nobody.
+The list has the day the backup was made, which is shown before anything is put back.
