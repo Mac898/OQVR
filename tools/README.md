@@ -10,6 +10,8 @@ need Python 3.9 or newer; `dtb_delta.py` also needs `dtc`. Licence: GPL-3.0-or-l
 | `package-key-new.sh`, `publish-packages.py` | make the key of a signed package feed, and [publish one](#package-feed) |
 | `image-key-new.sh` | makes the key that signs [system images](#system-image) |
 | `system-image.py` | makes and checks [system images](#system-image) for headsets with an unlocked bootloader |
+| `image-list.py` | makes the signed list of system images for the update server |
+| `oqvr-usb.py` | [backs up and repairs](#oqvr-usb) a headset that runs the installer |
 | `streamperf.py` | measures the network with traffic shaped like a video stream |
 | `led_code.py` | reads the blink code of a headset that has no USB ([what it means](../docs/led-diag-code.md)) |
 | `dtb_delta.py`, `kconfig_delta.py` | compare two device trees or kernel configurations and flag risky changes |
@@ -120,6 +122,8 @@ tools/system-image.py make RELEASE --key KEY.pem --pub PUB.pem --out oqvr.img
 tools/system-image.py check oqvr.img --pub PUB.pem
 ```
 
+`image-list.py IMAGE... --key KEY.pem --pub PUB.pem --out DIR` makes the list of images that the web installer reads.
+
 `check` refuses a file that is damaged, incomplete, for another headset or not signed with this key. The layout is in
 `system-image.py --help`. It has room for a second, post-quantum signature, which nothing makes or checks yet.
 
@@ -129,3 +133,16 @@ tools/system-image.py check oqvr.img --pub PUB.pem
 ones back. **It works on image files only so far**, through [`oqvr-store`](../installer/headset/README.md). A backup
 holds the headset's identity and calibration: keep it, and give it to nobody.
 The list has the day the backup was made, which is shown before anything is put back.
+
+## oqvr-usb
+
+`oqvr-usb.py` does what the [web installer](../installer/README.md) does once the installer runs on the headset, and what is
+needed when something went wrong: repair the partition table or put it back, also single partitions, remove Linux. It needs
+Linux and nothing else. A command that loses something says what, and asks once. **The headset's side is in no release yet,
+and refuses to write.**
+
+```sh
+tools/oqvr-usb.py backup my-headset   # run it again if it was cut short
+tools/oqvr-usb.py table
+tools/oqvr-usb.py repair
+```
