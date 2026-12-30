@@ -18,7 +18,7 @@
  *                                                     in-headset sign: the hook blinks the display once)
  *   any other press length                         -> logged, nothing done: a long press belongs to the
  *                                                     PMIC's own reset, never to this program
- *   volume keys, key repeat                        -> logged or ignored, nothing done
+ *   volume keys, key repeat                        -> nothing done (the volume keys are oqvr-menud's)
  *   the file --state-dir/request holding "sleep"  -> as a short press while awake (the menus' Sleep, written by
  *                                                     oqvr-menud); ignored otherwise; the file is removed either way
  *

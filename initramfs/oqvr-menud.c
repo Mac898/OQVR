@@ -175,6 +175,7 @@
  *   /tmp/oqvr/client/cmd                read: whether SteamVR's service is the client
  *   /run/oqvr-steamvr.stay              removed when the user asks for the lobby
  *   /opt/oqvr/wv/bin/oqvr-vol           run
+ *   /proc/bus/input/devices, /dev/input/eventN   read: the volume keys (KEY_DEVS)
  *   /opt/oqvr/lobby                     the lobby's start command (given to oqvr-client)
  *   /sys/module/hci_uart/parameters/query_only, /sys/class/bluetooth/hci0, /run/oqvr-bt/up   read: the Bluetooth
  *                                       mode
@@ -193,11 +194,15 @@
  *
  * A stream of Steam Link that waits for video longer than STREAM_WAIT_S opens the system menu once, on the page that
  * says what to check: without video there is nothing else to see.
+ *
+ * The headset's volume keys: `oqvr-vol up` or `down` for each press, again every KEY_EVERY_MS while one is held, until the
+ * level no longer changes. Asleep or locked they do nothing. The power key is oqvr-sleepd's.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/input.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -231,6 +236,8 @@
 #define SYSTEMCTL_BIN "/usr/bin/systemctl"
 #define BT_UNIT "oqvr-bt.service"
 #define VOL_BIN "/opt/oqvr/wv/bin/oqvr-vol"
+#define INPUT_LIST "/proc/bus/input/devices"
+#define INPUT_DIR "/dev/input"
 #define LOBBY_CMD "/opt/oqvr/lobby"
 #define STEAMVR_BIN "/usr/bin/oqvr-steamvr"
 #define STEAMVR_ADDON "/tmp/oqvr/addon"
@@ -290,6 +297,8 @@
 #define OUT_MAX 4096
 #define RUN_MAX_S 10
 #define REPORT_MAX_S 50 /* below the panel's wait of 60 s, with the 2 s to end */
+#define KEY_HOLD_MS 500 /* a volume key held this long repeats */
+#define KEY_EVERY_MS 300
 #define STREAM_WAIT_S 5 /* a PC that is ready sends video sooner */
 #define FOUND_MAX 6
 #define WPA_WAIT_MS 5000
@@ -326,6 +335,10 @@ struct signals {
 	char code[7]; /* what to type on the keyboard being paired, "" if nothing */
 };
 
+/* The volume keys' devices: down is on the power key's chip, up on a GPIO */
+static const char *const KEY_DEVS[] = { "pm8941_resin", "gpio-keys" };
+#define KEY_DEVS_N ((int)(sizeof(KEY_DEVS) / sizeof(KEY_DEVS[0])))
+
 static struct {
 	char root[256];
 	char sock[512];
@@ -347,6 +360,11 @@ static struct {
 	int muted;               /* the lock's silence is on, or was not undone */
 	long muted_at;
 	int mute_bad;            /* said once */
+	int key_fd[KEY_DEVS_N];  /* the volume keys, -1: not there */
+	int key_steps;           /* presses not acted on yet: up counts 1, down -1 */
+	int key_held;            /* the key held down: 1, -1 or 0 */
+	long key_next;           /* ms: when it repeats */
+	char key_said[256];      /* oqvr-vol's answer to the last step */
 	char test_env[300];
 } g = { .log_fd = 2, .muted = 1 };
 
@@ -2414,6 +2432,116 @@ static void lock_tick(int force_fd)
 	}
 }
 
+static long now_ms(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1000L + t.tv_nsec / 1000000;
+}
+
+/* Once a second: the volume keys' devices that are not open, by their names in the kernel's list */
+static void keys_open(void)
+{
+	char p[512], l[512], *e;
+	int k, n, cur = -1, missing = 0;
+	FILE *f;
+
+	for (k = 0; k < KEY_DEVS_N; k++)
+		missing |= g.key_fd[k] < 0;
+	path(p, sizeof(p), INPUT_LIST);
+	if (!missing || !(f = fopen(p, "re")))
+		return;
+	while (fgets(l, sizeof(l), f)) {
+		if (!strncmp(l, "N: Name=\"", 9)) {
+			l[strcspn(l, "\n")] = 0;
+			for (cur = -1, k = 0; k < KEY_DEVS_N; k++) {
+				size_t len = strlen(KEY_DEVS[k]);
+				if (!strncmp(l + 9, KEY_DEVS[k], len) && !strcmp(l + 9 + len, "\""))
+					cur = k;
+			}
+		} else if (cur >= 0 && g.key_fd[cur] < 0 && !strncmp(l, "H: Handlers=", 12) &&
+			   (e = strstr(l, "event")) && sscanf(e, "event%d", &n) == 1) {
+			char dev[64];
+			snprintf(dev, sizeof(dev), INPUT_DIR "/event%d", n);
+			path(p, sizeof(p), dev);
+			g.key_fd[cur] = open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+			if (g.key_fd[cur] >= 0)
+				say("volume key: %s (%s)", dev, KEY_DEVS[cur]);
+		}
+	}
+	fclose(f);
+}
+
+static void keys_read(int k)
+{
+	struct input_event ev[16];
+	ssize_t n;
+	size_t i;
+
+	while ((n = read(g.key_fd[k], ev, sizeof(ev))) > 0) {
+		for (i = 0; i < (size_t)n / sizeof(ev[0]); i++) {
+			int dir = ev[i].code == KEY_VOLUMEUP ? 1 : ev[i].code == KEY_VOLUMEDOWN ? -1 : 0;
+			if (ev[i].type == EV_SYN && ev[i].code == SYN_DROPPED)
+				g.key_held = 0; /* its release may be lost */
+			if (ev[i].type != EV_KEY || !dir)
+				continue;
+			if (ev[i].value == 1) {
+				g.key_steps += dir;
+				g.key_held = dir;
+				g.key_next = now_ms() + KEY_HOLD_MS;
+				g.key_said[0] = 0;
+			} else if (ev[i].value == 0 && g.key_held == dir) {
+				g.key_held = 0;
+			}
+		}
+	}
+	if (n < 0 && (errno == EAGAIN || errno == EINTR))
+		return;
+	close(g.key_fd[k]); /* gone: looked for again */
+	g.key_fd[k] = -1;
+	g.key_held = 0;
+}
+
+/* The volume keys, one step at a time. Before lock_tick: what was pressed while a PIN was tried is dropped. */
+static void keys_tick(void)
+{
+	char bin[512], out[sizeof(g.key_said)];
+	char *argv[] = { bin, NULL, NULL };
+	int k, rc;
+
+	for (k = 0; k < KEY_DEVS_N; k++)
+		if (g.key_fd[k] >= 0)
+			keys_read(k);
+	if (g.locked || here(LOCK_FILE) || here(ASLEEP))
+		g.key_steps = g.key_held = 0;
+	if (!g.key_steps && g.key_held && now_ms() >= g.key_next)
+		g.key_steps = g.key_held;
+	if (!g.key_steps)
+		return;
+	argv[1] = g.key_steps > 0 ? "up" : "down";
+	g.key_steps += g.key_steps > 0 ? -1 : 1;
+	path(bin, sizeof(bin), VOL_BIN);
+	rc = run(argv, out, sizeof(out), RUN_MAX_S);
+	out[strcspn(out, "\n")] = 0;
+	/* At the end of the range, or not possible: a key that stays down does not go on */
+	if (rc != 0 || !strcmp(out, g.key_said))
+		g.key_held = 0;
+	else
+		say("volume key %s: %s", argv[1], out);
+	if (rc != 0)
+		say("volume key %s: rc %d %s", argv[1], rc, out);
+	snprintf(g.key_said, sizeof(g.key_said), "%s", out);
+	if (g.key_next < now_ms() + KEY_EVERY_MS)
+		g.key_next = now_ms() + KEY_EVERY_MS;
+}
+
+/* How long the main loop may wait, in ms */
+static int keys_wait(void)
+{
+	long left = g.key_next - now_ms();
+	return g.key_steps ? 0 : !g.key_held || left > 250 ? 250 : left > 0 ? (int)left : 0;
+}
+
 /* Once a second: the menu opened for a stream that waits for video, once per wait. */
 static void stream_tick(void)
 {
@@ -2878,6 +3006,8 @@ int main(int argc, char **argv)
 	}
 	for (k = 0; k < CLIENTS_MAX; k++)
 		g.cl[k].fd = -1;
+	for (k = 0; k < KEY_DEVS_N; k++)
+		g.key_fd[k] = -1;
 	sigaction(SIGTERM, &sa, NULL);
 	sigaction(SIGINT, &sa, NULL);
 	signal(SIGPIPE, SIG_IGN);
@@ -2894,18 +3024,20 @@ int main(int argc, char **argv)
 	g.lfd = lfd;
 	say("listening on %s; Bluetooth actions %s", g.sock, g.bt ? "on" : "off");
 	while (!g_stop) {
-		struct pollfd pf[CLIENTS_MAX + 1];
-		int idx[CLIENTS_MAX + 1], n = 0;
+		struct pollfd pf[CLIENTS_MAX + 1 + KEY_DEVS_N];
+		int idx[CLIENTS_MAX + 1], n = 0, keys = 0;
 		time_t now = time(NULL);
 
 		if (g.seconds && now - t_start >= g.seconds)
 			break;
 		reap();
+		keys_tick();
 		lock_tick(-1);
 		if (now != last_tick) {
 			last_tick = now;
 			watch_tick(-1);
 			stream_tick();
+			keys_open();
 			if (!g.job_child)
 				report_clean(); /* of one that was killed, or cut by the power */
 		}
@@ -2918,7 +3050,12 @@ int main(int argc, char **argv)
 				pf[n].events = POLLIN;
 				idx[n++] = k;
 			}
-		int r = poll(pf, (nfds_t)n, 250);
+		for (k = 0; k < KEY_DEVS_N; k++)
+			if (g.key_fd[k] >= 0) {
+				pf[n + keys].fd = g.key_fd[k]; /* read by keys_tick */
+				pf[n + keys++].events = POLLIN;
+			}
+		int r = poll(pf, (nfds_t)(n + keys), keys_wait());
 		if (r <= 0)
 			continue;
 		for (k = 0; k < n; k++) {

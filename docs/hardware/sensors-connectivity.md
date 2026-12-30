@@ -35,6 +35,7 @@ The IMU, magnetometer and proximity sensor are behind [syncboss](syncboss.md).
 
 Power and volume-down are on the PMIC (`pm8941-pwrkey`), volume-up on pm8150's GPIO 6 (`gpio-keys`). (observed) With
 `qcom,keep-ps-hold-reset-type` the power key driver leaves alone the reset type that the return to Android relies on.
+`oqvr-sleepd` reads the power key, `oqvr-menud` the volume keys.
 
 ## Other devices
 

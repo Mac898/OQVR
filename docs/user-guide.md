@@ -280,6 +280,9 @@ for the speaker and one for wired headphones.
 The controllers report their batteries in steps of 10 %. At 20 % a notice comes once. That fits alkaline cells; rechargeable
 ones have a lower voltage and may read low while they still have charge.
 
+The headset's volume buttons change the same level by 3 dB a press, and go on while one is held. They do nothing while the
+headset sleeps or is locked. Not tried on a headset yet.
+
 A new rate counts from the next start of the lobby or Steam Link. The display itself stays at 120 Hz, so 120 moves the
 smoothest. The time shows once the headset has it from the internet; it is in the time zone Android had when you started Linux.
 
