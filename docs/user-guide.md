@@ -180,7 +180,8 @@ For a PC on another subnet, enter its address in the app and allow the headset's
 Each time you put the headset on, the floor is placed 1.60 m below your eyes. To set the real one, press **Set floor** in the
 [system menu](#the-system-menu), in any application. Touch the floor with a controller where the
 headset can see it, and pull its trigger. Then keep the headset on for at least 15 seconds, in your usual position: it
-learns your eye height. The lobby's Tracking page has the same buttons.
+learns your eye height. If you stand for part of the time and sit for the rest, it keeps the standing height. The lobby's
+Tracking page has the same buttons.
 
 After a sleep, or when you change between the lobby, Steam Link and other programs, the headset can't see how far it is
 from the floor. It then takes the eye height it learned. If you were bent or seated at that moment, the floor is wrong: take

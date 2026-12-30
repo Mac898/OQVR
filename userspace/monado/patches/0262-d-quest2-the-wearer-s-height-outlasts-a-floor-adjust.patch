@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 31 Dec 2026 03:24:56 +1100
+Subject: [PATCH] d/quest2: the wearer's height outlasts a floor adjustment and
+ time spent sitting
+
+---
+ src/xrt/drivers/quest2/q2_comfort.c | 50 ++++++++++++++++++++++++++---
+ src/xrt/drivers/quest2/q2_comfort.h | 24 ++++++++++----
+ src/xrt/drivers/quest2/q2_hmd.c     |  7 ++--
+ 3 files changed, 68 insertions(+), 13 deletions(-)
+
+diff --git a/src/xrt/drivers/quest2/q2_comfort.c b/src/xrt/drivers/quest2/q2_comfort.c
+index acfde3de..39a1f9f0 100644
+--- a/src/xrt/drivers/quest2/q2_comfort.c
++++ b/src/xrt/drivers/quest2/q2_comfort.c
+@@ -185,10 +185,50 @@ q2_floor_anchor_again(struct q2_floor_anchor *a)
+ 	a->armed = true;
+ }
+ 
++//! Move the heights learnt by @p moved_m; the bins stay where they are, 0 to 2.5 m above the present floor.
++static void
++floor_keep_move(struct q2_floor_keep *k, float moved_m)
++{
++	k->rest += moved_m;
++	const int last = Q2_FLOOR_KEEP_BINS - 1;
++	const int by = (int)lroundf(fminf(fmaxf(k->rest * 100.0f, (float)-last), (float)last));
++	k->rest = fminf(fmaxf(k->rest - (float)by / 100.0f, -0.005f), 0.005f);
++	// What falls off an end goes into the end's bin: it stays the lowest or the highest, so the percentile is right.
++	uint32_t bins[Q2_FLOOR_KEEP_BINS] = {0};
++	for (int i = 0; i <= last; i++) {
++		int to = i + by;
++		bins[to < 0 ? 0 : to > last ? last : to] += k->bins[i];
++	}
++	memcpy(k->bins, bins, sizeof(bins));
++}
++
+ void
+-q2_floor_keep_measured(struct q2_floor_keep *k, int64_t now_ns)
++q2_floor_keep_measured(struct q2_floor_keep *k, float moved_m, int64_t now_ns)
+ {
+-	*k = (struct q2_floor_keep){.learning = true, .next_ns = now_ns + Q2_FLOOR_KEEP_SKIP_NS};
++	if (!k->learning) {
++		*k = (struct q2_floor_keep){.typical = k->typical, .learning = true};
++	}
++	if (k->typical != 0.0f) {
++		k->typical += moved_m;
++	}
++	if (k->n != 0) {
++		floor_keep_move(k, moved_m);
++	}
++	k->next_ns = now_ns + Q2_FLOOR_KEEP_SKIP_NS;
++}
++
++void
++q2_floor_keep_put_on(struct q2_floor_keep *k)
++{
++	if (k->n <= Q2_FLOOR_KEEP_PUT_ON) {
++		return;
++	}
++	uint32_t n = 0;
++	for (uint32_t i = 0; i < Q2_FLOOR_KEEP_BINS; i++) {
++		k->bins[i] = (uint32_t)(((uint64_t)k->bins[i] * Q2_FLOOR_KEEP_PUT_ON + k->n / 2) / k->n);
++		n += k->bins[i];
++	}
++	k->n = n;
+ }
+ 
+ bool
+@@ -199,16 +239,16 @@ q2_floor_keep_note(struct q2_floor_keep *k, float y, int64_t now_ns)
+ 	}
+ 	k->next_ns = now_ns + Q2_FLOOR_KEEP_STEP_NS;
+ 	const float top = (Q2_FLOOR_KEEP_BINS - 1) / 100.0f;
+-	k->bins[(uint32_t)(fminf(fmaxf(y, 0.0f), top) * 100.0f)]++;
++	k->bins[(uint32_t)(fminf(fmaxf(y - k->rest, 0.0f), top) * 100.0f)]++;
+ 	k->n++;
+ 	if (k->n < Q2_FLOOR_KEEP_MIN) {
+ 		return true;
+ 	}
+ 	uint32_t below = 0, i = 0;
+-	while (i < Q2_FLOOR_KEEP_BINS - 1 && (below += k->bins[i]) * 2 < k->n) {
++	while (i < Q2_FLOOR_KEEP_BINS - 1 && (uint64_t)(below += k->bins[i]) * 100 < (uint64_t)k->n * Q2_FLOOR_KEEP_PERCENT) {
+ 		i++;
+ 	}
+-	k->typical = ((float)i + 0.5f) / 100.0f;
++	k->typical = k->rest + ((float)i + 0.5f) / 100.0f;
+ 	return k->typical <= Q2_FLOOR_MEASURED_HEAD_MAX_M;
+ }
+ 
+diff --git a/src/xrt/drivers/quest2/q2_comfort.h b/src/xrt/drivers/quest2/q2_comfort.h
+index ca784cc0..f378977d 100644
+--- a/src/xrt/drivers/quest2/q2_comfort.h
++++ b/src/xrt/drivers/quest2/q2_comfort.h
+@@ -25,7 +25,7 @@
+  *   application's "Set floor") puts the floor there, and put-ons keep it for as long as the tracker does not lose the
+  *   head. After that, and in later services, a put-on takes the wearer's typical eye height above that floor.
+  *   OQVR_FLOOR_STATE_FILE=path   that typical height, for the next service (whose tracker starts anew): written at the
+- *                                end, read at the start, removed when the floor is measured or given up
++ *                                end and when the floor is measured, read at the start, removed when the floor is given up
+  *   OQVR_FLOOR_LOG_FILE=path     every decision about the floor is also added to this file
+  *   OQVR_PROX_MODE=on|off               the proximity consumer (default off in the driver; the run script turns it on):
+  *                                off the face = the session is not visible, the panel shows black
+@@ -190,24 +190,36 @@ q2_floor_anchor_again(struct q2_floor_anchor *a);
+ #define Q2_FLOOR_KEEP_STEP_NS (100 * (int64_t)1000000) //!< one height per this long
+ #define Q2_FLOOR_KEEP_SKIP_NS (5 * (int64_t)1000000000) //!< not the wearer getting up from the measurement
+ #define Q2_FLOOR_KEEP_MIN 50                           //!< heights (5 s) before there is a typical one
++#define Q2_FLOOR_KEEP_PERCENT 80                       //!< of the heights that are at or below the typical one
++#define Q2_FLOOR_KEEP_PUT_ON 600                       //!< heights (60 s) that all those before a put-on count for
+ 
+ /*!
+- * What outlives a measured floor: the wearer's typical eye height above it, the median of the time since. It is learnt
+- * only while the floor is where it was measured, never from a height that was itself set from it, so it cannot drift
+- * over any number of services.
++ * What outlives a measured floor: the wearer's typical eye height above it, the 80th percentile of the time since: the
++ * upright height, also of a wearer who sits or bends for most of the time, and no maximum. It is learnt only while the
++ * floor is where it was measured, never from a height that was itself set from it, so it cannot drift over any number
++ * of services.
+  */
+ struct q2_floor_keep
+ {
+ 	float typical;   //!< m; 0 = not known
+ 	bool learning;   //!< the floor is where it was measured
+ 	int64_t next_ns; //!< the next height counts from then on
++	float rest;      //!< m, up to half a bin: what the adjustments moved beyond whole bins; bin 0 begins there
+ 	uint32_t n;
+ 	uint32_t bins[Q2_FLOOR_KEEP_BINS];
+ };
+ 
+-/*! The floor was measured just now: heights above another floor say nothing any more. */
++/*!
++ * The floor was measured or adjusted just now, which moved the heights above it by @p moved_m. The heights learnt move
++ * with it if the floor was where it was measured until now. If it was not, they are of an unknown floor: only the
++ * typical height stays, moved as well, until there is a new one.
++ */
++void
++q2_floor_keep_measured(struct q2_floor_keep *k, float moved_m, int64_t now_ns);
++
++/*! The headset was put on, perhaps by somebody else: the heights from before count for a minute at most. */
+ void
+-q2_floor_keep_measured(struct q2_floor_keep *k, int64_t now_ns);
++q2_floor_keep_put_on(struct q2_floor_keep *k);
+ 
+ /*!
+  * A tracked height @p y of the worn headset. False when the typical height is now more than anybody's
+diff --git a/src/xrt/drivers/quest2/q2_hmd.c b/src/xrt/drivers/quest2/q2_hmd.c
+index 4c5211d1..3a91f091 100644
+--- a/src/xrt/drivers/quest2/q2_hmd.c
++++ b/src/xrt/drivers/quest2/q2_hmd.c
+@@ -418,6 +418,9 @@ q2_hmd_get_tracked_pose(struct xrt_device *xdev,
+ 		if (gone) {
+ 			q2_floor_keep_stop(&h->floor_keep);
+ 		}
++		if (ons != h->floor.ons) {
++			q2_floor_keep_put_on(&h->floor_keep);
++		}
+ 		float height = q2_floor_keep_height(&h->floor_keep, h->center.position.y, &typical);
+ 		float now = q2_floor_anchor_update(&h->floor, present, ons, tracked, rel.pose.position.y - shift, height,
+ 		                                   &set);
+@@ -717,8 +720,8 @@ q2_hmd_floor_measured(struct xrt_device *head, float floor_y, const char *why)
+ 	os_mutex_lock(&h->lock);
+ 	float before = h->floor.shift;
+ 	float now = q2_floor_anchor_measure(&h->floor, floor_y);
+-	q2_floor_keep_measured(&h->floor_keep, (int64_t)os_monotonic_get_ns());
+-	floor_save(h); // removes what was known above another floor
++	q2_floor_keep_measured(&h->floor_keep, now - before, (int64_t)os_monotonic_get_ns());
++	floor_save(h);
+ 	uint32_t n = h->floor.measures;
+ 	os_mutex_unlock(&h->lock);
+ 	q2_floor_say("measured %u (%s): the measured floor %.3f m %s the old one, heights moved %+.3f m; put-ons keep it "
