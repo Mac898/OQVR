@@ -34,6 +34,57 @@ public final class StoreTest {
         }
     }
 
+    // An update from 0.5.0, which kept its settings in the app's storage only: every file and option it had, by the names
+    // and values its own source has, is in the first settings file made from them and goes to Linux as it was.
+    private static void from050() throws Exception {
+        String[] files = {"root_hash", "wpa_supplicant.conf", "authorized_keys", "host_ed25519", "ssh_from", "wivrn_key",
+            "pc_address", "pc_autoconnect", "optics.json"};
+        String[] switches = {"lobby_autostart", "wifi_off_before_launch", "wifi_restore_after_return",
+            "report_after_return", "after_return_at_boot", "usb_debug_shell", "carry_firmware_calibration",
+            "lobby_controllers", "lobby_6dof", "mic", "haptics", "proximity"};
+        File old = Files.createTempDirectory("oqvr-050").toFile();
+        File now = Files.createTempDirectory("oqvr-now").toFile();
+        try {
+            for (int i = 0; i < files.length; i++) {
+                // optics.json as large as 0.5.0 took it
+                byte[] b = new byte[files[i].equals("optics.json") ? 65536 : 40 + i];
+                java.util.Arrays.fill(b, (byte) ('a' + i));
+                Bytes.store(old, files[i], b);
+            }
+            for (String audio : new String[] {"speaker", "headphone", "off"}) {
+                Map<String, Object> prefs = new HashMap<String, Object>();
+                for (String k : switches) {
+                    // each the other way round than 0.5.0 had it at first
+                    prefs.put(k, k.equals("usb_debug_shell"));
+                }
+                prefs.put("audio", audio);
+                SettingsStore.Data d = SettingsStore.fromLocal(old, prefs);
+                SettingsStore.Data kept = SettingsStore.parse(SettingsStore.format(d));
+                check("0.5.0: every option is kept, " + audio, SettingsStore.prefValues(kept).equals(prefs));
+                SettingsStore.toLocal(kept, now);
+                for (String n : files) {
+                    check("0.5.0: " + n + " is kept", java.util.Arrays.equals(Files.readAllBytes(new File(now, n).toPath()),
+                            Files.readAllBytes(new File(old, n).toPath())) && SettingsStore.known(UserBundle.NAMES, n));
+                }
+                Map<String, String> linux = new LaunchOptions(prefs).files();
+                check("0.5.0: the options go to Linux as set", linux.get("client").equals("none\n")
+                        && linux.get("usb_shell").equals("on\n") && linux.get("mic").equals("off\n")
+                        && linux.get("lobby_6dof").equals("off\n") && linux.get("audio").equals(audio + "\n"));
+            }
+            for (String k : switches) {
+                check("0.5.0: " + k + " starts as it did", SettingsStore.defaultOn(k) != k.equals("usb_debug_shell"));
+            }
+        } finally {
+            for (File dir : new File[] {old, now}) {
+                for (File x : dir.listFiles()) {
+                    x.delete();
+                }
+                dir.delete();
+            }
+        }
+        check("0.5.0: its reports count on", Report.next(new String[] {"oqvr-report-000004-20261214-172152.zip"}, 4) == 5);
+    }
+
     public static void main(String[] a) throws Exception {
         Random r = new Random(7);
         for (int n = 0; n < 200; n++) {
@@ -186,6 +237,8 @@ public final class StoreTest {
             }
             dir.delete();
         }
+
+        from050();
 
         // The self-check's lines.
         String sc = "OQVR_LAUNCH ok root uid 0\nOQVR_LAUNCH ok android boot completed\n"
