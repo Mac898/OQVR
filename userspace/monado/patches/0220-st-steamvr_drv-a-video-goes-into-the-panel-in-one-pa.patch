@@ -1,0 +1,1166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 30 Dec 2026 16:43:58 +1100
+Subject: [PATCH] st/steamvr_drv: a video goes into the panel in one pass
+
+OVRD_DISPLAY_VIDEO_SHADER=1 (default off, for OVRD_DISPLAY_SCANOUT=1): SteamVR's
+compositor has pixel shaders that correct the lenses' colours, and others that
+convert a stream's picture to RGB; drawn into the panel's own buffers a stream
+gets the first and shows in wrong colours. The display layer makes a twin of
+each pipeline with such a lens shader, with the same vertex stage, layout and
+state and a pixel shader of its own that does both, and binds it for the draws
+that sample a video. An overlay is blended in linear values, as before.
+
+The lens shaders are known by the SHA-256 of their code. A video drawn with any
+other is left as it is, and the log says so once.
+---
+ src/xrt/targets/steamvr_drv/CMakeLists.txt    |  16 +-
+ .../steamvr_drv/display_layer/sha256.c        |  77 +++++
+ .../steamvr_drv/display_layer/sha256.h        |  14 +
+ .../steamvr_drv/display_layer/video.frag      |   5 +
+ .../steamvr_drv/display_layer/video.glsl      | 162 ++++++++++
+ .../display_layer/video_layered.frag          |   6 +
+ .../steamvr_drv/display_layer/video_shader.c  | 293 ++++++++++++++++++
+ .../steamvr_drv/display_layer/video_shader.h  |  69 +++++
+ .../display_layer/vk_layer_steamvr_display.c  | 212 +++++++++++--
+ 9 files changed, 832 insertions(+), 22 deletions(-)
+ create mode 100644 src/xrt/targets/steamvr_drv/display_layer/sha256.c
+ create mode 100644 src/xrt/targets/steamvr_drv/display_layer/sha256.h
+ create mode 100644 src/xrt/targets/steamvr_drv/display_layer/video.frag
+ create mode 100644 src/xrt/targets/steamvr_drv/display_layer/video.glsl
+ create mode 100644 src/xrt/targets/steamvr_drv/display_layer/video_layered.frag
+ create mode 100644 src/xrt/targets/steamvr_drv/display_layer/video_shader.c
+ create mode 100644 src/xrt/targets/steamvr_drv/display_layer/video_shader.h
+
+diff --git a/src/xrt/targets/steamvr_drv/CMakeLists.txt b/src/xrt/targets/steamvr_drv/CMakeLists.txt
+index c6e93427..52851d32 100644
+--- a/src/xrt/targets/steamvr_drv/CMakeLists.txt
++++ b/src/xrt/targets/steamvr_drv/CMakeLists.txt
+@@ -129,10 +129,24 @@ if(XRT_FEATURE_IPC_CLIENT AND LINUX)
+ 
+ 	# The Vulkan layer that gives SteamVR's compositor its display (Linux has no
+ 	# driver direct mode without one): C only, no Monado or Vulkan library linked.
+-	add_library(VkLayer_MONADO_steamvr_display MODULE display_layer/vk_layer_steamvr_display.c)
++	file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/display_layer")
++	spirv_shaders(
++		DISPLAY_LAYER_SHADERS
++		SOURCES
++		display_layer/video.frag
++		display_layer/video_layered.frag
++		DEPENDS
++		${CMAKE_CURRENT_SOURCE_DIR}/display_layer/video.glsl
++		)
++	add_library(
++		VkLayer_MONADO_steamvr_display MODULE
++		display_layer/vk_layer_steamvr_display.c display_layer/sha256.c display_layer/video_shader.c
++		${DISPLAY_LAYER_SHADERS}
++		)
+ 	target_include_directories(
+ 		VkLayer_MONADO_steamvr_display
+ 		PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/steamvr_drv ${Vulkan_INCLUDE_DIR}
++			${CMAKE_CURRENT_BINARY_DIR}
+ 		)
+ 	target_link_libraries(VkLayer_MONADO_steamvr_display PRIVATE Threads::Threads)
+ 	set_target_properties(
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/sha256.c b/src/xrt/targets/steamvr_drv/display_layer/sha256.c
+new file mode 100644
+index 00000000..27e95cae
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/display_layer/sha256.c
+@@ -0,0 +1,77 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  SHA-256 (FIPS 180-4), which the display layer knows a shader's code by.
++ */
++
++#include "sha256.h"
++
++#include <stdio.h>
++#include <string.h>
++
++static uint32_t
++ror(uint32_t v, unsigned n)
++{
++	return v >> n | v << (32 - n);
++}
++
++static void
++sha256_block(uint32_t h[8], const uint8_t *p)
++{
++	static const uint32_t k[64] = {
++	    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
++	    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
++	    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
++	    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
++	    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
++	    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
++	    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
++	    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
++	};
++	uint32_t w[64], s[8];
++	for (int i = 0; i < 16; i++) {
++		w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
++	}
++	for (int i = 16; i < 64; i++) {
++		w[i] = w[i - 16] + (ror(w[i - 15], 7) ^ ror(w[i - 15], 18) ^ w[i - 15] >> 3) + w[i - 7] +
++		       (ror(w[i - 2], 17) ^ ror(w[i - 2], 19) ^ w[i - 2] >> 10);
++	}
++	memcpy(s, h, sizeof(s));
++	for (int i = 0; i < 64; i++) {
++		const uint32_t t1 = s[7] + (ror(s[4], 6) ^ ror(s[4], 11) ^ ror(s[4], 25)) +
++		                    ((s[4] & s[5]) ^ (~s[4] & s[6])) + k[i] + w[i];
++		const uint32_t t2 =
++		    (ror(s[0], 2) ^ ror(s[0], 13) ^ ror(s[0], 22)) + ((s[0] & s[1]) ^ (s[0] & s[2]) ^ (s[1] & s[2]));
++		memmove(&s[1], &s[0], 7 * sizeof(s[0]));
++		s[4] += t1;
++		s[0] = t1 + t2;
++	}
++	for (int i = 0; i < 8; i++) {
++		h[i] += s[i];
++	}
++}
++
++void
++layer_sha256_hex(const void *data, size_t size, char out[65])
++{
++	uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
++	const uint8_t *p = data;
++	size_t left = size;
++	for (; left >= 64; left -= 64, p += 64) {
++		sha256_block(h, p);
++	}
++	uint8_t end[128] = {0};
++	memcpy(end, p, left);
++	end[left] = 0x80;
++	const size_t blocks = left < 56 ? 1 : 2;
++	for (int i = 0; i < 8; i++) {
++		end[64 * blocks - 1 - i] = (uint8_t)((uint64_t)size * 8 >> 8 * i);
++	}
++	for (size_t i = 0; i < blocks; i++) {
++		sha256_block(h, end + 64 * i);
++	}
++	for (int i = 0; i < 8; i++) {
++		snprintf(out + 8 * i, 9, "%08x", h[i]);
++	}
++}
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/sha256.h b/src/xrt/targets/steamvr_drv/display_layer/sha256.h
+new file mode 100644
+index 00000000..bd7bcade
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/display_layer/sha256.h
+@@ -0,0 +1,14 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  SHA-256 (FIPS 180-4), which the display layer knows a shader's code by.
++ */
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++
++//! The SHA-256 of @p data as text.
++void
++layer_sha256_hex(const void *data, size_t size, char out[65]);
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/video.frag b/src/xrt/targets/steamvr_drv/display_layer/video.frag
+new file mode 100644
+index 00000000..7d121657
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/display_layer/video.frag
+@@ -0,0 +1,5 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++#version 450
++#extension GL_GOOGLE_include_directive : require
++#include "video.glsl"
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/video.glsl b/src/xrt/targets/steamvr_drv/display_layer/video.glsl
+new file mode 100644
+index 00000000..f4d46a30
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/display_layer/video.glsl
+@@ -0,0 +1,162 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*
++ * A video's picture through the lenses, in RGB: the pixel shader of video_shader.h's twins (video.frag, and
++ * video_layered.frag with LAYERED for the draws with an overlay). Written for this layer; it takes the inputs and
++ * constants that the compositor prepares for the pixel shader it stands in for.
++ *
++ * The picture holds Cr, Y, Cb as r, g, b: BT.709, full range, encoded values as a display takes them. A stream's
++ * picture has two parts for each eye: the whole view, and its middle once more in finer detail, which is laid over it
++ * with a soft edge.
++ */
++
++precision highp float;
++precision highp int;
++
++#ifdef LAYERED
++#define POSITION vec4 // xy: in the picture, zw: in the overlay
++#else
++#define POSITION vec2
++#endif
++
++// Where each colour lies in the picture, after the lens.
++layout(location = 0) noperspective in POSITION at_red;
++layout(location = 1) noperspective in POSITION at_green;
++layout(location = 2) noperspective in POSITION at_blue;
++layout(location = 3) flat in uint which;
++
++layout(location = 0) out vec4 color;
++
++layout(set = 0, binding = 4, std140) uniform Frame
++{
++	layout(offset = 160) vec4 scale; // of linear values
++	layout(offset = 176) vec3 gain;  // of encoded values
++	layout(offset = 192) float black;
++	layout(offset = 256) uint eye;
++};
++
++/*
++ * A view's rectangles in the picture, by component: x the detailed middle, y the whole view, z the part to show (its
++ * centre and half its size). The first two as left, top, right, bottom in the elements 0 to 3. w: flags (0), and
++ * where the detailed picture begins (2, 3); it is as large as the whole view's.
++ */
++struct View
++{
++	vec4 unused[24];
++	vec4 rects[4];
++};
++struct Picture
++{
++	uvec4 unused[2];
++	View views[2];
++};
++layout(set = 0, binding = 6, std140) uniform Pictures
++{
++	uvec4 unused_first;
++	Picture pictures[3];
++};
++#define FLAG_NO_MIDDLE 0x20000u
++#define FLAG_YCOCG 0x40000u
++
++layout(set = 0, binding = 9) uniform texture2D images[3];
++layout(set = 0, binding = 25) uniform sampler smooth_;
++#ifdef LAYERED
++layout(set = 0, binding = 13) uniform texture2D overlay;
++#endif
++
++// Cr, Y, Cb and 1 to each colour.
++const float MID = 128.0 / 255.0;
++const vec4 BT709_RED = vec4(1.5748, 1.0, 0.0, -1.5748 * MID);
++const vec4 BT709_GREEN = vec4(-0.4681, 1.0, -0.1873, (0.4681 + 0.1873) * MID);
++const vec4 BT709_BLUE = vec4(0.0, 1.0, 1.8556, -1.8556 * MID);
++// The same for Co, Y, Cg.
++const vec4 YCOCG_RED = vec4(2.0, 1.0, -2.0, 0.0);
++const vec4 YCOCG_GREEN = vec4(0.0, 1.0, 2.0, -1.0);
++const vec4 YCOCG_BLUE = vec4(-2.0, 1.0, -2.0, 2.0);
++
++// An index into the images must be a constant on a device without dynamic indexing; a picture has one level.
++vec3
++fetch(vec2 at)
++{
++	if (which == 0u) {
++		return textureLod(sampler2D(images[0], smooth_), at, 0.0).rgb;
++	}
++	if (which == 1u) {
++		return textureLod(sampler2D(images[1], smooth_), at, 0.0).rgb;
++	}
++	return textureLod(sampler2D(images[2], smooth_), at, 0.0).rgb;
++}
++
++// 1 up to @p from of the way from a rectangle's middle to its edge, 0 at 0.99 of it.
++float
++inside(vec2 at, vec4 rect, float from)
++{
++	vec2 off = abs((at - rect.xy) / (rect.zw - rect.xy) * 2.0 - 1.0);
++	return clamp((0.99 - max(off.x, off.y)) / (0.99 - from), 0.0, 1.0);
++}
++
++float
++one_colour(vec2 at, vec4 to_colour, vec4 middle, vec4 whole, vec4 shown, vec2 detail, bool has_middle)
++{
++	float part = has_middle ? inside(at, middle, 0.8) : 0.0;
++	vec3 v = vec3(0.0);
++	if (part < 1.0) {
++		v = fetch(at) * (1.0 - part);
++	}
++	if (part > 0.0) {
++		vec2 in_middle = (at - middle.xy) / (middle.zw - middle.xy);
++		v += fetch(detail + in_middle * (whole.zw - whole.xy)) * part;
++	}
++	bool show = all(lessThanEqual(abs(at - shown.xy), shown.zw));
++	return show ? clamp(dot(vec4(v, 1.0), to_colour) * inside(at, whole, 0.95), 0.0, 1.0) : 0.0;
++}
++
++vec3
++to_linear(vec3 v)
++{
++	return mix(pow((v + 0.055) / 1.055, vec3(2.4)), v / 12.92, lessThanEqual(v, vec3(0.04045)));
++}
++
++vec3
++to_encoded(vec3 v)
++{
++	return mix(1.055 * pow(v, vec3(1.0 / 2.4)) - 0.055, v * 12.92, lessThanEqual(v, vec3(0.0031308)));
++}
++
++void
++main()
++{
++	vec4 r[4] = pictures[which].views[eye == 0u ? 0 : 1].rects;
++	vec4 middle = vec4(r[0].x, r[1].x, r[2].x, r[3].x);
++	vec4 whole = vec4(r[0].y, r[1].y, r[2].y, r[3].y);
++	vec4 shown = vec4(r[0].z, r[1].z, r[2].z, r[3].z);
++	vec2 detail = vec2(r[2].w, r[3].w);
++	uint flags = floatBitsToUint(r[0].w);
++	bool has_middle = (flags & FLAG_NO_MIDDLE) == 0u && all(greaterThan(middle.zw, middle.xy));
++	bool ycocg = (flags & FLAG_YCOCG) != 0u;
++
++	vec3 v = vec3(one_colour(at_red.xy, ycocg ? YCOCG_RED : BT709_RED, middle, whole, shown, detail, has_middle),
++	              one_colour(at_green.xy, ycocg ? YCOCG_GREEN : BT709_GREEN, middle, whole, shown, detail, has_middle),
++	              one_colour(at_blue.xy, ycocg ? YCOCG_BLUE : BT709_BLUE, middle, whole, shown, detail, has_middle));
++
++	// The overlay and the scale are for linear values: without either the picture's own go through as they are.
++	vec3 over = vec3(0.0);
++	vec3 hides = vec3(0.0);
++#ifdef LAYERED
++	if (textureSize(sampler2D(overlay, smooth_), 0) == ivec2(1)) {
++		vec4 o = texelFetch(sampler2D(overlay, smooth_), ivec2(0), 0);
++		over = o.rgb;
++		hides = o.aaa;
++	} else {
++		vec4 o_red = texture(sampler2D(overlay, smooth_), at_red.zw);
++		vec4 o_green = texture(sampler2D(overlay, smooth_), at_green.zw);
++		vec4 o_blue = texture(sampler2D(overlay, smooth_), at_blue.zw);
++		over = vec3(o_red.r, o_green.g, o_blue.b);
++		hides = vec3(o_red.a, o_green.a, o_blue.a);
++	}
++#endif
++	if (over != vec3(0.0) || hides != vec3(0.0) || scale.rgb != vec3(1.0)) {
++		v = to_encoded(max((over + to_linear(v) * (1.0 - hides)) * scale.rgb, 0.0));
++	}
++	color = vec4(max(v * gain, black), 1.0);
++}
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/video_layered.frag b/src/xrt/targets/steamvr_drv/display_layer/video_layered.frag
+new file mode 100644
+index 00000000..a716bb4b
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/display_layer/video_layered.frag
+@@ -0,0 +1,6 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++#version 450
++#extension GL_GOOGLE_include_directive : require
++#define LAYERED
++#include "video.glsl"
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/video_shader.c b/src/xrt/targets/steamvr_drv/display_layer/video_shader.c
+new file mode 100644
+index 00000000..264c28a6
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/display_layer/video_shader.c
+@@ -0,0 +1,293 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  A video drawn into the panel in one pass (video_shader.h).
++ */
++
++#include "video_shader.h"
++#include "sha256.h"
++
++#include "display_layer/video.frag.h"
++#include "display_layer/video_layered.frag.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
++
++//! What is followed of the compositor's shader modules and pipelines (it makes some hundreds); more is not seen.
++#define MODULES_MAX 1024
++#define PIPELINES_MAX 4096
++
++enum twin_kind
++{
++	TWIN_LENS,
++	TWIN_LENS_LAYERED,
++	TWIN_KINDS,
++	TWIN_NONE = TWIN_KINDS,
++};
++
++//! The compositor's pixel shaders that correct the lenses for each colour and write encoded values.
++static const struct
++{
++	const char *hash;
++	enum twin_kind kind;
++} k_known[] = {
++    {"207f55be410010028575e8d868754dbc0615e59c2f0dc21a66e6f3832b003a00", TWIN_LENS},
++    {"a4c6e1ae238c45db5ec10b034c9ef2a93e738fc1e1db4a97b982ac27a51224d1", TWIN_LENS_LAYERED},
++};
++
++static const struct
++{
++	const uint32_t *code;
++	size_t size;
++} k_code[TWIN_KINDS] = {
++    [TWIN_LENS] = {display_layer_video_frag, sizeof(display_layer_video_frag)},
++    [TWIN_LENS_LAYERED] = {display_layer_video_layered_frag, sizeof(display_layer_video_layered_frag)},
++};
++
++struct shader
++{
++	enum twin_kind kind;
++	//! For the log.
++	char hash[13];
++};
++
++static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
++static void (*g_say)(const char *text, bool frame);
++static struct
++{
++	VkShaderModule module;
++	struct shader shader;
++} g_modules[MODULES_MAX];
++static struct
++{
++	VkPipeline pipeline, twin;
++	struct shader shader;
++} g_pipelines[PIPELINES_MAX];
++//! One past the last entry in use.
++static size_t g_module_end, g_pipeline_end;
++static uint32_t g_twins;
++
++bool
++video_shader_on(void)
++{
++	static int known; // 1 no, 2 yes
++	int k = __atomic_load_n(&known, __ATOMIC_RELAXED);
++	if (k == 0) {
++		const char *e = getenv(VIDEO_SHADER_ENV);
++		k = e != NULL && strcmp(e, "1") == 0 ? 2 : 1;
++		__atomic_store_n(&known, k, __ATOMIC_RELAXED);
++	}
++	return k == 2;
++}
++
++void
++video_shader_init(const pthread_mutexattr_t *attr, void (*say)(const char *text, bool frame))
++{
++	pthread_mutex_init(&g_lock, attr);
++	g_say = say;
++}
++
++static struct shader
++shader_of(const uint32_t *code, size_t size)
++{
++	struct shader s = {.kind = TWIN_NONE};
++	char hash[65];
++	layer_sha256_hex(code, size, hash);
++	for (size_t i = 0; i < ARRAY_LEN(k_known); i++) {
++		if (strcmp(k_known[i].hash, hash) == 0) {
++			s.kind = k_known[i].kind;
++		}
++	}
++	memcpy(s.hash, hash, sizeof(s.hash) - 1);
++	return s;
++}
++
++void
++video_shader_module(VkShaderModule module, const uint32_t *code, size_t size)
++{
++	const struct shader s = shader_of(code, size);
++	pthread_mutex_lock(&g_lock);
++	size_t i = 0;
++	while (i < g_module_end && g_modules[i].module != VK_NULL_HANDLE) {
++		i++;
++	}
++	if (i < MODULES_MAX) {
++		g_modules[i].module = module;
++		g_modules[i].shader = s;
++		g_module_end = i == g_module_end ? i + 1 : g_module_end;
++	}
++	pthread_mutex_unlock(&g_lock);
++}
++
++void
++video_shader_module_gone(VkShaderModule module)
++{
++	pthread_mutex_lock(&g_lock);
++	for (size_t i = 0; i < g_module_end && module != VK_NULL_HANDLE; i++) {
++		if (g_modules[i].module == module) {
++			g_modules[i].module = VK_NULL_HANDLE;
++		}
++	}
++	pthread_mutex_unlock(&g_lock);
++}
++
++//! The pixel shader of a pipeline: its module's, or that of the code given in its place.
++static struct shader
++stage_shader(const VkPipelineShaderStageCreateInfo *st)
++{
++	struct shader s = {.kind = TWIN_NONE};
++	for (const VkBaseInStructure *n = st->pNext; n != NULL && st->module == VK_NULL_HANDLE; n = n->pNext) {
++		if (n->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
++			const VkShaderModuleCreateInfo *ci = (const VkShaderModuleCreateInfo *)n;
++			return shader_of(ci->pCode, ci->codeSize);
++		}
++	}
++	pthread_mutex_lock(&g_lock);
++	for (size_t i = 0; i < g_module_end && st->module != VK_NULL_HANDLE; i++) {
++		if (g_modules[i].module == st->module) {
++			s = g_modules[i].shader;
++		}
++	}
++	pthread_mutex_unlock(&g_lock);
++	return s;
++}
++
++//! @p info with our pixel shader in stage @p frag, or a null handle.
++static VkPipeline
++twin_of(const struct video_shader_calls *vk,
++        VkPipelineCache cache,
++        const VkGraphicsPipelineCreateInfo *info,
++        uint32_t frag,
++        enum twin_kind kind)
++{
++	VkPipelineShaderStageCreateInfo stages[8];
++	VkGraphicsPipelineCreateInfo gi = *info;
++	VkShaderModule module = VK_NULL_HANDLE;
++	VkPipeline twin = VK_NULL_HANDLE;
++	const VkShaderModuleCreateInfo mi = {
++	    .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++	    .codeSize = k_code[kind].size,
++	    .pCode = k_code[kind].code,
++	};
++	if (info->stageCount > ARRAY_LEN(stages) || vk->CreateShaderModule(vk->device, &mi, NULL, &module) != VK_SUCCESS) {
++		return VK_NULL_HANDLE;
++	}
++	memcpy(stages, info->pStages, info->stageCount * sizeof(stages[0]));
++	stages[frag] = (VkPipelineShaderStageCreateInfo){
++	    .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++	    .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
++	    .module = module,
++	    .pName = "main",
++	};
++	gi.pStages = stages;
++	// A base may be named by its place in the caller's array, which this call does not have.
++	gi.flags &= ~(VkPipelineCreateFlags)VK_PIPELINE_CREATE_DERIVATIVE_BIT;
++	gi.basePipelineHandle = VK_NULL_HANDLE;
++	gi.basePipelineIndex = -1;
++	if (vk->CreateGraphicsPipelines(vk->device, cache, 1, &gi, NULL, &twin) != VK_SUCCESS) {
++		twin = VK_NULL_HANDLE;
++	}
++	vk->DestroyShaderModule(vk->device, module, NULL);
++	return twin;
++}
++
++void
++video_shader_pipelines(const struct video_shader_calls *vk,
++                       VkPipelineCache cache,
++                       uint32_t count,
++                       const VkGraphicsPipelineCreateInfo *infos,
++                       const VkPipeline *pipelines)
++{
++	char text[160];
++	for (uint32_t i = 0; i < count; i++) {
++		uint32_t frag = 0;
++		while (frag < infos[i].stageCount && infos[i].pStages[frag].stage != VK_SHADER_STAGE_FRAGMENT_BIT) {
++			frag++;
++		}
++		if (pipelines[i] == VK_NULL_HANDLE || frag == infos[i].stageCount) {
++			continue;
++		}
++		const struct shader s = stage_shader(&infos[i].pStages[frag]);
++		VkPipeline twin = VK_NULL_HANDLE;
++		if (s.kind != TWIN_NONE) {
++			twin = twin_of(vk, cache, &infos[i], frag, s.kind);
++			if (twin == VK_NULL_HANDLE) {
++				snprintf(text, sizeof(text), "video shader: no twin of a pipeline with pixel shader %s", s.hash);
++				g_say(text, false);
++			}
++		}
++		pthread_mutex_lock(&g_lock);
++		size_t k = 0;
++		while (k < g_pipeline_end && g_pipelines[k].pipeline != VK_NULL_HANDLE) {
++			k++;
++		}
++		const bool placed = k < PIPELINES_MAX;
++		if (placed) {
++			g_pipelines[k].pipeline = pipelines[i];
++			g_pipelines[k].twin = twin;
++			g_pipelines[k].shader = s;
++			g_pipeline_end = k == g_pipeline_end ? k + 1 : g_pipeline_end;
++		}
++		const uint32_t twins = placed && twin != VK_NULL_HANDLE ? ++g_twins : 0;
++		pthread_mutex_unlock(&g_lock);
++		if (!placed && twin != VK_NULL_HANDLE) {
++			vk->DestroyPipeline(vk->device, twin, NULL);
++		}
++		if (twins == 1) {
++			snprintf(text, sizeof(text), "video shader: ready for a video over pixel shader %s", s.hash);
++			g_say(text, false);
++		}
++	}
++}
++
++void
++video_shader_pipeline_gone(const struct video_shader_calls *vk, VkPipeline pipeline)
++{
++	VkPipeline twin = VK_NULL_HANDLE;
++	pthread_mutex_lock(&g_lock);
++	for (size_t i = 0; i < g_pipeline_end && pipeline != VK_NULL_HANDLE; i++) {
++		if (g_pipelines[i].pipeline == pipeline) {
++			twin = g_pipelines[i].twin;
++			g_pipelines[i].pipeline = VK_NULL_HANDLE;
++			g_pipelines[i].twin = VK_NULL_HANDLE;
++		}
++	}
++	pthread_mutex_unlock(&g_lock);
++	if (twin != VK_NULL_HANDLE) {
++		vk->DestroyPipeline(vk->device, twin, NULL);
++	}
++}
++
++VkPipeline
++video_shader_for(VkPipeline pipeline)
++{
++	static bool said_own, said_other;
++	char text[200] = "";
++	VkPipeline r = pipeline;
++	const char *hash = "unknown";
++	pthread_mutex_lock(&g_lock);
++	for (size_t i = 0; i < g_pipeline_end && pipeline != VK_NULL_HANDLE; i++) {
++		if (g_pipelines[i].pipeline == pipeline) {
++			r = g_pipelines[i].twin != VK_NULL_HANDLE ? g_pipelines[i].twin : pipeline;
++			hash = g_pipelines[i].shader.hash;
++			break;
++		}
++	}
++	bool *said = r != pipeline ? &said_own : &said_other;
++	if (!*said) {
++		*said = true;
++		snprintf(text, sizeof(text),
++		         r != pipeline ? "video shader: a video is drawn in one pass, in place of pixel shader %s"
++		                       : "video shader: a video is drawn with pixel shader %s, which has no twin: wrong colours",
++		         hash);
++	}
++	pthread_mutex_unlock(&g_lock);
++	if (text[0] != '\0') {
++		g_say(text, true);
++	}
++	return r;
++}
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/video_shader.h b/src/xrt/targets/steamvr_drv/display_layer/video_shader.h
+new file mode 100644
+index 00000000..97ba8f6d
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/display_layer/video_shader.h
+@@ -0,0 +1,69 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  A video drawn into the panel in one pass: for each of the pipelines a
++ *         compositor corrects the lenses with, a twin with a pixel shader of
++ *         our own that also turns the video's picture into RGB.
++ *
++ * Only with OVRD_DISPLAY_VIDEO_SHADER=1. SteamVR's compositor has pixel shaders
++ * that correct the lenses' colours, and others that convert a stream's picture;
++ * none does both. When it renders the panel's own buffers it needs the first
++ * kind, and a stream then shows in wrong colours. The twin has the compositor's
++ * vertex stage, layout and state, and reads what its pixel shader would read;
++ * the layer binds it for the draws that sample a video and for no other.
++ *
++ * A shader is known by the SHA-256 of the code the compositor hands over, since
++ * the places of its constants belong to that code (k_known). The table's hashes
++ * are in the library as text: oqvr-steamvr looks for those of the shaders in an
++ * image of SteamVR before it asks for one pass. A video drawn with any other
++ * shader is left as it is, with one line in the log.
++ */
++#pragma once
++
++#include <vulkan/vulkan.h>
++
++#include <pthread.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define VIDEO_SHADER_ENV "OVRD_DISPLAY_VIDEO_SHADER"
++
++//! Whether the twins are asked for. The other functions are called only then.
++bool
++video_shader_on(void);
++
++//! Before any other thread runs: the attribute of its lock, and where whole lines go.
++void
++video_shader_init(const pthread_mutexattr_t *attr, void (*say)(const char *text, bool frame));
++
++void
++video_shader_module(VkShaderModule module, const uint32_t *code, size_t size);
++void
++video_shader_module_gone(VkShaderModule module);
++
++//! The device's own calls.
++struct video_shader_calls
++{
++	VkDevice device;
++	PFN_vkCreateShaderModule CreateShaderModule;
++	PFN_vkDestroyShaderModule DestroyShaderModule;
++	PFN_vkCreateGraphicsPipelines CreateGraphicsPipelines;
++	PFN_vkDestroyPipeline DestroyPipeline;
++};
++
++//! Makes the twins of @p pipelines, as the driver returned them (null handles are left out).
++void
++video_shader_pipelines(const struct video_shader_calls *vk,
++                       VkPipelineCache cache,
++                       uint32_t count,
++                       const VkGraphicsPipelineCreateInfo *infos,
++                       const VkPipeline *pipelines);
++//! Before @p pipeline is destroyed: its twin goes.
++void
++video_shader_pipeline_gone(const struct video_shader_calls *vk, VkPipeline pipeline);
++
++//! What to draw a video with in place of @p pipeline: its twin, or @p pipeline itself (said once).
++VkPipeline
++video_shader_for(VkPipeline pipeline);
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c b/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
+index 759d8485..6f68d10c 100644
+--- a/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
++++ b/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
+@@ -69,7 +69,9 @@
+  * OVRD_DISPLAY_GPU_PRIO=medium (the compositor's queues at an application's
+  * GPU priority; default high),
+  * OVRD_DISPLAY_ENCODED=1 (drawing into an sRGB display does not encode; default:
+- * it does) or video (only the draws that sample a video do not).
++ * it does) or video (only the draws that sample a video do not),
++ * OVRD_DISPLAY_VIDEO_SHADER=1 (a video is drawn with the layer's own pixel
++ * shader, which corrects the lenses and converts the picture: video_shader.h).
+  * Every 5 s while frames run it logs how long the compositor waited in
+  * acquire, present wait and display events, how often those timed out, and
+  * how long after the present call the PRESENTED, the GPU (as the release
+@@ -94,6 +96,7 @@
+ 
+ #include "ovrd_display_fake.h"
+ #include "ovrd_display_proto.h"
++#include "video_shader.h"
+ 
+ #include <vulkan/vk_layer.h>
+ #include <vulkan/vulkan.h>
+@@ -1320,6 +1323,11 @@ struct device
+ 	X(CmdDrawIndexed)                                                                                              \
+ 	X(CmdDrawIndirect)                                                                                             \
+ 	X(CmdDrawIndexedIndirect)                                                                                      \
++	X(CmdBindPipeline)                                                                                             \
++	X(CreateShaderModule)                                                                                          \
++	X(DestroyShaderModule)                                                                                         \
++	X(CreateGraphicsPipelines)                                                                                     \
++	X(DestroyPipeline)                                                                                             \
+ 	X(CmdBindDescriptorSets)                                                                                       \
+ 	X(CmdPushDescriptorSet)                                                                                        \
+ 	X(CmdPushDescriptorSetKHR)                                                                                     \
+@@ -3380,6 +3388,7 @@ layer_DestroyRenderPass(VkDevice device, VkRenderPass pass, const VkAllocationCa
+ }
+ 
+ static void video_view_gone(VkImageView view);
++static bool follows_video(void);
+ 
+ static VKAPI_ATTR void VKAPI_CALL
+ layer_DestroyImageView(VkDevice device, VkImageView view, const VkAllocationCallbacks *alloc)
+@@ -3387,9 +3396,11 @@ layer_DestroyImageView(VkDevice device, VkImageView view, const VkAllocationCall
+ 	if (view != VK_NULL_HANDLE) {
+ 		PLAIN_SET(g_plain_views, view, VK_NULL_HANDLE);
+ 	}
++	if (view != VK_NULL_HANDLE && follows_video()) {
++		video_view_gone(view);
++	}
+ 	if (view != VK_NULL_HANDLE && encoded_by_draw()) {
+ 		VkImageView plain = VK_NULL_HANDLE;
+-		video_view_gone(view);
+ 		pthread_mutex_lock(&g_plain);
+ 		for (size_t i = 0; i < PLAIN_MAX; i++) {
+ 			if (g_view_pairs[i].view == view) {
+@@ -3597,6 +3608,8 @@ struct cmd_state
+ {
+ 	VkCommandBuffer cmd;
+ 	uint64_t used;
++	//! video_shader_on(): the pipeline the compositor bound, and the one that is bound.
++	VkPipeline pipeline, bound;
+ 	VkDescriptorSet sets[SET_SLOTS];
+ 	bool pushed_video[SET_SLOTS];
+ 	bool in_pass, drawn, plain, fixed;
+@@ -3608,6 +3621,13 @@ static struct cmd_state g_cmds[64];
+ static uint64_t g_cmd_clock;
+ static bool g_begin_plain = true;
+ 
++//! Whether the layer follows which descriptor sets hold a video's picture.
++static bool
++follows_video(void)
++{
++	return encoded_by_draw() || video_shader_on();
++}
++
+ static bool
+ is_video_format(VkFormat f)
+ {
+@@ -3732,6 +3752,18 @@ cmd_of(VkCommandBuffer cmd, bool make)
+ 	return old;
+ }
+ 
++//! Whether a video's picture is in any set bound now.
++static bool
++video_bound(const struct cmd_state *c)
++{
++	for (size_t i = 0; i < SET_SLOTS; i++) {
++		if (c->pushed_video[i] || (c->sets[i] != VK_NULL_HANDLE && video_set_of(c->sets[i]) != NULL)) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ /*!
+  * A pass into the display: @p to becomes the kind to begin with. Leaves every
+  * other pass alone.
+@@ -3796,10 +3828,7 @@ by_draw(VkCommandBuffer cmd)
+ 	pthread_mutex_lock(&g_plain);
+ 	struct cmd_state *c = cmd_of(cmd, false);
+ 	if (c != NULL && c->in_pass && !c->fixed) {
+-		bool video = false;
+-		for (size_t i = 0; i < SET_SLOTS && !video; i++) {
+-			video = c->pushed_video[i] || (c->sets[i] != VK_NULL_HANDLE && video_set_of(c->sets[i]) != NULL);
+-		}
++		const bool video = video_bound(c);
+ 		if (!c->drawn) {
+ 			g_begin_plain = video;
+ 			c->drawn = true;
+@@ -3836,6 +3865,29 @@ by_draw(VkCommandBuffer cmd)
+ 	}
+ }
+ 
++//! Before a draw: our own pixel shader for a video, the compositor's for all else.
++static void
++video_shader_draw(VkCommandBuffer cmd)
++{
++	if (!video_shader_on()) {
++		return;
++	}
++	VkPipeline to = VK_NULL_HANDLE;
++	pthread_mutex_lock(&g_plain);
++	struct cmd_state *c = cmd_of(cmd, false);
++	if (c != NULL && c->pipeline != VK_NULL_HANDLE) {
++		const VkPipeline want = video_bound(c) ? video_shader_for(c->pipeline) : c->pipeline;
++		if (want != c->bound) {
++			to = c->bound = want;
++		}
++	}
++	pthread_mutex_unlock(&g_plain);
++	if (to != VK_NULL_HANDLE) {
++		// The same layout and dynamic state: what is bound and set stays valid.
++		DEV(cmd)->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, to);
++	}
++}
++
+ static void
+ by_draw_end(VkCommandBuffer cmd)
+ {
+@@ -3890,6 +3942,7 @@ static VKAPI_ATTR void VKAPI_CALL
+ layer_CmdDraw(VkCommandBuffer cmd, uint32_t vertices, uint32_t instances, uint32_t first_vertex, uint32_t first_instance)
+ {
+ 	by_draw(cmd);
++	video_shader_draw(cmd);
+ 	DEV(cmd)->CmdDraw(cmd, vertices, instances, first_vertex, first_instance);
+ }
+ 
+@@ -3902,6 +3955,7 @@ layer_CmdDrawIndexed(VkCommandBuffer cmd,
+                      uint32_t first_instance)
+ {
+ 	by_draw(cmd);
++	video_shader_draw(cmd);
+ 	DEV(cmd)->CmdDrawIndexed(cmd, indices, instances, first_index, vertex_offset, first_instance);
+ }
+ 
+@@ -3909,6 +3963,7 @@ static VKAPI_ATTR void VKAPI_CALL
+ layer_CmdDrawIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, uint32_t draws, uint32_t stride)
+ {
+ 	by_draw(cmd);
++	video_shader_draw(cmd);
+ 	DEV(cmd)->CmdDrawIndirect(cmd, buffer, offset, draws, stride);
+ }
+ 
+@@ -3916,13 +3971,14 @@ static VKAPI_ATTR void VKAPI_CALL
+ layer_CmdDrawIndexedIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, uint32_t draws, uint32_t stride)
+ {
+ 	by_draw(cmd);
++	video_shader_draw(cmd);
+ 	DEV(cmd)->CmdDrawIndexedIndirect(cmd, buffer, offset, draws, stride);
+ }
+ 
+ static VKAPI_ATTR VkResult VKAPI_CALL
+ layer_BeginCommandBuffer(VkCommandBuffer cmd, const VkCommandBufferBeginInfo *info)
+ {
+-	if (encoded_by_draw()) {
++	if (follows_video()) {
+ 		pthread_mutex_lock(&g_plain);
+ 		struct cmd_state *c = cmd_of(cmd, false);
+ 		if (c != NULL) {
+@@ -3943,7 +3999,7 @@ layer_CmdBindDescriptorSets(VkCommandBuffer cmd,
+                             uint32_t dynamic_count,
+                             const uint32_t *dynamic)
+ {
+-	if (encoded_by_draw() && point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
++	if (follows_video() && point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+ 		pthread_mutex_lock(&g_plain);
+ 		struct cmd_state *c = cmd_of(cmd, true);
+ 		for (uint32_t i = 0; c != NULL && i < count && first + i < SET_SLOTS; i++) {
+@@ -3958,7 +4014,7 @@ layer_CmdBindDescriptorSets(VkCommandBuffer cmd,
+ static void
+ pushed(VkCommandBuffer cmd, VkPipelineBindPoint point, uint32_t set, uint32_t count, const VkWriteDescriptorSet *w)
+ {
+-	if (!encoded_by_draw() || point != VK_PIPELINE_BIND_POINT_GRAPHICS || set >= SET_SLOTS) {
++	if (!follows_video() || point != VK_PIPELINE_BIND_POINT_GRAPHICS || set >= SET_SLOTS) {
+ 		return;
+ 	}
+ 	bool any = false, video = false;
+@@ -4006,7 +4062,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL
+ layer_AllocateDescriptorSets(VkDevice device, const VkDescriptorSetAllocateInfo *info, VkDescriptorSet *sets)
+ {
+ 	VkResult r = DEV(device)->AllocateDescriptorSets(device, info, sets);
+-	if (r == VK_SUCCESS && encoded_by_draw()) {
++	if (r == VK_SUCCESS && follows_video()) {
+ 		pthread_mutex_lock(&g_plain);
+ 		for (uint32_t i = 0; i < info->descriptorSetCount; i++) {
+ 			struct video_set *s = video_set_of(sets[i]);
+@@ -4026,7 +4082,7 @@ layer_UpdateDescriptorSets(VkDevice device,
+                            uint32_t copy_count,
+                            const VkCopyDescriptorSet *copies)
+ {
+-	if (encoded_by_draw()) {
++	if (follows_video()) {
+ 		pthread_mutex_lock(&g_plain);
+ 		for (uint32_t i = 0; i < write_count; i++) {
+ 			const VkWriteDescriptorSet *w = &writes[i];
+@@ -4050,7 +4106,7 @@ layer_UpdateDescriptorSets(VkDevice device,
+ static void
+ template_add(VkDescriptorUpdateTemplate t, const VkDescriptorUpdateTemplateCreateInfo *ci)
+ {
+-	if (!encoded_by_draw()) {
++	if (!follows_video()) {
+ 		return;
+ 	}
+ 	bool done = false;
+@@ -4080,7 +4136,7 @@ template_add(VkDescriptorUpdateTemplate t, const VkDescriptorUpdateTemplateCreat
+ static void
+ template_gone(VkDescriptorUpdateTemplate t)
+ {
+-	if (!encoded_by_draw() || t == VK_NULL_HANDLE) {
++	if (!follows_video() || t == VK_NULL_HANDLE) {
+ 		return;
+ 	}
+ 	pthread_mutex_lock(&g_plain);
+@@ -4095,7 +4151,7 @@ template_gone(VkDescriptorUpdateTemplate t)
+ static void
+ template_used(VkDescriptorSet set, VkDescriptorUpdateTemplate t, const void *data)
+ {
+-	if (!encoded_by_draw()) {
++	if (!follows_video()) {
+ 		return;
+ 	}
+ 	pthread_mutex_lock(&g_plain);
+@@ -4190,8 +4246,8 @@ layer_CreateImageView(VkDevice device, const VkImageViewCreateInfo *ci, const Vk
+ 	if (r == VK_SUCCESS && plain) {
+ 		PLAIN_SET(g_plain_views, VK_NULL_HANDLE, *out);
+ 	}
+-	if (r == VK_SUCCESS && encoded_by_draw()) {
+-		if (ours && ovrd_display_is_srgb(ci->format)) {
++	if (r == VK_SUCCESS && follows_video()) {
++		if (ours && encoded_by_draw() && ovrd_display_is_srgb(ci->format)) {
+ 			view_pair_add(DEV(device), ci, *out);
+ 		} else if (is_video_format(ci->format)) {
+ 			video_view_add(*out);
+@@ -4200,6 +4256,86 @@ layer_CreateImageView(VkDevice device, const VkImageViewCreateInfo *ci, const Vk
+ 	return r;
+ }
+ 
++/*
++ * Calls the layer sees only for its own pixel shader for a video (video_shader.h).
++ */
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++layer_CreateShaderModule(VkDevice device,
++                         const VkShaderModuleCreateInfo *ci,
++                         const VkAllocationCallbacks *alloc,
++                         VkShaderModule *out)
++{
++	VkResult r = DEV(device)->CreateShaderModule(device, ci, alloc, out);
++	if (r == VK_SUCCESS && video_shader_on()) {
++		video_shader_module(*out, ci->pCode, ci->codeSize);
++	}
++	return r;
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++layer_DestroyShaderModule(VkDevice device, VkShaderModule module, const VkAllocationCallbacks *alloc)
++{
++	if (video_shader_on()) {
++		video_shader_module_gone(module);
++	}
++	DEV(device)->DestroyShaderModule(device, module, alloc);
++}
++
++static struct video_shader_calls
++video_calls(VkDevice device)
++{
++	const struct device *d = DEV(device);
++	return (struct video_shader_calls){
++	    .device = device,
++	    .CreateShaderModule = d->CreateShaderModule,
++	    .DestroyShaderModule = d->DestroyShaderModule,
++	    .CreateGraphicsPipelines = d->CreateGraphicsPipelines,
++	    .DestroyPipeline = d->DestroyPipeline,
++	};
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++layer_CreateGraphicsPipelines(VkDevice device,
++                              VkPipelineCache cache,
++                              uint32_t count,
++                              const VkGraphicsPipelineCreateInfo *infos,
++                              const VkAllocationCallbacks *alloc,
++                              VkPipeline *out)
++{
++	VkResult r = DEV(device)->CreateGraphicsPipelines(device, cache, count, infos, alloc, out);
++	// Where some failed, their handles are null.
++	if (video_shader_on()) {
++		const struct video_shader_calls calls = video_calls(device);
++		video_shader_pipelines(&calls, cache, count, infos, out);
++	}
++	return r;
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++layer_DestroyPipeline(VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks *alloc)
++{
++	if (video_shader_on()) {
++		const struct video_shader_calls calls = video_calls(device);
++		video_shader_pipeline_gone(&calls, pipeline);
++	}
++	DEV(device)->DestroyPipeline(device, pipeline, alloc);
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++layer_CmdBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline)
++{
++	if (video_shader_on() && point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
++		pthread_mutex_lock(&g_plain);
++		struct cmd_state *c = cmd_of(cmd, true);
++		if (c != NULL) {
++			c->pipeline = c->bound = pipeline;
++		}
++		pthread_mutex_unlock(&g_plain);
++	}
++	DEV(cmd)->CmdBindPipeline(cmd, point, pipeline);
++}
++
+ static VKAPI_ATTR void VKAPI_CALL
+ layer_DestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks *alloc)
+ {
+@@ -4818,6 +4954,16 @@ layer_DestroyFence(VkDevice device, VkFence fence, const VkAllocationCallbacks *
+  *
+  */
+ 
++static void
++layer_say(const char *text, bool frame)
++{
++	if (frame) {
++		log_later(text);
++	} else {
++		lprintf("%s", text);
++	}
++}
++
+ /*!
+  * At load, before any thread takes them: the layer's locks made priority
+  * inheriting. The compositor's real-time
+@@ -4838,6 +4984,7 @@ layer_locks_init(void)
+ 	pthread_mutex_init(&g_link.mutex, &g_lock_attr);
+ 	pthread_mutex_init(&g_objects, &g_lock_attr);
+ 	pthread_mutex_init(&g_query_mutex, &g_lock_attr);
++	video_shader_init(&g_lock_attr, layer_say);
+ }
+ 
+ 
+@@ -5194,7 +5341,7 @@ static const struct entry k_device_entries[] = {
+     E(DestroyFence),
+ };
+ 
+-//! Only with encoded_by_draw(), and only those the device has: other runs do not pay for them.
++//! Only with follows_video(), and only those the device has: other runs do not pay for them.
+ static const struct entry k_by_draw_entries[] = {
+     E(CmdEndRenderPass),
+     E(CmdEndRenderPass2),
+@@ -5218,6 +5365,15 @@ static const struct entry k_by_draw_entries[] = {
+     E(UpdateDescriptorSetWithTemplateKHR),
+ };
+ 
++//! The same with video_shader_on().
++static const struct entry k_shader_entries[] = {
++    E(CreateShaderModule),
++    E(DestroyShaderModule),
++    E(CreateGraphicsPipelines),
++    E(DestroyPipeline),
++    E(CmdBindPipeline),
++};
++
+ //! Calls the layer only wraps (in their queue's lock, or timed): available exactly when the device has them.
+ static const struct entry k_queue_passthrough[] = {
+     E(CmdBeginRenderPass2),
+@@ -5244,6 +5400,20 @@ find_entry(const struct entry *entries, size_t count, const char *name)
+ 	return NULL;
+ }
+ 
++//! The calls some of the switches need: NULL if none of those that are on needs @p name.
++static PFN_vkVoidFunction
++find_switched_entry(const char *name)
++{
++	PFN_vkVoidFunction fn = NULL;
++	if (follows_video()) {
++		fn = find_entry(k_by_draw_entries, ARRAY_LEN(k_by_draw_entries), name);
++	}
++	if (fn == NULL && video_shader_on()) {
++		fn = find_entry(k_shader_entries, ARRAY_LEN(k_shader_entries), name);
++	}
++	return fn;
++}
++
+ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+ layer_GetDeviceProcAddr(VkDevice device, const char *name)
+ {
+@@ -5258,8 +5428,8 @@ layer_GetDeviceProcAddr(VkDevice device, const char *name)
+ 		return NULL;
+ 	}
+ 	PFN_vkVoidFunction fn = d->inst->active ? find_entry(k_device_entries, ARRAY_LEN(k_device_entries), name) : NULL;
+-	if (fn == NULL && d->inst->active && encoded_by_draw() && d->gdpa(device, name) != NULL) {
+-		fn = find_entry(k_by_draw_entries, ARRAY_LEN(k_by_draw_entries), name);
++	if (fn == NULL && d->inst->active && d->gdpa(device, name) != NULL) {
++		fn = find_switched_entry(name);
+ 	}
+ 	if (fn != NULL && find_entry(k_queue_passthrough, ARRAY_LEN(k_queue_passthrough), name) != NULL &&
+ 	    d->gdpa(device, name) == NULL) {
+@@ -5302,8 +5472,8 @@ layer_GetInstanceProcAddr(VkInstance instance, const char *name)
+ 		if (fn == NULL) {
+ 			fn = find_entry(k_device_entries, ARRAY_LEN(k_device_entries), name);
+ 		}
+-		if (fn == NULL && encoded_by_draw() && inst->gipa(instance, name) != NULL) {
+-			fn = find_entry(k_by_draw_entries, ARRAY_LEN(k_by_draw_entries), name);
++		if (fn == NULL && inst->gipa(instance, name) != NULL) {
++			fn = find_switched_entry(name);
+ 		}
+ 		if (fn != NULL) {
+ 			return fn;
