@@ -2,8 +2,9 @@
 //
 // The disk inside Valve's download as a stream, and the partition the import reads. Two forms: the repair image for a
 // USB stick (STEAMFRAME.img.bz2: the disk itself) and the one for a cable (steamframe-...-qdl-....tar.gz: lun0.img in
-// a tar). Neither can be read at random, so a reader starts at the front each time. Nothing is ever written under a
-// name from the archive. Plain Java: tested on the JDK.
+// a tar). The first reading is from the front; a further one goes from range to range where the form allows it (bzip2
+// with its index) and otherwise starts at the front again. Nothing is ever written
+// under a name from the archive. Plain Java: tested on the JDK.
 package org.openquestvr.userspace;
 
 import java.io.BufferedInputStream;
@@ -19,14 +20,41 @@ final class DiskImage {
     private static final String TAR_ENTRY = "lun0.img";
     private static final int HEAD = 1 << 20;
 
-    // The partition's bytes from its start, and its size.
+    // The partition's bytes from its start, its place on the disk and its size.
     static final class Partition {
         final InputStream in;
+        final long start;
         final long size;
+        // Only the ranges asked for can be read, and skip() passes the rest at no cost.
+        final boolean jumps;
+        private final Bzip2.Index index;
 
-        Partition(InputStream in, long size) {
+        Partition(InputStream in, long start, long size, boolean jumps, Bzip2.Index index) {
             this.in = in;
+            this.start = start;
             this.size = size;
+            this.jumps = jumps;
+            this.index = index;
+        }
+
+        // The partition again, after a whole reading of this one, for RANGES of it ({from, to}, rising, apart). RAW as
+        // for open().
+        Partition again(InputStream raw, int threads, long[][] ranges, Btrfs.Watch w) throws IOException {
+            if (index == null || !index.covers(start + size)) {
+                return open(raw, threads, w);
+            }
+            long[][] onDisk = new long[ranges.length][];
+            for (int i = 0; i < ranges.length; i++) {
+                onDisk[i] = new long[] {start + ranges[i][0], start + ranges[i][1]};
+            }
+            Bzip2 disk = new Bzip2(raw, threads, index, onDisk);
+            try {
+                disk.skip(start);
+            } catch (IOException e) {
+                disk.close();
+                throw e;
+            }
+            return new Partition(disk, start, size, true, index);
         }
     }
 
@@ -34,7 +62,7 @@ final class DiskImage {
     }
 
     // RAW: the downloaded file from its start. The caller closes what comes back, and with it RAW.
-    static Partition open(InputStream raw, int threads) throws IOException {
+    static Partition open(InputStream raw, int threads, Btrfs.Watch w) throws IOException {
         BufferedInputStream b = new BufferedInputStream(raw, 1 << 16);
         b.mark(16);
         byte[] m = new byte[4];
@@ -50,7 +78,7 @@ final class DiskImage {
                     + Bytes.hex(java.util.Arrays.copyOf(m, Math.max(n, 0))) + ")");
         }
         try {
-            return partition(disk);
+            return partition(disk, w);
         } catch (IOException e) {
             disk.close();
             throw e;
@@ -225,7 +253,7 @@ final class DiskImage {
 
     // --- the partition table ------------------------------------------------------------------------------------------
 
-    private static Partition partition(InputStream disk) throws IOException {
+    private static Partition partition(InputStream disk, Btrfs.Watch w) throws IOException {
         byte[] b = new byte[HEAD];
         int n = some(disk, b, 0, HEAD);
         if (n < HEAD) {
@@ -261,9 +289,16 @@ final class DiskImage {
                 if (from * sector < HEAD || to < from || to > 1L << 40) {
                     throw new ImportRefused("The partition " + PARTITION + " lies outside the disk");
                 }
-                skip(disk, from * sector - HEAD);
+                long start = from * sector;
                 long bytes = (to - from + 1) * sector;
-                return new Partition(new Limited(disk, bytes), bytes);
+                for (long at = HEAD; at < start; ) {
+                    int k = (int) Math.min(start - at, HEAD);
+                    full(disk, b, 0, k);
+                    at += k;
+                    w.at(at, start + bytes);
+                }
+                return new Partition(new Limited(disk, bytes), start, bytes, false,
+                        disk instanceof Bzip2 ? ((Bzip2) disk).index : null);
             }
             throw new ImportRefused(EXPECTED + ", with a partition " + PARTITION + "; found a disk with "
                     + (names.length() == 0 ? "none" : names.toString()));

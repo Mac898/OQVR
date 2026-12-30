@@ -4,8 +4,9 @@
 // as the app, without root, and nothing of the image is ever run or mounted:
 //   1. the download is read from its start to the end of the partition rootfs-A (DiskImage, Bzip2), and the
 //      filesystem's tree blocks are kept (Btrfs);
-//   2. the trees give the files to take (SteamVrFiles) and where their data is; the download is read a second time and
-//      that data kept, each sector against its checksum (a third time only for a library in an unusual folder);
+//   2. the trees give the files to take (SteamVrFiles) and where their data is; that data is kept, each sector
+//      against its checksum. Of a bzip2 only the blocks that have it are unpacked again; a tar.gz is read a second
+//      time (either once more only for a library in an unusual folder);
 //   3. the files are packed (Squashfs).
 // The kept blocks and data are files without a name, so they are gone when the app is; the squashfs is the only file
 // with one, in WORK, which the caller empties. Space is checked before each step. Plain Java: tested on the JDK.
@@ -110,11 +111,11 @@ final class SteamVrImport {
                 }
             };
             step("Step 1 of 3: looking through the image");
-            DiskImage.Partition p = open();
+            DiskImage.Partition whole = DiskImage.open(raw(), threads, watch);
             try {
-                fs.readTrees(p.in, p.size, watch);
+                fs.readTrees(whole, watch);
             } finally {
-                p.in.close();
+                whole.in.close();
             }
             SteamVrFiles files = new SteamVrFiles(fs);
             files.wantAll();
@@ -123,9 +124,9 @@ final class SteamVrImport {
                     throw new ImportRefused("The image's libraries lie in too many places");
                 }
                 step("Step 2 of 3: reading SteamVR" + (i == 0 ? "" : " (once more)"));
-                p = open();
+                DiskImage.Partition p = whole.again(raw(), threads, fs.missing(), watch);
                 try {
-                    fs.fetch(p.in, watch);
+                    fs.fetch(p, watch);
                 } finally {
                     p.in.close();
                 }
@@ -176,15 +177,15 @@ final class SteamVrImport {
         }
     }
 
-    private DiskImage.Partition open() throws IOException {
+    private InputStream raw() throws IOException {
         // The file's own reads stop too when the user cancels: the part before the partition is long.
-        return DiskImage.open(new FilterInputStream(source.open()) {
+        return new FilterInputStream(source.open()) {
             @Override
             public int read(byte[] b, int off, int len) throws IOException {
                 stopIfCancelled();
                 return super.read(b, off, len);
             }
-        }, threads);
+        };
     }
 
     private void stopIfCancelled() throws IOException {

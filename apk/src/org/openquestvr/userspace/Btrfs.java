@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Files out of a btrfs filesystem that can only be read from front to back. The first reading (readTrees) keeps every
+// Files out of a btrfs filesystem that can only be read forwards. The first reading (readTrees) keeps every
 // tree block it passes: they carry the filesystem's id, their own address, generation and checksum, so they are known
-// without a map. The trees then say where a file's data is, and a further reading (fetch) keeps that data. Both go into
-// scratch files without a name, which are gone when the process is. Read only, one device, one copy or DUP; CRC-32C
-// checksums, on every tree block and on every sector of data. Compression: none, zlib, LZO, zstd.
+// without a map. The trees then say where a file's data is (missing), and a further reading (fetch) keeps that data.
+// Both go into scratch files without a name, which are gone when the process is. Read only, one device, one copy or
+// DUP; CRC-32C checksums, on every tree block and on every sector of data. Compression: none, zlib, LZO, zstd.
 //
 // The image is not trusted. A block's key must be the one its parent names and keys must rise, so a tree cannot loop;
 // counts, sizes and offsets are checked where they are read, and an ArrayIndexOutOfBoundsException is only the last
@@ -28,7 +28,7 @@ import java.util.zip.Inflater;
 final class Btrfs {
     // What the readings report to, and what may stop them.
     interface Watch {
-        // DONE of ALL bytes of the partition read; throws to stop.
+        // DONE of ALL bytes of a reading passed; throws to stop.
         void at(long done, long all) throws IOException;
 
         // Before BYTES more go to the scratch files: throws when they do not fit.
@@ -186,8 +186,10 @@ final class Btrfs {
 
     // --- the first reading --------------------------------------------------------------------------------------------
 
-    // The partition from its start (all of it, SIZE bytes): its tree blocks kept, its trees found.
-    void readTrees(InputStream in, long size, Watch w) throws IOException {
+    // All of the partition: its tree blocks kept, its trees found.
+    void readTrees(DiskImage.Partition p, Watch w) throws IOException {
+        InputStream in = p.in;
+        long size = p.size;
         partition = size;
         // A tree block starts at a multiple of 4 KiB and may reach into the next part read.
         byte[] b = new byte[CHUNK_BYTES + NODE_MAX];
@@ -200,7 +202,7 @@ final class Btrfs {
             DiskImage.full(in, b, have, n);
             have += n;
             done += n;
-            w.at(done, size);
+            w.at(p.start + done, p.start + size);
             if (node == 0) {
                 superblock(b, have);
                 first = Le.i64(id, 0);
@@ -558,10 +560,9 @@ final class Btrfs {
         return n;
     }
 
-    // The partition from its start again: the noted data kept, each sector against its checksum.
-    void fetch(InputStream in, Watch w) throws IOException {
+    // The pieces the next fetch reads, by their place in the partition.
+    private TreeMap<Long, Piece> todo() throws IOException {
         TreeMap<Long, Piece> todo = new TreeMap<Long, Piece>();
-        long last = 0;
         for (Piece p : pieces.values()) {
             if (p.kept < 0) {
                 // Two chunks on the same place: only a damaged map has them.
@@ -570,10 +571,29 @@ final class Btrfs {
                     throw bad("chunks overlap");
                 }
                 todo.put(p.physical, p);
-                last = Math.max(last, p.physical + p.end - p.start);
             }
         }
-        w.room(wanted());
+        return todo;
+    }
+
+    // Where in the partition the next fetch reads: {from, to}, rising.
+    long[][] missing() throws IOException {
+        List<long[]> r = new ArrayList<long[]>();
+        for (Piece p : todo().values()) {
+            r.add(new long[] {p.physical, p.physical + p.end - p.start});
+        }
+        return r.toArray(new long[0][]);
+    }
+
+    // The partition again, opened for missing(): the noted data kept, each sector against its checksum.
+    void fetch(DiskImage.Partition from, Watch w) throws IOException {
+        InputStream in = from.in;
+        TreeMap<Long, Piece> todo = todo();
+        long all = wanted();
+        long got = 0;
+        long last = todo.isEmpty() ? 0 : todo.lastKey() + todo.lastEntry().getValue().end
+                - todo.lastEntry().getValue().start;
+        w.room(all);
         byte[] b = new byte[CHUNK_BYTES];
         long at = 0;
         for (Piece p : todo.values()) {
@@ -584,10 +604,17 @@ final class Btrfs {
             while (next < p.physical + p.end - p.start) {
                 // Up to the piece, then the piece.
                 boolean keep = at == next;
+                if (!keep && from.jumps) {
+                    in.skip(next - at);
+                    at = next;
+                    continue;
+                }
                 int n = (int) Math.min(b.length, keep ? p.physical + p.end - p.start - at : next - at);
                 DiskImage.full(in, b, 0, n);
                 at += n;
-                w.at(at, last);
+                got += keep ? n : 0;
+                // Where the rest costs nothing, the wanted data is the measure.
+                w.at(from.jumps ? got : from.start + at, from.jumps ? all : from.start + last);
                 if (!keep) {
                     continue;
                 }

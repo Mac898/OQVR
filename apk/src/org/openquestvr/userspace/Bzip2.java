@@ -2,7 +2,10 @@
 //
 // A bzip2 file as a stream. The format's blocks are independent and start with a 48-bit mark, so the reader cuts the
 // file at the marks and several threads decode the blocks. At most a few blocks are in memory. A block must end where
-// the next mark is and have its checksum. The input is not trusted. Plain Java: tested on the JDK.
+// the next mark is and have its checksum. The input is not trusted.
+//
+// The first reading notes where each block is and what it holds (Index). A second one can then be opened for a few
+// ranges: it decodes only the blocks that have them, and skip() passes the rest. Plain Java: tested on the JDK.
 package org.openquestvr.userspace;
 
 import java.io.EOFException;
@@ -26,6 +29,8 @@ final class Bzip2 extends InputStream {
     // For each byte value, the shifts at which bits 24 to 31 of the register may belong to a mark.
     private static final byte[] SHIFTS = new byte[256];
     private static final int[] CRC = new int[256];
+    private static final int HEADER = 4;
+    private static final int SKIP_MAX = 1 << 26;
 
     static {
         for (int i = 0; i < 256; i++) {
@@ -45,10 +50,72 @@ final class Bzip2 extends InputStream {
         return new IOException("the bzip2 data is damaged (" + what + ")");
     }
 
+    // The blocks read so far, in order: the bits of the file with a block's content, and where its bytes start in the
+    // unpacked data.
+    static final class Index {
+        // Ten times what a 4 GB file has at the usual block size; 3 MiB. A file with more is read from its start again.
+        private static final int BLOCKS_MAX = 1 << 17;
+        private long[] from = new long[1024];
+        private long[] to = new long[1024];
+        private long[] at = new long[1024];
+        private int count;
+        private long size;
+        private boolean tooMany;
+
+        private void add(Cut c, long length) {
+            if (tooMany || count == BLOCKS_MAX) {
+                tooMany = true;
+                return;
+            }
+            if (count == from.length) {
+                from = Arrays.copyOf(from, count * 2);
+                to = Arrays.copyOf(to, count * 2);
+                at = Arrays.copyOf(at, count * 2);
+            }
+            from[count] = c.from;
+            to[count] = c.to;
+            at[count++] = size;
+            size += length;
+        }
+
+        private long end(int i) {
+            return i + 1 < count ? at[i + 1] : size;
+        }
+
+        // Whether it has all of the first BYTES unpacked bytes.
+        boolean covers(long bytes) {
+            return !tooMany && size >= bytes;
+        }
+    }
+
+    // A block on its way through the decoders: its bits in the file and, in a second reading, its place in the index.
+    private static final class Cut {
+        final long from;
+        final long to;
+        final int number;
+        final Future<Block> block;
+
+        Cut(long from, long to, int number, Future<Block> block) {
+            this.from = from;
+            this.to = to;
+            this.number = number;
+            this.block = block;
+        }
+    }
+
     private final InputStream in;
     private final ExecutorService pool;
     private final int ahead;
-    private final ArrayDeque<Future<byte[]>> blocks = new ArrayDeque<Future<byte[]>>();
+    private final ArrayDeque<Cut> blocks = new ArrayDeque<Cut>();
+    final Index index;
+
+    // A second reading: the ranges wanted (null in a first one), the next block and range to look at, the bytes of the
+    // file passed, and the place in the unpacked data.
+    private final long[][] ranges;
+    private int nextBlock;
+    private int nextRange;
+    private long filePos;
+    private long pos;
 
     // The cutter: compressed bytes from the current block's mark on, and the last 64 bits read.
     private final byte[] buf = new byte[1 << 16];
@@ -84,7 +151,74 @@ final class Bzip2 extends InputStream {
         if (level < '1' || level > '9') {
             throw bad("header");
         }
+        index = new Index();
+        ranges = null;
         pool = Executors.newFixedThreadPool(threads);
+    }
+
+    // The same file from its start again, for RANGES of the unpacked data ({from, to}, rising, apart). Only they can
+    // be read; the caller skips what is between them.
+    Bzip2(InputStream in, int threads, Index index, long[][] ranges) {
+        this.in = in;
+        ahead = threads + 2;
+        this.index = index;
+        this.ranges = ranges;
+        pool = Executors.newFixedThreadPool(threads);
+    }
+
+    private void decode(final byte[] data, final int first, final int end, long from, int number) {
+        blocks.add(new Cut(from, from + end - first, number, pool.submit(new Callable<Block>() {
+            @Override
+            public Block call() throws IOException {
+                Block b = new Block(data, first, end);
+                b.decode();
+                return b;
+            }
+        })));
+    }
+
+    // The next block with wanted data to the decoders; false when there is none.
+    private boolean pick() throws IOException {
+        for (; nextBlock < index.count; nextBlock++) {
+            while (nextRange < ranges.length && ranges[nextRange][1] <= index.at[nextBlock]) {
+                nextRange++;
+            }
+            if (nextRange == ranges.length) {
+                return false;
+            }
+            if (ranges[nextRange][0] < index.end(nextBlock)) {
+                long from = index.from[nextBlock];
+                long to = index.to[nextBlock];
+                pass((from >> 3) - filePos);
+                byte[] data = new byte[(int) ((to + 7 >> 3) - (from >> 3))];
+                DiskImage.full(in, data, 0, data.length);
+                filePos += data.length;
+                int first = (int) (from & 7);
+                decode(data, first, first + (int) (to - from), from, nextBlock++);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // N bytes of the file passed: by a seek where the stream has one, else read.
+    private void pass(long n) throws IOException {
+        while (n > 0) {
+            long k;
+            try {
+                k = in.skip(Math.min(n, SKIP_MAX));
+            } catch (IOException e) {
+                k = 0;          // not a file that can seek; a real fault comes back with the read
+            }
+            if (k <= 0) {
+                k = in.read(buf, 0, (int) Math.min(n, buf.length));
+                if (k < 0) {
+                    throw new EOFException();
+                }
+            }
+            n -= k;
+            filePos += k;
+        }
     }
 
     // The next block to the decoders; false when the file is at its end.
@@ -121,15 +255,8 @@ final class Bzip2 extends InputStream {
                 }
                 boolean had = inBlock;
                 if (had) {
-                    final byte[] data = Arrays.copyOf(packed, packedLen);
-                    final int from = firstBit;
-                    final int to = packedLen * 8 - s - 48;
-                    blocks.add(pool.submit(new Callable<byte[]>() {
-                        @Override
-                        public byte[] call() throws IOException {
-                            return new Block(data, from, to).decode();
-                        }
-                    }));
+                    decode(Arrays.copyOf(packed, packedLen), firstBit, packedLen * 8 - s - 48,
+                            HEADER * 8 + bitsRead - packedLen * 8L + firstBit, -1);
                 }
                 inBlock = m == BLOCK;
                 sawEnd = !inBlock;
@@ -150,15 +277,14 @@ final class Bzip2 extends InputStream {
     }
 
     private boolean nextBlock() throws IOException {
-        while (blocks.size() < ahead && cut()) {
-            // the decoders work ahead
-        }
-        Future<byte[]> f = blocks.poll();
-        if (f == null) {
+        workAhead();
+        Cut c = blocks.poll();
+        if (c == null) {
             return false;
         }
+        Block b;
         try {
-            cur = f.get();
+            b = c.block.get();
         } catch (InterruptedException e) {
             throw new IOException("interrupted");
         } catch (ExecutionException e) {
@@ -167,10 +293,48 @@ final class Bzip2 extends InputStream {
             }
             throw bad(String.valueOf(e.getCause()));
         }
+        if (ranges == null) {
+            index.add(c, b.length);
+        } else if (index.at[c.number] != pos) {
+            throw new IllegalStateException("data that was not asked for");
+        } else if (index.end(c.number) - pos != b.length) {
+            throw bad("the file has changed");
+        }
+        cur = b.out;
         curAt = 0;
         same = 0;
         last = -1;
         return true;
+    }
+
+    private void workAhead() throws IOException {
+        while (blocks.size() < ahead && (ranges == null ? cut() : pick())) {
+            // the decoders work ahead
+        }
+    }
+
+    // In a second reading, blocks nobody wants are passed without being decoded.
+    @Override
+    public long skip(long n) throws IOException {
+        if (ranges == null) {
+            return super.skip(n);
+        }
+        long to = pos + Math.max(n, 0);
+        byte[] b = new byte[1 << 16];
+        while (pos < to) {
+            if (repeat == 0 && curAt == cur.length) {
+                workAhead();
+                long next = blocks.isEmpty() ? to : index.at[blocks.peek().number];
+                if (next > pos) {
+                    pos = Math.min(next, to);
+                    continue;
+                }
+            }
+            if (read(b, 0, (int) Math.min(to - pos, b.length)) < 0) {
+                throw new EOFException();
+            }
+        }
+        return Math.max(n, 0);
     }
 
     @Override
@@ -209,6 +373,7 @@ final class Bzip2 extends InputStream {
                 b[o++] = (byte) c;
             }
         }
+        pos += o - off;
         return o - off;
     }
 
@@ -218,11 +383,14 @@ final class Bzip2 extends InputStream {
         in.close();
     }
 
-    // One block's bits [from, to) and its decoder.
+    // One block's bits [from, to) and its decoder. OUT: its bytes, the first run-length coding still in them; LENGTH:
+    // how many they are without it.
     private static final class Block {
-        private final byte[] d;
+        private byte[] d;
         private int bit;
         private final int to;
+        byte[] out;
+        long length;
 
         Block(byte[] d, int from, int to) {
             this.d = d;
@@ -249,7 +417,7 @@ final class Bzip2 extends InputStream {
             return w << (bit & 7) >>> 32 - n;
         }
 
-        byte[] decode() throws IOException {
+        void decode() throws IOException {
             int sum = bits(16) << 16;
             sum |= bits(16);
             if (bits(1) != 0) {
@@ -364,7 +532,8 @@ final class Bzip2 extends InputStream {
             for (int i = 0; i < n; i++) {
                 tt[counts[tt[i] & 0xff]++] |= i << 8;
             }
-            byte[] out = new byte[n];
+            out = new byte[n];
+            length = n;
             int p = tt[first] >>> 8;
             int crc = -1;
             int last = -1;
@@ -376,6 +545,7 @@ final class Bzip2 extends InputStream {
                 p = e >>> 8;
                 // The checksum is of the content, with the runs written out: four equal bytes, then how many more.
                 if (same == 4) {
+                    length += b - 1;
                     for (int k = 0; k < b; k++) {
                         crc = crc << 8 ^ CRC[crc >>> 24 ^ last];
                     }
@@ -390,7 +560,7 @@ final class Bzip2 extends InputStream {
             if (~crc != sum) {
                 throw bad("a block's checksum");
             }
-            return out;
+            d = null;
         }
 
         private int symbol(Codes c) throws IOException {
