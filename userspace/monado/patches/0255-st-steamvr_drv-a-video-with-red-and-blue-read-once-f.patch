@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 30 Dec 2026 22:18:53 +1100
+Subject: [PATCH] st/steamvr_drv: a video with red and blue read once for two
+ pixels
+
+OVRD_DISPLAY_VIDEO_PAIRS=1 (default off) has the one pass over a video read the picture twice for each pixel of the
+display in place of three times: green at its own place, and red or blue, by turns along a line, midway between the
+pixel and its neighbour, which takes the result over. The lenses' colours stay corrected: red and blue lie half a pixel
+off, everywhere alike. On an Adreno 650 142 instructions and 6 registers, against 116 and 8, by Mesa's compiler.
+---
+ src/xrt/targets/steamvr_drv/CMakeLists.txt    |  2 +
+ .../steamvr_drv/display_layer/video.glsl      | 50 +++++++++++++++++++
+ .../display_layer/video_layered_pairs.frag    |  7 +++
+ .../display_layer/video_pairs.frag            |  6 +++
+ .../steamvr_drv/display_layer/video_shader.c  | 23 +++++++--
+ .../steamvr_drv/display_layer/video_shader.h  |  2 +
+ 6 files changed, 87 insertions(+), 3 deletions(-)
+ create mode 100644 src/xrt/targets/steamvr_drv/display_layer/video_layered_pairs.frag
+ create mode 100644 src/xrt/targets/steamvr_drv/display_layer/video_pairs.frag
+
+diff --git a/src/xrt/targets/steamvr_drv/CMakeLists.txt b/src/xrt/targets/steamvr_drv/CMakeLists.txt
+index ca878b4d..610f52b6 100644
+--- a/src/xrt/targets/steamvr_drv/CMakeLists.txt
++++ b/src/xrt/targets/steamvr_drv/CMakeLists.txt
+@@ -135,6 +135,8 @@ if(XRT_FEATURE_IPC_CLIENT AND LINUX)
+ 		SOURCES
+ 		display_layer/video.frag
+ 		display_layer/video_layered.frag
++		display_layer/video_layered_pairs.frag
++		display_layer/video_pairs.frag
+ 		display_layer/video_cull.vert
+ 		DEPENDS
+ 		${CMAKE_CURRENT_SOURCE_DIR}/display_layer/video.glsl
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/video.glsl b/src/xrt/targets/steamvr_drv/display_layer/video.glsl
+index 2b2a4921..5c1d9762 100644
+--- a/src/xrt/targets/steamvr_drv/display_layer/video.glsl
++++ b/src/xrt/targets/steamvr_drv/display_layer/video.glsl
+@@ -15,6 +15,10 @@
+  *    read, behind a real branch (an if with others inside is not flattened into every pixel's instructions);
+  *  - few registers live at once: at most 8, or the compiler halves the width of the GPU's waves;
+  *  - an overlay, a scale and a view cut short share one branch, which a plain stream does not take.
++ *
++ * With PAIRS (video_pairs.frag, video_layered_pairs.frag) red and blue are read once for two neighbours on a line of the
++ * display, midway between them, and green for each pixel: two reads in place of three. Red and blue then lie half a
++ * pixel off, and nowhere more.
+  */
+ 
+ precision highp float;
+@@ -128,6 +132,51 @@ main()
+ 	       texelFetch(sampler2D(overlay, smooth_), ivec2(0), 0) != vec4(0.0);
+ #endif
+ 
++#ifdef PAIRS
++	// Pixels are shaded two by two. Of two neighbours the even one reads red and the odd one blue. The step from one to
++	// the other is green's: the other colours' differ from it by a hundredth.
++	vec2 step_right = dFdx(at_green.xy);
++	bool odd = (uint(gl_FragCoord.x) & 1u) != 0u;
++	POSITION at_other = odd ? at_blue : at_red;
++	at_other.xy += step_right * (odd ? -0.5 : 0.5);
++
++	// As below, for green and the other colour.
++	vec2 m_green = at_green.xy * middle_scale + middle_from;
++	vec2 m_other = at_other.xy * middle_scale + middle_from;
++	vec2 part = clamp(0.99 / 0.19 - vec2(from_middle(m_green), from_middle(m_other)) / 0.19, 0.0, 1.0);
++	vec3 p_green = fetch(part.x > 0.0 ? m_green * half_size + detail : at_green.xy);
++	vec3 p_other = fetch(part.y > 0.0 ? m_other * half_size + detail : at_other.xy);
++	vec2 seam = part * (1.0 - part);
++	if (seam.x + seam.y > 0.0) {
++		if (seam.x > 0.0) {
++			p_green = mix(fetch(at_green.xy), p_green, part.x);
++		}
++		if (seam.y > 0.0) {
++			p_other = mix(fetch(at_other.xy), p_other, part.y);
++		}
++	}
++	vec2 edge = vec2(from_middle(at_green.xy * whole_scale + whole_from), from_middle(at_other.xy * whole_scale + whole_from));
++	vec3 to_other = odd ? to_blue : to_red;
++	vec2 own = vec2(p_green.g + p_green.r * to_green.x + p_green.b * to_green.y + to_green.z,
++	                p_other.g + p_other.r * to_other.x + p_other.b * to_other.y + to_other.z);
++	own = clamp(own * clamp(24.75 - edge * 25.0, 0.0, 1.0), 0.0, 1.0);
++	if (rare) {
++		if (cut) {
++			own *= vec2(within(at_green.xy, shown), within(at_other.xy, shown));
++		}
++		own = to_linear(own.xyy).xy;
++#ifdef LAYERED
++		// Not midway: a second step would take registers from every pixel.
++		vec4 o_green = texture(sampler2D(overlay, smooth_), at_green.zw);
++		vec4 o_other = texture(sampler2D(overlay, smooth_), at_other.zw);
++		own = vec2(o_green.g, odd ? o_other.b : o_other.r) + own * (1.0 - vec2(o_green.a, o_other.a));
++#endif
++		own = to_encoded(max(own * vec2(scale.g, odd ? scale.b : scale.r), 0.0).xyy).xy;
++	}
++	// The neighbour's result: the odd one's less the even one's, on this pixel's own line.
++	float to_odd = dFdxFine(own.y);
++	vec3 v = odd ? vec3(own.y - to_odd, own.x, own.y) : vec3(own.y, own.x, own.y + to_odd);
++#else
+ 	// The middle's share: 1 up to 0.8 of the way to its edge, 0 from 0.99.
+ 	vec2 m_red = red_at.xy * middle_scale + middle_from;
+ 	vec2 m_green = at_green.xy * middle_scale + middle_from;
+@@ -172,6 +221,7 @@ main()
+ #endif
+ 		v = to_encoded(max(v * scale.rgb, 0.0));
+ 	}
++#endif
+ 	v *= vec3(RED_0, GREEN_0, BLUE_0) + v * (vec3(RED_1, GREEN_1, BLUE_1) + v * vec3(RED_2, GREEN_2, BLUE_2));
+ 	color = vec4(max(v * gain, black), 1.0);
+ }
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/video_layered_pairs.frag b/src/xrt/targets/steamvr_drv/display_layer/video_layered_pairs.frag
+new file mode 100644
+index 00000000..24ef16e7
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/display_layer/video_layered_pairs.frag
+@@ -0,0 +1,7 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++#version 450
++#extension GL_GOOGLE_include_directive : require
++#define LAYERED
++#define PAIRS
++#include "video.glsl"
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/video_pairs.frag b/src/xrt/targets/steamvr_drv/display_layer/video_pairs.frag
+new file mode 100644
+index 00000000..3d6f6bdd
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/display_layer/video_pairs.frag
+@@ -0,0 +1,6 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++#version 450
++#extension GL_GOOGLE_include_directive : require
++#define PAIRS
++#include "video.glsl"
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/video_shader.c b/src/xrt/targets/steamvr_drv/display_layer/video_shader.c
+index fb1b3a1f..ac8a1c84 100644
+--- a/src/xrt/targets/steamvr_drv/display_layer/video_shader.c
++++ b/src/xrt/targets/steamvr_drv/display_layer/video_shader.c
+@@ -11,6 +11,8 @@
+ 
+ #include "display_layer/video.frag.h"
+ #include "display_layer/video_layered.frag.h"
++#include "display_layer/video_layered_pairs.frag.h"
++#include "display_layer/video_pairs.frag.h"
+ #include "display_layer/video_cull.vert.h"
+ 
+ #include <stdio.h>
+@@ -48,6 +50,9 @@ static const struct
+ } k_code[TWIN_KINDS] = {
+     [TWIN_LENS] = {display_layer_video_frag, sizeof(display_layer_video_frag)},
+     [TWIN_LENS_LAYERED] = {display_layer_video_layered_frag, sizeof(display_layer_video_layered_frag)},
++}, k_pairs[TWIN_KINDS] = {
++    [TWIN_LENS] = {display_layer_video_pairs_frag, sizeof(display_layer_video_pairs_frag)},
++    [TWIN_LENS_LAYERED] = {display_layer_video_layered_pairs_frag, sizeof(display_layer_video_layered_pairs_frag)},
+ };
+ 
+ struct shader
+@@ -204,6 +209,14 @@ one_read(void)
+ 	return e != NULL && strcmp(e, "1") == 0;
+ }
+ 
++//! The test of one read has no use for pairs.
++static bool
++pairs(void)
++{
++	const char *e = getenv(VIDEO_SHADER_PAIRS_ENV);
++	return e != NULL && strcmp(e, "1") == 0 && !one_read();
++}
++
+ //! A module of @p st's shader with video_cull.vert after it, or a null handle.
+ static VkShaderModule
+ culling_module(const struct video_shader_calls *vk, const VkPipelineShaderStageCreateInfo *st)
+@@ -242,8 +255,8 @@ twin_of(const struct video_shader_calls *vk,
+ 	VkPipeline twin = VK_NULL_HANDLE;
+ 	const VkShaderModuleCreateInfo mi = {
+ 	    .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+-	    .codeSize = k_code[kind].size,
+-	    .pCode = k_code[kind].code,
++	    .codeSize = pairs() ? k_pairs[kind].size : k_code[kind].size,
++	    .pCode = pairs() ? k_pairs[kind].code : k_code[kind].code,
+ 	};
+ 	if (info->stageCount > ARRAY_LEN(stages) || vk->CreateShaderModule(vk->device, &mi, NULL, &module) != VK_SUCCESS) {
+ 		return VK_NULL_HANDLE;
+@@ -398,7 +411,11 @@ video_shader_for(VkPipeline pipeline, bool *black)
+ 		snprintf(text, sizeof(text),
+ 		         r != pipeline ? "video shader: a video is drawn in one pass, in place of pixel shader %s%s"
+ 		                       : "video shader: a video is drawn with pixel shader %s, which has no twin: wrong colours%s",
+-		         hash, r != pipeline && one_read() ? " (a test: one read a pixel, colours not corrected)" : "");
++		         hash,
++		         r == pipeline ? ""
++		         : one_read()  ? " (a test: one read a pixel, colours not corrected)"
++		         : pairs()     ? " (red and blue once for two pixels)"
++		                       : "");
+ 	}
+ 	static bool said_culls[2];
+ 	if (video_shader_culls() && !said_culls[culls]) {
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/video_shader.h b/src/xrt/targets/steamvr_drv/display_layer/video_shader.h
+index 03960881..dda8c7c5 100644
+--- a/src/xrt/targets/steamvr_drv/display_layer/video_shader.h
++++ b/src/xrt/targets/steamvr_drv/display_layer/video_shader.h
+@@ -31,6 +31,8 @@
+ #define VIDEO_SHADER_ENV "OVRD_DISPLAY_VIDEO_SHADER"
+ //! For measuring only: 1 draws with one read of the picture for a pixel, the lenses' colours uncorrected.
+ #define VIDEO_SHADER_ONE_READ_ENV "OVRD_DISPLAY_VIDEO_TEST_ONE_READ"
++//! 1: red and blue are read once for two neighbouring pixels, midway between them; green for each.
++#define VIDEO_SHADER_PAIRS_ENV "OVRD_DISPLAY_VIDEO_PAIRS"
+ /*!
+  * 1: the triangles of the lens mesh that show nothing of the picture are not drawn (video_cull.vert), in a render pass
+  * that has made the display black before.
+-- 
+2.53.0
+

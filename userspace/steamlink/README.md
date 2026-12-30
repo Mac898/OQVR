@@ -74,6 +74,7 @@ trying:
 | `OVRD_DISPLAY_SCANOUT` | 0 | 1: SteamVR renders the panel's own buffers: less GPU work, but a late frame is not turned to the head's newest pose. After moving the lens slider, start SteamVR again |
 | `OVRD_DISPLAY_VIDEO_SHADER` | 0 (1 in `link` with `SCANOUT=1`) | 1: a stream is turned into RGB and through the lenses in one pass, by a shader of this project, over the shaders of one SteamVR version. With others `link` says so and takes two passes. On a table a stream took about a quarter less GPU work than in two passes. Not worn yet |
 | `OVRD_DISPLAY_VIDEO_CULL` | 0 | 1: the black corners outside the stream's view are not drawn, while the dashboard is closed. Only with `VIDEO_SHADER=1`. In a stream on a table they were drawn all the same, as the display was not known to be black before |
+| `OVRD_DISPLAY_VIDEO_PAIRS` | 0 | 1: red and blue of a stream are read once for two neighbouring pixels: less GPU work, red and blue detail a little coarser. Only with `VIDEO_SHADER=1`. Not run on a headset yet |
 | `OVRD_DISPLAY_FACET` | 0 (1 in `link`) | 1: SteamVR's tiled renderer. With 0 a stream's picture changes only every 16th refresh |
 | `OVRD_DISPLAY_MISS_LOG` | 0 | 1: a line for every refresh a frame missed, in `logs/display_misses.txt` |
 | `OVRD_DISPLAY_STANDBY` | 1 | 0: SteamVR does not go into standby when the headset lies still |
