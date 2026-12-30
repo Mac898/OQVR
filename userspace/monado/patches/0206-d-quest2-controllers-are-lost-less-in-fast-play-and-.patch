@@ -1,0 +1,308 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 30 Dec 2026 16:39:40 +1100
+Subject: [PATCH] d/quest2: controllers are lost less in fast play and after a
+ radio gap
+
+Most losses came from poses refused as not level while the IMU's orientation was
+off for a moment. A pose that a second camera confirms, with the mirror and flip
+tests clear, on the track, may now be 20 degrees off instead of 10; such poses
+also put a drifted tilt right while the hand is held; a large unchecked tilt (a
+start while moving, an IMU gap) needs four LED sets with such poses, not eight;
+and the pose that completes a correction is judged again, so the hand is found
+with it. The status line counts the poses taken past the gate.
+---
+ src/xrt/drivers/quest2/q2_controller.c  | 18 ++++---
+ src/xrt/drivers/quest2/q2_ctrl_fusion.c | 65 +++++++++++++++++--------
+ src/xrt/drivers/quest2/q2_ctrl_fusion.h | 22 ++++++---
+ 3 files changed, 72 insertions(+), 33 deletions(-)
+
+diff --git a/src/xrt/drivers/quest2/q2_controller.c b/src/xrt/drivers/quest2/q2_controller.c
+index e843d2b0..f0825f50 100644
+--- a/src/xrt/drivers/quest2/q2_controller.c
++++ b/src/xrt/drivers/quest2/q2_controller.c
+@@ -244,6 +244,7 @@ struct q2_controller
+ 	//! drops, capped tilt fixes.
+ 	uint64_t win_pred_imu0, win_pred_fit0, win_large0, win_large_waits0, win_mirror_drops0, win_tilt_capped0;
+ 	uint64_t win_level_steps0;
++	uint64_t win_past_gate0;
+ 	double win_level_deg0;
+ };
+ 
+@@ -510,7 +511,8 @@ window_count(struct q2_controller *c, int64_t ts_ns, enum q2_ctrl_fusion_result
+ 	         "after a gap %llu, put right from the optical poses %llu (largest %.0f deg); gate predictions from the "
+ 	         "accelerometer %llu, from the fit %llu; large new alignments %llu (runs held to the larger bar %llu); held "
+ 	         "tracks dropped by the mirror test %llu; tilt fixes over %.0f deg waiting for the longer run %llu; tilt "
+-	         "levelled from the alignment while tracked %llu times (%.1f deg)\n",
++	         "levelled from the alignment while tracked %llu times (%.1f deg); solid poses taken past the level gate "
++	         "%llu\n",
+ 	         c->hand ? "right" : "left", (double)(ts_ns - c->win_start_ns) / 1e9, total, c->win_n[Q2_CTRL_FUSION_TAKEN],
+ 	         c->win_n[Q2_CTRL_FUSION_PENDING], c->win_n[Q2_CTRL_FUSION_DROPPED], c->win_n[Q2_CTRL_FUSION_GRAVITY],
+ 	         med, c->win_tilt_max, c->win_n[Q2_CTRL_FUSION_REFUSED], c->win_n[Q2_CTRL_FUSION_NO_IMU], sn, smean, smax,
+@@ -526,7 +528,8 @@ window_count(struct q2_controller *c, int64_t ts_ns, enum q2_ctrl_fusion_result
+ 	         (unsigned long long)(c->fusion.mirror_drops - c->win_mirror_drops0), (double)Q2_CTRL_FUSION_TILT_CAP_DEG,
+ 	         (unsigned long long)(c->fusion.tilt_capped - c->win_tilt_capped0),
+ 	         (unsigned long long)(c->fusion.level_steps - c->win_level_steps0),
+-	         c->fusion.level_deg - c->win_level_deg0);
++	         c->fusion.level_deg - c->win_level_deg0, (unsigned long long)(c->fusion.past_gate - c->win_past_gate0));
++	c->win_past_gate0 = c->fusion.past_gate;
+ 	c->win_level_steps0 = c->fusion.level_steps;
+ 	c->win_level_deg0 = c->fusion.level_deg;
+ 	c->win_pred_imu0 = c->fusion.pred_imu;
+@@ -661,6 +664,8 @@ cstl_sample(void *user, int hand, const struct q2_cstl_sample *s)
+ 				q2_ctrl_fusion_rot_jump(&c->fusion, &jq);
+ 			}
+ 			q2_ctrl_fusion_tilt_fix_applied(&c->fusion);
++			// the pose that completed the run is level now: judged again, so the hand is found with it
++			r = q2_ctrl_fusion_optical_at(&c->fusion, s->ts_ns, now, &s->world_model, &obs);
+ 			fixed = true; // every fix is one line
+ 			c->tilt_fix_said++;
+ 		}
+@@ -686,7 +691,7 @@ cstl_sample(void *user, int hand, const struct q2_cstl_sample *s)
+ 	unsigned long long dropped = f->dropped, gravity = f->gravity, refused = f->refused, relocks = f->relocks,
+ 	                   realigns = f->realigns;
+ 	double tilt = f->last_tilt_deg;
+-	char wline[1024], sline[1536];
++	char wline[1152], sline[1536];
+ 	bool wsay = window_count(c, s->ts_ns, r, wline, sizeof(wline)) && window_say(c, sline, sizeof(sline));
+ 	os_mutex_unlock(&c->lock);
+ 	if (wsay) {
+@@ -697,8 +702,9 @@ cstl_sample(void *user, int hand, const struct q2_cstl_sample *s)
+ 		SAY("%s: tilt put right from the optical poses: %.1f deg (confirmed poses of %d LED sets agreed; the "
+ 		    "3DoF tilt was %s)\n",
+ 		    hand ? "right" : "left", (double)fix_deg,
+-		    fix_deg > Q2_CTRL_FUSION_TILT_CAP_DEG ? Q2_CTRL_FUSION_TILT_POSES_LARGE : Q2_CTRL_FUSION_TILT_POSES,
+-		    drift ? "checked but had drifted, no pose held" : "unchecked");
++		    drift && fix_deg > Q2_CTRL_FUSION_DRIFT_FIX_DEG ? Q2_CTRL_FUSION_TILT_POSES_LARGE
++		                                                    : Q2_CTRL_FUSION_TILT_POSES,
++		    drift ? "checked but had drifted" : "unchecked");
+ 	}
+ 	if (rev.due) {
+ 		SAY("%s: new alignment: turned %.0f deg%s%s, %s; run of %u poses over %.0f ms (confirmed %u, solid %u), at "
+@@ -1705,7 +1711,7 @@ q2_controller_get_tracked_pose(struct xrt_device *xdev,
+ 			count_loss_elevation(c, &head);
+ 		}
+ 	}
+-	char loss_line[400], wline[1024], sline[1536];
++	char loss_line[400], wline[1152], sline[1536];
+ 	bool say_loss = c->cstl_joined && loss_event_line(c, &head, &gyro, loss_line, sizeof(loss_line));
+ 	// the window closes on time even with no tracker pose (an idle hand, controllers off), so its lines print
+ 	bool wsay = false;
+diff --git a/src/xrt/drivers/quest2/q2_ctrl_fusion.c b/src/xrt/drivers/quest2/q2_ctrl_fusion.c
+index 7c7e104d..c05178a4 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl_fusion.c
++++ b/src/xrt/drivers/quest2/q2_ctrl_fusion.c
+@@ -68,6 +68,7 @@ q2_ctrl_fusion_init(struct q2_ctrl_fusion *f, const struct xrt_pose *model_from_
+ 	f->gate_deg = 20.0f;
+ 	f->tilt_max_deg = 10.0f;
+ 	f->align_gate_deg = 10.0f;
++	f->solid_deg = 20.0f;
+ 	f->run_align_deg = 10.0f;
+ 	f->weak_gate_m = 0.05f;
+ 	f->weak_align_deg = 7.0f;
+@@ -676,6 +677,7 @@ take(struct q2_ctrl_fusion *f, int64_t ts_ns, const struct xrt_pose *grip, const
+ 		}
+ 	}
+ 	f->run_n = 0;
++	f->trun_n = 0; // the poses and the IMU agree well enough: nothing to put right at once
+ 	if (target == NULL) {
+ 		f->no_imu++;
+ 		return;
+@@ -696,16 +698,16 @@ take(struct q2_ctrl_fusion *f, int64_t ts_ns, const struct xrt_pose *grip, const
+ }
+ 
+ /*!
+- * A confirmed pose refused as not level while the 3DoF tilt is unchecked (or, @p drift, checked but drifted, no
+- * pose held): into the tilt run, one entry per LED set
++ * A confirmed pose refused as not level while the 3DoF tilt is unchecked (or, @p drift, checked but drifted): into
++ * the tilt run, one entry per LED set
+  * (another pose of the newest set or of an older one adds nothing). When the run holds
+  * Q2_CTRL_FUSION_TILT_POSES sets that agree (each within TILT_GAP_NS of the one before and within gate_m plus
+  * RESUME_SPEED_M_S x the gap of its position, its alignment within run_align_deg of the first: the strong test) over
+  * REALIGN_SPAN_NS, tilt_fix is the turn of the 3DoF world
+  * about a level axis that takes the up the newest pose implies onto +Y (its alignment then a turn about +Y only).
+- * A fix over Q2_CTRL_FUSION_TILT_CAP_DEG (after an IMU gap the 3DoF tilt can be far off, but so can a consistent
+- * wrong solution) needs Q2_CTRL_FUSION_TILT_POSES_LARGE such sets spanning TILT_LARGE_SPAN_NS, each solid when the
+- * camera checks could tell (the flip test ran).
++ * A consistent wrong solution would build a large fix too, so one over Q2_CTRL_FUSION_TILT_CAP_DEG needs that many
++ * sets with a solid pose over the same span; a drift over Q2_CTRL_FUSION_DRIFT_FIX_DEG, of a tilt that was checked,
++ * needs Q2_CTRL_FUSION_TILT_POSES_LARGE of them over TILT_LARGE_SPAN_NS.
+  */
+ static void
+ tilt_run_push(struct q2_ctrl_fusion *f, int64_t ts_ns, const struct xrt_vec3 *pos, const struct xrt_quat *target,
+@@ -740,15 +742,17 @@ tilt_run_push(struct q2_ctrl_fusion *f, int64_t ts_ns, const struct xrt_vec3 *po
+ 	}
+ 	// target = grip x r^-1; with r' = S x r the new target is target x S^-1, level when S^-1 x +Y = target^-1 x +Y
+ 	struct xrt_quat S = level_of(target);
+-	// a drift over Q2_CTRL_FUSION_DRIFT_FIX_DEG (a tilt that ran away in long fast play) needs the larger run too
+ 	float cap = drift ? Q2_CTRL_FUSION_DRIFT_FIX_DEG : Q2_CTRL_FUSION_TILT_CAP_DEG;
+ 	if (q2_ctrl_fusion_angle_deg(&S) > cap) {
+-		bool all_solid = true;
+-		for (uint32_t i = 0; i < f->trun_n; i++) {
+-			all_solid = all_solid && f->trun[i].solid;
++		uint32_t need = drift ? Q2_CTRL_FUSION_TILT_POSES_LARGE : Q2_CTRL_FUSION_TILT_POSES, solid_n = 0;
++		int64_t span = drift ? TILT_LARGE_SPAN_NS : REALIGN_SPAN_NS, solid_from = ts_ns;
++		for (uint32_t i = f->trun_n; i > 0; i--) {
++			if (f->trun[i - 1].solid) {
++				solid_n++;
++				solid_from = f->trun[i - 1].ts_ns;
++			}
+ 		}
+-		if (f->trun_n < Q2_CTRL_FUSION_TILT_POSES_LARGE || ts_ns - f->trun[0].ts_ns < TILT_LARGE_SPAN_NS ||
+-		    !all_solid) {
++		if (!solid || solid_n < need || ts_ns - solid_from < span) {
+ 			if (f->trun_n == Q2_CTRL_FUSION_TILT_POSES) {
+ 				f->tilt_capped++; // counted once per run that reached the small bar
+ 			}
+@@ -856,6 +860,17 @@ q2_ctrl_fusion_optical_at(struct q2_ctrl_fusion *f,
+ 	return r;
+ }
+ 
++//! Whether @p pos continues the track at @p ts_ns: within the gate of its prediction, widened after the hold by how far
++//! a hand gets in the gap.
++static bool
++near_track(struct q2_ctrl_fusion *f, int64_t ts_ns, const struct xrt_vec3 *pos)
++{
++	float gap_s = q2_ctrl_fusion_holding(f, ts_ns) ? 0.0f : (float)((double)(ts_ns - f->pos_ns) / 1e9);
++	struct xrt_vec3 p;
++	bool imu = predict_gate(f, ts_ns, &p);
++	return dist_m(pos, &p) <= f->gate_m + (imu ? RESUME_IMU_SPEED_M_S : RESUME_SPEED_M_S) * gap_s;
++}
++
+ static enum q2_ctrl_fusion_result
+ optical_judge(struct q2_ctrl_fusion *f,
+               int64_t ts_ns,
+@@ -877,6 +892,7 @@ optical_judge(struct q2_ctrl_fusion *f,
+ 	struct xrt_pose grip;
+ 	math_pose_transform(world_model, &f->model_from_grip, &grip);
+ 	bool confirmed = obs->grade == Q2_CTRL_FUSION_CONFIRMED;
++	bool solid = confirmed && !obs->ambiguous && obs->flip_clear;
+ 
+ 	// Gravity: the alignment this pose implies must be a turn about level's up (tilt_from_level).
+ 	struct xrt_quat r, target = XRT_QUAT_IDENTITY;
+@@ -891,13 +907,26 @@ optical_judge(struct q2_ctrl_fusion *f,
+ 		if (clear && tilt_deg(&target) <= f->tilt_max_deg) {
+ 			f->tilt_seen = true; // a clear pose agrees with the 3DoF tilt itself
+ 		}
++		/*
++		 * In fast play the 3DoF orientation is off level for a moment (it drifts, or it lags the pose), and refusing
++		 * the poses then loses a hand the cameras see. So a solid pose where the track is expected may be up to
++		 * solid_deg off level; the alignment follows it by its gain, as with any other. One that is level but off the
++		 * alignment is mostly wrong itself: it keeps to the gate below.
++		 */
++		if (solid && f->last_tilt_deg > f->tilt_max_deg && f->last_tilt_deg <= f->solid_deg && f->have_align &&
++		    f->have_pos && ts_ns >= f->pos_ns && ts_ns - f->pos_ns <= RESUME_NS &&
++		    angle_deg(&target, &f->align) <= f->solid_deg && near_track(f, ts_ns, &grip.position)) {
++			f->past_gate++;
++			take(f, ts_ns, &grip, &target, false, false);
++			return Q2_CTRL_FUSION_TAKEN;
++		}
+ 		if (f->last_tilt_deg > f->tilt_max_deg) {
+-			// a checked tilt that drifted while no pose is held: the same run, only for a drift's size
++			// a checked tilt that drifted: the same run, only for a drift's size, and while a pose is held only
++			// from solid poses
+ 			bool drift = !f->tilt_unchecked && f->last_tilt_deg <= Q2_CTRL_FUSION_DRIFT_FIX_MAX_DEG &&
+-			             !q2_ctrl_fusion_holding(f, ts_ns);
++			             (solid || !q2_ctrl_fusion_holding(f, ts_ns));
+ 			if (confirmed && (f->tilt_unchecked || drift)) {
+-				tilt_run_push(f, ts_ns, &grip.position, &target, !f->tilt_unchecked,
+-				              !obs->ambiguous && obs->flip_clear);
++				tilt_run_push(f, ts_ns, &grip.position, &target, !f->tilt_unchecked, solid);
+ 			}
+ 			f->gravity++;
+ 			return Q2_CTRL_FUSION_GRAVITY;
+@@ -913,7 +942,7 @@ optical_judge(struct q2_ctrl_fusion *f,
+ 	    .target = target,
+ 	    .confirmed = confirmed,
+ 	    .clear = confirmed || (!obs->ambiguous && !obs->weak),
+-	    .solid = confirmed && !obs->ambiguous && obs->flip_clear,
++	    .solid = solid,
+ 	};
+ 	bool held = q2_ctrl_fusion_holding(f, ts_ns);
+ 	if (held) {
+@@ -954,9 +983,7 @@ optical_judge(struct q2_ctrl_fusion *f,
+ 	 */
+ 	if (have_r && f->have_pos && f->have_align && e.clear && ts_ns > f->pos_ns && ts_ns - f->pos_ns <= RESUME_NS) {
+ 		float gap_s = (float)((double)(ts_ns - f->pos_ns) / 1e9);
+-		struct xrt_vec3 p;
+-		bool imu = predict_gate(f, ts_ns, &p);
+-		bool near = dist_m(&grip.position, &p) <= f->gate_m + (imu ? RESUME_IMU_SPEED_M_S : RESUME_SPEED_M_S) * gap_s;
++		bool near = near_track(f, ts_ns, &grip.position);
+ 		bool same = angle_deg(&target, &f->align) <= f->align_gate_deg + DRIFT_DEG_PER_S * gap_s;
+ 		if (near && same) {
+ 			f->resumes++;
+diff --git a/src/xrt/drivers/quest2/q2_ctrl_fusion.h b/src/xrt/drivers/quest2/q2_ctrl_fusion.h
+index c0a076ea..1e04de39 100644
+--- a/src/xrt/drivers/quest2/q2_ctrl_fusion.h
++++ b/src/xrt/drivers/quest2/q2_ctrl_fusion.h
+@@ -33,6 +33,8 @@
+  *    the optical pose agree on which way is down. A flipped or mirrored solution almost never does. "Level" is
+  *    the held alignment's up while it was updated in the last 5 s and tips at most 30 deg, else true level. That
+  *    way the 3DoF orientation's own tilt drift, which the alignment has absorbed, refuses no pose.
++ *  - A solid pose (below) that continues the track, held or lost at most 0.5 s ago, may be up to solid_deg (20) off
++ *    level: fast turns put the 3DoF orientation that far off for a moment.
+  *  - While a pose is held: within gate_m (0.10 m) of the predicted position and within align_gate_deg (10) of
+  *    the orientation the IMU predicts (alignment x 3DoF orientation). A weak pose (one camera, 4 LEDs) must be
+  *    within weak_gate_m (0.05 m) and weak_align_deg (7). The predicted position is the accelerometer's (below)
+@@ -62,7 +64,7 @@
+  *    turned more than 135 deg about the vertical from the old one (the controller taken for pointing backwards)
+  *    needs seven (held: eight) spanning 300 ms.
+  *  - An unchecked 3DoF tilt put right from the optical poses (below, tilt_fix) by more than 45 deg (after an IMU
+- *    gap or a start while moving) needs eight LED sets of solid poses over 200 ms instead of four.
++ *    gap or a start while moving) needs four LED sets with solid poses.
+  *  - A held track that the camera checks' periodic mirror test refutes (@ref q2_ctrl_fusion_obs::refutes_held)
+  *    is dropped: the hand is lost at once and must lock again.
+  *
+@@ -192,12 +194,13 @@ struct q2_ctrl_fusion_show_stats
+ 
+ //! LED sets with confirmed poses that agree with each other to put an unchecked 3DoF tilt right.
+ #define Q2_CTRL_FUSION_TILT_POSES 4
+-//! A fix of the unchecked tilt over this many degrees (an IMU gap) needs Q2_CTRL_FUSION_TILT_POSES_LARGE sets
+-//! spanning 200 ms, all of them solid (q2_ctrl_fusion_run_entry::solid).
++//! A fix of the unchecked tilt over this many degrees (an IMU gap) needs that many sets with solid poses
++//! (q2_ctrl_fusion_run_entry::solid).
+ #define Q2_CTRL_FUSION_TILT_CAP_DEG 45.0f
++//! A checked 3DoF tilt that has drifted: put right the same way (while a pose is held, from solid poses), up to this
++//! far off level with Q2_CTRL_FUSION_TILT_POSES sets; up to Q2_CTRL_FUSION_DRIFT_FIX_MAX_DEG with
++//! Q2_CTRL_FUSION_TILT_POSES_LARGE sets of solid poses spanning 200 ms.
+ #define Q2_CTRL_FUSION_TILT_POSES_LARGE 8
+-//! A checked 3DoF tilt that has drifted: put right the same way while no pose is held, up to this far off level
+-//! with Q2_CTRL_FUSION_TILT_POSES sets; up to Q2_CTRL_FUSION_DRIFT_FIX_MAX_DEG with the larger run of solid sets.
+ #define Q2_CTRL_FUSION_DRIFT_FIX_DEG 30.0f
+ #define Q2_CTRL_FUSION_DRIFT_FIX_MAX_DEG 90.0f
+ //! While a track is held, the tilt the alignment has absorbed is moved into the 3DoF orientation (level_turn) once
+@@ -237,6 +240,7 @@ struct q2_ctrl_fusion
+ 	float gain;
+ 	float gate_m, gate_deg;
+ 	float tilt_max_deg, align_gate_deg, run_align_deg;
++	float solid_deg; //!< the level gate for a solid pose that continues the track
+ 	float weak_gate_m, weak_align_deg; //!< the tighter gates for weak poses
+ 
+ 	//! The run of poses that may lock or relock.
+@@ -245,6 +249,7 @@ struct q2_ctrl_fusion
+ 
+ 	uint64_t accepted, refused, unconfirmed, no_imu, dropped, gravity, relocks, realigns;
+ 	uint64_t resumes; //!< tracks resumed by one pose after a short gap
++	uint64_t past_gate; //!< solid poses on the track taken past the level gate
+ 	//! The gates' predictions: from the accelerometer, from the straight-line fit (it did not carry); large new
+ 	//! alignments adopted and runs that would have adopted one under the small bar; held tracks dropped by the
+ 	//! periodic mirror test; tilt fixes over the cap that waited for the larger run.
+@@ -295,11 +300,12 @@ struct q2_ctrl_fusion
+ 	 * Q2_CTRL_FUSION_TILT_POSES LED sets at most 250 ms apart, each near the one before, with alignments within
+ 	 * run_align_deg of the first, spanning REALIGN_SPAN_NS. @ref tilt_fix is the turn of the 3DoF world about a
+ 	 * level axis that makes them level. The caller applies it (q2_ctrl_orient_correct_tilt, then
+-	 * q2_ctrl_fusion_rot_jump). @ref tilt_seen: a clear pose (confirmed, or single with a clear mirror test and
++	 * q2_ctrl_fusion_rot_jump), and then hands in the pose that completed the run again: it is level now, and the hand
++	 * is found with it. @ref tilt_seen: a clear pose (confirmed, or single with a clear mirror test and
+ 	 * not weak) agreed with the 3DoF tilt within tilt_max_deg. The caller clears both flags.
+ 	 * A checked tilt can drift later (gyro bias, fast turns) while the hand is out of sight; then every pose is
+-	 * refused as not level and the hand stays lost until it is held still. So while no pose is held, confirmed
+-	 * poses refused as not level by at most Q2_CTRL_FUSION_DRIFT_FIX_DEG go into the same run with the tilt
++	 * refused as not level and the hand stays lost until it is held still. So confirmed poses (while a pose is held,
++	 * solid ones) refused as not level by at most Q2_CTRL_FUSION_DRIFT_FIX_DEG go into the same run with the tilt
+ 	 * checked: the fix then comes with @ref tilt_fix_drift set (the caller applies it as well; it clears it).
+ 	 */
+ 	bool tilt_unchecked;
+-- 
+2.53.0
+
