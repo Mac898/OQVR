@@ -8,7 +8,8 @@
 // lobby_6dof, on|off for the lobby's 6DoF tracking; audio, speaker|headphone|bluetooth|off for the sound; mic, haptics and
 // proximity, each on|off for the microphone, the controllers' vibration and the proximity sensor's sleep;
 // pc_address, the PC the streaming lobby lists from its start, and pc_autoconnect, on|off for connecting to it by
-// itself, of PcAddress; launch_id, the launch's tag, 32 hex digits made anew for every launch: the init writes it into
+// itself, of PcAddress, whose pc_set marks the app's last change of the address; utc_offset, the time zone, of
+// UtcOffset; launch_id, the launch's tag, 32 hex digits made anew for every launch: the init writes it into
 // Linux's log, so the report after the return can tell this launch's log from an earlier session's; volume_mount,
 // on|off: on when the launch gives Linux the read-write volume, which stage 2 then mounts on its home and state
 // directories; beacon, legacy|enable: the syncboss MCU's beacon command form for this Quest OS build, of Versions.beacon,
@@ -38,9 +39,9 @@ final class UserBundle {
         SshSettings.KEYS, SshSettings.HOST, SshSettings.FROM, "usb_shell", "wivrn_key", "lobby_controllers",
         "lobby_6dof", "audio", "mic", "haptics", "proximity", "pc_address", "pc_autoconnect", "launch_id",
         "volume_mount", "beacon", "bluetooth", "stream_low_delay", "stream_decode_guard", "stream_detail",
-        "wifi_power_save", "wifi_country", "auto_sleep"};
+        "wifi_power_save", "wifi_country", "auto_sleep", PcAddress.MARK_FILE, UtcOffset.FILE};
     static final int[] LIMITS = {64, 65536, 256, 4096, SshSettings.KEYS_BYTES, 4096, SshSettings.FROM_BYTES, 16, 1024,
-        16, 16, 16, 16, 16, 16, 256, 16, 64, 16, 16, 16, 16, 16, 16, 16, 16, 16};
+        16, 16, 16, 16, 16, 16, 256, 16, 64, 16, 16, 16, 16, 16, 16, 16, 16, 16, PcAddress.MARK_BYTES, UtcOffset.BYTES};
     static final int S_IFDIR = 0040000, S_IFREG = 0100000;
 
     private UserBundle() {

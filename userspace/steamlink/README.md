@@ -121,7 +121,10 @@ oqvr-steamvr link 192.168.1.20 30           # the PC's address, for 30 s: does i
 oqvr-steamvr link 192.168.1.20 300 speaker  # longer, with sound
 ```
 
-- The system menu's **Steam Link** does the same without a shell.
+- The system menu's **Steam Link** does the same without a shell, with the PC set in the menu or the app. While the PC sends no
+  video, `/run/oqvr-steamvr.stream` says so, the menu shows what to check, and the client is started again when it gives up
+  or the PC's address changes.
+- `oqvr-find-pcs` looks for PCs that announce a WiVRn server (mDNS). SteamVR announces nothing.
 - `link` prints the client's log, the traffic, the decoder's work and the frame rates. If the headset sent nothing, the
   fault is not on the PC.
 - The PC may be on another subnet if the router passes UDP 10400 both ways without changing addresses.

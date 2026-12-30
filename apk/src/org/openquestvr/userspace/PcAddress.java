@@ -6,10 +6,22 @@
 // announcement does not reach the headset). HOST is an IPv4 address (first octet 1..223, not 127, no leading zeros) or
 // a DNS host name (labels of letters, digits and inner hyphens, 1..63 characters each, at most 253 in all, not all
 // digits and dots); PORT is 1..65535 without leading zeros, 9757 (WiVRn's) when left out. The headset checks the same
-// rule again and leaves out anything else. Plain Java only (no Android classes), so the build's tests run it on the JDK.
+// rule again and leaves out anything else.
+//
+// The system menu in Linux can set the PC too (an IPv4 address); the address changed last wins. So every change here
+// makes a new mark (pc_set, carried beside the address), and Linux keeps an address of its own with the mark it had
+// then: after a later change here the two differ, and Linux drops its address. The return hands Linux's address to the
+// app ("pc-address: HOST:PORT MARK" in its log), which takes it under the same rule. Plain Java only (no Android classes), so the build's tests run it on the JDK.
 package org.openquestvr.userspace;
 
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.Charset;
+import java.util.Locale;
+import java.util.Random;
+
 final class PcAddress {
+    private static final Charset ASCII = Charset.forName("US-ASCII");
     static final String FILE = "pc_address";
     static final int BYTES = 256;
     static final int PORT = 9757;
@@ -19,6 +31,11 @@ final class PcAddress {
     private static final String LABEL = "[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?";
     private static final String NAME = LABEL + "(\\." + LABEL + ")*";
     private static final String PORT_RE = "[1-9][0-9]{0,4}";
+
+    // The mark of the last change made in the app: 16 hex digits, made up.
+    static final String MARK_FILE = "pc_set";
+    static final int MARK_BYTES = 32;
+    private static final String MARK_RE = "[0-9a-f]{16}";
 
     private PcAddress() {
     }
@@ -62,6 +79,40 @@ final class PcAddress {
             throw new IllegalArgumentException(why);
         }
         return (v.lastIndexOf(':') >= 0 ? v : v + ":" + PORT) + "\n";
+    }
+
+    static void newMark(File userDir, Random random) throws IOException {
+        String m = String.format(Locale.ROOT, "%016x\n", random.nextLong());
+        Bytes.store(userDir, MARK_FILE, m.getBytes(ASCII));
+    }
+
+    // Before a launch: a mark there is, for an address that an earlier version of the app or a restore left without.
+    static void needMark(File userDir, Random random) throws IOException {
+        if (mark(userDir) == null) {
+            newMark(userDir, random);
+        }
+    }
+
+    private static String mark(File userDir) {
+        byte[] b = Bytes.file(new File(userDir, MARK_FILE), MARK_BYTES);
+        String m = b == null ? "" : new String(b, ASCII).trim();
+        return m.matches(MARK_RE) ? m : null;
+    }
+
+    // The return's record ("HOST:PORT MARK", or null for none) taken over when nothing changed here since: the address
+    // now stored, or null when the app's own stays.
+    static String take(File userDir, String record, Random random) throws IOException {
+        String[] p = record == null ? new String[0] : record.trim().split(" ");
+        if (p.length != 2 || !p[1].equals(mark(userDir)) || !p[0].matches("[0-9.]+:[0-9]+") || refusal(p[0]) != null) {
+            return null;
+        }
+        byte[] b = Bytes.file(new File(userDir, FILE), BYTES);
+        if (b != null && new String(b, ASCII).trim().equals(p[0])) {
+            return null;
+        }
+        Bytes.store(userDir, FILE, (p[0] + "\n").getBytes(ASCII));
+        newMark(userDir, random);
+        return p[0];
     }
 
     // pc_autoconnect: whether the lobby connects to that PC by itself, "on" or "off" (no file: on). The headset reads

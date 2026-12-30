@@ -22,6 +22,8 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
+import java.util.TimeZone;
 import java.util.zip.GZIPInputStream;
 
 public final class LaunchPartsTest {
@@ -576,6 +578,39 @@ public final class LaunchPartsTest {
         }
     }
 
+    private static void eq(String got, String want, String what) {
+        expect(want.equals(got), what + ": " + got);
+    }
+
+    // The address changed last wins, between the app and Linux's system menu.
+    private static void pcMark(File tmp) throws Exception {
+        File d = new File(tmp, "pc-mark");
+        Random r = new Random(1);
+        PcAddress.needMark(d, r);
+        String mark = new String(Bytes.file(new File(d, PcAddress.MARK_FILE), 64), A);
+        expect(mark.matches("[0-9a-f]{16}\n"), "pc_set: 16 hex digits: " + mark);
+        PcAddress.needMark(d, r);
+        expect(mark.equals(new String(Bytes.file(new File(d, PcAddress.MARK_FILE), 64), A)), "pc_set: kept while there is one");
+        Bytes.store(d, PcAddress.FILE, "10.0.1.10:9757\n".getBytes(A));
+        String m = mark.trim();
+        for (String bad : new String[] {null, "", "10.0.0.7:9757", "10.0.0.7:9757 0123456789abcdef", "tower:9757 " + m,
+            "10.0.0.700:9757 " + m, "10.0.0.7:0 " + m, "10.0.0.7:9757 " + m + " x", "10.0.0.7 " + m}) {
+            expect(PcAddress.take(d, bad, r) == null, "Linux's PC not taken: " + bad);
+        }
+        expect(PcAddress.take(d, "10.0.1.10:9757 " + m, r) == null, "Linux's PC: the same address is no change");
+        eq(PcAddress.take(d, "10.0.0.7:9900 " + m, r), "10.0.0.7:9900", "Linux's PC taken");
+        eq(new String(Bytes.file(new File(d, PcAddress.FILE), 64), A), "10.0.0.7:9900\n", "and stored");
+        expect(PcAddress.take(d, "10.0.0.8:9757 " + m, r) == null, "a record from before the last change: not taken");
+    }
+
+    private static void utcOffset() {
+        eq(UtcOffset.text(TimeZone.getTimeZone("GMT-03:30"), 1798700000000L), "-12600\n", "utc_offset without changes");
+        // 2026-10-04 02:00 +10:00 is the start of Sydney's summer time, 2027-04-04 03:00 +11:00 its end
+        TimeZone z = TimeZone.getTimeZone("Australia/Sydney");
+        eq(UtcOffset.text(z, 1790000000000L), "36000 1791043200 39600\n", "utc_offset with the next change");
+        eq(UtcOffset.text(z, 1791043200000L), "39600 1806768000 36000\n", "utc_offset from the change on");
+    }
+
     // The PC address: the accepted forms and the file text, the refusals (the headset's rule), the archive entry.
     private static void pcAddress(File tmp) throws Exception {
         String[][] good = {{"10.0.1.10", "10.0.1.10:9757\n"}, {" 192.168.1.5:9000 \n", "192.168.1.5:9000\n"},
@@ -777,6 +812,8 @@ public final class LaunchPartsTest {
     public static void main(String[] args) throws Exception {
         File tmp = Files.createTempDirectory("launchparts").toFile();
         pcAddress(tmp);
+        pcMark(tmp);
+        utcOffset();
         wpa();
         bundle(tmp);
         ssh(tmp);

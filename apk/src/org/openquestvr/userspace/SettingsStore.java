@@ -46,7 +46,7 @@ final class SettingsStore {
     static final int FILE_MAX = 65536;
     // The files of files/oqvr-user that are the user's settings. The others there are written at every launch from
     // the options (client, usb_shell, lobby_*, audio, mic, haptics, proximity, auto_sleep, volume_mount, beacon, launch_id,
-    // bluetooth, stream_*, wifi_country).
+    // bluetooth, stream_*, wifi_country, utc_offset), and pc_set belongs to this install.
     static final String[] FILES = {RootPassword.FILE, WifiCredential.FILE, SshSettings.KEYS, SshSettings.HOST,
         SshSettings.FROM, WivrnKey.FILE, PcAddress.FILE, PcAddress.AUTO_FILE, "optics.json"};
     // The on|off options: the preferences' keys and the file's.

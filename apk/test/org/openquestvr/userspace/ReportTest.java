@@ -523,6 +523,9 @@ public final class ReportTest {
             expect(words.contains(c[1]) && !words.contains("Linux closed it"), "volume record in words: " + words);
         }
         expect(Report.why(session(WARM, rq)).volume == null, "no volume record: null");
+        eq(Report.why(session(WARM, rq, "oqvr 216 pc-address: 10.0.0.7:9757 0123456789abcdef")).pc,
+                "10.0.0.7:9757 0123456789abcdef", "the PC set in Linux");
+        expect(!new Redact(new java.util.ArrayList<String>()).text("oqvr 216 pc-address: 10.0.0.7:9757 0123456789abcdef").contains("10.0.0.7"), "the PC set in Linux: hidden in the report");
         // Stage 2's volume line: where Linux used the volume, or why it kept to RAM
         sec = session(WARM, "oqvr 9 stage volume ok home/ on /home, var-lib/ on /var/lib (layout 1, 11800 of 12000 "
                 + "MiB free) t=9.12s", rq, "oqvr 216 volume: closed");

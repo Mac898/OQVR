@@ -33,6 +33,7 @@ import java.io.File;
 import java.io.IOException;
 import java.io.StringReader;
 import java.nio.charset.Charset;
+import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.LinkedHashMap;
@@ -156,6 +157,7 @@ final class AfterReturn {
             out.say("last session ended: " + why);
             // How Linux left the volume (the init's close record), next to the check's result.
             Report.Why w = Report.why(sec);
+            takePc(ctx, out, w.pc);
             String closed = w.volume;
             if (Volume.remembersFailure()) {
                 String failed = Volume.failedAfter(prefs.getString(Volume.PREF_FAILED, null), w.volumeStage);
@@ -176,6 +178,24 @@ final class AfterReturn {
         }
         prefs.edit().remove(PREF_REPORT_DUE).commit();
         keptOutput(ctx).delete();
+    }
+
+    // The PC set in Linux's system menu becomes the app's, unless it was changed here since. The address on the screen
+    // only, as NetworkSection.sayPc.
+    private static void takePc(Context ctx, Say out, String record) throws IOException {
+        final String pc = PcAddress.take(Settings.userDir(ctx), record, new SecureRandom());
+        if (pc == null) {
+            return;
+        }
+        out.say("PC address: the one set in Linux's system menu");
+        Screen.show("  PC address " + pc);
+        Settings.save(ctx, out, false);
+        Screen.post(new Screen.Work() {
+            @Override
+            public void run(MainActivity a) {
+                a.networks.showPc(pc);
+            }
+        });
     }
 
     // after.sh's arguments: `report`, and the sha256 of the launch's staged reader (marker_read.ko) while the

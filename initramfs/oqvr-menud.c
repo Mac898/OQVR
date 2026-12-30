@@ -16,6 +16,8 @@
  *   help                          the verb list
  *   status                        monitor STATE-LINE | client LINE | vol LINE | sound LINE (as sound) | volume LINE |
  *                                 bt mode MODE | steamlink ready|running (none: no such line) |
+ *                                 pc address HOST|- yes|no (as pc) | stream waiting|video HOST (Steam Link's stream,
+ *                                 while there is one) | rate N | version V | clock HH:MM (only while it is known) |
  *                                 programs ready (only while WayVR runs) |
  *                                 wifi KEY=VALUE... | update LINE (as update), then ok. volume:
  *                                 the read-write volume as the kernel's userdata handoff reports it and whether it is
@@ -31,7 +33,7 @@
  *                                 menu itself (its own close) set it; the runtime watches, so an application loses
  *                                 its focus while the menu is open and gets it back when the menu closes
  *   vol get|up|down [OUT]         oqvr-vol of the client bundle, as is (its ceilings and floor are the only ones)
- *   vol set DB [OUT]              DB 0 or a negative whole number, OUT headphone|speaker
+ *   vol set DB [OUT]              DB 0 or negative, in steps of 0.75 (-14.25), OUT headphone|speaker
  *   sound                         sound out OUT mic MIC: the user's sound settings (/tmp/oqvr/user audio and mic,
  *                                 each file's first word; missing or another word: the lobby's defaults, speaker
  *                                 and on); reads only
@@ -57,6 +59,19 @@
  *   update check                  a release check request (/tmp/oqvr/update-request; its path unit starts the check
  *                                 as an unprivileged user), only if the check is installed. Nothing here touches the
  *                                 network
+ *   pc                            pc address HOST|- yes|no: the user's PC, and whether Steam Link can use it (an IPv4
+ *                                 address on a private network); reads only
+ *   pc set ADDRESS                the user's PC from now on, an IPv4 address on a private network (is_pc): the user's
+ *                                 setting (/tmp/oqvr/user/pc_address, its port kept), and with the app's mark of its
+ *                                 own last change (pc_set) also in /var/lib/oqvr, for the next start of Linux, and in
+ *                                 RAM for the app after the return. Nothing is sent to the address from here
+ *   pc find                       PCs that announce a WiVRn server on this network: "found ADDRESS NAME" each, from
+ *                                 one run of oqvr-find-pcs.service (an unprivileged program that sends one question to
+ *                                 the network). A PC with only SteamVR on it announces nothing
+ *   rate 72|90|120                the rate of applications from the next start of the lobby or Steam Link, as the
+ *                                 user's setting (display_rate), kept in /var/lib/oqvr. The display stays at 120 Hz
+ *   report                        oqvr-report into /var/lib/oqvr/reports, where one is kept: "ok PATH". The one before
+ *                                 goes only when the new one is whole; "err" (a full storage is said) leaves it
  *   sleep                         a sleep request to the power key's sleep daemon (its state dir: request), only
  *                                 while it runs and reports awake; the daemon runs its own sleep hook. The system
  *                                 menu closes with it (pushed to watchers), so the headset does not wake with the
@@ -123,6 +138,16 @@
  *   /tmp/oqvr/boot-return               written: the return request
  *   /tmp/oqvr/user/audio, mic, bluetooth   read and written (a new file renamed over the old one, 0600; never the
  *                                       directory, which the bring-up made)
+ *   /tmp/oqvr/user/pc_address, display_rate   the same
+ *   /tmp/oqvr/user/pc_set               read: the app's mark of its last change of the PC
+ *   /tmp/oqvr/user/utc_offset           read: the time zone as the app wrote it at the launch (zone_offset)
+ *   /tmp/oqvr/pc-address                written: the PC set here, for the return's record
+ *   /var/lib/oqvr/pc-address, display-rate, reports   written: on the read-write volume when there is one
+ *   /run/oqvr-steamvr.stream            read: whether Steam Link's stream waits for video
+ *   /run/oqvr-find-pcs/list             read: what the last search found (another user's file, as the state above)
+ *   /run/systemd/timesync/synchronized  looked for: the clock is right
+ *   /usr/share/oqvr-update/version      read
+ *   /usr/bin/oqvr-report                run
  *   /run/oqvr-update/state              read: the release check's state line (a regular file only, never followed
  *                                       as a link, without blocking: the check's unprivileged user owns it)
  *   /tmp/oqvr/update-request            written: the release check request; its time read
@@ -145,13 +170,17 @@
  *   /run/udhcpc.wlan0.pid               the bring-up's udhcpc, signalled for a new lease
  *   /sbin/udhcpc, /usr/bin/bluetoothctl, /usr/local/sbin/oqvr-bt, /usr/bin/systemctl run
  * Programs run with PATH=/usr/sbin:/usr/bin:/sbin:/bin, at most RUN_MAX_S seconds (the lease LEASE_MAX_S, the
- * Bluetooth actions BT_MAX_S for all their steps together), then SIGTERM to their process group and SIGKILL 2 s
+ * Bluetooth actions BT_MAX_S for all their steps together, a report REPORT_MAX_S), then SIGTERM to their process group and SIGKILL 2 s
  * later; at most OUT_MAX bytes of their output are kept (a device list BT_OUT_MAX). Requests are answered one at a
- * time, but for the bt verbs: each runs in a child of this program, which answers it, while the others go on. One
+ * time, but for the bt verbs, pc find and report: each runs in a child of this program, which answers it, while the others go on. One
  * connection's requests stay in order. One of scan, pair, connect, disconnect and forget runs at a time; another one
- * meanwhile is answered "err busy".
+ * meanwhile is answered "err busy"; so with pc find and report.
+ *
+ * A stream of Steam Link that waits for video longer than STREAM_WAIT_S opens the system menu once, on the page that
+ * says what to check: without video there is nothing else to see.
  */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -206,6 +235,17 @@
 #define UPDATE_STATE "/run/oqvr-update/state"
 #define UPDATE_REQUEST "/tmp/oqvr/update-request"
 #define UPDATE_BIN "/usr/bin/oqvr-update-check"
+#define PC_LIVE "/tmp/oqvr/pc-address"
+#define STORE_DIR "/var/lib/oqvr"
+#define REPORT_DIR "/var/lib/oqvr/reports"
+#define REPORT_NEW REPORT_DIR "/.new" /* one being made */
+#define REPORT_BIN "/usr/bin/oqvr-report"
+#define STREAM_STATE "/run/oqvr-steamvr.stream"
+#define FIND_UNIT "oqvr-find-pcs.service"
+#define FIND_LIST "/run/oqvr-find-pcs/list"
+#define SYNCED "/run/systemd/timesync/synchronized"
+#define CLOCK_FLOOR 1798070400 /* 2026-12-24: timesyncd says SYNCED too when the kernel refused the new time */
+#define VERSION_FILE "/usr/share/oqvr-update/version"
 #define UPDATE_WAIT_S 35 /* the check's unit allows 30 s, then 2 s to stop */
 
 #define LINE_MAX_B 1024
@@ -213,6 +253,9 @@
 #define OUT_MAX 4096
 #define RUN_MAX_S 10
 #define LEASE_MAX_S 40
+#define REPORT_MAX_S 50 /* below the panel's wait of 60 s, with the 2 s to end */
+#define STREAM_WAIT_S 5 /* a PC that is ready sends video sooner */
+#define FOUND_MAX 6
 #define WPA_WAIT_MS 5000
 #define ASSOC_WAIT_S 60
 #define LOG_MAX 262144
@@ -234,7 +277,7 @@ static char *ENV[] = { "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", NULL,
 struct client {
 	int fd;
 	int watch;
-	pid_t child;            /* answers this client's bt request; nothing more is read from it until it ends */
+	pid_t child;            /* answers this client's request; nothing more is read from it until it ends */
 	size_t len;
 	char buf[LINE_MAX_B];
 };
@@ -260,6 +303,9 @@ static struct {
 	long seconds;
 	struct client cl[CLIENTS_MAX];
 	pid_t bt_child;          /* the child that runs a Bluetooth action (0: none) */
+	pid_t job_child;         /* the same for a report or a search */
+	time_t waiting_since;    /* Steam Link's stream has waited for video since then (0: it does not) */
+	int waiting_told;        /* the menu was opened for it */
 	struct signals *sig;     /* shared with the children: a scan writes it, a list reads it */
 	char state[512];         /* the last monitor state line sent to watchers */
 	int menu_open;           /* the system menu's state (the menu verb) */
@@ -312,16 +358,35 @@ static void path(char *out, size_t n, const char *p) { snprintf(out, n, "%s%s", 
 
 /* --- argument shapes ------------------------------------------------------------------------------------ */
 
-/* A dB level as oqvr-vol takes it: 0 or -1..-99 (oqvr-vol checks the 3 dB grid and clamps). */
+/* A dB level as oqvr-vol takes it: 0 or -0..-99 with .25, .5, .75 or nothing (oqvr-vol checks its steps and clamps). */
 static int is_db(const char *s)
 {
-	if (!strcmp(s, "0"))
-		return 1;
-	if (s[0] != '-' || s[1] < '1' || s[1] > '9')
+	if (!strcmp(s, "0") || !strcmp(s, "-0"))
+		return s[0] == '0';
+	if (*s++ != '-' || *s < '0' || *s > '9')
 		return 0;
-	if (!s[2])
-		return 1;
-	return s[2] >= '0' && s[2] <= '9' && !s[3];
+	if (*s++ != '0' && *s >= '0' && *s <= '9')
+		s++;
+	return !*s || !strcmp(s, ".25") || !strcmp(s, ".5") || !strcmp(s, ".75");
+}
+
+/* A PC's IPv4 address as Steam Link takes it (oqvr-steamvr, link_pc): on a private network, not on the USB link
+ * (10.42.0.0/24), not a network's own or broadcast address. */
+static int is_pc(const char *s)
+{
+	int q[4], n;
+	for (n = 0; n < 4; n++) {
+		int v = 0, d = 0;
+		for (; *s >= '0' && *s <= '9' && d < 3; d++)
+			v = v * 10 + (*s++ - '0');
+		if (!d || v > 255 || (d > 1 && s[-d] == '0') || *s != (n < 3 ? '.' : 0))
+			return 0;
+		q[n] = v;
+		s += n < 3;
+	}
+	if (q[3] == 0 || q[3] == 255 || (q[0] == 10 && q[1] == 42 && q[2] == 0))
+		return 0;
+	return q[0] == 10 || (q[0] == 172 && q[1] >= 16 && q[1] <= 31) || (q[0] == 192 && q[1] == 168);
 }
 
 static int is_uint(const char *s, int max_digits)
@@ -712,9 +777,9 @@ static int read_line(const char *rel, char *out, size_t n)
 	return out[0] ? 0 : -1;
 }
 
-/* The first line of a file another user owns: a regular file only (no link followed, no FIFO waited on), at most
- * n - 1 bytes, anything but printable ASCII as '?'. */
-static int read_foreign_line(const char *rel, char *out, size_t n)
+/* A file another user owns: a regular file only (no link followed, no FIFO waited on), at most n - 1 bytes,
+ * anything but printable ASCII and line ends as '?'. */
+static int read_foreign(const char *rel, char *out, size_t n)
 {
 	char p[512];
 	struct stat st;
@@ -734,10 +799,18 @@ static int read_foreign_line(const char *rel, char *out, size_t n)
 	if (r <= 0)
 		return -1;
 	out[r] = 0;
-	out[strcspn(out, "\n")] = 0;
 	for (char *q = out; *q; q++)
-		if ((unsigned char)*q < 0x20 || (unsigned char)*q > 0x7e)
+		if (*q != '\n' && ((unsigned char)*q < 0x20 || (unsigned char)*q > 0x7e))
 			*q = '?';
+	return out[0] ? 0 : -1;
+}
+
+/* Its first line */
+static int read_foreign_line(const char *rel, char *out, size_t n)
+{
+	if (read_foreign(rel, out, n) < 0)
+		return -1;
+	out[strcspn(out, "\n")] = 0;
 	return out[0] ? 0 : -1;
 }
 
@@ -1000,13 +1073,14 @@ static const char *setting(const char *name, const char *const *values)
 	return values[0];
 }
 
-static int set_setting(const char *name, const char *value)
+/* One line as the file NAME of a directory, under another name first */
+static int put_line(const char *dir_rel, const char *name, const char *value)
 {
 	char dir[512], p[528], tmp[536];
 	struct stat st;
 	int fd, ok;
 	size_t n = strlen(value);
-	path(dir, sizeof(dir), USER_DIR);
+	path(dir, sizeof(dir), dir_rel);
 	if (lstat(dir, &st) < 0)
 		return -1;
 	if (!S_ISDIR(st.st_mode)) {
@@ -1026,6 +1100,21 @@ static int set_setting(const char *name, const char *value)
 		return -1;
 	}
 	return 0;
+}
+
+static int set_setting(const char *name, const char *value) { return put_line(USER_DIR, name, value); }
+
+static int mkdirs(const char *p, mode_t mode);
+
+/* A line kept for the next start of Linux, where there is storage */
+static int keep_line(const char *name, const char *value)
+{
+	char dir[512];
+	struct stat st;
+	path(dir, sizeof(dir), STORE_DIR);
+	if (lstat(dir, &st) < 0 && mkdirs(dir, 0755) < 0)
+		return -1;
+	return put_line(STORE_DIR, name, value);
 }
 
 static int one_of(const char *s, const char *const *values)
@@ -1053,6 +1142,207 @@ static int v_sound(struct client *c, char **w, int nw)
 		return reply(c, "err the user's settings (" USER_DIR "): %s", strerror(errno));
 	say("sound setting %s %s", w[1], w[2]);
 	return reply(c, "ok sound %s %s from the next start", w[1], w[2]);
+}
+
+/* The rate of applications: the lobby and Steam Link read it at their start. */
+static const char *const RATE_VALUES[] = { "120", "90", "72", NULL };
+
+static int v_rate(struct client *c, char **w, int nw)
+{
+	int kept;
+	if (nw != 2 || !one_of(w[1], RATE_VALUES))
+		return reply(c, "err usage: rate 72|90|120");
+	if (set_setting("display_rate", w[1]) < 0)
+		return reply(c, "err the user's settings (" USER_DIR "): %s", strerror(errno));
+	kept = keep_line("display-rate", w[1]) == 0;
+	say("rate %s%s", w[1], kept ? "" : ", not kept");
+	return reply(c, "ok rate %s from the next start", w[1]);
+}
+
+/* The user's PC: its host in host ("" if none is set), its port. */
+static void pc_now(char *host, size_t n, int *port)
+{
+	char *q;
+	*port = 9757; /* the lobby's: Steam Link has none */
+	if (read_line(USER_DIR "/pc_address", host, n) < 0)
+		return;
+	host[strcspn(host, " \t")] = 0;
+	q = strrchr(host, ':');
+	if (q) {
+		*q++ = 0;
+		if (is_uint(q, 5) && atoi(q) > 0 && atoi(q) < 65536)
+			*port = atoi(q);
+	}
+}
+
+static void pc_line(struct client *c)
+{
+	char host[270];
+	int port;
+	pc_now(host, sizeof(host), &port);
+	reply(c, "pc address %s %s", host[0] ? host : "-", is_pc(host) ? "yes" : "no");
+}
+
+/* The app's mark of its own last change of the PC: hex digits it makes up at each. A change made here is kept with it, so
+ * that a later change in the app, which has a new mark, wins (oqvr-bringup volume, the app after the return). */
+static int pc_mark(char *mark, size_t n)
+{
+	return read_line(USER_DIR "/pc_set", mark, n) == 0 && strlen(mark) == 16 &&
+	       strspn(mark, "0123456789abcdef") == 16 ? 0 : -1;
+}
+
+static int pc_set(struct client *c, const char *addr)
+{
+	char host[270], line[80], mark[32];
+	int port, kept = 0;
+	size_t n;
+
+	if (!is_pc(addr))
+		return reply(c, "err not a PC's address on a private network (10.x, 172.16.x to 172.31.x, 192.168.x)");
+	pc_now(host, sizeof(host), &port);
+	n = (size_t)snprintf(line, sizeof(line), "%s:%d", addr, port);
+	if (set_setting("pc_address", line) < 0)
+		return reply(c, "err the user's settings (" USER_DIR "): %s", strerror(errno));
+	if (pc_mark(mark, sizeof(mark)) == 0) {
+		snprintf(line + n, sizeof(line) - n, " %s", mark);
+		kept = put_line("/tmp/oqvr", "pc-address", line) == 0;
+		if (keep_line("pc-address", line) < 0)
+			say("pc: not kept on the storage: %s", strerror(errno));
+	}
+	/* Without the address: the log is kept */
+	say("pc set%s", kept ? "" : ", for this start only");
+	return reply(c, "ok pc set%s", kept ? "" : " for this start only");
+}
+
+/* In a child of its own: the search takes some seconds. */
+static int v_pc_find(struct client *c, char **w, int nw)
+{
+	char bin[512], out[OUT_MAX], *save = NULL, *l, *name;
+	char *argv[] = { bin, "start", FIND_UNIT, NULL };
+	int n = 0;
+
+	(void)w;
+	(void)nw;
+	path(bin, sizeof(bin), SYSTEMCTL_BIN);
+	if (run(argv, out, sizeof(out), RUN_MAX_S))
+		return reply(c, "err the search did not run");
+	if (read_foreign(FIND_LIST, out, sizeof(out)) == 0)
+		for (l = strtok_r(out, "\n", &save); l && n < FOUND_MAX; l = strtok_r(NULL, "\n", &save)) {
+			name = strchr(l, ' ');
+			if (name)
+				*name++ = 0;
+			if (is_pc(l)) {
+				reply(c, "found %s %.40s", l, name && *name ? name : "?");
+				n++;
+			}
+		}
+	return reply(c, "ok");
+}
+
+/* What a report that was cut left behind: files only, in a folder that only v_report fills */
+static void report_clean(void)
+{
+	char tmp[512], rmbin[512], out[OUT_MAX];
+	char *rm[] = { rmbin, "-rf", tmp, NULL };
+	struct stat st;
+
+	path(tmp, sizeof(tmp), REPORT_NEW);
+	if (lstat(tmp, &st) < 0)
+		return;
+	path(rmbin, sizeof(rmbin), "/bin/rm");
+	run(rm, out, sizeof(out), RUN_MAX_S);
+}
+
+static int synced(const char *p)
+{
+	int fd = open(p, O_RDONLY | O_CLOEXEC), rc, e;
+
+	if (fd < 0)
+		return -1;
+	rc = fsync(fd);
+	e = errno;
+	close(fd);
+	errno = e;
+	return rc;
+}
+
+static int report_failed(struct client *c, int full, const char *why)
+{
+	report_clean();
+	say("report: %s", full ? "the storage is full" : why);
+	return full ? reply(c, "err the storage is full, no new report") : reply(c, "err no new report (%s)", why);
+}
+
+/* In a child of its own. One report is kept: the new one is made beside it, and the old one goes once the new one is
+ * whole and on the storage. */
+static int v_report(struct client *c, char **w, int nw)
+{
+	char bin[512], dir[512], tmp[512], from[1100], to[1100], out[OUT_MAX], why[160], *l;
+	char *argv[] = { bin, tmp, NULL };
+	struct dirent *e;
+	struct stat st;
+	DIR *d;
+	int rc;
+
+	(void)w;
+	(void)nw;
+	path(bin, sizeof(bin), REPORT_BIN);
+	path(dir, sizeof(dir), REPORT_DIR);
+	path(tmp, sizeof(tmp), REPORT_NEW);
+	if (access(bin, X_OK) < 0)
+		return reply(c, "err this image makes no report");
+	report_clean();
+	if (mkdirs(dir, 0700) < 0 || mkdir(tmp, 0700) < 0)
+		return report_failed(c, errno == ENOSPC, strerror(errno));
+	rc = run(argv, out, sizeof(out), REPORT_MAX_S - RUN_MAX_S);
+	l = strrchr(out, '/');
+	if (rc || !l) {
+		snprintf(why, sizeof(why), "oqvr-report rc %d", rc);
+		return report_failed(c, strstr(out, "o space left") != NULL, why);
+	}
+	l[strcspn(l, "\n")] = 0;
+	snprintf(from, sizeof(from), "%s%s", tmp, l);
+	snprintf(to, sizeof(to), "%s%s", dir, l);
+	if (stat(from, &st) < 0 || !S_ISREG(st.st_mode) || !st.st_size)
+		return report_failed(c, 0, "it is empty");
+	if (synced(from) < 0 || rename(from, to) < 0 || synced(dir) < 0)
+		return report_failed(c, errno == ENOSPC, strerror(errno));
+	report_clean();
+	d = opendir(dir);
+	while (d && (e = readdir(d)))
+		if (!strncmp(e->d_name, "oqvr-report-", 12) && strcmp(e->d_name, l + 1))
+			unlinkat(dirfd(d), e->d_name, 0);
+	if (d)
+		closedir(d);
+	say("report: %s", l + 1);
+	return reply(c, "ok " REPORT_DIR "%s", l);
+}
+
+/* The zone's offset from UTC in seconds at NOW, as the app found it in Android at the launch: "OFFSET", or "OFFSET TIME
+ * OFFSET2" with the next change of the clocks. */
+static int zone_offset(const char *text, long long now, int *off)
+{
+	long long at = 0;
+	int a, b = 0, n = sscanf(text, "%7d %15lld %7d", &a, &at, &b);
+	if (n != 1 && n != 3)
+		return -1;
+	*off = n == 3 && now >= at ? b : a;
+	return *off >= -14 * 3600 && *off <= 14 * 3600 ? 0 : -1;
+}
+
+/* The time of day, only when it is right: from a time server, and in the user's zone. */
+static void clock_line(struct client *c)
+{
+	char l[80], p[512];
+	time_t now = time(NULL);
+	struct tm tm;
+	int off;
+	path(p, sizeof(p), SYNCED);
+	if (now < CLOCK_FLOOR || access(p, F_OK) < 0 || read_line(USER_DIR "/utc_offset", l, sizeof(l)) < 0 || zone_offset(l, now, &off) < 0)
+		return;
+	now += off;
+	if (gmtime_r(&now, &tm))
+		reply(c, "clock %02d:%02d", tm.tm_hour, tm.tm_min);
 }
 
 static const char *const WPA_KEYS[] = { "wpa_state=", "ssid=", "id=", "ip_address=", "key_mgmt=", "freq=", NULL };
@@ -1697,17 +1987,12 @@ static int v_bt(struct client *c, char **w, int nw)
 	return reply(c, "err %s", why);
 }
 
-/* A bt request handed to a child, which answers it on the client's connection */
-static int bt_start(struct client *c, char **w, int nw)
+/* A request handed to a child, which answers it on the client's connection; its pid also in slot, if there is one */
+static int child_start(struct client *c, char **w, int nw, int (*fn)(struct client *, char **, int), pid_t *slot)
 {
-	int kind = bt_kind(w, nw), k;
-	pid_t pid;
+	pid_t pid = fork();
+	int k;
 
-	if (!kind)
-		return reply(c, "err usage: bt on|off|list|scan|pair ADDR|connect ADDR|disconnect ADDR|forget ADDR");
-	if (kind == 2 && g.bt_child)
-		return reply(c, "err busy with another device or a scan, try again in a moment");
-	pid = fork();
 	if (pid < 0)
 		return reply(c, "err no process: %s", strerror(errno));
 	if (pid == 0) {
@@ -1716,13 +2001,43 @@ static int bt_start(struct client *c, char **w, int nw)
 			if (&g.cl[k] != c && g.cl[k].fd >= 0)
 				close(g.cl[k].fd);
 		close(g.lfd);
-		v_bt(c, w, nw);
+		fn(c, w, nw);
 		_exit(0);
 	}
 	c->child = pid;
-	if (kind == 2)
-		g.bt_child = pid;
+	if (slot)
+		*slot = pid;
 	return 0;
+}
+
+static int bt_start(struct client *c, char **w, int nw)
+{
+	int kind = bt_kind(w, nw);
+
+	if (!kind)
+		return reply(c, "err usage: bt on|off|list|scan|pair ADDR|connect ADDR|disconnect ADDR|forget ADDR");
+	if (kind == 2 && g.bt_child)
+		return reply(c, "err busy with another device or a scan, try again in a moment");
+	return child_start(c, w, nw, v_bt, kind == 2 ? &g.bt_child : NULL);
+}
+
+static int job_start(struct client *c, char **w, int nw, int (*fn)(struct client *, char **, int))
+{
+	return g.job_child ? reply(c, "err busy with a report or a search, try again in a moment") :
+			     child_start(c, w, nw, fn, &g.job_child);
+}
+
+static int v_pc(struct client *c, char **w, int nw)
+{
+	if (nw == 1) {
+		pc_line(c);
+		return reply(c, "ok");
+	}
+	if (nw == 2 && !strcmp(w[1], "find"))
+		return job_start(c, w, nw, v_pc_find);
+	if (nw == 3 && !strcmp(w[1], "set"))
+		return pc_set(c, w[2]);
+	return reply(c, "err usage: pc | pc set ADDRESS | pc find");
 }
 
 /* The mode, a keyboard's code, where the pairings are kept, and why it is off if it failed. */
@@ -1766,6 +2081,13 @@ static void v_status(struct client *c)
 		reply(c, "steamlink %s", sl);
 	if (programs_ready())
 		reply(c, "programs ready");
+	pc_line(c);
+	if (read_line(STREAM_STATE, l, sizeof(l)) == 0)
+		reply(c, "stream %s", l);
+	reply(c, "rate %s", setting("display_rate", RATE_VALUES));
+	if (read_line(VERSION_FILE, l, sizeof(l)) == 0)
+		reply(c, "version %.40s", l);
+	clock_line(c);
 	wifi_status(c);
 	update_line(c);
 	reply(c, "ok");
@@ -1794,6 +2116,27 @@ static void menu_push(int force_fd)
 		struct client *c = &g.cl[k];
 		if (c->fd >= 0 && c->watch && (force_fd < 0 || c->fd == force_fd))
 			reply(c, "menu %s", g.menu_open ? "open" : "closed");
+	}
+}
+
+/* Once a second: the menu opened for a stream that waits for video, once per wait. */
+static void stream_tick(void)
+{
+	char l[80];
+	if (read_line(STREAM_STATE, l, sizeof(l)) < 0 || strncmp(l, "waiting", 7)) {
+		g.waiting_since = 0;
+		g.waiting_told = 0;
+		return;
+	}
+	if (!g.waiting_since)
+		g.waiting_since = now_s();
+	if (g.waiting_told || now_s() - g.waiting_since < STREAM_WAIT_S)
+		return;
+	g.waiting_told = 1;
+	if (!g.menu_open) {
+		g.menu_open = 1;
+		say("system menu open (the stream waits for video)");
+		menu_push(-1);
 	}
 }
 
@@ -1847,7 +2190,7 @@ static int handle(struct client *c, char *line)
 	if (!strcmp(w[0], "ping") && nw == 1)
 		reply(c, "ok oqvr-menud 1");
 	else if (!strcmp(w[0], "help") && nw == 1) {
-		reply(c, "verbs ping help status warn watch menu vol sound app sleep return wifi bt update");
+		reply(c, "verbs ping help status warn watch menu vol sound app pc rate report sleep return wifi bt update");
 		reply(c, "ok");
 	} else if (!strcmp(w[0], "status") && nw == 1)
 		v_status(c);
@@ -1868,6 +2211,12 @@ static int handle(struct client *c, char *line)
 		v_sound(c, w, nw);
 	else if (!strcmp(w[0], "app"))
 		v_app(c, w, nw);
+	else if (!strcmp(w[0], "pc"))
+		v_pc(c, w, nw);
+	else if (!strcmp(w[0], "rate"))
+		v_rate(c, w, nw);
+	else if (!strcmp(w[0], "report") && nw == 1)
+		job_start(c, w, nw, v_report);
 	else if (!strcmp(w[0], "sleep") && nw == 1)
 		v_sleep(c);
 	else if (!strcmp(w[0], "return") && nw == 1)
@@ -1947,6 +2296,8 @@ static void reap(void)
 			g.bt_child = 0;
 			explicit_bzero(g.sig->code, sizeof(g.sig->code));
 		}
+		if (g.job_child == c->child)
+			g.job_child = 0;
 		c->child = 0;
 		/* The child has answered, unless something ended it */
 		if (!WIFEXITED(status)) {
@@ -2037,8 +2388,23 @@ static int selftest(void)
 	int bad = 0;
 	char s[80], p[64];
 #define T(x) do { if (!(x)) { fprintf(stderr, "selftest: %s\n", #x); bad = 1; } } while (0)
-	T(is_db("0") && is_db("-3") && is_db("-60") && is_db("-99"));
+	T(is_db("0") && is_db("-3") && is_db("-60") && is_db("-99") && is_db("-0.75") && is_db("-14.25") && is_db("-9.5"));
+	T(!is_db("-14.") && !is_db("-14.3") && !is_db("-014.25") && !is_db("-100.5") && !is_db("-.5") && !is_db("-14.25 "));
 	T(!is_db("") && !is_db("3") && !is_db("-0") && !is_db("-100") && !is_db("-3;") && !is_db("--3"));
+	T(is_pc("192.168.1.20") && is_pc("10.0.0.1") && is_pc("172.31.9.254") && is_pc("10.42.1.7"));
+	T(!is_pc("") && !is_pc("10.42.0.7") && !is_pc("8.8.8.8") && !is_pc("172.32.0.1") && !is_pc("127.0.0.1"));
+	T(!is_pc("192.168.1.0") && !is_pc("192.168.1.255") && !is_pc("192.168.1") && !is_pc("192.168.1.2.3"));
+	T(!is_pc("192.168.01.2") && !is_pc("192.168.1.256") && !is_pc("192.168.1.1000") && !is_pc("192.168.1.2;") &&
+	  !is_pc("192..1.2") && !is_pc("pc"));
+	{
+		int off = 1;
+		T(zone_offset("39600", 100, &off) == 0 && off == 39600);
+		T(zone_offset("39600 200 36000", 199, &off) == 0 && off == 39600);
+		T(zone_offset("39600 200 36000", 200, &off) == 0 && off == 36000);
+		T(zone_offset("-12600", 0, &off) == 0 && off == -12600);
+		T(zone_offset("", 0, &off) < 0 && zone_offset("x", 0, &off) < 0 && zone_offset("39600 200", 0, &off) < 0 &&
+		  zone_offset("99999", 0, &off) < 0);
+	}
 	T(ssid_hex("414243", s, sizeof(s)) == 3 && !strcmp(s, "414243"));
 	T(ssid_hex("4A", s, sizeof(s)) == 1 && !strcmp(s, "4a"));
 	T(ssid_hex("", s, sizeof(s)) < 0 && ssid_hex("4", s, sizeof(s)) < 0 && ssid_hex("zz", s, sizeof(s)) < 0);
@@ -2173,6 +2539,9 @@ int main(int argc, char **argv)
 			last_tick = now;
 			watch_tick(-1);
 			lease_tick();
+			stream_tick();
+			if (!g.job_child)
+				report_clean(); /* of one that was killed, or cut by the power */
 		}
 		pf[n].fd = lfd;
 		pf[n].events = POLLIN;

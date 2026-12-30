@@ -1493,7 +1493,7 @@ mon_sample() {
 
 # MON_STATE = one line for the in-headset menus (MON_STATE_FILE): what the rules decided this pass, for the user to
 # see. It is an output only: it decides nothing and changes no rule. The words:
-#   level=none|warn|stop|held|return t=UPTIME bat=CAPACITY T=BATTERY_0.1C zmax=ZONE:MILLI_C why=KEY reason=TEXT
+#   level=none|warn|stop|held|return t=UPTIME bat=CAPACITY T=BATTERY_0.1C zmax=ZONE:MILLI_C st=GAUGE_STATUS why=KEY reason=TEXT
 # return  the return to Android follows now (MON_RET)
 # held    host mode: a return held, the host returns (MON_HELD)
 # stop    the client is stopped (or being stopped) by a rule: the battery at its stop level, or low and charging with
@@ -1555,7 +1555,7 @@ mon_state() {
 		*" capwarn "*) ms_l=warn ms_w=cap ms_r="battery capacity ${MB_CAP:-?} % < $BAT_WARN_CAP %, voltage ${MB_MV:-?} mV" ;;
 		esac
 	fi
-	MON_STATE="level=$ms_l t=$UP bat=${MB_CAP:-?} T=${MB_TEMP:-?} zmax=${MZ_HOT:-?}:${MZ_HOTV:-?} why=$ms_w reason=${ms_r:-none}"
+	MON_STATE="level=$ms_l t=$UP bat=${MB_CAP:-?} T=${MB_TEMP:-?} zmax=${MZ_HOT:-?}:${MZ_HOTV:-?} st=${MB_ST:-?} why=$ms_w reason=${ms_r:-none}"
 }
 # END monitor
 

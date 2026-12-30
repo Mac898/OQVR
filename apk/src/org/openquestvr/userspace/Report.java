@@ -211,6 +211,7 @@ final class Report {
         String firstFail;     // the first "stage NAME FAIL ..." line, or null
         String lastStage;     // the last stage line, or null
         String volume;        // the read-write volume's close at the return (the last "volume: " record), or null
+        String pc;            // the PC set in Linux's system menu (PcAddress.take), or null
         String volumeStage;   // stage 2's volume line (its status and text, without "stage volume " and the time)
         String lobby;         // why the lobby did not run: the client stage's FAIL text ("no lobby: ...") or the
                               // client's own exit ("the client exited by itself (rc N)[: the lobby's refusal]"),
@@ -305,6 +306,8 @@ final class Report {
                 wdt = wdt == null ? t : wdt;
             } else if (t.startsWith("volume: ")) {
                 w.volume = t.substring(8);
+            } else if (t.startsWith("pc-address: ")) {
+                w.pc = t.substring(12);
             }
         }
         java.util.regex.Matcher stall = STALL.matcher(w.console);

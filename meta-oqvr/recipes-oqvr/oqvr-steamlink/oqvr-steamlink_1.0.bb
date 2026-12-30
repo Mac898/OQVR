@@ -10,9 +10,9 @@ LIC_FILES_CHKSUM = "file://oqvr-steamvr;beginline=2;endline=2;md5=eb6d9f9bdbcd34
 
 FILESEXTRAPATHS:prepend := "${OQVR_TOP}/userspace/steamlink:"
 UNITS = "oqvr-steamvr-image.service oqvr-steamvr.service oqvr-steamvr-hellovr.service \
-    oqvr-steamvr-place.service oqvr-steamvr-vrlink.service oqvr-lobby-back.service oqvr-steamlink.service \
+    oqvr-steamvr-place.service oqvr-steamvr-vrlink.service oqvr-find-pcs.service oqvr-lobby-back.service oqvr-steamlink.service \
     oqvr-vr@.service"
-SRC_URI = "file://oqvr-steamvr file://oqvr-readout file://oqvr-linknet.c file://oqvr-marker.c file://vrdevice_path file://steamvr.vrsettings \
+SRC_URI = "file://oqvr-steamvr file://oqvr-readout file://oqvr-find-pcs file://oqvr-linknet.c file://oqvr-marker.c file://vrdevice_path file://steamvr.vrsettings \
     file://oqvr-steamvr-sandbox.conf \
     file://oqvr-steamvr-wlan0.conf \
     ${@' '.join('file://' + u for u in d.getVar('UNITS').split())}"
@@ -39,6 +39,8 @@ do_compile() {
 
 do_install() {
 	install -D -m 0755 ${S}/oqvr-steamvr ${D}${bindir}/oqvr-steamvr
+	# The search for PCs from the system menu (oqvr-find-pcs.service).
+	install -m 0755 ${S}/oqvr-find-pcs ${D}${bindir}/oqvr-find-pcs
 	# The CPU and GPU readout the test verbs source.
 	install -D -m 0644 ${S}/oqvr-readout ${D}${nonarch_libdir}/oqvr/steamvr/oqvr-readout
 	install -D -m 0755 ${B}/liboqvr-linknet.so ${D}${nonarch_libdir}/oqvr/steamvr/lib/liboqvr-linknet.so
@@ -67,8 +69,8 @@ do_install() {
 PACKAGES =+ "${PN}-units"
 FILES:${PN}-units = "${systemd_system_unitdir}"
 RDEPENDS:${PN}-units = "${PN} oqvr-netguard systemd"
-FILES:${PN} = "${bindir}/oqvr-steamvr ${nonarch_libdir}/oqvr/steamvr ${datadir}/oqvr/steamvr /opt/steamvr"
+FILES:${PN} = "${bindir}/oqvr-steamvr ${bindir}/oqvr-find-pcs ${nonarch_libdir}/oqvr/steamvr ${datadir}/oqvr/steamvr /opt/steamvr"
 # chrt, taskset and uclampset: the placement unit (SteamVR's compositor on the prime core, real-time). stdbuf: Steam
 # Link's client's output line by line.
 RDEPENDS:${PN} = "oqvr-monado-steamvr oqvr-hellovr oqvr-lobby oqvr-base-api-1 util-linux-chrt util-linux-taskset \
-    util-linux-uclampset coreutils-stdbuf"
+    util-linux-uclampset coreutils-stdbuf python3-core python3-io"

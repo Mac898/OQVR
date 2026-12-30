@@ -519,11 +519,13 @@ final class NetworkSection {
             public void run() {
                 try {
                     final String f = PcAddress.text(text);
+                    // The mark first: with it, whatever Linux had set is out of date.
+                    PcAddress.newMark(userDir, new SecureRandom());
                     storeOrDelete(PcAddress.FILE, f);
                     Screen.post(new Screen.Work() {
                         @Override
                         public void run(MainActivity a) {
-                            a.networks.pc.setText(oneLine(f));
+                            a.networks.showPc(oneLine(f));
                         }
                     });
                     sayPc(oneLine(f));
@@ -536,6 +538,10 @@ final class NetworkSection {
                 }
             }
         });
+    }
+
+    void showPc(String address) {
+        pc.setText(address);
     }
 
     private void savePcAuto(final boolean on) {

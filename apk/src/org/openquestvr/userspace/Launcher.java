@@ -41,6 +41,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 final class Launcher {
@@ -213,6 +214,8 @@ final class Launcher {
         clearWork();
         String launchId = newLaunchId(new SecureRandom());
         Bytes.store(userDir, "launch_id", ascii(launchId + "\n"));
+        PcAddress.needMark(userDir, new SecureRandom());
+        Bytes.store(userDir, UtcOffset.FILE, ascii(UtcOffset.text(TimeZone.getDefault(), System.currentTimeMillis())));
         byte[] user = UserBundle.build(userDir, ent.slot);
         Bytes.store(work, "user.gz", user);
         // The fixed reserved-memory regions of the APK's device tree, for launch.sh's comparison with Android's.
