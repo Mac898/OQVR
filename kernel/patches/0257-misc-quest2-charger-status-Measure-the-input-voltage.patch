@@ -1,0 +1,286 @@
+From 1da602842b10998e1facb44de217b3acadff712a Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 30 Dec 2026 15:28:44 +1100
+Subject: [PATCH 257/258] misc: quest2-charger-status: Measure the input
+ voltage before raising its limit
+
+With oculus,input-limit-from-source the limit went up to 3.0 A by the
+source's resistor alone, which states a current at 5 V. That a source of a
+higher voltage is gone was only concluded from an unplugged input in a 30 s
+sample. Read the input voltage through the PM8150B's ADC, with an enabled
+"input-voltage" child node, and raise the limit only while it is at most 5.5 V.
+Without the node or a reading there is no raise. charger_keepalive shows the
+voltage.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/quest2-charger-guard-test.c | 20 ++++++
+ drivers/misc/quest2-charger-guard.h      | 21 ++++++
+ drivers/misc/quest2-charger-status.c     | 91 +++++++++++++++++++-----
+ 3 files changed, 115 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/misc/quest2-charger-guard-test.c b/drivers/misc/quest2-charger-guard-test.c
+index 4ac5c652d..4c4c613c2 100644
+--- a/drivers/misc/quest2-charger-guard-test.c
++++ b/drivers/misc/quest2-charger-guard-test.c
+@@ -801,6 +801,25 @@ static void q2chg_test_icl_source(struct kunit *test)
+ 			}
+ }
+ 
++static void q2chg_test_icl_by_voltage(struct kunit *test)
++{
++	static const int bad[] = { -5, 0, 999999, 5500001, 9000000, 12000000 };
++	unsigned int i;
++
++	/* A raise takes a 5 V input, measured */
++	KUNIT_EXPECT_EQ(test, q2chg_icl_by_voltage(0x3c, 0x1e, true, 5000000), 0x3c);
++	KUNIT_EXPECT_EQ(test, q2chg_icl_by_voltage(0x3c, 0x1e, true, 5500000), 0x3c);
++	for (i = 0; i < ARRAY_SIZE(bad); i++) {
++		KUNIT_EXPECT_EQ(test, q2chg_icl_by_voltage(0x3c, 0x1e, true, bad[i]), 0x1e);
++		KUNIT_EXPECT_EQ(test, q2chg_icl_by_voltage(0x1e, 0x14, true, bad[i]), 0x14);
++		/* 3.0 A handed over is not for the next source either */
++		KUNIT_EXPECT_EQ(test, q2chg_icl_by_voltage(0x3c, 0x3c, true, bad[i]), 0x1e);
++		/* No raise, or still the previous kernel's source */
++		KUNIT_EXPECT_EQ(test, q2chg_icl_by_voltage(0x1e, 0x1e, true, bad[i]), 0x1e);
++		KUNIT_EXPECT_EQ(test, q2chg_icl_by_voltage(0x3c, 0x3c, false, bad[i]), 0x3c);
++	}
++}
++
+ static void q2chg_test_pack_resistor(struct kunit *test)
+ {
+ 	int code, ohm, last = 0;
+@@ -1193,6 +1212,7 @@ static struct kunit_case q2chg_test_cases[] = {
+ 	KUNIT_CASE(q2chg_test_chip_hot),
+ 	KUNIT_CASE(q2chg_test_icl_chip_hot),
+ 	KUNIT_CASE(q2chg_test_icl_source),
++	KUNIT_CASE(q2chg_test_icl_by_voltage),
+ 	KUNIT_CASE(q2chg_test_pack_resistor),
+ 	KUNIT_CASE(q2chg_test_float_follow),
+ 	KUNIT_CASE(q2chg_test_float_return),
+diff --git a/drivers/misc/quest2-charger-guard.h b/drivers/misc/quest2-charger-guard.h
+index 54d71cf40..4be64a992 100644
+--- a/drivers/misc/quest2-charger-guard.h
++++ b/drivers/misc/quest2-charger-guard.h
+@@ -454,6 +454,27 @@ static inline u8 q2chg_icl_source(const struct q2chg_snapshot *s,
+ 	return low;
+ }
+ 
++/*
++ * After a replug, a limit above the lower of the handover's and 1.5 A
++ * also takes a measured input voltage (@input_uv, 0: none) of a 5 V
++ * source: at most 5.5 V, USB's upper limit for one, and at least the 1 V below
++ * which the vendor driver doesn't count it as a reading. The current that a
++ * source's resistor states is for 5 V.
++ */
++#define Q2CHG_INPUT_UV_MIN	1000000
++#define Q2CHG_INPUT_UV_MAX	5500000
++
++static inline u8 q2chg_icl_by_voltage(u8 icl, u8 handover_icl, bool replugged,
++				      int input_uv)
++{
++	u8 low = min_t(u8, handover_icl, Q2CHG_ICL_1500MA);
++
++	if (!replugged || icl <= low ||
++	    (input_uv >= Q2CHG_INPUT_UV_MIN && input_uv <= Q2CHG_INPUT_UV_MAX))
++		return icl;
++	return low;
++}
++
+ static inline u8 q2chg_icl_target(u8 icl, bool limited)
+ {
+ 	if (limited)
+diff --git a/drivers/misc/quest2-charger-status.c b/drivers/misc/quest2-charger-status.c
+index 50a023fee..9822764b1 100644
+--- a/drivers/misc/quest2-charger-status.c
++++ b/drivers/misc/quest2-charger-status.c
+@@ -73,7 +73,9 @@
+  *       "oculus,input-limit-from-source" DT property it also follows the
+  *       source every 30 s: at most 1.5 A with nothing plugged in and, for
+  *       a source plugged in since, 3.0 or 1.5 A as its Type-C resistor
+- *       says, or 1.5 A for a BC1.2 charging port;
++ *       says, or 1.5 A for a BC1.2 charging port. More than the previous
++ *       kernel's value, or than 1.5 A, takes an input voltage of at most
++ *       5.5 V, measured in the same period (below);
+  *   BARK_BITE_WDOG_PET (0x1643) := 0x01 every 30 s (the same pet the
+  *       charger's own bark interrupt handler does);
+  *   CHARGING_ENABLE_CMD (0x1042) bit 0 := 0 when the software guard trips
+@@ -175,6 +177,10 @@
+  * register map that lets it write only the six registers that set up and
+  * start a conversion (0x3142..0x3147). No other child device may be enabled.
+  *
++ * With an enabled "input-voltage" child node it reads the input voltage through
++ * the same ADC every 30 s while something is plugged in. Without that node,
++ * or when a reading fails, the input current limit is not raised.
++ *
+  * With "oculus,float-voltage-follow-stock" a handover above 4.10 V is kept only
+  * while the pack resistor reads in its normal range, the gauge counts at most
+  * 500 charge cycles (the profile's limit for 4.40 V) and the headset is not
+@@ -491,6 +497,10 @@ struct q2chg_keepalive {
+ 	enum q2chg_res res;
+ 	int res_ohm;
+ 	unsigned int res_fails;
++	struct fwnode_handle *vin_node;	/* input voltage, if it is read */
++	struct iio_channel *vin_chan;
++	int vin_uv;			/* 0: nothing plugged in, or not read */
++	bool vin_failed;
+ 	enum q2chg_handover handover;
+ 	bool follow;		/* the float voltage follows the vendor's caps */
+ 	u32 pack_age;		/* the vendor driver's state, if handed over */
+@@ -911,9 +921,9 @@ static void q2chg_set_icl(struct q2chg_keepalive *ka, u8 icl, const char *why,
+ 		return;
+ 	}
+ 
+-	dev_info(ka->dev, "input current limit %d -> %d mA: %s (die temperature status 0x%02x), source: APSD 0x%02x, Type-C 0x%02x\n",
++	dev_info(ka->dev, "input current limit %d -> %d mA: %s (die temperature status 0x%02x), source: APSD 0x%02x, Type-C 0x%02x, %d uV\n",
+ 		 q2chg_cur_ma(ka->icl_set), q2chg_cur_ma(icl), why, ka->die_temp,
+-		 s->apsd, s->typec);
++		 s->apsd, s->typec, ka->vin_uv);
+ 	ka->icl_set = icl;
+ }
+ 
+@@ -940,6 +950,7 @@ static int q2chg_source_icl(struct q2chg_keepalive *ka,
+ 		return ret;
+ 
+ 	*icl = q2chg_icl_source(s, &in, ka->icl, ka->replugged);
++	*icl = q2chg_icl_by_voltage(*icl, ka->icl, ka->replugged, ka->vin_uv);
+ 	return 0;
+ }
+ 
+@@ -1016,18 +1027,25 @@ static void q2chg_put_node(void *data)
+ 	fwnode_handle_put(data);
+ }
+ 
+-/* Create the ADC device if the device tree asks for the pack resistor */
+-static void q2chg_res_init(struct q2chg_keepalive *ka)
++static struct fwnode_handle *q2chg_adc_node(struct q2chg_keepalive *ka,
++					    const char *name)
++{
++	struct fwnode_handle *node = device_get_named_child_node(ka->dev, name);
++
++	if (!node || devm_add_action_or_reset(ka->dev, q2chg_put_node, node))
++		return NULL;
++	return node;
++}
++
++/* Create the ADC device if the device tree asks for one of its readings */
++static void q2chg_adc_init(struct q2chg_keepalive *ka)
+ {
+-	struct fwnode_handle *node;
+ 	struct regmap *map;
+ 	int ret;
+ 
+-	node = device_get_named_child_node(ka->dev, "pack-resistor");
+-	if (!node)
+-		return;
+-	ret = devm_add_action_or_reset(ka->dev, q2chg_put_node, node);
+-	if (ret)
++	ka->res_node = q2chg_adc_node(ka, "pack-resistor");
++	ka->vin_node = q2chg_adc_node(ka, "input-voltage");
++	if (!ka->res_node && !ka->vin_node)
+ 		return;
+ 
+ 	map = devm_regmap_init_spmi_ext(ka->sdev, &q2chg_adc_regmap);
+@@ -1036,8 +1054,8 @@ static void q2chg_res_init(struct q2chg_keepalive *ka)
+ 		ret = devm_of_platform_populate(ka->dev);
+ 	/* Then no reading will succeed, which counts as out of range */
+ 	if (ret)
+-		dev_err(ka->dev, "pack resistor: no ADC (%d)\n", ret);
+-	ka->res_node = node;
++		dev_err(ka->dev, "pack resistor, input voltage: no ADC (%d)\n",
++			ret);
+ }
+ 
+ static int q2chg_read_res(struct q2chg_keepalive *ka, int *code)
+@@ -1058,6 +1076,40 @@ static int q2chg_read_res(struct q2chg_keepalive *ka, int *code)
+ 	return ret < 0 ? ret : 0;
+ }
+ 
++/* The input voltage in this period; 0 without a reading */
++static void q2chg_update_vin(struct q2chg_keepalive *ka,
++			     const struct q2chg_snapshot *s)
++{
++	struct iio_channel *chan;
++	int ret = 0, uv = 0;
++
++	ka->vin_uv = 0;
++	if (!ka->vin_node || !(s->usbin_rt & Q2CHG_USBIN_PLUGIN))
++		return;
++
++	if (!ka->vin_chan) {
++		chan = fwnode_iio_channel_get_by_name(ka->vin_node, NULL);
++		if (IS_ERR(chan))
++			ret = PTR_ERR(chan);
++		else
++			ka->vin_chan = chan;
++	}
++	if (!ret) {
++		ret = iio_read_channel_processed(ka->vin_chan, &uv);
++		if (ret < 0)
++			ret = iio_read_channel_processed(ka->vin_chan, &uv);
++	}
++	if (ret < 0) {
++		if (!ka->vin_failed)
++			dev_err(ka->dev, "input voltage read failed (%d): no raised input current limit\n",
++				ret);
++		ka->vin_failed = true;
++		return;
++	}
++	ka->vin_failed = false;
++	ka->vin_uv = uv;
++}
++
+ /* One reading per period; a change of the result is logged */
+ static void q2chg_update_res(struct q2chg_keepalive *ka)
+ {
+@@ -1514,8 +1566,10 @@ static void q2chg_work(struct work_struct *work)
+ 
+ 	/* The read-back: the charger must still read as the keepalive set it */
+ 	ret = q2chg_read_back(ka, &s, &why);
+-	if (!ret)
++	if (!ret) {
++		q2chg_update_vin(ka, &s);
+ 		ret = q2chg_source_icl(ka, &s, &icl);
++	}
+ 	if (ret) {
+ 		q2chg_read_failed(ka, ret);
+ 		return;
+@@ -1861,7 +1915,8 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 			  "pack_resistor_fails %u\nfloat_follow %s\n"
+ 			  "float_raises %u\nfloat_off_head_mV %d\nheadset %s\n"
+ 			  "input %s\ngauge_stops %u\nvoltage_stops %u\nenabled %s\n"
+-			  "over_voltage_stops %u\npack_temp_status 0x%02x\n",
++			  "over_voltage_stops %u\npack_temp_status 0x%02x\n"
++			  "input_voltage_uV %d\n",
+ 			  ka->halted ? "stopped" :
+ 			  ka->pet_fails < Q2CHG_PET_FAIL_MAX ? "yes" : "failing",
+ 			  reason,
+@@ -1888,7 +1943,7 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 			  ret ? "unknown" : rt & Q2CHG_USBIN_PLUGIN ? "yes" : "no",
+ 			  ka->gauge_stops, ka->voltage_stops,
+ 			  en_ret ? "unknown" : en & BIT(0) ? "yes" : "no",
+-			  ka->fv_ov_stops, ka->pack_temp);
++			  ka->fv_ov_stops, ka->pack_temp, ka->vin_uv);
+ }
+ static DEVICE_ATTR_ADMIN_RO(charger_keepalive);
+ 
+@@ -1931,6 +1986,8 @@ static void q2chg_keepalive_stop(void *data)
+ 	cancel_delayed_work_sync(&ka->work);
+ 	if (ka->res_chan)
+ 		iio_channel_release(ka->res_chan);
++	if (ka->vin_chan)
++		iio_channel_release(ka->vin_chan);
+ 	if (ka->batt)
+ 		power_supply_put(ka->batt);
+ }
+@@ -2046,7 +2103,7 @@ static int q2chg_keepalive_start(struct spmi_device *sdev, int id_err)
+ 	ka->icl_follow = device_property_read_bool(dev, "oculus,input-limit-from-source");
+ 	ka->held = !(hs.en & BIT(0));
+ 
+-	q2chg_res_init(ka);
++	q2chg_adc_init(ka);
+ 
+ 	/*
+ 	 * Cap the fast-charge current at 0.5 A; the periodic work sets the
+-- 
+2.53.0
+

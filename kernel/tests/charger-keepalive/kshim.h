@@ -103,7 +103,7 @@ extern u64 shim_ms;
 struct notifier_block { int (*notifier_call)(struct notifier_block *nb, unsigned long ev, void *data); };
 #define NOTIFY_OK 1
 
-/* The pack resistor's ADC: a node if the test asks for one, and the code it reads */
+/* The ADC of the pack resistor and the input voltage: a node for each if the test asks for one, and what it reads */
 struct fwnode_handle;
 struct iio_channel;
 struct regmap;
@@ -120,5 +120,6 @@ struct fwnode_handle *device_get_named_child_node(struct device *dev, const char
 #define devm_of_platform_populate(d) 0
 #define fwnode_iio_channel_get_by_name(n, m) ((struct iio_channel *)(n))
 int iio_read_channel_raw(struct iio_channel *c, int *val);
+int iio_read_channel_processed(struct iio_channel *c, int *val);
 #define iio_channel_release(c) ((void)(c))
 #endif

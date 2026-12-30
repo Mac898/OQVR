@@ -88,14 +88,21 @@ battery profile's temperature thresholds.
 The watchdog has switched charging off on a headset. (observed) What the driver does after that, and its stop for a hot chip,
 have not run.
 
-Four device tree properties change the limits. **None is set in the release, and none has run on a headset:**
+Four device tree properties change the limits. **None is set in the release.** Only 0.70 A has run on a headset: on a table,
+for half an hour, between 3.9 and 4.1 V. **The other three have never run.**
 
 | Property | Effect |
 |---|---|
-| `oculus,input-limit-from-source` | input limit up to 3.0 A, by what the source offers |
+| `oculus,input-limit-from-source` | input limit up to 3.0 A, by what the source offers; needs the `input-voltage` node enabled, and raises only at 5.5 V or less |
 | `oculus,charging-current-700ma` | 0.70 A |
-| `oculus,charging-current-1800ma` | 1.80 A |
+| `oculus,charging-current-1800ma` | 1.80 A; 0.70 A for a cold or warm pack |
 | `oculus,float-voltage-follow-stock` | Android's float voltage with the headset off the head: at most 4.40 V, less for an aged pack, 4.30 V for a cold or warm one, and 4.10 V when worn |
+
+The currents hold up to the float voltage that is allowed. With a higher current or float voltage two more limits apply:
+
+- Charging pauses when the charger's own reading of the pack is above 45 C, whatever the gauge says.
+- With a higher current, it pauses when the battery is 40 mV above the float voltage and the charger reports an over-voltage. The
+  third time within ten minutes of a resume, it stays off until the next boot.
 
 A battery above 4.10 V lost about 0.5 to 0.8 A with the cable in and the client stopped. (observed) Charge in Android.
 

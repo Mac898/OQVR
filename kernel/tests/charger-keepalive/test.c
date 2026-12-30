@@ -19,6 +19,7 @@ static int restarts;			/* charging enabled again right after it was disabled, in
 static const char *props;		/* the device tree properties set, besides the keepalive's */
 static int pack_age;			/* < 0: no property */
 static int res_code;			/* the pack resistor's ADC code, 0: no node, < 0: the read fails */
+static int vin_uv;			/* the input voltage, 0: no node, < 0: the read fails */
 static enum quest2_worn headset;
 static struct notifier_block *worn_nb;
 static bool cover_midway;		/* the sensor is covered after a pass has looked at it */
@@ -76,7 +77,15 @@ int device_property_read_u32(struct device *dev, const char *name, u32 *v)
 
 struct fwnode_handle *device_get_named_child_node(struct device *dev, const char *name)
 {
-	return res_code ? (struct fwnode_handle *)&res_code : NULL;
+	int *v = strcmp(name, "input-voltage") ? &res_code : &vin_uv;
+
+	return *v ? (struct fwnode_handle *)v : NULL;
+}
+
+int iio_read_channel_processed(struct iio_channel *c, int *val)
+{
+	*val = vin_uv;
+	return vin_uv < 0 ? -EIO : 1;
 }
 
 int iio_read_channel_raw(struct iio_channel *c, int *val)
@@ -166,7 +175,7 @@ static void defaults(void)
 	props = "";
 	pack_age = -1;
 	hand_fail_writes = 0;
-	res_code = 0;
+	res_code = vin_uv = 0;
 	headset = QUEST2_WORN_UNKNOWN;
 	hand_fv = Q2CHG_FV_NOT_WORN;
 	hand_en = 1;
@@ -442,6 +451,168 @@ static void test_charger_reads(void)
 	check(!charging() && !ka()->halted, "the input's source can't be read: off");
 	fail_read = 0; run(2);
 	check(charging(), "... on again");
+}
+
+#define FOLLOW "oculus,float-voltage-follow-stock "
+#define A07 "oculus,charging-current-700ma "
+#define A18 "oculus,charging-current-1800ma "
+static int fcc(void) { return regs[Q2CHG_FCC_CFG]; }
+
+/* Off the head, a good pack resistor, these properties; @hfv: the float voltage handed over */
+static void start_props(const char *p, u8 hfv, int at_uv)
+{
+	defaults();
+	props = p;
+	res_code = 16090;
+	headset = QUEST2_WORN_NO;
+	hand_fv = hfv;
+	hand_uv = at_uv;
+	launch();
+}
+
+/* 0.70 and 1.80 A up to the float voltage that is allowed */
+static void test_raised_current(void)
+{
+	static const struct { const char *props; u8 fcc; } steps[] = { { FOLLOW A07, 0x0e }, { FOLLOW A18, 0x24 } };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(steps); i++) {
+		start_props(steps[i].props, 0x50, 4200000);
+		check(fv() == 0x50 && fcc() == steps[i].fcc, "off the head at 4.20 V: the step's current with a 4.40 V float voltage");
+		sensor(QUEST2_WORN_YES, QUEST2_WORN_EV_COVERED);
+		check(fv() == 0x32 && fcc() == 0x0a && charging(), "... put on: 4.10 V at once, 0.5 A, no over-voltage");
+		regs[Q2CHG_STATUS_2] = Q2CHG_BAT_OV; run(3);
+		check(charging() && status("over_voltage_stops 0"), "... the charger's own bit above the new float voltage: still none");
+		regs[Q2CHG_STATUS_2] = 0; uv = 4090000; run(1);
+		check(fv() == 0x32 && fcc() == steps[i].fcc, "... below 4.10 V: the step's current, worn too");
+		sensor(QUEST2_WORN_NO, 0); run(9);
+		check(fv() == 0x32, "... off the head for less than five minutes: 4.10 V");
+		run(3);
+		check(fv() == 0x50 && fcc() == steps[i].fcc && charging(), "... for five: 4.40 V, at the step's current");
+		start_props(steps[i].props, 0x48, 4300000);
+		check(fv() == 0x48 && fcc() == steps[i].fcc, "an aged pack: its 4.32 V, at the step's current");
+		uv = 4330000; run(1);
+		check(charging() && fv() == 0x48, "... and never more");
+		defaults(); props = steps[i].props; res_code = 16090; hand_fv = 0x32; headset = QUEST2_WORN_NO; launch(); run(12);
+		check(fv() == 0x47 && fcc() == steps[i].fcc, "launched worn, the pack's age unknown: 4.31 V after five minutes");
+		start_props(steps[i].props, 0x50, 4200000); res_code = 12000; run(1);
+		check(fv() == 0x32 && fcc() == 0x0a, "the pack resistor out of range: 4.10 V, 0.5 A above it");
+		start_props(steps[i].props, 0x50, 4200000);
+		regs[Q2CHG_FCC_CFG] = 0x25; run(1);
+		check(ka()->halted && !charging() && fv() == 0x32, "another current reads back: off for good, 4.10 V");
+	}
+
+	/* The vendor's pair for a cold or warm pack */
+	start_props(FOLLOW A18, 0x50, 4200000);
+	temp = 115; run(1);
+	check(fv() == 0x46 && fcc() == 0x0e, "11.5 degC: 4.30 V and 0.70 A");
+	temp = 130; run(1);
+	check(fv() == 0x46 && fcc() == 0x0e, "... until above 13.5");
+	temp = 136; run(1);
+	check(fv() == 0x50 && fcc() == 0x24, "... then 4.40 V and 1.80 A");
+	uv = 4350000; temp = 445; run(1);
+	check(fv() == 0x46 && fcc() == 0x0a && charging(), "44.5 degC at 4.35 V: 4.30 V, 0.5 A above it, no over-voltage");
+	temp = 451; run(1);
+	check(!charging(), "45.1 degC: off");
+	temp = 429; run(2);
+	check(charging() && fv() == 0x50 && fcc() == 0x0a, "... 42.9 degC twice: on, 4.40 V, at 0.5 A");
+	run(1);
+	check(fcc() == 0x24, "... and at 1.80 A a period later");
+}
+
+/* A charger that doesn't hold its float voltage */
+static void test_over_voltage(void)
+{
+	int i;
+
+	start_props(FOLLOW A18, 0x47, 4300000);
+	regs[Q2CHG_STATUS_2] = Q2CHG_BAT_OV; uv = 4349000; run(2);
+	check(charging(), "4.31 V float voltage, 39 mV above it: charging");
+	uv = 4350000; run(1);
+	check(!charging() && status("over_voltage_stops 1") && status("state paused"), "... 40 mV above it: paused and counted");
+	uv = 4330000; run(2);
+	check(charging() && fcc() == 0x0a && fv() == 0x47, "... on again at 0.5 A until it reads below the float voltage");
+	uv = 4350000; run(1);
+	check(!charging() && status("over_voltage_stops 2"), "... again, at 0.5 A too: paused");
+	uv = 4330000; run(2);
+	check(charging(), "... on again");
+	uv = 4350000; run(1);
+	check(!charging() && status("state stopped") && !ka()->halted, "... the third time: off until reboot");
+	uv = 4000000; regs[Q2CHG_STATUS_2] = 0; run(20);
+	check(!charging(), "... and it stays off");
+
+	start_props(A18, 0x50, 4000000);
+	for (i = 0; i < 6; i++) {
+		regs[Q2CHG_STATUS_2] = Q2CHG_BAT_OV; uv = 4150000; run(1);
+		regs[Q2CHG_STATUS_2] = 0; uv = 4050000; run(25);
+	}
+	check(charging() && fcc() == 0x24 && status("over_voltage_stops 6"), "one every 13 minutes: charging goes on, all counted");
+
+	start_props(FOLLOW A18, 0x50, 4390000);
+	uv = 4401000; run(1);
+	check(!charging() && status("voltage_stops 1") && status("over_voltage_stops 0"), "4.40 V float voltage: the 4.40 V limit acts, without the charger's bit");
+}
+
+/* The charger's own reading of the pack, with a gauge that repeats 30.0 degC */
+static void test_pack_sensor(void)
+{
+	static const char * const p[] = { A07, A18, FOLLOW, FOLLOW A07, FOLLOW A18 };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(p); i++) {
+		start_props(p[i], 0x50, 3900000);
+		regs[Q2CHG_STATUS_7] = Q2CHG_PACK_WARM; run(1);
+		check(!charging() && !status("temp_stops 0") && status("state paused"), "too warm at the charger, 30.0 degC on the gauge: off");
+		run(5);
+		check(!charging(), "... for as long as that lasts");
+		regs[Q2CHG_STATUS_7] = 0; run(1);
+		check(!charging(), "... and for one good sample");
+		run(1);
+		check(charging(), "... on at the second");
+		regs[Q2CHG_STATUS_7] = Q2CHG_PACK_COOL; run(1);
+		check(charging() && fv() <= 0x46 && fcc() <= 0x0e, "too cool there: at most 0.70 A and 4.30 V");
+		regs[Q2CHG_STATUS_7] = Q2CHG_PACK_COOL | Q2CHG_PACK_COLD; run(1);
+		check(!charging(), "... beyond the hard threshold: off");
+	}
+	start(); regs[Q2CHG_STATUS_7] = Q2CHG_PACK_WARM; run(2);
+	check(charging() && fcc() == 0x0a && fv() == 0x32, "the default setting goes by the gauge alone, as before");
+}
+
+/* A source with a 3 A resistor, plugged in under Linux */
+static void replug_3a(int volts_uv)
+{
+	regs[Q2CHG_USBIN_INT_RT_STS] = 0; run(1);
+	vin_uv = volts_uv;
+	regs[Q2CHG_USBIN_INT_RT_STS] = Q2CHG_USBIN_PLUGIN; regs[Q2CHG_TYPEC_SNK_STATUS] = Q2CHG_TYPEC_RP_3P0; run(1);
+}
+
+static void test_input_voltage(void)
+{
+	static const char limit[] = "oculus,input-limit-from-source " A18;
+	static const int refused[] = { -1, 500000, 5510000, 9000000 };
+	unsigned int i;
+
+	defaults(); props = limit; vin_uv = 5000000; hand_reg = Q2CHG_AICL_OPTIONS; hand_val = 0xd4; launch();
+	regs[Q2CHG_TYPEC_SNK_STATUS] = Q2CHG_TYPEC_RP_3P0; run(2);
+	check(regs[Q2CHG_USBIN_ICL_CFG] == 0x1e, "no replug yet: the handover's 1.5 A, whatever the source shows");
+	replug_3a(5100000);
+	check(regs[Q2CHG_USBIN_ICL_CFG] == 0x3c && status("input_voltage_uV 5100000"), "a 3 A source at 5.1 V: 3.0 A");
+	vin_uv = 9000000; run(1);
+	check(regs[Q2CHG_USBIN_ICL_CFG] == 0x1e && charging(), "... at 9 V: back to 1.5 A in the next period");
+	vin_uv = 5100000; run(1); regs[Q2CHG_DIE_TEMP_STATUS] = Q2CHG_DIE_TEMP_RST; run(1);
+	check(regs[Q2CHG_USBIN_ICL_CFG] == 0x0a && !charging(), "... the charger chip too hot: 500 mA, charging off");
+	regs[Q2CHG_DIE_TEMP_STATUS] = 0; run(2);
+	check(regs[Q2CHG_USBIN_ICL_CFG] == 0x3c && charging() && fcc() == 0x24, "... not hot twice: 3.0 A and 1.80 A again");
+	regs[Q2CHG_USBIN_ICL_CFG] = 0x3d; run(1);
+	check(ka()->halted && !charging() && regs[Q2CHG_USBIN_ICL_CFG] == 0x1e, "... another limit reads back: off for good, the raise taken back");
+	for (i = 0; i < ARRAY_SIZE(refused); i++) {
+		defaults(); props = limit; vin_uv = 5000000; hand_reg = Q2CHG_AICL_OPTIONS; hand_val = 0xd4; launch();
+		replug_3a(refused[i]);
+		check(regs[Q2CHG_USBIN_ICL_CFG] == 0x1e && charging() && !ka()->halted, "a 3 A source with no reading, or not at 5 V: 1.5 A");
+	}
+	defaults(); props = limit; hand_reg = Q2CHG_AICL_OPTIONS; hand_val = 0xd4; launch();
+	replug_3a(0);
+	check(regs[Q2CHG_USBIN_ICL_CFG] == 0x1e, "no input-voltage node: no raise");
 }
 
 /* The next period comes only after @ms */
@@ -849,6 +1020,10 @@ int main(void)
 	test_gauge_missing();
 	test_charger_reads();
 	test_bite();
+	test_raised_current();
+	test_over_voltage();
+	test_pack_sensor();
+	test_input_voltage();
 	test_enable_lost();
 	test_retries();
 	test_after_a_halt();

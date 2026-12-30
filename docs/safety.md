@@ -30,7 +30,8 @@ warranty.
   ([limits](hardware/power-thermal.md#charger)). The headset shows a warning.
 - If Linux hangs, the charger's own watchdog switches charging off. A kernel without the charger driver's
   `oculus,charging-keepalive` stops charging the same way.
-- The four device tree properties that raise the limits have not run on a headset.
+- Of the four device tree properties that raise the limits, only the one for 0.70 A has run on a headset, for half an hour.
+  The others have never run.
 - A monitor on the headset ends the session when the battery is hot or low, on three readings in a row
   ([limits](user-guide.md#battery-and-heat)). It also returns to Android if the readings fail, a zone of the chip stays
   too hot or reaches 115 C, charging leaves its limits, the panel's supply fails or the kernel reports an Oops.

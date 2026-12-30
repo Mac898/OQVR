@@ -260,6 +260,11 @@ release one in the order of [patches-release/series](patches-release/series). Bu
 | 251 | media: venus: Take a late answer, and start a silent firmware once more | The video decoder was now and then missing in a boot because the firmware's first answer wasn't seen within 1 s. An answer that was only handled late now counts, and a silent firmware is started once more. The log says which it was. |
 | 252 | dt-bindings: ufs: qcom: Add oculus,power-cycle-at-probe | For a device that does not answer after the kexec until its power was off (SKhynix HN8T05BZGKX015: "no sda after 30s"). The app sets it for that chip only. |
 | 253 | scsi: ufs: ufs-qcom: Add a device power cycle at probe | With that property, VCC and VCCQ go off for 100 ms and on again once at probe, in reset, and each reset pulse is followed by 20 ms. |
+| 254 | misc: quest2-charger-status: Keep the raised current with a raised float voltage | The steps of 133 and 134 stay in force up to the float voltage that 139 allows, once the battery reads below it; before, it was 0.5 A above 4.10 V. 1.80 A becomes 0.70 A for a cold or warm pack. |
+| 255 | misc: quest2-charger-status: Stop for good if an over-voltage keeps coming back | With a higher current, the third over-voltage pause within ten minutes of a resume lasts until reboot, and the search goes on at 0.5 A. `over_voltage_stops` counts the pauses. |
+| 256 | misc: quest2-charger-status: Use the charger's own pack temperature too | With a higher current or a raised float voltage, charging also pauses when the charger itself reads the pack above 45 C, so that a gauge that repeats an old value is not the only reading. |
+| 257 | misc: quest2-charger-status: Measure the input voltage before raising its limit | The setting of 132 raises the limit only with a measured input of at most 5.5 V. |
+| 258 | arm64: dts: qcom: sm8250-oculus-hollywood: Describe the input voltage | The ADC input for 257. The charger's `input-voltage` node is disabled. |
 
 ## The debug series
 

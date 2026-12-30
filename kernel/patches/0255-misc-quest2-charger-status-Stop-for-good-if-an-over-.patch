@@ -1,0 +1,168 @@
+From 5c7f03c2530c825f9605a279c2a9aa248e8147f7 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 30 Dec 2026 15:27:07 +1100
+Subject: [PATCH 255/258] misc: quest2-charger-status: Stop for good if an
+ over-voltage keeps coming back
+
+An over-voltage pause ended the search for the next one until the battery
+had read below the float voltage again, so a charger that doesn't hold its
+float voltage went on at 0.5 A up to the 4.40 V limit. With a raised float
+voltage that is above an aged pack's own limit. Keep looking after the pause,
+and stop charging until reboot at the third one within ten minutes of a resume,
+as for the 4.40 V limit. charger_keepalive counts the pauses.
+
+Lowering the float voltage starts anew, since the battery may then be above it
+without a fault.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/quest2-charger-guard.h  |  3 ++
+ drivers/misc/quest2-charger-status.c | 42 +++++++++++++++++++++-------
+ 2 files changed, 35 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/misc/quest2-charger-guard.h b/drivers/misc/quest2-charger-guard.h
+index c723378c9..abbf4a930 100644
+--- a/drivers/misc/quest2-charger-guard.h
++++ b/drivers/misc/quest2-charger-guard.h
+@@ -463,6 +463,9 @@ static inline u8 q2chg_icl_target(u8 icl, bool limited)
+ /*
+  * Over the limit again within this time of a resume, on the third pause like
+  * that: the charger drives the battery there each time, which is a fault too.
++ * The same goes for a battery over-voltage (q2chg_over_voltage()): an aged
++ * pack's float voltage is below the limit, and a charger that doesn't hold it
++ * would take the pack up to the limit in steps.
+  */
+ #define Q2CHG_OV_REPEAT_MS	600000
+ #define Q2CHG_OV_REPEATS	3
+diff --git a/drivers/misc/quest2-charger-status.c b/drivers/misc/quest2-charger-status.c
+index c31e6750b..fd294db43 100644
+--- a/drivers/misc/quest2-charger-status.c
++++ b/drivers/misc/quest2-charger-status.c
+@@ -115,7 +115,11 @@
+  * judges it (BATTERY_CHARGER_STATUS_2, 0x1007, bit 1 set and the battery
+  * 40 mV or more above the float voltage) also pauses charging; it resumes
+  * like a temperature stop, at 0.5 A until the battery reads below the float
+- * voltage again.
++ * voltage again. It is looked for once the battery has read below the float
++ * voltage in force, and from then on at 0.5 A too. The third one within ten
++ * minutes of a resume stops charging until reboot: the charger doesn't hold its
++ * float voltage. The 4.40 V limit below applies to any float voltage, and with
++ * one of 4.40 V it is the one that acts.
+  *
+  * Any of the guard's stops pauses charging at once. A battery voltage above
+  * 4.40 V or a gauge that can't be read becomes a stop until reboot when three
+@@ -492,7 +496,10 @@ struct q2chg_keepalive {
+ 	u64 mcu_restart_ms;	/* the notifier's own */
+ 	enum q2chg_fcc_step fcc_step;
+ 	bool fcc_armed;		/* the battery has read below the float voltage */
++	bool ov_watch;		/* it has since the last lower one: look for an over-voltage */
+ 	bool fcc_ov;		/* paused for a battery over-voltage */
++	unsigned int fv_ov_stops;	/* those pauses */
++	unsigned int fv_ov_repeats;	/* those soon after a resume */
+ 	u8 fcc_set;		/* the fast-charge current the keepalive set */
+ 	u8 fv;			/* handover float voltage */
+ 	u8 fv_target;		/* the float voltage the keepalive set */
+@@ -677,10 +684,11 @@ static void q2chg_pause_chip(struct q2chg_keepalive *ka)
+ 
+ /* A battery over-voltage with a raised fast-charge step: pause charging */
+ static void q2chg_pause_over_voltage(struct q2chg_keepalive *ka,
+-				     const struct q2chg_snapshot *s)
++				     const struct q2chg_snapshot *s, u64 now_ms)
+ {
+ 	int ret;
+ 
++	ka->fv_ov_stops++;
+ 	WRITE_ONCE(ka->stop_reason, Q2CHG_REASON_OV);
+ 	ka->state = Q2CHG_PAUSED;
+ 	ka->samples.cool = 0;
+@@ -693,6 +701,9 @@ static void q2chg_pause_over_voltage(struct q2chg_keepalive *ka,
+ 		Q2CHG_RESUME_SAMPLES);
+ 	if (ret)
+ 		q2chg_halt(ka, "charging-disable write failed", NULL, ret);
++	else if (q2chg_ov_repeats(&ka->fv_ov_repeats, ka->resume_ms, now_ms))
++		q2chg_stop_charging(ka, Q2CHG_REASON_OV " after each resume",
++				    true);
+ }
+ 
+ /* The watchdog ended charging because it was fed late: pause charging */
+@@ -1125,6 +1136,13 @@ static int q2chg_write_float(struct q2chg_keepalive *ka, u8 fv)
+ 	return ret;
+ }
+ 
++/* After a lower float voltage the battery may be above it, which is no fault */
++static void q2chg_float_lowered(struct q2chg_keepalive *ka)
++{
++	ka->fcc_armed = false;
++	ka->ov_watch = false;
++}
++
+ /* Back to 4.10 V. If that fails, the keepalive halts. */
+ static void q2chg_lower_float(struct q2chg_keepalive *ka)
+ {
+@@ -1137,7 +1155,7 @@ static void q2chg_lower_float(struct q2chg_keepalive *ka)
+ 		return;
+ 	}
+ 	WRITE_ONCE(ka->flt.up, false);
+-	ka->fcc_armed = false;	/* the battery may be above this one */
++	q2chg_float_lowered(ka);
+ 
+ 	dev_info(ka->dev, "float voltage %d -> %d mV%s: %s\n",
+ 		 q2chg_fv_mv(ka->fv_target), q2chg_fv_mv(Q2CHG_FV_CAP),
+@@ -1208,7 +1226,7 @@ static void q2chg_adjust_float(struct q2chg_keepalive *ka)
+ 	}
+ 	ka->fv_target = fv;
+ 	if (fv < old)
+-		ka->fcc_armed = false;
++		q2chg_float_lowered(ka);
+ 	dev_info(ka->dev, "float voltage %d -> %d mV: battery at %s degC\n",
+ 		 q2chg_fv_mv(old), q2chg_fv_mv(fv),
+ 		 q2chg_temp_str(ka->temp, t, sizeof(t)));
+@@ -1556,7 +1574,7 @@ static void q2chg_work(struct work_struct *work)
+ 	q2chg_sample(&ka->samples, now_ms);
+ 	look = ka->samples;
+ 
+-	over = gauge_ok && ka->fcc_armed &&
++	over = gauge_ok && ka->ov_watch &&
+ 	       q2chg_over_voltage(&s, voltage_uv, ka->fv_target);
+ 
+ 	/* Charging, and the guard below has nothing against it */
+@@ -1571,11 +1589,13 @@ static void q2chg_work(struct work_struct *work)
+ 		q2chg_end_hold(ka);
+ 
+ 	charging = ka->state == Q2CHG_CHARGING;
+-	if (ka->state == Q2CHG_CHARGING && over)
+-		q2chg_pause_over_voltage(ka, &s);
+-	else if (ka->state == Q2CHG_CHARGING && gauge_ok)
++	if (ka->state == Q2CHG_CHARGING && over) {
++		q2chg_pause_over_voltage(ka, &s, now_ms);
++	} else if (ka->state == Q2CHG_CHARGING && gauge_ok) {
+ 		ka->fcc_armed = q2chg_fcc_armed(ka->fcc_step, ka->fcc_armed,
+ 						voltage_uv, ka->fv_target);
++		ka->ov_watch |= ka->fcc_armed;
++	}
+ 
+ 	switch (q2chg_guard(ka->state, &ka->samples, gauge_ok, ka->temp,
+ 			    ka->voltage_uv, hot || over,
+@@ -1813,7 +1833,8 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 			  "pack_resistor %s\npack_resistor_ohm %d\n"
+ 			  "pack_resistor_fails %u\nfloat_follow %s\n"
+ 			  "float_raises %u\nfloat_off_head_mV %d\nheadset %s\n"
+-			  "input %s\ngauge_stops %u\nvoltage_stops %u\nenabled %s\n",
++			  "input %s\ngauge_stops %u\nvoltage_stops %u\nenabled %s\n"
++			  "over_voltage_stops %u\n",
+ 			  ka->halted ? "stopped" :
+ 			  ka->pet_fails < Q2CHG_PET_FAIL_MAX ? "yes" : "failing",
+ 			  reason,
+@@ -1839,7 +1860,8 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 			  ka->worn_nb_on ? worn[q2chg_worn(ka)] : "off",
+ 			  ret ? "unknown" : rt & Q2CHG_USBIN_PLUGIN ? "yes" : "no",
+ 			  ka->gauge_stops, ka->voltage_stops,
+-			  en_ret ? "unknown" : en & BIT(0) ? "yes" : "no");
++			  en_ret ? "unknown" : en & BIT(0) ? "yes" : "no",
++			  ka->fv_ov_stops);
+ }
+ static DEVICE_ATTR_ADMIN_RO(charger_keepalive);
+ 
+-- 
+2.53.0
+

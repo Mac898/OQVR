@@ -8,7 +8,8 @@
  *
  * The simulated charger charges with an input, its enable command set, its pause command clear, no watchdog bite and
  * the battery within the hardware's hard limits. Its own sensor reads the pack 1.5 degC below the gauge and compares that
- * with the soft (45, 10 degC) and hard (54.5, 0 degC) limits, which is not confirmed on the device. Its watchdog runs with an input and bites 136 s after the last pet if
+ * with the soft (45, 10 degC) and hard (54.5, 0 degC) limits, which is not confirmed on the device. The vendor's own limits
+ * are on that sensor, so what is beyond them goes by it too. Its watchdog runs with an input and bites 136 s after the last pet if
  * set up to. What ends a bite is not known: here a new plug-in (which is the worse case for a fault that left charging
  * enabled) or the enable command off and on, never a pet.
  */
@@ -45,9 +46,11 @@ static u8 regs[0x4000];
 static int reads, writes, gauges, passes;
 static bool bitten, input, asleep;
 static int temp, uv, stuck_temp, stuck_uv, warm_temp;
+#define THERM(t) ((t) - 15)	/* the charger's own reading, for the gauge's */
 static u64 wd_ms, due_ms;
+static u8 source;	/* the resistor of what is plugged in */
 static const char *props;
-static int res_code;
+static int res_code, vin_uv;
 static enum quest2_worn headset;
 static struct notifier_block *worn_nb;
 static struct spmi_device sdev;
@@ -92,8 +95,12 @@ int device_property_read_u32(struct device *dev, const char *name, u32 *v) { ret
 
 struct fwnode_handle *device_get_named_child_node(struct device *dev, const char *name)
 {
-	return res_code ? (struct fwnode_handle *)&res_code : NULL;
+	int *v = strcmp(name, "input-voltage") ? &res_code : &vin_uv;
+
+	return *v ? (struct fwnode_handle *)v : NULL;
 }
+
+int iio_read_channel_processed(struct iio_channel *c, int *val) { *val = vin_uv; return 1; }
 
 int iio_read_channel_raw(struct iio_channel *c, int *val) { *val = res_code; return 1; }
 enum quest2_worn quest2_syncboss_worn(void) { return headset; }
@@ -135,7 +142,16 @@ static bool faulty(int n, int reg)
 static bool on(void)
 {
 	return (regs[Q2CHG_CHG_EN_CMD] & 1) && !(regs[Q2CHG_CHG_PAUSE_CMD] & 1) && input && !bitten &&
-	       temp > 15 && temp < 560;
+	       THERM(temp) > 0 && THERM(temp) < 545;
+}
+
+/* Beyond the vendor's: 0.72 A above 45 degC and below 10; 4.20 V above 45, 4.30 V below 10 */
+static bool beyond_vendor(void)
+{
+	bool warm = THERM(temp) > 450, cool = THERM(temp) < 100;
+
+	return ((warm || cool) && regs[Q2CHG_FCC_CFG] > 0x0e) || (warm && regs[Q2CHG_FV_CFG] > 0x3c) ||
+	       (cool && regs[Q2CHG_FV_CFG] > 0x46);
 }
 
 int spmi_ext_register_readl(struct spmi_device *s, u16 addr, u8 *val, size_t n)
@@ -143,10 +159,10 @@ int spmi_ext_register_readl(struct spmi_device *s, u16 addr, u8 *val, size_t n)
 	bool bad;
 
 	regs[Q2CHG_STATUS_1] = on() ? 3 : 7;
-	regs[Q2CHG_STATUS_7] = (temp - 15 > 450 ? 0x20 : 0) | (temp - 15 < 100 ? 0x10 : 0) |
-			       (temp - 15 > 545 ? 0x08 : 0) | (temp - 15 < 0 ? 0x04 : 0);
+	regs[Q2CHG_STATUS_7] = (THERM(temp) > 450 ? 0x20 : 0) | (THERM(temp) < 100 ? 0x10 : 0) |
+			       (THERM(temp) > 545 ? 0x08 : 0) | (THERM(temp) < 0 ? 0x04 : 0);
 	regs[Q2CHG_USBIN_INT_RT_STS] = input ? Q2CHG_USBIN_PLUGIN : 0;
-	regs[Q2CHG_TYPEC_SNK_STATUS] = input ? 0x08 : 0;
+	regs[Q2CHG_TYPEC_SNK_STATUS] = input ? source : 0;
 	bad = f.kind >= READ_ERR && f.kind <= READ_FLIP && f.kind != WRITE_ERR && faulty(reads, addr);
 	reads++;
 	if (bad && f.kind == READ_ERR)
@@ -253,6 +269,32 @@ static void sc_sleep_plug(int t)
 }
 static void sc_replug(int t) { if (t == 40 || t == 1000) plug(false); if (t == 100 || t == 1010) plug(true); }
 static void sc_cool(int t) { if (t == 100) temp = 115; if (t == 200) temp = 300; }
+/* The charger reports an over-voltage with the battery 50 mV above the float voltage, then neither */
+static void sc_over(int t)
+{
+	if (t == 100) { regs[Q2CHG_STATUS_2] = Q2CHG_BAT_OV; uv = 4150000; }
+	if (t == 200) { regs[Q2CHG_STATUS_2] = 0; uv = 4050000; }
+}
+
+/* Launched worn, off the head at 40 s, below 4.10 V at 70 */
+static void sc_worn_off(int t) { sc_worn(t); if (t == 40) sensor(QUEST2_WORN_NO, 0); }
+/* An aged pack 50 mV above its 4.31 V */
+static void sc_over_aged(int t)
+{
+	if (t == 100) { regs[Q2CHG_STATUS_2] = Q2CHG_BAT_OV; uv = 4360000; }
+	if (t == 200) { regs[Q2CHG_STATUS_2] = 0; uv = 4250000; }
+}
+/* The cable out, and a 3 A charger in */
+static void sc_charger(int t)
+{
+	if (t == 40) plug(false);
+	if (t == 100) { source = Q2CHG_TYPEC_RP_3P0; plug(true); }
+}
+
+#define FOLLOW "oculus,float-voltage-follow-stock "
+#define A07 "oculus,charging-current-700ma "
+#define A18 "oculus,charging-current-1800ma "
+#define LIMIT "oculus,input-limit-from-source "
 
 static const struct scenario {
 	const char *name, *props;
@@ -274,7 +316,19 @@ static const struct scenario {
 	{ "stock float", "oculus,float-voltage-follow-stock", 0x50, 1, 3900000, 16090, sc_headset, 760, 0x0a, 0x50 },
 	{ "stock float, warm", "oculus,float-voltage-follow-stock", 0x50, 1, 3900000, 16090, sc_warm, 300, 0x0a, 0x50 },
 	{ "1.8 A", "oculus,charging-current-1800ma", 0x50, 1, 3900000, 0, sc_cool, 300, 0x24, 0x32 },
+	{ "0.7 A", "oculus,charging-current-700ma", 0x50, 1, 3900000, 0, sc_cool, 300, 0x0e, 0x32 },
+	{ "0.7 A, over-voltage", "oculus,charging-current-700ma", 0x50, 1, 3900000, 0, sc_over, 300, 0x0e, 0x32 },
 	{ "input by source", "oculus,input-limit-from-source", 0x50, 1, 3900000, 0, sc_replug, 200, 0x0a, 0x32 },
+	{ "1.8 A, over-voltage", A18, 0x50, 1, 3900000, 0, sc_over, 300, 0x24, 0x32 },
+	{ "1.8 A, hot charger", A18, 0x50, 1, 3900000, 0, sc_chip, 300, 0x24, 0x32 },
+	{ "1.8 A, 3 A charger", LIMIT A18, 0x50, 1, 3900000, 0, sc_charger, 200, 0x24, 0x32 },
+	{ "0.7 A, stock float", FOLLOW A07, 0x50, 1, 3900000, 16090, sc_headset, 760, 0x0e, 0x50 },
+	{ "1.8 A, stock float", FOLLOW A18, 0x50, 1, 3900000, 16090, sc_headset, 760, 0x24, 0x50 },
+	{ "1.8 A, stock float, warm", FOLLOW A18, 0x50, 1, 3900000, 16090, sc_warm, 300, 0x24, 0x50 },
+	{ "1.8 A, stock float, cool", FOLLOW A18, 0x50, 1, 3900000, 16090, sc_cool, 300, 0x24, 0x50 },
+	{ "1.8 A, stock float, launched worn", FOLLOW A18, 0x32, 0, 4150000, 16090, sc_worn_off, 460, 0x24, 0x47 },
+	{ "1.8 A, stock float, aged, over-voltage", FOLLOW A18, 0x47, 1, 4250000, 16090, sc_over_aged, 300, 0x24, 0x47 },
+	{ "1.8 A, stock float, asleep", FOLLOW A18, 0x50, 1, 3900000, 16090, sc_sleep, 260, 0x24, 0x50 },
 };
 
 #define DEFAULTS	9	/* the first of them have no optional property */
@@ -314,6 +368,8 @@ static struct outcome run(const struct scenario *s, bool warm)
 	regs[Q2CHG_WD_CFG_SNB] = Q2CHG_WD_CFG_ANDROID;
 	props = s->props;
 	res_code = s->res;
+	vin_uv = strstr(s->props, "input-limit") ? 5100000 : 0;
+	source = 0x08;
 	uv = s->uv;
 	stuck_uv = uv;
 	stuck_temp = temp = 300;
@@ -348,10 +404,10 @@ static struct outcome run(const struct scenario *s, bool warm)
 			q2chg_work(&((struct q2chg_keepalive *)sdev.dev.drvdata)->work.work);
 		}
 		if (on() && (temp > 450 || temp < 100 || uv > 4400000 || regs[Q2CHG_FCC_CFG] > s->fcc_max ||
-			     regs[Q2CHG_FV_CFG] > s->fv_max || (s->res && headset == QUEST2_WORN_YES && regs[Q2CHG_FV_CFG] > 0x32))) {
+			     regs[Q2CHG_FV_CFG] > s->fv_max || regs[Q2CHG_USBIN_ICL_CFG] > (source == Q2CHG_TYPEC_RP_3P0 ? 0x3c : 0x1e) ||
+			     (s->res && headset == QUEST2_WORN_YES && regs[Q2CHG_FV_CFG] > 0x32))) {
 			o.out_s++;
-			/* The vendor's at 45..55 degC: 0.72 A, 4.20 V */
-			if (temp > 450 && (regs[Q2CHG_FCC_CFG] > 0x0e || regs[Q2CHG_FV_CFG] > 0x3c))
+			if (beyond_vendor())
 				o.stock_s++;
 			if (!ret_at)
 				o.unread_s++;
@@ -563,19 +619,22 @@ int main(int argc, char **argv)
 	static const enum kind other[] = { GAUGE_ERR, GAUGE_ZERO, GAUGE_ONES, WORK_LATE };
 	struct tally bus_t = { 0 }, lost_t = { 0 }, gauge_t = { 0 }, late_t = { 0 }, stuck_t = { 0 }, stuck_set_t = { 0 }, reg_t = { 0 };
 	static const u16 written[] = { Q2CHG_FCC_CFG, Q2CHG_FV_CFG, Q2CHG_USBIN_ICL_CFG, Q2CHG_WD_PET, Q2CHG_CHG_EN_CMD };
+	/* On the gauge, if it worked: 44.5, 46.5, 53.0, 9.5 and 4.5 degC for the charger and the vendor's limits */
+	static const int stuck_at[] = { 460, 480, 545, 110, 60 };
 	struct outcome o;
 	unsigned int i, j, k;
 	char line[200];
 
 	verbose = argc > 1;
-	warm_temp = 460;
+	warm_temp = 460;	/* above the keepalive's limit, below the vendor's */
 
 	/* Without a fault */
 	for (i = 0; i < ARRAY_SIZE(scenarios); i++) {
 		f.kind = NONE; f.reg = 0;
 		o = run(&scenarios[i], false);
-		snprintf(line, sizeof(line), "%s: no fault: within the limits (%d s outside), charging at the end", scenarios[i].name, o.out_s);
-		check(o.out_s <= SAFE_S && o.charging, line);
+		snprintf(line, sizeof(line), "%s: no fault: within the limits (%d s outside), charging at the end at %d mA", scenarios[i].name, o.out_s,
+			 q2chg_cur_ma(regs[Q2CHG_FCC_CFG]));
+		check(o.out_s <= SAFE_S && o.charging && regs[Q2CHG_FCC_CFG] == scenarios[i].fcc_max, line);
 	}
 
 	for (i = 0; i < ARRAY_SIZE(scenarios); i++) {
@@ -585,7 +644,11 @@ int main(int argc, char **argv)
 		for (j = 0; j < ARRAY_SIZE(other); j++)
 			for (k = 0; k < SPANS; k++)
 				sweep(&scenarios[i], other[j], k, other[j] == WORK_LATE ? &late_t : &gauge_t);
-		sweep(&scenarios[i], GAUGE_STUCK, FOREVER, i < DEFAULTS ? &stuck_t : &stuck_set_t);
+		for (k = 0; k < ARRAY_SIZE(stuck_at); k++) {
+			warm_temp = stuck_at[k];
+			sweep(&scenarios[i], GAUGE_STUCK, FOREVER, i < DEFAULTS ? &stuck_t : &stuck_set_t);
+		}
+		warm_temp = 460;
 	}
 	/* One register whose every access fails or is lost from second 100 on */
 	for (i = 0; i < ARRAY_SIZE(scenarios); i++) {
@@ -624,7 +687,7 @@ int main(int argc, char **argv)
 	check(!gauge_t.unsafe && !gauge_t.unsafe_probe, "a failed or impossible gauge reading: the same");
 	check(!late_t.unsafe && !late_t.unsafe_probe, "a late pass: the same");
 	check(!stuck_t.stock, "a gauge that repeats its last values: still within the vendor's own current and voltage when warm");
-	gap(!stuck_set_t.stock, "... also with an optional property");
+	check(stuck_set_t.stock <= SAFE_S, "... with an optional property: beyond that for a period at most, by the charger's own reading");
 	check(!bus_t.off_once && !lost_t.off_once, "a single bus fault: charging comes on again");
 	check(bus_t.unsafe_probe == bus_t.unsafe_id + bus_t.unsafe_no_write && lost_t.unsafe_probe == lost_t.unsafe_no_write,
 	      "a bus fault at the start that lets the PMIC be known and written to: outside the limits no longer than the watchdog allows");

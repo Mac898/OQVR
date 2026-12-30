@@ -1,0 +1,241 @@
+From 13f13b78aa0c5a9089b1041fb4f52e2a59d7645b Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 30 Dec 2026 15:27:56 +1100
+Subject: [PATCH 256/258] misc: quest2-charger-status: Use the charger's own
+ pack temperature too
+
+The guard goes by the battery gauge alone. A gauge that repeats an old
+reading would keep a pack that has become warm at 1.80 A, where the vendor
+driver goes down to 0.72 A. The charger compares the pack thermistor with
+the JEITA thresholds itself, and the vendor driver sets its soft zones by the
+result (BATTERY_CHARGER_STATUS_7). With a higher charging current or a raised
+float voltage, pause above 45 degC on the thermistor or beyond a hard
+threshold, and take the pack as cold below 10 degC. The default setting doesn't
+change.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/quest2-charger-guard-test.c | 20 +++++++++++++
+ drivers/misc/quest2-charger-guard.h      | 26 +++++++++++++++++
+ drivers/misc/quest2-charger-status.c     | 37 ++++++++++++++++++++----
+ 3 files changed, 78 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/misc/quest2-charger-guard-test.c b/drivers/misc/quest2-charger-guard-test.c
+index de265de8d..4ac5c652d 100644
+--- a/drivers/misc/quest2-charger-guard-test.c
++++ b/drivers/misc/quest2-charger-guard-test.c
+@@ -429,6 +429,25 @@ static void q2chg_test_fcc_armed(struct kunit *test)
+ 						 4310000, Q2CHG_FV_AGE_MIN));
+ }
+ 
++static void q2chg_test_pack_sensor(struct kunit *test)
++{
++	struct q2chg_snapshot s;
++	unsigned int v;
++
++	/* In range on every recorded dump */
++	snap(test, dump_keepalive, &s);
++	KUNIT_EXPECT_FALSE(test, q2chg_pack_stop(&s) || q2chg_pack_cool(&s));
++	snap(test, dump_unplugged, &s);
++	KUNIT_EXPECT_FALSE(test, q2chg_pack_stop(&s) || q2chg_pack_cool(&s));
++
++	/* Soft hot and both hard thresholds stop, soft cold doesn't */
++	for (v = 0; v <= 0xff; v++) {
++		s.status7 = v;
++		KUNIT_EXPECT_EQ(test, q2chg_pack_stop(&s), !!(v & 0x2c));
++		KUNIT_EXPECT_EQ(test, q2chg_pack_cool(&s), !!(v & 0x10));
++	}
++}
++
+ static void q2chg_test_fcc_step_select(struct kunit *test)
+ {
+ 	const char *why;
+@@ -1163,6 +1182,7 @@ static struct kunit_case q2chg_test_cases[] = {
+ 	KUNIT_CASE(q2chg_test_fcc_1800ma),
+ 	KUNIT_CASE(q2chg_test_fcc_step_select),
+ 	KUNIT_CASE(q2chg_test_fcc_armed),
++	KUNIT_CASE(q2chg_test_pack_sensor),
+ 	KUNIT_CASE(q2chg_test_bite),
+ 	KUNIT_CASE(q2chg_test_same_settings),
+ 	KUNIT_CASE(q2chg_test_feed_late),
+diff --git a/drivers/misc/quest2-charger-guard.h b/drivers/misc/quest2-charger-guard.h
+index abbf4a930..54d71cf40 100644
+--- a/drivers/misc/quest2-charger-guard.h
++++ b/drivers/misc/quest2-charger-guard.h
+@@ -28,6 +28,10 @@
+ #define Q2CHG_STATUS_2		0x1007
+ #define Q2CHG_BAT_OV		0x02	/* battery above the float voltage */
+ #define Q2CHG_STATUS_7		0x100d	/* bits 5:2: JEITA soft/hard hot/cold */
++#define Q2CHG_PACK_WARM		0x20	/* above the soft hot threshold */
++#define Q2CHG_PACK_COOL		0x10	/* below the soft cold threshold */
++#define Q2CHG_PACK_HOT		0x08	/* the hard ones, where the hardware stops */
++#define Q2CHG_PACK_COLD		0x04
+ #define Q2CHG_CHG_EN_CMD	0x1042	/* bit 0: charging enable */
+ #define Q2CHG_CHG_PAUSE_CMD	0x1043	/* bit 0: charging pause */
+ #define Q2CHG_FCC_CFG		0x1061	/* 50 mA per step */
+@@ -356,6 +360,28 @@ static inline bool q2chg_chip_hot(const struct q2chg_snapshot *s)
+ 	       (s->die_temp & (Q2CHG_DIE_TEMP_RST | Q2CHG_DIE_TEMP_SHDN));
+ }
+ 
++/*
++ * The charger compares the pack thermistor with its JEITA thresholds itself, and
++ * the vendor driver sets its soft zones by these bits. That is a second
++ * reading of the pack's temperature, which a gauge that repeats an old one
++ * doesn't affect. Above 45 degC on the thermistor, about 46.5 on the gauge, where
++ * the guard has paused already with a gauge that works, or beyond a hard threshold:
++ * no charging.
++ */
++static inline bool q2chg_pack_stop(const struct q2chg_snapshot *s)
++{
++	return s->status7 & (Q2CHG_PACK_WARM | Q2CHG_PACK_HOT | Q2CHG_PACK_COLD);
++}
++
++/*
++ * Below 10 degC on the thermistor: the pack counts as cold, as with
++ * q2chg_float_temp()
++ */
++static inline bool q2chg_pack_cool(const struct q2chg_snapshot *s)
++{
++	return s->status7 & Q2CHG_PACK_COOL;
++}
++
+ /*
+  * The input current limit while the charger chip is hot: 500 mA, the vendor
+  * driver's vote for the same die temperature bit, and never more than the
+diff --git a/drivers/misc/quest2-charger-status.c b/drivers/misc/quest2-charger-status.c
+index fd294db43..50a023fee 100644
+--- a/drivers/misc/quest2-charger-status.c
++++ b/drivers/misc/quest2-charger-status.c
+@@ -146,6 +146,13 @@
+  * carries the headset's own load. On a USB data port the hardware applies
+  * its own 500/900 mA level, which this limit may not lower further.
+  *
++ * With a higher step or "oculus,float-voltage-follow-stock" the charger's own
++ * comparison of the pack thermistor with the JEITA thresholds counts too
++ * (BATTERY_CHARGER_STATUS_7, 0x100d, bits 5:2), so that a gauge that repeats an
++ * old temperature doesn't keep a warm pack at that current or float voltage:
++ * above 45 degC there, or beyond a hard threshold, charging pauses like for the
++ * gauge's temperature, and below 10 degC the pack counts as cold.
++ *
+  * It also looks for a watchdog bite: with an input plugged in, the charger
+  * state reads "disabled" while the enable command reads 1 and the pause
+  * command 0. A bite is logged and counted; the keepalive keeps petting. If the
+@@ -420,6 +427,7 @@ static void q2chg_log_handover(struct device *dev,
+ #define Q2CHG_GAUGE_POLL_MS	200
+ 
+ #define Q2CHG_REASON_TEMP	"battery temperature out of range"
++#define Q2CHG_REASON_PACK	"battery temperature out of range at the charger"
+ #define Q2CHG_REASON_CHIP	"charger chip too hot"
+ #define Q2CHG_REASON_OV		"battery over-voltage"
+ #define Q2CHG_REASON_GAUGE	"battery gauge read failed"
+@@ -451,6 +459,7 @@ struct q2chg_keepalive {
+ 	u64 resume_ms;			/* the last resume */
+ 	unsigned int chip_stops;	/* charger chip temperature */
+ 	u8 die_temp;		/* last DIE_TEMP_STATUS */
++	u8 pack_temp;		/* last BATTERY_CHARGER_STATUS_7 */
+ 	bool icl_limited;	/* input limit lowered for a hot chip */
+ 	unsigned int icl_cool;
+ 	u8 icl;			/* handover input current limit */
+@@ -589,6 +598,12 @@ static bool q2chg_enabled(const struct q2chg_keepalive *ka)
+ 	return ka->state == Q2CHG_CHARGING && !ka->held && !ka->sleep_off;
+ }
+ 
++/* A current or float voltage above the default's may be in force */
++static bool q2chg_raised(const struct q2chg_keepalive *ka)
++{
++	return ka->fcc_step != Q2CHG_FCC_STEP_500MA || ka->follow;
++}
++
+ /*
+  * Read the guard inputs. < 0 if the battery gauge can't be read, which a pack
+  * voltage of 0 also means.
+@@ -1476,6 +1491,7 @@ static void q2chg_work(struct work_struct *work)
+ 	int temp, voltage_uv, ret, gauge_err;
+ 	const char *why;
+ 	bool gauge_ok, bitten, over, may_raise, charging, hot, on_time, lost;
++	bool pack_stop, against;
+ 	struct q2chg_samples look;
+ 	u64 now_ms;
+ 	u8 icl;
+@@ -1530,6 +1546,7 @@ static void q2chg_work(struct work_struct *work)
+ 	lost = !(s.en & BIT(0)) && q2chg_enabled(ka);
+ 
+ 	ka->die_temp = s.die_temp;
++	ka->pack_temp = s.status7;
+ 	bitten = q2chg_bitten(&s);
+ 	on_time = q2chg_fed_on_time(ka->last_pet_ms, now_ms);
+ 	ka->feed_late = q2chg_feed_late(ka->feed_late, on_time, &s);
+@@ -1556,7 +1573,8 @@ static void q2chg_work(struct work_struct *work)
+ 	if (gauge_ok) {
+ 		ka->temp = temp;
+ 		ka->voltage_uv = voltage_uv;
+-		ka->cold_warm = q2chg_float_temp(ka->cold_warm, temp);
++		ka->cold_warm = q2chg_float_temp(ka->cold_warm, temp) ||
++				(q2chg_raised(ka) && q2chg_pack_cool(&s));
+ 	}
+ 
+ 	/*
+@@ -1571,16 +1589,19 @@ static void q2chg_work(struct work_struct *work)
+ 			return;
+ 	}
+ 	hot = q2chg_chip_hot(&s);
++	pack_stop = q2chg_raised(ka) && q2chg_pack_stop(&s);
+ 	q2chg_sample(&ka->samples, now_ms);
+ 	look = ka->samples;
+ 
+ 	over = gauge_ok && ka->ov_watch &&
+ 	       q2chg_over_voltage(&s, voltage_uv, ka->fv_target);
+ 
++	against = hot || over || pack_stop;
++
+ 	/* Charging, and the guard below has nothing against it */
+ 	may_raise = ka->state == Q2CHG_CHARGING && !bitten && !ka->pet_fails &&
+ 		    q2chg_guard(ka->state, &look, gauge_ok, ka->temp,
+-				ka->voltage_uv, hot || over, true) == Q2CHG_KEEP;
++				ka->voltage_uv, against, true) == Q2CHG_KEEP;
+ 	q2chg_update_float(ka, may_raise, now_ms);
+ 	if (ka->halted)
+ 		return;
+@@ -1591,6 +1612,12 @@ static void q2chg_work(struct work_struct *work)
+ 	charging = ka->state == Q2CHG_CHARGING;
+ 	if (ka->state == Q2CHG_CHARGING && over) {
+ 		q2chg_pause_over_voltage(ka, &s, now_ms);
++	} else if (ka->state == Q2CHG_CHARGING && pack_stop) {
++		ka->temp_stops++;
++		dev_err(ka->dev, "the charger's own reading of the battery's temperature: status 0x%02x (want 0x%02x clear)\n",
++			s.status7,
++			Q2CHG_PACK_WARM | Q2CHG_PACK_HOT | Q2CHG_PACK_COLD);
++		q2chg_stop_charging(ka, Q2CHG_REASON_PACK, false);
+ 	} else if (ka->state == Q2CHG_CHARGING && gauge_ok) {
+ 		ka->fcc_armed = q2chg_fcc_armed(ka->fcc_step, ka->fcc_armed,
+ 						voltage_uv, ka->fv_target);
+@@ -1598,7 +1625,7 @@ static void q2chg_work(struct work_struct *work)
+ 	}
+ 
+ 	switch (q2chg_guard(ka->state, &ka->samples, gauge_ok, ka->temp,
+-			    ka->voltage_uv, hot || over,
++			    ka->voltage_uv, against,
+ 			    !ka->pet_fails && on_time)) {
+ 	case Q2CHG_STOP_GAUGE:
+ 		dev_err(ka->dev, "battery gauge %s can't be read (%d) on %u samples; its last reading follows\n",
+@@ -1834,7 +1861,7 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 			  "pack_resistor_fails %u\nfloat_follow %s\n"
+ 			  "float_raises %u\nfloat_off_head_mV %d\nheadset %s\n"
+ 			  "input %s\ngauge_stops %u\nvoltage_stops %u\nenabled %s\n"
+-			  "over_voltage_stops %u\n",
++			  "over_voltage_stops %u\npack_temp_status 0x%02x\n",
+ 			  ka->halted ? "stopped" :
+ 			  ka->pet_fails < Q2CHG_PET_FAIL_MAX ? "yes" : "failing",
+ 			  reason,
+@@ -1861,7 +1888,7 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 			  ret ? "unknown" : rt & Q2CHG_USBIN_PLUGIN ? "yes" : "no",
+ 			  ka->gauge_stops, ka->voltage_stops,
+ 			  en_ret ? "unknown" : en & BIT(0) ? "yes" : "no",
+-			  ka->fv_ov_stops);
++			  ka->fv_ov_stops, ka->pack_temp);
+ }
+ static DEVICE_ATTR_ADMIN_RO(charger_keepalive);
+ 
+-- 
+2.53.0
+
