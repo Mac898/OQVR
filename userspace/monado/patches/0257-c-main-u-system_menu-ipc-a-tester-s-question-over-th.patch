@@ -1,0 +1,1521 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 31 Dec 2026 01:36:47 +1100
+Subject: [PATCH] c/main, u/system_menu, ipc: a tester's question over the
+ scene
+
+The menu daemon may push one question. It is drawn as a card below the centre of the view, over any client, without pausing
+it, with four answers to point at. While a hand's ray is on the card its trigger and A or X read as not pressed for the
+clients. The lock, the open menu and a warning come before it.
+---
+ src/xrt/auxiliary/util/CMakeLists.txt         |   2 +
+ src/xrt/auxiliary/util/u_system_menu.c        | 153 +++++++-
+ src/xrt/auxiliary/util/u_system_menu.h        |  32 +-
+ src/xrt/auxiliary/util/u_system_menu_card.c   | 207 +++++++++++
+ src/xrt/auxiliary/util/u_system_menu_card.h   |  94 +++++
+ src/xrt/compositor/main/comp_system_menu.c    | 328 +++++++++++++++---
+ src/xrt/compositor/main/comp_system_menu.h    |   4 +
+ src/xrt/ipc/server/ipc_server_handler.c       |   7 +-
+ .../ipc/server/ipc_server_handler_io_cache.c  |  24 ++
+ tests/CMakeLists.txt                          |   1 +
+ tests/tests_system_menu_card.cpp              | 238 +++++++++++++
+ 11 files changed, 1039 insertions(+), 51 deletions(-)
+ create mode 100644 src/xrt/auxiliary/util/u_system_menu_card.c
+ create mode 100644 src/xrt/auxiliary/util/u_system_menu_card.h
+ create mode 100644 tests/tests_system_menu_card.cpp
+
+diff --git a/src/xrt/auxiliary/util/CMakeLists.txt b/src/xrt/auxiliary/util/CMakeLists.txt
+index b155fded..8a996b2f 100644
+--- a/src/xrt/auxiliary/util/CMakeLists.txt
++++ b/src/xrt/auxiliary/util/CMakeLists.txt
+@@ -140,6 +140,8 @@ add_library(
+ 	u_system_helpers.h
+ 	u_system_menu.c
+ 	u_system_menu.h
++	u_system_menu_card.c
++	u_system_menu_card.h
+ 	u_system_menu_panel.c
+ 	u_system_menu_panel.h
+ 	u_system_menu_toast.c
+diff --git a/src/xrt/auxiliary/util/u_system_menu.c b/src/xrt/auxiliary/util/u_system_menu.c
+index d4b7d940..3910720c 100644
+--- a/src/xrt/auxiliary/util/u_system_menu.c
++++ b/src/xrt/auxiliary/util/u_system_menu.c
+@@ -12,6 +12,7 @@
+ #include "u_system_menu.h"
+ #include "u_logging.h"
+ 
++#include "xrt/xrt_device.h"
+ #include "xrt/xrt_space.h"
+ 
+ #include <errno.h>
+@@ -49,6 +50,20 @@ static struct
+ 	char monitor[512];
+ 	uint32_t monitor_seq;
+ 
++	//! The same for the tester's question, and what the daemon is to hear of it (0: nothing).
++	char card[640];
++	uint32_t card_seq;
++	uint32_t card_shown, card_answered;
++	char card_word[16];
++
++	//! The inputs the runtime has for itself, by hand (under lock; whether there are any: atomic).
++	struct
++	{
++		const struct xrt_device *xdev;
++		enum xrt_input_name names[2];
++	} taken[2];
++	bool any_taken;
++
+ 	//! For the menu's drawing and its recentre (under lock).
+ 	struct xrt_system_devices *xsysd;
+ 	struct xrt_space_overseer *xso;
+@@ -190,9 +205,94 @@ u_system_menu_monitor_line(uint32_t *seq, char *out, size_t size)
+ 	return changed;
+ }
+ 
++static void
++set_card(const char *line)
++{
++	pthread_mutex_lock(&g_menu.lock);
++	if (strcmp(g_menu.card, line) != 0) {
++		snprintf(g_menu.card, sizeof(g_menu.card), "%s", line);
++		g_menu.card_seq++;
++	}
++	pthread_mutex_unlock(&g_menu.lock);
++}
++
++bool
++u_system_menu_card_line(uint32_t *seq, char *out, size_t size)
++{
++	pthread_mutex_lock(&g_menu.lock);
++	bool changed = *seq != g_menu.card_seq;
++	if (changed) {
++		*seq = g_menu.card_seq;
++		snprintf(out, size, "%s", g_menu.card);
++	}
++	pthread_mutex_unlock(&g_menu.lock);
++	return changed;
++}
++
++void
++u_system_menu_card_tell(uint32_t id, const char *word)
++{
++	pthread_mutex_lock(&g_menu.lock);
++	if (word == NULL) {
++		g_menu.card_shown = id;
++	} else {
++		g_menu.card_answered = id;
++		snprintf(g_menu.card_word, sizeof(g_menu.card_word), "%s", word);
++	}
++	wake_locked();
++	pthread_mutex_unlock(&g_menu.lock);
++}
++
++void
++u_system_menu_take_inputs(int hand, const struct xrt_device *xdev, const enum xrt_input_name names[2])
++{
++	pthread_mutex_lock(&g_menu.lock);
++	g_menu.taken[hand].xdev = xdev;
++	for (int i = 0; i < 2; i++) {
++		g_menu.taken[hand].names[i] = xdev != NULL ? names[i] : (enum xrt_input_name)0;
++	}
++	__atomic_store_n(&g_menu.any_taken, g_menu.taken[0].xdev != NULL || g_menu.taken[1].xdev != NULL,
++	                 __ATOMIC_RELEASE);
++	pthread_mutex_unlock(&g_menu.lock);
++}
++
++bool
++u_system_menu_has_taken(const struct xrt_device *xdev)
++{
++	if (!__atomic_load_n(&g_menu.any_taken, __ATOMIC_ACQUIRE)) {
++		return false;
++	}
++	pthread_mutex_lock(&g_menu.lock);
++	bool taken = xdev != NULL && (g_menu.taken[0].xdev == xdev || g_menu.taken[1].xdev == xdev);
++	pthread_mutex_unlock(&g_menu.lock);
++	return taken;
++}
++
++void
++u_system_menu_filter_inputs(const struct xrt_device *xdev, struct xrt_input *inputs, uint32_t count)
++{
++	pthread_mutex_lock(&g_menu.lock);
++	for (int k = 0; k < 4; k++) {
++		const enum xrt_input_name name = g_menu.taken[k / 2].names[k % 2];
++		if (g_menu.taken[k / 2].xdev != xdev || name == 0) {
++			continue;
++		}
++		for (uint32_t i = 0; i < count; i++) {
++			if (inputs[i].name == name) {
++				memset(&inputs[i].value, 0, sizeof(inputs[i].value));
++			}
++		}
++	}
++	pthread_mutex_unlock(&g_menu.lock);
++}
++
+ bool
+ u_system_menu_apply_line(const char *line)
+ {
++	if (strncmp(line, "card ", 5) == 0) {
++		set_card(line + 5);
++		return false;
++	}
+ 	if (strncmp(line, "state ", 6) == 0) {
+ 		set_monitor(line + 6);
+ 		return false;
+@@ -343,6 +443,9 @@ link_send(int fd, const char *s)
+ static void
+ link_line(const char *line, bool *sent_open, int *unanswered)
+ {
++	if (strncmp(line, "err card", 8) == 0) {
++		return; // to u_system_menu_card_tell: the question is gone
++	}
+ 	if (strncmp(line, "ok menu ", 8) == 0 || strncmp(line, "err", 3) == 0) {
+ 		*unanswered -= *unanswered > 0;
+ 		return;
+@@ -360,6 +463,39 @@ link_line(const char *line, bool *sent_open, int *unanswered)
+ 	}
+ }
+ 
++//! What u_system_menu_card_tell left; false if the daemon is lost, and it is told again later.
++static bool
++link_send_card(int fd)
++{
++	char l[80];
++	pthread_mutex_lock(&g_menu.lock);
++	uint32_t shown = g_menu.card_shown, answered = g_menu.card_answered;
++	int n = 0;
++	l[0] = '\0';
++	if (shown != 0) {
++		n = snprintf(l, sizeof(l), "card shown %u\n", shown);
++	}
++	if (answered != 0) {
++		snprintf(l + n, sizeof(l) - (size_t)n, "card answer %u %s\n", answered, g_menu.card_word);
++	}
++	pthread_mutex_unlock(&g_menu.lock);
++	if (l[0] == '\0') {
++		return true;
++	}
++	if (!link_send(fd, l)) {
++		return false;
++	}
++	pthread_mutex_lock(&g_menu.lock);
++	if (g_menu.card_shown == shown) {
++		g_menu.card_shown = 0;
++	}
++	if (g_menu.card_answered == answered) {
++		g_menu.card_answered = 0;
++	}
++	pthread_mutex_unlock(&g_menu.lock);
++	return true;
++}
++
+ static void *
+ link_thread(void *ptr)
+ {
+@@ -410,13 +546,19 @@ link_thread(void *ptr)
+ 				}
+ 			}
+ 		}
+-		if (fd >= 0 && open != sent_open) {
+-			if (link_send(fd, open ? "menu open\n" : "menu close\n")) {
+-				sent_open = open;
+-				unanswered++;
+-			} else {
++		if (fd >= 0) {
++			bool sent = true;
++			if (open != sent_open) {
++				sent = link_send(fd, open ? "menu open\n" : "menu close\n");
++				if (sent) {
++					sent_open = open;
++					unanswered++;
++				}
++			}
++			if (!sent || !link_send_card(fd)) {
+ 				U_LOG_W("System menu: lost the menu daemon (send).");
+ 				set_monitor("none");
++				set_card("none");
+ 				close(fd);
+ 				fd = -1;
+ 				next_try = now + RETRY_NS;
+@@ -447,6 +589,7 @@ link_thread(void *ptr)
+ 			if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) {
+ 				U_LOG_W("System menu: the menu daemon closed the link.");
+ 				set_monitor("none");
++				set_card("none");
+ 				close(fd);
+ 				fd = -1;
+ 				next_try = mono_ns() + RETRY_NS;
+diff --git a/src/xrt/auxiliary/util/u_system_menu.h b/src/xrt/auxiliary/util/u_system_menu.h
+index 1295e212..3d8d0321 100644
+--- a/src/xrt/auxiliary/util/u_system_menu.h
++++ b/src/xrt/auxiliary/util/u_system_menu.h
+@@ -25,10 +25,14 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ 
++#include "xrt/xrt_defines.h"
++
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+ 
++struct xrt_device;
++struct xrt_input;
+ struct xrt_system_devices;
+ struct xrt_space_overseer;
+ 
+@@ -81,7 +85,7 @@ u_system_menu_link_stop(void);
+ 
+ /*!
+  * The menu daemon's line @p line (no newline) applied to the state: "menu open" opens, "menu closed" closes,
+- * "state LINE" is kept for u_system_menu_monitor_line, anything else is ignored. Returns true if it was a menu line. Used by the link; exposed for tests.
++ * "state LINE" and "card LINE" are kept for u_system_menu_monitor_line and u_system_menu_card_line, anything else is ignored. Returns true if it was a menu line. Used by the link; exposed for tests.
+  */
+ bool
+ u_system_menu_apply_line(const char *line);
+@@ -94,6 +98,32 @@ u_system_menu_apply_line(const char *line);
+ bool
+ u_system_menu_monitor_line(uint32_t *seq, char *out, size_t size);
+ 
++/*!
++ * A tester's question from the menu daemon (u_system_menu_card.h): its last "card ..." line without that word, "none"
++ * without one and when the link is lost, as u_system_menu_monitor_line gives the monitor's.
++ */
++bool
++u_system_menu_card_line(uint32_t *seq, char *out, size_t size);
++
++//! Tell the daemon, on the link and as soon as there is one: question @p id is in view, or with @p word its answer.
++void
++u_system_menu_card_tell(uint32_t id, const char *word);
++
++/*!
++ * The runtime takes the inputs @p names (0: none) of @p xdev, hand 0 or 1, for itself; NULL gives them back. Clients then
++ * read them as not pressed (u_system_menu_filter_inputs).
++ */
++void
++u_system_menu_take_inputs(int hand, const struct xrt_device *xdev, const enum xrt_input_name names[2]);
++
++//! Whether some of @p xdev's inputs are taken. Without any it takes no lock.
++bool
++u_system_menu_has_taken(const struct xrt_device *xdev);
++
++//! The inputs of @p xdev in @p inputs, a client's copy, that are taken: as not pressed.
++void
++u_system_menu_filter_inputs(const struct xrt_device *xdev, struct xrt_input *inputs, uint32_t count);
++
+ /*!
+  * The menu daemon's socket path as OQVR_MENU_SOCK names it (default /tmp/oqvr/menu/sock) into @p out; false if
+  * the link is off ("off") or the path does not fit.
+diff --git a/src/xrt/auxiliary/util/u_system_menu_card.c b/src/xrt/auxiliary/util/u_system_menu_card.c
+new file mode 100644
+index 00000000..745469b2
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_system_menu_card.c
+@@ -0,0 +1,207 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  A tester's question in front of the wearer. See u_system_menu_card.h.
++ * @ingroup aux_util
++ */
++
++#include "u_system_menu_card.h"
++#include "u_system_menu_panel.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++#define EDGE 24
++#define BUTTON_H 72
++#define BUTTON_Y (U_SMC_HEIGHT - EDGE - BUTTON_H)
++#define BUTTON_GAP 16
++#define BUTTON_W ((U_SMC_WIDTH - 2 * EDGE - (U_SMC_COUNT - 1) * BUTTON_GAP) / U_SMC_COUNT)
++#define TEXT_W (U_SMC_WIDTH - 2 * EDGE)
++#define TEXT_H (BUTTON_Y - 2 * EDGE)
++#define LINE_H(s) (8 * (s) + 8)
++
++void
++u_smc_init(struct u_system_menu_card *c)
++{
++	memset(c, 0, sizeof(*c));
++	c->hover = U_SMC_NONE;
++	c->point = -1;
++}
++
++static int
++hex_digit(char h)
++{
++	return h >= '0' && h <= '9' ? h - '0' : h >= 'a' && h <= 'f' ? h - 'a' + 10 : h >= 'A' && h <= 'F' ? h - 'A' + 10 : -1;
++}
++
++//! "ID HEX" into @p id and @p text; false for anything else.
++static bool
++parse(const char *line, uint32_t *id, char *text)
++{
++	char *hex = NULL;
++	unsigned long v = strtoul(line, &hex, 10);
++	if (hex == line || *hex != ' ' || v == 0 || v > UINT32_MAX) {
++		return false;
++	}
++	hex++;
++	size_t n = strlen(hex);
++	if (n == 0 || n % 2 != 0 || n / 2 > U_SMC_TEXT) {
++		return false;
++	}
++	for (size_t i = 0; i < n / 2; i++) {
++		int hi = hex_digit(hex[2 * i]), lo = hex_digit(hex[2 * i + 1]);
++		if (hi < 0 || lo < 0) {
++			return false;
++		}
++		int ch = hi * 16 + lo;
++		text[i] = ch >= 0x20 && ch <= 0x7e ? (char)ch : '?';
++	}
++	text[n / 2] = '\0';
++	*id = (uint32_t)v;
++	return true;
++}
++
++bool
++u_smc_line(struct u_system_menu_card *c, const char *line)
++{
++	uint32_t id = 0;
++	char text[U_SMC_TEXT + 1];
++	if (!parse(line, &id, text)) {
++		bool was = c->active;
++		c->active = false;
++		return was;
++	}
++	if (id == c->id) {
++		// Again, after a sleep or a lost link. An answered one is only waiting for the daemon to hear of it.
++		bool back = !c->active && !c->answered;
++		c->active = c->active || back;
++		return back;
++	}
++	c->id = id;
++	memcpy(c->text, text, sizeof(text));
++	c->active = true;
++	c->answered = false;
++	c->hover = U_SMC_NONE;
++	c->version++;
++	return true;
++}
++
++enum u_smc_answer
++u_smc_button_at(float x, float y)
++{
++	if (y < BUTTON_Y || y >= BUTTON_Y + BUTTON_H) {
++		return U_SMC_NONE;
++	}
++	for (int i = 0; i < U_SMC_COUNT; i++) {
++		int x0 = EDGE + i * (BUTTON_W + BUTTON_GAP);
++		if (x >= x0 && x < x0 + BUTTON_W) {
++			return (enum u_smc_answer)i;
++		}
++	}
++	return U_SMC_NONE;
++}
++
++enum u_smc_answer
++u_smc_update(struct u_system_menu_card *c, bool seen, const struct u_smc_hand hands[2])
++{
++	seen = seen && c->active;
++	enum u_smc_answer hover = U_SMC_NONE, pressed = U_SMC_NONE;
++	int point = -1;
++	for (int k = 0; k < 2; k++) {
++		const struct u_smc_hand *h = &hands[k];
++		const bool on = seen && h->on_card;
++		if (h->rest) {
++			c->ours[k] = on;
++		}
++		const enum u_smc_answer at = on && c->ours[k] ? u_smc_button_at(h->x, h->y) : U_SMC_NONE;
++		if (h->press && !c->pressed[k] && at != U_SMC_NONE && pressed == U_SMC_NONE) {
++			pressed = at;
++		}
++		c->pressed[k] = h->press;
++		// Of two hands on the card the one that was there first goes on pointing.
++		if (on && c->ours[k] && (point < 0 || c->point == k)) {
++			point = k;
++			hover = at;
++		}
++	}
++	c->point = point;
++	if (hover != c->hover) {
++		c->hover = hover;
++		c->version++;
++	}
++	if (pressed != U_SMC_NONE) {
++		c->active = false;
++		c->answered = true;
++	}
++	return pressed;
++}
++
++bool
++u_smc_holds(const struct u_system_menu_card *c)
++{
++	return c->ours[0] || c->ours[1];
++}
++
++const char *
++u_smc_word(enum u_smc_answer a)
++{
++	static const char *const words[U_SMC_COUNT] = {"ok", "problem", "repeat", "stop"};
++	return a >= 0 && a < U_SMC_COUNT ? words[a] : "";
++}
++
++/*!
++ * The end of the line of at most @p fits glyphs that starts at @p s: at its last blank, or with @p anywhere (or for a
++ * word longer than a line) wherever it is full.
++ */
++static int
++line_end(const char *s, int fits, bool anywhere)
++{
++	int n = (int)strlen(s);
++	if (n <= fits) {
++		return n;
++	}
++	for (int at = fits; !anywhere && at > 0; at--) {
++		if (s[at] == ' ') {
++			return at;
++		}
++	}
++	return fits;
++}
++
++//! Draw the text in glyphs of 8 * @p s pixels, or without @p cv count its lines.
++static int
++lines(const struct u_smp_canvas *cv, const char *text, int s, bool anywhere, struct u_smp_rgb c)
++{
++	const int fits = TEXT_W / (8 * s);
++	int n = 0;
++	for (; *text != '\0'; n++) {
++		int end = line_end(text, fits, anywhere);
++		if (cv != NULL) {
++			u_smp_canvas_text(cv, EDGE, EDGE + n * LINE_H(s), s, text, c, end * 8 * s);
++		}
++		text += end;
++		text += *text == ' ';
++	}
++	return n;
++}
++
++void
++u_smc_draw(const struct u_system_menu_card *c, uint8_t *rgba)
++{
++	static const struct u_smp_rgb bg = {22, 24, 30}, item = {48, 53, 66}, focus = {52, 104, 196}, fg = {236, 238, 242};
++	static const char *const labels[U_SMC_COUNT] = {"OK", "Problem", "Repeat", "Stop"};
++	const struct u_smp_canvas cv = {rgba, U_SMC_WIDTH, U_SMC_HEIGHT};
++	u_smp_canvas_fill(&cv, 0, 0, U_SMC_WIDTH, U_SMC_HEIGHT, bg);
++
++	// The larger glyphs if the text has room in them. In the smaller ones the longest text has, if need be cut in words.
++	int s = lines(NULL, c->text, 3, false, fg) * LINE_H(3) <= TEXT_H ? 3 : 2;
++	bool anywhere = lines(NULL, c->text, s, false, fg) * LINE_H(s) > TEXT_H;
++	lines(&cv, c->text, s, anywhere, fg);
++
++	for (int i = 0; i < U_SMC_COUNT; i++) {
++		int x = EDGE + i * (BUTTON_W + BUTTON_GAP), w = (int)strlen(labels[i]) * 24;
++		u_smp_canvas_fill(&cv, x, BUTTON_Y, BUTTON_W, BUTTON_H, i == (int)c->hover ? focus : item);
++		u_smp_canvas_text(&cv, x + (BUTTON_W - w) / 2, BUTTON_Y + (BUTTON_H - 24) / 2, 3, labels[i], fg, w);
++	}
++}
+diff --git a/src/xrt/auxiliary/util/u_system_menu_card.h b/src/xrt/auxiliary/util/u_system_menu_card.h
+new file mode 100644
+index 00000000..0ad4b0bc
+--- /dev/null
++++ b/src/xrt/auxiliary/util/u_system_menu_card.h
+@@ -0,0 +1,94 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  A tester's question in front of the wearer: its text and four buttons, which controller has it, its picture.
++ *         No Vulkan, no threads, no clock.
++ *
++ * In a test launch the menu daemon passes on a question typed on a PC ("card ID HEX", u_system_menu.h). It shows over
++ * whatever runs, without taking the focus: the application goes on and keeps its input, except for the trigger and A or X
++ * of a hand that points at the card. Whose a press is, is settled before it starts: one that begins on the card is the
++ * card's until it is let go, also when the ray leaves the card or the card goes; one that begins elsewhere stays the
++ * application's, also over the card.
++ *
++ * @ingroup aux_util
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define U_SMC_WIDTH 896
++#define U_SMC_HEIGHT 352
++#define U_SMC_TEXT 300
++
++enum u_smc_answer
++{
++	U_SMC_NONE = -1,
++	U_SMC_OK,
++	U_SMC_PROBLEM,
++	U_SMC_REPEAT,
++	U_SMC_STOP,
++	U_SMC_COUNT,
++};
++
++//! One hand in one frame.
++struct u_smc_hand
++{
++	bool on_card; //!< its ray meets the card, at (x, y) in the picture's pixels
++	float x, y;
++	bool press; //!< the trigger is pulled, or A or X is down
++	bool rest;  //!< neither is touched: the trigger is all the way out
++};
++
++struct u_system_menu_card
++{
++	uint32_t id;
++	char text[U_SMC_TEXT + 1];
++	bool active;             //!< it waits for its answer
++	bool answered;           //!< it had it
++	enum u_smc_answer hover; //!< the button pointed at
++	int point;               //!< the hand that points at the card, or -1
++	bool ours[2];            //!< the hand's press, or its next one, is the card's
++	bool pressed[2];
++	uint32_t version; //!< changes with every change of the picture
++};
++
++void
++u_smc_init(struct u_system_menu_card *c);
++
++//! The menu daemon's "ID HEX" or "none". Returns true if the card changed.
++bool
++u_smc_line(struct u_system_menu_card *c, const char *line);
++
++/*!
++ * One frame of both hands, left and right. @p seen: the wearer has the card in view (else no hand is on it). Returns the
++ * button just pressed, after which the card is no longer active.
++ */
++enum u_smc_answer
++u_smc_update(struct u_system_menu_card *c, bool seen, const struct u_smc_hand hands[2]);
++
++//! Whether a hand's press is still the card's.
++bool
++u_smc_holds(const struct u_system_menu_card *c);
++
++//! The word the menu daemon knows @p a by.
++const char *
++u_smc_word(enum u_smc_answer a);
++
++//! The button at (x, y), or U_SMC_NONE.
++enum u_smc_answer
++u_smc_button_at(float x, float y);
++
++//! Draw into @p rgba (U_SMC_WIDTH x U_SMC_HEIGHT pixels, R, G, B, A bytes, opaque).
++void
++u_smc_draw(const struct u_system_menu_card *c, uint8_t *rgba);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/compositor/main/comp_system_menu.c b/src/xrt/compositor/main/comp_system_menu.c
+index 2547eea6..f9c8f730 100644
+--- a/src/xrt/compositor/main/comp_system_menu.c
++++ b/src/xrt/compositor/main/comp_system_menu.c
+@@ -25,6 +25,7 @@
+ #include "util/u_logging.h"
+ #include "util/u_passthrough.h"
+ #include "util/u_system_menu.h"
++#include "util/u_system_menu_card.h"
+ #include "util/u_system_menu_panel.h"
+ #include "util/u_system_menu_toast.h"
+ #include "util/u_time.h"
+@@ -58,10 +59,21 @@ DEBUG_GET_ONCE_OPTION(menu_toast, "OQVR_MENU_TOAST", NULL)
+ #define TOAST_DROP_M 0.24f
+ #define TOAST_W_M 0.54f
+ #define TOAST_H_M (TOAST_W_M * (float)U_SMT_HEIGHT / (float)U_SMT_WIDTH)
++//! A tester's question: below the middle of the view, facing the eyes, in the panel's pixel size.
++#define CARD_DIST_M 1.0f
++#define CARD_DROP_M 0.42f
++#define CARD_W_M (PANEL_W_M * (float)U_SMC_WIDTH / (float)U_SMP_WIDTH)
++#define CARD_H_M (PANEL_W_M * (float)U_SMC_HEIGHT / (float)U_SMP_WIDTH)
++//! It is placed anew when the wearer has turned or gone this far from it for a while.
++#define CARD_AWAY_COS 0.5f // 60 degrees
++#define CARD_NEAR_M 0.4f
++#define CARD_FAR_M 1.8f
++#define CARD_AWAY_NS (1 * U_TIME_1S_IN_NS)
+ //! The pointer's outer radius on the panel, drawn by the compositor as the panel quad's mark.
+ #define POINTER_RADIUS_M 0.0083f
+ #define RAY_MAX_M 5.0f
+ #define TRIGGER_ON 0.6f
++#define TRIGGER_REST 0.1f
+ #define QUEUE_MAX 4
+ #define STATUS_EVERY_NS (2 * U_TIME_1S_IN_NS)
+ #define EYES_EVERY_NS (250 * U_TIME_1MS_IN_NS) // the floor page's height
+@@ -98,6 +110,7 @@ struct hand
+ 	bool valid;
+ 	struct xrt_pose aim; //!< in the head's tracking space
+ 	bool select, back;
++	bool rest; //!< neither the trigger nor A/X is touched
+ 	float stick_x, stick_y;
+ };
+ 
+@@ -137,7 +150,9 @@ struct lane
+ //! A picture drawn on the CPU and shown as a quad: its swapchain, the draw thread's staging buffer, the images' use.
+ struct picture
+ {
++	const char *name; //!< for the log
+ 	uint32_t width, height;
++	float w_m, h_m;
+ 	//! The draw thread's (xsc is read by the compositor thread once an image is ready).
+ 	struct xrt_swapchain *xsc;
+ 	bool failed;
+@@ -177,12 +192,15 @@ struct menu
+ 	//! Under lock: the notice to draw.
+ 	struct u_system_menu_toast toast_draw;
+ 	bool toast_want;
++	//! Under lock: the question to draw.
++	struct u_system_menu_card card_draw;
++	bool card_want;
+ 
+ 	struct lane lanes[LANE_COUNT];
+ 	pthread_t draw_thread;
+ 	bool draw_started;
+ 
+-	struct picture panel_pic, toast_pic;
++	struct picture panel_pic, toast_pic, card_pic;
+ 
+ 	//! The draw thread's: what it drew last.
+ 	bool bgra;
+@@ -195,6 +213,7 @@ struct menu
+ 
+ 	//! Published by the draw thread (atomic): the notice's version its newest image shows.
+ 	uint32_t toast_ready;
++	uint32_t card_ready; //!< the same of the question
+ 
+ 	//! The compositor thread's.
+ 	bool was_open;
+@@ -209,6 +228,17 @@ struct menu
+ 	bool toast_wanted; //!< this frame
+ 	struct u_system_menu_toast toast;
+ 	uint32_t monitor_seq;
++	struct u_system_menu_card card;
++	uint32_t card_seq;
++	bool card_wanted; //!< this frame
++	bool card_placed;
++	bool card_seen;  //!< the last frame had it, for a wearer
++	uint32_t card_told; //!< the question the daemon knows to be in view
++	int64_t card_away_ns; //!< the wearer is away from it since then, 0: is not
++	struct xrt_pose card_pose;
++	struct xrt_vec2 card_pointer;
++	uint32_t card_drawn; //!< the version given to the draw thread
++	bool card_took[2];  //!< the hand's inputs are taken from the clients
+ };
+ 
+ static inline struct menu *
+@@ -615,10 +645,8 @@ setup_drawing(struct menu *m, struct picture *pic)
+ 	}
+ 	pic->staging_map = map;
+ 
+-	bool panel = pic == &m->panel_pic;
+-	U_LOG_I("System menu: %s %ux%u px (%.2f x %.2f m, %.1f m ahead), format %u; drawn on change only, one layer.",
+-	        panel ? "panel" : "notice", pic->width, pic->height, (double)(panel ? PANEL_W_M : TOAST_W_M),
+-	        (double)(panel ? PANEL_H_M : TOAST_H_M), (double)(panel ? PANEL_DIST_M : TOAST_DIST_M), format);
++	U_LOG_I("System menu: %s %ux%u px (%.2f x %.2f m), format %u; drawn on change only, one layer.", pic->name,
++	        pic->width, pic->height, (double)pic->w_m, (double)pic->h_m, format);
+ 	return true;
+ }
+ 
+@@ -648,6 +676,29 @@ draw_toast(struct menu *m, const struct u_system_menu_toast *t)
+ 	        (double)(t1 - t0) / 1e6, (double)(t2 - t1) / 1e6, index >= 0 ? "" : " (failed: not shown)");
+ }
+ 
++//! The question @p c drawn and published (draw thread, no lock held).
++static void
++draw_card(struct menu *m, const struct u_system_menu_card *c)
++{
++	struct picture *pic = &m->card_pic;
++	if (pic->failed) {
++		return;
++	}
++	if (pic->xsc == NULL && !setup_drawing(m, pic)) {
++		pic->failed = true;
++		return;
++	}
++	u_smc_draw(c, pic->staging_map);
++	swizzle(m, pic);
++	int index = upload(pic);
++	if (index >= 0) {
++		__atomic_store_n(&pic->ready_index, index, __ATOMIC_RELEASE);
++		__atomic_store_n(&m->card_ready, c->id, __ATOMIC_RELEASE);
++	} else {
++		U_LOG_W("System menu: question %u: its picture could not be copied.", c->id);
++	}
++}
++
+ /*!
+  * Set the floor (draw thread, which waits for nothing slow; entered and left with the lock held). Every height changes
+  * with the floor, so the open panel gets the same change: it stays where the wearer sees it.
+@@ -702,6 +753,14 @@ draw_thread(void *ptr)
+ 			pthread_mutex_lock(&m->lock);
+ 			continue;
+ 		}
++		if (m->card_want) {
++			m->card_want = false;
++			struct u_system_menu_card c = m->card_draw;
++			pthread_mutex_unlock(&m->lock);
++			draw_card(m, &c);
++			pthread_mutex_lock(&m->lock);
++			continue;
++		}
+ 		bool want = m->open && !m->panel_pic.failed && (!m->drawn_any || m->panel.version != m->drawn_version);
+ 		int64_t now = os_monotonic_get_ns();
+ 		if (want && m->upload_fails > 0 && now < m->upload_next_ns) {
+@@ -795,13 +854,11 @@ to_head_space(struct xrt_device *head, struct xrt_device *xdev, struct xrt_pose
+ 	math_pose_transform(&inv, &world, pose);
+ }
+ 
+-static bool
+-place(struct menu *m, struct xrt_device *head, int64_t at_ns)
++//! A pose @p dist_m ahead of the head @p h (yaw only) and @p drop_m below it. Returns the yaw.
++static float
++place_ahead(const struct xrt_pose *head, float dist_m, float drop_m, struct xrt_pose *out)
+ {
+-	struct xrt_pose h;
+-	if (!get_pose(head, XRT_INPUT_GENERIC_HEAD_POSE, at_ns, &h)) {
+-		return false;
+-	}
++	const struct xrt_pose h = *head;
+ 	struct xrt_vec3 minus_z = {0.0f, 0.0f, -1.0f}, f;
+ 	math_quat_rotate_vec3(&h.orientation, &minus_z, &f);
+ 	float len = sqrtf(f.x * f.x + f.z * f.z);
+@@ -812,9 +869,19 @@ place(struct menu *m, struct xrt_device *head, int64_t at_ns)
+ 		f.z /= len;
+ 	}
+ 	float yaw = atan2f(-f.x, -f.z);
+-	m->pose.orientation = (struct xrt_quat){0.0f, sinf(yaw * 0.5f), 0.0f, cosf(yaw * 0.5f)};
+-	m->pose.position = (struct xrt_vec3){h.position.x + f.x * PANEL_DIST_M, h.position.y - PANEL_DROP_M,
+-	                                     h.position.z + f.z * PANEL_DIST_M};
++	out->orientation = (struct xrt_quat){0.0f, sinf(yaw * 0.5f), 0.0f, cosf(yaw * 0.5f)};
++	out->position = (struct xrt_vec3){h.position.x + f.x * dist_m, h.position.y - drop_m, h.position.z + f.z * dist_m};
++	return yaw;
++}
++
++static bool
++place(struct menu *m, struct xrt_device *head, int64_t at_ns)
++{
++	struct xrt_pose h;
++	if (!get_pose(head, XRT_INPUT_GENERIC_HEAD_POSE, at_ns, &h)) {
++		return false;
++	}
++	float yaw = place_ahead(&h, PANEL_DIST_M, PANEL_DROP_M, &m->pose);
+ 	m->placed = true;
+ 	U_LOG_I("System menu: panel placed %.1f m ahead (yaw %.0f deg), at x %.2f y %.2f z %.2f.", (double)PANEL_DIST_M,
+ 	        (double)(yaw * 180.0f / (float)M_PI), (double)m->pose.position.x, (double)m->pose.position.y,
+@@ -822,9 +889,9 @@ place(struct menu *m, struct xrt_device *head, int64_t at_ns)
+ 	return true;
+ }
+ 
+-//! Where the ray @p aim meets the panel, in panel pixels. False if it does not.
++//! Where the ray @p aim meets the picture @p pic at @p panel, in its pixels. False if it does not.
+ static bool
+-ray_hit(const struct xrt_pose *panel, const struct xrt_pose *aim, float *out_x, float *out_y)
++ray_hit(const struct picture *pic, const struct xrt_pose *panel, const struct xrt_pose *aim, float *out_x, float *out_y)
+ {
+ 	struct xrt_pose inv;
+ 	math_pose_invert(panel, &inv);
+@@ -840,12 +907,12 @@ ray_hit(const struct xrt_pose *panel, const struct xrt_pose *aim, float *out_x,
+ 		return false;
+ 	}
+ 	float x = o.x + d.x * t, y = o.y + d.y * t;
+-	float u = x / PANEL_W_M + 0.5f, v = 0.5f - y / PANEL_H_M;
++	float u = x / pic->w_m + 0.5f, v = 0.5f - y / pic->h_m;
+ 	if (u < 0.0f || u >= 1.0f || v < 0.0f || v >= 1.0f) {
+ 		return false;
+ 	}
+-	*out_x = u * (float)U_SMP_WIDTH;
+-	*out_y = v * (float)U_SMP_HEIGHT;
++	*out_x = u * (float)pic->width;
++	*out_y = v * (float)pic->height;
+ 	return true;
+ }
+ 
+@@ -863,36 +930,58 @@ find_input(struct xrt_device *xdev, enum xrt_input_name name)
+ 	return -1;
+ }
+ 
+-static void
+-read_hand(struct xrt_device *head, struct xrt_device *xdev, int64_t at_ns, struct hand *out)
++static const struct hand_inputs *
++find_profile(struct xrt_device *xdev)
+ {
+-	memset(out, 0, sizeof(*out));
+-	if (xdev == NULL) {
+-		return;
+-	}
+-	const struct hand_inputs *hi = NULL;
+-	for (size_t k = 0; k < ARRAY_SIZE(profiles) && hi == NULL; k++) {
++	for (size_t k = 0; xdev != NULL && k < ARRAY_SIZE(profiles); k++) {
+ 		if (find_input(xdev, profiles[k].aim) >= 0 && find_input(xdev, profiles[k].trigger) >= 0 &&
+ 		    (profiles[k].press == 0 || find_input(xdev, profiles[k].press) >= 0)) {
+-			hi = &profiles[k];
++			return &profiles[k];
+ 		}
+ 	}
++	return NULL;
++}
++
++//! The left and the right controller, NULL for one that is not there.
++static void
++get_hands(struct xrt_system_devices *xsysd, struct xrt_device *dev[2])
++{
++	struct xrt_system_roles roles = XRT_SYSTEM_ROLES_INIT;
++	xrt_system_devices_get_roles(xsysd, &roles);
++	dev[0] = dev[1] = NULL;
++	if (roles.left >= 0 && (size_t)roles.left < xsysd->static_xdev_count) {
++		dev[0] = xsysd->static_xdevs[roles.left];
++	}
++	if (roles.right >= 0 && (size_t)roles.right < xsysd->static_xdev_count) {
++		dev[1] = xsysd->static_xdevs[roles.right];
++	}
++}
++
++static void
++read_hand(struct xrt_device *head, struct xrt_device *xdev, int64_t at_ns, struct hand *out)
++{
++	memset(out, 0, sizeof(*out));
++	out->rest = true;
++	const struct hand_inputs *hi = find_profile(xdev);
+ 	if (hi == NULL) {
+ 		return;
+ 	}
+-	// Only the menu reads the controllers while it is open: the application's actions are inactive (not focused).
++	// A client that has the focus (a question over it) reads them too: the update only copies the newest state.
+ 	if (xrt_device_update_inputs(xdev) != XRT_SUCCESS) {
+ 		return;
+ 	}
+ 	int t = find_input(xdev, hi->trigger);
+ 	if (XRT_GET_INPUT_TYPE(hi->trigger) == XRT_INPUT_TYPE_BOOLEAN) {
+ 		out->select = xdev->inputs[t].value.boolean;
++		out->rest = !out->select;
+ 	} else {
+ 		out->select = xdev->inputs[t].value.vec1.x >= TRIGGER_ON;
++		out->rest = xdev->inputs[t].value.vec1.x < TRIGGER_REST;
+ 	}
+ 	int p = find_input(xdev, hi->press);
+ 	if (p >= 0 && xdev->inputs[p].value.boolean) {
+ 		out->select = true;
++		out->rest = false;
+ 	}
+ 	int b = find_input(xdev, hi->back);
+ 	out->back = b >= 0 && xdev->inputs[b].value.boolean;
+@@ -942,6 +1031,103 @@ toast_frame(struct menu *m, bool open, int64_t now_ns)
+ 	m->toast_wanted = u_smt_wanted(&m->toast, open, now_ns);
+ }
+ 
++//! Place the question, or place it anew for a wearer who turned or went away from it.
++static void
++place_card(struct menu *m, const struct xrt_pose *eyes, int64_t now_ns)
++{
++	struct xrt_vec3 minus_z = {0.0f, 0.0f, -1.0f}, f;
++	math_quat_rotate_vec3(&eyes->orientation, &minus_z, &f);
++	float x = m->card_pose.position.x - eyes->position.x, z = m->card_pose.position.z - eyes->position.z;
++	float dist = sqrtf(x * x + z * z), len = sqrtf(f.x * f.x + f.z * f.z);
++	// Looking straight up or down has no direction.
++	bool away = dist < CARD_NEAR_M || dist > CARD_FAR_M ||
++	            (len > 0.2f && (f.x * x + f.z * z) < CARD_AWAY_COS * len * dist);
++	if (!away || !m->card_placed) {
++		m->card_away_ns = 0;
++	} else if (m->card_away_ns == 0) {
++		m->card_away_ns = now_ns;
++	}
++	if (m->card_placed && (!away || now_ns - m->card_away_ns < CARD_AWAY_NS || u_smc_holds(&m->card))) {
++		return;
++	}
++	place_ahead(eyes, CARD_DIST_M, CARD_DROP_M, &m->card_pose);
++	// Its face to the eyes.
++	float tilt = -atan2f(CARD_DROP_M, CARD_DIST_M);
++	struct xrt_quat yaw = m->card_pose.orientation, pitch = {sinf(tilt * 0.5f), 0.0f, 0.0f, cosf(tilt * 0.5f)};
++	math_quat_rotate(&yaw, &pitch, &m->card_pose.orientation);
++	m->card_away_ns = 0;
++	m->card_placed = true;
++}
++
++//! A tester's question (once per frame, after toast_frame: a warning and the menu come before it).
++static void
++card_frame(struct menu *m, bool open, int64_t now_ns)
++{
++	char line[640];
++	if (u_system_menu_card_line(&m->card_seq, line, sizeof(line))) {
++		u_smc_line(&m->card, line);
++	}
++	bool seen = m->card_seen;
++	m->card_seen = false; // until menu_layers shows it again
++	m->card_wanted = m->card.active && !open && !m->toast_wanted;
++	m->card_placed = m->card_placed && m->card_wanted;
++	if (!m->card_wanted && !u_smc_holds(&m->card) && !m->card_took[0] && !m->card_took[1]) {
++		return;
++	}
++
++	struct xrt_system_devices *xsysd = u_system_menu_get_devices();
++	struct xrt_device *head = xsysd != NULL ? xsysd->static_roles.head : NULL;
++	struct xrt_pose eyes;
++	if (head == NULL) {
++		m->card_wanted = false;
++		return;
++	}
++	m->card_wanted = m->card_wanted && get_pose(head, XRT_INPUT_GENERIC_HEAD_POSE, now_ns, &eyes);
++	if (m->card_wanted) {
++		place_card(m, &eyes, now_ns);
++	}
++
++	struct xrt_device *dev[2];
++	get_hands(xsysd, dev);
++	struct u_smc_hand in[2] = {0};
++	for (int k = 0; k < 2; k++) {
++		struct hand h;
++		read_hand(head, dev[k], now_ns, &h);
++		in[k].press = h.select;
++		in[k].rest = h.rest;
++		in[k].on_card =
++		    m->card_wanted && h.valid && ray_hit(&m->card_pic, &m->card_pose, &h.aim, &in[k].x, &in[k].y);
++	}
++	enum u_smc_answer a = u_smc_update(&m->card, seen && m->card_wanted, in);
++	if (m->card.point >= 0) {
++		const struct u_smc_hand *h = &in[m->card.point];
++		m->card_pointer = (struct xrt_vec2){h->x / (float)U_SMC_WIDTH, h->y / (float)U_SMC_HEIGHT};
++	}
++	if (a != U_SMC_NONE) {
++		m->card_wanted = false;
++		u_system_menu_card_tell(m->card.id, u_smc_word(a));
++		U_LOG_I("System menu: question %u answered: %s.", m->card.id, u_smc_word(a));
++	}
++
++	for (int k = 0; k < 2; k++) {
++		const struct hand_inputs *hi = m->card.ours[k] ? find_profile(dev[k]) : NULL;
++		if ((hi != NULL) != m->card_took[k]) {
++			enum xrt_input_name names[2] = {hi != NULL ? hi->trigger : 0, hi != NULL ? hi->press : 0};
++			u_system_menu_take_inputs(k, hi != NULL ? dev[k] : NULL, names);
++			m->card_took[k] = hi != NULL;
++		}
++	}
++
++	if (m->card_wanted && m->card_drawn != m->card.version) {
++		pthread_mutex_lock(&m->lock);
++		m->card_draw = m->card;
++		m->card_want = true;
++		pthread_cond_broadcast(&m->cond);
++		pthread_mutex_unlock(&m->lock);
++		m->card_drawn = m->card.version;
++	}
++}
++
+ static void
+ menu_frame(struct comp_multi_system_layers *sl, int64_t display_time_ns)
+ {
+@@ -969,6 +1155,7 @@ menu_frame(struct comp_multi_system_layers *sl, int64_t display_time_ns)
+ 		pthread_mutex_unlock(&m->lock);
+ 	}
+ 	toast_frame(m, open, display_time_ns);
++	card_frame(m, open, display_time_ns);
+ 	if (!open) {
+ 		return;
+ 	}
+@@ -982,15 +1169,8 @@ menu_frame(struct comp_multi_system_layers *sl, int64_t display_time_ns)
+ 		return;
+ 	}
+ 
+-	struct xrt_system_roles roles = XRT_SYSTEM_ROLES_INIT;
+-	xrt_system_devices_get_roles(xsysd, &roles);
+-	struct xrt_device *dev[2] = {NULL, NULL};
+-	if (roles.left >= 0 && (size_t)roles.left < xsysd->static_xdev_count) {
+-		dev[0] = xsysd->static_xdevs[roles.left];
+-	}
+-	if (roles.right >= 0 && (size_t)roles.right < xsysd->static_xdev_count) {
+-		dev[1] = xsysd->static_xdevs[roles.right];
+-	}
++	struct xrt_device *dev[2];
++	get_hands(xsysd, dev);
+ 	struct hand hands[2];
+ 	read_hand(head, dev[0], display_time_ns, &hands[0]);
+ 	read_hand(head, dev[1], display_time_ns, &hands[1]);
+@@ -1009,7 +1189,7 @@ menu_frame(struct comp_multi_system_layers *sl, int64_t display_time_ns)
+ 
+ 	struct u_smp_input in = {.now_ns = display_time_ns, .pull = {hands[0].select, hands[1].select}};
+ 	if (h->valid) {
+-		in.ray_hit = ray_hit(&m->pose, &h->aim, &in.x, &in.y);
++		in.ray_hit = ray_hit(&m->panel_pic, &m->pose, &h->aim, &in.x, &in.y);
+ 		in.select = h->select;
+ 		in.back = h->back;
+ 		in.stick_x = h->stick_x;
+@@ -1137,6 +1317,31 @@ toast_quad(struct menu *m, struct xrt_compositor *xc, struct xrt_device *head, i
+ 	xrt_comp_layer_quad(xc, head, m->toast_pic.xsc, &data);
+ }
+ 
++//! The question as one quad layer, with the pointer as the panel has it.
++static void
++card_quad(struct menu *m, struct xrt_compositor *xc, struct xrt_device *head, int64_t display_time_ns)
++{
++	struct xrt_layer_data data = {
++	    .type = XRT_LAYER_QUAD,
++	    .name = XRT_INPUT_GENERIC_HEAD_POSE,
++	    .timestamp = display_time_ns,
++	    .flags = 0,
++	    .flip_y = false,
++	};
++	data.quad.visibility = XRT_LAYER_EYE_VISIBILITY_BOTH;
++	data.quad.sub.image_index = (uint32_t)m->card_pic.cur_index;
++	data.quad.sub.rect.extent.w = U_SMC_WIDTH;
++	data.quad.sub.rect.extent.h = U_SMC_HEIGHT;
++	data.quad.sub.norm_rect = (struct xrt_normalized_rect){0.0f, 0.0f, 1.0f, 1.0f};
++	data.quad.pose = m->card_pose;
++	data.quad.size = (struct xrt_vec2){CARD_W_M, CARD_H_M};
++	if (m->card.point >= 0) {
++		data.quad.mark_center = m->card_pointer;
++		data.quad.mark_radius = POINTER_RADIUS_M;
++	}
++	xrt_comp_layer_quad(xc, head, m->card_pic.xsc, &data);
++}
++
+ //! Take the newest image of @p pic (its use held until another replaces it); false if there is none yet.
+ static bool
+ take_image(struct picture *pic)
+@@ -1160,7 +1365,8 @@ menu_layers(struct comp_multi_system_layers *sl, struct xrt_compositor *xc, int6
+ 	bool panel = m->was_open && m->placed;
+ 	// The notice only once its own picture is there (not the one before it).
+ 	bool toast = m->toast_wanted && __atomic_load_n(&m->toast_ready, __ATOMIC_ACQUIRE) == m->toast.version;
+-	if (!panel && !toast) {
++	bool card = m->card_wanted && __atomic_load_n(&m->card_ready, __ATOMIC_ACQUIRE) == m->card.id;
++	if (!panel && !toast && !card) {
+ 		return;
+ 	}
+ 	struct xrt_system_devices *xsysd = u_system_menu_get_devices();
+@@ -1178,6 +1384,15 @@ menu_layers(struct comp_multi_system_layers *sl, struct xrt_compositor *xc, int6
+ 		sl->shown = sl->shown != NULL ? "the system menu, the monitor's notice" : "the monitor's notice";
+ 		u_smt_shown(&m->toast, display_time_ns);
+ 	}
++	if (card && take_image(&m->card_pic)) {
++		card_quad(m, xc, head, display_time_ns);
++		sl->shown = "a tester's question";
++		m->card_seen = true;
++		if (m->card_told != m->card.id) {
++			m->card_told = m->card.id;
++			u_system_menu_card_tell(m->card.id, NULL);
++		}
++	}
+ }
+ 
+ static void
+@@ -1214,6 +1429,7 @@ menu_committed(struct comp_multi_system_layers *sl)
+ 	struct menu *m = menu(sl);
+ 	release_old(&m->panel_pic);
+ 	release_old(&m->toast_pic);
++	release_old(&m->card_pic);
+ }
+ 
+ static void
+@@ -1240,6 +1456,9 @@ menu_destroy(struct comp_multi_system_layers *sl)
+ 
+ 	destroy_picture(m, &m->panel_pic);
+ 	destroy_picture(m, &m->toast_pic);
++	destroy_picture(m, &m->card_pic);
++	u_system_menu_take_inputs(0, NULL, NULL);
++	u_system_menu_take_inputs(1, NULL, NULL);
+ 
+ 	u_smp_wipe(&m->panel);
+ 	for (int i = 0; i < LANE_COUNT; i++) {
+@@ -1272,13 +1491,34 @@ comp_system_menu_create(struct xrt_compositor_native *xcn)
+ 		m->lanes[i].fd = -1;
+ 	}
+ 	m->have_sock = u_system_menu_daemon_path(m->sock, sizeof(m->sock));
+-	m->panel_pic = (struct picture){
+-	    .width = U_SMP_WIDTH, .height = U_SMP_HEIGHT, .ready_index = -1, .cur_index = -1, .dec_index = -1};
+-	m->toast_pic = (struct picture){
+-	    .width = U_SMT_WIDTH, .height = U_SMT_HEIGHT, .ready_index = -1, .cur_index = -1, .dec_index = -1};
++	m->panel_pic = (struct picture){.name = "panel",
++	                                .width = U_SMP_WIDTH,
++	                                .height = U_SMP_HEIGHT,
++	                                .w_m = PANEL_W_M,
++	                                .h_m = PANEL_H_M,
++	                                .ready_index = -1,
++	                                .cur_index = -1,
++	                                .dec_index = -1};
++	m->toast_pic = (struct picture){.name = "notice",
++	                                .width = U_SMT_WIDTH,
++	                                .height = U_SMT_HEIGHT,
++	                                .w_m = TOAST_W_M,
++	                                .h_m = TOAST_H_M,
++	                                .ready_index = -1,
++	                                .cur_index = -1,
++	                                .dec_index = -1};
++	m->card_pic = (struct picture){.name = "question",
++	                               .width = U_SMC_WIDTH,
++	                               .height = U_SMC_HEIGHT,
++	                               .w_m = CARD_W_M,
++	                               .h_m = CARD_H_M,
++	                               .ready_index = -1,
++	                               .cur_index = -1,
++	                               .dec_index = -1};
+ 	const char *toast = debug_get_option_menu_toast();
+ 	m->toast_on = toast == NULL || strcmp(toast, "off") != 0;
+ 	u_smt_init(&m->toast);
++	u_smc_init(&m->card);
+ 	m->active_hand = 1;
+ 	u_smp_init(&m->panel);
+ 	if (!m->have_sock) {
+diff --git a/src/xrt/compositor/main/comp_system_menu.h b/src/xrt/compositor/main/comp_system_menu.h
+index 676c2dd4..b4ea59aa 100644
+--- a/src/xrt/compositor/main/comp_system_menu.h
++++ b/src/xrt/compositor/main/comp_system_menu.h
+@@ -19,6 +19,10 @@
+  * way. It takes no focus and no input, and starts no frames of its own: with no application running there is none.
+  * OQVR_MENU_TOAST=off: no notices.
+  *
++ * In a test launch a tester's question (u_system_menu_card.h) shows the same way, 1 m ahead and below the middle of the
++ * view, with the pointer. It takes no focus; a hand that points at it has its trigger and A or X taken from the clients
++ * (u_system_menu_take_inputs). The menu, the lock and a notice come before it: it goes, and comes back after them.
++ *
+  * @ingroup comp_main
+  */
+ 
+diff --git a/src/xrt/ipc/server/ipc_server_handler.c b/src/xrt/ipc/server/ipc_server_handler.c
+index 725bfc8e..1350f3eb 100644
+--- a/src/xrt/ipc/server/ipc_server_handler.c
++++ b/src/xrt/ipc/server/ipc_server_handler.c
+@@ -16,6 +16,7 @@
+ #include "util/u_visibility_mask.h"
+ #include "util/u_trace_marker.h"
+ #include "util/u_floor.h"
++#include "util/u_system_menu.h"
+ 
+ #include "server/ipc_server.h"
+ #include "server/ipc_server_handle_helpers.h"
+@@ -231,7 +232,8 @@ send_device_inputs(volatile struct ipc_client_state *ics, struct xrt_device *xde
+ 	volatile struct ipc_client_io_blocks *iob = &ics->client_state.io_blocks;
+ 	// Send inputs as varlen data
+ 	// We don't need to do any filtering, send the inputs as-is.
+-	if (!iob->block_poses && !iob->block_hand_tracking && !iob->block_inputs) {
++	const bool taken = u_system_menu_has_taken(xdev);
++	if (!taken && !iob->block_poses && !iob->block_hand_tracking && !iob->block_inputs) {
+ 		// Send the full input state
+ 		xret = ipc_send(imc, xdev->inputs, input_size);
+ 		IPC_CHK_ALWAYS_RET(ics->server, xret, "ipc_send(inputs)");
+@@ -244,6 +246,9 @@ send_device_inputs(volatile struct ipc_client_state *ics, struct xrt_device *xde
+ 
+ 	memcpy(filtered, xdev->inputs, input_size);
+ 	ipc_server_client_filter_blocked_inputs(ics, filtered, xdev->input_count);
++	if (taken) {
++		u_system_menu_filter_inputs(xdev, filtered, xdev->input_count);
++	}
+ 
+ 	xret = ipc_send(imc, filtered, input_size);
+ 	IPC_CHK_ALWAYS_RET(ics->server, xret, "ipc_send(filtered inputs)");
+diff --git a/src/xrt/ipc/server/ipc_server_handler_io_cache.c b/src/xrt/ipc/server/ipc_server_handler_io_cache.c
+index b789c27e..67980998 100644
+--- a/src/xrt/ipc/server/ipc_server_handler_io_cache.c
++++ b/src/xrt/ipc/server/ipc_server_handler_io_cache.c
+@@ -12,6 +12,7 @@
+ 
+ #include "util/u_logging.h"
+ #include "util/u_misc.h"
++#include "util/u_system_menu.h"
+ 
+ #include "shared/ipc_message_channel.h"
+ #include "shared/ipc_protocol.h"
+@@ -45,6 +46,28 @@
+ 		IPC_CHK_AND_RET((ICS)->server, xret, "ipc_server_objects_get_xic_and_validate");                       \
+ 	} while (0)
+ 
++//! What the system menu took from the clients. The cache has the static devices' inputs one after the other.
++static void
++filter_taken_inputs(volatile struct ipc_client_state *ics, struct xrt_input *inputs, uint32_t input_count)
++{
++	const struct xrt_system_devices *xsysd = ics->server->xsysd;
++	size_t first = 0;
++
++	for (size_t i = 0; i < xsysd->static_xdev_count; i++) {
++		const struct xrt_device *xdev = xsysd->static_xdevs[i];
++		if (xdev == NULL) {
++			continue;
++		}
++		if (first + xdev->input_count > input_count) {
++			return;
++		}
++		if (u_system_menu_has_taken(xdev)) {
++			u_system_menu_filter_inputs(xdev, &inputs[first], (uint32_t)xdev->input_count);
++		}
++		first += xdev->input_count;
++	}
++}
++
+ 
+ /*
+  *
+@@ -154,6 +177,7 @@ ipc_handle_io_cache_read(volatile struct ipc_client_state *ics,
+ 	}
+ 
+ 	ipc_server_client_filter_blocked_inputs(ics, inputs, input_count);
++	filter_taken_inputs(ics, inputs, input_count);
+ 	ipc_server_client_filter_blocked_outputs(ics, outputs, output_count);
+ 
+ 	if (input_count > 0) {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 560d900c..f7b15801 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -28,6 +28,7 @@ set(tests
+     tests_rational
+     tests_relation_chain
+     tests_relation_history
++    tests_system_menu_card
+     tests_system_menu_panel
+     tests_system_menu_toast
+     tests_vector
+diff --git a/tests/tests_system_menu_card.cpp b/tests/tests_system_menu_card.cpp
+new file mode 100644
+index 00000000..83c6be37
+--- /dev/null
++++ b/tests/tests_system_menu_card.cpp
+@@ -0,0 +1,238 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief A tester's question: what the daemon's line gives, whose a press is, the buttons, the picture.
++ */
++
++#include "util/u_system_menu_card.h"
++
++#include "catch_amalgamated.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++#include <vector>
++
++namespace {
++
++std::string
++line(unsigned id, const std::string &text)
++{
++	std::string l = std::to_string(id) + " ";
++	for (unsigned char c : text) {
++		char h[3];
++		std::snprintf(h, sizeof(h), "%02x", c);
++		l += h;
++	}
++	return l;
++}
++
++struct Card
++{
++	u_system_menu_card c{};
++	u_smc_hand h[2]{};
++
++	explicit Card(const std::string &text = "Is the picture steady?")
++	{
++		u_smc_init(&c);
++		CHECK(u_smc_line(&c, line(7, text).c_str()));
++		h[0].rest = h[1].rest = true;
++	}
++	u_smc_answer
++	frame(bool seen = true)
++	{
++		return u_smc_update(&c, seen, h);
++	}
++	//! Hand @p k at button @p a, or off the card.
++	void
++	at(int k, int a)
++	{
++		h[k].on_card = a >= 0;
++		h[k].x = 24.0f + 218.0f * float(a) + 90.0f;
++		h[k].y = U_SMC_HEIGHT - 60.0f;
++	}
++	void
++	pull(int k, bool on)
++	{
++		h[k].press = on;
++		h[k].rest = !on;
++	}
++};
++
++std::vector<uint8_t>
++draw(const u_system_menu_card &c)
++{
++	std::vector<uint8_t> px(size_t(U_SMC_WIDTH) * U_SMC_HEIGHT * 4 + 64, 0xa5);
++	u_smc_draw(&c, px.data());
++	for (size_t i = px.size() - 64; i < px.size(); i++) {
++		REQUIRE(px[i] == 0xa5);
++	}
++	px.resize(px.size() - 64);
++	return px;
++}
++
++//! The rows from @p y0 to @p y1 that hold something other than the background.
++int
++used_rows(const std::vector<uint8_t> &px, int y0, int y1)
++{
++	int n = 0;
++	for (int y = y0; y < y1; y++) {
++		for (int x = 0; x < U_SMC_WIDTH; x++) {
++			if (px[(size_t(y) * U_SMC_WIDTH + x) * 4] != px[0]) {
++				n++;
++				break;
++			}
++		}
++	}
++	return n;
++}
++
++} // namespace
++
++TEST_CASE("question: each button gives its answer, once")
++{
++	for (int a = 0; a < U_SMC_COUNT; a++) {
++		for (int k = 0; k < 2; k++) {
++			Card x;
++			x.at(k, a);
++			CHECK(x.frame() == U_SMC_NONE);
++			CHECK(x.c.hover == a);
++			CHECK(x.c.point == k);
++			x.pull(k, true);
++			CHECK(x.frame() == a);
++			CHECK_FALSE(x.c.active);
++			CHECK(x.frame() == U_SMC_NONE);
++			// The daemon did not hear of it yet, or says it again: not shown a second time.
++			CHECK_FALSE(u_smc_line(&x.c, line(7, "Is the picture steady?").c_str()));
++			CHECK_FALSE(x.c.active);
++			CHECK(u_smc_line(&x.c, line(8, "And now?").c_str()));
++			CHECK(x.c.active);
++		}
++	}
++	CHECK(std::string(u_smc_word(U_SMC_PROBLEM)) == "problem");
++}
++
++TEST_CASE("question: a press belongs to whom it began with")
++{
++	// Begun on the card: its own until it is let go, also off the card and after the card.
++	Card x;
++	x.at(1, U_SMC_OK);
++	x.frame();
++	CHECK(x.c.ours[1]);
++	CHECK_FALSE(x.c.ours[0]); // the other hand is the application's
++	x.pull(1, true);
++	CHECK(x.frame() == U_SMC_OK);
++	x.at(1, -1);
++	x.frame(false);
++	CHECK(u_smc_holds(&x.c));
++	x.pull(1, false);
++	x.frame(false);
++	CHECK_FALSE(u_smc_holds(&x.c));
++
++	// Begun elsewhere: the application's, and no answer over the card.
++	Card y;
++	y.pull(1, true);
++	y.frame();
++	y.at(1, U_SMC_STOP);
++	CHECK(y.frame() == U_SMC_NONE);
++	CHECK_FALSE(y.c.ours[1]);
++	CHECK(y.c.point == -1);
++	y.pull(1, false);
++	y.frame();
++	CHECK(y.c.ours[1]);
++
++	// A trigger half pulled as it comes onto the card is not at rest.
++	Card z;
++	z.h[1].rest = false;
++	z.at(1, U_SMC_STOP);
++	z.frame();
++	z.h[1].press = true;
++	CHECK(z.frame() == U_SMC_NONE);
++
++	// Beside the buttons: the card's press, no answer.
++	Card w;
++	w.at(1, U_SMC_OK);
++	w.h[1].y = 40.0f;
++	w.frame();
++	w.pull(1, true);
++	CHECK(w.frame() == U_SMC_NONE);
++	CHECK(w.c.ours[1]);
++	CHECK(w.c.active);
++}
++
++TEST_CASE("question: not in view, no answer")
++{
++	Card x;
++	x.at(1, U_SMC_OK);
++	x.frame(false); // a warning, the menu, the headset off the face
++	CHECK_FALSE(x.c.ours[1]);
++	x.pull(1, true);
++	CHECK(x.frame(false) == U_SMC_NONE);
++	CHECK(x.frame(true) == U_SMC_NONE); // back under a pulled trigger
++	CHECK(x.c.active);
++
++	// Gone from the daemon (asleep), and back.
++	CHECK(u_smc_line(&x.c, "none"));
++	CHECK_FALSE(x.c.active);
++	CHECK(u_smc_line(&x.c, line(7, "Is the picture steady?").c_str()));
++	CHECK(x.c.active);
++}
++
++TEST_CASE("question: only a whole line is one")
++{
++	for (const char *l : {"", "none", "7", "7 ", "7 4", "7 4g", "0 41", "x 41", "-1 41", "99999999999 41"}) {
++		u_system_menu_card c;
++		u_smc_init(&c);
++		CHECK_FALSE(u_smc_line(&c, l));
++		CHECK_FALSE(c.active);
++	}
++	u_system_menu_card c;
++	u_smc_init(&c);
++	CHECK_FALSE(u_smc_line(&c, line(1, std::string(U_SMC_TEXT + 1, 'a')).c_str()));
++	CHECK(u_smc_line(&c, line(1, "$(reboot)\n'\"`;%s\x7f").c_str()));
++	CHECK(std::string(c.text) == "$(reboot)?'\"`;%s?");
++}
++
++TEST_CASE("question: the picture")
++{
++	const int text_end = U_SMC_HEIGHT - 24 - 72 - 24, buttons = U_SMC_HEIGHT - 24 - 72;
++	std::string words;
++	while (words.size() < U_SMC_TEXT) {
++		words += "turn slowly to the left and look at the edge of it; ";
++	}
++	words.resize(U_SMC_TEXT);
++	// No blank to break at, and words that each leave half a line empty.
++	std::string solid(U_SMC_TEXT, 'W'), halves;
++	while (halves.size() + 28 <= U_SMC_TEXT) {
++		halves += std::string(27, 'M') + " ";
++	}
++	for (const std::string &t : {std::string("OK?"), words, solid, halves}) {
++		Card x(t);
++		auto px = draw(x.c);
++		CHECK(used_rows(px, 24, text_end) > 8);
++		CHECK(used_rows(px, text_end, buttons) == 0); // all of the text is above the buttons
++		CHECK(used_rows(px, buttons, buttons + 72) == 72);
++		x.at(1, U_SMC_REPEAT);
++		x.frame();
++		CHECK(draw(x.c) != px);
++	}
++	const char *out = std::getenv("CARD_PPM");
++	if (out != nullptr) {
++		Card x("Turn your head slowly to the left and back. Does the edge of the room stay still? Press OK if it "
++		       "does, Problem if it moves or shakes.");
++		x.at(1, U_SMC_PROBLEM);
++		x.frame();
++		Card y(words);
++		for (const auto &[c, n] : {std::pair{&x, ".1.ppm"}, std::pair{&y, ".2.ppm"}}) {
++			auto px = draw(c->c);
++			FILE *f = std::fopen((std::string(out) + n).c_str(), "wb");
++			REQUIRE(f != nullptr);
++			std::fprintf(f, "P6 %d %d 255\n", U_SMC_WIDTH, U_SMC_HEIGHT);
++			for (size_t i = 0; i < px.size(); i += 4) {
++				std::fwrite(&px[i], 1, 3, f);
++			}
++			std::fclose(f);
++		}
++	}
++}
