@@ -1507,6 +1507,20 @@ v_prepare() {
 		say ok volume "the volume ($(mib "$VSIZE") MiB) passed its check"
 		mark volume
 	fi
+	# The read-only add-on image: its facts for the app's manifest (read only; a failure leaves only it out).
+	# Before the quiesce: reading the whole image takes seconds, in which Android would warn of lost tracking.
+	if [ "${ADDON:-0}" = 1 ]; then
+		if addon_check; then
+			fact addon_ok 1
+			fact addon_size "$ASIZE"
+			fact addon_sha256 "$ASHA"
+			say ok addon "the add-on image ($(awk -v s="$ASIZE" 'BEGIN { printf "%d", s / 1048576 }') MiB, sha256 $(echo "$ASHA" | cut -c 1-12)) goes along"
+		else
+			fact addon_ok 0
+			say warn addon "the add-on image stays on Android: $AWHY"
+		fi
+		mark addon
+	fi
 	wifi_off
 	mark wifi
 	quiesce
@@ -1520,19 +1534,6 @@ v_prepare() {
 	check_pools "$WORK/reserved.txt"
 	mark ionsec
 	pack_age
-	# The read-only add-on image: its facts for the app's manifest (read only; a failure leaves only it out).
-	if [ "${ADDON:-0}" = 1 ]; then
-		if addon_check; then
-			fact addon_ok 1
-			fact addon_size "$ASIZE"
-			fact addon_sha256 "$ASHA"
-			say ok addon "the add-on image ($(awk -v s="$ASIZE" 'BEGIN { printf "%d", s / 1048576 }') MiB, sha256 $(echo "$ASHA" | cut -c 1-12)) goes along"
-		else
-			fact addon_ok 0
-			say warn addon "the add-on image stays on Android: $AWHY"
-		fi
-		mark addon
-	fi
 	leave_watch
 	say ok prepare "prepared"
 }
