@@ -206,8 +206,8 @@ the lobby gives it up. With "Connect automatically" on, it then tries the PC eve
 
 ## Steam Link
 
-With [SteamVR imported](#get-steamvr), the system menu has **Steam Link**. It streams from SteamVR on your PC, for up to an
-hour. **End, lobby** ends it. The lobby comes back after every stream and says why it ended; after a stop for heat, or a
+With [SteamVR imported](#get-steamvr), the system menu has **Steam Link**. It streams from SteamVR on your PC, until
+**End, lobby** ends it. The lobby comes back after every stream and says why it ended; after a stop for heat, or a
 sleep, press the power key for it. **Experimental.**
 
 On the PC, once:
