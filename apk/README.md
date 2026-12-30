@@ -31,6 +31,8 @@ A launch goes like this:
 3. The app adds this boot's secure memory ranges to the device tree, so that Linux never touches them, and names the
    headset's display panel in it, so that the panel gets its own start-up commands. The script checks that name again
    before the jump.
+   When Android has made memory secure in the place Linux itself goes, the launch stops and says so. The report names
+   the ranges and what holds them (`ionsec_blocked` in `launch-state`).
 4. `launch.sh jump` checks everything once more, turns the display off and loads the kexec loader.
 
 A stop at any point undoes what the launch changed, also when the app is killed before the jump. What does not come back is

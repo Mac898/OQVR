@@ -222,7 +222,7 @@ public class JobTest {
     private static void refusals() {
         String other = SelfCheck.refusal("no such step", "x")[0];
         for (String s : new String[] {"root", "battery", "display", "password", "space", "busy", "cleanup", "timeout",
-            "unfinished", "app", "volume", "stage", "restart", "creating"}) {
+            "unfinished", "app", "volume", "stage", "restart", "creating", "memory"}) {
             check("refusal: " + s, !SelfCheck.refusal(s, "x")[0].equals(other));
         }
     }

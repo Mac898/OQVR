@@ -345,6 +345,15 @@ final class Fdt {
     // The loader's window (kernel, initrd, device tree): the next kernel has it reserved before it marks these blocks.
     static final long WINDOW_LO = 0x90000000L, WINDOW_HI = 0x93400000L;
 
+    // Android's secure ranges leave no room for Linux: a state of this Android, not a fault of the app's files.
+    static final class NoRoomException extends IOException {
+        private static final long serialVersionUID = 1;
+
+        NoRoomException(String why) {
+            super(why);
+        }
+    }
+
     static final class Joined {
         final List<long[]> blocks;
         final int before;
@@ -431,7 +440,7 @@ final class Fdt {
     // smallest gap, where the gap lies inside one /memory range and touches nothing this device tree reserves (the
     // loader's window, /chosen's initrd, /memreserve/, every /reserved-memory child, no-map or not). A joined gap
     // becomes no-map too: only more memory is withheld, never less, and every secure range stays inside a block.
-    // Refuses (IOException, before anything is loaded) when no joinable gap is left above MAX_BLOCKS, or when a
+    // Refuses (NoRoomException, before anything is loaded) when no joinable gap is left above MAX_BLOCKS, or when a
     // block overlaps a range the next kernel has reserved already (it would refuse that block whole and leave its
     // secure pages mapped). The same rule and messages as the host's jump script.
     Joined joinBlocks(List<long[]> merged) throws IOException {
@@ -505,7 +514,7 @@ final class Fdt {
                 }
             }
             if (best < 0) {
-                throw new IOException("ionsec: cannot merge " + n0 + " blocks to <= " + MAX_BLOCKS
+                throw new NoRoomException("ionsec: cannot merge " + n0 + " blocks to <= " + MAX_BLOCKS
                         + " (no joinable gap left at " + m.size() + ")");
             }
             m.get(best)[1] = m.remove(best + 1)[1];
@@ -519,7 +528,7 @@ final class Fdt {
             }
         }
         if (bad.length() > 0) {
-            throw new IOException("ionsec: block(s) overlap a reserved range and would stay mapped:" + bad);
+            throw new NoRoomException("ionsec: block(s) overlap a reserved range and would stay mapped:" + bad);
         }
         return new Joined(m, n0, (s1 - s0) >> 20);
     }

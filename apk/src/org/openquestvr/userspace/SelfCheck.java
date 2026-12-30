@@ -147,6 +147,10 @@ final class SelfCheck {
             case "iomem":
                 return new String[] {"This Quest OS build is not like the tested one", "do not launch on this "
                         + "build. Make a report on the Reports page and send it, so it can be looked at"};
+            case "memory":
+                return new String[] {"Android's secure memory is in the way", "press Launch again: Android moves this "
+                        + "memory around. If it happens again, restart the headset, then launch. If it still does, make "
+                        + "a report on the Reports page and send it"};
             case "model":
                 return new String[] {"This headset is not a Quest 2", "this app starts Linux on a Quest 2 only. Nothing "
                         + "was changed"};

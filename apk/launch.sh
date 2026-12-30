@@ -1214,10 +1214,59 @@ list_secure() {
 	RANGES=$*
 }
 
-# prepare's list, which the app reserves in the launch's device tree.
+# The secure ranges (RANGES) that are where Linux itself goes, one a line: a range whose 2 MiB blocks touch the loader's
+# window or a region that Linux's own list LIST has reserved for its use (not no-map). The app cannot keep Linux away from
+# such a range (Fdt.joinBlocks has the same rule and looks again).
+ranges_in_the_way() {
+	{ grep '^r ' "$1" 2>/dev/null; for r in $RANGES; do echo "c $r"; done; } | awk -v lo="$WIN_LO" -v hi="$WIN_HI" '
+	function hex(s,   i, v) { v = 0; s = tolower(s); sub(/^0x/, "", s)
+		for (i = 1; i <= length(s); i++) v = v * 16 + index("0123456789abcdef", substr(s, i, 1)) - 1
+		return v }
+	BEGIN { M = 2097152; n = 1; b[1] = hex(lo); e[1] = hex(hi) }
+	$1 == "r" && $5 != "no-map" { n++; b[n] = hex($2); e[n] = b[n] + hex($3); next }
+	$1 == "c" { split($2, p, "-"); x = hex(p[1]); y = hex(p[2]); x -= x % M; if (y % M) y += M - y % M
+		for (k = 1; k <= n; k++) if (x < e[k] && b[k] < y) { print $2; next } }'
+}
+
+# For the report: the ranges $1 (one a line), at most 16, each with whose memory it is, from the kernel log that
+# list_secure read (log). ion_secmap names a buffer (its heap, flags and size) before that buffer's ranges, and prints a
+# range only when the next one begins, so a range belongs to the buffer named when the one before it was printed. What
+# comes after all of a buffer has no name there: a page kept for reuse, or the GPU driver's.
+range_owners() {
+	echo "$log" | awk -v want="$(echo "$1" | tr '\n' ' ')" '
+	function hex(s,   i, v) { v = 0
+		for (i = 3; i <= length(s); i++) v = v * 16 + index("0123456789abcdef", substr(s, i, 1)) - 1
+		return v }
+	BEGIN { n = split(want, w, " "); for (i = 1; i <= n; i++) blocked[w[i]] = 1 }
+	/ionsec: begin/ { id = 0; left = 0; name = ""; run = 0; rname = ""; rleft = 0; started = 0; c = 0; out = ""; next }
+	match($0, /ionsec: (buffer|deferred) heap=.* size=[0-9]+/) {
+		s = substr($0, RSTART + 8, RLENGTH - 8); id++; name = s; sub(/ size=.*/, "", name); sub(/.* size=/, "", s); left = s + 0
+		if (!started) { run = id; rname = name; rleft = left; started = 1 }
+		next }
+	match($0, /ionsec: smmu [^ ]+ [^ ]+ ias=/) {
+		id++; name = substr($0, RSTART + 8, RLENGTH - 13) " page table"; left = 1e15; next }
+	match($0, /ionsec: 0x[0-9a-f]+-0x[0-9a-f]+/) {
+		r = substr($0, RSTART + 8, RLENGTH - 8); split(r, p, "-"); len = hex(p[2]) - hex(p[1])
+		if ((r in blocked) && ++c <= 16) { t = r; gsub(/0x0+/, "0x", t)
+			out = out (c > 1 ? "; " : "") t " " (rname == "" ? "no buffer (kept for reuse, or the GPU driver)" : rname) }
+		if (run == id) left -= len; else if (len > rleft) left -= len - rleft
+		run = id; rname = left > 0 ? name : ""; rleft = left > 0 ? left : 0; started = 1 }
+	END { print out (c > 16 ? "; and " c - 16 " more" : "") }'
+}
+
+# What the user is told when Android's secure memory stops the launch. What prepare or jump had changed is undone.
+SECURE_STOP="Linux was not started and nothing was changed"
+
+# prepare's list, which the app reserves in the launch's device tree. A range where Linux itself goes is a stop.
 ionsec() {
 	list_secure
+	blocked=$(ranges_in_the_way "$WORK/reserved.txt")
 	set -- $RANGES
+	if [ -n "$blocked" ]; then
+		nblocked=$(echo "$blocked" | grep -c .)
+		fact ionsec_blocked "$nblocked of $# ranges: $(range_owners "$blocked")"
+		nogo memory "Android has given its secure part (protected graphics and video) memory in the place Linux needs ($nblocked of $# ranges, the first $(echo "$blocked" | head -n 1 | sed 's/0x0*/0x/g')). $SECURE_STOP"
+	fi
 	for r in "$@"; do emit "OQVR_IONSEC $r"; done
 	say ok ionsec "$# secure ranges"
 }
@@ -1233,7 +1282,7 @@ ionsec_again() {
 	shift 3 2>/dev/null
 	fact ionsec_again "$total ranges, not reserved $miss${1:+: $*}"
 	[ "$miss" = 0 ] ||
-		nogo ionsec "Android made memory secure since the launch was prepared: $miss of $total ranges are not reserved ($*). Try again"
+		nogo memory "Android has given its secure part more memory since the launch was prepared ($miss of $total ranges are not reserved: $*). $SECURE_STOP"
 	say ok ionsec "$total secure ranges just before the jump, all reserved"
 }
 

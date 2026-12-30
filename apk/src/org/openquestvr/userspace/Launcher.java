@@ -363,11 +363,18 @@ final class Launcher {
     // The APK's device tree with the secure ranges reserved, the battery pack's age, this headset's display panel
     // (launch.sh reads its name, and before the jump checks the panel in the finished file against it) and, for a
     // storage chip that needs it, the power cycle at its start.
-    private byte[] launchDtb(byte[] apkDtb, Entries ent) throws IOException {
+    private byte[] launchDtb(byte[] apkDtb, Entries ent) throws IOException, Stop {
         long initrd = ent.length(INITRAMFS) + ent.slot;
         Fdt fdt = Fdt.parse(apkDtb);
         fdt.checkLaunchNodes(initrd);
-        Fdt.Joined joined = fdt.joinBlocks(Fdt.mergeRanges(script.ionsec));
+        Fdt.Joined joined;
+        try {
+            joined = fdt.joinBlocks(Fdt.mergeRanges(script.ionsec));
+        } catch (Fdt.NoRoomException e) {
+            throw new Stop("memory", "Android's secure part (protected graphics and video) holds memory in too many "
+                    + "places or where Linux needs it (" + e.getMessage() + "). Linux was not started and nothing was "
+                    + "changed");
+        }
         out.say("launch: " + joined.line());
         fdt.addIonsec(joined.blocks);
         boolean aged = fdt.setPackAge(script.facts.get("pack_age"));
