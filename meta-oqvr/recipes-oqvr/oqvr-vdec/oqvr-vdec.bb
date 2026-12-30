@@ -21,8 +21,8 @@ do_compile() {
 }
 
 do_install() {
-	install -D -m 0755 ${B}/oqvr-vdec ${D}/opt/oqvr/bin/oqvr-vdec
+	install -D -m 0755 ${B}/oqvr-vdec ${D}${nonarch_libdir}/oqvr/bin/oqvr-vdec
 }
 
-FILES:${PN} = "/opt/oqvr/bin/oqvr-vdec"
-OQVR_DEPLOY_FILES = "/opt/oqvr/bin/oqvr-vdec"
+FILES:${PN} = "${nonarch_libdir}/oqvr/bin/oqvr-vdec"
+OQVR_DEPLOY_FILES = "${nonarch_libdir}/oqvr/bin/oqvr-vdec"

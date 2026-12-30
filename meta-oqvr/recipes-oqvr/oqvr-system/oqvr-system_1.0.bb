@@ -6,7 +6,7 @@ oqvr-wifi-ps, oqvr-logcap) in /usr/bin and the libraries they share with \
 stage 1's own programs (initramfs/lib) in /usr/lib/oqvr; the power key's daemon oqvr-sleepd and the menus' \
 backend oqvr-menud built for the image's glibc; the kernel-log patterns; the optics maker and lens profile; \
 Bluetooth's start script and WirePlumber setting; the read-write volume tool oqvr-rwvol and the \
-copier of the session's logs onto it, oqvr-logsave; the applications' root's set manager oqvr-apps; the Wi-Fi lease script. \
+copier of the session's logs onto it, oqvr-logsave; the installer of the programs' packages (oqvr-packages); the Wi-Fi lease script. \
 The units that run them: oqvr-units."
 LICENSE = "GPL-2.0-only & GPL-3.0-or-later"
 LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/GPL-2.0-only;md5=801f80980d171dd6425610833a22dbe6 \
@@ -61,15 +61,17 @@ do_install() {
 	# The read-write volume: root only. Its mke2fs and e2fsck: the image's postprocess (oqvr-image).
 	install -D -m 0700 ${B}/oqvr-rwvol ${D}/usr/local/sbin/oqvr-rwvol
 	install -D -m 0700 ${B}/oqvr-logsave ${D}/usr/local/sbin/oqvr-logsave
-	# The applications' root: its set manager, the check of what is added, opkg's configuration, its feed's (not in use yet)
-	# and its runner.
-	install -m 0755 ${S}/rootfs/apps/oqvr-apps ${S}/rootfs/apps/oqvr-apps-check ${S}/rootfs/apps/oqvr-launch \
+	# The programs, which are packages in a folder of the headset's storage: their installer, the check of other people's
+	# packages, opkg's configuration, its feed's (not in use yet) and its runner; the folder's mount point; the directory in it where systemd finds the
+	# programs' units; the programs that the image's own call by these names; the mount point of the user's SteamVR.
+	install -m 0755 ${S}/rootfs/apps/oqvr-packages ${S}/rootfs/apps/oqvr-packages-check ${S}/rootfs/apps/oqvr-launch \
 		${S}/rootfs/apps/oqvr-programs ${D}${bindir}/
-	install -d ${D}${datadir}/oqvr-apps
-	install -m 0644 ${S}/rootfs/apps/opkg.conf ${S}/rootfs/apps/feed.conf ${S}/rootfs/apps/opkg-run \
-		${D}${datadir}/oqvr-apps/
+	install -d ${D}${nonarch_libdir}/oqvr/packages ${D}/opt/oqvr ${D}/opt/steamvr ${D}/usr/local/lib/systemd
+	install -m 0644 ${S}/rootfs/apps/opkg.conf ${S}/rootfs/apps/feed.conf ${S}/rootfs/apps/opkg-run ${D}${nonarch_libdir}/oqvr/packages/
+	ln -s /opt/oqvr/lib/systemd/system ${D}/usr/local/lib/systemd/system
+	for p in oqvr-steamvr oqvr-wayvr oqvr-open; do ln -s /opt/oqvr/bin/$p ${D}${bindir}/$p; done
 	# The tracking calibration checker the bring-up's tcal stage runs.
-	install -D -m 0755 ${S}/userspace/slam/oqvr-tcal ${D}/opt/oqvr/bin/oqvr-tcal
+	install -D -m 0755 ${S}/userspace/slam/oqvr-tcal ${D}${nonarch_libdir}/oqvr/bin/oqvr-tcal
 	# The Wi-Fi interface's lease: its address, default route and DNS servers.
 	install -D -m 0755 ${S}/rootfs/udhcpc/wlan-lease.script ${D}/usr/local/share/udhcpc/wlan-lease.script
 }
@@ -81,8 +83,8 @@ oqvr_rwvol_selftest() {
 	${B}/oqvr-rwvol-native --selftest
 }
 
-FILES:${PN} = "${bindir} ${nonarch_libdir}/oqvr ${sysconfdir} ${datadir}/oqvr-optics ${datadir}/oqvr-apps /usr/local ${localstatedir}/lib/bluetooth /opt/oqvr/bin"
+FILES:${PN} = "${bindir} ${nonarch_libdir}/oqvr ${sysconfdir} ${datadir}/oqvr-optics /opt/oqvr /opt/steamvr /usr/local ${localstatedir}/lib/bluetooth"
 # The Python split packages the programs above import beyond python3-core: json (oqvr-tcal, make_optics.py), compression
-# and shell (oqvr-apps-check reads package files).
+# and shell (oqvr-packages-check reads package files).
 # The optics stage runs make_optics.py with the image's own python3. iw: oqvr-wifi-ps.
 RDEPENDS:${PN} = "busybox iw util-linux-flock python3-core python3-json python3-compression python3-shell oqvr-netguard"

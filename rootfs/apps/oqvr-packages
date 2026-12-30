@@ -1,0 +1,540 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# oqvr-packages: the VR programs (Monado, WiVRn, Steam Link, the lobby) and what the user installs beside them, as opkg
+# packages in one folder, /opt/oqvr. Root.
+#
+# The folder is STORE on the app's read-write volume, one per series (0.7), or RAM on a boot without the volume, which is
+# for development. The root image is read-only and brings the packages of its release (SHIPPED/ipk, a package source of
+# opkg's), and opkg's records of its own packages (SHIPPED/base), so that a package may depend on them and none replaces
+# one. opkg's records of the folder are in it, in .opkg. Everybody else sees the folder read-only.
+#
+#   oqvr-packages open             the folder mounted at /opt/oqvr, once per boot, before the lobby. The first start of a
+#                                  release installs the shipped packages (one that is there in a newer version stays, one
+#                                  in the same version is installed again, for its files may be others),
+#                                  later starts install nothing; what a cut left is installed again
+#   oqvr-packages up               after a change of the programs: does the lobby come up (a picture, and UP_SECS more)?
+#                                  If not: the shipped packages installed over what is there; if that does not help, the
+#                                  folder emptied and they are installed new; if that does not either, back to Android
+#   oqvr-packages install [--ours] [--accept] [--scripts] FILE.ipk...
+#                                  --ours: of this project, as they are, scripts too. Without it: anybody's, read first
+#                                  by oqvr-packages-check, which refuses what such a package may not have. --accept: its
+#                                  program may write the user's shared files, as the refusal without it says. --scripts:
+#                                  its install scripts, which run as root, are accepted; only with the user's developer
+#                                  setting (/tmp/oqvr/user/developer says on)
+#   oqvr-packages remove [--state] NAME...   not a shipped one. --state: what its program saved goes too
+#   oqvr-packages restart          the lobby started again on the packages as they are now, and `up`
+#   oqvr-packages reset            the folder emptied, the shipped packages installed new, and restart
+#   oqvr-packages list             the packages of the folder, `NAME VERSION`, those not of this release marked
+#   oqvr-packages programs         the programs that `start` knows, one name per line
+#   oqvr-packages start NAME [--ordinary | --session] | stop [NAME]
+#                                  the program of the package NAME: its unit oqvr-app-NAME.service. --ordinary (WayVR's
+#                                  list, oqvr-launch): one that takes the lobby's place (X-OQVR-VR=true in its .desktop
+#                                  file) goes through oqvr-vr@NAME.service, which runs start NAME --session. stop without
+#                                  NAME: all of them (oqvr-sleep)
+#   oqvr-packages release          every program that runs from the folder ended and the folder unmounted, at most about
+#                                  2 x RELEASE_WAIT s: the return to Android runs it before it closes the volume
+#
+# opkg runs in a unit of its own (oqvr-packages-opkg.service), where the folder is the only place that can be written, and
+# which has no network and no device; so do the packages' scripts.
+#
+# In the folder, .oqvr (written here only): `set` the release (SHIPPED/id) whose packages were installed completely;
+# `busy` while opkg works (left by a cut); `try` while the lobby has not come up on the packages since they changed: how
+# often it was tried. A return to Android in between is not a try that failed; a reset or a crash of the headset is.
+#
+# RUN/progress is there while the shipped packages are installed: the process that does it, then how many of them are in
+# place, `N of M`. The screen shows it (oqvr-service screen).
+#
+# Writes: RAM (RUN, the mount table), and the volume through its mounted filesystem, below STORE, SHARED and, for remove
+# --state, the program's own directory in /var/lib. Nothing here formats, checks, mounts or closes the volume.
+#
+# Exit: 0 done, 1 failed, 2 refused (nothing changed), 64 usage.
+# Test mode: with OQVR_TEST_ROOT (a directory holding the file OQVR_TEST_ROOT) every path below is under it.
+set -u
+R=
+if [ -n "${OQVR_TEST_ROOT:-}" ]; then
+	case $OQVR_TEST_ROOT in /?*) ;; *) echo "oqvr-packages: bad OQVR_TEST_ROOT" >&2; exit 64 ;; esac
+	[ -f "$OQVR_TEST_ROOT/OQVR_TEST_ROOT" ] || { echo "oqvr-packages: OQVR_TEST_ROOT has no marker file" >&2; exit 64; }
+	R=$OQVR_TEST_ROOT
+fi
+SHIPPED=$R/usr/lib/oqvr/packages
+TOP=$R/opt/oqvr
+RUN=$R/run/oqvr-packages
+VOL_DEV=qkx-vol
+VOL_DIR=$R/var/lib
+SHARED=$R/home/shared
+MOUNTS=$R/proc/mounts
+STATE=$R/tmp/oqvr
+STEAMVR=$R/usr/bin/oqvr-steamvr
+NETGUARD=$R/usr/bin/oqvr-netguard
+CGROUPS=$R/sys/fs/cgroup
+APP_USER=oqvr-app
+RAM_MB=400
+UP_SECS=30
+UP_WAIT=180
+RELEASE_WAIT=1
+COUNT_SECS=1
+NL="
+"
+
+say() {
+	echo "oqvr-packages: $*"
+	[ -n "$R" ] || echo "oqvr-packages: $*" 2>/dev/null > /dev/kmsg
+	return 0
+}
+fail() { say "$2"; exit "$1"; }
+# stage STATUS DETAIL: a line among the boot's stages, which the display shows. busy: this takes long, nothing hangs.
+stage() {
+	read -r up _ 2>/dev/null < "$R/proc/uptime"
+	# writes: the list of the boot's stages (RAM)
+	echo "stage programs $1 $2 t=${up:-?}s" 2>/dev/null >> "$STATE/log/stages"
+}
+usage() { sed -n 's/^#   oqvr-packages /oqvr-packages /p' "$0" >&2; exit 64; }
+word() { w=; read -r w _ 2>/dev/null < "$1"; echo "$w"; }
+name_ok() { case $1 in '' | [!a-z0-9]* | *[!a-z0-9._-]*) return 1 ;; esac; }
+mounted() { grep -q " ${1#"$R"} " "$MOUNTS"; }
+returning() { [ -e "$STATE/boot-return" ] || [ -e "$STATE/boot-warm.lock" ] || [ -e "$RUN/released" ]; }
+lobby_wanted() { [ "$(word "$STATE/user/client")" = lobby ]; }
+
+lock() {
+	mkdir -p "$RUN" && exec 9> "$RUN/lock" || fail 1 "cannot write ${RUN#"$R"}"
+	flock ${1:--n} 9 || fail 2 "refused: another oqvr-packages is at work, or waits to see the lobby come up: try again in a minute"
+}
+STORE=$RUN/store
+OWN=$STORE/.oqvr
+known() {
+	ID=$(word "$SHIPPED/id") SERIES=$(word "$SHIPPED/series")
+	case $ID in '' | *[!0-9a-f]*) fail 1 "this image brings no packages (${SHIPPED#"$R"}/id)" ;; esac
+	case $SERIES in [0-9]*.[0-9]*) ;; *) fail 1 "bad series '$SERIES' (${SHIPPED#"$R"}/series)" ;; esac
+	case $SERIES in *[!0-9.]*) fail 1 "bad series '$SERIES' (${SHIPPED#"$R"}/series)" ;; esac
+}
+
+# VOL_DIR is the read-write volume's bind: mounted read-write from the device-mapper device VOL_DEV; else WHY.
+on_volume() {
+	m=$(awk -v d="${VOL_DIR#"$R"}" '$2 == d { s = $1 " " $4 } END { print s }' "$MOUNTS")
+	src=${m%% *} opts=${m#* }
+	case $src in
+	/dev/dm-[0-9]*) src=/dev/mapper/$(cat "$R/sys/block/${src#/dev/}/dm/name" 2>/dev/null) ;;
+	esac
+	[ "$src" = "/dev/mapper/$VOL_DEV" ] || { WHY="${VOL_DIR#"$R"} is on ${src:-nothing of its own}, not on the volume"; return 1; }
+	case ,$opts, in *,rw,*) ;; *) WHY="the volume is not mounted read-write ($opts)"; return 1 ;; esac
+}
+
+# ---- opkg's work ----------------------------------------------------------------------------------------------------
+# opkg_run OP [NAME...]: one run of opkg in its unit, on the files the caller has put into RUN/job. 1: failed, WHY says
+# how. `busy` is there from before it until all of it is on the storage.
+opkg_run() {
+	WHY="the headset is returning to Android"
+	! returning || return 1
+	# A mark from before is the shipped packages' to clear: they are what it asks for
+	due=
+	case $1 in install | remove) [ ! -e "$OWN/busy" ] || due=1 ;; esac
+	WHY="cannot write the packages' folder"
+	# writes: the folder's marks (the volume, or RAM)
+	mkdir -p "$RUN/job" "$OWN" "$STORE/.opkg/info" && : > "$OWN/busy" && sync && echo "$*" > "$RUN/job/do" && : > "$RUN/opkg.log" || return 1
+	systemctl start oqvr-packages-opkg.service
+	rc=$?
+	sed 's/^/  opkg: /' "$RUN/opkg.log"
+	# writes: the volume, or RAM: everything opkg wrote, before the mark goes
+	sync
+	if [ $rc != 0 ]; then
+		# The folder is as it was: nothing to do again at the next boot
+		[ -n "$due" ] || [ "$(tail -n 1 "$RUN/opkg.log")" != "nothing was installed" ] || rm -f "${OWN:?}/busy"
+		WHY=$(grep -i '^error\|refus\|^warning when\|nothing provides\|problem with' "$RUN/opkg.log" | tail -n 1)
+		WHY="opkg: ${WHY:-it did not end (systemctl status oqvr-packages-opkg)}"
+		return 1
+	fi
+	[ -n "$due" ] || rm -f "${OWN:?}/busy"
+	# Units and programs of the folder have changed
+	systemctl daemon-reload
+	return 0
+}
+# The folder emptied: every package goes, the shipped and the user's. What programs saved is elsewhere.
+wipe() {
+	# opkg ended by the return is not a folder to give up: the next boot installs again, over what is there
+	! returning || { WHY="the headset is returning to Android"; return 1; }
+	say "the packages' folder is emptied"
+	WHY="cannot write the packages' folder"
+	# writes: the packages' own folder only (the volume, or RAM): marked first, so that a cut in here installs all again;
+	# the marks stay
+	mkdir -p "$OWN" && : > "$OWN/busy" && rm -f "${OWN:?}/set" && sync || return 1
+	for e in "$STORE"/* "$STORE"/.[!.]*; do
+		[ "${e##*/}" = .oqvr ] || rm -rf "${STORE:?}/${e##*/}" || return 1
+	done
+}
+lists() { (cd "$STORE/.opkg/info" && stat -c '%n %i %Y' -- *.list) 2>/dev/null; }
+# progress WAS KEPT: RUN/progress kept up to date until this is killed or its parent has ended. opkg writes a package's list
+# of files when all of them are in place: it counts once its list is not the one of WAS (`lists` before; no comparison
+# with the clock, which may be set meanwhile), or if it is in KEPT, which opkg leaves alone.
+progress() {
+	names=$(cat "$SHIPPED/names")
+	all=$(echo "$names" | wc -w)
+	was="$NL$1$NL" kept="$NL$2$NL" shown=
+	while kill -0 $$ 2>/dev/null; do
+		now="$NL$(lists)$NL" n=0
+		for p in $names; do
+			case $kept in *"$NL$p "*) n=$((n + 1)); continue ;; esac
+			case $now in *"$NL$p.list "*) l=${now#*"$NL$p.list "} l=${l%%"$NL"*} ;; *) continue ;; esac
+			case $was in *"$NL$p.list $l$NL"*) ;; *) n=$((n + 1)) ;; esac
+		done
+		if [ "$n" != "$shown" ]; then
+			# writes: RAM
+			printf '%s\n' $$ "$n of $all" > "$RUN/progress.new" && mv -f "$RUN/progress.new" "$RUN/progress"
+			shown=$n
+		fi
+		sleep $COUNT_SECS
+	done
+}
+# The release's packages that are there in a newer version, `NAME VERSION`.
+newer() {
+	packages | grep -vxFf "$SHIPPED/versions" | while read -r p v; do
+		w=$(sed -n "s/^$p //p" "$SHIPPED/versions")
+		[ -z "$w" ] || ! opkg compare-versions "$v" '>>' "$w" || echo "$p $v"
+	done
+}
+# shipped again|new|'' : the shipped packages installed: as a release's first start does, over what is there (whatever
+# version that is), or into the emptied folder.
+shipped() {
+	kept=
+	[ -n "${1:-}" ] || kept=$(newer)
+	# without the lock, which must not outlive this
+	progress "$(lists)" "$kept" 9>&- &
+	counter=$!
+	install_shipped "$@"
+	rc=$?
+	kill $counter 2>/dev/null
+	wait $counter 2>/dev/null
+	rm -f "${RUN:?}/progress"
+	return $rc
+}
+install_shipped() {
+	t0=$(cut -d . -f 1 "$R/proc/uptime")
+	rm -rf "${RUN:?}/job"
+	case ${1:-} in
+	new) wipe && opkg_run shipped ;;
+	again) opkg_run again ;;
+	*) opkg_run shipped ;;
+	esac || return 1
+	# writes: the folder's marks (the volume, or RAM)
+	echo "$ID" > "$OWN/set" && sync || { WHY="cannot write the packages' folder"; return 1; }
+	say "installed the packages of this release ($ID) in $(($(cut -d . -f 1 "$R/proc/uptime") - t0)) s"
+}
+how() { case $1 in new) echo "into an empty folder" ;; *) echo "over them" ;; esac; }
+tries() { t=$(word "$OWN/try"); case $t in *[!0-9]*) t=0 ;; esac; echo "$t"; }
+# writes: how often the lobby was tried on these packages (the volume, or RAM)
+set_tries() { echo "$1" > "$OWN/try.new" && mv -f "$OWN/try.new" "$OWN/try" && sync; }
+# The way to Android, as the lobby and the power key ask for it.
+to_android() {
+	say "$1"
+	rm -f "${RUN:?}/trial"
+	[ -e "$STATE/boot-deadman" ] && ! returning && lobby_wanted || return 0
+	# writes: the return request (RAM)
+	echo "$1" > "$STATE/boot-return.tmp" && mv -f "$STATE/boot-return.tmp" "$STATE/boot-return"
+}
+
+open_() {
+	! mounted "$TOP" || return 0
+	[ ! -e "$RUN/released" ] || fail 1 "the headset is returning to Android"
+	if on_volume; then
+		dir=$VOL_DIR/oqvr-programs/$SERIES
+		# writes: the volume (the packages' folder)
+		mkdir -p "$dir" || fail 1 "cannot make ${dir#"$R"}"
+	else
+		say "RAM only, gone at the next boot: $WHY"
+		dir=$RUN/ram
+		mkdir -p "$dir" && { mounted "$dir" || mount -t tmpfs -o "mode=755,nodev,nosuid,size=${RAM_MB}m" oqvr-programs "$dir"; } ||
+			fail 1 "no RAM for the packages"
+	fi
+	chmod 0755 "$dir" && ln -sfn "$dir" "$STORE" || fail 1 "cannot write ${RUN#"$R"}"
+	if [ "$(word "$OWN/set")" != "$ID" ]; then
+		do=
+		[ ! -e "$OWN/busy" ] || do=again
+		say "first start of this release ($ID): its packages are installed"
+	elif [ -e "$OWN/busy" ]; then
+		do=again
+		say "the last installation was cut off: again"
+	else
+		do=no
+		case $(tries) in
+		'' | 0) ;;
+		1) do=again ;;
+		2) do=new ;;
+		*) say "the lobby has not come up on the shipped packages either: nothing left to try here" ;;
+		esac
+		[ $do = no ] || say "the lobby did not come up on these packages: the shipped ones are installed $(how $do)"
+	fi
+	if [ "$do" != no ]; then
+		n=$(tries)
+		stage busy "Installing programs"
+		if ! shipped "$do"; then
+			say "$WHY; once more, into an empty folder"
+			shipped new || { stage FAIL "$WHY"; to_android "the programs cannot be installed: $WHY"; exit 1; }
+		fi
+		stage ok "installed"
+		case $do in again | new) ;; *) n= ;; esac
+		set_tries "${n:-0}"
+	fi
+	# writes: the kernel's mount table. A group of its own, so that an unmount reaches the units that have a copy, and
+	# the read-only side does not reach the folder's own path
+	mount --bind "$dir" "$TOP" && mount --make-private "$TOP" && mount --make-shared "$TOP" &&
+		mount -o remount,bind,ro,nodev,nosuid "$TOP" || { to_android "the programs cannot be mounted"; exit 1; }
+	systemctl daemon-reload
+	trial
+	changed
+	say "open: $(packages | grep -c .) packages in $(readlink "$STORE" | sed "s|^$R||")"
+}
+# The list of programs is made again (oqvr-programs.service).
+changed() { systemctl --no-block restart oqvr-programs.service > /dev/null 2>&1; return 0; }
+# RUN/trial: a lobby that ends in a fault leaves the return to Android to `up`, which has something left to try.
+trial() {
+	rm -f "${RUN:?}/trial"
+	[ ! -e "$OWN/try" ] || [ "$(tries)" -ge 3 ] || ! lobby_wanted || : > "$RUN/trial"
+}
+
+# ---- does the lobby come up? ----------------------------------------------------------------------------------------
+# 0: a picture, and UP_SECS more; 1: not (WHY); 2: it was stopped, which says nothing; 3: so does a return to Android.
+watch_lobby() {
+	since=
+	s=0
+	while [ $s -lt $UP_WAIT ]; do
+		! returning || return 3
+		[ ! -s "$STATE/client/stop" ] && [ ! -e "$STATE/sleep/asleep" ] || return 2
+		if [ -e "$STATE/lobby/first-frame" ]; then
+			since=${since:-$s}
+			[ $((s - since)) -lt $UP_SECS ] || return 0
+		else
+			since=
+		fi
+		if ! oqvr-client alive > /dev/null 2>&1; then
+			sleep 1
+			returning || [ -s "$STATE/client/stop" ] || [ -e "$STATE/sleep/asleep" ] || oqvr-client alive > /dev/null 2>&1 ||
+				{ WHY="it has ended ($(oqvr-client status 2>/dev/null | tail -n 1 | cut -c 1-120))"; return 1; }
+		fi
+		sleep 1
+		s=$((s + 1))
+	done
+	WHY="no picture that stays within $UP_WAIT s"
+	return 1
+}
+up() {
+	mounted "$TOP" && [ -e "$OWN/try" ] && lobby_wanted || return 0
+	while :; do
+		n=$(($(tries) + 1))
+		[ $n -le 4 ] || n=4
+		# counted before, so that a reset in between counts; RUN/counted: `release` takes it back
+		set_tries $n && : > "$RUN/counted" || { say "cannot write the packages' folder: the lobby is not watched"; rm -f "${RUN:?}/trial"; return 1; }
+		watch_lobby
+		up=$?
+		# a return to Android: `release` does the rest
+		[ $up != 3 ] || return 0
+		rm -f "${RUN:?}/counted"
+		case $up in
+		0)
+			# writes: the folder's mark (the volume, or RAM)
+			rm -f "${OWN:?}/try" "${RUN:?}/trial" && sync
+			say "the lobby came up on these packages"
+			return 0 ;;
+		2)
+			set_tries $((n - 1))
+			rm -f "${RUN:?}/trial"
+			say "the lobby was stopped before it was seen to come up: asked again at its next start"
+			return 0 ;;
+		esac
+		case $n in
+		1) do=again ;;
+		2) do=new ;;
+		3) to_android "the lobby does not come up on the shipped programs: $WHY"; return 1 ;;
+		*) say "the lobby does not come up: $WHY"; return 1 ;;
+		esac
+		say "the lobby does not come up: $WHY; the shipped packages are installed $(how $do)"
+		oqvr-client stop "the programs are installed again" > /dev/null 2>&1
+		if ! shipped $do; then
+			[ $do = again ] && n=2 do=new && set_tries $n && say "$WHY; once more, into an empty folder" && shipped $do ||
+				{ to_android "the programs cannot be installed again: $WHY"; return 1; }
+		fi
+		[ $n != 2 ] || rm -f "${RUN:?}/trial"
+		changed
+		systemctl restart oqvr-client.service || say "the lobby's start failed"
+	done
+}
+
+# ---- the user's packages --------------------------------------------------------------------------------------------
+# The folder's packages, `NAME VERSION`.
+packages() {
+	awk '/^Package: / { p = $2 } /^Version: / { v = $2 } /^Status: / { s = $NF } /^$/ { if (p != "" && s == "installed") print p, v; p = "" }
+		END { if (p != "" && s == "installed") print p, v }' "$STORE/.opkg/status" 2>/dev/null
+}
+is_shipped() { grep -qxF "$1" "$SHIPPED/names"; }
+ready() { mounted "$TOP" || fail 2 "refused: the packages' folder is not open"; }
+install_() {
+	[ $# -gt 0 ] || usage
+	ready
+	[ -z "$SCRIPTS" ] || [ "$(word "$STATE/user/developer")" = on ] || fail 2 "refused: --scripts needs the developer setting"
+	rm -rf "${RUN:?}/job"
+	mkdir -p "$RUN/job" || fail 1 "cannot write ${RUN#"$R"}"
+	for f in "$@"; do
+		case ${f##*/} in .* | *[!A-Za-z0-9+.~_-]*) fail 2 "refused: bad file name '${f##*/}'" ;; *.ipk) ;; *) fail 2 "refused: '${f##*/}' is not an .ipk file" ;; esac
+		[ -f "$f" ] && [ ! -e "$RUN/job/${f##*/}" ] || fail 2 "refused: no file $f, or twice"
+		cp "$f" "$RUN/job/" || fail 1 "cannot copy ${f##*/}"
+	done
+	if [ -z "$OURS" ]; then
+		oqvr-packages-check --write ${ACCEPT:+--accept} ${SCRIPTS:+--scripts} "$RUN"/job/*.ipk > "$RUN/check.log" 2>&1
+		rc=$?
+		while read -r l; do say "$l"; done < "$RUN/check.log"
+		[ $rc = 0 ] || fail 2 "nothing installed"
+	fi
+	if ! opkg_run install; then
+		[ -e "$OWN/busy" ] || fail 1 "nothing installed, the programs are as before: $WHY"
+		# not put back either: the shipped packages over it, now or at the next boot, as the mark says
+		why=$WHY
+		if [ -n "$OURS" ]; then
+			say "the shipped packages are installed over it"
+			shipped again || say "$WHY: again at the next boot"
+		fi
+		fail 1 "not installed: $why"
+	fi
+	[ -z "$OURS" ] || { set_tries 0 && say "changed: the lobby uses it from its next start (oqvr-packages restart)"; }
+	changed
+	say "installed"
+}
+remove_() {
+	[ $# -gt 0 ] || usage
+	ready
+	for p in "$@"; do
+		name_ok "$p" || fail 2 "refused: bad package name '$p'"
+		! is_shipped "$p" || fail 2 "refused: $p belongs to the release"
+		packages | grep -q "^$p " || fail 2 "refused: $p is not installed"
+	done
+	for p in "$@"; do systemctl stop "oqvr-app-$p.service" 2>/dev/null; done
+	rm -rf "${RUN:?}/job"
+	opkg_run remove "$@" || fail 1 "not removed: $WHY"
+	for p in "$@"; do
+		d=$VOL_DIR/oqvr-app-$p
+		[ -d "$d" ] && [ ! -L "$d" ] || continue
+		# writes: what the program saved (the volume, or RAM)
+		if [ -n "$DROP_STATE" ]; then rm -rf "${d:?}"; else say "what $p saved stays in ${d#"$R"}"; fi
+	done
+	changed
+	say "removed $*"
+}
+restart() {
+	ready
+	! returning || fail 1 "the headset is returning to Android"
+	oqvr-client stop "the programs have changed" > /dev/null 2>&1
+	trial
+	systemctl restart oqvr-client.service || fail 1 "the lobby's start failed"
+	systemctl --no-block restart oqvr-packages-up.service
+}
+reset_() {
+	ready
+	oqvr-client stop "the programs are installed again" > /dev/null 2>&1
+	systemctl stop oqvr-apps.slice
+	shipped new || fail 1 "$WHY"
+	set_tries 0
+	changed
+	restart
+}
+list() {
+	ready
+	packages | while read -r p v; do
+		if ! is_shipped "$p"; then echo "$p $v (added)"
+		elif ! grep -qxF "$p $v" "$SHIPPED/versions"; then echo "$p $v (updated)"
+		else echo "$p $v"
+		fi
+	done
+}
+
+# ---- programs that packages bring -----------------------------------------------------------------------------------
+UNITS=$TOP/lib/systemd/system
+programs() {
+	for f in "$UNITS"/oqvr-app-*.service; do
+		n=${f##*/oqvr-app-} n=${n%.service}
+		[ ! -f "$f" ] || [ -L "$f" ] || ! name_ok "$n" || echo "$n"
+	done
+}
+start() {
+	name_ok "$1" || fail 2 "refused: bad program name '$1'"
+	unit=oqvr-app-$1.service
+	[ -f "$UNITS/$unit" ] && [ ! -L "$UNITS/$unit" ] || fail 2 "refused: no program '$1'"
+	if [ "${2:-}" = --ordinary ] && grep -qx 'X-OQVR-VR=true' "$TOP/share/applications/oqvr-app-$1.desktop" 2>/dev/null; then
+		[ -x "$STEAMVR" ] || fail 2 "refused: no Steam Link package, which runs a program in the lobby's place"
+		WHY=$("$STEAMVR" session "$1" check 2>&1) || { WHY=${WHY##*oqvr-steamvr: }; fail 2 "refused: ${WHY:-$1 cannot start now}"; }
+		systemctl --no-block start "oqvr-vr@$1.service" || fail 1 "oqvr-vr@$1.service failed to start"
+		say "started $1 in the lobby's place"
+		return 0
+	fi
+	# The unit asks again: here the refusal is on the terminal
+	WHY=$("$NETGUARD" 2>&1) || fail 2 "refused: $1 does not start: ${WHY:-$NETGUARD failed}"
+	if grep -q "^Bind.*=.*/home/shared" "$UNITS/$unit" && [ ! -e "$SHARED" ]; then
+		# writes: the user's shared folder, empty (the volume, or RAM)
+		mkdir -m 0770 "$SHARED" && chown "$APP_USER:$APP_USER" "$SHARED" || fail 1 "cannot make ${SHARED#"$R"}"
+	fi
+	systemctl start "$unit" || fail 1 "$unit failed to start (journalctl -u $unit)"
+	say "started $1"
+}
+
+# ---- the return to Android ------------------------------------------------------------------------------------------
+# The folder is in use: a mount below it (a development session's), or a program that has a file of it open or mapped.
+running() {
+	for g in "$CGROUPS"/system.slice/run-*.scope "$CGROUPS"/system.slice/oqvr-steamvr*.service "$CGROUPS"/system.slice/oqvr-wivrn.service \
+		"$CGROUPS"/oqvr.slice/oqvr-apps.slice; do
+		! grep -qs '^populated 1' "$g/cgroup.events" || echo "$g"
+	done
+}
+release() {
+	[ -d "$RUN" ] || { say "released: never opened"; return 0; }
+	: > "$RUN/released"
+	# A return is not a try that failed (up)
+	if [ -e "$RUN/counted" ]; then
+		n=$(tries)
+		[ "${n:-0}" = 0 ] || set_tries $((n - 1))
+	fi
+	oqvr-client stop --no-wait "return to Android" > /dev/null 2>&1 < /dev/null &
+	n=0
+	while [ $n -lt $((RELEASE_WAIT * 10)) ] && [ -n "$(running)" ]; do sleep 0.1; n=$((n + 1)); done
+	for g in $(running) "$CGROUPS/system.slice/oqvr-packages-opkg.service"; do
+		# writes: SIGKILL to every process of the programs' cgroups (the kernel closes display, GPU and sensor hub; the
+		# reset follows)
+		[ ! -e "$g/cgroup.kill" ] || echo 1 2>/dev/null > "$g/cgroup.kill"
+	done
+	flock -w $RELEASE_WAIT "$RUN/lock" true || say "release: an installation still runs"
+	left=
+	for m in $(awk -v t="${TOP#"$R"}" '$2 == t || index($2, t "/") == 1 { print $2 }' "$MOUNTS" | sort -r) "${RUN#"$R"}/ram"; do
+		while mounted "$R$m"; do umount "$R$m" 2>/dev/null || { left="$left $m"; break; }; done
+	done
+	[ -z "$left" ] || { say "release: still in use:$left"; return 1; }
+	say "released"
+}
+
+[ "$(id -u)" = 0 ] || [ "${1:-}" = programs ] || fail 2 "refused: needs root"
+OURS= ACCEPT= SCRIPTS= DROP_STATE=
+op=${1:-}
+[ $# = 0 ] || shift
+while [ $# -gt 0 ]; do
+	case $op:$1 in
+	install:--ours) OURS=1 ;;
+	install:--accept) ACCEPT=1 ;;
+	install:--scripts) SCRIPTS=1 ;;
+	remove:--state) DROP_STATE=1 ;;
+	*) break ;;
+	esac
+	shift
+done
+case $op in
+open) lock; known; open_ ;;
+up) lock -x; known; up ;;
+install) lock; known; install_ "$@" ;;
+remove) lock; remove_ "$@" ;;
+restart) lock; restart ;;
+reset) lock; known; reset_ ;;
+list) list ;;
+programs) programs ;;
+start)
+	case ${2:-} in '' | --ordinary | --session) ;; *) usage ;; esac
+	start "${1:-}" "${2:-}" ;;
+stop)
+	[ $# != 0 ] || { systemctl stop 'oqvr-app-*.service'; exit; }
+	name_ok "$1" || usage
+	systemctl stop "oqvr-app-$1.service" ;;
+release) release ;;
+*) usage ;;
+esac

@@ -29,12 +29,12 @@ SRCREV_sophus = "d0b7315a0d90fc6143defa54596a3a95d9fa10ec"
 SRCREV_cereal = "ebef1e929807629befafbb2918ea1a08c7194554"
 SRCREV_eigen = "bc3b39870ecb690a623a3f49149a358b95c5781d"
 SRCREV_FORMAT = "basalt"
-PV = "0+git"
+PV = "0"
 S = "${UNPACKDIR}/${BB_GIT_DEFAULT_DESTSUFFIX}"
 
 DEPENDS = "oqvr-opencv tbb fmt"
 OQVR_SERIES_DIRS = "meta-oqvr/recipes-oqvr/oqvr-basalt/files"
-inherit cmake oqvr-bundle oqvr-deploy oqvr-series
+inherit oqvr-program cmake oqvr-bundle oqvr-deploy oqvr-series
 
 # The shared library only, float instantiations, no GUI or tests; tuned for the Kryo 585 (ARMv8.2-A with dotprod
 # and fp16).
@@ -65,8 +65,7 @@ do_compile:append() {
 		install -m 0755 $(readlink -f ${STAGING_LIBDIR}/$l) $b/lib/$l
 		${STRIP} --remove-section=.comment --remove-section=.note --strip-unneeded $b/lib/$l
 	done
-	# OpenCV's libraries that libbasalt.so needs, and the ones they need, from its prefix (their GNU build IDs stay:
-	# the root image replaces them with its own copies of the same build, oqvr-root-bundles).
+	# OpenCV's libraries that libbasalt.so needs, and the ones they need, from its prefix.
 	cv=${STAGING_LIBDIR}/oqvr-opencv/lib
 	added=1
 	while [ $added = 1 ]; do

@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Two harmless packages that try out the installer of the applications' root (rootfs/apps) on a headset. Host only.
+"""Two harmless packages that try out the installer of packages (rootfs/apps) on a headset. Host only.
 
     python3 -I tools/test-packages.py OUTDIR     writes the .ipk files there, prints `SHA256  FILE` for each
 
-  apptest      a text file and an application of the ordinary profile: a script that prints who it runs as and what it
-               sees, then sleeps for an hour, with a .desktop file and an icon, so that WayVR lists it as "Test program".
-               To be installed, started, and rolled back or removed.
-  setuidtest   a text file and a script with the setuid bit, which does nothing. To be refused, with its path and the
-               rule `setuid`.
+  apptest      a text file and a program: a script that prints who it runs as and what it sees, then sleeps for an hour,
+               with a .desktop file and an icon, so that WayVR lists it as "Test program". To be installed, started and
+               removed.
+  setuidtest   a text file and a script with the setuid bit, which does nothing. To be refused, with its path and mode.
 
 Neither has an install script or a dependency, and neither opens a device. The same source gives the same bytes.
 """
@@ -22,7 +21,8 @@ import tarfile
 VERSION = "1.0"
 APPTEST = """#!/bin/sh
 echo "apptest: started as $(id -un)"
-cat /usr/share/apptest/hello.txt
+cat /opt/oqvr/pkg/apptest/hello.txt
+grep "^nameserver" /etc/resolv.conf || echo "apptest: no name server"
 for p in /dev/kmsg /tmp/oqvr; do
 	if [ -e "$p" ]; then echo "apptest: sees $p"; else echo "apptest: no $p"; fi
 done
@@ -32,9 +32,16 @@ DESKTOP = """[Desktop Entry]
 Type=Application
 Name=Test program
 Comment=Prints who it runs as, then sleeps
-Exec=/usr/bin/apptest
-Icon=apptest
+Exec=/opt/oqvr/pkg/apptest/apptest
+Icon=/opt/oqvr/pkg/apptest/icon.svg
 Categories=Utility;
+"""
+UNIT = """[Unit]
+Description=Test program
+
+[Service]
+ExecStart=/opt/oqvr/pkg/apptest/apptest
+StateDirectory=oqvr-app-apptest
 """
 ICON = """<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
 <rect width="128" height="128" rx="24" fill="#205090"/><circle cx="64" cy="64" r="34" fill="#ffffff"/></svg>
@@ -42,14 +49,14 @@ ICON = """<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewB
 # name: (description, {path: (mode, contents)})
 PACKAGES = {
     "apptest": ("Test application: prints who it runs as, then sleeps", {
-        "usr/bin/apptest": (0o755, APPTEST),
-        "usr/share/apptest/hello.txt": (0o644, "apptest: its text file is there\n"),
-        "usr/share/applications/apptest.desktop": (0o644, DESKTOP),
-        "usr/share/icons/hicolor/scalable/apps/apptest.svg": (0o644, ICON),
-        "usr/share/oqvr-apps/apps/apptest": (0o644, "exec=/usr/bin/apptest\nprofile=app\n")}),
+        "opt/oqvr/pkg/apptest/apptest": (0o755, APPTEST),
+        "opt/oqvr/pkg/apptest/hello.txt": (0o644, "apptest: its text file is there\n"),
+        "opt/oqvr/pkg/apptest/icon.svg": (0o644, ICON),
+        "opt/oqvr/share/applications/oqvr-app-apptest.desktop": (0o644, DESKTOP),
+        "opt/oqvr/lib/systemd/system/oqvr-app-apptest.service": (0o644, UNIT)}),
     "setuidtest": ("Test package that must be refused: a setuid file", {
-        "usr/bin/setuidtest": (0o4755, "#!/bin/sh\nexit 0\n"),
-        "usr/share/setuidtest/hello.txt": (0o644, "setuidtest: this package should not be installed\n")}),
+        "opt/oqvr/pkg/setuidtest/setuidtest": (0o4755, "#!/bin/sh\nexit 0\n"),
+        "opt/oqvr/pkg/setuidtest/hello.txt": (0o644, "setuidtest: this package should not be installed\n")}),
 }
 
 

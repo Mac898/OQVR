@@ -23,8 +23,8 @@ do_compile() {
 }
 
 do_install() {
-	install -D -m 0755 ${B}/oqvr-cam ${D}/opt/oqvr/bin/oqvr-cam
+	install -D -m 0755 ${B}/oqvr-cam ${D}${nonarch_libdir}/oqvr/bin/oqvr-cam
 }
 
-FILES:${PN} = "/opt/oqvr/bin/oqvr-cam"
-OQVR_DEPLOY_FILES = "/opt/oqvr/bin/oqvr-cam"
+FILES:${PN} = "${nonarch_libdir}/oqvr/bin/oqvr-cam"
+OQVR_DEPLOY_FILES = "${nonarch_libdir}/oqvr/bin/oqvr-cam"

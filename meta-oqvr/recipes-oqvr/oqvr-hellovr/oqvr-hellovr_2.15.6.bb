@@ -47,9 +47,9 @@ S = "${UNPACKDIR}/openvr-${PV}"
 # surface), which -headless never runs and which links no X11 library.
 DEPENDS = "libsdl2 vulkan-loader vulkan-headers libx11 glslang-native"
 
-inherit pkgconfig
+inherit oqvr-program pkgconfig
 
-OQVR_HELLOVR_DIR = "${nonarch_libdir}/oqvr/hellovr"
+OQVR_HELLOVR_DIR = "${OQVR_PROGRAMS_DIR}/hellovr"
 
 # The OpenVR API library's sources and definitions as upstream's src/CMakeLists.txt builds them (static).
 OQVR_OPENVR_API_SRC = "openvr_api_public.cpp jsoncpp.cpp vrcore/dirtools_public.cpp vrcore/envvartools_public.cpp \

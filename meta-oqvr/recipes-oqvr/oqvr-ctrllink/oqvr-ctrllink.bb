@@ -22,8 +22,8 @@ do_compile() {
 }
 
 do_install() {
-	install -D -m 0755 ${B}/oqvr-ctrllink ${D}/opt/oqvr/bin/oqvr-ctrllink
+	install -D -m 0755 ${B}/oqvr-ctrllink ${D}${nonarch_libdir}/oqvr/bin/oqvr-ctrllink
 }
 
-FILES:${PN} = "/opt/oqvr/bin/oqvr-ctrllink"
-OQVR_DEPLOY_FILES = "/opt/oqvr/bin/oqvr-ctrllink"
+FILES:${PN} = "${nonarch_libdir}/oqvr/bin/oqvr-ctrllink"
+OQVR_DEPLOY_FILES = "${nonarch_libdir}/oqvr/bin/oqvr-ctrllink"

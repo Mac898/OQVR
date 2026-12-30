@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-SUMMARY = "Steam Link on the headset: its launcher, Monado's SteamVR driver, the libraries a user's arm64 SteamVR links or opens, the shell its scripts need, a test client"
-DESCRIPTION = "In the root image when OQVR_STEAMLINK is 1 (default off). SteamVR itself is never part of the image: \
+SUMMARY = "What Steam Link needs of the root image: the libraries a user's arm64 SteamVR links or opens, and the shell its scripts need"
+DESCRIPTION = "In the root image when OQVR_STEAMLINK is 1 (default off); the launcher and Monado's SteamVR driver are programs of the release (oqvr-shipped). SteamVR itself is never part of the image: \
 each user brings their own arm64 copy, kept outside the root and mounted read-only at run time; \
 meta-oqvr/scripts/oqvr-needed-check checks that its programs find every library they link here. No X server or GL \
 driver comes with these libraries: they are there to be linked. PipeWire (with the modules and plugins of Steam \
@@ -11,14 +11,8 @@ LICENSE = "GPL-3.0-or-later"
 # Arch-specific: the libraries below are renamed per soname (allarch packagegroups cannot depend on those).
 PACKAGE_ARCH = "${TUNE_PKGARCH}"
 inherit packagegroup
-# Two packages: ${PN}-apps, the programs and what they need; ${PN}, the root image's: those and the launcher's units.
-PACKAGES = "${PN} ${PN}-apps"
 
-RDEPENDS:${PN} = "${PN}-apps oqvr-steamlink-units"
-RDEPENDS:${PN}-apps = " \
-    oqvr-steamlink \
-    oqvr-monado-steamvr \
-    oqvr-hellovr \
+RDEPENDS:${PN} = " \
     oqvr-steamlink-libs \
     bash \
     glibc \

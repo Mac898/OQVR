@@ -4,8 +4,7 @@ LICENSE = "GPL-3.0-or-later"
 
 inherit core-image
 
-# systemd as PID 1 (stage 2 after switch_root) with the stage-2 units and programs (oqvr-units, oqvr-system); the
-# bundles in the root on the image's own glibc (oqvr-root-bundles); D-Bus; BlueZ and PipeWire, started by oqvr-bt;
+# systemd as PID 1 (stage 2 after switch_root) with the stage-2 units and programs (oqvr-units, oqvr-system); SSH; D-Bus; BlueZ and PipeWire, started by oqvr-bt;
 # the kernel's module tree (from the deployed modules tarball, below). The tools a shell needs to look at the
 # headset (systemd-analyze: the boot's timings); none that writes hardware state (OQVR_STRIP). The system menu's
 # release check (oqvr-update: curl and the CA certificates). Wi-Fi's country: iw sets it, and with the regulatory
@@ -14,7 +13,9 @@ IMAGE_INSTALL = " \
     packagegroup-core-boot \
     oqvr-units \
     oqvr-system \
-    oqvr-root-bundles \
+    oqvr-ssh \
+    opkg \
+    packagegroup-oqvr-programs-base \
     dbus \
     bluez5 \
     bluez5-btmgmt \
@@ -46,13 +47,9 @@ IMAGE_INSTALL = " \
     oqvr-cam \
     oqvr-lobby-units \
     oqvr-update \
-    oqvr-monado-service \
 "
-# Steam Link (OQVR_STEAMLINK = "1", default off): Monado's SteamVR driver, the libraries the user's own arm64 SteamVR
-# links and the hellovr_vulkan test client. SteamVR itself is never in the image.
-IMAGE_INSTALL:append = "${@' packagegroup-oqvr-steamlink' if d.getVar('OQVR_STEAMLINK') == '1' else ''}"
-# WayVR (OQVR_WAYVR = "1", the default): the OpenXR overlay the lobby starts beside the Monado service.
-IMAGE_INSTALL:append = "${@' oqvr-wayvr oqvr-wayvr-units' if d.getVar('OQVR_WAYVR') == '1' else ''}"
+# The programs (Monado, WiVRn, the lobby, WayVR with OQVR_WAYVR = "1", the default, and Steam Link with
+# OQVR_STEAMLINK = "1") are not installed here: the image has their packages, below, and what those need of it.
 # The games image's launcher (OQVR_GAMES = "1", default off): oqvr-games, its units and user. The games image itself
 # (oqvr-games-image) stays outside the root image, on the app's read-write volume.
 IMAGE_INSTALL:append = "${@' oqvr-games' if d.getVar('OQVR_GAMES') == '1' else ''}"
@@ -152,30 +149,42 @@ strip_hw_tools() {
 }
 ROOTFS_POSTPROCESS_COMMAND += "strip_hw_tools;"
 
-# The applications' root (oqvr-apps-image) as a directory of this one: its tree, which only the units oqvr-app@,
-# oqvr-app-runtime@ and oqvr-apps-opkg use as their root (oqvr-apps); mksquashfs stores a file both roots have once.
-# Not under it: the programs of OQVR_STRIP (that image's BusyBox and util-linux have them again) and setuid bits. The
-# directory above it is root's alone. `id` names the tree by its contents: packages added to it belong to it alone.
-do_rootfs[depends] += "oqvr-apps-image:do_image_complete squashfs-tools-native:do_populate_sysroot"
-OQVR_APPS_SQUASHFS = "${DEPLOY_DIR_IMAGE}/oqvr-apps-image-${MACHINE}.rootfs.squashfs"
-install_apps_root() {
-	a=${IMAGE_ROOTFS}${nonarch_libdir}/oqvr-apps
-	install -d -m 0700 $a
-	unsquashfs -q -n -d $a/root ${OQVR_APPS_SQUASHFS} || bbfatal "cannot unpack ${OQVR_APPS_SQUASHFS}"
-	set -f
-	pats="${OQVR_STRIP}"
-	set +f
-	for d in usr/bin usr/sbin; do
-		for pat in $pats; do
-			rm -f ${IMAGE_ROOTFS}${nonarch_libdir}/oqvr-apps/root/$d/$pat
-		done
-	done
-	find $a/root -type f -perm /6000 -exec chmod ug-s {} +
-	(cd $a/root && find . -printf '%p %y %m %U %G %l\n' | LC_ALL=C sort
-	 cd $a/root && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) | sha256sum | cut -c 1-16 > ${WORKDIR}/oqvr-apps.id
-	install -m 0644 ${WORKDIR}/oqvr-apps.id $a/id
+# The programs' packages (oqvr-shipped), which the headset installs into its folder /opt/oqvr at the first start of a
+# release (oqvr-packages), and opkg's records of this image's own packages, for its second root `base` (rootfs/apps/opkg.conf):
+# there each is installed and held, so that a program's dependencies are met, nothing replaces one, and an upgrade leaves
+# them alone. Their file lists are empty: nothing goes into that root, and opkg wants to write a list again when two
+# packages name a directory that it does not see, as in its sandbox's /var. At the end the packages are installed over
+# those records as a trial, with the headset's configuration.
+do_rootfs[depends] += "oqvr-shipped:do_deploy opkg-native:do_populate_sysroot"
+OQVR_PACKAGES_DIR = "${nonarch_libdir}/oqvr/packages"
+OQVR_BASE_RECORDS = "${IMAGE_ROOTFS}${OQVR_PACKAGES_DIR}/base/opt/oqvr/.opkg"
+PSEUDO_INCLUDE_PATHS .= ",${WORKDIR}/programs-trial"
+install_programs_packages() {
+	p=${IMAGE_ROOTFS}${OQVR_PACKAGES_DIR}
+	install -d $p ${OQVR_BASE_RECORDS}/info
+	tar -xf ${DEPLOY_DIR_IMAGE}/oqvr-packages/oqvr-shipped.tar -C $p --strip-components=1 --no-same-owner
+	sed 's/^Status: .* installed$/Status: install hold installed/' ${IMAGE_ROOTFS}${OPKGLIBDIR}/opkg/status > ${OQVR_BASE_RECORDS}/status
+	grep -q '^Status: install hold installed$' ${OQVR_BASE_RECORDS}/status || bbfatal "no installed package in the image's opkg records"
+	for f in ${IMAGE_ROOTFS}${OPKGLIBDIR}/opkg/info/*.list; do : > ${OQVR_BASE_RECORDS}/info/${f##*/}; done
+	chmod 0644 ${OQVR_BASE_RECORDS}/status ${OQVR_BASE_RECORDS}/info/*
+	cp ${OQVR_BASE_RECORDS}/status ${IMGDEPLOYDIR}/${IMAGE_BASENAME}-${MACHINE}.base-status
+
+	t=${WORKDIR}/programs-trial
+	rm -rf $t
+	install -d $t/run $t/tmp $t${OQVR_PACKAGES_DIR} $t/opt/oqvr/.opkg/tmp
+	cp -R $p/. $t${OQVR_PACKAGES_DIR}/
+	# opkg puts every path under its offline root but the one for temporary files
+	sed "s|file:///|file://$t/|; /^option tmp_dir /d" $p/opkg.conf | cat ${IMAGE_ROOTFS}${sysconfdir}/opkg/arch.conf - > $t/opkg.conf
+	opkg --conf $t/opkg.conf --offline-root $t --tmp-dir $t/tmp update > $t/log 2>&1 &&
+		opkg --conf $t/opkg.conf --offline-root $t --tmp-dir $t/tmp install $(cat $p/names) >> $t/log 2>&1 ||
+		bbfatal "the programs' packages do not install over this image: $(tail -n 12 $t/log)"
+	! grep -qi 'warning when extracting\|^error' $t/log || bbfatal "the programs' packages: $(grep -i 'warning\|error' $t/log | head -n 5)"
+	# On the headset they are on a read-only file system, where a write is a failed installation
+	diff -r ${OQVR_BASE_RECORDS}/info $t${OQVR_PACKAGES_DIR}/base/opt/oqvr/.opkg/info > $t/changed ||
+		bbfatal "opkg writes the records of the image's own packages: $(head -n 5 $t/changed)"
+	rm -rf $t
 }
-ROOTFS_POSTPROCESS_COMMAND += "install_apps_root;"
+ROOTFS_POSTUNINSTALL_COMMAND += "install_programs_packages"
 
 # Bluetooth and the sound server start from oqvr-bt.service and oqvr-sound.service, never by their own units: masked after the
 # packages' own postinstalls have enabled them.

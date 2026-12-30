@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 SUMMARY = "The headset's SSH bundle (oqvr-ssh.tar.xz): dropbear, nft, the oqvr-ssh script and the wlan0 filter"
 DESCRIPTION = "Assembles oqvr-ssh.tar.xz with userspace/ssh/bundle.py from the static dropbear and nft of \
-oqvr-dropbear and oqvr-nft, and installs the same tree at /opt/oqvr/ssh."
+oqvr-dropbear and oqvr-nft, and installs the same tree at ${nonarch_libdir}/oqvr/ssh."
 HOMEPAGE = "https://github.com/Mac898/OQVR"
 LICENSE = "GPL-3.0-or-later & MIT & BSD-3-Clause & BSD-2-Clause & WTFPL & Unlicense & GPL-2.0-only & LGPL-2.1-or-later"
 LIC_FILES_CHKSUM = "file://bundle.py;beginline=2;endline=2;md5=eb6d9f9bdbcd341cc34277a457d9862d"
@@ -43,11 +43,11 @@ do_compile() {
 do_compile[vardeps] += "OQVR_SSH_HOST_NET"
 
 do_install() {
-	install -d ${D}/opt/oqvr
-	tar -xJf ${B}/oqvr-ssh.tar.xz -C ${D}/opt/oqvr --no-same-owner
+	install -d ${D}${nonarch_libdir}/oqvr
+	tar -xJf ${B}/oqvr-ssh.tar.xz -C ${D}${nonarch_libdir}/oqvr --no-same-owner
 }
 
-FILES:${PN} = "/opt/oqvr/ssh"
+FILES:${PN} = "${nonarch_libdir}/oqvr/ssh"
 # The binaries are stripped already: the image carries the bundle's bytes.
 INHIBIT_PACKAGE_STRIP = "1"
 INHIBIT_PACKAGE_DEBUG_SPLIT = "1"

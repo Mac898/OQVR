@@ -46,13 +46,13 @@ SRC_URI[entt.sha256sum] = "32a2ff2c72cb047dfd57306006ef238820b70da7c6ce4e7e8a507
 # The controller models' assets, the hash cmake/GenerateAssets.cmake expects; taken from the source tree there.
 SRC_URI[webxr.sha256sum] = "30df2a2268220fc0d0e034bed1550aabdd7a2500573c5216f64fc70d59c3d91e"
 SRC_URI[spirvreflect.sha256sum] = "77f4b5b5630d960d7c17e39ddd5bf2e7dd62e6d8da24259ed14ca5b59783ea35"
-PV = "26.11+git"
+PV = "26.11"
 # GitHub release archives, checked by sha256 (the ones the upstream build pins).
 INSANE_SKIP += "src-uri-bad"
 S = "${UNPACKDIR}/${BB_GIT_DEFAULT_DESTSUFFIX}"
 FILESEXTRAPATHS:prepend := "${OQVR_TOP}/userspace/wivrn:${OQVR_TOP}/userspace/wivrn/patches:"
 OQVR_SERIES_DIRS = "userspace/wivrn/patches"
-inherit oqvr-series
+inherit oqvr-program oqvr-series
 OQVR_WIVRN_SERIES := "${@oqvr_series(d, 'userspace/wivrn/patches')}"
 SRC_URI += "${@' '.join('file://' + p for p in d.getVar('OQVR_WIVRN_SERIES').split())}"
 PATCHTOOL = "git"

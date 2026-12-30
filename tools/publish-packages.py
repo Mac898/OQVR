@@ -23,7 +23,7 @@ The feed:
 On the headset: rootfs/apps/feed.conf.
 
 Refused: contents that changed while the version did not; a version lower than the published one, which no headset would
-take; a dependency the stream would not meet; a changelog whose newest entry is not for the version published; a package
+take; a dependency that neither the stream nor the root image meets; a changelog whose newest entry is not for the version published; a package
 with the licence CLOSED; a published index this key did not sign. The upload goes pool, changelog, index, signature.
 A headset that asks in between sees an index and a signature that do not match, and installs nothing.
 """
@@ -86,10 +86,10 @@ def relations(text):
     return out
 
 
-def unmet(pkgs):
-    """["PACKAGE needs X"] for what the packages {name: Package} do not hold themselves."""
+def unmet(pkgs, base=()):
+    """["PACKAGE needs X"] for what the packages {name: Package} do not hold themselves and the root image's, BASE, neither."""
     has = {}
-    for p in pkgs.values():
+    for p in [*pkgs.values(), *base]:
         has.setdefault(p.name, []).append(p.version)
         for alts in relations(p.get("Provides")):
             for name, _, version in alts:
@@ -127,6 +127,17 @@ class Package:
     def pooled(self):
         """The entry for a stream's index. opkg asks for the stream's URL + Filename; curl resolves the `..`."""
         return Package(re.sub(r"(?m)^Filename: .*$", lambda _: f"Filename: ../pool/{self.file}", self.text))
+
+
+class Installed:
+    """One entry of opkg's records of what is installed."""
+
+    def __init__(self, text):
+        self.fields = dict(re.findall(r"(?m)^([A-Za-z0-9-]+): *(.*)$", text))
+        self.name, self.version = self.get("Package"), self.get("Version")
+
+    def get(self, field):
+        return self.fields.get(field, "")
 
 
 def read_index(text):
@@ -281,13 +292,16 @@ def published(target, key, work):
 
 
 def from_build(build, pool):
-    """The packages and changelogs of a build; its package files go to the folder POOL, each checked against the index."""
+    """The packages and changelogs of a build, and the packages of its root image, which meet dependencies and are never
+    published. The package files go to the folder POOL, each checked against the index."""
     if os.path.isdir(build):
         build = os.path.join(build, FEED + ".tar")
     logs = {}
     try:
         with tarfile.open(build) as t:
             pkgs = read_index(t.extractfile(f"{FEED}/Packages").read().decode())
+            records = t.extractfile(f"{FEED}/base-status").read().decode()
+            base = [p for p in map(Installed, re.split(r"\n\s*\n", records)) if p.name]
             for p in pkgs.values():
                 h, dst = hashlib.sha256(), os.path.join(pool, p.file)
                 with t.extractfile(f"{FEED}/{p.file}") as src, open(dst, "wb") as out:
@@ -311,18 +325,19 @@ def from_build(build, pool):
                         logs.update(got)
     except (OSError, KeyError, tarfile.TarError) as e:
         raise Refused(f"{build}: {e}")
-    return {n: p.pooled() for n, p in pkgs.items()}, logs
+    return {n: p.pooled() for n, p in pkgs.items()}, logs, base
 
 
-def compare(new, streams, stream):
-    """The packages that are new or raised in the stream. Refuses what a headset would not or must not take."""
+def compare(new, streams, stream, lacks):
+    """The packages that are new or raised in the stream. Refuses what a headset would not or must not take. LACKS: the
+    dependencies they do not meet."""
     old, bad = streams.get(stream, ({}, {}))[0], []
     for s, (pkgs, _) in streams.items():
         bad += [f"{p.name} {p.version}: other contents than published in {s} under the same version; raise the version"
                 for p in new.values() if p.name in pkgs and pkgs[p.name].id == p.id and pkgs[p.name].sha256 != p.sha256]
     bad += [f"{p.name} {p.version} is lower than {old[p.name].version}, published in {stream}"
             for p in new.values() if p.name in old and order(p.version) < order(old[p.name].version)]
-    bad += unmet(new)
+    bad += lacks
     if bad:
         raise Refused("\n  ".join(["the stream stays as it is:"] + list(dict.fromkeys(bad))))
     changed = sorted((p for p in new.values() if p.name not in old or old[p.name].version != p.version), key=lambda p: p.name)
@@ -361,7 +376,8 @@ def publish(a, target, key, work):
     try:
         os.mkdir(os.path.join(stage, "pool"))
         if a.command == "publish":
-            pkgs, logs = from_build(a.build, os.path.join(stage, "pool"))
+            pkgs, logs, base = from_build(a.build, os.path.join(stage, "pool"))
+            lacks = unmet(pkgs, base)
         else:
             if a.source not in streams:
                 raise Refused(f"nothing is published in {a.source}")
@@ -372,7 +388,10 @@ def publish(a, target, key, work):
                 pkgs[n] = src[n]
                 if src[n].recipe in src_logs:
                     logs[src[n].recipe] = src_logs[src[n].recipe]
-        silent = [p.name for p in compare(pkgs, streams, a.stream) if p.recipe not in logs]
+            # What a published stream does not meet itself, the root image does: it was checked against that when published.
+            known = {x for s in (a.source, a.stream) if s in streams for x in unmet(streams[s][0])}
+            lacks = [x for x in unmet(pkgs) if x not in known]
+        silent = [p.name for p in compare(pkgs, streams, a.stream, lacks) if p.recipe not in logs]
         if silent:
             print(f"no changelog: {', '.join(silent)}")
         if streams.get(a.stream) == (pkgs, logs):

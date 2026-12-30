@@ -11,7 +11,7 @@ FILESEXTRAPATHS:prepend := "${OQVR_TOP}/userspace/wivrn:"
 SRC_URI = "file://lobby file://oqvr-wivrn-sandbox.conf file://oqvr-wivrn.rules file://oqvr-wivrn-sysctl.conf"
 S = "${UNPACKDIR}"
 
-inherit oqvr-deploy allarch useradd features_check
+inherit oqvr-program oqvr-deploy allarch useradd features_check
 REQUIRED_DISTRO_FEATURES = "systemd"
 
 # The client's user: no login, no home (oqvr-wv-run sets HOME in RAM). The groups of the sandbox's devices.
@@ -30,9 +30,9 @@ do_install() {
 	install -D -m 0644 ${S}/oqvr-wivrn-sysctl.conf ${D}${nonarch_libdir}/sysctl.d/50-oqvr-wivrn.conf
 }
 
-# The sandbox belongs to the root image: a package of its own, so that the application root gets no unit and no systemd.
+# The sandbox belongs to the root image: the client must never start without it, whatever the programs' folder holds.
 PACKAGES =+ "${PN}-units"
 FILES:${PN}-units = "${systemd_system_unitdir} ${nonarch_libdir}/udev/rules.d ${nonarch_libdir}/sysctl.d"
-RDEPENDS:${PN}-units = "${PN} systemd"
+RDEPENDS:${PN}-units = "systemd"
 FILES:${PN} = "/opt/oqvr/lobby"
 OQVR_DEPLOY_FILES = "/opt/oqvr/lobby"

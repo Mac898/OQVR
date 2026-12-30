@@ -51,7 +51,8 @@ Every layer, the container and the kas script are pinned, and the same inputs gi
 | `recipes-core/images/oqvr-image.bb` | the root image |
 | `recipes-core/oqvr-initramfs/` | stage 1 |
 | `recipes-oqvr/` | one recipe per component, the systemd units (`oqvr-units`) and the release set (`oqvr-release`) |
-| `recipes-oqvr/images/oqvr-apps-image.bb`, `recipes-oqvr/oqvr-packages/` | the VR programs as opkg packages with an index and changelogs, for `tools/publish-packages.py`. In the release set, not used on the headset yet |
+| `recipes-oqvr/oqvr-programs/` | the VR programs' packages the root image carries (`oqvr-shipped`), and the small package that holds the release's number |
+| `recipes-oqvr/oqvr-packages/` | the same packages with an index and changelogs, for `tools/publish-packages.py` |
 | `recipes-games/` | the games image |
 | `recipes-devtools/rust/` | the newer Rust WayVR needs ([its README](recipes-devtools/rust/README.md)) |
 | `scripts/oqvr-needed-check` | checks that programs from elsewhere find their libraries in the image |

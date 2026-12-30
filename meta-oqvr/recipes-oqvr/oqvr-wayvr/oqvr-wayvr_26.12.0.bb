@@ -32,7 +32,7 @@ S = "${UNPACKDIR}/${BB_GIT_DEFAULT_DESTSUFFIX}"
 
 FILESEXTRAPATHS:prepend := "${OQVR_TOP}/userspace/wayvr:${OQVR_TOP}/userspace/wayvr/patches:"
 OQVR_SERIES_DIRS = "userspace/wayvr/patches"
-inherit oqvr-series
+inherit oqvr-program oqvr-series
 OQVR_WAYVR_SERIES := "${@oqvr_series(d, 'userspace/wayvr/patches')}"
 SRC_URI += "${@' '.join('file://' + p for p in d.getVar('OQVR_WAYVR_SERIES').split())}"
 PATCHTOOL = "git"
@@ -64,18 +64,16 @@ do_compile:append() {
 }
 
 do_install() {
-	install -D -m 0755 ${B}/target/${CARGO_TARGET_SUBDIR}/wayvr ${D}${bindir}/wayvr
-	install -D -m 0755 ${UNPACKDIR}/oqvr/oqvr-wayvr ${D}${bindir}/oqvr-wayvr
-	install -m 0755 ${B}/oqvr-open ${B}/oqvr-wayvr-show ${D}${bindir}/
-	install -D -m 0644 ${UNPACKDIR}/oqvr/oqvr-wayvr.service ${D}${systemd_system_unitdir}/oqvr-wayvr.service
-	install -m 0644 ${UNPACKDIR}/oqvr/oqvr-wayvr-show.service ${D}${systemd_system_unitdir}/
-	install -D -m 0644 ${UNPACKDIR}/oqvr/conf.d/50-headset.yaml ${D}${datadir}/oqvr-wayvr/conf.d/50-headset.yaml
+	install -D -m 0755 ${B}/target/${CARGO_TARGET_SUBDIR}/wayvr ${D}${OQVR_PROGRAMS_DIR}/bin/wayvr
+	install -D -m 0755 ${UNPACKDIR}/oqvr/oqvr-wayvr ${D}${OQVR_PROGRAMS_DIR}/bin/oqvr-wayvr
+	install -m 0755 ${B}/oqvr-open ${B}/oqvr-wayvr-show ${D}${OQVR_PROGRAMS_DIR}/bin/
+	install -D -m 0644 ${UNPACKDIR}/oqvr/oqvr-wayvr.service ${D}${OQVR_PROGRAMS_UNITDIR}/oqvr-wayvr.service
+	install -m 0644 ${UNPACKDIR}/oqvr/oqvr-wayvr-show.service ${D}${OQVR_PROGRAMS_UNITDIR}/
+	install -D -m 0644 ${UNPACKDIR}/oqvr/conf.d/50-headset.yaml ${D}${OQVR_PROGRAMS_DIR}/share/oqvr-wayvr/conf.d/50-headset.yaml
 }
 
-# The unit belongs to the root image: a package of its own, so that the program's package brings no systemd.
-PACKAGES =+ "${PN}-units"
-FILES:${PN}-units = "${systemd_system_unitdir}"
-RDEPENDS:${PN}-units = "${PN} oqvr-units systemd"
+# Its user is the root image's (oqvr-units).
+FILES:${PN} = "${OQVR_PROGRAMS_DIR}"
 
 # Nothing to deploy but the record of its series (oqvr-series).
 do_deploy() {

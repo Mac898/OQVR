@@ -5,7 +5,7 @@ monado-service with the quest2 driver, the q2kms target and the SLAM tracker (Ba
 shared libraries in the bundle), monado-ctl, the IPC client runtime every OpenXR application loads, and libmonado. \
 Deploys monado.tar.xz (oqvr-xrtest and its run script, the Vulkan loader, the C++ runtime and the glibc, libdrm, zlib \
 and Turnip of the turnip bundle, the service build under svc/), and stages the OpenXR and VIT headers for clients \
-built against it. The package oqvr-monado-service (/opt/oqvr/monado-svc) is the root image's runtime: oqvr-wv-run \
+built against it. The package oqvr-monado-service (/opt/oqvr/monado-svc) is the headset's runtime: oqvr-wv-run \
 starts it, through the WiVRn bundle's loader, libraries and Turnip, for the lobby and every other run. PACKAGECONFIG \
 steamvr (on when OQVR_STEAMLINK is 1): Monado's SteamVR driver that is an IPC client of this monado-service, with the \
 Vulkan layer that gives SteamVR's compositor a display at the size and refresh of Monado's views and hands each frame \
@@ -22,11 +22,11 @@ SRC_URI = "git://gitlab.freedesktop.org/monado/monado.git;protocol=https;branch=
     file://xrtest/oqvr-xrtest-run;subdir=oqvr file://oqvr-cam-ctl;subdir=oqvr \
 "
 SRCREV = "36a2284cc7b110bd010b2b7f7dc14b8cc2b6aaf1"
-PV = "25.1+git"
+PV = "25.1"
 FILESEXTRAPATHS:prepend := "${OQVR_TOP}/userspace/monado:${OQVR_TOP}/userspace/monado/patches:"
 # The public series, in its order; a local layer may append more (OQVR_MONADO_PATCHES).
 OQVR_SERIES_DIRS = "userspace/monado/patches"
-inherit oqvr-series
+inherit oqvr-program oqvr-series
 OQVR_MONADO_SERIES := "${@oqvr_series(d, 'userspace/monado/patches')}"
 OQVR_MONADO_PATCHES ?= ""
 SRC_URI += "${@' '.join('file://' + p for p in d.getVar('OQVR_MONADO_SERIES').split() + d.getVar('OQVR_MONADO_PATCHES').split())}"
@@ -82,7 +82,7 @@ PACKAGECONFIG[steamvr] = ",,"
 PACKAGECONFIG:append = "${@' steamvr' if d.getVar('OQVR_STEAMLINK') == '1' else ''}"
 OQVR_OVRD = "${@bb.utils.contains('PACKAGECONFIG', 'steamvr', '1', '0', d)}"
 BOVRD = "${WORKDIR}/build-ovrd"
-OQVR_STEAMVR_DIR = "${nonarch_libdir}/oqvr/steamvr-monado-ipc"
+OQVR_STEAMVR_DIR = "${OQVR_PROGRAMS_DIR}/steamvr-monado-ipc"
 
 do_configure() {
 	cmake_do_configure > ${WORKDIR}/configure.log 2>&1 || { tail -n 40 ${WORKDIR}/configure.log; bbfatal "monado: configure failed"; }
@@ -154,8 +154,7 @@ do_compile:append() {
 		$b/svc/lib/
 	${STRIP} --strip-all $b/svc/bin/*
 	${STRIP} --strip-unneeded $b/svc/lib/*.so
-	# OpenCV's and Ceres' libraries that the service needs, and the ones they need, from their prefixes
-	# (their GNU build IDs stay: the root image replaces them with its own copies of the same build, oqvr-root-bundles).
+	# OpenCV's and Ceres' libraries that the service needs, and the ones they need, from their prefixes.
 	added=1
 	while [ $added = 1 ]; do
 		added=0
@@ -210,7 +209,7 @@ do_compile:append() {
 # monado-service, monado-ctl, the IPC client runtime and libmonado (for overlay applications) and the runtime's
 # manifest for clients. No Vulkan manifest of its own: oqvr-wv-run starts the service with the environment of the
 # client it serves, so both load the same Turnip (the WiVRn bundle's own manifest and driver).
-OQVR_SVC_DIR = "/opt/oqvr/monado-svc"
+OQVR_SVC_DIR = "${OQVR_PROGRAMS_DIR}/monado-svc"
 do_install() {
 	install -d ${D}${includedir}/oqvr-monado
 	cp -R --no-preserve=ownership ${S}/src/external/openxr_includes ${S}/src/external/vit_includes \
@@ -259,12 +258,13 @@ PACKAGES = "${PN} ${PN}-service ${PN}-steamvr ${PN}-dev"
 ALLOW_EMPTY:${PN} = "1"
 FILES:${PN}-dev = "${includedir}/oqvr-monado"
 FILES:${PN}-service = "${OQVR_SVC_DIR}"
-# It runs through the WiVRn bundle's loader, libraries and Turnip in the root image (oqvr-wv-run).
+# It runs through the WiVRn bundle's loader, libraries and Turnip (oqvr-wv-run).
 RDEPENDS:${PN}-service = "oqvr-wivrn oqvr-base-api-1"
 RDEPENDS:${PN}-service:append = "${@' oqvr-ht-models' if d.getVar('OQVR_MONADO_HT') == '1' else ''}"
 FILES:${PN}-steamvr = "${OQVR_STEAMVR_DIR}"
-# Only without PACKAGECONFIG steamvr is it empty, and then not created: an image asking for it fails at once.
-RDEPENDS:${PN}-steamvr = "${PN}-service"
+# Only without PACKAGECONFIG steamvr is it empty, and then not created: a set asking for it fails at once. A client of the
+# service's own protocol, which has no version of its own: the two are always of one build.
+RDEPENDS:${PN}-steamvr = "${PN}-service (= ${EXTENDPKGV})"
 # The runtime is loaded by its manifest's path, never linked against: an unversioned .so in a runtime package is right.
 INSANE_SKIP:${PN}-service = "dev-so"
 # PACKAGES is fixed above (no -dbg); the programs are still stripped.

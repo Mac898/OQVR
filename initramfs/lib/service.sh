@@ -398,8 +398,10 @@ led_worker() {
 # SCR_LOG, which is never shown. The log itself, its pstore copy and its levels stay as they are. A panic is still drawn
 # on the screen (the kernel sees to it).
 # What it shows (SCR_M):
-#   boot     each finished stage with its time, a failed one in red with its reason. After SCR_STALL s without a new
-#            one on a boot that runs on its own: that, and the kernel's last errors
+#   boot     each finished stage with its time, a failed one in red with its reason; one that says it takes long (busy),
+#            with what it does. After SCR_STALL s without a new one on a boot that runs on its own, and none busy: that,
+#            and the kernel's last errors
+#   install  the programs are being installed (oqvr-packages): that, and how many are in place
 #   still    a program has the display or is about to: a picture that stays as it is, seen whenever one hands over to
 #            the next
 #   ended    the last program ended and none has followed for SCR_GONE looks, not asleep: its end in words, the way back
@@ -483,8 +485,13 @@ scr_look() {
 		read -r SCR_WHY 2>/dev/null < "$R/tmp/oqvr/boot-warm" || read -r SCR_WHY 2>/dev/null < "$R/tmp/oqvr/boot-return"
 	elif scr_alive "$scr_c/pid" || scr_alive "$scr_c/sup"; then
 		SCR_M=still scr_g=0
+	elif [ ! -e "$R/tmp/oqvr/sleep/asleep" ] && scr_alive "$R/run/oqvr-packages/progress"; then
+		SCR_M=install
 	elif [ ! -e "$scr_c/state" ]; then
 		SCR_M=boot
+	elif [ "$SCR_M" = install ]; then
+		# the lobby follows
+		SCR_M=still scr_g=0
 	elif [ -e "$R/tmp/oqvr/sleep/asleep" ]; then
 		scr_g=0
 	else
@@ -508,13 +515,17 @@ scr_stages() {
 		scr_last=$scr_name
 		[ -z "$scr_told" ] || { scr_told=; for scr_i in 0 1 2 3; do scr_row $((SCR_END - scr_i)) 0 ''; done; }
 		[ "$scr_name" = bringup ] && scr_done=1
-		case $scr_st in ok | bound | configured | done | FAIL) ;; *) continue ;; esac
+		[ "$scr_name" != "$scr_busy" ] || scr_busy=
+		case $scr_st in ok | bound | configured | done | FAIL) ;; busy) scr_busy=$scr_name ;; *) continue ;; esac
 		[ "$scr_y" -le $((SCR_END - 7)) ] || scr_page
 		scr_s=${scr_d##*t=}
 		if [ "$scr_st" = FAIL ]; then
 			scr_row "$scr_y" "1;31" "$(printf '%7s  %-12s failed' "$scr_s" "$scr_name")"
 			scr_text $((scr_y + 1)) 31 "${scr_d% t=*}"
 			scr_y=$((scr_y + 3))
+		elif [ "$scr_st" = busy ]; then
+			scr_text "$scr_y" 1 "${scr_d% t=*}"
+			scr_y=$((scr_y + 2))
 		else
 			scr_row "$scr_y" 0 "$(printf '%7s  %s' "$scr_s" "$scr_name")"
 			scr_y=$((scr_y + 1))
@@ -523,7 +534,7 @@ scr_stages() {
 }
 # Nothing new for SCR_STALL s while a boot of its own is not done: said once, with the kernel's last errors.
 scr_stall() {
-	[ -z "$scr_told$scr_done" ] && [ $((UP - scr_at)) -ge "$SCR_STALL" ] || return 0
+	[ -z "$scr_told$scr_done$scr_busy" ] && [ $((UP - scr_at)) -ge "$SCR_STALL" ] || return 0
 	scr_b=
 	read -r scr_b 2>/dev/null < "$R/tmp/oqvr/boot-mode"
 	[ "$scr_b" = autonomous ] || return 0
@@ -536,10 +547,18 @@ scr_stall() {
 			scr_i=$((scr_i - 1))
 		done
 }
+# How many programs are in place: the second line of a file in RAM, drawn when it has changed.
+scr_count() {
+	scr_i=
+	{ read -r scr_i && read -r scr_i; } 2>/dev/null < "$R/run/oqvr-packages/progress" || return 0
+	[ "$scr_i" != "$scr_n" ] || return 0
+	scr_n=$scr_i
+	scr_mid 31 0 "$scr_i"
+}
 screen_worker() {
 	trap '' HUP INT
 	[ -e "$R/tmp/oqvr/screen" ] && scr_open || return 0
-	SCR_M=boot SCR_WHY= scr_was= scr_g=0 scr_told= scr_done= scr_last= scr_in=
+	SCR_M=boot SCR_WHY= scr_was= scr_g=0 scr_told= scr_done= scr_busy= scr_last= scr_in=
 	uptime_s
 	scr_at=$UP
 	while :; do
@@ -550,6 +569,7 @@ screen_worker() {
 			scr_clear
 			case $SCR_M in
 			boot) scr_page; scr_in= ;;
+			install) scr_mid 29 1 "Installing programs"; scr_n= ;;
 			still)
 				scr_mid 29 1 "OQVR"
 				scr_mid 31 0 "One moment"
@@ -570,6 +590,9 @@ screen_worker() {
 			[ -n "$scr_in" ] || { [ -e "$LOGDIR/stages" ] && exec 4< "$LOGDIR/stages" && scr_in=1; }
 			[ -z "$scr_in" ] || scr_stages
 			scr_stall
+			sleep 0.2
+		elif [ "$SCR_M" = install ]; then
+			scr_count
 			sleep 0.2
 		else
 			sleep 2

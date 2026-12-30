@@ -1,8 +1,8 @@
 # userspace/
 
 The VR programs that run on the headset: patches on upstream projects, this project's own tools and their start
-scripts. `meta-oqvr` builds each with a recipe of its own ([docs/building.md](../docs/building.md)), and the root image
-carries them under `/opt/oqvr`.
+scripts. `meta-oqvr` builds each with a recipe of its own ([docs/building.md](../docs/building.md)), and the
+headset installs them as packages into `/opt/oqvr` ([how](../rootfs/README.md#programs-as-packages)).
 
 | Directory | What it holds | State |
 |---|---|---|

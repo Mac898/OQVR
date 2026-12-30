@@ -109,8 +109,8 @@
 #define CUE_DEFAULT "/tmp/oqvr/led-cue"
 #define WORN_DEFAULT "/tmp/oqvr/worn"
 #define CGROUP_DEFAULT "/sys/fs/cgroup/system.slice"
-/* The installed programs' units, from there; not those that run as root, one of which may be the runtime */
-#define APPS_UNITS "../oqvr.slice/oqvr-apps.slice/oqvr-app@*"
+/* The installed packages' programs, from there */
+#define APPS_UNITS "../oqvr.slice/oqvr-apps.slice/oqvr-app-*"
 #define LIGHT_S_DEFAULT 30
 #define END_S_DEFAULT 300
 /* The light sleep's sensor says nothing for this long: said, and a press wakes */

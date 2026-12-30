@@ -18,7 +18,7 @@ leaves it out, and a build with `OQVR_WAYVR=0` has none.
 | `patches/` | the series on the upstream release; GPL-3.0-or-later |
 
 WayVR runs as a user of its own in a sandbox: the GPU, Monado's socket and its own files, no other device and no network.
-Programs it starts itself stay in there. An [installed application](../../rootfs/README.md#applications) runs outside it as
+Programs it starts itself stay in there. A program of an [installed package](../../rootfs/README.md#programs-as-packages) runs outside it as
 another user; only its name leaves the sandbox. The sandbox has not run on a headset yet.
 
 Its configuration is kept in `/var/lib/oqvr/wayvr`: across sessions with the read-write volume, else until the return to

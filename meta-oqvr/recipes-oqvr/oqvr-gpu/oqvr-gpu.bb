@@ -25,8 +25,8 @@ do_compile() {
 }
 
 do_install() {
-	install -D -m 0755 ${B}/oqvr-gpu ${D}/opt/oqvr/bin/oqvr-gpu
+	install -D -m 0755 ${B}/oqvr-gpu ${D}${nonarch_libdir}/oqvr/bin/oqvr-gpu
 }
 
-FILES:${PN} = "/opt/oqvr/bin/oqvr-gpu"
-OQVR_DEPLOY_FILES = "/opt/oqvr/bin/oqvr-gpu"
+FILES:${PN} = "${nonarch_libdir}/oqvr/bin/oqvr-gpu"
+OQVR_DEPLOY_FILES = "${nonarch_libdir}/oqvr/bin/oqvr-gpu"

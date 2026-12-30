@@ -235,8 +235,8 @@ there. The address page and this one have not run on a headset.
 **Programs** in the system menu lists the installed applications. One with windows opens beside the lobby. A VR application
 takes the lobby's place; when it ends, or you press **End, lobby**, the lobby comes back. Steam Link and SteamVR are in the
 list once SteamVR is imported. SteamVR starts with an empty home. A program that can't start now says why. The button
-is grey while WayVR is off. So far applications are installed [from a shell](../rootfs/README.md#applications); that has
-not run on a headset yet.
+is grey while WayVR is off. So far applications are installed [from a shell](../rootfs/README.md#programs-as-packages); only a
+small test package has been tried.
 
 ## The system menu
 

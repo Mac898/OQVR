@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""oqvr-packages-check [--accept] [--scripts] [--write] FILE.ipk...: may these packages, which are not this project's, be installed?
+
+Before opkg sees them: opkg runs a package's scripts as root and writes its files anywhere under the programs' folder.
+A package NAME may bring
+
+  /opt/oqvr/pkg/NAME/...                                 its files
+  /opt/oqvr/lib/systemd/system/oqvr-app-NAME.service     its program, one plain systemd unit
+  /opt/oqvr/share/applications/oqvr-app-NAME.desktop     how WayVR's list shows it; X-OQVR-VR=true: it takes the lobby's place
+
+and nothing else: regular files, directories, and links that stay in its own directory; nothing setuid, no device. Its name
+is not one of this project's or the root image's packages, and it does not stand in for another (Provides, Replaces,
+Conflicts). Install scripts are refused without --scripts.
+
+The unit has only settings that are listed below; the root image's drop-in for oqvr-app-NAME.service sets the user, the
+devices, the capabilities and what is in view. Its program is a file of the package. StateDirectory=oqvr-app-NAME is its own
+directory on the storage. BindPaths= and BindReadOnlyPaths= may name the user's shared files, /home/shared (nothing
+below it: a link there, made by another program, would lead anywhere), and are refused without --accept, which says that the user has seen which.
+
+With --write, if nothing is refused, each FILE.ipk is written again from the members read here and nothing else, owned by root with plain
+modes, and opkg gets that one: its archive reader goes on where this one stops at a damaged header.
+
+One line per refusal, `NAME: WHAT`, and with --accept one line for each path the user accepts. Exit 0 = nothing refused,
+1 = refused, 2 = not checked.
+Test mode: OQVR_TEST_ROOT as for oqvr-packages.
+"""
+import io
+import os
+import re
+import sys
+import tarfile
+
+R = os.environ.get("OQVR_TEST_ROOT", "")
+SHIPPED = R + "/usr/lib/oqvr/packages"
+TOP = "/opt/oqvr"
+UNITS = TOP + "/lib/systemd/system"
+APPLICATIONS = TOP + "/share/applications"
+SHARED = "/home/shared"
+NAME = re.compile(r"[a-z0-9][a-z0-9.-]{0,63}")      # opkg's names, that also make a unit's
+SCRIPTS = ("preinst", "postinst", "prerm", "postrm")
+CONTROL = ("control", "conffiles") + SCRIPTS       # opkg stores a member as NAME.MEMBER: another could be a script of package NAME.x
+SIZE_MAX = 4 << 30
+TEXT_MAX = 64 << 10
+# Settings a unit may have, with what their value must be. Anything else is refused, whatever systemd would make of it.
+# Not Environment: the drop-in's ExecStartPre=+ runs as root with the unit's variables (LD_PRELOAD, PATH).
+PLAIN = re.compile(r"[^%\\]*")
+SETTINGS = {("Unit", "Description"): PLAIN, ("Unit", "Documentation"): PLAIN,
+            ("Service", "Type"): re.compile(r"simple|exec"),
+            ("Service", "ExecStart"): None, ("Service", "WorkingDirectory"): None, ("Service", "StateDirectory"): None,
+            ("Service", "BindPaths"): None, ("Service", "BindReadOnlyPaths"): None}
+SHARES = ("BindPaths", "BindReadOnlyPaths")
+
+
+class Bad(Exception):
+    pass
+
+
+def members(raw):
+    """[(name, contents)] of an ar file."""
+    if raw[:8] != b"!<arch>\n":
+        raise Bad("not an .ipk file (no ar file)")
+    out, i = [], 8
+    while i + 60 <= len(raw):
+        n = int(raw[i + 48:i + 58])
+        if n < 0 or i + 60 + n > len(raw):
+            raise Bad("cut off")
+        out.append((raw[i:i + 16].decode("ascii").strip().rstrip("/"), raw[i + 60:i + 60 + n]))
+        i += 60 + n + n % 2
+    return out
+
+
+class Writer:
+    """FILE.ipk made again, member by member, in a file beside it; without a path nothing is kept."""
+    def __init__(self, path):
+        self.path, self.new = path, path and os.path.join(os.path.dirname(path), "." + os.path.basename(path) + ".new")
+        self.f = open(self.new or os.devnull, "wb")
+        self.f.write(b"!<arch>\n")
+        self.at = self.tar = None
+        self.part("debian-binary")
+        self.f.write(b"2.0\n")
+
+    def part(self, name):
+        self.end()
+        self.at = self.f.tell()
+        self.f.write(f"{name:<16}{0:<12}{0:<6}{0:<6}{'100644':<8}{0:<10}`\n".encode())
+        if name.endswith(".tar.gz"):
+            self.tar = tarfile.open(fileobj=self.f, mode="w:gz", compresslevel=1, format=tarfile.GNU_FORMAT)
+
+    def end(self):
+        if self.tar:
+            self.tar.close()
+            self.tar = None
+        if self.at is not None:
+            end = self.f.tell()
+            self.f.seek(self.at + 48)
+            self.f.write(f"{end - self.at - 60:<10}".encode())
+            self.f.seek(end)
+            self.f.write(b"\n" * (end % 2))
+
+    def add(self, name, m, data=None):
+        t = tarfile.TarInfo("./" + name.lstrip("/"))
+        t.mtime = int(m.mtime)
+        if m.isreg():
+            t.size, t.mode = m.size, 0o755 if m.mode & 0o111 else 0o644
+        elif m.issym():
+            t.type, t.linkname, t.mode = tarfile.SYMTYPE, m.linkname, 0o777
+        else:
+            t.type, t.mode = tarfile.DIRTYPE, 0o755
+        self.tar.addfile(t, data)
+
+    def done(self, keep):
+        self.end()
+        self.f.close()
+        if self.path and keep:
+            os.replace(self.new, self.path)
+        elif self.path:
+            os.unlink(self.new)
+
+
+def fields(text):
+    """The control file's one paragraph, keys in lower case."""
+    out, k = {}, None
+    for line in text.strip("\n").split("\n"):
+        if not line.strip():
+            raise Bad("control: more than one package")
+        if line[0] in " \t":
+            if k is None:
+                raise Bad("control: starts with a continued line")
+            out[k] += "\n" + line
+            continue
+        k, colon, v = line.partition(":")
+        k = k.strip().lower()
+        if not colon or k in out:
+            raise Bad(f"control: {'field twice' if colon else 'not a field'}: {line[:60]!r}")
+        out[k] = v.strip()
+    return out
+
+
+def path_of(name):
+    """An archive member's path on the headset. One way to write it only: opkg and this must not read it differently."""
+    p = name[1:] if name.startswith("./") else "/" + name
+    p = p.rstrip("/") or "/"
+    if name == ".":
+        return "/"
+    if p != os.path.normpath(p) or p.startswith("//") or not p.isprintable():
+        raise Bad(f"path {name[:80]!r}")
+    return p
+
+
+def shipped_names():
+    """This project's packages and the root image's."""
+    out = set()
+    with open(SHIPPED + "/names") as f:
+        out.update(f.read().split())
+    with open(SHIPPED + "/base" + TOP + "/.opkg/status") as f:
+        out.update(re.findall(r"^Package: (\S+)$", f.read(), re.M))
+    return out
+
+
+def unit(name, text, files):
+    """([refusal], [path shared with the user]) of the unit's text."""
+    bad, shares, seen, section = [], [], set(), None
+    own = f"{TOP}/pkg/{name}/"
+    for line in text.split("\n"):
+        if line.endswith("\\"):
+            return ["unit: a line that goes on in the next one"], []
+        line = line.strip()
+        if not line or line[0] in "#;":
+            continue
+        if line[0] == "[":
+            section = line[1:-1] if line[-1] == "]" else line
+            continue
+        key, eq, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if not eq or (section, key) not in SETTINGS:
+            bad.append(f"unit: [{section}] {key[:60]}: not a setting a package may have")
+            continue
+        if key in seen or not value:
+            bad.append(f"unit: {key}: {'twice' if key in seen else 'empty'}")
+            continue
+        seen.add(key)
+        rule = SETTINGS[section, key]
+        if rule and not rule.fullmatch(value):
+            bad.append(f"unit: {key}={value[:80]}: not allowed")
+        elif key == "ExecStart":
+            program = value.split()[0]
+            if not PLAIN.fullmatch(value) or not re.fullmatch(r"[A-Za-z0-9/._+-]+", program) or \
+                    not program.startswith(own) or program not in files:
+                bad.append(f"unit: ExecStart={value[:80]}: must be a program of the package, {own}..., without a prefix or %")
+        elif key == "WorkingDirectory":
+            if not (value + "/").startswith(own) or value != os.path.normpath(value) or not PLAIN.fullmatch(value):
+                bad.append(f"unit: WorkingDirectory={value[:80]}: must be below {own}")
+        elif key == "StateDirectory":
+            if value != "oqvr-app-" + name:
+                bad.append(f"unit: StateDirectory={value[:80]}: must be oqvr-app-{name}")
+        elif key in SHARES:
+            for p in value.split():
+                if p != SHARED:
+                    bad.append(f"unit: {key}={p[:80]}: only {SHARED} can be shared")
+                else:
+                    shares.append(f"{p} ({'reads' if key == 'BindReadOnlyPaths' else 'reads and writes'})")
+    if "ExecStart" not in seen:
+        bad.append("unit: no ExecStart")
+    return bad, shares
+
+
+def check(path, taken, accept, scripts, out):
+    """(name, [refusal], [path the user accepts])"""
+    with open(path, "rb") as f:
+        parts = members(f.read())
+    if [re.sub(r"\.tar\.\w+$", "", n) for n, _ in parts] != ["debian-binary", "control", "data"]:
+        raise Bad("not debian-binary, control and data in an ar file")
+    bad, control = [], {}
+    out.part("control.tar.gz")
+    with tarfile.open(fileobj=io.BytesIO(parts[1][1])) as t:
+        for m in t:
+            p = path_of(m.name)[1:]
+            if m.isreg() and p in CONTROL and p not in control and m.size <= TEXT_MAX * 16:
+                control[p] = t.extractfile(m).read()
+                out.add(p, m, io.BytesIO(control[p]))
+            elif not m.isdir():
+                raise Bad(f"control: {p[:60]}")
+    said = fields(control.get("control", b"").decode())
+    name = said.get("package", "")
+    if not NAME.fullmatch(name):
+        raise Bad(f"package name {name[:60]!r}")
+    if os.path.basename(path).split("_")[0] != name:
+        bad.append(f"its file is named {os.path.basename(path)[:60]!r}")
+    if name in taken or name.startswith("oqvr"):
+        bad.append("a package of this name belongs to the headset's own")
+    bad += [f"{k.capitalize()}: a package may not stand in for another" for k in ("provides", "replaces", "conflicts") if said.get(k)]
+    bad += ["Conffiles: belongs in a file of its own"] if "conffiles" in said else []
+    bad += [f"essential: {said['essential']!r}"] if said.get("essential", "no") != "no" else []
+    has = [s for s in SCRIPTS if s in control]
+    if has and not scripts:
+        bad.append(f"install scripts ({' '.join(has)}): they run as root")
+    own, its_unit = f"{TOP}/pkg/{name}", f"{UNITS}/oqvr-app-{name}.service"
+    desktop = f"{APPLICATIONS}/oqvr-app-{name}.desktop"
+    above = {"/", "/opt", TOP, TOP + "/pkg", TOP + "/lib", TOP + "/lib/systemd", UNITS, TOP + "/share", APPLICATIONS}
+    files, links, text, total = set(), set(), None, 0
+    out.part("data.tar.gz")
+    with tarfile.open(fileobj=io.BytesIO(parts[2][1])) as t:
+        for m in t:
+            p = path_of(m.name)
+            total += m.size
+            inside = (p + "/").startswith(own + "/")
+            if total > SIZE_MAX:
+                raise Bad(f"more than {SIZE_MAX} bytes")
+            if m.isdir():
+                if not inside and p not in above:
+                    bad.append(f"{p}: outside {own}")
+                elif p != "/":
+                    out.add(p, m)
+                continue
+            if p in files or p in links:
+                bad.append(f"{p}: twice")
+            if not inside and p not in (its_unit, desktop) or p == own:
+                bad.append(f"{p}: outside {own}")
+            elif m.issym() and inside:
+                to = os.path.normpath(os.path.join(os.path.dirname(p), m.linkname))
+                links.add(p)
+                out.add(p, m)
+                # A NUL would end the target where it is written again.
+                # .. is not followed by its text: after another link it leads elsewhere, which an update would write through
+                if not to.startswith(own + "/") or ".." in m.linkname.split("/") or not m.linkname.isprintable():
+                    bad.append(f"{p}: a link to {m.linkname[:80]}, outside {own}")
+            elif not m.isreg():
+                bad.append(f"{p}: not a regular file")
+            elif m.mode & 0o6000 or any(k.startswith("SCHILY.xattr.") for k in m.pax_headers):
+                bad.append(f"{p}: mode {m.mode:o} or extended attributes")
+            else:
+                files.add(p)
+                out.add(p, m, t.extractfile(m))
+                if p == its_unit:
+                    text = t.extractfile(m).read(TEXT_MAX + 1)
+    # A file below a link would land where the link leads
+    bad += [f"{p}: below the link {x}" for p in sorted(files | links) for x in sorted(links) if p.startswith(x + "/")]
+    # opkg moves and keeps what is named here
+    bad += [f"conffiles: {c[:80]}: not a file of the package" for c in control.get("conffiles", b"").decode().split("\n")
+            if c.strip() and c not in files]
+    shares = []
+    if text is not None:
+        if len(text) > TEXT_MAX:
+            raise Bad("unit: too long")
+        # systemd ends a line at \n alone, and drops what follows a NUL
+        said_, shares = unit(name, text.decode(), files)
+        bad += said_
+        if b"\0" in text or b"\r" in text:
+            bad.append("unit: control characters")
+        if shares and not accept:
+            bad += [f"wants the user's shared files, {s}: needs the user's consent (--accept)" for s in shares]
+    elif desktop in files:
+        bad.append(f"a list entry without the program {its_unit}")
+    return name, bad, shares
+
+
+def main(argv):
+    accept, scripts, write = (o in argv for o in ("--accept", "--scripts", "--write"))
+    files = [a for a in argv if not a.startswith("--")]
+    if not files or set(a for a in argv if a.startswith("--")) - {"--accept", "--scripts", "--write"}:
+        print(__doc__.splitlines()[0], file=sys.stderr)
+        return 2
+    refused, seen, made = False, set(), []
+    try:
+        taken = shipped_names()
+    except OSError as e:
+        print(f"not checked: {e}")
+        return 2
+    for f in files:
+        try:
+            made.append(Writer(f if write else None))
+            name, bad, shares = check(f, taken | seen, accept, scripts, made[-1])
+        except Exception as e:                          # whatever a damaged file makes the readers raise
+            print(f"{os.path.basename(f)[:80]}: {'' if isinstance(e, Bad) else type(e).__name__ + ': '}{e}")
+            refused = True
+            continue
+        seen.add(name)
+        for b in bad:
+            print(f"{name}: {b}")
+        refused |= bool(bad)
+        if shares and accept and not bad:
+            print("".join(f"{name}: accepted: {s}\n" for s in shares), end="")
+    try:
+        for w in made:
+            w.done(not refused)
+    except OSError as e:
+        print(f"not checked: {e}")
+        return 2
+    return 1 if refused else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

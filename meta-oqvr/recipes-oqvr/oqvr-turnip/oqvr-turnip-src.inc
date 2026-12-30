@@ -21,7 +21,7 @@ SRC_URI = "git://gitlab.freedesktop.org/mesa/mesa.git;protocol=https;branch=main
 # The last two are ours: 2M GPU pages where the kernel maps the buffers itself (msm.oqvr_gpu_2m_pages=1, or
 # TU_VM_BIND=0 in a program's environment). Without either nothing changes.
 SRCREV = "bffd91947efc1932da99aca69fc540d6d4201b0c"
-PV = "26.3.0~devel+git"
+PV = "26.3.0~devel"
 
 DEPENDS = "libdrm zlib glslang-native bison-native flex-native \
            python3-mako-native python3-pyyaml-native python3-packaging-native"

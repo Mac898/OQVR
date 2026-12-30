@@ -10,7 +10,7 @@ beside its packages. Licence: GPL-3.0-or-later.
 | `rwvol/` | `oqvr-rwvol`: formats, checks, mounts and closes the app's read-write volume |
 | `logsave/` | `oqvr-logsave`: copies the session's logs onto the volume |
 | `bt/` | `oqvr-bt` and `oqvr-sound`: Bluetooth and its sound server |
-| `apps/` | `oqvr-apps` and `oqvr-launch`: installed [applications](#applications) |
+| `apps/` | `oqvr-packages` and `oqvr-launch`: the VR programs and [other packages](#programs-as-packages) |
 | `udhcpc/` | the script that applies a Wi-Fi lease |
 
 [initramfs/](../initramfs/README.md) mounts the image after checking its sha256 and holds the programs systemd runs. The
@@ -83,31 +83,30 @@ programs play to it, and the sound moves between the headphones and the headset'
 disconnect. `oqvr-vol`, the volume keys and the menu change the headphones' level while they play. Codecs are SBC, aptX and
 Opus. Expect 150 to 250 ms of delay with most headphones.
 
-## Applications
+## Programs as packages
 
-`oqvr-apps` installs `.ipk` packages into a second root tree, `/run/oqvr-apps/main`, that starts with the libraries of this
-release. Programs run in it from units of their own, so a package never adds a file to the system the headset runs from.
-**It has not run on a headset yet.**
+Monado, WiVRn, Steam Link, WayVR and the lobby are opkg packages in one folder, `/opt/oqvr`. The folder is on the
+[volume](#the-read-write-volume), so it stays there across reboots; without the volume it is in RAM. The root image is
+read-only and brings the packages of its release. They have been installed, kept and replaced by a newer release's on a
+headset.
 
 ```sh
-oqvr-apps install DIR [--session] [--unmerged]   # the .ipk files in DIR, listed with their sha256 in DIR/request
-oqvr-apps list | remove PACKAGE | rollback | reset
-oqvr-apps start NAME | stop NAME
+oqvr-packages list                               # what is installed; (added) and (updated) are not from this release
+oqvr-packages install [--accept] FILE.ipk...
+oqvr-packages remove [--state] NAME...           # --state: also what the program saved
+oqvr-packages start NAME | stop NAME
+oqvr-packages reset                              # empties the folder and installs the release's packages again
 ```
 
-- **Each installation is one layer.** If it fails or is refused, the set stays as it was. `rollback` drops the newest layer.
-- **Kept on the volume** and used at every boot; without the volume, or with `--session`, gone at the next one. After an
-  update of the system the kept packages are installed again on the new release, except those the release has itself.
-- **Refused:** kernel modules, firmware, udev rules, the system's own units, setuid files, device nodes, a package that
-  changes another one's files.
-- **Install scripts** run without the system's processes, network and devices.
-- **Applications run as the user `oqvr-app`** with the GPU as their only device. A package may ask for the runtime profile,
-  which is root with the display, cameras and decoder. It is installed only with `--accept-runtime`, after a warning.
-- Packages that were not built with this project need `--unmerged` and are never kept.
+- **The first start of a release installs its packages**; a newer version that is already there stays. Later starts install
+  nothing. An installation that was cut off is done again.
+- **An installation or a removal that fails changes nothing:** the versions that were there stay.
+- **If the lobby does not come up** after a change, the release's packages are installed over what is there, then into an
+  emptied folder. That also removes packages you added; what they saved stays. If that does not help, the headset returns
+  to Android.
 
-A package describes a program in `/usr/share/oqvr-apps/apps/NAME`: `exec=COMMAND`, and `kind=vr` for one that takes the
-lobby's place. The name and icon in the Programs list come from its `/usr/share/applications/NAME.desktop`; that file's
-own `Exec` is ignored. `tools/test-packages.py` writes two packages to try this with.
+What a package of your own may bring, and what its program may do, is in [docs/packages.md](../docs/packages.md). For the
+user's shared files, its unit has `BindPaths=/home/shared`, and it needs `--accept`.
 
 ## Network defaults
 

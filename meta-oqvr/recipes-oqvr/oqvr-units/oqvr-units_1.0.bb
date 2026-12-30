@@ -13,7 +13,7 @@ UNITS = "oqvr-stage2.target oqvr-return@.service oqvr-return-request.path oqvr-r
     oqvr-wifi-hold@.service oqvr-bt.service oqvr-bluetoothd.service oqvr-bt-watch.service oqvr-sound.service \
     oqvr-radios.service \
     oqvr-menud.service oqvr-client.service oqvr-volume.service oqvr-logsave.service oqvr-filter.service root-.ssh.mount \
-    oqvr-apps.slice oqvr-apps.service oqvr-apps-late.service oqvr-apps-opkg.service oqvr-app@.service oqvr-app-runtime@.service \
+    oqvr-apps.slice oqvr-packages.service oqvr-packages-up.service oqvr-packages-opkg.service \
     oqvr-launch.socket oqvr-launch@.service oqvr-programs.service"
 # The module groups (cameras, wifi, decoder, audio, gpu) load side by side; a module two groups share is loaded once
 # (oqvr-bringup). The orderings kept, GROUP:BEFORE (oqvr-modules@GROUP.service after oqvr-modules@BEFORE.service):
@@ -26,19 +26,22 @@ OQVR_GROUP_AFTER = "audio:decoder"
 SRC_URI = "${@' '.join('file://' + u for u in d.getVar('UNITS').split())} \
     file://oqvr-watchdog.conf file://oqvr-journal.conf file://oqvr-thermal.conf file://oqvr-tmpfiles.conf \
     file://oqvr-memory.conf \
+    file://oqvr-app-sandbox.conf \
     file://oqvr-timesyncd.conf file://oqvr-resolved.conf file://oqvr-device-limits"
 S = "${UNPACKDIR}"
 
 inherit allarch useradd features_check
 REQUIRED_DISTRO_FEATURES = "systemd"
 
-# The applications' user: no login, no password, in the group of the GPU's render node and no other. WayVR's user, whose
-# group the units that open windows in WayVR have; made here, so that those units start in an image without WayVR too.
+# The users of programs that are not in the root image (oqvr-packages): no login, no password, in the group of the GPU's
+# render node. oqvr-app: every program of other people's packages. wayvr: its group is what programs that open windows in
+# WayVR have. steamvr: its home is in RAM.
 USERADD_PACKAGES = "${PN}"
-GROUPADD_PARAM:${PN} = "--system render"
+GROUPADD_PARAM:${PN} = "--system render; --system oqvr-decode"
 USERADD_PARAM:${PN} = "--system --no-create-home --home-dir /run/user --shell /sbin/nologin \
     --user-group --groups render oqvr-app; \
-    --system --no-create-home --home-dir /nonexistent --shell /sbin/nologin --user-group --groups render wayvr"
+    --system --no-create-home --home-dir /nonexistent --shell /sbin/nologin --user-group --groups render wayvr; \
+    --system --no-create-home --home-dir /run/oqvr-steamvr --shell /sbin/nologin --user-group --groups render steamvr"
 
 do_install() {
 	u=${D}${systemd_system_unitdir}
@@ -51,6 +54,8 @@ do_install() {
 		printf '[Unit]\nAfter=oqvr-modules@%s.service\n' ${e#*:} > $u/oqvr-modules@${e%%:*}.service.d/order.conf
 	done
 	install -D -m 0644 ${S}/oqvr-memory.conf $u/system.slice.d/50-oqvr-memory.conf
+	# What a program of another package may do: a drop-in for every unit named oqvr-app-NAME.service.
+	install -D -m 0644 ${S}/oqvr-app-sandbox.conf $u/oqvr-app-.service.d/50-sandbox.conf
 	# The mount point of root's SSH directory in RAM (root-.ssh.mount): the root image is read-only.
 	install -d -m 0700 ${D}${ROOT_HOME}/.ssh
 	install -d ${D}${systemd_unitdir}/system.conf.d ${D}${systemd_unitdir}/journald.conf.d

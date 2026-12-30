@@ -86,7 +86,7 @@ oqvr_bundle_install() {
 	done
 }
 
-# ${PN}-dev (the sysroot's, in no image): which libraries were replaced, for oqvr-root-bundles' list.
+# ${PN}-dev (the sysroot's, in no image): which libraries were replaced.
 PACKAGES = "${PN} ${PN}-dev"
 FILES:${PN} = "/opt/oqvr"
 FILES:${PN}-dev = "${datadir}/oqvr-bundles"
