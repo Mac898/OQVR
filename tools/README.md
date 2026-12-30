@@ -8,6 +8,8 @@ need Python 3.9 or newer; `dtb_delta.py` also needs `dtc`. Licence: GPL-3.0-or-l
 | `dev` | runs commands on the headset, with guards against dangerous ones |
 | `serve-usb.py` | serves one folder to the headset over the USB link |
 | `package-key-new.sh`, `publish-packages.py` | make the key of a signed package feed, and [publish one](#package-feed) |
+| `image-key-new.sh` | makes the key that signs [system images](#system-image) |
+| `system-image.py` | makes and checks [system images](#system-image) for headsets with an unlocked bootloader |
 | `streamperf.py` | measures the network with traffic shaped like a video stream |
 | `led_code.py` | reads the blink code of a headset that has no USB ([what it means](../docs/led-diag-code.md)) |
 | `dtb_delta.py`, `kconfig_delta.py` | compare two device trees or kernel configurations and flag risky changes |
@@ -106,3 +108,17 @@ tools/publish-packages.py move oqvr-wayvr --from 0.7-testing --stream 0.7 --targ
   version, such as `1.0-r0`.
 
 `publish-packages.py --help` has the bucket's settings, the feed's layout and everything that is refused.
+
+## System image
+
+`system-image.py` packs a release directory into one signed file: kernel, device tree, initramfs, loaders and root image. It
+needs OpenSSL 3 and `unsquashfs`. **No headset takes such an image yet;** the [web installer](../installer/README.md) checks
+one.
+
+```sh
+tools/system-image.py make RELEASE --key KEY.pem --pub PUB.pem --out oqvr.img
+tools/system-image.py check oqvr.img --pub PUB.pem
+```
+
+`check` refuses a file that is damaged, incomplete, for another headset or not signed with this key. The layout is in
+`system-image.py --help`. It has room for a second, post-quantum signature, which nothing makes or checks yet.
