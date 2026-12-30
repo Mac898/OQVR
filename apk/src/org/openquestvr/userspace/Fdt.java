@@ -3,6 +3,7 @@
 // A flattened device tree (DTB), read and written back: just enough to add the one node the launch needs, the
 // reservation of the secure ION ranges Android holds at this moment (/reserved-memory/qkx-ionsec, no-map), one
 // property, the battery pack's age state (setPackAge), and to set another, the display panel's compatible (setPanel).
+// For a storage chip that needs it, also the power cycle at its start (setStoragePowerCycle).
 // The result is byte for byte what `fdtput -c` and `fdtput` property writes make of the same input (the node becomes the
 // first child, its properties are no-map then reg, a new property comes first in its node, its name is appended to the
 // strings block, the blob is written packed), but for the padding after a changed value (zeros here), so it can be
@@ -578,6 +579,47 @@ final class Fdt {
         }
         for (Node k : n.kids) {
             dropPackAge(k);
+        }
+    }
+
+    static final String UFS = "qcom,sm8250-ufshc", POWER_CYCLE = "oculus,power-cycle-at-probe";
+    static final String ALWAYS_ON = "regulator-always-on";
+
+    // Linux switches the storage chip's own supplies, VCC and VCCQ, off and on once before it starts the chip. The
+    // regulator core refuses that for a supply that is always on, so those two lose the mark. Only for a chip that
+    // does not start without it. False, and nothing changed, if the device tree is not laid out as expected.
+    boolean setStoragePowerCycle() {
+        List<Node> ufs = new ArrayList<Node>();
+        compatible(root, UFS, ufs);
+        if (ufs.size() != 1 || ufs.get(0).prop(POWER_CYCLE) != null) {
+            return false;
+        }
+        List<Node> supplies = new ArrayList<Node>();
+        for (String s : new String[] {"vcc-supply", "vccq-supply"}) {
+            Prop p = ufs.get(0).prop(s);
+            if (p == null || p.value.length != 4) {
+                return false;
+            }
+            int before = supplies.size();
+            phandle(root, p.value, supplies);
+            if (supplies.size() != before + 1 || supplies.get(before).prop(ALWAYS_ON) == null) {
+                return false;
+            }
+        }
+        for (Node n : supplies) {
+            n.props.remove(n.prop(ALWAYS_ON));
+        }
+        ufs.get(0).props.add(0, new Prop(POWER_CYCLE, new byte[0]));
+        return true;
+    }
+
+    private static void phandle(Node n, byte[] want, List<Node> out) {
+        Prop p = n.prop("phandle");
+        if (p != null && Arrays.equals(p.value, want)) {
+            out.add(n);
+        }
+        for (Node k : n.kids) {
+            phandle(k, want, out);
         }
     }
 

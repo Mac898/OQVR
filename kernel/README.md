@@ -8,7 +8,7 @@ the secure firmware and the remote processors have already set up, and leaves mo
 
 | Path | Contents |
 |---|---|
-| `patches/` | the series: 250 patches, in the order of `patches/series` |
+| `patches/` | the series: 252 patches, in the order of `patches/series` |
 | [PATCHES.md](PATCHES.md) | one line per patch |
 | `patches-debug/` | 9 diagnostic patches on top: extra log lines and register reads. The two `fault-*` files are for tests and in no series |
 | `patches-release/` | the tail for a kernel without diagnostics: 2 patches, and 2 of the diagnostic ones |

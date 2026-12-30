@@ -791,6 +791,12 @@ check_model() {
 	esac
 }
 
+# A storage chip that answers Linux only after its power was off for a moment, by its name in Android: the app then puts
+# the power cycle into this launch's device tree. Every other headset's device tree stays as it is.
+check_storage() {
+	case " $1 " in *" HN8T05BZGKX015 "*) fact storage_power_cycle 1 ;; esac
+}
+
 # The display panel the boot loader found (its name on Android's command line) and the board revision. Linux's driver
 # sends each panel in PANELS its own start-up registers, chosen by the compatible in the device tree, which the app puts
 # there from the fact panel_dt. Any other panel is a stop, another version of Sharp's and one without a name included: it
@@ -811,6 +817,7 @@ check_panel() {
 	part=$(cat "$R/sys/block/sda/device/vendor" "$R/sys/block/sda/device/model" "$R/sys/block/sda/device/rev" 2>/dev/null | tr -s ' \n' ' ')
 	pack=$(sed -n 's/^POWER_SUPPLY_BATTERY_TYPE=//p' "$R/sys/class/power_supply/bms/uevent" 2>/dev/null | head -c 128)
 	qos=$(getprop ro.build.version.incremental | head -c 64)
+	check_storage "$part"
 	say info headset "board ${board:-unknown}, panel ${panel:-unknown}, storage ${part:-unknown}, battery profile ${pack:-unknown}, Quest OS ${qos:-unknown}"
 	PANEL_DT=$(panel_compatible "$panel")
 	[ -n "$PANEL_DT" ] || nogo panel "Linux has no driver for this headset's display panel: ${panel:-no name} (read: $praw in /proc/cmdline; accepted: $(echo "$PANELS" | sed 's/ .*//' | tr '\n' ' ' | sed 's/ $//'); board ${board:-unknown}, Quest OS ${qos:-unknown}). $UNSUPPORTED_PANEL"
