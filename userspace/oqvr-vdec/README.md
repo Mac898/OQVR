@@ -23,4 +23,5 @@ In the bundle, `run.sh` decodes every stream once and `rate.sh` runs the speed t
 `REFERENCE.txt`.
 
 `oqvr-nv12check FILE.h265` checks that the GPU reads a decoded picture with the right colours: PASS or FAIL for each
-channel. `--selftest` runs its GPU half on any Vulkan device. The recipe `oqvr-hellovr` builds it.
+channel, for 8-bit and 10-bit streams. `--selftest` runs its GPU half on any Vulkan device. The recipe
+`oqvr-hellovr` builds it.

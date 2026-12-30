@@ -5,9 +5,9 @@
  *   oqvr-nv12check [-d DEV] [-n PICTURE] FILE.h265
  *   oqvr-nv12check --selftest
  *
- * The decoder writes one picture twice: as plain NV12, read by the CPU (the reference), and compressed (QC08C) into
- * images the GPU driver allocated. The GPU then copies both planes out of its image, and samples every pixel through
- * the sampler conversions a video player uses. Each result is compared with the reference, byte by byte. See README.md.
+ * The decoder writes one picture twice: plain (NV12, or P010 for a 10-bit stream), read by the CPU (the reference), and
+ * compressed (QC08C, or QC10C) into images the GPU driver allocated. The GPU then copies both planes out of its image, and samples every pixel through
+ * the sampler conversions a video player uses. Each result is compared with the reference, pixel by pixel. See README.md.
  *
  * Opens the decoder's video node and the GPU (a transfer and three compute dispatches).
  */
@@ -35,6 +35,9 @@ static const uint32_t shader_code[] =
 #ifndef V4L2_PIX_FMT_QC08C
 #define V4L2_PIX_FMT_QC08C v4l2_fourcc('Q', '0', '8', 'C')
 #endif
+#ifndef V4L2_PIX_FMT_QC10C
+#define V4L2_PIX_FMT_QC10C v4l2_fourcc('Q', '1', '0', 'C')
+#endif
 #define MOD_QCOM_COMPRESSED ((5ull << 56) | 1)
 #define FMT8 VK_FORMAT_G8_B8R8_2PLANE_420_UNORM
 #define FMT10 VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
@@ -45,11 +48,22 @@ static const uint32_t shader_code[] =
 #define DECODE_S 10
 #define ALIGN(x, a) (((x) + (a) - 1) / (a) * (a))
 
-/* A picture in the CPU's memory: luma w x h, then Cb and Cr in turn, w x h/2, no padding. */
+/* A picture in the CPU's memory: luma w x h, then Cb and Cr in turn, w x h/2, no padding; values of 0 to VALUE_MAX. */
 struct picture {
 	uint32_t w, h;
-	uint8_t *px;
+	uint16_t *px;
 };
+
+/* The stream's depth, 8 or 10. In memory a 10-bit sample is the upper bits of 16. */
+static uint32_t bits = 8;
+#define VALUE_MAX ((1 << bits) - 1)
+#define SAMPLE_BYTES (bits / 8 + (bits > 8))
+#define FMT (bits > 8 ? FMT10 : FMT8)
+
+static uint16_t sample_get(const uint8_t *p, size_t i)
+{
+	return bits > 8 ? (uint16_t)((p[2 * i] | p[2 * i + 1] << 8) >> (16 - bits)) : p[i];
+}
 
 /* An image the GPU reads and, for a decoded one, the decoder writes. */
 struct image {
@@ -186,7 +200,7 @@ static void plane_regions(uint32_t w, uint32_t h, VkBufferImageCopy r[2])
 	memset(r, 0, 2 * sizeof(*r));
 	r[0].imageSubresource = (VkImageSubresourceLayers){ VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 0, 1 };
 	r[0].imageExtent = (VkExtent3D){ w, h, 1 };
-	r[1].bufferOffset = (VkDeviceSize)w * h;
+	r[1].bufferOffset = (VkDeviceSize)w * h * SAMPLE_BYTES;
 	r[1].imageSubresource = (VkImageSubresourceLayers){ VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 0, 1 };
 	r[1].imageExtent = (VkExtent3D){ w / 2, h / 2, 1 };
 }
@@ -194,9 +208,11 @@ static void plane_regions(uint32_t w, uint32_t h, VkBufferImageCopy r[2])
 /* decoded: compressed, laid out as the decoder writes it, in memory exported as a DMA-buf. Otherwise the driver's own. */
 static struct image image_new(uint32_t w, uint32_t h, uint32_t stride, uint32_t decoder_size, int decoded)
 {
-	/* the decoder's layout: each plane's metadata (64-byte aligned lines, 16 rows) and pixels, every one 4 KiB aligned */
-	uint32_t y_meta = ALIGN(ALIGN(ALIGN(w, 32) / 32, 64) * ALIGN(ALIGN(h, 8) / 8, 16), 4096);
-	uint32_t y = ALIGN(stride * ALIGN(h, 32), 4096);
+	/* the decoder's layout: each plane's metadata (64-byte aligned lines, 16 rows) and pixels, every one 4 KiB aligned;
+	 * a compressed tile of luma is 32 x 8 pixels, with 10 bits 48 x 4 */
+	uint32_t tw = bits > 8 ? 48 : 32, th = bits > 8 ? 4 : 8;
+	uint32_t y_meta = ALIGN(ALIGN(ALIGN(w, tw) / tw, 64) * ALIGN(ALIGN(h, th) / th, 16), 4096);
+	uint32_t y = ALIGN(stride * ALIGN(h, bits > 8 ? 16 : 32), 4096);
 	VkSubresourceLayout planes[2] = { { .offset = 0, .rowPitch = stride }, { .offset = y_meta + y, .rowPitch = stride } };
 	VkImageDrmFormatModifierExplicitCreateInfoEXT mod = {
 		.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
@@ -204,7 +220,7 @@ static struct image image_new(uint32_t w, uint32_t h, uint32_t stride, uint32_t 
 	VkExternalMemoryImageCreateInfo ext = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .pNext = &mod,
 						.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
 	VkImageCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = decoded ? &ext : NULL,
-				 .imageType = VK_IMAGE_TYPE_2D, .format = FMT8, .extent = { w, h, 1 }, .mipLevels = 1,
+				 .imageType = VK_IMAGE_TYPE_2D, .format = FMT, .extent = { w, h, 1 }, .mipLevels = 1,
 				 .arrayLayers = 1, .samples = 1,
 				 .tiling = decoded ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : VK_IMAGE_TILING_OPTIMAL,
 				 .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -212,7 +228,10 @@ static struct image image_new(uint32_t w, uint32_t h, uint32_t stride, uint32_t 
 	struct image im = { .fd = -1 };
 	VkMemoryRequirements rq;
 
-	VK(vkCreateImage(dev, &ci, NULL, &im.image));
+	VkResult made = vkCreateImage(dev, &ci, NULL, &im.image);
+	if (made == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT)
+		DIE("the GPU driver refuses the decoder's layout: line %u, second plane at %u", stride, y_meta + y);
+	VK(made);
 	vkGetImageMemoryRequirements(dev, im.image, &rq);
 	VkMemoryDedicatedAllocateInfo ded = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .image = im.image };
 	VkExportMemoryAllocateInfo exp = { .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, .pNext = &ded,
@@ -248,7 +267,7 @@ static void sample(VkImage image, uint32_t w, uint32_t h, VkFormat conv_format, 
 		.minFilter = VK_FILTER_LINEAR, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
 		.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE };
 	VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = &ci, .image = image,
-		.viewType = VK_IMAGE_VIEW_TYPE_2D, .format = FMT8, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+		.viewType = VK_IMAGE_VIEW_TYPE_2D, .format = FMT, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
 	VkSampler sampler;
 	VkImageView view;
 
@@ -261,7 +280,7 @@ static void sample(VkImage image, uint32_t w, uint32_t h, VkFormat conv_format, 
 		{ 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL } };
 	VkDescriptorSetLayoutCreateInfo li = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2,
 					       .pBindings = bind };
-	VkPushConstantRange pc = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 8 };
+	VkPushConstantRange pc = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 12 };
 	VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 } };
 	VkDescriptorPoolCreateInfo dpi = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1,
 					   .poolSizeCount = 2, .pPoolSizes = ps };
@@ -296,11 +315,11 @@ static void sample(VkImage image, uint32_t w, uint32_t h, VkFormat conv_format, 
 		  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi } };
 	vkUpdateDescriptorSets(dev, 2, wr, 0, NULL);
 
-	uint32_t size[2] = { w, h };
+	uint32_t size[3] = { w, h, (uint32_t)VALUE_MAX };
 	VkCommandBuffer cmd = cmd_begin();
 	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
 	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &set, 0, NULL);
-	vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, size);
+	vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, size);
 	vkCmdDispatch(cmd, (w + 7) / 8, (h + 7) / 8, 1);
 	cmd_run(cmd);
 }
@@ -340,21 +359,22 @@ static int diff_print(const char *stage, const char *channel, const struct diff 
 static int compare_planes(const struct picture *ref, const uint8_t *got)
 {
 	const uint32_t w = ref->w, h = ref->h;
-	const uint8_t *rc = ref->px + (size_t)w * h, *gc = got + (size_t)w * h;
+	const uint16_t *rc = ref->px + (size_t)w * h;
+	const uint8_t *gc = got + (size_t)w * h * SAMPLE_BYTES;
 	struct diff y = { 0 }, cb = { 0 }, cr = { 0 }, swapped = { 0 };
 	int bad;
 
 	for (uint32_t j = 0; j < h; j++)
 		for (uint32_t i = 0; i < w; i++)
-			diff_add(&y, got[(size_t)j * w + i], ref->px[(size_t)j * w + i], 0, i, j);
+			diff_add(&y, sample_get(got, (size_t)j * w + i), ref->px[(size_t)j * w + i], 0, i, j);
 	for (uint32_t j = 0; j < h / 2; j++)
 		for (uint32_t i = 0; i < w; i += 2) {
 			size_t o = (size_t)j * w + i;
 
-			diff_add(&cb, gc[o], rc[o], 0, i / 2, j);
-			diff_add(&cr, gc[o + 1], rc[o + 1], 0, i / 2, j);
-			diff_add(&swapped, gc[o], rc[o + 1], 0, i / 2, j);
-			diff_add(&swapped, gc[o + 1], rc[o], 0, i / 2, j);
+			diff_add(&cb, sample_get(gc, o), rc[o], 0, i / 2, j);
+			diff_add(&cr, sample_get(gc, o + 1), rc[o + 1], 0, i / 2, j);
+			diff_add(&swapped, sample_get(gc, o), rc[o + 1], 0, i / 2, j);
+			diff_add(&swapped, sample_get(gc, o + 1), rc[o], 0, i / 2, j);
 		}
 	bad = diff_print("planes copied", "Y", &y);
 	bad |= diff_print("planes copied", "Cb", &cb);
@@ -367,7 +387,7 @@ static int compare_planes(const struct picture *ref, const uint8_t *got)
 /* The chroma a linear filter gives at a pixel, when each chroma sample lies in the middle of its four pixels. */
 static double chroma_at(const struct picture *p, uint32_t x, uint32_t y, int cr)
 {
-	const uint8_t *c = p->px + (size_t)p->w * p->h;
+	const uint16_t *c = p->px + (size_t)p->w * p->h;
 	int cw = (int)p->w / 2, ch = (int)p->h / 2;
 	int x0 = (int)(x + 1) / 2 - 1, y0 = (int)(y + 1) / 2 - 1;
 	double fx = x & 1 ? 0.25 : 0.75, fy = y & 1 ? 0.25 : 0.75, v = 0;
@@ -382,32 +402,35 @@ static double chroma_at(const struct picture *p, uint32_t x, uint32_t y, int cr)
 	return v;
 }
 
-static int to8(double v)
+static int to_value(double v)
 {
-	return v < 0 ? 0 : v > 255 ? 255 : (int)(v + 0.5);
+	return v < 0 ? 0 : v > VALUE_MAX ? VALUE_MAX : (int)(v + 0.5);
 }
 
 /* rgb: the picture as BT.709, full range; otherwise its Cr, Y and Cb in red, green and blue. */
-static int compare_sampled(const struct picture *ref, const uint8_t *got, const char *stage, int rgb)
+static int compare_sampled(const struct picture *ref, const uint32_t *got, const char *stage, int rgb)
 {
 	static const char *const names[2][3] = { { "Cr", "Y", "Cb" }, { "R", "G", "B" } };
+	const double mid = 1 << (bits - 1);
+	const uint32_t step = 1u << (bits - 8);
 	struct diff d[3] = { { 0 } };
 	int bad = 0;
 
 	for (uint32_t j = 0; j < ref->h; j++)
 		for (uint32_t i = 0; i < ref->w; i++) {
-			const uint8_t *g = got + 4 * ((size_t)j * ref->w + i);
+			uint32_t g = got[(size_t)j * ref->w + i];
 			double y = ref->px[(size_t)j * ref->w + i], cb = chroma_at(ref, i, j, 0), cr = chroma_at(ref, i, j, 1);
 			double want[3] = { cr, y, cb };
 
 			if (rgb) {
-				want[0] = y + 1.5748 * (cr - 128);
-				want[1] = y - 0.187324 * (cb - 128) - 0.468124 * (cr - 128);
-				want[2] = y + 1.8556 * (cb - 128);
+				want[0] = y + 1.5748 * (cr - mid);
+				want[1] = y - 0.187324 * (cb - mid) - 0.468124 * (cr - mid);
+				want[2] = y + 1.8556 * (cb - mid);
 			}
-			/* the filter's weights have few bits, and the matrix carries their error on */
+			/* the filter's weights have few bits, and the matrix carries their error on; a driver may read a
+			 * 10-bit sample as the 16 bits it lies in, up to one step less */
 			for (int c = 0; c < 3; c++)
-				diff_add(&d[c], g[c], to8(want[c]), rgb ? 4 : c == 1 ? 0 : 2, i, j);
+				diff_add(&d[c], g >> 10 * c & 1023, to_value(want[c]), rgb ? 4 * step : c == 1 ? bits > 8 : 2 * step, i, j);
 		}
 	for (int c = 0; c < 3; c++)
 		bad |= diff_print(stage, names[rgb][c], &d[c]);
@@ -416,10 +439,10 @@ static int compare_sampled(const struct picture *ref, const uint8_t *got, const 
 
 static int check_image(const struct picture *ref, struct image im)
 {
-	size_t planes = (size_t)ref->w * ref->h * 3 / 2, rgba = (size_t)ref->w * ref->h * 4;
+	size_t planes = (size_t)ref->w * ref->h * 3 / 2 * SAMPLE_BYTES, rgba = (size_t)ref->w * ref->h * 4;
 	struct buffer copy = buffer_new(planes), out = buffer_new(rgba);
 	VkBufferImageCopy r[2];
-	uint8_t *got = malloc(rgba);
+	void *got = malloc(rgba);
 	int bad;
 
 	if (!got)
@@ -433,14 +456,16 @@ static int check_image(const struct picture *ref, struct image im)
 	memcpy(got, copy.map, planes);
 	bad = compare_planes(ref, got);
 
-	sample(im.image, ref->w, ref->h, FMT8, VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY, out);
+	sample(im.image, ref->w, ref->h, FMT, VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY, out);
 	memcpy(got, out.map, rgba);
 	bad |= compare_sampled(ref, got, "sampled as is", 0);
-	/* Not valid Vulkan (the view and its conversion must have one format), but programs do it. */
-	sample(im.image, ref->w, ref->h, FMT10, VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY, out);
-	memcpy(got, out.map, rgba);
-	bad |= compare_sampled(ref, got, "sampled, 10-bit conversion", 0);
-	sample(im.image, ref->w, ref->h, FMT8, VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709, out);
+	if (bits == 8) {
+		/* Not valid Vulkan (the view and its conversion must have one format), but programs do it. */
+		sample(im.image, ref->w, ref->h, FMT10, VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY, out);
+		memcpy(got, out.map, rgba);
+		bad |= compare_sampled(ref, got, "sampled, 10-bit conversion", 0);
+	}
+	sample(im.image, ref->w, ref->h, FMT, VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709, out);
 	memcpy(got, out.map, rgba);
 	bad |= compare_sampled(ref, got, "sampled as BT.709", 1);
 	free(got);
@@ -531,15 +556,19 @@ static void capture_start(struct decoder *d, int compressed)
 	struct v4l2_selection s = { .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .target = V4L2_SEL_TGT_COMPOSE };
 	struct v4l2_requestbuffers rb = { .count = 8, .type = CAP_T,
 					  .memory = compressed ? V4L2_MEMORY_DMABUF : V4L2_MEMORY_MMAP };
+	uint32_t format;
 	int type = CAP_T;
 
 	if (d->ncap)
 		DIE("the stream changes its size: one size only");
 	if (xioctl(d->fd, VIDIOC_G_FMT, &f))
 		DIE("G_FMT capture: %s", strerror(errno));
-	f.fmt.pix_mp.pixelformat = compressed ? V4L2_PIX_FMT_QC08C : V4L2_PIX_FMT_NV12;
-	if (xioctl(d->fd, VIDIOC_S_FMT, &f) ||
-	    f.fmt.pix_mp.pixelformat != (compressed ? V4L2_PIX_FMT_QC08C : V4L2_PIX_FMT_NV12))
+	/* the decoder proposes P010 for a 10-bit stream */
+	bits = f.fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010 || f.fmt.pix_mp.pixelformat == V4L2_PIX_FMT_QC10C ? 10 : 8;
+	format = bits > 8 ? (compressed ? V4L2_PIX_FMT_QC10C : V4L2_PIX_FMT_P010) :
+			    (compressed ? V4L2_PIX_FMT_QC08C : V4L2_PIX_FMT_NV12);
+	f.fmt.pix_mp.pixelformat = format;
+	if (xioctl(d->fd, VIDIOC_S_FMT, &f) || f.fmt.pix_mp.pixelformat != format)
 		DIE("S_FMT capture: %s", strerror(errno));
 	d->rows = f.fmt.pix_mp.height;
 	d->stride = f.fmt.pix_mp.plane_fmt[0].bytesperline;
@@ -552,8 +581,8 @@ static void capture_start(struct decoder *d, int compressed)
 	}
 	if (d->w % 2 || d->h % 2)
 		DIE("odd size %ux%u", d->w, d->h);
-	printf("nv12check: decoder %s: picture %ux%u in %ux%u, line %u, buffer %u bytes, colorspace %u matrix %u range %u\n",
-	       compressed ? "compressed" : "plain", d->w, d->h, f.fmt.pix_mp.width, d->rows, d->stride, d->size,
+	printf("nv12check: decoder %s, %u bits: picture %ux%u in %ux%u, line %u, buffer %u bytes, colorspace %u matrix %u range %u\n",
+	       compressed ? "compressed" : "plain", bits, d->w, d->h, f.fmt.pix_mp.width, d->rows, d->stride, d->size,
 	       f.fmt.pix_mp.colorspace, f.fmt.pix_mp.ycbcr_enc, f.fmt.pix_mp.quantization);
 	if (xioctl(d->fd, VIDIOC_REQBUFS, &rb) || rb.count > NCAP)
 		DIE("REQBUFS capture: %s, %u", strerror(errno), rb.count);
@@ -676,14 +705,18 @@ static uint32_t decode(struct decoder *d, const uint8_t *data, size_t n, uint32_
 	return got;
 }
 
-/* Adler-32 from 0, as ffmpeg's framecrc prints it. */
-static uint32_t adler(const uint8_t *p, size_t n)
+/* Adler-32 from 0 of the n samples as they lie in memory, as ffmpeg's framecrc prints it for nv12 and p010le. */
+static uint32_t adler(const uint16_t *p, size_t n)
 {
 	uint32_t a = 0, b = 0;
 
 	for (size_t i = 0; i < n; i++) {
-		a = (a + p[i]) % 65521;
-		b = (b + a) % 65521;
+		uint32_t v = bits > 8 ? (uint32_t)p[i] << (16 - bits) : p[i];
+
+		for (uint32_t k = 0; k < SAMPLE_BYTES; k++, v >>= 8) {
+			a = (a + (v & 255)) % 65521;
+			b = (b + a) % 65521;
+		}
 	}
 	return b << 16 | a;
 }
@@ -710,18 +743,22 @@ static int check_file(const char *path, const char *node, uint32_t want)
 	/* The reference in the size of the decoder's whole picture: the image below has that size. */
 	ref.w = ALIGN(plain.w, 2);
 	ref.h = plain.rows;
-	ref.px = malloc((size_t)ref.w * ref.h * 3 / 2);
+	ref.px = malloc((size_t)ref.w * ref.h * 3 / 2 * sizeof(*ref.px));
 	if (!ref.px)
 		DIE("no memory");
 	src = plain.map[i];
-	for (uint32_t y = 0; y < ref.h; y++)
-		memcpy(ref.px + (size_t)y * ref.w, src + (size_t)y * plain.stride, ref.w);
-	src += (size_t)plain.stride * ALIGN(plain.rows, 32);
-	for (uint32_t y = 0; y < ref.h / 2; y++)
-		memcpy(ref.px + (size_t)(ref.h + y) * ref.w, src + (size_t)y * plain.stride, ref.w);
+	for (uint32_t y = 0; y < ref.h * 3 / 2; y++) {
+		if (y == ref.h)
+			src += (size_t)plain.stride * (ALIGN(plain.rows, 32) - ref.h);
+		for (uint32_t x = 0; x < ref.w; x++)
+			ref.px[(size_t)y * ref.w + x] = sample_get(src + (size_t)y * plain.stride, x);
+	}
 	close(plain.fd);
 	printf("nv12check: picture %u plain: checksum 0x%08x\n", want, adler(ref.px, (size_t)ref.w * ref.h * 3 / 2));
 
+	/* Turnip takes a compressed 10-bit picture for the decoder's only when it is told so */
+	if (bits > 8)
+		setenv("TU_TP10", "1", 1);
 	gpu_open(1);
 	comp.fd = decoder_open(node);
 	i = decode(&comp, data, (size_t)n, want, 1);
@@ -733,27 +770,38 @@ static int check_file(const char *path, const char *node, uint32_t want)
 	return bad;
 }
 
-/* The GPU half on any Vulkan device, with a picture made here: right as it is, and wrong once Cb and Cr are exchanged. */
-static int selftest(void)
+/* The GPU half on any Vulkan device, with a picture of 8 or 10 bits made here: right as it is, and wrong once Cb and Cr
+ * are exchanged. */
+static int selftest(uint32_t depth)
 {
 	struct picture p = { .w = 192, .h = 128 };
 	size_t n = (size_t)p.w * p.h * 3 / 2;
 	uint32_t seed = 1;
 	int right, wrong;
 
-	p.px = malloc(n);
+	bits = depth;
+	p.px = malloc(n * sizeof(*p.px));
 	if (!p.px)
 		DIE("no memory");
+	printf("nv12check: a picture of %u bits\n", bits);
 	for (size_t i = 0; i < n; i++) {
 		seed = seed * 1103515245 + 12345;
-		p.px[i] = (uint8_t)(i < (size_t)p.w * p.h ? 64 + (seed >> 24) / 2 : 96 + (seed >> 24) / 4);
+		p.px[i] = (uint16_t)(i < (size_t)p.w * p.h ? 64 + (seed >> 24) / 2 : 96 + (seed >> 24) / 4);
+		if (bits > 8)
+			p.px[i] = (uint16_t)(p.px[i] << (bits - 8) | (seed >> 16 & 3));
 	}
-	gpu_open(0);
 	struct image im = image_new(p.w, p.h, 0, 0, 0);
-	struct buffer up = buffer_new(n);
+	struct buffer up = buffer_new(n * SAMPLE_BYTES);
 	VkBufferImageCopy r[2];
 
-	memcpy(up.map, p.px, n);
+	for (size_t i = 0; i < n; i++) {
+		if (bits > 8) {
+			up.map[2 * i] = (uint8_t)(p.px[i] << (16 - bits));
+			up.map[2 * i + 1] = (uint8_t)(p.px[i] >> (bits - 8));
+		} else {
+			up.map[i] = (uint8_t)p.px[i];
+		}
+	}
 	plane_regions(p.w, p.h, r);
 	VkCommandBuffer cmd = cmd_begin();
 	image_barrier(cmd, im.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_QUEUE_FAMILY_IGNORED);
@@ -762,7 +810,7 @@ static int selftest(void)
 	right = !check_image(&p, im);
 	printf("nv12check: the same picture against a reference with Cb and Cr exchanged, which must fail\n");
 	for (size_t i = (size_t)p.w * p.h; i < n; i += 2) {
-		uint8_t cb = p.px[i];
+		uint16_t cb = p.px[i];
 
 		p.px[i] = p.px[i + 1];
 		p.px[i + 1] = cb;
@@ -794,7 +842,13 @@ int main(int argc, char **argv)
 		fprintf(stderr, "usage: oqvr-nv12check [-d DEV] [-n PICTURE] FILE.h265 | --selftest\n");
 		return 2;
 	}
-	bad = test ? selftest() : check_file(argv[optind], node, (uint32_t)want);
+	if (test) {
+		gpu_open(0);
+		bad = selftest(8);
+		bad |= selftest(10);
+	} else {
+		bad = check_file(argv[optind], node, (uint32_t)want);
+	}
 	printf("nv12check: result %s\n", bad ? "FAIL" : "PASS");
 	return bad;
 }
