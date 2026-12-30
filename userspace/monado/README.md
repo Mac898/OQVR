@@ -7,7 +7,7 @@ is pinned in the recipe `meta-oqvr/recipes-oqvr/oqvr-monado`.
 
 ## What the patches add
 
-`patches/` holds 184 patches, applied in the order of `patches/series`. [PATCHES.md](PATCHES.md) lists them. By area:
+`patches/` holds 185 patches, applied in the order of `patches/series`. [PATCHES.md](PATCHES.md) lists them. By area:
 
 - **The `quest2` driver**: head tracking from the IMU and, with [slam/](../slam/README.md), the cameras; the Touch
   controllers' buttons, vibration and position from their LEDs; a connected gamepad; the proximity sensor; the lens slider.
@@ -38,6 +38,10 @@ userspace/monado/make_optics.py --screen-offset screen_offset.json --ipd-codes <
   write to that partition.
 - The three codes are the lens slider's sensor readings (`in_magn_raw` of the IIO device `as5510`) at its three stops,
   narrowest first.
+- `--uniformity uniformity.json` (the file beside it) adds a correction of the panel's white, which is bluish, to D65.
+  `OQVR_WHITE_POINT=1` in the environment of `oqvr-wv-run`, or of `oqvr-steamvr service`, applies it, at the cost of about
+  15 % of the brightness. It is off by default and has not run on a headset. A file whose values are not plausible is
+  left out, and `make_optics.py` says why.
 - `lens-profile.json` is the lens model all headsets share. `--profile` takes another.
 
 The result is one headset's calibration: don't publish it.
