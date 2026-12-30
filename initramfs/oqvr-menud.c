@@ -6,7 +6,8 @@
  * shape, and programs run with a fixed argv (no shell) and a fixed environment.
  *
  *   oqvr-menud [--socket PATH] [--log PATH] [--bt] [--seconds N]
- *   oqvr-menud ask status | menu open | menu close    asks the running one and prints its answer
+ *   oqvr-menud ask status | menu open | menu close | card | card put ID HEX
+ *                                 asks the running one and prints its answer
  *   oqvr-menud --selftest
  *
  * Protocol: a request is one line of printable ASCII words separated by single spaces (at most 1023 bytes). The
@@ -96,6 +97,16 @@
  *   lock try PIN                  "ok" and open, or "err left N"; at 0 the headset restarts
  *                                 While it is locked the sound and the microphone are off (oqvr-vol mute), also what a
  *                                 stream switches on meanwhile
+ *   card                          a tester's question, shown in the headset: "card none", or "card ID STATE AGE", AGE in
+ *                                 seconds since that state: waiting, shown, or the answer (ok, problem, repeat, stop)
+ *   card put ID HEX               a new one, in place of the one before: 1 to 300 characters of printable ASCII, in
+ *                                 hex. Not while the headset sleeps. Watchers get "card ID HEX" while it is to be
+ *                                 seen (not asleep, not locked) and "card none" after that. It is text on a screen
+ *                                 and an answer to read: nothing here acts on either
+ *   card shown ID                 the runtime's: it is in front of the wearer
+ *   card answer ID WORD           the runtime's: the button that was pressed
+ *                                 Every card verb is refused unless the launch set question_cards (/tmp/oqvr/user) to on:
+ *                                 a test launch from a PC does, the app has no such setting
  *   usb on|off                    the USB interfaces for the PC (oqvr-usb.service) for this start: nothing of them runs
  *                                 until then. The status has usb on|off where it can work: the user's folder is on the
  *                                 volume, or this is a start without the app
@@ -152,6 +163,7 @@
  *   /tmp/oqvr/user/audio, mic, bluetooth   read and written (a new file renamed over the old one, 0600; never the
  *                                       directory, which the bring-up made)
  *   /tmp/oqvr/user/pc_address, display_rate   the same
+ *   /tmp/oqvr/user/question_cards       read: whether there are question cards
  *   /tmp/oqvr/user/pc_set               read: the app's mark of its last change of the PC
  *   /tmp/oqvr/user/utc_offset           read: the time zone as the app wrote it at the launch (zone_offset)
  *   /tmp/oqvr/pc-address                written: the PC set here, for the return's record
@@ -290,6 +302,8 @@
 #define USB_DIR "/run/oqvr-usb" /* there while the unit runs: its program ends by itself without the cable, at the lock, after an hour */
 #define CHOICE_BIN "/usr/local/sbin/oqvr-choice"
 #define MISC "/dev/disk/by-partlabel/misc"
+#define CARDS_ON USER_DIR "/question_cards"
+#define CARD_TEXT_MAX 300
 #define UPDATE_WAIT_S 35 /* the check's unit allows 30 s, then 2 s to stop */
 
 #define LINE_MAX_B 1024
@@ -365,6 +379,11 @@ static struct {
 	int key_held;            /* the key held down: 1, -1 or 0 */
 	long key_next;           /* ms: when it repeats */
 	char key_said[256];      /* oqvr-vol's answer to the last step */
+	unsigned long card_id;   /* the question (0: none), its text in hex, what became of it and when */
+	char card_hex[2 * CARD_TEXT_MAX + 1];
+	const char *card_state;
+	time_t card_at;
+	int card_out;            /* the watchers have it as one to show */
 	char test_env[300];
 } g = { .log_fd = 2, .muted = 1 };
 
@@ -2563,6 +2582,93 @@ static void stream_tick(void)
 	}
 }
 
+/* The question to the watchers: to force_fd at once if one is to be seen, to all when that changed (always: a new one). */
+static void card_tick(int force_fd, int always)
+{
+	int k, out = g.card_id && (!strcmp(g.card_state, "waiting") || !strcmp(g.card_state, "shown")) &&
+		     !here(LOCK_FILE) && !here(ASLEEP);
+	int changed = always || out != g.card_out;
+
+	g.card_out = out;
+	for (k = 0; k < CLIENTS_MAX; k++) {
+		struct client *c = &g.cl[k];
+		if (c->fd < 0 || !c->watch || !(changed || (out && c->fd == force_fd)))
+			continue;
+		if (out)
+			reply(c, "card %lu %s", g.card_id, g.card_hex);
+		else
+			reply(c, "card none");
+	}
+}
+
+/* 1 to CARD_TEXT_MAX characters of printable ASCII in hex */
+static int is_card_text(const char *s)
+{
+	size_t n = strlen(s), i;
+
+	if (!n || n % 2 || n > 2 * CARD_TEXT_MAX)
+		return 0;
+	for (i = 0; i < n; i += 2) {
+		int h = hexval(s[i]), l = hexval(s[i + 1]);
+		if (h < 0 || l < 0 || h * 16 + l < 0x20 || h * 16 + l > 0x7e)
+			return 0;
+	}
+	return 1;
+}
+
+static int v_card(struct client *c, char **w, int nw)
+{
+	static const char *const ANSWERS[] = { "ok", "problem", "repeat", "stop", NULL };
+	char l[16];
+	int k;
+
+	if (read_line(CARDS_ON, l, sizeof(l)) < 0 || strcmp(l, "on"))
+		return reply(c, "err card: not a test launch");
+	if (nw == 1) {
+		if (g.card_id)
+			reply(c, "card %lu %s %ld", g.card_id, g.card_state, (long)(now_s() - g.card_at));
+		else
+			reply(c, "card none");
+		return reply(c, "ok");
+	}
+	if (nw < 3 || !is_uint(w[2], 9) || !strtoul(w[2], NULL, 10))
+		return reply(c, "err card: usage: card [put ID HEX | shown ID | answer ID WORD]");
+	unsigned long id = strtoul(w[2], NULL, 10);
+	if (nw == 4 && !strcmp(w[1], "put")) {
+		if (!is_card_text(w[3]))
+			return reply(c, "err card: a text is 1 to %d characters of printable ASCII in hex", CARD_TEXT_MAX);
+		if (here(ASLEEP))
+			return reply(c, "err card: the headset sleeps");
+		g.card_id = id;
+		snprintf(g.card_hex, sizeof(g.card_hex), "%s", w[3]);
+		g.card_state = "waiting";
+		g.card_at = now_s();
+		say("card %lu: %zu characters", id, strlen(w[3]) / 2);
+		card_tick(-1, 1);
+		return reply(c, "ok card %lu", id);
+	}
+	if (id != g.card_id || (strcmp(g.card_state, "waiting") && strcmp(g.card_state, "shown")))
+		return reply(c, "err card: %lu does not wait for an answer", id);
+	if (nw == 3 && !strcmp(w[1], "shown")) {
+		if (!strcmp(g.card_state, "waiting")) {
+			g.card_state = "shown";
+			g.card_at = now_s();
+			say("card %lu: shown", id);
+		}
+		return reply(c, "ok card %lu", id);
+	}
+	for (k = 0; nw == 4 && !strcmp(w[1], "answer") && ANSWERS[k]; k++) {
+		if (strcmp(w[3], ANSWERS[k]))
+			continue;
+		g.card_state = ANSWERS[k];
+		g.card_at = now_s();
+		say("card %lu: %s", id, g.card_state);
+		card_tick(-1, 0);
+		return reply(c, "ok card %lu", id);
+	}
+	return reply(c, "err card: usage: card [put ID HEX | shown ID | answer ID WORD]");
+}
+
 static int v_menu(struct client *c, char **w, int nw)
 {
 	int open;
@@ -2607,7 +2713,8 @@ static int handle(struct client *c, char *line)
 			break;
 		*s++ = 0;
 	}
-	if (strcmp(w[0], "wifi") || nw < 2 || strcmp(w[1], "connect"))
+	/* not a tester's wait for an answer, once a second */
+	if ((strcmp(w[0], "wifi") || nw < 2 || strcmp(w[1], "connect")) && (strcmp(w[0], "card") || nw > 1))
 		say("request: %s%s%s", w[0], nw > 1 ? " " : "", nw > 1 ? w[1] : "");
 
 	if (here(LOCK_FILE) && strcmp(w[0], "status") && !lock_lets(w))
@@ -2615,7 +2722,7 @@ static int handle(struct client *c, char *line)
 	if (!strcmp(w[0], "ping") && nw == 1)
 		reply(c, "ok oqvr-menud 1");
 	else if (!strcmp(w[0], "help") && nw == 1) {
-		reply(c, "verbs ping help status warn watch menu vol sound app pc rate report sleep return lock usb wifi bt update");
+		reply(c, "verbs ping help status warn watch menu vol sound app pc rate report sleep return lock usb wifi bt update card");
 		reply(c, "ok");
 	} else if (!strcmp(w[0], "status") && nw == 1)
 		v_status(c);
@@ -2629,12 +2736,15 @@ static int handle(struct client *c, char *line)
 		watch_tick(c->fd);
 		menu_push(c->fd);
 		lock_tick(c->fd);
+		card_tick(c->fd, 0);
 	} else if (!strcmp(w[0], "lock"))
 		v_lock(c, w, nw);
 	else if (!strcmp(w[0], "usb"))
 		v_usb(c, w, nw);
 	else if (!strcmp(w[0], "menu"))
 		v_menu(c, w, nw);
+	else if (!strcmp(w[0], "card"))
+		v_card(c, w, nw);
 	else if (!strcmp(w[0], "vol"))
 		v_vol(c, w, nw);
 	else if (!strcmp(w[0], "sound"))
@@ -2839,6 +2949,8 @@ static int selftest(void)
 		T(zone_offset("", 0, &off) < 0 && zone_offset("x", 0, &off) < 0 && zone_offset("39600 200", 0, &off) < 0 &&
 		  zone_offset("99999", 0, &off) < 0);
 	}
+	T(is_card_text("41") && is_card_text("7e20") && !is_card_text("") && !is_card_text("4") && !is_card_text("0a") &&
+	  !is_card_text("7f") && !is_card_text("4g"));
 	ssid_text_to_hex("a\\x20b\\\\", s, sizeof(s));
 	T(!strcmp(s, "6120625c"));
 	T(is_uint("12", 6) && !is_uint("1a", 6) && !is_uint("", 6) && !is_uint("1234567", 6));
@@ -2887,15 +2999,15 @@ static int selftest(void)
 	return bad;
 }
 
-/* `ask`: one of three fixed requests to the running daemon, its answer on stdout up to the "ok" or "err" line.
+/* `ask`: one of a few fixed requests to the running daemon, or a card, its answer on stdout up to the "ok" or "err" line.
  * 0 for ok, 1 for err or no whole answer within ASK_MAX_S, 2 for another request. */
 #define ASK_MAX_S 20
 
 static int ask(int n, char **w)
 {
-	static const char *const verbs[] = { "status", "menu open", "menu close" };
+	static const char *const verbs[] = { "status", "menu open", "menu close", "card" };
 	struct sockaddr_un a = { .sun_family = AF_UNIX };
-	char line[32], buf[4096], p[300];
+	char line[LINE_MAX_B], buf[4096], p[300];
 	size_t len = 0, k;
 	time_t t0 = time(NULL);
 	int fd, rc = -1;
@@ -2904,8 +3016,10 @@ static int ask(int n, char **w)
 	for (k = 0; k < sizeof(verbs) / sizeof(verbs[0]); k++)
 		if (n <= 2 && !strcmp(line, verbs[k]))
 			break;
-	if (k == sizeof(verbs) / sizeof(verbs[0])) {
-		fprintf(stderr, "usage: oqvr-menud ask status | menu open | menu close\n");
+	if (n == 4 && !strcmp(line, "card put") && is_uint(w[2], 9) && is_card_text(w[3]))
+		snprintf(line, sizeof(line), "card put %s %s", w[2], w[3]);
+	else if (k == sizeof(verbs) / sizeof(verbs[0])) {
+		fprintf(stderr, "usage: oqvr-menud ask status | menu open | menu close | card | card put ID HEX\n");
 		return 2;
 	}
 	path(p, sizeof(p), SOCK_PATH);
@@ -2916,7 +3030,7 @@ static int ask(int n, char **w)
 	strcpy(a.sun_path, p);
 	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	signal(SIGPIPE, SIG_IGN);
-	if (fd < 0 || connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0 || dprintf(fd, "%s\n", verbs[k]) < 0) {
+	if (fd < 0 || connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0 || dprintf(fd, "%s\n", line) < 0) {
 		fprintf(stderr, "oqvr-menud: %s: %s\n", a.sun_path, strerror(errno));
 		return 1;
 	}
@@ -2973,7 +3087,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "--seconds") && v && is_uint(v, 6))
 			g.seconds = atol(v), k++;
 		else {
-			fprintf(stderr, "usage: oqvr-menud [--socket PATH] [--log PATH] [--bt] [--seconds N] | ask status|menu open|menu close | --selftest\n");
+			fprintf(stderr, "usage: oqvr-menud [--socket PATH] [--log PATH] [--bt] [--seconds N] | ask status|menu open|menu close|card|card put ID HEX | --selftest\n");
 			return 2;
 		}
 	}
@@ -3033,6 +3147,7 @@ int main(int argc, char **argv)
 		reap();
 		keys_tick();
 		lock_tick(-1);
+		card_tick(-1, 0);
 		if (now != last_tick) {
 			last_tick = now;
 			watch_tick(-1);

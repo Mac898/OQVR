@@ -28,7 +28,7 @@ Each program's header describes it in full.
 | `bringup.plan`, `plan_repin.py` | the modules in load order with their parameters and conditions; the script pins them to a build |
 | `oqvr-client` | starts, stops and watches the streaming client |
 | `oqvr-sleep`, `oqvr-sleepkey`, `oqvr-sleepd.c` | sleep on the power key |
-| `oqvr-menud.c` | the system menu's backend, a root daemon with a fixed list of actions; also the volume keys |
+| `oqvr-menud.c` | the system menu's backend, a root daemon with a fixed list of actions; also the volume keys and, in a test session started from a PC, its questions to the wearer |
 | `oqvr-ctrlcal` | reads the controllers' calibration into RAM |
 | `oqvr-wifi.c` | joins, saves and forgets Wi-Fi networks through NetworkManager |
 | `oqvr-wifi-ps` | Wi-Fi power saving |
