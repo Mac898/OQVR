@@ -30,6 +30,7 @@ The command line is [apk/cmdline.txt](../apk/cmdline.txt). The init reads these 
 |---|---|
 | `oqvr_boot_deadman=SECONDS` | a PC drives the boot: without its heartbeat the headset resets |
 | `oqvr_boot_console=login` | the USB shell asks for root's password |
+| `oqvr_charge_low=on` | below 10 %, a battery that is charging keeps Linux running, without a program, until 15 %. Off by default |
 | `oqvr_sleep_mode=on` | the power key's sleep; `on,deep` adds short system suspends |
 
 ## The USB link

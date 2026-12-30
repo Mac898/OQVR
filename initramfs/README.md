@@ -61,6 +61,10 @@ nothing to the hardware. It stops the client when the headset gets too hot, and 
 - charging goes on outside its limits
 - the kernel logs a fault: an Oops, a write to the fuel gauge, or a fault of the panel's supply.
 
+With `oqvr_charge_low=on` on the kernel command line, a battery below 10 % that is charging does not end Linux: the client
+stops, nothing starts before 15 %, and the battery charges. Without charging, or below 3500 mV, the return follows as always.
+Off by default. (not run on a headset yet)
+
 The limits are in the [user guide](../docs/user-guide.md#battery-and-heat) and the rules in `lib/service.sh`. A warning
 also shows in the headset. When a PC drives the boot and its heartbeat is fresh, the heat and Oops rules stop the client
 but leave the return to the PC.

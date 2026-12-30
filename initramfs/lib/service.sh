@@ -1017,6 +1017,8 @@ mon_init() {
 	MS_BHOT=0
 	MS_BLOW=0
 	MS_BVLOW=0
+	MS_LOWNO=0
+	MS_LOWHOLD=
 	MS_ZHARD=0
 	MS_ZRET=0
 	MS_CHG=0
@@ -1096,6 +1098,32 @@ mon_gauge_detail() {
 	MB_DETAIL=${MB_DETAIL# }
 }
 
+# mon_low_hold: with oqvr_charge_low=on on the command line (MON_LOWCHG=1), a capacity under BAT_RET_CAP % does not return
+# while the battery charges: the client stops and stays stopped, so that the charger's current goes into the battery, until
+# BAT_WARN_CAP %. 0 = it holds. Charging means what the charger itself reports in a sample not older than CHG_STALE s; on
+# BAT_READS passes in a row without it the return follows, and at once where it never charged. A capacity that cannot be
+# read is never held, and the voltage floor and every other rule stay as they are: this can delay the percentage floor
+# only, never the cell's own. Above BAT_RET_CAP % the hold ends with the charging too: nothing calls for it then.
+mon_low_hold() {
+	[ "$MON_LOWCHG" = 1 ] || return 1
+	if [ -n "$MB_CAP" ] && [ -n "$MB_MV" ] && [ "$MB_MV" -ge "$BAT_RET_MV" ] && [ "$MC_MODE:$MC_ST:$MC_INPUT:$MC_EN:$MC_PET" = keepalive:charging:yes:yes:yes ] &&
+	   [ -n "$MC_STATE" ] && [ "$MC_STATE" -ge 1 ] && [ "$MC_STATE" -le 4 ] &&
+	   [ -n "$MC_PETS" ] && [ $((UP - MC_PETS)) -le "$CHG_STALE" ]; then
+		MS_LOWNO=0
+		[ "$MS_BLOW" -ge "$BAT_READS" ] && MS_LOWHOLD=1
+	else
+		MS_LOWNO=$((MS_LOWNO + 1))
+	fi
+	if [ -n "$MS_LOWHOLD" ] && { [ -z "$MB_CAP" ] || [ "$MB_CAP" -ge "$BAT_WARN_CAP" ] || [ "$MS_LOWNO" -ge "$BAT_READS" ]; }; then
+		MS_LOWHOLD=
+		mon_clear lowhold "the hold for charging ends: capacity ${MB_CAP:-unreadable} %, $MS_LOWNO reads without charging"
+	fi
+	[ -n "$MS_LOWHOLD" ] || return 1
+	mon_note lowhold "battery capacity $MB_CAP % < $BAT_RET_CAP % and charging: the client stops until $BAT_WARN_CAP %; no return above $BAT_RET_MV mV"
+	[ "$MCL" = running ] && MON_STOP=${MON_STOP:-"battery low ($MB_CAP %), charging to $BAT_WARN_CAP % first"}
+	return 0
+}
+
 # The rules, in the order of their weight. MON_RET (the first reason wins) = return; MON_STOP = stop the client;
 # MON_HELD = a return held in host mode (mon_ret_hold).
 mon_eval() {
@@ -1168,11 +1196,12 @@ mon_eval() {
 	if [ -z "$MB_CAP" ] || [ "$MB_CAP" -lt "$BAT_RET_CAP" ]; then
 		MS_BLOW=$((MS_BLOW + 1))
 		mon_gauge_detail
-		log "monitor: battery capacity $mb_c under $BAT_RET_CAP % (read $MS_BLOW of $BAT_READS): $mb_now (${MB_DETAIL:-no gauge detail})"
-		[ "$MS_BLOW" -ge "$BAT_READS" ] && [ -z "$MON_RET" ] && MON_RET="battery capacity $mb_c < $BAT_RET_CAP % on $BAT_READS reads in a row: $mb_now (${MB_DETAIL:-no gauge detail})"
+		[ -n "$MS_LOWHOLD" ] || log "monitor: battery capacity $mb_c under $BAT_RET_CAP % (read $MS_BLOW of $BAT_READS): $mb_now (${MB_DETAIL:-no gauge detail})"
+		[ "$MS_BLOW" -ge "$BAT_READS" ] && [ -z "$MON_RET" ] && ! mon_low_hold && MON_RET="battery capacity $mb_c < $BAT_RET_CAP % on $BAT_READS reads in a row: $mb_now (${MB_DETAIL:-no gauge detail})"
 	else
 		[ "$MS_BLOW" -gt 0 ] && log "monitor: battery capacity $MB_CAP % back within $BAT_RET_CAP %"
 		MS_BLOW=0
+		mon_low_hold || :
 	fi
 	# The voltage floor: the cell's own state under load, whatever the percentage says.
 	if [ -z "$MB_MV" ] || [ "$MB_MV" -lt "$BAT_RET_MV" ]; then
@@ -1467,16 +1496,16 @@ mon_sample() {
 #   level=none|warn|stop|held|return t=UPTIME bat=CAPACITY T=BATTERY_0.1C zmax=ZONE:MILLI_C why=KEY reason=TEXT
 # return  the return to Android follows now (MON_RET)
 # held    host mode: a return held, the host returns (MON_HELD)
-# stop    the client is stopped (or being stopped) by a rule: the battery at its stop level, or a zone at its
-#         hard level until the zones are back under their stop levels
+# stop    the client is stopped (or being stopped) by a rule: the battery at its stop level, or low and charging with
+#         oqvr_charge_low=on, or a zone at its hard level until the zones are back under their stop levels
 # warn    a level that only warns or counts towards a stop or return: the battery at its warn level or above its
 #         return level for fewer reads than needed, the capacity under its warn level, the capacity or voltage
 #         under its return level or unreadable for fewer reads than needed, its temperature or every zone unreadable, a
 #         zone at its stop level or a first read at its hard level, the fan driven and not turning or not readable,
 #         a cable in while charging is off for the rest of the boot, or paused for longer than one bad sample takes
 # none    nothing of the above
-# why: return, held, batstop, zone, battemp, batlow, cap, gauge, zones, zhard, zstop, fan, charge, chgpause, none (the first that
-# holds, in that order); reason: the rule's text (may contain blanks; always last).
+# why: return, held, batstop, zone, lowcharge, battemp, batlow, cap, gauge, zones, zhard, zstop, fan, charge, chgpause,
+# none (the first that holds, in that order); reason: the rule's text (may contain blanks; always last).
 # ms_rest = what the level would be about without the two battery messages (batwarn, capwarn), which stand before the
 # others and would hide them: deep sleep (oqvr-service) may go on with the low-battery message alone.
 mon_state() {
@@ -1492,6 +1521,8 @@ mon_state() {
 		ms_l=stop ms_w=batstop ms_r="battery temp $MB_TEMP >= $BAT_STOP_TEMP (0.1 C)"
 	elif [ "$MS_ZSTATE" != idle ]; then
 		ms_l=stop ms_w=zone ms_r="zone at its hard level (${MZ_HARD:-under it now; hottest ${MZ_HOT:-?}:${MZ_HOTV:-?}}): the client stays stopped"
+	elif [ -n "$MS_LOWHOLD" ]; then
+		ms_l=stop ms_w=lowcharge ms_r="battery low ($MB_CAP %), charging: nothing starts before $BAT_WARN_CAP %"
 	elif [ "$MS_BHOT" -gt 0 ]; then
 		ms_l=warn ms_w=battemp ms_r="battery temp $MB_TEMP > $BAT_RET_TEMP (0.1 C) (read $MS_BHOT of $BAT_READS)"
 	elif [ "$MS_BLOW" -gt 0 ] || [ "$MS_BVLOW" -gt 0 ]; then
@@ -1530,6 +1561,9 @@ mon_state() {
 
 monitor() {
 	trap '' HUP INT TERM
+	# Off by default: below BAT_RET_CAP % a charging battery holds instead of returning (mon_low_hold).
+	MON_LOWCHG=
+	grep -Eq '(^| )oqvr_charge_low=on( |$)' "$R/proc/cmdline" 2>/dev/null && MON_LOWCHG=1
 	# Host mode: the Oops and hard-zone rules hold (no return) while the host's heartbeat is fresh.
 	MON_HOLD=
 	grep -q 'oqvr_boot_deadman=' "$R/proc/cmdline" 2>/dev/null && MON_HOLD=1
@@ -1546,6 +1580,7 @@ monitor() {
 	read -r mon_zones 2>/dev/null < "$R/tmp/oqvr/monitor/zones"
 	MZ_ALL=$mon_zones
 	log "monitor: every ${MON_PERIOD}s; samples in $LOGDIR/monitor, every ${MON_PMSG_EVERY}th to pmsg; the menus' state line in $MON_STATE_FILE"
+	[ "$MON_LOWCHG" = 1 ] && log "monitor: oqvr_charge_low=on: under $BAT_RET_CAP % the client stops and the battery charges to $BAT_WARN_CAP %; no charging, or under $BAT_RET_MV mV: the return as always"
 	[ "$MON_HOLD" = 1 ] && log "monitor: host mode: the Oops and hard-zone rules stop the client and hold (the host returns) while its heartbeat is at most ${MON_HB_FRESH}s old; every other rule as on its own"
 	echo "$UP" 2>/dev/null > "$R/tmp/oqvr/boot-mon-alive"
 	mon_ready
