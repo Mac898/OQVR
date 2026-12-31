@@ -20,6 +20,7 @@ static int restarts;			/* charging enabled again right after it was disabled, in
 static const char *props;		/* the device tree properties set, besides the keepalive's */
 static int pack_age;			/* < 0: no property */
 static int res_code;			/* the pack resistor's ADC code, 0: no node, < 0: the read fails */
+static int iin_uv;			/* the input current as the ADC has it, 0.2 V/A; 0, < 0: as vin_uv */
 static int vin_uv;			/* the input voltage, 0: no node, < 0: the read fails */
 static enum quest2_worn headset;
 static struct notifier_block *worn_nb;
@@ -78,15 +79,15 @@ int device_property_read_u32(struct device *dev, const char *name, u32 *v)
 
 struct fwnode_handle *device_get_named_child_node(struct device *dev, const char *name)
 {
-	int *v = strcmp(name, "input-voltage") ? &res_code : &vin_uv;
+	int *v = !strcmp(name, "input-voltage") ? &vin_uv : !strcmp(name, "input-current") ? &iin_uv : &res_code;
 
 	return *v ? (struct fwnode_handle *)v : NULL;
 }
 
 int iio_read_channel_processed(struct iio_channel *c, int *val)
 {
-	*val = vin_uv;
-	return vin_uv < 0 ? -EIO : 1;
+	*val = *(int *)c;
+	return *val < 0 ? -EIO : 1;
 }
 
 int iio_read_channel_raw(struct iio_channel *c, int *val)
@@ -178,7 +179,7 @@ static void defaults(void)
 	props = "";
 	pack_age = -1;
 	hand_fail_writes = 0;
-	res_code = vin_uv = 0;
+	res_code = vin_uv = iin_uv = 0;
 	headset = QUEST2_WORN_UNKNOWN;
 	hand_fv = Q2CHG_FV_NOT_WORN;
 	hand_en = 1;
@@ -621,6 +622,26 @@ static void test_input_voltage(void)
 	defaults(); props = limit; hand_reg = Q2CHG_AICL_OPTIONS; hand_val = 0xd4; launch();
 	replug_3a(0);
 	check(regs[Q2CHG_USBIN_ICL_CFG] == 0x1e, "no input-voltage node: no raise");
+}
+
+/* The readings alone, without oculus,input-limit-from-source: they are shown, and no limit follows them */
+static void test_input_readings(void)
+{
+	static const int volts[] = { 5000000, 9000000, -1 };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(volts); i++) {
+		defaults(); props = A18; vin_uv = 5000000; iin_uv = 300000;
+		hand_reg = Q2CHG_AICL_OPTIONS; hand_val = 0xd4; launch(); run(1);
+		check(status("input_voltage_uV 5000000") && status("input_current_uA 1500000"), "5.0 V and 1.5 A are shown");
+		replug_3a(volts[i]); run(3);
+		check(regs[Q2CHG_USBIN_ICL_CFG] == 0x1e && !writes[Q2CHG_USBIN_ICL_CFG] && fcc() == 0x24 && charging(),
+		      "a 3 A source at 5 V, 9 V or unread: the input limit is never written");
+	}
+	iin_uv = -1; run(2);
+	check(status("input_current_uA 0") && charging() && !ka()->halted, "a failed current read: 0, and charging goes on");
+	iin_uv = 300000; regs[Q2CHG_USBIN_INT_RT_STS] = 0; run(1);
+	check(status("input_current_uA 0") && status("input_voltage_uV 0"), "nothing plugged in: both 0");
 }
 
 /* The next period comes only after @ms */
@@ -1108,6 +1129,7 @@ int main(void)
 	test_over_voltage();
 	test_pack_sensor();
 	test_input_voltage();
+	test_input_readings();
 	test_enable_lost();
 	test_retries();
 	test_after_a_halt();

@@ -1,0 +1,223 @@
+From 44b18dbc864b584f3c75431bb24eaae0cbfbb70e Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 31 Dec 2026 15:58:19 +1100
+Subject: [PATCH 284/285] misc: quest2-charger-status: Report the input current
+
+The input current limit says what the charger may take, not what it takes.
+Read the PM8150B's USB_IN_I through the same ADC as the input voltage, with
+an enabled "input-current" child node, once a period while something is
+plugged in. The charger gives 0.2 V/A there, as the vendor driver has it for
+a charging PM8150B. charger_keepalive shows it; nothing acts on it.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/quest2-charger-guard-test.c |  8 +++
+ drivers/misc/quest2-charger-guard.h      |  6 ++
+ drivers/misc/quest2-charger-status.c     | 84 +++++++++++++++---------
+ 3 files changed, 68 insertions(+), 30 deletions(-)
+
+diff --git a/drivers/misc/quest2-charger-guard-test.c b/drivers/misc/quest2-charger-guard-test.c
+index 6eb794fbd..c8a026dda 100644
+--- a/drivers/misc/quest2-charger-guard-test.c
++++ b/drivers/misc/quest2-charger-guard-test.c
+@@ -820,6 +820,13 @@ static void q2chg_test_icl_by_voltage(struct kunit *test)
+ 	}
+ }
+ 
++static void q2chg_test_input_ua(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, q2chg_input_ua(600000), 3000000);
++	KUNIT_EXPECT_EQ(test, q2chg_input_ua(1875000), 9375000);	/* the ADC's end */
++	KUNIT_EXPECT_EQ(test, q2chg_input_ua(-200), 0);
++}
++
+ static void q2chg_test_pack_resistor(struct kunit *test)
+ {
+ 	int code, ohm, last = 0;
+@@ -1257,6 +1264,7 @@ static struct kunit_case q2chg_test_cases[] = {
+ 	KUNIT_CASE(q2chg_test_icl_chip_hot),
+ 	KUNIT_CASE(q2chg_test_icl_source),
+ 	KUNIT_CASE(q2chg_test_icl_by_voltage),
++	KUNIT_CASE(q2chg_test_input_ua),
+ 	KUNIT_CASE(q2chg_test_pack_resistor),
+ 	KUNIT_CASE(q2chg_test_float_follow),
+ 	KUNIT_CASE(q2chg_test_float_return),
+diff --git a/drivers/misc/quest2-charger-guard.h b/drivers/misc/quest2-charger-guard.h
+index 7ca06506e..90edb3e19 100644
+--- a/drivers/misc/quest2-charger-guard.h
++++ b/drivers/misc/quest2-charger-guard.h
+@@ -525,6 +525,12 @@ static inline u8 q2chg_icl_by_voltage(u8 icl, u8 handover_icl, bool replugged,
+ 	return low;
+ }
+ 
++/* The charger puts the input current out as 0.2 V/A when it takes power */
++static inline int q2chg_input_ua(int uv)
++{
++	return uv > 0 ? uv * 5 : 0;
++}
++
+ static inline u8 q2chg_icl_target(u8 icl, bool limited)
+ {
+ 	if (limited)
+diff --git a/drivers/misc/quest2-charger-status.c b/drivers/misc/quest2-charger-status.c
+index e02a2e170..03dd406fb 100644
+--- a/drivers/misc/quest2-charger-status.c
++++ b/drivers/misc/quest2-charger-status.c
+@@ -179,7 +179,8 @@
+  *
+  * With an enabled "input-voltage" child node it reads the input voltage through
+  * the same ADC every 30 s while something is plugged in. Without that node,
+- * or when a reading fails, the input current limit is not raised.
++ * or when a reading fails, the input current limit is not raised. An enabled
++ * "input-current" child node adds the input current, which is only reported.
+  *
+  * With "oculus,float-voltage-follow-stock" a handover above 4.10 V is kept only
+  * while the pack resistor reads in its normal range, the gauge counts at most
+@@ -516,6 +517,10 @@ struct q2chg_keepalive {
+ 	struct iio_channel *vin_chan;
+ 	int vin_uv;			/* 0: nothing plugged in, or not read */
+ 	bool vin_failed;
++	struct fwnode_handle *iin_node;	/* input current, if it is read */
++	struct iio_channel *iin_chan;
++	int iin_ua;			/* 0: nothing plugged in, or not read */
++	bool iin_failed;
+ 	enum q2chg_handover handover;
+ 	bool follow;		/* the float voltage follows the vendor's caps */
+ 	u32 pack_age;		/* the vendor driver's state, if handed over */
+@@ -1061,7 +1066,8 @@ static void q2chg_adc_init(struct q2chg_keepalive *ka)
+ 
+ 	ka->res_node = q2chg_adc_node(ka, "pack-resistor");
+ 	ka->vin_node = q2chg_adc_node(ka, "input-voltage");
+-	if (!ka->res_node && !ka->vin_node)
++	ka->iin_node = q2chg_adc_node(ka, "input-current");
++	if (!ka->res_node && !ka->vin_node && !ka->iin_node)
+ 		return;
+ 
+ 	map = devm_regmap_init_spmi_ext(ka->sdev, &q2chg_adc_regmap);
+@@ -1070,7 +1076,7 @@ static void q2chg_adc_init(struct q2chg_keepalive *ka)
+ 		ret = devm_of_platform_populate(ka->dev);
+ 	/* Then no reading will succeed, which counts as out of range */
+ 	if (ret)
+-		dev_err(ka->dev, "pack resistor, input voltage: no ADC (%d)\n",
++		dev_err(ka->dev, "pack resistor, input voltage and current: no ADC (%d)\n",
+ 			ret);
+ }
+ 
+@@ -1092,38 +1098,54 @@ static int q2chg_read_res(struct q2chg_keepalive *ka, int *code)
+ 	return ret < 0 ? ret : 0;
+ }
+ 
+-/* The input voltage in this period; 0 without a reading */
+-static void q2chg_update_vin(struct q2chg_keepalive *ka,
+-			     const struct q2chg_snapshot *s)
++/* One of the input's readings, in uV; @chan is kept for the next period */
++static int q2chg_read_input(struct fwnode_handle *node,
++			    struct iio_channel **chan, int *uv)
+ {
+-	struct iio_channel *chan;
+-	int ret = 0, uv = 0;
++	struct iio_channel *c;
++	int ret;
++
++	if (!*chan) {
++		c = fwnode_iio_channel_get_by_name(node, NULL);
++		if (IS_ERR(c))
++			return PTR_ERR(c);
++		*chan = c;
++	}
++
++	ret = iio_read_channel_processed(*chan, uv);
++	if (ret < 0)
++		ret = iio_read_channel_processed(*chan, uv);
++	return ret < 0 ? ret : 0;
++}
++
++/* The input voltage and current in this period; 0 without a reading */
++static void q2chg_update_input(struct q2chg_keepalive *ka,
++			       const struct q2chg_snapshot *s)
++{
++	int ret, uv;
+ 
+ 	ka->vin_uv = 0;
+-	if (!ka->vin_node || !(s->usbin_rt & Q2CHG_USBIN_PLUGIN))
++	ka->iin_ua = 0;
++	if (!(s->usbin_rt & Q2CHG_USBIN_PLUGIN))
+ 		return;
+ 
+-	if (!ka->vin_chan) {
+-		chan = fwnode_iio_channel_get_by_name(ka->vin_node, NULL);
+-		if (IS_ERR(chan))
+-			ret = PTR_ERR(chan);
+-		else
+-			ka->vin_chan = chan;
+-	}
+-	if (!ret) {
+-		ret = iio_read_channel_processed(ka->vin_chan, &uv);
+-		if (ret < 0)
+-			ret = iio_read_channel_processed(ka->vin_chan, &uv);
+-	}
+-	if (ret < 0) {
+-		if (!ka->vin_failed)
++	if (ka->vin_node) {
++		ret = q2chg_read_input(ka->vin_node, &ka->vin_chan, &uv);
++		if (!ret)
++			ka->vin_uv = uv;
++		else if (!ka->vin_failed)
+ 			dev_err(ka->dev, "input voltage read failed (%d): no raised input current limit\n",
+ 				ret);
+-		ka->vin_failed = true;
+-		return;
++		ka->vin_failed = ret;
++	}
++	if (ka->iin_node) {
++		ret = q2chg_read_input(ka->iin_node, &ka->iin_chan, &uv);
++		if (!ret)
++			ka->iin_ua = q2chg_input_ua(uv);
++		else if (!ka->iin_failed)
++			dev_err(ka->dev, "input current read failed (%d)\n", ret);
++		ka->iin_failed = ret;
+ 	}
+-	ka->vin_failed = false;
+-	ka->vin_uv = uv;
+ }
+ 
+ /* One reading per period; a change of the result is logged */
+@@ -1583,7 +1605,7 @@ static void q2chg_work(struct work_struct *work)
+ 	/* The read-back: the charger must still read as the keepalive set it */
+ 	ret = q2chg_read_back(ka, &s, &why);
+ 	if (!ret) {
+-		q2chg_update_vin(ka, &s);
++		q2chg_update_input(ka, &s);
+ 		ret = q2chg_source_icl(ka, &s, &icl);
+ 	}
+ 	if (ret) {
+@@ -1961,7 +1983,7 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 			  "float_raises %u\nfloat_off_head_mV %d\nheadset %s\n"
+ 			  "input %s\ngauge_stops %u\nvoltage_stops %u\nenabled %s\n"
+ 			  "over_voltage_stops %u\npack_temp_status 0x%02x\n"
+-			  "input_voltage_uV %d\n",
++			  "input_voltage_uV %d\ninput_current_uA %d\n",
+ 			  ka->halted ? "stopped" :
+ 			  ka->pet_fails < Q2CHG_PET_FAIL_MAX ? "yes" : "failing",
+ 			  reason,
+@@ -1988,7 +2010,7 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 			  ret ? "unknown" : rt & Q2CHG_USBIN_PLUGIN ? "yes" : "no",
+ 			  ka->gauge_stops, ka->voltage_stops,
+ 			  en_ret ? "unknown" : en & BIT(0) ? "yes" : "no",
+-			  ka->fv_ov_stops, ka->pack_temp, ka->vin_uv);
++			  ka->fv_ov_stops, ka->pack_temp, ka->vin_uv, ka->iin_ua);
+ }
+ static DEVICE_ATTR_ADMIN_RO(charger_keepalive);
+ 
+@@ -2034,6 +2056,8 @@ static void q2chg_keepalive_stop(void *data)
+ 		iio_channel_release(ka->res_chan);
+ 	if (ka->vin_chan)
+ 		iio_channel_release(ka->vin_chan);
++	if (ka->iin_chan)
++		iio_channel_release(ka->iin_chan);
+ 	if (ka->batt)
+ 		power_supply_put(ka->batt);
+ }
+-- 
+2.53.0
+

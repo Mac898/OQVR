@@ -103,7 +103,7 @@ extern u64 shim_ms;
 struct notifier_block { int (*notifier_call)(struct notifier_block *nb, unsigned long ev, void *data); };
 #define NOTIFY_OK 1
 
-/* The ADC of the pack resistor and the input voltage: a node for each if the test asks for one, and what it reads */
+/* The ADC of the pack resistor, the input voltage and current: a node for each if the test asks for one, and what it reads */
 struct fwnode_handle;
 struct iio_channel;
 struct regmap;

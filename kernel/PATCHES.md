@@ -285,6 +285,8 @@ release one in the order of [patches-release/series](patches-release/series). Bu
 | 281 | arm64: dts: qcom: sm8250-oculus-hollywood: Describe the SuperSpeed PHY | For 279, with the PHY's driver built in. L18A may change its power mode with the load, as in the vendor device tree. |
 | 282 | media: venus: vdec: Refuse smaller CAPTURE buffers after a seek | STREAMON on CAPTURE fails with `EINVAL` if the client allocated smaller buffers during a seek: only a source change gives the firmware a new picture size, and until then it may write past their end. |
 | 283 | arm64: configs: quest2: Build FunctionFS in | USB interfaces that a program serves: the menu's "Connect to PC". |
+| 284 | misc: quest2-charger-status: Report the input current | `input_current_uA` in `charger_keepalive`: what the charger takes, beside the limit. Nothing acts on it. |
+| 285 | arm64: dts: qcom: sm8250-oculus-hollywood: Describe the input current | The ADC input for 284. The charger's `input-current` node is disabled. |
 
 ## The debug series
 

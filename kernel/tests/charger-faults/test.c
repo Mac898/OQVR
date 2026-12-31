@@ -97,6 +97,8 @@ struct fwnode_handle *device_get_named_child_node(struct device *dev, const char
 {
 	int *v = strcmp(name, "input-voltage") ? &res_code : &vin_uv;
 
+	if (!strcmp(name, "input-current"))
+		return NULL;
 	return *v ? (struct fwnode_handle *)v : NULL;
 }
 
