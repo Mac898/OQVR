@@ -16,7 +16,7 @@
 #      (oqvr-service, as units); the parts both run are one library (lib/oqvr/service.sh here);
 #   3. the mode: oqvr_boot_deadman= on the command line = a host drives this boot (stage 2 then runs the dead-man
 #      and loads no module group of its own), else the headset runs on its own;
-#   4. the USB link: a USB Ethernet (ECM) gadget bound to the UDC (UDC_WAIT s at most). No UDC: the LED diagnostic
+#   4. the USB link: a USB Ethernet (NCM) gadget bound to the UDC (UDC_WAIT s at most). No UDC: the LED diagnostic
 #      code is played (LEDCODE_CYCLES cycles, LEDCODE_MAX s at most), then a host-driven boot returns to Android; one
 #      running on its own goes on without USB meanwhile (the display, the monitor and the power key are its way back).
 #      Whether stage 2 opens the USB shell (and with a login) is decided here, from the command line and the
@@ -1109,18 +1109,25 @@ if [ -n "$PROTO" ]; then
 	log "prototype: no USB gadget"
 else
 	g=$R/config/usb_gadget/qkx
-	# writes: the USB gadget (configfs): one ECM function, fixed MACs (they keep the host interface name stable)
-	mkdir -p "$g/strings/0x409" "$g/configs/c.1/strings/0x409" "$g/functions/ecm.usb0"
+	# How packets go over the cable: NCM puts several into one transfer, ECM one. The launch's setting usb_net=ecm, or a
+	# kernel without NCM: ECM.
+	net=ncm
+	un=
+	read -r un 2>/dev/null < "$R/etc/oqvr/user/usb_net"
+	[ "$un" != ecm ] || net=ecm
+	# writes: the USB gadget (configfs): one network function, fixed MACs (they keep the host interface name stable)
+	mkdir -p "$g/strings/0x409" "$g/configs/c.1/strings/0x409" "$g/functions"
+	mkdir "$g/functions/$net.usb0" 2>/dev/null || { net=ecm; mkdir "$g/functions/ecm.usb0"; }
 	echo 0x1d6b > "$g/idVendor"
 	echo 0x0105 > "$g/idProduct"
 	echo QKX-RAM > "$g/strings/0x409/serialnumber"
 	echo OQVR > "$g/strings/0x409/manufacturer"
 	echo Linux > "$g/strings/0x409/product"
-	echo 'ECM' > "$g/configs/c.1/strings/0x409/configuration"
+	echo "$net" | tr a-z A-Z > "$g/configs/c.1/strings/0x409/configuration"
 	echo 250 > "$g/configs/c.1/MaxPower"
-	echo 02:51:4b:58:00:02 > "$g/functions/ecm.usb0/dev_addr"
-	echo 02:51:4b:58:00:01 > "$g/functions/ecm.usb0/host_addr"
-	ln -s "$g/functions/ecm.usb0" "$g/configs/c.1/ecm.usb0"
+	echo 02:51:4b:58:00:02 > "$g/functions/$net.usb0/dev_addr"
+	echo 02:51:4b:58:00:01 > "$g/functions/$net.usb0/host_addr"
+	ln -s "$g/functions/$net.usb0" "$g/configs/c.1/$net.usb0"
 
 	uptime_s
 	udc_deadline=$((UP + UDC_WAIT))
@@ -1162,11 +1169,17 @@ else
 		fi
 	else
 		echo "${udc##*/}" > "$R/tmp/oqvr/usb-udc"
-		log "bound ${udc##*/}"
+		log "bound ${udc##*/} ($net)"
 		stage usb bound "${udc##*/}"
 		led_stage green
 		# Keep the DWC3 glue device out of runtime suspend.
 		echo on 2>/dev/null > "$udc/device/../power/control"
+		# The driver handles a batch of transfers with interrupts off, and a transfer has ten packets with NCM. CPU 0 takes
+		# the tracking's interrupts, and an edge of its clock that is read 30 us late is lost: another small core.
+		irq=
+		[ "$net" = ecm ] || irq=$(awk '$NF == "dwc3" { sub(":", "", $1); print $1 }' "$R/proc/interrupts" 2>/dev/null)
+		# writes: the CPU of the USB controller's interrupt
+		[ -z "$irq" ] || echo 2 2>/dev/null > "$R/proc/irq/$irq/smp_affinity_list" || log "the USB interrupt stays on CPU 0"
 	fi
 fi
 

@@ -6,7 +6,7 @@ of their own.
 ## USB
 
 One DWC3 controller, `ssusb@a600000`, serves the USB-C port. The project runs it as a high-speed USB network gadget
-(ECM, `1d6b:0105`).
+(NCM, `1d6b:0105`).
 
 | PHY | Rails |
 |---|---|
@@ -15,8 +15,8 @@ One DWC3 controller, `ssusb@a600000`, serves the USB-C port. The project runs it
 
 SuperSpeed needs the orientation of the plug, which picks the PHY's lanes: bit 1 of the PM8150B's Type-C status register
 `0x150b`, valid while bit 0 is set. `dwc3_qcom_legacy.oqvr_superspeed=1` turns it on. On a table, with one cable,
-the network link then carried about 70 MB/s each way, against 42 MB/s at high speed. (observed) A turned or pulled plug, a
-USB 2 cable, and sleep at SuperSpeed have not been tried.
+the network link then carried about 185 MB/s to the headset and 230 to 300 MB/s to the PC, against 39 and 44 MB/s at high
+speed. (observed) A turned or pulled plug, a USB 2 cable, and sleep at SuperSpeed have not been tried.
 
 pm8150b's PD PHY negotiates power, by default 5 V 3 A and 9 V 3 A. Linux has no driver for it here.
 

@@ -35,8 +35,8 @@ The command line is [apk/cmdline.txt](../apk/cmdline.txt). The init reads these 
 
 ## The USB link
 
-The headset is a USB network adapter (`1d6b:0105`, host MAC `02:51:4b:58:00:01`) with the address `10.42.0.2`, and gives
-the PC `10.42.0.1`. `telnet 10.42.0.2` is **a root shell without a password**
+The headset is a USB network adapter (NCM, `1d6b:0105`, host MAC `02:51:4b:58:00:01`) with the address `10.42.0.2`, and
+gives the PC `10.42.0.1`. Linux, macOS and Windows 11 have the driver. `telnet 10.42.0.2` is **a root shell without a password**
 ([safety](safety.md#the-usb-shell-is-root-without-a-password)). A launch from the app starts it only if "USB debug shell"
 is on; other boots always do. It answers the PC's address 10.42.0.1 only.
 
