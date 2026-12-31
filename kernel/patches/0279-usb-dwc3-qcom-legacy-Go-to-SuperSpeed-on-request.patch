@@ -1,0 +1,479 @@
+From d839b87346f05e997593fd49861a801ae1f756b0 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 30 Dec 2026 21:48:25 +1100
+Subject: [PATCH] usb: dwc3: qcom-legacy: Go to SuperSpeed on request
+
+The port of the Oculus Quest 2 runs at high speed: nothing tells the
+orientation of the plug, and the USB link is the way in. With the new
+parameter oqvr_superspeed (off by default, also writable at run time)
+the driver changes to SuperSpeed once a host has configured the gadget
+at high speed:
+
+- the orientation is read, never written, from the PMIC's Type-C status
+  register, as the vendor's charger driver does;
+- the controller is stopped, reset and probed again with the SuperSpeed
+  PHY on those lanes. The gadget driver binds again by itself;
+- the same path without the PHY leads back to high speed: when the plug
+  is pulled or turned, when no host has the gadget for ten seconds, when
+  the number of seconds in the parameter is over, or when it is set to 0.
+
+A link that didn't hold for a minute isn't tried again until the plug
+has been out. Without the parameter nothing runs and nothing is read.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/usb/dwc3/Kconfig            |   1 +
+ drivers/usb/dwc3/dwc3-qcom-legacy.c | 382 ++++++++++++++++++++++++++++
+ 2 files changed, 383 insertions(+)
+
+diff --git a/drivers/usb/dwc3/Kconfig b/drivers/usb/dwc3/Kconfig
+index 4925d1508..ad6881735 100644
+--- a/drivers/usb/dwc3/Kconfig
++++ b/drivers/usb/dwc3/Kconfig
+@@ -131,6 +131,7 @@ config USB_DWC3_QCOM
+ 	tristate "Qualcomm Platform"
+ 	depends on ARCH_QCOM || COMPILE_TEST
+ 	depends on EXTCON || !EXTCON
++	depends on SPMI || !SPMI
+ 	depends on OF
+ 	default USB_DWC3
+ 	help
+diff --git a/drivers/usb/dwc3/dwc3-qcom-legacy.c b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+index e21fed980..6c16f18e2 100644
+--- a/drivers/usb/dwc3/dwc3-qcom-legacy.c
++++ b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+@@ -17,7 +17,10 @@
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/phy/phy.h>
++#include <linux/spmi.h>
++#include <linux/workqueue.h>
+ #include <linux/usb/of.h>
++#include <linux/usb/typec.h>
+ #include <linux/reset.h>
+ #include <linux/iopoll.h>
+ #include <linux/usb/hcd.h>
+@@ -70,6 +73,28 @@ struct dwc3_qcom_port {
+ 	enum usb_device_speed	usb2_speed;
+ };
+ 
++/* SuperSpeed on request, see dwc3_qcom_ss_work() */
++struct dwc3_qcom_ss {
++	struct delayed_work	work;
++	struct phy		*phy;
++	struct device_node	*pmic_np;
++	struct spmi_device	*pmic;
++	u16			typec_status;
++	enum typec_orientation	lane;
++	int			rearm;
++	bool			on;
++	bool			tried;
++	bool			told;
++	bool			stay_hs;
++	bool			over;
++	bool			timed;
++	unsigned int		settled;
++	unsigned int		out;
++	unsigned long		first;
++	unsigned long		start;
++	unsigned long		seen;
++};
++
+ struct dwc3_qcom {
+ 	struct device		*dev;
+ 	void __iomem		*qscratch_base;
+@@ -90,6 +115,7 @@ struct dwc3_qcom {
+ 	bool			pm_suspended;
+ 	struct icc_path		*icc_path_ddr;
+ 	struct icc_path		*icc_path_apps;
++	struct dwc3_qcom_ss	ss;
+ };
+ 
+ static inline void dwc3_qcom_setbits(void __iomem *base, u32 offset, u32 val)
+@@ -531,6 +557,23 @@ static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom)
+ 			  PIPE_UTMI_CLK_DIS);
+ }
+ 
++static void dwc3_qcom_select_pipe_clk(struct dwc3_qcom *qcom)
++{
++	/* The other way round, for a controller with a SuperSpeed PHY */
++	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++			  PIPE_UTMI_CLK_DIS);
++
++	usleep_range(100, 1000);
++
++	dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++			  PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
++
++	usleep_range(100, 1000);
++
++	dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++			  PIPE_UTMI_CLK_DIS);
++}
++
+ static int dwc3_qcom_request_irq(struct dwc3_qcom *qcom, int irq,
+ 				 const char *name)
+ {
+@@ -730,6 +773,341 @@ static int dwc3_qcom_of_register_core(struct platform_device *pdev)
+ 	return ret;
+ }
+ 
++/*
++ * SuperSpeed on request, for a port without a Type-C driver.
++ *
++ * The port always starts at high speed, as the device tree says. Once a host
++ * has configured the gadget there, and only with oqvr_superspeed set, the
++ * controller is stopped, reset and probed again with the SuperSpeed PHY, on
++ * the lanes of the plug's orientation. The gadget driver stays registered and
++ * binds again by itself.
++ *
++ * It goes back to high speed, by the same path without the PHY, when the plug
++ * is pulled or turned, when the link is gone, when the time given is over and
++ * when the parameter is set to 0. If SuperSpeed never held, it isn't tried
++ * again until the plug has been out.
++ *
++ * The orientation is one status register of the PMIC. It is only ever read.
++ */
++
++/* Type-C status register of the PM8150B */
++#define TYPEC_CC_ATTACHED		BIT(0)
++#define TYPEC_CC_ORIENTATION		BIT(1)
++
++/* The longest time that can be given, a day */
++#define OQVR_SUPERSPEED_MAX		86400
++
++#define SS_POLL				HZ
++/* Polls in a row that have to agree */
++#define SS_SETTLED			3
++#define SS_PLUG_OUT			2
++/* Without a link for this long: back to high speed */
++#define SS_LINK_TIMEOUT			(10 * HZ)
++/* A link that was lost sooner than this isn't tried again */
++#define SS_LINK_HELD			(60 * HZ)
++
++static unsigned int oqvr_superspeed;
++static DEFINE_MUTEX(dwc3_qcom_ss_lock);
++static struct dwc3_qcom *dwc3_qcom_ss_port;
++
++static void dwc3_qcom_set_bandwidth(struct dwc3_qcom *qcom, bool ss)
++{
++	int ret;
++
++	ret = icc_set_bw(qcom->icc_path_ddr,
++			 ss ? USB_MEMORY_AVG_SS_BW : USB_MEMORY_AVG_HS_BW,
++			 ss ? USB_MEMORY_PEAK_SS_BW : USB_MEMORY_PEAK_HS_BW);
++	if (ret)
++		dev_warn(qcom->dev, "failed to set bandwidth for usb-ddr path: %d\n", ret);
++}
++
++/* Stop the controller, reset it and probe it again, with or without the PHY */
++static int dwc3_qcom_restart(struct dwc3_qcom *qcom, bool ss)
++{
++	struct dwc3_platform_data pdata = { .usb3_phy = qcom->ss.phy };
++	struct device *core = &qcom->dwc3->dev;
++	int i, ret;
++
++	device_release_driver(core);
++
++	for (i = qcom->num_clocks - 1; i >= 0; i--)
++		clk_disable_unprepare(qcom->clks[i]);
++
++	ret = reset_control_assert(qcom->resets);
++	if (ret)
++		dev_err(qcom->dev, "failed to assert resets, err=%d\n", ret);
++	usleep_range(1000, 1200);
++	ret = reset_control_deassert(qcom->resets);
++	if (ret)
++		dev_err(qcom->dev, "failed to deassert resets, err=%d\n", ret);
++	ndelay(200);
++
++	for (i = 0; i < qcom->num_clocks; i++) {
++		ret = clk_prepare_enable(qcom->clks[i]);
++		if (ret)
++			dev_err(qcom->dev, "failed to enable clock %d, err=%d\n", i, ret);
++	}
++	usleep_range(10000, 12000);
++
++	if (!ss)
++		dwc3_qcom_select_utmi_clk(qcom);
++	else if (readl(qcom->qscratch_base + QSCRATCH_GENERAL_CFG) & PIPE_UTMI_CLK_SEL)
++		dwc3_qcom_select_pipe_clk(qcom);
++	dwc3_qcom_vbus_override_enable(qcom, true);
++	dwc3_qcom_set_bandwidth(qcom, ss);
++
++	/* Only for this probe: the pointer must not outlive the function */
++	core->platform_data = ss ? &pdata : NULL;
++	ret = device_attach(core);
++	core->platform_data = NULL;
++
++	if (ret < 0)
++		return ret;
++
++	return ret ? 0 : -ENODEV;
++}
++
++/* 1 with a plug in and its orientation, 0 without one, or an error */
++static int dwc3_qcom_read_plug(struct dwc3_qcom *qcom, enum typec_orientation *lane)
++{
++	struct dwc3_qcom_ss *ss = &qcom->ss;
++	u8 val;
++	int ret;
++
++	if (!ss->pmic)
++		ss->pmic = spmi_find_device_by_of_node(ss->pmic_np);
++	if (!ss->pmic)
++		return -EPROBE_DEFER;
++
++	ret = spmi_ext_register_readl(ss->pmic, ss->typec_status, &val, 1);
++	if (ret)
++		return ret;
++
++	*lane = val & TYPEC_CC_ORIENTATION ? TYPEC_ORIENTATION_REVERSE :
++					     TYPEC_ORIENTATION_NORMAL;
++
++	return !!(val & TYPEC_CC_ATTACHED);
++}
++
++/* 1 while a host has the gadget configured, 0 if not, -ENODEV without a gadget */
++static int dwc3_qcom_link_up(struct dwc3_qcom *qcom, enum usb_device_speed *speed)
++{
++	struct device *core = &qcom->dwc3->dev;
++	struct dwc3 *dwc;
++	int ret = -ENODEV;
++	u32 state;
++
++	device_lock(core);
++	dwc = platform_get_drvdata(qcom->dwc3);
++	if (dwc && dwc->gadget) {
++		*speed = dwc->gadget->speed;
++		ret = dwc->gadget->state == USB_STATE_CONFIGURED;
++		/* A SuperSpeed link can go down without an event */
++		if (ret && *speed >= USB_SPEED_SUPER) {
++			state = DWC3_DSTS_USBLNKST(readl(dwc->regs + DWC3_DSTS -
++							 DWC3_GLOBALS_REGS_START));
++			if (state == DWC3_LINK_STATE_SS_DIS ||
++			    state == DWC3_LINK_STATE_RX_DET ||
++			    state == DWC3_LINK_STATE_SS_INACT)
++				ret = 0;
++		}
++	}
++	device_unlock(core);
++
++	return ret;
++}
++
++static void dwc3_qcom_to_high_speed(struct dwc3_qcom *qcom, const char *why)
++{
++	int ret;
++
++	dev_info(qcom->dev, "back to high speed: %s\n", why);
++	qcom->ss.on = false;
++	qcom->ss.settled = 0;
++	ret = dwc3_qcom_restart(qcom, false);
++	if (ret)
++		dev_err(qcom->dev, "no controller at high speed: %d, trying again\n", ret);
++}
++
++static void dwc3_qcom_to_superspeed(struct dwc3_qcom *qcom, enum typec_orientation lane)
++{
++	struct dwc3_qcom_ss *ss = &qcom->ss;
++	int ret;
++
++	ret = phy_set_mode_ext(ss->phy, PHY_MODE_USB_DEVICE_SS, lane);
++	if (ret) {
++		dev_err(qcom->dev, "SuperSpeed PHY refused the lanes: %d\n", ret);
++		ss->stay_hs = true;
++		return;
++	}
++
++	dev_info(qcom->dev, "trying SuperSpeed, plug %s\n",
++		 lane == TYPEC_ORIENTATION_REVERSE ? "reversed" : "normal");
++	ss->lane = lane;
++	ss->on = true;
++	ss->tried = true;
++	ss->told = false;
++	ss->settled = 0;
++
++	ret = dwc3_qcom_restart(qcom, true);
++	ss->start = jiffies;
++	ss->seen = ss->start;
++	if (!ss->timed) {
++		ss->timed = true;
++		ss->first = ss->start;
++	}
++	if (ret) {
++		dev_err(qcom->dev, "no controller at SuperSpeed: %d\n", ret);
++		ss->stay_hs = true;
++		dwc3_qcom_to_high_speed(qcom, "it did not start");
++	}
++}
++
++static void dwc3_qcom_ss_work(struct work_struct *work)
++{
++	struct dwc3_qcom_ss *ss = container_of(work, struct dwc3_qcom_ss, work.work);
++	struct dwc3_qcom *qcom = container_of(ss, struct dwc3_qcom, ss);
++	enum usb_device_speed speed = USB_SPEED_UNKNOWN;
++	enum typec_orientation lane = TYPEC_ORIENTATION_NONE;
++	unsigned int want = READ_ONCE(oqvr_superspeed);
++	const char *why = NULL;
++	int plug, up;
++
++	/* The parameter was written: a fresh start */
++	if (xchg(&ss->rearm, 0)) {
++		ss->over = false;
++		ss->stay_hs = false;
++		ss->timed = false;
++	}
++
++	plug = dwc3_qcom_read_plug(qcom, &lane);
++	ss->out = plug == 1 ? 0 : ss->out + 1;
++	if (plug == 0 && ss->out >= SS_PLUG_OUT)
++		ss->stay_hs = false;
++
++	/* Counted from the first try, whatever happened since */
++	if (want > 1 && ss->timed && time_after(jiffies, ss->first + want * HZ))
++		ss->over = true;
++
++	up = dwc3_qcom_link_up(qcom, &speed);
++
++	if (ss->on) {
++		if (up == 1) {
++			ss->seen = jiffies;
++			if (!ss->told)
++				dev_info(qcom->dev, "link up at %s\n", usb_speed_string(speed));
++			ss->told = true;
++		}
++
++		if (!want) {
++			why = "switched off";
++		} else if (ss->over) {
++			why = "the time given is over";
++		} else if (ss->out >= SS_PLUG_OUT) {
++			why = plug ? "the plug can't be read" : "the plug is out";
++		} else if (plug == 1 && lane != ss->lane) {
++			why = "the plug was turned";
++		} else if (time_after(jiffies, ss->seen + SS_LINK_TIMEOUT)) {
++			why = "no link";
++			ss->stay_hs = time_before(ss->seen, ss->start + SS_LINK_HELD);
++		}
++		if (why)
++			dwc3_qcom_to_high_speed(qcom, why);
++	} else if (ss->tried && up == -ENODEV) {
++		dwc3_qcom_to_high_speed(qcom, "the controller is gone");
++	} else if (want && !ss->over && !ss->stay_hs && plug == 1 && up == 1) {
++		if (!ss->phy) {
++			struct phy *phy = devm_of_phy_get(qcom->dev, qcom->dev->of_node,
++							  "usb3-phy");
++
++			if (!IS_ERR(phy))
++				ss->phy = phy;
++			else if (PTR_ERR(phy) != -EPROBE_DEFER)
++				dev_err_once(qcom->dev, "no SuperSpeed PHY: %pe\n", phy);
++		}
++		if (ss->phy && ++ss->settled >= SS_SETTLED)
++			dwc3_qcom_to_superspeed(qcom, lane);
++	} else {
++		ss->settled = 0;
++	}
++
++	if (ss->on || (want && !ss->over) ||
++	    (ss->tried && dwc3_qcom_link_up(qcom, &speed) == -ENODEV))
++		queue_delayed_work(system_freezable_wq, &ss->work, SS_POLL);
++}
++
++static int dwc3_qcom_ss_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int secs;
++	int ret;
++
++	ret = kstrtouint(val, 0, &secs);
++	if (ret)
++		return ret;
++	if (secs > OQVR_SUPERSPEED_MAX)
++		return -EINVAL;
++
++	mutex_lock(&dwc3_qcom_ss_lock);
++	WRITE_ONCE(oqvr_superspeed, secs);
++	if (dwc3_qcom_ss_port) {
++		xchg(&dwc3_qcom_ss_port->ss.rearm, 1);
++		mod_delayed_work(system_freezable_wq, &dwc3_qcom_ss_port->ss.work, 0);
++	}
++	mutex_unlock(&dwc3_qcom_ss_lock);
++
++	return 0;
++}
++
++static const struct kernel_param_ops dwc3_qcom_ss_ops = {
++	.set = dwc3_qcom_ss_set,
++	.get = param_get_uint,
++};
++module_param_cb(oqvr_superspeed, &dwc3_qcom_ss_ops, &oqvr_superspeed, 0644);
++MODULE_PARM_DESC(oqvr_superspeed,
++		 "Go to SuperSpeed once a host is there at high speed: 0 = never (default), 1 = yes, N = yes, and back to high speed for good after N seconds");
++
++static void dwc3_qcom_ss_init(struct dwc3_qcom *qcom)
++{
++	struct dwc3_qcom_ss *ss = &qcom->ss;
++	struct of_phandle_args args;
++
++	if (!IS_ENABLED(CONFIG_SPMI) || qcom->mode != USB_DR_MODE_PERIPHERAL ||
++	    of_parse_phandle_with_fixed_args(qcom->dev->of_node, "oculus,typec-status",
++					     1, 0, &args))
++		return;
++
++	ss->pmic_np = args.np;
++	ss->typec_status = args.args[0];
++	INIT_DELAYED_WORK(&ss->work, dwc3_qcom_ss_work);
++
++	mutex_lock(&dwc3_qcom_ss_lock);
++	if (!dwc3_qcom_ss_port) {
++		dwc3_qcom_ss_port = qcom;
++		if (oqvr_superspeed)
++			queue_delayed_work(system_freezable_wq, &ss->work, SS_POLL);
++	}
++	mutex_unlock(&dwc3_qcom_ss_lock);
++}
++
++static void dwc3_qcom_ss_exit(struct dwc3_qcom *qcom)
++{
++	struct dwc3_qcom_ss *ss = &qcom->ss;
++
++	if (!ss->pmic_np)
++		return;
++
++	mutex_lock(&dwc3_qcom_ss_lock);
++	if (dwc3_qcom_ss_port == qcom)
++		dwc3_qcom_ss_port = NULL;
++	mutex_unlock(&dwc3_qcom_ss_lock);
++
++	cancel_delayed_work_sync(&ss->work);
++	if (ss->pmic)
++		put_device(&ss->pmic->dev);
++	of_node_put(ss->pmic_np);
++	ss->pmic_np = NULL;
++}
++
+ static int dwc3_qcom_probe(struct platform_device *pdev)
+ {
+ 	struct device_node	*np = pdev->dev.of_node;
+@@ -823,6 +1201,8 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	pm_runtime_enable(dev);
+ 	pm_runtime_forbid(dev);
+ 
++	dwc3_qcom_ss_init(qcom);
++
+ 	return 0;
+ 
+ interconnect_exit:
+@@ -847,6 +1227,8 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
+ 	struct device *dev = &pdev->dev;
+ 	int i;
+ 
++	dwc3_qcom_ss_exit(qcom);
++
+ 	of_platform_depopulate(&pdev->dev);
+ 	platform_device_put(qcom->dwc3);
+ 
+-- 
+2.53.0
+

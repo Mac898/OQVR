@@ -276,6 +276,13 @@ release one in the order of [patches-release/series](patches-release/series). Bu
 | 268 | scsi: ufs: core: Optionally add a second unit in read-only mode | With `oculus,second-read-only-unit`: the storage unit with the remote processors' firmware, write protected like unit 0. |
 | 269 | arm64: dts: qcom: sm8250-oculus-hollywood: Add trees for a cold start | `-cold.dtb` for a start from the boot loader and `-cold-shell.dtb`, which stops at a shell over USB (`kernel/cold/`). Neither has run. The app's tree is unchanged. |
 | 270 | drm/msm: Choose the GPU's clock from the frame's work and deadline | With `msm.oqvr_gpu_frame_clock=1` (off by default, not run on the headset yet) the compositor reports how much of a refresh the GPU may use and when a picture was late, and the GPU takes the lowest clock of its table that does it. Without reports the choice is as before. `frame_clock` of the GPU counts the time, the load and the late pictures at each clock. |
+| 275 | clk: qcom: gcc-sm8250: Switch the USB3 pipe clock to its PHY | The switch in front of the pipe clock, which the vendor's driver moves and mainline doesn't know. Only used by 279. |
+| 276 | phy: qcom: qmp-combo: Take the plug's orientation from the USB driver | The lanes are chosen without a Type-C driver, before the PHY starts. |
+| 277 | phy: qcom: qmp-combo: Use the vendor's USB3 receiver settings on SM8250 | Eight values as in the headset's own device tree. |
+| 278 | usb: dwc3: core: Let a glue driver add a SuperSpeed PHY | The controller can be probed again with a PHY that its node doesn't name. |
+| 279 | usb: dwc3: qcom-legacy: Go to SuperSpeed on request | `dwc3_qcom_legacy.oqvr_superspeed=1` (off by default, writable at run time, N = for N seconds; run on a table with one cable). The port starts at high speed and changes once a PC is there. It goes back when the plug is pulled or turned or the link is lost. The plug's orientation is read from the PMIC. |
+| 280 | dt-bindings: usb: qcom,dwc3: Describe SuperSpeed on request | The properties of 279. |
+| 281 | arm64: dts: qcom: sm8250-oculus-hollywood: Describe the SuperSpeed PHY | For 279, with the PHY's driver built in. L18A may change its power mode with the load, as in the vendor device tree. |
 
 ## The debug series
 
