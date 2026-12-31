@@ -288,6 +288,14 @@ release one in the order of [patches-release/series](patches-release/series). Bu
 | 284 | misc: quest2-charger-status: Report the input current | `input_current_uA` in `charger_keepalive`: what the charger takes, beside the limit. Nothing acts on it. |
 | 285 | arm64: dts: qcom: sm8250-oculus-hollywood: Describe the input current | The ADC input for 284. The charger's `input-current` node is disabled. |
 | 287 | misc: quest2-charger-status: Tell a plug-in from a watchdog bite | For a moment after a plug-in the charger reads "disabled", as after a bite. With its watchdog fed on time that stops charging until reboot only if the next look 30 s later and ten seconds of reads after it all show it. |
+| 288 | usb: gadget: f_ncm: restart the TX timer if the TX freelist is empty | 288 to 294 are fixes from Linux 7.3 and 7.4 for the NCM function, which carries the USB network link. This one: after a burst the last packets no longer wait until more come. |
+| 289 | usb: gadget: ncm: validate the NDP chain before parsing | A PC cannot send a transfer whose parsing never ends. |
+| 290 | usb: gadget: f_ncm: Fix use-after-free in ncm_wrap_ntb() | When memory for a transfer is short. |
+| 291 | usb: gadget: f_ncm: prevent double-free of OS descriptor table | Turning "Connect to PC" on and off again frees it twice without this. |
+| 292 | usb: gadget: f_ncm: do not notify from ncm_set_alt() | The PC gets the link's state once. |
+| 293 | usb: gadget: f_ncm: drop datagrams larger than the NTB | In place of a panic, if the PC asks for small transfers. |
+| 294 | usb: gadget: f_ncm: check pending NTB tailroom before appending | In place of a panic, if the PC changes the transfers' size while one is being filled. |
+| 295 | usb: gadget: f_ncm: Drop the pending NTB on disconnect | Our own fix. Without it the headset can send nothing for half a minute after the link was away: a replugged cable, "Connect to PC", the change to SuperSpeed. |
 
 ## The debug series
 
