@@ -1,0 +1,345 @@
+From 760be64dc59c152d2f085d38f07a7e3b2083dba3 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Thu, 31 Dec 2026 18:38:33 +1100
+Subject: [PATCH 287/287] misc: quest2-charger-status: Tell a plug-in from a watchdog
+ bite
+
+The charger reads "disabled" with nothing plugged in, and still does for a
+moment after a plug-in. A look at that moment took it for a charger that
+had ended charging although its watchdog was fed on time, and disabled
+charging until reboot: the three more reads came at once, too soon to tell.
+
+Decide only if the next period, 30 s later, finds it again and every read of
+the ten seconds after that shows the same. If the period would pause charging
+for another reason, those ten seconds come at once, since the resume would
+start the charger again. A bite after a late feed pauses charging at
+once, as before. Nothing else is written to the charger, and its watchdog
+is still fed once a period, at most about 45 s apart.
+
+charger_keepalive no longer says "state bitten": a bite is a pause or a stop.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/misc/quest2-charger-guard-test.c |  25 +++--
+ drivers/misc/quest2-charger-guard.h      |  32 ++++--
+ drivers/misc/quest2-charger-status.c     | 128 +++++++++++++++--------
+ 3 files changed, 127 insertions(+), 58 deletions(-)
+
+diff --git a/drivers/misc/quest2-charger-guard-test.c b/drivers/misc/quest2-charger-guard-test.c
+index c8a026dda..743c666c6 100644
+--- a/drivers/misc/quest2-charger-guard-test.c
++++ b/drivers/misc/quest2-charger-guard-test.c
+@@ -473,21 +473,21 @@ static void q2chg_test_bite(struct kunit *test)
+ 
+ 	/* Fast charge 60 s after the handover, then bitten at 180 s */
+ 	snap(test, dump_unpetted_t60, &s);
+-	KUNIT_EXPECT_FALSE(test, q2chg_bitten(&s));
++	KUNIT_EXPECT_FALSE(test, q2chg_reads_disabled(&s));
+ 	snap(test, dump_bitten_t180, &s);
+-	KUNIT_EXPECT_TRUE(test, q2chg_bitten(&s));
++	KUNIT_EXPECT_TRUE(test, q2chg_reads_disabled(&s));
+ 
+ 	/* Not a bite: no input, or disabled by the enable or pause command */
+ 	s.usbin_rt = 0x00;
+-	KUNIT_EXPECT_FALSE(test, q2chg_bitten(&s));
++	KUNIT_EXPECT_FALSE(test, q2chg_reads_disabled(&s));
+ 	snap(test, dump_bitten_t180, &s);
+ 	s.en = 0x00;
+-	KUNIT_EXPECT_FALSE(test, q2chg_bitten(&s));
++	KUNIT_EXPECT_FALSE(test, q2chg_reads_disabled(&s));
+ 	snap(test, dump_bitten_t180, &s);
+ 	s.pause = 0x01;
+-	KUNIT_EXPECT_FALSE(test, q2chg_bitten(&s));
++	KUNIT_EXPECT_FALSE(test, q2chg_reads_disabled(&s));
+ 	snap(test, dump_worn_full, &s);
+-	KUNIT_EXPECT_FALSE(test, q2chg_bitten(&s));
++	KUNIT_EXPECT_FALSE(test, q2chg_reads_disabled(&s));
+ 
+ 	/* A bite changes no configuration: the handover is still accepted */
+ 	snap(test, dump_bitten_t180, &s);
+@@ -517,6 +517,18 @@ static void q2chg_test_feed_late(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, q2chg_feed_late(true, true, &charging));
+ }
+ 
++/* One look at a charger that reads disabled, or two close together, don't count */
++static void q2chg_test_disabled_again(struct kunit *test)
++{
++	KUNIT_EXPECT_FALSE(test, q2chg_disabled_again(0, 1000000));
++	KUNIT_EXPECT_FALSE(test, q2chg_disabled_again(1000, 1000));
++	KUNIT_EXPECT_FALSE(test, q2chg_disabled_again(1000, 11000));
++	KUNIT_EXPECT_TRUE(test, q2chg_disabled_again(1000, 31000));
++	/* The next period's feed is on time, with the timer 2 s late */
++	KUNIT_EXPECT_TRUE(test, q2chg_fed_on_time(1000, 33000 +
++			  Q2CHG_DISABLED_READS * Q2CHG_DISABLED_READ_MS));
++}
++
+ /* Two reads of the handover: a wrong setting shows, a changed reading doesn't */
+ static void q2chg_test_same_settings(struct kunit *test)
+ {
+@@ -1256,6 +1268,7 @@ static struct kunit_case q2chg_test_cases[] = {
+ 	KUNIT_CASE(q2chg_test_bite),
+ 	KUNIT_CASE(q2chg_test_same_settings),
+ 	KUNIT_CASE(q2chg_test_feed_late),
++	KUNIT_CASE(q2chg_test_disabled_again),
+ 	KUNIT_CASE(q2chg_test_guard_stops),
+ 	KUNIT_CASE(q2chg_test_guard_early),
+ 	KUNIT_CASE(q2chg_test_ov_repeats),
+diff --git a/drivers/misc/quest2-charger-guard.h b/drivers/misc/quest2-charger-guard.h
+index 90edb3e19..c13910aa8 100644
+--- a/drivers/misc/quest2-charger-guard.h
++++ b/drivers/misc/quest2-charger-guard.h
+@@ -696,12 +696,13 @@ static inline const char *q2chg_readback_mismatch(const struct q2chg_snapshot *s
+ }
+ 
+ /*
+- * A watchdog bite: with an input plugged in, the charger reports charging
+- * disabled (state 7) while neither the enable command nor the pause command
+- * asks for that. This is the state the charger is left in when nothing
+- * pets the watchdog after a handover.
++ * With an input plugged in, the charger reports charging disabled (state 7)
++ * while neither the enable command nor the pause command asks for that. A
++ * watchdog bite leaves it like this for good. But it also reads state 7 with
++ * nothing plugged in, and for a moment after a plug-in, until it starts to
++ * charge. No register read here tells the two apart, only time does.
+  */
+-static inline bool q2chg_bitten(const struct q2chg_snapshot *s)
++static inline bool q2chg_reads_disabled(const struct q2chg_snapshot *s)
+ {
+ 	return (s->usbin_rt & Q2CHG_USBIN_PLUGIN) &&
+ 	       (s->status1 & Q2CHG_STATE_MASK) == Q2CHG_STATE_DISABLE &&
+@@ -732,7 +733,26 @@ static inline bool q2chg_feed_late(bool late, bool on_time,
+ {
+ 	if (!on_time)
+ 		return true;
+-	return late && (!(s->usbin_rt & Q2CHG_USBIN_PLUGIN) || q2chg_bitten(s));
++	return late && (!(s->usbin_rt & Q2CHG_USBIN_PLUGIN) ||
++			q2chg_reads_disabled(s));
++}
++
++/*
++ * A charger that was fed on time counts as disabled once two periods in a row,
++ * 30 s apart, have found it so and every read of ten more seconds shows it.
++ * The vendor driver has no figure for how long a plug-in takes. A cable that
++ * is plugged in again and again reads as unplugged or as charging in between.
++ * The ten seconds come before the feed, which stays well within
++ * Q2CHG_FEED_LATE_MS.
++ */
++#define Q2CHG_DISABLED_MS	25000
++#define Q2CHG_DISABLED_READS	40
++#define Q2CHG_DISABLED_READ_MS	250
++
++/* @since_ms: when it was first read like that, 0: it was not */
++static inline bool q2chg_disabled_again(u64 since_ms, u64 now_ms)
++{
++	return since_ms && now_ms - since_ms >= Q2CHG_DISABLED_MS;
+ }
+ 
+ /*
+diff --git a/drivers/misc/quest2-charger-status.c b/drivers/misc/quest2-charger-status.c
+index 03dd406fb..76662de82 100644
+--- a/drivers/misc/quest2-charger-status.c
++++ b/drivers/misc/quest2-charger-status.c
+@@ -157,14 +157,18 @@
+  *
+  * It also looks for a watchdog bite: with an input plugged in, the charger
+  * state reads "disabled" while the enable command reads 1 and the pause
+- * command 0. A bite is logged and counted; the keepalive keeps petting. If the
+- * watchdog was fed late (more than 75 s between two feeds) or was not fed
+- * yet, that is why it bit, and charging pauses: disabled, and enabled again like
+- * after a temperature stop, with the watchdog fed on time meanwhile. Each late
++ * command 0. For a moment after a plug-in the charger reads the same, so
++ * with the watchdog fed on time that only counts if the next period finds it
++ * again and it then stays so for ten seconds. If this period would pause
++ * charging for another reason, those ten seconds come at once, since a resume
++ * would start the charger again. A bite is logged and counted; the keepalive
++ * keeps petting. If the watchdog was fed late (more than 75 s between two
++ * feeds) or was not fed yet, that is why it bit, and charging pauses: disabled,
++ * and enabled again like after a temperature stop, with the watchdog fed on
++ * time meanwhile. Each late
+  * feed ends in one such restart at most, since a charger that still reads
+- * disabled then, or does so without a late feed, has another reason: once
+- * three more reads at once show the same, charging is disabled until reboot, so
+- * that no later pause or suspend starts it again.
++ * disabled then, or does so without a late feed, has another reason: charging
++ * is disabled until reboot, so that no later pause or suspend starts it again.
+  *
+  * If the enable command reads off while the keepalive has it on, it is written
+  * again, in a period with nothing against charging: no stop, no pause
+@@ -503,7 +507,8 @@ struct q2chg_keepalive {
+ 	bool unread;		/* the charger can't be read */
+ 	u64 unread_ms;		/* since */
+ 	u64 start_ms;
+-	bool bitten;		/* the last read-back showed a watchdog bite */
++	bool bitten;		/* the last pass found a watchdog bite */
++	u64 disabled_ms;	/* fed on time, the charger reads disabled since, or 0 */
+ 	bool feed_late;		/* q2chg_feed_late() */
+ 	bool sleeping;		/* a system suspend: the periodic work is held */
+ 	bool sleep_off;		/* charging was on and is off for a suspend */
+@@ -772,18 +777,44 @@ static void q2chg_pause_bite(struct q2chg_keepalive *ka, u64 fed_ms, u64 now_ms)
+ 		q2chg_halt(ka, "charging-disable write failed", NULL, ret);
+ }
+ 
+-/* Whether the charger still reads as after a watchdog bite, three times at once */
+-static bool q2chg_still_bitten(struct q2chg_keepalive *ka)
++/*
++ * Whether the charger reads disabled for ten seconds on end. The first read that
++ * shows it unplugged, charging or switched off ends that, and the next pass
++ * starts anew. One that fails ends it too, but the next pass looks again.
++ */
++static bool q2chg_stays_disabled(struct q2chg_keepalive *ka)
+ {
+ 	struct q2chg_snapshot s;
+ 	unsigned int i;
+ 
+-	for (i = 0; i < Q2CHG_TRIES; i++)
+-		if (q2chg_read_snapshot(ka->sdev, &s) || !q2chg_bitten(&s))
++	for (i = 0; i < Q2CHG_DISABLED_READS; i++) {
++		msleep(Q2CHG_DISABLED_READ_MS);
++		if (q2chg_read_snapshot(ka->sdev, &s))
++			return false;
++		if (!q2chg_reads_disabled(&s)) {
++			ka->disabled_ms = 0;
++			dev_info(ka->dev, "charger state %u (input 0x%02x, enable 0x%02x) after %u reads: not a watchdog bite\n",
++				 s.status1 & Q2CHG_STATE_MASK, s.usbin_rt, s.en, i + 1);
+ 			return false;
++		}
++	}
+ 	return true;
+ }
+ 
++/* A watchdog bite, or a charger that ended charging for another reason */
++static void q2chg_log_bite(struct q2chg_keepalive *ka,
++			   const struct q2chg_snapshot *s, u64 now_ms)
++{
++	ka->bites++;
++	dev_warn(ka->dev,
++		 "watchdog bite: charger state %u with charging enabled (status 0x%02x, enable 0x%02x, pause 0x%02x, input 0x%02x), last pet %llu ms ago%s (limit %u ms), %s, bite %u\n",
++		 s->status1 & Q2CHG_STATE_MASK, s->status1, s->en, s->pause,
++		 s->usbin_rt, ka->last_pet_ms ? now_ms - ka->last_pet_ms : 0,
++		 ka->last_pet_ms ? "" : " (none yet)", Q2CHG_FEED_LATE_MS,
++		 ka->feed_late ? "fed late" : "fed on time: not started again",
++		 ka->bites);
++}
++
+ /*
+  * The charger doesn't read as Android's or as the keepalive set it, or can't
+  * be read: disable charging, then stop all writes including the watchdog pet,
+@@ -1580,8 +1611,8 @@ static void q2chg_work(struct work_struct *work)
+ 	struct q2chg_snapshot s;
+ 	int temp, voltage_uv, ret, gauge_err;
+ 	const char *why;
+-	bool gauge_ok, bitten, over, may_raise, charging, hot, on_time, lost;
+-	bool pack_stop, against;
++	bool gauge_ok, disabled, bitten, over, may_raise, charging, hot;
++	bool on_time, lost, pack_stop, against;
+ 	struct q2chg_samples look;
+ 	u64 now_ms;
+ 	u8 icl;
+@@ -1639,23 +1670,23 @@ static void q2chg_work(struct work_struct *work)
+ 
+ 	ka->die_temp = s.die_temp;
+ 	ka->pack_temp = s.status7;
+-	bitten = q2chg_bitten(&s);
++	disabled = q2chg_reads_disabled(&s);
+ 	on_time = q2chg_fed_on_time(ka->last_pet_ms, now_ms);
+ 	ka->feed_late = q2chg_feed_late(ka->feed_late, on_time, &s);
+-	if (bitten && !ka->bitten) {
+-		ka->bites++;
+-		dev_warn(ka->dev,
+-			 "watchdog bite: charger state %u with charging enabled (status 0x%02x, enable 0x%02x, pause 0x%02x, input 0x%02x), last pet %llu ms ago%s (limit %u ms), %s, bite %u\n",
+-			 s.status1 & Q2CHG_STATE_MASK, s.status1, s.en, s.pause,
+-			 s.usbin_rt, ka->last_pet_ms ? now_ms - ka->last_pet_ms : 0,
+-			 ka->last_pet_ms ? "" : " (none yet)", Q2CHG_FEED_LATE_MS,
+-			 ka->feed_late ? "fed late" : "fed on time: not started again",
+-			 ka->bites);
+-	} else if (!bitten && ka->bitten && ka->state == Q2CHG_CHARGING) {
+-		dev_info(ka->dev, "charger state %u: no longer disabled\n",
+-			 s.status1 & Q2CHG_STATE_MASK);
++	/* Fed late, that explains it at once; else see below */
++	bitten = disabled && ka->feed_late;
++	if (bitten && !ka->bitten)
++		q2chg_log_bite(ka, &s, now_ms);
++	if (!disabled || bitten) {
++		if (ka->disabled_ms && ka->state == Q2CHG_CHARGING && !bitten)
++			dev_info(ka->dev, "charger state %u: no longer disabled\n",
++				 s.status1 & Q2CHG_STATE_MASK);
++		ka->disabled_ms = 0;
++	} else if (!ka->disabled_ms) {
++		ka->disabled_ms = now_ms;
++		dev_info(ka->dev, "charger state %u with charging enabled, last pet %llu ms ago: a new plug-in, or charging has ended\n",
++			 s.status1 & Q2CHG_STATE_MASK, now_ms - ka->last_pet_ms);
+ 	}
+-	ka->bitten = bitten;
+ 
+ 	q2chg_update_res(ka);
+ 
+@@ -1669,17 +1700,6 @@ static void q2chg_work(struct work_struct *work)
+ 				(q2chg_raised(ka) && q2chg_pack_cool(&s));
+ 	}
+ 
+-	/*
+-	 * Before anything below pauses charging: the resume, like a suspend's end,
+-	 * would start it again.
+-	 */
+-	if (bitten && !ka->feed_late && ka->state == Q2CHG_CHARGING &&
+-	    q2chg_still_bitten(ka)) {
+-		q2chg_stop_charging(ka, "charger ended charging although its watchdog was fed on time",
+-				    true);
+-		if (ka->halted)
+-			return;
+-	}
+ 	hot = q2chg_chip_hot(&s);
+ 	pack_stop = q2chg_raised(ka) && q2chg_pack_stop(&s);
+ 	q2chg_sample(&ka->samples, now_ms);
+@@ -1690,8 +1710,28 @@ static void q2chg_work(struct work_struct *work)
+ 
+ 	against = hot || over || pack_stop;
+ 
++	/*
++	 * Before anything below pauses charging: the resume, like a suspend's end,
++	 * would start it again. So if something is about to, this can't wait for
++	 * the next period.
++	 */
++	if (disabled && !bitten && ka->state == Q2CHG_CHARGING &&
++	    (q2chg_disabled_again(ka->disabled_ms, now_ms) ||
++	     q2chg_guard(ka->state, &look, gauge_ok, ka->temp, ka->voltage_uv,
++			 against, true) != Q2CHG_KEEP) &&
++	    q2chg_stays_disabled(ka)) {
++		bitten = true;
++		q2chg_log_bite(ka, &s, now_ms);
++		q2chg_stop_charging(ka, "charger ended charging although its watchdog was fed on time",
++				    true);
++	}
++	ka->bitten = bitten;
++	if (ka->halted)
++		return;
++	look = ka->samples;
++
+ 	/* Charging, and the guard below has nothing against it */
+-	may_raise = ka->state == Q2CHG_CHARGING && !bitten && !ka->pet_fails &&
++	may_raise = ka->state == Q2CHG_CHARGING && !disabled && !ka->pet_fails &&
+ 		    q2chg_guard(ka->state, &look, gauge_ok, ka->temp,
+ 				ka->voltage_uv, against, true) == Q2CHG_KEEP;
+ 	q2chg_update_float(ka, may_raise, now_ms);
+@@ -1948,10 +1988,8 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 	 * "state" is the guard's: charging (no stop, or resumed), paused (may
+ 	 * resume) or stopped (until reboot). Without a stop, but with charging
+ 	 * handed over disabled and not enabled since: held-at-handover (it will
+-	 * be, once the battery reads below the float voltage), or bitten: the
+-	 * charger read disabled although its watchdog was fed on time, but not
+-	 * on the reads right after (if it did, that is a stop; a late feed's bite
+-	 * is a pause).
++	 * be, once the battery reads below the float voltage). "bitten" says that
++	 * the last pass found a watchdog bite, which is a pause or a stop.
+ 	 * "charge_state" is the charger's own (0x1006 bits 2:0), and "enabled"
+ 	 * its enable command.
+ 	 */
+@@ -1963,8 +2001,6 @@ static ssize_t charger_keepalive_show(struct device *dev,
+ 	} else if (ka->held) {
+ 		guard = "held-at-handover";
+ 		reason = "handed over disabled, on below the float voltage";
+-	} else if (ka->bitten) {
+-		guard = "bitten";
+ 	}
+ 	en_ret = q2chg_read(ka->sdev, Q2CHG_CHG_EN_CMD, &en);
+ 	q2chg_read(ka->sdev, 0x1006, &state);

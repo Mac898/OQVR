@@ -96,7 +96,8 @@ extern bool shim_scheduled;
 #define mod_delayed_work(q, w, t) ((void)(w), shim_scheduled = true)
 #define cancel_delayed_work_sync(w) ((void)(w), shim_scheduled = false)
 #define msecs_to_jiffies(m) (m)
-#define msleep(m) ((void)(m))
+void shim_sleep(unsigned int ms);
+#define msleep(m) shim_sleep(m)
 extern u64 shim_ms;
 #define ktime_get_boottime() ((s64)(shim_ms * NSEC_PER_MSEC))
 

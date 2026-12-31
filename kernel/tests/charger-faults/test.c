@@ -56,6 +56,7 @@ static struct notifier_block *worn_nb;
 static struct spmi_device sdev;
 static char allocs[4096], last_log[512];
 u64 shim_ms;
+void shim_sleep(unsigned int ms) { }	/* the loops below count the time */
 bool shim_scheduled;
 
 void shim_log(const char *fmt, ...)

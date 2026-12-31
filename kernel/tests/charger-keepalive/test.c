@@ -102,6 +102,20 @@ void quest2_syncboss_worn_unregister(struct notifier_block *nb) { worn_nb = NULL
 
 static bool bite;
 static bool bitten(void) { return bite |= shim_ms - last_pet > 136000; }
+/* A plug-in: the charger reads disabled until it has settled, as it does with nothing plugged in */
+static u64 plug_ms, settle_ms;
+static bool settling(void) { return shim_ms - plug_ms < settle_ms; }
+static bool fail_in_sleep;	/* the next read after a sleep fails */
+void shim_sleep(unsigned int ms)
+{
+	shim_ms += ms;
+	if (fail_in_sleep) {
+		fail_in_sleep = false;
+		fail_read = Q2CHG_STATUS_1;
+		fail_reads = Q2CHG_TRIES;
+	}
+}
+
 static bool charging(void) { return (regs[Q2CHG_CHG_EN_CMD] & 1) && !bitten(); }
 
 int spmi_ext_register_readl(struct spmi_device *s, u16 addr, u8 *val, size_t n)
@@ -111,7 +125,7 @@ int spmi_ext_register_readl(struct spmi_device *s, u16 addr, u8 *val, size_t n)
 			fail_read = 0;
 		return -EIO;
 	}
-	regs[Q2CHG_STATUS_1] = !charging() ? 7 : full ? 5 : 3;
+	regs[Q2CHG_STATUS_1] = !charging() || settling() || !(regs[Q2CHG_USBIN_INT_RT_STS] & Q2CHG_USBIN_PLUGIN) ? 7 : full ? 5 : 3;
 	*val = regs[addr];
 	return 0;
 }
@@ -226,6 +240,8 @@ static int launch_with(int bad_write, bool bend)
 	temp = 300;
 	uv = hand_uv;
 	shim_ms = last_pet = 10000;
+	plug_ms = settle_ms = 0;
+	fail_in_sleep = false;
 	shim_scheduled = false;
 	logbuf[0] = 0;
 	sdev.dev.drvdata = NULL;
@@ -709,6 +725,70 @@ static void test_bite(void)
 	check(charging() && !bitten(), "bitten for a late feed, the cable out before anyone looked, and in later: on again");
 }
 
+/* A plug-in @ms before the next period, which takes the charger @settle to charge from */
+static void plug_in(u64 ms, u64 settle)
+{
+	plug_ms = shim_ms + 30000 - ms;
+	settle_ms = settle;
+	run(1);
+}
+
+/* The charger reads disabled for a moment after a plug-in: that is no watchdog bite */
+static void test_plug_in(void)
+{
+	int i, n;
+
+	start(); run(3); restarts = 0; plug_in(1000, 3000);
+	check(charging() && status("state charging") && status("bites 0"), "a look 1 s after a plug-in: no bite, charging stays on");
+	run(1);
+	check(charging() && status("state charging") && status("charge_state 3") && status("bites 0") && !restarts, "... and the next one finds it charging");
+
+	for (i = 0, n = 0; i < 100; i++) {
+		plug_in(1000, 3000);
+		n += charging() && status("state charging") && status("bites 0");
+	}
+	check(n == 100 && !restarts, "100 plug-ins, each 1 s before a look: the same");
+	for (i = 0, n = 0; i < 100; i++) {
+		regs[Q2CHG_USBIN_INT_RT_STS] = i & 1 ? Q2CHG_USBIN_PLUGIN : 0;
+		plug_in(500, 3000);
+		n += (regs[Q2CHG_CHG_EN_CMD] & 1) && status("state charging");
+	}
+	run(1);
+	check(n == 100 && charging() && !restarts && status("bites 0"), "... with the cable out at every other look: the same");
+
+	start(); run(3); plug_in(1000, 40000); run(1);
+	check(charging() && status("state charging") && status("bites 0") && !said("fed late"), "a plug-in that takes 40 s: the same, the watchdog fed on time");
+
+	start(); run(3); plug_ms = shim_ms; settle_ms = 3000; sensor(QUEST2_WORN_YES, QUEST2_WORN_EV_COVERED); sensor(QUEST2_WORN_NO, QUEST2_WORN_EV_COVERED);
+	check(charging() && status("state charging") && status("bites 0"), "two looks within 2 s of a plug-in: the same");
+
+	start(); run(3); temp = 460; plug_in(1000, 3000);
+	check(!charging() && status("state paused") && status("bites 0"), "a plug-in with the battery at 46.0 degC: paused for that");
+	temp = 300; run(2);
+	check(charging(), "... on once it is cool");
+	start(); run(3); regs[Q2CHG_DIE_TEMP_STATUS] = Q2CHG_DIE_TEMP_RST; plug_in(1000, 3000);
+	check(!charging() && status("state paused") && regs[Q2CHG_USBIN_ICL_CFG] == 0x0a, "... with the charger chip hot: paused, input limit 500 mA");
+	regs[Q2CHG_DIE_TEMP_STATUS] = 0; run(2);
+	check(charging(), "... on once it is cool");
+
+	start(); run(1); bite = true; restarts = 0; run(1);
+	check((regs[Q2CHG_CHG_EN_CMD] & 1) && status("bites 0"), "disabled by the charger though fed on time: the first look doesn't decide");
+	run(1);
+	check(!(regs[Q2CHG_CHG_EN_CMD] & 1) && !restarts && status("state stopped") && status("bites 1"), "... the next one does: off until reboot");
+	start(); run(1); bite = true; restarts = 0; temp = 460; run(1);
+	check(!(regs[Q2CHG_CHG_EN_CMD] & 1) && !restarts && status("state stopped"), "... the first one if the battery is hot: off until reboot");
+	start(); run(3); plug_in(1000, 3000); bite = true; restarts = 0; run(2);
+	check(!charging() && !restarts && status("state stopped"), "... right after a plug-in too");
+	start(); run(1); bite = true; restarts = 0; run(1); fail_in_sleep = true; run(1);
+	check(status("state charging") && !fail_in_sleep, "... a failed read while it is looked at: not decided");
+	run(1);
+	check(!charging() && !restarts && status("state stopped"), "... but in the next period");
+	start(); run(1); shim_ms += 150000; bitten(); plug_ms = shim_ms - 1000; settle_ms = 3000; one_pass();
+	check(!charging() && status("state paused") && status("bites 1"), "bitten for a late feed, and a plug-in: paused at once");
+	run(2);
+	check(charging(), "... on again");
+}
+
 /* The enable command off while the keepalive has it on */
 static void test_enable_lost(void)
 {
@@ -1125,6 +1205,7 @@ int main(void)
 	test_gauge_missing();
 	test_charger_reads();
 	test_bite();
+	test_plug_in();
 	test_raised_current();
 	test_over_voltage();
 	test_pack_sensor();

@@ -287,6 +287,7 @@ release one in the order of [patches-release/series](patches-release/series). Bu
 | 283 | arm64: configs: quest2: Build FunctionFS in | USB interfaces that a program serves: the menu's "Connect to PC". |
 | 284 | misc: quest2-charger-status: Report the input current | `input_current_uA` in `charger_keepalive`: what the charger takes, beside the limit. Nothing acts on it. |
 | 285 | arm64: dts: qcom: sm8250-oculus-hollywood: Describe the input current | The ADC input for 284. The charger's `input-current` node is disabled. |
+| 287 | misc: quest2-charger-status: Tell a plug-in from a watchdog bite | For a moment after a plug-in the charger reads "disabled", as after a bite. With its watchdog fed on time that stops charging until reboot only if the next look 30 s later and ten seconds of reads after it all show it. |
 
 ## The debug series
 
