@@ -52,6 +52,7 @@ IMAGE_INSTALL = " \
     oqvr-cam \
     oqvr-lobby-units \
     oqvr-update \
+    oqvr-usb \
 "
 # The programs (Monado, WiVRn, the lobby, WayVR with OQVR_WAYVR = "1", the default, and Steam Link with
 # OQVR_STEAMLINK = "1") are not installed here: the image has their packages, below, and what those need of it.

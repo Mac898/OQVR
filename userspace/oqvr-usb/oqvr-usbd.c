@@ -70,7 +70,7 @@ struct frame {
 	uint32_t magic, type, length, zero;	/* little-endian */
 };
 
-static const char *helper, *about = "", *locked, *battery, *files;
+static const char *helper, *about = "", *locked, *battery, *files, *cable;
 static bool installer;
 static int in_fd = -1, out_fd = -1;	/* from the host, to the host */
 static bool on_socket;
@@ -82,6 +82,7 @@ static bool broken;	/* or when a transfer fails, or the two ends no longer agree
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static bool plugged;
+static pthread_t server;
 
 /* For the end of a system: when the last request came or ended, and when the cable went, 0 while it is in or never was */
 static _Atomic double last, unplugged;
@@ -846,9 +847,49 @@ static void session(void)
 	}
 }
 
+/* The charger's own word, `input no` in its status: the cable gives no power. False without the file or that word */
+static bool no_power(void)
+{
+	char line[128];
+	bool none = false;
+	FILE *f = fopen(cable, "re");
+
+	if (!f)
+		return false;
+	while (!none && fgets(line, sizeof(line), f))
+		none = !strcmp(line, "input no\n");
+	fclose(f);
+	return none;
+}
+
+/*
+ * True once the cable has been out for UNPLUGGED_S. The headset's USB controller does not see it go, only that the bus is
+ * quiet, as when the PC sleeps: it is set up as if there always were power. The charger tells the two apart.
+ */
+static bool cable_out(void)
+{
+	static double looked, since;
+	double t = now(), u = unplugged;
+
+	if (cable && t - looked >= 1) {
+		bool linked;
+
+		looked = t;
+		pthread_mutex_lock(&lock);
+		linked = plugged;
+		pthread_mutex_unlock(&lock);
+		if (!linked || !no_power())
+			since = 0;
+		else if (!since)
+			since = t;
+	}
+	return (u > 0 && t - u > UNPLUGGED_S) || (since > 0 && t - since > UNPLUGGED_S);
+}
+
 /*
  * In Linux this program runs while the user has it switched on in the headset. It ends by itself when the cable is out,
- * when the headset is locked, and when no request has come for an hour. A request that has begun is finished first.
+ * when the headset is locked, and when no request has come for an hour. A request that has begun is finished first,
+ * but without a cable its transfer is cut off: it would wait for the next PC.
  */
 static void *watch(void *idle)
 {
@@ -858,14 +899,20 @@ static void *watch(void *idle)
 		usleep(200000);
 		if (is_locked())
 			why = "the headset is locked";
-		else if (unplugged > 0 && now() - unplugged > UNPLUGGED_S)
+		else if (cable_out())
 			why = "the cable is out";
 		else if (!busy && now() - last > *(double *)idle)
 			why = "no request for too long";
 	}
 	over = true;
-	while (busy)
-		usleep(20000);
+	for (bool cut = false; busy; usleep(20000)) {
+		if (!cable_out())
+			continue;
+		if (!cut)
+			atomic_fetch_add(&want, 1);
+		cut = true;
+		pthread_kill(server, SIGUSR1);
+	}
 	say("ended: %s", why);
 	_exit(0);
 }
@@ -934,7 +981,7 @@ static void *worker(void *arg)
 }
 
 /* The worker leaves its session: true once it has begun the new one, false if a write keeps it. */
-static bool restart_session(pthread_t thread)
+static bool restart_session(void)
 {
 	unsigned int to = atomic_load(&want) + 1;
 	double end = now() + RESET_S;
@@ -946,7 +993,7 @@ static bool restart_session(pthread_t thread)
 	while (!(done = current == to || !plugged) && now() < end) {
 		struct timespec t;
 
-		pthread_kill(thread, SIGUSR1);
+		pthread_kill(server, SIGUSR1);
 		clock_gettime(CLOCK_REALTIME, &t);
 		t.tv_nsec += 10000000;
 		if (t.tv_nsec >= 1000000000) {
@@ -963,7 +1010,6 @@ static _Noreturn void serve_usb(const char *dir)
 {
 	uint8_t all[sizeof(descriptors) + sizeof(GUID)];
 	struct usb_functionfs_event ev;
-	pthread_t thread;
 	uint32_t n = htole32(sizeof(all));
 	int ep0 = open_in(dir, "ep0");
 
@@ -976,7 +1022,7 @@ static _Noreturn void serve_usb(const char *dir)
 		die("the name was refused");
 	out_fd = open_in(dir, "ep1");
 	in_fd = open_in(dir, "ep2");
-	if (pthread_create(&thread, NULL, worker, NULL))
+	if (pthread_create(&server, NULL, worker, NULL))
 		die("thread");
 	for (;;) {
 		ssize_t r = read(ep0, &ev, sizeof(ev));
@@ -997,14 +1043,14 @@ static _Noreturn void serve_usb(const char *dir)
 				unplugged = now();
 			plugged = ev.type == FUNCTIONFS_ENABLE;
 			pthread_mutex_unlock(&lock);
-			restart_session(thread);
+			restart_session();
 			break;
 		case FUNCTIONFS_SETUP:
 			/* A transfer in the wrong direction is how FunctionFS refuses a request */
 			if (ev.u.setup.bRequestType & USB_DIR_IN)
 				r = read(ep0, &n, 0);
 			else if (ev.u.setup.bRequestType == (USB_TYPE_VENDOR | USB_RECIP_INTERFACE) &&
-				 ev.u.setup.bRequest == RESET_REQUEST && !ev.u.setup.wLength && restart_session(thread))
+				 ev.u.setup.bRequest == RESET_REQUEST && !ev.u.setup.wLength && restart_session())
 				r = read(ep0, &n, 0);
 			else
 				r = write(ep0, &n, 0);
@@ -1044,7 +1090,7 @@ int main(int argc, char **argv)
 	struct { const char *name, **value; } opts[] = {
 		{ "--role", &role }, { "--helper", &helper }, { "--ffs", &ffs }, { "--socket", &path },
 		{ "--about", &about }, { "--locked", &locked }, { "--battery", &battery }, { "--files", &files },
-		{ "--idle", &idle_word },
+		{ "--idle", &idle_word }, { "--cable", &cable },
 	};
 
 	for (int i = 1; i < argc; i += 2) {

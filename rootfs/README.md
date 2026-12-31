@@ -76,7 +76,7 @@ Not usable yet: nothing here opens a partition, only an image file (`OQVR_STATE_
 - The recovery key is written down, or saved on the PC by the USB interface while the set-up shows it. In that time any
   program on that PC that may open the headset can read it, as well as root on the headset. It is in RAM only
   (`/run/oqvr-state/recovery-key`, the helper's request `recovery-key`) and goes with that page. There is no SSH yet then.
-- The menu's switch "Connect to PC" starts the USB interface (`oqvr-usb`), once an image has it. It is off at every start, and
+- The menu's switch "Connect to PC" also starts the USB interface of the web installer (`oqvr-usb`). It is off at every start, and
   off the head the headset stays awake while it is on.
 
 The PIN keeps the data from Android and from someone holding the headset. It does not stop someone who copies the storage

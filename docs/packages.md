@@ -57,3 +57,15 @@ oqvr-packages remove NAME                # --state: also what the program saved
 
 [rootfs/](../rootfs/README.md#programs-as-packages) has the other commands. `tools/test-packages.py` writes an example
 package on the PC.
+
+### An app from the PC
+
+Copy its `.ipk` file into the headset's [shared folder](../userspace/oqvr-files/README.md): turn on **Connect to PC** in the system menu first. Then, by
+[SSH](../userspace/ssh/README.md):
+
+```sh
+oqvr-packages install /home/shared/NAME_1.0_all.ipk
+oqvr-packages start NAME                 # or the menu's Programs list
+```
+
+The menu has no button for this on purpose, so that nobody installs a harmful program without knowing what they do.

@@ -243,6 +243,15 @@ image](../userspace/games/README.md#steams-own-games), so are the games its Stea
 start now says why. The button is grey while WayVR is off. You can [add your own](packages.md) from a root shell; only a
 small test package has been tried.
 
+## Files from the PC
+
+Plug the headset into the PC and turn on **Connect to PC** in the system menu (System). The PC's file manager then shows
+**OQVR** with your shared folder: copy apps, pictures and other files in and out. This needs the read-write volume. Linux and Windows
+need nothing for it, a Mac needs a program for MTP. It has not run on a headset yet, nor with Windows.
+
+Turn it off, or pull the cable. An app you copied in is installed [by a command](packages.md#an-app-from-the-pc), not by the copy.
+[What to know about copies](../userspace/oqvr-files/README.md#what-to-know-about-copies)
+
 ## The system menu
 
 A short press of the right Meta button opens the menu over any application and pauses it; holding the button recentres
@@ -262,7 +271,7 @@ cannot be used now is grey and says why.
 | Play area | the [floor](#the-floor) and the boundary |
 | Display | the lens position; the rate of applications: 72, 90 or 120 Hz |
 | Updates | [updates of the programs, and whether a newer system is out](#updates); the tab has a mark if so |
-| System | version, time, temperatures, address, storage, a report, Return to Android |
+| System | version, time, temperatures, address, storage, a report, [Connect to PC](#files-from-the-pc), Return to Android |
 
 The volume is a slider: point at it and hold the trigger, or push the thumbstick left and right on it. **-** and **+** move it one
 step of 0.75 dB; Bluetooth headphones have steps of 3 dB. The speaker starts at -15 dB. A level you set is remembered, one

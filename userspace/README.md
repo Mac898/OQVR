@@ -19,6 +19,7 @@ headset installs them as packages into `/opt/oqvr` ([how](../rootfs/README.md#pr
 | [netguard/](netguard/README.md) | keeps Steam, games and SteamVR from the USB root shell | works |
 | [oqvr-update/](oqvr-update/README.md) | the menu's check for a newer release | works |
 | [oqvr-usb/](oqvr-usb/README.md) | the USB interface for the web installer | never run on a headset |
+| [oqvr-files/](oqvr-files/README.md) | your shared folder in the PC's file manager, by the menu's "Connect to PC" | never run on a headset |
 | [oqvr-cam/](oqvr-cam/README.md) | tracking camera tool | works |
 | [oqvr-ctrllink/](oqvr-ctrllink/README.md) | Touch controller tool | works |
 | [oqvr-gpu/](oqvr-gpu/README.md), [oqvr-vdec/](oqvr-vdec/README.md) | test tools for the GPU and the video decoder | works |

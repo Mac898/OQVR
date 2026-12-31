@@ -96,10 +96,11 @@
  *   lock try PIN                  "ok" and open, or "err left N"; at 0 the headset restarts
  *                                 While it is locked the sound and the microphone are off (oqvr-vol mute), also what a
  *                                 stream switches on meanwhile
- *   usb on|off                    the USB interface for the PC (oqvr-usb.service) for this start: nothing of it runs until
- *                                 then. Only on a start without the app, with its program in the image
+ *   usb on|off                    the USB interfaces for the PC (oqvr-usb.service) for this start: nothing of them runs
+ *                                 until then. The status has usb on|off where it can work: the user's folder is on the
+ *                                 volume, or this is a start without the app
  * On a start without the app (/run/oqvr-state/ended, which the bring-up makes) the status also has: lock on|off |
- * android yes|no (whether `return android` can work) | usb on|off | ended WHY (how the last start ended); a watcher also gets "lock
+ * android yes|no (whether `return android` can work) | ended WHY (how the last start ended); a watcher also gets "lock
  * on|off" at once and at each change.
  *   wifi status|list|saved|scan|forget ID
  *   wifi connect SSIDHEX [PASSHEX | peap|ttls USERHEX PASSHEX SERVER]
@@ -207,6 +208,8 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/vfs.h>
+#include <linux/magic.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -274,7 +277,8 @@
 #define ASLEEP "/tmp/oqvr/sleep/asleep"
 #define ENDED_FILE "/run/oqvr-state/ended"
 #define SLEEP_BIN "/usr/bin/oqvr-sleep"
-#define USB_BIN "/usr/libexec/oqvr-usb/oqvr-usbd"
+#define USB_BIN "/usr/libexec/oqvr-usb/oqvr-usb-switch"
+#define USB_HOME "/home" /* the shared folder's; in RAM without the volume, where nothing is shared */
 #define USB_UNIT "oqvr-usb.service"
 #define USB_DIR "/run/oqvr-usb" /* there while the unit runs: its program ends by itself without the cable, at the lock, after an hour */
 #define CHOICE_BIN "/usr/local/sbin/oqvr-choice"
@@ -1229,9 +1233,22 @@ static int usb_unit(char *verb)
 	return run(argv, out, sizeof(out), RUN_MAX_S);
 }
 
+static int usb_can(void)
+{
+	char p[512];
+	struct statfs s;
+
+	if (!here(USB_BIN))
+		return 0;
+	if (here(ENDED_FILE))
+		return 1;
+	path(p, sizeof(p), USB_HOME);
+	return statfs(p, &s) == 0 && s.f_type == EXT4_SUPER_MAGIC;
+}
+
 static int v_usb(struct client *c, char **w, int nw)
 {
-	if (!here(ENDED_FILE) || !here(USB_BIN))
+	if (!usb_can())
 		return reply(c, "err no USB interface on this start");
 	if (nw == 2 && (!strcmp(w[1], "on") || !strcmp(w[1], "off"))) {
 		int rc = usb_unit(!strcmp(w[1], "on") ? "start" : "stop");
@@ -1268,14 +1285,14 @@ static void lock_status(struct client *c)
 {
 	char l[256];
 
+	if (!here(LOCK_FILE) && usb_can())
+		reply(c, "usb %s", here(USB_DIR) ? "on" : "off");
 	if (!here(ENDED_FILE))
 		return;
 	reply(c, "lock %s", here(LOCK_FILE) ? "on" : "off");
 	reply(c, "android %s", android_can() ? "yes" : "no");
 	if (here(LOCK_PIN) && !here(LOCK_FILE))
 		reply(c, "lock after %s", read_line(USER_DIR "/lock_after", l, sizeof(l)) == 0 && is_uint(l, 5) ? l : LOCK_AFTER);
-	if (here(USB_BIN) && !here(LOCK_FILE))
-		reply(c, "usb %s", here(USB_DIR) ? "on" : "off");
 	if (read_line(ENDED_FILE, l, sizeof(l)) == 0 && l[0])
 		reply(c, "ended %.160s", l);
 }

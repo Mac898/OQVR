@@ -3,13 +3,14 @@
 A USB interface of the headset's own, beside the network link, for the [web installer](../../installer/README.md) and
 [`oqvr-usb.py`](../../tools/README.md#oqvr-usb). A browser may open it, on Windows without a driver to install.
 
-**No release contains it, and it has not run on a headset.** It refuses every request that writes, unless it is started for
-tests on image files.
+**It has not run on a headset.** Only a start without the app uses it, which no release has yet. It refuses every
+request that writes, unless it is started for tests on image files.
 
 | File | What |
 |---|---|
 | `oqvr-usbd.c` | the program that answers. One static C program without a library; it opens no partition and no disk itself |
-| `oqvr-usb-gadget` | adds the interface to the USB gadget while the program runs, and puts the gadget back afterwards |
+| `oqvr-usb-gadget` | adds the interface to the USB gadget while the program runs, [the file share](../oqvr-files/README.md) too if asked, and puts the gadget back afterwards |
+| `oqvr-usb-switch` | what the menu's "Connect to PC" starts: [the file share](../oqvr-files/README.md), and on a start without the app this interface too |
 | `oqvr-usb-helper` | does the work of each request, through [`oqvr-store`](../../installer/headset/README.md) |
 
 Licence: GPL-3.0-or-later.
@@ -19,8 +20,8 @@ aarch64-linux-gnu-gcc -O2 -static -pthread -o oqvr-usbd oqvr-usbd.c ../../instal
 oqvr-usb-gadget --landing oqvr.mltech.au/install oqvr-usbd --role installer --helper oqvr-usb-helper
 ```
 
-The kernel needs `CONFIG_USB_CONFIGFS_F_FS`, which this project's does not have yet. While the interface is added or
-removed the USB network link drops for a moment.
+The kernel needs `CONFIG_USB_CONFIGFS_F_FS`. While the interface is added or removed the USB network link drops for a
+moment.
 
 ## Who may do what
 
@@ -114,7 +115,7 @@ The page and the tool only pass the table on.
 
 The menu's "Connect to PC" is the user's only consent, so whatever draws the menu keeps to this:
 
-- **On** starts `oqvr-usb-gadget oqvr-usbd --role system --helper ... --locked FILE --battery FILE`. **Off** sends it
+- **On** starts `oqvr-usb-switch`: `oqvr-usb-gadget --files ... oqvr-usbd --role system --helper ... --locked FILE --cable FILE --battery FILE`. **Off** sends it
   SIGTERM, which also cuts off an update that is being written; the system in use is not touched by that.
 - It is off by default, and off again after a start of the headset. No app may switch it on.
 - **It ends by itself**, and the menu then shows it as off:
@@ -126,10 +127,14 @@ The menu's "Connect to PC" is the user's only consent, so whatever draws the men
 | no request came for an hour, also without a cable | a forgotten switch would serve the next PC the headset charges at |
 
   A request that has begun is finished first, unless the cable is out.
+- **Whether the cable is out** is the charger's word, `input no` in FILE of `--cable`. The headset's USB controller does
+  not see a cable go, only a quiet bus, as when the PC sleeps. So a PC that sleeps ends nothing, unless it cuts the
+  power of its USB port for 10 seconds: that cannot be told from a pulled cable.
 - **While it is on, the headset does not go to sleep because it was taken off**: the user is at the PC then.
 - **Lock:** make FILE before the screen goes off for a lock, remove it after the right PIN. The switch cannot be turned on
   while it is there. FILE lies in a folder that only root can write.
-- While it is on, a PC can write a signed system beside the one in use, take a report and restart the headset. Nothing else.
+- While it is on, a PC can write a signed system beside the one in use, take a report and restart the headset, and use the
+  user's shared folder. Nothing else.
 
 ## The recovery key
 

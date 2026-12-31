@@ -1,30 +1,44 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# oqvr-usb-gadget: put the installer's USB interface beside the network link for as long as its program runs.
+# oqvr-usb-gadget: put the installer's USB interface, the file share's or both beside the network link for as long as
+# their programs run.
 #
-#   oqvr-usb-gadget [--landing HOST/PATH] PROGRAM [ARG...]
+#   oqvr-usb-gadget [--landing HOST/PATH] [--files "SHARE [ARG...]"] [PROGRAM [ARG...]]
 #
-# PROGRAM is run as `PROGRAM ARG... --ffs DIR` (oqvr-usbd). A gadget that exists gets one more interface; without one it is
-# made. When PROGRAM ends, or on SIGTERM, everything is put back as it was. The cable's link drops for a moment each time,
-# the network's too: USB does not let a device change what it is while it is connected.
+# PROGRAM is run as `PROGRAM ARG... --ffs DIR` (oqvr-usbd), SHARE as `SHARE --ffs DIR ARG...` (../oqvr-files). A gadget that
+# exists gets one more interface for each; without one it is made. When PROGRAM ends (without one, when SHARE ends), or on
+# SIGTERM, everything is put back as it was. The cable's link drops for a moment each time, the network's too: USB does
+# not let a device change what it is while it is connected.
+# A SHARE that does not start leaves PROGRAM alone. One that fails is started again, unless it keeps failing at once.
 #
 # --landing: Chrome then offers https://HOST/PATH when the headset is plugged in.
-# GADGET: the gadget's configfs directory. OQVR_USB_RUN: where FunctionFS is mounted.
+# GADGET: the gadget's configfs directory. OQVR_USB_RUN: where FunctionFS is mounted. OQVR_FILES_USER: whose SHARE's
+# interface is, a user without other rights.
 set -u
-G=${GADGET:-/config/usb_gadget/qkx}
-D=${OQVR_USB_RUN:-/run/oqvr-usb}/ffs
-F=$G/functions/ffs.oqvr
-C=$G/configs/c.1
-landing=
-if [ "${1:-}" = --landing ]; then
-	landing=${2:-}
-	shift 2
+G=${GADGET:-}
+if [ -z "$G" ]; then
+	# systemd's place for configfs, or the initramfs's
+	for d in /sys/kernel/config /config; do
+		[ -d "$d/usb_gadget" ] && break
+	done
+	G=$d/usb_gadget/qkx
 fi
-[ $# -gt 0 ] || { echo "usage: oqvr-usb-gadget [--landing HOST/PATH] PROGRAM [ARG...]" >&2; exit 2; }
+RUN=${OQVR_USB_RUN:-/run/oqvr-usb}
+C=$G/configs/c.1
+S=$G/strings/0x409/product
+landing= share=
+while [ $# -gt 1 ]; do
+	case $1 in
+	--landing) landing=$2 ;;
+	--files) share=$2 ;;
+	*) break ;;
+	esac
+	shift 2
+done
+[ -n "$share$*" ] || { echo "usage: oqvr-usb-gadget [--landing HOST/PATH] [--files \"SHARE [ARG...]\"] [PROGRAM [ARG...]]" >&2; exit 2; }
 say() { echo "oqvr-usb-gadget: $*" >&2; }
 
-S=$G/strings/0x409/product
-made= pid= udc= old= name=
+made= pid= files= udc= old= name= both=$* fails=0
 if [ ! -d "$G" ]; then
 	made=1
 	# writes: a gadget of our own (configfs), with the ids the network link uses too
@@ -34,7 +48,7 @@ if [ ! -d "$G" ]; then
 	echo OQVR > "$G/strings/0x409/manufacturer"
 	echo 250 > "$C/MaxPower"
 fi
-[ ! -d "$F" ] || { say "already there"; exit 1; }
+[ ! -d "$G/functions/ffs.oqvr" ] && [ ! -d "$G/functions/ffs.files" ] || { say "already there"; exit 1; }
 read -r udc 2>/dev/null < "$G/UDC"
 [ -n "$udc" ] || for c in /sys/class/udc/*; do
 	[ -e "$c" ] && udc=${c##*/} && break
@@ -42,14 +56,62 @@ done
 read -r old < "$G/bcdDevice"
 read -r name 2>/dev/null < "$S"
 
+# add NAME [OPTIONS]: a FunctionFS interface NAME in the gadget. up NAME EP PID: the program has described it, EP is there.
+add() {
+	# writes: the gadget (configfs): one more FunctionFS interface
+	mkdir "$G/functions/ffs.$1" && mkdir -p "$RUN/$1" && chmod 0700 "$RUN" && mount -t functionfs -o "mode=0700${2-}" "$1" "$RUN/$1"
+}
+up() {
+	n=0
+	until [ -e "$RUN/$1/$2" ]; do
+		n=$((n + 1))
+		[ $n -le 100 ] && runs "$3" || return 1
+		sleep 0.1
+	done
+	ln -s "$G/functions/ffs.$1" "$C/ffs.$1"
+}
+# One that has ended stays in the list, as Z, until it is waited for
+runs() { read -r _ _ s _ 2>/dev/null < "/proc/$1/stat" && [ "$s" != Z ]; }
+end() { [ -z "$1" ] || { kill "$1" 2>/dev/null; wait "$1" 2>/dev/null; }; }
+drop() {
+	rm -f "$C/ffs.$1"
+	umount "$RUN/$1" 2>/dev/null
+	rmdir "$G/functions/ffs.$1" 2>/dev/null
+}
+
+share_up() {
+	since=$(date +%s)
+	# Its program has no root's rights, and opens the interface itself
+	if u=$(id -u "${OQVR_FILES_USER:-oqvr-app}") && add files ",uid=$u"; then
+		# shellcheck disable=SC2086
+		set -f; ${share%% *} --ffs "$RUN/files" $(echo "$share " | cut -d' ' -f2-) & set +f
+		files=$!
+		up files ep3 "$files" && return
+	fi
+	say "the file share did not start"
+	end "$files"
+	files=
+	drop files
+	return 1
+}
+# Windows asks for a device's Microsoft descriptors once for each vendor, product and version, so each set of interfaces
+# has a version of its own. Other gadgets have these ids too: none of them is likely to have one of these
+version() {
+	v=0x0751
+	[ -z "$files" ] || v=0x0752
+	[ -z "$files" ] || [ -z "$both" ] || v=0x0753
+	echo $v > "$G/bcdDevice"
+}
+
 undo() {
 	trap '' TERM INT HUP
 	# writes: the gadget (configfs) back to what it was
 	echo > "$G/UDC" 2>/dev/null
-	[ -z "$pid" ] || { kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; }
-	rm -f "$C/ffs.oqvr" "$G/os_desc/c.1"
-	umount "$D" 2>/dev/null
-	rmdir "$F" 2>/dev/null
+	end "$pid"
+	end "$files"
+	rm -f "$G/os_desc/c.1"
+	drop oqvr
+	drop files
 	echo 0 > "$G/os_desc/use"
 	[ ! -d "$G/webusb" ] || echo 0 > "$G/webusb/use"
 	echo "$old" > "$G/bcdDevice"
@@ -62,39 +124,53 @@ undo() {
 }
 trap 'undo; exit 0' TERM INT HUP
 
-# writes: the gadget (configfs): one FunctionFS interface, and the descriptors by which Windows and browsers take it
+# writes: the gadget (configfs) off the cable, and the descriptors by which Windows and browsers take the interfaces
 echo > "$G/UDC" 2>/dev/null
-mkdir "$F" && mkdir -p "$D" && mount -t functionfs -o mode=0700 oqvr "$D" || { say "no FunctionFS"; undo; exit 1; }
-# Windows asks for a device's Microsoft descriptors once for each vendor, product and version. Other gadgets have these ids
-# too, so the version is one that none of them is likely to have
-echo 0x0751 > "$G/bcdDevice"
+if [ -n "$share" ]; then
+	share_up || [ $# -gt 0 ] || { undo; exit 1; }
+fi
+version
 echo Linux > "$S"	# after the manufacturer: "OQVR Linux"
 echo 1 > "$G/os_desc/use"
 echo 0x4d > "$G/os_desc/b_vendor_code"
 echo MSFT100 > "$G/os_desc/qw_sign"
 ln -s "$C" "$G/os_desc/c.1"
-if [ -d "$G/webusb" ]; then	# not in kernels before 6.3; Chrome works without it
-	echo 1 > "$G/webusb/use"
-	echo 0x57 > "$G/webusb/bVendorCode"
-	[ -z "$landing" ] || echo "https://$landing" > "$G/webusb/landingPage"
-fi
-ln -s "$F" "$C/ffs.oqvr"
 
-"$@" --ffs "$D" &
-pid=$!
-n=0
-until [ -e "$D/ep2" ]; do	# there once the program has described the interface
-	n=$((n + 1))
-	if [ $n -gt 50 ] || ! kill -0 "$pid" 2>/dev/null; then
-		say "the program did not start"
-		undo
-		exit 1
+if [ $# -gt 0 ]; then
+	add oqvr || { say "no FunctionFS"; undo; exit 1; }
+	if [ -d "$G/webusb" ]; then	# not in kernels before 6.3; Chrome works without it
+		echo 1 > "$G/webusb/use"
+		echo 0x57 > "$G/webusb/bVendorCode"
+		[ -z "$landing" ] || echo "https://$landing" > "$G/webusb/landingPage"
 	fi
-	sleep 0.1
-done
+	"$@" --ffs "$RUN/oqvr" &
+	pid=$!
+	up oqvr ep2 "$pid" || { say "the program did not start"; undo; exit 1; }
+fi
 [ -n "$udc" ] && echo "$udc" > "$G/UDC" || { say "no USB controller"; undo; exit 1; }
-wait "$pid"
-rc=$?
-pid=
+
+while :; do
+	if [ -n "$pid" ] && ! runs "$pid"; then
+		wait "$pid"
+		rc=$? pid=
+		break
+	fi
+	if [ -n "$files" ] && ! runs "$files"; then
+		# The kernel has taken the whole gadget off the cable with it
+		wait "$files"
+		rc=$? files=
+		say "the file share has ended ($rc)"
+		echo > "$G/UDC" 2>/dev/null
+		drop files
+		fails=$((fails + 1))
+		[ $(($(date +%s) - since)) -le 60 ] || fails=1
+		[ $rc = 0 ] || [ $fails -gt 5 ] || share_up || true
+		[ -n "$files$pid" ] || break
+		version
+		echo "$udc" > "$G/UDC" || { say "the link did not come back"; break; }
+	fi
+	sleep 1 &
+	wait $!
+done
 undo
 exit $rc

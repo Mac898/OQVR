@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""oqvr-files: runs uMTP-Responder, so that one folder of the headset is in the PC's file manager, over USB (MTP).
+
+    oqvr-files --ffs DIR [--user NAME] [--locked FILE] [--ram] [--idle SECONDS] [--cable FILE] [--server FILE] FOLDER
+
+  --ffs     a mounted FunctionFS that NAME may use (oqvr-usb-gadget makes it)
+  --user    who reads and writes the files (oqvr-app, the user of the installed programs)
+  --locked  it ends when FILE is there: the headset waits for its PIN
+  --ram     allow a FOLDER that is in RAM, where files are gone after a restart and fill the memory
+  --idle    ends after so long without use, in place of an hour
+  --cable   the charger's status: `input no` in it means that the cable gives no power. The headset's USB controller does
+            not see a cable go, only that the bus is quiet, as when the PC sleeps
+  --server  uMTP-Responder's program
+
+What the PC sends is treated as hostile, so the program that reads it has no root, no network and no other process in
+view, and sees no file but FOLDER's, the USB interface's and its own settings. This one, root, stays outside and ends the
+other one: at the lock, when the cable is out, and after an hour without use (exit 0; 1 when the other one has failed).
+"""
+import argparse
+import contextlib
+import ctypes
+import glob
+import os
+import pwd
+import resource
+import signal
+import sys
+import time
+import traceback
+
+libc = ctypes.CDLL(None, use_errno=True)
+
+IDLE = 3600                 # a forgotten switch would serve the next PC the headset charges at
+UNPLUGGED = 10              # the next PC is another one. One that sets the link up anew takes less
+MEMORY_MAX = 512 << 20      # so that no request takes the memory the headset's display and tracking need
+NEW_FILES, NEW_NET, NEW_IPC, NEW_NAME, NEW_PROCESSES = 0x00020000, 0x40000000, 0x08000000, 0x04000000, 0x20000000
+READ_ONLY, NO_LINKS, REMOUNT, BIND, MOVE, REC, PRIVATE = 1, 2 | 4 | 8, 1 << 5, 1 << 12, 1 << 13, 1 << 14, 1 << 18
+
+# "wait": however long no PC is there
+SETTINGS = """\
+storage "/share" "Shared files" "rw"
+umask 007
+wait 1
+show_hidden_files 0
+manufacturer "OQVR"
+product "OQVR"
+serial "1"
+interface "MTP"
+usb_dev_path "/usb/ep0"
+usb_epin_path "/usb/ep1"
+usb_epout_path "/usb/ep2"
+usb_epint_path "/usb/ep3"
+usb_max_rd_buffer_size 0x20000
+usb_max_wr_buffer_size 0x20000
+"""
+
+
+def must(result, what):
+    if result:
+        raise OSError(ctypes.get_errno(), f"{what}: {os.strerror(ctypes.get_errno())}")
+
+
+def mount(source, target, kind, flags, options, what):
+    must(libc.mount(source and os.fsencode(source), os.fsencode(target), kind, flags, options), what)
+
+
+def confine(folder, checked, ffs, user):
+    """A file system of /share, /usb and /conf, and the user's rights. Any failure ends the program."""
+    must(libc.unshare(NEW_FILES | NEW_NET | NEW_IPC | NEW_NAME), "namespaces")
+    mount(None, "/", None, PRIVATE | REC, None, "mounts")
+    share = os.open(folder, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    if not os.path.samestat(os.fstat(share), checked):
+        raise OSError("the folder was exchanged")
+    usb = os.open(ffs, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    mount("none", ffs, b"tmpfs", NO_LINKS, b"size=64k,mode=0755", "a file system of its own")
+    os.chdir(ffs)
+    for name, fd in (("share", share), ("usb", usb)):
+        os.mkdir(name)
+        mount(f"/proc/self/fd/{fd}", name, None, BIND, None, name)
+        mount(None, name, None, BIND | REMOUNT | NO_LINKS, None, name)
+    with open("conf", "w") as f:
+        f.write(SETTINGS)
+    os.chmod("conf", 0o644)
+    mount(None, ".", None, BIND | REMOUNT | READ_ONLY | NO_LINKS, None, "read-only")
+    mount(".", "/", None, MOVE, None, "its place")
+    os.chroot(".")
+    os.chdir("/")
+    os.setgroups([])
+    os.setresgid(user.pw_gid, user.pw_gid, user.pw_gid)
+    os.setresuid(user.pw_uid, user.pw_uid, user.pw_uid)
+    must(libc.prctl(38, 1, 0, 0, 0), "no new rights")
+    must(libc.prctl(1, signal.SIGKILL, 0, 0, 0), "the end with the first process")
+    resource.setrlimit(resource.RLIMIT_AS, (MEMORY_MAX, MEMORY_MAX))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+
+def start(server, folder, checked, ffs, user):
+    """The confined program's process."""
+    exe = os.open(server, os.O_RDONLY | os.O_CLOEXEC)
+    zone = {}
+    with contextlib.suppress(OSError, IndexError, UnicodeDecodeError), open("/etc/localtime", "rb") as f:
+        zone = {"TZ": f.read().rsplit(b"\n", 2)[1].decode("ascii")}
+    must(libc.unshare(NEW_PROCESSES), "processes")      # for what is started now, not for this one
+    pid = os.fork()
+    if not pid:
+        try:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            os.dup2(os.open("/dev/null", os.O_RDONLY), 0)
+            os.dup2(2, 1)
+            confine(folder, checked, ffs, user)
+            os.execve(exe, ["umtprd", "-conf", "/conf"], zone)
+        except BaseException:
+            traceback.print_exc()
+        finally:
+            os._exit(1)
+    os.close(exe)
+    return pid
+
+
+def check_folder(path, user, ram):
+    if not os.path.lexists(path):
+        # writes: the user's shared folder, empty
+        os.mkdir(path, 0o770)
+        os.chown(path, user.pw_uid, user.pw_gid, follow_symlinks=False)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    st = os.fstat(fd)
+    os.close(fd)
+    if st.st_uid != user.pw_uid:        # a wrong path, such as a system folder, would be handed to the PC
+        sys.exit(f"oqvr-files: {path} belongs to user {st.st_uid}, not to {user.pw_name} ({user.pw_uid})")
+    with open("/proc/self/mountinfo") as f:
+        kind = next((m[m.index("-") + 1] for m in map(str.split, f)
+                     if m[2] == f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"), "unknown")
+    if kind in ("tmpfs", "ramfs", "overlay", "rootfs") and not ram:
+        sys.exit(f"oqvr-files: {path} is in RAM ({kind}), not on the headset's storage")
+    return st
+
+
+def waits(pid):
+    """How often the program has waited for something: it does so for each piece of a copy, and not at all when idle."""
+    n = 0
+    for name in glob.glob(f"/proc/{pid}/task/*/status"):
+        with contextlib.suppress(OSError), open(name) as f:
+            n += sum(int(line.split()[1]) for line in f if line.startswith("voluntary_ctxt_switches"))
+    return n
+
+
+def cable(ep):
+    """Whether a PC uses the interface: the kernel has the endpoint's descriptor for this one then."""
+    return libc.ioctl(ep, ctypes.c_ulong(0x80096782), ctypes.create_string_buffer(16)) == 0     # FUNCTIONFS_ENDPOINT_DESC
+
+
+def no_power(status):
+    """Whether the charger says so. A file that cannot be read says nothing."""
+    with contextlib.suppress(OSError), open(status) as f:
+        return "input no\n" in f
+    return False
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--ffs", required=True)
+    ap.add_argument("--user", default="oqvr-app")
+    ap.add_argument("--locked")
+    ap.add_argument("--ram", action="store_true")
+    ap.add_argument("--idle", type=float, default=IDLE)
+    ap.add_argument("--cable")
+    ap.add_argument("--server", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "umtprd"))
+    ap.add_argument("folder")
+    a = ap.parse_args()
+    libc.prctl(15, b"oqvr-files", 0, 0, 0)      # its name in the list of processes
+    os.umask(0o007)
+    user = pwd.getpwnam(a.user)
+    if not user.pw_uid:
+        sys.exit("oqvr-files: not as root")
+    folder = os.path.abspath(a.folder)
+    folder = os.path.join(os.path.realpath(os.path.dirname(folder)), os.path.basename(folder))
+    checked = check_folder(folder, user, a.ram)
+
+    why = None
+
+    def end(*_):
+        nonlocal why
+        why = "switched off"
+    signal.signal(signal.SIGTERM, end)
+    signal.signal(signal.SIGINT, end)
+    if a.locked and os.path.lexists(a.locked):
+        sys.exit("oqvr-files: the headset is locked")
+    pid = start(a.server, folder, checked, a.ffs, user)
+    used = out = looked = time.monotonic()
+    count, plugged, dead, ep = 0, False, False, None
+    while not why:
+        now = time.monotonic()
+        if ep is None:      # it is there once the program has described the interface
+            with contextlib.suppress(OSError):
+                ep = os.open(a.ffs + "/ep1", os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        elif cable(ep):
+            plugged = True
+            if a.cable and now - looked >= 1:
+                looked, dead = now, no_power(a.cable)
+            if not dead:
+                out = now
+        before, count = count, waits(pid)
+        if count != before:
+            used = now
+        if os.waitpid(pid, os.WNOHANG)[0]:
+            print("oqvr-files: uMTP-Responder has failed", file=sys.stderr)
+            return 1
+        if a.locked and os.path.lexists(a.locked):
+            why = "the headset is locked"
+        elif plugged and now - out > UNPLUGGED:
+            why = "the cable is out"
+        elif now - used > a.idle:
+            why = "not used for too long"
+        else:
+            time.sleep(0.25)
+    os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+    print("oqvr-files: ended:", why, file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
