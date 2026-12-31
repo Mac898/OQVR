@@ -8,12 +8,13 @@ the secure firmware and the remote processors have already set up, and leaves mo
 
 | Path | Contents |
 |---|---|
-| `patches/` | the series: 261 patches, in the order of `patches/series` |
+| `patches/` | the series: 267 patches, in the order of `patches/series` |
 | [PATCHES.md](PATCHES.md) | one line per patch |
 | `patches-debug/` | 9 diagnostic patches on top: extra log lines and register reads. The two `fault-*` files are for tests and in no series |
 | `patches-release/` | the tail for a kernel without diagnostics: 2 patches, and 2 of the diagnostic ones |
 | `config-required.txt`, `check-config.sh` | the options without which the headset can be damaged or its storage written. Both builds stop when one is missing |
 | `build.sh` | builds the kernel alone |
+| [cold/](cold/README.md) | for a start from an unlocked boot loader, not run yet: command line and boot image |
 
 **The tested kernel, also the one in the beta images, is `patches/` with `patches-debug/`.** The kernel with
 `patches-release/` has not run on a headset.
@@ -35,6 +36,8 @@ the secure firmware and the remote processors have already set up, and leaves mo
 - **Wi-Fi and Bluetooth**: clean power cycling, and a filter on the vendor commands Bluetooth may send.
 - **Video decoder, audio codecs, fan sensor, suspend.**
 - **The warm return to Android.**
+- **A start from the boot loader** (not run yet): two more device trees, and what they need from the watchdog, SMMU, panel
+  and storage drivers.
 
 ## Building
 

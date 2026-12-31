@@ -8,7 +8,7 @@ PACKAGES = ""
 inherit nopackages deploy
 
 # role:recipe:task:file. The task is what the release waits for, the file is its name under DEPLOY_DIR_IMAGE.
-# Roles: kernel, dtb, modules, loader (the boot path) and initramfs, rootfs, bundle (a tarball), tool (one static
+# Roles: kernel, dtb, cold-dtb (the trees for a start from the boot loader), modules, loader (the boot path) and initramfs, rootfs, bundle (a tarball), tool (one static
 # binary or script, as today's pins name them), games (the games image); packages (the application root's packages, for
 # development: nothing on the headset reads them) and package-list (what the images were made from).
 OQVR_ARTIFACTS = " \
@@ -20,6 +20,8 @@ OQVR_ARTIFACTS = " \
     bundle:oqvr-wivrn:do_deploy:oqvr-wivrn/oqvr-wv.tar.xz \
     kernel:virtual/kernel:do_deploy:linux-oqvr/Image \
     dtb:virtual/kernel:do_deploy:linux-oqvr/sm8250-oculus-hollywood.dtb \
+    cold-dtb:virtual/kernel:do_deploy:linux-oqvr/sm8250-oculus-hollywood-cold.dtb \
+    cold-dtb:virtual/kernel:do_deploy:linux-oqvr/sm8250-oculus-hollywood-cold-shell.dtb \
     modules:virtual/kernel:do_deploy:linux-oqvr/modules-quest2.tar.gz \
     initramfs:oqvr-initramfs:do_deploy:oqvr-initramfs/mainline-init.cpio.gz \
     loader:oqvr-loader:do_deploy:oqvr-loader/loaders.json \

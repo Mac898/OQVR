@@ -4,7 +4,7 @@
 # Build the Oculus Quest 2 (hollywood) mainline kernel: apply the patch series
 # in kernel/patches/ and a tail (kernel/patches-release/, or patches-debug/) to Linux v6.18.55
 # with git am, configure it with the quest2 config fragments and build Image,
-# the hollywood DTB and the modules.
+# the hollywood DTBs and the modules.
 #
 # Needs: git, make, a cross toolchain for arm64 (or LLVM=1), the usual kernel
 # build dependencies (bc, bison, flex, libssl-dev, libelf-dev, ...), and for
@@ -17,6 +17,8 @@ BASE_VERSION=6.18.55
 STABLE_GIT=https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
 TARBALL_URL=https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${BASE_VERSION}.tar.xz
 DTB=qcom/sm8250-oculus-hollywood.dtb
+# For a start from the boot loader (kernel/cold/), not used by the app
+COLD_DTBS="qcom/sm8250-oculus-hollywood-cold.dtb qcom/sm8250-oculus-hollywood-cold-shell.dtb"
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
@@ -198,14 +200,15 @@ else
 fi
 sh "$HERE/check-config.sh" "${TAIL#patches-}" "$OBJ/.config"
 
-echo ">> building Image, $DTB and modules"
-make "${MAKEARGS[@]}" Image "$DTB" modules
+echo ">> building Image, $DTB $COLD_DTBS and modules"
+# shellcheck disable=SC2086 # COLD_DTBS is a list of make targets
+make "${MAKEARGS[@]}" Image "$DTB" $COLD_DTBS modules
 
 rm -rf "$OUT/modules"
 make "${MAKEARGS[@]}" INSTALL_MOD_PATH="$OUT/modules" INSTALL_MOD_STRIP=1 modules_install
 
 cp "$OBJ/arch/arm64/boot/Image" "$OUT/Image"
-cp "$OBJ/arch/arm64/boot/dts/$DTB" "$OUT/"
+for d in $DTB $COLD_DTBS; do cp "$OBJ/arch/arm64/boot/dts/$d" "$OUT/"; done
 cp "$OBJ/.config" "$OUT/config"
 cp "$OBJ/System.map" "$OUT/System.map"
 

@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 30 Dec 2026 20:40:19 +1100
+Subject: [PATCH 266/269] iommu/arm-smmu-qcom: Keep the boot loader's streams
+ bypassing
+
+The reset makes streams without an entry fault. The boot loader leaves an
+entry, bypassing, for storage and for the display it has lit, and the
+probe keeps the entries it finds. Storage relies on that on boards whose
+UFS host has no iommus property: the entry is the only thing between its
+DMA and a fault, and nothing says whether it was there.
+
+With oculus,boot-streams, log which of the listed streams have an entry
+and add a bypassing one for each that has not, before the reset. Never
+add one that overlaps another entry, a stream that matches twice faults.
+
+After the reset read the entries back. Firmware is known to change or
+ignore writes to them. If one still points to a context bank of its own,
+keep that bank from being handed out: its next user's page table would
+translate that stream too.
+
+Without the property nothing changes.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c | 119 +++++++++++++++++++++
+ drivers/iommu/arm/arm-smmu/arm-smmu-qcom.h |   1 +
+ 2 files changed, 120 insertions(+)
+
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+index de28f1eb0..dc1960e75 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+@@ -421,6 +421,121 @@ static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
+ 	return 0;
+ }
+ 
++#define QCOM_SMMU_BOOT_STREAMS	"oculus,boot-streams"
++
++/*
++ * The entry that matches all streams of @id and @mask, or else the free entry
++ * to add them in. -EEXIST if an entry matches only some of them: another one
++ * would make those match twice, which faults.
++ */
++static int qcom_smmu_boot_stream_sme(const struct arm_smmu_smr *smrs, int num,
++				     u16 id, u16 mask)
++{
++	int i, free = -ENOSPC;
++
++	for (i = 0; i < num; i++) {
++		if (!smrs[i].valid) {
++			if (free < 0)
++				free = i;
++			continue;
++		}
++		if ((id ^ smrs[i].id) & ~(smrs[i].mask | mask))
++			continue;
++		if ((mask & smrs[i].mask) != mask)
++			return -EEXIST;
++		return i;
++	}
++
++	return free;
++}
++
++/*
++ * The reset makes unmatched streams fault. What the boot loader left running,
++ * and storage, which has no iommus property, need an entry before that. The
++ * boot loader's own entries are kept as bypassing ones, so this only adds what
++ * it did not leave.
++ */
++static void qcom_smmu_add_boot_streams(struct arm_smmu_device *smmu)
++{
++	struct device_node *np = smmu->dev->of_node;
++	int i, n, idx;
++
++	n = of_property_count_u32_elems(np, QCOM_SMMU_BOOT_STREAMS);
++	for (i = 0; i + 1 < n; i += 2) {
++		u32 id = 0, mask = 0;
++
++		of_property_read_u32_index(np, QCOM_SMMU_BOOT_STREAMS, i, &id);
++		of_property_read_u32_index(np, QCOM_SMMU_BOOT_STREAMS, i + 1,
++					   &mask);
++		idx = qcom_smmu_boot_stream_sme(smmu->smrs,
++						smmu->num_mapping_groups,
++						id, mask);
++		if (idx < 0) {
++			dev_err(smmu->dev, "boot stream %#x mask %#x: no entry: %d\n",
++				id, mask, idx);
++			continue;
++		}
++		if (smmu->smrs[idx].valid) {
++			dev_info(smmu->dev, "boot stream %#x mask %#x: entry %d of the boot loader\n",
++				 id, mask, idx);
++			continue;
++		}
++
++		smmu->smrs[idx].id = id;
++		smmu->smrs[idx].mask = mask;
++		smmu->smrs[idx].valid = true;
++		smmu->s2crs[idx].type = S2CR_TYPE_BYPASS;
++		smmu->s2crs[idx].privcfg = S2CR_PRIVCFG_DEFAULT;
++		smmu->s2crs[idx].cbndx = 0xff;
++		dev_info(smmu->dev, "boot stream %#x mask %#x: added as entry %d\n",
++			 id, mask, idx);
++	}
++}
++
++/*
++ * After the first reset: did the firmware take the entries as written? One that
++ * still points to a context bank of its own bypasses for now, as all banks are
++ * off, but would be translated by whoever gets that bank next. Keep the bank.
++ */
++static void qcom_smmu_check_boot_streams(struct arm_smmu_device *smmu)
++{
++	struct qcom_smmu *qsmmu = to_qcom_smmu(smmu);
++	int i;
++
++	if (qsmmu->boot_streams_checked ||
++	    !of_property_present(smmu->dev->of_node, QCOM_SMMU_BOOT_STREAMS))
++		return;
++	qsmmu->boot_streams_checked = true;
++
++	for (i = 0; i < smmu->num_mapping_groups; i++) {
++		u32 smr, s2cr, type, cbndx;
++
++		if (!smmu->smrs[i].valid)
++			continue;
++
++		smr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_SMR(i));
++		s2cr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_S2CR(i));
++		type = FIELD_GET(ARM_SMMU_S2CR_TYPE, s2cr);
++		cbndx = FIELD_GET(ARM_SMMU_S2CR_CBNDX, s2cr);
++
++		if (!FIELD_GET(ARM_SMMU_SMR_VALID, smr) ||
++		    FIELD_GET(ARM_SMMU_SMR_ID, smr) != smmu->smrs[i].id ||
++		    (FIELD_GET(ARM_SMMU_SMR_MASK, smr) & 0x7fff) != smmu->smrs[i].mask)
++			dev_err(smmu->dev, "entry %d reads %#x, stream %#x mask %#x not taken\n",
++				i, smr, smmu->smrs[i].id, smmu->smrs[i].mask);
++
++		if (type == S2CR_TYPE_BYPASS ||
++		    (qsmmu->bypass_quirk && type == S2CR_TYPE_TRANS &&
++		     cbndx == qsmmu->bypass_cbndx))
++			continue;
++
++		dev_err(smmu->dev, "entry %d (stream %#x mask %#x) reads %#x, not a bypass\n",
++			i, smmu->smrs[i].id, smmu->smrs[i].mask, s2cr);
++		if (type == S2CR_TYPE_TRANS && cbndx < smmu->num_context_banks)
++			set_bit(cbndx, smmu->context_map);
++	}
++}
++
+ static int qcom_smmu_cfg_probe(struct arm_smmu_device *smmu)
+ {
+ 	struct qcom_smmu *qsmmu = to_qcom_smmu(smmu);
+@@ -510,6 +625,8 @@ static int qcom_smmu_cfg_probe(struct arm_smmu_device *smmu)
+ 		}
+ 	}
+ 
++	qcom_smmu_add_boot_streams(smmu);
++
+ 	return 0;
+ }
+ 
+@@ -601,6 +718,8 @@ static int qcom_smmu500_reset(struct arm_smmu_device *smmu)
+ 		cfg->actlr_logged = true;
+ 	}
+ 
++	qcom_smmu_check_boot_streams(smmu);
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.h b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.h
+index 8addd453f..0b40f22e4 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.h
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.h
+@@ -12,6 +12,7 @@ struct qcom_smmu {
+ 	bool bypass_quirk;
+ 	u8 bypass_cbndx;
+ 	u32 stall_enabled;
++	bool boot_streams_checked;
+ };
+ 
+ enum qcom_smmu_impl_reg_offset {

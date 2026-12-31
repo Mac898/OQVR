@@ -36,7 +36,8 @@ S = "${UNPACKDIR}/linux-${PV}"
 
 COMPATIBLE_MACHINE = "quest2"
 KERNEL_IMAGETYPE = "Image"
-KERNEL_DEVICETREE = "qcom/sm8250-oculus-hollywood.dtb"
+KERNEL_DEVICETREE = "qcom/sm8250-oculus-hollywood.dtb qcom/sm8250-oculus-hollywood-cold.dtb \
+    qcom/sm8250-oculus-hollywood-cold-shell.dtb"
 # The release string: 6.18.55 plus this (a local layer sets the one its build is pinned under).
 KERNEL_LOCALVERSION ?= ""
 # Every build timestamp is the release epoch, as kernel/build.sh's callers set it (Thu Jan 1 00:00:00 UTC 2026).
@@ -63,11 +64,15 @@ do_configure[postfuncs] += "oqvr_config_check"
 do_configure[file-checksums] += "${OQVR_TOP}/kernel/check-config.sh:True ${OQVR_TOP}/kernel/config-required.txt:True"
 
 DTB_NAME = "sm8250-oculus-hollywood.dtb"
+# For a start from the boot loader (kernel/cold/)
+COLD_DTB_NAMES = "sm8250-oculus-hollywood-cold.dtb sm8250-oculus-hollywood-cold-shell.dtb"
 do_deploy:append() {
 	o=${DEPLOYDIR}/linux-oqvr
 	install -d $o
 	install -m 0644 ${B}/arch/arm64/boot/Image $o/Image
-	install -m 0644 ${B}/arch/arm64/boot/dts/qcom/${DTB_NAME} $o/${DTB_NAME}
+	for d in ${DTB_NAME} ${COLD_DTB_NAMES}; do
+		install -m 0644 ${B}/arch/arm64/boot/dts/qcom/$d $o/$d
+	done
 	install -m 0644 ${B}/.config $o/config
 	install -m 0644 ${B}/System.map $o/System.map
 	rel=$(cat ${B}/include/config/kernel.release)
@@ -80,7 +85,7 @@ do_deploy:append() {
 	tar -C $r --sort=name --owner=0 --group=0 --numeric-owner --mtime=@${SOURCE_DATE_EPOCH} -cf - lib \
 		| gzip -n -9 > $o/modules-quest2.tar.gz
 	rm -rf $r
-	(cd $o && sha256sum Image ${DTB_NAME} config modules-quest2.tar.gz > SHA256SUMS)
+	(cd $o && sha256sum Image ${DTB_NAME} ${COLD_DTB_NAMES} config modules-quest2.tar.gz > SHA256SUMS)
 }
 # The series are this project's own, kept as git format-patch files; they carry no Upstream-Status tag.
 ERROR_QA:remove = "patch-status"

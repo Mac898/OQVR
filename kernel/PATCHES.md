@@ -269,6 +269,12 @@ release one in the order of [patches-release/series](patches-release/series). Bu
 | 261 | media: venus: vdec: Report QC10C pictures with their pitch and size on HFI 6xx | As 186, for compressed 10-bit pictures: `sizeimage` is the planes alone, and `bytesperline` is the real pitch (1536 at 1088 wide, before 1152). A buffer smaller than the picture never goes to the firmware. |
 | 262 | misc: quest2-charger-status: Show how the charger's setup differs | `charger_setup` compares the vendor driver's one-time setup with what the charger has: the end and restart of a charge, JEITA compensation, the adaptive input limit, thermal regulation, the port's role. Reads only. |
 | 263 | misc: quest2-charger-status: Optionally set up a charger left by the boot loader | For a start without the vendor's kernel before it, with `oculus,bootloader-handover`, which no device tree here sets: the values of 262 that concern the charge are written, an input limit above 1.5 A is lowered, and the float voltage found says nothing about the pack's age. |
+| 264 | dt-bindings: Describe an Oculus Quest 2 started by its boot loader | The properties of 265 to 268. None of 264 to 268 changes anything for a start from Android. |
+| 265 | watchdog: qcom: Optionally start the watchdog at boot | With `oculus,start-at-boot` it runs, at 30 s, before any driver probes. A boot loader may leave it off, and a hang would then last until the power key is held. |
+| 266 | iommu/arm-smmu-qcom: Keep the boot loader's streams bypassing | With `oculus,boot-streams`: storage and the display keep an entry over the SMMU's reset, added if the boot loader left none. Read back and logged after it. |
+| 267 | drm/panel: oculus-hollywood-sharp: Switch off the boot loader's picture | A second driver in the module, for `oculus,hollywood-splash`. It sends the panel its off commands over the running links, then takes the supplies away in order. Until then the display subsystem can't be set up. The panel's maker comes from the boot loader's command line. |
+| 268 | scsi: ufs: core: Optionally add a second unit in read-only mode | With `oculus,second-read-only-unit`: the storage unit with the remote processors' firmware, write protected like unit 0. |
+| 269 | arm64: dts: qcom: sm8250-oculus-hollywood: Add trees for a cold start | `-cold.dtb` for a start from the boot loader and `-cold-shell.dtb`, which stops at a shell over USB (`kernel/cold/`). Neither has run. The app's tree is unchanged. |
 
 ## The debug series
 

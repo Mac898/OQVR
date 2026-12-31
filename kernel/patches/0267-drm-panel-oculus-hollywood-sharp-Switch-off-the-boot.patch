@@ -1,0 +1,739 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 30 Dec 2026 20:42:02 +1100
+Subject: [PATCH 267/269] drm/panel: oculus-hollywood-sharp: Switch off the
+ boot loader's picture
+
+Started from the vendor's kernel, Linux finds the panel dark and without
+power. A boot loader leaves it lit, and probing the panel then takes its
+enable and reset lines and the 5.5 V supply away while both links still
+send frames.
+
+Add a driver for oculus,hollywood-splash that ends the picture the way the
+vendor's kernel blanks the panel. It takes the supplies over, looks whether
+frames are running, sends the strobe-off and the panel's off commands over
+the running links, stops the video, and drops the lines and supplies in
+the order this driver uses already. No voltage, timing or command is new.
+From then on everything is as after a start from the vendor's kernel.
+
+It provides the display subsystem's reset. A display subsystem whose
+resets property names it is so not touched before the panel is off.
+
+The panel's maker comes from the word the boot loader adds to the command
+line, for this driver and for the new oculus,hollywood-boot-panel. If the
+name isn't known, the picture is left alone and the display isn't set up.
+
+Taking the picture over instead was not chosen: it needs the first mode,
+the PLL and the pipes to match what the boot loader set, and nothing of
+that has been seen on this panel.
+
+Other device trees have neither node and see no change.
+
+Signed-off-by: mac <xmachd@gmail.com>
+---
+ drivers/gpu/drm/panel/Kconfig                 |   1 +
+ .../drm/panel/panel-oculus-hollywood-sharp.c  | 606 ++++++++++++++++--
+ 2 files changed, 571 insertions(+), 36 deletions(-)
+
+diff --git a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
+index 6c3c8477f..9b30dd8b9 100644
+--- a/drivers/gpu/drm/panel/Kconfig
++++ b/drivers/gpu/drm/panel/Kconfig
+@@ -573,6 +573,7 @@ config DRM_PANEL_OCULUS_HOLLYWOOD_SHARP
+ 	depends on BACKLIGHT_CLASS_DEVICE
+ 	select DRM_DISPLAY_DSC_HELPER
+ 	select DRM_DISPLAY_HELPER
++	select RESET_CONTROLLER
+ 	help
+ 	  Say Y here to support the 1920x3664 DSC video-mode panels of the
+ 	  Oculus Quest 2 ("hollywood") from Sharp, BOE and JDI, driven over
+diff --git a/drivers/gpu/drm/panel/panel-oculus-hollywood-sharp.c b/drivers/gpu/drm/panel/panel-oculus-hollywood-sharp.c
+index 5083644fd..52824d540 100644
+--- a/drivers/gpu/drm/panel/panel-oculus-hollywood-sharp.c
++++ b/drivers/gpu/drm/panel/panel-oculus-hollywood-sharp.c
+@@ -14,19 +14,30 @@
+  * The backlight is a strobed LED unit with its own MCU. The panel generates the
+  * strobe from DCS command 0xB9. This driver only sends 0xB9 and never talks to
+  * the backlight MCU.
++ *
++ * A boot loader that starts Linux itself leaves the panel lit. A second driver
++ * here switches it off in order first, see hollywood_splash_probe().
+  */
+ 
+ #include <linux/backlight.h>
++#include <linux/clk.h>
+ #include <linux/delay.h>
+ #include <linux/device.h>
++#include <linux/dma-mapping.h>
+ #include <linux/gpio/consumer.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
+ #include <linux/minmax.h>
+ #include <linux/module.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/of_graph.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/reset.h>
++#include <linux/reset-controller.h>
+ #include <linux/unaligned.h>
+ 
+ #include <drm/display/drm_dsc.h>
+@@ -501,13 +512,9 @@ static void hollywood_power_off(struct hollywood_panel *ctx)
+ 	regulator_disable(ctx->avdd);
+ }
+ 
+-/*
+- * Supplies in order with their delays, then the panel enable and reset lines,
+- * all before the DSI host is powered. AVDD comes first and goes last.
+- */
+-static int hollywood_prepare(struct drm_panel *panel)
++/* In order with their delays. AVDD comes first and goes last. */
++static int hollywood_enable_supplies(struct hollywood_panel *ctx)
+ {
+-	struct hollywood_panel *ctx = to_hollywood(panel);
+ 	int ret;
+ 
+ 	ret = regulator_enable(ctx->avdd);
+@@ -532,12 +539,6 @@ static int hollywood_prepare(struct drm_panel *panel)
+ 	if (ret)
+ 		goto err_ibb;
+ 
+-	gpiod_set_value_cansleep(ctx->enable_gpio, 1);
+-	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+-	msleep(HOLLYWOOD_RESET_LOW_MS);
+-	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
+-	msleep(HOLLYWOOD_RESET_HIGH_MS);
+-
+ 	return 0;
+ 
+ err_ibb:
+@@ -552,6 +553,28 @@ static int hollywood_prepare(struct drm_panel *panel)
+ 	return ret;
+ }
+ 
++/*
++ * Supplies, then the panel enable and reset lines, all before the DSI host is
++ * powered.
++ */
++static int hollywood_prepare(struct drm_panel *panel)
++{
++	struct hollywood_panel *ctx = to_hollywood(panel);
++	int ret;
++
++	ret = hollywood_enable_supplies(ctx);
++	if (ret)
++		return ret;
++
++	gpiod_set_value_cansleep(ctx->enable_gpio, 1);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	msleep(HOLLYWOOD_RESET_LOW_MS);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	msleep(HOLLYWOOD_RESET_HIGH_MS);
++
++	return 0;
++}
++
+ /* The one of our modes that @mode is, or NULL */
+ static const struct drm_display_mode *
+ hollywood_find_mode(const struct drm_display_mode *mode)
+@@ -794,6 +817,92 @@ static int hollywood_attach_links(struct hollywood_panel *ctx)
+ 	return 0;
+ }
+ 
++/*
++ * The panel's name as the boot loader gives it, on the command line it hands
++ * over: msm_drm.dsi_display0=qcom,<name>:<more>. Another version of a panel has
++ * other registers, so only these.
++ */
++static const struct {
++	const char *name;
++	const struct hollywood_desc *desc;
++} hollywood_boot_names[] = {
++	{ "mdss_dsi_sharp_4k_72Hz_dsc_dvt_video", &hollywood_sharp_dvt },
++	{ "mdss_dsi_sharp_4k_90Hz_dsc_dvt_video", &hollywood_sharp_dvt },
++	{ "mdss_dsi_sharp_4k_120Hz_dsc_dvt_video", &hollywood_sharp_dvt },
++	{ "mdss_dsi_boe_4k_72Hz_dsc_video", &hollywood_boe },
++	{ "mdss_dsi_boe_4k_80Hz_dsc_video", &hollywood_boe },
++	{ "mdss_dsi_boe_4k_90Hz_dsc_video", &hollywood_boe },
++	{ "mdss_dsi_boe_4k_120Hz_dsc_video", &hollywood_boe },
++	{ "mdss_dsi_jdi_4k_dsc_video", &hollywood_jdi },
++	{ "mdss_dsi_jdi_4k_80Hz_dsc_video", &hollywood_jdi },
++	{ "mdss_dsi_jdi_4k_90Hz_dsc_video", &hollywood_jdi },
++	{ "mdss_dsi_jdi_4k_120Hz_dsc_video", &hollywood_jdi },
++};
++
++static const struct hollywood_desc *hollywood_find_boot_desc(const char *args)
++{
++	static const char key[] = "msm_drm.dsi_display0=";
++	const char *p, *name = NULL;
++	size_t len;
++	int i;
++
++	/* The last one counts: the boot loader adds its words at the end */
++	for (p = args; (p = strstr(p, key)); p += strlen(key))
++		if (p == args || p[-1] == ' ')
++			name = p + strlen(key);
++	if (!name)
++		return NULL;
++
++	if (!strncmp(name, "qcom,", 5))
++		name += 5;
++	len = strcspn(name, ": ");
++	for (i = 0; i < ARRAY_SIZE(hollywood_boot_names); i++)
++		if (strlen(hollywood_boot_names[i].name) == len &&
++		    !strncmp(hollywood_boot_names[i].name, name, len))
++			return hollywood_boot_names[i].desc;
++
++	return NULL;
++}
++
++static const struct hollywood_desc *hollywood_boot_desc(void)
++{
++	const char *args;
++
++	if (of_property_read_string(of_chosen, "bootargs", &args))
++		return NULL;
++
++	return hollywood_find_boot_desc(args);
++}
++
++static int hollywood_get_supplies(struct device *dev, struct hollywood_panel *ctx,
++				  enum gpiod_flags enable, enum gpiod_flags reset)
++{
++	ctx->avdd = devm_regulator_get(dev, "avdd");
++	if (IS_ERR(ctx->avdd))
++		return dev_err_probe(dev, PTR_ERR(ctx->avdd), "avdd\n");
++	ctx->vddio = devm_regulator_get(dev, "vddio");
++	if (IS_ERR(ctx->vddio))
++		return dev_err_probe(dev, PTR_ERR(ctx->vddio), "vddio\n");
++	ctx->lab = devm_regulator_get(dev, "lab");
++	if (IS_ERR(ctx->lab))
++		return dev_err_probe(dev, PTR_ERR(ctx->lab), "lab\n");
++	ctx->ibb = devm_regulator_get(dev, "ibb");
++	if (IS_ERR(ctx->ibb))
++		return dev_err_probe(dev, PTR_ERR(ctx->ibb), "ibb\n");
++	ctx->blu = devm_regulator_get(dev, "blu-mcu");
++	if (IS_ERR(ctx->blu))
++		return dev_err_probe(dev, PTR_ERR(ctx->blu), "blu-mcu\n");
++
++	ctx->enable_gpio = devm_gpiod_get(dev, "enable", enable);
++	if (IS_ERR(ctx->enable_gpio))
++		return dev_err_probe(dev, PTR_ERR(ctx->enable_gpio), "enable gpio\n");
++	ctx->reset_gpio = devm_gpiod_get(dev, "reset", reset);
++	if (IS_ERR(ctx->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio), "reset gpio\n");
++
++	return 0;
++}
++
+ static int hollywood_probe(struct mipi_dsi_device *dsi)
+ {
+ 	const struct backlight_properties bl_props = {
+@@ -815,7 +924,10 @@ static int hollywood_probe(struct mipi_dsi_device *dsi)
+ 		return PTR_ERR(ctx);
+ 
+ 	/* Never send a panel commands that are not its own */
+-	ctx->desc = of_device_get_match_data(dev);
++	if (of_device_is_compatible(dev->of_node, "oculus,hollywood-boot-panel"))
++		ctx->desc = hollywood_boot_desc();
++	else
++		ctx->desc = of_device_get_match_data(dev);
+ 	if (!ctx->desc)
+ 		return dev_err_probe(dev, -ENODEV, "not a panel this driver knows\n");
+ 
+@@ -823,29 +935,10 @@ static int hollywood_probe(struct mipi_dsi_device *dsi)
+ 	if (ret)
+ 		return ret;
+ 
+-	ctx->avdd = devm_regulator_get(dev, "avdd");
+-	if (IS_ERR(ctx->avdd))
+-		return dev_err_probe(dev, PTR_ERR(ctx->avdd), "avdd\n");
+-	ctx->vddio = devm_regulator_get(dev, "vddio");
+-	if (IS_ERR(ctx->vddio))
+-		return dev_err_probe(dev, PTR_ERR(ctx->vddio), "vddio\n");
+-	ctx->lab = devm_regulator_get(dev, "lab");
+-	if (IS_ERR(ctx->lab))
+-		return dev_err_probe(dev, PTR_ERR(ctx->lab), "lab\n");
+-	ctx->ibb = devm_regulator_get(dev, "ibb");
+-	if (IS_ERR(ctx->ibb))
+-		return dev_err_probe(dev, PTR_ERR(ctx->ibb), "ibb\n");
+-	ctx->blu = devm_regulator_get(dev, "blu-mcu");
+-	if (IS_ERR(ctx->blu))
+-		return dev_err_probe(dev, PTR_ERR(ctx->blu), "blu-mcu\n");
+-
+ 	/* Panel off: enable low, reset asserted (low) */
+-	ctx->enable_gpio = devm_gpiod_get(dev, "enable", GPIOD_OUT_LOW);
+-	if (IS_ERR(ctx->enable_gpio))
+-		return dev_err_probe(dev, PTR_ERR(ctx->enable_gpio), "enable gpio\n");
+-	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+-	if (IS_ERR(ctx->reset_gpio))
+-		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio), "reset gpio\n");
++	ret = hollywood_get_supplies(dev, ctx, GPIOD_OUT_LOW, GPIOD_OUT_HIGH);
++	if (ret)
++		return ret;
+ 
+ 	dsi1 = of_graph_get_remote_node(dev->of_node, 1, -1);
+ 	if (!dsi1)
+@@ -887,8 +980,427 @@ static void hollywood_remove(struct mipi_dsi_device *dsi)
+ 	drm_panel_remove(&ctx->panel);
+ }
+ 
++/*
++ * The picture the boot loader leaves.
++ *
++ * A boot loader that starts Linux itself leaves the panel lit: supplies on,
++ * both DSI links and both display interfaces running. The panel has to get its
++ * off commands over the running links before its supplies go. Then everything
++ * is as the rest of the display code expects it, dark and without power, and
++ * the display subsystem may be reset and set up.
++ *
++ * The order is the vendor kernel's own at blank, and that of this driver:
++ * strobe off, off commands, video off, link clocks off, panel power off.
++ */
++
++/* DSI 6G controller registers and bits, as in the msm driver's dsi.xml */
++#define SPLASH_DSI_CTRL			0x004
++#define  SPLASH_DSI_CTRL_ENABLE		BIT(0)
++#define  SPLASH_DSI_CTRL_VIDEO		BIT(1)
++#define  SPLASH_DSI_CTRL_CMD		BIT(2)
++#define SPLASH_DSI_STATUS		0x008
++#define  SPLASH_DSI_STATUS_VIDEO_BUSY	BIT(3)
++#define SPLASH_DSI_CMD_DMA_CTRL		0x03c
++#define  SPLASH_DSI_CMD_DMA_FROM_MEMORY	BIT(28)
++/* Broadcast, its master, a word count of its own, low power, packet type */
++#define  SPLASH_DSI_CMD_DMA_CLEAR	(BIT(31) | BIT(30) | BIT(29) | \
++					 BIT(26) | BIT(24))
++#define SPLASH_DSI_DMA_BASE		0x048
++#define SPLASH_DSI_DMA_LEN		0x04c
++#define SPLASH_DSI_TRIG_CTRL		0x084
++#define  SPLASH_DSI_TRIG_DMA_MASK	GENMASK(2, 0)
++#define  SPLASH_DSI_TRIG_DMA_SW		4
++#define SPLASH_DSI_TRIG_DMA		0x090
++#define SPLASH_DSI_INTR			0x110
++#define  SPLASH_DSI_INTR_CMD_DMA_DONE	BIT(0)
++#define  SPLASH_DSI_INTR_VIDEO_DONE	BIT(16)
++/* The enable bits: the status bits beside them are cleared by writing 1 */
++#define  SPLASH_DSI_INTR_MASKS		(BIT(1) | BIT(9) | BIT(17) | \
++					 BIT(21) | BIT(25))
++#define SPLASH_DSI_CLK_STATUS		0x120
++
++/* Display interface registers, as in the msm driver's dpu_hw_intf.c */
++#define SPLASH_INTF_TIMING_ENGINE_EN	0x000
++#define SPLASH_INTF_FRAME_COUNT		0x0ac
++
++/* Longer than two frames of the slowest mode, 60 Hz */
++#define SPLASH_TWO_FRAMES_MS		40
++
++#define SPLASH_BUF_SIZE			64
++
++struct hollywood_splash {
++	struct device *dev;
++	void __iomem *dsi[2];
++	void __iomem *intf[2];
++	u8 *buf;
++	dma_addr_t dma;
++};
++
++/* A command goes out between two frames: wait for the end of one, as msm does */
++static void hollywood_splash_wait_video(void __iomem *dsi)
++{
++	u32 val;
++
++	if (!(readl(dsi + SPLASH_DSI_STATUS) & SPLASH_DSI_STATUS_VIDEO_BUSY))
++		return;
++
++	val = readl(dsi + SPLASH_DSI_INTR) & SPLASH_DSI_INTR_MASKS;
++	writel(val | SPLASH_DSI_INTR_VIDEO_DONE, dsi + SPLASH_DSI_INTR);
++	readl_poll_timeout(dsi + SPLASH_DSI_INTR, val,
++			   val & SPLASH_DSI_INTR_VIDEO_DONE, 200, 70000);
++	usleep_range(2000, 4000);
++}
++
++/* One packet in high-speed mode on both links */
++static int hollywood_splash_send(struct hollywood_splash *sp, u8 type,
++				 const void *data, size_t len)
++{
++	const struct mipi_dsi_msg msg = {
++		.type = type,
++		.tx_buf = data,
++		.tx_len = len,
++	};
++	struct mipi_dsi_packet packet;
++	size_t size;
++	u32 val;
++	int i, ret;
++
++	ret = mipi_dsi_create_packet(&packet, &msg);
++	if (ret)
++		return ret;
++	size = ALIGN(packet.size, 4);
++	if (size > SPLASH_BUF_SIZE)
++		return -EINVAL;
++
++	/* The controller's layout of a packet in memory, "last packet" set */
++	memset(sp->buf, 0xff, size);
++	sp->buf[0] = packet.header[1];
++	sp->buf[1] = packet.header[2];
++	sp->buf[2] = packet.header[0];
++	sp->buf[3] = BIT(7) | (mipi_dsi_packet_format_is_long(type) ? BIT(6) : 0);
++	if (packet.payload_length)
++		memcpy(sp->buf + 4, packet.payload, packet.payload_length);
++
++	for (i = 0; i < ARRAY_SIZE(sp->dsi); i++) {
++		val = readl(sp->dsi[i] + SPLASH_DSI_INTR) & SPLASH_DSI_INTR_MASKS;
++		writel(val | SPLASH_DSI_INTR_CMD_DMA_DONE,
++		       sp->dsi[i] + SPLASH_DSI_INTR);
++		writel(lower_32_bits(sp->dma), sp->dsi[i] + SPLASH_DSI_DMA_BASE);
++		writel(size, sp->dsi[i] + SPLASH_DSI_DMA_LEN);
++	}
++
++	/* The links run in step, the second one's frame is the first one's */
++	hollywood_splash_wait_video(sp->dsi[1]);
++	for (i = 0; i < ARRAY_SIZE(sp->dsi); i++)
++		writel(1, sp->dsi[i] + SPLASH_DSI_TRIG_DMA);
++
++	for (i = 0; i < ARRAY_SIZE(sp->dsi); i++) {
++		ret = readl_poll_timeout(sp->dsi[i] + SPLASH_DSI_INTR, val,
++					 val & SPLASH_DSI_INTR_CMD_DMA_DONE,
++					 200, 200000);
++		if (ret) {
++			dev_err(sp->dev, "DSI%d: type 0x%02x cmd 0x%02x not sent: status %#x\n",
++				i, type, *(const u8 *)data,
++				readl(sp->dsi[i] + SPLASH_DSI_STATUS));
++			return ret;
++		}
++	}
++
++	return 0;
++}
++
++/* Strobe off, then the panel's off commands */
++static int hollywood_splash_panel_off(struct hollywood_splash *sp,
++				      const struct hollywood_desc *desc)
++{
++	u8 bl[1 + HOLLYWOOD_BL_PAYLOAD_LEN] = { HOLLYWOOD_DCS_BLU_ADJUST };
++	u32 val;
++	int i, ret;
++
++	for (i = 0; i < ARRAY_SIZE(sp->dsi); i++) {
++		val = readl(sp->dsi[i] + SPLASH_DSI_CMD_DMA_CTRL);
++		val &= ~SPLASH_DSI_CMD_DMA_CLEAR;
++		writel(val | SPLASH_DSI_CMD_DMA_FROM_MEMORY,
++		       sp->dsi[i] + SPLASH_DSI_CMD_DMA_CTRL);
++
++		val = readl(sp->dsi[i] + SPLASH_DSI_TRIG_CTRL);
++		val &= ~SPLASH_DSI_TRIG_DMA_MASK;
++		writel(val | SPLASH_DSI_TRIG_DMA_SW,
++		       sp->dsi[i] + SPLASH_DSI_TRIG_CTRL);
++
++		val = readl(sp->dsi[i] + SPLASH_DSI_CTRL);
++		writel(val | SPLASH_DSI_CTRL_CMD, sp->dsi[i] + SPLASH_DSI_CTRL);
++	}
++
++	/* No lit lines, whatever the mode */
++	hollywood_bl_payload(&hollywood_modes[0], desc->bl_duty, 0, &bl[1]);
++	ret = hollywood_splash_send(sp, MIPI_DSI_DCS_LONG_WRITE, bl, sizeof(bl));
++
++	for (i = 0; i < desc->num_off_cmds && !ret; i++) {
++		const struct hollywood_cmd *cmd = &desc->off_cmds[i];
++
++		ret = hollywood_splash_send(sp, cmd->type, cmd->data, cmd->len);
++		if (!ret && cmd->delay_ms)
++			msleep(cmd->delay_ms);
++	}
++
++	return ret;
++}
++
++/* Whether both links carry frames. Reads only. */
++static bool hollywood_splash_running(struct hollywood_splash *sp)
++{
++	const u32 on = SPLASH_DSI_CTRL_ENABLE | SPLASH_DSI_CTRL_VIDEO;
++	u32 ctrl[2], en[2], frames[2];
++	bool running = true;
++	int i;
++
++	for (i = 0; i < 2; i++) {
++		ctrl[i] = readl(sp->dsi[i] + SPLASH_DSI_CTRL);
++		en[i] = readl(sp->intf[i] + SPLASH_INTF_TIMING_ENGINE_EN);
++		frames[i] = readl(sp->intf[i] + SPLASH_INTF_FRAME_COUNT);
++	}
++	msleep(SPLASH_TWO_FRAMES_MS);
++	for (i = 0; i < 2; i++) {
++		frames[i] = readl(sp->intf[i] + SPLASH_INTF_FRAME_COUNT) - frames[i];
++		dev_info(sp->dev, "DSI%d: control %#x clocks %#x, timing %#x, %u frames in %u ms\n",
++			 i, ctrl[i], readl(sp->dsi[i] + SPLASH_DSI_CLK_STATUS),
++			 en[i], frames[i], SPLASH_TWO_FRAMES_MS);
++		running &= (ctrl[i] & on) == on && (en[i] & 1) && frames[i];
++	}
++
++	return running;
++}
++
++static void hollywood_splash_stop_video(struct hollywood_splash *sp)
++{
++	u32 val;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(sp->intf); i++)
++		writel(0, sp->intf[i] + SPLASH_INTF_TIMING_ENGINE_EN);
++	/* It stops at the end of a frame */
++	msleep(SPLASH_TWO_FRAMES_MS);
++
++	for (i = 0; i < ARRAY_SIZE(sp->dsi); i++) {
++		val = readl(sp->dsi[i] + SPLASH_DSI_CTRL);
++		val &= ~(SPLASH_DSI_CTRL_ENABLE | SPLASH_DSI_CTRL_VIDEO |
++			 SPLASH_DSI_CTRL_CMD);
++		writel(val, sp->dsi[i] + SPLASH_DSI_CTRL);
++	}
++}
++
++/*
++ * Without this driver's say the display subsystem isn't set up: its reset,
++ * which its driver asks for first, comes from here and only once the panel is
++ * off.
++ */
++struct hollywood_splash_reset {
++	struct reset_controller_dev rcdev;
++	struct reset_control *mdss;
++};
++
++static int hollywood_splash_reset_assert(struct reset_controller_dev *rcdev,
++					 unsigned long id)
++{
++	return reset_control_assert(container_of(rcdev, struct hollywood_splash_reset,
++						 rcdev)->mdss);
++}
++
++static int hollywood_splash_reset_deassert(struct reset_controller_dev *rcdev,
++					   unsigned long id)
++{
++	return reset_control_deassert(container_of(rcdev, struct hollywood_splash_reset,
++						   rcdev)->mdss);
++}
++
++static const struct reset_control_ops hollywood_splash_reset_ops = {
++	.assert = hollywood_splash_reset_assert,
++	.deassert = hollywood_splash_reset_deassert,
++};
++
++static int hollywood_splash_reset_xlate(struct reset_controller_dev *rcdev,
++					const struct of_phandle_args *args)
++{
++	return 0;
++}
++
++static struct clk_bulk_data hollywood_splash_core_clks[] = {
++	{ .id = "iface" }, { .id = "bus" }, { .id = "core" },
++};
++
++static struct clk_bulk_data hollywood_splash_link_clks[] = {
++	{ .id = "byte0" }, { .id = "byte0_intf" }, { .id = "pixel0" }, { .id = "esc0" },
++	{ .id = "byte1" }, { .id = "byte1_intf" }, { .id = "pixel1" }, { .id = "esc1" },
++};
++
++static int hollywood_splash_off(struct platform_device *pdev,
++				const struct hollywood_desc *desc)
++{
++	static const char * const regs[] = { "dsi0", "dsi1", "intf1", "intf2" };
++	struct clk_bulk_data *core = hollywood_splash_core_clks;
++	struct clk_bulk_data *link = hollywood_splash_link_clks;
++	const int num_core = ARRAY_SIZE(hollywood_splash_core_clks);
++	const int num_link = ARRAY_SIZE(hollywood_splash_link_clks);
++	struct device *dev = &pdev->dev;
++	struct hollywood_splash sp = { .dev = dev };
++	void __iomem *base[ARRAY_SIZE(regs)];
++	struct hollywood_panel *ctx;
++	bool running;
++	int i, ret;
++
++	/* Only the supplies and lines in it are used */
++	ctx = devm_kzalloc(dev, sizeof(*ctx), GFP_KERNEL);
++	if (!ctx)
++		return -ENOMEM;
++	/* As they are: the panel stays up for now */
++	ret = hollywood_get_supplies(dev, ctx, GPIOD_ASIS, GPIOD_ASIS);
++	if (ret)
++		return ret;
++
++	/* Not claimed: the display controller's driver does that later */
++	for (i = 0; i < ARRAY_SIZE(regs); i++) {
++		struct resource *res;
++
++		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, regs[i]);
++		base[i] = res ? devm_ioremap(dev, res->start, resource_size(res)) :
++				NULL;
++		if (!base[i])
++			return dev_err_probe(dev, -EINVAL, "no %s registers\n",
++					     regs[i]);
++	}
++	for (i = 0; i < 2; i++) {
++		sp.dsi[i] = base[i];
++		sp.intf[i] = base[2 + i];
++	}
++
++	ret = devm_clk_bulk_get(dev, num_core, core);
++	if (ret)
++		return ret;
++	ret = devm_clk_bulk_get(dev, num_link, link);
++	if (ret)
++		return ret;
++
++	/* The controllers take a 32-bit address, and bypass the SMMU so far */
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++	sp.buf = dmam_alloc_coherent(dev, SPLASH_BUF_SIZE, &sp.dma, GFP_KERNEL);
++	if (!sp.buf)
++		return -ENOMEM;
++
++	pm_runtime_enable(dev);
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret)
++		goto out_pm;
++	ret = clk_bulk_prepare_enable(num_core, core);
++	if (ret)
++		goto out_put;
++
++	/*
++	 * Take the supplies over. They are on, so this changes nothing but the
++	 * count, without which none could be switched off.
++	 */
++	ret = hollywood_enable_supplies(ctx);
++	if (ret) {
++		dev_err(dev, "cannot take over the supplies: %d\n", ret);
++		goto out_clk;
++	}
++
++	running = hollywood_splash_running(&sp);
++	if (running) {
++		/* Taken over too, and with that the way to stop them */
++		ret = clk_bulk_prepare_enable(num_link, link);
++		if (ret) {
++			dev_err(dev, "link clocks: %d\n", ret);
++			running = false;
++		}
++	}
++	if (running) {
++		ret = hollywood_splash_panel_off(&sp, desc);
++		/* The panel loses its power next whether these went out or not */
++		if (ret)
++			dev_warn(dev, "off commands failed: %d\n", ret);
++	}
++	hollywood_splash_stop_video(&sp);
++	if (running)
++		clk_bulk_disable_unprepare(num_link, link);
++
++	gpiod_direction_output(ctx->enable_gpio, 0);
++	gpiod_direction_output(ctx->reset_gpio, 1);
++	hollywood_power_off(ctx);
++	dev_info(dev, "the boot loader's picture is off%s\n",
++		 running ? "" : " (no frames were running)");
++	ret = 0;
++
++out_clk:
++	clk_bulk_disable_unprepare(num_core, core);
++out_put:
++	pm_runtime_put_sync(dev);
++out_pm:
++	pm_runtime_disable(dev);
++	return ret;
++}
++
++static int hollywood_splash_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct hollywood_splash_reset *rst;
++	const struct hollywood_desc *desc;
++	void *group;
++	int ret;
++
++	/* Its off commands aren't known: leave it as it is, and the display too */
++	desc = hollywood_boot_desc();
++	if (!desc)
++		return dev_err_probe(dev, -ENODEV,
++				     "no panel this driver knows on the command line\n");
++
++	rst = devm_kzalloc(dev, sizeof(*rst), GFP_KERNEL);
++	if (!rst)
++		return -ENOMEM;
++	rst->mdss = devm_reset_control_get_exclusive(dev, NULL);
++	if (IS_ERR(rst->mdss))
++		return dev_err_probe(dev, PTR_ERR(rst->mdss), "reset\n");
++
++	/* The panel's own driver needs the supplies and lines next */
++	group = devres_open_group(dev, NULL, GFP_KERNEL);
++	if (!group)
++		return -ENOMEM;
++	ret = hollywood_splash_off(pdev, desc);
++	devres_release_group(dev, group);
++	if (ret)
++		return ret;
++
++	rst->rcdev.owner = THIS_MODULE;
++	rst->rcdev.ops = &hollywood_splash_reset_ops;
++	rst->rcdev.of_node = dev->of_node;
++	rst->rcdev.of_reset_n_cells = 0;
++	rst->rcdev.of_xlate = hollywood_splash_reset_xlate;
++	rst->rcdev.nr_resets = 1;
++
++	return devm_reset_controller_register(dev, &rst->rcdev);
++}
++
++static const struct of_device_id hollywood_splash_of_match[] = {
++	{ .compatible = "oculus,hollywood-splash" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, hollywood_splash_of_match);
++
++static struct platform_driver hollywood_splash_driver = {
++	.probe = hollywood_splash_probe,
++	.driver = {
++		.name = "oculus-hollywood-splash",
++		.of_match_table = hollywood_splash_of_match,
++		/* A second probe would switch off a panel that Linux lit */
++		.suppress_bind_attrs = true,
++	},
++};
++
+ static const struct of_device_id hollywood_of_match[] = {
+ 	{ .compatible = "oculus,hollywood-boe-panel", .data = &hollywood_boe },
++	{ .compatible = "oculus,hollywood-boot-panel" },
+ 	{ .compatible = "oculus,hollywood-jdi-panel", .data = &hollywood_jdi },
+ 	{ .compatible = "oculus,hollywood-sharp-dvt-panel",
+ 	  .data = &hollywood_sharp_dvt },
+@@ -904,7 +1416,29 @@ static struct mipi_dsi_driver hollywood_driver = {
+ 		.of_match_table = hollywood_of_match,
+ 	},
+ };
+-module_mipi_dsi_driver(hollywood_driver);
++
++static int __init hollywood_init(void)
++{
++	int ret;
++
++	ret = platform_driver_register(&hollywood_splash_driver);
++	if (ret)
++		return ret;
++
++	ret = mipi_dsi_driver_register(&hollywood_driver);
++	if (ret)
++		platform_driver_unregister(&hollywood_splash_driver);
++
++	return ret;
++}
++module_init(hollywood_init);
++
++static void __exit hollywood_exit(void)
++{
++	mipi_dsi_driver_unregister(&hollywood_driver);
++	platform_driver_unregister(&hollywood_splash_driver);
++}
++module_exit(hollywood_exit);
+ 
+ MODULE_DESCRIPTION("Oculus Quest 2 DSC panels (Sharp, BOE, JDI)");
+ MODULE_LICENSE("GPL");
