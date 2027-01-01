@@ -7,7 +7,7 @@ is pinned in the recipe `meta-oqvr/recipes-oqvr/oqvr-monado`.
 
 ## What the patches add
 
-`patches/` holds 206 patches, applied in the order of `patches/series`. [PATCHES.md](PATCHES.md) lists them, and those in
+`patches/` holds 208 patches, applied in the order of `patches/series`. [PATCHES.md](PATCHES.md) lists them, and those in
 `patches-debug/`, which a build applies only when asked. By area:
 
 - **The `quest2` driver**: head tracking from the IMU and, with [slam/](../slam/README.md), the cameras; the Touch

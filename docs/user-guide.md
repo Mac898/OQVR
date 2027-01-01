@@ -294,8 +294,9 @@ A new rate counts from the next start of the lobby or Steam Link. The display it
 smoothest. The time shows once the headset has it from the internet; it is in the time zone Android had when you started Linux.
 
 **The boundary** is a circle of 1 m around the centre of the play space. A wall appears when your head or a controller
-comes within 0.5 m of it. **Do not rely on it for your safety**: it knows nothing of the room, draws nothing without a
-tracked position, and can appear when tracking jumps. It has been tried once: the wall was seen in time.
+comes within 0.5 m of it. **Do not rely on it for your safety**: it knows nothing of the room, draws nothing before the
+first tracked position, and can appear when tracking jumps. While the headset cannot tell where you are, a wall that is
+there stays, but no new one appears, wherever you walk. It has been tried once: the wall was seen in time.
 
 ## Bluetooth
 

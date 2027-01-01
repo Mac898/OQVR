@@ -1,0 +1,362 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Fri, 1 Jan 2027 23:21:25 +1100
+Subject: [PATCH 281/282] c/main, u_passthrough: boundary and room follow the
+ held head while tracking is lost
+
+---
+ src/xrt/auxiliary/util/u_passthrough.c     | 44 ++++++++++++++++------
+ src/xrt/auxiliary/util/u_passthrough.h     | 18 +++++++--
+ src/xrt/compositor/main/comp_boundary.c    | 28 +++++++++-----
+ src/xrt/compositor/main/comp_boundary.h    | 16 ++++----
+ src/xrt/compositor/main/comp_passthrough.c |  9 +++--
+ tests/tests_passthrough.cpp                | 42 ++++++++++++++++++++-
+ 6 files changed, 119 insertions(+), 38 deletions(-)
+
+diff --git a/src/xrt/auxiliary/util/u_passthrough.c b/src/xrt/auxiliary/util/u_passthrough.c
+index e259f8a3..cd67fa30 100644
+--- a/src/xrt/auxiliary/util/u_passthrough.c
++++ b/src/xrt/auxiliary/util/u_passthrough.c
+@@ -481,22 +481,50 @@ at_place(struct u_passthrough_edge *e, float past_m, float width_m, float dt_s)
+ 	return fminf(fmaxf(fade, STEP), 1.0f - STEP);
+ }
+ 
++//! The same while the answer may still be on its way there (e->back).
++static float
++towards_place(struct u_passthrough_edge *e, float past_m, float width_m, float dt_s)
++{
++	const float there = at_place(e, past_m, width_m, dt_s);
++	if (!e->back) {
++		return there;
++	}
++	const float step = dt_s / BACK_S;
++	const float to = u_passthrough_fade(past_m, width_m);
++	e->back = fabsf(to - e->visible) > step;
++	return e->back ? e->visible + (to > e->visible ? step : -step) : there;
++}
++
+ float
+ u_passthrough_by_boundary(
+-    struct u_passthrough_edge *e, bool on, bool tracked, float past_m, float width_m, float lost_s, float dt_s)
++    struct u_passthrough_edge *e,
++    bool on,
++    bool tracked,
++    bool held,
++    float past_m,
++    float width_m,
++    float lost_s,
++    float dt_s)
+ {
+ 	const float dt = dt_s > 0.0f ? dt_s : 0.0f; // also a NaN
+ 	if (!on) {
+ 		*e = (struct u_passthrough_edge){.known = e->known || tracked};
+ 		return 0.0f;
+ 	}
++	const float quiet = LOST_QUIET * lost_s;
++	if (!tracked && held && e->known && !(lost_s > 0.0f && e->lost_s + dt > quiet)) {
++		e->lost_s += lost_s > 0.0f ? dt : 0.0f;
++		e->back = true; // on its way to a place, here the held one
++		e->visible = towards_place(e, past_m, width_m, dt);
++		e->lost_at = e->visible;
++		return e->visible;
++	}
+ 	if (!tracked) {
+ 		if (!e->known || e->visible >= 1.0f || !(lost_s > 0.0f)) {
+ 			return e->visible;
+ 		}
+ 		e->lost_at = e->lost_s > 0.0f ? e->lost_at : e->visible;
+ 		e->lost_s += dt;
+-		const float quiet = LOST_QUIET * lost_s;
+ 		if (e->lost_s > quiet) {
+ 			const float come = u_passthrough_fade(e->lost_s - quiet, lost_s - quiet);
+ 			e->visible = fmaxf(e->visible, e->lost_at + (1.0f - e->lost_at) * come);
+@@ -508,16 +536,8 @@ u_passthrough_by_boundary(
+ 	}
+ 	e->known = true;
+ 	e->lost_s = 0.0f;
+-	const float there = at_place(e, past_m, width_m, dt);
+-	if (e->back) {
+-		const float step = dt / BACK_S;
+-		const float to = u_passthrough_fade(past_m, width_m);
+-		e->back = fabsf(to - e->visible) > step;
+-		e->visible = e->back ? e->visible + (to > e->visible ? step : -step) : there;
+-		return e->visible;
+-	}
+-	e->visible = there;
+-	return there;
++	e->visible = towards_place(e, past_m, width_m, dt);
++	return e->visible;
+ }
+ 
+ bool
+diff --git a/src/xrt/auxiliary/util/u_passthrough.h b/src/xrt/auxiliary/util/u_passthrough.h
+index 96b304ca..c37d78d4 100644
+--- a/src/xrt/auxiliary/util/u_passthrough.h
++++ b/src/xrt/auxiliary/util/u_passthrough.h
+@@ -260,21 +260,31 @@ struct u_passthrough_edge
+ 
+ /*!
+  * One frame of @p dt_s: how visible the boundary wants the room to be. @p on: there is a boundary and the room is to be
+- * shown outside it; 0 without. @p tracked: the head's position is known, @p past_m beyond the line.
++ * shown outside it; 0 without. @p tracked: the head's position is known, @p past_m beyond the line. @p held: it is not,
++ * and @p past_m is where the driver holds the head meanwhile.
+  *
+  * Between nothing, a part and all of it the display's planes change, and a head that sways, or walks along the line,
+  * must not do that over and over. So the view starts once it is a whole step of 8 bits, and is given up only when the
+  * head has been a little further in for a while; it is complete once the head has been beyond the width for a while, and
+  * stops being so a little further in. What it is given up from, and completed from, is a step nobody can see.
+  *
+- * While the position is lost the answer stays as it was: a change would be more jarring than a short gap. When it stays
+- * lost, nobody knows any more whether the head is still inside, and the room comes slowly: from two fifths of @p lost_s
++ * While the position is lost the answer goes to the held place's within a second: no change where the head was there
++ * already, and the room goes again that only a jump of the tracking had brought up. Without a held place it stays as it
++ * was. When the position stays lost, nobody knows any more whether the head is still inside, and the room comes slowly,
++ * wherever the head is held: from two fifths of @p lost_s
+  * on, complete at @p lost_s (0: never). Back again, the answer goes to where the head is within a second. A position
+  * that was never known changes nothing.
+  */
+ float
+ u_passthrough_by_boundary(
+-    struct u_passthrough_edge *e, bool on, bool tracked, float past_m, float width_m, float lost_s, float dt_s);
++    struct u_passthrough_edge *e,
++    bool on,
++    bool tracked,
++    bool held,
++    float past_m,
++    float width_m,
++    float lost_s,
++    float dt_s);
+ 
+ /*!
+  * Whether pictures that come (@p have) are to be shown: at once at the start, but after a gap only when they have come
+diff --git a/src/xrt/compositor/main/comp_boundary.c b/src/xrt/compositor/main/comp_boundary.c
+index c0ff9053..b288f613 100644
+--- a/src/xrt/compositor/main/comp_boundary.c
++++ b/src/xrt/compositor/main/comp_boundary.c
+@@ -58,6 +58,7 @@ struct boundary
+ 	float shown[U_BOUNDARY_PANELS_MAX];
+ 	bool behind[U_BOUNDARY_PANELS_MAX]; //!< the head is on the outer side of the panel
+ 	struct xrt_pose stage;              //!< the STAGE space in the head's tracking space
++	bool known;                         //!< the head's position was tracked at some time
+ 	bool any, tracked_logged, untracked_logged;
+ 	int64_t last_ns, last_log_ns;
+ 	char shown_text[96]; //!< base.shown with the wall in it
+@@ -184,21 +185,21 @@ make_picture(struct xrt_compositor_native *xcn)
+  *
+  */
+ 
+-//! Where @p xdev's @p name is in the STAGE space (horizontally); false without a tracked position.
++//! Where @p xdev's @p name is in the STAGE space (horizontally), tracked or only held; false without a position.
+ static bool
+ stage_point(struct xrt_device *xdev,
+             enum xrt_input_name name,
+             int64_t at_ns,
+             const struct xrt_pose *stage_world,
+-            struct xrt_vec2 *out)
++            struct xrt_vec2 *out,
++            bool *out_tracked)
+ {
+-	const enum xrt_space_relation_flags need =
+-	    XRT_SPACE_RELATION_POSITION_VALID_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT;
+ 	struct xrt_space_relation rel = XRT_SPACE_RELATION_ZERO;
+ 	if (xrt_device_get_tracked_pose(xdev, name, at_ns, &rel) != XRT_SUCCESS ||
+-	    (rel.relation_flags & need) != need) {
++	    (rel.relation_flags & XRT_SPACE_RELATION_POSITION_VALID_BIT) == 0) {
+ 		return false;
+ 	}
++	*out_tracked = (rel.relation_flags & XRT_SPACE_RELATION_POSITION_TRACKED_BIT) != 0;
+ 	struct xrt_pose inv;
+ 	struct xrt_vec3 world = rel.pose.position, p;
+ 	if (xdev->tracking_origin != NULL) {
+@@ -231,11 +232,12 @@ grip_name(const struct xrt_device *xdev, enum xrt_input_name *out)
+ }
+ 
+ int
+-comp_boundary_find_points(int64_t at_ns, struct xrt_vec2 *out, struct xrt_pose *out_stage)
++comp_boundary_find_points(int64_t at_ns, struct xrt_vec2 *out, struct xrt_pose *out_stage, bool *out_tracked)
+ {
+ 	struct xrt_system_devices *xsysd = u_system_menu_get_devices();
+ 	struct xrt_space_overseer *xso = u_system_menu_get_space_overseer();
+ 	struct xrt_pose stage_world;
++	*out_tracked = false;
+ 	if (xsysd == NULL || xso == NULL || xsysd->static_roles.head == NULL ||
+ 	    xrt_space_overseer_get_reference_space_offset(xso, XRT_SPACE_REFERENCE_TYPE_STAGE, &stage_world) !=
+ 	        XRT_SUCCESS) {
+@@ -243,7 +245,7 @@ comp_boundary_find_points(int64_t at_ns, struct xrt_vec2 *out, struct xrt_pose *
+ 	}
+ 
+ 	struct xrt_device *head = xsysd->static_roles.head;
+-	if (!stage_point(head, XRT_INPUT_GENERIC_HEAD_POSE, at_ns, &stage_world, &out[0])) {
++	if (!stage_point(head, XRT_INPUT_GENERIC_HEAD_POSE, at_ns, &stage_world, &out[0], out_tracked)) {
+ 		return 0;
+ 	}
+ 	int count = 1;
+@@ -256,16 +258,21 @@ comp_boundary_find_points(int64_t at_ns, struct xrt_vec2 *out, struct xrt_pose *
+ 		math_pose_transform(&inv, &stage_world, out_stage);
+ 	}
+ 
++	if (!*out_tracked) {
++		return count; // the controllers' places hang on the head's
++	}
+ 	struct xrt_system_roles roles = XRT_SYSTEM_ROLES_INIT;
+ 	xrt_system_devices_get_roles(xsysd, &roles);
+ 	const int32_t hands[2] = {roles.left, roles.right};
+ 	for (int k = 0; k < 2; k++) {
+ 		enum xrt_input_name name;
++		bool tracked = false;
+ 		if (hands[k] < 0 || (size_t)hands[k] >= xsysd->static_xdev_count) {
+ 			continue;
+ 		}
+ 		struct xrt_device *xdev = xsysd->static_xdevs[hands[k]];
+-		if (grip_name(xdev, &name) && stage_point(xdev, name, at_ns, &stage_world, &out[count]) &&
++		if (grip_name(xdev, &name) &&
++		    stage_point(xdev, name, at_ns, &stage_world, &out[count], &tracked) && tracked &&
+ 		    u_boundary_in_reach(out[0], out[count])) {
+ 			count++;
+ 		}
+@@ -308,7 +315,10 @@ boundary_frame(struct comp_multi_system_layers *sl, int64_t display_time_ns)
+ 
+ 	struct xrt_vec2 p[3];
+ 	float target[U_BOUNDARY_PANELS_MAX];
+-	int count = s.on ? comp_boundary_find_points(display_time_ns, p, &b->stage) : 0;
++	bool tracked = false;
++	int count = s.on ? comp_boundary_find_points(display_time_ns, p, &b->stage, &tracked) : 0;
++	b->known = b->known || tracked;
++	count = b->known ? count : 0; // without a tracked position ever (3DoF) a held one says nothing
+ 	u_boundary_targets(b->radius_m, p, count, target);
+ 
+ 	float dt_s = (float)((double)(display_time_ns - b->last_ns) / (double)U_TIME_1S_IN_NS);
+diff --git a/src/xrt/compositor/main/comp_boundary.h b/src/xrt/compositor/main/comp_boundary.h
+index 27471c31..3ba9c52e 100644
+--- a/src/xrt/compositor/main/comp_boundary.h
++++ b/src/xrt/compositor/main/comp_boundary.h
+@@ -7,15 +7,16 @@
+  * Once per frame the head's and the controllers' places in the STAGE space decide which panels of the wall show and
+  * how strongly. Those shown are one layer, whatever their number, drawn in one draw an eye (comp_layer_accum_panels); each
+  * has the same grid picture, drawn once at the start, and its own visibility. With nothing near the
+- * circle, or the boundary off, no layer is added and the frame is the one it would be without a boundary. Only points
+- * with a tracked position count: with 3DoF, or while tracking is lost, nothing is drawn (a wall in the wrong place is
+- * worse than none).
++ * circle, or the boundary off, no layer is added and the frame is the one it would be without a boundary. With 3DoF
++ * nothing is drawn. While tracking is lost the head counts where the driver holds it, where the applications see it too:
++ * a wall the wearer stands at stays, and one that only a jump of the tracking had brought up goes.
+  *
+  * @ingroup comp_main
+  */
+ 
+ #pragma once
+ 
++#include <stdbool.h>
+ #include <stdint.h>
+ 
+ #ifdef __cplusplus
+@@ -36,12 +37,13 @@ struct comp_multi_system_layers *
+ comp_boundary_create(struct comp_compositor *c, struct comp_multi_system_layers *over);
+ 
+ /*!
+- * The tracked points in the STAGE space (horizontally: x, z), the head first, into @p out (at least 3), and the STAGE
+- * space in the head's tracking space, where the layers' poses are, into @p out_stage. None (0) without a tracked head,
+- * or where the STAGE space is not the space overseer's own.
++ * The points in the STAGE space (horizontally: x, z), the head first, into @p out (at least 3), and the STAGE
++ * space in the head's tracking space, where the layers' poses are, into @p out_stage. With @p out_tracked false the
++ * head's position is not tracked, only held, and there are no controllers. None (0) without a position of the head, or
++ * where the STAGE space is not the space overseer's own.
+  */
+ int
+-comp_boundary_find_points(int64_t at_ns, struct xrt_vec2 *out, struct xrt_pose *out_stage);
++comp_boundary_find_points(int64_t at_ns, struct xrt_vec2 *out, struct xrt_pose *out_stage, bool *out_tracked);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/src/xrt/compositor/main/comp_passthrough.c b/src/xrt/compositor/main/comp_passthrough.c
+index cb72d058..a75ffab2 100644
+--- a/src/xrt/compositor/main/comp_passthrough.c
++++ b/src/xrt/compositor/main/comp_passthrough.c
+@@ -369,20 +369,21 @@ passthrough_frame(struct comp_multi_system_layers *sl, int64_t display_time_ns)
+ 	u_boundary_get(&s);
+ 	const bool by_boundary = s.on && s.see_outside;
+ 	float from_middle = 0.0f;
+-	bool near_it = false, tracked = false;
++	bool near_it = false, tracked = false, held = false;
+ 	if (!nobody && (by_boundary || p->always || u_passthrough_is_asked())) {
+ 		struct xrt_vec2 points[3];
+ 		struct xrt_pose stage;
+-		if (comp_boundary_find_points(display_time_ns, points, &stage) > 0) {
++		if (comp_boundary_find_points(display_time_ns, points, &stage, &tracked) > 0 &&
++		    (tracked || p->edge.known)) {
+ 			from_middle = hypotf(points[0].x, points[0].y);
+ 			near_it = from_middle > s.radius_m - AHEAD_M;
+ 			pt->floor_known = true;
+ 			pt->floor_y = stage.position.y;
+-			tracked = true;
++			held = !tracked;
+ 		}
+ 	}
+ 	const float outside = u_passthrough_by_boundary( //
+-	    &p->edge, by_boundary, tracked, from_middle - s.radius_m, s.see_fade_m, p->lost_s, dt_s);
++	    &p->edge, by_boundary, tracked, held, from_middle - s.radius_m, s.see_fade_m, p->lost_s, dt_s);
+ 
+ 	const float visible = nobody ? 0.0f : p->always || u_passthrough_is_asked() ? 1.0f : outside;
+ 	const bool wanted = visible > 0.0f;
+diff --git a/tests/tests_passthrough.cpp b/tests/tests_passthrough.cpp
+index 5a8ed993..bef5ed27 100644
+--- a/tests/tests_passthrough.cpp
++++ b/tests/tests_passthrough.cpp
+@@ -172,10 +172,10 @@ struct Edge
+ 	int changes = 0; //!< of the display's planes: between nothing, a part and all of the room
+ 
+ 	float
+-	step(bool on, bool tracked, float past, float dt = 1.0f / 120.0f)
++	step(bool on, bool tracked, float past, float dt = 1.0f / 120.0f, bool held = false)
+ 	{
+ 		const float last = e.visible;
+-		const float v = u_passthrough_by_boundary(&e, on, tracked, past, width, lost_s, dt);
++		const float v = u_passthrough_by_boundary(&e, on, tracked, held, past, width, lost_s, dt);
+ 		changes += (v > 0.0f) != (last > 0.0f) || (v >= 1.0f) != (last >= 1.0f);
+ 		return v;
+ 	}
+@@ -248,6 +248,44 @@ TEST_CASE("passthrough: it does come and go")
+ 	}
+ }
+ 
++TEST_CASE("passthrough: a position that is only held")
++{
++	const float dt = 1.0f / 120.0f;
++	// The tracking jumped far outside and the driver took that back: the room goes, without a jump.
++	Edge t;
++	CHECK(t.stay(1.0f, -0.9f) == 0.0f);
++	CHECK(t.stay(1.2f, 1.9f) == 1.0f);
++	float last = 1.0f;
++	for (int i = 0; i < 125; i++) {
++		const float v = t.step(true, false, -0.9f, dt, true);
++		CHECK(last - v <= 0.0125f);
++		last = v;
++	}
++	CHECK(last == 0.0f);
++	// It stays lost: the room comes all the same, complete at five seconds.
++	for (int i = 125; i < 5 * 120 + 1; i++) {
++		last = t.step(true, false, -0.9f, dt, true);
++	}
++	CHECK(last == 1.0f);
++	CHECK(t.step(true, false, -0.9f, dt, true) == 1.0f);
++
++	// A wearer who is outside, or on the line, keeps what is there.
++	for (float past : {0.125f, 0.4f}) {
++		CAPTURE(past);
++		Edge o;
++		const float before = o.stay(1.5f, past);
++		for (int i = 0; i < 230; i++) {
++			CHECK(o.step(true, false, past, dt, true) == before);
++		}
++	}
++
++	// Held, but never tracked (3DoF): nothing.
++	Edge never;
++	for (int i = 0; i < 1200; i++) {
++		CHECK(never.step(true, false, 3.0f, dt, true) == 0.0f);
++	}
++}
++
+ TEST_CASE("passthrough: no boundary, and no position")
+ {
+ 	// No boundary: nothing, wherever the head is, whether that is known or not, and whatever was there.
