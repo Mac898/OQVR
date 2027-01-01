@@ -441,7 +441,7 @@ final class Report {
     }
 
     static String readme(String summary) {
-        return "open-quest-vr report, made by the app on the headset after the return to Android.\n"
+        return "OQVR report, made by the app on the headset after the return to Android.\n"
                 + "Result: " + summary + "\n"
                 + "(reason: why the session ended, from the return's record the headset left in pstore or the\n"
                 + "kernel's panic or stall line; first failed step: the first bring-up stage that failed.)\n\n"

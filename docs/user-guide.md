@@ -20,7 +20,7 @@ and the known limits.
 1. Run `apk/install.sh open-quest-vr.apk`. It installs the app and checks the installed file. Add `--replace` if an app
    signed with another key is installed. The release's signing certificate is in the
    [release notes](release/beta0.6.md#install-and-upgrade); `apksigner` checks it.
-2. In the headset's library, open "Unknown sources" and start open-quest-vr.
+2. In the headset's library, open "Unknown sources" and start OQVR.
 3. Allow it in your root tool's prompt.
 
 The app has no network permission.

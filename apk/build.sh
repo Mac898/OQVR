@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# build.sh: the open-quest-vr APK in a pinned Debian container (rootless podman), then a host check of every entry.
+# build.sh: the OQVR APK in a pinned Debian container (rootless podman), then a host check of every entry.
 #
 #   [OUT=dir] [ROOTFS=rootfs.sqfs] [VERSIONS=versions.json] [KEYSTORE=keystore.p12 KS_PASS=passfile] apk/build.sh
 #

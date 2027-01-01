@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# install.sh: install the open-quest-vr APK on the headset with adb and check that what Android installed is this file.
+# install.sh: install the OQVR APK on the headset with adb and check that what Android installed is this file.
 #
 #   apk/install.sh [--replace] open-quest-vr.apk
 #

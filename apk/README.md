@@ -1,6 +1,6 @@
 # apk/
 
-The open-quest-vr Android app: a 2D panel on the headset that checks it, keeps the user's settings and starts Linux
+The OQVR Android app: a 2D panel on the headset that checks it, keeps the user's settings and starts Linux
 through `su`. This folder holds the app, its root scripts and the build. How to use the app and what each setting does
 is in the [user guide](../docs/user-guide.md).
 

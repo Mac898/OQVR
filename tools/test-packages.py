@@ -66,7 +66,7 @@ def tar_gz(files):
 
 def ipk(name, description, files):
     """The package as opkg-build lays it out: debian-binary, control and data in an ar file."""
-    control = (f"Package: {name}\nVersion: {VERSION}\nArchitecture: all\nMaintainer: Open Quest VR\n"
+    control = (f"Package: {name}\nVersion: {VERSION}\nArchitecture: all\nMaintainer: OQVR\n"
                f"Description: {description}\n")
     out = b"!<arch>\n"
     for member, data in (("debian-binary", b"2.0\n"), ("control.tar.gz", tar_gz({"control": (0o644, control)})),

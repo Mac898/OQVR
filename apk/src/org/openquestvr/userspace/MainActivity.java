@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The open-quest-vr panel: the pages' names on the left, the chosen page beside them, the last message below. This class
+// The OQVR panel: the pages' names on the left, the chosen page beside them, the last message below. This class
 // has the frame, root and the start, the Launch, Linux, Reports and Advanced pages and the delete of the app's storage;
 // VolumeSection has the volume and the add-on and SteamVrSection the SteamVR import (Storage), NetworkSection the Network
 // and Streaming pages, Widgets the views they are made of, Screen the way from background jobs to the screen.

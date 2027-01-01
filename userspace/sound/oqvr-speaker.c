@@ -466,7 +466,7 @@ static const int la_types[5] = { IN | AUDIO, IN | AUDIO, OUT | AUDIO, OUT | AUDI
 static const char *const la_names[5] = { "In L", "In R", "Out L", "Out R", "latency" };
 static const struct range la_ranges[5];
 static const struct descriptor la = {
-	.label = "oqvr_speaker", .name = "Headset speaker limiters and tuning", .maker = "Open Quest VR", .copyright = "GPL-3.0-or-later",
+	.label = "oqvr_speaker", .name = "Headset speaker limiters and tuning", .maker = "OQVR", .copyright = "GPL-3.0-or-later",
 	.ports = 5, .port_types = la_types, .port_names = la_names, .ranges = la_ranges,
 	.instantiate = la_new, .connect_port = la_connect, .activate = la_activate, .run = la_run,
 	.deactivate = la_deactivate, .cleanup = oqvr_speaker_free,

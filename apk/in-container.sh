@@ -86,8 +86,8 @@ MANIFEST_PKG=$(sed -n 's/^ *package="\([a-z0-9_.]*\)">*$/\1/p' /recipe/AndroidMa
 PACKAGE=${APK_PACKAGE:-$MANIFEST_PKG}
 cp /recipe/AndroidManifest.xml "$W/AndroidManifest.xml"
 if [ -n "${APK_LABEL:-}" ]; then
-	[ "$(grep -c 'android:label="open-quest-vr"' "$W/AndroidManifest.xml")" = 2 ] || { echo "in-container: labels?"; exit 1; }
-	sed -i "s/android:label=\"open-quest-vr\"/android:label=\"$APK_LABEL\"/" "$W/AndroidManifest.xml"
+	[ "$(grep -c 'android:label="OQVR"' "$W/AndroidManifest.xml")" = 2 ] || { echo "in-container: labels?"; exit 1; }
+	sed -i "s/android:label=\"OQVR\"/android:label=\"$APK_LABEL\"/" "$W/AndroidManifest.xml"
 fi
 set --
 [ "$PACKAGE" = "$MANIFEST_PKG" ] || set -- --rename-manifest-package "$PACKAGE"
@@ -127,7 +127,7 @@ zipalign -c 4096 "$W/signed.apk"
 cp "$W/signed.apk" /out/open-quest-vr.apk
 grep -i 'certificate SHA-256 digest' "$W/verify.txt" | head -1 | sed 's/.*: //' > /out/signer-cert.sha256
 {
-	echo "open-quest-vr APK, version $VERSION_NAME ($VERSION_CODE), package $PACKAGE${APK_LABEL:+, label $APK_LABEL}"
+	echo "OQVR APK, version $VERSION_NAME ($VERSION_CODE), package $PACKAGE${APK_LABEL:+, label $APK_LABEL}"
 	echo "image: ${IMAGE_REF:-unknown}; snapshot: ${DEBIAN_SNAPSHOT:-none}"
 	echo "signing key: $KEYKIND; signer certificate sha256: $(cat /out/signer-cert.sha256)"
 	echo "tools:"
