@@ -18,6 +18,7 @@ SRC_URI = "file://oqvr-steamvr file://oqvr-readout file://oqvr-find-pcs file://o
     ${@' '.join('file://' + u for u in d.getVar('UNITS').split())}"
 S = "${UNPACKDIR}"
 
+OQVR_REV = "5"
 OQVR_MONADO_DEBUG ?= "0"
 inherit oqvr-program features_check
 REQUIRED_DISTRO_FEATURES = "systemd"

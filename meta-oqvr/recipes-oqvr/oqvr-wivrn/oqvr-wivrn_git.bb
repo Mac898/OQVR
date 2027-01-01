@@ -52,6 +52,7 @@ INSANE_SKIP += "src-uri-bad"
 S = "${UNPACKDIR}/${BB_GIT_DEFAULT_DESTSUFFIX}"
 FILESEXTRAPATHS:prepend := "${OQVR_TOP}/userspace/wivrn:${OQVR_TOP}/userspace/wivrn/patches:"
 OQVR_SERIES_DIRS = "userspace/wivrn/patches"
+OQVR_REV = "5"
 inherit oqvr-program oqvr-series
 OQVR_WIVRN_SERIES := "${@oqvr_series(d, 'userspace/wivrn/patches')}"
 SRC_URI += "${@' '.join('file://' + p for p in d.getVar('OQVR_WIVRN_SERIES').split())}"

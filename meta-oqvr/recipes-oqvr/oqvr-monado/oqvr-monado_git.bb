@@ -28,6 +28,7 @@ FILESEXTRAPATHS:prepend := "${OQVR_TOP}/userspace/monado:${OQVR_TOP}/userspace/m
 # OQVR_MONADO_DEBUG = "1" puts the debug series on top, for a build that looks into a fault; no release has it.
 OQVR_SERIES_DIRS = "userspace/monado/patches userspace/monado/patches-debug"
 OQVR_MONADO_DEBUG ?= "0"
+OQVR_REV = "5"
 inherit oqvr-program oqvr-series
 OQVR_MONADO_SERIES := "${@oqvr_series(d, 'userspace/monado/patches')}"
 OQVR_MONADO_DEBUG_SERIES := "${@oqvr_series(d, 'userspace/monado/patches-debug')}"

@@ -6,6 +6,7 @@ driver. Mesa's noop msm shim (a fake Adreno 650 for tests under qemu-user; it ex
 the bundle, not in it."
 require oqvr-turnip-src.inc
 
+OQVR_REV = "2"
 inherit oqvr-program meson pkgconfig python3native oqvr-bundle oqvr-deploy
 
 # A release build (-O3) of Turnip alone (msm), no Gallium, GL, LLVM, WSI platforms or on-disk shader cache; zlib is

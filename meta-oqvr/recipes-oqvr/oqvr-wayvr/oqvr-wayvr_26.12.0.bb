@@ -32,6 +32,7 @@ S = "${UNPACKDIR}/${BB_GIT_DEFAULT_DESTSUFFIX}"
 
 FILESEXTRAPATHS:prepend := "${OQVR_TOP}/userspace/wayvr:${OQVR_TOP}/userspace/wayvr/patches:"
 OQVR_SERIES_DIRS = "userspace/wayvr/patches"
+OQVR_REV = "2"
 inherit oqvr-program oqvr-series
 OQVR_WAYVR_SERIES := "${@oqvr_series(d, 'userspace/wayvr/patches')}"
 SRC_URI += "${@' '.join('file://' + p for p in d.getVar('OQVR_WAYVR_SERIES').split())}"

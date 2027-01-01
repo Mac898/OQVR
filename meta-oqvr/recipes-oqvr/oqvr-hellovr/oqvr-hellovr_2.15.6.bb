@@ -47,6 +47,7 @@ S = "${UNPACKDIR}/openvr-${PV}"
 # surface), which -headless never runs and which links no X11 library.
 DEPENDS = "libsdl2 vulkan-loader vulkan-headers libx11 glslang-native"
 
+OQVR_REV = "2"
 inherit oqvr-program pkgconfig
 
 OQVR_HELLOVR_DIR = "${OQVR_PROGRAMS_DIR}/hellovr"
