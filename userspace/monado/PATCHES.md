@@ -210,6 +210,7 @@ experiment switches that change nothing while unset.
 - [0261](patches/0261-u-system_menu-c-main-a-question-s-hold-on-a-hand-alw.patch): after a press on a question's card the hand's trigger and A or X always go back to the applications: at rest, half a second after the press, or when no frame was drawn for a second. Before, a trigger that no longer came to rest kept them.
 - [0262](patches/0262-d-quest2-the-wearer-s-height-outlasts-a-floor-adjust.patch): after a sleep or a change of program the floor fits a wearer who had also sat. The typical eye height is the 80th percentile, not the median, and an adjustment of the floor, of any size, moves what was learnt, where it was forgotten before. The time before a put-on counts for a minute at most, so that a second person's height is learnt.
 - [0270](patches/0270-c-main-c-util-render-the-boundary-s-wall-is-one-laye.patch): the boundary's wall is one layer and one draw an eye, whatever the number of its panels in reach. Each was a quad layer of its own before, and with an application's layers that took a second render pass. The picture is the same to 1 of 255. Not run on the headset yet.
+- [0271](patches/0271-c-multi-c-main-say-in-the-log-when-a-frame-has-more-.patch): a frame of more than four layers, what an eye's render pass takes, is a line in the log when it begins and when its layers change: how many, and whose. "Layers now:" has the number of the boundary's panels.
 
 ## The debug series
 
