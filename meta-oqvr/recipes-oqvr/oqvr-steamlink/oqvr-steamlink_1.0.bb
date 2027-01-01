@@ -18,6 +18,7 @@ SRC_URI = "file://oqvr-steamvr file://oqvr-readout file://oqvr-find-pcs file://o
     ${@' '.join('file://' + u for u in d.getVar('UNITS').split())}"
 S = "${UNPACKDIR}"
 
+OQVR_MONADO_DEBUG ?= "0"
 inherit oqvr-program features_check
 REQUIRED_DISTRO_FEATURES = "systemd"
 
@@ -32,6 +33,11 @@ do_compile() {
 
 do_install() {
 	install -D -m 0755 ${S}/oqvr-steamvr ${D}${OQVR_PROGRAMS_DIR}/bin/oqvr-steamvr
+	# The switch of Monado's debug series, only in a build that has it.
+	if [ "${OQVR_MONADO_DEBUG}" = 1 ]; then
+		sed -i 's/^DISPLAY_SWITCHES="/&OVRD_DISPLAY_DRAW_LOG /' ${D}${OQVR_PROGRAMS_DIR}/bin/oqvr-steamvr
+		grep -q '^DISPLAY_SWITCHES="OVRD_DISPLAY_DRAW_LOG ' ${D}${OQVR_PROGRAMS_DIR}/bin/oqvr-steamvr || bbfatal "oqvr-steamvr: no list of switches"
+	fi
 	# The search for PCs from the system menu (oqvr-find-pcs.service).
 	install -m 0755 ${S}/oqvr-find-pcs ${D}${OQVR_PROGRAMS_DIR}/bin/oqvr-find-pcs
 	# The CPU and GPU readout the test verbs source.

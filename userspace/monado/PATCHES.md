@@ -2,7 +2,8 @@
 
 The series on upstream Monado `36a2284cc7b110bd010b2b7f7dc14b8cc2b6aaf1`, applied in the order of `patches/series`
 by `meta-oqvr`'s `oqvr-monado` recipe. The patches are under BSL-1.0, Monado's licence
-([patches/LICENSE](patches/LICENSE)). 0017-0024 add measurement and experiment switches that change nothing while unset.
+([patches/LICENSE](patches/LICENSE)), those of [the debug series](#the-debug-series) too. 0017-0024 add measurement and
+experiment switches that change nothing while unset.
 
 - [0001](patches/0001-render-draw-the-distortion-mesh-without-back-face-cu.patch): draws the distortion mesh without back-face culling. A panel mounted rotated mirrors the view, which culled the whole mesh.
 - [0002](patches/0002-c-client-ipc-import-a-duplicate-of-the-compositor-se.patch): imports a duplicate of the compositor semaphore's handle, so its destroy no longer closes an fd the Vulkan driver may still use.
@@ -208,3 +209,11 @@ by `meta-oqvr`'s `oqvr-monado` recipe. The patches are under BSL-1.0, Monado's l
 - [0260](patches/0260-u-system_menu-c-main-d-quest2-the-controllers-batter.patch): Home shows each controller's battery, in the steps of ten that the controllers report, or that it is not connected. At 20 % or less one notice comes for each connection. The driver answers `get_battery_status` with what the controllers send by themselves.
 - [0261](patches/0261-u-system_menu-c-main-a-question-s-hold-on-a-hand-alw.patch): after a press on a question's card the hand's trigger and A or X always go back to the applications: at rest, half a second after the press, or when no frame was drawn for a second. Before, a trigger that no longer came to rest kept them.
 - [0262](patches/0262-d-quest2-the-wearer-s-height-outlasts-a-floor-adjust.patch): after a sleep or a change of program the floor fits a wearer who had also sat. The typical eye height is the 80th percentile, not the median, and an adjustment of the floor, of any size, moves what was learnt, where it was forgotten before. The time before a put-on counts for a minute at most, so that a second person's height is learnt.
+
+## The debug series
+
+Patches for looking into a fault, in `patches-debug/`. A build applies them after the series above, in the order of
+`patches-debug/series`, only with `OQVR_MONADO_DEBUG = "1"`, set in a layer of your own. The releases are built without
+them.
+
+- [debug 0001](patches-debug/0001-st-steamvr_drv-DIAGNOSTIC-a-log-of-what-SteamVR-s-co.patch): `OVRD_DISPLAY_DRAW_LOG=1` (default off; an argument of `oqvr-steamvr start`, `test` and `link` in such a build): the display layer logs which pixel shaders SteamVR's compositor draws a video and the display with (the SHA-256 of the code, binding and input numbers), which picture is in which of a shader's places, and the format of the view drawn into, as `draw log:` lines in `logs/display_layer.txt`. It changes no call, and without the switch the calls it needs are not wrapped. For looking, not for timing: it follows every draw.

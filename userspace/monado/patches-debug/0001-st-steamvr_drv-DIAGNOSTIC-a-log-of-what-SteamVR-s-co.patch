@@ -1,0 +1,1982 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Wed, 30 Dec 2026 15:00:21 +1100
+Subject: [PATCH] st/steamvr_drv: DIAGNOSTIC: a log of what SteamVR's
+ compositor draws
+
+OVRD_DISPLAY_DRAW_LOG=1 (default off) has the display layer say which pixel
+shaders the compositor draws a video and the display with, by the SHA-256 of the
+code it handed over, with the numbers of their bindings and, for each colour, of
+the input whose position it is read at; which picture is in which of a shader's
+places, for single draws and counted over 5 s; and the format of the view drawn
+into, with the subpass. The number of lines is limited.
+
+The layer only looks on: no call is changed, and without the switch the calls
+the log needs are not wrapped at all.
+---
+ src/xrt/targets/steamvr_drv/CMakeLists.txt    |    3 +-
+ .../steamvr_drv/display_layer/draw_log.c      | 1357 +++++++++++++++++
+ .../steamvr_drv/display_layer/draw_log.h      |  111 ++
+ .../display_layer/vk_layer_steamvr_display.c  |  173 ++-
+ 4 files changed, 1638 insertions(+), 6 deletions(-)
+ create mode 100644 src/xrt/targets/steamvr_drv/display_layer/draw_log.c
+ create mode 100644 src/xrt/targets/steamvr_drv/display_layer/draw_log.h
+
+diff --git a/src/xrt/targets/steamvr_drv/CMakeLists.txt b/src/xrt/targets/steamvr_drv/CMakeLists.txt
+index 597a7e3f..bb03b880 100644
+--- a/src/xrt/targets/steamvr_drv/CMakeLists.txt
++++ b/src/xrt/targets/steamvr_drv/CMakeLists.txt
+@@ -146,7 +146,8 @@ if(XRT_FEATURE_IPC_CLIENT AND LINUX)
+ 		)
+ 	add_library(
+ 		VkLayer_MONADO_steamvr_display MODULE
+-		display_layer/vk_layer_steamvr_display.c display_layer/sha256.c display_layer/video_shader.c
++		display_layer/vk_layer_steamvr_display.c display_layer/draw_log.c display_layer/sha256.c
++		display_layer/video_shader.c
+ 		display_layer/spirv_chain.c
+ 		${DISPLAY_LAYER_SHADERS}
+ 		)
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/draw_log.c b/src/xrt/targets/steamvr_drv/display_layer/draw_log.c
+new file mode 100644
+index 00000000..92f5e250
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/display_layer/draw_log.c
+@@ -0,0 +1,1357 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  What a compositor draws, for the display layer's log (draw_log.h).
++ */
++
++#include "draw_log.h"
++#include "sha256.h"
++
++#include <inttypes.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++#define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
++
++//! What is kept of a shader, and what is logged at all.
++#define PLACES_MAX 32
++#define READS_MAX 16
++#define SHADERS_MAX 1024
++#define SHADER_LINES 256
++#define KINDS_MAX 48
++#define SUMMARY_NS 5000000000ll
++#define SUMMARY_LINES 60
++//! The video draws logged one by one, at the first one and again this much later.
++#define TRACED_DRAWS 48
++#define TRACE_AGAIN_NS 30000000000ll
++//! What is followed of the compositor's objects; more is counted and not seen.
++#define OBJECTS_MAX 16384
++#define SET_SLOTS 8
++#define SET_IMAGES 32
++#define PASS_VIEWS 8
++#define PLACE_STATS 16
++#define PICTURES_SEEN 64
++
++/*
++ *
++ * A pixel shader's bindings and reads
++ *
++ */
++
++enum place_kind
++{
++	PLACE_BUFFER,
++	PLACE_STORAGE,
++	PLACE_IMAGE,
++	PLACE_SAMPLER,
++	PLACE_OTHER,
++};
++static const char *const k_place_names[] = {"buffer", "storage", "image", "sampler", "other"};
++
++struct place
++{
++	uint32_t var, set, binding, count;
++	enum place_kind kind;
++};
++
++//! One read of a picture: at the position of which inputs, with the element picked by which.
++struct read
++{
++	uint32_t set, binding;
++	int32_t element; //!< -1: picked while running
++	uint32_t element_inputs, position_inputs;
++	uint32_t components;
++};
++
++struct shader
++{
++	char hash[65];
++	size_t size;
++	uint32_t place_count, read_count, push_constants;
++	struct place places[PLACES_MAX];
++	struct read reads[READS_MAX];
++};
++
++struct module_code
++{
++	const uint32_t *w;
++	uint32_t words, bound;
++	uint32_t *def;     //!< per id: the word its instruction starts at
++	uint32_t *set, *binding, *location;
++	uint8_t *visited;
++};
++
++#define OP(m, at) ((m)->w[at] & 0xffff)
++#define LEN(m, at) ((m)->w[at] >> 16)
++
++//! The instruction that makes @p id, if it has at least @p len words; 0: none.
++static uint32_t
++def_of(const struct module_code *m, uint32_t id, uint32_t len)
++{
++	const uint32_t at = id < m->bound ? m->def[id] : 0;
++	return at != 0 && LEN(m, at) >= len ? at : 0;
++}
++
++//! Goes from a loaded value or an element of an array to its variable; the last index on the way into @p index.
++static uint32_t
++variable_of(const struct module_code *m, uint32_t id, uint32_t *index)
++{
++	for (int depth = 0; depth < 16; depth++) {
++		const uint32_t at = def_of(m, id, 4);
++		if (at == 0) {
++			return 0;
++		}
++		switch (OP(m, at)) {
++		case 59: return id;                // OpVariable
++		case 61:                           // OpLoad
++		case 83:                           // OpCopyObject
++		case 86: id = m->w[at + 3]; break; // OpSampledImage
++		case 65:                           // OpAccessChain
++		case 66:                           // OpInBoundsAccessChain
++			if (index != NULL && LEN(m, at) > 4) {
++				*index = m->w[at + 4];
++			}
++			id = m->w[at + 3];
++			break;
++		default: return 0;
++		}
++	}
++	return 0;
++}
++
++//! The locations of the inputs @p id is worked out from, a bit each. Other sources (constants, buffers) do not count.
++static uint32_t
++inputs_of(struct module_code *m, uint32_t id, int depth)
++{
++	const uint32_t at = def_of(m, id, 4);
++	uint32_t from = 4, r = 0;
++	if (at == 0 || depth > 64 || m->visited[id]) {
++		return 0;
++	}
++	m->visited[id] = 1;
++	const uint32_t op = OP(m, at), end = at + LEN(m, at);
++	if (op == 59) { // OpVariable
++		const uint32_t storage = m->w[at + 3];
++		if (storage == 1) { // Input
++			return m->location[id] < 32 ? 1u << m->location[id] : 0;
++		}
++		if (storage != 6 && storage != 7) { // Private, Function: whatever is stored in it
++			return 0;
++		}
++		for (uint32_t i = 5; i < m->words; i += LEN(m, i)) {
++			if (OP(m, i) == 62 && LEN(m, i) >= 3 && variable_of(m, m->w[i + 1], NULL) == id) {
++				r |= inputs_of(m, m->w[i + 2], depth + 1);
++			}
++		}
++		return r;
++	}
++	uint32_t to = at + 4;                                             // the first operand alone: loads, chains, extracts
++	if (op == 79 || op == 82) {                                       // OpVectorShuffle, OpCompositeInsert
++		to = at + 5;
++	} else if (op == 12) {                                            // OpExtInst
++		from = 5;
++		to = end;
++	} else if (op == 57) {                                            // OpFunctionCall
++		to = end;
++	} else if (op == 80 || (op >= 109 && op <= 203) || op == 245) {   // OpCompositeConstruct, arithmetic, OpPhi
++		to = end;
++	} else if (op != 61 && op != 65 && op != 66 && op != 81 && op != 83) {
++		return 0;
++	}
++	if (op != 12 && op != 57) {
++		from = 3;
++	}
++	for (uint32_t i = at + from; i < to && i < end; i++) {
++		r |= inputs_of(m, m->w[i], depth + 1);
++	}
++	return r;
++}
++
++static uint32_t
++inputs(struct module_code *m, uint32_t id)
++{
++	memset(m->visited, 0, m->bound);
++	return inputs_of(m, id, 0);
++}
++
++//! Which components of a read's result are taken; all of them if that is not seen.
++static uint32_t
++components_of(const struct module_code *m, uint32_t id)
++{
++	uint32_t r = 0;
++	for (uint32_t i = 5; i < m->words; i += LEN(m, i)) {
++		if (OP(m, i) == 81 && LEN(m, i) >= 5 && m->w[i + 3] == id) {
++			r |= 1u << (m->w[i + 4] & 3);
++		} else if (OP(m, i) == 79 && LEN(m, i) >= 5 && (m->w[i + 3] == id || m->w[i + 4] == id)) {
++			// The second vector's components are numbered after the first's; a read's result has four.
++			for (uint32_t k = i + 5; k < i + LEN(m, i); k++) {
++				if ((m->w[k] < 4 && m->w[i + 3] == id) || (m->w[k] >= 4 && m->w[k] < 8 && m->w[i + 4] == id)) {
++					r |= 1u << (m->w[k] & 3);
++				}
++			}
++		}
++	}
++	return r != 0 ? r : 0xf;
++}
++
++static void
++place_add(struct shader *s, const struct module_code *m, uint32_t at)
++{
++	const uint32_t id = m->w[at + 2], storage = m->w[at + 3];
++	const uint32_t pointer = def_of(m, m->w[at + 1], 4);
++	uint32_t type = pointer != 0 ? def_of(m, m->w[pointer + 3], 2) : 0;
++	uint32_t count = 1;
++	if (storage == 9) {
++		s->push_constants = 1;
++		return;
++	}
++	if ((storage != 0 && storage != 2 && storage != 12) || type == 0 || s->place_count == PLACES_MAX) {
++		return;
++	}
++	if (OP(m, type) == 28 && LEN(m, type) >= 4) { // OpTypeArray
++		const uint32_t n = def_of(m, m->w[type + 3], 4);
++		count = n != 0 && OP(m, n) == 43 ? m->w[n + 3] : 0;
++		type = def_of(m, m->w[type + 2], 2);
++	} else if (OP(m, type) == 29 && LEN(m, type) >= 3) { // OpTypeRuntimeArray
++		count = 0;
++		type = def_of(m, m->w[type + 2], 2);
++	}
++	const uint32_t op = type != 0 ? OP(m, type) : 0;
++	s->places[s->place_count++] = (struct place){
++	    .var = id,
++	    .set = m->set[id],
++	    .binding = m->binding[id],
++	    .count = count,
++	    .kind = storage == 2                ? PLACE_BUFFER
++	            : storage == 12             ? PLACE_STORAGE
++	            : op == 25 || op == 27      ? PLACE_IMAGE
++	            : op == 26                  ? PLACE_SAMPLER
++	                                        : PLACE_OTHER,
++	};
++}
++
++static void
++read_add(struct shader *s, struct module_code *m, uint32_t at)
++{
++	uint32_t index = 0;
++	const uint32_t var = variable_of(m, m->w[at + 3], &index);
++	struct read r = {.element = 0};
++	const struct place *p = NULL;
++	for (uint32_t i = 0; i < s->place_count; i++) {
++		p = s->places[i].var == var && var != 0 ? &s->places[i] : p;
++	}
++	if (p == NULL) {
++		return;
++	}
++	r.set = p->set;
++	r.binding = p->binding;
++	if (index != 0) {
++		const uint32_t c = def_of(m, index, 4);
++		r.element = c != 0 && OP(m, c) == 43 ? (int32_t)m->w[c + 3] : -1;
++		r.element_inputs = r.element < 0 ? inputs(m, index) : 0;
++	}
++	r.position_inputs = inputs(m, m->w[at + 4]);
++	r.components = components_of(m, m->w[at + 2]);
++	for (uint32_t i = 0; i < s->read_count; i++) {
++		if (memcmp(&s->reads[i], &r, sizeof(r)) == 0) {
++			return;
++		}
++	}
++	if (s->read_count < READS_MAX) {
++		s->reads[s->read_count++] = r;
++	}
++}
++
++static int
++place_order(const void *a, const void *b)
++{
++	const struct place *x = a, *y = b;
++	return x->set != y->set ? (x->set > y->set) - (x->set < y->set) : (x->binding > y->binding) - (x->binding < y->binding);
++}
++
++//! Whether @p code is a pixel shader; then what it reads into @p s.
++static bool
++shader_read(struct shader *s, const uint32_t *code, size_t size)
++{
++	struct module_code m = {.w = code, .words = (uint32_t)(size / 4)};
++	bool pixel = false;
++	if (size < 20 || size > 16 * 1024 * 1024 || code[0] != 0x07230203 || code[3] == 0 || code[3] > 1u << 22) {
++		return false;
++	}
++	// Every instruction whole inside the code: the walks below rely on it.
++	for (uint32_t i = 5; i < m.words; i += LEN(&m, i)) {
++		if (LEN(&m, i) == 0 || LEN(&m, i) > m.words - i) {
++			return false;
++		}
++		pixel = pixel || (OP(&m, i) == 15 && LEN(&m, i) >= 3 && code[i + 1] == 4); // OpEntryPoint Fragment
++	}
++	if (!pixel) {
++		return false;
++	}
++	*s = (struct shader){.size = size};
++	layer_sha256_hex(code, size, s->hash);
++	m.bound = code[3];
++	uint32_t *ids = calloc(m.bound, 4 * sizeof(uint32_t) + 1);
++	if (ids == NULL) {
++		return true;
++	}
++	m.def = ids;
++	m.set = ids + m.bound;
++	m.binding = ids + 2 * (size_t)m.bound;
++	m.location = ids + 3 * (size_t)m.bound;
++	m.visited = (uint8_t *)(ids + 4 * (size_t)m.bound);
++	memset(m.location, 0xff, m.bound * sizeof(uint32_t));
++	for (uint32_t i = 5; i < m.words; i += LEN(&m, i)) {
++		const uint32_t op = OP(&m, i), len = LEN(&m, i);
++		if (op == 71 && len >= 4 && code[i + 1] < m.bound) { // OpDecorate
++			uint32_t *to = code[i + 2] == 34   ? m.set
++			               : code[i + 2] == 33 ? m.binding
++			               : code[i + 2] == 30 ? m.location
++			                                   : NULL;
++			if (to != NULL) {
++				to[code[i + 1]] = code[i + 3];
++			}
++		} else if (op >= 19 && op <= 33 && len >= 2 && code[i + 1] < m.bound) { // types: the result comes first
++			m.def[code[i + 1]] = i;
++		} else if (((op >= 41 && op <= 57 && op != 56) || op == 12 || op == 1 || (op >= 59 && op <= 61) || op == 65 ||
++		            op == 66 || (op >= 77 && op <= 98) || op == 100 || (op >= 109 && op <= 215) || op == 245) &&
++		           len >= 3 && code[i + 2] < m.bound) {
++			m.def[code[i + 2]] = i;
++		}
++	}
++	for (uint32_t i = 5; i < m.words; i += LEN(&m, i)) {
++		if (OP(&m, i) == 59 && LEN(&m, i) >= 4 && code[i + 2] < m.bound) {
++			place_add(s, &m, i);
++		}
++	}
++	qsort(s->places, s->place_count, sizeof(s->places[0]), place_order);
++	for (uint32_t i = 5; i < m.words; i += LEN(&m, i)) {
++		if (OP(&m, i) >= 87 && OP(&m, i) <= 96 && LEN(&m, i) >= 5) { // OpImageSample*, OpImageFetch, OpImageGather
++			read_add(s, &m, i);
++		}
++	}
++	free(ids);
++	return true;
++}
++
++
++/*
++ *
++ * State, all under g_lock
++ *
++ */
++
++struct node
++{
++	struct node *next;
++	uint64_t key;
++};
++
++struct table
++{
++	struct node *heads[1024];
++	uint32_t count;
++};
++
++struct image
++{
++	struct node node;
++	VkFormat format;
++	uint32_t width, height;
++	uint32_t picture; //!< of a video: its number, from 1
++};
++
++struct view
++{
++	struct node node;
++	VkFormat asked, given, image_format;
++	uint32_t width, height, picture;
++	bool display;
++};
++
++struct shader_ref
++{
++	struct node node;
++	const struct shader *shader;
++	uint32_t specialised;
++};
++
++struct pass
++{
++	struct node node;
++	uint32_t subpasses;
++	//! Per subpass its first colour attachment and what that is resolved into.
++	uint32_t colour[PASS_VIEWS], resolve[PASS_VIEWS];
++};
++
++struct framebuffer
++{
++	struct node node;
++	VkImageView views[PASS_VIEWS];
++};
++
++struct set_image
++{
++	uint32_t binding, element;
++	VkImageView view;
++};
++
++struct set
++{
++	struct node node;
++	uint32_t count;
++	struct set_image images[SET_IMAGES];
++};
++
++struct template
++{
++	struct node node;
++	uint32_t count;
++	struct
++	{
++		uint32_t binding, element, count;
++		size_t offset, stride;
++	} e[16];
++};
++
++struct cmd
++{
++	struct node node;
++	VkPipeline pipeline;
++	VkDescriptorSet sets[SET_SLOTS];
++	struct set *pushed[SET_SLOTS];
++	bool in_pass;
++	uint32_t subpass, subpasses;
++	uint32_t colour[PASS_VIEWS], resolve[PASS_VIEWS];
++	VkImageView views[PASS_VIEWS];
++};
++
++struct kind
++{
++	uint64_t key;
++	uint32_t draws;
++	bool video;
++};
++
++struct place_stat
++{
++	uint32_t set, binding, element;
++	uint32_t last, changes, draws, different;
++	uint32_t seen[PICTURES_SEEN];
++};
++
++static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
++static void (*g_say)(const char *text, bool frame);
++
++static struct table g_modules, g_pipelines, g_images, g_views, g_passes, g_fbs, g_sets, g_templates, g_cmds;
++static struct shader *g_shaders[SHADERS_MAX];
++static uint32_t g_shader_count, g_shader_lines, g_pictures, g_not_followed;
++
++static struct
++{
++	struct kind kinds[KINDS_MAX];
++	uint32_t kind_count, more_kinds;
++	struct place_stat places[PLACE_STATS];
++	uint32_t place_count;
++	uint32_t draws, video, video_unused, no_pipeline;
++	int64_t since_ns, first_video_ns;
++	uint32_t summaries, traced, traced_again;
++	uint64_t video_total;
++} g;
++
++struct text
++{
++	size_t used;
++	char s[1900];
++};
++
++static void
++add(struct text *t, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
++
++static void
++add(struct text *t, const char *fmt, ...)
++{
++	va_list ap;
++	va_start(ap, fmt);
++	const int n = vsnprintf(t->s + t->used, sizeof(t->s) - t->used, fmt, ap);
++	va_end(ap);
++	t->used += n > 0 ? (size_t)n : 0;
++	t->used = t->used < sizeof(t->s) ? t->used : sizeof(t->s) - 1;
++}
++
++static int64_t
++now_ns(void)
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
++}
++
++#define KEY(h) ((uint64_t)(uintptr_t)(h))
++
++static struct node **
++slot_of(struct table *t, uint64_t key)
++{
++	struct node **n = &t->heads[(key * 0x9e3779b97f4a7c15ull) >> 54];
++	while (*n != NULL && (*n)->key != key) {
++		n = &(*n)->next;
++	}
++	return n;
++}
++
++static void *
++find(struct table *t, uint64_t key)
++{
++	return key != 0 ? *slot_of(t, key) : NULL;
++}
++
++static void
++drop(struct table *t, uint64_t key)
++{
++	struct node **n = slot_of(t, key), *old = *n;
++	if (old != NULL) {
++		*n = old->next;
++		t->count--;
++		free(old);
++	}
++}
++
++//! A cleared entry for @p key, in the place of any other. NULL: no room.
++static void *
++make(struct table *t, uint64_t key, size_t size)
++{
++	drop(t, key);
++	struct node *n = key != 0 && t->count < OBJECTS_MAX ? calloc(1, size) : NULL;
++	if (n == NULL) {
++		g_not_followed++;
++		return NULL;
++	}
++	struct node **to = slot_of(t, key);
++	n->key = key;
++	*to = n;
++	t->count++;
++	return n;
++}
++
++static bool
++is_video(VkFormat f)
++{
++	// The formats of VK_KHR_sampler_ycbcr_conversion.
++	return f >= VK_FORMAT_G8B8G8R8_422_UNORM && f <= VK_FORMAT_G16_B16_R16_3PLANE_444_UNORM;
++}
++
++static bool
++holds_image(VkDescriptorType t)
++{
++	return t == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || t == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++}
++
++static void
++gone(struct table *t, uint64_t key)
++{
++	pthread_mutex_lock(&g_lock);
++	drop(t, key);
++	pthread_mutex_unlock(&g_lock);
++}
++
++
++/*
++ *
++ * Shaders and pipelines
++ *
++ */
++
++static void
++add_inputs(struct text *t, uint32_t inputs)
++{
++	if (inputs == 0) {
++		add(t, "?");
++	}
++	for (uint32_t i = 0, n = 0; i < 32; i++) {
++		if (inputs >> i & 1) {
++			add(t, "%s%u", n++ > 0 ? "+" : "", i);
++		}
++	}
++}
++
++//! The line of @p s; empty if there have been enough.
++static struct text
++shader_text(const struct shader *s)
++{
++	struct text t = {0};
++	if (g_shader_lines == SHADER_LINES) {
++		return t;
++	}
++	g_shader_lines++;
++	add(&t, "draw log: pixel shader %.12s: sha256 %s, %zu bytes; bindings", s->hash, s->hash, s->size);
++	for (uint32_t i = 0; i < s->place_count; i++) {
++		const struct place *p = &s->places[i];
++		add(&t, "%s %u.%u %s", i > 0 ? "," : "", p->set, p->binding, k_place_names[p->kind]);
++		if (p->count != 1) {
++			add(&t, " x%u", p->count);
++		}
++	}
++	add(&t, "%s%s; reads", s->place_count == 0 ? " none" : "", s->push_constants ? ", push constants" : "");
++	for (uint32_t i = 0; i < s->read_count; i++) {
++		const struct read *r = &s->reads[i];
++		add(&t, "%s %u.%u[", i > 0 ? "," : "", r->set, r->binding);
++		if (r->element >= 0) {
++			add(&t, "%d", r->element);
++		} else {
++			add(&t, "input ");
++			add_inputs(&t, r->element_inputs);
++		}
++		add(&t, "] at input ");
++		add_inputs(&t, r->position_inputs);
++		add(&t, " for ");
++		for (int c = 0; c < 4; c++) {
++			if (r->components >> c & 1) {
++				add(&t, "%c", "rgba"[c]);
++			}
++		}
++	}
++	add(&t, "%s", s->read_count == 0 ? " none followed" : "");
++	add(&t, "%s", g_shader_lines == SHADER_LINES ? "; no more pixel shaders are listed" : "");
++	return t;
++}
++
++//! The kept shader of @p code, logged if it is new; NULL if it is no pixel shader. Takes the lock.
++static const struct shader *
++shader_of(const uint32_t *code, size_t size)
++{
++	struct shader *s = malloc(sizeof(*s)), *r = NULL;
++	struct text t = {0};
++	if (s == NULL || !shader_read(s, code, size)) {
++		free(s);
++		return NULL;
++	}
++	pthread_mutex_lock(&g_lock);
++	for (uint32_t i = 0; i < g_shader_count && r == NULL; i++) {
++		r = memcmp(g_shaders[i]->hash, s->hash, sizeof(s->hash)) == 0 ? g_shaders[i] : NULL;
++	}
++	if (r == NULL && g_shader_count < SHADERS_MAX) {
++		r = g_shaders[g_shader_count++] = s;
++		s = NULL;
++		t = shader_text(r);
++	} else if (r == NULL) {
++		g_not_followed++;
++	}
++	pthread_mutex_unlock(&g_lock);
++	free(s);
++	// Hundreds at once when the compositor starts: written here, not left to a queue that may be full.
++	if (t.used > 0) {
++		g_say(t.s, false);
++	}
++	return r;
++}
++
++void
++draw_log_module(VkShaderModule module, const uint32_t *code, size_t size)
++{
++	const struct shader *s = shader_of(code, size);
++	if (s == NULL) {
++		return;
++	}
++	pthread_mutex_lock(&g_lock);
++	struct shader_ref *m = make(&g_modules, KEY(module), sizeof(*m));
++	if (m != NULL) {
++		m->shader = s;
++	}
++	pthread_mutex_unlock(&g_lock);
++}
++
++void
++draw_log_module_gone(VkShaderModule module)
++{
++	gone(&g_modules, KEY(module));
++}
++
++void
++draw_log_pipelines(uint32_t count, const VkGraphicsPipelineCreateInfo *infos, const VkPipeline *pipelines)
++{
++	for (uint32_t i = 0; i < count; i++) {
++		const struct shader *s = NULL;
++		uint32_t specialised = 0;
++		if (pipelines[i] == VK_NULL_HANDLE) {
++			continue;
++		}
++		for (uint32_t k = 0; k < infos[i].stageCount; k++) {
++			const VkPipelineShaderStageCreateInfo *st = &infos[i].pStages[k];
++			if (st->stage != VK_SHADER_STAGE_FRAGMENT_BIT) {
++				continue;
++			}
++			specialised = st->pSpecializationInfo != NULL ? st->pSpecializationInfo->mapEntryCount : 0;
++			for (const VkBaseInStructure *n = st->pNext; n != NULL && st->module == VK_NULL_HANDLE; n = n->pNext) {
++				if (n->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
++					const VkShaderModuleCreateInfo *ci = (const VkShaderModuleCreateInfo *)n;
++					s = shader_of(ci->pCode, ci->codeSize);
++				}
++			}
++			pthread_mutex_lock(&g_lock);
++			const struct shader_ref *m = find(&g_modules, KEY(st->module));
++			s = m != NULL ? m->shader : s;
++			pthread_mutex_unlock(&g_lock);
++		}
++		pthread_mutex_lock(&g_lock);
++		for (const VkBaseInStructure *n = infos[i].pNext; n != NULL && s == NULL; n = n->pNext) {
++			if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) {
++				const VkPipelineLibraryCreateInfoKHR *l = (const VkPipelineLibraryCreateInfoKHR *)n;
++				for (uint32_t k = 0; k < l->libraryCount && s == NULL; k++) {
++					const struct shader_ref *p = find(&g_pipelines, KEY(l->pLibraries[k]));
++					s = p != NULL ? p->shader : NULL;
++					specialised = p != NULL ? p->specialised : 0;
++				}
++			}
++		}
++		struct shader_ref *p = make(&g_pipelines, KEY(pipelines[i]), sizeof(*p));
++		if (p != NULL) {
++			p->shader = s;
++			p->specialised = specialised;
++		}
++		pthread_mutex_unlock(&g_lock);
++	}
++}
++
++void
++draw_log_pipeline_gone(VkPipeline pipeline)
++{
++	gone(&g_pipelines, KEY(pipeline));
++}
++
++
++/*
++ *
++ * Images, views, passes
++ *
++ */
++
++void
++draw_log_image(VkImage image, const VkImageCreateInfo *ci)
++{
++	pthread_mutex_lock(&g_lock);
++	struct image *i = make(&g_images, KEY(image), sizeof(*i));
++	if (i != NULL) {
++		i->format = ci->format;
++		i->width = ci->extent.width;
++		i->height = ci->extent.height;
++		i->picture = is_video(ci->format) ? ++g_pictures : 0;
++	}
++	pthread_mutex_unlock(&g_lock);
++}
++
++void
++draw_log_image_gone(VkImage image)
++{
++	gone(&g_images, KEY(image));
++}
++
++void
++draw_log_view(VkImageView view, const VkImageViewCreateInfo *ci, VkFormat given, bool display)
++{
++	pthread_mutex_lock(&g_lock);
++	struct view *v = make(&g_views, KEY(view), sizeof(*v));
++	const struct image *i = find(&g_images, KEY(ci->image));
++	if (v != NULL) {
++		v->asked = ci->format;
++		v->given = given;
++		v->display = display;
++		if (i != NULL) {
++			v->image_format = i->format;
++			v->width = i->width;
++			v->height = i->height;
++			v->picture = i->picture;
++		}
++	}
++	pthread_mutex_unlock(&g_lock);
++}
++
++void
++draw_log_view_gone(VkImageView view)
++{
++	gone(&g_views, KEY(view));
++}
++
++static struct pass *
++pass_make(VkRenderPass pass, uint32_t subpasses)
++{
++	struct pass *p = make(&g_passes, KEY(pass), sizeof(*p));
++	if (p != NULL) {
++		p->subpasses = subpasses;
++		memset(p->colour, 0xff, sizeof(p->colour));
++		memset(p->resolve, 0xff, sizeof(p->resolve));
++	}
++	return p;
++}
++
++#define PASS_FILL(NAME, INFO)                                                                                          \
++	void NAME(VkRenderPass pass, const INFO *ci)                                                                   \
++	{                                                                                                              \
++		pthread_mutex_lock(&g_lock);                                                                           \
++		struct pass *p = pass_make(pass, ci->subpassCount);                                                    \
++		for (uint32_t i = 0; p != NULL && i < ci->subpassCount && i < PASS_VIEWS; i++) {                       \
++			if (ci->pSubpasses[i].colorAttachmentCount > 0) {                                              \
++				p->colour[i] = ci->pSubpasses[i].pColorAttachments[0].attachment;                      \
++				p->resolve[i] = ci->pSubpasses[i].pResolveAttachments != NULL                          \
++				                    ? ci->pSubpasses[i].pResolveAttachments[0].attachment              \
++				                    : VK_ATTACHMENT_UNUSED;                                            \
++			}                                                                                              \
++		}                                                                                                      \
++		pthread_mutex_unlock(&g_lock);                                                                         \
++	}
++PASS_FILL(draw_log_pass, VkRenderPassCreateInfo)
++PASS_FILL(draw_log_pass2, VkRenderPassCreateInfo2)
++
++void
++draw_log_pass_gone(VkRenderPass pass)
++{
++	gone(&g_passes, KEY(pass));
++}
++
++void
++draw_log_framebuffer(VkFramebuffer fb, const VkFramebufferCreateInfo *ci)
++{
++	pthread_mutex_lock(&g_lock);
++	struct framebuffer *f = make(&g_fbs, KEY(fb), sizeof(*f));
++	const bool imageless = (ci->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT) != 0;
++	for (uint32_t i = 0; f != NULL && !imageless && i < ci->attachmentCount && i < PASS_VIEWS; i++) {
++		f->views[i] = ci->pAttachments[i];
++	}
++	pthread_mutex_unlock(&g_lock);
++}
++
++void
++draw_log_framebuffer_gone(VkFramebuffer fb)
++{
++	gone(&g_fbs, KEY(fb));
++}
++
++
++/*
++ *
++ * Descriptor sets
++ *
++ */
++
++static void
++set_put(struct set *s, uint32_t binding, uint32_t element, VkImageView view)
++{
++	uint32_t i = 0;
++	while (s != NULL && i < s->count && (s->images[i].binding != binding || s->images[i].element != element)) {
++		i++;
++	}
++	if (s == NULL || i == SET_IMAGES) {
++		g_not_followed++;
++		return;
++	}
++	s->count = i == s->count ? i + 1 : s->count;
++	s->images[i] = (struct set_image){binding, element, view};
++}
++
++static struct set *
++set_get(VkDescriptorSet set)
++{
++	struct set *s = find(&g_sets, KEY(set));
++	return s != NULL ? s : make(&g_sets, KEY(set), sizeof(*s));
++}
++
++//! A new set holds nothing, whatever a freed one of the same handle held.
++void
++draw_log_sets_new(uint32_t count, const VkDescriptorSet *sets)
++{
++	pthread_mutex_lock(&g_lock);
++	for (uint32_t i = 0; i < count; i++) {
++		drop(&g_sets, KEY(sets[i]));
++	}
++	pthread_mutex_unlock(&g_lock);
++}
++
++void
++draw_log_sets_written(uint32_t write_count,
++                      const VkWriteDescriptorSet *writes,
++                      uint32_t copy_count,
++                      const VkCopyDescriptorSet *copies)
++{
++	pthread_mutex_lock(&g_lock);
++	for (uint32_t i = 0; i < write_count; i++) {
++		const VkWriteDescriptorSet *w = &writes[i];
++		if (!holds_image(w->descriptorType)) {
++			continue;
++		}
++		struct set *s = set_get(w->dstSet);
++		for (uint32_t k = 0; k < w->descriptorCount; k++) {
++			set_put(s, w->dstBinding, w->dstArrayElement + k, w->pImageInfo[k].imageView);
++		}
++	}
++	for (uint32_t i = 0; i < copy_count; i++) {
++		const VkCopyDescriptorSet *c = &copies[i];
++		const struct set *from = find(&g_sets, KEY(c->srcSet));
++		// Copied first: the two may be the same set.
++		struct set kept = from != NULL ? *from : (struct set){0};
++		for (uint32_t k = 0; k < kept.count; k++) {
++			const struct set_image *im = &kept.images[k];
++			if (im->binding == c->srcBinding && im->element >= c->srcArrayElement &&
++			    im->element - c->srcArrayElement < c->descriptorCount) {
++				set_put(set_get(c->dstSet), c->dstBinding, im->element - c->srcArrayElement + c->dstArrayElement,
++				        im->view);
++			}
++		}
++	}
++	pthread_mutex_unlock(&g_lock);
++}
++
++void
++draw_log_template(VkDescriptorUpdateTemplate t, const VkDescriptorUpdateTemplateCreateInfo *ci)
++{
++	pthread_mutex_lock(&g_lock);
++	struct template *n = make(&g_templates, KEY(t), sizeof(*n));
++	for (uint32_t i = 0; n != NULL && i < ci->descriptorUpdateEntryCount; i++) {
++		const VkDescriptorUpdateTemplateEntry *e = &ci->pDescriptorUpdateEntries[i];
++		if (!holds_image(e->descriptorType)) {
++			continue;
++		}
++		if (n->count == ARRAY_LEN(n->e)) {
++			g_not_followed++;
++			break;
++		}
++		n->e[n->count].binding = e->dstBinding;
++		n->e[n->count].element = e->dstArrayElement;
++		n->e[n->count].count = e->descriptorCount;
++		n->e[n->count].offset = e->offset;
++		n->e[n->count++].stride = e->stride;
++	}
++	pthread_mutex_unlock(&g_lock);
++}
++
++void
++draw_log_template_gone(VkDescriptorUpdateTemplate t)
++{
++	gone(&g_templates, KEY(t));
++}
++
++void
++draw_log_template_used(VkDescriptorSet set, VkDescriptorUpdateTemplate t, const void *data)
++{
++	pthread_mutex_lock(&g_lock);
++	const struct template *n = find(&g_templates, KEY(t));
++	struct set *s = n != NULL && n->count > 0 ? set_get(set) : NULL;
++	for (uint32_t i = 0; s != NULL && i < n->count; i++) {
++		for (uint32_t k = 0; k < n->e[i].count; k++) {
++			VkDescriptorImageInfo info;
++			memcpy(&info, (const char *)data + n->e[i].offset + k * n->e[i].stride, sizeof(info));
++			set_put(s, n->e[i].binding, n->e[i].element + k, info.imageView);
++		}
++	}
++	pthread_mutex_unlock(&g_lock);
++}
++
++
++/*
++ *
++ * Command buffers
++ *
++ */
++
++static struct cmd *
++cmd_get(VkCommandBuffer cmd)
++{
++	struct cmd *c = find(&g_cmds, KEY(cmd));
++	return c != NULL ? c : make(&g_cmds, KEY(cmd), sizeof(*c));
++}
++
++void
++draw_log_cmd_begin(VkCommandBuffer cmd)
++{
++	pthread_mutex_lock(&g_lock);
++	struct cmd *c = cmd_get(cmd);
++	if (c != NULL) {
++		for (uint32_t i = 0; i < SET_SLOTS; i++) {
++			free(c->pushed[i]);
++		}
++		memset((char *)c + sizeof(c->node), 0, sizeof(*c) - sizeof(c->node));
++	}
++	pthread_mutex_unlock(&g_lock);
++}
++
++void
++draw_log_begin_pass(VkCommandBuffer cmd, const VkRenderPassBeginInfo *info)
++{
++	pthread_mutex_lock(&g_lock);
++	struct cmd *c = cmd_get(cmd);
++	const struct pass *p = find(&g_passes, KEY(info->renderPass));
++	const struct framebuffer *f = find(&g_fbs, KEY(info->framebuffer));
++	if (c != NULL) {
++		c->in_pass = p != NULL;
++		c->subpass = 0;
++		c->subpasses = p != NULL ? p->subpasses : 0;
++		memset(c->views, 0, sizeof(c->views));
++		if (p != NULL) {
++			memcpy(c->colour, p->colour, sizeof(c->colour));
++			memcpy(c->resolve, p->resolve, sizeof(c->resolve));
++		}
++		if (f != NULL) {
++			memcpy(c->views, f->views, sizeof(c->views));
++		}
++		for (const VkBaseInStructure *n = info->pNext; n != NULL; n = n->pNext) {
++			if (n->sType == VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO) {
++				const VkRenderPassAttachmentBeginInfo *a = (const VkRenderPassAttachmentBeginInfo *)n;
++				for (uint32_t i = 0; i < a->attachmentCount && i < PASS_VIEWS; i++) {
++					c->views[i] = a->pAttachments[i];
++				}
++			}
++		}
++	}
++	pthread_mutex_unlock(&g_lock);
++}
++
++void
++draw_log_begin_rendering(VkCommandBuffer cmd, const VkRenderingInfo *info)
++{
++	pthread_mutex_lock(&g_lock);
++	struct cmd *c = cmd_get(cmd);
++	if (c != NULL) {
++		const VkRenderingAttachmentInfo *a = info->colorAttachmentCount > 0 ? info->pColorAttachments : NULL;
++		c->in_pass = true;
++		c->subpass = 0;
++		c->subpasses = 1;
++		c->colour[0] = 0;
++		c->resolve[0] = 1;
++		c->views[0] = a != NULL ? a->imageView : VK_NULL_HANDLE;
++		c->views[1] = a != NULL && a->resolveMode != VK_RESOLVE_MODE_NONE ? a->resolveImageView : VK_NULL_HANDLE;
++	}
++	pthread_mutex_unlock(&g_lock);
++}
++
++void
++draw_log_next_subpass(VkCommandBuffer cmd)
++{
++	pthread_mutex_lock(&g_lock);
++	struct cmd *c = find(&g_cmds, KEY(cmd));
++	if (c != NULL) {
++		c->subpass++;
++	}
++	pthread_mutex_unlock(&g_lock);
++}
++
++void
++draw_log_end_pass(VkCommandBuffer cmd)
++{
++	pthread_mutex_lock(&g_lock);
++	struct cmd *c = find(&g_cmds, KEY(cmd));
++	if (c != NULL) {
++		c->in_pass = false;
++	}
++	pthread_mutex_unlock(&g_lock);
++}
++
++void
++draw_log_bind_pipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline)
++{
++	if (point != VK_PIPELINE_BIND_POINT_GRAPHICS) {
++		return;
++	}
++	pthread_mutex_lock(&g_lock);
++	struct cmd *c = cmd_get(cmd);
++	if (c != NULL) {
++		c->pipeline = pipeline;
++	}
++	pthread_mutex_unlock(&g_lock);
++}
++
++void
++draw_log_bind_sets(
++    VkCommandBuffer cmd, VkPipelineBindPoint point, uint32_t first, uint32_t count, const VkDescriptorSet *sets)
++{
++	if (point != VK_PIPELINE_BIND_POINT_GRAPHICS) {
++		return;
++	}
++	pthread_mutex_lock(&g_lock);
++	struct cmd *c = cmd_get(cmd);
++	for (uint32_t i = 0; c != NULL && i < count && first + i < SET_SLOTS; i++) {
++		c->sets[first + i] = sets[i];
++	}
++	pthread_mutex_unlock(&g_lock);
++}
++
++void
++draw_log_push_set(
++    VkCommandBuffer cmd, VkPipelineBindPoint point, uint32_t set, uint32_t count, const VkWriteDescriptorSet *writes)
++{
++	if (point != VK_PIPELINE_BIND_POINT_GRAPHICS || set >= SET_SLOTS) {
++		return;
++	}
++	pthread_mutex_lock(&g_lock);
++	struct cmd *c = cmd_get(cmd);
++	if (c != NULL && c->pushed[set] == NULL) {
++		c->pushed[set] = calloc(1, sizeof(struct set));
++	}
++	if (c != NULL && c->pushed[set] != NULL) {
++		c->sets[set] = VK_NULL_HANDLE;
++		for (uint32_t i = 0; i < count; i++) {
++			for (uint32_t k = 0; holds_image(writes[i].descriptorType) && k < writes[i].descriptorCount; k++) {
++				set_put(c->pushed[set], writes[i].dstBinding, writes[i].dstArrayElement + k,
++				        writes[i].pImageInfo[k].imageView);
++			}
++		}
++	}
++	pthread_mutex_unlock(&g_lock);
++}
++
++
++/*
++ *
++ * Draws
++ *
++ */
++
++//! A picture in one of the places of a draw's shader.
++struct used
++{
++	uint32_t set, binding, element;
++	const struct view *view;
++};
++
++static void
++add_target(struct text *t, const struct view *v)
++{
++	add(t, "%s of view format %d", v->display ? "the display" : "an image of its own", v->asked);
++	if (v->given != v->asked) {
++		add(t, " (given %d)", v->given);
++	}
++}
++
++static const struct view *
++target_of(const struct cmd *c, const uint32_t attachment[PASS_VIEWS])
++{
++	const uint32_t a = c->in_pass && c->subpass < PASS_VIEWS ? attachment[c->subpass] : VK_ATTACHMENT_UNUSED;
++	return a < PASS_VIEWS ? find(&g_views, KEY(c->views[a])) : NULL;
++}
++
++static uint64_t
++mix(uint64_t h, uint64_t v)
++{
++	return (h ^ v) * 0x100000001b3ull ^ h >> 29;
++}
++
++static void
++place_count(const struct used *u)
++{
++	struct place_stat *p = NULL;
++	for (uint32_t i = 0; i < g.place_count && p == NULL; i++) {
++		struct place_stat *q = &g.places[i];
++		p = q->set == u->set && q->binding == u->binding && q->element == u->element ? q : NULL;
++	}
++	if (p == NULL) {
++		if (g.place_count == PLACE_STATS) {
++			return;
++		}
++		p = &g.places[g.place_count++];
++		*p = (struct place_stat){.set = u->set, .binding = u->binding, .element = u->element};
++	}
++	const uint32_t picture = u->view->picture;
++	bool seen = false;
++	for (uint32_t i = 0; i < p->different; i++) {
++		seen = seen || p->seen[i] == picture;
++	}
++	if (!seen && p->different < PICTURES_SEEN) {
++		p->seen[p->different++] = picture;
++	}
++	p->changes += p->draws > 0 && p->last != picture ? 1 : 0;
++	p->last = picture;
++	p->draws++;
++}
++
++static void
++summary(int64_t now)
++{
++	struct text t = {0};
++	add(&t, "draw log: over %.1f s: %u draws recorded into the display or with a video, %u with a video",
++	    (double)(now - g.since_ns) / 1e9, g.draws, g.video);
++	for (uint32_t i = 0; i < g.kind_count; i++) {
++		if (g.kinds[i].draws > 0) {
++			add(&t, "; kind %u%s x%u", i + 1, g.kinds[i].video ? " (video)" : "", g.kinds[i].draws);
++		}
++		g.kinds[i].draws = 0;
++	}
++	for (uint32_t i = 0; i < g.place_count; i++) {
++		const struct place_stat *p = &g.places[i];
++		add(&t, "; place %u.%u[%u]: %u%s video pictures, changed %u times in %u draws", p->set, p->binding, p->element,
++		    p->different, p->different == PICTURES_SEEN ? " or more" : "", p->changes, p->draws);
++	}
++	add(&t, "; a video bound but not read by the shader %u, draws without a known pixel shader %u, kinds not listed %u, "
++	        "not followed %u",
++	    g.video_unused, g.no_pipeline, g.more_kinds, g_not_followed);
++	g_say(t.s, true);
++	if (++g.summaries == SUMMARY_LINES) {
++		g_say("draw log: no more summaries", true);
++	}
++	g.place_count = 0;
++	g.draws = g.video = g.video_unused = g.no_pipeline = 0;
++	g.since_ns = now;
++}
++
++static void
++kind_line(uint32_t number,
++          const struct cmd *c,
++          const struct shader_ref *p,
++          const struct view *to,
++          const struct view *resolved,
++          const struct used *used,
++          uint32_t used_count,
++          bool video)
++{
++	struct text t = {0};
++	add(&t, "draw log: kind %u: %s, pixel shader %.12s", number, video ? "samples a video" : "no video",
++	    p != NULL && p->shader != NULL ? p->shader->hash : "not seen");
++	if (p != NULL && p->specialised > 0) {
++		add(&t, " (with %u constants of its pipeline)", p->specialised);
++	}
++	add(&t, ", into ");
++	if (to != NULL) {
++		add_target(&t, to);
++		add(&t, ", subpass %u of %u", c->subpass + 1, c->subpasses);
++	} else {
++		add(&t, "a target not seen");
++	}
++	if (resolved != NULL) {
++		add(&t, ", resolved into ");
++		add_target(&t, resolved);
++	}
++	add(&t, "; pictures:");
++	for (uint32_t i = 0; i < used_count; i++) {
++		const struct view *v = used[i].view;
++		add(&t, "%s %u.%u[%u] ", i > 0 ? "," : "", used[i].set, used[i].binding, used[i].element);
++		if (v == NULL) {
++			add(&t, "none");
++			continue;
++		}
++		if (v->picture != 0) {
++			add(&t, "video picture %u, ", v->picture);
++		}
++		add(&t, "view format %d of format %d, %ux%u", v->asked, v->image_format, v->width, v->height);
++	}
++	add(&t, "%s", used_count == 0 ? " none" : "");
++	g_say(t.s, true);
++}
++
++void
++draw_log_draw(VkCommandBuffer cmd)
++{
++	struct used used[SET_IMAGES];
++	uint32_t used_count = 0;
++	bool video = false, bound_video = false;
++	pthread_mutex_lock(&g_lock);
++	const struct cmd *c = find(&g_cmds, KEY(cmd));
++	if (c == NULL) {
++		pthread_mutex_unlock(&g_lock);
++		return;
++	}
++	const struct shader_ref *p = find(&g_pipelines, KEY(c->pipeline));
++	const struct shader *s = p != NULL ? p->shader : NULL;
++	for (uint32_t i = 0; i < SET_SLOTS; i++) {
++		const struct set *in = c->sets[i] != VK_NULL_HANDLE ? find(&g_sets, KEY(c->sets[i])) : c->pushed[i];
++		for (uint32_t k = 0; in != NULL && k < in->count; k++) {
++			const struct set_image *im = &in->images[k];
++			const struct view *v = find(&g_views, KEY(im->view));
++			const bool is = v != NULL && (v->picture != 0 || is_video(v->asked));
++			// Without a known shader every picture bound counts.
++			bool read = s == NULL;
++			for (uint32_t n = 0; s != NULL && n < s->place_count; n++) {
++				read = read || (s->places[n].kind == PLACE_IMAGE && s->places[n].set == i &&
++				                s->places[n].binding == im->binding);
++			}
++			bound_video = bound_video || is;
++			if (read && used_count < ARRAY_LEN(used)) {
++				used[used_count++] = (struct used){i, im->binding, im->element, v};
++				video = video || is;
++			}
++		}
++	}
++	const struct view *to = target_of(c, c->colour), *resolved = target_of(c, c->resolve);
++	const bool display = (to != NULL && to->display) || (resolved != NULL && resolved->display);
++	if (!display && !bound_video) {
++		pthread_mutex_unlock(&g_lock);
++		return;
++	}
++	const int64_t now = now_ns();
++	g.since_ns = g.since_ns == 0 ? now : g.since_ns;
++	g.draws++;
++	g.no_pipeline += s == NULL ? 1 : 0;
++	g.video_unused += bound_video && !video ? 1 : 0;
++
++	uint64_t key = mix(mix(0xcbf29ce484222325ull, KEY(s)), p != NULL ? p->specialised : 0);
++	key = mix(mix(key, c->subpass), c->subpasses);
++	key = mix(key, to != NULL ? (uint64_t)to->asked << 1 | to->display : 0);
++	key = mix(key, resolved != NULL ? (uint64_t)resolved->asked << 1 | resolved->display : 0);
++	for (uint32_t i = 0; i < used_count; i++) {
++		key = mix(mix(mix(key, used[i].set), used[i].binding), used[i].element);
++		key = mix(key, used[i].view != NULL ? (uint64_t)used[i].view->asked << 1 | (used[i].view->picture != 0) : 0);
++	}
++	uint32_t k = 0;
++	while (k < g.kind_count && g.kinds[k].key != key) {
++		k++;
++	}
++	if (k == g.kind_count && k < KINDS_MAX) {
++		g.kinds[g.kind_count++] = (struct kind){.key = key, .video = video};
++		kind_line(k + 1, c, p, to, resolved, used, used_count, video);
++	}
++	if (k < KINDS_MAX) {
++		g.kinds[k].draws++;
++	} else {
++		g.more_kinds++;
++	}
++
++	if (video) {
++		g.video++;
++		g.video_total++;
++		g.first_video_ns = g.first_video_ns == 0 ? now : g.first_video_ns;
++		uint32_t *traced = now - g.first_video_ns < TRACE_AGAIN_NS ? &g.traced : &g.traced_again;
++		struct text t = {0};
++		add(&t, "draw log: video draw %" PRIu64 ": kind %u", g.video_total, k + 1);
++		for (uint32_t i = 0; i < used_count; i++) {
++			if (used[i].view != NULL && used[i].view->picture != 0) {
++				add(&t, ", %u.%u[%u] picture %u", used[i].set, used[i].binding, used[i].element,
++				    used[i].view->picture);
++				place_count(&used[i]);
++			}
++		}
++		if (*traced < TRACED_DRAWS) {
++			(*traced)++;
++			g_say(t.s, true);
++		}
++	}
++	if (now - g.since_ns >= SUMMARY_NS && g.summaries < SUMMARY_LINES) {
++		summary(now);
++	}
++	pthread_mutex_unlock(&g_lock);
++}
++
++
++/*
++ *
++ * Start
++ *
++ */
++
++bool
++draw_log_on(void)
++{
++	static int known; // 1 no, 2 yes
++	int k = __atomic_load_n(&known, __ATOMIC_RELAXED);
++	if (k == 0) {
++		const char *e = getenv(DRAW_LOG_ENV);
++		k = e != NULL && strcmp(e, "1") == 0 ? 2 : 1;
++		__atomic_store_n(&known, k, __ATOMIC_RELAXED);
++	}
++	return k == 2;
++}
++
++void
++draw_log_init(const pthread_mutexattr_t *attr, void (*say)(const char *text, bool frame))
++{
++	g_say = say;
++	pthread_mutex_init(&g_lock, attr);
++}
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/draw_log.h b/src/xrt/targets/steamvr_drv/display_layer/draw_log.h
+new file mode 100644
+index 00000000..deededd3
+--- /dev/null
++++ b/src/xrt/targets/steamvr_drv/display_layer/draw_log.h
+@@ -0,0 +1,111 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  What a compositor draws, for the display layer's log: which pixel
++ *         shader goes over a video's picture or into the display, which picture
++ *         is in which of its places, and what it is drawn into.
++ *
++ * Only with OVRD_DISPLAY_DRAW_LOG=1. It is told of calls and never changes one.
++ * Shaders appear as the SHA-256 of what the compositor handed over (the same as
++ * sha256sum of the .spv file, if that is handed over unchanged), the numbers of
++ * their bindings and inputs, and nothing else of them is kept.
++ *
++ * The lines, all beginning with "draw log:" (their number is limited):
++ * - "pixel shader": one per shader, when it is made: its bindings
++ *   ("set.binding kind"), and for each picture it reads at which input's
++ *   position and which components of it are used ("reads 0.9[input 3] at
++ *   input 0 for r"). An input is named by its location; "?" is one that could
++ *   not be followed.
++ * - "kind N": the first draw of each kind that samples a video or goes into the
++ *   display: shader, target and its view's format (as asked for, and as given
++ *   by the layer if that is another), the pictures in the shader's places.
++ * - "video draw N": the pictures of single draws, in two windows.
++ * - "over S s": every 5 s how often each kind was drawn, and per place how many
++ *   different video pictures it held and how often that changed.
++ * Draws are counted when they are recorded into a command buffer.
++ */
++#pragma once
++
++#include <vulkan/vulkan.h>
++
++#include <pthread.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define DRAW_LOG_ENV "OVRD_DISPLAY_DRAW_LOG"
++
++//! Whether the log is asked for. The other functions are called only then.
++bool
++draw_log_on(void);
++
++//! Before any other thread runs: the attribute of its lock, and where whole lines go (@p frame: from a frame's path).
++void
++draw_log_init(const pthread_mutexattr_t *attr, void (*say)(const char *text, bool frame));
++
++void
++draw_log_module(VkShaderModule module, const uint32_t *code, size_t size);
++void
++draw_log_module_gone(VkShaderModule module);
++//! @p pipelines as the driver returned them (null handles are left out).
++void
++draw_log_pipelines(uint32_t count, const VkGraphicsPipelineCreateInfo *infos, const VkPipeline *pipelines);
++void
++draw_log_pipeline_gone(VkPipeline pipeline);
++
++void
++draw_log_image(VkImage image, const VkImageCreateInfo *ci);
++void
++draw_log_image_gone(VkImage image);
++//! @p given: the format the view was really made with; @p display: of one of the display's images.
++void
++draw_log_view(VkImageView view, const VkImageViewCreateInfo *ci, VkFormat given, bool display);
++void
++draw_log_view_gone(VkImageView view);
++
++void
++draw_log_pass(VkRenderPass pass, const VkRenderPassCreateInfo *ci);
++void
++draw_log_pass2(VkRenderPass pass, const VkRenderPassCreateInfo2 *ci);
++void
++draw_log_pass_gone(VkRenderPass pass);
++void
++draw_log_framebuffer(VkFramebuffer fb, const VkFramebufferCreateInfo *ci);
++void
++draw_log_framebuffer_gone(VkFramebuffer fb);
++
++void
++draw_log_sets_new(uint32_t count, const VkDescriptorSet *sets);
++void
++draw_log_sets_written(uint32_t write_count,
++                      const VkWriteDescriptorSet *writes,
++                      uint32_t copy_count,
++                      const VkCopyDescriptorSet *copies);
++void
++draw_log_template(VkDescriptorUpdateTemplate t, const VkDescriptorUpdateTemplateCreateInfo *ci);
++void
++draw_log_template_gone(VkDescriptorUpdateTemplate t);
++void
++draw_log_template_used(VkDescriptorSet set, VkDescriptorUpdateTemplate t, const void *data);
++
++void
++draw_log_cmd_begin(VkCommandBuffer cmd);
++void
++draw_log_begin_pass(VkCommandBuffer cmd, const VkRenderPassBeginInfo *info);
++void
++draw_log_begin_rendering(VkCommandBuffer cmd, const VkRenderingInfo *info);
++void
++draw_log_next_subpass(VkCommandBuffer cmd);
++void
++draw_log_end_pass(VkCommandBuffer cmd);
++void
++draw_log_bind_pipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline);
++void
++draw_log_bind_sets(
++    VkCommandBuffer cmd, VkPipelineBindPoint point, uint32_t first, uint32_t count, const VkDescriptorSet *sets);
++void
++draw_log_push_set(
++    VkCommandBuffer cmd, VkPipelineBindPoint point, uint32_t set, uint32_t count, const VkWriteDescriptorSet *writes);
++void
++draw_log_draw(VkCommandBuffer cmd);
+diff --git a/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c b/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
+index 11582644..2a7dc98c 100644
+--- a/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
++++ b/src/xrt/targets/steamvr_drv/display_layer/vk_layer_steamvr_display.c
+@@ -70,6 +70,8 @@
+  * GPU priority; default high),
+  * OVRD_DISPLAY_ENCODED=1 (drawing into an sRGB display does not encode; default:
+  * it does) or video (only the draws that sample a video do not),
++ * OVRD_DISPLAY_DRAW_LOG=1 (log which pixel shaders are drawn with, over which
++ * pictures and into what: draw_log.h; changes no call),
+  * OVRD_DISPLAY_VIDEO_SHADER=1 (a video is drawn with the layer's own pixel
+  * shader, which corrects the lenses and converts the picture: video_shader.h).
+  * Every 5 s while frames run it logs how long the compositor waited in
+@@ -96,6 +98,7 @@
+ 
+ #include "ovrd_display_fake.h"
+ #include "ovrd_display_proto.h"
++#include "draw_log.h"
+ #include "video_shader.h"
+ 
+ #include <vulkan/vk_layer.h>
+@@ -1329,6 +1332,13 @@ struct device
+ 	X(CmdDrawIndirect)                                                                                             \
+ 	X(CmdDrawIndexedIndirect)                                                                                      \
+ 	X(CmdBindPipeline)                                                                                             \
++	X(CmdNextSubpass)                                                                                              \
++	X(CmdNextSubpass2)                                                                                             \
++	X(CmdNextSubpass2KHR)                                                                                          \
++	X(CmdBeginRendering)                                                                                           \
++	X(CmdBeginRenderingKHR)                                                                                        \
++	X(CmdEndRendering)                                                                                             \
++	X(CmdEndRenderingKHR)                                                                                          \
+ 	X(CreateShaderModule)                                                                                          \
+ 	X(DestroyShaderModule)                                                                                         \
+ 	X(CreateGraphicsPipelines)                                                                                     \
+@@ -3356,6 +3366,9 @@ layer_CreateRenderPass(VkDevice device,
+ 	if (r == VK_SUCCESS) {
+ 		pass_start_add(*out, start);
+ 	}
++	if (r == VK_SUCCESS && draw_log_on()) {
++		draw_log_pass(*out, ci);
++	}
+ 	VkAttachmentDescription a[16];
+ 	bool srgb = false;
+ 	for (uint32_t i = 0; i < ci->attachmentCount && ci->attachmentCount <= ARRAY_LEN(a); i++) {
+@@ -3410,6 +3423,9 @@ create_render_pass2(struct device *d,
+ 	if (r == VK_SUCCESS) {
+ 		pass_start_add(*out, start);
+ 	}
++	if (r == VK_SUCCESS && draw_log_on()) {
++		draw_log_pass2(*out, ci);
++	}
+ 	VkAttachmentDescription2 a[16];
+ 	bool srgb = false;
+ 	for (uint32_t i = 0; i < ci->attachmentCount && ci->attachmentCount <= ARRAY_LEN(a); i++) {
+@@ -3484,6 +3500,9 @@ layer_DestroyRenderPass(VkDevice device, VkRenderPass pass, const VkAllocationCa
+ 			d->DestroyRenderPass(device, ours[i], NULL);
+ 		}
+ 	}
++	if (draw_log_on()) {
++		draw_log_pass_gone(pass);
++	}
+ 	d->DestroyRenderPass(device, pass, alloc);
+ }
+ 
+@@ -3514,6 +3533,9 @@ layer_DestroyImageView(VkDevice device, VkImageView view, const VkAllocationCall
+ 			DEV(device)->DestroyImageView(device, plain, NULL);
+ 		}
+ 	}
++	if (draw_log_on()) {
++		draw_log_view_gone(view);
++	}
+ 	DEV(device)->DestroyImageView(device, view, alloc);
+ }
+ 
+@@ -3566,6 +3588,9 @@ layer_CreateFramebuffer(VkDevice device,
+ {
+ 	VkResult r = DEV(device)->CreateFramebuffer(device, ci, alloc, out);
+ 	bool plain = false;
++	if (r == VK_SUCCESS && draw_log_on()) {
++		draw_log_framebuffer(*out, ci);
++	}
+ 	if (r != VK_SUCCESS || (ci->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT) != 0) {
+ 		return r;
+ 	}
+@@ -3607,6 +3632,9 @@ layer_DestroyFramebuffer(VkDevice device, VkFramebuffer fb, const VkAllocationCa
+ 			DEV(device)->DestroyFramebuffer(device, plain, NULL);
+ 		}
+ 	}
++	if (draw_log_on()) {
++		draw_log_framebuffer_gone(fb);
++	}
+ 	DEV(device)->DestroyFramebuffer(device, fb, alloc);
+ }
+ 
+@@ -3646,6 +3674,9 @@ static VKAPI_ATTR void VKAPI_CALL
+ layer_CmdBeginRenderPass(VkCommandBuffer cmd, const VkRenderPassBeginInfo *info, VkSubpassContents contents)
+ {
+ 	VkRenderPassBeginInfo to = *info;
++	if (draw_log_on()) {
++		draw_log_begin_pass(cmd, info);
++	}
+ 	to.renderPass = pass_for(info);
+ 	cull_begin(cmd, &to, contents);
+ 	by_draw_begin(cmd, &to, contents);
+@@ -3656,6 +3687,9 @@ static VKAPI_ATTR void VKAPI_CALL
+ layer_CmdBeginRenderPass2(VkCommandBuffer cmd, const VkRenderPassBeginInfo *info, const VkSubpassBeginInfo *sub)
+ {
+ 	VkRenderPassBeginInfo to = *info;
++	if (draw_log_on()) {
++		draw_log_begin_pass(cmd, info);
++	}
+ 	to.renderPass = pass_for(info);
+ 	cull_begin(cmd, &to, sub->contents);
+ 	by_draw_begin(cmd, &to, sub->contents);
+@@ -3666,6 +3700,9 @@ static VKAPI_ATTR void VKAPI_CALL
+ layer_CmdBeginRenderPass2KHR(VkCommandBuffer cmd, const VkRenderPassBeginInfo *info, const VkSubpassBeginInfo *sub)
+ {
+ 	VkRenderPassBeginInfo to = *info;
++	if (draw_log_on()) {
++		draw_log_begin_pass(cmd, info);
++	}
+ 	to.renderPass = pass_for(info);
+ 	cull_begin(cmd, &to, sub->contents);
+ 	by_draw_begin(cmd, &to, sub->contents);
+@@ -4048,6 +4085,9 @@ static VKAPI_ATTR void VKAPI_CALL
+ layer_CmdEndRenderPass(VkCommandBuffer cmd)
+ {
+ 	by_draw_end(cmd);
++	if (draw_log_on()) {
++		draw_log_end_pass(cmd);
++	}
+ 	DEV(cmd)->CmdEndRenderPass(cmd);
+ }
+ 
+@@ -4055,6 +4095,9 @@ static VKAPI_ATTR void VKAPI_CALL
+ layer_CmdEndRenderPass2(VkCommandBuffer cmd, const VkSubpassEndInfo *end)
+ {
+ 	by_draw_end(cmd);
++	if (draw_log_on()) {
++		draw_log_end_pass(cmd);
++	}
+ 	DEV(cmd)->CmdEndRenderPass2(cmd, end);
+ }
+ 
+@@ -4062,6 +4105,9 @@ static VKAPI_ATTR void VKAPI_CALL
+ layer_CmdEndRenderPass2KHR(VkCommandBuffer cmd, const VkSubpassEndInfo *end)
+ {
+ 	by_draw_end(cmd);
++	if (draw_log_on()) {
++		draw_log_end_pass(cmd);
++	}
+ 	DEV(cmd)->CmdEndRenderPass2KHR(cmd, end);
+ }
+ 
+@@ -4083,6 +4129,9 @@ layer_CmdBeginQuery(VkCommandBuffer cmd, VkQueryPool pool, uint32_t query, VkQue
+ static VKAPI_ATTR void VKAPI_CALL
+ layer_CmdDraw(VkCommandBuffer cmd, uint32_t vertices, uint32_t instances, uint32_t first_vertex, uint32_t first_instance)
+ {
++	if (draw_log_on()) {
++		draw_log_draw(cmd);
++	}
+ 	by_draw(cmd);
+ 	video_shader_draw(cmd);
+ 	DEV(cmd)->CmdDraw(cmd, vertices, instances, first_vertex, first_instance);
+@@ -4096,6 +4145,9 @@ layer_CmdDrawIndexed(VkCommandBuffer cmd,
+                      int32_t vertex_offset,
+                      uint32_t first_instance)
+ {
++	if (draw_log_on()) {
++		draw_log_draw(cmd);
++	}
+ 	by_draw(cmd);
+ 	video_shader_draw(cmd);
+ 	DEV(cmd)->CmdDrawIndexed(cmd, indices, instances, first_index, vertex_offset, first_instance);
+@@ -4104,6 +4156,9 @@ layer_CmdDrawIndexed(VkCommandBuffer cmd,
+ static VKAPI_ATTR void VKAPI_CALL
+ layer_CmdDrawIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, uint32_t draws, uint32_t stride)
+ {
++	if (draw_log_on()) {
++		draw_log_draw(cmd);
++	}
+ 	by_draw(cmd);
+ 	video_shader_draw(cmd);
+ 	DEV(cmd)->CmdDrawIndirect(cmd, buffer, offset, draws, stride);
+@@ -4112,6 +4167,9 @@ layer_CmdDrawIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset,
+ static VKAPI_ATTR void VKAPI_CALL
+ layer_CmdDrawIndexedIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, uint32_t draws, uint32_t stride)
+ {
++	if (draw_log_on()) {
++		draw_log_draw(cmd);
++	}
+ 	by_draw(cmd);
+ 	video_shader_draw(cmd);
+ 	DEV(cmd)->CmdDrawIndexedIndirect(cmd, buffer, offset, draws, stride);
+@@ -4128,6 +4186,9 @@ layer_BeginCommandBuffer(VkCommandBuffer cmd, const VkCommandBufferBeginInfo *in
+ 		}
+ 		pthread_mutex_unlock(&g_plain);
+ 	}
++	if (draw_log_on()) {
++		draw_log_cmd_begin(cmd);
++	}
+ 	return DEV(cmd)->BeginCommandBuffer(cmd, info);
+ }
+ 
+@@ -4150,12 +4211,18 @@ layer_CmdBindDescriptorSets(VkCommandBuffer cmd,
+ 		}
+ 		pthread_mutex_unlock(&g_plain);
+ 	}
++	if (draw_log_on()) {
++		draw_log_bind_sets(cmd, point, first, count, sets);
++	}
+ 	DEV(cmd)->CmdBindDescriptorSets(cmd, point, layout, first, count, sets, dynamic_count, dynamic);
+ }
+ 
+ static void
+ pushed(VkCommandBuffer cmd, VkPipelineBindPoint point, uint32_t set, uint32_t count, const VkWriteDescriptorSet *w)
+ {
++	if (draw_log_on()) {
++		draw_log_push_set(cmd, point, set, count, w);
++	}
+ 	if (!follows_video() || point != VK_PIPELINE_BIND_POINT_GRAPHICS || set >= SET_SLOTS) {
+ 		return;
+ 	}
+@@ -4204,6 +4271,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL
+ layer_AllocateDescriptorSets(VkDevice device, const VkDescriptorSetAllocateInfo *info, VkDescriptorSet *sets)
+ {
+ 	VkResult r = DEV(device)->AllocateDescriptorSets(device, info, sets);
++	if (r == VK_SUCCESS && draw_log_on()) {
++		draw_log_sets_new(info->descriptorSetCount, sets);
++	}
+ 	if (r == VK_SUCCESS && follows_video()) {
+ 		pthread_mutex_lock(&g_plain);
+ 		for (uint32_t i = 0; i < info->descriptorSetCount; i++) {
+@@ -4242,12 +4312,18 @@ layer_UpdateDescriptorSets(VkDevice device,
+ 		}
+ 		pthread_mutex_unlock(&g_plain);
+ 	}
++	if (draw_log_on()) {
++		draw_log_sets_written(write_count, writes, copy_count, copies);
++	}
+ 	DEV(device)->UpdateDescriptorSets(device, write_count, writes, copy_count, copies);
+ }
+ 
+ static void
+ template_add(VkDescriptorUpdateTemplate t, const VkDescriptorUpdateTemplateCreateInfo *ci)
+ {
++	if (draw_log_on()) {
++		draw_log_template(t, ci);
++	}
+ 	if (!follows_video()) {
+ 		return;
+ 	}
+@@ -4278,6 +4354,9 @@ template_add(VkDescriptorUpdateTemplate t, const VkDescriptorUpdateTemplateCreat
+ static void
+ template_gone(VkDescriptorUpdateTemplate t)
+ {
++	if (draw_log_on()) {
++		draw_log_template_gone(t);
++	}
+ 	if (!follows_video() || t == VK_NULL_HANDLE) {
+ 		return;
+ 	}
+@@ -4293,6 +4372,9 @@ template_gone(VkDescriptorUpdateTemplate t)
+ static void
+ template_used(VkDescriptorSet set, VkDescriptorUpdateTemplate t, const void *data)
+ {
++	if (draw_log_on()) {
++		draw_log_template_used(set, t, data);
++	}
+ 	if (!follows_video()) {
+ 		return;
+ 	}
+@@ -4385,6 +4467,9 @@ layer_CreateImageView(VkDevice device, const VkImageViewCreateInfo *ci, const Vk
+ 		to.format = OVRD_DISPLAY_SCANOUT_FORMAT;
+ 	}
+ 	VkResult r = DEV(device)->CreateImageView(device, &to, alloc, out);
++	if (r == VK_SUCCESS && draw_log_on()) {
++		draw_log_view(*out, ci, to.format, ours);
++	}
+ 	if (r == VK_SUCCESS && plain) {
+ 		PLAIN_SET(g_plain_views, VK_NULL_HANDLE, *out);
+ 	}
+@@ -4399,9 +4484,26 @@ layer_CreateImageView(VkDevice device, const VkImageViewCreateInfo *ci, const Vk
+ }
+ 
+ /*
+- * Calls the layer sees only for its own pixel shader for a video (video_shader.h).
++ * Calls the layer sees only for its draw log (draw_log.h) and its own pixel shader for a video (video_shader.h).
+  */
+ 
++static VKAPI_ATTR VkResult VKAPI_CALL
++layer_CreateImage(VkDevice device, const VkImageCreateInfo *ci, const VkAllocationCallbacks *alloc, VkImage *out)
++{
++	VkResult r = DEV(device)->CreateImage(device, ci, alloc, out);
++	if (r == VK_SUCCESS) {
++		draw_log_image(*out, ci);
++	}
++	return r;
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++layer_DestroyImage(VkDevice device, VkImage image, const VkAllocationCallbacks *alloc)
++{
++	draw_log_image_gone(image);
++	DEV(device)->DestroyImage(device, image, alloc);
++}
++
+ static VKAPI_ATTR VkResult VKAPI_CALL
+ layer_CreateShaderModule(VkDevice device,
+                          const VkShaderModuleCreateInfo *ci,
+@@ -4409,6 +4511,9 @@ layer_CreateShaderModule(VkDevice device,
+                          VkShaderModule *out)
+ {
+ 	VkResult r = DEV(device)->CreateShaderModule(device, ci, alloc, out);
++	if (r == VK_SUCCESS && draw_log_on()) {
++		draw_log_module(*out, ci->pCode, ci->codeSize);
++	}
+ 	if (r == VK_SUCCESS && video_shader_on()) {
+ 		video_shader_module(*out, ci->pCode, ci->codeSize);
+ 	}
+@@ -4418,6 +4523,9 @@ layer_CreateShaderModule(VkDevice device,
+ static VKAPI_ATTR void VKAPI_CALL
+ layer_DestroyShaderModule(VkDevice device, VkShaderModule module, const VkAllocationCallbacks *alloc)
+ {
++	if (draw_log_on()) {
++		draw_log_module_gone(module);
++	}
+ 	if (video_shader_on()) {
+ 		video_shader_module_gone(module);
+ 	}
+@@ -4447,6 +4555,9 @@ layer_CreateGraphicsPipelines(VkDevice device,
+ {
+ 	VkResult r = DEV(device)->CreateGraphicsPipelines(device, cache, count, infos, alloc, out);
+ 	// Where some failed, their handles are null.
++	if (draw_log_on()) {
++		draw_log_pipelines(count, infos, out);
++	}
+ 	if (video_shader_on()) {
+ 		const struct video_shader_calls calls = video_calls(device);
+ 		video_shader_pipelines(&calls, cache, count, infos, out);
+@@ -4457,6 +4568,9 @@ layer_CreateGraphicsPipelines(VkDevice device,
+ static VKAPI_ATTR void VKAPI_CALL
+ layer_DestroyPipeline(VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks *alloc)
+ {
++	if (draw_log_on()) {
++		draw_log_pipeline_gone(pipeline);
++	}
+ 	if (video_shader_on()) {
+ 		const struct video_shader_calls calls = video_calls(device);
+ 		video_shader_pipeline_gone(&calls, pipeline);
+@@ -4506,6 +4620,9 @@ layer_CmdClearAttachments(VkCommandBuffer cmd,
+ static VKAPI_ATTR void VKAPI_CALL
+ layer_CmdBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline)
+ {
++	if (draw_log_on()) {
++		draw_log_bind_pipeline(cmd, point, pipeline);
++	}
+ 	if (video_shader_on() && point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+ 		pthread_mutex_lock(&g_plain);
+ 		struct cmd_state *c = cmd_of(cmd, true);
+@@ -4517,6 +4634,35 @@ layer_CmdBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline
+ 	DEV(cmd)->CmdBindPipeline(cmd, point, pipeline);
+ }
+ 
++static VKAPI_ATTR void VKAPI_CALL
++layer_CmdNextSubpass(VkCommandBuffer cmd, VkSubpassContents contents)
++{
++	draw_log_next_subpass(cmd);
++	DEV(cmd)->CmdNextSubpass(cmd, contents);
++}
++
++#define DRAW_LOG_CALLS(SUFFIX)                                                                                         \
++	static VKAPI_ATTR void VKAPI_CALL layer_CmdNextSubpass2##SUFFIX(                                               \
++	    VkCommandBuffer cmd, const VkSubpassBeginInfo *begin, const VkSubpassEndInfo *end)                         \
++	{                                                                                                              \
++		draw_log_next_subpass(cmd);                                                                            \
++		DEV(cmd)->CmdNextSubpass2##SUFFIX(cmd, begin, end);                                                    \
++	}                                                                                                              \
++	static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering##SUFFIX(VkCommandBuffer cmd,                         \
++	                                                                  const VkRenderingInfo *info)                 \
++	{                                                                                                              \
++		draw_log_begin_rendering(cmd, info);                                                                   \
++		DEV(cmd)->CmdBeginRendering##SUFFIX(cmd, info);                                                        \
++	}                                                                                                              \
++	static VKAPI_ATTR void VKAPI_CALL layer_CmdEndRendering##SUFFIX(VkCommandBuffer cmd)                           \
++	{                                                                                                              \
++		draw_log_end_pass(cmd);                                                                                \
++		DEV(cmd)->CmdEndRendering##SUFFIX(cmd);                                                                \
++	}
++
++DRAW_LOG_CALLS()
++DRAW_LOG_CALLS(KHR)
++
+ static VKAPI_ATTR void VKAPI_CALL
+ layer_DestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks *alloc)
+ {
+@@ -5165,6 +5311,7 @@ layer_locks_init(void)
+ 	pthread_mutex_init(&g_link.mutex, &g_lock_attr);
+ 	pthread_mutex_init(&g_objects, &g_lock_attr);
+ 	pthread_mutex_init(&g_query_mutex, &g_lock_attr);
++	draw_log_init(&g_lock_attr, layer_say);
+ 	video_shader_init(&g_lock_attr, layer_say);
+ }
+ 
+@@ -5544,7 +5691,7 @@ static const struct entry k_device_entries[] = {
+     E(DestroyFence),
+ };
+ 
+-//! Only with follows_video(), and only those the device has: other runs do not pay for them.
++//! Only with follows_video() or the draw log, and only those the device has: other runs do not pay for them.
+ static const struct entry k_by_draw_entries[] = {
+     E(CmdEndRenderPass),
+     E(CmdEndRenderPass2),
+@@ -5568,7 +5715,7 @@ static const struct entry k_by_draw_entries[] = {
+     E(UpdateDescriptorSetWithTemplateKHR),
+ };
+ 
+-//! The same with video_shader_on().
++//! The same with video_shader_on() or the draw log.
+ static const struct entry k_shader_entries[] = {
+     E(CreateShaderModule),
+     E(DestroyShaderModule),
+@@ -5583,6 +5730,19 @@ static const struct entry k_cull_entries[] = {
+     E(CmdClearAttachments),
+ };
+ 
++//! Only with the draw log, and only those the device has.
++static const struct entry k_draw_log_entries[] = {
++    E(CreateImage),
++    E(DestroyImage),
++    E(CmdNextSubpass),
++    E(CmdNextSubpass2),
++    E(CmdNextSubpass2KHR),
++    E(CmdBeginRendering),
++    E(CmdBeginRenderingKHR),
++    E(CmdEndRendering),
++    E(CmdEndRenderingKHR),
++};
++
+ //! Calls the layer only wraps (in their queue's lock, or timed): available exactly when the device has them.
+ static const struct entry k_queue_passthrough[] = {
+     E(CmdBeginRenderPass2),
+@@ -5614,15 +5774,18 @@ static PFN_vkVoidFunction
+ find_switched_entry(const char *name)
+ {
+ 	PFN_vkVoidFunction fn = NULL;
+-	if (follows_video()) {
++	if (follows_video() || draw_log_on()) {
+ 		fn = find_entry(k_by_draw_entries, ARRAY_LEN(k_by_draw_entries), name);
+ 	}
+-	if (fn == NULL && video_shader_on()) {
++	if (fn == NULL && (video_shader_on() || draw_log_on())) {
+ 		fn = find_entry(k_shader_entries, ARRAY_LEN(k_shader_entries), name);
+ 	}
+ 	if (fn == NULL && video_shader_culls()) {
+ 		fn = find_entry(k_cull_entries, ARRAY_LEN(k_cull_entries), name);
+ 	}
++	if (fn == NULL && draw_log_on()) {
++		fn = find_entry(k_draw_log_entries, ARRAY_LEN(k_draw_log_entries), name);
++	}
+ 	return fn;
+ }
+ 

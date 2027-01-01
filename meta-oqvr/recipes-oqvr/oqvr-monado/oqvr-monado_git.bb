@@ -23,13 +23,17 @@ SRC_URI = "git://gitlab.freedesktop.org/monado/monado.git;protocol=https;branch=
 "
 SRCREV = "36a2284cc7b110bd010b2b7f7dc14b8cc2b6aaf1"
 PV = "25.1"
-FILESEXTRAPATHS:prepend := "${OQVR_TOP}/userspace/monado:${OQVR_TOP}/userspace/monado/patches:"
+FILESEXTRAPATHS:prepend := "${OQVR_TOP}/userspace/monado:${OQVR_TOP}/userspace/monado/patches:${OQVR_TOP}/userspace/monado/patches-debug:"
 # The public series, in its order; a local layer may append more (OQVR_MONADO_PATCHES).
-OQVR_SERIES_DIRS = "userspace/monado/patches"
+# OQVR_MONADO_DEBUG = "1" puts the debug series on top, for a build that looks into a fault; no release has it.
+OQVR_SERIES_DIRS = "userspace/monado/patches userspace/monado/patches-debug"
+OQVR_MONADO_DEBUG ?= "0"
 inherit oqvr-program oqvr-series
 OQVR_MONADO_SERIES := "${@oqvr_series(d, 'userspace/monado/patches')}"
+OQVR_MONADO_DEBUG_SERIES := "${@oqvr_series(d, 'userspace/monado/patches-debug')}"
+OQVR_MONADO_TAIL = "${@d.getVar('OQVR_MONADO_DEBUG_SERIES') if d.getVar('OQVR_MONADO_DEBUG') == '1' else ''}"
 OQVR_MONADO_PATCHES ?= ""
-SRC_URI += "${@' '.join('file://' + p for p in d.getVar('OQVR_MONADO_SERIES').split() + d.getVar('OQVR_MONADO_PATCHES').split())}"
+SRC_URI += "${@' '.join('file://' + p for p in d.expand('${OQVR_MONADO_SERIES} ${OQVR_MONADO_PATCHES} ${OQVR_MONADO_TAIL}').split())}"
 PATCHTOOL = "git"
 
 DEPENDS = "vulkan-loader vulkan-headers libeigen udev zlib oqvr-ceres oqvr-opencv glslang-native python3-native"
@@ -191,7 +195,7 @@ do_compile:append() {
 			"target, monado-ctl, the IPC client runtime, libmonado), oqvr-xrtest and Turnip, aarch64 glibc"
 		echo "monado_commit ${SRCREV}"
 		echo "patches:"
-		(cd ${UNPACKDIR} && for p in ${OQVR_MONADO_SERIES} ${OQVR_MONADO_PATCHES}; do sha256sum $p; done | sed 's/^/  /')
+		(cd ${UNPACKDIR} && for p in ${OQVR_MONADO_SERIES} ${OQVR_MONADO_PATCHES} ${OQVR_MONADO_TAIL}; do sha256sum $p; done | sed 's/^/  /')
 		echo "slam: XRT_FEATURE_SLAM=ON, OpenCV 4.10.0 shared; ceres 2.2.0 shared"
 		[ ${OQVR_MONADO_HT} = 0 ] || echo "handtracking: Mercury, ONNX Runtime shared"
 		grep -E '^(mesa_commit|build|gcc) ' ${B}/turnip/turnip/BUILD-INFO.txt | sed 's/^/turnip /'
