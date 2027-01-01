@@ -61,6 +61,5 @@ only good system.
 makes the space usable. Before it, put Android's own `recovery` back and choose Android at power-on.
 
 `restore` puts back `persist`, `super`, `xros_a` and `xros_b`. Like `restore-table` it needs the backup's list, and refuses
-the backup of another headset. `super` fits only
-the Quest OS version the backup was made with. The rest of the backup is kept for reference: old lock, key and request
+the backup of another headset. `super` fits only the Quest OS version the backup was made with. The rest of the backup is kept for reference: old lock, key and request
 data beside a newer Android could lock it out.
