@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Make and check the system image of headsets with an unlocked bootloader. Host only; needs openssl 3 and unsquashfs.
 
-  system-image.py make RELEASE --key KEY.pem --pub PUB.pem --out FILE
-                                              the image of a release directory, signed. openssl asks for the passphrase
+  system-image.py make RELEASE --key KEY.pem --pub PUB.pem --out FILE [--dtb boot.dtb]
+                                              the image of a release directory, signed. openssl asks for the passphrase.
+                                              The starter needs the device tree as apk/boot.py prepares it: --dtb
   system-image.py check FILE --pub PUB.pem    prints the image's version, or says why it is refused (exit 1)
 
 KEY and PUB are an Ed25519 key pair in PEM. An image is the contents of one of the two system partitions. Numbers are
@@ -173,8 +174,12 @@ def release_parts(d):
     return hashlib.sha256(raw).hexdigest()[:16], parts[:4] + modules + parts[4:]
 
 
-def make(release, key, pub, out):
+def make(release, key, pub, out, dtb=None):
     rid, parts = release_parts(release)
+    if dtb:
+        with open(dtb, "rb") as f:
+            sha = hashlib.sha256(f.read()).hexdigest()
+        parts = [(n, r, fs, dtb, sha) if r == "dtb" else (n, r, fs, path, s) for n, r, fs, path, s in parts]
     p = subprocess.run(["unsquashfs", "-cat", parts[-1][3], "usr/share/oqvr-update/version"], capture_output=True, text=True)
     version = p.stdout.strip()
     if p.returncode or not VERSION.fullmatch(version):
@@ -225,12 +230,13 @@ def main():
     p.add_argument("--key", required=True)
     p.add_argument("--pub", required=True)
     p.add_argument("--out", required=True)
+    p.add_argument("--dtb")
     p = sub.add_parser("check")
     p.add_argument("file")
     p.add_argument("--pub", required=True)
     a = ap.parse_args()
     try:
-        m = make(a.release, a.key, a.pub, a.out) if a.cmd == "make" else check(a.file, a.pub)
+        m = make(a.release, a.key, a.pub, a.out, a.dtb) if a.cmd == "make" else check(a.file, a.pub)
     except (Refused, OSError, KeyError, TypeError, ValueError) as e:
         print(f"system-image: {e if isinstance(e, (Refused, OSError)) else f'malformed: {e!r}'}", file=sys.stderr)
         return 1

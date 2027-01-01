@@ -73,6 +73,7 @@ The [roadmap](docs/release/roadmap.md) says what comes next. Help is welcome, in
 | [userspace/](userspace/README.md) | the VR programs: Turnip, Monado, WiVRn, tracking, tools |
 | [meta-oqvr/](meta-oqvr/README.md) | the Yocto layer that builds all of it |
 | [tools/](tools/README.md) | tools for the PC |
+| [starter/](starter/README.md) | starts Linux without Android on headsets with an unlocked bootloader. Not usable yet: on a headset Linux got as far as its first stage |
 | [installer/](installer/README.md) | the web page for headsets with an unlocked bootloader. It cannot install yet |
 | [host/](host/host-setup.sh) | one-time setup of the build PC |
 | [docs/](docs/README.md) | guides and hardware reference |

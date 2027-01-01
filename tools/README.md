@@ -12,6 +12,8 @@ need Python 3.9 or newer; `dtb_delta.py` also needs `dtc`. Licence: GPL-3.0-or-l
 | `system-image.py` | makes and checks [system images](#system-image) for headsets with an unlocked bootloader |
 | `image-list.py` | makes the signed list of system images for the update server |
 | `oqvr-usb.py` | [backs up and repairs](#oqvr-usb) a headset that runs the installer |
+| `starter-image.py` | makes the boot image that starts Linux without Android, from the headset's own ([the starter](../starter/README.md)) |
+| `starter-watch.py` | watches a headset that runs [the starter](../starter/README.md) over the cable, and restarts it when something is wrong |
 | `streamperf.py` | measures the network with traffic shaped like a video stream |
 | `led_code.py` | reads the blink code of a headset that has no USB ([what it means](../docs/led-diag-code.md)) |
 | `dtb_delta.py`, `kconfig_delta.py` | compare two device trees or kernel configurations and flag risky changes |
@@ -114,8 +116,8 @@ tools/publish-packages.py move oqvr-wayvr --from 0.7-testing --stream 0.7 --targ
 ## System image
 
 `system-image.py` packs a release directory into one signed file: kernel, device tree, initramfs, loaders and root image. It
-needs OpenSSL 3 and `unsquashfs`. **No headset takes such an image yet;** the [web installer](../installer/README.md) checks
-one.
+needs OpenSSL 3 and `unsquashfs`. **Nothing installs such an image yet.** The [web installer](../installer/README.md) checks
+one, and the [starter](../starter/README.md) starts Linux from one by hand.
 
 ```sh
 tools/system-image.py make RELEASE --key KEY.pem --pub PUB.pem --out oqvr.img
@@ -123,6 +125,9 @@ tools/system-image.py check oqvr.img --pub PUB.pem
 ```
 
 `image-list.py IMAGE... --key KEY.pem --pub PUB.pem --out DIR` makes the list of images that the web installer reads.
+
+The [starter](../starter/README.md) starts Linux from such an image if its device tree is the one `apk/boot.py` prepares: name
+that file with `--dtb`.
 
 `check` refuses a file that is damaged, incomplete, for another headset or not signed with this key. The layout is in
 `system-image.py --help`. It has room for a second, post-quantum signature, which nothing makes or checks yet.
