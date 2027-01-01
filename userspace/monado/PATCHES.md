@@ -209,6 +209,7 @@ experiment switches that change nothing while unset.
 - [0260](patches/0260-u-system_menu-c-main-d-quest2-the-controllers-batter.patch): Home shows each controller's battery, in the steps of ten that the controllers report, or that it is not connected. At 20 % or less one notice comes for each connection. The driver answers `get_battery_status` with what the controllers send by themselves.
 - [0261](patches/0261-u-system_menu-c-main-a-question-s-hold-on-a-hand-alw.patch): after a press on a question's card the hand's trigger and A or X always go back to the applications: at rest, half a second after the press, or when no frame was drawn for a second. Before, a trigger that no longer came to rest kept them.
 - [0262](patches/0262-d-quest2-the-wearer-s-height-outlasts-a-floor-adjust.patch): after a sleep or a change of program the floor fits a wearer who had also sat. The typical eye height is the 80th percentile, not the median, and an adjustment of the floor, of any size, moves what was learnt, where it was forgotten before. The time before a put-on counts for a minute at most, so that a second person's height is learnt.
+- [0270](patches/0270-c-main-c-util-render-the-boundary-s-wall-is-one-laye.patch): the boundary's wall is one layer and one draw an eye, whatever the number of its panels in reach. Each was a quad layer of its own before, and with an application's layers that took a second render pass. The picture is the same to 1 of 255. Not run on the headset yet.
 
 ## The debug series
 

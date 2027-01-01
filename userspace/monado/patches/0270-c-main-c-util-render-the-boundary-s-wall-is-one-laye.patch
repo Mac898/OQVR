@@ -1,0 +1,1891 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mac <xmachd@gmail.com>
+Date: Fri, 1 Jan 2027 23:20:05 +1100
+Subject: [PATCH] c/main, c/util, render: the boundary's wall is one layer,
+ drawn once an eye
+
+Each panel in reach was a quad layer of its own, a draw over the lens mesh
+in each eye. With the application's layers that made more than the four
+draws a render pass takes, and the rest went into a second one.
+
+A quad layer can have several panels now (comp_layer_accum_panels): one
+image, and for each panel its place, size and visibility. The layer mesh
+path draws them as the instances of one draw. An instance covers what its
+quad did, so no empty area is drawn and no image is needed. The other
+paths get a quad layer for each panel as before.
+
+More than eight panels at once, which takes two jumps of the tracking
+within a quarter of a second: the strongest eight.
+---
+ src/xrt/auxiliary/render/render_gfx.c         |  42 +-
+ src/xrt/auxiliary/render/render_interface.h   |  52 +-
+ .../auxiliary/render/shaders/CMakeLists.txt   |   4 +-
+ .../render/shaders/mesh_layer_panels.frag     |  44 ++
+ .../render/shaders/mesh_layer_panels.inc.glsl |  29 +
+ .../render/shaders/mesh_layer_panels.vert     |  78 +++
+ .../auxiliary/render/shaders/render_shaders.c |   6 +
+ .../render/shaders/render_shaders_interface.h |   2 +
+ src/xrt/auxiliary/util/u_boundary.c           |  24 +
+ src/xrt/auxiliary/util/u_boundary.h           |  13 +-
+ src/xrt/compositor/main/comp_boundary.c       |  35 +-
+ src/xrt/compositor/main/comp_boundary.h       |  11 +-
+ src/xrt/compositor/main/comp_compositor.c     |   5 +-
+ src/xrt/compositor/main/comp_passthrough.c    |  12 +-
+ src/xrt/compositor/util/comp_layer_accum.c    |  69 ++
+ src/xrt/compositor/util/comp_layer_accum.h    |  54 ++
+ src/xrt/compositor/util/comp_render_gfx.c     | 131 +++-
+ tests/CMakeLists.txt                          |  12 +-
+ tests/tests_boundary.cpp                      |  33 +
+ tests/tests_comp_main_boundary.cpp            | 641 ++++++++++++++++++
+ 20 files changed, 1245 insertions(+), 52 deletions(-)
+ create mode 100644 src/xrt/auxiliary/render/shaders/mesh_layer_panels.frag
+ create mode 100644 src/xrt/auxiliary/render/shaders/mesh_layer_panels.inc.glsl
+ create mode 100644 src/xrt/auxiliary/render/shaders/mesh_layer_panels.vert
+ create mode 100644 tests/tests_comp_main_boundary.cpp
+
+diff --git a/src/xrt/auxiliary/render/render_gfx.c b/src/xrt/auxiliary/render/render_gfx.c
+index cc2426a2..5947439d 100644
+--- a/src/xrt/auxiliary/render/render_gfx.c
++++ b/src/xrt/auxiliary/render/render_gfx.c
+@@ -816,6 +816,7 @@ create_mesh_layer_pipeline(struct render_gfx_render_pass *rgrp, uint32_t flags)
+ 
+ 	bool quad = (flags & RENDER_GFX_MESH_LAYER_QUAD) != 0;
+ 	bool passthrough = (flags & RENDER_GFX_MESH_LAYER_PASSTHROUGH) != 0;
++	bool panels = (flags & RENDER_GFX_MESH_LAYER_PANELS) != 0;
+ 	bool masked = (flags & RENDER_GFX_MESH_LAYER_MASKED) != 0;
+ 	// A projection layer written as it is: the fast path's fragment shader (three lookups).
+ 	bool plain = flags == 0;
+@@ -826,7 +827,7 @@ create_mesh_layer_pipeline(struct render_gfx_render_pass *rgrp, uint32_t flags)
+ 	    // A quad is always drawn blended; without the BLEND bit its alpha is 1.
+ 	    .opaque = quad && (flags & RENDER_GFX_MESH_LAYER_BLEND) == 0,
+ 	    .white_point = white_point_for(r, rgrp->format),
+-	    .dual_source_blend = quad || (flags & RENDER_GFX_MESH_LAYER_BLEND) != 0,
++	    .dual_source_blend = quad || panels || (flags & RENDER_GFX_MESH_LAYER_BLEND) != 0,
+ 	};
+ 	if ((flags & RENDER_GFX_MESH_LAYER_OVERLAY) != 0) {
+ 		const bool srgb = rgrp->format == VK_FORMAT_B8G8R8A8_SRGB || rgrp->format == VK_FORMAT_R8G8B8A8_SRGB ||
+@@ -834,10 +835,12 @@ create_mesh_layer_pipeline(struct render_gfx_render_pass *rgrp, uint32_t flags)
+ 		layer_params.overlay = srgb ? 1 : 2;
+ 	}
+ 	VkShaderModule vert = quad          ? r->shaders->mesh_layer_quad_vert
++	                      : panels      ? r->shaders->mesh_layer_panels_vert
+ 	                      : passthrough ? r->shaders->mesh_passthrough_vert
+ 	                      : masked      ? r->shaders->mesh_layer_masked_vert
+ 	                                    : r->shaders->mesh_layer_vert;
+ 	VkShaderModule frag = quad          ? r->shaders->mesh_layer_quad_frag
++	                      : panels      ? r->shaders->mesh_layer_panels_frag
+ 	                      : passthrough ? r->shaders->mesh_passthrough_frag
+ 	                      : plain       ? r->shaders->mesh_frag
+ 	                                    : r->shaders->mesh_layer_frag;
+@@ -952,6 +955,8 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
+ 			ret = create_mesh_layer_pipeline(rgrp, flags);
+ 			VK_CHK_WITH_RET(ret, "create_mesh_layer_pipeline", false);
+ 		}
++		ret = create_mesh_layer_pipeline(rgrp, RENDER_GFX_MESH_LAYER_PANELS);
++		VK_CHK_WITH_RET(ret, "create_mesh_layer_pipeline(panels)", false);
+ 		// The view of the room, alone and blended: made here, so that showing it does not wait for them. Without
+ 		// them everything else is still drawn.
+ 		for (uint32_t blend = 0; blend <= RENDER_GFX_MESH_LAYER_BLEND; blend++) {
+@@ -1099,6 +1104,11 @@ render_gfx_render_pass_add_overlay(struct render_gfx_render_pass *rgrp)
+ 		VkResult ret = create_mesh_layer_pipeline(rgrp, flags);
+ 		VK_CHK_WITH_RET(ret, "create_mesh_layer_pipeline(overlay)", false);
+ 	}
++	const uint32_t panels = RENDER_GFX_MESH_LAYER_PANELS | RENDER_GFX_MESH_LAYER_OVERLAY;
++	if (rgrp->mesh.pipeline_layer[panels] == VK_NULL_HANDLE) {
++		VkResult ret = create_mesh_layer_pipeline(rgrp, panels);
++		VK_CHK_WITH_RET(ret, "create_mesh_layer_pipeline(panels, overlay)", false);
++	}
+ 	const uint32_t room =
+ 	    RENDER_GFX_MESH_LAYER_PASSTHROUGH | RENDER_GFX_MESH_LAYER_BLEND | RENDER_GFX_MESH_LAYER_OVERLAY;
+ 	if (rgrp->mesh.pipeline_layer[room] == VK_NULL_HANDLE) {
+@@ -1649,6 +1659,31 @@ render_gfx_mesh_layer_alloc_and_write(struct render_gfx *render,
+ 	    out_descriptor_set);                //
+ }
+ 
++XRT_CHECK_RESULT VkResult
++render_gfx_panels_alloc_and_write(struct render_gfx *render,
++                                  const struct render_gfx_panels_ubo_data *data,
++                                  VkSampler src_sampler,
++                                  VkImageView src_image_view,
++                                  VkDescriptorSet *out_descriptor_set)
++{
++	static_assert(sizeof(*data) == 496, "std140 layout of mesh_layer_panels.inc.glsl's Config");
++	static_assert(sizeof(*data) <= 2 * RENDER_ALWAYS_SAFE_UBO_ALIGNMENT, "the UBO units of one layer and view");
++
++	struct render_resources *r = render->r;
++
++	return do_ubo_and_src_alloc_and_write(  //
++	    render,                             //
++	    r->mesh.ubo_binding,                //
++	    data,                               // ubo_ptr
++	    sizeof(*data),                      // ubo_size
++	    r->mesh.src_binding,                //
++	    src_sampler,                        //
++	    src_image_view,                     //
++	    r->gfx.ubo_and_src_descriptor_pool, //
++	    r->mesh.descriptor_set_layout,      //
++	    out_descriptor_set);                //
++}
++
+ XRT_CHECK_RESULT VkResult
+ render_gfx_passthrough_alloc_and_write(struct render_gfx *render,
+                                        const struct render_gfx_passthrough_ubo_data *data,
+@@ -1697,6 +1732,7 @@ void
+ render_gfx_mesh_layer_draw(struct render_gfx *render,
+                            uint32_t mesh_index,
+                            uint32_t flags,
++                           uint32_t instances,
+                            VkDescriptorSet descriptor_set)
+ {
+ 	struct vk_bundle *vk = vk_from_render(render);
+@@ -1742,12 +1778,12 @@ render_gfx_mesh_layer_draw(struct render_gfx *render,
+ 		vk->vkCmdDrawIndexed(                  //
+ 		    r->cmd,                            //
+ 		    r->mesh.index_counts[mesh_index],  // indexCount
+-		    1,                                 // instanceCount
++		    instances,                         // instanceCount
+ 		    r->mesh.index_offsets[mesh_index], // firstIndex
+ 		    0,                                 // vertexOffset
+ 		    0);                                // firstInstance
+ 	} else {
+-		vk->vkCmdDraw(r->cmd, r->mesh.vertex_count, 1, 0, 0);
++		vk->vkCmdDraw(r->cmd, r->mesh.vertex_count, instances, 0, 0);
+ 	}
+ }
+ 
+diff --git a/src/xrt/auxiliary/render/render_interface.h b/src/xrt/auxiliary/render/render_interface.h
+index 77ad6037..4eb0bf28 100644
+--- a/src/xrt/auxiliary/render/render_interface.h
++++ b/src/xrt/auxiliary/render/render_interface.h
+@@ -912,10 +912,11 @@ struct render_gfx_render_pass
+ 		 * (RENDER_GFX_MESH_LAYER_QUAD), 16-23 masked projection layers (RENDER_GFX_MESH_LAYER_MASKED,
+ 		 * created on first use), 32 more for an overlay plane (RENDER_GFX_MESH_LAYER_OVERLAY,
+ 		 * @ref render_gfx_render_pass_add_overlay), 64, 65 and 97 the view of the room
+-		 * (RENDER_GFX_MESH_LAYER_PASSTHROUGH), VK_NULL_HANDLE if they could not be made: never made on use.
++		 * (RENDER_GFX_MESH_LAYER_PASSTHROUGH), VK_NULL_HANDLE if they could not be made: never made on use,
++		 * 128 and 160 quad layers of several panels (RENDER_GFX_MESH_LAYER_PANELS).
+ 		 * All VK_NULL_HANDLE without dual source blending and clip distances.
+ 		 */
+-		VkPipeline pipeline_layer[98];
++		VkPipeline pipeline_layer[161];
+ 	} mesh;
+ 
+ 	struct
+@@ -1153,6 +1154,11 @@ enum render_gfx_mesh_layer_flags
+ 	 * RENDER_GFX_MESH_LAYER_OVERLAY only.
+ 	 */
+ 	RENDER_GFX_MESH_LAYER_PASSTHROUGH = 64,
++	/*!
++	 * A quad layer of several panels, an instance of the mesh for each (mesh_layer_panels.vert/.frag,
++	 * @ref render_gfx_panels_alloc_and_write); always blended. Goes with RENDER_GFX_MESH_LAYER_OVERLAY only.
++	 */
++	RENDER_GFX_MESH_LAYER_PANELS = 128,
+ };
+ 
+ /*!
+@@ -1210,6 +1216,32 @@ struct render_gfx_passthrough_ubo_data
+ 	float size[4]; //!< a camera's picture and the sheet, in pixels
+ };
+ 
++//! The most panels of one quad layer, PANELS_MAX in mesh_layer_panels.inc.glsl.
++#define RENDER_GFX_PANELS_MAX 8
++
++//! One panel of @ref render_gfx_panels_ubo_data (std140).
++struct render_gfx_panel
++{
++	float across[4]; //!< view space at scanout begin to the panel's coordinates, 1 wide: the matrix's first row
++	float up[4];     //!< its second
++	float plane[4];  //!< the normal over the plane's distance along it; how visible the panel is
++};
++
++/*!
++ * UBO data of a quad layer of several panels in one view, has to match mesh_layer_panels.inc.glsl (std140).
++ *
++ * @relates render_gfx
++ */
++struct render_gfx_panels_ubo_data
++{
++	struct xrt_matrix_2x2 vertex_rot;
++	struct xrt_normalized_rect post_transform;
++	struct xrt_normalized_rect pre_transform;
++	float scanout_delta[3][4]; //!< by columns
++	float margin[4];           //!< [0]: how far outside a panel is still drawn (the panel's coordinates)
++	struct render_gfx_panel panels[RENDER_GFX_PANELS_MAX];
++};
++
+ struct render_gfx_mesh_ubo_data
+ {
+ 	struct xrt_matrix_2x2 vertex_rot;
+@@ -1498,7 +1530,7 @@ render_gfx_mesh_layer_alloc_and_write(struct render_gfx *render,
+ 
+ /*!
+  * Draw the distortion mesh of one view for one layer (the layer mesh path); @p flags from
+- * @ref render_gfx_mesh_layer_flags.
++ * @ref render_gfx_mesh_layer_flags. @p instances is 1, or the panels of RENDER_GFX_MESH_LAYER_PANELS.
+  *
+  * @pre successful @ref render_gfx_mesh_layer_alloc_and_write and @ref render_gfx_begin_view calls
+  * @public @memberof render_gfx
+@@ -1507,8 +1539,22 @@ void
+ render_gfx_mesh_layer_draw(struct render_gfx *render,
+                            uint32_t mesh_index,
+                            uint32_t flags,
++                           uint32_t instances,
+                            VkDescriptorSet descriptor_set);
+ 
++/*!
++ * Allocate and write the UBO and descriptor set of a quad layer of several panels in one view
++ * (RENDER_GFX_MESH_LAYER_PANELS), drawn with @ref render_gfx_mesh_layer_draw.
++ *
++ * @public @memberof render_gfx
++ */
++XRT_CHECK_RESULT VkResult
++render_gfx_panels_alloc_and_write(struct render_gfx *render,
++                                  const struct render_gfx_panels_ubo_data *data,
++                                  VkSampler src_sampler,
++                                  VkImageView src_image_view,
++                                  VkDescriptorSet *out_descriptor_set);
++
+ /*!
+  * Allocate and write the UBO and descriptor set of the view of the room in one view
+  * (RENDER_GFX_MESH_LAYER_PASSTHROUGH), drawn with @ref render_gfx_mesh_layer_draw. The image is in the general layout:
+diff --git a/src/xrt/auxiliary/render/shaders/CMakeLists.txt b/src/xrt/auxiliary/render/shaders/CMakeLists.txt
+index f3dbbfeb..553b5164 100644
+--- a/src/xrt/auxiliary/render/shaders/CMakeLists.txt
++++ b/src/xrt/auxiliary/render/shaders/CMakeLists.txt
+@@ -8,7 +8,7 @@
+ 
+ include(ShaderSpecialization)
+ 
+-set(DEPENDS blit.inc.glsl hsv.inc.glsl layer_defines.inc.glsl mesh_layer.inc.glsl mesh_passthrough.inc.glsl overlay_plane.inc.glsl quad_mark.inc.glsl srgb.inc.glsl video.inc.glsl white_point.inc.glsl)
++set(DEPENDS blit.inc.glsl hsv.inc.glsl layer_defines.inc.glsl mesh_layer.inc.glsl mesh_layer_panels.inc.glsl mesh_passthrough.inc.glsl overlay_plane.inc.glsl quad_mark.inc.glsl srgb.inc.glsl video.inc.glsl white_point.inc.glsl)
+ 
+ set(SHADERS
+     blit.comp
+@@ -22,6 +22,8 @@ set(SHADERS
+     mesh_layer.frag
+     mesh_layer.vert
+     mesh_layer_masked.vert
++    mesh_layer_panels.frag
++    mesh_layer_panels.vert
+     mesh_layer_quad.frag
+     mesh_layer_quad.vert
+     mesh_passthrough.frag
+diff --git a/src/xrt/auxiliary/render/shaders/mesh_layer_panels.frag b/src/xrt/auxiliary/render/shaders/mesh_layer_panels.frag
+new file mode 100644
+index 00000000..436a778b
+--- /dev/null
++++ b/src/xrt/auxiliary/render/shaders/mesh_layer_panels.frag
+@@ -0,0 +1,44 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++//
++// Layer mesh path, a quad layer of several panels (mesh_layer_panels.vert): as mesh_layer_quad.frag for an image with
++// unpremultiplied alpha, its alpha times the panel's own.
++
++#version 450
++#extension GL_GOOGLE_include_directive : require
++
++#include "overlay_plane.inc.glsl"
++#include "white_point.inc.glsl"
++
++layout (binding = 0) uniform sampler2D tex_sampler;
++
++layout (location = 0) noperspective in vec3 in_r_uvw;
++layout (location = 1) noperspective in vec3 in_g_uvw;
++layout (location = 2) noperspective in vec3 in_b_uvw;
++layout (location = 3) flat in float in_alpha;
++layout (location = 0, index = 0) out vec4 out_color;
++layout (location = 0, index = 1) out vec4 out_factor;
++
++vec4 look_up(vec3 h)
++{
++	// w <= 0: a channel behind the eye next to one in front, any coordinate outside the image will do.
++	return texture(tex_sampler, h.xy / max(h.z, 1e-20));
++}
++
++void main()
++{
++	vec4 cr = look_up(in_r_uvw);
++	vec4 cg = look_up(in_g_uvw);
++	vec4 cb = look_up(in_b_uvw);
++
++	vec3 a = vec3(cr.a, cg.a, cb.a) * in_alpha;
++	vec3 c = vec3(cr.r, cg.g, cb.b) * a;
++
++	c = to_white_point(c, a);
++	if (overlay != 0) {
++		to_overlay_plane(c, a);
++	}
++
++	out_color = vec4(c, a.g);
++	out_factor = vec4(a, a.g);
++}
+diff --git a/src/xrt/auxiliary/render/shaders/mesh_layer_panels.inc.glsl b/src/xrt/auxiliary/render/shaders/mesh_layer_panels.inc.glsl
+new file mode 100644
+index 00000000..93d5db7f
+--- /dev/null
++++ b/src/xrt/auxiliary/render/shaders/mesh_layer_panels.inc.glsl
+@@ -0,0 +1,29 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++//
++// Shared by mesh_layer_panels.vert and mesh_layer_panels.frag.
++// Has to match struct render_gfx_panels_ubo_data in render_interface.h.
++
++const int PANELS_MAX = 8;
++
++struct Panel
++{
++	// View space at scanout begin -> the panel's coordinates, 0 at its middle and 1 wide: the matrix's two rows.
++	vec4 across, up;
++	// xyz: the normal over the plane's distance from the eye along it, w: how visible the panel is.
++	vec4 plane;
++};
++
++layout (binding = 1, std140) uniform Config
++{
++	vec4 vertex_rot;
++	// Sub image and flip: uv * zw + xy.
++	vec4 post_transform;
++	// Target uv -> tangent space.
++	vec4 pre_transform;
++	// Takes a view direction at scanout end to the view at scanout begin.
++	mat3 scanout_delta;
++	// x: how far outside a panel the mesh is still drawn, in the panel's coordinates.
++	vec4 margin;
++	Panel panels[PANELS_MAX];
++} ubo;
+diff --git a/src/xrt/auxiliary/render/shaders/mesh_layer_panels.vert b/src/xrt/auxiliary/render/shaders/mesh_layer_panels.vert
+new file mode 100644
+index 00000000..752217b5
+--- /dev/null
++++ b/src/xrt/auxiliary/render/shaders/mesh_layer_panels.vert
+@@ -0,0 +1,78 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++//
++// Layer mesh path, a quad layer of several panels: the distortion mesh drawn once for each, as the instances of one
++// draw. The sums are mesh_layer_quad.vert's, which says why they are as they are.
++
++#version 450
++#extension GL_GOOGLE_include_directive : require
++
++#include "mesh_layer_panels.inc.glsl"
++
++layout (location = 0)  in vec4 in_pos_ruv;
++layout (location = 1)  in vec4 in_guv_buv;
++layout (location = 0) noperspective out vec3 out_r_uvw;
++layout (location = 1) noperspective out vec3 out_g_uvw;
++layout (location = 2) noperspective out vec3 out_b_uvw;
++layout (location = 3) flat out float out_alpha;
++
++out gl_PerVertex
++{
++	vec4 gl_Position;
++	float gl_ClipDistance[5];
++};
++
++vec2 to_tangent(vec2 uv)
++{
++	vec2 t = fma(uv, ubo.pre_transform.zw, ubo.pre_transform.xy);
++	t.y = -t.y; // Flip to OpenXR coordinate system.
++	return t;
++}
++
++// The ray through the vertex against the panel's plane, homogeneous: xy = the panel's coordinates ([0, 1] inside,
++// bottom-up) times w, w = 1/s (s = the distance along -z).
++vec3 panel_hit(Panel panel, vec2 uv, float f)
++{
++	vec3 d = vec3(to_tangent(uv), -1.0);
++	d = mix(d, ubo.scanout_delta * d, f);
++
++	float w = dot(d, panel.plane.xyz);
++	vec4 p = vec4(d, w);
++	return vec3(vec2(dot(panel.across, p), dot(panel.up, p)) + 0.5 * w, w);
++}
++
++vec3 sub_image(vec3 h)
++{
++	return vec3(fma(h.xy, ubo.post_transform.zw, ubo.post_transform.xy * h.z), h.z);
++}
++
++void main()
++{
++	mat2x2 rot = {
++		ubo.vertex_rot.xy,
++		ubo.vertex_rot.zw,
++	};
++
++	vec2 pos = rot * in_pos_ruv.xy;
++	float f = pos.y * 0.5 + 0.5; // Scanout fraction.
++
++	Panel panel = ubo.panels[gl_InstanceIndex];
++	vec3 hr = panel_hit(panel, in_pos_ruv.zw, f);
++	vec3 hg = panel_hit(panel, in_guv_buv.xy, f);
++	vec3 hb = panel_hit(panel, in_guv_buv.zw, f);
++
++	out_r_uvw = sub_image(hr);
++	out_g_uvw = sub_image(hg);
++	out_b_uvw = sub_image(hb);
++	out_alpha = panel.plane.w;
++
++	gl_Position = vec4(pos, 0.0, 1.0);
++
++	// Drawn only where one of the three channels hits the panel in front of the eye.
++	float m = ubo.margin.x;
++	gl_ClipDistance[0] = max(hr.x + m * hr.z, max(hg.x + m * hg.z, hb.x + m * hb.z));
++	gl_ClipDistance[1] = max((1.0 + m) * hr.z - hr.x, max((1.0 + m) * hg.z - hg.x, (1.0 + m) * hb.z - hb.x));
++	gl_ClipDistance[2] = max(hr.y + m * hr.z, max(hg.y + m * hg.z, hb.y + m * hb.z));
++	gl_ClipDistance[3] = max((1.0 + m) * hr.z - hr.y, max((1.0 + m) * hg.z - hg.y, (1.0 + m) * hb.z - hb.y));
++	gl_ClipDistance[4] = max(hr.z, max(hg.z, hb.z));
++}
+diff --git a/src/xrt/auxiliary/render/shaders/render_shaders.c b/src/xrt/auxiliary/render/shaders/render_shaders.c
+index b8f8faa9..afd0e830 100644
+--- a/src/xrt/auxiliary/render/shaders/render_shaders.c
++++ b/src/xrt/auxiliary/render/shaders/render_shaders.c
+@@ -45,6 +45,8 @@
+ #include "mesh_layer.vert.h"
+ #include "mesh_layer_masked.vert.h"
+ #include "layer_mask.comp.h"
++#include "mesh_layer_panels.frag.h"
++#include "mesh_layer_panels.vert.h"
+ #include "mesh_layer_quad.frag.h"
+ #include "mesh_layer_quad.vert.h"
+ #include "mesh_passthrough.frag.h"
+@@ -131,6 +133,8 @@ render_shaders_load(struct render_shaders *s, struct vk_bundle *vk)
+ 	LOAD(mesh_layer_frag);
+ 	LOAD(mesh_layer_quad_vert);
+ 	LOAD(mesh_layer_quad_frag);
++	LOAD(mesh_layer_panels_vert);
++	LOAD(mesh_layer_panels_frag);
+ 	LOAD(mesh_passthrough_vert);
+ 	LOAD(mesh_passthrough_frag);
+ 	LOAD(mesh_video_frag);
+@@ -167,6 +171,8 @@ render_shaders_fini(struct render_shaders *s, struct vk_bundle *vk)
+ 	D(ShaderModule, s->mesh_layer_frag);
+ 	D(ShaderModule, s->mesh_layer_quad_vert);
+ 	D(ShaderModule, s->mesh_layer_quad_frag);
++	D(ShaderModule, s->mesh_layer_panels_vert);
++	D(ShaderModule, s->mesh_layer_panels_frag);
+ 	D(ShaderModule, s->mesh_passthrough_vert);
+ 	D(ShaderModule, s->mesh_passthrough_frag);
+ 	D(ShaderModule, s->mesh_video_frag);
+diff --git a/src/xrt/auxiliary/render/shaders/render_shaders_interface.h b/src/xrt/auxiliary/render/shaders/render_shaders_interface.h
+index ab78e396..2f71d0a4 100644
+--- a/src/xrt/auxiliary/render/shaders/render_shaders_interface.h
++++ b/src/xrt/auxiliary/render/shaders/render_shaders_interface.h
+@@ -39,6 +39,8 @@ struct render_shaders
+ 	VkShaderModule mesh_layer_frag;
+ 	VkShaderModule mesh_layer_quad_vert;
+ 	VkShaderModule mesh_layer_quad_frag;
++	VkShaderModule mesh_layer_panels_vert;
++	VkShaderModule mesh_layer_panels_frag;
+ 	VkShaderModule mesh_passthrough_vert;
+ 	VkShaderModule mesh_passthrough_frag;
+ 
+diff --git a/src/xrt/auxiliary/util/u_boundary.c b/src/xrt/auxiliary/util/u_boundary.c
+index 71d98765..d0f2e00c 100644
+--- a/src/xrt/auxiliary/util/u_boundary.c
++++ b/src/xrt/auxiliary/util/u_boundary.c
+@@ -334,3 +334,27 @@ u_boundary_step(float shown, float target, float dt_s)
+ 	dt_s = dt_s > 0.0f ? fminf(dt_s, 0.1f) : 0.0f;
+ 	return target > shown ? fminf(target, shown + APPEAR_PER_S * dt_s) : fmaxf(target, shown - GO_PER_S * dt_s);
+ }
++
++int
++u_boundary_drawn(float radius_m, const float *shown, float least, int *out)
++{
++	int n = u_boundary_panel_count(radius_m), count = 0;
++	for (int i = 0; i < n; i++) {
++		if (!(shown[i] >= least)) {
++			continue;
++		}
++		if (count < U_BOUNDARY_DRAWN_MAX) {
++			out[count++] = i;
++			continue;
++		}
++		int weakest = 0;
++		for (int k = 1; k < count; k++) {
++			weakest = shown[out[k]] < shown[out[weakest]] ? k : weakest;
++		}
++		if (shown[i] > shown[out[weakest]]) {
++			memmove(&out[weakest], &out[weakest + 1], (size_t)(count - 1 - weakest) * sizeof(out[0]));
++			out[count - 1] = i;
++		}
++	}
++	return count;
++}
+diff --git a/src/xrt/auxiliary/util/u_boundary.h b/src/xrt/auxiliary/util/u_boundary.h
+index c7c8e9be..b5f786c4 100644
+--- a/src/xrt/auxiliary/util/u_boundary.h
++++ b/src/xrt/auxiliary/util/u_boundary.h
+@@ -11,7 +11,7 @@
+  * u_boundary_set and keeps it with u_boundary_save.
+  *
+  * The wall is a ring of flat panels standing on the floor, each touching the circle at its middle and fixed to the
+- * STAGE space (quads: the compositor's cheapest layer). A panel shows only while a tracked point, the head or a
++ * STAGE space (all those shown are one layer of the compositor). A panel shows only while a tracked point, the head or a
+  * controller, is near that part of the circle.
+  *
+  * The boundary is an aid, not a safety device: it knows nothing of the room.
+@@ -47,8 +47,10 @@ extern "C" {
+ #define U_BOUNDARY_WALL_HEIGHT_M 2.4f
+ #define U_BOUNDARY_PANELS_MIN 8
+ #define U_BOUNDARY_PANELS_MAX 40
+-//! At most this many panels are wanted at once (each is a layer): the strongest.
++//! At most this many panels are wanted at once: the strongest.
+ #define U_BOUNDARY_SHOWN_MAX 4
++//! At most this many are drawn, others fading out among them: again the strongest.
++#define U_BOUNDARY_DRAWN_MAX 8
+ 
+ struct u_boundary_settings
+ {
+@@ -136,6 +138,13 @@ u_boundary_targets(float radius_m, const struct xrt_vec2 *p, int count, float *o
+ float
+ u_boundary_step(float shown, float target, float dt_s);
+ 
++/*!
++ * The panels to draw for the visibilities @p shown, into @p out (U_BOUNDARY_DRAWN_MAX values) in the order of the wall:
++ * those of @p least or more. Returns how many.
++ */
++int
++u_boundary_drawn(float radius_m, const float *shown, float least, int *out);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/xrt/compositor/main/comp_boundary.c b/src/xrt/compositor/main/comp_boundary.c
+index f23f26a8..ec3c9d02 100644
+--- a/src/xrt/compositor/main/comp_boundary.c
++++ b/src/xrt/compositor/main/comp_boundary.c
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "main/comp_boundary.h"
++#include "main/comp_compositor.h"
+ 
+ #include "xrt/xrt_compositor.h"
+ #include "xrt/xrt_device.h"
+@@ -49,6 +50,7 @@ struct boundary
+ {
+ 	struct comp_multi_system_layers base;
+ 	struct comp_multi_system_layers *over;
++	struct comp_compositor *c;
+ 	struct xrt_swapchain *xsc;
+ 
+ 	//! All the compositor thread's.
+@@ -334,30 +336,30 @@ boundary_layers(struct comp_multi_system_layers *sl, struct xrt_compositor *xc,
+ {
+ 	struct boundary *b = boundary(sl);
+ 	struct xrt_system_devices *xsysd = b->any ? u_system_menu_get_devices() : NULL;
+-	struct xrt_device *head = xsysd != NULL ? xsysd->static_roles.head : NULL;
+-	bool drawn = false;
++	const bool has_head = xsysd != NULL && xsysd->static_roles.head != NULL;
++	int drawn[U_BOUNDARY_DRAWN_MAX];
++	const int count = has_head ? u_boundary_drawn(b->radius_m, b->shown, ALPHA_MIN, drawn) : 0;
+ 
+-	for (int i = 0; head != NULL && i < u_boundary_panel_count(b->radius_m); i++) {
+-		if (b->shown[i] < ALPHA_MIN) {
+-			continue;
++	if (count > 0) {
++		static_assert(U_BOUNDARY_DRAWN_MAX <= COMP_LAYER_PANELS_MAX, "the wall is one layer");
++		struct comp_layer_panel panels[U_BOUNDARY_DRAWN_MAX];
++		for (int k = 0; k < count; k++) {
++			const int i = drawn[k];
++			struct xrt_pose pose;
++			u_boundary_panel(b->radius_m, i, b->behind[i], &pose, &panels[k].size);
++			math_pose_transform(&b->stage, &pose, &panels[k].pose);
++			panels[k].alpha = b->shown[i];
+ 		}
+ 		struct xrt_layer_data data = {
+ 		    .type = XRT_LAYER_QUAD,
+ 		    .name = XRT_INPUT_GENERIC_HEAD_POSE,
+ 		    .timestamp = display_time_ns,
+-		    .flags = XRT_LAYER_COMPOSITION_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
+-		             XRT_LAYER_COMPOSITION_UNPREMULTIPLIED_ALPHA_BIT | XRT_LAYER_COMPOSITION_COLOR_BIAS_SCALE,
+-		    .color_scale = {1.0f, 1.0f, 1.0f, b->shown[i]},
+ 		};
+-		struct xrt_pose panel;
+-		u_boundary_panel(b->radius_m, i, b->behind[i], &panel, &data.quad.size);
+-		math_pose_transform(&b->stage, &panel, &data.quad.pose);
+ 		data.quad.visibility = XRT_LAYER_EYE_VISIBILITY_BOTH;
+ 		data.quad.sub.rect.extent.w = PIC_W;
+ 		data.quad.sub.rect.extent.h = PIC_H;
+ 		data.quad.sub.norm_rect = (struct xrt_normalized_rect){0.0f, 0.0f, 1.0f, 1.0f};
+-		xrt_comp_layer_quad(xc, head, b->xsc, &data);
+-		drawn = true;
++		comp_layer_accum_panels(&b->c->base.layer_accum, b->xsc, &data, panels, (uint32_t)count);
+ 	}
+ 
+ 	const char *over = NULL;
+@@ -366,7 +368,7 @@ boundary_layers(struct comp_multi_system_layers *sl, struct xrt_compositor *xc,
+ 		over = b->over->shown;
+ 	}
+ 	sl->shown = over;
+-	if (drawn) {
++	if (count > 0) {
+ 		snprintf(b->shown_text, sizeof(b->shown_text), "the boundary%s%s", over != NULL ? ", " : "",
+ 		         over != NULL ? over : "");
+ 		sl->shown = b->shown_text;
+@@ -394,9 +396,9 @@ boundary_destroy(struct comp_multi_system_layers *sl)
+ }
+ 
+ struct comp_multi_system_layers *
+-comp_boundary_create(struct xrt_compositor_native *xcn, struct comp_multi_system_layers *over)
++comp_boundary_create(struct comp_compositor *c, struct comp_multi_system_layers *over)
+ {
+-	struct xrt_swapchain *xsc = make_picture(xcn);
++	struct xrt_swapchain *xsc = make_picture(&c->base.base);
+ 	if (xsc == NULL) {
+ 		U_LOG_E("Boundary: no picture for its wall; not drawn.");
+ 		return over;
+@@ -407,6 +409,7 @@ comp_boundary_create(struct xrt_compositor_native *xcn, struct comp_multi_system
+ 	b->base.committed = boundary_committed;
+ 	b->base.destroy = boundary_destroy;
+ 	b->over = over;
++	b->c = c;
+ 	b->xsc = xsc;
+ 	b->stage = (struct xrt_pose)XRT_POSE_IDENTITY;
+ 	b->last_log_ns = -LOG_EVERY_NS;
+diff --git a/src/xrt/compositor/main/comp_boundary.h b/src/xrt/compositor/main/comp_boundary.h
+index 637788b3..27471c31 100644
+--- a/src/xrt/compositor/main/comp_boundary.h
++++ b/src/xrt/compositor/main/comp_boundary.h
+@@ -5,7 +5,8 @@
+  * @brief  The stationary boundary's wall (u_boundary.h) drawn by the system compositor over every application.
+  *
+  * Once per frame the head's and the controllers' places in the STAGE space decide which panels of the wall show and
+- * how strongly. Each one shown is a quad layer of one grid picture, drawn once at the start. With nothing near the
++ * how strongly. Those shown are one layer, whatever their number, drawn in one draw an eye (comp_layer_accum_panels); each
++ * has the same grid picture, drawn once at the start, and its own visibility. With nothing near the
+  * circle, or the boundary off, no layer is added and the frame is the one it would be without a boundary. Only points
+  * with a tracked position count: with 3DoF, or while tracking is lost, nothing is drawn (a wall in the wrong place is
+  * worse than none).
+@@ -21,18 +22,18 @@
+ extern "C" {
+ #endif
+ 
+-struct xrt_compositor_native;
++struct comp_compositor;
+ struct xrt_pose;
+ struct xrt_vec2;
+ struct comp_multi_system_layers;
+ 
+ /*!
+  * The boundary's layers for the multi system compositor (comp_multi_set_system_layers), with @p over (the system
+- * menu's, may be NULL) drawn after them; it is destroyed with them. Draws through the native compositor @p xcn (its
+- * swapchains must be comp_swapchain ones). Returns @p over itself if the picture cannot be made.
++ * menu's, may be NULL) drawn after them; it is destroyed with them. Returns @p over itself if the picture cannot be
++ * made.
+  */
+ struct comp_multi_system_layers *
+-comp_boundary_create(struct xrt_compositor_native *xcn, struct comp_multi_system_layers *over);
++comp_boundary_create(struct comp_compositor *c, struct comp_multi_system_layers *over);
+ 
+ /*!
+  * The tracked points in the STAGE space (horizontally: x, z), the head first, into @p out (at least 3), and the STAGE
+diff --git a/src/xrt/compositor/main/comp_compositor.c b/src/xrt/compositor/main/comp_compositor.c
+index 9298e142..9a8d5780 100644
+--- a/src/xrt/compositor/main/comp_compositor.c
++++ b/src/xrt/compositor/main/comp_compositor.c
+@@ -843,6 +843,9 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
+ 	    !c->debug.atw_off &&            //
+ 	    (debug_get_bool_option_layer_mesh() || has_passthrough(&c->base.layer_accum)) && //
+ 	    comp_render_gfx_can_mesh_layers(&c->base.vk, c->base.layer_accum.layers, c->base.layer_accum.layer_count));
++	if (!c->base.frame_params.mesh_layers) {
++		comp_layer_accum_split_panels(&c->base.layer_accum);
++	}
+ 
+ 	// Do the drawing; when it returns the GPU is done with the frame (the target's fence or a wait for idle).
+ 	xrt_result_t xret;
+@@ -1934,7 +1937,7 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
+ 		// The runtime's system menu, drawn over every client while it is open (comp_system_menu.h).
+ 		struct comp_multi_system_layers *layers = comp_system_menu_create(&c->base.base);
+ 		// Under it the boundary's wall, where the wearer comes near it (comp_boundary.h).
+-		layers = comp_boundary_create(&c->base.base, layers);
++		layers = comp_boundary_create(c, layers);
+ 		// Under that the view of the room, outside the boundary (comp_passthrough.h).
+ 		layers = comp_passthrough_create(c, layers);
+ 		if (layers != NULL) {
+diff --git a/src/xrt/compositor/main/comp_passthrough.c b/src/xrt/compositor/main/comp_passthrough.c
+index bd734cb6..f141f158 100644
+--- a/src/xrt/compositor/main/comp_passthrough.c
++++ b/src/xrt/compositor/main/comp_passthrough.c
+@@ -52,10 +52,8 @@ DEBUG_GET_ONCE_FLOAT_OPTION(passthrough_lost_s, "OQVR_PASSTHROUGH_LOST_S", U_PAS
+ #define AT_ONCE_UNTIL 0.1f
+ //! The pictures are asked for this far inside the boundary's line: a sixth of a second at walking speed.
+ #define AHEAD_M 0.2f
+-//! Layers that may still come over it: the wall's panels, the menu, a notice. At least this many, and this many more
+-//! than in the last frame, for the wall's panels that come while others still go.
+-#define LAYERS_OVER 8
+-#define LAYERS_OVER_MORE 2
++//! Layers that may still come over it: the boundary's wall, the menu, a notice, a question.
++#define LAYERS_OVER 4
+ #define NO_PIPELINES "its GPU pipelines could not be made"
+ 
+ struct sheet
+@@ -82,7 +80,6 @@ struct passthrough
+ 	struct u_passthrough_edge edge; //!< how visible the boundary wants it
+ 	struct u_passthrough_supply supply;
+ 	float shown;
+-	uint32_t layers_over; //!< the last frame's layers over it
+ 	bool was_alone;      //!< the last frame was the room and nothing under it
+ 	uint64_t seq;        //!< the pictures c->passthrough has, 0 none
+ 	int64_t last_ns;     //!< the last frame's display time
+@@ -445,8 +442,7 @@ passthrough_layers(struct comp_multi_system_layers *sl, struct xrt_compositor *x
+ 
+ 	if (drawn && !alone) {
+ 		bool fades = false;
+-		const uint32_t over = MAX(p->layers_over + LAYERS_OVER_MORE, LAYERS_OVER);
+-		if (cla->layer_count + 1 + over <= COMP_RENDER_GFX_MESH_LAYERS_MAX) {
++		if (cla->layer_count + 1 + LAYERS_OVER <= COMP_RENDER_GFX_MESH_LAYERS_MAX) {
+ 			comp_layer_accum_passthrough(cla, &data);
+ 			fades = comp_render_gfx_can_mesh_layers(&p->c->base.vk, cla->layers, cla->layer_count);
+ 			cla->layer_count -= fades ? 0 : 1;
+@@ -465,12 +461,10 @@ passthrough_layers(struct comp_multi_system_layers *sl, struct xrt_compositor *x
+ 	u_passthrough_set_shown(drawn);
+ 
+ 	const char *over = NULL;
+-	const uint32_t under = cla->layer_count;
+ 	if (p->over != NULL) {
+ 		p->over->layers(p->over, xc, display_time_ns);
+ 		over = p->over->shown;
+ 	}
+-	p->layers_over = cla->layer_count - under;
+ 	sl->shown = over;
+ 	if (drawn) {
+ 		snprintf(p->shown_text, sizeof(p->shown_text), "the view of the room%s%s", over != NULL ? ", " : "",
+diff --git a/src/xrt/compositor/util/comp_layer_accum.c b/src/xrt/compositor/util/comp_layer_accum.c
+index 8a6f30dc..37f4dd32 100644
+--- a/src/xrt/compositor/util/comp_layer_accum.c
++++ b/src/xrt/compositor/util/comp_layer_accum.c
+@@ -11,10 +11,13 @@
+  */
+ 
+ #include "comp_layer_accum.h"
++#include "math/m_api.h"
+ #include "util/u_misc.h"
+ #include "xrt/xrt_compositor.h"
+ #include "xrt/xrt_limits.h"
+ 
++#include <string.h>
++
+ // Shared implementation of accumulating a layer with only a single swapchain image.
+ static xrt_result_t
+ push_single_swapchain_layer(struct comp_layer_accum *cla, struct xrt_swapchain *xsc, const struct xrt_layer_data *data)
+@@ -25,6 +28,7 @@ push_single_swapchain_layer(struct comp_layer_accum *cla, struct xrt_swapchain *
+ 	U_ZERO_ARRAY(layer->sc_array);
+ 	layer->sc_array[0] = xsc;
+ 	layer->data = *data;
++	layer->panel_count = 0;
+ 
+ 	cla->layer_count++;
+ 
+@@ -46,6 +50,24 @@ comp_layer_get_depth_swapchain(const struct comp_layer *cl, uint32_t swapchain_i
+ 	return cl->sc_array[XRT_MAX_VIEWS + swapchain_index];
+ }
+ 
++static void
++set_panel(struct xrt_layer_data *data, const struct comp_layer_panel *panel)
++{
++	data->quad.pose = panel->pose;
++	data->quad.size = panel->size;
++	data->color_scale = (struct xrt_colour_rgba_f32){1.0f, 1.0f, 1.0f, panel->alpha};
++}
++
++struct comp_layer
++comp_layer_panel_as_quad(const struct comp_layer *cl, uint32_t i)
++{
++	assert(i < cl->panel_count);
++	struct comp_layer quad = *cl;
++	quad.panel_count = 0;
++	set_panel(&quad.data, &cl->panels[i]);
++	return quad;
++}
++
+ xrt_result_t
+ comp_layer_accum_begin(struct comp_layer_accum *cla, const struct xrt_layer_frame_data *data)
+ {
+@@ -70,6 +92,7 @@ comp_layer_accum_projection(struct comp_layer_accum *cla,
+ 		layer->sc_array[i] = xsc[i];
+ 	}
+ 	layer->data = *data;
++	layer->panel_count = 0;
+ 
+ 	cla->layer_count++;
+ 
+@@ -92,6 +115,7 @@ comp_layer_accum_projection_depth(struct comp_layer_accum *cla,
+ 		layer->sc_array[XRT_MAX_VIEWS + i] = d_xsc[i];
+ 	}
+ 	layer->data = *data;
++	layer->panel_count = 0;
+ 
+ 	cla->layer_count++;
+ 
+@@ -104,6 +128,51 @@ comp_layer_accum_quad(struct comp_layer_accum *cla, struct xrt_swapchain *xsc, c
+ 	return push_single_swapchain_layer(cla, xsc, data);
+ }
+ 
++xrt_result_t
++comp_layer_accum_panels(struct comp_layer_accum *cla,
++                        struct xrt_swapchain *xsc,
++                        const struct xrt_layer_data *data,
++                        const struct comp_layer_panel *panels,
++                        uint32_t count)
++{
++	assert(data->type == XRT_LAYER_QUAD);
++	assert(count >= 1 && count <= COMP_LAYER_PANELS_MAX);
++
++	struct comp_layer *layer = &cla->layers[cla->layer_count];
++	xrt_result_t xret = push_single_swapchain_layer(cla, xsc, data);
++	layer->data.flags |= XRT_LAYER_COMPOSITION_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
++	                     XRT_LAYER_COMPOSITION_UNPREMULTIPLIED_ALPHA_BIT | XRT_LAYER_COMPOSITION_COLOR_BIAS_SCALE;
++	layer->data.color_bias = (struct xrt_colour_rgba_f32){0.0f, 0.0f, 0.0f, 0.0f};
++	set_panel(&layer->data, &panels[0]);
++	memcpy(layer->panels, panels, count * sizeof(panels[0]));
++	layer->panel_count = count;
++	return xret;
++}
++
++void
++comp_layer_accum_split_panels(struct comp_layer_accum *cla)
++{
++	uint32_t more = 0;
++	for (uint32_t i = 0; i < cla->layer_count; i++) {
++		more += cla->layers[i].panel_count > 0 ? cla->layers[i].panel_count - 1 : 0;
++	}
++	uint32_t spare = MIN(more, (uint32_t)ARRAY_SIZE(cla->layers) - cla->layer_count);
++
++	// From the last one down, as the layers move up.
++	uint32_t end = cla->layer_count + spare;
++	uint32_t i = cla->layer_count;
++	cla->layer_count = end;
++	while (i-- > 0) {
++		const struct comp_layer layer = cla->layers[i];
++		const uint32_t quads = layer.panel_count > 0 ? 1 + MIN(layer.panel_count - 1, spare) : 1;
++		spare -= quads - 1;
++		end -= quads;
++		for (uint32_t k = 0; k < quads; k++) {
++			cla->layers[end + k] = layer.panel_count > 0 ? comp_layer_panel_as_quad(&layer, k) : layer;
++		}
++	}
++}
++
+ xrt_result_t
+ comp_layer_accum_cube(struct comp_layer_accum *cla, struct xrt_swapchain *xsc, const struct xrt_layer_data *data)
+ {
+diff --git a/src/xrt/compositor/util/comp_layer_accum.h b/src/xrt/compositor/util/comp_layer_accum.h
+index a8c35a75..c340cd42 100644
+--- a/src/xrt/compositor/util/comp_layer_accum.h
++++ b/src/xrt/compositor/util/comp_layer_accum.h
+@@ -24,6 +24,21 @@ extern "C" {
+ 
+ struct xrt_swapchain;
+ 
++//! The most panels a layer of several can have (@ref comp_layer_accum_panels).
++#define COMP_LAYER_PANELS_MAX 8
++
++/*!
++ * One panel of a quad layer that has several.
++ *
++ * @ingroup comp_util
++ */
++struct comp_layer_panel
++{
++	struct xrt_pose pose;
++	struct xrt_vec2 size;
++	float alpha; //!< how visible it is, 0..1
++};
++
+ /*!
+  * A single layer in a @ref comp_layer_accum.
+  *
+@@ -45,6 +60,13 @@ struct comp_layer
+ 	 * All basic (trivially-serializable) data associated with a layer.
+ 	 */
+ 	struct xrt_layer_data data;
++
++	/*!
++	 * The panels of a quad layer that has several (@ref comp_layer_accum_panels), @ref data is then the first of
++	 * them as a quad of its own. 0: every other layer.
++	 */
++	uint32_t panel_count;
++	struct comp_layer_panel panels[COMP_LAYER_PANELS_MAX];
+ };
+ 
+ 
+@@ -71,6 +93,14 @@ comp_layer_get_swapchain(const struct comp_layer *cl, uint32_t swapchain_index);
+ struct xrt_swapchain *
+ comp_layer_get_depth_swapchain(const struct comp_layer *cl, uint32_t swapchain_index);
+ 
++/*!
++ * Panel @p i of a layer of several as an ordinary quad layer.
++ *
++ * @public @memberof comp_layer
++ */
++struct comp_layer
++comp_layer_panel_as_quad(const struct comp_layer *cl, uint32_t i);
++
+ 
+ 
+ /*!
+@@ -135,6 +165,30 @@ xrt_result_t
+ comp_layer_accum_quad(struct comp_layer_accum *cla, struct xrt_swapchain *xsc, const struct xrt_layer_data *data);
+ 
+ 
++/*!
++ * Accumulate one quad layer of several panels, which are drawn in one draw a view, in their order. They share the
++ * image, which has unpremultiplied alpha, and everything in @p data but the place, the size and the visibility: these
++ * are each panel's own. @p count is 1 to @ref COMP_LAYER_PANELS_MAX. For the system compositor's own layers.
++ *
++ * @public @memberof comp_layer_accum
++ */
++xrt_result_t
++comp_layer_accum_panels(struct comp_layer_accum *cla,
++                        struct xrt_swapchain *xsc,
++                        const struct xrt_layer_data *data,
++                        const struct comp_layer_panel *panels,
++                        uint32_t count);
++
++/*!
++ * For the paths that know ordinary quads only: a layer of several panels becomes a quad layer for each, in the same
++ * order. Every layer stays; panels there is no place for are left out.
++ *
++ * @public @memberof comp_layer_accum
++ */
++void
++comp_layer_accum_split_panels(struct comp_layer_accum *cla);
++
++
+ /*!
+  * Accumulate swapchain and data for a cube layer for a frame.
+  *
+diff --git a/src/xrt/compositor/util/comp_render_gfx.c b/src/xrt/compositor/util/comp_render_gfx.c
+index 2896b329..bb084bf6 100644
+--- a/src/xrt/compositor/util/comp_render_gfx.c
++++ b/src/xrt/compositor/util/comp_render_gfx.c
+@@ -855,6 +855,15 @@ mesh_layer_quad(const struct comp_layer *layer,
+ 	out->quad_extent[1] = q->size.y;
+ }
+ 
++//! Seen from its front; from behind, or edge on, a quad is not drawn.
++static bool
++is_quad_facing(const struct render_gfx_mesh_layer_data *ld)
++{
++	return ld->quad_position[0] * ld->quad_normal[0] + ld->quad_position[1] * ld->quad_normal[1] +
++	           ld->quad_position[2] * ld->quad_normal[2] <
++	       -0.00001f;
++}
++
+ static_assert(sizeof(struct render_gfx_mesh_layer_ubo_data) == 288, "std140 layout of mesh_layer.inc.glsl's Config");
+ 
+ /*
+@@ -863,6 +872,55 @@ static_assert(sizeof(struct render_gfx_mesh_layer_ubo_data) == 288, "std140 layo
+  */
+ #define CRG_MESH_QUAD_MARGIN 0.01f
+ 
++/*!
++ * A quad layer of several panels in one view: what its draw needs, for the panels this view sees from their front.
++ * Returns how many these are.
++ */
++static uint32_t
++panels_ubo(const struct comp_layer *layer,
++           const struct comp_render_view_data *view,
++           const struct xrt_matrix_4x4 *eye_view_mat,
++           const struct xrt_matrix_4x4 *world_view_mat,
++           const struct xrt_matrix_4x4 *scanout_delta,
++           struct render_gfx_panels_ubo_data *out,
++           VkImageView *out_image_view)
++{
++	static_assert(COMP_LAYER_PANELS_MAX == RENDER_GFX_PANELS_MAX, "a layer's panels are one draw's instances");
++	U_ZERO(out);
++	out->vertex_rot = view->target.gfx.vertex_rot;
++	out->pre_transform = view->pre_transform;
++	out->margin[0] = CRG_MESH_QUAD_MARGIN;
++	for (int i = 0; i < 3; i++) {
++		memcpy(out->scanout_delta[i], &scanout_delta->v[(size_t)i * 4], 3 * sizeof(float));
++	}
++
++	uint32_t count = 0;
++	for (uint32_t i = 0; i < layer->panel_count; i++) {
++		const struct comp_layer quad = comp_layer_panel_as_quad(layer, i);
++		struct render_gfx_mesh_layer_data ld = XRT_STRUCT_INIT;
++		VkSampler unused = VK_NULL_HANDLE;
++		mesh_layer_quad(&quad, eye_view_mat, world_view_mat, VK_NULL_HANDLE, &ld, &unused, out_image_view);
++		if (!is_quad_facing(&ld)) {
++			continue;
++		}
++		out->post_transform = ld.post_transform; // the image's, the same for all
++
++		struct render_gfx_panel *p = &out->panels[count++];
++		const float distance = ld.quad_position[0] * ld.quad_normal[0] +
++		                       ld.quad_position[1] * ld.quad_normal[1] +
++		                       ld.quad_position[2] * ld.quad_normal[2];
++		for (int k = 0; k < 4; k++) {
++			p->across[k] = ld.m0.v[k * 4] / ld.quad_extent[0];
++			p->up[k] = ld.m0.v[k * 4 + 1] / ld.quad_extent[1];
++		}
++		for (int k = 0; k < 3; k++) {
++			p->plane[k] = ld.quad_normal[k] / distance;
++		}
++		p->plane[3] = CLAMP(ld.color_scale.a, 0.0f, 1.0f);
++	}
++	return count;
++}
++
+ static bool
+ has_layer_alpha(const struct xrt_layer_data *data)
+ {
+@@ -1136,6 +1194,35 @@ rect_intersect(const VkRect2D *area, render_scissor_data_t *rect)
+ 	return true;
+ }
+ 
++//! Where in a view's texture coordinates a quad layer is seen, all its panels together; false: nowhere.
++static bool
++quad_layer_uv(const struct comp_layer *layer,
++              const struct xrt_matrix_4x4 *view_mat,
++              const struct xrt_quat *scanout_delta,
++              const struct xrt_normalized_rect *pre_transform,
++              struct comp_overlay_box *out_uv)
++{
++	const struct xrt_layer_quad_data *q = &layer->data.quad;
++	if (layer->panel_count == 0) {
++		return comp_overlay_quad_uv(&q->pose, &q->size, CRG_MESH_QUAD_MARGIN, view_mat, scanout_delta,
++		                            pre_transform, out_uv);
++	}
++	bool any = false;
++	for (uint32_t i = 0; i < layer->panel_count; i++) {
++		struct comp_overlay_box uv;
++		if (!comp_overlay_quad_uv(&layer->panels[i].pose, &layer->panels[i].size, CRG_MESH_QUAD_MARGIN,
++		                          view_mat, scanout_delta, pre_transform, &uv)) {
++			continue;
++		}
++		out_uv->x0 = any ? fminf(out_uv->x0, uv.x0) : uv.x0;
++		out_uv->y0 = any ? fminf(out_uv->y0, uv.y0) : uv.y0;
++		out_uv->x1 = any ? fmaxf(out_uv->x1, uv.x1) : uv.x1;
++		out_uv->y1 = any ? fmaxf(out_uv->y1, uv.y1) : uv.y1;
++		any = true;
++	}
++	return any;
++}
++
+ bool
+ comp_render_gfx_overlay_area(const struct render_resources *r,
+                              const struct comp_layer *layers,
+@@ -1158,13 +1245,12 @@ comp_render_gfx_overlay_area(const struct render_resources *r,
+ 
+ 		for (uint32_t k = 0; k < layer_count; k++) {
+ 			const struct xrt_layer_data *data = &layers[k].data;
++			struct comp_overlay_box uv;
+ 			struct comp_overlay_box box = {0.0f, 0.0f, 1.0f, 1.0f};
+ 			if (data->type == XRT_LAYER_QUAD) {
+-				struct comp_overlay_box uv;
+ 				if (!is_layer_view_visible(data, i) ||
+-				    !comp_overlay_quad_uv(&data->quad.pose, &data->quad.size, CRG_MESH_QUAD_MARGIN,
+-				                          is_layer_view_space(data) ? &eye_view_mat : &world_view_mat,
+-				                          &delta, &view->pre_transform, &uv) ||
++				    !quad_layer_uv(&layers[k], is_layer_view_space(data) ? &eye_view_mat : &world_view_mat,
++				                   &delta, &view->pre_transform, &uv) ||
+ 				    !comp_overlay_mesh_box(r->mesh.vertex_place, r->mesh.vertex_reach_uv,
+ 				                           r->mesh.view_vertex_first[i], r->mesh.view_vertex_end[i], &uv,
+ 				                           &view->target.gfx.vertex_rot, &box)) {
+@@ -1298,6 +1384,7 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 	uint32_t flags[COMP_RENDER_GFX_MESH_LAYERS_MAX] = {0};
+ 	uint32_t draw_flag[XRT_MAX_VIEWS][COMP_RENDER_GFX_MESH_LAYERS_MAX] = {0};
+ 	bool draw[XRT_MAX_VIEWS][COMP_RENDER_GFX_MESH_LAYERS_MAX] = {0};
++	uint32_t instances[XRT_MAX_VIEWS][COMP_RENDER_GFX_MESH_LAYERS_MAX] = {0};
+ 	bool has_room = false, no_room = false;
+ 	VkResult ret;
+ 
+@@ -1410,6 +1497,7 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 		for (uint32_t k = 0; k < layer_count; k++) {
+ 			const struct xrt_layer_data *layer_data = &layers[k].data;
+ 			bool alpha = has_layer_alpha(layer_data);
++			instances[i][k] = 1;
+ 
+ 			if (layer_data->type == XRT_LAYER_PASSTHROUGH) {
+ 				if (d->passthrough == NULL || no_room) {
+@@ -1444,6 +1532,29 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 				continue;
+ 			}
+ 
++			if (layers[k].panel_count > 0) {
++				struct render_gfx_panels_ubo_data panels;
++				VkImageView panels_view = VK_NULL_HANDLE;
++				if (!is_layer_view_visible(layer_data, i)) {
++					continue;
++				}
++				instances[i][k] = panels_ubo(&layers[k], view, &eye_view_mat, &world_view_mat,
++				                             &scanout_delta, &panels, &panels_view);
++				if (instances[i][k] == 0) {
++					continue;
++				}
++				ret = render_gfx_panels_alloc_and_write( //
++				    render,                              //
++				    &panels,                             //
++				    clamp_to_border_transparent,         //
++				    panels_view,                         //
++				    &descriptor_sets[i][k]);             //
++				VK_CHK_WITH_GOTO(ret, "render_gfx_panels_alloc_and_write", err_no_memory);
++				draw_flag[i][k] = RENDER_GFX_MESH_LAYER_PANELS | (over ? RENDER_GFX_MESH_LAYER_OVERLAY : 0);
++				draw[i][k] = true;
++				continue;
++			}
++
+ 			struct render_gfx_mesh_layer_data ld = XRT_STRUCT_INIT;
+ 			VkSampler sampler = VK_NULL_HANDLE;
+ 			VkImageView image_view = VK_NULL_HANDLE;
+@@ -1455,11 +1566,7 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 				mesh_layer_quad(&layers[k], &eye_view_mat, &world_view_mat, clamp_to_edge, &ld,
+ 				                &sampler, &image_view);
+ 
+-				// Seen from behind (or edge on): not drawn.
+-				float qn = ld.quad_position[0] * ld.quad_normal[0] +
+-				           ld.quad_position[1] * ld.quad_normal[1] +
+-				           ld.quad_position[2] * ld.quad_normal[2];
+-				if (qn >= -0.00001f) {
++				if (!is_quad_facing(&ld)) {
+ 					continue;
+ 				}
+ 
+@@ -1634,7 +1741,8 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 					    &d->views[i].target.viewport_data, //
+ 					    &scissors[i]); //
+ 
+-					render_gfx_mesh_layer_draw(render, i, draw_flag[i][k], descriptor_sets[i][k]);
++					render_gfx_mesh_layer_draw(render, i, draw_flag[i][k], instances[i][k],
++					                           descriptor_sets[i][k]);
+ 
+ 					render_gfx_end_view(render);
+ 				}
+@@ -1682,7 +1790,8 @@ crg_distortion_mesh_layers(struct render_gfx *render,
+ 			    &d->views[i].target.viewport_data, //
+ 			    &scissors[i]); //
+ 
+-			render_gfx_mesh_layer_draw(render, i, draw_flag[i][k], descriptor_sets[i][k]);
++			render_gfx_mesh_layer_draw(render, i, draw_flag[i][k], instances[i][k],
++			                           descriptor_sets[i][k]);
+ 
+ 			render_gfx_end_view(render);
+ 		}
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index f7b15801..17aa1a63 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -68,7 +68,7 @@ if(XRT_HAVE_VULKAN)
+ 		tests_comp_display_images
+ 		)
+ 	if(XRT_BUILD_DRIVER_SIMULATED AND NOT WIN32)
+-		list(APPEND tests tests_comp_main_display_images tests_comp_main_passthrough)
++		list(APPEND tests tests_comp_main_boundary tests_comp_main_display_images tests_comp_main_passthrough)
+ 	endif()
+ 	if(XRT_BUILD_DRIVER_QUEST2)
+ 		list(APPEND tests tests_q2_passthrough)
+@@ -251,6 +251,16 @@ if(XRT_HAVE_VULKAN)
+ 								  ${PROJECT_SOURCE_DIR}/src/xrt/drivers
+ 			)
+ 	endif()
++	if(TARGET tests_comp_main_boundary)
++		target_link_libraries(
++			tests_comp_main_boundary PRIVATE comp_main comp_multi comp_util aux_vk drv_simulated
++							 xrt-interfaces
++			)
++		target_include_directories(
++			tests_comp_main_boundary PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor
++							 ${PROJECT_SOURCE_DIR}/src/xrt/drivers
++			)
++	endif()
+ 	if(TARGET tests_comp_main_display_images)
+ 		target_link_libraries(
+ 			tests_comp_main_display_images PRIVATE comp_main comp_multi comp_util aux_vk drv_simulated
+diff --git a/tests/tests_boundary.cpp b/tests/tests_boundary.cpp
+index 47a0aaf8..f935e4ae 100644
+--- a/tests/tests_boundary.cpp
++++ b/tests/tests_boundary.cpp
+@@ -155,6 +155,39 @@ TEST_CASE("boundary: the visibility never jumps")
+ 	CHECK(u_boundary_step(0.5f, 1.0f, -1.0f) == 0.5f);
+ }
+ 
++TEST_CASE("boundary: the panels drawn, those that go among those that come")
++{
++	float shown[U_BOUNDARY_PANELS_MAX] = {};
++	int out[U_BOUNDARY_DRAWN_MAX];
++	CHECK(u_boundary_drawn(5.0f, shown, 0.01f, out) == 0);
++
++	shown[3] = 0.5f;
++	shown[7] = 0.005f; // too faint
++	shown[1] = 1.0f;
++	shown[39] = 1.0f; // a wall of 1 m has no such panel
++	REQUIRE(u_boundary_drawn(1.0f, shown, 0.01f, out) == 2);
++	CHECK(out[0] == 1);
++	CHECK(out[1] == 3);
++
++	// More than one draw holds: the strongest, still in the wall's order.
++	const int n = u_boundary_panel_count(5.0f);
++	REQUIRE(n > U_BOUNDARY_DRAWN_MAX + 4);
++	for (int i = 0; i < n; i++) {
++		shown[i] = (float)(1 + (i * 7) % n) / (float)n;
++	}
++	REQUIRE(u_boundary_drawn(5.0f, shown, 0.01f, out) == U_BOUNDARY_DRAWN_MAX);
++	float least = 1.0f;
++	for (int k = 0; k < U_BOUNDARY_DRAWN_MAX; k++) {
++		CHECK((k == 0 || out[k] > out[k - 1]));
++		least = std::min(least, shown[out[k]]);
++	}
++	int stronger = 0;
++	for (int i = 0; i < n; i++) {
++		stronger += shown[i] >= least ? 1 : 0;
++	}
++	CHECK(stronger == U_BOUNDARY_DRAWN_MAX);
++}
++
+ TEST_CASE("boundary: the setting and its file")
+ {
+ 	char dir[] = "/tmp/tests_boundary.XXXXXX";
+diff --git a/tests/tests_comp_main_boundary.cpp b/tests/tests_comp_main_boundary.cpp
+new file mode 100644
+index 00000000..7f093b69
+--- /dev/null
++++ b/tests/tests_comp_main_boundary.cpp
+@@ -0,0 +1,641 @@
++// Copyright 2026, mac.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief The boundary's wall through the whole main compositor: one layer and one draw an eye whatever the number of its
++ * panels, and the picture that a quad layer for each panel gives: over an application, on the second plane over a
++ * client's display image, and together with the view of the room. The target is the debug image one, read back.
++ */
++
++#include "xrt/xrt_config_os.h"
++#include "xrt/xrt_compositor.h"
++#include "xrt/xrt_device.h"
++#include "xrt/xrt_session.h"
++#include "xrt/xrt_space.h"
++#include "xrt/xrt_system.h"
++
++#include "main/comp_compositor.h"
++#include "main/comp_main_interface.h"
++#include "main/comp_target.h"
++#include "main/comp_window.h"
++
++#include "os/os_time.h"
++#include "util/u_boundary.h"
++#include "util/u_distortion_mesh.h"
++#include "util/u_passthrough.h"
++#include "util/u_system_menu.h"
++
++#include "simulated/simulated_interface.h"
++
++#include "passthrough_rig.hpp"
++
++#include "catch_amalgamated.hpp"
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++#include <sys/mman.h>
++#include <unistd.h>
++
++static constexpr uint32_t kImages = 4;
++static constexpr uint32_t kWidth = 1920, kHeight = 3664;
++
++//! How the wall of a frame is drawn.
++enum Way
++{
++	AS_IT_IS = 0,
++	A_QUAD_EACH = 1, //!< its layer made into a quad layer for each panel first
++	NO_WALL = 2,
++};
++
++//! What a frame was made of and what came out.
++struct Frame
++{
++	uint32_t layers = 0; //!< of the compositor's list, as the sources left it
++	uint32_t panels = 0; //!< of the wall
++	uint32_t draws = 0, instances = 0;
++	bool second_plane = false;
++	std::vector<uint32_t> px;
++};
++
++static std::atomic<int> way{AS_IT_IS};
++static std::atomic<bool> all_around{false}; //!< in place of the wall's own panels, eight on all sides
++static std::atomic<int> frames;             //!< since the way was last changed
++static std::mutex mu;
++static Frame now;  //!< the compositor thread's
++static Frame last; //!< the last one finished
++
++static struct comp_target *fake_ct;
++static struct vk_bundle real; //!< the driver's functions
++static struct vk_cmd_pool pool;
++static VkBuffer readback;
++static VkDeviceMemory readback_mem;
++static uint32_t *readback_map;
++static xrt_result_t (*real_commit)(struct xrt_compositor *, xrt_graphics_sync_handle_t);
++static VkResult (*debug_present)(struct comp_target *, struct vk_bundle_queue *, uint32_t, uint64_t, int64_t, int64_t);
++static void (*debug_create_images)(struct comp_target *,
++                                   const struct comp_target_create_images_info *,
++                                   struct vk_bundle_queue *);
++static void (*debug_destroy)(struct comp_target *);
++
++static VKAPI_ATTR void VKAPI_CALL
++count_draw(VkCommandBuffer cmd, uint32_t vertices, uint32_t instances, uint32_t first, uint32_t first_instance)
++{
++	now.draws++;
++	now.instances += instances;
++	real.vkCmdDraw(cmd, vertices, instances, first, first_instance);
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++count_draw_indexed(
++    VkCommandBuffer cmd, uint32_t indices, uint32_t instances, uint32_t first, int32_t offset, uint32_t first_instance)
++{
++	now.draws++;
++	now.instances += instances;
++	real.vkCmdDrawIndexed(cmd, indices, instances, first, offset, first_instance);
++}
++
++//! The layers are all there, nothing is drawn yet.
++static xrt_result_t
++commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sync)
++{
++	struct comp_layer_accum *cla = &fake_ct->c->base.layer_accum;
++	now = Frame();
++	now.layers = cla->layer_count;
++	for (uint32_t i = 0; i < cla->layer_count; i++) {
++		struct comp_layer *l = &cla->layers[i];
++		if (l->panel_count == 0) {
++			continue;
++		}
++		if (all_around) {
++			l->panel_count = COMP_LAYER_PANELS_MAX;
++			for (uint32_t k = 0; k < l->panel_count; k++) {
++				u_boundary_panel(1.0f, (int)k, k == 5, &l->panels[k].pose, &l->panels[k].size);
++				l->panels[k].alpha = 1.0f - 0.1f * (float)k;
++			}
++		}
++		now.panels += l->panel_count;
++		if (way == NO_WALL) {
++			std::copy(l + 1, &cla->layers[cla->layer_count], l);
++			cla->layer_count--;
++			break;
++		}
++	}
++	if (way == A_QUAD_EACH) {
++		comp_layer_accum_split_panels(cla);
++	}
++	return real_commit(xc, sync);
++}
++
++static void
++finished(struct comp_target *ct, uint32_t index, bool second_plane)
++{
++	struct vk_bundle *vk = &ct->c->base.vk;
++	VkCommandBuffer cmd = VK_NULL_HANDLE;
++	vk_cmd_pool_lock(&pool);
++	REQUIRE(vk_cmd_pool_create_and_begin_cmd_buffer_locked(vk, &pool, 0, &cmd) == VK_SUCCESS);
++	vk_cmd_image_barrier_locked(vk, cmd, ct->images[index].handle, VK_ACCESS_MEMORY_WRITE_BIT,
++	                            VK_ACCESS_MEMORY_READ_BIT, ct->final_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++	                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++	                            {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1});
++	VkBufferImageCopy copy = {};
++	copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++	copy.imageExtent = {ct->width, ct->height, 1};
++	vk->vkCmdCopyImageToBuffer(cmd, ct->images[index].handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &copy);
++	REQUIRE(vk_cmd_pool_end_submit_wait_and_free_cmd_buffer_locked(vk, &pool, cmd) == VK_SUCCESS);
++	vk_cmd_pool_unlock(&pool);
++	std::lock_guard<std::mutex> l(mu);
++	now.second_plane = second_plane;
++	now.px.assign(readback_map, readback_map + (size_t)ct->width * ct->height);
++	std::swap(last, now);
++	frames++;
++}
++
++static VkResult
++present_own(
++    struct comp_target *ct, struct vk_bundle_queue *queue, uint32_t index, uint64_t value, int64_t at_ns, int64_t slop_ns)
++{
++	finished(ct, index, false);
++	return debug_present(ct, queue, index, value, at_ns, slop_ns);
++}
++
++static VkResult
++present_over(struct comp_target *ct, struct vk_bundle_queue *queue, uint32_t own, uint32_t, const VkRect2D *area)
++{
++	finished(ct, own, true);
++	// The display reads the area only: nothing may be outside it.
++	std::lock_guard<std::mutex> l(mu);
++	for (uint32_t y = 0; y < ct->height; y++) {
++		for (uint32_t x = 0; x < ct->width; x++) {
++			const bool inside = x >= (uint32_t)area->offset.x && x < area->offset.x + area->extent.width &&
++			                    y >= (uint32_t)area->offset.y && y < area->offset.y + area->extent.height;
++			uint32_t &v = last.px[(size_t)y * ct->width + x];
++			v = inside ? v : 0;
++		}
++	}
++	return debug_present(ct, queue, own, 0, 0, 0);
++}
++
++//! The client's image alone: nothing drawn.
++static VkResult
++present_client(struct comp_target *, uint32_t)
++{
++	std::lock_guard<std::mutex> l(mu);
++	std::swap(last, now);
++	frames++;
++	return VK_SUCCESS;
++}
++
++static bool
++lend(struct comp_target *, struct comp_target_display_images *out)
++{
++	*out = {};
++	out->count = kImages;
++	out->width = kWidth;
++	out->height = kHeight;
++	out->format = VK_FORMAT_B8G8R8A8_SRGB;
++	out->size = 4096;
++	for (uint32_t i = 0; i < kImages; i++) {
++		out->handles[i] = memfd_create("display-image", MFD_CLOEXEC);
++	}
++	return true;
++}
++
++static void
++create_images(struct comp_target *ct, const struct comp_target_create_images_info *info, struct vk_bundle_queue *queue)
++{
++	debug_create_images(ct, info, queue);
++	struct vk_bundle *vk = &ct->c->base.vk;
++	if (readback != VK_NULL_HANDLE) {
++		return;
++	}
++	real = *vk;
++	vk->vkCmdDraw = count_draw;
++	vk->vkCmdDrawIndexed = count_draw_indexed;
++	REQUIRE(vk_buffer_init(vk, (VkDeviceSize)ct->width * ct->height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++	                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &readback,
++	                       &readback_mem));
++	REQUIRE(vk->vkMapMemory(vk->device, readback_mem, 0, VK_WHOLE_SIZE, 0, (void **)&readback_map) == VK_SUCCESS);
++	REQUIRE(vk_cmd_pool_init(vk, &pool, 0) == VK_SUCCESS);
++}
++
++static void
++destroy(struct comp_target *ct)
++{
++	struct vk_bundle *vk = &ct->c->base.vk;
++	vk_cmd_pool_destroy(vk, &pool);
++	vk->vkDestroyBuffer(vk->device, readback, nullptr);
++	vk->vkFreeMemory(vk->device, readback_mem, nullptr);
++	readback = VK_NULL_HANDLE;
++	fake_ct = nullptr;
++	debug_destroy(ct);
++}
++
++static bool
++create_target(const struct comp_target_factory *, struct comp_compositor *c, struct comp_target **out_ct)
++{
++	if (!comp_target_factory_debug_image.create_target(&comp_target_factory_debug_image, c, out_ct)) {
++		return false;
++	}
++	struct comp_target *ct = fake_ct = *out_ct;
++	ct->lend_display_images = lend;
++	ct->return_display_images = [](struct comp_target *) {};
++	ct->present_display_image = present_client;
++	ct->present_over_display_image = present_over;
++	ct->overlay_area = [](struct comp_target *, VkRect2D *) {};
++	ct->plan_drawing = [](struct comp_target *, bool) {};
++	debug_present = ct->present;
++	ct->present = present_own;
++	debug_create_images = ct->create_images;
++	ct->create_images = create_images;
++	debug_destroy = ct->destroy;
++	ct->destroy = destroy;
++	return true;
++}
++
++//! The simulated head, put where the test wants it: 1.6 m over the floor, turned to the left by @p yaw.
++struct Place
++{
++	float x, z, yaw;
++};
++static std::mutex place_lock;
++static Place place;
++
++static xrt_result_t
++head_pose(struct xrt_device *, enum xrt_input_name, int64_t, struct xrt_space_relation *out)
++{
++	std::lock_guard<std::mutex> l(place_lock);
++	*out = {};
++	out->pose.orientation = {0.0f, std::sin(place.yaw / 2), 0.0f, std::cos(place.yaw / 2)};
++	out->pose.position = {place.x, 1.6f, place.z};
++	out->relation_flags = (enum xrt_space_relation_flags)(
++	    XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
++	    XRT_SPACE_RELATION_POSITION_VALID_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT);
++	return XRT_SUCCESS;
++}
++
++static xrt_result_t
++stage_pose(struct xrt_space_overseer *, enum xrt_reference_space_type, struct xrt_pose *out)
++{
++	*out = {};
++	out->orientation.w = 1.0f;
++	return XRT_SUCCESS;
++}
++
++static xrt_result_t
++no_roles(struct xrt_system_devices *, struct xrt_system_roles *out)
++{
++	*out = XRT_SYSTEM_ROLES_INIT;
++	return XRT_SUCCESS;
++}
++
++static xrt_result_t
++push_event(struct xrt_session_event_sink *, const union xrt_session_event *)
++{
++	return XRT_SUCCESS;
++}
++
++//! The next frames, until the wall's fade has ended, and then one of them.
++static Frame
++settled()
++{
++	frames = 0;
++	const int64_t start = (int64_t)os_monotonic_get_ns();
++	while (frames < 6 || (int64_t)os_monotonic_get_ns() - start < (int64_t)U_TIME_1S_IN_NS) {
++		REQUIRE((int64_t)os_monotonic_get_ns() - start < 60 * (int64_t)U_TIME_1S_IN_NS);
++		usleep(2000);
++	}
++	std::lock_guard<std::mutex> l(mu);
++	return last;
++}
++
++static Frame
++drawn(Way w)
++{
++	way = w;
++	return settled();
++}
++
++struct Difference
++{
++	size_t pixels = 0;
++	int most = 0; //!< in one colour
++};
++
++static Difference
++difference(const Frame &a, const Frame &b)
++{
++	Difference d;
++	REQUIRE(a.px.size() == b.px.size());
++	for (size_t i = 0; i < a.px.size(); i++) {
++		d.pixels += a.px[i] != b.px[i] ? 1 : 0;
++		for (int s = 0; s < 32; s += 8) {
++			d.most = std::max(d.most, std::abs((int)((a.px[i] >> s) & 0xff) - (int)((b.px[i] >> s) & 0xff)));
++		}
++	}
++	return d;
++}
++
++//! The main compositor with a head, the boundary of 1 m around the middle, and one application.
++struct Service
++{
++	struct xrt_device *xdev = nullptr;
++	struct xrt_system_compositor *xsysc = nullptr;
++	struct xrt_session_event_sink sink = {push_event};
++	struct xrt_compositor_native *xcn = nullptr;
++	struct xrt_compositor *xc = nullptr;
++	struct xrt_swapchain *xsc = nullptr;
++	struct xrt_system_devices xsysd = {};
++	struct xrt_space_overseer xso = {};
++
++	explicit Service(bool display_images)
++	{
++		setenv("XRT_COMPOSITOR_COMPUTE", "0", 1);
++		setenv("OQVR_PASSTHROUGH", "auto", 1);
++		setenv("OQVR_BOUNDARY_FILE", "off", 1);
++		setenv("OQVR_COMP_LAYER_MESH", "1", 0);
++		way = AS_IT_IS;
++		all_around = false;
++		put({0.0f, 0.0f, 0.0f});
++
++		struct comp_target_factory ctf = comp_target_factory_debug_image;
++		ctf.create_target = create_target;
++		struct xrt_pose centre = {};
++		centre.orientation.w = 1.f;
++		xdev = simulated_hmd_create(SIMULATED_MOVEMENT_STATIONARY, &centre);
++		REQUIRE(xdev != nullptr);
++		u_distortion_mesh_fill_in_compute(xdev);
++		xdev->get_tracked_pose = head_pose;
++		REQUIRE(comp_main_create_system_compositor(xdev, &ctf, nullptr, &xsysc) == XRT_SUCCESS);
++
++		struct xrt_session_info xsi = {};
++		xsi.keep_on_discard = true;
++		snprintf(xsi.name, sizeof(xsi.name), "application");
++		REQUIRE(xrt_syscomp_create_native_compositor(xsysc, &xsi, &sink, &xcn) == XRT_SUCCESS);
++		xc = &xcn->base;
++		struct xrt_begin_session_info begin = {};
++		begin.view_type = XRT_VIEW_TYPE_STEREO;
++		REQUIRE(xrt_comp_begin_session(xc, &begin) == XRT_SUCCESS);
++		xrt_syscomp_set_state(xsysc, xc, true, true, 0);
++		xrt_syscomp_set_main_app_visibility(xsysc, xc, true);
++
++		struct xrt_swapchain_create_info info = {};
++		info.create = display_images ? XRT_SWAPCHAIN_CREATE_DISPLAY_IMAGES : (enum xrt_swapchain_create_flags)0;
++		info.bits = (enum xrt_swapchain_usage_bits)(XRT_SWAPCHAIN_USAGE_COLOR | XRT_SWAPCHAIN_USAGE_SAMPLED |
++		                                            XRT_SWAPCHAIN_USAGE_TRANSFER_DST);
++		info.format = VK_FORMAT_B8G8R8A8_UNORM;
++		info.sample_count = info.face_count = info.array_size = info.mip_count = 1;
++		info.width = display_images ? kWidth : 64;
++		info.height = display_images ? kHeight : 64;
++		REQUIRE(xrt_comp_create_swapchain(xc, &info, &xsc) == XRT_SUCCESS);
++		if (!display_images) {
++			paint();
++		}
++		application(0);
++
++		// Wrapped before the wall is ever there.
++		real_commit = fake_ct->c->base.base.base.layer_commit;
++		fake_ct->c->base.base.base.layer_commit = commit;
++		xsysd.static_roles.head = xdev;
++		xsysd.get_roles = no_roles;
++		xso.get_reference_space_offset = stage_pose;
++		u_system_menu_set_system(&xsysd, &xso);
++	}
++
++	~Service()
++	{
++		u_system_menu_set_system(nullptr, nullptr);
++		xrt_comp_end_session(xc);
++		xrt_swapchain_reference(&xsc, nullptr);
++		xrt_comp_native_destroy(&xcn);
++		xrt_syscomp_destroy(&xsysc);
++		xrt_device_destroy(&xdev);
++	}
++
++	static void
++	put(Place p)
++	{
++		std::lock_guard<std::mutex> l(place_lock);
++		place = p;
++	}
++
++	//! All the images one colour.
++	void
++	paint()
++	{
++		struct vk_bundle *vk = &fake_ct->c->base.vk;
++		const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++		for (uint32_t i = 0; i < xsc->image_count; i++) {
++			VkImage image = ((struct comp_swapchain *)xsc)->vkic.images[i].handle;
++			VkCommandBuffer cmd = VK_NULL_HANDLE;
++			vk_cmd_pool_lock(&pool);
++			REQUIRE(vk_cmd_pool_create_and_begin_cmd_buffer_locked(vk, &pool, 0, &cmd) == VK_SUCCESS);
++			vk_cmd_image_barrier_gpu_locked(vk, cmd, image, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
++			                                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, range);
++			const VkClearColorValue orange = {{0.8f, 0.4f, 0.1f, 1.0f}};
++			vk->vkCmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &orange, 1, &range);
++			vk_cmd_image_barrier_gpu_locked(vk, cmd, image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
++			                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++			                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, range);
++			REQUIRE(vk_cmd_pool_end_submit_wait_and_free_cmd_buffer_locked(vk, &pool, cmd) == VK_SUCCESS);
++			vk_cmd_pool_unlock(&pool);
++		}
++	}
++
++	//! The application's frame: its picture ahead, and @p quads windows.
++	void
++	application(int quads)
++	{
++		uint32_t index = 0;
++		REQUIRE(xrt_swapchain_acquire_image(xsc, &index) == XRT_SUCCESS);
++		REQUIRE(xrt_swapchain_wait_image(xsc, 1000000000, index) == XRT_SUCCESS);
++		REQUIRE(xrt_swapchain_release_image(xsc, index) == XRT_SUCCESS);
++		int64_t frame_id = -1, display_ns = 0, period_ns = 0;
++		REQUIRE(xrt_comp_wait_frame(xc, &frame_id, &display_ns, &period_ns) == XRT_SUCCESS);
++		xrt_comp_begin_frame(xc, frame_id);
++		struct xrt_layer_frame_data fd = {};
++		fd.frame_id = frame_id;
++		fd.display_time_ns = display_ns;
++		fd.env_blend_mode = XRT_BLEND_MODE_OPAQUE;
++		xrt_comp_layer_begin(xc, &fd);
++		struct xrt_layer_data data = {};
++		data.type = XRT_LAYER_PROJECTION;
++		data.name = XRT_INPUT_GENERIC_HEAD_POSE;
++		data.timestamp = display_ns;
++		data.color_scale = {1.f, 1.f, 1.f, 1.f};
++		data.view_count = 2;
++		struct xrt_swapchain *xscs[XRT_MAX_VIEWS] = {xsc, xsc};
++		for (uint32_t v = 0; v < 2; v++) {
++			data.proj.v[v].sub.image_index = index;
++			data.proj.v[v].sub.norm_rect = {0.f, 0.f, 1.f, 1.f};
++			data.proj.v[v].fov = {-0.6f, 0.6f, 0.6f, -0.6f};
++			data.proj.v[v].pose.orientation.w = 1.f;
++		}
++		REQUIRE(xrt_comp_layer_projection(xc, xdev, xscs, &data) == XRT_SUCCESS);
++		for (int k = 0; k < quads; k++) {
++			struct xrt_layer_data quad = {};
++			quad.type = XRT_LAYER_QUAD;
++			quad.name = XRT_INPUT_GENERIC_HEAD_POSE;
++			quad.timestamp = display_ns;
++			quad.quad.visibility = XRT_LAYER_EYE_VISIBILITY_BOTH;
++			quad.quad.sub.image_index = index;
++			quad.quad.sub.norm_rect = {0.f, 0.f, 1.f, 1.f};
++			quad.quad.pose = {{0.f, 0.f, 0.f, 1.f}, {0.3f * (float)k, 1.6f, -1.5f}};
++			quad.quad.size = {0.2f, 0.2f};
++			REQUIRE(xrt_comp_layer_quad(xc, xdev, xsc, &quad) == XRT_SUCCESS);
++		}
++		REQUIRE(xrt_comp_layer_commit(xc, XRT_GRAPHICS_SYNC_HANDLE_INVALID) == XRT_SUCCESS);
++	}
++};
++
++//! The cameras: an even grey, 30 times a second.
++struct Cameras
++{
++	u_passthrough_rig rig = make_rig();
++	std::atomic<bool> stop{false};
++	std::thread thread;
++
++	Cameras()
++	{
++		u_passthrough_set_rig(&rig);
++		thread = std::thread([this] {
++			while (!stop) {
++				size_t stride = 0;
++				uint8_t *sheet = u_passthrough_write_begin(&stride);
++				if (sheet != nullptr) {
++					for (uint32_t y = 0; y < U_PASSTHROUGH_SHEET_H; y++) {
++						memset(sheet + y * stride, 100, U_PASSTHROUGH_SHEET_W);
++					}
++					u_passthrough_write_end((int64_t)os_monotonic_get_ns(), 1.0f);
++				}
++				usleep(33000);
++			}
++		});
++	}
++
++	~Cameras()
++	{
++		stop = true;
++		thread.join();
++		u_passthrough_set_rig(nullptr);
++	}
++};
++
++//! The wall as it is against a quad layer for each panel: the same picture, in one draw an eye.
++static void
++same_picture(const char *what, uint32_t other_layers, uint32_t panels_at_least)
++{
++	CAPTURE(what);
++	const bool mesh = strcmp(getenv("OQVR_COMP_LAYER_MESH"), "0") != 0;
++	const Frame one = drawn(AS_IT_IS), each = drawn(A_QUAD_EACH), none = drawn(NO_WALL);
++	way = AS_IT_IS;
++	CHECK(one.layers == other_layers + 1);
++	CHECK(one.panels == each.panels);
++	REQUIRE(one.panels >= panels_at_least);
++
++	const Difference d = difference(one, each);
++	// Without the wall a client's display image can be alone on the display: then what the second plane has counts.
++	const size_t seen = none.px.empty() ? (size_t)std::count_if(one.px.begin(), one.px.end(),
++	                                                            [](uint32_t v) { return (v >> 24) != 0; })
++	                                    : difference(one, none).pixels;
++	printf("%s: %u panels, %u draws (%u instances) in place of %u; the wall is on %zu of %zu pixels; %zu differ, by %d at most\n",
++	       what, one.panels, one.draws, one.instances, each.draws, seen, one.px.size(), d.pixels, d.most);
++	CHECK(seen > one.px.size() / 20);
++	// The sums are the same in another order: some values round the other way.
++	CHECK(d.most <= 1);
++	CHECK(d.pixels <= one.px.size() / 200);
++	if (mesh) {
++		CHECK(one.draws == none.draws + 2);
++		CHECK(one.instances == each.draws);
++		CHECK(one.draws < each.draws);
++	}
++}
++
++TEST_CASE("the wall is one draw an eye, its picture that of a quad for each panel", "[.][needgpu]")
++{
++	Service svc(false);
++	CHECK(settled().layers == 1); // nothing in reach: the application alone
++
++	svc.put({0.15f, -0.72f, 0.0f}); // near a corner, some of it half visible
++	same_picture("over an application", 1, 2);
++
++	all_around = true;
++	for (float yaw : {0.0f, 1.0f, 2.2f, -1.9f}) {
++		svc.put({0.1f, -0.72f, yaw});
++		same_picture("eight panels all around, one from behind", 1, 8);
++	}
++	all_around = false;
++
++	svc.put({0.0f, 0.0f, 0.0f});
++	const Frame gone = settled();
++	CHECK(gone.layers == 1);
++	CHECK(gone.instances == 2);
++}
++
++TEST_CASE("the wall over a client's display image and with the room, in one draw an eye", "[.][needgpu]")
++{
++	Service svc(true);
++	svc.put({0.15f, -0.72f, 0.0f});
++	CHECK(settled().second_plane);
++	same_picture("on the second plane", 1, 2);
++
++	// Outside, looking back at the wall, the room half visible.
++	Cameras cams;
++	svc.put({0.1f, -1.12f, 3.0f});
++	CHECK(settled().second_plane);
++	CHECK(u_passthrough_is_shown());
++	same_picture("with the room, from outside", 2, 2);
++}
++
++TEST_CASE("a layer of several panels becomes a quad for each, in order")
++{
++	static struct comp_layer_accum cla;
++	cla = {};
++	struct xrt_swapchain app = {}, grid = {};
++	struct xrt_layer_data data = {};
++	data.type = XRT_LAYER_QUAD;
++	struct comp_layer_panel panels[COMP_LAYER_PANELS_MAX] = {};
++	for (uint32_t k = 0; k < COMP_LAYER_PANELS_MAX; k++) {
++		panels[k].pose.orientation.w = 1.0f;
++		panels[k].pose.position.x = (float)k;
++		panels[k].size = {1.0f, 2.0f};
++		panels[k].alpha = 0.1f * (float)(k + 1);
++	}
++
++	SECTION("between others")
++	{
++		comp_layer_accum_quad(&cla, &app, &data);
++		comp_layer_accum_panels(&cla, &grid, &data, panels, 3);
++		comp_layer_accum_quad(&cla, &app, &data);
++		REQUIRE(cla.layer_count == 3);
++		comp_layer_accum_split_panels(&cla);
++		REQUIRE(cla.layer_count == 5);
++		CHECK(cla.layers[0].sc_array[0] == &app);
++		CHECK(cla.layers[4].sc_array[0] == &app);
++		for (uint32_t k = 0; k < 3; k++) {
++			const struct comp_layer &l = cla.layers[1 + k];
++			CHECK(l.sc_array[0] == &grid);
++			CHECK(l.panel_count == 0);
++			CHECK(l.data.quad.pose.position.x == (float)k);
++			CHECK(l.data.color_scale.a == panels[k].alpha);
++		}
++	}
++	SECTION("a full list: every layer stays")
++	{
++		comp_layer_accum_panels(&cla, &grid, &data, panels, COMP_LAYER_PANELS_MAX);
++		while (cla.layer_count < XRT_MAX_LAYERS - 2) {
++			comp_layer_accum_quad(&cla, &app, &data);
++		}
++		comp_layer_accum_split_panels(&cla);
++		CHECK(cla.layer_count == XRT_MAX_LAYERS);
++		CHECK(cla.layers[2].sc_array[0] == &grid);
++		CHECK(cla.layers[3].sc_array[0] == &app);
++		CHECK(cla.layers[XRT_MAX_LAYERS - 1].sc_array[0] == &app);
++	}
++}
